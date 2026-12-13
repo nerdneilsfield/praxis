@@ -239,7 +239,12 @@ impl Config {
         if g.workspaces.keys().any(|p| !p.is_absolute()) {
             return Err(format!("{global}: workspaces keys must be absolute").into());
         }
-        let (dir, source) = if let Some(w) = g.workspaces.get(&workspace) {
+        let mapped = g.workspaces.get(&workspace).or_else(|| {
+            g.workspaces.iter().find_map(|(path, settings)| {
+                (path.canonicalize().ok().as_ref() == Some(&workspace)).then_some(settings)
+            })
+        });
+        let (dir, source) = if let Some(w) = mapped {
             (w.memory_dir.clone(), global.as_str())
         } else if let Some(dir) = p.memory.dir {
             (dir, local.as_str())

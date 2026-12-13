@@ -58,6 +58,26 @@ fn config_sources_and_project_boundary() {
     for value in ["private-token", "env-model", "file-model", "file.invalid"] {
         assert!(!shown.contains(value), "{shown}");
     }
+    fs::write(
+        &global,
+        format!(
+            "[workspaces.'{}']\nmemory_dir='global-notes'",
+            root.display()
+        ),
+    )
+    .unwrap();
+    fs::write(&project, "[memory]\ndir='project-notes'").unwrap();
+    let mapped = show(cli().arg("--config").arg(&global));
+    assert!(mapped.contains("global-notes"), "{mapped}");
+    fs::write(&project, "[check]\ncommand=['false']\nrepair_rounds=2").unwrap();
+    assert!(
+        !cli()
+            .args(["config", "show"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
     for key in ["model", "execution", "unknown"] {
         fs::write(
             &project,
