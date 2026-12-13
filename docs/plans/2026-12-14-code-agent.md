@@ -17,10 +17,10 @@
 
 ## 实施顺序
 
-### M8 · 进行中 · 长上下文
+### M8 · 已通过 · 长上下文
 模型负责归纳，Rust 负责预算和历史。/context 显示用量，/compact 用上一份摘要、新历史和近期原文生成可继续工作的交接。普通请求优先缩减旧工具输出，保留成对调用和近期对话。参考 Prime Agent 的近期状态、[OpenCode v2 的检查点](https://github.com/anomalyco/opencode/blob/abe58486108b6112f0089965a1e696ce82ae693f/packages/core/src/session/compaction.ts) 及 jcode、FreeHand 的历史切分。
 
-### M9 · 待办 · Rust TUI
+### M9 · 进行中 · Rust TUI
 用 Ratatui、Crossterm 和现成编辑、Markdown 组件实现终端界面。参考 jcode 的输入、流式消息、工具卡和会话选择，结合 Prime Agent 的 Markdown 渲染与 FreeHand 的粘贴交互。支持多行编辑、历史、滚动、代码高亮、折叠工具结果、差异确认、追加任务、取消、后台执行和会话恢复。
 
 ### M10 · 待办 · 模型与用量
@@ -33,3 +33,5 @@ CLI 和 TUI 共享模型列表、切换和推理强度。展示上下文、缓�
 在临时仓库完成阅读、修复、跨文件修改和长会话任务。提供安装说明、Linux 构建与打包命令、用法示例和评测结果。
 
 ## 进度与证据
+
+M8 · 44e1515、9ef5f22、8699f41、7215fc9。删除两项旧版测试，合并建表 SQL，38 项离线测试通过。Antigravity 已通过。

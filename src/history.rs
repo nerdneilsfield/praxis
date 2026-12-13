@@ -41,7 +41,6 @@ fn connect(state: &Path) -> Result<Connection> {
     match db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
         0 => {
             db.execute_batch(include_str!("../migrations/001.sql"))?;
-            db.execute_batch(include_str!("../migrations/002.sql"))?;
         }
         2 => (),
         v => return Err(format!("unsupported history schema {v}").into()),

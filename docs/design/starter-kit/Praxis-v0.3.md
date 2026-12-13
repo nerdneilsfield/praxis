@@ -301,26 +301,7 @@ Bun 在当前用户权限下运行，仅适合可信开发环境。整理记忆�
 
 ### 10.1　SQLite 初始结构
 
-数据库位于状态目录下的 history.db。下列结构可直接保存为 migrations/001.sql。事件 payload 保存 JSON 文本，快照中的 body 保存静态内容与来源路径。config 仅保存可恢复的非敏感选项。
-
-```sql
-PRAGMA journal_mode=WAL;
-CREATE TABLE sessions(
-  id TEXT PRIMARY KEY, workspace TEXT NOT NULL,
-  config TEXT NOT NULL, snapshot_id TEXT NOT NULL);
-CREATE TABLE snapshots(
-  id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
-  body TEXT NOT NULL);
-CREATE TABLE events(
-  session_id TEXT, seq INTEGER, turn_id TEXT NOT NULL,
-  kind TEXT NOT NULL, payload TEXT NOT NULL,
-  PRIMARY KEY(session_id, seq));
-CREATE TABLE artifacts(
-  id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
-  path TEXT NOT NULL, size INTEGER NOT NULL);
-```
-
-空数据库依次执行 migrations/001.sql 和 migrations/002.sql，初始化后的当前 schema 版本为 2。已有版本 1 的数据库不执行升级，打开时直接报不支持。
+数据库位于状态目录下的 history.db。完整 DDL 位于唯一的 migrations/001.sql，空数据库执行该文件后得到当前 schema 版本 2。已有旧版本数据库不执行升级，打开时直接报不支持。事件 payload 保存 JSON 文本，快照中的 body 保存静态内容与来源路径。config 仅保存可恢复的非敏感选项。
 
 每个会话由单个写入者分配递增序号。最小事件集为 user_message、model_output、execution_started、execution_finished 和 turn_finished。开始与结束记录共享 execution_id，结束记录携带 call_id 和工具结果。先提交开始记录，再启动进程。新快照与 sessions 指针在同一事务内更新。原始输出文件按 artifacts 表中的相对路径定位。
 

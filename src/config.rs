@@ -20,7 +20,7 @@ pub struct Options {
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct Execution {
     pub bun: String,
     pub shell: String,
@@ -123,10 +123,22 @@ impl Default for SessionModel {
 #[serde(default, deny_unknown_fields)]
 struct Global {
     model: Model,
+    #[serde(deserialize_with = "execution_with_defaults")]
     execution: Execution,
     memory: Memory,
     workspaces: BTreeMap<PathBuf, Workspace>,
 }
+
+fn execution_with_defaults<'de, D>(deserializer: D) -> std::result::Result<Execution, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut execution =
+        toml::Table::try_from(Execution::default()).map_err(serde::de::Error::custom)?;
+    execution.extend(toml::Table::deserialize(deserializer)?);
+    Execution::deserialize(toml::Value::Table(execution)).map_err(serde::de::Error::custom)
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Model {
