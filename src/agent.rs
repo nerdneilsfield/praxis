@@ -264,7 +264,7 @@ impl Session {
             .iter()
             .find(|doc| doc.scope == scope && doc.kind == "memory")
             .and_then(|doc| context::warning(doc, config.warn_lines, config.warn_tokens));
-        let request = refine::instruction(scope, &dir, hint)?;
+        let request = refine::instruction(&root, scope, &dir, hint)?;
         let mut input = self.restore()?;
         self.history.begin_turn()?;
         let user = json!({"role": "user", "content": request});

@@ -230,7 +230,10 @@ fn content(path: &Path, hasher: &mut DefaultHasher) {
             Ok(0) => return,
             Ok(read) => hasher.write(&buffer[..read]),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => hasher.write(b"unreadable"),
+            Err(_) => {
+                hasher.write(b"unreadable");
+                return;
+            }
         }
     }
 }

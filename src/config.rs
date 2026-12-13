@@ -235,6 +235,14 @@ impl Config {
             Some(p) => p,
             None => home()?.join(".config/praxis/config.toml"),
         };
+        // A relative path would mean a different file in every directory a
+        // session is reopened from, so it is fixed to the directory it was
+        // resolved in.
+        let path = if path.is_relative() {
+            env::current_dir()?.join(path)
+        } else {
+            path
+        };
         let global = path.display().to_string();
         add("config", global.clone(), &source);
         let (state, source) = resolve(opts.state_dir, "PRAXIS_STATE_DIR", None, "");

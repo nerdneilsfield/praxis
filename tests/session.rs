@@ -930,3 +930,121 @@ fn a3_project_check_runs_once_and_repairs_once() -> Result<()> {
     assert_eq!(runs()?, 4);
     Ok(())
 }
+
+#[test]
+fn a4_linked_entry_is_refused_before_it_is_read() -> Result<()> {
+    let root = env::temp_dir().join(format!(
+        "praxis-linked-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    let workspace = root.join("work");
+    let global = root.join("config");
+    let state = root.join("state");
+    let memories = workspace.join(".praxis/memories");
+    let memory = memories.join("MEMORY.md");
+    fs::create_dir_all(&memories)?;
+    fs::create_dir_all(global.join("memories"))?;
+    fs::write(
+        global.join("config.toml"),
+        "[model]\nname='local'\nbase_url='http://127.0.0.1:1/v1'\napi_key_env=''\n\
+         [memory]\nwarn_lines=2\nwarn_tokens=4\n",
+    )?;
+    fs::write(global.join("AGENTS.md"), "global agents v1")?;
+    fs::write(global.join("memories/MEMORY.md"), "global memory v1")?;
+    fs::write(workspace.join("AGENTS.md"), "project agents v1")?;
+    fs::write(&memory, "project memory v1")?;
+    let config = Config::load(Options {
+        workspace: Some(workspace.clone()),
+        config: Some(global.join("config.toml")),
+        state_dir: Some(state.clone()),
+        ..Default::default()
+    })?;
+    let mut session = Session::create(&config)?;
+    let id = session.id().to_owned();
+    let db = Connection::open(state.join("history.db"))?;
+    let events = || -> Result<i64> {
+        Ok(db.query_row(
+            "SELECT COUNT(*) FROM events WHERE session_id=?1",
+            [&id],
+            |r| r.get(0),
+        )?)
+    };
+
+    // A real file outside the workspace that the session must never read.
+    let secret = "fake secret outside the workspace";
+    let outside_file = root.join("secret.txt");
+    fs::write(&outside_file, secret)?;
+    let outside_dir = root.join("outside");
+    fs::create_dir_all(&outside_dir)?;
+    fs::write(outside_dir.join("MEMORY.md"), secret)?;
+
+    // The entry file itself becomes a link to it.
+    fs::remove_file(&memory)?;
+    std::os::unix::fs::symlink(&outside_file, &memory)?;
+    let before = events()?;
+    let mut model = once(proposal(json!([
+        {"path": "MEMORY.md", "content": "forged"}
+    ])));
+    let mut script = Script::new(&[true]);
+    let outcome = session.refine(&config, &mut model, false, &mut script);
+    assert!(outcome.is_err(), "a linked entry file was accepted");
+    assert!(
+        model.requests.is_empty(),
+        "the model was asked anyway: {}",
+        model
+            .requests
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert!(script.seen.is_empty());
+    assert_eq!(events()?, before, "the history gained events");
+    assert!(session.reload(&config).is_err(), "reload read the link");
+    assert!(Session::create(&config).is_err(), "create read the link");
+    assert_eq!(events()?, before, "the history gained events");
+
+    // The directory that holds it becomes a link instead.
+    fs::remove_file(&memory)?;
+    fs::write(&memory, "project memory v1")?;
+    let kept = memories.with_extension("kept");
+    fs::rename(&memories, &kept)?;
+    std::os::unix::fs::symlink(&outside_dir, &memories)?;
+    let before = events()?;
+    let mut model = once(proposal(json!([
+        {"path": "MEMORY.md", "content": "forged"}
+    ])));
+    let mut script = Script::new(&[true]);
+    let outcome = session.refine(&config, &mut model, false, &mut script);
+    assert!(outcome.is_err(), "a linked memory directory was accepted");
+    assert!(
+        model.requests.is_empty(),
+        "the model was asked anyway: {}",
+        model
+            .requests
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert!(script.seen.is_empty());
+    assert_eq!(events()?, before, "the history gained events");
+    assert!(session.reload(&config).is_err(), "reload read the link");
+    assert!(Session::create(&config).is_err(), "create read the link");
+    assert_eq!(events()?, before, "the history gained events");
+
+    // With the real files back the session keeps working.
+    fs::remove_file(&memories)?;
+    fs::rename(&kept, &memories)?;
+    let mut model = once(proposal(json!([
+        {"path": "MEMORY.md", "content": "project memory v2"}
+    ])));
+    let mut script = Script::new(&[true]);
+    let report = session.refine(&config, &mut model, false, &mut script)?;
+    assert!(report.contains("applied MEMORY.md"), "{report}");
+    assert_eq!(fs::read_to_string(&memory)?, "project memory v2");
+    Ok(())
+}

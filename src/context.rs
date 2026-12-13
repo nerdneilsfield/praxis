@@ -1,4 +1,4 @@
-use crate::{Result, config::Config};
+use crate::{Result, config::Config, refine};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -59,14 +59,29 @@ pub(crate) fn assemble(config: &Config) -> Result<Snapshot> {
         .parent()
         .map(PathBuf::from)
         .unwrap_or_default();
+    let project = config.workspace.join(&config.memory_dir);
     let documents = vec![
-        document("global", "agents", global.join("AGENTS.md"))?,
-        document("global", "memory", global.join("memories/MEMORY.md"))?,
-        document("project", "agents", config.workspace.join("AGENTS.md"))?,
+        document("global", "agents", &global, &global, "AGENTS.md")?,
+        document(
+            "global",
+            "memory",
+            &global,
+            &global.join("memories"),
+            "MEMORY.md",
+        )?,
+        document(
+            "project",
+            "agents",
+            &config.workspace,
+            &config.workspace,
+            "AGENTS.md",
+        )?,
         document(
             "project",
             "memory",
-            config.workspace.join(config.memory_dir.join("MEMORY.md")),
+            &config.workspace,
+            &project,
+            "MEMORY.md",
         )?,
     ];
     Ok(Snapshot {
@@ -85,7 +100,13 @@ pub(crate) fn bare() -> Snapshot {
     }
 }
 
-fn document(scope: &str, kind: &str, path: PathBuf) -> Result<Document> {
+/// One entry file of a snapshot. The way to it and the file itself are
+/// checked before it is opened, so a link below a trusted root is refused
+/// instead of read into the prefix.
+fn document(scope: &str, kind: &str, root: &Path, dir: &Path, name: &str) -> Result<Document> {
+    refine::guard(root, dir)?;
+    let path = dir.join(name);
+    refine::plain(&path)?;
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),

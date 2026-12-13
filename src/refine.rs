@@ -132,7 +132,7 @@ pub(crate) fn target(root: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
 }
 
 /// A regular file that nothing else links to, or a name that does not exist.
-fn plain(path: &Path) -> Result<()> {
+pub(crate) fn plain(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
             Err(format!("refine refused {}: symlink", path.display()).into())
@@ -169,8 +169,8 @@ pub(crate) fn apply(
     patch: &Patch,
     approver: &mut impl Approver,
 ) -> Result<Outcome> {
-    let path = target(root, dir, &patch.path)?;
     loop {
+        let path = target(root, dir, &patch.path)?;
         let shown = read(&path)?;
         if shown == patch.content {
             return Ok(Outcome::Unchanged);
@@ -178,7 +178,7 @@ pub(crate) fn apply(
         if !approver.confirm(&patch.path, &diff(&shown, &patch.content))? {
             return Ok(Outcome::Rejected);
         }
-        guard(root, dir)?;
+        let path = target(root, dir, &patch.path)?;
         if read(&path)? != shown {
             continue;
         }
@@ -243,8 +243,16 @@ fn visible(line: &str) -> String {
 
 /// The built-in refine request: the scope, the rules of the proposal and the
 /// current text of the entry file. The directory is not listed; a missing
-/// entry file counts as empty.
-pub(crate) fn instruction(scope: &str, dir: &Path, hint: Option<String>) -> Result<String> {
+/// entry file counts as empty. The entry is checked right before it is read,
+/// so a link below the memory directory is refused instead of read into the
+/// request.
+pub(crate) fn instruction(
+    root: &Path,
+    scope: &str,
+    dir: &Path,
+    hint: Option<String>,
+) -> Result<String> {
+    let entry = target(root, dir, "MEMORY.md")?;
     let mut out = format!(
         "Refine the {scope} memory of this session. Tools are disabled for this turn.\n\
          Reply with one JSON object and no other text:\n\
@@ -254,10 +262,7 @@ pub(crate) fn instruction(scope: &str, dir: &Path, hint: Option<String>) -> Resu
          to the user and writes only the files the user accepts.\n",
         dir.display()
     );
-    out.push_str(&format!(
-        "\n# MEMORY.md\n{}\n",
-        read(&dir.join("MEMORY.md"))?
-    ));
+    out.push_str(&format!("\n# MEMORY.md\n{}\n", read(&entry)?));
     if let Some(hint) = hint {
         out.push_str(&format!("\n{hint}\n"));
     }
