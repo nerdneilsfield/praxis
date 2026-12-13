@@ -189,6 +189,11 @@ fn run(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Re
         Err(error) => return link.error(&error.to_string()),
     };
     let id = session.id().to_owned();
+    let stats = if request["session"].as_str().is_none() {
+        Some(session.report(&config)?)
+    } else {
+        None
+    };
     let turn = match &command {
         Command::Reload => None,
         _ => match session.next_turn() {
@@ -223,13 +228,14 @@ fn run(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Re
         "type": "accepted",
         "session_id": id,
         "turn_id": turn.as_ref().map(|turn| turn.id.clone()),
+        "stats": stats,
     }));
     // The turn is registered. It runs even when the terminal went away
     // before it could read the acceptance.
     let observer = Arc::clone(&entry);
     thread::spawn(move || {
-        let outcome = execute(session, &config, command, tx, observer);
-        close(&entry, turn.as_ref(), outcome);
+        let outcome = execute(&mut session, &config, command, tx, observer);
+        close(&entry, turn.as_ref(), outcome, session);
     });
     accepted?;
     let outcome = follow(link, rx);
@@ -308,7 +314,7 @@ fn attach_body(
 }
 
 fn execute(
-    mut session: Session,
+    session: &mut Session,
     config: &Config,
     command: Command,
     confirm: Sender<Frame>,
@@ -317,11 +323,11 @@ fn execute(
     match command {
         Command::Reload => session.reload(config),
         Command::Message(text) => {
-            let mut model = model(&session, observer)?;
+            let mut model = model(session, observer)?;
             session.turn(&mut model, &text)
         }
         Command::Refine { global } => {
-            let mut model = model(&session, observer)?;
+            let mut model = model(session, observer)?;
             let mut approver = Terminal {
                 tx: confirm,
                 cancellation: session.cancellation().clone(),
@@ -347,7 +353,7 @@ fn model(session: &Session, observer: Shared) -> Result<Responses> {
 
 /// End the turn: the control handle goes back to the registry and every
 /// subscriber is told what the turn returned and that nothing is running.
-fn close(entry: &Shared, turn: Option<&Arc<Turn>>, outcome: Result<String>) {
+fn close(entry: &Shared, turn: Option<&Arc<Turn>>, outcome: Result<String>, session: Session) {
     let mut guard = entry.lock().unwrap();
     if turn.is_some_and(|turn| {
         guard
@@ -363,6 +369,7 @@ fn close(entry: &Shared, turn: Option<&Arc<Turn>>, outcome: Result<String>) {
         Err(error) => json!({"type": "failed", "message": error.to_string()}),
     };
     send_all(&mut guard, Frame::Line(result.to_string()));
+    drop(session);
     send_all(&mut guard, Frame::End(json!({"type": "idle"}).to_string()));
 }
 

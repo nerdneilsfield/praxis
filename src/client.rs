@@ -106,6 +106,9 @@ pub fn run(
     if let Some(turn) = accepted["turn_id"].as_str() {
         eprintln!("turn {turn}");
     }
+    if let Some(stats) = accepted["stats"].as_str().filter(|stats| !stats.is_empty()) {
+        eprintln!("{stats}");
+    }
     let mut text = None;
     let mut failure = None;
     while let Some(frame) = conn.next()? {
