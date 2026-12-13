@@ -1,4 +1,6 @@
-use crate::{Result, cancel::ProcessGroup, config::Execution, history::History};
+use crate::{
+    Result, cancel::ProcessGroup, config::Execution, history::History, runtime::call_error,
+};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -46,7 +48,7 @@ impl Registry {
         args: &[Value],
     ) -> Result<Value> {
         let Some(script) = args.first().and_then(Value::as_str) else {
-            return Err("process.start requires a command string".into());
+            return call_error("process.start requires a command string");
         };
         let output_id: String = history
             .db
@@ -109,14 +111,13 @@ impl Registry {
             .and_then(Value::as_u64)
             .unwrap_or(DEFAULT_READ_BYTES as u64);
         if limit == 0 {
-            return Err("process.read limit must be positive".into());
+            return call_error("process.read limit must be positive");
         }
         let limit = usize::try_from(limit.min(MAX_READ_BYTES as u64))?;
         let mut state = self.state.lock().unwrap();
-        let task = state
-            .tasks
-            .get_mut(task_id)
-            .ok_or_else(|| format!("unknown process task {task_id}"))?;
+        let Some(task) = state.tasks.get_mut(task_id) else {
+            return call_error(format!("unknown process task {task_id}"));
+        };
         task.observe_exit()?;
         let mut file = File::open(&task.log)?;
         let size = file.metadata()?.len();
@@ -139,10 +140,9 @@ impl Registry {
     pub(crate) fn stop(&self, history: &History, args: &[Value]) -> Result<Value> {
         let task_id = task_id(args)?;
         let mut state = self.state.lock().unwrap();
-        let task = state
-            .tasks
-            .get_mut(task_id)
-            .ok_or_else(|| format!("unknown process task {task_id}"))?;
+        let Some(task) = state.tasks.get_mut(task_id) else {
+            return call_error(format!("unknown process task {task_id}"));
+        };
         task.finish(None)?;
         let size = fs::metadata(&task.log)?.len();
         history.update_artifact_size(&task.output_id, size)?;
@@ -205,8 +205,12 @@ impl Task {
 }
 
 fn task_id(args: &[Value]) -> Result<&str> {
-    args.first()
+    let Some(id) = args
+        .first()
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
-        .ok_or_else(|| "process task id must be a non-empty string".into())
+    else {
+        return call_error("process task id must be a non-empty string");
+    };
+    Ok(id)
 }

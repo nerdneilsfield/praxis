@@ -37,7 +37,7 @@ impl std::fmt::Display for CallError {
 
 impl std::error::Error for CallError {}
 
-fn call_error<T>(message: impl Into<String>) -> Result<T> {
+pub(crate) fn call_error<T>(message: impl Into<String>) -> Result<T> {
     Err(Box::new(CallError(message.into())))
 }
 

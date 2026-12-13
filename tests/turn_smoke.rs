@@ -358,6 +358,18 @@ fn process_tasks_cross_execute_observe_exit_and_cleanup_groups() -> Result<()> {
                 "start-cleanup",
                 "return await praxis.process.start(\"echo $$ > cleanup-parent.pid; sleep 30 & echo $! > cleanup-child.pid; wait\")",
             ),
+            call(
+                "recover-after-invalid-task",
+                "const task = (await praxis.fs.read('long-task.txt')).text;\
+                 let caught = '';\
+                 try {\
+                   await praxis.process.read('not-a-task', {offset: 0, limit: 10});\
+                 } catch (error) {\
+                   caught = error.message;\
+                 }\
+                 const recovered = await praxis.process.read(task, {offset: 0, limit: 10});\
+                 return {caught, recovered}",
+            ),
             reply,
         ]
         .into_iter(),
@@ -391,6 +403,11 @@ fn process_tasks_cross_execute_observe_exit_and_cleanup_groups() -> Result<()> {
     assert_eq!(stopped["rest"]["nextOffset"], 6);
     assert!(stopped["stopped"]["exitCode"].is_number());
     assert!(!workspace.join("leaked.txt").exists());
+    let recover = output(5)?;
+    assert!(recover["caught"].as_str().unwrap().contains("unknown"));
+    assert_eq!(recover["recovered"]["text"], "hello\n");
+    assert_eq!(recover["recovered"]["running"], false);
+    assert!(recover["recovered"]["exitCode"].is_number());
 
     let pid = |name: &str| -> Result<u32> {
         Ok(fs::read_to_string(workspace.join(name))?.trim().parse()?)
