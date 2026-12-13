@@ -15,7 +15,7 @@ mod runtime;
 pub mod tui;
 mod undo;
 
-pub use agent::{Command, Session, run_configured, run_turn};
+pub use agent::{Command, Session, command_report, run_configured, run_turn};
 pub use context_budget::ContextStats;
 pub use provider::{Provider, ProviderResponse, responses::Responses};
 pub use refine::{Approver, accept_answer};

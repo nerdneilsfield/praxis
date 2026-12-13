@@ -490,8 +490,12 @@ impl ModelPrices {
         output_tokens: u64,
     ) -> Option<f64> {
         let input = self.input?;
-        let cached_input = self.cached_input?;
         let output = self.output?;
+        let cached_input = if cached_input_tokens == 0 {
+            0.0
+        } else {
+            self.cached_input?
+        };
         let fresh_input = input_tokens.saturating_sub(cached_input_tokens);
         Some(
             (fresh_input as f64 * input
@@ -587,6 +591,19 @@ impl Config {
         };
         let (model, s) = resolve(opts.model, "PRAXIS_MODEL", g.model.name.clone(), &global);
         add("model.name", model.clone().unwrap_or_default(), &s);
+        let model_origin = |key: &str| {
+            if model.as_deref().is_some_and(|name| {
+                table
+                    .get("models")
+                    .and_then(|models| models.get(name))
+                    .and_then(|entry| entry.get(key))
+                    .is_some()
+            }) {
+                global.as_str()
+            } else {
+                origin("model", key)
+            }
+        };
         let effort = g
             .model
             .effort
@@ -691,7 +708,7 @@ impl Config {
         add(
             "model.api_key_env",
             api_key_env.clone(),
-            origin("model", "api_key_env"),
+            model_origin("api_key_env"),
         );
         let context_window = selected.context_window;
         let reserve_output_tokens = selected.reserve_output_tokens;
@@ -708,7 +725,7 @@ impl Config {
             add(
                 &format!("model.{key}"),
                 value.to_string(),
-                origin("model", key),
+                model_origin(key),
             );
         }
         let pricing = selected.pricing;
@@ -950,7 +967,7 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
-    use super::env_name_matches;
+    use super::{ModelPrices, env_name_matches};
 
     #[test]
     fn environment_patterns_support_common_wildcards() {
@@ -962,5 +979,16 @@ mod tests {
         assert!(!env_name_matches("*TOKEN*", "SERVICE_PASSWORD"));
         assert!(!env_name_matches("AWS_*", "SERVICE_AWS_KEY"));
         assert!(!env_name_matches("*_KEY", "SERVICE_KEY_OLD"));
+    }
+
+    #[test]
+    fn cached_price_is_optional_without_cached_tokens() {
+        let prices = ModelPrices {
+            input: Some(1.0),
+            cached_input: None,
+            output: Some(4.0),
+        };
+        assert_eq!(prices.cost(1_000_000, 0, 100_000), Some(1.4));
+        assert_eq!(prices.cost(1_000_000, 1, 0), None);
     }
 }

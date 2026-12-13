@@ -4,7 +4,7 @@
 
 use crate::{
     Result, UndoApprover,
-    agent::{Command, Session},
+    agent::{Command, Session, command_report},
     cancel::Cancellation,
     config::{Config, Options},
     history::{self, Event},
@@ -168,7 +168,10 @@ fn run(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Re
     };
     let command = Command::parse(prompt);
     let id = request["session"].as_str();
-    if command.requires_session() && id.is_none() {
+    if command.requires_session()
+        && id.is_none()
+        && !matches!(&command, Command::Model(Some(_)) | Command::Effort(Some(_)))
+    {
         return link.error(&format!("{prompt} requires --session ID"));
     }
     let text = |key: &str| request[key].as_str().map(str::to_owned);
@@ -198,9 +201,15 @@ fn run(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Re
         return link.send(&json!({"type": "idle"}));
     }
     let mut session = match id {
-        Some(id) => Session::resume(&config, id),
-        None => Session::create(&config),
-    }?;
+        Some(id) => match Session::resume(&config, id) {
+            Ok(session) => session,
+            Err(error) => return link.error(&error.to_string()),
+        },
+        None => match Session::create(&config) {
+            Ok(session) => session,
+            Err(error) => return link.error(&error.to_string()),
+        },
+    };
     let id = session.id().to_owned();
     let stats = if request["session"].as_str().is_none() {
         Some(session.report(&config)?)
@@ -409,29 +418,6 @@ fn attach_body(
     if busy { follow(link, rx) } else { Ok(()) }
 }
 
-fn command_report(command: &Command, config: &Config, session: Option<&Session>) -> Option<String> {
-    match command {
-        Command::Models => Some(
-            session
-                .map(|session| session.models_report(config))
-                .unwrap_or_else(|| config.models_report(config.model.as_deref())),
-        ),
-        Command::Model(None) => Some(format!(
-            "model {}",
-            session
-                .and_then(|session| session.fixed().model.name.as_deref())
-                .or(config.model.as_deref())
-                .unwrap_or("not configured")
-        )),
-        Command::Effort(None) => Some(Config::effort_report(
-            session
-                .and_then(|session| session.fixed().model.effort.as_deref())
-                .or(config.effort.as_deref()),
-        )),
-        _ => None,
-    }
-}
-
 fn execute(
     session: &mut Session,
     config: &Config,
@@ -439,21 +425,12 @@ fn execute(
     confirm: Sender<Frame>,
     observer: Shared,
 ) -> Result<String> {
+    if let Some(report) = command_report(&command, config, Some(session)) {
+        return Ok(report);
+    }
     match command {
-        Command::Models => Ok(session.models_report(config)),
-        Command::Model(None) => Ok(format!(
-            "model {}",
-            session
-                .fixed()
-                .model
-                .name
-                .as_deref()
-                .unwrap_or("not configured")
-        )),
+        Command::Models | Command::Model(None) | Command::Effort(None) => unreachable!(),
         Command::Model(Some(name)) => session.select_model(config, &name),
-        Command::Effort(None) => Ok(Config::effort_report(
-            session.fixed().model.effort.as_deref(),
-        )),
         Command::Effort(Some(effort)) => session.select_effort(&effort),
         Command::Usage => session.usage_report(),
         Command::Reload => session.reload(config),

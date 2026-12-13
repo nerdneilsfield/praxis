@@ -40,7 +40,6 @@ struct WorkerConfig {
     config_path: PathBuf,
     config_explicit: bool,
     model: Option<String>,
-    effort: Option<String>,
     base_url: Option<String>,
 }
 
@@ -52,7 +51,6 @@ impl From<Config> for WorkerConfig {
             config_path: config.config_path,
             config_explicit: config.config_explicit,
             model: config.model,
-            effort: config.effort,
             base_url: config.base_url,
         }
     }
@@ -137,6 +135,7 @@ struct App {
     pending_confirmation: Option<Confirmation>,
     pending_user: Option<String>,
     last_turn_text: Option<String>,
+    plain_result: bool,
     scroll_back: usize,
     receiver: Option<Receiver<WorkerMessage>>,
     sender: Option<Sender<WorkerMessage>>,
@@ -146,9 +145,9 @@ struct App {
 
 impl App {
     fn new(config: Config, session: Option<String>) -> Self {
+        let model = config.model.clone();
+        let effort = config.effort.clone();
         let worker = WorkerConfig::from(config);
-        let model = worker.model.clone();
-        let effort = worker.effort.clone();
         let mut app = Self {
             config: worker,
             session: session.clone(),
@@ -177,6 +176,7 @@ impl App {
             pending_confirmation: None,
             pending_user: None,
             last_turn_text: None,
+            plain_result: false,
             scroll_back: 0,
             receiver: None,
             sender: None,
@@ -380,9 +380,14 @@ impl App {
                 self.live.clear();
                 let duplicate = self.last_turn_text.as_deref() == Some(text.as_str());
                 if !text.is_empty() && !duplicate {
-                    self.assistant(text.clone());
+                    if self.plain_result {
+                        self.message("praxis", &text, Color::Green);
+                    } else {
+                        self.assistant(text.clone());
+                    }
                 }
                 self.last_turn_text = None;
+                self.plain_result = false;
             }
             WorkerMessage::Failed(error) => {
                 self.live.clear();
@@ -405,6 +410,7 @@ impl App {
                 if !cancelled {
                     self.system(error);
                 }
+                self.plain_result = false;
             }
             WorkerMessage::Notice(notice) => {
                 self.status = notice.clone();
@@ -417,6 +423,7 @@ impl App {
                 self.live.clear();
                 self.pending_confirmation = None;
                 self.last_turn_text = None;
+                self.plain_result = false;
                 if !self.error_pending && !self.cancelled_pending {
                     self.status = self.idle_status.clone();
                 }
@@ -637,6 +644,7 @@ impl App {
 
     fn start_prompt(&mut self, prompt: String) {
         self.message("you", &prompt, Color::Cyan);
+        self.plain_result = !matches!(crate::Command::parse(&prompt), crate::Command::Message(_));
         self.pending_user = Some(prompt.clone());
         self.running = true;
         self.error_pending = false;
@@ -877,10 +885,8 @@ impl App {
         }
         let turn = self.active_turn.as_deref().unwrap_or("idle");
         let session = self.session.as_deref().unwrap_or("new");
-        let model = self.model.as_deref().unwrap_or("unset");
-        let effort = self.effort.as_deref().unwrap_or("default");
         let status = format!(
-            "{} │ session {} │ {} │ {model}/{effort} │ Ctrl+O tools · Ctrl+P sessions · Ctrl+Z queue · Ctrl+Q quit",
+            "{} │ session {} │ {} │ Ctrl+O tools · Ctrl+P sessions · Ctrl+Z queue · Ctrl+Q quit",
             self.status, session, turn,
         );
         frame.render_widget(

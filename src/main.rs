@@ -1,5 +1,5 @@
 use praxis::{
-    Approver, Command, Responses, Result, Session, UndoApprover, client,
+    Approver, Command, Responses, Result, Session, UndoApprover, client, command_report,
     config::{Config, Options, ProjectTrust, TrustStatus},
     daemon,
 };
@@ -147,25 +147,11 @@ fn cli() -> Result<()> {
                 }
                 prepare_trust(&opts)?;
                 let config = Config::load(opts)?;
-                if session.is_none() {
-                    match &command {
-                        Command::Models => {
-                            println!("{}", config.models_report(config.model.as_deref()));
-                            return Ok(());
-                        }
-                        Command::Model(None) => {
-                            println!(
-                                "model {}",
-                                config.model.as_deref().unwrap_or("not configured")
-                            );
-                            return Ok(());
-                        }
-                        Command::Effort(None) => {
-                            println!("{}", Config::effort_report(config.effort.as_deref()));
-                            return Ok(());
-                        }
-                        _ => {}
-                    }
+                if session.is_none()
+                    && let Some(report) = command_report(&command, &config, None)
+                {
+                    println!("{report}");
+                    return Ok(());
                 }
                 // A service that exists takes the command. Once the command
                 // is handed over it is never run a second time here.
@@ -184,28 +170,20 @@ fn cli() -> Result<()> {
                         created
                     }
                 };
+                if let Some(report) = command_report(&command, &config, Some(&open)) {
+                    println!("{report}");
+                    return Ok(());
+                }
                 match command {
                     Command::Message(text) => {
                         let mut provider = Responses::new(open.fixed())?;
                         println!("{}", open.turn(&mut provider, &text)?);
                     }
-                    Command::Models => println!("{}", open.models_report(&config)),
-                    Command::Model(None) => println!(
-                        "model {}",
-                        open.fixed()
-                            .model
-                            .name
-                            .as_deref()
-                            .unwrap_or("not configured")
-                    ),
+                    Command::Models | Command::Model(None) | Command::Effort(None) => {
+                        unreachable!()
+                    }
                     Command::Model(Some(name)) => {
                         println!("{}", open.select_model(&config, &name)?)
-                    }
-                    Command::Effort(None) => {
-                        println!(
-                            "{}",
-                            Config::effort_report(open.fixed().model.effort.as_deref())
-                        )
                     }
                     Command::Effort(Some(effort)) => {
                         println!("{}", open.select_effort(&effort)?)

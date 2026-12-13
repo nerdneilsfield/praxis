@@ -78,7 +78,7 @@ fn usage() -> Value {
 
 fn completed(output: Value) -> String {
     format!(
-        ": ping\r\n\r\nevent: response.completed\r\ndata: {}\r\n\r\n",
+        ": ping\r\n\r\ndata: {}\r\n\r\n",
         json!({
             "type": "response.completed",
             "response": {
@@ -199,6 +199,11 @@ fn tool_continuation_and_interrupted_stream() {
     assert!(!String::from_utf8_lossy(&failed.stderr).contains("local-secret"));
     let malformed = run();
     assert!(!malformed.status.success());
+    assert!(
+        String::from_utf8_lossy(&malformed.stderr).contains("EOF while parsing an object"),
+        "{}",
+        String::from_utf8_lossy(&malformed.stderr)
+    );
     let unterminated = run();
     assert!(!unterminated.status.success());
     assert!(!root.join("unterminated.marker").exists());
@@ -258,6 +263,7 @@ fn tool_continuation_and_interrupted_stream() {
         "first token ",
         "tools 1 calls",
         "request t",
+        "model local",
     ] {
         assert!(usage.contains(expected), "{usage}");
     }

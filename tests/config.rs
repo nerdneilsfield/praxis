@@ -157,6 +157,23 @@ fn model_catalog_switch_and_effort_persist() {
         );
         String::from_utf8(output.stdout).unwrap()
     };
+    let empty_usage = cli(&["--session", &id, "usage"]);
+    assert!(empty_usage.contains("first token unknown"), "{empty_usage}");
+    let shown = cli(&["config", "show", "--sources"]);
+    for key in [
+        "model.api_key_env",
+        "model.context_window",
+        "model.reserve_output_tokens",
+    ] {
+        let line = shown
+            .lines()
+            .find(|line| line.starts_with(key))
+            .unwrap_or_else(|| panic!("missing {key}: {shown}"));
+        assert!(
+            line.ends_with(&format!("({})", config_path.display())),
+            "{line}"
+        );
+    }
     let listed = cli(&["/models"]);
     assert!(
         listed.contains("* alpha")

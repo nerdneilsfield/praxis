@@ -944,6 +944,22 @@ fn reconnect_attach_twice_runs_once() -> Result<()> {
     let mut gateway = Gateway::start()?;
     let mut daemon = Daemon::start(&home, &workspace, &state)?;
 
+    let missing = run_client_prompt_session(
+        &home,
+        &workspace,
+        &state,
+        &gateway.base_url(),
+        Some("NONEXISTENT"),
+        "hi",
+    )?;
+    let missing = run_with_timeout(missing, Duration::from_secs(10))?;
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("unknown session NONEXISTENT"),
+        "{}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+
     let run = run_client(&home, &workspace, &state, &gateway.base_url())?;
     let (session, _) = session_and_turn(run)?;
     let request = gateway.request(Duration::from_secs(10))?;

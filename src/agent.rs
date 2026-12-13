@@ -129,6 +129,26 @@ impl Command {
     }
 }
 
+pub fn command_report(
+    command: &Command,
+    config: &Config,
+    session: Option<&Session>,
+) -> Option<String> {
+    let model = session
+        .and_then(|session| session.fixed().model.name.as_deref())
+        .or(config.model.as_deref());
+    match command {
+        Command::Models => Some(config.models_report(model)),
+        Command::Model(None) => Some(format!("model {}", model.unwrap_or("not configured"))),
+        Command::Effort(None) => Some(Config::effort_report(
+            session
+                .and_then(|session| session.fixed().model.effort.as_deref())
+                .or(config.effort.as_deref()),
+        )),
+        _ => None,
+    }
+}
+
 /// One conversation in one workspace, opened by a single writer at a time.
 pub struct Session {
     history: History,
@@ -189,10 +209,6 @@ impl Session {
         &self.fixed
     }
 
-    pub fn models_report(&self, config: &Config) -> String {
-        config.models_report(self.fixed.model.name.as_deref())
-    }
-
     pub fn select_model(&mut self, config: &Config, name: &str) -> Result<String> {
         let model = config
             .model_spec(name)
@@ -250,9 +266,10 @@ impl Session {
                 first_token_count += 1;
             }
             requests.push(format!(
-                "request {}#{} · input {input} · cached {cached} ({}) · output {output} · cost {} · first token {}",
+                "request {}#{} · model {} · input {input} · cached {cached} ({}) · output {output} · cost {} · first token {}",
                 event.turn,
                 event.seq,
+                event.payload["model"].as_str().unwrap_or("unknown"),
                 hit_rate(cached, input),
                 request_cost.map_or_else(|| "unknown".into(), format_cost),
                 first_token.map_or_else(|| "unknown".into(), format_latency),
@@ -278,8 +295,8 @@ impl Session {
         } else {
             format!("{} + {unpriced} unpriced", format_cost(cost))
         };
-        let first_token = (first_token_count > 0)
-            .then_some(first_token_total / first_token_count)
+        let first_token = first_token_total
+            .checked_div(first_token_count)
             .map_or_else(|| "unknown".into(), format_latency);
         let request_count = requests.len();
         let mut report = self.context_stats()?.report(false);

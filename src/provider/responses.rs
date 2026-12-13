@@ -210,11 +210,10 @@ fn dispatch(
         return Err("model stream ended before response.completed".into());
     }
     let value: Value = serde_json::from_str(data).map_err(|_| "invalid JSON in model stream")?;
-    let kind = match (value.get("type").and_then(Value::as_str), event) {
-        (Some(kind), event) if event.is_empty() || event == kind => kind,
-        (Some(_), _) => return Err("model stream event name and data type disagree".into()),
-        (None, "") => return Ok(None),
-        (None, event) => event,
+    let kind = match value.get("type").and_then(Value::as_str) {
+        Some(kind) if event.is_empty() || event == "message" || event == kind => kind,
+        Some(_) => return Err("model stream event name and data type disagree".into()),
+        None => event,
     };
     match kind {
         "response.output_text.delta" => {
