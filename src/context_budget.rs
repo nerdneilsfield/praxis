@@ -1,10 +1,10 @@
 use crate::{
     Result,
-    checkpoint::{self, CheckpointRequest, PromptItem},
+    checkpoint::{self, PromptItem},
     context,
 };
-use serde_json::Value;
-use std::collections::BTreeSet;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 const MIN_TOOL_OUTPUT_CHARS: usize = 96;
 
@@ -30,21 +30,17 @@ impl ContextStats {
                 .unwrap_or_else(|| "none".to_owned()),
         );
         if no_benefit {
-            report.push_str(
-                "\nno compaction benefit; the newest complete turn and summary would not shrink the context",
-            );
+            report.push_str("\nno compaction benefit; the context was not rewritten");
         }
         report
     }
 }
 
-pub(crate) struct Compacted {
-    pub items: Vec<PromptItem>,
+pub(crate) struct CompactedSummary {
     pub summary: String,
     pub source_from_seq: i64,
     pub source_to_seq: i64,
     pub tail_start_seq: i64,
-    pub estimated_before: usize,
     pub estimated_after: usize,
 }
 
@@ -69,155 +65,144 @@ pub(crate) fn fit(
         return Ok(values(items));
     }
 
+    let originals = tool_outputs(items);
     let mut trimmed = items.to_vec();
-    trim_tool_outputs(&mut trimmed, instructions, tools, budget, |item| {
-        item.turn != current_turn
-    });
+    trim_tool_outputs(
+        &mut trimmed,
+        &originals,
+        instructions,
+        tools,
+        budget,
+        |item| item.turn != current_turn,
+    );
     if estimate(instructions, tools, &trimmed) <= budget {
         return Ok(values(&trimmed));
     }
 
-    for keep in [2, 1] {
-        let units = checkpoint::units(&trimmed);
-        let historical = units
-            .iter()
-            .position(|unit| unit.turn == current_turn)
-            .unwrap_or(units.len());
-        if historical <= keep {
-            continue;
-        }
-        let Some(compacted) = compact_prefix(
-            &trimmed,
-            &units,
-            historical.saturating_sub(keep),
-            instructions,
-            tools,
-            budget,
-        )?
-        else {
-            continue;
-        };
-        if compacted.estimated_after <= budget {
-            return Ok(values(&compacted.items));
-        }
-        trimmed = compacted.items;
+    if let Some(dropped) = drop_old_turns(&trimmed, instructions, tools, budget, current_turn) {
+        return Ok(values(&dropped));
     }
 
-    trim_tool_outputs(&mut trimmed, instructions, tools, budget, |_| true);
+    trim_tool_outputs(
+        &mut trimmed,
+        &originals,
+        instructions,
+        tools,
+        budget,
+        |_| true,
+    );
     if estimate(instructions, tools, &trimmed) <= budget {
         return Ok(values(&trimmed));
     }
-
     let estimated = estimate(instructions, tools, &trimmed);
     Err(format!(
-        "context budget cannot fit this request: estimated {estimated} tokens exceed the {budget}-token input budget. Increase [model] context_window or lower [model] reserve_output_tokens; current user input and call/result pairs were kept."
+        "context budget cannot fit this request: estimated {estimated} tokens exceed the \
+         {budget}-token input budget. Increase [model] context_window or lower \
+         [model] reserve_output_tokens; the current user input and call/result pairs were kept."
     )
     .into())
 }
 
-pub(crate) fn compact_explicit(
+pub(crate) fn compaction_input(
     items: &[PromptItem],
     instructions: &str,
     tools: &Value,
     budget: usize,
-) -> Result<Option<Compacted>> {
+) -> Result<Vec<Value>> {
+    let prompt = "Create the handoff summary now.";
+    let originals = tool_outputs(items);
     let mut trimmed = items.to_vec();
-    trim_tool_outputs(&mut trimmed, instructions, tools, budget, |_| true);
-    let units = checkpoint::units(&trimmed);
-    if units.len() <= 1 {
-        return Ok(None);
-    }
-    let cutoff = units.len() - 1;
-    if !units[..cutoff]
-        .iter()
-        .flat_map(|unit| unit.items.iter())
-        .any(|item| !item.summary)
-    {
-        return Ok(None);
-    }
-    let Some(compacted) = compact_prefix(&trimmed, &units, cutoff, instructions, tools, budget)?
-    else {
-        return Ok(None);
-    };
-    if compacted.estimated_after > budget {
+    trim_tool_outputs(
+        &mut trimmed,
+        &originals,
+        instructions,
+        tools,
+        budget.saturating_sub(context::estimate_tokens(prompt)),
+        |_| true,
+    );
+    let estimated = estimate(instructions, tools, &trimmed) + context::estimate_tokens(prompt);
+    if estimated > budget {
         return Err(format!(
-            "context cannot compact enough: the newest complete turn and current user input still need about {} tokens of a {budget}-token input budget. Increase [model] context_window or lower [model] reserve_output_tokens.",
-            compacted.estimated_after
+            "compaction input needs about {estimated} tokens, exceeding the {budget}-token \
+             input budget. Increase [model] context_window, lower \
+             [model] reserve_output_tokens, or compact a shorter session."
         )
         .into());
     }
-    Ok(Some(compacted))
+    let mut values = values(&trimmed);
+    values.push(json!({"role": "user", "content": prompt}));
+    Ok(values)
 }
 
-fn compact_prefix(
+pub(crate) fn compacted_summary(
     items: &[PromptItem],
-    units: &[checkpoint::PromptUnit],
-    cutoff: usize,
+    summary: String,
+    tail: &checkpoint::PromptUnit,
+    source_from_seq: i64,
+    source_to_seq: i64,
     instructions: &str,
     tools: &Value,
-    budget: usize,
-) -> Result<Option<Compacted>> {
-    let prefix = &units[..cutoff];
-    let suffix = &units[cutoff..];
-    if !paired(items) || prefix.is_empty() || suffix.is_empty() {
-        return Ok(None);
-    }
-    let previous = checkpoint::previous_summary(items);
-    let source_from_seq = prefix
-        .iter()
-        .flat_map(|unit| unit.items.iter())
-        .map(|item| item.source_from)
-        .min()
-        .unwrap_or(1);
-    let source_to_seq = prefix
-        .iter()
-        .flat_map(|unit| unit.items.iter())
-        .map(|item| item.source_to)
-        .max()
-        .unwrap_or(source_from_seq);
-    let tail_start_seq = suffix
-        .iter()
-        .flat_map(|unit| unit.items.iter())
-        .map(|item| item.seq)
-        .min()
-        .unwrap_or(source_to_seq + 1);
-    let history = prefix
-        .iter()
-        .filter(|unit| !unit.items.iter().all(|item| item.summary))
-        .cloned()
-        .collect::<Vec<_>>();
-    let anchor = checkpoint::recent_state_anchor(suffix);
-    let summary_chars = budget.saturating_mul(2).saturating_div(3).clamp(240, 4_000);
-    let summary = checkpoint::render(CheckpointRequest {
-        previous_summary: previous.as_deref(),
-        new_history: &history,
-        recent_state_anchor: anchor.as_deref(),
+) -> Option<CompactedSummary> {
+    let mut compacted = vec![checkpoint::summary_item(
+        summary.clone(),
+        0,
         source_from_seq,
         source_to_seq,
-        tail_start_seq,
-        max_chars: summary_chars,
-    });
-    let summary_item = checkpoint::summary_item(summary.clone(), 0, source_from_seq, source_to_seq);
-    let mut compacted = vec![summary_item];
-    compacted.extend(suffix.iter().flat_map(|unit| unit.items.iter()).cloned());
+    )];
+    compacted.extend(tail.items.iter().cloned());
     let estimated_before = estimate(instructions, tools, items);
     let estimated_after = estimate(instructions, tools, &compacted);
-    if estimated_after >= estimated_before || !paired(&compacted) {
-        return Ok(None);
+    if estimated_after >= estimated_before {
+        return None;
     }
-    Ok(Some(Compacted {
-        items: compacted,
+    Some(CompactedSummary {
         summary,
         source_from_seq,
         source_to_seq,
-        tail_start_seq,
-        estimated_before,
+        tail_start_seq: tail.first_seq(),
         estimated_after,
-    }))
+    })
+}
+
+fn drop_old_turns(
+    items: &[PromptItem],
+    instructions: &str,
+    tools: &Value,
+    budget: usize,
+    current_turn: &str,
+) -> Option<Vec<PromptItem>> {
+    let summaries = items
+        .iter()
+        .filter(|item| item.summary.is_some())
+        .cloned()
+        .collect::<Vec<_>>();
+    let units = checkpoint::units(items)
+        .into_iter()
+        .filter(|unit| !unit.turn.starts_with("context-"))
+        .collect::<Vec<_>>();
+    let current = units.iter().position(|unit| unit.turn == current_turn)?;
+    let goal = checkpoint::initial_goal(items);
+    let (from_seq, _) = units[0].seq_range();
+
+    for cutoff in 1..=current {
+        let (_, to_seq) = units[cutoff - 1].seq_range();
+        let mut candidate = summaries.clone();
+        candidate.push(checkpoint::history_hint(from_seq, to_seq, goal));
+        candidate.extend(
+            units[cutoff..]
+                .iter()
+                .flat_map(|unit| unit.items.iter().cloned()),
+        );
+        if estimate(instructions, tools, &candidate) <= budget && checkpoint::paired(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 fn trim_tool_outputs(
     items: &mut [PromptItem],
+    originals: &BTreeMap<String, String>,
     instructions: &str,
     tools: &Value,
     budget: usize,
@@ -233,20 +218,42 @@ fn trim_tool_outputs(
         })
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
+    if indices.is_empty() {
+        return;
+    }
     let mut cap = budget.saturating_mul(2).max(MIN_TOOL_OUTPUT_CHARS);
     loop {
         for index in &indices {
-            let Value::String(output) = &items[*index].value["output"] else {
+            let Some(call_id) = items[*index].value["call_id"].as_str() else {
                 continue;
             };
-            let trimmed = compact_tool_output(output, cap);
-            items[*index].value["output"] = Value::String(trimmed);
+            let Some(output) = originals.get(call_id) else {
+                continue;
+            };
+            let current = items[*index].value["output"]
+                .as_str()
+                .map_or(cap, |output| output.chars().count());
+            items[*index].value["output"] =
+                Value::String(compact_tool_output(output, cap.min(current)));
         }
-        if estimate(instructions, tools, items) <= budget || cap <= MIN_TOOL_OUTPUT_CHARS {
+        if estimate(instructions, tools, items) <= budget || cap == MIN_TOOL_OUTPUT_CHARS {
             break;
         }
         cap = (cap / 2).max(MIN_TOOL_OUTPUT_CHARS);
     }
+}
+
+fn tool_outputs(items: &[PromptItem]) -> BTreeMap<String, String> {
+    items
+        .iter()
+        .filter(|item| item.value["type"] == "function_call_output")
+        .filter_map(|item| {
+            Some((
+                item.value["call_id"].as_str()?.to_owned(),
+                item.value["output"].as_str()?.to_owned(),
+            ))
+        })
+        .collect()
 }
 
 fn compact_tool_output(output: &str, max_chars: usize) -> String {
@@ -258,13 +265,11 @@ fn compact_tool_output(output: &str, max_chars: usize) -> String {
         .as_ref()
         .and_then(find_output_id);
     let keep = max_chars.saturating_sub(output_id.as_ref().map_or(0, String::len));
-    let head_len = keep / 2;
-    let tail_len = keep / 4;
-    let head = output.chars().take(head_len).collect::<String>();
+    let head = output.chars().take(keep / 2).collect::<String>();
     let total = output.chars().count();
     let tail = output
         .chars()
-        .skip(total.saturating_sub(tail_len))
+        .skip(total.saturating_sub(keep / 4))
         .collect::<String>();
     let omitted = total.saturating_sub(head.chars().count() + tail.chars().count());
     let id = output_id
@@ -275,12 +280,11 @@ fn compact_tool_output(output: &str, max_chars: usize) -> String {
 
 fn find_output_id(value: &Value) -> Option<String> {
     match value {
-        Value::Object(map) => {
-            if let Some(id) = map.get("outputId").and_then(Value::as_str) {
-                return Some(id.to_owned());
-            }
-            map.values().find_map(find_output_id)
-        }
+        Value::Object(map) => map
+            .get("outputId")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| map.values().find_map(find_output_id)),
         Value::Array(values) => values.iter().find_map(find_output_id),
         _ => None,
     }
@@ -288,24 +292,4 @@ fn find_output_id(value: &Value) -> Option<String> {
 
 fn values(items: &[PromptItem]) -> Vec<Value> {
     items.iter().map(|item| item.value.clone()).collect()
-}
-
-fn paired(items: &[PromptItem]) -> bool {
-    let mut calls = BTreeSet::new();
-    let mut outputs = BTreeSet::new();
-    for item in items {
-        if item.value["type"] == "function_call" {
-            let Some(call_id) = item.value["call_id"].as_str().filter(|id| !id.is_empty()) else {
-                return false;
-            };
-            calls.insert(call_id);
-        }
-        if item.value["type"] == "function_call_output" {
-            let Some(call_id) = item.value["call_id"].as_str().filter(|id| !id.is_empty()) else {
-                return false;
-            };
-            outputs.insert(call_id);
-        }
-    }
-    calls == outputs
 }

@@ -996,7 +996,7 @@ fn reconnect_attach_twice_runs_once() -> Result<()> {
 }
 
 #[test]
-fn context_and_compact_are_local_aliases_without_a_model_request() -> Result<()> {
+fn context_is_local_and_compact_uses_a_model_handoff() -> Result<()> {
     let root = TempDir::new()?;
     let home = root.path.join("home");
     let workspace = root.path.join("work");
@@ -1018,6 +1018,24 @@ fn context_and_compact_are_local_aliases_without_a_model_request() -> Result<()>
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["input"].as_array().map(Vec::len), Some(3));
     gateway.respond(final_answer("done"))?;
+
+    let second = run_client_prompt_session(
+        &home,
+        &workspace,
+        &state,
+        &gateway.base_url(),
+        Some(&session),
+        "second turn",
+    )?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(request["tool_choice"], "auto");
+    gateway.respond(final_answer("second done"))?;
+    let output = run_with_timeout(second, Duration::from_secs(10))?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     let context = run_client_alias(
         &home,
@@ -1052,6 +1070,17 @@ fn context_and_compact_are_local_aliases_without_a_model_request() -> Result<()>
         Some(&session),
         "compact",
     )?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(request["tool_choice"], "none");
+    assert_eq!(request["tools"][0]["name"], "execute");
+    assert!(
+        request
+            .to_string()
+            .contains("previous summary, new conversation")
+    );
+    gateway.respond(final_answer(
+        "GOAL finish the compact test\nDECISIONS use one model handoff\nNEXT verify",
+    ))?;
     let output = run_with_timeout(compact, Duration::from_secs(10))?;
     assert!(
         output.status.success(),
@@ -1061,9 +1090,10 @@ fn context_and_compact_are_local_aliases_without_a_model_request() -> Result<()>
     let compact_text = String::from_utf8_lossy(&output.stdout);
     assert!(compact_text.contains("context ~"), "{compact_text}");
     assert!(
-        compact_text.contains("no compaction benefit"),
+        compact_text.contains("source compacted through seq"),
         "{compact_text}"
     );
+    assert!(!compact_text.contains("through seq none"), "{compact_text}");
     assert!(matches!(
         gateway.requests.try_recv(),
         Err(TryRecvError::Empty)
@@ -1102,21 +1132,21 @@ fn context_and_compact_are_local_aliases_without_a_model_request() -> Result<()>
             .iter()
             .filter(|event| event["kind"] == "turn_finished")
             .count(),
-        1
+        2
     );
     assert_eq!(
         events
             .iter()
             .filter(|event| event["kind"] == "user_message")
             .count(),
-        1
+        2
     );
     assert_eq!(
         events
             .iter()
             .filter(|event| event["kind"] == "context_compact")
             .count(),
-        0
+        1
     );
 
     daemon.stop()?;

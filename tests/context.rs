@@ -1,5 +1,5 @@
 use praxis::{
-    Approver, Provider, Result, Session,
+    Provider, Result, Session,
     config::{Config, Options},
 };
 use rusqlite::Connection;
@@ -12,25 +12,23 @@ use std::{
 
 struct Fixture {
     replies: VecDeque<Value>,
+    compactions: VecDeque<Value>,
     requests: Vec<Value>,
 }
 
 impl Provider for Fixture {
     fn respond(&mut self, request: Value) -> Result<Vec<Value>> {
-        self.requests.push(request);
-        let reply = self.replies.pop_front().ok_or("unexpected model request")?;
+        self.requests.push(request.clone());
+        let queue = if request["tool_choice"] == "none" {
+            &mut self.compactions
+        } else {
+            &mut self.replies
+        };
+        let reply = queue.pop_front().ok_or("unexpected model request")?;
         Ok(reply["output"]
             .as_array()
             .cloned()
             .ok_or("reply without output")?)
-    }
-}
-
-struct NoopApprover;
-
-impl Approver for NoopApprover {
-    fn confirm(&mut self, _path: &str, _diff: &str) -> Result<bool> {
-        Ok(false)
     }
 }
 
@@ -87,12 +85,20 @@ fn values(input: &Value) -> &[Value] {
     input["input"].as_array().expect("request input")
 }
 
+fn last_user(input: &Value) -> Option<&str> {
+    values(input)
+        .iter()
+        .rev()
+        .find(|item| item["role"] == "user")
+        .and_then(|item| item["content"].as_str())
+}
+
 #[test]
 fn small_budget_trims_then_compacts_complete_turns() -> Result<()> {
     let root = root("budget");
     let default = config(&root, None)?;
     let baseline = Session::create(&default)?.context_stats()?.estimated_tokens;
-    let config = config(&root, Some(baseline + 800))?;
+    let config = config(&root, Some(baseline + 500))?;
     let mut model = Fixture {
         replies: VecDeque::from([
             call("c1", "return {outputId:'keep-1', blob:'1'.repeat(8000)}"),
@@ -103,48 +109,30 @@ fn small_budget_trims_then_compacts_complete_turns() -> Result<()> {
             reply(&format!("three {}", "c".repeat(900))),
             reply("four"),
         ]),
+        compactions: VecDeque::new(),
         requests: vec![],
     };
     let mut session = Session::create(&config)?;
     session.turn(&mut model, "first task")?;
     session.turn(&mut model, "second task")?;
-
-    let second = values(&model.requests[2]);
-    let old_output = second
-        .iter()
-        .find(|item| item["type"] == "function_call_output" && item["call_id"] == "c1")
-        .ok_or("old tool output missing")?;
-    assert_eq!(old_output["call_id"], "c1");
-    assert!(old_output["output"].as_str().unwrap().contains("keep-1"));
-    assert!(!model.requests[2].to_string().contains("用户要求摘录"));
-
     session.turn(&mut model, "third task")?;
     session.turn(&mut model, "current request")?;
-    let input = values(model.requests.last().unwrap());
-    let summary = input
+
+    let current = model
+        .requests
         .iter()
-        .find(|item| {
-            item["role"] == "assistant"
-                && item["content"][0]["text"]
-                    .as_str()
-                    .is_some_and(|text| text.starts_with("Historical context excerpt."))
-        })
-        .and_then(|item| item["content"][0]["text"].as_str())
-        .ok_or("checkpoint missing")?;
-    assert_eq!(
-        input
-            .iter()
-            .find(|item| item["content"][0]["text"]
-                .as_str()
-                .is_some_and(|text| text.starts_with("Historical context excerpt.")))
-            .unwrap()["role"],
-        "assistant"
-    );
-    assert!(summary.contains("用户要求摘录"), "{summary}");
-    assert!(summary.contains("first task"), "{summary}");
-    assert!(summary.contains("来源 seq"), "{summary}");
-    assert!(!summary.contains("Done") && !summary.contains("none recorded"));
-    assert_eq!(input.last().unwrap()["content"], "current request");
+        .find(|request| last_user(request) == Some("current request"))
+        .ok_or("current request missing")?;
+    let input = values(current);
+    let hinted = input
+        .iter()
+        .filter_map(|item| item["content"][0]["text"].as_str())
+        .find(|text| text.starts_with("Earlier complete turns were omitted"))
+        .ok_or("history range hint missing")?;
+    assert!(hinted.contains("first task"), "{hinted}");
+    assert!(!current.to_string().contains("用户要求摘录"));
+    assert_eq!(last_user(current), Some("current request"));
+
     let mut calls = input
         .iter()
         .filter(|item| item["type"] == "function_call")
@@ -162,129 +150,156 @@ fn small_budget_trims_then_compacts_complete_turns() -> Result<()> {
 }
 
 #[test]
-fn explicit_compaction_persists_boundaries_without_changing_events() -> Result<()> {
-    let root = root("explicit");
+fn long_secondary_compaction_keeps_initial_recent_and_source() -> Result<()> {
+    let root = root("secondary-summary");
     let config = config(&root, None)?;
     let mut model = Fixture {
         replies: VecDeque::from([
-            reply(&format!("first goal response {}", "x".repeat(3000))),
-            reply("second response"),
-            reply("third response"),
-            reply("resumed response"),
-            reply("fourth response"),
+            reply("short one"),
+            reply("short two"),
+            reply("short three"),
+            reply("short four"),
+            reply("short five"),
+            reply("short six"),
+        ]),
+        compactions: VecDeque::from([
+            reply("GOAL initial goal\nDECISIONS first handoff\nNEXT continue"),
+            reply("GOAL initial goal\nDECISIONS second handoff\nNEXT finish"),
         ]),
         requests: vec![],
     };
     let mut session = Session::create(&config)?;
     let id = session.id().to_owned();
-    session.turn(&mut model, "initial user goal")?;
+    session.turn(&mut model, "initial goal")?;
     session.turn(&mut model, "second request")?;
     session.turn(&mut model, "third request")?;
-    let db = Connection::open(root.join("state/history.db"))?;
-    let original = {
-        let mut stmt = db.prepare(
-            "SELECT seq,turn_id,kind,payload FROM events WHERE session_id=?1 AND kind!='context_compact' ORDER BY seq",
-        )?;
-        stmt.query_map([&id], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-    };
 
-    let stats = session.compact()?;
-    let payload: Value = serde_json::from_str(&db.query_row(
-        "SELECT payload FROM events WHERE session_id=?1 AND kind='context_compact'",
-        [&id],
-        |row| row.get::<_, String>(0),
-    )?)?;
-    assert!(payload.get("input").is_none());
-    assert_eq!(stats.compacted_through_seq, payload["to_seq"].as_i64());
-    assert!(payload["tail_start_seq"].as_i64().is_some());
+    let first = session.compact(&mut model)?;
+    let first_request = model.requests.last().unwrap();
+    assert_eq!(first_request["tool_choice"], "none");
+    assert_eq!(first_request["tools"][0]["name"], "execute");
     assert!(
-        payload["summary"]
-            .as_str()
+        last_user(first_request)
             .unwrap()
-            .contains("initial user goal")
+            .contains("handoff summary")
     );
-    let after = {
-        let mut stmt = db.prepare(
-            "SELECT seq,turn_id,kind,payload FROM events WHERE session_id=?1 AND kind!='context_compact' ORDER BY seq",
-        )?;
-        stmt.query_map([&id], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    assert_eq!(after, original);
-    drop(db);
-    drop(session);
+    assert!(first.compacted_through_seq.is_some());
 
-    let mut resumed = Session::resume(&config, &id)?;
-    assert_eq!(
-        resumed.context_stats()?.compacted_through_seq,
-        stats.compacted_through_seq
-    );
-    resumed.turn(&mut model, "after reopen")?;
-    let last = resumed.context_stats()?;
-    assert_eq!(last.compacted_through_seq, stats.compacted_through_seq);
-    let request = model.requests.last().unwrap();
-    let summary = values(request)
-        .iter()
-        .find(|item| {
-            item["role"] == "assistant"
-                && item["content"][0]["text"]
-                    .as_str()
-                    .is_some_and(|text| text.starts_with("Historical context excerpt."))
-        })
-        .ok_or("restored checkpoint missing")?;
-    assert_eq!(summary["role"], "assistant");
-    assert!(summary.to_string().contains("initial user goal"));
-    assert_eq!(values(request).last().unwrap()["content"], "after reopen");
+    session.turn(&mut model, "fourth request")?;
+    session.turn(&mut model, "fifth request")?;
+    let second = session.compact(&mut model)?;
+    assert!(second.compacted_through_seq > first.compacted_through_seq);
+    let second_request = model.requests.last().unwrap();
+    assert!(second_request.to_string().contains("first handoff"));
+    assert!(second_request.to_string().contains("fourth request"));
 
-    resumed.turn(&mut model, "for second compact")?;
-    let second = resumed.compact()?;
     let db = Connection::open(root.join("state/history.db"))?;
-    let latest: String = db.query_row(
+    let payload_json: String = db.query_row(
         "SELECT payload FROM events WHERE session_id=?1 AND kind='context_compact' ORDER BY seq DESC LIMIT 1",
         [&id],
         |row| row.get(0),
     )?;
-    let latest: Value = serde_json::from_str(&latest)?;
+    let payload: Value = serde_json::from_str(&payload_json)?;
+    let mut keys = payload
+        .as_object()
+        .expect("checkpoint payload")
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    keys.sort_unstable();
+    assert_eq!(keys, ["from_seq", "summary", "tail_start_seq", "to_seq"]);
     assert!(
-        latest["summary"]
+        payload["summary"]
             .as_str()
             .unwrap()
-            .contains("initial user goal")
+            .contains("second handoff")
     );
-    assert!(second.compacted_through_seq > stats.compacted_through_seq);
+    drop(db);
+    drop(session);
 
-    let mut refine = Fixture {
-        replies: VecDeque::from([json!({"output": [{
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "output_text", "text": "{\"files\":[]}"}]
-        }]})]),
+    let mut resumed = Session::resume(&config, &id)?;
+    resumed.turn(&mut model, "after reopen")?;
+    let restored = model.requests.last().unwrap();
+    assert!(restored.to_string().contains("second handoff"));
+    assert_eq!(last_user(restored), Some("after reopen"));
+    Ok(())
+}
+
+#[test]
+fn repeated_tool_trimming_keeps_ids_from_original_output() -> Result<()> {
+    let root = root("tool-originals");
+    let default = config(&root, None)?;
+    let baseline = Session::create(&default)?.context_stats()?.estimated_tokens;
+    let config = config(&root, Some(baseline + 800))?;
+    let mut model = Fixture {
+        replies: VecDeque::from([
+            call(
+                "big-1",
+                "return {head:'a'.repeat(5200), middle:{outputId:'middle-original-id'}, tail:'z'.repeat(5200)}",
+            ),
+            reply("first done"),
+            call(
+                "big-2",
+                "return {head:'b'.repeat(5200), middle:{outputId:'second-original-id'}, tail:'y'.repeat(5200)}",
+            ),
+            reply("second done"),
+        ]),
+        compactions: VecDeque::new(),
         requests: vec![],
     };
-    resumed.refine(&config, &mut refine, true, &mut NoopApprover)?;
-    let request = refine.requests.last().unwrap();
-    assert!(request.to_string().contains("initial user goal"));
-    assert!(
-        values(request).last().unwrap()["content"]
-            .as_str()
-            .unwrap()
-            .contains("Reply with one JSON object")
-    );
+    let mut session = Session::create(&config)?;
+    session.turn(&mut model, "first task")?;
+    session.turn(&mut model, "second task")?;
+
+    let input = values(model.requests.last().unwrap());
+    for (call_id, output_id) in [
+        ("big-1", "middle-original-id"),
+        ("big-2", "second-original-id"),
+    ] {
+        let output = input
+            .iter()
+            .find(|item| item["type"] == "function_call_output" && item["call_id"] == call_id)
+            .and_then(|item| item["output"].as_str())
+            .ok_or("trimmed tool output missing")?;
+        assert!(output.contains(output_id), "{output}");
+        assert_eq!(
+            output
+                .matches("chars omitted from historical tool output")
+                .count(),
+            1,
+            "{output}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn explicit_compaction_persists_boundaries_without_changing_events() -> Result<()> {
+    let root = root("explicit");
+    let config = config(&root, None)?;
+    let mut model = Fixture {
+        replies: VecDeque::from([reply("one"), reply("two")]),
+        compactions: VecDeque::from([call("bad", "return 'must not run'")]),
+        requests: vec![],
+    };
+    let mut session = Session::create(&config)?;
+    let id = session.id().to_owned();
+    session.turn(&mut model, "only turn")?;
+    let requests = model.requests.len();
+    let before = session.context_stats()?;
+    assert_eq!(session.compact(&mut model)?, before);
+    assert_eq!(model.requests.len(), requests);
+
+    session.turn(&mut model, "second turn")?;
+    let error = session.compact(&mut model).unwrap_err().to_string();
+    assert!(error.contains("does not run tools"), "{error}");
+    let db = Connection::open(root.join("state/history.db"))?;
+    let count: i64 = db.query_row(
+        "SELECT COUNT(*) FROM events WHERE session_id=?1 AND kind='context_compact'",
+        [&id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(count, 0);
     Ok(())
 }
 
@@ -294,6 +309,7 @@ fn compaction_that_does_not_shorten_context_is_not_recorded() -> Result<()> {
     let config = config(&root, None)?;
     let mut model = Fixture {
         replies: VecDeque::from([reply("one"), reply("two")]),
+        compactions: VecDeque::from([reply(&"x".repeat(10_000))]),
         requests: vec![],
     };
     let mut session = Session::create(&config)?;
@@ -301,7 +317,7 @@ fn compaction_that_does_not_shorten_context_is_not_recorded() -> Result<()> {
     session.turn(&mut model, "a")?;
     session.turn(&mut model, "b")?;
     let before = session.context_stats()?;
-    let after = session.compact()?;
+    let after = session.compact(&mut model)?;
     assert_eq!(before, after);
     let db = Connection::open(root.join("state/history.db"))?;
     let count: i64 = db.query_row(

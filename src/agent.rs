@@ -1,7 +1,7 @@
 use crate::{
     Provider, Result,
     cancel::Cancellation,
-    check,
+    check, checkpoint,
     checkpoint::PromptItem,
     config::{Config, SessionConfig},
     context, context_budget,
@@ -16,6 +16,10 @@ use std::path::Path;
 const MAX_MODEL_ROUNDS: usize = 64;
 const MAX_EXECUTIONS: usize = 128;
 const MAX_IDENTICAL_JAVASCRIPT_ERRORS: usize = 3;
+const COMPACTION_INSTRUCTIONS: &str = "Summarize the previous summary, new conversation, and \
+latest state for continuing this coding session. Include the goal, constraints, decisions, \
+completed work, blockers, next steps, and relevant files. Omit empty categories. Return only \
+the handoff summary.";
 
 fn javascript_error_signature(error: &Value) -> String {
     json!({
@@ -150,9 +154,9 @@ impl Session {
     }
 
     /// Compact old complete turns and report the resulting estimate.
-    pub fn compact_report(&mut self) -> Result<String> {
+    pub fn compact_report(&mut self, model: &mut impl Provider) -> Result<String> {
         let before = self.context_stats()?;
-        let after = self.compact()?;
+        let after = self.compact(model)?;
         Ok(after.report(after.estimated_tokens >= before.estimated_tokens))
     }
 
@@ -221,17 +225,60 @@ impl Session {
         })
     }
 
-    pub fn compact(&mut self) -> Result<ContextStats> {
+    pub fn compact(&mut self, model: &mut impl Provider) -> Result<ContextStats> {
         let snapshot = context::parse(&self.history.snapshot()?);
-        let instructions = snapshot.instructions();
         let tools = snapshot.tools();
         let budget = self.context_budget()?;
         let items = self.restore()?;
-        let Some(compacted) =
-            context_budget::compact_explicit(&items, &instructions, &tools, budget)?
-        else {
+        let units = checkpoint::units(&items)
+            .into_iter()
+            .filter(|unit| !unit.turn.starts_with("context-"))
+            .collect::<Vec<_>>();
+        if units.len() <= 1 {
+            return self.context_stats();
+        }
+        let input =
+            context_budget::compaction_input(&items, COMPACTION_INSTRUCTIONS, &tools, budget)?;
+        let output = model.respond(json!({
+            "input": input,
+            "instructions": COMPACTION_INSTRUCTIONS,
+            "tools": tools,
+            "tool_choice": "none",
+            "store": false,
+            "stream": true
+        }))?;
+        self.cancellation.check()?;
+        if output.iter().any(|item| item["type"] == "function_call") {
+            return Err("compact does not run tools".into());
+        }
+        let summary = final_text(&output).trim().to_owned();
+        if summary.is_empty() {
+            return Err("compact response has no summary text".into());
+        }
+
+        let previous_from = checkpoint::previous_source_from(&items);
+        let (first_from, _) = units[0].seq_range();
+        let (_, source_to_seq) = units[units.len() - 2].seq_range();
+        let source_from_seq = previous_from.map_or(first_from, |from| first_from.min(from));
+        let Some(compacted) = context_budget::compacted_summary(
+            &items,
+            summary,
+            &units[units.len() - 1],
+            source_from_seq,
+            source_to_seq,
+            &snapshot.instructions(),
+            &tools,
+        ) else {
             return self.context_stats();
         };
+        if compacted.estimated_after > budget {
+            return Err(format!(
+                "context still needs about {} tokens after compaction, exceeding the \
+                 {budget}-token input budget",
+                compacted.estimated_after
+            )
+            .into());
+        }
         let turn = self
             .history
             .events(0, i64::MAX)?
@@ -245,9 +292,7 @@ impl Session {
                 "from_seq": compacted.source_from_seq,
                 "to_seq": compacted.source_to_seq,
                 "summary": compacted.summary,
-                "tail_start_seq": compacted.tail_start_seq,
-                "estimated_before": compacted.estimated_before,
-                "estimated_after": compacted.estimated_after
+                "tail_start_seq": compacted.tail_start_seq
             }),
         )?;
         self.context_stats()

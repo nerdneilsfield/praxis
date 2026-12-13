@@ -391,7 +391,10 @@ fn execute(
     match command {
         Command::Reload => session.reload(config),
         Command::Context => session.context_report(),
-        Command::Compact => session.compact_report(),
+        Command::Compact => {
+            let mut model = model(session, observer)?;
+            session.compact_report(&mut model)
+        }
         Command::Message(text) => {
             let mut model = model(session, observer)?;
             session.turn(&mut model, &text)

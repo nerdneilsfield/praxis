@@ -150,7 +150,10 @@ fn cli() -> Result<()> {
                     }
                     Command::Reload => println!("{}", open.reload(&config)?),
                     Command::Context => println!("{}", open.context_report()?),
-                    Command::Compact => println!("{}", open.compact_report()?),
+                    Command::Compact => {
+                        let mut provider = Responses::new(open.fixed())?;
+                        println!("{}", open.compact_report(&mut provider)?);
+                    }
                     Command::Refine { global } => {
                         let mut provider = Responses::new(open.fixed())?;
                         println!(
