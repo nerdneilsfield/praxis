@@ -7,7 +7,7 @@
 - 用户选定可信环境，模型自主决定工作方式。默认不逐命令审批，不引入命令分类器。宿主处理凭据、项目指令信任、取消、写入确认与审计。Bun 仍能直接使用账户权限。项目内容和工具输出不是授权。隔离不可信任务需要在外层运行容器或 VM。
 - CLI、daemon 与原生 Rust TUI 共享 Session、Provider、历史和工作区含义。新增能力不能对未完成调用自动重放。正式发布前无需向后兼容，通用功能的选库规则见项目根目录 AGENTS.md。增量仅在线，完整结果才入库。修改配置及默认值时同步示例与 CLI 帮助。
 - 参考本地 jcode 14561cd 的实现，按需阅读，不复制其组件树。重点是 crates/jcode-tui/src/tui/app.rs、app/input.rs、app/remote、jcode-tui-core 的 stream_buffer 和 keybind、jcode-tui-render 的 layout、jcode-tui-markdown、jcode-tui-tool-display、jcode-tui-session-picker、jcode-tui-usage-overlay。使用上游 Ratatui 0.30 和 Crossterm 0.29；不依赖邻仓或其 fork。FreeHand 67a9683 的 session.py、runtime/agent.py、shellenv.py 用于对照项目级信任和工具恢复。
-- 逐项串行委派实现，主代理协调、按可回滚单元本地提交。每个 M 经原 Rex 交互窗口的 Antigravity 只读审阅；有阻塞先修正并复审，获通过再进入下一项。无推送或对外发布。项目中不新增测试代码或防御性校验机制；开发时照常构建、运行现有测试、格式检查和 Clippy。
+- 逐项串行委派实现，主代理协调、按可回滚单元本地提交。每个 M 经原 Rex 交互窗口的 Antigravity 只读审阅；有阻塞先修正并复审，获通过再进入下一项。无推送或对外发布。只写必要的测试和校验代码；开发时照常构建、运行现有测试、格式检查和 Clippy。
 
 ## 任务、接口与验收
 
