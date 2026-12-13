@@ -1,10 +1,14 @@
 use praxis::{
-    Result,
+    Responses, Result,
     config::{Config, Options},
+    run_configured,
 };
 use std::{env, process::ExitCode};
 
 const USAGE: &str = "Usage: praxis [OPTIONS] config show [--sources]
+       praxis [OPTIONS] run <PROMPT>
+
+Only use run with a trusted gateway and workspace. Model code runs as your user.
 
 Options:
   --workspace DIR  Project root
@@ -39,6 +43,16 @@ fn cli() -> Result<()> {
             "--base-url" => opts.base_url = Some(value()?),
             "--model" => opts.model = Some(value()?),
             "-h" | "--help" => break,
+            "run" => {
+                let prompt = args.next().ok_or("expected run <PROMPT>")?;
+                if args.next().is_some() {
+                    return Err("expected one quoted prompt".into());
+                }
+                let config = Config::load(opts)?;
+                let mut provider = Responses::new(&config)?;
+                println!("{}", run_configured(&mut provider, &config, &prompt)?);
+                return Ok(());
+            }
             "config" => {
                 if args.next().as_deref() != Some("show") {
                     return Err("expected config show [--sources]".into());

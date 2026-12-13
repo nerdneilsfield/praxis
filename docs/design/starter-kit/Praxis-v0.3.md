@@ -105,7 +105,7 @@ warn_tokens = 1500
 | execution.bun | 字符串，bun。 | 通过 PATH 查找，也接受绝对路径。 |
 | execution.shell | 字符串，/bin/bash。 | 以 -c 运行命令，工作目录为项目根目录。 |
 | execution.timeout_ms | 正整数，120000。 | 限制单次 execute 的总耗时，单位为毫秒。 |
-| execution.result_bytes | 正整数，16384。 | 控制回传模型的单次程序结果大小，单位为字节。 |
+| execution.result_bytes | 正整数，16384。 | 控制回传模型的单次程序结果大小，单位为字节。若预算不足以容纳截断标记和输出编号，保留完整标记与编号，preview 为空。 |
 | memory.warn_lines | 正整数，100。 | 对两份记忆入口分别统计行数。 |
 | memory.warn_tokens | 正整数，1500。 | 仅用于提示，估算值需明确标注。 |
 

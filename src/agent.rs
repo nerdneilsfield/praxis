@@ -7,6 +7,12 @@ use crate::{
 use serde_json::{Value, json};
 use std::path::Path;
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Execute {
+    code: String,
+}
+
 pub fn run_turn(
     model: &mut impl Provider,
     workspace: &Path,
@@ -56,16 +62,20 @@ fn run(
         }))?;
         history.event("model_output", &json!(items))?;
         input.extend_from_slice(&items);
-        let mut called = false;
+        let mut calls = Vec::new();
         for call in items.iter().filter(|i| i["type"] == "function_call") {
             if call["name"] != "execute" {
                 return Err("unknown function".into());
             }
-            let call_id = call["call_id"].as_str().ok_or("missing call_id")?;
-            let args: Value =
+            let call_id = call["call_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or("missing call_id")?;
+            let args: Execute =
                 serde_json::from_str(call["arguments"].as_str().ok_or("missing arguments")?)?;
-            let code = args["code"].as_str().ok_or("missing code")?;
-            called = true;
+            calls.push((call_id, args.code));
+        }
+        for (call_id, code) in &calls {
             execution += 1;
             let mut event = json!({"execution_id":format!("e{execution}"),"call_id":call_id});
             history.event("execution_started", &event)?;
@@ -80,7 +90,7 @@ fn run(
                 json!({"type":"function_call_output","call_id":call_id,"output":event["output"]}),
             );
         }
-        if called {
+        if !calls.is_empty() {
             continue;
         }
         let text: String = items

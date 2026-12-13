@@ -1,0 +1,165 @@
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    process::Command,
+    thread,
+    time::{Duration, Instant},
+};
+
+fn request(listener: &TcpListener) -> (TcpStream, Value) {
+    let start = Instant::now();
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((s, _)) => break s,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    && start.elapsed() < Duration::from_secs(5) =>
+            {
+                thread::sleep(Duration::from_millis(10))
+            }
+            Err(e) => panic!("missing request: {e}"),
+        }
+    };
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut reader = BufReader::new(&mut stream);
+    let mut headers = String::new();
+    while !headers.ends_with("\r\n\r\n") {
+        assert_ne!(reader.read_line(&mut headers).unwrap(), 0)
+    }
+    let headers = headers.to_ascii_lowercase();
+    assert!(headers.starts_with("post /v1/responses http/1.1"));
+    assert!(headers.contains("authorization: bearer local-secret\r\n"));
+    let n = headers
+        .lines()
+        .find_map(|s| s.strip_prefix("content-length: "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut body = vec![0; n];
+    reader.read_exact(&mut body).unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["model"], "local");
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["store"], false);
+    assert_eq!(body["tools"][0]["name"], "execute");
+    (stream, body)
+}
+
+fn chunked(mut stream: TcpStream, data: &str) {
+    write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").unwrap();
+    let bytes = data.as_bytes();
+    let at = data.find('雪').map(|i| i + 1).unwrap_or(bytes.len() / 2);
+    for chunk in [&bytes[..at], &bytes[at..]] {
+        write!(stream, "{:x}\r\n", chunk.len()).unwrap();
+        stream.write_all(chunk).unwrap();
+        stream.write_all(b"\r\n").unwrap();
+    }
+    stream.write_all(b"0\r\n\r\n").unwrap();
+}
+
+fn completed(output: Value) -> String {
+    format!(
+        ": ping\r\n\r\nevent: response.completed\r\ndata: {}\r\n\r\n",
+        json!({"type":"response.completed","response":{"status":"completed","output":output}})
+    )
+}
+
+#[test]
+fn tool_continuation_and_interrupted_stream() {
+    let root = env::temp_dir().join(format!(
+        "praxis-sse-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let config = root.join("config.toml");
+    fs::write(&config, "[model]\napi_key_env='TEST_GATEWAY_KEY'").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/v1/", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (stream, body) = request(&listener);
+        assert_eq!(body["input"][0]["content"], "test");
+        let call = json!({"type":"function_call","name":"execute","call_id":"x","arguments":json!({"code":"const r=await praxis.shell('printf 雪');return [process.env.TEST_GATEWAY_KEY, ...await praxis.output.lines(r.outputId,{limit:1})]"}).to_string()});
+        let reasoning = json!({"type":"reasoning","id":"r","summary":[]});
+        chunked(stream, &completed(json!([reasoning, call])));
+        let (stream, body) = request(&listener);
+        assert_eq!(body["input"][1], reasoning);
+        assert_eq!(body["input"][2], call);
+        assert_eq!(
+            body["input"][3],
+            json!({"type":"function_call_output","call_id":"x","output":"[null,\"雪\"]"})
+        );
+        chunked(
+            stream,
+            &completed(
+                json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"雪"}]}]),
+            ),
+        );
+        let (stream, _) = request(&listener);
+        let partial = json!({"type":"response.output_item.done","item":call});
+        chunked(
+            stream,
+            &format!("data: {partial}\n\ndata: {{\"type\":\"response.completed\""),
+        );
+        let (stream, _) = request(&listener);
+        let invalid =
+            json!({"type":"function_call","name":"execute","call_id":"bad","arguments":"{"});
+        chunked(stream, &completed(json!([call, invalid])));
+    });
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_praxis"))
+            .env_clear()
+            .env("PATH", env::var_os("PATH").unwrap())
+            .env("TEST_GATEWAY_KEY", "local-secret")
+            .arg("--workspace")
+            .arg(&root)
+            .arg("--config")
+            .arg(&config)
+            .arg("--state-dir")
+            .arg(&root)
+            .args(["--model", "local", "--base-url", &url, "run", "test"])
+            .output()
+            .unwrap()
+    };
+    let ok = run();
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert_eq!(String::from_utf8(ok.stdout).unwrap().trim(), "雪");
+    let failed = run();
+    assert!(!failed.status.success());
+    assert!(!String::from_utf8_lossy(&failed.stderr).contains("local-secret"));
+    let malformed = run();
+    assert!(!malformed.status.success());
+    server.join().unwrap();
+    let db = Connection::open(root.join("history.db")).unwrap();
+    let count = |kind: &str| {
+        db.query_row("SELECT COUNT(*) FROM events WHERE kind=?1", [kind], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(count("user_message"), 3);
+    let secrets: i64 = db
+        .query_row(
+            "SELECT count(*) FROM sessions WHERE config LIKE '%local-secret%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(secrets, 0);
+    assert_eq!(count("execution_started"), 1);
+    assert_eq!(count("turn_finished"), 1);
+}
