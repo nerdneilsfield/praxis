@@ -47,7 +47,8 @@ impl Connection {
         Ok(())
     }
 
-    fn next(&mut self) -> Result<Option<Value>> {
+    /// Read the next frame of a streaming request.
+    pub fn next_frame(&mut self) -> Result<Option<Value>> {
         let mut line = String::new();
         if self.reader.read_line(&mut line)? == 0 {
             return Ok(None);
@@ -57,7 +58,7 @@ impl Connection {
 
     /// Read until the daemon answers a request with `kind`.
     fn expect(&mut self, kind: &str) -> Result<Value> {
-        while let Some(frame) = self.next()? {
+        while let Some(frame) = self.next_frame()? {
             match frame["type"].as_str() {
                 Some("error") => return Err(refusal(&frame)),
                 Some(found) if found == kind => return Ok(frame),
@@ -111,7 +112,7 @@ pub fn run(
     }
     let mut text = None;
     let mut failure = None;
-    while let Some(frame) = conn.next()? {
+    while let Some(frame) = conn.next_frame()? {
         match frame["type"].as_str() {
             Some("confirm") => {
                 let accepted = ask(
@@ -145,7 +146,7 @@ pub fn attach(state: &Path, id: &str, after: i64) -> Result<()> {
     conn.send(&json!({"op": "attach", "session_id": id, "after": after}))?;
     let mut seen = HashSet::new();
     let mut busy = false;
-    while let Some(frame) = conn.next()? {
+    while let Some(frame) = conn.next_frame()? {
         match frame["type"].as_str() {
             Some("error") => return Err(refusal(&frame)),
             Some("subscribed") => busy = frame["busy"] == true,
@@ -166,6 +167,13 @@ pub fn attach(state: &Path, id: &str, after: i64) -> Result<()> {
 
 /// Cancel the named turn if it is still the active turn of that session.
 pub fn cancel(state: &Path, session: &str, turn: &str) -> Result<()> {
+    cancel_turn(state, session, turn)?;
+    println!("cancelled session {session} turn {turn}");
+    Ok(())
+}
+
+/// Cancel a turn without writing to the terminal.
+pub fn cancel_turn(state: &Path, session: &str, turn: &str) -> Result<()> {
     let mut conn = connect(state)?.ok_or("no daemon is listening on this state directory")?;
     conn.send(&json!({
         "op": "cancel",
@@ -173,7 +181,6 @@ pub fn cancel(state: &Path, session: &str, turn: &str) -> Result<()> {
         "turn_id": turn,
     }))?;
     conn.expect("cancelled")?;
-    println!("cancelled session {session} turn {turn}");
     Ok(())
 }
 
@@ -189,7 +196,7 @@ pub fn undo(conn: &mut Connection, config: &Config, session: &str) -> Result<()>
         request["config"] = json!(config.config_path.display().to_string());
     }
     conn.send(&request)?;
-    while let Some(frame) = conn.next()? {
+    while let Some(frame) = conn.next_frame()? {
         match frame["type"].as_str() {
             Some("error") => return Err(refusal(&frame)),
             Some("undo_confirm") => {

@@ -1,0 +1,1210 @@
+//! Terminal front end for the daemon. It only translates terminal input into
+//! daemon requests and daemon frames into visible transcript state.
+
+use crate::{
+    Result, client,
+    config::Config,
+    history::{self, Event},
+};
+use crossterm::{
+    event::{
+        self, DisableBracketedPaste, EnableBracketedPaste, Event as TerminalEvent, KeyCode,
+        KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+    },
+    execute,
+};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Clear, Paragraph, Wrap},
+};
+use ratatui_textarea::{TextArea, WrapMode};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashSet, VecDeque},
+    io,
+    os::unix::process::CommandExt,
+    path::PathBuf,
+    process::{Command, Stdio},
+    sync::mpsc::{self, Receiver, Sender},
+    thread,
+    time::Duration,
+};
+
+#[derive(Clone)]
+struct WorkerConfig {
+    workspace: PathBuf,
+    state_dir: PathBuf,
+    config_path: PathBuf,
+    config_explicit: bool,
+    model: Option<String>,
+    base_url: Option<String>,
+}
+
+impl From<Config> for WorkerConfig {
+    fn from(config: Config) -> Self {
+        Self {
+            workspace: config.workspace,
+            state_dir: config.state_dir,
+            config_path: config.config_path,
+            config_explicit: config.config_explicit,
+            model: config.model,
+            base_url: config.base_url,
+        }
+    }
+}
+
+struct EventFrame {
+    turn: String,
+    kind: String,
+    payload: Value,
+}
+
+impl From<Event> for EventFrame {
+    fn from(event: Event) -> Self {
+        Self {
+            turn: event.turn,
+            kind: event.kind,
+            payload: event.payload,
+        }
+    }
+}
+
+enum WorkerMessage {
+    Accepted {
+        session: String,
+        turn: Option<String>,
+        stats: Option<String>,
+    },
+    Attached {
+        busy: bool,
+    },
+    Event(EventFrame),
+    Delta(String),
+    Confirmation {
+        path: String,
+        diff: String,
+        reply: Sender<bool>,
+    },
+    Result(String),
+    Failed(String),
+    Notice(String),
+    Idle,
+}
+
+enum TranscriptEntry {
+    Message {
+        label: String,
+        text: String,
+        color: Color,
+    },
+    Assistant(String),
+    Tool {
+        id: String,
+        output: String,
+        failed: bool,
+    },
+}
+
+struct Confirmation {
+    path: String,
+    diff: String,
+    reply: Sender<bool>,
+    scroll: usize,
+}
+
+struct App {
+    config: WorkerConfig,
+    session: Option<String>,
+    textarea: TextArea<'static>,
+    transcript: Vec<TranscriptEntry>,
+    live: String,
+    status: String,
+    idle_status: String,
+    queue: VecDeque<String>,
+    sessions: Vec<String>,
+    session_picker: Option<usize>,
+    input_history: Vec<String>,
+    history_index: Option<usize>,
+    history_draft: String,
+    active_turn: Option<String>,
+    running: bool,
+    error_pending: bool,
+    tools_expanded: bool,
+    pending_confirmation: Option<Confirmation>,
+    pending_user: Option<String>,
+    last_turn_text: Option<String>,
+    last_seq: i64,
+    scroll_back: usize,
+    receiver: Option<Receiver<WorkerMessage>>,
+    sender: Option<Sender<WorkerMessage>>,
+    quit: bool,
+}
+
+impl App {
+    fn new(config: Config, session: Option<String>) -> Self {
+        let worker = WorkerConfig::from(config);
+        let mut app = Self {
+            config: worker,
+            session: session.clone(),
+            textarea: text_area(),
+            transcript: Vec::new(),
+            live: String::new(),
+            status: if session.is_some() {
+                "loading session".into()
+            } else {
+                "ready · daemon starts on first prompt".into()
+            },
+            idle_status: "ready".into(),
+            queue: VecDeque::new(),
+            sessions: Vec::new(),
+            session_picker: None,
+            input_history: Vec::new(),
+            history_index: None,
+            history_draft: String::new(),
+            active_turn: None,
+            running: false,
+            error_pending: false,
+            tools_expanded: false,
+            pending_confirmation: None,
+            pending_user: None,
+            last_turn_text: None,
+            last_seq: 0,
+            scroll_back: 0,
+            receiver: None,
+            sender: None,
+            quit: false,
+        };
+        match history::History::list(&app.config.workspace, &app.config.state_dir) {
+            Ok(sessions) => app.sessions = sessions,
+            Err(error) => app.system(format!("sessions unavailable: {error}")),
+        }
+        if let Some(id) = &session {
+            app.load_history(id);
+        }
+        app.attach();
+        app
+    }
+
+    fn attach(&mut self) {
+        let Some(id) = self.session.clone() else {
+            return;
+        };
+        match client::connect(&self.config.state_dir) {
+            Ok(Some(_)) => self.start_attach(id),
+            Ok(None) => {
+                self.status = "offline · daemon starts on first prompt".into();
+            }
+            Err(error) => self.status = format!("offline · {error}"),
+        }
+    }
+
+    fn load_history(&mut self, id: &str) {
+        self.transcript.clear();
+        self.live.clear();
+        self.last_seq = 0;
+        self.last_turn_text = None;
+        match history::read(&self.config.state_dir, id, 0) {
+            Ok(events) => {
+                self.last_seq = events.last().map_or(0, |event| event.seq);
+                for event in events {
+                    self.show_event(EventFrame::from(event));
+                }
+            }
+            Err(error) => self.system(format!("history unavailable: {error}")),
+        }
+    }
+
+    fn open_session_picker(&mut self) {
+        match history::History::list(&self.config.workspace, &self.config.state_dir) {
+            Ok(sessions) => {
+                self.sessions = sessions;
+                if self.sessions.is_empty() {
+                    self.status = "no sessions in this workspace".into();
+                    return;
+                }
+                let selected = self
+                    .session
+                    .as_ref()
+                    .and_then(|id| self.sessions.iter().position(|candidate| candidate == id))
+                    .unwrap_or(0);
+                self.session_picker = Some(selected);
+                self.status = format!("{} sessions in this workspace", self.sessions.len());
+            }
+            Err(error) => self.status = format!("sessions unavailable · {error}"),
+        }
+    }
+
+    fn switch_session(&mut self, id: String) {
+        self.receiver = None;
+        self.sender = None;
+        self.pending_confirmation = None;
+        self.session = Some(id.clone());
+        self.queue.clear();
+        self.active_turn = None;
+        self.running = false;
+        self.error_pending = false;
+        self.pending_user = None;
+        self.scroll_back = 0;
+        self.session_picker = None;
+        self.idle_status = "ready".into();
+        self.status = format!("switching to {id}");
+        self.load_history(&id);
+        self.attach();
+    }
+
+    fn start_attach(&mut self, session: String) {
+        let config = self.config.clone();
+        let after = self.last_seq;
+        let (tx, rx) = mpsc::channel();
+        self.sender = Some(tx.clone());
+        self.receiver = Some(rx);
+        self.running = true;
+        self.idle_status = "ready · attached".into();
+        self.status = "attaching to daemon".into();
+        thread::spawn(move || {
+            if let Err(error) = attach_worker(config, session, after, tx.clone()) {
+                let _ = tx.send(WorkerMessage::Failed(error.to_string()));
+            }
+            let _ = tx.send(WorkerMessage::Idle);
+        });
+    }
+
+    fn run_loop(&mut self, terminal: &mut ratatui::DefaultTerminal) -> Result<()> {
+        while !self.quit {
+            self.drain_worker();
+            terminal.draw(|frame| self.draw(frame))?;
+            if event::poll(Duration::from_millis(33))? {
+                self.handle_terminal_event(event::read()?)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn drain_worker(&mut self) {
+        let messages: Vec<_> = self
+            .receiver
+            .as_ref()
+            .into_iter()
+            .flat_map(|receiver| receiver.try_iter())
+            .collect();
+        for message in messages {
+            self.handle_worker(message);
+        }
+    }
+
+    fn handle_worker(&mut self, message: WorkerMessage) {
+        match message {
+            WorkerMessage::Accepted {
+                session,
+                turn,
+                stats,
+            } => {
+                self.session = Some(session);
+                self.active_turn = turn.clone();
+                self.status = match turn {
+                    Some(turn) => format!("turn {turn} running"),
+                    None => "turn running".into(),
+                };
+                if let Some(stats) = stats.filter(|stats| !stats.is_empty()) {
+                    self.system(stats);
+                }
+            }
+            WorkerMessage::Attached { busy } => {
+                self.running = busy;
+                self.idle_status = "ready · attached".into();
+                self.status = if busy {
+                    "following an active turn · cancel becomes available with its first event"
+                        .into()
+                } else {
+                    "ready · attached".into()
+                };
+            }
+            WorkerMessage::Event(event) => {
+                self.active_turn = Some(event.turn.clone());
+                self.show_event(event);
+            }
+            WorkerMessage::Delta(delta) => {
+                self.live.push_str(&delta);
+            }
+            WorkerMessage::Confirmation { path, diff, reply } => {
+                self.pending_confirmation = Some(Confirmation {
+                    path,
+                    diff,
+                    reply,
+                    scroll: 0,
+                });
+                self.status = "diff confirmation required".into();
+            }
+            WorkerMessage::Result(text) => {
+                self.live.clear();
+                let duplicate = self.last_turn_text.as_deref() == Some(text.as_str());
+                if !text.is_empty() && !duplicate {
+                    self.assistant(text.clone());
+                }
+                self.last_turn_text = None;
+            }
+            WorkerMessage::Failed(error) => {
+                self.live.clear();
+                self.pending_confirmation = None;
+                self.error_pending = true;
+                self.status = format!("error · {error}");
+                self.system(error);
+            }
+            WorkerMessage::Notice(notice) => {
+                self.status = notice.clone();
+                self.system(notice);
+            }
+            WorkerMessage::Idle => {
+                self.running = false;
+                self.active_turn = None;
+                self.live.clear();
+                self.pending_confirmation = None;
+                self.last_turn_text = None;
+                if !self.error_pending {
+                    self.status = self.idle_status.clone();
+                }
+                self.error_pending = false;
+                if let Some(prompt) = self.queue.pop_front() {
+                    self.start_prompt(prompt);
+                }
+            }
+        }
+    }
+
+    fn handle_terminal_event(&mut self, event: TerminalEvent) -> Result<()> {
+        match event {
+            TerminalEvent::Key(key) if key.kind != KeyEventKind::Release => {
+                self.handle_key(key);
+            }
+            TerminalEvent::Paste(text) => {
+                self.textarea.insert_str(text);
+                self.history_index = None;
+            }
+            TerminalEvent::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::ScrollUp => self.scroll_transcript(3, true),
+                MouseEventKind::ScrollDown => self.scroll_transcript(3, false),
+                _ => {}
+            },
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+        if ctrl && key.code == KeyCode::Char('q') {
+            self.quit = true;
+            return;
+        }
+        if self.pending_confirmation.is_some() {
+            self.handle_confirmation_key(key);
+            return;
+        }
+        if self.session_picker.is_some() {
+            self.handle_session_picker_key(key);
+            return;
+        }
+        if key.code == KeyCode::Char('c') && ctrl {
+            if self.running {
+                self.cancel();
+            } else if self.textarea.is_empty() {
+                self.system("input already empty");
+            } else {
+                self.textarea.clear();
+                self.history_index = None;
+            }
+            return;
+        }
+        if key.code == KeyCode::Char('o') && ctrl {
+            self.tools_expanded = !self.tools_expanded;
+            self.status = if self.tools_expanded {
+                "tool results expanded".into()
+            } else {
+                "tool results collapsed".into()
+            };
+            return;
+        }
+        if key.code == KeyCode::Char('p') && ctrl {
+            self.open_session_picker();
+            return;
+        }
+        if key.code == KeyCode::Esc && self.running {
+            self.cancel();
+            return;
+        }
+        if key.code == KeyCode::Enter && !alt && !shift && !ctrl {
+            self.submit();
+            return;
+        }
+        if (key.code == KeyCode::Enter && (alt || shift))
+            || (key.code == KeyCode::Char('j') && ctrl)
+        {
+            self.textarea.insert_newline();
+            self.history_index = None;
+            return;
+        }
+        if key.code == KeyCode::PageUp {
+            self.scroll_transcript(10, true);
+            return;
+        }
+        if key.code == KeyCode::PageDown {
+            self.scroll_transcript(10, false);
+            return;
+        }
+        if key.code == KeyCode::End && ctrl {
+            self.scroll_back = 0;
+            return;
+        }
+        if key.code == KeyCode::Up && (alt || self.textarea.cursor().0 == 0) {
+            self.previous_history();
+            return;
+        }
+        if key.code == KeyCode::Down
+            && (alt || self.textarea.cursor().0 + 1 == self.textarea.lines().len())
+        {
+            self.next_history();
+            return;
+        }
+        if self.textarea.input(key) {
+            self.history_index = None;
+        }
+    }
+
+    fn handle_confirmation_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if key.code == KeyCode::Char('c') && ctrl {
+            self.answer_confirmation(false);
+            self.cancel();
+            return;
+        }
+        match key.code {
+            KeyCode::Char('y' | 'Y') => self.answer_confirmation(true),
+            KeyCode::Char('n' | 'N') | KeyCode::Esc => self.answer_confirmation(false),
+            KeyCode::PageUp => self.scroll_confirmation(10, true),
+            KeyCode::PageDown => self.scroll_confirmation(10, false),
+            KeyCode::Up => self.scroll_confirmation(1, true),
+            KeyCode::Down => self.scroll_confirmation(1, false),
+            _ => {}
+        }
+    }
+
+    fn answer_confirmation(&mut self, accepted: bool) {
+        let Some(confirmation) = self.pending_confirmation.take() else {
+            return;
+        };
+        let result = confirmation.reply.send(accepted);
+        if result.is_ok() {
+            self.status = if accepted {
+                format!("accepted {}", confirmation.path)
+            } else {
+                format!("rejected {}", confirmation.path)
+            };
+        } else {
+            self.status = "confirmation connection closed".into();
+        }
+    }
+
+    fn scroll_confirmation(&mut self, amount: usize, up: bool) {
+        let Some(confirmation) = &mut self.pending_confirmation else {
+            return;
+        };
+        if up {
+            confirmation.scroll = confirmation.scroll.saturating_sub(amount);
+        } else {
+            confirmation.scroll = confirmation.scroll.saturating_add(amount);
+        }
+    }
+
+    fn handle_session_picker_key(&mut self, key: KeyEvent) {
+        let Some(selected) = self.session_picker else {
+            return;
+        };
+        match key.code {
+            KeyCode::Up => {
+                self.session_picker = Some(selected.saturating_sub(1));
+            }
+            KeyCode::Down => {
+                self.session_picker =
+                    Some((selected + 1).min(self.sessions.len().saturating_sub(1)));
+            }
+            KeyCode::Enter => {
+                if let Some(id) = self.sessions.get(selected).cloned() {
+                    self.switch_session(id);
+                }
+            }
+            KeyCode::Esc => {
+                self.session_picker = None;
+                self.status = self.idle_status.clone();
+            }
+            _ => {}
+        }
+    }
+
+    fn submit(&mut self) {
+        let prompt = self.textarea.lines().join("\n");
+        if prompt.trim().is_empty() {
+            self.status = "input is empty".into();
+            return;
+        }
+        self.textarea.clear();
+        self.history_index = None;
+        self.record_input(&prompt);
+        if self.running {
+            self.queue.push_back(prompt);
+            self.status = format!("queued · {} waiting", self.queue.len());
+            return;
+        }
+        self.start_prompt(prompt);
+    }
+
+    fn start_prompt(&mut self, prompt: String) {
+        self.message("you", &prompt, Color::Cyan);
+        self.pending_user = Some(prompt.clone());
+        self.running = true;
+        self.error_pending = false;
+        self.active_turn = None;
+        self.idle_status = "ready".into();
+        self.status = "starting daemon".into();
+        self.scroll_back = 0;
+
+        let (tx, rx) = mpsc::channel();
+        self.sender = Some(tx.clone());
+        self.receiver = Some(rx);
+        let config = self.config.clone();
+        let session = self.session.clone();
+        thread::spawn(move || {
+            if let Err(error) = run_worker(config, session, prompt, tx.clone()) {
+                let _ = tx.send(WorkerMessage::Failed(error.to_string()));
+            }
+            let _ = tx.send(WorkerMessage::Idle);
+        });
+    }
+
+    fn cancel(&mut self) {
+        let (Some(session), Some(turn)) = (self.session.clone(), self.active_turn.clone()) else {
+            self.status = "waiting for the active turn id".into();
+            return;
+        };
+        let state = self.config.state_dir.clone();
+        let Some(tx) = self.sender.clone() else {
+            return;
+        };
+        self.status = format!("cancelling {turn}");
+        thread::spawn(move || {
+            if let Err(error) = client::cancel_turn(&state, &session, &turn) {
+                let _ = tx.send(WorkerMessage::Notice(format!("cancel failed: {error}")));
+            }
+        });
+    }
+
+    fn previous_history(&mut self) {
+        if self.input_history.is_empty() {
+            return;
+        }
+        let index = match self.history_index {
+            Some(index) => index.saturating_sub(1),
+            None => {
+                self.history_draft = self.textarea.lines().join("\n");
+                self.input_history.len() - 1
+            }
+        };
+        self.history_index = Some(index);
+        self.set_input(self.input_history[index].clone());
+    }
+
+    fn next_history(&mut self) {
+        let Some(index) = self.history_index else {
+            return;
+        };
+        if index + 1 < self.input_history.len() {
+            self.history_index = Some(index + 1);
+            self.set_input(self.input_history[index + 1].clone());
+        } else {
+            self.history_index = None;
+            let draft = std::mem::take(&mut self.history_draft);
+            self.set_input(draft);
+        }
+    }
+
+    fn set_input(&mut self, text: String) {
+        self.textarea = TextArea::from(text.split('\n'));
+        configure_textarea(&mut self.textarea);
+        self.textarea
+            .move_cursor(ratatui_textarea::CursorMove::Bottom);
+        self.textarea.move_cursor(ratatui_textarea::CursorMove::End);
+    }
+
+    fn record_input(&mut self, prompt: &str) {
+        let prompt = prompt.trim();
+        if !prompt.is_empty() && self.input_history.last().is_none_or(|last| last != prompt) {
+            self.input_history.push(prompt.to_owned());
+        }
+    }
+
+    fn show_event(&mut self, event: EventFrame) {
+        match event.kind.as_str() {
+            "user_message" => {
+                let text = event.payload["content"].as_str().unwrap_or_default();
+                if self.pending_user.as_deref() == Some(text) {
+                    self.pending_user = None;
+                } else if !text.is_empty() {
+                    self.message("you", text, Color::Cyan);
+                }
+                self.record_input(text);
+            }
+            "turn_finished" => {
+                let text = event.payload["text"].as_str().unwrap_or_default();
+                if !text.is_empty() {
+                    self.assistant(text.to_owned());
+                    self.last_turn_text = Some(text.to_owned());
+                }
+            }
+            "execution_finished" => {
+                let output = history::text_of("execution_finished", &event.payload);
+                let id = event.payload["execution_id"].as_str().unwrap_or("tool");
+                self.transcript.push(TranscriptEntry::Tool {
+                    id: id.to_owned(),
+                    output,
+                    failed: event.payload.get("error").is_some(),
+                });
+            }
+            "turn_cancelled" => self.system("turn cancelled"),
+            "project_check" => {
+                let code = event.payload["exit_code"].as_i64().unwrap_or(-1);
+                let log = event.payload["log"].as_str().unwrap_or_default();
+                self.system(format!("project check exited {code} · {log}"));
+            }
+            "context_compact" => self.system("context compacted"),
+            "workspace_snapshot_unavailable" => {
+                let error = event.payload["error"].as_str().unwrap_or_default();
+                self.system(format!("workspace snapshot unavailable · {error}"));
+            }
+            _ => {}
+        }
+    }
+
+    fn message(&mut self, label: &str, text: &str, color: Color) {
+        self.transcript.push(TranscriptEntry::Message {
+            label: label.to_owned(),
+            text: text.to_owned(),
+            color,
+        });
+    }
+
+    fn assistant(&mut self, text: String) {
+        self.transcript.push(TranscriptEntry::Assistant(text));
+    }
+
+    fn message_lines(label: &str, text: &str, color: Color) -> Vec<Line<'static>> {
+        let style = Style::default().fg(color).add_modifier(Modifier::BOLD);
+        let mut output = Vec::new();
+        let mut lines = text.lines();
+        let first = lines.next().unwrap_or_default();
+        output.push(Line::from(vec![
+            Span::styled(format!("{label} │ "), style),
+            Span::raw(first.to_owned()),
+        ]));
+        for line in lines {
+            output.push(Line::from(vec![
+                Span::styled(" ".repeat(label.chars().count().saturating_add(3)), style),
+                Span::raw(line.to_owned()),
+            ]));
+        }
+        output.push(Line::default());
+        output
+    }
+
+    fn system(&mut self, text: impl AsRef<str>) {
+        self.message("system", text.as_ref(), Color::DarkGray);
+    }
+
+    fn scroll_transcript(&mut self, amount: usize, up: bool) {
+        if up {
+            self.scroll_back = self.scroll_back.saturating_add(amount);
+        } else {
+            self.scroll_back = self.scroll_back.saturating_sub(amount);
+        }
+    }
+
+    fn draw(&mut self, frame: &mut Frame) {
+        let input_height = (self.textarea.lines().len() as u16 + 2).clamp(3, 10);
+        let queue_height = if self.queue.is_empty() {
+            0
+        } else {
+            (self.queue.len() as u16 + 2).clamp(3, 6)
+        };
+        let mut constraints = vec![Constraint::Min(5)];
+        if queue_height > 0 {
+            constraints.push(Constraint::Length(queue_height));
+        }
+        constraints.push(Constraint::Length(1));
+        constraints.push(Constraint::Length(input_height));
+        let areas = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints(constraints)
+            .split(frame.area());
+
+        self.draw_transcript(frame, areas[0]);
+        let mut index = 1;
+        if queue_height > 0 {
+            let queued = self
+                .queue
+                .iter()
+                .enumerate()
+                .map(|(index, prompt)| {
+                    let first = prompt.lines().next().unwrap_or_default();
+                    format!("{}. {}", index + 1, first)
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            frame.render_widget(
+                Paragraph::new(queued).block(Block::bordered().title("Queued")),
+                areas[index],
+            );
+            index += 1;
+        }
+        let turn = self.active_turn.as_deref().unwrap_or("idle");
+        let session = self.session.as_deref().unwrap_or("new");
+        let status = format!(
+            "{} │ session {} │ {} │ Ctrl+O tools · Ctrl+P sessions · Ctrl+Q quit",
+            self.status, session, turn
+        );
+        frame.render_widget(
+            Paragraph::new(status).style(Style::default().fg(if self.error_pending {
+                Color::Red
+            } else {
+                Color::DarkGray
+            })),
+            areas[index],
+        );
+        index += 1;
+        frame.render_widget(&self.textarea, areas[index]);
+        self.draw_session_picker(frame, areas[0]);
+        self.draw_confirmation(frame, areas[0]);
+    }
+
+    fn draw_transcript(&mut self, frame: &mut Frame, area: Rect) {
+        let content_width = area.width.saturating_sub(2).max(1);
+        let mut lines = self.transcript_lines(content_width);
+        if !self.live.is_empty() {
+            lines.extend(Self::assistant_lines(&self.live, content_width));
+        }
+        let block = Block::bordered().title(format!(
+            "Praxis · {}",
+            self.config
+                .workspace
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+        ));
+        let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+        let total = paragraph.line_count(area.width.saturating_sub(2).max(1));
+        let paragraph = paragraph.block(block);
+        let visible = area.height.saturating_sub(2).max(1) as usize;
+        let max_scroll = total.saturating_sub(visible);
+        self.scroll_back = self.scroll_back.min(max_scroll);
+        let offset = max_scroll.saturating_sub(self.scroll_back);
+        frame.render_widget(
+            paragraph.scroll((u16::try_from(offset).unwrap_or(u16::MAX), 0)),
+            area,
+        );
+    }
+
+    fn transcript_lines(&self, width: u16) -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
+        for entry in &self.transcript {
+            match entry {
+                TranscriptEntry::Message { label, text, color } => {
+                    lines.extend(Self::message_lines(label, text, *color));
+                }
+                TranscriptEntry::Assistant(text) => {
+                    lines.extend(Self::assistant_lines(text, width));
+                }
+                TranscriptEntry::Tool { id, output, failed } => {
+                    lines.extend(Self::tool_lines(id, output, *failed, self.tools_expanded));
+                }
+            }
+        }
+        lines
+    }
+
+    fn assistant_lines(text: &str, width: u16) -> Vec<Line<'static>> {
+        let label_style = Style::default()
+            .fg(Color::Green)
+            .add_modifier(Modifier::BOLD);
+        let rendered = markdown_lines(text, width.saturating_sub(12).max(1));
+        let mut output = Vec::new();
+        let mut rendered = rendered.into_iter();
+        if let Some(first) = rendered.next() {
+            let mut line = vec![Span::styled("assistant │ ", label_style)];
+            line.extend(first.spans);
+            output.push(Line::from(line));
+        } else {
+            output.push(Line::from(Span::styled("assistant │ ", label_style)));
+        }
+        for line in rendered {
+            let mut row = vec![Span::raw("            ")];
+            row.extend(line.spans);
+            output.push(Line::from(row));
+        }
+        output.push(Line::default());
+        output
+    }
+
+    fn tool_lines(id: &str, output_text: &str, failed: bool, expanded: bool) -> Vec<Line<'static>> {
+        let color = if failed { Color::Red } else { Color::Yellow };
+        let marker = if expanded { "▾" } else { "▸" };
+        let output_lines = output_text.lines().collect::<Vec<_>>();
+        let line_count = output_lines.len().max(1);
+        let style = Style::default().fg(color).add_modifier(Modifier::BOLD);
+        let mut lines = vec![Line::from(vec![
+            Span::styled(format!("tool │ {marker} {id}"), style),
+            Span::raw(format!(" · {line_count} lines")),
+        ])];
+        if expanded {
+            if output_lines.is_empty() {
+                lines.push(Line::from("       (no output)"));
+            } else {
+                lines.extend(
+                    output_lines
+                        .into_iter()
+                        .map(|line| Line::from(format!("       {line}"))),
+                );
+            }
+        } else {
+            let preview = output_lines
+                .iter()
+                .find(|line| !line.trim().is_empty())
+                .map_or("(no output)", |line| line.trim());
+            lines.push(Line::from(format!("       {}", preview)));
+        }
+        lines.push(Line::default());
+        lines
+    }
+
+    fn draw_session_picker(&self, frame: &mut Frame, area: Rect) {
+        let Some(selected) = self.session_picker else {
+            return;
+        };
+        frame.render_widget(Clear, area);
+        let visible = area.height.saturating_sub(2).max(1) as usize;
+        let scroll = selected.saturating_sub(visible.saturating_sub(1));
+        let lines = self
+            .sessions
+            .iter()
+            .enumerate()
+            .map(|(index, id)| {
+                let style = if index == selected {
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                Line::styled(
+                    format!("{} {id}", if index == selected { ">" } else { " " }),
+                    style,
+                )
+            })
+            .collect::<Vec<_>>();
+        frame.render_widget(
+            Paragraph::new(lines)
+                .block(
+                    Block::bordered()
+                        .title("Sessions · current workspace")
+                        .title_bottom("Enter switch · Esc close"),
+                )
+                .scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0)),
+            area,
+        );
+    }
+
+    fn draw_confirmation(&mut self, frame: &mut Frame, area: Rect) {
+        let Some(confirmation) = &mut self.pending_confirmation else {
+            return;
+        };
+        frame.render_widget(Clear, area);
+        let paragraph = Paragraph::new(confirmation.diff.as_str())
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::bordered()
+                    .title(format!("Confirm write · {}", confirmation.path))
+                    .title_bottom("y accept · n/Esc reject · PgUp/PgDn scroll"),
+            );
+        let total = paragraph.line_count(area.width.saturating_sub(2).max(1));
+        let visible = area.height.saturating_sub(2).max(1) as usize;
+        confirmation.scroll = confirmation.scroll.min(total.saturating_sub(visible));
+        frame.render_widget(
+            paragraph.scroll((u16::try_from(confirmation.scroll).unwrap_or(u16::MAX), 0)),
+            area,
+        );
+    }
+}
+
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = execute!(io::stdout(), DisableBracketedPaste);
+        let _ = ratatui::try_restore();
+    }
+}
+
+/// Run the interactive terminal front end.
+pub fn run(config: Config, session: Option<String>) -> Result<()> {
+    let mut app = App::new(config, session);
+    let mut terminal = ratatui::try_init()?;
+    let _guard = TerminalGuard;
+    execute!(io::stdout(), EnableBracketedPaste)?;
+    let outcome = app.run_loop(&mut terminal);
+    let resume = app
+        .session
+        .as_ref()
+        .filter(|_| app.running)
+        .map(|id| format!("turn continues in background · praxis --session {id} tui"));
+    drop(_guard);
+    if let Some(resume) = resume {
+        eprintln!("{resume}");
+    }
+    outcome
+}
+
+fn text_area() -> TextArea<'static> {
+    let mut textarea = TextArea::default();
+    configure_textarea(&mut textarea);
+    textarea
+}
+
+fn configure_textarea(textarea: &mut TextArea<'static>) {
+    textarea.set_block(
+        Block::bordered()
+            .title("Prompt")
+            .title_bottom("Enter send · Alt/Shift+Enter newline · ↑ history · PgUp scroll"),
+    );
+    textarea.set_placeholder_text("Ask Praxis to inspect, change, or explain the workspace");
+    textarea.set_placeholder_style(Style::default().fg(Color::DarkGray));
+    textarea.set_wrap_mode(WrapMode::WordOrGlyph);
+    textarea.set_cursor_line_style(Style::default());
+}
+
+fn markdown_lines(text: &str, width: u16) -> Vec<Line<'static>> {
+    let options = tui_markdown::Options::default().table_width(width.max(1));
+    tui_markdown::from_str_with_options(text, &options)
+        .lines
+        .into_iter()
+        .map(|line| {
+            Line::from(
+                line.spans
+                    .into_iter()
+                    .map(|span| Span::styled(span.content.into_owned(), span.style))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect()
+}
+
+fn ensure_daemon(config: &WorkerConfig) -> Result<()> {
+    if client::connect(&config.state_dir)?.is_some() {
+        return Ok(());
+    }
+    let executable = std::env::current_exe()?;
+    let mut command = Command::new(executable);
+    command
+        .arg("--workspace")
+        .arg(&config.workspace)
+        .arg("--state-dir")
+        .arg(&config.state_dir);
+    if config.config_explicit {
+        command.arg("--config").arg(&config.config_path);
+    }
+    // Keep a turn alive when the terminal that started the daemon goes away.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    let mut child = command
+        .arg("daemon")
+        .arg("start")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    for _ in 0..100 {
+        if client::connect(&config.state_dir)?.is_some() {
+            return Ok(());
+        }
+        if let Some(status) = child.try_wait()? {
+            return Err(format!("daemon exited before accepting connections ({status})").into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Err("daemon did not accept connections".into())
+}
+
+fn run_worker(
+    config: WorkerConfig,
+    session: Option<String>,
+    prompt: String,
+    tx: Sender<WorkerMessage>,
+) -> Result<()> {
+    ensure_daemon(&config)?;
+    let mut connection =
+        client::connect(&config.state_dir)?.ok_or("daemon did not accept connections")?;
+    let mut request = json!({
+        "op": "run",
+        "workspace": config.workspace.display().to_string(),
+        "model": config.model,
+        "base_url": config.base_url,
+        "session": session,
+        "prompt": prompt,
+    });
+    if config.config_explicit {
+        request["config"] = json!(config.config_path.display().to_string());
+    }
+    connection.send(&request)?;
+    let mut seen = HashSet::new();
+    while let Some(frame) = connection.next_frame()? {
+        match frame["type"].as_str() {
+            Some("accepted") => {
+                let _ = tx.send(WorkerMessage::Accepted {
+                    session: frame["session_id"].as_str().unwrap_or_default().to_owned(),
+                    turn: frame["turn_id"].as_str().map(str::to_owned),
+                    stats: frame["stats"].as_str().map(str::to_owned),
+                });
+            }
+            Some("idle") => return Ok(()),
+            _ if dispatch_frame(&mut connection, &frame, &tx, &mut seen, 0, false)?.is_idle() => {
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    Err("the daemon closed the connection before the turn ended".into())
+}
+
+fn attach_worker(
+    config: WorkerConfig,
+    session: String,
+    after: i64,
+    tx: Sender<WorkerMessage>,
+) -> Result<()> {
+    let mut connection = client::connect(&config.state_dir)?.ok_or("daemon is not running")?;
+    connection.send(&json!({"op": "attach", "session_id": session, "after": after}))?;
+    let mut seen = HashSet::new();
+    let mut busy = false;
+    while let Some(frame) = connection.next_frame()? {
+        match frame["type"].as_str() {
+            Some("subscribed") => {
+                busy = frame["busy"] == true;
+                let _ = tx.send(WorkerMessage::Attached { busy });
+            }
+            Some("caught_up") if !busy => return Ok(()),
+            Some("idle") => return Ok(()),
+            _ if dispatch_frame(&mut connection, &frame, &tx, &mut seen, after, true)?
+                .is_idle() =>
+            {
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    if busy {
+        Err("the daemon closed the attachment before the turn ended".into())
+    } else {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamState {
+    Continue,
+    Idle,
+}
+
+impl StreamState {
+    fn is_idle(self) -> bool {
+        self == Self::Idle
+    }
+}
+
+fn dispatch_frame(
+    connection: &mut client::Connection,
+    frame: &Value,
+    tx: &Sender<WorkerMessage>,
+    seen: &mut HashSet<i64>,
+    after: i64,
+    deduplicate_events: bool,
+) -> Result<StreamState> {
+    match frame["type"].as_str() {
+        Some("event") => {
+            let seq = frame["seq"].as_i64().unwrap_or_default();
+            if !deduplicate_events || (seq > after && seen.insert(seq)) {
+                forward_event(tx, frame);
+            }
+        }
+        Some("response.output_text.delta") => {
+            if let Some(delta) = frame["delta"].as_str() {
+                let _ = tx.send(WorkerMessage::Delta(delta.to_owned()));
+            }
+        }
+        Some("confirm") => {
+            let (reply, answer) = mpsc::channel();
+            let accepted = tx
+                .send(WorkerMessage::Confirmation {
+                    path: frame["path"].as_str().unwrap_or_default().to_owned(),
+                    diff: frame["diff"].as_str().unwrap_or_default().to_owned(),
+                    reply,
+                })
+                .ok()
+                .and_then(|()| answer.recv().ok())
+                .unwrap_or(false);
+            connection.send(&json!({"type": "answer", "accepted": accepted}))?;
+        }
+        Some("result") => {
+            let text = frame["text"].as_str().unwrap_or_default().to_owned();
+            let _ = tx.send(WorkerMessage::Result(text));
+        }
+        Some("failed") => {
+            let error = frame["message"]
+                .as_str()
+                .unwrap_or("the daemon reported a failed turn")
+                .to_owned();
+            let _ = tx.send(WorkerMessage::Failed(error));
+        }
+        Some("error") => {
+            return Err(frame["message"]
+                .as_str()
+                .unwrap_or("the daemon refused the request")
+                .to_owned()
+                .into());
+        }
+        Some("idle") => return Ok(StreamState::Idle),
+        _ => {}
+    }
+    Ok(StreamState::Continue)
+}
+
+fn forward_event(tx: &Sender<WorkerMessage>, frame: &Value) {
+    let seq = frame["seq"].as_i64().unwrap_or_default();
+    let turn = frame["turn_id"].as_str().unwrap_or_default().to_owned();
+    let kind = frame["kind"].as_str().unwrap_or_default().to_owned();
+    if seq > 0 && !kind.is_empty() {
+        let _ = tx.send(WorkerMessage::Event(EventFrame {
+            turn,
+            kind,
+            payload: frame["payload"].clone(),
+        }));
+    }
+}

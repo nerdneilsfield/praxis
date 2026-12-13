@@ -18,6 +18,7 @@ const USAGE: &str = "Usage: praxis [OPTIONS] config show [--sources]
        praxis [OPTIONS] --session ID context
        praxis [OPTIONS] --session ID compact
        praxis [OPTIONS] --session ID undo
+       praxis [OPTIONS] tui
        praxis [OPTIONS] attach SESSION_ID [--after N]
        praxis [OPTIONS] cancel SESSION_ID TURN_ID
        praxis [OPTIONS] daemon start
@@ -111,7 +112,10 @@ fn cli() -> Result<()> {
             "--base-url" => opts.base_url = Some(value()?),
             "--model" => opts.model = Some(value()?),
             "--session" => session = Some(value()?),
-            "-h" | "--help" => break,
+            "-h" | "--help" => {
+                println!("praxis {}\n\n{USAGE}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
             "run" | "context" | "compact" => {
                 let prompt = match arg.as_str() {
                     "run" => args.next().ok_or("expected run <PROMPT>")?,
@@ -233,6 +237,12 @@ fn cli() -> Result<()> {
                 let config = Config::load(opts)?;
                 return daemon::serve(&config.state_dir);
             }
+            "tui" => {
+                if args.next().is_some() {
+                    return Err("tui takes no arguments".into());
+                }
+                return praxis::tui::run(Config::load(opts)?, session);
+            }
             "sessions" => {
                 if args.next().is_some() {
                     return Err("sessions takes no arguments".into());
@@ -257,6 +267,9 @@ fn cli() -> Result<()> {
             }
             _ => return Err(format!("unknown argument '{arg}'").into()),
         }
+    }
+    if io::stdin().is_terminal() && io::stdout().is_terminal() {
+        return praxis::tui::run(Config::load(opts)?, session);
     }
     println!("praxis {}\n\n{USAGE}", env!("CARGO_PKG_VERSION"));
     Ok(())

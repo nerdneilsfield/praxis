@@ -12,6 +12,7 @@ mod process;
 mod provider;
 mod refine;
 mod runtime;
+pub mod tui;
 mod undo;
 
 pub use agent::{Command, Session, run_configured, run_turn};
