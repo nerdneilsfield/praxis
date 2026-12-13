@@ -112,6 +112,31 @@ fn git(workspace: &Path, args: &[&str]) -> Result<()> {
 }
 
 #[test]
+fn undo_works_in_a_non_git_workspace() -> Result<()> {
+    let root = root("undo-non-git")?;
+    let workspace = root.join("work");
+    fs::create_dir_all(&workspace)?;
+    fs::write(workspace.join("tracked.txt"), "base\n")?;
+    let config = config(&workspace, &root)?;
+    let mut model = Fixture {
+        replies: VecDeque::from([
+            call(
+                "await praxis.fs.write('tracked.txt','agent\\n',{expected:'base\\n'});\
+                 return 'done';",
+            ),
+            reply("done"),
+        ]),
+    };
+    let mut session = Session::create(&config)?;
+    session.turn(&mut model, "change a file")?;
+
+    let result = session.undo(&mut Script::new(&[true]))?;
+    assert!(result.contains("undid t1"), "{result}");
+    assert_eq!(fs::read_to_string(workspace.join("tracked.txt"))?, "base\n");
+    Ok(())
+}
+
+#[test]
 fn undo_restores_dirty_added_deleted_and_permissions_without_ignored_files() -> Result<()> {
     let root = root("undo-restore")?;
     let workspace = root.join("work");
@@ -266,6 +291,74 @@ fn undo_restores_dirty_added_deleted_and_permissions_without_ignored_files() -> 
 }
 
 #[test]
+fn ignored_directories_are_collapsed_and_prefix_protected() -> Result<()> {
+    let root = root("undo-ignored-directory")?;
+    let workspace = root.join("work");
+    let target = workspace.join("target");
+    fs::create_dir_all(&target)?;
+    git(&workspace, &["init", "-q"])?;
+    fs::write(workspace.join(".gitignore"), "target/\n")?;
+    fs::write(workspace.join("tracked.txt"), "base\n")?;
+    for index in 0..=4096 {
+        fs::write(target.join(format!("ignored-{index}.txt")), "")?;
+    }
+    let config = config(&workspace, &root)?;
+    let mut model = Fixture {
+        replies: VecDeque::from([
+            call(
+                "await praxis.fs.write('tracked.txt','first\\n',{expected:'base\\n'});\
+                 return 'first';",
+            ),
+            reply("first"),
+            call(
+                "await praxis.fs.write('.gitignore','',{expected:'target/\\n'});\
+                 await praxis.fs.write('tracked.txt','second\\n',{expected:'base\\n'});\
+                 return 'second';",
+            ),
+            reply("second"),
+        ]),
+    };
+    let mut session = Session::create(&config)?;
+    let id = session.id().to_owned();
+    session.turn(&mut model, "ignore a large directory")?;
+
+    let db = Connection::open(root.join("state/history.db"))?;
+    let snapshots: i64 = db.query_row(
+        "SELECT COUNT(*) FROM workspace_turns WHERE session_id=?1",
+        [&id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(snapshots, 1);
+    let target_files: i64 = db.query_row(
+        "SELECT COUNT(*) FROM workspace_files WHERE session_id=?1 AND path LIKE 'target/%'",
+        [&id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(target_files, 0);
+    session.undo(&mut Script::new(&[true]))?;
+    assert_eq!(fs::read_to_string(workspace.join("tracked.txt"))?, "base\n");
+
+    for index in 0..4096 {
+        fs::remove_file(target.join(format!("ignored-{index}.txt")))?;
+    }
+    session.turn(&mut model, "make the directory visible")?;
+    let target_files: i64 = db.query_row(
+        "SELECT COUNT(*) FROM workspace_files WHERE session_id=?1 AND path LIKE 'target/%'",
+        [&id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(target_files, 0);
+    session.undo(&mut Script::new(&[true]))?;
+    assert_eq!(fs::read_to_string(workspace.join("tracked.txt"))?, "base\n");
+    assert_eq!(
+        fs::read_to_string(workspace.join(".gitignore"))?,
+        "target/\n"
+    );
+    assert!(target.join("ignored-4096.txt").exists());
+    Ok(())
+}
+
+#[test]
 fn undo_preflights_conflicts_and_rechecks_after_confirmation() -> Result<()> {
     let root = root("undo-conflict")?;
     let workspace = root.join("work");
@@ -332,7 +425,15 @@ fn snapshot_limits_do_not_fail_the_ordinary_turn() -> Result<()> {
     }
     let config = config(&workspace, &root)?;
     let mut model = Fixture {
-        replies: VecDeque::from([call("return 'ok';"), reply("ok")]),
+        replies: VecDeque::from([
+            call("return 'ok';"),
+            reply("ok"),
+            call(
+                "await praxis.fs.write('tracked.txt','agent\\n',{expected:'base\\n'});\
+                 return 'retried';",
+            ),
+            reply("retried"),
+        ]),
     };
     let mut session = Session::create(&config)?;
     let id = session.id().to_owned();
@@ -348,6 +449,64 @@ fn snapshot_limits_do_not_fail_the_ordinary_turn() -> Result<()> {
         unavailable.contains("more than 4096 files"),
         "{unavailable}"
     );
+
+    for index in 0..=4096 {
+        fs::remove_file(workspace.join(format!("file-{index}")))?;
+    }
+    fs::write(workspace.join("tracked.txt"), "base\n")?;
+    assert_eq!(session.turn(&mut model, "retry after finish")?, "retried");
+    let snapshots: i64 = db.query_row(
+        "SELECT COUNT(*) FROM workspace_turns WHERE session_id=?1",
+        [&id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(snapshots, 1);
+    session.undo(&mut Script::new(&[true]))?;
+    assert_eq!(fs::read_to_string(workspace.join("tracked.txt"))?, "base\n");
+    Ok(())
+}
+
+#[test]
+fn an_aborted_turn_reenables_snapshots_for_the_next_turn() -> Result<()> {
+    let root = root("undo-abort")?;
+    let workspace = root.join("work");
+    fs::create_dir_all(&workspace)?;
+    for index in 0..=4096 {
+        fs::write(workspace.join(format!("file-{index}")), "")?;
+    }
+    let config = config(&workspace, &root)?;
+    let mut model = Fixture {
+        replies: VecDeque::from([call("return 'partial';")]),
+    };
+    let mut session = Session::create(&config)?;
+    let id = session.id().to_owned();
+    assert!(
+        session
+            .turn(&mut model, "abort after scan failure")
+            .is_err()
+    );
+
+    for index in 0..=4096 {
+        fs::remove_file(workspace.join(format!("file-{index}")))?;
+    }
+    fs::write(workspace.join("tracked.txt"), "base\n")?;
+    model.replies.extend([
+        call(
+            "await praxis.fs.write('tracked.txt','agent\\n',{expected:'base\\n'});\
+             return 'retried';",
+        ),
+        reply("retried"),
+    ]);
+    assert_eq!(session.turn(&mut model, "retry after abort")?, "retried");
+    let db = Connection::open(root.join("state/history.db"))?;
+    let snapshots: i64 = db.query_row(
+        "SELECT COUNT(*) FROM workspace_turns WHERE session_id=?1",
+        [&id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(snapshots, 1);
+    session.undo(&mut Script::new(&[true]))?;
+    assert_eq!(fs::read_to_string(workspace.join("tracked.txt"))?, "base\n");
     Ok(())
 }
 

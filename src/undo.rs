@@ -86,20 +86,17 @@ impl Workspace {
     }
 
     pub(crate) fn finish(&mut self, history: &mut History) -> Result<()> {
-        let Some(before) = self.baseline.take() else {
-            return Ok(());
+        let result = match self.baseline.take() {
+            Some(before) => self.complete(history, before),
+            None => Ok(()),
         };
-        match self.complete(history, before) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                self.disabled = true;
-                Err(error)
-            }
-        }
+        self.disabled = false;
+        result
     }
 
     pub(crate) fn abort(&mut self, _history: &mut History) -> Result<()> {
         self.baseline = None;
+        self.disabled = false;
         Ok(())
     }
 
@@ -757,6 +754,7 @@ fn repository_paths(root: &Path) -> Result<Option<RepositoryPaths>> {
             "--others",
             "--ignored",
             "--exclude-standard",
+            "--directory",
             "-z",
             "--",
             ".",
@@ -837,6 +835,11 @@ fn ignored_paths<'a>(
     if output.status.code() == Some(1) {
         return Ok(BTreeSet::new());
     }
+    if output.status.code() == Some(128)
+        && String::from_utf8_lossy(&output.stderr).contains("not a git repository")
+    {
+        return Ok(BTreeSet::new());
+    }
     if !output.status.success() || output.truncated {
         return Err(format!(
             "cannot check ignored paths: {}",
@@ -869,6 +872,7 @@ fn git(root: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Option<GitOut
         .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
         .stdin(if input.is_some() {
             Stdio::piped()
         } else {
