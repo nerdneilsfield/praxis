@@ -4,7 +4,7 @@
 
 use crate::{
     Result, UndoApprover,
-    agent::{Command, Session, command_report},
+    agent::{Command, Selection, Session, command_report},
     cancel::Cancellation,
     config::{Config, Options},
     history::{self, Event},
@@ -168,10 +168,7 @@ fn run(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Re
     };
     let command = Command::parse(prompt);
     let id = request["session"].as_str();
-    if command.requires_session()
-        && id.is_none()
-        && !matches!(&command, Command::Model(Some(_)) | Command::Effort(Some(_)))
-    {
+    if command.requires_session() && id.is_none() {
         return link.error(&format!("{prompt} requires --session ID"));
     }
     let text = |key: &str| request[key].as_str().map(str::to_owned);
@@ -200,6 +197,10 @@ fn run(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Re
         link.send(&json!({"type": "result", "text": report}))?;
         return link.send(&json!({"type": "idle"}));
     }
+    let selection = match command.selection(&config) {
+        Ok(selection) => selection,
+        Err(error) => return link.error(&error.to_string()),
+    };
     let mut session = match id {
         Some(id) => match Session::resume(&config, id) {
             Ok(session) => session,
@@ -264,7 +265,7 @@ fn run(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Re
     // before it could read the acceptance.
     let observer = Arc::clone(&entry);
     thread::spawn(move || {
-        let outcome = execute(&mut session, &config, command, tx, observer);
+        let outcome = execute(&mut session, &config, command, selection, tx, observer);
         close(&entry, turn.as_ref(), outcome, session);
     });
     accepted?;
@@ -422,16 +423,19 @@ fn execute(
     session: &mut Session,
     config: &Config,
     command: Command,
+    selection: Option<Selection>,
     confirm: Sender<Frame>,
     observer: Shared,
 ) -> Result<String> {
+    if let Some(selection) = selection {
+        return session.select(selection);
+    }
     if let Some(report) = command_report(&command, config, Some(session)) {
         return Ok(report);
     }
     match command {
         Command::Models | Command::Model(None) | Command::Effort(None) => unreachable!(),
-        Command::Model(Some(name)) => session.select_model(config, &name),
-        Command::Effort(Some(effort)) => session.select_effort(&effort),
+        Command::Model(Some(_)) | Command::Effort(Some(_)) => unreachable!(),
         Command::Usage => session.usage_report(),
         Command::Reload => session.reload(config),
         Command::Context => session.context_report(),

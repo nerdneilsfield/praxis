@@ -3,7 +3,7 @@ use crate::{
     cancel::Cancellation,
     check, checkpoint,
     checkpoint::PromptItem,
-    config::{Config, REASONING_EFFORTS, SessionConfig, reasoning_effort},
+    config::{Config, ModelSpec, REASONING_EFFORTS, SessionConfig, reasoning_effort},
     context, context_budget,
     context_budget::ContextStats,
     history::{History, Sink, UNKNOWN, output_text, unfinished_executions},
@@ -71,6 +71,11 @@ struct Execute {
     code: String,
 }
 
+pub enum Selection {
+    Model { name: String, spec: ModelSpec },
+    Effort(&'static str),
+}
+
 /// Input accepted by the run entry point.
 pub enum Command {
     Message(String),
@@ -118,14 +123,32 @@ impl Command {
     pub fn requires_session(&self) -> bool {
         matches!(
             self,
-            Self::Model(Some(_))
-                | Self::Effort(Some(_))
-                | Self::Usage
-                | Self::Reload
-                | Self::Context
-                | Self::Compact
-                | Self::Refine { .. }
+            Self::Usage | Self::Reload | Self::Context | Self::Compact | Self::Refine { .. }
         )
+    }
+
+    pub fn selection(&self, config: &Config) -> Result<Option<Selection>> {
+        match self {
+            Self::Model(Some(name)) => {
+                let spec = config
+                    .model_spec(name)
+                    .ok_or_else(|| format!("unknown model {name:?}; use /models to list models"))?;
+                Ok(Some(Selection::Model {
+                    name: name.clone(),
+                    spec,
+                }))
+            }
+            Self::Effort(Some(effort)) => {
+                let effort = reasoning_effort(effort).ok_or_else(|| {
+                    format!(
+                        "unknown effort {effort:?}; expected one of {}",
+                        REASONING_EFFORTS.join(", ")
+                    )
+                })?;
+                Ok(Some(Selection::Effort(effort)))
+            }
+            _ => Ok(None),
+        }
     }
 }
 
@@ -134,17 +157,17 @@ pub fn command_report(
     config: &Config,
     session: Option<&Session>,
 ) -> Option<String> {
-    let model = session
-        .and_then(|session| session.fixed().model.name.as_deref())
-        .or(config.model.as_deref());
+    let (model, effort) = match session {
+        Some(session) => (
+            session.fixed().model.name.as_deref(),
+            session.fixed().model.effort.as_deref(),
+        ),
+        None => (config.model.as_deref(), config.effort.as_deref()),
+    };
     match command {
         Command::Models => Some(config.models_report(model)),
         Command::Model(None) => Some(format!("model {}", model.unwrap_or("not configured"))),
-        Command::Effort(None) => Some(Config::effort_report(
-            session
-                .and_then(|session| session.fixed().model.effort.as_deref())
-                .or(config.effort.as_deref()),
-        )),
+        Command::Effort(None) => Some(Config::effort_report(effort)),
         _ => None,
     }
 }
@@ -209,30 +232,24 @@ impl Session {
         &self.fixed
     }
 
-    pub fn select_model(&mut self, config: &Config, name: &str) -> Result<String> {
-        let model = config
-            .model_spec(name)
-            .ok_or_else(|| format!("unknown model {name:?}; use /models to list models"))?;
-        self.fixed.model.name = Some(name.to_owned());
-        self.fixed.model.base_url = model.base_url;
-        self.fixed.model.api_key_env = model.api_key_env;
-        self.fixed.model.context_window = model.context_window;
-        self.fixed.model.reserve_output_tokens = model.reserve_output_tokens;
-        self.fixed.model.pricing = model.pricing;
-        self.history.update_config(&self.fixed)?;
-        Ok(format!("model {name}"))
-    }
-
-    pub fn select_effort(&mut self, effort: &str) -> Result<String> {
-        let effort = reasoning_effort(effort).ok_or_else(|| {
-            format!(
-                "unknown effort {effort:?}; expected one of {}",
-                REASONING_EFFORTS.join(", ")
-            )
-        })?;
-        self.fixed.model.effort = Some(effort.to_owned());
-        self.history.update_config(&self.fixed)?;
-        Ok(format!("effort {effort}"))
+    pub fn select(&mut self, selection: Selection) -> Result<String> {
+        match selection {
+            Selection::Model { name, spec } => {
+                self.fixed.model.name = Some(name.clone());
+                self.fixed.model.base_url = spec.base_url;
+                self.fixed.model.api_key_env = spec.api_key_env;
+                self.fixed.model.context_window = spec.context_window;
+                self.fixed.model.reserve_output_tokens = spec.reserve_output_tokens;
+                self.fixed.model.pricing = spec.pricing;
+                self.history.update_config(&self.fixed)?;
+                Ok(format!("model {name}"))
+            }
+            Selection::Effort(effort) => {
+                self.fixed.model.effort = Some(effort.to_owned());
+                self.history.update_config(&self.fixed)?;
+                Ok(format!("effort {effort}"))
+            }
+        }
     }
 
     pub fn usage_report(&self) -> Result<String> {

@@ -21,8 +21,8 @@ const USAGE: &str = "Usage: praxis [OPTIONS] config show [--sources]
        praxis [OPTIONS] /models
        praxis [OPTIONS] --session ID /usage
        praxis [OPTIONS] --session ID usage
-       praxis [OPTIONS] --session ID /model [NAME]
-       praxis [OPTIONS] --session ID /effort [LEVEL]
+       praxis [OPTIONS] /model [NAME]
+       praxis [OPTIONS] /effort [LEVEL]
        praxis [OPTIONS] tui
        praxis [OPTIONS] attach SESSION_ID [--after N]
        praxis [OPTIONS] cancel SESSION_ID TURN_ID
@@ -158,6 +158,7 @@ fn cli() -> Result<()> {
                 if let Some(mut conn) = client::connect(&config.state_dir)? {
                     return client::run(&mut conn, &config, session.as_deref(), &prompt);
                 }
+                let selection = command.selection(&config)?;
                 let mut open = match &session {
                     Some(id) => Session::resume(&config, id)?,
                     None => {
@@ -170,6 +171,10 @@ fn cli() -> Result<()> {
                         created
                     }
                 };
+                if let Some(selection) = selection {
+                    println!("{}", open.select(selection)?);
+                    return Ok(());
+                }
                 if let Some(report) = command_report(&command, &config, Some(&open)) {
                     println!("{report}");
                     return Ok(());
@@ -182,12 +187,7 @@ fn cli() -> Result<()> {
                     Command::Models | Command::Model(None) | Command::Effort(None) => {
                         unreachable!()
                     }
-                    Command::Model(Some(name)) => {
-                        println!("{}", open.select_model(&config, &name)?)
-                    }
-                    Command::Effort(Some(effort)) => {
-                        println!("{}", open.select_effort(&effort)?)
-                    }
+                    Command::Model(Some(_)) | Command::Effort(Some(_)) => unreachable!(),
                     Command::Usage => println!("{}", open.usage_report()?),
                     Command::Reload => println!("{}", open.reload(&config)?),
                     Command::Context => println!("{}", open.context_report()?),
