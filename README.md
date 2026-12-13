@@ -19,12 +19,13 @@ praxis --help
 
 ```bash
 archive="$(ls -t praxis-*.tar.gz | head -n1)"
-tar -xzf "$archive"
+bundle="$(mktemp -d)"
+tar -xzf "$archive" --strip-components=1 -C "$bundle"
 mkdir -p "$HOME/.local/bin"
-install -m 755 "${archive%.tar.gz}/praxis" "$HOME/.local/bin/praxis"
+install -m 755 "$bundle/praxis" "$HOME/.local/bin/praxis"
 ```
 
-归档按构建平台生成，例如 `linux-x86_64`、`linux-aarch64` 或 `macos-aarch64`。Linux 二进制依赖构建机的 glibc 和 SQLite 动态库，运行时还需要 `bun` 在 `PATH` 中，或通过配置的 `execution.bun` 指定绝对路径。
+归档按构建平台生成，例如 `linux-x86_64`、`linux-aarch64` 或 `macos-aarch64`。Linux 二进制依赖构建机的 glibc 和 SQLite 动态库。运行时还需要 `ripgrep`、`bun` 在 `PATH` 中，或通过配置的 `execution.bun` 指定 Bun 的绝对路径。
 
 ## 配置
 
@@ -197,7 +198,7 @@ export PATH="$HOME/.bun/bin:$PATH"
 mkdir -p "$HOME/.local/bin"
 ```
 
-只运行发布二进制时至少需要 `libsqlite3-0`、`git`、`bash` 和 Bun。不同发行版需要提供 C 编译器和基础开发工具。发布归档不捆绑 Rust、Bun、Git、Bash 或 SQLite。
+只运行发布二进制时至少需要 `libsqlite3-0`、`git`、`bash`、`ripgrep` 和 Bun。不同发行版需要提供 C 编译器和基础开发工具。发布归档不捆绑 Rust、Bun、Git、Bash、ripgrep 或 SQLite。
 
 ## 检查与打包
 
