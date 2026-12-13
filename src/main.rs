@@ -241,6 +241,7 @@ fn cli() -> Result<()> {
                 if args.next().is_some() {
                     return Err("tui takes no arguments".into());
                 }
+                prepare_trust(&opts)?;
                 return praxis::tui::run(Config::load(opts)?, session);
             }
             "sessions" => {
@@ -269,6 +270,7 @@ fn cli() -> Result<()> {
         }
     }
     if io::stdin().is_terminal() && io::stdout().is_terminal() {
+        prepare_trust(&opts)?;
         return praxis::tui::run(Config::load(opts)?, session);
     }
     println!("praxis {}\n\n{USAGE}", env!("CARGO_PKG_VERSION"));

@@ -1514,6 +1514,7 @@ fn a2_http_cancel_and_online_delta_allow_the_session_to_continue() -> Result<()>
     let subscribed = attached.read()?;
     assert_eq!(subscribed["type"], "subscribed");
     assert_eq!(subscribed["busy"], true);
+    assert_eq!(subscribed["turn_id"], second_turn);
     assert_eq!(attached.read()?["type"], "caught_up");
     gateway.delta("live")?;
     assert!(matches!(

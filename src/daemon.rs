@@ -352,13 +352,13 @@ fn attach(mut link: Link, request: Value, registry: Registry, state: PathBuf) ->
     }
     let entry = entry(&registry, id);
     let (tx, rx) = mpsc::channel();
-    let (subscription, busy) = {
+    let (subscription, active) = {
         let mut guard = entry.lock().unwrap();
         let subscription = Subscription::push(&entry, &mut guard, tx);
-        let busy = guard.active.is_some();
-        (subscription, busy)
+        let active = guard.active.as_ref().map(|turn| turn.id.clone());
+        (subscription, active)
     };
-    let outcome = attach_body(link, rx, &state, id, after, busy);
+    let outcome = attach_body(link, rx, &state, id, after, active);
     drop(subscription);
     outcome
 }
@@ -369,9 +369,15 @@ fn attach_body(
     state: &Path,
     id: &str,
     after: i64,
-    busy: bool,
+    active: Option<String>,
 ) -> Result<()> {
-    link.send(&json!({"type": "subscribed", "session_id": id, "busy": busy}))?;
+    let busy = active.is_some();
+    link.send(&json!({
+        "type": "subscribed",
+        "session_id": id,
+        "busy": busy,
+        "turn_id": active.as_deref(),
+    }))?;
     for event in history::read(state, id, after)? {
         link.line(&event_line(&event))?;
     }

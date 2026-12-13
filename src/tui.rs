@@ -24,7 +24,7 @@ use ratatui_textarea::{TextArea, WrapMode};
 use serde_json::{Value, json};
 use std::{
     collections::{HashSet, VecDeque},
-    io,
+    fs, io,
     os::unix::process::CommandExt,
     path::PathBuf,
     process::{Command, Stdio},
@@ -56,22 +56,6 @@ impl From<Config> for WorkerConfig {
     }
 }
 
-struct EventFrame {
-    turn: String,
-    kind: String,
-    payload: Value,
-}
-
-impl From<Event> for EventFrame {
-    fn from(event: Event) -> Self {
-        Self {
-            turn: event.turn,
-            kind: event.kind,
-            payload: event.payload,
-        }
-    }
-}
-
 enum WorkerMessage {
     Accepted {
         session: String,
@@ -79,9 +63,9 @@ enum WorkerMessage {
         stats: Option<String>,
     },
     Attached {
-        busy: bool,
+        turn: Option<String>,
     },
-    Event(EventFrame),
+    Event(Event),
     Delta(String),
     Confirmation {
         path: String,
@@ -124,6 +108,8 @@ struct App {
     status: String,
     idle_status: String,
     queue: VecDeque<String>,
+    queue_stopped: bool,
+    in_flight_prompt: Option<String>,
     sessions: Vec<String>,
     session_picker: Option<usize>,
     input_history: Vec<String>,
@@ -140,6 +126,7 @@ struct App {
     scroll_back: usize,
     receiver: Option<Receiver<WorkerMessage>>,
     sender: Option<Sender<WorkerMessage>>,
+    dirty: bool,
     quit: bool,
 }
 
@@ -159,6 +146,8 @@ impl App {
             },
             idle_status: "ready".into(),
             queue: VecDeque::new(),
+            queue_stopped: false,
+            in_flight_prompt: None,
             sessions: Vec::new(),
             session_picker: None,
             input_history: Vec::new(),
@@ -175,6 +164,7 @@ impl App {
             scroll_back: 0,
             receiver: None,
             sender: None,
+            dirty: true,
             quit: false,
         };
         match history::History::list(&app.config.workspace, &app.config.state_dir) {
@@ -210,7 +200,7 @@ impl App {
             Ok(events) => {
                 self.last_seq = events.last().map_or(0, |event| event.seq);
                 for event in events {
-                    self.show_event(EventFrame::from(event));
+                    self.show_event(event);
                 }
             }
             Err(error) => self.system(format!("history unavailable: {error}")),
@@ -243,6 +233,8 @@ impl App {
         self.pending_confirmation = None;
         self.session = Some(id.clone());
         self.queue.clear();
+        self.queue_stopped = false;
+        self.in_flight_prompt = None;
         self.active_turn = None;
         self.running = false;
         self.error_pending = false;
@@ -262,6 +254,7 @@ impl App {
         self.sender = Some(tx.clone());
         self.receiver = Some(rx);
         self.running = true;
+        self.queue_stopped = false;
         self.idle_status = "ready · attached".into();
         self.status = "attaching to daemon".into();
         thread::spawn(move || {
@@ -274,25 +267,32 @@ impl App {
 
     fn run_loop(&mut self, terminal: &mut ratatui::DefaultTerminal) -> Result<()> {
         while !self.quit {
-            self.drain_worker();
-            terminal.draw(|frame| self.draw(frame))?;
+            if self.drain_worker() {
+                self.dirty = true;
+            }
+            if self.dirty {
+                terminal.draw(|frame| self.draw(frame))?;
+                self.dirty = false;
+            }
             if event::poll(Duration::from_millis(33))? {
-                self.handle_terminal_event(event::read()?)?;
+                self.dirty |= self.handle_terminal_event(event::read()?)?;
             }
         }
         Ok(())
     }
 
-    fn drain_worker(&mut self) {
+    fn drain_worker(&mut self) -> bool {
         let messages: Vec<_> = self
             .receiver
             .as_ref()
             .into_iter()
             .flat_map(|receiver| receiver.try_iter())
             .collect();
+        let changed = !messages.is_empty();
         for message in messages {
             self.handle_worker(message);
         }
+        changed
     }
 
     fn handle_worker(&mut self, message: WorkerMessage) {
@@ -312,12 +312,12 @@ impl App {
                     self.system(stats);
                 }
             }
-            WorkerMessage::Attached { busy } => {
-                self.running = busy;
+            WorkerMessage::Attached { turn } => {
+                self.running = turn.is_some();
+                self.active_turn = turn;
                 self.idle_status = "ready · attached".into();
-                self.status = if busy {
-                    "following an active turn · cancel becomes available with its first event"
-                        .into()
+                self.status = if self.running {
+                    "following an active turn · Esc cancels".into()
                 } else {
                     "ready · attached".into()
                 };
@@ -339,6 +339,8 @@ impl App {
                 self.status = "diff confirmation required".into();
             }
             WorkerMessage::Result(text) => {
+                self.queue_stopped = false;
+                self.in_flight_prompt = None;
                 self.live.clear();
                 let duplicate = self.last_turn_text.as_deref() == Some(text.as_str());
                 if !text.is_empty() && !duplicate {
@@ -349,9 +351,15 @@ impl App {
             WorkerMessage::Failed(error) => {
                 self.live.clear();
                 self.pending_confirmation = None;
+                self.queue_stopped = true;
+                if let Some(prompt) = self.in_flight_prompt.take() {
+                    self.queue.push_front(prompt);
+                }
                 self.error_pending = true;
                 self.status = format!("error · {error}");
-                self.system(error);
+                if error != "turn cancelled" {
+                    self.system(error);
+                }
             }
             WorkerMessage::Notice(notice) => {
                 self.status = notice.clone();
@@ -360,6 +368,8 @@ impl App {
             WorkerMessage::Idle => {
                 self.running = false;
                 self.active_turn = None;
+                self.pending_user = None;
+                self.in_flight_prompt = None;
                 self.live.clear();
                 self.pending_confirmation = None;
                 self.last_turn_text = None;
@@ -367,30 +377,45 @@ impl App {
                     self.status = self.idle_status.clone();
                 }
                 self.error_pending = false;
-                if let Some(prompt) = self.queue.pop_front() {
+                if !self.queue_stopped
+                    && let Some(prompt) = self.queue.pop_front()
+                {
                     self.start_prompt(prompt);
                 }
             }
         }
     }
 
-    fn handle_terminal_event(&mut self, event: TerminalEvent) -> Result<()> {
-        match event {
+    fn handle_terminal_event(&mut self, event: TerminalEvent) -> Result<bool> {
+        let changed = match event {
             TerminalEvent::Key(key) if key.kind != KeyEventKind::Release => {
                 self.handle_key(key);
+                true
             }
             TerminalEvent::Paste(text) => {
-                self.textarea.insert_str(text);
-                self.history_index = None;
+                if self.pending_confirmation.is_none() && self.session_picker.is_none() {
+                    self.textarea.insert_str(normalize_paste(text));
+                    self.history_index = None;
+                    true
+                } else {
+                    false
+                }
             }
             TerminalEvent::Mouse(mouse) => match mouse.kind {
-                MouseEventKind::ScrollUp => self.scroll_transcript(3, true),
-                MouseEventKind::ScrollDown => self.scroll_transcript(3, false),
-                _ => {}
+                MouseEventKind::ScrollUp => {
+                    self.scroll_transcript(3, true);
+                    true
+                }
+                MouseEventKind::ScrollDown => {
+                    self.scroll_transcript(3, false);
+                    true
+                }
+                _ => false,
             },
-            _ => {}
-        }
-        Ok(())
+            TerminalEvent::Resize(_, _) => true,
+            _ => false,
+        };
+        Ok(changed)
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
@@ -432,6 +457,10 @@ impl App {
         }
         if key.code == KeyCode::Char('p') && ctrl {
             self.open_session_picker();
+            return;
+        }
+        if key.code == KeyCode::Char('z') && ctrl {
+            self.undo_queued();
             return;
         }
         if key.code == KeyCode::Esc && self.running {
@@ -560,12 +589,14 @@ impl App {
             self.status = format!("queued · {} waiting", self.queue.len());
             return;
         }
+        self.queue_stopped = false;
         self.start_prompt(prompt);
     }
 
     fn start_prompt(&mut self, prompt: String) {
         self.message("you", &prompt, Color::Cyan);
         self.pending_user = Some(prompt.clone());
+        self.in_flight_prompt = Some(prompt.clone());
         self.running = true;
         self.error_pending = false;
         self.active_turn = None;
@@ -601,6 +632,21 @@ impl App {
                 let _ = tx.send(WorkerMessage::Notice(format!("cancel failed: {error}")));
             }
         });
+    }
+
+    fn undo_queued(&mut self) {
+        let Some(prompt) = self.queue.pop_back() else {
+            return;
+        };
+        let draft = self.textarea.lines().join("\n");
+        let text = if draft.trim().is_empty() {
+            prompt
+        } else {
+            format!("{prompt}\n\n{draft}")
+        };
+        self.set_input(text);
+        self.history_index = None;
+        self.status = "last queued prompt restored to draft".into();
     }
 
     fn previous_history(&mut self) {
@@ -647,11 +693,11 @@ impl App {
         }
     }
 
-    fn show_event(&mut self, event: EventFrame) {
+    fn show_event(&mut self, event: Event) {
         match event.kind.as_str() {
             "user_message" => {
                 let text = event.payload["content"].as_str().unwrap_or_default();
-                if self.pending_user.as_deref() == Some(text) {
+                if Self::is_refine_request(text) || self.pending_user.as_deref() == Some(text) {
                     self.pending_user = None;
                 } else if !text.is_empty() {
                     self.message("you", text, Color::Cyan);
@@ -674,7 +720,10 @@ impl App {
                     failed: event.payload.get("error").is_some(),
                 });
             }
-            "turn_cancelled" => self.system("turn cancelled"),
+            "turn_cancelled" => {
+                self.queue_stopped = true;
+                self.system("turn cancelled");
+            }
             "project_check" => {
                 let code = event.payload["exit_code"].as_i64().unwrap_or(-1);
                 let log = event.payload["log"].as_str().unwrap_or_default();
@@ -687,6 +736,11 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn is_refine_request(text: &str) -> bool {
+        text.starts_with("Refine the project memory of this session.")
+            || text.starts_with("Refine the global memory of this session.")
     }
 
     fn message(&mut self, label: &str, text: &str, color: Color) {
@@ -764,7 +818,11 @@ impl App {
                 .collect::<Vec<_>>()
                 .join("\n");
             frame.render_widget(
-                Paragraph::new(queued).block(Block::bordered().title("Queued")),
+                Paragraph::new(queued).block(
+                    Block::bordered()
+                        .title("Queued")
+                        .title_bottom("Ctrl+Z restores the last item"),
+                ),
                 areas[index],
             );
             index += 1;
@@ -772,7 +830,7 @@ impl App {
         let turn = self.active_turn.as_deref().unwrap_or("idle");
         let session = self.session.as_deref().unwrap_or("new");
         let status = format!(
-            "{} │ session {} │ {} │ Ctrl+O tools · Ctrl+P sessions · Ctrl+Q quit",
+            "{} │ session {} │ {} │ Ctrl+O tools · Ctrl+P sessions · Ctrl+Z queue · Ctrl+Q quit",
             self.status, session, turn
         );
         frame.render_widget(
@@ -1010,6 +1068,10 @@ fn markdown_lines(text: &str, width: u16) -> Vec<Line<'static>> {
         .collect()
 }
 
+fn normalize_paste(text: String) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 fn ensure_daemon(config: &WorkerConfig) -> Result<()> {
     if client::connect(&config.state_dir)?.is_some() {
         return Ok(());
@@ -1034,23 +1096,42 @@ fn ensure_daemon(config: &WorkerConfig) -> Result<()> {
             }
         });
     }
+    fs::create_dir_all(&config.state_dir)?;
+    let stderr_path = config.state_dir.join("daemon.stderr");
+    let stderr = fs::File::create(&stderr_path)?;
     let mut child = command
         .arg("daemon")
         .arg("start")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(stderr))
         .spawn()?;
     for _ in 0..100 {
         if client::connect(&config.state_dir)?.is_some() {
             return Ok(());
         }
-        if let Some(status) = child.try_wait()? {
-            return Err(format!("daemon exited before accepting connections ({status})").into());
+        if child.try_wait()?.is_some() {
+            let status = child.wait()?;
+            let stderr = fs::read_to_string(&stderr_path)?;
+            let stderr = stderr.trim();
+            let message = if stderr.is_empty() {
+                format!("daemon exited before accepting connections ({status})")
+            } else {
+                format!("daemon exited before accepting connections ({status}): {stderr}")
+            };
+            return Err(message.into());
         }
         thread::sleep(Duration::from_millis(20));
     }
-    Err("daemon did not accept connections".into())
+    let _ = child.kill();
+    child.wait()?;
+    let stderr = fs::read_to_string(&stderr_path)?;
+    let stderr = stderr.trim();
+    if stderr.is_empty() {
+        Err("daemon did not accept connections".into())
+    } else {
+        Err(format!("daemon did not accept connections: {stderr}").into())
+    }
 }
 
 fn run_worker(
@@ -1085,7 +1166,7 @@ fn run_worker(
                 });
             }
             Some("idle") => return Ok(()),
-            _ if dispatch_frame(&mut connection, &frame, &tx, &mut seen, 0, false)?.is_idle() => {
+            _ if dispatch_frame(&mut connection, &frame, &tx, &mut seen, 0, false)? => {
                 return Ok(());
             }
             _ => {}
@@ -1107,14 +1188,13 @@ fn attach_worker(
     while let Some(frame) = connection.next_frame()? {
         match frame["type"].as_str() {
             Some("subscribed") => {
+                let turn = frame["turn_id"].as_str().map(str::to_owned);
                 busy = frame["busy"] == true;
-                let _ = tx.send(WorkerMessage::Attached { busy });
+                let _ = tx.send(WorkerMessage::Attached { turn });
             }
             Some("caught_up") if !busy => return Ok(()),
             Some("idle") => return Ok(()),
-            _ if dispatch_frame(&mut connection, &frame, &tx, &mut seen, after, true)?
-                .is_idle() =>
-            {
+            _ if dispatch_frame(&mut connection, &frame, &tx, &mut seen, after, true)? => {
                 return Ok(());
             }
             _ => {}
@@ -1127,18 +1207,6 @@ fn attach_worker(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StreamState {
-    Continue,
-    Idle,
-}
-
-impl StreamState {
-    fn is_idle(self) -> bool {
-        self == Self::Idle
-    }
-}
-
 fn dispatch_frame(
     connection: &mut client::Connection,
     frame: &Value,
@@ -1146,7 +1214,7 @@ fn dispatch_frame(
     seen: &mut HashSet<i64>,
     after: i64,
     deduplicate_events: bool,
-) -> Result<StreamState> {
+) -> Result<bool> {
     match frame["type"].as_str() {
         Some("event") => {
             let seq = frame["seq"].as_i64().unwrap_or_default();
@@ -1190,10 +1258,10 @@ fn dispatch_frame(
                 .to_owned()
                 .into());
         }
-        Some("idle") => return Ok(StreamState::Idle),
+        Some("idle") => return Ok(true),
         _ => {}
     }
-    Ok(StreamState::Continue)
+    Ok(false)
 }
 
 fn forward_event(tx: &Sender<WorkerMessage>, frame: &Value) {
@@ -1201,10 +1269,21 @@ fn forward_event(tx: &Sender<WorkerMessage>, frame: &Value) {
     let turn = frame["turn_id"].as_str().unwrap_or_default().to_owned();
     let kind = frame["kind"].as_str().unwrap_or_default().to_owned();
     if seq > 0 && !kind.is_empty() {
-        let _ = tx.send(WorkerMessage::Event(EventFrame {
+        let _ = tx.send(WorkerMessage::Event(Event {
+            seq,
             turn,
             kind,
             payload: frame["payload"].clone(),
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_paste;
+
+    #[test]
+    fn paste_normalizes_crlf_and_cr_to_lf() {
+        assert_eq!(normalize_paste("a\r\nb\rc\n".into()), "a\nb\nc\n");
     }
 }

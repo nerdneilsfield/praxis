@@ -628,18 +628,18 @@ impl Session {
                 Outcome::Unchanged => {}
             }
         }
-        self.history
-            .finish_turn(&json!({"text": text, "applied": applied, "rejected": rejected}))?;
         let mut report = format!("refine {scope} memory in {}", dir.display());
-        for name in applied {
+        for name in &applied {
             report.push_str(&format!("\napplied {name}"));
         }
-        for name in rejected {
+        for name in &rejected {
             report.push_str(&format!("\nrejected {name}"));
         }
         if report.lines().count() == 1 {
             report.push_str("\nnothing to write");
         }
+        self.history
+            .finish_turn(&json!({"text": report, "applied": applied, "rejected": rejected}))?;
         Ok(report)
     }
 
