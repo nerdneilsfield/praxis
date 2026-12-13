@@ -47,6 +47,8 @@ struct Execute {
 pub enum Command {
     Message(String),
     Reload,
+    Context,
+    Compact,
     Refine { global: bool },
 }
 
@@ -54,6 +56,8 @@ impl Command {
     pub fn parse(input: &str) -> Self {
         match input {
             "/reload" => Self::Reload,
+            "/context" => Self::Context,
+            "/compact" => Self::Compact,
             "/refine" => Self::Refine { global: false },
             "/refine global" => Self::Refine { global: true },
             other => Self::Message(other.to_owned()),
@@ -138,6 +142,18 @@ impl Session {
     /// Show and apply the newest complete file-changing ordinary turn.
     pub fn undo(&mut self, approver: &mut impl undo::Approver) -> Result<String> {
         undo::undo(&mut self.history, approver)
+    }
+
+    /// A one-line estimate of the current input budget and compacted source.
+    pub fn context_report(&self) -> Result<String> {
+        self.context_stats().map(|stats| stats.report(false))
+    }
+
+    /// Compact old complete turns and report the resulting estimate.
+    pub fn compact_report(&mut self) -> Result<String> {
+        let before = self.context_stats()?;
+        let after = self.compact()?;
+        Ok(after.report(after.estimated_tokens >= before.estimated_tokens))
     }
 
     /// The id the next turn of this session gets.

@@ -15,6 +15,8 @@ const USAGE: &str = "Usage: praxis [OPTIONS] config show [--sources]
        praxis [OPTIONS] untrust
        praxis [OPTIONS] run <PROMPT>
        praxis [OPTIONS] --session ID run <PROMPT>
+       praxis [OPTIONS] --session ID context
+       praxis [OPTIONS] --session ID compact
        praxis [OPTIONS] --session ID undo
        praxis [OPTIONS] attach SESSION_ID [--after N]
        praxis [OPTIONS] cancel SESSION_ID TURN_ID
@@ -110,8 +112,11 @@ fn cli() -> Result<()> {
             "--model" => opts.model = Some(value()?),
             "--session" => session = Some(value()?),
             "-h" | "--help" => break,
-            "run" => {
-                let prompt = args.next().ok_or("expected run <PROMPT>")?;
+            "run" | "context" | "compact" => {
+                let prompt = match arg.as_str() {
+                    "run" => args.next().ok_or("expected run <PROMPT>")?,
+                    _ => format!("/{}", arg),
+                };
                 if args.next().is_some() {
                     return Err("expected one quoted prompt".into());
                 }
@@ -144,6 +149,8 @@ fn cli() -> Result<()> {
                         println!("{}", open.turn(&mut provider, &text)?);
                     }
                     Command::Reload => println!("{}", open.reload(&config)?),
+                    Command::Context => println!("{}", open.context_report()?),
+                    Command::Compact => println!("{}", open.compact_report()?),
                     Command::Refine { global } => {
                         let mut provider = Responses::new(open.fixed())?;
                         println!(

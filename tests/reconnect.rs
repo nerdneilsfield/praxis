@@ -509,6 +509,34 @@ fn run_client_prompt_session(
         .spawn()?)
 }
 
+fn run_client_alias(
+    home: &Path,
+    workspace: &Path,
+    state: &Path,
+    base_url: &str,
+    session: Option<&str>,
+    alias: &str,
+) -> Result<Child> {
+    let mut child = command(home);
+    child
+        .arg("--workspace")
+        .arg(workspace)
+        .arg("--state-dir")
+        .arg(state)
+        .arg("--model")
+        .arg("reconnect-test")
+        .arg("--base-url")
+        .arg(base_url);
+    if let Some(session) = session {
+        child.arg("--session").arg(session);
+    }
+    Ok(child
+        .arg(alias)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?)
+}
+
 fn session_and_turn(mut child: Child) -> Result<(String, String)> {
     let stderr = child.stderr.take().ok_or("run client has no stderr")?;
     let (tx, rx) = mpsc::channel();
@@ -963,6 +991,134 @@ fn reconnect_attach_twice_runs_once() -> Result<()> {
         Err(TryRecvError::Empty)
     ));
     assert_eq!(count_events(&state, "execution_started"), 1);
+    daemon.stop()?;
+    Ok(())
+}
+
+#[test]
+fn context_and_compact_are_local_aliases_without_a_model_request() -> Result<()> {
+    let root = TempDir::new()?;
+    let home = root.path.join("home");
+    let workspace = root.path.join("work");
+    let state = root.path.join("state");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir_all(&state)?;
+
+    let mut gateway = Gateway::start()?;
+    let mut daemon = Daemon::start(&home, &workspace, &state)?;
+
+    let run = run_client(&home, &workspace, &state, &gateway.base_url())?;
+    let (session, _) = session_and_turn(run)?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(request["model"], "reconnect-test");
+    gateway.respond(function_call(
+        "await praxis.shell('printf 0123456789 > data.txt')",
+    ))?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(request["input"].as_array().map(Vec::len), Some(3));
+    gateway.respond(final_answer("done"))?;
+
+    let context = run_client_alias(
+        &home,
+        &workspace,
+        &state,
+        &gateway.base_url(),
+        Some(&session),
+        "context",
+    )?;
+    let output = run_with_timeout(context, Duration::from_secs(10))?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let context_text = String::from_utf8_lossy(&output.stdout);
+    assert!(context_text.contains("context ~"), "{context_text}");
+    assert!(
+        context_text.contains("source compacted through seq none"),
+        "{context_text}"
+    );
+    assert!(matches!(
+        gateway.requests.try_recv(),
+        Err(TryRecvError::Empty)
+    ));
+
+    let compact = run_client_alias(
+        &home,
+        &workspace,
+        &state,
+        &gateway.base_url(),
+        Some(&session),
+        "compact",
+    )?;
+    let output = run_with_timeout(compact, Duration::from_secs(10))?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let compact_text = String::from_utf8_lossy(&output.stdout);
+    assert!(compact_text.contains("context ~"), "{compact_text}");
+    assert!(
+        compact_text.contains("no compaction benefit"),
+        "{compact_text}"
+    );
+    assert!(matches!(
+        gateway.requests.try_recv(),
+        Err(TryRecvError::Empty)
+    ));
+
+    let mut raw = TestConnection::connect(&state.join("daemon.sock"))?;
+    raw.send(json!({
+        "op": "run",
+        "workspace": workspace.display().to_string(),
+        "model": "reconnect-test",
+        "base_url": gateway.base_url(),
+        "session": session,
+        "prompt": "/context",
+    }))?;
+    let accepted = raw.read()?;
+    assert_eq!(accepted["type"], "accepted");
+    let result = raw.read()?;
+    assert_eq!(result["type"], "result");
+    let text = result["text"].as_str().unwrap_or_default();
+    assert!(text.contains("context ~"), "{text}");
+    assert!(matches!(
+        gateway.requests.try_recv(),
+        Err(TryRecvError::Empty)
+    ));
+
+    let events = session_events(&state, &session)?;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["kind"] == "turn_started")
+            .count(),
+        0
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["kind"] == "turn_finished")
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["kind"] == "user_message")
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["kind"] == "context_compact")
+            .count(),
+        0
+    );
+
     daemon.stop()?;
     Ok(())
 }

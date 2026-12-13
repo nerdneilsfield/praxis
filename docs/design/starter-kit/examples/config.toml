@@ -2,6 +2,8 @@
 base_url = "http://127.0.0.1:8317/v1"
 name = "main"
 api_key_env = "PRAXIS_API_KEY"
+context_window = 128000
+reserve_output_tokens = 16384
 
 [execution]
 bun = "bun"

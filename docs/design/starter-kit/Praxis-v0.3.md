@@ -83,6 +83,8 @@ Praxis 保留简短的执行循环，把唯一的模型工具定义为 execute�
 base_url = "http://127.0.0.1:8317/v1"
 name = "main"
 api_key_env = "PRAXIS_API_KEY"
+context_window = 128000
+reserve_output_tokens = 16384
 
 [execution]
 bun = "bun"
@@ -104,6 +106,8 @@ warn_tokens = 1500
 | model.base_url | 字符串，无默认值。 | 去掉末尾斜杠后追加 /responses。 |
 | model.name | 字符串，无默认值。 | 直接写入请求的 model 字段。 |
 | model.api_key_env | 字符串，PRAXIS_API_KEY。 | 从进程环境读取令牌。空字符串表示无认证的本地端点。 |
+| model.context_window | 正整数，128000。 | 模型上下文窗口。输入预算等于该值减去输出预留。 |
+| model.reserve_output_tokens | 非负整数，16384。 | 为模型回复预留的词元数。必须小于 context_window。 |
 | execution.bun | 字符串，bun。 | 通过 PATH 查找，也接受绝对路径。 |
 | execution.shell | 字符串，/bin/bash。 | 以 -c 运行命令，工作目录为项目根目录。 |
 | execution.timeout_ms | 正整数，120000。 | 从执行前 Hook 开始到本次 execute 程序结束的总耗时上限，单位为毫秒。 |
@@ -147,6 +151,8 @@ memory_dir = "docs/agent-notes"
 ```sh
 praxis --workspace . config show --sources
 praxis --model main run "定位构建失败的原因"
+praxis --session SESSION_ID context
+praxis --session SESSION_ID compact
 praxis sessions
 praxis attach SESSION_ID --after 42
 ```
@@ -211,6 +217,10 @@ Hook、普通程序和项目检查都以用户账户权限运行。Praxis 不是
 ### 7.3　入口文件的篇幅
 
 上下文统计分别显示两份入口快照的行数及词元数。缺少对应分词器时，界面明确标注估算值。任一文件超过 100 行或 1,500 个词元时，界面提示用户将细节移入主题文件，下一次主动整理时也会附上该建议。超过阈值不会截断文件或自动发起模型调用。
+
+### 7.4　上下文估算与显式压缩
+
+`praxis --session SESSION_ID context` 与 `run "/context"` 显示当前估算输入、模型窗口、输出预留和输入预算，以及摘要来源的最后一个 seq。`praxis --session SESSION_ID compact` 与 `run "/compact"` 在会话尾部追加检查点事件，保留原始事件不修改。两者都在回合间隙本地执行，占用同一会话锁，不向模型发指令，也不触发项目检查。若压缩不能减少输入估算，报告显示没有收益，且不写入检查点。
 
 
 # 8　Code Mode 执行协议

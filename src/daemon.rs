@@ -197,7 +197,7 @@ fn run(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Re
         None
     };
     let turn = match &command {
-        Command::Reload => None,
+        Command::Reload | Command::Context | Command::Compact => None,
         _ => match session.next_turn() {
             Ok(id) => Some(Arc::new(Turn {
                 id,
@@ -390,6 +390,8 @@ fn execute(
 ) -> Result<String> {
     match command {
         Command::Reload => session.reload(config),
+        Command::Context => session.context_report(),
+        Command::Compact => session.compact_report(),
         Command::Message(text) => {
             let mut model = model(session, observer)?;
             session.turn(&mut model, &text)

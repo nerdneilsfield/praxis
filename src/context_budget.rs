@@ -17,6 +17,27 @@ pub struct ContextStats {
     pub compacted_through_seq: Option<i64>,
 }
 
+impl ContextStats {
+    pub(crate) fn report(&self, no_benefit: bool) -> String {
+        let mut report = format!(
+            "context ~{} / {} input tokens (window {} minus output reserve {}); source compacted through seq {}",
+            self.estimated_tokens,
+            self.input_budget,
+            self.context_window,
+            self.reserve_output_tokens,
+            self.compacted_through_seq
+                .map(|seq| seq.to_string())
+                .unwrap_or_else(|| "none".to_owned()),
+        );
+        if no_benefit {
+            report.push_str(
+                "\nno compaction benefit; the newest complete turn and summary would not shrink the context",
+            );
+        }
+        report
+    }
+}
+
 pub(crate) struct Compacted {
     pub items: Vec<PromptItem>,
     pub summary: String,
