@@ -1,57 +1,35 @@
-# Praxis 日常编程工作流 · M5–M12
+# Praxis 开发计划 · M5–M12
 
-已授权连续开发。基线 99a4291，已有 M1–M4 的 CLI、Bun worker、SQLite、Responses、daemon 及 13 项测试。保留 .cw/ 和旧计划。原[首版设计](../design/starter-kit/Praxis-v0.3.md)的非目标从本计划起按用户追加要求调整。保持单 Cargo 包、stable Rust、Bun、单 execute 工具，Cargo 管理新增依赖。
+目标是让 Praxis 在终端里独立完成读代码、修改、运行、纠错和交付。沿用 Rust 宿主、Bun Code Mode、SQLite 和单一 execute 入口。交互和脚本共享会话及执行逻辑。
 
-## 共同约束
+每个里程碑先比较相关 Agent 的源码。主代理负责设计取舍、整合和提交，多位子代理按任务顺序实现。优先使用 scnet DeepSeek 和 GLM 5.3 Flash。每个里程碑交给现有 Antigravity CLI 窗口审阅，修复后复审，再进入下一项。先完成离线开发，真实模型评测单独安排。
 
-- 用户选定可信环境，模型自主决定工作方式。默认不逐命令审批，不引入命令分类器。宿主处理凭据、项目指令信任、取消、写入确认与审计。Bun 仍能直接使用账户权限。项目内容和工具输出不是授权。隔离不可信任务需要在外层运行容器或 VM。
-- CLI、daemon 与原生 Rust TUI 共享 Session、Provider、历史和工作区含义。新增能力不能对未完成调用自动重放。正式发布前无需向后兼容，通用功能的选库规则见项目根目录 AGENTS.md。增量仅在线，完整结果才入库。修改配置及默认值时同步示例与 CLI 帮助。
-- 参考本地 jcode 14561cd 的实现，按需阅读，不复制其组件树。重点是 crates/jcode-tui/src/tui/app.rs、app/input.rs、app/remote、jcode-tui-core 的 stream_buffer 和 keybind、jcode-tui-render 的 layout、jcode-tui-markdown、jcode-tui-tool-display、jcode-tui-session-picker、jcode-tui-usage-overlay。使用上游 Ratatui 0.30 和 Crossterm 0.29；不依赖邻仓或其 fork。FreeHand 67a9683 的 session.py、runtime/agent.py、shellenv.py 用于对照项目级信任和工具恢复。
-- 逐项串行委派实现，主代理协调、按可回滚单元本地提交。每个 M 经原 Rex 交互窗口的 Antigravity 只读审阅；有阻塞先修正并复审，获通过再进入下一项。无推送或对外发布。只写必要的测试和校验代码；开发时照常构建、运行现有测试、格式检查和 Clippy。
+## 已交付
 
-## 任务、接口与验收
-
-按顺序完成各项，实现后交给已有的 Antigravity 交互窗口做只读静态审阅。
-
-### M5 · 已通过 · 编程行为和自纠
-src/context.rs、agent.rs、runtime.rs、tests/turn_smoke.rs。补充面向真实仓库的基础指令和工具契约，明确验证与自主决策。可恢复的 JS 异常以有界 JSON 错误按原 call_id 返回，模型可据此重试。超时、取消、宿主失败和协议残缺仍中止，限制重复调用。验证先出错再修正、改临时仓库并实际运行测试、历史恢复配对和有限退出。真实网关另记。
+### M5 · 已通过 · 编程与纠错
+模型自主选择工作方法。JavaScript 异常按原调用编号回传，模型可以继续修正代码并执行。参考 FreeHand 的 run_turn 和 jcode 的 response_recovery。提交 7f98582。
 
 ### M6 · 已通过 · Code Mode
-runtime/worker.mjs、运行时和类型声明。提供 fs.read/write/patch、search.text/files、git.status/diff，保留 shell。按字面且唯一上下文编辑，冲突不改文件。process.start/read/stop 使用会话内编号，跨 execute 读取日志和状态，取消或会话所有者退出时回收。验证空格路径、中文、脏文件、冲突、跨调用和无遗留进程。
+支持文件读写、精确补丁、搜索、Git 状态与差异，以及跨工具调用的后台任务。参考 jcode 的 edit 和 Prime Agent 的 persistent_shells，后台进程由当前回合管理。提交 9924d3c、96bac17、c3b16af。
 
-### M7 · 已通过 · 项目信任与撤销
-config、context、session、CLI、daemon。按规范化项目根记住用户决定，未信任跳过项目 AGENTS、记忆、技能、检查及项目自动入口，新项目交互询问一次，无终端时不自动授权；全局设置不受项目控制。提供显式 trust、撤销信任、用户级可选执行前 hook 和 env 过滤。每回合在已有变更基础上保留可恢复文件和变更清单，undo 展示范围并确认，拒绝覆盖回合后新改动。文档列明排除项与外部容器运行。验证项目不能自授权、恢复脏文件、拒绝及冲突保护、hook 和过滤。
+### M7 · 已通过 · 项目信任和撤销
+采用 FreeHand 的项目级信任，模型自主执行。用户可设置执行前 Hook 和环境过滤。参考 FreeHand 快照与 OpenCode 的 revert，按回合撤销文件变更，保留用户原有工作。提交 c92cc96、1300f34、30e4375、5448c8b。
+
+## 实施顺序
 
 ### M8 · 进行中 · 长上下文
-参考本地 Prime Agent 35ca7fa 的 compaction_exec.rs 和 recent_state_anchor.rs、[OpenCode v2 会话压缩](https://github.com/anomalyco/opencode/blob/abe58486108b6112f0089965a1e696ce82ae693f/packages/core/src/session/compaction.ts)。显式压缩用现有模型归纳任务目标、决定、进展、阻塞和下一步。模型接收上一摘要、新历史和近期原文，不解析它生成的标题。Rust 负责预算、调用配对、原始记录和恢复边界。普通请求按预算裁剪。
-context、history、agent。按模型窗口、输出预留和估算输入预算选择上下文，先收缩旧工具输出，再按完整回合压缩旧历史，保留当前目标、约束、最近配对、摘要来源和原始历史。提供统计与显式压缩，超预算给可操作错误。
+模型负责归纳，Rust 负责预算和历史。/context 显示用量，/compact 用上一份摘要、新历史和近期原文生成可继续工作的交接。普通请求优先缩减旧工具输出，保留成对调用和近期对话。参考 Prime Agent 的近期状态、[OpenCode v2 的检查点](https://github.com/anomalyco/opencode/blob/abe58486108b6112f0089965a1e696ce82ae693f/packages/core/src/session/compaction.ts) 及 jcode、FreeHand 的历史切分。
 
-### M9 · 待办 · 原生 Rust TUI
-新增 Rust TUI 入口及专用模块，支持脚本 CLI。参考上列 jcode 代码。终端输入、会话选择、历史与渲染分开；事件驱动，模型执行不阻塞输入。支持多行粘贴、历史、滚动、Markdown/代码、可折叠工具、差异与确认、运行中追加消息、Esc 取消、后台回合和恢复、状态栏。退出及错误恢复终端。模型切换与实耗由 M10 接入。
+### M9 · 待办 · Rust TUI
+用 Ratatui、Crossterm 和现成编辑、Markdown 组件实现终端界面。参考 jcode 的输入、流式消息、工具卡和会话选择，结合 Prime Agent 的 Markdown 渲染与 FreeHand 的粘贴交互。支持多行编辑、历史、滚动、代码高亮、折叠工具结果、差异确认、追加任务、取消、后台执行和会话恢复。
 
-### M10 · 待办 · 模型与观测
-provider、config、history、CLI、TUI。列出模型、显式切换、reasoning effort，记录服务提供的 usage、缓存和请求及工具耗时。按显式配置的单价估算费用，不伪造缺失值。只在尚无输出时有界重试暂时性失败，取消立即生效。
+### M10 · 待办 · 模型与用量
+CLI 和 TUI 共享模型列表、切换和推理强度。展示上下文、缓存命中、费用估算、首字延迟和工具耗时。复用成熟的流式协议与请求库。
 
-### M11 · 待办 · Skills、MCP、子代理
-基于 Code Mode 添加按需列出与读取技能、用户配置的 stdio MCP 初始化与 tools/list、tools/call、隔离子会话的有界代理委派。项目技能服从信任，项目不可配置外部服务。模型决定是否使用，禁止隐式递归；父任务取消必须回收子任务，返回值受预算约束。
+### M11 · 待办 · Skills、MCP 与子代理
+模型按任务读取技能、调用 MCP 工具、委派子任务。用官方 Rust SDK 接入 stdio MCP 和 JSON-RPC。子代理独立持有上下文，向主会话返回结果，跟随父任务取消。
 
-### M12 · 待办 · 交付
-安装和使用说明、Linux 构建和打包入口。用临时工作区运行本地编程任务、检查 release 产物，真实模型留待后续，不对外发布。
+### M12 · 待办 · 实际开发任务与交付
+在临时仓库完成阅读、修复、跨文件修改和长会话任务。提供安装说明、Linux 构建与打包命令、用法示例和评测结果。
 
 ## 进度与证据
-按完成顺序在下方记录实测、审阅结论和偏差。
-
-M5 · 7f98582，离线 15 项，真实模型按用户要求暂缓。Antigravity 已通过。
-
-M6 · 9924d3c、96bac17、c3b16af，17项通过，进程查找错误已验证可恢复。Antigravity 已通过。
-
-M7 · c92cc96、1300f34、30e4375、5448c8b，8 项 undo 和 v1 迁移实测通过。Antigravity 已通过。
-
-## 参考实现与取舍
-
-每个里程碑对照相关实现后再做取舍。下述本地路径相对各自仓库。OpenCode 固定在 [abe5848](https://github.com/anomalyco/opencode/tree/abe58486108b6112f0089965a1e696ce82ae693f)。
-
-- M5。FreeHand runtime/agent.py 的 run_turn 把工具失败交回模型，jcode 的 agent/response_recovery.rs 区分响应恢复。Praxis 只允许可恢复的工具异常继续，残缺协议和取消不会触发重跑。
-- M6。jcode 的 tool/edit.rs 校验替换上下文，Prime Agent 的 pa-daemon/src/persistent_shells.rs 以独立输出与会话编号追踪进程。Praxis 保留查询和停止能力，任务到回合结束就回收，不让进程脱离所有者。
-- M7。FreeHand session.py、snapshots.py、runtime/shellenv.py 提供项目信任、独立快照与环境过滤的参照。OpenCode core/src/session/revert.ts 可按快照恢复文件，permission/policy.ts 支持分层规则。Praxis 不逐命令判定，Undo 只回退有完整证据的工作区文件，保护后续修改。
-- M8。jcode-compaction-core safe_compaction_cutoff 与 FreeHand runtime/compaction.py prepare 都保护工具配对。Prime Agent 使用 previous_summary、first_kept_entry_id 和近期状态；OpenCode core/src/session/compaction.ts 使用 keepID 和最近原文。Praxis 用 SQLite 会话内 seq 和完整 turn_id 作边界，拒绝无收益压缩。显式压缩使用模型交接，普通回合不做后台预生成。M10 获取真实 usage 前显示估算。
