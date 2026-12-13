@@ -21,6 +21,9 @@ const praxis = {
   output: {
     lines: (id, opts) => call("output.lines", [id, opts]),
   },
+  history: {
+    read: (after, limit) => call("history.read", [after, limit]),
+  },
 };
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;

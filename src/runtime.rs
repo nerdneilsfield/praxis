@@ -1,4 +1,8 @@
-use crate::{Result, config::Execution, history::History};
+use crate::{
+    Result,
+    config::Execution,
+    history::{History, text_of},
+};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
@@ -141,8 +145,35 @@ fn dispatch(worker: &Worker, call: &Value) -> Result<Value> {
     match method {
         "shell" => shell(worker, args),
         "output.lines" => output_lines(worker.history, args),
+        "history.read" => history_read(worker.history, args),
         other => Err(format!("unsupported method {other}").into()),
     }
+}
+
+fn history_read(history: &History, args: &[Value]) -> Result<Value> {
+    let after = args
+        .first()
+        .and_then(Value::as_i64)
+        .filter(|n| *n >= 0)
+        .ok_or("history.read requires a non-negative integer after")?;
+    let limit = args
+        .get(1)
+        .and_then(Value::as_i64)
+        .filter(|n| *n >= 0)
+        .ok_or("history.read requires a non-negative integer limit")?;
+    Ok(Value::Array(
+        history
+            .events(after, limit)?
+            .into_iter()
+            .map(|event| {
+                json!({
+                    "seq": event.seq,
+                    "kind": event.kind,
+                    "text": text_of(&event.kind, &event.payload)
+                })
+            })
+            .collect(),
+    ))
 }
 
 fn shell(worker: &Worker, args: &[Value]) -> Result<Value> {

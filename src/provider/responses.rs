@@ -1,4 +1,4 @@
-use crate::{Provider, Result, config::Config};
+use crate::{Provider, Result, config::SessionConfig};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read};
 
@@ -12,15 +12,17 @@ pub struct Responses {
 }
 
 impl Responses {
-    pub fn new(config: &Config) -> Result<Self> {
+    pub fn new(config: &SessionConfig) -> Result<Self> {
         let model = config
             .model
+            .name
             .as_deref()
             .map(str::trim)
             .filter(|name| !name.is_empty())
             .ok_or("model is not configured; set --model, PRAXIS_MODEL or model.name")?
             .to_owned();
         let base = config
+            .model
             .base_url
             .as_deref()
             .map(str::trim)
@@ -41,23 +43,23 @@ impl Responses {
         }
         let path = format!("{}/responses", url.path().trim_end_matches('/'));
         url.set_path(&path);
-        let authorization = if config.api_key_env.is_empty() {
+        let authorization = if config.model.api_key_env.is_empty() {
             None
         } else {
-            let key = std::env::var(&config.api_key_env)
+            let key = std::env::var(&config.model.api_key_env)
                 .ok()
                 .filter(|key| !key.is_empty())
                 .ok_or_else(|| {
                     format!(
                         "environment variable {} is not set or empty",
-                        config.api_key_env
+                        config.model.api_key_env
                     )
                 })?;
             Some(
                 reqwest::header::HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| {
                     format!(
                         "the value of {} is not a valid HTTP header value",
-                        config.api_key_env
+                        config.model.api_key_env
                     )
                 })?,
             )

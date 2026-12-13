@@ -35,6 +35,32 @@ impl Default for Execution {
     }
 }
 
+/// Model, credential variable and execution options fixed when a session is
+/// created. The token itself is read from the environment on every run.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionConfig {
+    pub model: SessionModel,
+    pub execution: Execution,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionModel {
+    pub name: Option<String>,
+    pub base_url: Option<String>,
+    pub api_key_env: String,
+}
+impl Default for SessionModel {
+    fn default() -> Self {
+        Self {
+            name: None,
+            base_url: None,
+            api_key_env: "PRAXIS_API_KEY".into(),
+        }
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Global {
@@ -83,6 +109,10 @@ struct Check {
 pub struct Config {
     pub workspace: PathBuf,
     pub state_dir: PathBuf,
+    pub config_path: PathBuf,
+    pub memory_dir: PathBuf,
+    pub warn_lines: usize,
+    pub warn_tokens: usize,
     pub model: Option<String>,
     pub base_url: Option<String>,
     pub api_key_env: String,
@@ -220,10 +250,9 @@ impl Config {
                 origin("execution", key),
             )
         }
-        for (key, n) in [
-            ("warn_lines", g.memory.warn_lines.unwrap_or(100)),
-            ("warn_tokens", g.memory.warn_tokens.unwrap_or(1500)),
-        ] {
+        let warn_lines = g.memory.warn_lines.unwrap_or(100);
+        let warn_tokens = g.memory.warn_tokens.unwrap_or(1500);
+        for (key, n) in [("warn_lines", warn_lines), ("warn_tokens", warn_tokens)] {
             if n == 0 {
                 return Err(format!("{global}: memory.{key} must be positive").into());
             }
@@ -304,12 +333,31 @@ impl Config {
         Ok(Self {
             workspace,
             state_dir,
+            config_path: path,
+            memory_dir: dir,
+            warn_lines,
+            warn_tokens,
             model,
             base_url,
             api_key_env,
             execution,
             fields,
         })
+    }
+    pub fn session(&self) -> SessionConfig {
+        SessionConfig {
+            model: SessionModel {
+                name: self.model.clone(),
+                base_url: self.base_url.clone(),
+                api_key_env: self.api_key_env.clone(),
+            },
+            execution: Execution {
+                bun: self.execution.bun.clone(),
+                shell: self.execution.shell.clone(),
+                timeout_ms: self.execution.timeout_ms,
+                result_bytes: self.execution.result_bytes,
+            },
+        }
     }
     pub fn show(&self, sources: bool) -> String {
         self.fields

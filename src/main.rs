@@ -1,12 +1,13 @@
 use praxis::{
-    Responses, Result,
+    Command, Responses, Result, Session,
     config::{Config, Options},
-    run_configured,
 };
 use std::{env, process::ExitCode};
 
 const USAGE: &str = "Usage: praxis [OPTIONS] config show [--sources]
        praxis [OPTIONS] run <PROMPT>
+       praxis [OPTIONS] --session ID run <PROMPT>
+       praxis [OPTIONS] sessions
 
 Only use run with a trusted gateway and workspace. Model code runs as your user.
 
@@ -14,6 +15,7 @@ Options:
   --workspace DIR  Project root
   --config FILE    Global configuration
   --state-dir DIR  Session data
+  --session ID     Continue a session of this workspace
   --model NAME     Model name
   --base-url URL   Responses API base URL
   -h, --help       Print help";
@@ -31,6 +33,7 @@ fn main() -> ExitCode {
 fn cli() -> Result<()> {
     let mut args = env::args().skip(1);
     let mut opts = Options::default();
+    let mut session = None;
     while let Some(arg) = args.next() {
         let mut value = || {
             args.next()
@@ -42,6 +45,7 @@ fn cli() -> Result<()> {
             "--state-dir" => opts.state_dir = Some(value()?.into()),
             "--base-url" => opts.base_url = Some(value()?),
             "--model" => opts.model = Some(value()?),
+            "--session" => session = Some(value()?),
             "-h" | "--help" => break,
             "run" => {
                 let prompt = args.next().ok_or("expected run <PROMPT>")?;
@@ -49,8 +53,42 @@ fn cli() -> Result<()> {
                     return Err("expected one quoted prompt".into());
                 }
                 let config = Config::load(opts)?;
-                let mut provider = Responses::new(&config)?;
-                println!("{}", run_configured(&mut provider, &config, &prompt)?);
+                let command = Command::parse(&prompt);
+                if !matches!(command, Command::Message(_)) && session.is_none() {
+                    return Err(format!("{prompt} requires --session ID").into());
+                }
+                let mut open = match &session {
+                    Some(id) => Session::resume(&config, id)?,
+                    None => {
+                        let created = Session::create(&config)?;
+                        eprintln!("session {}", created.id());
+                        let stats = created.report(&config)?;
+                        if !stats.is_empty() {
+                            eprintln!("{stats}");
+                        }
+                        created
+                    }
+                };
+                match command {
+                    Command::Message(text) => {
+                        let mut provider = Responses::new(open.fixed())?;
+                        println!("{}", open.turn(&mut provider, &text)?);
+                    }
+                    Command::Reload => println!("{}", open.reload(&config)?),
+                    Command::Refine { .. } => {
+                        return Err("/refine is not implemented yet".into());
+                    }
+                }
+                return Ok(());
+            }
+            "sessions" => {
+                if args.next().is_some() {
+                    return Err("sessions takes no arguments".into());
+                }
+                let config = Config::load(opts)?;
+                for id in Session::list(&config)? {
+                    println!("{id}");
+                }
                 return Ok(());
             }
             "config" => {

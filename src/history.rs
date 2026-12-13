@@ -1,42 +1,78 @@
-use crate::Result;
+use crate::{Result, config::SessionConfig};
 use rusqlite::{Connection, params};
 use serde_json::Value;
 use std::{
-    fs,
+    fs::{self, File},
     path::{Path, PathBuf},
 };
+
+pub(crate) struct Event {
+    pub seq: i64,
+    pub turn: String,
+    pub kind: String,
+    pub payload: Value,
+}
 
 pub(crate) struct History {
     pub db: Connection,
     pub workspace: PathBuf,
     pub state: PathBuf,
-    session: String,
+    pub session: String,
     seq: i64,
+    turn: String,
+    executions: i64,
+    _lock: File,
+}
+
+fn connect(state: &Path) -> Result<Connection> {
+    let db = Connection::open(state.join("history.db"))?;
+    match db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
+        0 => db.execute_batch(include_str!("../migrations/001.sql"))?,
+        1 => (),
+        v => return Err(format!("unsupported history schema {v}").into()),
+    }
+    Ok(db)
+}
+
+/// One writer per session: the lock file stays open for the lifetime of the
+/// handle, so a second process fails instead of interleaving events.
+fn lock(state: &Path, session: &str) -> Result<File> {
+    let dir = state.join("locks");
+    fs::create_dir_all(&dir)?;
+    let file = File::create(dir.join(format!("{session}.lock")))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            Err(format!("session {session} is already open in another process").into())
+        }
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
 }
 
 impl History {
-    pub fn start(workspace: &Path, state: &Path, config: &Value) -> Result<Self> {
+    pub fn create(
+        workspace: &Path,
+        state: &Path,
+        config: &SessionConfig,
+        body: &Value,
+    ) -> Result<Self> {
         fs::create_dir_all(state)?;
         let state = state.canonicalize()?;
         let workspace = workspace.canonicalize()?;
-        let mut db = Connection::open(state.join("history.db"))?;
-        match db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
-            0 => db.execute_batch(include_str!("../migrations/001.sql"))?,
-            1 => (),
-            v => return Err(format!("unsupported history schema {v}").into()),
-        }
+        let mut db = connect(&state)?;
         let session: String = db.query_row("SELECT hex(randomblob(16))", [], |r| r.get(0))?;
+        let lock = lock(&state, &session)?;
         let tx = db.transaction()?;
         tx.execute(
-            "INSERT INTO snapshots(id,session_id,body) VALUES (?1,?1,'{}')",
-            [&session],
+            "INSERT INTO snapshots(id,session_id,body) VALUES (?1,?1,?2)",
+            params![session, body.to_string()],
         )?;
         tx.execute(
             "INSERT INTO sessions(id,workspace,config,snapshot_id) VALUES (?1,?2,?3,?1)",
             params![
                 session,
                 workspace.to_str().ok_or("non UTF-8 workspace")?,
-                config.to_string()
+                serde_json::to_string(config)?
             ],
         )?;
         tx.commit()?;
@@ -46,16 +82,164 @@ impl History {
             state,
             session,
             seq: 0,
+            turn: String::new(),
+            executions: 0,
+            _lock: lock,
         })
     }
 
+    /// Reopen a session of this workspace. Other workspaces are refused.
+    pub fn resume(workspace: &Path, state: &Path, id: &str) -> Result<Self> {
+        if !state.join("history.db").exists() {
+            return Err(format!("unknown session {id}").into());
+        }
+        let state = state.canonicalize()?;
+        let workspace = workspace.canonicalize()?;
+        let db = connect(&state)?;
+        let stored: String = db
+            .query_row("SELECT workspace FROM sessions WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .map_err(|_| format!("unknown session {id}"))?;
+        if stored != workspace.to_str().ok_or("non UTF-8 workspace")? {
+            return Err(format!("session {id} belongs to another workspace").into());
+        }
+        let lock = lock(&state, id)?;
+        let seq = db.query_row(
+            "SELECT COALESCE(MAX(seq),0) FROM events WHERE session_id=?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        let executions = db.query_row(
+            "SELECT COUNT(*) FROM events WHERE session_id=?1 AND kind='execution_started'",
+            [id],
+            |r| r.get(0),
+        )?;
+        Ok(Self {
+            db,
+            workspace,
+            state,
+            session: id.to_owned(),
+            seq,
+            turn: String::new(),
+            executions,
+            _lock: lock,
+        })
+    }
+
+    pub fn list(workspace: &Path, state: &Path) -> Result<Vec<String>> {
+        if !state.join("history.db").exists() {
+            return Ok(Vec::new());
+        }
+        let state = state.canonicalize()?;
+        let workspace = workspace.canonicalize()?;
+        let db = connect(&state)?;
+        let mut stmt = db.prepare("SELECT id FROM sessions WHERE workspace=?1 ORDER BY rowid")?;
+        let ids = stmt
+            .query_map([workspace.to_str().ok_or("non UTF-8 workspace")?], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ids)
+    }
+
+    pub fn stored_config(&self) -> Result<String> {
+        Ok(self.db.query_row(
+            "SELECT config FROM sessions WHERE id=?1",
+            [&self.session],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn snapshot(&self) -> Result<Value> {
+        let body: String = self.db.query_row(
+            "SELECT body FROM snapshots WHERE id=(SELECT snapshot_id FROM sessions WHERE id=?1)",
+            [&self.session],
+            |r| r.get(0),
+        )?;
+        Ok(serde_json::from_str(&body)?)
+    }
+
+    pub fn snapshot_id(&self) -> Result<String> {
+        Ok(self.db.query_row(
+            "SELECT snapshot_id FROM sessions WHERE id=?1",
+            [&self.session],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Record a new snapshot and move the session pointer in one transaction.
+    pub fn switch_snapshot(&mut self, body: &Value) -> Result<()> {
+        let id: String = self
+            .db
+            .query_row("SELECT hex(randomblob(16))", [], |r| r.get(0))?;
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "INSERT INTO snapshots(id,session_id,body) VALUES (?1,?2,?3)",
+            params![id, self.session, body.to_string()],
+        )?;
+        tx.execute(
+            "UPDATE sessions SET snapshot_id=?2 WHERE id=?1",
+            params![self.session, id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn begin_turn(&mut self) -> Result<()> {
+        let turns: i64 = self.db.query_row(
+            "SELECT COUNT(DISTINCT turn_id) FROM events WHERE session_id=?1",
+            [&self.session],
+            |r| r.get(0),
+        )?;
+        self.turn = format!("t{}", turns + 1);
+        Ok(())
+    }
+
     pub fn event(&mut self, kind: &str, payload: &Value) -> Result<()> {
+        let turn = self.turn.clone();
+        self.event_in(&turn, kind, payload)
+    }
+
+    pub fn event_in(&mut self, turn: &str, kind: &str, payload: &Value) -> Result<()> {
         self.db.execute(
-            "INSERT INTO events(session_id,seq,turn_id,kind,payload) VALUES (?1,?2,'1',?3,?4)",
-            params![self.session, self.seq + 1, kind, payload.to_string()],
+            "INSERT INTO events(session_id,seq,turn_id,kind,payload) VALUES (?1,?2,?3,?4,?5)",
+            params![self.session, self.seq + 1, turn, kind, payload.to_string()],
         )?;
         self.seq += 1;
         Ok(())
+    }
+
+    pub fn next_execution(&mut self) -> String {
+        self.executions += 1;
+        format!("e{}", self.executions)
+    }
+
+    /// Ordered events of this session with a sequence number above `after`.
+    pub fn events(&self, after: i64, limit: i64) -> Result<Vec<Event>> {
+        let mut stmt = self.db.prepare(
+            "SELECT seq,turn_id,kind,payload FROM events WHERE session_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(params![self.session, after, limit], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(seq, turn, kind, payload)| {
+                Ok(Event {
+                    seq,
+                    turn,
+                    kind,
+                    payload: serde_json::from_str(&payload)?,
+                })
+            })
+            .collect()
     }
 
     pub fn register(&self, id: &str, path: &str, size: u64) -> Result<()> {
@@ -74,4 +258,76 @@ impl History {
         )?;
         Ok(self.state.join(path))
     }
+}
+
+/// Tool result recorded for a finished execution, including the error text of
+/// an execution that failed.
+pub(crate) fn output_text(payload: &Value) -> String {
+    match payload.get("output").and_then(Value::as_str) {
+        Some(output) => output.to_owned(),
+        None => match payload.get("error").and_then(Value::as_str) {
+            Some(error) => format!("error: {error}"),
+            None => String::new(),
+        },
+    }
+}
+
+/// Event content shown to a program that reads the session history.
+pub(crate) fn text_of(kind: &str, payload: &Value) -> String {
+    match kind {
+        "user_message" => payload["content"].as_str().unwrap_or_default().to_owned(),
+        "turn_finished" => payload["text"].as_str().unwrap_or_default().to_owned(),
+        "execution_finished" => output_text(payload),
+        "model_output" => {
+            let mut text = String::new();
+            for item in payload.as_array().into_iter().flatten() {
+                for part in item["content"].as_array().into_iter().flatten() {
+                    if part["type"] == "output_text"
+                        && let Some(part) = part["text"].as_str()
+                    {
+                        if !text.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str(part);
+                    }
+                }
+            }
+            if text.is_empty() {
+                payload.to_string()
+            } else {
+                text
+            }
+        }
+        _ => payload.to_string(),
+    }
+}
+
+/// Executions that started and never got a finished record, as
+/// (execution id, call id, turn). A call that was never started is not an
+/// execution and stays in the history unmarked.
+pub(crate) fn unfinished_executions(events: &[Event]) -> Vec<(String, String, String)> {
+    let mut pending: Vec<(String, String, String)> = Vec::new();
+    for event in events {
+        match event.kind.as_str() {
+            "execution_started" => {
+                if let Some(id) = event.payload["execution_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                {
+                    let call = event.payload["call_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    pending.push((id.to_owned(), call, event.turn.clone()));
+                }
+            }
+            "execution_finished" => {
+                if let Some(id) = event.payload["execution_id"].as_str() {
+                    pending.retain(|(execution, _, _)| execution != id);
+                }
+            }
+            _ => {}
+        }
+    }
+    pending
 }
