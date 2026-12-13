@@ -106,6 +106,83 @@ struct CheckFile {
     repair_rounds: Option<u8>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TrustStatus {
+    Trusted,
+    Untrusted,
+    Unset,
+}
+
+impl TrustStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Trusted => "trusted",
+            Self::Untrusted => "untrusted",
+            Self::Unset => "unset",
+        }
+    }
+
+    pub fn is_trusted(self) -> bool {
+        self == Self::Trusted
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct TrustFile {
+    projects: BTreeMap<PathBuf, bool>,
+}
+
+#[derive(Debug)]
+pub struct ProjectTrust {
+    pub root: PathBuf,
+    pub state_dir: PathBuf,
+    pub status: TrustStatus,
+}
+
+impl ProjectTrust {
+    pub fn from_options(opts: &Options) -> Result<Self> {
+        let workspace = match &opts.workspace {
+            Some(path) => path.canonicalize()?,
+            None => workspace()?,
+        };
+        if !workspace.is_dir() {
+            return Err("workspace must be a directory".into());
+        }
+        let state_dir = resolve_state_dir(opts.state_dir.as_deref())?;
+        Self::resolve(workspace, state_dir)
+    }
+
+    pub fn resolve(workspace: PathBuf, state_dir: PathBuf) -> Result<Self> {
+        let root = project_root(&workspace)?;
+        let status = read_trust(&state_dir, &root)?;
+        Ok(Self {
+            root,
+            state_dir,
+            status,
+        })
+    }
+
+    pub fn record(&self, trusted: bool) -> Result<()> {
+        let path = self.state_dir.join("projects.toml");
+        let mut data = match fs::read_to_string(&path) {
+            Ok(text) => toml::from_str::<TrustFile>(&text)
+                .map_err(|e| format!("{}: {}", path.display(), e.message()))?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => TrustFile::default(),
+            Err(e) => return Err(format!("{}: {e}", path.display()).into()),
+        };
+        data.projects.insert(self.root.clone(), trusted);
+        fs::create_dir_all(&self.state_dir)?;
+        let text = toml::to_string(&data)?;
+        let temporary = self
+            .state_dir
+            .join(format!(".projects.toml.{}", std::process::id()));
+        fs::write(&temporary, text)?;
+        fs::rename(temporary, path)?;
+        Ok(())
+    }
+}
+
 /// The project check of a workspace after validation.
 pub struct Check {
     pub command: Vec<String>,
@@ -138,8 +215,11 @@ fn check_of(file: CheckFile, local: &str) -> Result<Check> {
 /// The check a workspace configures right now. It is read again at the start
 /// of every turn, so an edit of the project file takes effect on the next
 /// turn without restarting the session.
-pub fn project_check(workspace: &Path) -> Result<Option<Check>> {
-    let project = workspace.join(".praxis/project.toml");
+pub fn project_check(workspace: &Path, trusted: bool) -> Result<Option<Check>> {
+    if !trusted {
+        return Ok(None);
+    }
+    let project = project_config(workspace);
     let p: Project = decode(&read(&project, true)?, &project)?;
     let local = project.display().to_string();
     p.check.map(|file| check_of(file, &local)).transpose()
@@ -160,6 +240,8 @@ pub struct Config {
     pub base_url: Option<String>,
     pub api_key_env: String,
     pub execution: Execution,
+    pub project_root: PathBuf,
+    pub project_trusted: bool,
     fields: Vec<(String, String, String)>,
 }
 
@@ -182,13 +264,75 @@ fn decode<T: serde::de::DeserializeOwned>(table: &toml::Table, path: &Path) -> R
 fn workspace() -> Result<PathBuf> {
     let cwd = env::current_dir()?;
     if let Ok(out) = Command::new("git")
-        .args(["rev-parse", "--show-toplevel"])
+        .args(["-c", "core.fsmonitor=false", "rev-parse", "--show-toplevel"])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         && out.status.success()
     {
         return Ok(String::from_utf8(out.stdout)?.trim_end_matches('\n').into());
     }
     Ok(cwd)
+}
+
+fn project_config(workspace: &Path) -> PathBuf {
+    workspace.join(".praxis/project.toml")
+}
+
+fn project_root(workspace: &Path) -> Result<PathBuf> {
+    if let Ok(out) = Command::new("git")
+        .args(["-c", "core.fsmonitor=false", "rev-parse", "--show-toplevel"])
+        .current_dir(workspace)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        && out.status.success()
+    {
+        let root: PathBuf = String::from_utf8(out.stdout)?.trim_end_matches('\n').into();
+        return Ok(root.canonicalize()?);
+    }
+    Ok(workspace.to_path_buf())
+}
+
+fn resolve_state_dir(cli: Option<&Path>) -> Result<PathBuf> {
+    let state = match cli {
+        Some(path) => path.to_path_buf(),
+        None => match env::var_os("PRAXIS_STATE_DIR") {
+            Some(path) => PathBuf::from(path),
+            None => env::var_os("HOME")
+                .map(PathBuf::from)
+                .ok_or("HOME is not set")?
+                .join(".local/state/praxis"),
+        },
+    };
+    Ok(if state.is_relative() {
+        env::current_dir()?.join(state)
+    } else {
+        state
+    })
+}
+
+fn read_trust(state_dir: &Path, root: &Path) -> Result<TrustStatus> {
+    let path = state_dir.join("projects.toml");
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(TrustStatus::Unset),
+        Err(e) => return Err(format!("{}: {e}", path.display()).into()),
+    };
+    let data = toml::from_str::<TrustFile>(&text)
+        .map_err(|e| format!("{}: {}", path.display(), e.message()))?;
+    Ok(match data.projects.get(root) {
+        Some(true) => TrustStatus::Trusted,
+        Some(false) => TrustStatus::Untrusted,
+        None => TrustStatus::Unset,
+    })
+}
+
+pub fn set_project_trust(state_dir: &Path, workspace: &Path, trusted: bool) -> Result<()> {
+    let trust = ProjectTrust::resolve(workspace.canonicalize()?, state_dir.to_path_buf())?;
+    trust.record(trusted)
 }
 
 fn resolve<T: From<String>>(
@@ -249,12 +393,23 @@ impl Config {
         };
         let global = path.display().to_string();
         add("config", global.clone(), &source);
-        let (state, source) = resolve(opts.state_dir, "PRAXIS_STATE_DIR", None, "");
-        let state_dir = match state {
-            Some(p) => p,
-            None => home()?.join(".local/state/praxis"),
+        let state_dir = resolve_state_dir(opts.state_dir.as_deref())?;
+        let source = if opts.state_dir.is_some() {
+            "CLI"
+        } else if env::var_os("PRAXIS_STATE_DIR").is_some() {
+            "PRAXIS_STATE_DIR"
+        } else {
+            "default"
         };
-        add("state_dir", state_dir.display().to_string(), &source);
+        add("state_dir", state_dir.display().to_string(), source);
+        let trust = ProjectTrust::resolve(workspace.clone(), state_dir.clone())?;
+        add("project.trust", trust.status.as_str().into(), "trust state");
+        let project_enabled = trust.status.is_trusted();
+        add(
+            "project.enabled",
+            project_enabled.to_string(),
+            "trust state",
+        );
         let table = read(&path, optional)?;
         let g: Global = decode(&table, &path)?;
         let origin = |section: &str, key: &str| {
@@ -313,9 +468,29 @@ impl Config {
                 origin("memory", key),
             )
         }
-        let project = workspace.join(".praxis/project.toml");
+        let project = project_config(&workspace);
         let local = project.display().to_string();
         let p: Project = decode(&read(&project, true)?, &project)?;
+        if let Some(dir) = &p.memory.dir {
+            add("project.memory.dir", dir.display().to_string(), &local);
+        }
+        if let Some(check) = &p.check {
+            add(
+                "project.check.command",
+                serde_json::to_string(&check.command)?,
+                &local,
+            );
+            add(
+                "project.check.on",
+                check.on.as_deref().unwrap_or("workspace_changed").into(),
+                &local,
+            );
+            add(
+                "project.check.repair_rounds",
+                check.repair_rounds.unwrap_or(0).to_string(),
+                &local,
+            );
+        }
         if g.workspaces.keys().any(|p| !p.is_absolute()) {
             return Err(format!("{global}: workspaces keys must be absolute").into());
         }
@@ -326,10 +501,14 @@ impl Config {
         });
         let (dir, source) = if let Some(w) = mapped {
             (w.memory_dir.clone(), global.as_str())
-        } else if let Some(dir) = p.memory.dir {
-            (dir, local.as_str())
+        } else if project_enabled {
+            if let Some(dir) = p.memory.dir {
+                (dir, local.as_str())
+            } else {
+                (PathBuf::from(".praxis/memories"), "default")
+            }
         } else {
-            (PathBuf::from(".praxis/memories"), "default")
+            (PathBuf::from(".praxis/memories"), "disabled")
         };
         if dir.as_os_str().is_empty()
             || dir.is_absolute()
@@ -342,11 +521,21 @@ impl Config {
             .check
             .as_ref()
             .is_some_and(|file| file.repair_rounds.is_some());
-        let check = p.check.map(|file| check_of(file, &local)).transpose()?;
+        let check = if project_enabled {
+            p.check.map(|file| check_of(file, &local)).transpose()?
+        } else {
+            None
+        };
         add(
             "check.enabled",
             check.is_some().to_string(),
-            if check.is_some() { &local } else { "default" },
+            if check.is_some() {
+                &local
+            } else if project_enabled {
+                "default"
+            } else {
+                "disabled"
+            },
         );
         if let Some(check) = &check {
             add(
@@ -381,6 +570,8 @@ impl Config {
             base_url,
             api_key_env,
             execution,
+            project_root: trust.root,
+            project_trusted: project_enabled,
             fields,
         })
     }

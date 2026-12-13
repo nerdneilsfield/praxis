@@ -1,11 +1,18 @@
 use praxis::{
     Approver, Command, Responses, Result, Session, client,
-    config::{Config, Options},
+    config::{Config, Options, ProjectTrust, TrustStatus},
     daemon,
 };
-use std::{env, process::ExitCode};
+use std::{
+    env,
+    io::{self, IsTerminal, Write},
+    process::ExitCode,
+};
 
 const USAGE: &str = "Usage: praxis [OPTIONS] config show [--sources]
+       praxis [OPTIONS] trust
+       praxis [OPTIONS] trust status
+       praxis [OPTIONS] untrust
        praxis [OPTIONS] run <PROMPT>
        praxis [OPTIONS] --session ID run <PROMPT>
        praxis [OPTIONS] attach SESSION_ID [--after N]
@@ -32,6 +39,37 @@ impl Approver for Terminal {
     fn confirm(&mut self, path: &str, diff: &str) -> Result<bool> {
         client::ask(path, diff)
     }
+}
+
+fn prepare_trust(opts: &Options) -> Result<ProjectTrust> {
+    let mut trust = ProjectTrust::from_options(opts)?;
+    if trust.status == TrustStatus::Unset && io::stdin().is_terminal() && io::stderr().is_terminal()
+    {
+        eprint!(
+            "Trust project {}? Project instructions and checks may run code. [y/N]: ",
+            trust.root.display()
+        );
+        io::stderr().flush()?;
+        let mut answer = String::new();
+        let accepted = match io::stdin().read_line(&mut answer) {
+            Ok(_) => matches!(answer.trim(), "y" | "Y" | "yes" | "YES" | "Yes"),
+            Err(error) => return Err(error.into()),
+        };
+        trust.record(accepted)?;
+        trust.status = if accepted {
+            TrustStatus::Trusted
+        } else {
+            TrustStatus::Untrusted
+        };
+    }
+    if !trust.status.is_trusted() {
+        eprintln!(
+            "project files skipped for {}: trust is {}. User configuration and model shell access remain available; this is not a sandbox.",
+            trust.root.display(),
+            trust.status.as_str()
+        );
+    }
+    Ok(trust)
 }
 
 fn main() -> ExitCode {
@@ -66,11 +104,12 @@ fn cli() -> Result<()> {
                 if args.next().is_some() {
                     return Err("expected one quoted prompt".into());
                 }
-                let config = Config::load(opts)?;
                 let command = Command::parse(&prompt);
                 if !matches!(command, Command::Message(_)) && session.is_none() {
                     return Err(format!("{prompt} requires --session ID").into());
                 }
+                prepare_trust(&opts)?;
+                let config = Config::load(opts)?;
                 // A service that exists takes the command. Once the command
                 // is handed over it is never run a second time here.
                 if let Some(mut conn) = client::connect(&config.state_dir)? {
@@ -102,6 +141,29 @@ fn cli() -> Result<()> {
                         );
                     }
                 }
+                return Ok(());
+            }
+            "trust" => {
+                let trust = ProjectTrust::from_options(&opts)?;
+                match args.next().as_deref() {
+                    None => {
+                        trust.record(true)?;
+                        println!("trusted: {}", trust.root.display());
+                    }
+                    Some("status") if args.next().is_none() => {
+                        println!("{}: {}", trust.status.as_str(), trust.root.display());
+                    }
+                    _ => return Err("expected trust or trust status".into()),
+                }
+                return Ok(());
+            }
+            "untrust" => {
+                if args.next().is_some() {
+                    return Err("untrust takes no arguments".into());
+                }
+                let trust = ProjectTrust::from_options(&opts)?;
+                trust.record(false)?;
+                println!("untrusted: {}", trust.root.display());
                 return Ok(());
             }
             "attach" => {

@@ -30,6 +30,12 @@ fn config_sources_and_project_boundary() {
         );
         String::from_utf8(out.stdout).unwrap()
     };
+    let trusted = cli().arg("trust").output().unwrap();
+    assert!(
+        trusted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&trusted.stderr)
+    );
     let defaults = show(&mut cli());
     assert!(defaults.contains("execution.bun") && defaults.contains("120000"));
     assert!(!root.join(".config").exists());

@@ -1,6 +1,6 @@
 use praxis::{
     Approver, Provider, Result, Session, accept_answer,
-    config::{Config, Options},
+    config::{Config, Options, set_project_trust},
 };
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -130,6 +130,7 @@ fn a1_restore_reload_history_scope_and_no_replay() -> Result<()> {
         state_dir: Some(state.clone()),
         ..Default::default()
     };
+    set_project_trust(&state, &workspace, true)?;
     let config = Config::load(options(&workspace))?;
 
     // A new session takes the entry files as they are now.
@@ -417,6 +418,7 @@ fn a2_refine_confirmation_scope_and_no_tools() -> Result<()> {
     fs::write(global.join("memories/MEMORY.md"), "global memory v1")?;
     fs::write(workspace.join("AGENTS.md"), "project agents v1")?;
     fs::write(memories.join("MEMORY.md"), "project memory v1")?;
+    set_project_trust(&state, &workspace, true)?;
     let config = Config::load(Options {
         workspace: Some(workspace.clone()),
         config: Some(global.join("config.toml")),
@@ -771,6 +773,7 @@ fn a3_project_check_runs_once_and_repairs_once() -> Result<()> {
         )
     };
     fs::write(&project, check(0))?;
+    set_project_trust(&state, &workspace, true)?;
     let config = Config::load(Options {
         workspace: Some(workspace.clone()),
         config: Some(global.join("config.toml")),
@@ -914,6 +917,7 @@ fn a3_project_check_runs_once_and_repairs_once() -> Result<()> {
             .status()?
             .success()
     );
+    set_project_trust(&plain.join(".state"), &plain, true)?;
     let plain_config = Config::load(Options {
         workspace: Some(plain.clone()),
         config: Some(global.join("config.toml")),
@@ -956,6 +960,7 @@ fn a4_linked_entry_is_refused_before_it_is_read() -> Result<()> {
     fs::write(global.join("memories/MEMORY.md"), "global memory v1")?;
     fs::write(workspace.join("AGENTS.md"), "project agents v1")?;
     fs::write(&memory, "project memory v1")?;
+    set_project_trust(&state, &workspace, true)?;
     let config = Config::load(Options {
         workspace: Some(workspace.clone()),
         config: Some(global.join("config.toml")),

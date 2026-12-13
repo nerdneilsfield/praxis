@@ -1061,6 +1061,18 @@ fn a2_cancel_matching_turn_stops_process_groups_and_allows_resume() -> Result<()
         "[check]\ncommand=['/bin/sh','-c','echo $$ > check.pid; sleep 30']\n\
          on='workspace_changed'\nrepair_rounds=0\n",
     )?;
+    let trusted = command(&home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("trust")
+        .output()?;
+    assert!(
+        trusted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&trusted.stderr)
+    );
 
     let mut gateway = Gateway::start()?;
     let mut daemon = Daemon::start(&home, &workspace, &state)?;
@@ -1259,6 +1271,18 @@ fn a2_http_cancel_and_online_delta_allow_the_session_to_continue() -> Result<()>
     fs::create_dir_all(&home)?;
     fs::create_dir_all(&workspace)?;
     fs::create_dir_all(&state)?;
+    let trusted = command(&home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("trust")
+        .output()?;
+    assert!(
+        trusted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&trusted.stderr)
+    );
 
     let gateway = StreamingGateway::start()?;
     let mut daemon = Daemon::start(&home, &workspace, &state)?;

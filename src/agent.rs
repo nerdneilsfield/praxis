@@ -64,6 +64,7 @@ pub struct Session {
     history: History,
     fixed: SessionConfig,
     cancellation: Cancellation,
+    project_trusted: bool,
 }
 
 impl Session {
@@ -77,6 +78,7 @@ impl Session {
             history,
             fixed,
             cancellation,
+            project_trusted: config.project_trusted,
         })
     }
 
@@ -84,12 +86,21 @@ impl Session {
     /// fixed model, credential variable and execution options.
     pub fn resume(config: &Config, id: &str) -> Result<Self> {
         let history = History::resume(&config.workspace, &config.state_dir, id)?;
+        let snapshot = context::parse(&history.snapshot()?);
+        if !config.project_trusted && snapshot.project_trusted {
+            return Err(format!(
+                "session {id} was created while this project was trusted, but that trust is now \
+                 revoked or unset. Reopen the project after deciding trust before resuming this session"
+            )
+            .into());
+        }
         let fixed: SessionConfig = serde_json::from_str(&history.stored_config()?)?;
         let cancellation = history.cancellation().clone();
         Ok(Self {
             history,
             fixed,
             cancellation,
+            project_trusted: config.project_trusted,
         })
     }
 
@@ -132,11 +143,17 @@ impl Session {
         if changed {
             self.history.switch_snapshot(&next.to_value())?;
         }
+        self.project_trusted = config.project_trusted;
         let id = self.history.snapshot_id()?;
         let mut report = format!(
             "snapshot {id} {}",
             if changed { "created" } else { "unchanged" }
         );
+        if !config.project_trusted {
+            report.push_str(
+                "\nproject files disabled: project instructions, memory, skills and checks require trust",
+            );
+        }
         let stats = self.report(config)?;
         if !stats.is_empty() {
             report.push('\n');
@@ -175,7 +192,7 @@ impl Session {
         // The closing check compares the workspace as it was before the model
         // was asked with the workspace as it is after the executions of this
         // turn. A project without a check is never scanned.
-        let project = crate::config::project_check(&self.history.workspace)?;
+        let project = crate::config::project_check(&self.history.workspace, self.project_trusted)?;
         let before = project
             .as_ref()
             .map(|_| check::fingerprint(&self.history.workspace, &self.history.state));
@@ -340,6 +357,12 @@ impl Session {
         global: bool,
         approver: &mut impl Approver,
     ) -> Result<String> {
+        if !global && !config.project_trusted {
+            return Err(
+                "project memory refinement requires project trust; grant trust and reopen or reload the project"
+                    .into(),
+            );
+        }
         self.prepare_turn();
         self.history.begin_turn()?;
         let result = self.refine_inner(config, model, global, approver);
@@ -514,6 +537,7 @@ pub fn run_turn(
         history,
         fixed,
         cancellation,
+        project_trusted: false,
     }
     .turn(model, prompt)
 }

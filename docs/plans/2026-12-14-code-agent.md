@@ -16,10 +16,10 @@
 ### M5 · 已通过 · 编程行为和自纠
 src/context.rs、agent.rs、runtime.rs、tests/turn_smoke.rs。补充面向真实仓库的基础指令和工具契约，明确验证与自主决策。可恢复的 JS 异常以有界 JSON 错误按原 call_id 返回，模型可据此重试。超时、取消、宿主失败和协议残缺仍中止，限制重复调用。验证先出错再修正、改临时仓库并实际运行测试、历史恢复配对和有限退出。真实网关另记。
 
-### M6 · 进行中 · Code Mode
+### M6 · 已通过 · Code Mode
 runtime/worker.mjs、运行时和类型声明。提供 fs.read/write/patch、search.text/files、git.status/diff，保留 shell。按字面且唯一上下文编辑，冲突不改文件。process.start/read/stop 使用会话内编号，跨 execute 读取日志和状态，取消或会话所有者退出时回收。验证空格路径、中文、脏文件、冲突、跨调用和无遗留进程。
 
-### M7 · 待办 · 项目信任与撤销
+### M7 · 进行中 · 项目信任与撤销
 config、context、session、CLI、daemon。按规范化项目根记住用户决定，未信任跳过项目 AGENTS、记忆、技能、检查及项目自动入口，新项目交互询问一次，无终端时不自动授权；全局设置不受项目控制。提供显式 trust、撤销信任、用户级可选执行前 hook 和 env 过滤。每回合在已有变更基础上保留可恢复文件和变更清单，undo 展示范围并确认，拒绝覆盖回合后新改动。文档列明排除项与外部容器运行。验证项目不能自授权、恢复脏文件、拒绝及冲突保护、hook 和过滤。
 
 ### M8 · 待办 · 长上下文
@@ -41,3 +41,5 @@ provider、config、history、CLI、TUI。列出模型、显式切换、reasonin
 按完成顺序在下方记录实测、审阅结论和偏差。
 
 M5 · 7f98582，离线 15 项，真实模型按用户要求暂缓。Antigravity 已通过。
+
+M6 · 9924d3c、96bac17、c3b16af，17项通过，进程查找错误已验证可恢复。Antigravity 已通过。
