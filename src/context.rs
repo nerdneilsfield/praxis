@@ -1,7 +1,10 @@
 use crate::{Result, config::Config};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{fs, io, path::PathBuf};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 const BASE: &str = "You are Praxis, a coding agent. You work by running programs and observing their real results.\n\
 The execute tool runs JavaScript with a praxis object: praxis.shell(command) runs a command in the project root and returns its exit code and an output id, praxis.output.lines(id, {contains, limit}) reads saved output, and praxis.history.read(after, limit) reads earlier events of this session.";
@@ -134,6 +137,20 @@ impl Snapshot {
     }
 }
 
+/// Directory of the memory entry of one scope in a snapshot. The snapshot
+/// decides where a session writes, so a refine never follows a later change
+/// of the configuration.
+pub(crate) fn memory_dir(snapshot: &Snapshot, scope: &str) -> Result<PathBuf> {
+    snapshot
+        .documents
+        .iter()
+        .find(|doc| doc.scope == scope && doc.kind == "memory")
+        .and_then(|doc| Path::new(&doc.path).parent().map(Path::to_path_buf))
+        .ok_or_else(|| {
+            format!("the current snapshot has no {scope} memory entry; run /reload").into()
+        })
+}
+
 /// Line and estimated token counts of both memory entries, with a hint when
 /// an entry passes a configured threshold. Nothing is truncated.
 pub(crate) fn report(snapshot: &Snapshot, warn_lines: usize, warn_tokens: usize) -> String {
@@ -145,14 +162,23 @@ pub(crate) fn report(snapshot: &Snapshot, warn_lines: usize, warn_tokens: usize)
             "{} memory {}: {count} lines, ~{tokens} tokens (estimated)",
             doc.scope, doc.path
         ));
-        if count > warn_lines || tokens > warn_tokens {
-            lines.push(format!(
-                "warning: {} memory exceeds {warn_lines} lines or {warn_tokens} tokens; move details into topic files",
-                doc.scope
-            ));
+        if let Some(hint) = warning(doc, warn_lines, warn_tokens) {
+            lines.push(hint);
         }
     }
     lines.join("\n")
+}
+
+/// Advice to attach to a refine request when one entry is over a threshold.
+pub(crate) fn warning(doc: &Document, warn_lines: usize, warn_tokens: usize) -> Option<String> {
+    let count = doc.text.lines().count();
+    let tokens = estimate_tokens(&doc.text);
+    (count > warn_lines || tokens > warn_tokens).then(|| {
+        format!(
+            "warning: {} memory exceeds {warn_lines} lines or {warn_tokens} tokens; move details into topic files",
+            doc.scope
+        )
+    })
 }
 
 fn estimate_tokens(text: &str) -> usize {

@@ -1,5 +1,5 @@
 use praxis::{
-    Provider, Result, Session,
+    Approver, Provider, Result, Session, accept_answer,
     config::{Config, Options},
 };
 use rusqlite::{Connection, params};
@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     env, fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Output},
 };
 
@@ -48,6 +48,52 @@ fn instructions(request: &Value) -> &str {
     request["instructions"]
         .as_str()
         .expect("request without instructions")
+}
+
+/// A model answer that proposes full new texts for memory files.
+fn proposal(files: Value) -> Value {
+    reply(&json!({"files": files}).to_string())
+}
+
+/// Stands in for the terminal: records every diff it is shown, answers from
+/// a script, and can change a file behind the host's back on the first ask.
+struct Script {
+    answers: VecDeque<bool>,
+    seen: Vec<(String, String)>,
+    touch: Option<PathBuf>,
+    swap: Option<(PathBuf, PathBuf)>,
+}
+
+impl Approver for Script {
+    fn confirm(&mut self, path: &str, diff: &str) -> Result<bool> {
+        self.seen.push((path.to_owned(), diff.to_owned()));
+        if let Some(file) = self.touch.take() {
+            fs::write(file, format!("changed by someone else {}", self.seen.len()))?;
+        }
+        if let Some((dir, outside)) = self.swap.take() {
+            fs::rename(&dir, dir.with_extension("moved"))?;
+            std::os::unix::fs::symlink(&outside, &dir)?;
+        }
+        Ok(self.answers.pop_front().unwrap_or(false))
+    }
+}
+
+impl Script {
+    fn new(answers: &[bool]) -> Self {
+        Self {
+            answers: VecDeque::from(answers.to_vec()),
+            seen: Vec::new(),
+            touch: None,
+            swap: None,
+        }
+    }
+}
+
+fn once(reply: Value) -> Fixture {
+    Fixture {
+        replies: VecDeque::from([reply]),
+        requests: vec![],
+    }
 }
 
 #[test]
@@ -344,5 +390,283 @@ fn a1_restore_reload_history_scope_and_no_replay() -> Result<()> {
             && stderr.contains("tokens (estimated)"),
         "{stderr}"
     );
+    Ok(())
+}
+
+#[test]
+fn a2_refine_confirmation_scope_and_no_tools() -> Result<()> {
+    let root = env::temp_dir().join(format!(
+        "praxis-refine-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    let workspace = root.join("work");
+    let global = root.join("config");
+    let state = root.join("state");
+    let memories = workspace.join(".praxis/memories");
+    fs::create_dir_all(&memories)?;
+    fs::create_dir_all(global.join("memories"))?;
+    fs::write(
+        global.join("config.toml"),
+        "[model]\nname='local'\nbase_url='http://127.0.0.1:1/v1'\napi_key_env=''\n\
+         [memory]\nwarn_lines=2\nwarn_tokens=4\n",
+    )?;
+    fs::write(global.join("AGENTS.md"), "global agents v1")?;
+    fs::write(global.join("memories/MEMORY.md"), "global memory v1")?;
+    fs::write(workspace.join("AGENTS.md"), "project agents v1")?;
+    fs::write(memories.join("MEMORY.md"), "project memory v1")?;
+    let config = Config::load(Options {
+        workspace: Some(workspace.clone()),
+        config: Some(global.join("config.toml")),
+        state_dir: Some(state.clone()),
+        ..Default::default()
+    })?;
+    let mut session = Session::create(&config)?;
+    let memory = memories.join("MEMORY.md");
+
+    // A refused diff is shown and leaves the file alone.
+    let mut model = once(proposal(json!([
+        {"path": "MEMORY.md", "content": "project memory v2"}
+    ])));
+    let mut script = Script::new(&[false]);
+    let report = session.refine(&config, &mut model, false, &mut script)?;
+    assert!(report.contains("rejected MEMORY.md"), "{report}");
+    assert_eq!(fs::read_to_string(&memory)?, "project memory v1");
+    assert_eq!(script.seen.len(), 1);
+    assert_eq!(script.seen[0].0, "MEMORY.md");
+    let shown = &script.seen[0].1;
+    assert!(
+        shown.contains("- project memory v1") && shown.contains("+ project memory v2"),
+        "{shown}"
+    );
+    // Tools stay declared and are forbidden by tool_choice, and the request
+    // carries the current text of the entry file.
+    assert_eq!(model.requests[0]["tool_choice"], "none");
+    assert_eq!(model.requests[0]["tools"][0]["name"], "execute");
+    let asked = model.requests[0]["input"]
+        .as_array()
+        .and_then(|input| input.last())
+        .and_then(|last| last["content"].as_str())
+        .expect("refine request");
+    assert!(
+        asked.contains("project memory v1") && asked.contains("MEMORY.md"),
+        "{asked}"
+    );
+
+    // An accepted diff writes the disk and only the disk.
+    let mut model = once(proposal(json!([
+        {"path": "MEMORY.md", "content": "project memory v2"},
+        {"path": "topic.md", "content": "topic v1"}
+    ])));
+    let mut script = Script::new(&[true, true]);
+    let report = session.refine(&config, &mut model, false, &mut script)?;
+    assert!(
+        report.contains("applied MEMORY.md") && report.contains("applied topic.md"),
+        "{report}"
+    );
+    assert_eq!(script.seen.len(), 2);
+    assert_eq!(fs::read_to_string(&memory)?, "project memory v2");
+    assert_eq!(fs::read_to_string(memories.join("topic.md"))?, "topic v1");
+
+    // A file that changed while it was shown is shown again; refusing the
+    // second time keeps the edit that arrived in between.
+    let mut model = once(proposal(json!([
+        {"path": "MEMORY.md", "content": "project memory v3"}
+    ])));
+    let mut script = Script::new(&[true, false]);
+    script.touch = Some(memory.clone());
+    let report = session.refine(&config, &mut model, false, &mut script)?;
+    assert!(report.contains("rejected MEMORY.md"), "{report}");
+    assert_eq!(script.seen.len(), 2);
+    assert!(
+        script.seen[1].1.contains("- changed by someone else"),
+        "{}",
+        script.seen[1].1
+    );
+    assert_eq!(fs::read_to_string(&memory)?, "changed by someone else 1");
+
+    // Accepting the second showing writes the proposal.
+    fs::write(&memory, "project memory v2")?;
+    let mut model = once(proposal(json!([
+        {"path": "MEMORY.md", "content": "project memory v3"}
+    ])));
+    let mut script = Script::new(&[true, true]);
+    script.touch = Some(memory.clone());
+    let report = session.refine(&config, &mut model, false, &mut script)?;
+    assert!(report.contains("applied MEMORY.md"), "{report}");
+    assert_eq!(script.seen.len(), 2);
+    assert_eq!(fs::read_to_string(&memory)?, "project memory v3");
+
+    // Paths outside the memory directory, other file types, links and
+    // AGENTS.md are refused before anything is shown or written.
+    std::os::unix::fs::symlink(workspace.join("AGENTS.md"), memories.join("link.md"))?;
+    fs::hard_link(workspace.join("AGENTS.md"), memories.join("hard.md"))?;
+    for name in [
+        "AGENTS.md",
+        "../AGENTS.md",
+        "sub/MEMORY.md",
+        "/etc/passwd",
+        "notes.txt",
+        "..",
+        "link.md",
+        "hard.md",
+        "a\nb.md",
+    ] {
+        let mut model = once(proposal(json!([{"path": name, "content": "forged"}])));
+        let mut script = Script::new(&[true]);
+        let outcome = session.refine(&config, &mut model, false, &mut script);
+        assert!(outcome.is_err(), "{name}");
+        assert!(script.seen.is_empty(), "{name}");
+    }
+    assert_eq!(
+        fs::read_to_string(workspace.join("AGENTS.md"))?,
+        "project agents v1"
+    );
+    assert!(!memories.join("sub").exists());
+    assert!(!memories.join("notes.txt").exists());
+
+    // A tool call that arrives anyway is refused and never executed.
+    let mut model = once(call(
+        "c1",
+        "await praxis.shell('printf refine >> runs.txt')",
+    ));
+    let mut script = Script::new(&[true]);
+    let outcome = session.refine(&config, &mut model, false, &mut script);
+    assert!(outcome.is_err());
+    assert!(script.seen.is_empty());
+    assert!(!workspace.join("runs.txt").exists());
+
+    // /refine global writes the global memory directory.
+    let mut model = once(proposal(json!([
+        {"path": "MEMORY.md", "content": "global memory v2"}
+    ])));
+    let mut script = Script::new(&[true]);
+    let report = session.refine(&config, &mut model, true, &mut script)?;
+    assert!(report.contains("applied MEMORY.md"), "{report}");
+    assert!(report.contains("global memory"), "{report}");
+    assert_eq!(
+        fs::read_to_string(global.join("memories/MEMORY.md"))?,
+        "global memory v2"
+    );
+    assert_eq!(fs::read_to_string(&memory)?, "project memory v3");
+
+    // Only a plain yes accepts; a diff escapes control characters so that
+    // proposed content cannot imitate the prompt.
+    assert!(accept_answer("y\n") && accept_answer("yes") && accept_answer("Y"));
+    assert!(!accept_answer("n\n") && !accept_answer("") && !accept_answer("y\r\n"));
+    assert!(!accept_answer("y\u{1b}[1A") && !accept_answer("\u{1b}]0;y\u{7}"));
+    let mut model = once(proposal(json!([{
+        "path": "MEMORY.md",
+        "content": "forged\u{1b}[2J\nwrite MEMORY.md? [y/N] y"
+    }])));
+    let mut script = Script::new(&[false]);
+    session.refine(&config, &mut model, false, &mut script)?;
+    let shown = &script.seen[0].1;
+    assert!(!shown.contains('\u{1b}'), "{shown}");
+    assert!(shown.contains("\\u{1b}"), "{shown}");
+    assert_eq!(fs::read_to_string(&memory)?, "project memory v3");
+
+    // A missing directory is created only after the user accepts.
+    fs::remove_dir_all(&memories)?;
+    let mut model = once(proposal(json!([
+        {"path": "MEMORY.md", "content": "created after approval"}
+    ])));
+    let mut script = Script::new(&[false]);
+    let report = session.refine(&config, &mut model, false, &mut script)?;
+    assert!(report.contains("rejected MEMORY.md"), "{report}");
+    assert!(script.seen[0].1.contains("+ created after approval"));
+    assert!(!memories.exists());
+    let mut model = once(proposal(json!([
+        {"path": "MEMORY.md", "content": "created after approval"}
+    ])));
+    let mut script = Script::new(&[true]);
+    session.refine(&config, &mut model, false, &mut script)?;
+    assert_eq!(fs::read_to_string(&memory)?, "created after approval");
+
+    // A final newline is a difference too.
+    fs::write(&memory, "trailing\n")?;
+    let mut model = once(proposal(json!([
+        {"path": "MEMORY.md", "content": "trailing"}
+    ])));
+    let mut script = Script::new(&[false]);
+    session.refine(&config, &mut model, false, &mut script)?;
+    assert_eq!(script.seen[0].1, "  trailing\n- \n");
+    assert_eq!(fs::read_to_string(&memory)?, "trailing\n");
+
+    // A link in the directory chain would write outside the workspace.
+    let outside = root.join("outside");
+    fs::create_dir_all(outside.join("memories"))?;
+    let kept = workspace.join(".praxis.kept");
+    fs::rename(workspace.join(".praxis"), &kept)?;
+    std::os::unix::fs::symlink(&outside, workspace.join(".praxis"))?;
+    let mut model = once(proposal(json!([
+        {"path": "MEMORY.md", "content": "escaped"}
+    ])));
+    let mut script = Script::new(&[true]);
+    assert!(
+        session
+            .refine(&config, &mut model, false, &mut script)
+            .is_err()
+    );
+    assert!(script.seen.is_empty());
+    assert!(!outside.join("memories/MEMORY.md").exists());
+    fs::remove_file(workspace.join(".praxis"))?;
+    fs::rename(&kept, workspace.join(".praxis"))?;
+
+    // The same replacement during the confirmation is refused before the
+    // write, so the directory that was moved away keeps its content.
+    let mut model = once(proposal(json!([
+        {"path": "MEMORY.md", "content": "swapped"}
+    ])));
+    let mut script = Script::new(&[true]);
+    script.swap = Some((memories.clone(), outside.clone()));
+    assert!(
+        session
+            .refine(&config, &mut model, false, &mut script)
+            .is_err()
+    );
+    assert_eq!(script.seen.len(), 1);
+    assert!(!outside.join("MEMORY.md").exists());
+    assert_eq!(
+        fs::read_to_string(memories.with_extension("moved").join("MEMORY.md"))?,
+        "trailing\n"
+    );
+    fs::remove_file(&memories)?;
+    fs::rename(memories.with_extension("moved"), &memories)?;
+    assert_eq!(fs::read_to_string(&memory)?, "trailing\n");
+
+    // The snapshot is untouched and the proposals stay in the conversation.
+    let mut model = once(reply("after"));
+    assert_eq!(session.turn(&mut model, "zeta")?, "after");
+    let sent = instructions(&model.requests[0]);
+    assert!(
+        sent.contains("project memory v1") && sent.contains("global memory v1"),
+        "{sent}"
+    );
+    assert!(!sent.contains("v2") && !sent.contains("v3"), "{sent}");
+    let input = model.requests[0]["input"].as_array().expect("input");
+    assert!(
+        input.iter().any(|item| item["content"]
+            .as_str()
+            .is_some_and(|text| text.contains("Refine the project memory"))),
+        "{input:?}"
+    );
+    assert!(
+        input.iter().any(|item| item["content"]
+            .as_array()
+            .is_some_and(|parts| parts.iter().any(|part| part["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("\"files\""))))),
+        "{input:?}"
+    );
+    let db = Connection::open(state.join("history.db"))?;
+    let snapshots: i64 = db.query_row(
+        "SELECT COUNT(*) FROM snapshots WHERE session_id=?1",
+        [session.id()],
+        |r| r.get(0),
+    )?;
+    assert_eq!(snapshots, 1);
     Ok(())
 }

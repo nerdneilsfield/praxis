@@ -1,8 +1,12 @@
 use praxis::{
-    Command, Responses, Result, Session,
+    Approver, Command, Responses, Result, Session, accept_answer,
     config::{Config, Options},
 };
-use std::{env, process::ExitCode};
+use std::{
+    env,
+    io::{self, Write},
+    process::ExitCode,
+};
 
 const USAGE: &str = "Usage: praxis [OPTIONS] config show [--sources]
        praxis [OPTIONS] run <PROMPT>
@@ -19,6 +23,23 @@ Options:
   --model NAME     Model name
   --base-url URL   Responses API base URL
   -h, --help       Print help";
+
+/// Shows a diff and asks on the terminal. An answer that is not a plain yes,
+/// or no answer at all, leaves the file as it is.
+struct Terminal;
+
+impl Approver for Terminal {
+    fn confirm(&mut self, path: &str, diff: &str) -> Result<bool> {
+        println!("{path}\n{diff}");
+        print!("write {path}? [y/N] ");
+        io::stdout().flush()?;
+        let mut answer = String::new();
+        if io::stdin().read_line(&mut answer)? == 0 {
+            return Ok(false);
+        }
+        Ok(accept_answer(&answer))
+    }
+}
 
 fn main() -> ExitCode {
     match cli() {
@@ -75,8 +96,12 @@ fn cli() -> Result<()> {
                         println!("{}", open.turn(&mut provider, &text)?);
                     }
                     Command::Reload => println!("{}", open.reload(&config)?),
-                    Command::Refine { .. } => {
-                        return Err("/refine is not implemented yet".into());
+                    Command::Refine { global } => {
+                        let mut provider = Responses::new(open.fixed())?;
+                        println!(
+                            "{}",
+                            open.refine(&config, &mut provider, global, &mut Terminal)?
+                        );
                     }
                 }
                 return Ok(());

@@ -3,12 +3,25 @@ use crate::{
     config::{Config, SessionConfig},
     context,
     history::{History, output_text, unfinished_executions},
+    refine::{self, Approver, Outcome},
     runtime,
 };
 use serde_json::{Value, json};
 use std::path::Path;
 
 const UNKNOWN: &str = "result unknown: the execution did not finish before the session ended";
+
+/// The final text of a response, taken from its assistant messages.
+fn final_text(items: &[Value]) -> String {
+    items
+        .iter()
+        .filter(|i| i["type"] == "message" && i["role"] == "assistant")
+        .filter_map(|i| i["content"].as_array())
+        .flatten()
+        .filter(|c| c["type"] == "output_text")
+        .filter_map(|c| c["text"].as_str())
+        .collect()
+}
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -160,14 +173,7 @@ impl Session {
             if !calls.is_empty() {
                 continue;
             }
-            let text: String = items
-                .iter()
-                .filter(|i| i["type"] == "message" && i["role"] == "assistant")
-                .filter_map(|i| i["content"].as_array())
-                .flatten()
-                .filter(|c| c["type"] == "output_text")
-                .filter_map(|c| c["text"].as_str())
-                .collect();
+            let text = final_text(&items);
             if text.is_empty() {
                 return Err("response has no final text or tool calls".into());
             }
@@ -175,6 +181,90 @@ impl Session {
                 .event("turn_finished", &json!({"text": text}))?;
             return Ok(text);
         }
+    }
+
+    /// Continue the conversation with a built-in request to tidy the project
+    /// memory, or the global one. The model may only answer with a text
+    /// patch: tools stay declared and tool_choice=none forbids calling them,
+    /// and a call that arrives anyway is recorded and refused, never run.
+    /// Every proposed file is shown as a diff and written only after the user
+    /// accepts it against the text that is on disk at that moment. The
+    /// snapshot is left alone, so the proposal becomes part of the prefix
+    /// only after /reload or a new session.
+    pub fn refine(
+        &mut self,
+        config: &Config,
+        model: &mut impl Provider,
+        global: bool,
+        approver: &mut impl Approver,
+    ) -> Result<String> {
+        self.mark_unknown()?;
+        let snapshot = context::parse(&self.history.snapshot()?);
+        let scope = if global { "global" } else { "project" };
+        let dir = context::memory_dir(&snapshot, scope)?;
+        // The workspace and the configuration directory are the trusted
+        // roots; only the components below them are checked for links.
+        let root = if global {
+            config.config_path.parent().map(Path::to_path_buf)
+        } else {
+            Some(config.workspace.clone())
+        }
+        .unwrap_or_default();
+        let hint = snapshot
+            .documents
+            .iter()
+            .find(|doc| doc.scope == scope && doc.kind == "memory")
+            .and_then(|doc| context::warning(doc, config.warn_lines, config.warn_tokens));
+        let request = refine::instruction(scope, &dir, hint)?;
+        let mut input = self.restore()?;
+        self.history.begin_turn()?;
+        let user = json!({"role": "user", "content": request});
+        self.history.event("user_message", &user)?;
+        input.push(user);
+        let items = model.respond(json!({
+            "input": input,
+            "instructions": snapshot.instructions(),
+            "tools": snapshot.tools(),
+            "tool_choice": "none",
+            "store": false,
+            "stream": true
+        }))?;
+        self.history.event("model_output", &json!(items))?;
+        if items.iter().any(|item| item["type"] == "function_call") {
+            return Err("refine does not run tools".into());
+        }
+        let text = final_text(&items);
+        if text.is_empty() {
+            return Err("refine response has no text".into());
+        }
+        let patches = refine::parse(&text)?;
+        for patch in &patches {
+            refine::target(&root, &dir, &patch.path)?;
+        }
+        let mut applied = Vec::new();
+        let mut rejected = Vec::new();
+        for patch in &patches {
+            match refine::apply(&root, &dir, patch, approver)? {
+                Outcome::Applied => applied.push(patch.path.clone()),
+                Outcome::Rejected => rejected.push(patch.path.clone()),
+                Outcome::Unchanged => {}
+            }
+        }
+        self.history.event(
+            "turn_finished",
+            &json!({"text": text, "applied": applied, "rejected": rejected}),
+        )?;
+        let mut report = format!("refine {scope} memory in {}", dir.display());
+        for name in applied {
+            report.push_str(&format!("\napplied {name}"));
+        }
+        for name in rejected {
+            report.push_str(&format!("\nrejected {name}"));
+        }
+        if report.lines().count() == 1 {
+            report.push_str("\nnothing to write");
+        }
+        Ok(report)
     }
 
     /// Close the records of executions that started and never finished. Such
