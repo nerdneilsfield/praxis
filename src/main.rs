@@ -1,23 +1,59 @@
-use std::process::ExitCode;
+use praxis::{
+    Result,
+    config::{Config, Options},
+};
+use std::{env, process::ExitCode};
 
-const USAGE: &str = "\
-Usage: praxis [OPTIONS]
+const USAGE: &str = "Usage: praxis [OPTIONS] config show [--sources]
 
 Options:
-  -h, --help  Print help
-";
+  --workspace DIR  Project root
+  --config FILE    Global configuration
+  --state-dir DIR  Session data
+  --model NAME     Model name
+  --base-url URL   Responses API base URL
+  -h, --help       Print help";
 
 fn main() -> ExitCode {
-    if let Some(arg) = std::env::args_os().nth(1) {
-        match arg.to_str() {
-            Some("-h") | Some("--help") => {}
-            _ => {
-                eprintln!("praxis: unknown argument '{}'", arg.to_string_lossy());
-                return ExitCode::from(2);
-            }
+    match cli() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("praxis: {err}");
+            ExitCode::FAILURE
         }
     }
+}
 
-    print!("praxis {}\n\n{}", env!("CARGO_PKG_VERSION"), USAGE);
-    ExitCode::SUCCESS
+fn cli() -> Result<()> {
+    let mut args = env::args().skip(1);
+    let mut opts = Options::default();
+    while let Some(arg) = args.next() {
+        let mut value = || {
+            args.next()
+                .ok_or_else(|| format!("missing value for {arg}"))
+        };
+        match arg.as_str() {
+            "--workspace" => opts.workspace = Some(value()?.into()),
+            "--config" => opts.config = Some(value()?.into()),
+            "--state-dir" => opts.state_dir = Some(value()?.into()),
+            "--base-url" => opts.base_url = Some(value()?),
+            "--model" => opts.model = Some(value()?),
+            "-h" | "--help" => break,
+            "config" => {
+                if args.next().as_deref() != Some("show") {
+                    return Err("expected config show [--sources]".into());
+                }
+                let sources = match args.next().as_deref() {
+                    None => false,
+                    Some("--sources") if args.next().is_none() => true,
+                    _ => return Err("expected config show [--sources]".into()),
+                };
+                println!("{}", Config::load(opts)?.show(sources));
+                return Ok(());
+            }
+            _ => return Err(format!("unknown argument '{arg}'").into()),
+        }
+    }
+    println!("praxis {}\n\n{USAGE}", env!("CARGO_PKG_VERSION"));
+    Ok(())
 }

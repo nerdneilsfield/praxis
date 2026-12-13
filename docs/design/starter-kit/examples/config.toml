@@ -4,7 +4,7 @@ name = "main"
 api_key_env = "PRAXIS_API_KEY"
 
 [execution]
-node = "node"
+bun = "bun"
 shell = "/bin/bash"
 timeout_ms = 120000
 result_bytes = 16384

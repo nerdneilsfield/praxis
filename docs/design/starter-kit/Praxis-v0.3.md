@@ -10,7 +10,7 @@ Praxis 取自希腊语 πρᾶξις，意为行动或实践。在这个项目�
 
 ### 1.1　首个任务的验收场景
 
-在 Linux 开发机上，使用稳定版 Rust、Cargo 和 Node.js 22 或更新版本。默认测试只访问临时工作区，使用预设响应驱动真正的 JavaScript 进程和 shell。第一条响应要求执行 printf praxis，第二条响应返回命令结果。测试必须检查第二次请求确实包含第一次调用产生的输出。
+在 Linux 开发机上，使用稳定版 Rust、Cargo 和 Bun。默认测试只访问临时工作区，使用预设响应驱动真正的 JavaScript 进程和 shell。第一条响应要求执行 printf praxis，第二条响应返回命令结果。测试必须检查第二次请求确实包含第一次调用产生的输出。
 
 ```sh
 cargo test --test turn_smoke
@@ -85,7 +85,7 @@ name = "main"
 api_key_env = "PRAXIS_API_KEY"
 
 [execution]
-node = "node"
+bun = "bun"
 shell = "/bin/bash"
 timeout_ms = 120000
 result_bytes = 16384
@@ -102,7 +102,7 @@ warn_tokens = 1500
 | model.base_url | 字符串，无默认值。 | 去掉末尾斜杠后追加 /responses。 |
 | model.name | 字符串，无默认值。 | 直接写入请求的 model 字段。 |
 | model.api_key_env | 字符串，PRAXIS_API_KEY。 | 从进程环境读取令牌。空字符串表示无认证的本地端点。 |
-| execution.node | 字符串，node。 | 通过 PATH 查找，也接受绝对路径。 |
+| execution.bun | 字符串，bun。 | 通过 PATH 查找，也接受绝对路径。 |
 | execution.shell | 字符串，/bin/bash。 | 以 -c 运行命令，工作目录为项目根目录。 |
 | execution.timeout_ms | 正整数，120000。 | 限制单次 execute 的总耗时，单位为毫秒。 |
 | execution.result_bytes | 正整数，16384。 | 控制回传模型的单次程序结果大小，单位为字节。 |
@@ -203,7 +203,7 @@ config show 输出解析后的值、来源及检查是否启用，认证项仅�
 
 # 8　Code Mode 执行协议
 
-模型只调用 execute，参数为包含 code 字符串的 JSON 对象。code 是标准 JavaScript 异步函数体。Rust 启动 Node.js 子进程，将宿主对象 praxis 作为参数传入。下列 TypeScript 声明同时用于接口说明和编辑器提示，运行过程中无须调用 tsc。
+模型只调用 execute，参数为包含 code 字符串的 JSON 对象。code 是标准 JavaScript 异步函数体。Rust 启动 Bun 子进程，将宿主对象 praxis 作为参数传入。下列 TypeScript 声明同时用于接口说明和编辑器提示，运行过程中无须调用 tsc。
 
 ```typescript
 interface Praxis {
@@ -239,7 +239,7 @@ declare const praxis: Praxis;
 
 Rust 将 shell 的标准输出和错误输出按接收顺序写入同一文件。lines 按字面子串筛选，保持行序。history.read 只读取当前会话中大于 after 的记录。超出 result_bytes 时保存完整结果，回传含 outputId、preview 和 truncated 的有效 JSON。程序日志走标准错误通道。用户取消或超时时，宿主终止本次调用及其派生的命令进程组，并记录结束原因。
 
-Node.js 在当前用户权限下运行，仅适合可信开发环境。整理记忆时保留原工具声明并以 tool_choice=none 禁止工具调用，宿主只解析补丁并等待用户确认，不执行返回的程序。
+Bun 在当前用户权限下运行，仅适合可信开发环境。整理记忆时保留原工具声明并以 tool_choice=none 禁止工具调用，宿主只解析补丁并等待用户确认，不执行返回的程序。
 
 # 9　模型协议与离线测试数据
 
