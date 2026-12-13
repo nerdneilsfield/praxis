@@ -115,6 +115,22 @@ fn tool_continuation_and_interrupted_stream() {
         let invalid =
             json!({"type":"function_call","name":"execute","call_id":"bad","arguments":"{"});
         chunked(stream, &completed(json!([call, invalid])));
+        let (stream, _) = request(&listener);
+        let data = json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "output": [{
+                    "type": "function_call",
+                    "name": "execute",
+                    "call_id": "unterminated",
+                    "arguments": json!({
+                        "code": "await praxis.shell('echo run > unterminated.marker')"
+                    }).to_string()
+                }]
+            }
+        });
+        chunked(stream, &format!("event: response.completed\ndata: {data}"));
     });
     let run = || {
         Command::new(env!("CARGO_BIN_EXE_praxis"))
@@ -143,6 +159,9 @@ fn tool_continuation_and_interrupted_stream() {
     assert!(!String::from_utf8_lossy(&failed.stderr).contains("local-secret"));
     let malformed = run();
     assert!(!malformed.status.success());
+    let unterminated = run();
+    assert!(!unterminated.status.success());
+    assert!(!root.join("unterminated.marker").exists());
     server.join().unwrap();
     let db = Connection::open(root.join("history.db")).unwrap();
     let count = |kind: &str| {
@@ -151,7 +170,7 @@ fn tool_continuation_and_interrupted_stream() {
         })
         .unwrap()
     };
-    assert_eq!(count("user_message"), 3);
+    assert_eq!(count("user_message"), 4);
     let secrets: i64 = db
         .query_row(
             "SELECT count(*) FROM sessions WHERE config LIKE '%local-secret%'",

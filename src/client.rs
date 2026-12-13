@@ -119,6 +119,7 @@ pub fn run(
             }
             Some("result") => text = frame["text"].as_str().map(str::to_owned),
             Some("failed") => failure = Some(refusal(&frame)),
+            Some("response.output_text.delta") => eprintln!("{frame}"),
             Some("idle") => break,
             _ => {}
         }
@@ -151,6 +152,7 @@ pub fn attach(state: &Path, id: &str, after: i64) -> Result<()> {
                     println!("{frame}");
                 }
             }
+            Some("response.output_text.delta") => println!("{frame}"),
             Some("caught_up") if !busy => break,
             Some("idle") => break,
             _ => {}

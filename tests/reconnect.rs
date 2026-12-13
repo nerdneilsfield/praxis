@@ -88,6 +88,10 @@ impl Gateway {
                 }
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        if let Err(error) = stream.set_nonblocking(false) {
+                            eprintln!("gateway: {error}");
+                            continue;
+                        }
                         if let Err(error) = serve(stream, &requests_tx, &responses_rx) {
                             eprintln!("gateway: {error}");
                         }
@@ -193,6 +197,228 @@ fn write_sse(stream: &mut TcpStream, output: &Value) -> Result<()> {
     Ok(())
 }
 
+enum StreamAction {
+    Delta(String),
+    Complete(Value),
+}
+
+enum StreamEvent {
+    HeadersHeld,
+    HeadersSent,
+    DeltaSent,
+    Closed,
+    Completed,
+}
+
+struct StreamingGateway {
+    addr: std::net::SocketAddr,
+    actions: Option<Sender<StreamAction>>,
+    events: Receiver<StreamEvent>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl StreamingGateway {
+    fn start() -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let (actions, action_rx) = mpsc::channel();
+        let (event_tx, events) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_in_thread = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !stop_in_thread.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if let Err(error) = stream.set_nonblocking(false) {
+                            eprintln!("streaming gateway: {error}");
+                            continue;
+                        }
+                        if let Err(error) =
+                            serve_stream(stream, &event_tx, &action_rx, &stop_in_thread)
+                            && !stop_in_thread.load(Ordering::Relaxed)
+                        {
+                            eprintln!("streaming gateway: {error}");
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => {
+                        eprintln!("streaming gateway: {error}");
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            addr,
+            actions: Some(actions),
+            events,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn delta(&self, text: &str) -> Result<()> {
+        self.actions
+            .as_ref()
+            .ok_or("streaming gateway closed")?
+            .send(StreamAction::Delta(text.to_owned()))?;
+        Ok(())
+    }
+
+    fn complete(&self, output: Value) -> Result<()> {
+        self.actions
+            .as_ref()
+            .ok_or("streaming gateway closed")?
+            .send(StreamAction::Complete(output))?;
+        Ok(())
+    }
+
+    fn event(&self, stage: &str) -> Result<StreamEvent> {
+        self.events
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|error| format!("{stage}: {error}").into())
+    }
+}
+
+impl Drop for StreamingGateway {
+    fn drop(&mut self) {
+        self.actions.take();
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn serve_stream(
+    mut stream: TcpStream,
+    events: &Sender<StreamEvent>,
+    actions: &Receiver<StreamAction>,
+    stop: &AtomicBool,
+) -> Result<()> {
+    let request = read_request(&mut stream)?;
+    if request["tool_choice"] == "none" {
+        events.send(StreamEvent::HeadersHeld)?;
+        wait_for_close(&mut stream, stop)?;
+        events.send(StreamEvent::Closed)?;
+        return Ok(());
+    }
+    let prompt = request["input"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rev()
+        .find(|item| item["role"] == "user")
+        .and_then(|item| item["content"].as_str())
+        .unwrap_or_default();
+    match prompt {
+        "wait for headers" => {
+            events.send(StreamEvent::HeadersHeld)?;
+            wait_for_close(&mut stream, stop)?;
+            events.send(StreamEvent::Closed)?;
+        }
+        "wait in stream" => {
+            write_stream_headers(&mut stream)?;
+            events.send(StreamEvent::HeadersSent)?;
+            let Some(StreamAction::Delta(delta)) = next_action(actions, stop)? else {
+                return Err("waiting stream received the wrong action".into());
+            };
+            write_delta(&mut stream, &delta)?;
+            events.send(StreamEvent::DeltaSent)?;
+            wait_for_close(&mut stream, stop)?;
+            events.send(StreamEvent::Closed)?;
+        }
+        "say done" => {
+            write_stream_headers(&mut stream)?;
+            events.send(StreamEvent::HeadersSent)?;
+            let Some(StreamAction::Delta(delta)) = next_action(actions, stop)? else {
+                return Err("completing stream received the wrong action".into());
+            };
+            write_delta(&mut stream, &delta)?;
+            events.send(StreamEvent::DeltaSent)?;
+            let Some(StreamAction::Complete(output)) = next_action(actions, stop)? else {
+                return Err("completing stream received the wrong action".into());
+            };
+            write_sse(&mut stream, &output)?;
+            events.send(StreamEvent::Completed)?;
+        }
+        other => return Err(format!("unexpected streaming prompt {other:?}").into()),
+    }
+    Ok(())
+}
+
+fn write_stream_headers(stream: &mut TcpStream) -> Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+    )?;
+    stream.flush()?;
+    Ok(())
+}
+
+fn write_delta(stream: &mut TcpStream, delta: &str) -> Result<()> {
+    let data = json!({"type": "response.output_text.delta", "delta": delta});
+    write!(
+        stream,
+        "event: response.output_text.delta\ndata: {data}\n\n"
+    )?;
+    stream.flush()?;
+    Ok(())
+}
+
+fn next_action(
+    actions: &Receiver<StreamAction>,
+    stop: &AtomicBool,
+) -> Result<Option<StreamAction>> {
+    loop {
+        match actions.recv_timeout(Duration::from_millis(25)) {
+            Ok(action) => return Ok(Some(action)),
+            Err(mpsc::RecvTimeoutError::Timeout) if !stop.load(Ordering::Relaxed) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Ok(None);
+            }
+        }
+    }
+}
+
+fn wait_for_close(stream: &mut TcpStream, stop: &AtomicBool) -> Result<()> {
+    stream.set_read_timeout(Some(Duration::from_millis(25)))?;
+    let mut byte = [0];
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err("streaming gateway stopped".into());
+        }
+        match stream.read(&mut byte) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                ) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 struct Daemon {
     child: Child,
 }
@@ -278,7 +504,7 @@ fn run_client_prompt_session(
     Ok(command
         .arg("run")
         .arg(prompt)
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?)
 }
@@ -529,6 +755,13 @@ fn session_events(state: &Path, session: &str) -> Result<Vec<Value>> {
             }))
         })
         .collect()
+}
+
+fn last_seq(state: &Path, session: &str) -> Result<i64> {
+    Ok(session_events(state, session)?
+        .last()
+        .and_then(|event| event["seq"].as_i64())
+        .unwrap_or_default())
 }
 
 fn wait_for_pid(path: &Path, timeout: Duration) -> Result<i32> {
@@ -999,6 +1232,181 @@ fn a2_cancel_matching_turn_stops_process_groups_and_allows_resume() -> Result<()
             .iter()
             .any(|event| { event["turn_id"] == refine_turn && event["kind"] == "turn_finished" })
     );
+
+    daemon.stop()?;
+    Ok(())
+}
+
+#[test]
+fn a2_http_cancel_and_online_delta_allow_the_session_to_continue() -> Result<()> {
+    let root = TempDir::new()?;
+    let home = root.path.join("home");
+    let workspace = root.path.join("work");
+    let state = root.path.join("state");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir_all(&state)?;
+
+    let gateway = StreamingGateway::start()?;
+    let mut daemon = Daemon::start(&home, &workspace, &state)?;
+
+    let first = run_client_prompt(
+        &home,
+        &workspace,
+        &state,
+        &gateway.base_url(),
+        "wait for headers",
+    )?;
+    let (session, first_turn) = session_and_turn(first)?;
+    assert!(matches!(
+        gateway.event("first headers")?,
+        StreamEvent::HeadersHeld
+    ));
+    let cancelled = cancel_turn(&home, &workspace, &state, &session, &first_turn)?;
+    assert!(
+        cancelled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cancelled.stderr)
+    );
+    assert!(matches!(gateway.event("first close")?, StreamEvent::Closed));
+    wait_for_event(&state, &session, &first_turn, "turn_cancelled")?;
+
+    let second = run_client_prompt_session(
+        &home,
+        &workspace,
+        &state,
+        &gateway.base_url(),
+        Some(&session),
+        "wait in stream",
+    )?;
+    let (_, second_turn) = session_and_turn(second)?;
+    assert!(matches!(
+        gateway.event("second headers")?,
+        StreamEvent::HeadersSent
+    ));
+
+    let after = last_seq(&state, &session)?;
+    let mut attached = TestConnection::connect(&state.join("daemon.sock"))?;
+    attached.send(json!({"op": "attach", "session_id": session, "after": after}))?;
+    let subscribed = attached.read()?;
+    assert_eq!(subscribed["type"], "subscribed");
+    assert_eq!(subscribed["busy"], true);
+    assert_eq!(attached.read()?["type"], "caught_up");
+    gateway.delta("live")?;
+    assert!(matches!(
+        gateway.event("second delta")?,
+        StreamEvent::DeltaSent
+    ));
+    let delta = attached.read()?;
+    assert_eq!(delta["type"], "response.output_text.delta");
+    assert_eq!(delta["delta"], "live");
+
+    let cancelled = cancel_turn(&home, &workspace, &state, &session, &second_turn)?;
+    assert!(
+        cancelled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cancelled.stderr)
+    );
+    assert!(matches!(
+        gateway.event("second close")?,
+        StreamEvent::Closed
+    ));
+    wait_for_event(&state, &session, &second_turn, "turn_cancelled")?;
+    let mut saw_cancelled = false;
+    loop {
+        let frame = attached.read()?;
+        if frame["type"] == "event"
+            && frame["turn_id"] == second_turn
+            && frame["kind"] == "turn_cancelled"
+        {
+            saw_cancelled = true;
+        }
+        if frame["type"] == "idle" {
+            break;
+        }
+    }
+    assert!(saw_cancelled);
+
+    let mut refine = TestConnection::connect(&state.join("daemon.sock"))?;
+    refine.send(json!({
+        "op": "run",
+        "workspace": workspace.display().to_string(),
+        "model": "reconnect-test",
+        "base_url": gateway.base_url(),
+        "session": session,
+        "prompt": "/refine",
+    }))?;
+    let accepted = refine.read()?;
+    assert_eq!(accepted["type"], "accepted");
+    let refine_turn = accepted["turn_id"]
+        .as_str()
+        .ok_or("refine was accepted without a turn id")?
+        .to_owned();
+    assert!(matches!(
+        gateway.event("refine headers")?,
+        StreamEvent::HeadersHeld
+    ));
+    let cancelled = cancel_turn(&home, &workspace, &state, &session, &refine_turn)?;
+    assert!(
+        cancelled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cancelled.stderr)
+    );
+    assert!(matches!(
+        gateway.event("refine close")?,
+        StreamEvent::Closed
+    ));
+    wait_for_event(&state, &session, &refine_turn, "turn_cancelled")?;
+    drop(refine);
+
+    let final_run = run_client_prompt_session(
+        &home,
+        &workspace,
+        &state,
+        &gateway.base_url(),
+        Some(&session),
+        "say done",
+    )?;
+    assert!(matches!(
+        gateway.event("final headers")?,
+        StreamEvent::HeadersSent
+    ));
+    gateway.delta("online")?;
+    assert!(matches!(
+        gateway.event("final delta")?,
+        StreamEvent::DeltaSent
+    ));
+    thread::sleep(Duration::from_millis(200));
+    gateway.complete(final_answer("continued"))?;
+    assert!(matches!(
+        gateway.event("final completion")?,
+        StreamEvent::Completed
+    ));
+
+    let output = run_with_timeout(final_run, Duration::from_secs(10))?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "continued");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("\"type\":\"response.output_text.delta\"")
+            && stderr.contains("\"delta\":\"online\""),
+        "{stderr}"
+    );
+
+    assert_eq!(count_events(&state, "response.output_text.delta"), 0);
+    assert_eq!(count_events(&state, "turn_finished"), 1);
+    assert_eq!(count_events(&state, "execution_started"), 0);
+    let db = Connection::open(state.join("history.db"))?;
+    let leaked: i64 = db.query_row(
+        "SELECT COUNT(*) FROM events WHERE payload LIKE '%online%'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(leaked, 0);
 
     daemon.stop()?;
     Ok(())

@@ -226,8 +226,9 @@ fn run(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Re
     }));
     // The turn is registered. It runs even when the terminal went away
     // before it could read the acceptance.
+    let observer = Arc::clone(&entry);
     thread::spawn(move || {
-        let outcome = execute(session, &config, command, tx);
+        let outcome = execute(session, &config, command, tx, observer);
         close(&entry, turn.as_ref(), outcome);
     });
     accepted?;
@@ -311,15 +312,16 @@ fn execute(
     config: &Config,
     command: Command,
     confirm: Sender<Frame>,
+    observer: Shared,
 ) -> Result<String> {
     match command {
         Command::Reload => session.reload(config),
         Command::Message(text) => {
-            let mut model = Responses::new(session.fixed())?;
+            let mut model = model(&session, observer)?;
             session.turn(&mut model, &text)
         }
         Command::Refine { global } => {
-            let mut model = Responses::new(session.fixed())?;
+            let mut model = model(&session, observer)?;
             let mut approver = Terminal {
                 tx: confirm,
                 cancellation: session.cancellation().clone(),
@@ -327,6 +329,20 @@ fn execute(
             session.refine(config, &mut model, global, &mut approver)
         }
     }
+}
+
+fn model(session: &Session, observer: Shared) -> Result<Responses> {
+    let mut model = Responses::new(session.fixed())?;
+    model.set_cancellation(session.cancellation().clone());
+    model.set_delta_sink(Box::new(move |delta| {
+        let line = json!({
+            "type": "response.output_text.delta",
+            "delta": delta,
+        })
+        .to_string();
+        send(&observer, Frame::Line(line));
+    }));
+    Ok(model)
 }
 
 /// End the turn: the control handle goes back to the registry and every
