@@ -1,6 +1,6 @@
 use praxis::{
     Provider, Result, Session,
-    config::{Config, Options},
+    config::{Config, Options, ProjectTrust},
     run_configured, run_turn,
 };
 use rusqlite::Connection;
@@ -436,6 +436,203 @@ fn process_tasks_cross_execute_observe_exit_and_cleanup_groups() -> Result<()> {
         }
     }
     unsafe { env::remove_var(key) };
+    Ok(())
+}
+
+#[test]
+fn pre_execute_and_environment_filter_cover_all_execution_paths() -> Result<()> {
+    let root = env::temp_dir().join(format!(
+        "praxis-pre-execute-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    let workspace = root.join("work");
+    let state = root.join("state");
+    fs::create_dir_all(workspace.join(".praxis"))?;
+    let suffix = format!("{}_{}", std::process::id(), std::process::id());
+    let token_key = format!("PRAXIS_HOOK_TOKEN_{suffix}");
+    let api_key = format!("PRAXIS_SESSION_KEY_{suffix}");
+    let visible_key = format!("PRAXIS_HOOK_VISIBLE_{suffix}");
+    let token_value = "token-must-not-leak";
+    let api_value = "api-key-must-not-leak";
+    unsafe {
+        env::set_var(&token_key, token_value);
+        env::set_var(&api_key, api_value);
+        env::set_var(&visible_key, "visible");
+    }
+
+    let hook_code = root.join("hook-code.txt");
+    let hook = root.join("hook.sh");
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nset -eu\ncat > \"$PRAXIS_HOOK_CODE_OUT\"\n\
+             test -z \"${{{token_key}:-}}\"\n\
+             test -z \"${{{api_key}:-}}\"\n\
+             test \"${{{visible_key}:-}}\" = visible\n"
+        ),
+    )?;
+    unsafe { env::set_var("PRAXIS_HOOK_CODE_OUT", &hook_code) };
+
+    let check = root.join("check.sh");
+    fs::write(
+        &check,
+        format!(
+            "#!/bin/sh\nset -eu\n\
+             test -z \"${{{token_key}:-}}\"\n\
+             test -z \"${{{api_key}:-}}\"\n\
+             test \"${{{visible_key}:-}}\" = visible\n\
+             printf checked > check-env.txt\n"
+        ),
+    )?;
+    fs::write(
+        workspace.join(".praxis/project.toml"),
+        format!("[check]\ncommand=['/bin/sh','{}']", check.display()),
+    )?;
+    ProjectTrust::resolve(workspace.canonicalize()?, state.clone())?.record(true)?;
+
+    let config_path = root.join("config.toml");
+    fs::write(
+        &config_path,
+        format!(
+            "[model]\napi_key_env='{api_key}'\n\
+             [execution]\ntimeout_ms=3000\nenv_exclude=['*TOKEN*']\n\
+             pre_execute=['/bin/sh','{}']",
+            hook.display()
+        ),
+    )?;
+    let config = Config::load(Options {
+        workspace: Some(workspace.clone()),
+        config: Some(config_path),
+        state_dir: Some(state),
+        ..Default::default()
+    })?;
+    let code = r#"
+const bun = {
+  token: process.env.__TOKEN__ ?? null,
+  apiKey: process.env.__API__ ?? null,
+  visible: process.env.__VISIBLE__ ?? null,
+};
+await praxis.shell('printf \'%s|%s|%s\\n\' "${__TOKEN__:-}" "${__API__:-}" "${__VISIBLE__:-}" > shell-env.txt');
+await praxis.process.start('printf \'%s|%s|%s\\n\' "${__TOKEN__:-}" "${__API__:-}" "${__VISIBLE__:-}" > process-env.txt');
+for (let i = 0; i < 100; i++) {
+  try {
+    await praxis.fs.read('process-env.txt');
+    break;
+  } catch {}
+  await new Promise(resolve => setTimeout(resolve, 10));
+}
+return bun;
+"#
+    .replace("__TOKEN__", &token_key)
+    .replace("__API__", &api_key)
+    .replace("__VISIBLE__", &visible_key);
+    let mut model = Fixture {
+        replies: vec![
+            json!({"output": [{
+                "type": "function_call",
+                "name": "execute",
+                "call_id": "pre-execute",
+                "arguments": json!({"code": code.clone()}).to_string()
+            }]}),
+            json!({"output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "ok"}]
+            }]}),
+        ]
+        .into_iter(),
+        requests: vec![],
+    };
+    let answer = run_configured(&mut model, &config, "run the pre_execute gate")?;
+    assert!(answer.starts_with("ok"), "{answer}");
+    let output: Value =
+        serde_json::from_str(model.requests[1]["input"][2]["output"].as_str().unwrap())?;
+    assert_eq!(output["token"], Value::Null);
+    assert_eq!(output["apiKey"], Value::Null);
+    assert_eq!(output["visible"], "visible");
+    assert_eq!(fs::read_to_string(hook_code)?, code);
+    for path in ["shell-env.txt", "process-env.txt"] {
+        assert_eq!(fs::read_to_string(workspace.join(path))?, "||visible\n");
+    }
+    assert_eq!(
+        fs::read_to_string(workspace.join("check-env.txt"))?,
+        "checked"
+    );
+
+    let shown = config.show(true);
+    let hook_path = hook.display().to_string();
+    for expected in [
+        "execution.pre_execute",
+        hook_path.as_str(),
+        "execution.env_exclude",
+        "*TOKEN*",
+    ] {
+        assert!(shown.contains(expected), "{shown}");
+    }
+    assert!(!shown.contains(token_value), "{shown}");
+    assert!(!shown.contains(api_value), "{shown}");
+    unsafe {
+        env::remove_var(&token_key);
+        env::remove_var(&api_key);
+        env::remove_var(&visible_key);
+        env::remove_var("PRAXIS_HOOK_CODE_OUT");
+    }
+    Ok(())
+}
+
+#[test]
+fn pre_execute_shares_the_execute_timeout_budget() -> Result<()> {
+    let root = env::temp_dir().join(format!(
+        "praxis-pre-execute-budget-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    let workspace = root.join("work");
+    let state = root.join("state");
+    fs::create_dir_all(&workspace)?;
+    let hook = root.join("slow-hook.sh");
+    fs::write(&hook, "#!/bin/sh\nsleep 0.08\n")?;
+    let config_path = root.join("config.toml");
+    fs::write(
+        &config_path,
+        format!(
+            "[execution]\ntimeout_ms=120\npre_execute=['/bin/sh','{}']",
+            hook.display()
+        ),
+    )?;
+    let config = Config::load(Options {
+        workspace: Some(workspace.clone()),
+        config: Some(config_path),
+        state_dir: Some(state),
+        ..Default::default()
+    })?;
+    let mut model = Fixture {
+        replies: vec![
+            json!({"output": [{
+                "type": "function_call",
+                "name": "execute",
+                "call_id": "shared-budget",
+                "arguments": json!({
+                    "code": "await new Promise(resolve => setTimeout(resolve, 80)); return 'ok'"
+                })
+                .to_string()
+            }]}),
+            json!({"output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "unexpected"}]
+            }]}),
+        ]
+        .into_iter(),
+        requests: vec![],
+    };
+    let error = run_configured(&mut model, &config, "share the budget").unwrap_err();
+    assert!(error.to_string().contains("timeout"), "{error}");
     Ok(())
 }
 

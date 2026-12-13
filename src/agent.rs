@@ -202,7 +202,12 @@ impl Session {
         if let Some(settings) = &project {
             let after = check::fingerprint(&self.history.workspace, &self.history.state);
             if before.as_deref() != Some(after.as_str()) {
-                let run = check::run(&self.history, settings, &self.fixed.model.api_key_env)?;
+                let run = check::run(
+                    &self.history,
+                    settings,
+                    &self.fixed.execution,
+                    &self.fixed.model.api_key_env,
+                )?;
                 self.history.event("project_check", &run.event(1))?;
                 report.push_str(&run.line());
                 if !run.ok() && settings.repair_rounds == 1 {
@@ -216,7 +221,12 @@ impl Session {
                     self.cancellation.check()?;
                     report.push('\n');
                     report.push_str(&repair);
-                    let run = check::run(&self.history, settings, &self.fixed.model.api_key_env)?;
+                    let run = check::run(
+                        &self.history,
+                        settings,
+                        &self.fixed.execution,
+                        &self.fixed.model.api_key_env,
+                    )?;
                     self.history.event("project_check", &run.event(2))?;
                     report.push('\n');
                     report.push_str(&run.line());

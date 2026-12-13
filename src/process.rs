@@ -59,9 +59,7 @@ impl Registry {
         let stdout = File::create(&log)?;
         let stderr = stdout.try_clone()?;
         let mut command = Command::new(&options.shell);
-        if !key_env.is_empty() {
-            command.env_remove(key_env);
-        }
+        options.filter_env(&mut command, key_env);
         let mut child = command
             .process_group(0)
             .arg("-c")

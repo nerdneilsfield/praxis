@@ -605,7 +605,7 @@ fn git_root(worker: &Worker) -> Result<PathBuf> {
 
 fn capture(worker: &Worker, program: &str, args: &[String], limit: usize) -> Result<Capture> {
     worker.history.cancellation().check()?;
-    let mut command = command(program, worker.key_env);
+    let mut command = command(program, worker.options, worker.key_env);
     if program == "git" {
         command
             .env("GIT_CONFIG_GLOBAL", "/dev/null")

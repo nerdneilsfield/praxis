@@ -8,6 +8,8 @@ bun = "bun"
 shell = "/bin/bash"
 timeout_ms = 120000
 result_bytes = 16384
+# pre_execute = ["/usr/local/bin/praxis-policy"]
+# env_exclude = ["*TOKEN*", "AWS_*"]
 
 [memory]
 warn_lines = 100

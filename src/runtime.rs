@@ -9,6 +9,7 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader, BufWriter, Write},
     process::{Child, ChildStdin, Command, Stdio},
+    time::Instant,
 };
 use std::{os::unix::process::CommandExt, sync::mpsc, thread, time::Duration};
 
@@ -41,12 +42,86 @@ pub(crate) fn call_error<T>(message: impl Into<String>) -> Result<T> {
     Err(Box::new(CallError(message.into())))
 }
 
-fn command(program: &str, key_env: &str) -> Command {
+fn command(program: &str, options: &Execution, key_env: &str) -> Command {
     let mut cmd = Command::new(program);
-    if !key_env.is_empty() {
-        cmd.env_remove(key_env);
-    }
+    options.filter_env(&mut cmd, key_env);
     cmd
+}
+
+fn pre_execute(
+    workspace: &std::path::Path,
+    cancellation: &crate::cancel::Cancellation,
+    code: &str,
+    options: &Execution,
+    key_env: &str,
+    deadline: Instant,
+) -> Result<()> {
+    let Some((program, args)) = options.pre_execute.split_first() else {
+        return Ok(());
+    };
+    cancellation.check()?;
+    let mut command = Command::new(program);
+    options.filter_env(&mut command, key_env);
+    let mut child = command
+        .args(args)
+        .process_group(0)
+        .current_dir(workspace)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let group = child.id() as i32;
+    let registration = match ProcessGroup::new(cancellation, group) {
+        Ok(registration) => registration,
+        Err(error) => {
+            drop(child.stdin.take());
+            child.wait()?;
+            return Err(error);
+        }
+    };
+    let mut stdin = child.stdin.take().ok_or("pre_execute stdin unavailable")?;
+    let code = code.as_bytes().to_vec();
+    let writer = thread::spawn(move || stdin.write_all(&code));
+    let outcome = loop {
+        if cancellation.is_cancelled() {
+            break None;
+        }
+        match registration.observe_exit(&child) {
+            Ok(Some(_)) => break Some(true),
+            Ok(None) => {}
+            Err(error) => {
+                registration.stop(&mut child)?;
+                let _ = writer.join();
+                return Err(error.into());
+            }
+        }
+        if Instant::now() >= deadline {
+            break Some(false);
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    let status = registration.stop(&mut child);
+    let _ = writer.join();
+    cancellation.check()?;
+    if outcome.is_none() {
+        return Err("turn cancelled".into());
+    }
+    if outcome == Some(false) {
+        return Err(format!(
+            "execute timeout after {} ms in pre_execute hook",
+            options.timeout_ms
+        )
+        .into());
+    }
+    let status = status?;
+    if status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "pre_execute hook rejected execution with exit code {}",
+        status.code().unwrap_or(-1)
+    )
+    .into())
 }
 
 pub(crate) fn execute(
@@ -57,7 +132,22 @@ pub(crate) fn execute(
 ) -> Result<ExecutionResult> {
     let cancellation = history.cancellation().clone();
     cancellation.check()?;
-    let mut child = command(&options.bun, key_env)
+    let deadline = Instant::now()
+        .checked_add(Duration::from_millis(options.timeout_ms))
+        .ok_or("execute timeout is too large")?;
+    pre_execute(
+        &history.workspace,
+        &cancellation,
+        code,
+        options,
+        key_env,
+        deadline,
+    )?;
+    let timeout = deadline.saturating_duration_since(Instant::now());
+    if timeout.is_zero() {
+        return Err(format!("execute timeout after {} ms", options.timeout_ms).into());
+    }
+    let mut child = command(&options.bun, options, key_env)
         .args(["--no-env-file", "-e", include_str!("../runtime/worker.mjs")])
         .process_group(0)
         .current_dir(&history.workspace)
@@ -72,7 +162,6 @@ pub(crate) fn execute(
             return Err(error);
         }
     };
-    let timeout = Duration::from_millis(options.timeout_ms);
     let (stop, rx) = mpsc::channel();
     // Keep the group leader unreaped until the deadline watcher has stopped.
     let watcher = thread::spawn(move || {
@@ -297,7 +386,7 @@ fn shell(worker: &Worker, args: &[Value]) -> Result<Value> {
     fs::create_dir_all(path.parent().ok_or("artifact path without parent")?)?;
     let file = File::create(&path)?;
     let errors = file.try_clone()?;
-    let mut child = command(&worker.options.shell, worker.key_env)
+    let mut child = command(&worker.options.shell, worker.options, worker.key_env)
         .process_group(worker.group)
         .arg("-c")
         .arg(script)
@@ -351,4 +440,115 @@ fn output_lines(history: &History, args: &[Value]) -> Result<Value> {
         }
     }
     Ok(Value::Array(selected))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pre_execute;
+    use crate::{cancel::Cancellation, config::Execution};
+    use std::{env, fs, path::PathBuf, process::Command, time::Duration};
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let root = env::temp_dir().join(format!(
+            "praxis-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn pre_execute_rejects_nonzero_and_timeout() {
+        let root = temp_dir("pre-execute-reject");
+        let cancellation = Cancellation::new();
+        let mut options = Execution {
+            pre_execute: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "printf rejected >&2; exit 7".into(),
+            ],
+            timeout_ms: 1000,
+            ..Execution::default()
+        };
+        let error = pre_execute(
+            &root,
+            &cancellation,
+            "return 1",
+            &options,
+            "",
+            std::time::Instant::now() + Duration::from_millis(options.timeout_ms),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("exit code 7"), "{error}");
+        assert!(error.to_string().contains("rejected"), "{error}");
+
+        options.pre_execute = vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()];
+        options.timeout_ms = 25;
+        let error = pre_execute(
+            &root,
+            &cancellation,
+            "return 1",
+            &options,
+            "",
+            std::time::Instant::now() + Duration::from_millis(options.timeout_ms),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("timeout"), "{error}");
+    }
+
+    #[test]
+    fn pre_execute_cancellation_kills_its_process_group() {
+        let root = temp_dir("pre-execute-cancel");
+        let pid_file = root.join("pid");
+        let options = Execution {
+            pre_execute: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!("echo $$ > '{}'; sleep 30", pid_file.display()),
+            ],
+            timeout_ms: 5000,
+            ..Execution::default()
+        };
+        let cancellation = Cancellation::new();
+        let cancelling = cancellation.clone();
+        let waiting_for = pid_file.clone();
+        let waiter = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !waiting_for.exists() {
+                assert!(std::time::Instant::now() < deadline, "hook did not start");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(cancelling.cancel());
+        });
+        let error = pre_execute(
+            &root,
+            &cancellation,
+            "return 1",
+            &options,
+            "",
+            std::time::Instant::now() + Duration::from_millis(options.timeout_ms),
+        )
+        .unwrap_err();
+        waiter.join().unwrap();
+        assert!(error.to_string().contains("turn cancelled"), "{error}");
+
+        let pid = fs::read_to_string(&pid_file).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while Command::new("kill")
+            .args(["-0", pid.trim()])
+            .status()
+            .unwrap()
+            .success()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "hook process {pid} is still alive"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }

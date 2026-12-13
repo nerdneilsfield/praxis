@@ -23,6 +23,8 @@ pub struct Execution {
     pub shell: String,
     pub timeout_ms: u64,
     pub result_bytes: usize,
+    pub pre_execute: Vec<String>,
+    pub env_exclude: Vec<String>,
 }
 impl Default for Execution {
     fn default() -> Self {
@@ -31,7 +33,58 @@ impl Default for Execution {
             shell: "/bin/bash".into(),
             timeout_ms: 120000,
             result_bytes: 16384,
+            pre_execute: Vec::new(),
+            env_exclude: Vec::new(),
         }
+    }
+}
+
+impl Execution {
+    pub(crate) fn filter_env(&self, command: &mut Command, key_env: &str) {
+        if !key_env.is_empty() {
+            command.env_remove(key_env);
+        }
+        if self.env_exclude.is_empty() {
+            return;
+        }
+        for (name, _) in env::vars_os() {
+            let name = name.to_string_lossy();
+            if self
+                .env_exclude
+                .iter()
+                .any(|pattern| env_name_matches(pattern, &name))
+            {
+                command.env_remove(name.as_ref());
+            }
+        }
+    }
+}
+
+fn env_name_matches(pattern: &str, name: &str) -> bool {
+    if !pattern.contains('*') {
+        return pattern == name;
+    }
+    let anchored_end = !pattern.ends_with('*');
+    let mut parts = pattern.split('*').peekable();
+    let first = parts.next().unwrap_or_default();
+    if !name.starts_with(first) {
+        return false;
+    }
+    let mut remaining = &name[first.len()..];
+    loop {
+        let Some(part) = parts.next() else {
+            return true;
+        };
+        if part.is_empty() {
+            continue;
+        }
+        if anchored_end && parts.peek().is_none() {
+            return remaining.ends_with(part);
+        }
+        let Some(index) = remaining.find(part) else {
+            return false;
+        };
+        remaining = &remaining[index + part.len()..];
     }
 }
 
@@ -440,9 +493,10 @@ impl Config {
             || execution.result_bytes == 0
             || execution.bun.is_empty()
             || execution.shell.is_empty()
+            || execution.pre_execute.first().is_some_and(String::is_empty)
         {
             return Err(format!(
-                "{global}: execution requires bun, shell and positive timeout_ms and result_bytes"
+                "{global}: execution requires bun, shell, a non-empty pre_execute program, and positive timeout_ms and result_bytes"
             )
             .into());
         }
@@ -587,6 +641,8 @@ impl Config {
                 shell: self.execution.shell.clone(),
                 timeout_ms: self.execution.timeout_ms,
                 result_bytes: self.execution.result_bytes,
+                pre_execute: self.execution.pre_execute.clone(),
+                env_exclude: self.execution.env_exclude.clone(),
             },
         }
     }
@@ -602,5 +658,42 @@ impl Config {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SessionConfig, env_name_matches};
+
+    #[test]
+    fn old_session_config_uses_empty_execution_extensions() {
+        let old = r#"{
+            "model": {
+                "name": "old",
+                "base_url": "http://127.0.0.1",
+                "api_key_env": "OLD_KEY"
+            },
+            "execution": {
+                "bun": "bun",
+                "shell": "/bin/sh",
+                "timeout_ms": 1000,
+                "result_bytes": 100
+            }
+        }"#;
+        let config: SessionConfig = serde_json::from_str(old).unwrap();
+        assert!(config.execution.pre_execute.is_empty());
+        assert!(config.execution.env_exclude.is_empty());
+    }
+
+    #[test]
+    fn environment_patterns_support_common_wildcards() {
+        assert!(env_name_matches("*TOKEN*", "SERVICE_TOKEN_VALUE"));
+        assert!(env_name_matches("AWS_*", "AWS_SECRET_ACCESS_KEY"));
+        assert!(env_name_matches("*_KEY", "SERVICE_KEY"));
+        assert!(env_name_matches("EXACT", "EXACT"));
+        assert!(!env_name_matches("EXACT", "EXACT_SUFFIX"));
+        assert!(!env_name_matches("*TOKEN*", "SERVICE_PASSWORD"));
+        assert!(!env_name_matches("AWS_*", "SERVICE_AWS_KEY"));
+        assert!(!env_name_matches("*_KEY", "SERVICE_KEY_OLD"));
     }
 }

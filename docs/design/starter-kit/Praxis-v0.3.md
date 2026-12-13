@@ -89,6 +89,8 @@ bun = "bun"
 shell = "/bin/bash"
 timeout_ms = 120000
 result_bytes = 16384
+# pre_execute = ["/usr/local/bin/praxis-policy"]
+# env_exclude = ["*TOKEN*", "AWS_*"]
 
 [memory]
 warn_lines = 100
@@ -104,12 +106,14 @@ warn_tokens = 1500
 | model.api_key_env | 字符串，PRAXIS_API_KEY。 | 从进程环境读取令牌。空字符串表示无认证的本地端点。 |
 | execution.bun | 字符串，bun。 | 通过 PATH 查找，也接受绝对路径。 |
 | execution.shell | 字符串，/bin/bash。 | 以 -c 运行命令，工作目录为项目根目录。 |
-| execution.timeout_ms | 正整数，120000。 | 限制单次 execute 的总耗时，单位为毫秒。 |
+| execution.timeout_ms | 正整数，120000。 | 从执行前 Hook 开始到本次 execute 程序结束的总耗时上限，单位为毫秒。 |
 | execution.result_bytes | 正整数，16384。 | 控制回传模型的单次程序结果大小，单位为字节。若预算不足以容纳截断标记和输出编号，保留完整标记与编号，preview 为空。 |
+| execution.pre_execute | 字符串数组，空。 | 用户级可选执行门禁。直接运行 argv，不经过 shell，标准输入为待执行的 JavaScript 源码。退出码 0 放行，非 0 拒绝。 |
+| execution.env_exclude | 字符串数组，空。 | 环境变量名的排除模式，`*` 匹配任意字符串。规则统一用于 Hook、Bun、shell、process 和 check。 |
 | memory.warn_lines | 正整数，100。 | 对两份记忆入口分别统计行数。 |
 | memory.warn_tokens | 正整数，1500。 | 仅用于提示，估算值需明确标注。 |
 
-模型配置仅在首次需要访问端点时校验。帮助、配置查看、历史查询和离线测试均可在没有模型配置的情况下运行。未知字段应报告文件名和键名，便于用户发现拼写错误。
+模型配置仅在首次需要访问端点时校验。帮助、配置查看、历史查询和离线测试均可在没有模型配置的情况下运行。未知字段应报告文件名和键名，便于用户发现拼写错误。`model.api_key_env` 指定的变量始终从上述子进程环境中移除，`env_exclude` 再按名称模式移除其他变量。配置查看只显示变量名和模式，不读取或显示变量值。
 
 # 5　项目设置、命令行与配置优先级
 
@@ -148,6 +152,14 @@ praxis attach SESSION_ID --after 42
 ```
 
 config show 输出解析后的值、来源及检查是否启用，认证项仅显示变量名。服务路径在启动时确定，模型及执行选项在创建会话时固定。项目检查配置在每个普通用户回合开始时读取一次。记忆路径和四份入口内容仅在新会话或 /reload 时刷新。连接已有服务时，由客户端传递非敏感的启动选项，服务进程负责读取令牌。
+
+### 5.3　信任、Hook 与环境边界
+
+项目信任默认逐项目询问。未信任时跳过项目 AGENTS、项目记忆、项目技能、项目检查和项目自动入口，用户级配置以及模型通过 execute 运行的程序仍然可用。项目文件不能配置 `pre_execute`、`env_exclude`、模型端点或认证来源。
+
+`pre_execute` 只来自用户全局 `[execution]`。它在每次 execute 启动 Bun 前运行，接收 JavaScript 源码并作为真正的门禁。非零退出、启动失败、超时或取消都会拒绝本次执行。Hook、Bun、shell、process 和 check 使用同一环境过滤规则。该过滤降低凭据被普通程序读取的机会，但不限制文件、网络或账户权限。
+
+Hook、普通程序和项目检查都以用户账户权限运行。Praxis 不是沙箱。需要隔离不可信仓库、提示词、依赖或 Hook 时，应在外层容器或虚拟机中运行，并把网络、文件系统和凭据挂载限制在该外层环境。
 
 # 6　目录布局与长期记忆
 

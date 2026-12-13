@@ -1,4 +1,9 @@
-use crate::{Result, cancel::ProcessGroup, config::Check, history::History};
+use crate::{
+    Result,
+    cancel::ProcessGroup,
+    config::{Check, Execution},
+    history::History,
+};
 use serde_json::{Value, json};
 use std::{
     collections::hash_map::DefaultHasher,
@@ -59,7 +64,12 @@ impl Run {
 /// Run the configured check in the workspace. The argument array is executed
 /// directly, without a shell, and without the credential variable of the
 /// session. Both streams go to a log in the artifacts of the state directory.
-pub(crate) fn run(history: &History, check: &Check, key_env: &str) -> Result<Run> {
+pub(crate) fn run(
+    history: &History,
+    check: &Check,
+    options: &Execution,
+    key_env: &str,
+) -> Result<Run> {
     history.cancellation().check()?;
     let id: String = history
         .db
@@ -70,6 +80,7 @@ pub(crate) fn run(history: &History, check: &Check, key_env: &str) -> Result<Run
     let file = File::create(&log)?;
     let errors = file.try_clone()?;
     let mut command = Command::new(&check.command[0]);
+    options.filter_env(&mut command, key_env);
     command
         .args(&check.command[1..])
         .process_group(0)
@@ -77,9 +88,6 @@ pub(crate) fn run(history: &History, check: &Check, key_env: &str) -> Result<Run
         .stdin(Stdio::null())
         .stdout(Stdio::from(file))
         .stderr(Stdio::from(errors));
-    if !key_env.is_empty() {
-        command.env_remove(key_env);
-    }
     let mut child = command.spawn()?;
     let registration = match ProcessGroup::new(history.cancellation(), child.id() as i32) {
         Ok(registration) => registration,

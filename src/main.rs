@@ -21,6 +21,8 @@ const USAGE: &str = "Usage: praxis [OPTIONS] config show [--sources]
        praxis [OPTIONS] sessions
 
 Only use run with a trusted gateway and workspace. Model code runs as your user.
+Execution hooks and environment exclusions are configured only in the user's
+global [execution] section. This runtime is not a sandbox.
 
 Options:
   --workspace DIR  Project root
