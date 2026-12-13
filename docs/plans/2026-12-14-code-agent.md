@@ -5,7 +5,7 @@
 ## 共同约束
 
 - 用户选定可信环境，模型自主决定工作方式。默认不逐命令审批，不引入命令分类器。宿主处理凭据、项目指令信任、取消、写入确认与审计。Bun 仍能直接使用账户权限。项目内容和工具输出不是授权。隔离不可信任务需要在外层运行容器或 VM。
-- CLI、daemon 与原生 Rust TUI 共享 Session、Provider、历史和工作区含义。新增能力不能对未完成调用自动重放。旧会话可读，新选项有缺省。增量仅在线，完整结果才入库。修改配置及默认值时同步示例与 CLI 帮助。
+- CLI、daemon 与原生 Rust TUI 共享 Session、Provider、历史和工作区含义。新增能力不能对未完成调用自动重放。正式发布前无需向后兼容，通用功能的选库规则见项目根目录 AGENTS.md。增量仅在线，完整结果才入库。修改配置及默认值时同步示例与 CLI 帮助。
 - 参考本地 jcode 14561cd 的实现，按需阅读，不复制其组件树。重点是 crates/jcode-tui/src/tui/app.rs、app/input.rs、app/remote、jcode-tui-core 的 stream_buffer 和 keybind、jcode-tui-render 的 layout、jcode-tui-markdown、jcode-tui-tool-display、jcode-tui-session-picker、jcode-tui-usage-overlay。使用上游 Ratatui 0.30 和 Crossterm 0.29；不依赖邻仓或其 fork。FreeHand 67a9683 的 session.py、runtime/agent.py、shellenv.py 用于对照项目级信任和工具恢复。
 - 逐项串行委派实现，主代理协调、运行和检查 diff、按可回滚单元本地提交。每个 M 经原 Rex 交互窗口的 Antigravity 只读审阅；有阻塞先修正并复审，获通过再进入下一项。无推送或对外发布。临时仓库和假服务不使用个人凭据。外部实测只在有明确授权、端点和运行环境时执行，缺项记录为未验证，不虚报。
 
@@ -27,7 +27,7 @@ config、context、session、CLI、daemon。按规范化项目根记住用户决
 context、history、agent。按模型窗口、输出预留和估算输入预算选择上下文，先收缩旧工具输出，再按完整回合压缩旧历史，保留当前目标、约束、最近配对、摘要来源和原始历史。提供统计与显式压缩，超预算给可操作错误。验证小预算、多回合、无孤立调用、重开一致和不改原始事件。
 
 ### M9 · 待办 · 原生 Rust TUI
-新增 Rust TUI 入口及专用模块，保留脚本 CLI。参考上列 jcode 代码。终端输入、会话选择、历史与渲染分开；事件驱动，模型执行不阻塞输入。支持多行粘贴、历史、滚动、Markdown/代码、可折叠工具、差异与确认、运行中追加消息、Esc 取消、后台回合和恢复、状态栏。退出及错误恢复终端。Ratatui TestBackend 加真实 PTY  验证窄屏、中文、续聊、取消、确认和退出。模型切换与实耗由 M10 接入。
+新增 Rust TUI 入口及专用模块，支持脚本 CLI。参考上列 jcode 代码。终端输入、会话选择、历史与渲染分开；事件驱动，模型执行不阻塞输入。支持多行粘贴、历史、滚动、Markdown/代码、可折叠工具、差异与确认、运行中追加消息、Esc 取消、后台回合和恢复、状态栏。退出及错误恢复终端。Ratatui TestBackend 加真实 PTY  验证窄屏、中文、续聊、取消、确认和退出。模型切换与实耗由 M10 接入。
 
 ### M10 · 待办 · 模型与观测
 provider、config、history、CLI、TUI。列出模型、显式切换、reasoning effort，记录服务提供的 usage、缓存和请求及工具耗时。按显式配置的单价估算费用，不伪造缺失值。只在尚无输出时有界重试暂时性失败，取消立即生效。验证本地限流、分段中断、统计重启保留、脱敏和切换实际请求。
