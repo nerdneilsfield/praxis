@@ -1,0 +1,4 @@
+{"type":"run","code":"return await praxis.shell('pwd')"}
+{"type":"call","id":1,"method":"shell","args":["pwd"]}
+{"type":"result","id":1,"value":{"exitCode":0,"outputId":"o1"}}
+{"type":"done","value":{"exitCode":0,"outputId":"o1"}}

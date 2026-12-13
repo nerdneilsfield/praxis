@@ -1,0 +1,7 @@
+[
+  {"output":[{"type":"function_call","name":"execute",
+    "call_id":"c1",
+    "arguments":"{\"code\":\"const x=await praxis.shell('printf praxis');return await praxis.output.lines(x.outputId,{limit:1})\"}"}]},
+  {"output":[{"type":"message","role":"assistant",
+    "content":[{"type":"output_text","text":"praxis"}]}]}
+]

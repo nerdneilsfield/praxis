@@ -1,0 +1,14 @@
+[model]
+base_url = "http://127.0.0.1:8317/v1"
+name = "main"
+api_key_env = "PRAXIS_API_KEY"
+
+[execution]
+node = "node"
+shell = "/bin/bash"
+timeout_ms = 120000
+result_bytes = 16384
+
+[memory]
+warn_lines = 100
+warn_tokens = 1500
