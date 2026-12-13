@@ -82,7 +82,7 @@ fn shell(history: &crate::history::History, args: &[Value]) -> Result<Value> {
     fs::create_dir_all(path.parent().ok_or("artifact path without parent")?)?;
     let file = File::create(&path)?;
     let errors = file.try_clone()?;
-    let status = Command::new("/bin/sh")
+    let status = Command::new("/bin/bash")
         .arg("-c")
         .arg(command)
         .current_dir(&history.workspace)
@@ -105,13 +105,18 @@ fn output_lines(history: &crate::history::History, args: &[Value]) -> Result<Val
         .as_u64()
         .ok_or("output.lines requires a non-negative integer limit")?;
     let contains = opts.get("contains").and_then(Value::as_str);
-    let bytes = fs::read(history.artifact(id)?)?;
-    let text = String::from_utf8_lossy(&bytes);
-    let selected = text
-        .lines()
-        .filter(|line| contains.is_none_or(|needle| line.contains(needle)))
-        .take(limit as usize)
-        .map(Value::from)
-        .collect();
+    let file = File::open(history.artifact(id)?)?;
+    let mut selected = Vec::new();
+    let mut lines = BufReader::new(file).split(b'\n');
+    while (selected.len() as u64) < limit {
+        let Some(bytes) = lines.next().transpose()? else {
+            break;
+        };
+        let line = String::from_utf8_lossy(&bytes);
+        let line = line.strip_suffix('\r').unwrap_or(&line);
+        if contains.is_none_or(|needle| line.contains(needle)) {
+            selected.push(Value::from(line));
+        }
+    }
     Ok(Value::Array(selected))
 }

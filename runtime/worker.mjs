@@ -1,8 +1,9 @@
-import { createInterface } from "node:readline";
+import { Console } from "node:console";
 
-for (const name of ["log", "info", "debug"]) {
-  console[name] = console.error;
-}
+const lines = console; // Bun reads stdin one LF-delimited line at a time.
+const send = process.stdout.write.bind(process.stdout);
+globalThis.console = new Console(process.stderr);
+process.stdout.write = process.stderr.write.bind(process.stderr);
 
 const pending = new Map();
 let nextId = 1;
@@ -11,7 +12,7 @@ function call(method, args) {
   const id = nextId++;
   return new Promise((resolve, reject) => {
     pending.set(id, { resolve, reject });
-    process.stdout.write(`${JSON.stringify({ type: "call", id, method, args })}\n`);
+    send(`${JSON.stringify({ type: "call", id, method, args })}\n`);
   });
 }
 
@@ -24,8 +25,13 @@ const praxis = {
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 
+let completion;
 function finish(message) {
-  process.stdout.write(`${JSON.stringify(message)}\n`, () => process.exit(0));
+  if (pending.size) {
+    completion = message;
+    return;
+  }
+  send(`${JSON.stringify(message)}\n`, () => process.exit(0));
 }
 
 async function run(code) {
@@ -37,17 +43,18 @@ async function run(code) {
   }
 }
 
-createInterface({ input: process.stdin }).on("line", (line) => {
-  if (line.trim() === "") return;
+for await (const line of lines) {
+  if (line.trim() === "") continue;
   const message = JSON.parse(line);
   if (message.type === "run") {
     run(message.code);
-    return;
+    continue;
   }
-  if (message.type !== "result") return;
+  if (message.type !== "result") continue;
   const entry = pending.get(message.id);
-  if (!entry) return;
+  if (!entry) continue;
   pending.delete(message.id);
   if (message.error === undefined) entry.resolve(message.value);
   else entry.reject(new Error(message.error));
-});
+  if (completion && !pending.size) finish(completion);
+}
