@@ -42,7 +42,11 @@ async function run(code) {
     const value = await new AsyncFunction("praxis", code)(praxis);
     finish({ type: "done", value: value === undefined ? null : value });
   } catch (error) {
-    finish({ type: "error", message: error instanceof Error ? error.message : String(error) });
+    const details =
+      error instanceof Error
+        ? { name: error.name, message: error.message }
+        : { name: "Error", message: String(error) };
+    finish({ type: "throw", error: details });
   }
 }
 

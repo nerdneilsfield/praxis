@@ -19,6 +19,26 @@ struct Worker<'a> {
     group: i32,
 }
 
+pub(crate) enum ExecutionResult {
+    Returned(Value),
+    Threw(Value),
+}
+
+#[derive(Debug)]
+struct CallError(String);
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CallError {}
+
+fn call_error<T>(message: impl Into<String>) -> Result<T> {
+    Err(Box::new(CallError(message.into())))
+}
+
 fn command(program: &str, key_env: &str) -> Command {
     let mut cmd = Command::new(program);
     if !key_env.is_empty() {
@@ -32,7 +52,7 @@ pub(crate) fn execute(
     code: &str,
     options: &Execution,
     key_env: &str,
-) -> Result<Value> {
+) -> Result<ExecutionResult> {
     let cancellation = history.cancellation().clone();
     cancellation.check()?;
     let mut child = command(&options.bun, key_env)
@@ -80,26 +100,33 @@ pub(crate) fn execute(
     if expired {
         return Err(format!("execute timeout after {} ms", options.timeout_ms).into());
     }
-    bounded(history, outcome?, options.result_bytes)
+    match outcome? {
+        ExecutionResult::Returned(value) => Ok(ExecutionResult::Returned(bounded(
+            history,
+            value,
+            options.result_bytes,
+            false,
+        )?)),
+        ExecutionResult::Threw(error) => Ok(ExecutionResult::Threw(bounded(
+            history,
+            error,
+            options.result_bytes,
+            true,
+        )?)),
+    }
 }
 
-fn bounded(history: &History, value: Value, limit: usize) -> Result<Value> {
+fn bounded(history: &History, value: Value, limit: usize, javascript_error: bool) -> Result<Value> {
     let full = value.to_string();
     if full.len() <= limit {
         return Ok(value);
     }
     let cancellation = history.cancellation();
-    let id = cancellation.while_running(|| -> Result<String> {
-        let id: String = history
-            .db
-            .query_row("SELECT hex(randomblob(16))", [], |r| r.get(0))?;
-        let path = format!("artifacts/{id}.json");
-        fs::create_dir_all(history.state.join("artifacts"))?;
-        fs::write(history.state.join(&path), &full)?;
-        history.register(&id, &path, full.len() as u64)?;
-        Ok(id)
-    })?;
+    let id = cancellation.while_running(|| store(history, &full))?;
     let mut summary = json!({"outputId":id,"preview":"","truncated":true});
+    if javascript_error {
+        summary["error"] = Value::String("javascript".into());
+    }
     let mut remaining = limit.saturating_sub(summary.to_string().len());
     let mut preview = String::new();
     for ch in full.chars() {
@@ -115,7 +142,18 @@ fn bounded(history: &History, value: Value, limit: usize) -> Result<Value> {
     Ok(summary)
 }
 
-fn converse(worker: &Worker, code: &str, child: &mut Child) -> Result<Value> {
+fn store(history: &History, full: &str) -> Result<String> {
+    let id: String = history
+        .db
+        .query_row("SELECT hex(randomblob(16))", [], |r| r.get(0))?;
+    let path = format!("artifacts/{id}.json");
+    fs::create_dir_all(history.state.join("artifacts"))?;
+    fs::write(history.state.join(&path), full)?;
+    history.register(&id, &path, full.len() as u64)?;
+    Ok(id)
+}
+
+fn converse(worker: &Worker, code: &str, child: &mut Child) -> Result<ExecutionResult> {
     let mut input = BufWriter::new(child.stdin.take().ok_or("worker stdin unavailable")?);
     let mut output = BufReader::new(child.stdout.take().ok_or("worker stdout unavailable")?);
     send(&mut input, &json!({"type": "run", "code": code}))?;
@@ -129,13 +167,50 @@ fn converse(worker: &Worker, code: &str, child: &mut Child) -> Result<Value> {
         match message["type"].as_str() {
             Some("call") => {
                 let id = message["id"].clone();
-                let reply = match dispatch(worker, &message) {
-                    Ok(value) => json!({"type": "result", "id": id, "value": value}),
-                    Err(error) => json!({"type": "result", "id": id, "error": error.to_string()}),
-                };
-                send(&mut input, &reply)?;
+                match dispatch(worker, &message) {
+                    Ok(value) => {
+                        send(
+                            &mut input,
+                            &json!({"type": "result", "id": id, "value": value}),
+                        )?;
+                    }
+                    Err(error) => {
+                        send(
+                            &mut input,
+                            &json!({"type": "result", "id": id, "error": error.to_string()}),
+                        )?;
+                        if error.downcast_ref::<CallError>().is_none() {
+                            return Err(error);
+                        }
+                    }
+                }
             }
-            Some("done") => return Ok(message.get("value").cloned().unwrap_or(Value::Null)),
+            Some("done") => {
+                return Ok(ExecutionResult::Returned(
+                    message.get("value").cloned().unwrap_or(Value::Null),
+                ));
+            }
+            Some("throw") => {
+                let error = message
+                    .get("error")
+                    .and_then(Value::as_object)
+                    .ok_or("worker throw without error details")?;
+                let name = error
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or("worker throw without error name")?;
+                let message = error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .ok_or("worker throw without error message")?;
+                return Ok(ExecutionResult::Threw(json!({
+                    "error": {
+                        "type": "javascript",
+                        "name": name,
+                        "message": message
+                    }
+                })));
+            }
             Some("error") => {
                 let reason = message["message"].as_str().unwrap_or("unknown error");
                 return Err(format!("worker error: {reason}").into());
@@ -154,28 +229,28 @@ fn send(input: &mut BufWriter<ChildStdin>, message: &Value) -> Result<()> {
 
 fn dispatch(worker: &Worker, call: &Value) -> Result<Value> {
     worker.history.cancellation().check()?;
-    let method = call["method"].as_str().ok_or("call without method")?;
-    let args = call["args"].as_array().ok_or("call without args")?;
+    let Some(method) = call["method"].as_str() else {
+        return call_error("call without method");
+    };
+    let Some(args) = call["args"].as_array() else {
+        return call_error("call without args");
+    };
     match method {
         "shell" => shell(worker, args),
         "output.lines" => output_lines(worker.history, args),
         "history.read" => history_read(worker.history, args),
-        other => Err(format!("unsupported method {other}").into()),
+        other => call_error(format!("unsupported method {other}")),
     }
 }
 
 fn history_read(history: &History, args: &[Value]) -> Result<Value> {
     history.cancellation().check()?;
-    let after = args
-        .first()
-        .and_then(Value::as_i64)
-        .filter(|n| *n >= 0)
-        .ok_or("history.read requires a non-negative integer after")?;
-    let limit = args
-        .get(1)
-        .and_then(Value::as_i64)
-        .filter(|n| *n >= 0)
-        .ok_or("history.read requires a non-negative integer limit")?;
+    let Some(after) = args.first().and_then(Value::as_i64).filter(|n| *n >= 0) else {
+        return call_error("history.read requires a non-negative integer after");
+    };
+    let Some(limit) = args.get(1).and_then(Value::as_i64).filter(|n| *n >= 0) else {
+        return call_error("history.read requires a non-negative integer limit");
+    };
     Ok(Value::Array(
         history
             .events(after, limit)?
@@ -194,10 +269,9 @@ fn history_read(history: &History, args: &[Value]) -> Result<Value> {
 fn shell(worker: &Worker, args: &[Value]) -> Result<Value> {
     let history = worker.history;
     history.cancellation().check()?;
-    let script = args
-        .first()
-        .and_then(Value::as_str)
-        .ok_or("shell requires a command string")?;
+    let Some(script) = args.first().and_then(Value::as_str) else {
+        return call_error("shell requires a command string");
+    };
     let id: String = history
         .db
         .query_row("SELECT hex(randomblob(16))", [], |r| r.get(0))?;
@@ -225,16 +299,28 @@ fn shell(worker: &Worker, args: &[Value]) -> Result<Value> {
 }
 
 fn output_lines(history: &History, args: &[Value]) -> Result<Value> {
-    let id = args
-        .first()
-        .and_then(Value::as_str)
-        .ok_or("output.lines requires an output id")?;
-    let opts = args.get(1).ok_or("output.lines requires options")?;
-    let limit = opts["limit"]
-        .as_u64()
-        .ok_or("output.lines requires a non-negative integer limit")?;
+    let Some(id) = args.first().and_then(Value::as_str) else {
+        return call_error("output.lines requires an output id");
+    };
+    let Some(opts) = args.get(1) else {
+        return call_error("output.lines requires options");
+    };
+    let Some(limit) = opts["limit"].as_u64() else {
+        return call_error("output.lines requires a non-negative integer limit");
+    };
     let contains = opts.get("contains").and_then(Value::as_str);
-    let file = File::open(history.artifact(id)?)?;
+    let path = match history.artifact(id) {
+        Ok(path) => path,
+        Err(error)
+            if error
+                .downcast_ref::<rusqlite::Error>()
+                .is_some_and(|error| matches!(error, rusqlite::Error::QueryReturnedNoRows)) =>
+        {
+            return call_error(format!("unknown output id {id}"));
+        }
+        Err(error) => return Err(error),
+    };
+    let file = File::open(path)?;
     let mut selected = Vec::new();
     let mut lines = BufReader::new(file).split(b'\n');
     while (selected.len() as u64) < limit {

@@ -11,6 +11,18 @@ use crate::{
 use serde_json::{Value, json};
 use std::path::Path;
 
+const MAX_MODEL_ROUNDS: usize = 64;
+const MAX_EXECUTIONS: usize = 128;
+const MAX_IDENTICAL_JAVASCRIPT_ERRORS: usize = 3;
+
+fn javascript_error_signature(error: &Value) -> String {
+    json!({
+        "error": error.get("error"),
+        "preview": error.get("preview")
+    })
+    .to_string()
+}
+
 /// The final text of a response, taken from its assistant messages.
 fn final_text(items: &[Value]) -> String {
     items
@@ -214,8 +226,18 @@ impl Session {
         input: &mut Vec<Value>,
         snapshot: &context::Snapshot,
     ) -> Result<String> {
+        let mut rounds = 0;
+        let mut executions = 0;
+        let mut last_failure = None;
+        let mut identical_failures = 0;
         loop {
             self.cancellation.check()?;
+            if rounds == MAX_MODEL_ROUNDS {
+                return Err(
+                    format!("model round limit reached ({MAX_MODEL_ROUNDS} per turn)").into(),
+                );
+            }
+            rounds += 1;
             let items = model.respond(json!({
                 "input": input,
                 "instructions": snapshot.instructions(),
@@ -242,6 +264,12 @@ impl Session {
             }
             for (call_id, code) in &calls {
                 self.cancellation.check()?;
+                if executions == MAX_EXECUTIONS {
+                    return Err(
+                        format!("execute call limit reached ({MAX_EXECUTIONS} per turn)").into(),
+                    );
+                }
+                executions += 1;
                 let mut event = json!({
                     "execution_id": self.history.next_execution(),
                     "call_id": call_id
@@ -254,11 +282,31 @@ impl Session {
                     &self.fixed.model.api_key_env,
                 );
                 match &result {
-                    Ok(value) => event["output"] = Value::String(value.to_string()),
+                    Ok(runtime::ExecutionResult::Returned(value)) => {
+                        last_failure = None;
+                        identical_failures = 0;
+                        event["output"] = Value::String(value.to_string())
+                    }
+                    Ok(runtime::ExecutionResult::Threw(error)) => {
+                        let failure = (code.clone(), javascript_error_signature(error));
+                        if last_failure.as_ref() == Some(&failure) {
+                            identical_failures += 1;
+                        } else {
+                            last_failure = Some(failure);
+                            identical_failures = 1;
+                        }
+                        event["output"] = Value::String(error.to_string())
+                    }
                     Err(error) => event["error"] = Value::String(error.to_string()),
                 }
                 self.history.event("execution_finished", &event)?;
                 result?;
+                if identical_failures == MAX_IDENTICAL_JAVASCRIPT_ERRORS {
+                    return Err(format!(
+                        "identical JavaScript error limit reached ({MAX_IDENTICAL_JAVASCRIPT_ERRORS} consecutive failures)"
+                    )
+                    .into());
+                }
                 input.push(json!({
                     "type": "function_call_output",
                     "call_id": call_id,
