@@ -396,6 +396,10 @@ impl History {
         query(&self.db, &self.session, after, limit)
     }
 
+    pub(crate) fn last_seq(&self) -> i64 {
+        self.seq
+    }
+
     pub fn register(&self, id: &str, path: &str, size: u64) -> Result<()> {
         self.db.execute(
             "INSERT INTO artifacts(id,session_id,path,size) VALUES (?1,?2,?3,?4)",
@@ -440,6 +444,7 @@ pub(crate) fn text_of(kind: &str, payload: &Value) -> String {
         "user_message" => payload["content"].as_str().unwrap_or_default().to_owned(),
         "turn_finished" => payload["text"].as_str().unwrap_or_default().to_owned(),
         "execution_finished" => output_text(payload),
+        "context_compact" => payload["summary"].as_str().unwrap_or_default().to_owned(),
         "model_output" => {
             let mut text = String::new();
             for item in payload.as_array().into_iter().flatten() {

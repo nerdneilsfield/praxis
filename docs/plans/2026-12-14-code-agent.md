@@ -19,10 +19,11 @@ src/context.rs、agent.rs、runtime.rs、tests/turn_smoke.rs。补充面向真�
 ### M6 · 已通过 · Code Mode
 runtime/worker.mjs、运行时和类型声明。提供 fs.read/write/patch、search.text/files、git.status/diff，保留 shell。按字面且唯一上下文编辑，冲突不改文件。process.start/read/stop 使用会话内编号，跨 execute 读取日志和状态，取消或会话所有者退出时回收。验证空格路径、中文、脏文件、冲突、跨调用和无遗留进程。
 
-### M7 · 进行中 · 项目信任与撤销
+### M7 · 已通过 · 项目信任与撤销
 config、context、session、CLI、daemon。按规范化项目根记住用户决定，未信任跳过项目 AGENTS、记忆、技能、检查及项目自动入口，新项目交互询问一次，无终端时不自动授权；全局设置不受项目控制。提供显式 trust、撤销信任、用户级可选执行前 hook 和 env 过滤。每回合在已有变更基础上保留可恢复文件和变更清单，undo 展示范围并确认，拒绝覆盖回合后新改动。文档列明排除项与外部容器运行。验证项目不能自授权、恢复脏文件、拒绝及冲突保护、hook 和过滤。
 
-### M8 · 待办 · 长上下文
+### M8 · 进行中 · 长上下文
+参考本地 Prime Agent 35ca7fa 的 compaction_exec.rs 和 recent_state_anchor.rs、[OpenCode v2 会话压缩](https://github.com/anomalyco/opencode/blob/abe58486108b6112f0089965a1e696ce82ae693f/packages/core/src/session/compaction.ts)。字段以可核实的用户要求、回复摘录、证据和来源为准。不能从一次助手回复推断任务完成，不填充无依据的进度、决策与空标题。保留上一检查点、追加信息及最近原文，已知事实和转述分开。先以确定性提取验证，缺失字段不臆造。
 context、history、agent。按模型窗口、输出预留和估算输入预算选择上下文，先收缩旧工具输出，再按完整回合压缩旧历史，保留当前目标、约束、最近配对、摘要来源和原始历史。提供统计与显式压缩，超预算给可操作错误。验证小预算、多回合、无孤立调用、重开一致和不改原始事件。
 
 ### M9 · 待办 · 原生 Rust TUI
@@ -43,3 +44,14 @@ provider、config、history、CLI、TUI。列出模型、显式切换、reasonin
 M5 · 7f98582，离线 15 项，真实模型按用户要求暂缓。Antigravity 已通过。
 
 M6 · 9924d3c、96bac17、c3b16af，17项通过，进程查找错误已验证可恢复。Antigravity 已通过。
+
+M7 · c92cc96、1300f34、30e4375、5448c8b，8 项 undo 和 v1 迁移实测通过。Antigravity 已通过。
+
+## 参考实现与取舍
+
+每个里程碑对照相关实现后再做取舍。下述本地路径相对各自仓库。OpenCode 固定在 [abe5848](https://github.com/anomalyco/opencode/tree/abe58486108b6112f0089965a1e696ce82ae693f)。
+
+- M5。FreeHand runtime/agent.py 的 run_turn 把工具失败交回模型，jcode 的 agent/response_recovery.rs 区分响应恢复。Praxis 只允许可恢复的工具异常继续，残缺协议和取消不会触发重跑。
+- M6。jcode 的 tool/edit.rs 校验替换上下文，Prime Agent 的 pa-daemon/src/persistent_shells.rs 以独立输出与会话编号追踪进程。Praxis 保留查询和停止能力，任务到回合结束就回收，不让进程脱离所有者。
+- M7。FreeHand session.py、snapshots.py、runtime/shellenv.py 提供项目信任、独立快照与环境过滤的参照。OpenCode core/src/session/revert.ts 可按快照恢复文件，permission/policy.ts 支持分层规则。Praxis 不逐命令判定，Undo 只回退有完整证据的工作区文件，保护后续修改。
+- M8。jcode-compaction-core safe_compaction_cutoff 与 FreeHand runtime/compaction.py prepare 都保护工具配对。Prime Agent 使用 previous_summary、first_kept_entry_id 和近期状态；OpenCode core/src/session/compaction.ts 使用 keepID 和最近原文。Praxis 用 SQLite 会话内 seq 和完整 turn_id 作边界，拒绝无收益压缩。当前无额外模型请求，不照搬语义分类和后台预生成。M10 获取真实 usage 前显示估算。

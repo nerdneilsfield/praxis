@@ -247,7 +247,7 @@ pub(crate) fn warning(doc: &Document, warn_lines: usize, warn_tokens: usize) -> 
     })
 }
 
-fn estimate_tokens(text: &str) -> usize {
+pub(crate) fn estimate_tokens(text: &str) -> usize {
     let mut wide = 0usize;
     let mut rest = 0usize;
     for ch in text.chars() {

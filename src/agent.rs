@@ -2,8 +2,10 @@ use crate::{
     Provider, Result,
     cancel::Cancellation,
     check,
+    checkpoint::PromptItem,
     config::{Config, SessionConfig},
-    context,
+    context, context_budget,
+    context_budget::ContextStats,
     history::{History, Sink, UNKNOWN, output_text, unfinished_executions},
     refine::{self, Approver, Outcome},
     runtime, undo,
@@ -181,6 +183,71 @@ impl Session {
         ))
     }
 
+    pub fn context_stats(&self) -> Result<ContextStats> {
+        let snapshot = context::parse(&self.history.snapshot()?);
+        let items = self.restore()?;
+        let budget = self.context_budget()?;
+        let events = self.history.events(0, i64::MAX)?;
+        Ok(ContextStats {
+            context_window: self.fixed.model.context_window,
+            reserve_output_tokens: self.fixed.model.reserve_output_tokens,
+            input_budget: budget,
+            estimated_tokens: context_budget::estimate(
+                &snapshot.instructions(),
+                &snapshot.tools(),
+                &items,
+            ),
+            compacted_through_seq: events
+                .iter()
+                .rev()
+                .find(|event| event.kind == "context_compact")
+                .and_then(|event| event.payload["to_seq"].as_i64()),
+        })
+    }
+
+    pub fn compact(&mut self) -> Result<ContextStats> {
+        let snapshot = context::parse(&self.history.snapshot()?);
+        let instructions = snapshot.instructions();
+        let tools = snapshot.tools();
+        let budget = self.context_budget()?;
+        let items = self.restore()?;
+        let Some(compacted) =
+            context_budget::compact_explicit(&items, &instructions, &tools, budget)?
+        else {
+            return self.context_stats();
+        };
+        let turn = self
+            .history
+            .events(0, i64::MAX)?
+            .last()
+            .map(|event| event.turn.clone())
+            .unwrap_or_default();
+        self.history.event_in(
+            &turn,
+            "context_compact",
+            &json!({
+                "from_seq": compacted.source_from_seq,
+                "to_seq": compacted.source_to_seq,
+                "summary": compacted.summary,
+                "tail_start_seq": compacted.tail_start_seq,
+                "estimated_before": compacted.estimated_before,
+                "estimated_after": compacted.estimated_after
+            }),
+        )?;
+        self.context_stats()
+    }
+
+    fn context_budget(&self) -> Result<usize> {
+        let model = &self.fixed.model;
+        if model.context_window == 0 || model.reserve_output_tokens >= model.context_window {
+            return Err(
+                "model.context_window must be positive and greater than model.reserve_output_tokens"
+                    .into(),
+            );
+        }
+        Ok(model.context_window - model.reserve_output_tokens)
+    }
+
     pub fn turn(&mut self, model: &mut impl Provider, prompt: &str) -> Result<String> {
         self.prepare_turn();
         self.history.begin_turn()?;
@@ -195,7 +262,11 @@ impl Session {
         self.cancellation.check()?;
         let user = json!({"role": "user", "content": prompt});
         self.history.event("user_message", &user)?;
-        input.push(user);
+        input.push(PromptItem::event(
+            user,
+            self.history.last_seq(),
+            self.history.turn_id().to_owned(),
+        ));
         let snapshot = context::parse(&self.history.snapshot()?);
         // The closing check compares the workspace as it was before the model
         // was asked with the workspace as it is after the executions of this
@@ -223,7 +294,11 @@ impl Session {
                     // this session, with its tools, in the turn that is open.
                     let feedback = json!({"role": "user", "content": run.feedback()});
                     self.history.event("user_message", &feedback)?;
-                    input.push(feedback);
+                    input.push(PromptItem::event(
+                        feedback,
+                        self.history.last_seq(),
+                        self.history.turn_id().to_owned(),
+                    ));
                     self.cancellation.check()?;
                     let repair = self.converse(model, &mut input, &snapshot)?;
                     self.cancellation.check()?;
@@ -264,7 +339,7 @@ impl Session {
     fn converse(
         &mut self,
         model: &mut impl Provider,
-        input: &mut Vec<Value>,
+        input: &mut Vec<PromptItem>,
         snapshot: &context::Snapshot,
     ) -> Result<String> {
         let mut rounds = 0;
@@ -279,17 +354,32 @@ impl Session {
                 );
             }
             rounds += 1;
+            let instructions = snapshot.instructions();
+            let tools = snapshot.tools();
+            let request_input = context_budget::fit(
+                input,
+                &instructions,
+                &tools,
+                self.context_budget()?,
+                self.history.turn_id(),
+            )?;
             let items = model.respond(json!({
-                "input": input,
-                "instructions": snapshot.instructions(),
-                "tools": snapshot.tools(),
+                "input": request_input,
+                "instructions": instructions,
+                "tools": tools,
                 "tool_choice": "auto",
                 "store": false,
                 "stream": true
             }))?;
             self.cancellation.check()?;
             self.history.event("model_output", &json!(items))?;
-            input.extend_from_slice(&items);
+            input.extend(items.iter().cloned().map(|value| {
+                PromptItem::event(
+                    value,
+                    self.history.last_seq(),
+                    self.history.turn_id().to_owned(),
+                )
+            }));
             let mut calls = Vec::new();
             for call in items.iter().filter(|i| i["type"] == "function_call") {
                 if call["name"] != "execute" {
@@ -354,11 +444,16 @@ impl Session {
                     )
                     .into());
                 }
-                input.push(json!({
+                let output = json!({
                     "type": "function_call_output",
                     "call_id": call_id,
                     "output": event["output"]
-                }));
+                });
+                input.push(PromptItem::event(
+                    output,
+                    self.history.last_seq(),
+                    self.history.turn_id().to_owned(),
+                ));
             }
             if !calls.is_empty() {
                 self.cancellation.check()?;
@@ -429,11 +524,24 @@ impl Session {
         self.cancellation.check()?;
         let user = json!({"role": "user", "content": request});
         self.history.event("user_message", &user)?;
-        input.push(user);
+        input.push(PromptItem::event(
+            user,
+            self.history.last_seq(),
+            self.history.turn_id().to_owned(),
+        ));
+        let instructions = snapshot.instructions();
+        let tools = snapshot.tools();
+        let request_input = context_budget::fit(
+            &input,
+            &instructions,
+            &tools,
+            self.context_budget()?,
+            self.history.turn_id(),
+        )?;
         let items = model.respond(json!({
-            "input": input,
-            "instructions": snapshot.instructions(),
-            "tools": snapshot.tools(),
+            "input": request_input,
+            "instructions": instructions,
+            "tools": tools,
             "tool_choice": "none",
             "store": false,
             "stream": true
@@ -527,28 +635,67 @@ impl Session {
 
     /// Rebuild the request input from the finished turns of this session. An
     /// unfinished turn stays in the history and is not sent again.
-    fn restore(&self) -> Result<Vec<Value>> {
+    fn restore(&self) -> Result<Vec<PromptItem>> {
         let events = self.history.events(0, i64::MAX)?;
+        let boundary = events
+            .iter()
+            .rev()
+            .find(|event| event.kind == "context_compact");
+        let replay_from = boundary
+            .and_then(|event| event.payload["tail_start_seq"].as_i64())
+            .unwrap_or(0);
         let finished: Vec<String> = events
             .iter()
             .filter(|event| event.kind == "turn_finished")
             .map(|event| event.turn.clone())
             .collect();
         let mut input = Vec::new();
+        if let Some(event) = boundary {
+            let summary = event.payload["summary"]
+                .as_str()
+                .ok_or("context_compact has no summary")?;
+            input.push(crate::checkpoint::summary_item(
+                summary.to_owned(),
+                event.seq,
+                event.payload["from_seq"]
+                    .as_i64()
+                    .ok_or("context_compact has no from_seq")?,
+                event.payload["to_seq"]
+                    .as_i64()
+                    .ok_or("context_compact has no to_seq")?,
+            ));
+        }
         for event in events {
-            if !finished.contains(&event.turn) {
+            if event.kind == "context_compact"
+                || event.seq < replay_from
+                || !finished.contains(&event.turn)
+            {
                 continue;
             }
             match event.kind.as_str() {
-                "user_message" => input.push(event.payload),
-                "model_output" => {
-                    input.extend(event.payload.as_array().into_iter().flatten().cloned());
+                "user_message" => {
+                    input.push(PromptItem::event(event.payload, event.seq, event.turn))
                 }
-                "execution_finished" => input.push(json!({
-                    "type": "function_call_output",
-                    "call_id": event.payload["call_id"],
-                    "output": output_text(&event.payload)
-                })),
+                "model_output" => {
+                    input.extend(
+                        event
+                            .payload
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .cloned()
+                            .map(|value| PromptItem::event(value, event.seq, event.turn.clone())),
+                    );
+                }
+                "execution_finished" => input.push(PromptItem::event(
+                    json!({
+                        "type": "function_call_output",
+                        "call_id": event.payload["call_id"],
+                        "output": output_text(&event.payload)
+                    }),
+                    event.seq,
+                    event.turn,
+                )),
                 _ => {}
             }
         }

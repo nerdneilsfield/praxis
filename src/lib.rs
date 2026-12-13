@@ -1,9 +1,11 @@
 mod agent;
 mod cancel;
 mod check;
+mod checkpoint;
 pub mod client;
 pub mod config;
 mod context;
+mod context_budget;
 pub mod daemon;
 mod history;
 mod process;
@@ -13,6 +15,7 @@ mod runtime;
 mod undo;
 
 pub use agent::{Command, Session, run_configured, run_turn};
+pub use context_budget::ContextStats;
 pub use provider::{Provider, responses::Responses};
 pub use refine::{Approver, accept_answer};
 pub use undo::Approver as UndoApprover;

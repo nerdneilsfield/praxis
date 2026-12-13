@@ -7,6 +7,9 @@ use std::{
     process::Command,
 };
 
+pub const DEFAULT_CONTEXT_WINDOW: usize = 128_000;
+pub const DEFAULT_RESERVE_OUTPUT_TOKENS: usize = 16_384;
+
 #[derive(Default)]
 pub struct Options {
     pub workspace: Option<PathBuf>,
@@ -103,6 +106,8 @@ pub struct SessionModel {
     pub name: Option<String>,
     pub base_url: Option<String>,
     pub api_key_env: String,
+    pub context_window: usize,
+    pub reserve_output_tokens: usize,
 }
 impl Default for SessionModel {
     fn default() -> Self {
@@ -110,6 +115,8 @@ impl Default for SessionModel {
             name: None,
             base_url: None,
             api_key_env: "PRAXIS_API_KEY".into(),
+            context_window: DEFAULT_CONTEXT_WINDOW,
+            reserve_output_tokens: DEFAULT_RESERVE_OUTPUT_TOKENS,
         }
     }
 }
@@ -128,6 +135,8 @@ struct Model {
     name: Option<String>,
     base_url: Option<String>,
     api_key_env: Option<String>,
+    context_window: Option<usize>,
+    reserve_output_tokens: Option<usize>,
 }
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -292,6 +301,8 @@ pub struct Config {
     pub model: Option<String>,
     pub base_url: Option<String>,
     pub api_key_env: String,
+    pub context_window: usize,
+    pub reserve_output_tokens: usize,
     pub execution: Execution,
     pub project_root: PathBuf,
     pub project_trusted: bool,
@@ -488,6 +499,27 @@ impl Config {
             api_key_env.clone(),
             origin("model", "api_key_env"),
         );
+        let context_window = g.model.context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW);
+        let reserve_output_tokens = g
+            .model
+            .reserve_output_tokens
+            .unwrap_or(DEFAULT_RESERVE_OUTPUT_TOKENS);
+        if context_window == 0 || reserve_output_tokens >= context_window {
+            return Err(format!(
+                "{global}: model.context_window must be positive and greater than model.reserve_output_tokens"
+            )
+            .into());
+        }
+        for (key, value) in [
+            ("context_window", context_window),
+            ("reserve_output_tokens", reserve_output_tokens),
+        ] {
+            add(
+                &format!("model.{key}"),
+                value.to_string(),
+                origin("model", key),
+            );
+        }
         let execution = g.execution;
         if execution.timeout_ms == 0
             || execution.result_bytes == 0
@@ -623,6 +655,8 @@ impl Config {
             model,
             base_url,
             api_key_env,
+            context_window,
+            reserve_output_tokens,
             execution,
             project_root: trust.root,
             project_trusted: project_enabled,
@@ -635,6 +669,8 @@ impl Config {
                 name: self.model.clone(),
                 base_url: self.base_url.clone(),
                 api_key_env: self.api_key_env.clone(),
+                context_window: self.context_window,
+                reserve_output_tokens: self.reserve_output_tokens,
             },
             execution: Execution {
                 bun: self.execution.bun.clone(),
@@ -683,6 +719,8 @@ mod tests {
         let config: SessionConfig = serde_json::from_str(old).unwrap();
         assert!(config.execution.pre_execute.is_empty());
         assert!(config.execution.env_exclude.is_empty());
+        assert_eq!(config.model.context_window, 128_000);
+        assert_eq!(config.model.reserve_output_tokens, 16_384);
     }
 
     #[test]
