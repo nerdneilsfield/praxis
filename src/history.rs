@@ -25,7 +25,7 @@ pub(crate) struct History {
     pub db: Connection,
     pub workspace: PathBuf,
     pub state: PathBuf,
-    pub session: String,
+    pub(crate) session: String,
     seq: i64,
     turn: String,
     executions: i64,
@@ -38,11 +38,32 @@ pub(crate) struct History {
 fn connect(state: &Path) -> Result<Connection> {
     let db = Connection::open(state.join("history.db"))?;
     match db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
-        0 => db.execute_batch(include_str!("../migrations/001.sql"))?,
-        1 => (),
+        0 => {
+            let first = include_str!("../migrations/001.sql")
+                .strip_prefix("PRAGMA journal_mode=WAL;\n")
+                .ok_or("invalid history migration")?;
+            db.execute_batch("PRAGMA journal_mode=WAL;")?;
+            migrate(&db, first)?;
+            migrate(&db, include_str!("../migrations/002.sql"))?;
+        }
+        1 => migrate(&db, include_str!("../migrations/002.sql"))?,
+        2 => (),
         v => return Err(format!("unsupported history schema {v}").into()),
     }
     Ok(db)
+}
+
+fn migrate(db: &Connection, sql: &str) -> rusqlite::Result<()> {
+    db.execute_batch("BEGIN IMMEDIATE")?;
+    if let Err(error) = db.execute_batch(sql) {
+        let _ = db.execute_batch("ROLLBACK");
+        return Err(error);
+    }
+    if let Err(error) = db.execute_batch("COMMIT") {
+        let _ = db.execute_batch("ROLLBACK");
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// One writer per session: the lock file stays open for the lifetime of the
@@ -318,6 +339,10 @@ impl History {
     pub fn begin_turn(&mut self) -> Result<()> {
         self.turn = self.peek_turn()?;
         Ok(())
+    }
+
+    pub(crate) fn turn_id(&self) -> &str {
+        &self.turn
     }
 
     /// The id the next turn of this session gets. Reading it does not open

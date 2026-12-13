@@ -6,7 +6,7 @@ use crate::{
     context,
     history::{History, Sink, UNKNOWN, output_text, unfinished_executions},
     refine::{self, Approver, Outcome},
-    runtime,
+    runtime, undo,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -65,6 +65,7 @@ pub struct Session {
     fixed: SessionConfig,
     cancellation: Cancellation,
     project_trusted: bool,
+    undo: undo::Workspace,
 }
 
 impl Session {
@@ -79,6 +80,7 @@ impl Session {
             fixed,
             cancellation,
             project_trusted: config.project_trusted,
+            undo: undo::Workspace::default(),
         })
     }
 
@@ -101,6 +103,7 @@ impl Session {
             fixed,
             cancellation,
             project_trusted: config.project_trusted,
+            undo: undo::Workspace::default(),
         })
     }
 
@@ -128,6 +131,11 @@ impl Session {
     /// Hand every event of this session to `sink` as it is written.
     pub(crate) fn observe(&mut self, sink: Sink) {
         self.history.observe(sink);
+    }
+
+    /// Show and apply the newest complete file-changing ordinary turn.
+    pub fn undo(&mut self, approver: &mut impl undo::Approver) -> Result<String> {
+        undo::undo(&mut self.history, approver)
     }
 
     /// The id the next turn of this session gets.
@@ -240,6 +248,12 @@ impl Session {
             out.push('\n');
             out.push_str(&report);
         }
+        if let Err(error) = self.undo.finish(&mut self.history) {
+            self.history.event(
+                "workspace_snapshot_unavailable",
+                &json!({"error": error.to_string()}),
+            )?;
+        }
         self.history.finish_turn(&json!({"text": out}))?;
         Ok(out)
     }
@@ -297,6 +311,12 @@ impl Session {
                     );
                 }
                 executions += 1;
+                if let Err(error) = self.undo.begin(&mut self.history) {
+                    self.history.event(
+                        "workspace_snapshot_unavailable",
+                        &json!({"error": error.to_string()}),
+                    )?;
+                }
                 let mut event = json!({
                     "execution_id": self.history.next_execution(),
                     "call_id": call_id
@@ -465,6 +485,7 @@ impl Session {
 
     fn finish_turn(&mut self, result: Result<String>) -> Result<String> {
         if self.cancellation.is_cancelled() {
+            let _ = self.undo.abort(&mut self.history);
             let recorded = self
                 .history
                 .event("turn_cancelled", &json!({"reason": "cancelled"}));
@@ -478,6 +499,7 @@ impl Session {
             };
         }
         if result.is_err() {
+            let _ = self.undo.abort(&mut self.history);
             self.cancellation.close();
             self.history.processes().cleanup()?;
         }
@@ -548,6 +570,7 @@ pub fn run_turn(
         fixed,
         cancellation,
         project_trusted: false,
+        undo: undo::Workspace::default(),
     }
     .turn(model, prompt)
 }

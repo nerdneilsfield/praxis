@@ -1,0 +1,918 @@
+use crate::{Result, history::History};
+use rusqlite::{OptionalExtension, params};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env, fs,
+    io::{self, Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Component, Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const MAX_FILE_BYTES: usize = 1024 * 1024;
+const MAX_FILES: usize = 4096;
+const MAX_WORKSPACE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CHANGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SNAPSHOTS: i64 = 16;
+const MAX_GIT_OUTPUT: usize = 64 * 1024 * 1024;
+
+/// Confirms one complete undo plan. A rejection leaves every file untouched.
+pub trait Approver {
+    fn confirm(&mut self, preview: &str) -> Result<bool>;
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Version {
+    mode: u32,
+    data: Vec<u8>,
+}
+
+#[derive(Clone)]
+struct Change {
+    path: String,
+    before: Option<Version>,
+    after: Option<Version>,
+}
+
+struct Prepared {
+    turn: String,
+    changes: Vec<Change>,
+    preview: String,
+}
+
+#[derive(Default)]
+struct Scan {
+    included: BTreeMap<String, Version>,
+    excluded: BTreeSet<String>,
+}
+
+impl Scan {
+    fn excludes(&self, path: &str) -> bool {
+        self.excluded.iter().any(|excluded| {
+            path == excluded
+                || Path::new(path).starts_with(excluded)
+                || path
+                    .strip_prefix(excluded)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+}
+
+/// Per-turn workspace snapshots. Nothing is scanned until the first real
+/// execute call, and only completed turns with actual changes remain stored.
+#[derive(Default)]
+pub(crate) struct Workspace {
+    baseline: Option<Scan>,
+    disabled: bool,
+}
+
+impl Workspace {
+    pub(crate) fn begin(&mut self, history: &mut History) -> Result<()> {
+        if self.baseline.is_some() || self.disabled {
+            return Ok(());
+        }
+        match scan(&history.workspace, &history.state) {
+            Ok(baseline) => {
+                self.baseline = Some(baseline);
+                Ok(())
+            }
+            Err(error) => {
+                self.disabled = true;
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn finish(&mut self, history: &mut History) -> Result<()> {
+        let Some(before) = self.baseline.take() else {
+            return Ok(());
+        };
+        match self.complete(history, before) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.disabled = true;
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn abort(&mut self, _history: &mut History) -> Result<()> {
+        self.baseline = None;
+        Ok(())
+    }
+
+    fn complete(&self, history: &mut History, before: Scan) -> Result<()> {
+        let turn = history.turn_id().to_owned();
+        let after = scan(&history.workspace, &history.state)?;
+        let mut paths = BTreeSet::new();
+        paths.extend(before.included.keys().cloned());
+        paths.extend(after.included.keys().cloned());
+        let changes: Vec<Change> = paths
+            .into_iter()
+            .filter(|path| !before.excludes(path) && !after.excludes(path))
+            .filter_map(|path| {
+                let old = before.included.get(&path).cloned();
+                let new = after.included.get(&path).cloned();
+                (old != new).then_some(Change {
+                    path,
+                    before: old,
+                    after: new,
+                })
+            })
+            .collect();
+        let bytes: usize = changes
+            .iter()
+            .map(|change| {
+                change.before.as_ref().map_or(0, |v| v.data.len())
+                    + change.after.as_ref().map_or(0, |v| v.data.len())
+            })
+            .sum();
+        if bytes > MAX_CHANGE_BYTES {
+            return Err(format!(
+                "undo snapshot for {turn} would retain {bytes} bytes, over the {MAX_CHANGE_BYTES}-byte limit"
+            )
+            .into());
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let tx = history.db.transaction()?;
+        tx.execute(
+            "INSERT INTO workspace_turns(session_id,turn_id,status,created_at) VALUES (?1,?2,'complete',?3)",
+            params![history.session, turn, now],
+        )?;
+        for change in changes {
+            for (side, version) in [
+                ("before", change.before.as_ref()),
+                ("after", change.after.as_ref()),
+            ] {
+                let Some(version) = version else {
+                    continue;
+                };
+                tx.execute(
+                    "INSERT INTO workspace_files(session_id,turn_id,side,path,mode,size,data) \
+                     VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                    params![
+                        history.session,
+                        turn,
+                        side,
+                        change.path,
+                        version.mode as i64,
+                        version.data.len() as i64,
+                        version.data
+                    ],
+                )?;
+            }
+        }
+        tx.execute(
+            "DELETE FROM workspace_files WHERE session_id=?1 AND turn_id NOT IN (\
+             SELECT turn_id FROM workspace_turns WHERE session_id=?1 ORDER BY rowid DESC LIMIT ?2)",
+            params![history.session, MAX_SNAPSHOTS],
+        )?;
+        tx.execute(
+            "DELETE FROM workspace_turns WHERE session_id=?1 AND rowid NOT IN (\
+             SELECT rowid FROM workspace_turns WHERE session_id=?1 ORDER BY rowid DESC LIMIT ?2)",
+            params![history.session, MAX_SNAPSHOTS],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+/// Show and, after approval and a fresh conflict check, apply the newest
+/// complete ordinary turn that recorded workspace changes.
+pub(crate) fn undo(history: &mut History, approver: &mut impl Approver) -> Result<String> {
+    let prepared = prepare(history)?;
+    let blocked = conflicts(history, &prepared.changes)?;
+    if !blocked.is_empty() {
+        return Err(format!(
+            "undo blocked; no files were changed:\n{}",
+            blocked.join("\n")
+        )
+        .into());
+    }
+    if !approver.confirm(&prepared.preview)? {
+        return Ok("undo cancelled; no files were changed".into());
+    }
+
+    let blocked = conflicts(history, &prepared.changes)?;
+    if !blocked.is_empty() {
+        return Err(format!(
+            "undo blocked after confirmation; no files were changed:\n{}",
+            blocked.join("\n")
+        )
+        .into());
+    }
+    apply(&history.workspace, &prepared.changes)?;
+    forget(history, &prepared.turn)?;
+    Ok(format!(
+        "undid {} ({} file{})",
+        prepared.turn,
+        prepared.changes.len(),
+        if prepared.changes.len() == 1 { "" } else { "s" }
+    ))
+}
+
+fn prepare(history: &History) -> Result<Prepared> {
+    let turn: String = history
+        .db
+        .query_row(
+            "SELECT t.turn_id FROM workspace_turns t \
+             WHERE t.session_id=?1 AND t.status='complete' \
+               AND EXISTS(SELECT 1 FROM workspace_files f \
+                          WHERE f.session_id=t.session_id AND f.turn_id=t.turn_id) \
+               AND EXISTS(SELECT 1 FROM events e \
+                          WHERE e.session_id=t.session_id AND e.turn_id=t.turn_id \
+                            AND e.kind='turn_finished') \
+             ORDER BY t.rowid DESC LIMIT 1",
+            [&history.session],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or("no completed ordinary turn with recorded workspace changes")?;
+    let before = load_side(history, &turn, "before")?;
+    let after = load_side(history, &turn, "after")?;
+    let mut paths = BTreeSet::new();
+    paths.extend(before.keys().cloned());
+    paths.extend(after.keys().cloned());
+    let changes: Vec<Change> = paths
+        .into_iter()
+        .map(|path| Change {
+            before: before.get(&path).cloned(),
+            after: after.get(&path).cloned(),
+            path,
+        })
+        .collect();
+    if changes.is_empty() {
+        return Err("no completed ordinary turn with recorded workspace changes".into());
+    }
+    let mut preview = format!("Undo {turn} ({})", changes.len());
+    preview.push_str(if changes.len() == 1 {
+        " file:\n"
+    } else {
+        " files:\n"
+    });
+    for change in &changes {
+        preview.push_str(&describe(change));
+        preview.push('\n');
+    }
+    Ok(Prepared {
+        turn,
+        changes,
+        preview,
+    })
+}
+
+fn describe(change: &Change) -> String {
+    match (&change.before, &change.after) {
+        (None, Some(after)) => format!(
+            "delete {} (recorded {}, {})",
+            change.path,
+            bytes(after.data.len()),
+            mode(after.mode)
+        ),
+        (Some(before), None) => format!(
+            "restore deleted {} ({}, {})",
+            change.path,
+            bytes(before.data.len()),
+            mode(before.mode)
+        ),
+        (Some(before), Some(after)) => format!(
+            "restore {} (before {} {}, after {} {})",
+            change.path,
+            bytes(before.data.len()),
+            mode(before.mode),
+            bytes(after.data.len()),
+            mode(after.mode),
+        ),
+        (None, None) => format!("ignore incomplete evidence for {}", change.path),
+    }
+}
+
+fn bytes(size: usize) -> String {
+    format!("{size} bytes")
+}
+
+fn mode(mode: u32) -> String {
+    format!("{mode:04o}")
+}
+
+fn load_side(history: &History, turn: &str, side: &str) -> Result<BTreeMap<String, Version>> {
+    let mut stmt = history.db.prepare(
+        "SELECT path,mode,size,data FROM workspace_files \
+         WHERE session_id=?1 AND turn_id=?2 AND side=?3 ORDER BY path",
+    )?;
+    let rows = stmt
+        .query_map(params![history.session, turn, side], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut files = BTreeMap::new();
+    for (path, stored_mode, size, data) in rows {
+        if size < 0 || size as usize != data.len() {
+            return Err(format!("undo evidence for {path} has an invalid size").into());
+        }
+        files.insert(
+            path,
+            Version {
+                mode: stored_mode as u32,
+                data,
+            },
+        );
+    }
+    Ok(files)
+}
+
+fn conflicts(history: &History, changes: &[Change]) -> Result<Vec<String>> {
+    let ignored = ignored_paths(
+        &history.workspace,
+        changes.iter().map(|change| change.path.as_str()),
+    )?;
+    let state = history
+        .state
+        .strip_prefix(&history.workspace)
+        .ok()
+        .map(Path::to_path_buf);
+    let mut conflicts = Vec::new();
+    for change in changes {
+        validate_relative(&change.path)?;
+        if state
+            .as_ref()
+            .is_some_and(|state| Path::new(&change.path).starts_with(state))
+        {
+            return Err(format!("undo refuses state path {}", change.path).into());
+        }
+        if ignored.contains(Path::new(&change.path)) {
+            conflicts.push(format!("{} is now ignored", change.path));
+            continue;
+        }
+        match inspect(&history.workspace, Path::new(&change.path)) {
+            Ok(current) if current == change.after => {}
+            Ok(_) => conflicts.push(format!(
+                "{} changed after {}",
+                change.path, "the recorded turn"
+            )),
+            Err(error) => {
+                conflicts.push(format!("{} cannot be checked safely: {error}", change.path))
+            }
+        }
+    }
+    Ok(conflicts)
+}
+
+fn apply(root: &Path, changes: &[Change]) -> Result<()> {
+    let mut staged = Vec::new();
+    let mut counter = 0u64;
+    for change in changes {
+        let Some(before) = &change.before else {
+            continue;
+        };
+        let target = root.join(&change.path);
+        let parent = target
+            .parent()
+            .ok_or_else(|| format!("{} has no parent", change.path))?;
+        ensure_parents(root, parent)?;
+        let mut name;
+        let temporary = loop {
+            name = format!(
+                ".praxis-undo-{}-{}-{}",
+                std::process::id(),
+                counter,
+                Path::new(&change.path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("file")
+            );
+            counter += 1;
+            let path = parent.join(name);
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    file.write_all(&before.data)?;
+                    file.set_permissions(fs::Permissions::from_mode(before.mode))?;
+                    break path;
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
+            }
+        };
+        staged.push((temporary, target));
+    }
+
+    if let Err(error) = recheck_current(root, changes) {
+        for (temporary, _) in &staged {
+            let _ = fs::remove_file(temporary);
+        }
+        return Err(error);
+    }
+    for (temporary, target) in staged {
+        fs::rename(temporary, target)?;
+    }
+    for change in changes.iter().filter(|change| change.before.is_none()) {
+        let target = root.join(&change.path);
+        match fs::remove_file(target) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn recheck_current(root: &Path, changes: &[Change]) -> Result<()> {
+    let conflicts: Vec<String> = changes
+        .iter()
+        .filter_map(|change| match inspect(root, Path::new(&change.path)) {
+            Ok(current) if current == change.after => None,
+            Ok(_) => Some(format!("{} changed after confirmation", change.path)),
+            Err(error) => Some(format!("{}: {error}", change.path)),
+        })
+        .collect();
+    if conflicts.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "undo blocked after confirmation; no files were changed:\n{}",
+            conflicts.join("\n")
+        )
+        .into())
+    }
+}
+
+fn ensure_parents(root: &Path, parent: &Path) -> Result<()> {
+    let relative = parent.strip_prefix(root)?;
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            return Err(format!("unsafe undo parent {}", parent.display()).into());
+        };
+        current.push(part);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(format!("undo parent {} is not a directory", current.display()).into());
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir(&current)?,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn forget(history: &mut History, turn: &str) -> Result<()> {
+    let tx = history.db.transaction()?;
+    tx.execute(
+        "DELETE FROM workspace_files WHERE session_id=?1 AND turn_id=?2",
+        params![history.session, turn],
+    )?;
+    tx.execute(
+        "DELETE FROM workspace_turns WHERE session_id=?1 AND turn_id=?2",
+        params![history.session, turn],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn validate_relative(path: &str) -> Result<()> {
+    if path.is_empty() || path.contains(['\0', '\n', '\r']) {
+        return Err("undo path is invalid".into());
+    }
+    let path = Path::new(path);
+    if path.is_absolute()
+        || path
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+        || path.components().any(|part| part.as_os_str() == ".git")
+    {
+        return Err("undo path is outside the allowed workspace files".into());
+    }
+    Ok(())
+}
+
+fn inspect(root: &Path, relative: &Path) -> Result<Option<Version>> {
+    validate_relative(relative.to_str().ok_or("undo path is not UTF-8")?)?;
+    let mut current = root.to_path_buf();
+    let parts: Vec<_> = relative.components().collect();
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        let Component::Normal(name) = part else {
+            return Err("unsafe undo path".into());
+        };
+        current.push(name);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(format!("undo parent {} is not a directory", current.display()).into());
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    current.push(
+        parts
+            .last()
+            .and_then(|part| part.as_os_str().to_str())
+            .ok_or("undo file name is not UTF-8")?,
+    );
+    read_version(&current)
+}
+
+fn read_version(path: &Path) -> Result<Option<Version>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let kind = metadata.file_type();
+    if kind.is_symlink() {
+        return Err(format!("undo refuses symbolic link {}", path.display()).into());
+    }
+    if !kind.is_file() {
+        return Err(format!("undo refuses special file {}", path.display()).into());
+    }
+    if metadata.nlink() != 1 {
+        return Err(format!("undo refuses hard-linked file {}", path.display()).into());
+    }
+    if metadata.len() > MAX_FILE_BYTES as u64 {
+        return Err(format!(
+            "undo refuses file over {MAX_FILE_BYTES} bytes: {}",
+            path.display()
+        )
+        .into());
+    }
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let opened = file.metadata()?;
+    if !opened.file_type().is_file()
+        || opened.nlink() != 1
+        || opened.dev() != metadata.dev()
+        || opened.ino() != metadata.ino()
+        || opened.len() > MAX_FILE_BYTES as u64
+    {
+        return Err(format!("undo file changed while it was checked: {}", path.display()).into());
+    }
+    let mut data = Vec::with_capacity(opened.len() as usize);
+    (&mut file)
+        .take(MAX_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut data)?;
+    if data.len() > MAX_FILE_BYTES || opened.len() as usize != data.len() {
+        return Err(format!("undo file changed while it was read: {}", path.display()).into());
+    }
+    Ok(Some(Version {
+        mode: opened.mode() & 0o7777,
+        data,
+    }))
+}
+
+fn scan(root: &Path, state: &Path) -> Result<Scan> {
+    let home = env::var_os("HOME")
+        .and_then(|home| fs::canonicalize(home).ok())
+        .filter(|home| home == root);
+    if home.is_some() || root == Path::new("/") {
+        return Err(
+            "undo snapshots are disabled when the workspace is the home directory or root".into(),
+        );
+    }
+    let state = state.strip_prefix(root).ok().map(Path::to_path_buf);
+    let (paths, ignored) = match repository_paths(root)? {
+        Some(paths) => (paths.paths, paths.ignored),
+        None => (walk_paths(root, state.as_deref())?, BTreeSet::new()),
+    };
+    let mut scan = Scan::default();
+    let mut total = 0usize;
+    for relative in paths {
+        let Some(relative) = relative.to_str() else {
+            continue;
+        };
+        if validate_relative(relative).is_err()
+            || state
+                .as_ref()
+                .is_some_and(|state| Path::new(relative).starts_with(state))
+        {
+            continue;
+        }
+        match fs::symlink_metadata(root.join(relative)) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if scan.included.len() + scan.excluded.len() == MAX_FILES {
+            return Err(format!("undo snapshot has more than {MAX_FILES} files").into());
+        }
+        if ignored.contains(Path::new(relative)) {
+            scan.excluded.insert(relative.to_owned());
+            continue;
+        }
+        let Some(version) = read_candidate(root, Path::new(relative))? else {
+            scan.excluded.insert(relative.to_owned());
+            continue;
+        };
+        total = total.saturating_add(version.data.len());
+        if total > MAX_WORKSPACE_BYTES {
+            return Err(format!(
+                "undo snapshot exceeds the {MAX_WORKSPACE_BYTES}-byte workspace limit"
+            )
+            .into());
+        }
+        scan.included.insert(relative.to_owned(), version);
+    }
+    Ok(scan)
+}
+
+fn read_candidate(root: &Path, relative: &Path) -> Result<Option<Version>> {
+    if !parent_is_safe(root, relative)? {
+        return Ok(None);
+    }
+    let mut current = root.to_path_buf();
+    let parts: Vec<_> = relative.components().collect();
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        let Component::Normal(name) = part else {
+            return Ok(None);
+        };
+        current.push(name);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    current.push(
+        parts
+            .last()
+            .and_then(|part| part.as_os_str().to_str())
+            .ok_or("undo file name is not UTF-8")?,
+    );
+    let metadata = match fs::symlink_metadata(&current) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.file_type().is_file()
+        || metadata.nlink() != 1
+        || metadata.len() > MAX_FILE_BYTES as u64
+    {
+        return Ok(None);
+    }
+    read_version(&current)
+}
+
+fn parent_is_safe(root: &Path, relative: &Path) -> Result<bool> {
+    let mut current = root.to_path_buf();
+    let parts: Vec<_> = relative.components().collect();
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        let Component::Normal(name) = part else {
+            return Ok(false);
+        };
+        current.push(name);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(true)
+}
+
+fn walk_paths(root: &Path, state: Option<&Path>) -> Result<Vec<PathBuf>> {
+    let mut pending = vec![root.to_path_buf()];
+    let mut paths = Vec::new();
+    while let Some(directory) = pending.pop() {
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let mut entries: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
+        entries.sort();
+        for path in entries {
+            let relative = path.strip_prefix(root)?;
+            if state.is_some_and(|state| relative.starts_with(state))
+                || relative.components().any(|part| part.as_os_str() == ".git")
+            {
+                continue;
+            }
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(_) => continue,
+            };
+            if metadata.file_type().is_dir() {
+                pending.push(path);
+            } else {
+                paths.push(relative.to_path_buf());
+                if paths.len() > MAX_FILES {
+                    return Err(format!("undo snapshot has more than {MAX_FILES} files").into());
+                }
+            }
+        }
+    }
+    Ok(paths)
+}
+
+struct RepositoryPaths {
+    paths: Vec<PathBuf>,
+    ignored: BTreeSet<PathBuf>,
+}
+
+fn repository_paths(root: &Path) -> Result<Option<RepositoryPaths>> {
+    let Some(normal) = git_paths(
+        root,
+        &[
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            ".",
+        ],
+    )?
+    else {
+        return Ok(None);
+    };
+    let hidden = git_paths(
+        root,
+        &[
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "-z",
+            "--",
+            ".",
+        ],
+    )?
+    .ok_or("Git ignored-path listing disappeared")?;
+    let mut ignored: BTreeSet<PathBuf> = hidden.iter().cloned().collect();
+    let mut safe = Vec::new();
+    for path in &normal {
+        if parent_is_safe(root, path)? {
+            safe.push(path.as_path());
+        } else {
+            ignored.insert(path.clone());
+        }
+    }
+    let normal_ignored = ignored_paths(
+        root,
+        safe.iter()
+            .filter_map(|path| path.to_str())
+            .collect::<Vec<_>>()
+            .into_iter(),
+    )?;
+    ignored.extend(normal_ignored);
+    let mut paths: BTreeSet<PathBuf> = normal.into_iter().collect();
+    paths.extend(hidden);
+    Ok(Some(RepositoryPaths {
+        paths: paths.into_iter().collect(),
+        ignored,
+    }))
+}
+
+fn git_paths(root: &Path, args: &[&str]) -> Result<Option<Vec<PathBuf>>> {
+    let Some(output) = git(root, args, None)? else {
+        return Ok(None);
+    };
+    if !output.status.success() {
+        return Ok(None);
+    }
+    if output.truncated {
+        return Err(format!("undo file list exceeds {MAX_GIT_OUTPUT} bytes").into());
+    }
+    Ok(Some(
+        output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+            .map(|path| PathBuf::from(String::from_utf8_lossy(path).into_owned()))
+            .collect(),
+    ))
+}
+
+fn ignored_paths<'a>(
+    root: &Path,
+    paths: impl Iterator<Item = &'a str>,
+) -> Result<BTreeSet<PathBuf>> {
+    let input = paths
+        .flat_map(|path| [path.as_bytes(), &[0]].concat())
+        .collect::<Vec<_>>();
+    if input.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let Some(output) = git(
+        root,
+        &[
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "check-ignore",
+            "--no-index",
+            "-z",
+            "--stdin",
+        ],
+        Some(&input),
+    )?
+    else {
+        return Ok(BTreeSet::new());
+    };
+    if output.status.code() == Some(1) {
+        return Ok(BTreeSet::new());
+    }
+    if !output.status.success() || output.truncated {
+        return Err(format!(
+            "cannot check ignored paths: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
+    Ok(output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| PathBuf::from(String::from_utf8_lossy(path).into_owned()))
+        .collect())
+}
+
+struct GitOutput {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    truncated: bool,
+}
+
+fn git(root: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Option<GitOutput>> {
+    let mut command = Command::new("git");
+    command
+        .args(args)
+        .current_dir(root)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if let Some(input) = input {
+        let mut stdin = child.stdin.take().ok_or("git stdin unavailable")?;
+        stdin.write_all(input)?;
+    }
+    let stdout = child.stdout.take().ok_or("git stdout unavailable")?;
+    let stderr = child.stderr.take().ok_or("git stderr unavailable")?;
+    let stdout = thread::spawn(move || read_limited(stdout, MAX_GIT_OUTPUT));
+    let stderr = thread::spawn(move || read_limited(stderr, MAX_GIT_OUTPUT));
+    let status = child.wait()?;
+    let (stdout, a) = stdout.join().map_err(|_| "git stdout reader failed")??;
+    let (stderr, b) = stderr.join().map_err(|_| "git stderr reader failed")??;
+    Ok(Some(GitOutput {
+        status,
+        stdout,
+        stderr,
+        truncated: a || b,
+    }))
+}
+
+fn read_limited(mut reader: impl Read, limit: usize) -> io::Result<(Vec<u8>, bool)> {
+    let mut data = Vec::new();
+    let mut buffer = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        let room = limit.saturating_sub(data.len());
+        let copied = room.min(read);
+        data.extend_from_slice(&buffer[..copied]);
+        truncated |= copied < read;
+    }
+    Ok((data, truncated))
+}

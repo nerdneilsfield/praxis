@@ -3,7 +3,7 @@
 //! control handle of every session.
 
 use crate::{
-    Result,
+    Result, UndoApprover,
     agent::{Command, Session},
     cancel::Cancellation,
     config::{Config, Options},
@@ -56,6 +56,7 @@ pub(crate) struct Turn {
 struct Entry {
     subscribers: Vec<(u64, Sender<Frame>)>,
     active: Option<Arc<Turn>>,
+    undoing: bool,
 }
 
 type Shared = Arc<Mutex<Entry>>;
@@ -154,6 +155,7 @@ fn handle(stream: UnixStream, registry: Registry, state: PathBuf) -> Result<()> 
         Some("run") => run(link, request, registry, state),
         Some("attach") => attach(link, request, registry, state),
         Some("cancel") => cancel(link, request, registry),
+        Some("undo") => undo(link, request, registry, state),
         other => link.error(&format!("unknown op {other:?}")),
     }
 }
@@ -213,8 +215,8 @@ fn run(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Re
     let (tx, rx) = mpsc::channel();
     let subscription = {
         let mut guard = entry.lock().unwrap();
-        if guard.active.is_some() {
-            return link.error(&format!("session {id} has a turn in progress"));
+        if guard.active.is_some() || guard.undoing {
+            return link.error(&format!("session {id} has a turn or undo in progress"));
         }
         let subscription = Subscription::push(&entry, &mut guard, tx.clone());
         guard.active = turn.clone();
@@ -241,6 +243,72 @@ fn run(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Re
     let outcome = follow(link, rx);
     drop(subscription);
     outcome
+}
+
+/// Undo through the same registry and history lock as a running turn. The
+/// session stays open while the submitting terminal decides, then the complete
+/// plan is checked again before any file is changed.
+fn undo(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Result<()> {
+    let Some(id) = request["session_id"].as_str() else {
+        return link.error("undo without a session id");
+    };
+    let Some(workspace) = request["workspace"].as_str() else {
+        return link.error("undo without a workspace");
+    };
+    let text = |key: &str| request[key].as_str().map(str::to_owned);
+    let options = Options {
+        workspace: Some(PathBuf::from(workspace)),
+        config: text("config").map(PathBuf::from),
+        state_dir: Some(state),
+        ..Default::default()
+    };
+    let entry = entry(&registry, id);
+    {
+        let mut guard = entry.lock().unwrap();
+        if guard.active.is_some() || guard.undoing {
+            return link.error(&format!("session {id} has a turn or undo in progress"));
+        }
+        guard.undoing = true;
+    }
+    let flag = UndoFlag {
+        entry: Arc::clone(&entry),
+    };
+    let result = (|| {
+        let config = Config::load(options)?;
+        let mut session = Session::resume(&config, id)?;
+        let mut approver = LinkUndo { link: &mut link };
+        session.undo(&mut approver)
+    })();
+    drop(flag);
+    match result {
+        Ok(text) => link.send(&json!({"type": "result", "text": text})),
+        Err(error) => link.error(&error.to_string()),
+    }
+}
+
+struct UndoFlag {
+    entry: Shared,
+}
+
+impl Drop for UndoFlag {
+    fn drop(&mut self) {
+        self.entry.lock().unwrap().undoing = false;
+    }
+}
+
+struct LinkUndo<'a> {
+    link: &'a mut Link,
+}
+
+impl UndoApprover for LinkUndo<'_> {
+    fn confirm(&mut self, preview: &str) -> Result<bool> {
+        self.link.send(&json!({
+            "type": "undo_confirm",
+            "preview": preview,
+        }))?;
+        Ok(matches!(self.link.next(), Ok(Some(answer))
+            if answer["type"] == "answer" && answer["accepted"] == true))
+    }
 }
 
 /// Cancel only the turn named by both ids. Reading the active turn and

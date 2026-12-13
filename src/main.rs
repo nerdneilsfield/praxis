@@ -1,5 +1,5 @@
 use praxis::{
-    Approver, Command, Responses, Result, Session, client,
+    Approver, Command, Responses, Result, Session, UndoApprover, client,
     config::{Config, Options, ProjectTrust, TrustStatus},
     daemon,
 };
@@ -15,6 +15,7 @@ const USAGE: &str = "Usage: praxis [OPTIONS] config show [--sources]
        praxis [OPTIONS] untrust
        praxis [OPTIONS] run <PROMPT>
        praxis [OPTIONS] --session ID run <PROMPT>
+       praxis [OPTIONS] --session ID undo
        praxis [OPTIONS] attach SESSION_ID [--after N]
        praxis [OPTIONS] cancel SESSION_ID TURN_ID
        praxis [OPTIONS] daemon start
@@ -40,6 +41,14 @@ struct Terminal;
 impl Approver for Terminal {
     fn confirm(&mut self, path: &str, diff: &str) -> Result<bool> {
         client::ask(path, diff)
+    }
+}
+
+struct UndoTerminal;
+
+impl UndoApprover for UndoTerminal {
+    fn confirm(&mut self, preview: &str) -> Result<bool> {
+        client::confirm_undo(preview)
     }
 }
 
@@ -166,6 +175,19 @@ fn cli() -> Result<()> {
                 let trust = ProjectTrust::from_options(&opts)?;
                 trust.record(false)?;
                 println!("untrusted: {}", trust.root.display());
+                return Ok(());
+            }
+            "undo" => {
+                if args.next().is_some() {
+                    return Err("undo takes no arguments".into());
+                }
+                let id = session.as_deref().ok_or("undo requires --session ID")?;
+                let config = Config::load(opts)?;
+                if let Some(mut conn) = client::connect(&config.state_dir)? {
+                    return client::undo(&mut conn, &config, id);
+                }
+                let mut open = Session::resume(&config, id)?;
+                println!("{}", open.undo(&mut UndoTerminal)?);
                 return Ok(());
             }
             "attach" => {

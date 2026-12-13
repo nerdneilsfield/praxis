@@ -177,6 +177,48 @@ pub fn cancel(state: &Path, session: &str, turn: &str) -> Result<()> {
     Ok(())
 }
 
+/// Undo the newest complete file-changing ordinary turn through the daemon so
+/// the same session lock and active-turn registry are used as for `run`.
+pub fn undo(conn: &mut Connection, config: &Config, session: &str) -> Result<()> {
+    let mut request = json!({
+        "op": "undo",
+        "workspace": config.workspace.display().to_string(),
+        "session_id": session,
+    });
+    if config.config_explicit {
+        request["config"] = json!(config.config_path.display().to_string());
+    }
+    conn.send(&request)?;
+    while let Some(frame) = conn.next()? {
+        match frame["type"].as_str() {
+            Some("error") => return Err(refusal(&frame)),
+            Some("undo_confirm") => {
+                let accepted = confirm_undo(frame["preview"].as_str().unwrap_or_default())?;
+                conn.send(&json!({"type": "answer", "accepted": accepted}))?;
+            }
+            Some("result") => {
+                println!("{}", frame["text"].as_str().unwrap_or_default());
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    Err("the daemon closed the connection before undo finished".into())
+}
+
+/// Show the complete path list and ask once. EOF and every answer except a
+/// plain yes leave the files untouched.
+pub fn confirm_undo(preview: &str) -> Result<bool> {
+    println!("{}", preview.trim_end());
+    print!("undo these changes? [y/N] ");
+    io::stdout().flush()?;
+    let mut answer = String::new();
+    if io::stdin().read_line(&mut answer)? == 0 {
+        return Ok(false);
+    }
+    Ok(accept_answer(&answer))
+}
+
 /// Show a diff and ask on the terminal. An answer that is not a plain yes, or
 /// no answer at all, leaves the file as it is.
 pub fn ask(path: &str, diff: &str) -> Result<bool> {
