@@ -1,6 +1,11 @@
-use crate::{Provider, Result, cancel::Cancellation, config::SessionConfig};
+use crate::{
+    Provider, ProviderResponse, Result, cancel::Cancellation, config::SessionConfig,
+    provider::Usage,
+};
+use eventsource_stream::{EventStreamError, Eventsource};
+use futures_util::StreamExt;
 use serde_json::Value;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 
 const CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
@@ -12,6 +17,7 @@ pub struct Responses {
     client: reqwest::Client,
     url: reqwest::Url,
     model: String,
+    effort: Option<String>,
     authorization: Option<reqwest::header::HeaderValue>,
     cancellation: Cancellation,
     delta: Option<DeltaSink>,
@@ -83,6 +89,7 @@ impl Responses {
             client,
             url,
             model,
+            effort: config.model.effort.clone(),
             authorization,
             cancellation: Cancellation::new(),
             delta: None,
@@ -100,12 +107,16 @@ impl Responses {
 }
 
 impl Provider for Responses {
-    fn respond(&mut self, mut request: Value) -> Result<Vec<Value>> {
+    fn respond(&mut self, mut request: Value) -> Result<ProviderResponse> {
         request["model"] = Value::String(self.model.clone());
+        if let Some(effort) = &self.effort {
+            request["reasoning"] = serde_json::json!({"effort": effort});
+        }
         let Self {
             client,
             url,
             model: _,
+            effort: _,
             authorization,
             cancellation,
             delta,
@@ -140,7 +151,8 @@ async fn exchange(
     cancellation: &Cancellation,
     mut delta: Option<&mut DeltaSink>,
     request: Value,
-) -> Result<Vec<Value>> {
+) -> Result<ProviderResponse> {
+    let started = Instant::now();
     let mut post = client.post(url.clone()).json(&request);
     if let Some(authorization) = authorization {
         post = post.header(reqwest::header::AUTHORIZATION, authorization);
@@ -160,61 +172,30 @@ async fn exchange(
             &String::from_utf8_lossy(&body),
         ));
     }
-    let mut pending = Vec::new();
-    let mut event = String::new();
-    let mut data = String::new();
-    while let Some(chunk) = response.chunk().await? {
+    let mut stream = response.bytes_stream().eventsource();
+    let mut first_token_ms = None;
+    while let Some(event) = stream.next().await {
         cancellation.check()?;
-        pending.extend_from_slice(&chunk);
-        while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
-            let line = pending.drain(..=end).collect::<Vec<_>>();
-            if let Some(output) = handle_line(&line[..end], &mut event, &mut data, &mut delta)? {
-                return Ok(output);
+        let event = event.map_err(|error| -> Box<dyn std::error::Error> {
+            match error {
+                EventStreamError::Utf8(_) => "invalid UTF-8 in model stream".into(),
+                EventStreamError::Parser(_) => "invalid model stream".into(),
+                EventStreamError::Transport(error) => {
+                    format!("model stream transport error: {error}").into()
+                }
             }
+        })?;
+        if let Some(response) = dispatch(
+            &event.event,
+            &event.data,
+            &mut delta,
+            started,
+            &mut first_token_ms,
+        )? {
+            return Ok(response);
         }
     }
     Err("model stream ended before response.completed".into())
-}
-
-fn handle_line(
-    line: &[u8],
-    event: &mut String,
-    data: &mut String,
-    delta: &mut Option<&mut DeltaSink>,
-) -> Result<Option<Vec<Value>>> {
-    let text = std::str::from_utf8(line)?;
-    let text = text.strip_suffix('\r').unwrap_or(text);
-    if text.is_empty() {
-        let output = if data.is_empty() {
-            None
-        } else {
-            dispatch(event, data, delta)?
-        };
-        event.clear();
-        data.clear();
-        return Ok(output);
-    }
-    if text.starts_with(':') {
-        return Ok(None);
-    }
-    let (field, value) = match text.split_once(':') {
-        Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
-        None => (text, ""),
-    };
-    match field {
-        "data" => {
-            if !data.is_empty() {
-                data.push('\n');
-            }
-            data.push_str(value);
-        }
-        "event" => {
-            event.clear();
-            event.push_str(value);
-        }
-        _ => {}
-    }
-    Ok(None)
 }
 
 /// Handle one event that was terminated by an empty line.
@@ -222,7 +203,9 @@ fn dispatch(
     event: &str,
     data: &str,
     delta: &mut Option<&mut DeltaSink>,
-) -> Result<Option<Vec<Value>>> {
+    started: Instant,
+    first_token_ms: &mut Option<u64>,
+) -> Result<Option<ProviderResponse>> {
     if data.trim() == "[DONE]" {
         return Err("model stream ended before response.completed".into());
     }
@@ -240,6 +223,9 @@ fn dispatch(
             {
                 sink(text);
             }
+            if first_token_ms.is_none() {
+                *first_token_ms = Some(started.elapsed().as_millis() as u64);
+            }
             Ok(None)
         }
         "response.completed" => {
@@ -253,13 +239,27 @@ fn dispatch(
             let output = response["output"]
                 .as_array()
                 .ok_or("model response.completed has no output array")?;
-            Ok(Some(output.clone()))
+            Ok(Some(ProviderResponse {
+                output: output.clone(),
+                usage: response.get("usage").and_then(parse_usage),
+                first_token_ms: *first_token_ms,
+            }))
         }
         "response.failed" => Err(failure("model response failed", data)),
         "response.incomplete" => Err(failure("model response ended incomplete", data)),
         "error" => Err(failure("model stream reported an error", data)),
         _ => Ok(None),
     }
+}
+
+fn parse_usage(value: &Value) -> Option<Usage> {
+    Some(Usage {
+        input_tokens: value["input_tokens"].as_u64()?,
+        cached_input_tokens: value["input_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .unwrap_or_default(),
+        output_tokens: value["output_tokens"].as_u64()?,
+    })
 }
 
 /// Build an error that never echoes the raw payload.

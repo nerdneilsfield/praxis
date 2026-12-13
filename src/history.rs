@@ -115,6 +115,19 @@ pub fn read(state: &Path, session: &str, after: i64) -> Result<Vec<Event>> {
     query(&db, session, after, i64::MAX)
 }
 
+pub fn stored_config(state: &Path, session: &str) -> Result<SessionConfig> {
+    if !state.join("history.db").exists() {
+        return Err(format!("unknown session {session}").into());
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let config: String = db
+        .query_row("SELECT config FROM sessions WHERE id=?1", [session], |r| {
+            r.get(0)
+        })
+        .map_err(|_| format!("unknown session {session}"))?;
+    Ok(serde_json::from_str(&config)?)
+}
+
 /// Close the records of executions that started and never finished, in every
 /// session that no other writer holds. Returns the sessions that were marked.
 /// Such an execution is never run again.
@@ -281,6 +294,14 @@ impl History {
             [&self.session],
             |r| r.get(0),
         )?)
+    }
+
+    pub fn update_config(&self, config: &SessionConfig) -> Result<()> {
+        self.db.execute(
+            "UPDATE sessions SET config=?2 WHERE id=?1",
+            params![self.session, serde_json::to_string(config)?],
+        )?;
+        Ok(())
     }
 
     pub fn snapshot(&self) -> Result<Snapshot> {

@@ -1,5 +1,5 @@
 use praxis::{
-    Provider, Result, Session,
+    Provider, ProviderResponse, Result, Session,
     config::{Config, Options, ProjectTrust},
     run_configured, run_turn,
 };
@@ -12,15 +12,16 @@ struct Fixture {
     requests: Vec<Value>,
 }
 impl Provider for Fixture {
-    fn respond(&mut self, request: Value) -> Result<Vec<Value>> {
+    fn respond(&mut self, request: Value) -> Result<ProviderResponse> {
         self.requests.push(request);
-        Ok(self
+        let output = self
             .replies
             .next()
             .ok_or("scripted model replies exhausted")?["output"]
             .as_array()
             .unwrap()
-            .clone())
+            .clone();
+        Ok(output.into())
     }
 }
 

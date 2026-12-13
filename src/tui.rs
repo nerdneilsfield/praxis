@@ -40,6 +40,7 @@ struct WorkerConfig {
     config_path: PathBuf,
     config_explicit: bool,
     model: Option<String>,
+    effort: Option<String>,
     base_url: Option<String>,
 }
 
@@ -51,6 +52,7 @@ impl From<Config> for WorkerConfig {
             config_path: config.config_path,
             config_explicit: config.config_explicit,
             model: config.model,
+            effort: config.effort,
             base_url: config.base_url,
         }
     }
@@ -61,9 +63,17 @@ enum WorkerMessage {
         session: String,
         turn: Option<String>,
         stats: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
     },
     Attached {
         turn: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
+    },
+    Selection {
+        model: Option<String>,
+        effort: Option<String>,
     },
     Event(Event),
     Delta(String),
@@ -92,6 +102,7 @@ enum TranscriptEntry {
         id: String,
         output: String,
         failed: bool,
+        duration_ms: Option<u64>,
     },
 }
 
@@ -105,6 +116,8 @@ struct Confirmation {
 struct App {
     config: WorkerConfig,
     session: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
     textarea: TextArea<'static>,
     transcript: Vec<TranscriptEntry>,
     live: String,
@@ -119,6 +132,7 @@ struct App {
     active_turn: Option<String>,
     running: bool,
     error_pending: bool,
+    cancelled_pending: bool,
     tools_expanded: bool,
     pending_confirmation: Option<Confirmation>,
     pending_user: Option<String>,
@@ -133,9 +147,13 @@ struct App {
 impl App {
     fn new(config: Config, session: Option<String>) -> Self {
         let worker = WorkerConfig::from(config);
+        let model = worker.model.clone();
+        let effort = worker.effort.clone();
         let mut app = Self {
             config: worker,
             session: session.clone(),
+            model,
+            effort,
             textarea: text_area(),
             transcript: Vec::new(),
             live: String::new(),
@@ -154,6 +172,7 @@ impl App {
             active_turn: None,
             running: false,
             error_pending: false,
+            cancelled_pending: false,
             tools_expanded: false,
             pending_confirmation: None,
             pending_user: None,
@@ -193,6 +212,10 @@ impl App {
         self.transcript.clear();
         self.live.clear();
         self.last_turn_text = None;
+        if let Ok(config) = history::stored_config(&self.config.state_dir, id) {
+            self.model = config.model.name;
+            self.effort = config.model.effort;
+        }
         match history::read(&self.config.state_dir, id, 0) {
             Ok(events) => {
                 let after = events.last().map_or(0, |event| event.seq);
@@ -237,6 +260,7 @@ impl App {
         self.active_turn = None;
         self.running = false;
         self.error_pending = false;
+        self.cancelled_pending = false;
         self.pending_user = None;
         self.scroll_back = 0;
         self.session_picker = None;
@@ -299,9 +323,15 @@ impl App {
                 session,
                 turn,
                 stats,
+                model,
+                effort,
             } => {
-                self.session = Some(session);
+                if !session.is_empty() {
+                    self.session = Some(session);
+                }
                 self.active_turn = turn.clone();
+                self.model = model;
+                self.effort = effort;
                 self.status = match turn {
                     Some(turn) => format!("turn {turn} running"),
                     None => "turn running".into(),
@@ -310,15 +340,25 @@ impl App {
                     self.system(stats);
                 }
             }
-            WorkerMessage::Attached { turn } => {
+            WorkerMessage::Attached {
+                turn,
+                model,
+                effort,
+            } => {
                 self.running = turn.is_some();
                 self.active_turn = turn;
+                self.model = model;
+                self.effort = effort;
                 self.idle_status = "ready · attached".into();
                 self.status = if self.running {
                     "following an active turn · Esc cancels".into()
                 } else {
                     "ready · attached".into()
                 };
+            }
+            WorkerMessage::Selection { model, effort } => {
+                self.model = model;
+                self.effort = effort;
             }
             WorkerMessage::Event(event) => {
                 self.active_turn = Some(event.turn.clone());
@@ -351,15 +391,16 @@ impl App {
                 let restored = self.queue.len();
                 self.queue.clear();
                 self.error_pending = !cancelled;
+                self.cancelled_pending = cancelled;
                 self.status = if cancelled {
                     "turn cancelled".into()
                 } else {
                     format!("error · {error}")
                 };
                 if restored > 0 {
-                    let notice = format!("{restored} queued prompts kept in ↑ history");
-                    self.status.push_str(&format!(" · {notice}"));
-                    self.system(notice);
+                    self.status
+                        .push_str(&format!(" · {restored} queued input kept in ↑ history"));
+                    self.system("queued input kept in ↑ history");
                 }
                 if !cancelled {
                     self.system(error);
@@ -372,13 +413,15 @@ impl App {
             WorkerMessage::Idle => {
                 self.running = false;
                 self.active_turn = None;
+                self.pending_user = None;
                 self.live.clear();
                 self.pending_confirmation = None;
                 self.last_turn_text = None;
-                if !self.error_pending {
+                if !self.error_pending && !self.cancelled_pending {
                     self.status = self.idle_status.clone();
                 }
                 self.error_pending = false;
+                self.cancelled_pending = false;
                 if let Some(prompt) = self.queue.pop_front() {
                     self.start_prompt(prompt);
                 }
@@ -720,6 +763,7 @@ impl App {
                     id: id.to_owned(),
                     output,
                     failed: event.payload.get("error").is_some(),
+                    duration_ms: event.payload["duration_ms"].as_u64(),
                 });
             }
             "turn_cancelled" => {
@@ -833,9 +877,11 @@ impl App {
         }
         let turn = self.active_turn.as_deref().unwrap_or("idle");
         let session = self.session.as_deref().unwrap_or("new");
+        let model = self.model.as_deref().unwrap_or("unset");
+        let effort = self.effort.as_deref().unwrap_or("default");
         let status = format!(
-            "{} │ session {} │ {} │ Ctrl+O tools · Ctrl+P sessions · Ctrl+Z queue · Ctrl+Q quit",
-            self.status, session, turn
+            "{} │ session {} │ {} │ {model}/{effort} │ Ctrl+O tools · Ctrl+P sessions · Ctrl+Z queue · Ctrl+Q quit",
+            self.status, session, turn,
         );
         frame.render_widget(
             Paragraph::new(status).style(Style::default().fg(if self.error_pending {
@@ -858,12 +904,14 @@ impl App {
             lines.extend(Self::assistant_lines(&self.live, content_width));
         }
         let block = Block::bordered().title(format!(
-            "Praxis · {}",
+            "Praxis · {} · {}/{}",
             self.config
                 .workspace
                 .file_name()
                 .unwrap_or_default()
-                .to_string_lossy()
+                .to_string_lossy(),
+            self.model.as_deref().unwrap_or("unset"),
+            self.effort.as_deref().unwrap_or("default"),
         ));
         let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
         let total = paragraph.line_count(area.width.saturating_sub(2).max(1));
@@ -896,8 +944,19 @@ impl App {
                         lines.extend(rendered.iter().cloned());
                     }
                 }
-                TranscriptEntry::Tool { id, output, failed } => {
-                    lines.extend(Self::tool_lines(id, output, *failed, self.tools_expanded));
+                TranscriptEntry::Tool {
+                    id,
+                    output,
+                    failed,
+                    duration_ms,
+                } => {
+                    lines.extend(Self::tool_lines(
+                        id,
+                        output,
+                        *failed,
+                        *duration_ms,
+                        self.tools_expanded,
+                    ));
                 }
             }
         }
@@ -927,7 +986,13 @@ impl App {
         output
     }
 
-    fn tool_lines(id: &str, output_text: &str, failed: bool, expanded: bool) -> Vec<Line<'static>> {
+    fn tool_lines(
+        id: &str,
+        output_text: &str,
+        failed: bool,
+        duration_ms: Option<u64>,
+        expanded: bool,
+    ) -> Vec<Line<'static>> {
         let color = if failed { Color::Red } else { Color::Yellow };
         let marker = if expanded { "▾" } else { "▸" };
         let output_lines = output_text.lines().collect::<Vec<_>>();
@@ -935,7 +1000,12 @@ impl App {
         let style = Style::default().fg(color).add_modifier(Modifier::BOLD);
         let mut lines = vec![Line::from(vec![
             Span::styled(format!("tool │ {marker} {id}"), style),
-            Span::raw(format!(" · {line_count} lines")),
+            Span::raw(format!(
+                " · {line_count} lines · {}",
+                duration_ms
+                    .map(|duration| format!("{duration}ms"))
+                    .unwrap_or_else(|| "duration unknown".into())
+            )),
         ])];
         if expanded {
             if output_lines.is_empty() {
@@ -1175,6 +1245,8 @@ fn run_worker(
                     session: frame["session_id"].as_str().unwrap_or_default().to_owned(),
                     turn: frame["turn_id"].as_str().map(str::to_owned),
                     stats: frame["stats"].as_str().map(str::to_owned),
+                    model: frame["model"].as_str().map(str::to_owned),
+                    effort: frame["effort"].as_str().map(str::to_owned),
                 });
             }
             Some("idle") => return Ok(()),
@@ -1202,7 +1274,11 @@ fn attach_worker(
             Some("subscribed") => {
                 let turn = frame["turn_id"].as_str().map(str::to_owned);
                 busy = frame["busy"] == true;
-                let _ = tx.send(WorkerMessage::Attached { turn });
+                let _ = tx.send(WorkerMessage::Attached {
+                    turn,
+                    model: frame["model"].as_str().map(str::to_owned),
+                    effort: frame["effort"].as_str().map(str::to_owned),
+                });
             }
             Some("caught_up") if !busy => return Ok(()),
             Some("idle") => return Ok(()),
@@ -1255,6 +1331,12 @@ fn dispatch_frame(
         Some("result") => {
             let text = frame["text"].as_str().unwrap_or_default().to_owned();
             let _ = tx.send(WorkerMessage::Result(text));
+        }
+        Some("selection") => {
+            let _ = tx.send(WorkerMessage::Selection {
+                model: frame["model"].as_str().map(str::to_owned),
+                effort: frame["effort"].as_str().map(str::to_owned),
+            });
         }
         Some("failed") => {
             let error = frame["message"]

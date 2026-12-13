@@ -103,7 +103,9 @@ pub fn run(
     conn.send(&request)?;
     let accepted = conn.expect("accepted")?;
     let id = accepted["session_id"].as_str().unwrap_or_default();
-    eprintln!("session {id}");
+    if !id.is_empty() {
+        eprintln!("session {id}");
+    }
     if let Some(turn) = accepted["turn_id"].as_str() {
         eprintln!("turn {turn}");
     }

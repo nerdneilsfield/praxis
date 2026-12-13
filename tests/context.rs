@@ -1,5 +1,5 @@
 use praxis::{
-    Provider, Result, Session,
+    Provider, ProviderResponse, Result, Session,
     config::{Config, Options},
 };
 use rusqlite::Connection;
@@ -17,7 +17,7 @@ struct Fixture {
 }
 
 impl Provider for Fixture {
-    fn respond(&mut self, request: Value) -> Result<Vec<Value>> {
+    fn respond(&mut self, request: Value) -> Result<ProviderResponse> {
         self.requests.push(request.clone());
         let queue = if request["tool_choice"] == "none" {
             &mut self.compactions
@@ -25,10 +25,11 @@ impl Provider for Fixture {
             &mut self.replies
         };
         let reply = queue.pop_front().ok_or("unexpected model request")?;
-        Ok(reply["output"]
+        let output = reply["output"]
             .as_array()
             .cloned()
-            .ok_or("reply without output")?)
+            .ok_or("reply without output")?;
+        Ok(output.into())
     }
 }
 

@@ -18,6 +18,11 @@ const USAGE: &str = "Usage: praxis [OPTIONS] config show [--sources]
        praxis [OPTIONS] --session ID context
        praxis [OPTIONS] --session ID compact
        praxis [OPTIONS] --session ID undo
+       praxis [OPTIONS] /models
+       praxis [OPTIONS] --session ID /usage
+       praxis [OPTIONS] --session ID usage
+       praxis [OPTIONS] --session ID /model [NAME]
+       praxis [OPTIONS] --session ID /effort [LEVEL]
        praxis [OPTIONS] tui
        praxis [OPTIONS] attach SESSION_ID [--after N]
        praxis [OPTIONS] cancel SESSION_ID TURN_ID
@@ -116,20 +121,52 @@ fn cli() -> Result<()> {
                 println!("praxis {}\n\n{USAGE}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
-            "run" | "context" | "compact" => {
+            _ if matches!(arg.as_str(), "run" | "context" | "compact" | "usage")
+                || arg.starts_with('/') =>
+            {
                 let prompt = match arg.as_str() {
                     "run" => args.next().ok_or("expected run <PROMPT>")?,
-                    _ => format!("/{}", arg),
+                    "context" | "compact" | "usage" => format!("/{arg}"),
+                    _ => {
+                        let mut prompt = arg;
+                        if matches!(prompt.as_str(), "/model" | "/effort")
+                            && let Some(value) = args.next()
+                        {
+                            prompt.push(' ');
+                            prompt.push_str(&value);
+                        }
+                        prompt
+                    }
                 };
                 if args.next().is_some() {
-                    return Err("expected one quoted prompt".into());
+                    return Err("unexpected argument after command".into());
                 }
                 let command = Command::parse(&prompt);
-                if !matches!(command, Command::Message(_)) && session.is_none() {
+                if command.requires_session() && session.is_none() {
                     return Err(format!("{prompt} requires --session ID").into());
                 }
                 prepare_trust(&opts)?;
                 let config = Config::load(opts)?;
+                if session.is_none() {
+                    match &command {
+                        Command::Models => {
+                            println!("{}", config.models_report(config.model.as_deref()));
+                            return Ok(());
+                        }
+                        Command::Model(None) => {
+                            println!(
+                                "model {}",
+                                config.model.as_deref().unwrap_or("not configured")
+                            );
+                            return Ok(());
+                        }
+                        Command::Effort(None) => {
+                            println!("{}", Config::effort_report(config.effort.as_deref()));
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
                 // A service that exists takes the command. Once the command
                 // is handed over it is never run a second time here.
                 if let Some(mut conn) = client::connect(&config.state_dir)? {
@@ -152,6 +189,28 @@ fn cli() -> Result<()> {
                         let mut provider = Responses::new(open.fixed())?;
                         println!("{}", open.turn(&mut provider, &text)?);
                     }
+                    Command::Models => println!("{}", open.models_report(&config)),
+                    Command::Model(None) => println!(
+                        "model {}",
+                        open.fixed()
+                            .model
+                            .name
+                            .as_deref()
+                            .unwrap_or("not configured")
+                    ),
+                    Command::Model(Some(name)) => {
+                        println!("{}", open.select_model(&config, &name)?)
+                    }
+                    Command::Effort(None) => {
+                        println!(
+                            "{}",
+                            Config::effort_report(open.fixed().model.effort.as_deref())
+                        )
+                    }
+                    Command::Effort(Some(effort)) => {
+                        println!("{}", open.select_effort(&effort)?)
+                    }
+                    Command::Usage => println!("{}", open.usage_report()?),
                     Command::Reload => println!("{}", open.reload(&config)?),
                     Command::Context => println!("{}", open.context_report()?),
                     Command::Compact => {

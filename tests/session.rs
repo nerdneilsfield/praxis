@@ -1,5 +1,5 @@
 use praxis::{
-    Approver, Provider, Result, Session, accept_answer,
+    Approver, Provider, ProviderResponse, Result, Session, accept_answer,
     config::{Config, Options, set_project_trust},
 };
 use rusqlite::{Connection, params};
@@ -17,13 +17,14 @@ struct Fixture {
 }
 
 impl Provider for Fixture {
-    fn respond(&mut self, request: Value) -> Result<Vec<Value>> {
+    fn respond(&mut self, request: Value) -> Result<ProviderResponse> {
         self.requests.push(request);
         let reply = self.replies.pop_front().ok_or("unexpected model request")?;
-        Ok(reply["output"]
+        let output = reply["output"]
             .as_array()
             .cloned()
-            .ok_or("reply without output")?)
+            .ok_or("reply without output")?;
+        Ok(output.into())
     }
 }
 
@@ -680,7 +681,7 @@ struct Touching {
 }
 
 impl Provider for Touching {
-    fn respond(&mut self, request: Value) -> Result<Vec<Value>> {
+    fn respond(&mut self, request: Value) -> Result<ProviderResponse> {
         if let Some(file) = self.file.take() {
             fs::write(file, "changed while the model was answering\n")?;
         }

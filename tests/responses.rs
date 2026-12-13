@@ -1,3 +1,7 @@
+use praxis::{
+    Session,
+    config::{Config, Options},
+};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
@@ -45,6 +49,7 @@ fn request(listener: &TcpListener) -> (TcpStream, Value) {
     reader.read_exact(&mut body).unwrap();
     let body: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(body["model"], "local");
+    assert_eq!(body["reasoning"]["effort"], "high");
     assert_eq!(body["stream"], true);
     assert_eq!(body["store"], false);
     assert_eq!(body["tools"][0]["name"], "execute");
@@ -63,10 +68,25 @@ fn chunked(mut stream: TcpStream, data: &str) {
     stream.write_all(b"0\r\n\r\n").unwrap();
 }
 
+fn usage() -> Value {
+    json!({
+        "input_tokens": 1000,
+        "input_tokens_details": {"cached_tokens": 800},
+        "output_tokens": 100
+    })
+}
+
 fn completed(output: Value) -> String {
     format!(
         ": ping\r\n\r\nevent: response.completed\r\ndata: {}\r\n\r\n",
-        json!({"type":"response.completed","response":{"status":"completed","output":output}})
+        json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "output": output,
+                "usage": usage()
+            }
+        })
     )
 }
 
@@ -82,10 +102,26 @@ fn tool_continuation_and_interrupted_stream() {
     ));
     fs::create_dir_all(&root).unwrap();
     let config = root.join("config.toml");
-    fs::write(&config, "[model]\napi_key_env='TEST_GATEWAY_KEY'").unwrap();
+    fs::write(
+        &config,
+        "[model]\nname='local'\neffort='high'\napi_key_env='TEST_GATEWAY_KEY'\n\
+         [models.local.pricing]\ninput=3\ncached_input=0.3\noutput=15\n",
+    )
+    .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let url = format!("http://{}/v1/", listener.local_addr().unwrap());
+    let loaded = Config::load(Options {
+        workspace: Some(root.clone()),
+        config: Some(config.clone()),
+        state_dir: Some(root.clone()),
+        model: Some("local".into()),
+        base_url: Some(url.clone()),
+    })
+    .unwrap();
+    let created = Session::create(&loaded).unwrap();
+    let session = created.id().to_owned();
+    drop(created);
     let server = thread::spawn(move || {
         let (stream, body) = request(&listener);
         assert_eq!(body["input"][0]["content"], "test");
@@ -101,8 +137,12 @@ fn tool_continuation_and_interrupted_stream() {
         );
         chunked(
             stream,
-            &completed(
-                json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"雪"}]}]),
+            &format!(
+                "event: response.output_text.delta\ndata: {}\n\n{}",
+                json!({"type": "response.output_text.delta", "delta": "雪"}),
+                completed(
+                    json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"雪"}]}]),
+                )
             ),
         );
         let (stream, _) = request(&listener);
@@ -143,7 +183,7 @@ fn tool_continuation_and_interrupted_stream() {
             .arg(&config)
             .arg("--state-dir")
             .arg(&root)
-            .args(["--model", "local", "--base-url", &url, "run", "test"])
+            .args(["--session", &session, "run", "test"])
             .output()
             .unwrap()
     };
@@ -181,4 +221,44 @@ fn tool_continuation_and_interrupted_stream() {
     assert_eq!(secrets, 0);
     assert_eq!(count("execution_started"), 1);
     assert_eq!(count("turn_finished"), 1);
+    assert_eq!(count("model_usage"), 3);
+    let duration: Option<i64> = db
+        .query_row(
+            "SELECT json_extract(payload, '$.duration_ms') FROM events \
+             WHERE kind='execution_finished'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(duration.is_some());
+
+    let usage = Command::new(env!("CARGO_BIN_EXE_praxis"))
+        .env_clear()
+        .env("HOME", &root)
+        .arg("--workspace")
+        .arg(&root)
+        .arg("--config")
+        .arg(&config)
+        .arg("--state-dir")
+        .arg(&root)
+        .args(["--session", &session, "usage"])
+        .output()
+        .unwrap();
+    assert!(
+        usage.status.success(),
+        "{}",
+        String::from_utf8_lossy(&usage.stderr)
+    );
+    let usage = String::from_utf8(usage.stdout).unwrap();
+    for expected in [
+        "usage · 3 requests",
+        "input 3000",
+        "cached 2400 (80%)",
+        "cost $0.007020",
+        "first token ",
+        "tools 1 calls",
+        "request t",
+    ] {
+        assert!(usage.contains(expected), "{usage}");
+    }
 }

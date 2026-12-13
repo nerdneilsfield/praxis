@@ -1,3 +1,7 @@
+use praxis::{
+    Session,
+    config::{Config, Options},
+};
 use std::{env, fs, process::Command};
 
 #[test]
@@ -97,4 +101,79 @@ fn config_sources_and_project_boundary() {
             "{err}"
         );
     }
+}
+
+#[test]
+fn model_catalog_switch_and_effort_persist() {
+    let root = env::temp_dir().join(format!(
+        "praxis-model-config-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let config_path = root.join("config.toml");
+    let state = root.join("state");
+    fs::write(
+        &config_path,
+        "[model]\nname='alpha'\neffort='low'\n\
+         [models.alpha]\nbase_url='http://127.0.0.1:1/v1'\napi_key_env=''\n\
+         context_window=64000\nreserve_output_tokens=1000\n\
+         [models.alpha.pricing]\ninput=1.5\ncached_input=0.15\noutput=6\n\
+         [models.beta]\nbase_url='http://127.0.0.1:1/v1'\napi_key_env=''\n\
+         context_window=128000\nreserve_output_tokens=8192\n\
+         [models.beta.pricing]\ninput=3\ncached_input=0.3\noutput=12\n",
+    )
+    .unwrap();
+    let options = || Options {
+        workspace: Some(root.clone()),
+        config: Some(config_path.clone()),
+        state_dir: Some(state.clone()),
+        ..Default::default()
+    };
+    let config = Config::load(options()).unwrap();
+    let created = Session::create(&config).unwrap();
+    let id = created.id().to_owned();
+    drop(created);
+    let cli = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_praxis"))
+            .env_clear()
+            .env("HOME", &root)
+            .arg("--workspace")
+            .arg(&root)
+            .arg("--config")
+            .arg(&config_path)
+            .arg("--state-dir")
+            .arg(&state)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let listed = cli(&["/models"]);
+    assert!(
+        listed.contains("* alpha")
+            && listed.contains("cached 0.15 /M")
+            && listed.contains(" beta "),
+        "{listed}"
+    );
+    assert_eq!(
+        cli(&["--session", &id, "/model", "beta"]).trim(),
+        "model beta"
+    );
+    assert_eq!(
+        cli(&["--session", &id, "/effort", "high"]).trim(),
+        "effort high"
+    );
+    let resumed = Session::resume(&Config::load(options()).unwrap(), &id).unwrap();
+    assert_eq!(resumed.fixed().model.name.as_deref(), Some("beta"));
+    assert_eq!(resumed.fixed().model.effort.as_deref(), Some("high"));
+    assert_eq!(resumed.fixed().model.pricing.output, Some(12.0));
 }

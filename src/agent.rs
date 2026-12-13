@@ -3,15 +3,16 @@ use crate::{
     cancel::Cancellation,
     check, checkpoint,
     checkpoint::PromptItem,
-    config::{Config, SessionConfig},
+    config::{Config, REASONING_EFFORTS, SessionConfig, reasoning_effort},
     context, context_budget,
     context_budget::ContextStats,
     history::{History, Sink, UNKNOWN, output_text, unfinished_executions},
+    provider::ProviderResponse,
     refine::{self, Approver, Outcome},
     runtime, undo,
 };
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{path::Path, time::Instant};
 
 const MAX_MODEL_ROUNDS: usize = 64;
 const MAX_EXECUTIONS: usize = 128;
@@ -41,6 +42,29 @@ fn final_text(items: &[Value]) -> String {
         .collect()
 }
 
+fn hit_rate(cached: u64, input: u64) -> String {
+    cached
+        .saturating_mul(100)
+        .checked_div(input)
+        .map_or_else(|| "-".into(), |percent| format!("{percent}%"))
+}
+
+fn format_cost(cost: f64) -> String {
+    if cost < 0.01 {
+        format!("${cost:.6}")
+    } else {
+        format!("${cost:.4}")
+    }
+}
+
+fn format_latency(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else {
+        format!("{:.2}s", ms as f64 / 1_000.0)
+    }
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Execute {
@@ -50,6 +74,10 @@ struct Execute {
 /// Input accepted by the run entry point.
 pub enum Command {
     Message(String),
+    Models,
+    Model(Option<String>),
+    Effort(Option<String>),
+    Usage,
     Reload,
     Context,
     Compact,
@@ -58,14 +86,46 @@ pub enum Command {
 
 impl Command {
     pub fn parse(input: &str) -> Self {
+        let input = input.trim();
         match input {
+            "/models" => Self::Models,
+            "/model" => Self::Model(None),
+            "/effort" => Self::Effort(None),
+            "/usage" => Self::Usage,
             "/reload" => Self::Reload,
             "/context" => Self::Context,
             "/compact" => Self::Compact,
             "/refine" => Self::Refine { global: false },
             "/refine global" => Self::Refine { global: true },
+            other if other.strip_prefix("/model ").is_some() => Self::Model(
+                other
+                    .strip_prefix("/model ")
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned),
+            ),
+            other if other.strip_prefix("/effort ").is_some() => Self::Effort(
+                other
+                    .strip_prefix("/effort ")
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned),
+            ),
             other => Self::Message(other.to_owned()),
         }
+    }
+
+    pub fn requires_session(&self) -> bool {
+        matches!(
+            self,
+            Self::Model(Some(_))
+                | Self::Effort(Some(_))
+                | Self::Usage
+                | Self::Reload
+                | Self::Context
+                | Self::Compact
+                | Self::Refine { .. }
+        )
     }
 }
 
@@ -127,6 +187,112 @@ impl Session {
 
     pub fn fixed(&self) -> &SessionConfig {
         &self.fixed
+    }
+
+    pub fn models_report(&self, config: &Config) -> String {
+        config.models_report(self.fixed.model.name.as_deref())
+    }
+
+    pub fn select_model(&mut self, config: &Config, name: &str) -> Result<String> {
+        let model = config
+            .model_spec(name)
+            .ok_or_else(|| format!("unknown model {name:?}; use /models to list models"))?;
+        self.fixed.model.name = Some(name.to_owned());
+        self.fixed.model.base_url = model.base_url;
+        self.fixed.model.api_key_env = model.api_key_env;
+        self.fixed.model.context_window = model.context_window;
+        self.fixed.model.reserve_output_tokens = model.reserve_output_tokens;
+        self.fixed.model.pricing = model.pricing;
+        self.history.update_config(&self.fixed)?;
+        Ok(format!("model {name}"))
+    }
+
+    pub fn select_effort(&mut self, effort: &str) -> Result<String> {
+        let effort = reasoning_effort(effort).ok_or_else(|| {
+            format!(
+                "unknown effort {effort:?}; expected one of {}",
+                REASONING_EFFORTS.join(", ")
+            )
+        })?;
+        self.fixed.model.effort = Some(effort.to_owned());
+        self.history.update_config(&self.fixed)?;
+        Ok(format!("effort {effort}"))
+    }
+
+    pub fn usage_report(&self) -> Result<String> {
+        let events = self.history.events(0, i64::MAX)?;
+        let mut requests = Vec::new();
+        let mut input_tokens = 0u64;
+        let mut cached_input_tokens = 0u64;
+        let mut output_tokens = 0u64;
+        let mut cost = 0.0;
+        let mut unpriced = 0;
+        let mut first_token_total = 0u64;
+        let mut first_token_count = 0u64;
+        for event in events.iter().filter(|event| event.kind == "model_usage") {
+            let input = event.payload["input_tokens"].as_u64().unwrap_or_default();
+            let cached = event.payload["cached_input_tokens"]
+                .as_u64()
+                .unwrap_or_default();
+            let output = event.payload["output_tokens"].as_u64().unwrap_or_default();
+            input_tokens = input_tokens.saturating_add(input);
+            cached_input_tokens = cached_input_tokens.saturating_add(cached);
+            output_tokens = output_tokens.saturating_add(output);
+            let request_cost = event.payload["cost_usd"].as_f64();
+            if let Some(request_cost) = request_cost {
+                cost += request_cost;
+            } else {
+                unpriced += 1;
+            }
+            let first_token = event.payload["first_token_ms"].as_u64();
+            if let Some(first_token) = first_token {
+                first_token_total = first_token_total.saturating_add(first_token);
+                first_token_count += 1;
+            }
+            requests.push(format!(
+                "request {}#{} · input {input} · cached {cached} ({}) · output {output} · cost {} · first token {}",
+                event.turn,
+                event.seq,
+                hit_rate(cached, input),
+                request_cost.map_or_else(|| "unknown".into(), format_cost),
+                first_token.map_or_else(|| "unknown".into(), format_latency),
+            ));
+        }
+
+        let mut tool_total = 0u64;
+        let mut tool_count = 0u64;
+        for event in events
+            .iter()
+            .filter(|event| event.kind == "execution_finished")
+        {
+            if let Some(duration) = event.payload["duration_ms"].as_u64() {
+                tool_total = tool_total.saturating_add(duration);
+                tool_count += 1;
+            }
+        }
+
+        let cost = if requests.is_empty() || (cost == 0.0 && unpriced == requests.len()) {
+            "unknown".into()
+        } else if unpriced == 0 {
+            format_cost(cost)
+        } else {
+            format!("{} + {unpriced} unpriced", format_cost(cost))
+        };
+        let first_token = (first_token_count > 0)
+            .then_some(first_token_total / first_token_count)
+            .map_or_else(|| "unknown".into(), format_latency);
+        let request_count = requests.len();
+        let mut report = self.context_stats()?.report(false);
+        report.push_str(&format!(
+            "\nusage · {request_count} requests · input {input_tokens} · cached {cached_input_tokens} ({}) · output {output_tokens} · cost {cost} · first token {first_token} · tools {tool_count} calls / {}",
+            hit_rate(cached_input_tokens, input_tokens),
+            format_latency(tool_total),
+        ));
+        for request in requests {
+            report.push('\n');
+            report.push_str(&request);
+        }
+        Ok(report)
     }
 
     pub(crate) fn cancellation(&self) -> &Cancellation {
@@ -236,7 +402,7 @@ impl Session {
         }
         let input =
             context_budget::compaction_input(&items, COMPACTION_INSTRUCTIONS, &tools, budget)?;
-        let output = model.respond(json!({
+        let response = model.respond(json!({
             "input": input,
             "instructions": COMPACTION_INSTRUCTIONS,
             "tools": tools,
@@ -244,7 +410,9 @@ impl Session {
             "store": false,
             "stream": true
         }))?;
+        self.record_response_usage(&response)?;
         self.cancellation.check()?;
+        let output = response.output;
         if output.iter().any(|item| item["type"] == "function_call") {
             return Err("compact does not run tools".into());
         }
@@ -421,7 +589,7 @@ impl Session {
                 self.context_budget()?,
                 self.history.turn_id(),
             )?;
-            let items = model.respond(json!({
+            let response = model.respond(json!({
                 "input": request_input,
                 "instructions": instructions,
                 "tools": tools,
@@ -429,7 +597,9 @@ impl Session {
                 "store": false,
                 "stream": true
             }))?;
+            self.record_response_usage(&response)?;
             self.cancellation.check()?;
+            let items = response.output;
             self.history.event("model_output", &json!(items))?;
             input.extend(items.iter().cloned().map(|value| {
                 PromptItem::event(
@@ -470,12 +640,15 @@ impl Session {
                     "call_id": call_id
                 });
                 self.history.event("execution_started", &event)?;
+                let started = Instant::now();
                 let result = runtime::execute(
                     &self.history,
                     code,
                     &self.fixed.execution,
                     &self.fixed.model.api_key_env,
                 );
+                event["duration_ms"] =
+                    json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
                 match &result {
                     Ok(runtime::ExecutionResult::Returned(value)) => {
                         last_failure = None;
@@ -596,7 +769,7 @@ impl Session {
             self.context_budget()?,
             self.history.turn_id(),
         )?;
-        let items = model.respond(json!({
+        let response = model.respond(json!({
             "input": request_input,
             "instructions": instructions,
             "tools": tools,
@@ -604,7 +777,9 @@ impl Session {
             "store": false,
             "stream": true
         }))?;
+        self.record_response_usage(&response)?;
         self.cancellation.check()?;
+        let items = response.output;
         self.history.event("model_output", &json!(items))?;
         if items.iter().any(|item| item["type"] == "function_call") {
             return Err("refine does not run tools".into());
@@ -647,6 +822,28 @@ impl Session {
         if self.cancellation.is_completed() {
             self.set_cancellation(Cancellation::new());
         }
+    }
+
+    fn record_response_usage(&mut self, response: &ProviderResponse) -> Result<()> {
+        let Some(usage) = response.usage else {
+            return Ok(());
+        };
+        let cost = self.fixed.model.pricing.cost(
+            usage.input_tokens,
+            usage.cached_input_tokens,
+            usage.output_tokens,
+        );
+        self.history.event(
+            "model_usage",
+            &json!({
+                "model": self.fixed.model.name,
+                "input_tokens": usage.input_tokens,
+                "cached_input_tokens": usage.cached_input_tokens,
+                "output_tokens": usage.output_tokens,
+                "cost_usd": cost,
+                "first_token_ms": response.first_token_ms,
+            }),
+        )
     }
 
     fn finish_turn(&mut self, result: Result<String>) -> Result<String> {

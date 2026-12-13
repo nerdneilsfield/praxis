@@ -168,7 +168,7 @@ fn run(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Re
     };
     let command = Command::parse(prompt);
     let id = request["session"].as_str();
-    if !matches!(command, Command::Message(_)) && id.is_none() {
+    if command.requires_session() && id.is_none() {
         return link.error(&format!("{prompt} requires --session ID"));
     }
     let text = |key: &str| request[key].as_str().map(str::to_owned);
@@ -179,17 +179,28 @@ fn run(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Re
         model: text("model"),
         base_url: text("base_url"),
     };
-    let opened = Config::load(options).and_then(|config| {
-        let session = match id {
-            Some(id) => Session::resume(&config, id)?,
-            None => Session::create(&config)?,
-        };
-        Ok((config, session))
-    });
-    let (config, mut session) = match opened {
-        Ok(opened) => opened,
+    let config = match Config::load(options) {
+        Ok(config) => config,
         Err(error) => return link.error(&error.to_string()),
     };
+    if id.is_none()
+        && let Some(report) = command_report(&command, &config, None)
+    {
+        link.send(&json!({
+            "type": "accepted",
+            "session_id": null,
+            "turn_id": null,
+            "stats": null,
+            "model": config.model,
+            "effort": config.effort,
+        }))?;
+        link.send(&json!({"type": "result", "text": report}))?;
+        return link.send(&json!({"type": "idle"}));
+    }
+    let mut session = match id {
+        Some(id) => Session::resume(&config, id),
+        None => Session::create(&config),
+    }?;
     let id = session.id().to_owned();
     let stats = if request["session"].as_str().is_none() {
         Some(session.report(&config)?)
@@ -197,7 +208,13 @@ fn run(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Re
         None
     };
     let turn = match &command {
-        Command::Reload | Command::Context | Command::Compact => None,
+        Command::Models
+        | Command::Model(_)
+        | Command::Effort(_)
+        | Command::Usage
+        | Command::Reload
+        | Command::Context
+        | Command::Compact => None,
         _ => match session.next_turn() {
             Ok(id) => Some(Arc::new(Turn {
                 id,
@@ -231,6 +248,8 @@ fn run(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Re
         "session_id": id,
         "turn_id": turn.as_ref().map(|turn| turn.id.clone()),
         "stats": stats,
+        "model": session.fixed().model.name,
+        "effort": session.fixed().model.effort,
     }));
     // The turn is registered. It runs even when the terminal went away
     // before it could read the acceptance.
@@ -372,11 +391,14 @@ fn attach_body(
     active: Option<String>,
 ) -> Result<()> {
     let busy = active.is_some();
+    let config = history::stored_config(state, id)?;
     link.send(&json!({
         "type": "subscribed",
         "session_id": id,
         "busy": busy,
         "turn_id": active.as_deref(),
+        "model": config.model.name,
+        "effort": config.model.effort,
     }))?;
     for event in history::read(state, id, after)? {
         link.line(&event_line(&event))?;
@@ -387,6 +409,29 @@ fn attach_body(
     if busy { follow(link, rx) } else { Ok(()) }
 }
 
+fn command_report(command: &Command, config: &Config, session: Option<&Session>) -> Option<String> {
+    match command {
+        Command::Models => Some(
+            session
+                .map(|session| session.models_report(config))
+                .unwrap_or_else(|| config.models_report(config.model.as_deref())),
+        ),
+        Command::Model(None) => Some(format!(
+            "model {}",
+            session
+                .and_then(|session| session.fixed().model.name.as_deref())
+                .or(config.model.as_deref())
+                .unwrap_or("not configured")
+        )),
+        Command::Effort(None) => Some(Config::effort_report(
+            session
+                .and_then(|session| session.fixed().model.effort.as_deref())
+                .or(config.effort.as_deref()),
+        )),
+        _ => None,
+    }
+}
+
 fn execute(
     session: &mut Session,
     config: &Config,
@@ -395,6 +440,22 @@ fn execute(
     observer: Shared,
 ) -> Result<String> {
     match command {
+        Command::Models => Ok(session.models_report(config)),
+        Command::Model(None) => Ok(format!(
+            "model {}",
+            session
+                .fixed()
+                .model
+                .name
+                .as_deref()
+                .unwrap_or("not configured")
+        )),
+        Command::Model(Some(name)) => session.select_model(config, &name),
+        Command::Effort(None) => Ok(Config::effort_report(
+            session.fixed().model.effort.as_deref(),
+        )),
+        Command::Effort(Some(effort)) => session.select_effort(&effort),
+        Command::Usage => session.usage_report(),
         Command::Reload => session.reload(config),
         Command::Context => session.context_report(),
         Command::Compact => {
@@ -447,8 +508,14 @@ fn close(entry: &Shared, turn: Option<&Arc<Turn>>, outcome: Result<String>, sess
         Ok(text) => json!({"type": "result", "text": text}),
         Err(error) => json!({"type": "failed", "message": error.to_string()}),
     };
+    let selection = json!({
+        "type": "selection",
+        "model": session.fixed().model.name,
+        "effort": session.fixed().model.effort,
+    });
     send_all(&mut guard, Frame::Line(result.to_string()));
     drop(session);
+    send_all(&mut guard, Frame::Line(selection.to_string()));
     send_all(&mut guard, Frame::End(json!({"type": "idle"}).to_string()));
 }
 

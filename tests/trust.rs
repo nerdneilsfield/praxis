@@ -1,5 +1,5 @@
 use praxis::{
-    Approver, Provider, Result, Session,
+    Approver, Provider, ProviderResponse, Result, Session,
     config::{Config, Options, set_project_trust},
 };
 use serde_json::{Value, json};
@@ -261,14 +261,13 @@ struct Fixture {
 }
 
 impl Provider for Fixture {
-    fn respond(&mut self, request: Value) -> Result<Vec<Value>> {
+    fn respond(&mut self, request: Value) -> Result<ProviderResponse> {
         self.requests.push(request);
-        Ok(
-            self.replies.pop_front().ok_or("unexpected model request")?["output"]
-                .as_array()
-                .cloned()
-                .ok_or("reply without output")?,
-        )
+        let output = self.replies.pop_front().ok_or("unexpected model request")?["output"]
+            .as_array()
+            .cloned()
+            .ok_or("reply without output")?;
+        Ok(output.into())
     }
 }
 
