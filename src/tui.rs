@@ -84,7 +84,10 @@ enum TranscriptEntry {
         text: String,
         color: Color,
     },
-    Assistant(String),
+    Assistant {
+        text: String,
+        rendered: Option<(u16, Vec<Line<'static>>)>,
+    },
     Tool {
         id: String,
         output: String,
@@ -108,8 +111,6 @@ struct App {
     status: String,
     idle_status: String,
     queue: VecDeque<String>,
-    queue_stopped: bool,
-    in_flight_prompt: Option<String>,
     sessions: Vec<String>,
     session_picker: Option<usize>,
     input_history: Vec<String>,
@@ -122,7 +123,6 @@ struct App {
     pending_confirmation: Option<Confirmation>,
     pending_user: Option<String>,
     last_turn_text: Option<String>,
-    last_seq: i64,
     scroll_back: usize,
     receiver: Option<Receiver<WorkerMessage>>,
     sender: Option<Sender<WorkerMessage>>,
@@ -146,8 +146,6 @@ impl App {
             },
             idle_status: "ready".into(),
             queue: VecDeque::new(),
-            queue_stopped: false,
-            in_flight_prompt: None,
             sessions: Vec::new(),
             session_picker: None,
             input_history: Vec::new(),
@@ -160,7 +158,6 @@ impl App {
             pending_confirmation: None,
             pending_user: None,
             last_turn_text: None,
-            last_seq: 0,
             scroll_back: 0,
             receiver: None,
             sender: None,
@@ -171,19 +168,20 @@ impl App {
             Ok(sessions) => app.sessions = sessions,
             Err(error) => app.system(format!("sessions unavailable: {error}")),
         }
-        if let Some(id) = &session {
-            app.load_history(id);
-        }
-        app.attach();
+        let after = session
+            .as_deref()
+            .map(|id| app.load_history(id))
+            .unwrap_or_default();
+        app.attach(after);
         app
     }
 
-    fn attach(&mut self) {
+    fn attach(&mut self, after: i64) {
         let Some(id) = self.session.clone() else {
             return;
         };
         match client::connect(&self.config.state_dir) {
-            Ok(Some(_)) => self.start_attach(id),
+            Ok(Some(_)) => self.start_attach(id, after),
             Ok(None) => {
                 self.status = "offline · daemon starts on first prompt".into();
             }
@@ -191,19 +189,22 @@ impl App {
         }
     }
 
-    fn load_history(&mut self, id: &str) {
+    fn load_history(&mut self, id: &str) -> i64 {
         self.transcript.clear();
         self.live.clear();
-        self.last_seq = 0;
         self.last_turn_text = None;
         match history::read(&self.config.state_dir, id, 0) {
             Ok(events) => {
-                self.last_seq = events.last().map_or(0, |event| event.seq);
+                let after = events.last().map_or(0, |event| event.seq);
                 for event in events {
                     self.show_event(event);
                 }
+                after
             }
-            Err(error) => self.system(format!("history unavailable: {error}")),
+            Err(error) => {
+                self.system(format!("history unavailable: {error}"));
+                0
+            }
         }
     }
 
@@ -233,8 +234,6 @@ impl App {
         self.pending_confirmation = None;
         self.session = Some(id.clone());
         self.queue.clear();
-        self.queue_stopped = false;
-        self.in_flight_prompt = None;
         self.active_turn = None;
         self.running = false;
         self.error_pending = false;
@@ -243,18 +242,16 @@ impl App {
         self.session_picker = None;
         self.idle_status = "ready".into();
         self.status = format!("switching to {id}");
-        self.load_history(&id);
-        self.attach();
+        let after = self.load_history(&id);
+        self.attach(after);
     }
 
-    fn start_attach(&mut self, session: String) {
+    fn start_attach(&mut self, session: String, after: i64) {
         let config = self.config.clone();
-        let after = self.last_seq;
         let (tx, rx) = mpsc::channel();
         self.sender = Some(tx.clone());
         self.receiver = Some(rx);
         self.running = true;
-        self.queue_stopped = false;
         self.idle_status = "ready · attached".into();
         self.status = "attaching to daemon".into();
         thread::spawn(move || {
@@ -275,6 +272,7 @@ impl App {
                 self.dirty = false;
             }
             if event::poll(Duration::from_millis(33))? {
+                self.dirty |= self.drain_worker();
                 self.dirty |= self.handle_terminal_event(event::read()?)?;
             }
         }
@@ -339,8 +337,6 @@ impl App {
                 self.status = "diff confirmation required".into();
             }
             WorkerMessage::Result(text) => {
-                self.queue_stopped = false;
-                self.in_flight_prompt = None;
                 self.live.clear();
                 let duplicate = self.last_turn_text.as_deref() == Some(text.as_str());
                 if !text.is_empty() && !duplicate {
@@ -351,13 +347,21 @@ impl App {
             WorkerMessage::Failed(error) => {
                 self.live.clear();
                 self.pending_confirmation = None;
-                self.queue_stopped = true;
-                if let Some(prompt) = self.in_flight_prompt.take() {
-                    self.queue.push_front(prompt);
+                let cancelled = error == "turn cancelled";
+                let restored = self.queue.len();
+                self.queue.clear();
+                self.error_pending = !cancelled;
+                self.status = if cancelled {
+                    "turn cancelled".into()
+                } else {
+                    format!("error · {error}")
+                };
+                if restored > 0 {
+                    let notice = format!("{restored} queued prompts kept in ↑ history");
+                    self.status.push_str(&format!(" · {notice}"));
+                    self.system(notice);
                 }
-                self.error_pending = true;
-                self.status = format!("error · {error}");
-                if error != "turn cancelled" {
+                if !cancelled {
                     self.system(error);
                 }
             }
@@ -368,8 +372,6 @@ impl App {
             WorkerMessage::Idle => {
                 self.running = false;
                 self.active_turn = None;
-                self.pending_user = None;
-                self.in_flight_prompt = None;
                 self.live.clear();
                 self.pending_confirmation = None;
                 self.last_turn_text = None;
@@ -377,9 +379,7 @@ impl App {
                     self.status = self.idle_status.clone();
                 }
                 self.error_pending = false;
-                if !self.queue_stopped
-                    && let Some(prompt) = self.queue.pop_front()
-                {
+                if let Some(prompt) = self.queue.pop_front() {
                     self.start_prompt(prompt);
                 }
             }
@@ -589,14 +589,12 @@ impl App {
             self.status = format!("queued · {} waiting", self.queue.len());
             return;
         }
-        self.queue_stopped = false;
         self.start_prompt(prompt);
     }
 
     fn start_prompt(&mut self, prompt: String) {
         self.message("you", &prompt, Color::Cyan);
         self.pending_user = Some(prompt.clone());
-        self.in_flight_prompt = Some(prompt.clone());
         self.running = true;
         self.error_pending = false;
         self.active_turn = None;
@@ -697,12 +695,16 @@ impl App {
         match event.kind.as_str() {
             "user_message" => {
                 let text = event.payload["content"].as_str().unwrap_or_default();
-                if Self::is_refine_request(text) || self.pending_user.as_deref() == Some(text) {
+                let matched = self.pending_user.as_deref() == Some(text);
+                if matched {
                     self.pending_user = None;
-                } else if !text.is_empty() {
+                }
+                if !matched && !text.is_empty() && !Self::is_refine_request(text) {
                     self.message("you", text, Color::Cyan);
                 }
-                self.record_input(text);
+                if !Self::is_refine_request(text) {
+                    self.record_input(text);
+                }
             }
             "turn_finished" => {
                 let text = event.payload["text"].as_str().unwrap_or_default();
@@ -721,7 +723,6 @@ impl App {
                 });
             }
             "turn_cancelled" => {
-                self.queue_stopped = true;
                 self.system("turn cancelled");
             }
             "project_check" => {
@@ -752,7 +753,10 @@ impl App {
     }
 
     fn assistant(&mut self, text: String) {
-        self.transcript.push(TranscriptEntry::Assistant(text));
+        self.transcript.push(TranscriptEntry::Assistant {
+            text,
+            rendered: None,
+        });
     }
 
     fn message_lines(label: &str, text: &str, color: Color) -> Vec<Line<'static>> {
@@ -874,15 +878,23 @@ impl App {
         );
     }
 
-    fn transcript_lines(&self, width: u16) -> Vec<Line<'static>> {
+    fn transcript_lines(&mut self, width: u16) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
-        for entry in &self.transcript {
+        for entry in &mut self.transcript {
             match entry {
                 TranscriptEntry::Message { label, text, color } => {
                     lines.extend(Self::message_lines(label, text, *color));
                 }
-                TranscriptEntry::Assistant(text) => {
-                    lines.extend(Self::assistant_lines(text, width));
+                TranscriptEntry::Assistant { text, rendered } => {
+                    if rendered
+                        .as_ref()
+                        .is_none_or(|(cached_width, _)| *cached_width != width)
+                    {
+                        *rendered = Some((width, Self::assistant_lines(text, width)));
+                    }
+                    if let Some((_, rendered)) = rendered {
+                        lines.extend(rendered.iter().cloned());
+                    }
                 }
                 TranscriptEntry::Tool { id, output, failed } => {
                     lines.extend(Self::tool_lines(id, output, *failed, self.tools_expanded));
