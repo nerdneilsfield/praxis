@@ -43,6 +43,11 @@ for await (const line of console) {
           description: "Exit without answering",
           inputSchema: { type: "object", properties: {} },
         },
+        {
+          name: "error",
+          description: "Return a JSON-RPC error",
+          inputSchema: { type: "object", properties: {} },
+        },
       ],
     };
   } else if (message.method === "tools/call" && message.params?.name === "echo") {
@@ -51,6 +56,13 @@ for await (const line of console) {
       content: [{ type: "text", text }],
       structuredContent: message.params.arguments,
     };
+  } else if (message.method === "tools/call" && message.params?.name === "error") {
+    send({
+      jsonrpc: "2.0",
+      id: message.id,
+      error: { code: -32000, message: "intentional tool error" },
+    });
+    continue;
   } else if (message.method === "tools/call" && message.params?.name === "crash") {
     process.exit(1);
   } else if (message.method === "tools/call" && message.params?.name === "wait") {

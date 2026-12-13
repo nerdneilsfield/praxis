@@ -86,18 +86,12 @@ impl Mcp {
     ) -> Result<Value> {
         self.ensure(server, cancellation, deadline)?;
         let runtime = &self.runtime;
-        let tools = {
-            let client = &self.servers[server];
-            runtime.block_on(cancellable(
-                cancellation,
-                deadline,
-                client.peer().list_all_tools(),
-            ))
-        };
-        if tools.is_err() {
-            self.invalidate(server);
-        }
-        let tools = tools?;
+        let client = &self.servers[server];
+        let tools = runtime.block_on(cancellable(
+            cancellation,
+            deadline,
+            client.peer().list_all_tools(),
+        ))?;
         Ok(serde_json::to_value(tools)?)
     }
 
@@ -117,18 +111,12 @@ impl Mcp {
         };
         let request = CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments);
         let runtime = &self.runtime;
-        let result = {
-            let client = &self.servers[server];
-            runtime.block_on(cancellable(
-                cancellation,
-                deadline,
-                client.call_tool(request),
-            ))
-        };
-        if result.is_err() {
-            self.invalidate(server);
-        }
-        let result = result?;
+        let client = &self.servers[server];
+        let result = runtime.block_on(cancellable(
+            cancellation,
+            deadline,
+            client.call_tool(request),
+        ))?;
         Ok(serde_json::to_value(result)?)
     }
 
@@ -136,7 +124,7 @@ impl Mcp {
         if self
             .servers
             .get(name)
-            .is_some_and(|client| !client.is_closed())
+            .is_some_and(|client| !client.is_closed() && !client.peer().is_transport_closed())
         {
             return cancellation.check();
         }
@@ -157,10 +145,6 @@ impl Mcp {
         }))?;
         self.servers.insert(name.to_owned(), client);
         Ok(())
-    }
-
-    fn invalidate(&mut self, name: &str) {
-        self.servers.remove(name);
     }
 
     fn command(&self, server: &McpServer) -> tokio::process::Command {

@@ -141,12 +141,14 @@ pub(crate) fn execute(
     skills: &Skills,
     delegation: Option<&Delegation>,
 ) -> Result<ExecutionResult> {
-    let cancellation = history.cancellation().follow();
-    cancellation.check()?;
-    mcp.set_key_env(key_env);
-    let deadline = Instant::now()
+    let requested_deadline = Instant::now()
         .checked_add(Duration::from_millis(options.timeout_ms))
         .ok_or("execute timeout is too large")?;
+    let (cancellation, deadline) = history
+        .cancellation()
+        .follow_with_deadline(requested_deadline);
+    cancellation.check()?;
+    mcp.set_key_env(key_env);
     pre_execute(
         &history.workspace,
         &cancellation,

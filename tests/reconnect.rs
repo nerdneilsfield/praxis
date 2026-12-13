@@ -1384,7 +1384,7 @@ fn agent_delegate_inherits_the_execute_deadline_without_listing_the_child() -> R
         &config,
         format!(
             "[model]\nname='reconnect-test'\nbase_url='{}'\n\
-             api_key_env='PRAXIS_API_KEY'\n\n[execution]\ntimeout_ms=300\n",
+             api_key_env='PRAXIS_API_KEY'\n\n[execution]\ntimeout_ms=600\n",
             gateway.base_url()
         ),
     )?;
@@ -1393,17 +1393,18 @@ fn agent_delegate_inherits_the_execute_deadline_without_listing_the_child() -> R
     let first = run_client_prompt(&home, &workspace, &state, &gateway.base_url(), "delegate")?;
     let (session, _) = session_and_turn(first)?;
     let _request = gateway.request(Duration::from_secs(10))?;
+    let started = Instant::now();
     gateway.respond(function_call(
-        "return await praxis.agent.delegate('finish after the parent deadline');",
+        "await new Promise(resolve => setTimeout(resolve, 400));\
+         return await praxis.agent.delegate('sleep in the child');",
     ))?;
     let child_request = gateway.request(Duration::from_secs(10))?;
-    assert_eq!(
-        child_request["input"][0]["content"],
-        "finish after the parent deadline"
-    );
+    assert_eq!(child_request["input"][0]["content"], "sleep in the child");
+    gateway.respond(function_call(
+        "return await praxis.shell('echo $$ > child.pid; exec sleep 5');",
+    ))?;
 
     let attached = attach(&home, &workspace, &state, &session, 0)?;
-    let started = Instant::now();
     let output = run_with_timeout(attached, Duration::from_secs(3))?;
     assert!(
         output.status.success(),
@@ -1411,7 +1412,7 @@ fn agent_delegate_inherits_the_execute_deadline_without_listing_the_child() -> R
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < Duration::from_millis(900),
         "the parent waited {:?}",
         started.elapsed()
     );
@@ -1422,15 +1423,9 @@ fn agent_delegate_inherits_the_execute_deadline_without_listing_the_child() -> R
         .and_then(|event| event["payload"]["error"].as_str())
         .ok_or("the parent execution has no timeout error")?;
     assert!(
-        timed_out.contains("execute timeout after 300 ms"),
+        timed_out.contains("execute timeout after 600 ms"),
         "{timed_out}"
     );
-
-    thread::sleep(Duration::from_millis(900));
-    gateway.respond(function_call(
-        "await praxis.fs.write('late-child.txt', 'must not be written')",
-    ))?;
-    thread::sleep(Duration::from_millis(200));
 
     let child_session: String = Connection::open(state.join("history.db"))?.query_row(
         "SELECT id FROM sessions WHERE parent_session=?1",
@@ -1444,7 +1439,15 @@ fn agent_delegate_inherits_the_execute_deadline_without_listing_the_child() -> R
             .iter()
             .any(|event| event["kind"] == "turn_finished")
     );
-    assert!(!workspace.join("late-child.txt").exists());
+    let child_pid = fs::read_to_string(workspace.join("child.pid"))?;
+    let child_pid: i32 = child_pid.trim().parse()?;
+    assert!(
+        !Command::new("kill")
+            .args(["-0", &child_pid.to_string()])
+            .output()?
+            .status
+            .success()
+    );
 
     let listed = command(&home)
         .arg("--workspace")

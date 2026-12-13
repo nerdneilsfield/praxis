@@ -191,12 +191,16 @@ fn stdio_mcp_reloads_and_reconnects_without_replaying() -> Result<()> {
                 "const servers = await praxis.mcp.servers();\
                  const tools = await praxis.mcp.tools('echo');\
                  const first = await praxis.mcp.call('echo', 'echo', {text: 'hello'});\
+                 let ordinary = '';\
+                 try { await praxis.mcp.call('echo', 'error', {}); }\
+                 catch (error) { ordinary = String(error); }\
+                 const afterError = await praxis.mcp.call('echo', 'echo', {text: 'still connected'});\
                  let crash = '';\
                  try { await praxis.mcp.call('echo', 'crash', {}); }\
                  catch (error) { crash = String(error); }\
                  const recoveredTools = await praxis.mcp.tools('echo');\
                  const second = await praxis.mcp.call('echo', 'echo', {text: 'recovered'});\
-                 return {servers, tools, first, crash, recoveredTools, second};",
+                 return {servers, tools, first, ordinary, afterError, crash, recoveredTools, second};",
             ),
             final_text("ok"),
         ]
@@ -208,6 +212,16 @@ fn stdio_mcp_reloads_and_reconnects_without_replaying() -> Result<()> {
     assert_eq!(output["servers"], json!(["echo"]), "{output}");
     assert_eq!(output["tools"][0]["name"], "echo", "{output}");
     assert_eq!(output["first"]["content"][0]["text"], "hello", "{output}");
+    assert!(
+        output["ordinary"]
+            .as_str()
+            .is_some_and(|error| error.contains("intentional tool error")),
+        "{output}"
+    );
+    assert_eq!(
+        output["afterError"]["content"][0]["text"], "still connected",
+        "{output}"
+    );
     assert!(
         output["crash"]
             .as_str()

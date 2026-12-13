@@ -5,7 +5,7 @@ use std::{
     process::{Child, ExitStatus},
     sync::{Arc, Condvar, Mutex, MutexGuard},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -29,6 +29,7 @@ struct Inner {
 pub(crate) struct Cancellation {
     inner: Arc<Inner>,
     ancestors: Arc<Vec<Arc<Inner>>>,
+    deadline: Option<Instant>,
 }
 
 impl Cancellation {
@@ -36,6 +37,7 @@ impl Cancellation {
         Self {
             inner: Self::new_inner(),
             ancestors: Arc::new(Vec::new()),
+            deadline: None,
         }
     }
 
@@ -45,7 +47,17 @@ impl Cancellation {
         Self {
             inner: Self::new_inner(),
             ancestors: Arc::new(ancestors),
+            deadline: self.deadline,
         }
+    }
+
+    pub(crate) fn follow_with_deadline(&self, deadline: Instant) -> (Self, Instant) {
+        let mut cancellation = self.follow();
+        let deadline = self
+            .deadline
+            .map_or(deadline, |parent| parent.min(deadline));
+        cancellation.deadline = Some(deadline);
+        (cancellation, deadline)
     }
 
     fn new_inner() -> Arc<Inner> {
@@ -191,6 +203,7 @@ impl Cancellation {
             |ancestor| Self {
                 inner: ancestor.clone(),
                 ancestors: Arc::new(Vec::new()),
+                deadline: self.deadline,
             },
         )
     }
