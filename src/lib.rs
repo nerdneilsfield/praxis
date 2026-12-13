@@ -1,7 +1,9 @@
 mod agent;
 mod check;
+pub mod client;
 pub mod config;
 mod context;
+pub mod daemon;
 mod history;
 mod provider;
 mod refine;

@@ -1,16 +1,15 @@
 use praxis::{
-    Approver, Command, Responses, Result, Session, accept_answer,
+    Approver, Command, Responses, Result, Session, client,
     config::{Config, Options},
+    daemon,
 };
-use std::{
-    env,
-    io::{self, Write},
-    process::ExitCode,
-};
+use std::{env, process::ExitCode};
 
 const USAGE: &str = "Usage: praxis [OPTIONS] config show [--sources]
        praxis [OPTIONS] run <PROMPT>
        praxis [OPTIONS] --session ID run <PROMPT>
+       praxis [OPTIONS] attach SESSION_ID [--after N]
+       praxis [OPTIONS] daemon start
        praxis [OPTIONS] sessions
 
 Only use run with a trusted gateway and workspace. Model code runs as your user.
@@ -30,14 +29,7 @@ struct Terminal;
 
 impl Approver for Terminal {
     fn confirm(&mut self, path: &str, diff: &str) -> Result<bool> {
-        println!("{path}\n{diff}");
-        print!("write {path}? [y/N] ");
-        io::stdout().flush()?;
-        let mut answer = String::new();
-        if io::stdin().read_line(&mut answer)? == 0 {
-            return Ok(false);
-        }
-        Ok(accept_answer(&answer))
+        client::ask(path, diff)
     }
 }
 
@@ -78,6 +70,11 @@ fn cli() -> Result<()> {
                 if !matches!(command, Command::Message(_)) && session.is_none() {
                     return Err(format!("{prompt} requires --session ID").into());
                 }
+                // A service that exists takes the command. Once the command
+                // is handed over it is never run a second time here.
+                if let Some(mut conn) = client::connect(&config.state_dir)? {
+                    return client::run(&mut conn, &config, session.as_deref(), &prompt);
+                }
                 let mut open = match &session {
                     Some(id) => Session::resume(&config, id)?,
                     None => {
@@ -105,6 +102,30 @@ fn cli() -> Result<()> {
                     }
                 }
                 return Ok(());
+            }
+            "attach" => {
+                let id = args.next().ok_or("expected attach SESSION_ID")?;
+                let after = match args.next().as_deref() {
+                    None => 0,
+                    Some("--after") => args
+                        .next()
+                        .ok_or("missing value for --after")?
+                        .parse()
+                        .map_err(|_| "--after takes a sequence number")?,
+                    Some(other) => return Err(format!("unknown argument '{other}'").into()),
+                };
+                if args.next().is_some() {
+                    return Err("attach takes one session id".into());
+                }
+                let config = Config::load(opts)?;
+                return client::attach(&config.state_dir, &id, after);
+            }
+            "daemon" => {
+                if args.next().as_deref() != Some("start") || args.next().is_some() {
+                    return Err("expected daemon start".into());
+                }
+                let config = Config::load(opts)?;
+                return daemon::serve(&config.state_dir);
             }
             "sessions" => {
                 if args.next().is_some() {

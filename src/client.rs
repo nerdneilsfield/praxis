@@ -1,0 +1,173 @@
+//! The client side of daemon.sock: one line of JSON per message.
+
+use crate::{Result, config::Config, daemon::socket_path, refine::accept_answer};
+use serde_json::{Value, json};
+use std::{
+    collections::HashSet,
+    io::{self, BufRead, BufReader, Write},
+    os::unix::net::UnixStream,
+    path::Path,
+};
+
+pub struct Connection {
+    reader: BufReader<UnixStream>,
+    writer: UnixStream,
+}
+
+/// Connect to the daemon of this state directory. `Ok(None)` means there is
+/// no service: the socket does not exist, nothing listens on it any more, or
+/// the path cannot hold one. Anything else is a failure the caller must not
+/// work around by running the turn itself.
+pub fn connect(state: &Path) -> Result<Option<Connection>> {
+    match UnixStream::connect(socket_path(state)) {
+        Ok(stream) => Ok(Some(Connection {
+            reader: BufReader::new(stream.try_clone()?),
+            writer: stream,
+        })),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::InvalidInput
+            ) =>
+        {
+            // A path that cannot hold a Unix socket has no service behind it.
+            Ok(None)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+impl Connection {
+    pub fn send(&mut self, value: &Value) -> Result<()> {
+        serde_json::to_writer(&mut self.writer, value)?;
+        self.writer.write_all(b"\n")?;
+        self.writer.flush()?;
+        Ok(())
+    }
+
+    fn next(&mut self) -> Result<Option<Value>> {
+        let mut line = String::new();
+        if self.reader.read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::from_str(&line)?))
+    }
+
+    /// Read until the daemon answers a request with `kind`.
+    fn expect(&mut self, kind: &str) -> Result<Value> {
+        while let Some(frame) = self.next()? {
+            match frame["type"].as_str() {
+                Some("error") => return Err(refusal(&frame)),
+                Some(found) if found == kind => return Ok(frame),
+                _ => {}
+            }
+        }
+        Err("the daemon closed the connection".into())
+    }
+}
+
+fn refusal(frame: &Value) -> Box<dyn std::error::Error> {
+    frame["message"]
+        .as_str()
+        .unwrap_or("the daemon refused the request")
+        .to_owned()
+        .into()
+}
+
+/// Submit one command to the daemon and follow it until its turn ends. Only
+/// the startup options, the message and the workspace go over the socket: the
+/// daemon reads the credential from its own environment.
+pub fn run(
+    conn: &mut Connection,
+    config: &Config,
+    session: Option<&str>,
+    prompt: &str,
+) -> Result<()> {
+    let mut request = json!({
+        "op": "run",
+        "workspace": config.workspace.display().to_string(),
+        "model": config.model,
+        "base_url": config.base_url,
+        "session": session,
+        "prompt": prompt,
+    });
+    // A default path that does not exist is not a configuration file. The
+    // daemon resolves its own default, and passing the path on would make it
+    // an explicit file that must exist.
+    if config.config_explicit {
+        request["config"] = json!(config.config_path.display().to_string());
+    }
+    conn.send(&request)?;
+    let accepted = conn.expect("accepted")?;
+    let id = accepted["session_id"].as_str().unwrap_or_default();
+    eprintln!("session {id}");
+    if let Some(turn) = accepted["turn_id"].as_str() {
+        eprintln!("turn {turn}");
+    }
+    let mut text = None;
+    let mut failure = None;
+    while let Some(frame) = conn.next()? {
+        match frame["type"].as_str() {
+            Some("confirm") => {
+                let accepted = ask(
+                    frame["path"].as_str().unwrap_or_default(),
+                    frame["diff"].as_str().unwrap_or_default(),
+                )?;
+                conn.send(&json!({"type": "answer", "accepted": accepted}))?;
+            }
+            Some("result") => text = frame["text"].as_str().map(str::to_owned),
+            Some("failed") => failure = Some(refusal(&frame)),
+            Some("idle") => break,
+            _ => {}
+        }
+    }
+    match (failure, text) {
+        (Some(failure), _) => Err(failure),
+        (None, Some(text)) => {
+            println!("{text}");
+            Ok(())
+        }
+        (None, None) => Err("the daemon closed the connection before the turn ended".into()),
+    }
+}
+
+/// Print the events of a session above `after`, one JSON object per line,
+/// until the turn that is running now ends. Events that arrive both from the
+/// subscription and from the database are printed once.
+pub fn attach(state: &Path, id: &str, after: i64) -> Result<()> {
+    let mut conn = connect(state)?.ok_or("no daemon is listening on this state directory")?;
+    conn.send(&json!({"op": "attach", "session_id": id, "after": after}))?;
+    let mut seen = HashSet::new();
+    let mut busy = false;
+    while let Some(frame) = conn.next()? {
+        match frame["type"].as_str() {
+            Some("error") => return Err(refusal(&frame)),
+            Some("subscribed") => busy = frame["busy"] == true,
+            Some("event") => {
+                let seq = frame["seq"].as_i64().unwrap_or_default();
+                if seq > after && seen.insert(seq) {
+                    println!("{frame}");
+                }
+            }
+            Some("caught_up") if !busy => break,
+            Some("idle") => break,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Show a diff and ask on the terminal. An answer that is not a plain yes, or
+/// no answer at all, leaves the file as it is.
+pub fn ask(path: &str, diff: &str) -> Result<bool> {
+    println!("{path}\n{diff}");
+    print!("write {path}? [y/N] ");
+    io::stdout().flush()?;
+    let mut answer = String::new();
+    if io::stdin().read_line(&mut answer)? == 0 {
+        return Ok(false);
+    }
+    Ok(accept_answer(&answer))
+}

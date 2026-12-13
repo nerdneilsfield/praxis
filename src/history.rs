@@ -1,10 +1,13 @@
 use crate::{Result, config::SessionConfig};
 use rusqlite::{Connection, params};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},
 };
+
+pub(crate) const UNKNOWN: &str =
+    "result unknown: the execution did not finish before the session ended";
 
 pub(crate) struct Event {
     pub seq: i64,
@@ -12,6 +15,9 @@ pub(crate) struct Event {
     pub kind: String,
     pub payload: Value,
 }
+
+/// Called with every event right after it is written, in sequence order.
+pub(crate) type Sink = Box<dyn FnMut(&Event) + Send>;
 
 pub(crate) struct History {
     pub db: Connection,
@@ -21,6 +27,7 @@ pub(crate) struct History {
     seq: i64,
     turn: String,
     executions: i64,
+    sink: Option<Sink>,
     _lock: File,
 }
 
@@ -36,17 +43,112 @@ fn connect(state: &Path) -> Result<Connection> {
 
 /// One writer per session: the lock file stays open for the lifetime of the
 /// handle, so a second process fails instead of interleaving events.
-fn lock(state: &Path, session: &str) -> Result<File> {
+fn try_lock(state: &Path, session: &str) -> Result<Option<File>> {
     let dir = state.join("locks");
     fs::create_dir_all(&dir)?;
     let file = File::create(dir.join(format!("{session}.lock")))?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => {
-            Err(format!("session {session} is already open in another process").into())
-        }
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
     }
+}
+
+fn lock(state: &Path, session: &str) -> Result<File> {
+    try_lock(state, session)?
+        .ok_or_else(|| format!("session {session} is already open in another process").into())
+}
+
+fn query(db: &Connection, session: &str, after: i64, limit: i64) -> Result<Vec<Event>> {
+    let mut stmt = db.prepare(
+        "SELECT seq,turn_id,kind,payload FROM events WHERE session_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
+    )?;
+    let rows = stmt
+        .query_map(params![session, after, limit], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(|(seq, turn, kind, payload)| {
+            Ok(Event {
+                seq,
+                turn,
+                kind,
+                payload: serde_json::from_str(&payload)?,
+            })
+        })
+        .collect()
+}
+
+/// Whether this state directory holds a session of that id.
+pub fn exists(state: &Path, session: &str) -> Result<bool> {
+    if !state.join("history.db").exists() {
+        return Ok(false);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    Ok(db.query_row(
+        "SELECT COUNT(*) FROM sessions WHERE id=?1",
+        [session],
+        |r| r.get::<_, i64>(0),
+    )? > 0)
+}
+
+/// Events of one session above `after`, read through a connection of its own
+/// so that a reader never waits for the writer of the session.
+pub fn read(state: &Path, session: &str, after: i64) -> Result<Vec<Event>> {
+    if !state.join("history.db").exists() {
+        return Ok(Vec::new());
+    }
+    let db = connect(&state.canonicalize()?)?;
+    query(&db, session, after, i64::MAX)
+}
+
+/// Close the records of executions that started and never finished, in every
+/// session that no other writer holds. Returns the sessions that were marked.
+/// Such an execution is never run again.
+pub fn recover(state: &Path) -> Result<Vec<String>> {
+    if !state.join("history.db").exists() {
+        return Ok(Vec::new());
+    }
+    let state = state.canonicalize()?;
+    let db = connect(&state)?;
+    let ids: Vec<String> = {
+        let mut stmt = db.prepare("SELECT id FROM sessions ORDER BY rowid")?;
+        stmt.query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut marked = Vec::new();
+    for id in ids {
+        let Some(_lock) = try_lock(&state, &id)? else {
+            continue;
+        };
+        let events = query(&db, &id, 0, i64::MAX)?;
+        let mut seq = events.last().map_or(0, |event| event.seq);
+        let mut touched = false;
+        for (execution, call, turn) in unfinished_executions(&events) {
+            seq += 1;
+            let payload = json!({
+                "execution_id": execution,
+                "call_id": call,
+                "unknown": true,
+                "output": UNKNOWN
+            });
+            db.execute(
+                "INSERT INTO events(session_id,seq,turn_id,kind,payload) VALUES (?1,?2,?3,?4,?5)",
+                params![id, seq, turn, "execution_finished", payload.to_string()],
+            )?;
+            touched = true;
+        }
+        if touched {
+            marked.push(id);
+        }
+    }
+    Ok(marked)
 }
 
 impl History {
@@ -84,6 +186,7 @@ impl History {
             seq: 0,
             turn: String::new(),
             executions: 0,
+            sink: None,
             _lock: lock,
         })
     }
@@ -123,6 +226,7 @@ impl History {
             seq,
             turn: String::new(),
             executions,
+            sink: None,
             _lock: lock,
         })
     }
@@ -141,6 +245,11 @@ impl History {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(ids)
+    }
+
+    /// Hand every event of this session to `sink` as it is written.
+    pub fn observe(&mut self, sink: Sink) {
+        self.sink = Some(sink);
     }
 
     pub fn stored_config(&self) -> Result<String> {
@@ -187,13 +296,19 @@ impl History {
     }
 
     pub fn begin_turn(&mut self) -> Result<()> {
+        self.turn = self.peek_turn()?;
+        Ok(())
+    }
+
+    /// The id the next turn of this session gets. Reading it does not open
+    /// the turn, so a caller can announce it before the turn starts.
+    pub fn peek_turn(&self) -> Result<String> {
         let turns: i64 = self.db.query_row(
             "SELECT COUNT(DISTINCT turn_id) FROM events WHERE session_id=?1",
             [&self.session],
             |r| r.get(0),
         )?;
-        self.turn = format!("t{}", turns + 1);
-        Ok(())
+        Ok(format!("t{}", turns + 1))
     }
 
     pub fn event(&mut self, kind: &str, payload: &Value) -> Result<()> {
@@ -207,6 +322,14 @@ impl History {
             params![self.session, self.seq + 1, turn, kind, payload.to_string()],
         )?;
         self.seq += 1;
+        if let Some(sink) = &mut self.sink {
+            sink(&Event {
+                seq: self.seq,
+                turn: turn.to_owned(),
+                kind: kind.to_owned(),
+                payload: payload.clone(),
+            });
+        }
         Ok(())
     }
 
@@ -217,29 +340,7 @@ impl History {
 
     /// Ordered events of this session with a sequence number above `after`.
     pub fn events(&self, after: i64, limit: i64) -> Result<Vec<Event>> {
-        let mut stmt = self.db.prepare(
-            "SELECT seq,turn_id,kind,payload FROM events WHERE session_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
-        )?;
-        let rows = stmt
-            .query_map(params![self.session, after, limit], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows.into_iter()
-            .map(|(seq, turn, kind, payload)| {
-                Ok(Event {
-                    seq,
-                    turn,
-                    kind,
-                    payload: serde_json::from_str(&payload)?,
-                })
-            })
-            .collect()
+        query(&self.db, &self.session, after, limit)
     }
 
     pub fn register(&self, id: &str, path: &str, size: u64) -> Result<()> {

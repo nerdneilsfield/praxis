@@ -2,14 +2,12 @@ use crate::{
     Provider, Result, check,
     config::{Config, SessionConfig},
     context,
-    history::{History, output_text, unfinished_executions},
+    history::{History, Sink, UNKNOWN, output_text, unfinished_executions},
     refine::{self, Approver, Outcome},
     runtime,
 };
 use serde_json::{Value, json};
 use std::path::Path;
-
-const UNKNOWN: &str = "result unknown: the execution did not finish before the session ended";
 
 /// The final text of a response, taken from its assistant messages.
 fn final_text(items: &[Value]) -> String {
@@ -80,6 +78,16 @@ impl Session {
 
     pub fn fixed(&self) -> &SessionConfig {
         &self.fixed
+    }
+
+    /// Hand every event of this session to `sink` as it is written.
+    pub(crate) fn observe(&mut self, sink: Sink) {
+        self.history.observe(sink);
+    }
+
+    /// The id the next turn of this session gets.
+    pub(crate) fn next_turn(&self) -> Result<String> {
+        self.history.peek_turn()
     }
 
     /// Re-read the entry files between turns. A new snapshot is recorded only

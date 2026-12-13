@@ -1,0 +1,404 @@
+//! The service behind daemon.sock: one thread per connection, one writer
+//! thread per session, and a registry that keeps the subscribers and the
+//! control handle of every session.
+
+use crate::{
+    Result,
+    agent::{Command, Session},
+    config::{Config, Options},
+    history::{self, Event},
+    provider::responses::Responses,
+    refine::Approver,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    fs,
+    io::{self, BufRead, BufReader, Write},
+    os::unix::{
+        fs::{FileTypeExt, PermissionsExt},
+        net::{UnixListener, UnixStream},
+    },
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
+    thread,
+};
+
+/// What a connection is sent, in the order the session produced it.
+#[derive(Clone)]
+pub(crate) enum Frame {
+    Line(String),
+    /// The last frame of a turn. The connection closes after it.
+    End(String),
+    /// A question for the terminal of the connection that submitted the
+    /// command, with the channel its answer comes back on.
+    Confirm {
+        line: String,
+        reply: Sender<bool>,
+    },
+}
+
+/// The control handle of the turn that runs right now. The writer thread, the
+/// registry and every connection share it, so a cancel can reach a turn that
+/// is waiting on the model or on a program.
+pub(crate) struct Turn {
+    pub id: String,
+}
+
+#[derive(Default)]
+struct Entry {
+    subscribers: Vec<(u64, Sender<Frame>)>,
+    active: Option<Arc<Turn>>,
+}
+
+type Shared = Arc<Mutex<Entry>>;
+type Registry = Arc<Mutex<HashMap<String, Shared>>>;
+
+static NEXT_SUBSCRIBER: AtomicU64 = AtomicU64::new(0);
+
+/// A connection that receives the events of a session. Dropping it removes
+/// the subscriber, so a connection that goes away leaves nothing behind.
+struct Subscription {
+    entry: Shared,
+    id: u64,
+}
+
+impl Subscription {
+    fn push(entry: &Shared, guard: &mut Entry, tx: Sender<Frame>) -> Self {
+        let id = NEXT_SUBSCRIBER.fetch_add(1, Ordering::Relaxed);
+        guard.subscribers.push((id, tx));
+        Self {
+            entry: Arc::clone(entry),
+            id,
+        }
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        self.entry
+            .lock()
+            .unwrap()
+            .subscribers
+            .retain(|(id, _)| *id != self.id);
+    }
+}
+
+pub fn socket_path(state: &Path) -> PathBuf {
+    state.join("daemon.sock")
+}
+
+/// Listen on the socket of this state directory until the process ends.
+pub fn serve(state: &Path) -> Result<()> {
+    fs::create_dir_all(state)?;
+    let state = state.canonicalize()?;
+    let path = socket_path(&state);
+    clear(&path)?;
+    // Recovery runs before the socket exists, so a client that sees the
+    // socket sees a history that is already closed.
+    for id in history::recover(&state)? {
+        eprintln!("praxis: session {id} has an execution whose result is unknown");
+    }
+    let listener = UnixListener::bind(&path)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    eprintln!("praxis: listening on {}", path.display());
+    let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+    for stream in listener.incoming() {
+        let stream = stream?;
+        let registry = Arc::clone(&registry);
+        let state = state.clone();
+        thread::spawn(move || {
+            if let Err(error) = handle(stream, registry, state) {
+                eprintln!("praxis: {error}");
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Free the path for a new listener. Only a socket that nothing listens on is
+/// removed: it is what a service of ours leaves behind when it dies. A socket
+/// that is still served, and every other kind of file, is refused untouched.
+fn clear(path: &Path) -> Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if !meta.file_type().is_socket() {
+        return Err(format!("{} exists and is not a socket", path.display()).into());
+    }
+    match UnixStream::connect(path) {
+        Ok(_) => Err(format!("{} is already served by a running daemon", path.display()).into()),
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+            fs::remove_file(path)?;
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn handle(stream: UnixStream, registry: Registry, state: PathBuf) -> Result<()> {
+    let mut link = Link::new(stream)?;
+    let Some(request) = link.next()? else {
+        return Ok(());
+    };
+    match request["op"].as_str() {
+        Some("run") => run(link, request, registry, state),
+        Some("attach") => attach(link, request, registry, state),
+        other => link.error(&format!("unknown op {other:?}")),
+    }
+}
+
+/// Open the session, announce it, and hand the turn to a writer thread. The
+/// connection only follows the turn: losing it never stops the turn.
+fn run(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Result<()> {
+    let Some(prompt) = request["prompt"].as_str() else {
+        return link.error("run without a prompt");
+    };
+    let command = Command::parse(prompt);
+    let id = request["session"].as_str();
+    if !matches!(command, Command::Message(_)) && id.is_none() {
+        return link.error(&format!("{prompt} requires --session ID"));
+    }
+    let text = |key: &str| request[key].as_str().map(str::to_owned);
+    let options = Options {
+        workspace: text("workspace").map(PathBuf::from),
+        config: text("config").map(PathBuf::from),
+        state_dir: Some(state),
+        model: text("model"),
+        base_url: text("base_url"),
+    };
+    let opened = Config::load(options).and_then(|config| {
+        let session = match id {
+            Some(id) => Session::resume(&config, id)?,
+            None => Session::create(&config)?,
+        };
+        Ok((config, session))
+    });
+    let (config, mut session) = match opened {
+        Ok(opened) => opened,
+        Err(error) => return link.error(&error.to_string()),
+    };
+    let id = session.id().to_owned();
+    let turn = match &command {
+        Command::Reload => None,
+        _ => match session.next_turn() {
+            Ok(id) => Some(Arc::new(Turn { id })),
+            Err(error) => return link.error(&error.to_string()),
+        },
+    };
+    let entry = entry(&registry, &id);
+    let (tx, rx) = mpsc::channel();
+    let subscription = {
+        let mut guard = entry.lock().unwrap();
+        if guard.active.is_some() {
+            return link.error(&format!("session {id} has a turn in progress"));
+        }
+        let subscription = Subscription::push(&entry, &mut guard, tx.clone());
+        guard.active = turn.clone();
+        subscription
+    };
+    let observer = Arc::clone(&entry);
+    session.observe(Box::new(move |event: &Event| {
+        send(&observer, Frame::Line(event_line(event)))
+    }));
+    let accepted = link.send(&json!({
+        "type": "accepted",
+        "session_id": id,
+        "turn_id": turn.as_ref().map(|turn| turn.id.clone()),
+    }));
+    // The turn is registered. It runs even when the terminal went away
+    // before it could read the acceptance.
+    thread::spawn(move || {
+        let outcome = execute(session, &config, command, tx);
+        close(&entry, outcome);
+    });
+    accepted?;
+    let outcome = follow(link, rx);
+    drop(subscription);
+    outcome
+}
+
+/// Subscribe first, then read the events above `after` from the database, so
+/// an event written in between arrives twice at most and the client can drop
+/// the copy it already has.
+fn attach(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Result<()> {
+    let Some(id) = request["session_id"].as_str() else {
+        return link.error("attach without a session id");
+    };
+    let Some(after) = request["after"].as_i64().filter(|after| *after >= 0) else {
+        return link.error("attach needs a non-negative after");
+    };
+    if !history::exists(&state, id)? {
+        return link.error(&format!("unknown session {id}"));
+    }
+    let entry = entry(&registry, id);
+    let (tx, rx) = mpsc::channel();
+    let (subscription, busy) = {
+        let mut guard = entry.lock().unwrap();
+        let subscription = Subscription::push(&entry, &mut guard, tx);
+        let busy = guard.active.is_some();
+        (subscription, busy)
+    };
+    let outcome = attach_body(link, rx, &state, id, after, busy);
+    drop(subscription);
+    outcome
+}
+
+fn attach_body(
+    mut link: Link,
+    rx: Receiver<Frame>,
+    state: &Path,
+    id: &str,
+    after: i64,
+    busy: bool,
+) -> Result<()> {
+    link.send(&json!({"type": "subscribed", "session_id": id, "busy": busy}))?;
+    for event in history::read(state, id, after)? {
+        link.line(&event_line(&event))?;
+    }
+    link.send(&json!({"type": "caught_up"}))?;
+    // A turn that is running now is followed to its end. The finished turns
+    // in the backfill do not end the attachment.
+    if busy { follow(link, rx) } else { Ok(()) }
+}
+
+fn execute(
+    mut session: Session,
+    config: &Config,
+    command: Command,
+    confirm: Sender<Frame>,
+) -> Result<String> {
+    match command {
+        Command::Reload => session.reload(config),
+        Command::Message(text) => {
+            let mut model = Responses::new(session.fixed())?;
+            session.turn(&mut model, &text)
+        }
+        Command::Refine { global } => {
+            let mut model = Responses::new(session.fixed())?;
+            let mut approver = Terminal { tx: confirm };
+            session.refine(config, &mut model, global, &mut approver)
+        }
+    }
+}
+
+/// End the turn: the control handle goes back to the registry and every
+/// subscriber is told what the turn returned and that nothing is running.
+fn close(entry: &Shared, outcome: Result<String>) {
+    let mut guard = entry.lock().unwrap();
+    guard.active = None;
+    let result = match &outcome {
+        Ok(text) => json!({"type": "result", "text": text}),
+        Err(error) => json!({"type": "failed", "message": error.to_string()}),
+    };
+    send_all(&mut guard, Frame::Line(result.to_string()));
+    send_all(&mut guard, Frame::End(json!({"type": "idle"}).to_string()));
+}
+
+/// Write what the session produced until its turn ends. A connection that
+/// goes away ends this loop and nothing else.
+fn follow(mut link: Link, rx: Receiver<Frame>) -> Result<()> {
+    for frame in rx {
+        match frame {
+            Frame::Line(line) => link.line(&line)?,
+            Frame::End(line) => return link.line(&line),
+            Frame::Confirm { line, reply } => {
+                link.line(&line)?;
+                // A terminal that is gone, or answers anything but a plain
+                // acceptance, leaves the file as it is.
+                let accepted = matches!(link.next(), Ok(Some(answer)) if answer["type"] == "answer"
+                    && answer["accepted"] == true);
+                let _ = reply.send(accepted);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Asks the terminal that submitted the command. A lost terminal rejects.
+struct Terminal {
+    tx: Sender<Frame>,
+}
+
+impl Approver for Terminal {
+    fn confirm(&mut self, path: &str, diff: &str) -> Result<bool> {
+        let (reply, answer) = mpsc::channel();
+        let line = json!({"type": "confirm", "path": path, "diff": diff}).to_string();
+        if self.tx.send(Frame::Confirm { line, reply }).is_err() {
+            return Ok(false);
+        }
+        Ok(answer.recv().unwrap_or(false))
+    }
+}
+
+fn entry(registry: &Registry, id: &str) -> Shared {
+    let mut guard = registry.lock().unwrap();
+    Arc::clone(guard.entry(id.to_owned()).or_default())
+}
+
+/// Give one frame to every live subscriber. A subscriber that went away is
+/// dropped, so the writer of the session never waits for a terminal.
+fn send(entry: &Shared, frame: Frame) {
+    let mut guard = entry.lock().unwrap();
+    send_all(&mut guard, frame);
+}
+
+fn send_all(entry: &mut Entry, frame: Frame) {
+    entry
+        .subscribers
+        .retain(|(_, tx)| tx.send(frame.clone()).is_ok());
+}
+
+fn event_line(event: &Event) -> String {
+    json!({
+        "type": "event",
+        "seq": event.seq,
+        "turn_id": event.turn,
+        "kind": event.kind,
+        "payload": event.payload,
+    })
+    .to_string()
+}
+
+struct Link {
+    reader: BufReader<UnixStream>,
+    writer: UnixStream,
+}
+
+impl Link {
+    fn new(stream: UnixStream) -> Result<Self> {
+        Ok(Self {
+            reader: BufReader::new(stream.try_clone()?),
+            writer: stream,
+        })
+    }
+
+    fn line(&mut self, line: &str) -> Result<()> {
+        self.writer.write_all(line.as_bytes())?;
+        self.writer.write_all(b"\n")?;
+        self.writer.flush()?;
+        Ok(())
+    }
+
+    fn send(&mut self, value: &Value) -> Result<()> {
+        self.line(&value.to_string())
+    }
+
+    fn next(&mut self) -> Result<Option<Value>> {
+        let mut line = String::new();
+        if self.reader.read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::from_str(&line)?))
+    }
+
+    fn error(&mut self, message: &str) -> Result<()> {
+        self.send(&json!({"type": "error", "message": message}))
+    }
+}
