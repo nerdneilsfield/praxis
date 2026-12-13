@@ -12,4 +12,3 @@ CREATE TABLE events(
 CREATE TABLE artifacts(
   id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
   path TEXT NOT NULL, size INTEGER NOT NULL);
-PRAGMA user_version=1;

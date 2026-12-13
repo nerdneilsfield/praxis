@@ -98,7 +98,7 @@ impl Session {
     /// fixed model, credential variable and execution options.
     pub fn resume(config: &Config, id: &str) -> Result<Self> {
         let history = History::resume(&config.workspace, &config.state_dir, id)?;
-        let snapshot = context::parse(&history.snapshot()?);
+        let snapshot = history.snapshot()?;
         if !config.project_trusted && snapshot.project_trusted {
             return Err(format!(
                 "session {id} was created while this project was trusted, but that trust is now \
@@ -169,7 +169,7 @@ impl Session {
     /// when a path or the content changed.
     pub fn reload(&mut self, config: &Config) -> Result<String> {
         let next = context::assemble(config)?;
-        let changed = context::parse(&self.history.snapshot()?) != next;
+        let changed = self.history.snapshot()? != next;
         if changed {
             self.history.switch_snapshot(&next.to_value())?;
         }
@@ -195,7 +195,7 @@ impl Session {
     /// Line and estimated token counts of the memory entries in the snapshot
     /// this session currently uses.
     pub fn report(&self, config: &Config) -> Result<String> {
-        let snapshot = context::parse(&self.history.snapshot()?);
+        let snapshot = self.history.snapshot()?;
         Ok(context::report(
             &snapshot,
             config.warn_lines,
@@ -204,7 +204,7 @@ impl Session {
     }
 
     pub fn context_stats(&self) -> Result<ContextStats> {
-        let snapshot = context::parse(&self.history.snapshot()?);
+        let snapshot = self.history.snapshot()?;
         let items = self.restore()?;
         let budget = self.context_budget()?;
         let events = self.history.events(0, i64::MAX)?;
@@ -226,14 +226,11 @@ impl Session {
     }
 
     pub fn compact(&mut self, model: &mut impl Provider) -> Result<ContextStats> {
-        let snapshot = context::parse(&self.history.snapshot()?);
+        let snapshot = self.history.snapshot()?;
         let tools = snapshot.tools();
         let budget = self.context_budget()?;
         let items = self.restore()?;
-        let units = checkpoint::units(&items)
-            .into_iter()
-            .filter(|unit| !unit.turn.starts_with("context-"))
-            .collect::<Vec<_>>();
+        let units = checkpoint::turn_units(&items);
         if units.len() <= 1 {
             return self.context_stats();
         }
@@ -328,7 +325,7 @@ impl Session {
             self.history.last_seq(),
             self.history.turn_id().to_owned(),
         ));
-        let snapshot = context::parse(&self.history.snapshot()?);
+        let snapshot = self.history.snapshot()?;
         // The closing check compares the workspace as it was before the model
         // was asked with the workspace as it is after the executions of this
         // turn. A project without a check is never scanned.
@@ -564,7 +561,7 @@ impl Session {
     ) -> Result<String> {
         self.mark_unknown()?;
         self.cancellation.check()?;
-        let snapshot = context::parse(&self.history.snapshot()?);
+        let snapshot = self.history.snapshot()?;
         let scope = if global { "global" } else { "project" };
         let dir = context::memory_dir(&snapshot, scope)?;
         // The workspace and the configuration directory are the trusted
@@ -703,7 +700,12 @@ impl Session {
             .rev()
             .find(|event| event.kind == "context_compact");
         let replay_from = boundary
-            .and_then(|event| event.payload["tail_start_seq"].as_i64())
+            .map(|event| {
+                event.payload["tail_start_seq"]
+                    .as_i64()
+                    .ok_or("context_compact has no tail_start_seq")
+            })
+            .transpose()?
             .unwrap_or(0);
         let finished: Vec<String> = events
             .iter()

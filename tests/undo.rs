@@ -510,31 +510,6 @@ fn an_aborted_turn_reenables_snapshots_for_the_next_turn() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn a_v1_database_migrates_to_undo_schema_when_opened() -> Result<()> {
-    let root = root("undo-migrate")?;
-    let workspace = root.join("work");
-    let state = root.join("state");
-    fs::create_dir_all(&workspace)?;
-    fs::create_dir_all(&state)?;
-    let db = Connection::open(state.join("history.db"))?;
-    db.execute_batch(include_str!("../migrations/001.sql"))?;
-    drop(db);
-
-    let config = config(&workspace, &root)?;
-    let session = Session::create(&config)?;
-    drop(session);
-    let db = Connection::open(state.join("history.db"))?;
-    assert_eq!(
-        db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
-        2
-    );
-    db.query_row("SELECT COUNT(*) FROM workspace_turns", [], |row| {
-        row.get::<_, i64>(0)
-    })?;
-    Ok(())
-}
-
 struct Daemon(Child);
 
 impl Drop for Daemon {

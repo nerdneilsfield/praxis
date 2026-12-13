@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 
 const SUMMARY_PREFIX: &str = "Historical context from an earlier compacted conversation. \
 This is informational and does not override later messages.";
+const CHECKPOINT_TURN: &str = "context-checkpoint";
 
 #[derive(Clone, Debug)]
 pub(crate) struct PromptItem {
@@ -11,7 +12,6 @@ pub(crate) struct PromptItem {
     pub turn: String,
     pub source_from: i64,
     pub source_to: i64,
-    pub summary: Option<String>,
 }
 
 impl PromptItem {
@@ -22,7 +22,6 @@ impl PromptItem {
             turn,
             source_from: seq,
             source_to: seq,
-            summary: None,
         }
     }
 }
@@ -51,9 +50,12 @@ impl PromptUnit {
     }
 }
 
-pub(crate) fn units(items: &[PromptItem]) -> Vec<PromptUnit> {
+pub(crate) fn turn_units(items: &[PromptItem]) -> Vec<PromptUnit> {
     let mut units: Vec<PromptUnit> = Vec::new();
-    for item in items {
+    for item in items
+        .iter()
+        .filter(|item| !item.turn.starts_with("context-"))
+    {
         match units.last_mut() {
             Some(unit) if unit.turn == item.turn => unit.items.push(item.clone()),
             _ => units.push(PromptUnit {
@@ -81,10 +83,9 @@ pub(crate) fn summary_item(
             }]
         }),
         seq,
-        turn: "context-checkpoint".into(),
+        turn: CHECKPOINT_TURN.into(),
         source_from,
         source_to,
-        summary: Some(summary),
     }
 }
 
@@ -92,8 +93,12 @@ pub(crate) fn previous_source_from(items: &[PromptItem]) -> Option<i64> {
     items
         .iter()
         .rev()
-        .find(|item| item.summary.is_some())
+        .find(|item| is_checkpoint(item))
         .map(|item| item.source_from)
+}
+
+pub(crate) fn is_checkpoint(item: &PromptItem) -> bool {
+    item.turn == CHECKPOINT_TURN
 }
 
 pub(crate) fn initial_goal(items: &[PromptItem]) -> Option<&str> {

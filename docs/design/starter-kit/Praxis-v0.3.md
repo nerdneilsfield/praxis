@@ -163,6 +163,8 @@ config show 输出解析后的值、来源及检查是否启用，认证项仅�
 
 项目信任默认逐项目询问。未信任时跳过项目 AGENTS、项目记忆、项目技能、项目检查和项目自动入口，用户级配置以及模型通过 execute 运行的程序仍然可用。项目文件不能配置 `pre_execute`、`env_exclude`、模型端点或认证来源。
 
+持久化快照按当前 Snapshot 结构直接反序列化，`project_trusted` 必须来自快照字段，不从 documents 内容推算。持久化 SessionConfig 必须包含当前 SessionModel 与 Execution 所需字段；用户 TOML 仍可使用既有默认值。
+
 `pre_execute` 只来自用户全局 `[execution]`。它在每次 execute 启动 Bun 前运行，接收 JavaScript 源码并作为真正的门禁。非零退出、启动失败、超时或取消都会拒绝本次执行。Hook、Bun、shell、process 和 check 使用同一环境过滤规则。该过滤降低凭据被普通程序读取的机会，但不限制文件、网络或账户权限。
 
 Hook、普通程序和项目检查都以用户账户权限运行。Praxis 不是沙箱。需要隔离不可信仓库、提示词、依赖或 Hook 时，应在外层容器或虚拟机中运行，并把网络、文件系统和凭据挂载限制在该外层环境。
@@ -316,8 +318,9 @@ CREATE TABLE events(
 CREATE TABLE artifacts(
   id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
   path TEXT NOT NULL, size INTEGER NOT NULL);
-PRAGMA user_version=1;
 ```
+
+空数据库依次执行 migrations/001.sql 和 migrations/002.sql，初始化后的当前 schema 版本为 2。已有版本 1 的数据库不执行升级，打开时直接报不支持。
 
 每个会话由单个写入者分配递增序号。最小事件集为 user_message、model_output、execution_started、execution_finished 和 turn_finished。开始与结束记录共享 execution_id，结束记录携带 call_id 和工具结果。先提交开始记录，再启动进程。新快照与 sessions 指针在同一事务内更新。原始输出文件按 artifacts 表中的相对路径定位。
 

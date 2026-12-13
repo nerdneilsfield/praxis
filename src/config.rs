@@ -94,14 +94,12 @@ fn env_name_matches(pattern: &str, name: &str) -> bool {
 /// Model, credential variable and execution options fixed when a session is
 /// created. The token itself is read from the environment on every run.
 #[derive(Default, Serialize, Deserialize)]
-#[serde(default)]
 pub struct SessionConfig {
     pub model: SessionModel,
     pub execution: Execution,
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(default)]
 pub struct SessionModel {
     pub name: Option<String>,
     pub base_url: Option<String>,
@@ -699,29 +697,7 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
-    use super::{SessionConfig, env_name_matches};
-
-    #[test]
-    fn old_session_config_uses_empty_execution_extensions() {
-        let old = r#"{
-            "model": {
-                "name": "old",
-                "base_url": "http://127.0.0.1",
-                "api_key_env": "OLD_KEY"
-            },
-            "execution": {
-                "bun": "bun",
-                "shell": "/bin/sh",
-                "timeout_ms": 1000,
-                "result_bytes": 100
-            }
-        }"#;
-        let config: SessionConfig = serde_json::from_str(old).unwrap();
-        assert!(config.execution.pre_execute.is_empty());
-        assert!(config.execution.env_exclude.is_empty());
-        assert_eq!(config.model.context_window, 128_000);
-        assert_eq!(config.model.reserve_output_tokens, 16_384);
-    }
+    use super::env_name_matches;
 
     #[test]
     fn environment_patterns_support_common_wildcards() {

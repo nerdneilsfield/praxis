@@ -45,45 +45,7 @@ pub(crate) struct Snapshot {
     pub base: String,
     pub tools: Vec<Value>,
     pub documents: Vec<Document>,
-    #[serde(default)]
     pub project_trusted: bool,
-}
-
-/// Read a stored snapshot body. A body without fields, such as the empty
-/// snapshots written before M3, keeps the current base and tools and no
-/// documents until the session is reloaded.
-pub(crate) fn parse(body: &Value) -> Snapshot {
-    let documents: Vec<Document> = body
-        .get("documents")
-        .and_then(Value::as_array)
-        .map(|docs| {
-            docs.iter()
-                .filter_map(|doc| serde_json::from_value(doc.clone()).ok())
-                .collect()
-        })
-        .unwrap_or_default();
-    let project_trusted = body
-        .get("project_trusted")
-        .and_then(Value::as_bool)
-        .unwrap_or_else(|| {
-            documents
-                .iter()
-                .any(|doc| doc.scope == "project" && !doc.text.is_empty())
-        });
-    Snapshot {
-        base: body
-            .get("base")
-            .and_then(Value::as_str)
-            .unwrap_or(BASE)
-            .to_owned(),
-        tools: body
-            .get("tools")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_else(tools),
-        documents,
-        project_trusted,
-    }
 }
 
 /// Assemble a snapshot from the entry files that exist right now.

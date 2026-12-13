@@ -173,13 +173,10 @@ fn drop_old_turns(
 ) -> Option<Vec<PromptItem>> {
     let summaries = items
         .iter()
-        .filter(|item| item.summary.is_some())
+        .filter(|item| checkpoint::is_checkpoint(item))
         .cloned()
         .collect::<Vec<_>>();
-    let units = checkpoint::units(items)
-        .into_iter()
-        .filter(|unit| !unit.turn.starts_with("context-"))
-        .collect::<Vec<_>>();
+    let units = checkpoint::turn_units(items);
     let current = units.iter().position(|unit| unit.turn == current_turn)?;
     let goal = checkpoint::initial_goal(items);
     let (from_seq, _) = units[0].seq_range();

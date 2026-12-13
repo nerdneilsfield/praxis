@@ -1,5 +1,6 @@
 use crate::{
-    Result, cancel::Cancellation, config::SessionConfig, process::Registry as ProcessRegistry,
+    Result, cancel::Cancellation, config::SessionConfig, context::Snapshot,
+    process::Registry as ProcessRegistry,
 };
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -39,31 +40,13 @@ fn connect(state: &Path) -> Result<Connection> {
     let db = Connection::open(state.join("history.db"))?;
     match db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
         0 => {
-            let first = include_str!("../migrations/001.sql")
-                .strip_prefix("PRAGMA journal_mode=WAL;\n")
-                .ok_or("invalid history migration")?;
-            db.execute_batch("PRAGMA journal_mode=WAL;")?;
-            migrate(&db, first)?;
-            migrate(&db, include_str!("../migrations/002.sql"))?;
+            db.execute_batch(include_str!("../migrations/001.sql"))?;
+            db.execute_batch(include_str!("../migrations/002.sql"))?;
         }
-        1 => migrate(&db, include_str!("../migrations/002.sql"))?,
         2 => (),
         v => return Err(format!("unsupported history schema {v}").into()),
     }
     Ok(db)
-}
-
-fn migrate(db: &Connection, sql: &str) -> rusqlite::Result<()> {
-    db.execute_batch("BEGIN IMMEDIATE")?;
-    if let Err(error) = db.execute_batch(sql) {
-        let _ = db.execute_batch("ROLLBACK");
-        return Err(error);
-    }
-    if let Err(error) = db.execute_batch("COMMIT") {
-        let _ = db.execute_batch("ROLLBACK");
-        return Err(error);
-    }
-    Ok(())
 }
 
 /// One writer per session: the lock file stays open for the lifetime of the
@@ -301,7 +284,7 @@ impl History {
         )?)
     }
 
-    pub fn snapshot(&self) -> Result<Value> {
+    pub fn snapshot(&self) -> Result<Snapshot> {
         let body: String = self.db.query_row(
             "SELECT body FROM snapshots WHERE id=(SELECT snapshot_id FROM sessions WHERE id=?1)",
             [&self.session],
