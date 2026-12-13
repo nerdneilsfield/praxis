@@ -1,5 +1,5 @@
 use crate::{
-    Provider, Result,
+    Provider, Result, check,
     config::{Config, SessionConfig},
     context,
     history::{History, output_text, unfinished_executions},
@@ -122,6 +122,57 @@ impl Session {
         self.history.event("user_message", &user)?;
         input.push(user);
         let snapshot = context::parse(&self.history.snapshot()?);
+        // The closing check compares the workspace as it was before the model
+        // was asked with the workspace as it is after the executions of this
+        // turn. A project without a check is never scanned.
+        let project = crate::config::project_check(&self.history.workspace)?;
+        let before = project
+            .as_ref()
+            .map(|_| check::fingerprint(&self.history.workspace, &self.history.state));
+        let text = self.converse(model, &mut input, &snapshot)?;
+        let mut report = String::new();
+        if let Some(settings) = &project {
+            let after = check::fingerprint(&self.history.workspace, &self.history.state);
+            if before.as_deref() != Some(after.as_str()) {
+                let run = check::run(&self.history, settings, &self.fixed.model.api_key_env)?;
+                self.history.event("project_check", &run.event(1))?;
+                report.push_str(&run.line());
+                if !run.ok() && settings.repair_rounds == 1 {
+                    // One repair round: the failure goes back to the model of
+                    // this session, with its tools, in the turn that is open.
+                    let feedback = json!({"role": "user", "content": run.feedback()});
+                    self.history.event("user_message", &feedback)?;
+                    input.push(feedback);
+                    let repair = self.converse(model, &mut input, &snapshot)?;
+                    report.push('\n');
+                    report.push_str(&repair);
+                    let run = check::run(&self.history, settings, &self.fixed.model.api_key_env)?;
+                    self.history.event("project_check", &run.event(2))?;
+                    report.push('\n');
+                    report.push_str(&run.line());
+                }
+            }
+        }
+        // The record of the turn carries the text the caller is given, so a
+        // reconnecting terminal shows what this turn returned.
+        let mut out = text;
+        if !report.is_empty() {
+            out.push('\n');
+            out.push_str(&report);
+        }
+        self.history.event("turn_finished", &json!({"text": out}))?;
+        Ok(out)
+    }
+
+    /// One round of the conversation: ask the model, run the programs it
+    /// returns and hand the results back, until it answers with text. Every
+    /// record stays in the turn that is open.
+    fn converse(
+        &mut self,
+        model: &mut impl Provider,
+        input: &mut Vec<Value>,
+        snapshot: &context::Snapshot,
+    ) -> Result<String> {
         loop {
             let items = model.respond(json!({
                 "input": input,
@@ -177,8 +228,6 @@ impl Session {
             if text.is_empty() {
                 return Err("response has no final text or tool calls".into());
             }
-            self.history
-                .event("turn_finished", &json!({"text": text}))?;
             return Ok(text);
         }
     }

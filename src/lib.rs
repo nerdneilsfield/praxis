@@ -1,4 +1,5 @@
 mod agent;
+mod check;
 pub mod config;
 mod context;
 mod history;

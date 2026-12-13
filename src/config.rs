@@ -91,7 +91,7 @@ struct Workspace {
 #[serde(default, deny_unknown_fields)]
 struct Project {
     memory: ProjectMemory,
-    check: Option<Check>,
+    check: Option<CheckFile>,
 }
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -100,10 +100,49 @@ struct ProjectMemory {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Check {
+struct CheckFile {
     command: Vec<String>,
     on: Option<String>,
     repair_rounds: Option<u8>,
+}
+
+/// The project check of a workspace after validation.
+pub struct Check {
+    pub command: Vec<String>,
+    pub on: Option<String>,
+    pub repair_rounds: u8,
+}
+
+fn check_of(file: CheckFile, local: &str) -> Result<Check> {
+    if file.command.is_empty() || file.command[0].is_empty() {
+        return Err(format!("{local}: invalid check.command").into());
+    }
+    if file
+        .on
+        .as_deref()
+        .is_some_and(|on| on != "workspace_changed")
+    {
+        return Err(format!("{local}: invalid check.on").into());
+    }
+    let repair_rounds = file.repair_rounds.unwrap_or(0);
+    if repair_rounds > 1 {
+        return Err(format!("{local}: invalid check.repair_rounds").into());
+    }
+    Ok(Check {
+        command: file.command,
+        on: file.on,
+        repair_rounds,
+    })
+}
+
+/// The check a workspace configures right now. It is read again at the start
+/// of every turn, so an edit of the project file takes effect on the next
+/// turn without restarting the session.
+pub fn project_check(workspace: &Path) -> Result<Option<Check>> {
+    let project = workspace.join(".praxis/project.toml");
+    let p: Project = decode(&read(&project, true)?, &project)?;
+    let local = project.display().to_string();
+    p.check.map(|file| check_of(file, &local)).transpose()
 }
 
 pub struct Config {
@@ -287,25 +326,17 @@ impl Config {
             return Err(format!("{source}: invalid memory.dir").into());
         }
         add("memory.dir", dir.display().to_string(), source);
+        let rounds_set = p
+            .check
+            .as_ref()
+            .is_some_and(|file| file.repair_rounds.is_some());
+        let check = p.check.map(|file| check_of(file, &local)).transpose()?;
         add(
             "check.enabled",
-            p.check.is_some().to_string(),
-            if p.check.is_some() { &local } else { "default" },
+            check.is_some().to_string(),
+            if check.is_some() { &local } else { "default" },
         );
-        if let Some(check) = p.check {
-            if check.command.is_empty() || check.command[0].is_empty() {
-                return Err(format!("{local}: invalid check.command").into());
-            }
-            if check
-                .on
-                .as_deref()
-                .is_some_and(|on| on != "workspace_changed")
-            {
-                return Err(format!("{local}: invalid check.on").into());
-            }
-            if check.repair_rounds.unwrap_or(0) > 1 {
-                return Err(format!("{local}: invalid check.repair_rounds").into());
-            }
+        if let Some(check) = &check {
             add(
                 "check.command",
                 serde_json::to_string(&check.command)?,
@@ -322,12 +353,8 @@ impl Config {
             );
             add(
                 "check.repair_rounds",
-                check.repair_rounds.unwrap_or(0).to_string(),
-                if check.repair_rounds.is_some() {
-                    &local
-                } else {
-                    "default"
-                },
+                check.repair_rounds.to_string(),
+                if rounds_set { &local } else { "default" },
             );
         }
         Ok(Self {

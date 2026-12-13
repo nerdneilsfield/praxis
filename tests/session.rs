@@ -670,3 +670,263 @@ fn a2_refine_confirmation_scope_and_no_tools() -> Result<()> {
     assert_eq!(snapshots, 1);
     Ok(())
 }
+
+/// A model that changes the project while it answers its first request.
+struct Touching {
+    inner: Fixture,
+    file: Option<PathBuf>,
+}
+
+impl Provider for Touching {
+    fn respond(&mut self, request: Value) -> Result<Vec<Value>> {
+        if let Some(file) = self.file.take() {
+            fs::write(file, "changed while the model was answering\n")?;
+        }
+        self.inner.respond(request)
+    }
+}
+
+fn touching(replies: Vec<Value>, file: Option<PathBuf>) -> Touching {
+    Touching {
+        inner: Fixture {
+            replies: VecDeque::from(replies),
+            requests: vec![],
+        },
+        file,
+    }
+}
+
+#[test]
+fn a3_project_check_runs_once_and_repairs_once() -> Result<()> {
+    let root = env::temp_dir().join(format!(
+        "praxis-check-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    let workspace = root.join("work");
+    let global = root.join("config");
+    // The state directory sits inside the project, so the logs and the
+    // database of the session must not count as project changes.
+    let state = workspace.join(".state");
+    let counter = root.join("runs.txt");
+    let script = root.join("fail.sh");
+    fs::create_dir_all(workspace.join(".praxis/memories"))?;
+    fs::create_dir_all(global.join("memories"))?;
+    fs::write(&script, "#!/bin/sh\necho ran >> \"$1\"\nexit 1\n")?;
+    fs::write(
+        global.join("config.toml"),
+        "[model]\nname='local'\nbase_url='http://127.0.0.1:1/v1'\napi_key_env=''\n",
+    )?;
+    fs::write(global.join("AGENTS.md"), "global agents")?;
+    fs::write(global.join("memories/MEMORY.md"), "global memory")?;
+    fs::write(workspace.join("AGENTS.md"), "project agents")?;
+    fs::write(
+        workspace.join(".praxis/memories/MEMORY.md"),
+        "project memory",
+    )?;
+
+    // A repository with a file that is already dirty, a deleted file and an
+    // untracked one.
+    let git = |args: &[&str]| -> Result<()> {
+        let out = Command::new("git")
+            .args([
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "user.name=test",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(&workspace)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()?;
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    };
+    fs::write(workspace.join("tracked.txt"), "one\n")?;
+    fs::write(workspace.join("gone.txt"), "bye\n")?;
+    git(&["init", "-q"])?;
+    git(&["add", "tracked.txt", "gone.txt"])?;
+    git(&["commit", "-q", "-m", "init"])?;
+    let tracked = workspace.join("tracked.txt");
+    fs::write(&tracked, "two\n")?;
+    fs::remove_file(workspace.join("gone.txt"))?;
+    fs::write(workspace.join("untracked.txt"), "new\n")?;
+
+    // A check that always fails and keeps its own count outside the project.
+    let project = workspace.join(".praxis/project.toml");
+    let check = |rounds: u8| {
+        format!(
+            "[check]\ncommand=['/bin/sh',{:?},{:?}]\nrepair_rounds={rounds}\n",
+            script.display().to_string(),
+            counter.display().to_string()
+        )
+    };
+    fs::write(&project, check(0))?;
+    let config = Config::load(Options {
+        workspace: Some(workspace.clone()),
+        config: Some(global.join("config.toml")),
+        state_dir: Some(state.clone()),
+        ..Default::default()
+    })?;
+    let runs = || -> Result<usize> {
+        Ok(fs::read_to_string(&counter)
+            .unwrap_or_default()
+            .lines()
+            .count())
+    };
+    let mut session = Session::create(&config)?;
+    let id = session.id().to_owned();
+
+    // A turn that changes nothing never runs the check, not even the first one.
+    let mut model = touching(vec![reply("one")], None);
+    assert_eq!(session.turn(&mut model, "alpha")?, "one");
+    assert_eq!(model.inner.requests.len(), 1);
+    assert_eq!(runs()?, 0);
+
+    // The file that was already dirty changes while the model answers: the
+    // closing check runs once.
+    let mut model = touching(vec![reply("two")], Some(tracked.clone()));
+    let out = session.turn(&mut model, "beta")?;
+    assert_eq!(model.inner.requests.len(), 1);
+    assert!(
+        out.starts_with("two") && out.contains("check failed: exit code 1"),
+        "{out}"
+    );
+    let log = out.split("log ").nth(1).expect("log path").trim();
+    assert!(Path::new(log).exists(), "{log}");
+    assert_eq!(runs()?, 1);
+
+    // An edit between two turns belongs to no turn, so nothing runs.
+    fs::write(&tracked, "changed between turns\n")?;
+    let mut model = touching(vec![reply("three")], None);
+    assert_eq!(session.turn(&mut model, "gamma")?, "three");
+    assert_eq!(runs()?, 1);
+
+    // The repair round is read from the project file at the start of the turn.
+    // The failure goes back to the model of this session once, with its tools,
+    // and the check runs once more.
+    fs::write(&project, check(1))?;
+    let mut model = touching(
+        vec![reply("four"), reply("repaired")],
+        Some(tracked.clone()),
+    );
+    let out = session.turn(&mut model, "delta")?;
+    assert_eq!(model.inner.requests.len(), 2);
+    assert_eq!(runs()?, 3);
+    assert_eq!(out.matches("check failed: exit code 1").count(), 2, "{out}");
+    let asked = model.inner.requests[1]["input"].as_array().expect("input");
+    assert!(
+        asked
+            .last()
+            .and_then(|last| last["content"].as_str())
+            .is_some_and(
+                |text| text.contains("project check failed") && text.contains("exit code 1")
+            ),
+        "{asked:?}"
+    );
+
+    // Both runs stay in the turn of the prompt, and the turn ends once.
+    let db = Connection::open(state.join("history.db"))?;
+    let turn: String = db.query_row(
+        "SELECT turn_id FROM events WHERE session_id=?1 ORDER BY seq DESC LIMIT 1",
+        [&id],
+        |r| r.get(0),
+    )?;
+    let kinds: Vec<String> = {
+        let mut stmt =
+            db.prepare("SELECT kind FROM events WHERE session_id=?1 AND turn_id=?2 ORDER BY seq")?;
+        stmt.query_map(params![id, turn], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    assert_eq!(
+        kinds.iter().filter(|kind| *kind == "project_check").count(),
+        2,
+        "{kinds:?}"
+    );
+    assert_eq!(
+        kinds.iter().filter(|kind| *kind == "turn_finished").count(),
+        1,
+        "{kinds:?}"
+    );
+    let finished: i64 = db.query_row(
+        "SELECT COUNT(*) FROM events WHERE session_id=?1 AND kind='turn_finished'",
+        [&id],
+        |r| r.get(0),
+    )?;
+    assert_eq!(finished, 4);
+    // The record of the turn carries the text the turn returned.
+    let recorded: String = db.query_row(
+        "SELECT payload FROM events WHERE session_id=?1 AND kind='turn_finished' \
+         ORDER BY seq DESC LIMIT 1",
+        [&id],
+        |r| r.get(0),
+    )?;
+    let recorded: Value = serde_json::from_str(&recorded)?;
+    assert_eq!(recorded["text"], out);
+
+    // The repair round is replayed with the conversation, the records of the
+    // checks are not, and a turn without a change still runs nothing.
+    drop(session);
+    let mut resumed = Session::resume(&config, &id)?;
+    let mut model = touching(vec![reply("resumed")], None);
+    assert_eq!(resumed.turn(&mut model, "zeta")?, "resumed");
+    let input = model.inner.requests[0]["input"].as_array().expect("input");
+    assert!(
+        input.iter().any(|item| item["content"]
+            .as_str()
+            .is_some_and(|text| text.contains("project check failed"))),
+        "{input:?}"
+    );
+    assert!(
+        input
+            .iter()
+            .any(|item| item["content"][0]["text"].as_str() == Some("repaired")),
+        "{input:?}"
+    );
+    assert!(
+        !input.iter().any(|item| item.get("round").is_some()),
+        "{input:?}"
+    );
+    assert_eq!(runs()?, 3);
+
+    // A directory that is not a repository is compared the same way. A link
+    // is recorded by its own target and never followed, and a FIFO is never
+    // opened, so the walk cannot block.
+    let plain = root.join("plain");
+    let outside = root.join("outside.txt");
+    fs::create_dir_all(plain.join(".praxis/memories"))?;
+    fs::write(plain.join(".praxis/project.toml"), check(0))?;
+    fs::write(plain.join("notes.md"), "notes\n")?;
+    fs::write(&outside, "outside\n")?;
+    std::os::unix::fs::symlink(&outside, plain.join("link.md"))?;
+    assert!(
+        Command::new("mkfifo")
+            .arg(plain.join("pipe"))
+            .status()?
+            .success()
+    );
+    let plain_config = Config::load(Options {
+        workspace: Some(plain.clone()),
+        config: Some(global.join("config.toml")),
+        state_dir: Some(plain.join(".state")),
+        ..Default::default()
+    })?;
+    let mut session = Session::create(&plain_config)?;
+    let mut model = touching(vec![reply("behind the link")], Some(outside));
+    assert_eq!(session.turn(&mut model, "alpha")?, "behind the link");
+    assert_eq!(runs()?, 3);
+    let mut model = touching(vec![reply("in the tree")], Some(plain.join("notes.md")));
+    let out = session.turn(&mut model, "beta")?;
+    assert!(out.contains("check failed: exit code 1"), "{out}");
+    assert_eq!(runs()?, 4);
+    Ok(())
+}
