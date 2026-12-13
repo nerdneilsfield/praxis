@@ -63,6 +63,9 @@ impl Responses {
             )
         };
         let client = reqwest::blocking::Client::builder()
+            // A model can spend more than 30 seconds reasoning between SSE frames.
+            .connect_timeout(std::time::Duration::from_secs(30))
+            .timeout(None)
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self {
