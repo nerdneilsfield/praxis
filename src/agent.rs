@@ -1,5 +1,7 @@
 use crate::{
-    Provider, Result, check,
+    Provider, Result,
+    cancel::Cancellation,
+    check,
     config::{Config, SessionConfig},
     context,
     history::{History, Sink, UNKNOWN, output_text, unfinished_executions},
@@ -49,6 +51,7 @@ impl Command {
 pub struct Session {
     history: History,
     fixed: SessionConfig,
+    cancellation: Cancellation,
 }
 
 impl Session {
@@ -57,7 +60,12 @@ impl Session {
         let fixed = config.session();
         let body = context::assemble(config)?.to_value();
         let history = History::create(&config.workspace, &config.state_dir, &fixed, &body)?;
-        Ok(Self { history, fixed })
+        let cancellation = history.cancellation().clone();
+        Ok(Self {
+            history,
+            fixed,
+            cancellation,
+        })
     }
 
     /// Reopen a session of this workspace with its last snapshot and its
@@ -65,7 +73,12 @@ impl Session {
     pub fn resume(config: &Config, id: &str) -> Result<Self> {
         let history = History::resume(&config.workspace, &config.state_dir, id)?;
         let fixed: SessionConfig = serde_json::from_str(&history.stored_config()?)?;
-        Ok(Self { history, fixed })
+        let cancellation = history.cancellation().clone();
+        Ok(Self {
+            history,
+            fixed,
+            cancellation,
+        })
     }
 
     pub fn list(config: &Config) -> Result<Vec<String>> {
@@ -78,6 +91,15 @@ impl Session {
 
     pub fn fixed(&self) -> &SessionConfig {
         &self.fixed
+    }
+
+    pub(crate) fn cancellation(&self) -> &Cancellation {
+        &self.cancellation
+    }
+
+    pub(crate) fn set_cancellation(&mut self, cancellation: Cancellation) {
+        self.cancellation = cancellation.clone();
+        self.history.set_cancellation(cancellation);
     }
 
     /// Hand every event of this session to `sink` as it is written.
@@ -123,9 +145,17 @@ impl Session {
     }
 
     pub fn turn(&mut self, model: &mut impl Provider, prompt: &str) -> Result<String> {
-        self.mark_unknown()?;
-        let mut input = self.restore()?;
+        self.prepare_turn();
         self.history.begin_turn()?;
+        let result = self.turn_inner(model, prompt);
+        self.finish_turn(result)
+    }
+
+    fn turn_inner(&mut self, model: &mut impl Provider, prompt: &str) -> Result<String> {
+        self.mark_unknown()?;
+        self.cancellation.check()?;
+        let mut input = self.restore()?;
+        self.cancellation.check()?;
         let user = json!({"role": "user", "content": prompt});
         self.history.event("user_message", &user)?;
         input.push(user);
@@ -138,6 +168,7 @@ impl Session {
             .as_ref()
             .map(|_| check::fingerprint(&self.history.workspace, &self.history.state));
         let text = self.converse(model, &mut input, &snapshot)?;
+        self.cancellation.check()?;
         let mut report = String::new();
         if let Some(settings) = &project {
             let after = check::fingerprint(&self.history.workspace, &self.history.state);
@@ -151,7 +182,9 @@ impl Session {
                     let feedback = json!({"role": "user", "content": run.feedback()});
                     self.history.event("user_message", &feedback)?;
                     input.push(feedback);
+                    self.cancellation.check()?;
                     let repair = self.converse(model, &mut input, &snapshot)?;
+                    self.cancellation.check()?;
                     report.push('\n');
                     report.push_str(&repair);
                     let run = check::run(&self.history, settings, &self.fixed.model.api_key_env)?;
@@ -168,7 +201,7 @@ impl Session {
             out.push('\n');
             out.push_str(&report);
         }
-        self.history.event("turn_finished", &json!({"text": out}))?;
+        self.history.finish_turn(&json!({"text": out}))?;
         Ok(out)
     }
 
@@ -182,6 +215,7 @@ impl Session {
         snapshot: &context::Snapshot,
     ) -> Result<String> {
         loop {
+            self.cancellation.check()?;
             let items = model.respond(json!({
                 "input": input,
                 "instructions": snapshot.instructions(),
@@ -190,6 +224,7 @@ impl Session {
                 "store": false,
                 "stream": true
             }))?;
+            self.cancellation.check()?;
             self.history.event("model_output", &json!(items))?;
             input.extend_from_slice(&items);
             let mut calls = Vec::new();
@@ -206,6 +241,7 @@ impl Session {
                 calls.push((call_id, args.code));
             }
             for (call_id, code) in &calls {
+                self.cancellation.check()?;
                 let mut event = json!({
                     "execution_id": self.history.next_execution(),
                     "call_id": call_id
@@ -230,6 +266,7 @@ impl Session {
                 }));
             }
             if !calls.is_empty() {
+                self.cancellation.check()?;
                 continue;
             }
             let text = final_text(&items);
@@ -255,7 +292,21 @@ impl Session {
         global: bool,
         approver: &mut impl Approver,
     ) -> Result<String> {
+        self.prepare_turn();
+        self.history.begin_turn()?;
+        let result = self.refine_inner(config, model, global, approver);
+        self.finish_turn(result)
+    }
+
+    fn refine_inner(
+        &mut self,
+        config: &Config,
+        model: &mut impl Provider,
+        global: bool,
+        approver: &mut impl Approver,
+    ) -> Result<String> {
         self.mark_unknown()?;
+        self.cancellation.check()?;
         let snapshot = context::parse(&self.history.snapshot()?);
         let scope = if global { "global" } else { "project" };
         let dir = context::memory_dir(&snapshot, scope)?;
@@ -274,7 +325,7 @@ impl Session {
             .and_then(|doc| context::warning(doc, config.warn_lines, config.warn_tokens));
         let request = refine::instruction(&root, scope, &dir, hint)?;
         let mut input = self.restore()?;
-        self.history.begin_turn()?;
+        self.cancellation.check()?;
         let user = json!({"role": "user", "content": request});
         self.history.event("user_message", &user)?;
         input.push(user);
@@ -286,6 +337,7 @@ impl Session {
             "store": false,
             "stream": true
         }))?;
+        self.cancellation.check()?;
         self.history.event("model_output", &json!(items))?;
         if items.iter().any(|item| item["type"] == "function_call") {
             return Err("refine does not run tools".into());
@@ -301,16 +353,16 @@ impl Session {
         let mut applied = Vec::new();
         let mut rejected = Vec::new();
         for patch in &patches {
-            match refine::apply(&root, &dir, patch, approver)? {
+            let outcome = refine::apply(&root, &dir, patch, approver, &self.cancellation)?;
+            self.cancellation.check()?;
+            match outcome {
                 Outcome::Applied => applied.push(patch.path.clone()),
                 Outcome::Rejected => rejected.push(patch.path.clone()),
                 Outcome::Unchanged => {}
             }
         }
-        self.history.event(
-            "turn_finished",
-            &json!({"text": text, "applied": applied, "rejected": rejected}),
-        )?;
+        self.history
+            .finish_turn(&json!({"text": text, "applied": applied, "rejected": rejected}))?;
         let mut report = format!("refine {scope} memory in {}", dir.display());
         for name in applied {
             report.push_str(&format!("\napplied {name}"));
@@ -322,6 +374,30 @@ impl Session {
             report.push_str("\nnothing to write");
         }
         Ok(report)
+    }
+
+    fn prepare_turn(&mut self) {
+        if self.cancellation.is_completed() {
+            self.set_cancellation(Cancellation::new());
+        }
+    }
+
+    fn finish_turn(&mut self, result: Result<String>) -> Result<String> {
+        if self.cancellation.is_cancelled() {
+            let recorded = self
+                .history
+                .event("turn_cancelled", &json!({"reason": "cancelled"}));
+            self.cancellation.close();
+            return match (result, recorded) {
+                (_, Err(error)) => Err(error),
+                (Err(error), Ok(())) => Err(error),
+                (Ok(_), Ok(())) => Err("turn cancelled".into()),
+            };
+        }
+        if result.is_err() {
+            self.cancellation.close();
+        }
+        result
     }
 
     /// Close the records of executions that started and never finished. Such
@@ -382,7 +458,13 @@ pub fn run_turn(
 ) -> Result<String> {
     let fixed = SessionConfig::default();
     let history = History::create(workspace, state, &fixed, &context::bare().to_value())?;
-    Session { history, fixed }.turn(model, prompt)
+    let cancellation = history.cancellation().clone();
+    Session {
+        history,
+        fixed,
+        cancellation,
+    }
+    .turn(model, prompt)
 }
 
 pub fn run_configured(model: &mut impl Provider, config: &Config, prompt: &str) -> Result<String> {

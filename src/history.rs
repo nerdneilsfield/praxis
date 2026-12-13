@@ -1,4 +1,4 @@
-use crate::{Result, config::SessionConfig};
+use crate::{Result, cancel::Cancellation, config::SessionConfig};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::{
@@ -28,6 +28,7 @@ pub(crate) struct History {
     turn: String,
     executions: i64,
     sink: Option<Sink>,
+    cancellation: Cancellation,
     _lock: File,
 }
 
@@ -187,6 +188,7 @@ impl History {
             turn: String::new(),
             executions: 0,
             sink: None,
+            cancellation: Cancellation::new(),
             _lock: lock,
         })
     }
@@ -227,6 +229,7 @@ impl History {
             turn: String::new(),
             executions,
             sink: None,
+            cancellation: Cancellation::new(),
             _lock: lock,
         })
     }
@@ -250,6 +253,14 @@ impl History {
     /// Hand every event of this session to `sink` as it is written.
     pub fn observe(&mut self, sink: Sink) {
         self.sink = Some(sink);
+    }
+
+    pub(crate) fn cancellation(&self) -> &Cancellation {
+        &self.cancellation
+    }
+
+    pub(crate) fn set_cancellation(&mut self, cancellation: Cancellation) {
+        self.cancellation = cancellation;
     }
 
     pub fn stored_config(&self) -> Result<String> {
@@ -331,6 +342,13 @@ impl History {
             });
         }
         Ok(())
+    }
+
+    /// Record the successful end of a turn only if cancellation has not won
+    /// the race. The event and completion share one cancellation transition.
+    pub fn finish_turn(&mut self, payload: &Value) -> Result<()> {
+        let cancellation = self.cancellation.clone();
+        cancellation.commit(|| self.event("turn_finished", payload))
     }
 
     pub fn next_execution(&mut self) -> String {

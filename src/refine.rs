@@ -1,4 +1,4 @@
-use crate::Result;
+use crate::{Result, cancel::Cancellation};
 use serde_json::Value;
 use std::{
     fs,
@@ -168,8 +168,10 @@ pub(crate) fn apply(
     dir: &Path,
     patch: &Patch,
     approver: &mut impl Approver,
+    cancellation: &Cancellation,
 ) -> Result<Outcome> {
     loop {
+        cancellation.check()?;
         let path = target(root, dir, &patch.path)?;
         let shown = read(&path)?;
         if shown == patch.content {
@@ -178,16 +180,23 @@ pub(crate) fn apply(
         if !approver.confirm(&patch.path, &diff(&shown, &patch.content))? {
             return Ok(Outcome::Rejected);
         }
+        cancellation.check()?;
         let path = target(root, dir, &patch.path)?;
         if read(&path)? != shown {
             continue;
         }
-        fs::create_dir_all(dir)?;
-        let path = target(root, dir, &patch.path)?;
-        if read(&path)? != shown {
+        let written = cancellation.while_running(|| {
+            fs::create_dir_all(dir)?;
+            let path = target(root, dir, &patch.path)?;
+            if read(&path)? != shown {
+                return Ok(false);
+            }
+            fs::write(&path, &patch.content)?;
+            Ok(true)
+        })?;
+        if !written {
             continue;
         }
-        fs::write(&path, &patch.content)?;
         return Ok(Outcome::Applied);
     }
 }

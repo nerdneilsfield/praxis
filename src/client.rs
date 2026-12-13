@@ -159,6 +159,19 @@ pub fn attach(state: &Path, id: &str, after: i64) -> Result<()> {
     Ok(())
 }
 
+/// Cancel the named turn if it is still the active turn of that session.
+pub fn cancel(state: &Path, session: &str, turn: &str) -> Result<()> {
+    let mut conn = connect(state)?.ok_or("no daemon is listening on this state directory")?;
+    conn.send(&json!({
+        "op": "cancel",
+        "session_id": session,
+        "turn_id": turn,
+    }))?;
+    conn.expect("cancelled")?;
+    println!("cancelled session {session} turn {turn}");
+    Ok(())
+}
+
 /// Show a diff and ask on the terminal. An answer that is not a plain yes, or
 /// no answer at all, leaves the file as it is.
 pub fn ask(path: &str, diff: &str) -> Result<bool> {

@@ -1,4 +1,5 @@
 mod agent;
+mod cancel;
 mod check;
 pub mod client;
 pub mod config;

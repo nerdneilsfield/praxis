@@ -241,7 +241,29 @@ fn wait_for_socket(state: &Path, timeout: Duration) -> Result<()> {
 }
 
 fn run_client(home: &Path, workspace: &Path, state: &Path, base_url: &str) -> Result<Child> {
-    Ok(command(home)
+    run_client_prompt(home, workspace, state, base_url, "say done")
+}
+
+fn run_client_prompt(
+    home: &Path,
+    workspace: &Path,
+    state: &Path,
+    base_url: &str,
+    prompt: &str,
+) -> Result<Child> {
+    run_client_prompt_session(home, workspace, state, base_url, None, prompt)
+}
+
+fn run_client_prompt_session(
+    home: &Path,
+    workspace: &Path,
+    state: &Path,
+    base_url: &str,
+    session: Option<&str>,
+    prompt: &str,
+) -> Result<Child> {
+    let mut command = command(home);
+    command
         .arg("--workspace")
         .arg(workspace)
         .arg("--state-dir")
@@ -249,15 +271,19 @@ fn run_client(home: &Path, workspace: &Path, state: &Path, base_url: &str) -> Re
         .arg("--model")
         .arg("reconnect-test")
         .arg("--base-url")
-        .arg(base_url)
+        .arg(base_url);
+    if let Some(session) = session {
+        command.arg("--session").arg(session);
+    }
+    Ok(command
         .arg("run")
-        .arg("say done")
+        .arg(prompt)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()?)
 }
 
-fn session_and_turn(mut child: Child) -> Result<String> {
+fn session_and_turn(mut child: Child) -> Result<(String, String)> {
     let stderr = child.stderr.take().ok_or("run client has no stderr")?;
     let (tx, rx) = mpsc::channel();
     let reader = thread::spawn(move || {
@@ -270,6 +296,7 @@ fn session_and_turn(mut child: Child) -> Result<String> {
     let mut lines = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut session = None;
+    let mut turn = None;
     loop {
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -294,11 +321,14 @@ fn session_and_turn(mut child: Child) -> Result<String> {
         if let Some(id) = line.strip_prefix("session ") {
             session = Some(id.to_owned());
         }
-        if line.starts_with("turn ") && session.is_some() {
+        if let Some(id) = line.strip_prefix("turn ") {
+            turn = Some(id.to_owned());
+        }
+        if session.is_some() && turn.is_some() {
             let _ = child.kill();
             let _ = child.wait();
             let _ = reader.join();
-            return Ok(session.unwrap_or_default());
+            return Ok((session.unwrap_or_default(), turn.unwrap_or_default()));
         }
         lines.push(line);
     }
@@ -457,6 +487,123 @@ fn count_events(state: &Path, kind: &str) -> i64 {
     .unwrap_or(0)
 }
 
+fn cancel_turn(
+    home: &Path,
+    workspace: &Path,
+    state: &Path,
+    session: &str,
+    turn: &str,
+) -> Result<Output> {
+    Ok(command(home)
+        .arg("--workspace")
+        .arg(workspace)
+        .arg("--state-dir")
+        .arg(state)
+        .arg("cancel")
+        .arg(session)
+        .arg(turn)
+        .output()?)
+}
+
+fn session_events(state: &Path, session: &str) -> Result<Vec<Value>> {
+    let db = Connection::open(state.join("history.db"))?;
+    let mut statement =
+        db.prepare("SELECT seq,turn_id,kind,payload FROM events WHERE session_id=?1 ORDER BY seq")?;
+    let rows = statement
+        .query_map([session], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(|(seq, turn, kind, payload)| {
+            Ok(json!({
+                "seq": seq,
+                "turn_id": turn,
+                "kind": kind,
+                "payload": serde_json::from_str::<Value>(&payload)?,
+            }))
+        })
+        .collect()
+}
+
+fn wait_for_pid(path: &Path, timeout: Duration) -> Result<i32> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(text) = fs::read_to_string(path)
+            && let Ok(pid) = text.trim().parse()
+        {
+            return Ok(pid);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Err(format!("timed out waiting for a pid in {}", path.display()).into())
+}
+
+fn wait_for_event(state: &Path, session: &str, turn: &str, kind: &str) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if session_events(state, session)?
+            .iter()
+            .any(|event| event["turn_id"] == turn && event["kind"] == kind)
+        {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Err(format!("timed out waiting for {kind} in turn {turn}").into())
+}
+
+fn process_exists(pid: i32) -> bool {
+    let result = unsafe { libc::kill(pid, 0) };
+    result == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+fn wait_for_exit(pid: i32, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if !process_exists(pid) {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Err(format!("process {pid} was still alive after {timeout:?}").into())
+}
+
+struct TestConnection {
+    reader: BufReader<UnixStream>,
+    writer: UnixStream,
+}
+
+impl TestConnection {
+    fn connect(path: &Path) -> Result<Self> {
+        let stream = UnixStream::connect(path)?;
+        Ok(Self {
+            reader: BufReader::new(stream.try_clone()?),
+            writer: stream,
+        })
+    }
+
+    fn send(&mut self, value: Value) -> Result<()> {
+        serde_json::to_writer(&mut self.writer, &value)?;
+        self.writer.write_all(b"\n")?;
+        self.writer.flush()?;
+        Ok(())
+    }
+
+    fn read(&mut self) -> Result<Value> {
+        let mut line = String::new();
+        if self.reader.read_line(&mut line)? == 0 {
+            return Err("daemon closed the socket".into());
+        }
+        Ok(serde_json::from_str(&line)?)
+    }
+}
+
 fn function_call(code: &str) -> Value {
     json!([{
         "type": "function_call",
@@ -537,7 +684,7 @@ fn reconnect_attach_twice_runs_once() -> Result<()> {
     let mut daemon = Daemon::start(&home, &workspace, &state)?;
 
     let run = run_client(&home, &workspace, &state, &gateway.base_url())?;
-    let session = session_and_turn(run)?;
+    let (session, _) = session_and_turn(run)?;
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["model"], "reconnect-test");
     gateway.respond(function_call("await praxis.shell('echo run >> marker')"))?;
@@ -601,7 +748,7 @@ fn restart_marks_execution_unknown() -> Result<()> {
     let mut daemon = Daemon::start(&home, &workspace, &state)?;
 
     let run = run_client(&home, &workspace, &state, &gateway.base_url())?;
-    let session = session_and_turn(run)?;
+    let (session, _) = session_and_turn(run)?;
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["model"], "reconnect-test");
     gateway.respond(function_call(
@@ -664,5 +811,195 @@ fn restart_marks_execution_unknown() -> Result<()> {
     assert_eq!(count_events(&state, "execution_started"), 1);
     daemon.stop()?;
     thread::sleep(Duration::from_millis(2300));
+    Ok(())
+}
+
+#[test]
+fn a2_cancel_matching_turn_stops_process_groups_and_allows_resume() -> Result<()> {
+    let root = TempDir::new()?;
+    let home = root.path.join("home");
+    let workspace = root.path.join("work");
+    let state = root.path.join("state");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(workspace.join(".praxis/memories"))?;
+    fs::create_dir_all(&state)?;
+    fs::write(
+        workspace.join(".praxis/project.toml"),
+        "[check]\ncommand=['/bin/sh','-c','echo $$ > check.pid; sleep 30']\n\
+         on='workspace_changed'\nrepair_rounds=0\n",
+    )?;
+
+    let mut gateway = Gateway::start()?;
+    let mut daemon = Daemon::start(&home, &workspace, &state)?;
+
+    let first = run_client_prompt(
+        &home,
+        &workspace,
+        &state,
+        &gateway.base_url(),
+        "start long shell",
+    )?;
+    let (session, first_turn) = session_and_turn(first)?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(request["model"], "reconnect-test");
+    gateway.respond(function_call(
+        "await praxis.shell('echo $$ > shell.pid; sleep 30 & echo $! > child.pid; wait')",
+    ))?;
+    let shell_pid = wait_for_pid(&workspace.join("shell.pid"), Duration::from_secs(10))?;
+    let child_pid = wait_for_pid(&workspace.join("child.pid"), Duration::from_secs(10))?;
+    assert!(process_exists(shell_pid));
+    assert!(process_exists(child_pid));
+
+    let started = Instant::now();
+    let cancelled = cancel_turn(&home, &workspace, &state, &session, &first_turn)?;
+    assert!(
+        cancelled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cancelled.stderr)
+    );
+    wait_for_exit(shell_pid, Duration::from_secs(5))?;
+    wait_for_exit(child_pid, Duration::from_secs(5))?;
+    wait_for_event(&state, &session, &first_turn, "turn_cancelled")?;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "cancelling the shell took {:?}",
+        started.elapsed()
+    );
+    let events = session_events(&state, &session)?;
+    let finished = events
+        .iter()
+        .find(|event| event["turn_id"] == first_turn && event["kind"] == "execution_finished")
+        .ok_or("cancelled shell has no execution_finished event")?;
+    assert!(
+        finished["payload"]["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("turn cancelled")
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| { event["turn_id"] == first_turn && event["kind"] == "turn_finished" })
+    );
+
+    let stale = cancel_turn(&home, &workspace, &state, &session, &first_turn)?;
+    assert!(!stale.status.success());
+    assert!(
+        String::from_utf8_lossy(&stale.stderr).contains("no matching active turn"),
+        "{}",
+        String::from_utf8_lossy(&stale.stderr)
+    );
+
+    let second = run_client_prompt_session(
+        &home,
+        &workspace,
+        &state,
+        &gateway.base_url(),
+        Some(&session),
+        "run a check",
+    )?;
+    let (next_session, second_turn) = session_and_turn(second)?;
+    assert_eq!(next_session, session);
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(request["model"], "reconnect-test");
+
+    let stale = cancel_turn(&home, &workspace, &state, &session, &first_turn)?;
+    assert!(!stale.status.success());
+    gateway.respond(function_call("await praxis.shell('echo changed > marker')"))?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(request["input"].as_array().map(Vec::len), Some(3));
+    gateway.respond(final_answer("before check"))?;
+    let check_pid = wait_for_pid(&workspace.join("check.pid"), Duration::from_secs(10))?;
+    assert!(process_exists(check_pid));
+
+    let cancelled = cancel_turn(&home, &workspace, &state, &session, &second_turn)?;
+    assert!(
+        cancelled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cancelled.stderr)
+    );
+    wait_for_exit(check_pid, Duration::from_secs(5))?;
+    wait_for_event(&state, &session, &second_turn, "turn_cancelled")?;
+
+    let third = run_client_prompt_session(
+        &home,
+        &workspace,
+        &state,
+        &gateway.base_url(),
+        Some(&session),
+        "say done",
+    )?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(request["model"], "reconnect-test");
+    gateway.respond(final_answer("continued"))?;
+    let output = run_with_timeout(third, Duration::from_secs(10))?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = session_events(&state, &session)?;
+    let third_turn = events
+        .iter()
+        .find(|event| event["kind"] == "turn_finished" && event["turn_id"] != first_turn)
+        .and_then(|event| event["turn_id"].as_str())
+        .ok_or("continued turn has no finished event")?
+        .to_owned();
+    assert!(
+        events
+            .iter()
+            .any(|event| event["turn_id"] == third_turn && event["kind"] == "turn_finished")
+    );
+    let stale = cancel_turn(&home, &workspace, &state, &session, &second_turn)?;
+    assert!(!stale.status.success());
+
+    let mut refine = TestConnection::connect(&state.join("daemon.sock"))?;
+    refine.send(json!({
+        "op": "run",
+        "workspace": workspace.display().to_string(),
+        "model": "reconnect-test",
+        "base_url": gateway.base_url(),
+        "session": session,
+        "prompt": "/refine",
+    }))?;
+    let accepted = refine.read()?;
+    assert_eq!(accepted["type"], "accepted");
+    let refine_turn = accepted["turn_id"]
+        .as_str()
+        .ok_or("refine was accepted without a turn id")?
+        .to_owned();
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(request["model"], "reconnect-test");
+    gateway.respond(final_answer(
+        &json!({
+            "files": [{
+                "path": "MEMORY.md",
+                "content": "must not be written\n"
+            }]
+        })
+        .to_string(),
+    ))?;
+    loop {
+        let frame = refine.read()?;
+        if frame["type"] == "confirm" {
+            break;
+        }
+    }
+    let cancelled = cancel_turn(&home, &workspace, &state, &session, &refine_turn)?;
+    assert!(
+        cancelled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cancelled.stderr)
+    );
+    drop(refine);
+    wait_for_event(&state, &session, &refine_turn, "turn_cancelled")?;
+    assert!(!workspace.join(".praxis/memories/MEMORY.md").exists());
+    assert!(
+        !session_events(&state, &session)?
+            .iter()
+            .any(|event| { event["turn_id"] == refine_turn && event["kind"] == "turn_finished" })
+    );
+
+    daemon.stop()?;
     Ok(())
 }

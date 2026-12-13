@@ -1,10 +1,11 @@
-use crate::{Result, config::Check, history::History};
+use crate::{Result, cancel::ProcessGroup, config::Check, history::History};
 use serde_json::{Value, json};
 use std::{
     collections::hash_map::DefaultHasher,
     fs::{self, File},
     hash::Hasher,
     io::{self, Read},
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -59,6 +60,7 @@ impl Run {
 /// directly, without a shell, and without the credential variable of the
 /// session. Both streams go to a log in the artifacts of the state directory.
 pub(crate) fn run(history: &History, check: &Check, key_env: &str) -> Result<Run> {
+    history.cancellation().check()?;
     let id: String = history
         .db
         .query_row("SELECT hex(randomblob(16))", [], |r| r.get(0))?;
@@ -70,6 +72,7 @@ pub(crate) fn run(history: &History, check: &Check, key_env: &str) -> Result<Run
     let mut command = Command::new(&check.command[0]);
     command
         .args(&check.command[1..])
+        .process_group(0)
         .current_dir(&history.workspace)
         .stdin(Stdio::null())
         .stdout(Stdio::from(file))
@@ -77,9 +80,20 @@ pub(crate) fn run(history: &History, check: &Check, key_env: &str) -> Result<Run
     if !key_env.is_empty() {
         command.env_remove(key_env);
     }
-    let status = command.status()?;
+    let mut child = command.spawn()?;
+    let registration = match ProcessGroup::new(history.cancellation(), child.id() as i32) {
+        Ok(registration) => registration,
+        Err(error) => {
+            child.wait()?;
+            return Err(error);
+        }
+    };
+    let status = registration.wait(&mut child)?;
+    history.cancellation().check()?;
     let size = fs::metadata(&log)?.len();
-    history.register(&id, &relative, size)?;
+    history
+        .cancellation()
+        .while_running(|| history.register(&id, &relative, size))?;
     Ok(Run {
         ok: status.success(),
         exit: status.code().unwrap_or(-1) as i64,

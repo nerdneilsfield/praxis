@@ -1,5 +1,6 @@
 use crate::{
     Result,
+    cancel::ProcessGroup,
     config::Execution,
     history::{History, text_of},
 };
@@ -32,6 +33,8 @@ pub(crate) fn execute(
     options: &Execution,
     key_env: &str,
 ) -> Result<Value> {
+    let cancellation = history.cancellation().clone();
+    cancellation.check()?;
     let mut child = command(&options.bun, key_env)
         .args(["--no-env-file", "-e", include_str!("../runtime/worker.mjs")])
         .process_group(0)
@@ -40,6 +43,13 @@ pub(crate) fn execute(
         .stdout(Stdio::piped())
         .spawn()?;
     let group = child.id() as i32;
+    let registration = match ProcessGroup::new(&cancellation, group) {
+        Ok(registration) => registration,
+        Err(error) => {
+            child.wait()?;
+            return Err(error);
+        }
+    };
     let timeout = Duration::from_millis(options.timeout_ms);
     let (stop, rx) = mpsc::channel();
     // Keep the group leader unreaped until the deadline watcher has stopped.
@@ -63,11 +73,10 @@ pub(crate) fn execute(
     let _ = stop.send(());
     let expired = watcher.join().unwrap();
     if outcome.is_err() && !expired {
-        unsafe {
-            libc::killpg(group, libc::SIGKILL);
-        }
+        registration.kill();
     }
-    child.wait()?;
+    registration.wait(&mut child)?;
+    cancellation.check()?;
     if expired {
         return Err(format!("execute timeout after {} ms", options.timeout_ms).into());
     }
@@ -79,13 +88,17 @@ fn bounded(history: &History, value: Value, limit: usize) -> Result<Value> {
     if full.len() <= limit {
         return Ok(value);
     }
-    let id: String = history
-        .db
-        .query_row("SELECT hex(randomblob(16))", [], |r| r.get(0))?;
-    let path = format!("artifacts/{id}.json");
-    fs::create_dir_all(history.state.join("artifacts"))?;
-    fs::write(history.state.join(&path), &full)?;
-    history.register(&id, &path, full.len() as u64)?;
+    let cancellation = history.cancellation();
+    let id = cancellation.while_running(|| -> Result<String> {
+        let id: String = history
+            .db
+            .query_row("SELECT hex(randomblob(16))", [], |r| r.get(0))?;
+        let path = format!("artifacts/{id}.json");
+        fs::create_dir_all(history.state.join("artifacts"))?;
+        fs::write(history.state.join(&path), &full)?;
+        history.register(&id, &path, full.len() as u64)?;
+        Ok(id)
+    })?;
     let mut summary = json!({"outputId":id,"preview":"","truncated":true});
     let mut remaining = limit.saturating_sub(summary.to_string().len());
     let mut preview = String::new();
@@ -140,6 +153,7 @@ fn send(input: &mut BufWriter<ChildStdin>, message: &Value) -> Result<()> {
 }
 
 fn dispatch(worker: &Worker, call: &Value) -> Result<Value> {
+    worker.history.cancellation().check()?;
     let method = call["method"].as_str().ok_or("call without method")?;
     let args = call["args"].as_array().ok_or("call without args")?;
     match method {
@@ -151,6 +165,7 @@ fn dispatch(worker: &Worker, call: &Value) -> Result<Value> {
 }
 
 fn history_read(history: &History, args: &[Value]) -> Result<Value> {
+    history.cancellation().check()?;
     let after = args
         .first()
         .and_then(Value::as_i64)
@@ -178,6 +193,7 @@ fn history_read(history: &History, args: &[Value]) -> Result<Value> {
 
 fn shell(worker: &Worker, args: &[Value]) -> Result<Value> {
     let history = worker.history;
+    history.cancellation().check()?;
     let script = args
         .first()
         .and_then(Value::as_str)
@@ -190,7 +206,7 @@ fn shell(worker: &Worker, args: &[Value]) -> Result<Value> {
     fs::create_dir_all(path.parent().ok_or("artifact path without parent")?)?;
     let file = File::create(&path)?;
     let errors = file.try_clone()?;
-    let status = command(&worker.options.shell, worker.key_env)
+    let mut child = command(&worker.options.shell, worker.key_env)
         .process_group(worker.group)
         .arg("-c")
         .arg(script)
@@ -198,9 +214,13 @@ fn shell(worker: &Worker, args: &[Value]) -> Result<Value> {
         .stdin(Stdio::null())
         .stdout(Stdio::from(file))
         .stderr(Stdio::from(errors))
-        .status()?;
+        .spawn()?;
+    let status = child.wait()?;
+    history.cancellation().check()?;
     let size = fs::metadata(&path)?.len();
-    history.register(&id, &relative, size)?;
+    history
+        .cancellation()
+        .while_running(|| history.register(&id, &relative, size))?;
     Ok(json!({"exitCode": status.code().unwrap_or(-1), "outputId": id}))
 }
 

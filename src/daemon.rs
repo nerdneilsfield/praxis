@@ -5,6 +5,7 @@
 use crate::{
     Result,
     agent::{Command, Session},
+    cancel::Cancellation,
     config::{Config, Options},
     history::{self, Event},
     provider::responses::Responses,
@@ -26,6 +27,7 @@ use std::{
         mpsc::{self, Receiver, Sender},
     },
     thread,
+    time::Duration,
 };
 
 /// What a connection is sent, in the order the session produced it.
@@ -47,6 +49,7 @@ pub(crate) enum Frame {
 /// is waiting on the model or on a program.
 pub(crate) struct Turn {
     pub id: String,
+    cancellation: Cancellation,
 }
 
 #[derive(Default)]
@@ -150,6 +153,7 @@ fn handle(stream: UnixStream, registry: Registry, state: PathBuf) -> Result<()> 
     match request["op"].as_str() {
         Some("run") => run(link, request, registry, state),
         Some("attach") => attach(link, request, registry, state),
+        Some("cancel") => cancel(link, request, registry),
         other => link.error(&format!("unknown op {other:?}")),
     }
 }
@@ -188,10 +192,18 @@ fn run(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Re
     let turn = match &command {
         Command::Reload => None,
         _ => match session.next_turn() {
-            Ok(id) => Some(Arc::new(Turn { id })),
+            Ok(id) => Some(Arc::new(Turn {
+                id,
+                cancellation: Cancellation::new(),
+            })),
             Err(error) => return link.error(&error.to_string()),
         },
     };
+    let cancellation = turn
+        .as_ref()
+        .map(|turn| turn.cancellation.clone())
+        .unwrap_or_else(Cancellation::new);
+    session.set_cancellation(cancellation);
     let entry = entry(&registry, &id);
     let (tx, rx) = mpsc::channel();
     let subscription = {
@@ -216,12 +228,38 @@ fn run(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Re
     // before it could read the acceptance.
     thread::spawn(move || {
         let outcome = execute(session, &config, command, tx);
-        close(&entry, outcome);
+        close(&entry, turn.as_ref(), outcome);
     });
     accepted?;
     let outcome = follow(link, rx);
     drop(subscription);
     outcome
+}
+
+/// Cancel only the turn named by both ids. Reading the active turn and
+/// cancelling its private handle happen under the same registry lock, so a
+/// stale id cannot reach a turn that followed it.
+fn cancel(mut link: Link, request: Value, registry: Registry) -> Result<()> {
+    let Some(session_id) = request["session_id"].as_str() else {
+        return link.error("cancel without a session id");
+    };
+    let Some(turn_id) = request["turn_id"].as_str() else {
+        return link.error("cancel without a turn id");
+    };
+    let entry = registry.lock().unwrap().get(session_id).cloned();
+    let active = entry
+        .as_ref()
+        .and_then(|entry| entry.lock().unwrap().active.clone());
+    match active {
+        Some(turn) if turn.id == turn_id && turn.cancellation.cancel() => link.send(&json!({
+            "type": "cancelled",
+            "session_id": session_id,
+            "turn_id": turn_id,
+        })),
+        _ => link.error(&format!(
+            "session {session_id} has no matching active turn {turn_id}"
+        )),
+    }
 }
 
 /// Subscribe first, then read the events above `after` from the database, so
@@ -282,7 +320,10 @@ fn execute(
         }
         Command::Refine { global } => {
             let mut model = Responses::new(session.fixed())?;
-            let mut approver = Terminal { tx: confirm };
+            let mut approver = Terminal {
+                tx: confirm,
+                cancellation: session.cancellation().clone(),
+            };
             session.refine(config, &mut model, global, &mut approver)
         }
     }
@@ -290,8 +331,16 @@ fn execute(
 
 /// End the turn: the control handle goes back to the registry and every
 /// subscriber is told what the turn returned and that nothing is running.
-fn close(entry: &Shared, outcome: Result<String>) {
+fn close(entry: &Shared, turn: Option<&Arc<Turn>>, outcome: Result<String>) {
     let mut guard = entry.lock().unwrap();
+    if turn.is_some_and(|turn| {
+        guard
+            .active
+            .as_ref()
+            .is_none_or(|active| !Arc::ptr_eq(active, turn))
+    }) {
+        return;
+    }
     guard.active = None;
     let result = match &outcome {
         Ok(text) => json!({"type": "result", "text": text}),
@@ -324,6 +373,7 @@ fn follow(mut link: Link, rx: Receiver<Frame>) -> Result<()> {
 /// Asks the terminal that submitted the command. A lost terminal rejects.
 struct Terminal {
     tx: Sender<Frame>,
+    cancellation: Cancellation,
 }
 
 impl Approver for Terminal {
@@ -333,7 +383,16 @@ impl Approver for Terminal {
         if self.tx.send(Frame::Confirm { line, reply }).is_err() {
             return Ok(false);
         }
-        Ok(answer.recv().unwrap_or(false))
+        loop {
+            match answer.recv_timeout(Duration::from_millis(50)) {
+                Ok(accepted) => return Ok(accepted),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(false),
+                Err(mpsc::RecvTimeoutError::Timeout) if self.cancellation.wait(Duration::ZERO) => {
+                    return Ok(false);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
     }
 }
 

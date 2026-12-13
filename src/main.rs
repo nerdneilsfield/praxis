@@ -9,6 +9,7 @@ const USAGE: &str = "Usage: praxis [OPTIONS] config show [--sources]
        praxis [OPTIONS] run <PROMPT>
        praxis [OPTIONS] --session ID run <PROMPT>
        praxis [OPTIONS] attach SESSION_ID [--after N]
+       praxis [OPTIONS] cancel SESSION_ID TURN_ID
        praxis [OPTIONS] daemon start
        praxis [OPTIONS] sessions
 
@@ -119,6 +120,15 @@ fn cli() -> Result<()> {
                 }
                 let config = Config::load(opts)?;
                 return client::attach(&config.state_dir, &id, after);
+            }
+            "cancel" => {
+                let session = args.next().ok_or("expected cancel SESSION_ID TURN_ID")?;
+                let turn = args.next().ok_or("expected cancel SESSION_ID TURN_ID")?;
+                if args.next().is_some() {
+                    return Err("cancel takes a session id and a turn id".into());
+                }
+                let config = Config::load(opts)?;
+                return client::cancel(&config.state_dir, &session, &turn);
             }
             "daemon" => {
                 if args.next().as_deref() != Some("start") || args.next().is_some() {
