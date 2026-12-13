@@ -7,9 +7,12 @@ use crate::{
     context, context_budget,
     context_budget::ContextStats,
     history::{History, Sink, UNKNOWN, output_text, unfinished_executions},
-    provider::ProviderResponse,
+    mcp::Mcp,
+    provider::{ProviderResponse, responses::Responses},
     refine::{self, Approver, Outcome},
-    runtime, undo,
+    runtime,
+    skills::Skills,
+    undo,
 };
 use serde_json::{Value, json};
 use std::{path::Path, time::Instant};
@@ -179,22 +182,42 @@ pub struct Session {
     cancellation: Cancellation,
     project_trusted: bool,
     undo: undo::Workspace,
+    mcp: Mcp,
+    skills: Skills,
 }
 
 impl Session {
+    fn from_history(
+        history: History,
+        fixed: SessionConfig,
+        project_trusted: bool,
+        skills: Skills,
+    ) -> Result<Self> {
+        let cancellation = history.cancellation().clone();
+        let mcp = Mcp::new(
+            fixed.mcp.clone(),
+            &history.workspace,
+            &fixed.execution,
+            &fixed.model.api_key_env,
+        )?;
+        Ok(Self {
+            history,
+            fixed,
+            cancellation,
+            project_trusted,
+            undo: undo::Workspace::default(),
+            mcp,
+            skills,
+        })
+    }
+
     /// Start a session with a snapshot of the entry files as they are now.
     pub fn create(config: &Config) -> Result<Self> {
         let fixed = config.session();
         let body = context::assemble(config)?.to_value();
         let history = History::create(&config.workspace, &config.state_dir, &fixed, &body)?;
-        let cancellation = history.cancellation().clone();
-        Ok(Self {
-            history,
-            fixed,
-            cancellation,
-            project_trusted: config.project_trusted,
-            undo: undo::Workspace::default(),
-        })
+        let skills = Skills::from_config(config);
+        Self::from_history(history, fixed, config.project_trusted, skills)
     }
 
     /// Reopen a session of this workspace with its last snapshot and its
@@ -210,14 +233,8 @@ impl Session {
             .into());
         }
         let fixed: SessionConfig = serde_json::from_str(&history.stored_config()?)?;
-        let cancellation = history.cancellation().clone();
-        Ok(Self {
-            history,
-            fixed,
-            cancellation,
-            project_trusted: config.project_trusted,
-            undo: undo::Workspace::default(),
-        })
+        let skills = Skills::from_config(config);
+        Self::from_history(history, fixed, config.project_trusted, skills)
     }
 
     pub fn list(config: &Config) -> Result<Vec<String>> {
@@ -374,6 +391,7 @@ impl Session {
             self.history.switch_snapshot(&next.to_value())?;
         }
         self.project_trusted = config.project_trusted;
+        self.skills = Skills::from_config(config);
         let id = self.history.snapshot_id()?;
         let mut report = format!(
             "snapshot {id} {}",
@@ -509,13 +527,27 @@ impl Session {
     }
 
     pub fn turn(&mut self, model: &mut impl Provider, prompt: &str) -> Result<String> {
+        self.run_turn(model, prompt, true)
+    }
+
+    fn run_turn(
+        &mut self,
+        model: &mut impl Provider,
+        prompt: &str,
+        allow_delegation: bool,
+    ) -> Result<String> {
         self.prepare_turn();
         self.history.begin_turn()?;
-        let result = self.turn_inner(model, prompt);
+        let result = self.turn_inner(model, prompt, allow_delegation);
         self.finish_turn(result)
     }
 
-    fn turn_inner(&mut self, model: &mut impl Provider, prompt: &str) -> Result<String> {
+    fn turn_inner(
+        &mut self,
+        model: &mut impl Provider,
+        prompt: &str,
+        allow_delegation: bool,
+    ) -> Result<String> {
         self.mark_unknown()?;
         self.cancellation.check()?;
         let mut input = self.restore()?;
@@ -535,7 +567,7 @@ impl Session {
         let before = project
             .as_ref()
             .map(|_| check::fingerprint(&self.history.workspace, &self.history.state));
-        let text = self.converse(model, &mut input, &snapshot)?;
+        let text = self.converse(model, &mut input, &snapshot, allow_delegation)?;
         self.cancellation.check()?;
         let mut report = String::new();
         if let Some(settings) = &project {
@@ -560,7 +592,7 @@ impl Session {
                         self.history.turn_id().to_owned(),
                     ));
                     self.cancellation.check()?;
-                    let repair = self.converse(model, &mut input, &snapshot)?;
+                    let repair = self.converse(model, &mut input, &snapshot, allow_delegation)?;
                     self.cancellation.check()?;
                     report.push('\n');
                     report.push_str(&repair);
@@ -601,7 +633,11 @@ impl Session {
         model: &mut impl Provider,
         input: &mut Vec<PromptItem>,
         snapshot: &context::Snapshot,
+        allow_delegation: bool,
     ) -> Result<String> {
+        let delegation = allow_delegation
+            .then(|| Delegation::new(self))
+            .transpose()?;
         let mut rounds = 0;
         let mut executions = 0;
         let mut last_failure = None;
@@ -680,6 +716,9 @@ impl Session {
                     code,
                     &self.fixed.execution,
                     &self.fixed.model.api_key_env,
+                    &mut self.mcp,
+                    &self.skills,
+                    delegation.as_ref(),
                 );
                 event["duration_ms"] =
                     json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
@@ -997,23 +1036,44 @@ impl Session {
     }
 }
 
-pub fn run_turn(
-    model: &mut impl Provider,
-    workspace: &Path,
-    state: &Path,
-    prompt: &str,
-) -> Result<String> {
-    let fixed = SessionConfig::default();
-    let history = History::create(workspace, state, &fixed, &context::bare().to_value())?;
-    let cancellation = history.cancellation().clone();
-    Session {
-        history,
-        fixed,
-        cancellation,
-        project_trusted: false,
-        undo: undo::Workspace::default(),
+pub(crate) struct Delegation {
+    workspace: std::path::PathBuf,
+    state: std::path::PathBuf,
+    fixed: SessionConfig,
+    snapshot: Value,
+    project_trusted: bool,
+    skills: Skills,
+    cancellation: Cancellation,
+}
+
+impl Delegation {
+    fn new(session: &Session) -> Result<Self> {
+        Ok(Self {
+            workspace: session.history.workspace.clone(),
+            state: session.history.state.clone(),
+            fixed: session.fixed.clone(),
+            snapshot: session.history.snapshot()?.to_value(),
+            project_trusted: session.project_trusted,
+            skills: session.skills.clone(),
+            cancellation: session.cancellation.clone(),
+        })
     }
-    .turn(model, prompt)
+
+    pub(crate) fn run(&self, prompt: &str) -> Result<String> {
+        self.cancellation.check()?;
+        let history = History::create(&self.workspace, &self.state, &self.fixed, &self.snapshot)?;
+        let mut session = Session::from_history(
+            history,
+            self.fixed.clone(),
+            self.project_trusted,
+            self.skills.clone(),
+        )?;
+        let cancellation = self.cancellation.follow();
+        session.set_cancellation(cancellation.clone());
+        let mut model = Responses::new(session.fixed())?;
+        model.set_cancellation(cancellation);
+        session.run_turn(&mut model, prompt, false)
+    }
 }
 
 pub fn run_configured(model: &mut impl Provider, config: &Config, prompt: &str) -> Result<String> {

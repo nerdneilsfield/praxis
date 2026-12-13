@@ -1,8 +1,11 @@
 use crate::{
     Result,
+    agent::Delegation,
     cancel::ProcessGroup,
     config::Execution,
     history::{History, text_of},
+    mcp::Mcp,
+    skills::Skills,
 };
 use serde_json::{Value, json};
 use std::{
@@ -20,6 +23,10 @@ struct Worker<'a> {
     options: &'a Execution,
     key_env: &'a str,
     group: i32,
+    mcp: &'a mut Mcp,
+    skills: &'a Skills,
+    deadline: Instant,
+    delegation: Option<&'a Delegation>,
 }
 
 pub(crate) enum ExecutionResult {
@@ -129,9 +136,13 @@ pub(crate) fn execute(
     code: &str,
     options: &Execution,
     key_env: &str,
+    mcp: &mut Mcp,
+    skills: &Skills,
+    delegation: Option<&Delegation>,
 ) -> Result<ExecutionResult> {
     let cancellation = history.cancellation().clone();
     cancellation.check()?;
+    mcp.set_key_env(key_env);
     let deadline = Instant::now()
         .checked_add(Duration::from_millis(options.timeout_ms))
         .ok_or("execute timeout is too large")?;
@@ -174,13 +185,17 @@ pub(crate) fn execute(
             false
         }
     });
-    let worker = Worker {
+    let mut worker = Worker {
         history,
         options,
         key_env,
         group,
+        mcp,
+        skills,
+        deadline,
+        delegation,
     };
-    let outcome = converse(&worker, code, &mut child);
+    let outcome = converse(&mut worker, code, &mut child);
     let _ = stop.send(());
     let expired = watcher.join().unwrap();
     if outcome.is_err() && !expired {
@@ -244,7 +259,7 @@ fn store(history: &History, full: &str) -> Result<String> {
     Ok(id)
 }
 
-fn converse(worker: &Worker, code: &str, child: &mut Child) -> Result<ExecutionResult> {
+fn converse(worker: &mut Worker, code: &str, child: &mut Child) -> Result<ExecutionResult> {
     let mut input = BufWriter::new(child.stdin.take().ok_or("worker stdin unavailable")?);
     let mut output = BufReader::new(child.stdout.take().ok_or("worker stdout unavailable")?);
     send(&mut input, &json!({"type": "run", "code": code}))?;
@@ -318,7 +333,7 @@ fn send(input: &mut BufWriter<ChildStdin>, message: &Value) -> Result<()> {
     Ok(())
 }
 
-fn dispatch(worker: &Worker, call: &Value) -> Result<Value> {
+fn dispatch(worker: &mut Worker, call: &Value) -> Result<Value> {
     worker.history.cancellation().check()?;
     let Some(method) = call["method"].as_str() else {
         return call_error("call without method");
@@ -330,6 +345,45 @@ fn dispatch(worker: &Worker, call: &Value) -> Result<Value> {
         "shell" => shell(worker, args),
         "output.lines" => output_lines(worker.history, args),
         "history.read" => history_read(worker.history, args),
+        "agent.delegate" => {
+            let Some(prompt) = args.first().and_then(Value::as_str) else {
+                return call_error("agent.delegate requires a prompt");
+            };
+            let Some(delegation) = worker.delegation else {
+                return call_error("nested delegation is not allowed");
+            };
+            call_result(worker, delegation.run(prompt).map(Value::String))
+        }
+        "skills.list" => Ok(worker.skills.list()),
+        "skills.read" => {
+            let Some(name) = args.first().and_then(Value::as_str) else {
+                return call_error("skills.read requires a skill name");
+            };
+            call_result(worker, worker.skills.read(name))
+        }
+        "mcp.servers" => Ok(worker.mcp.servers()),
+        "mcp.tools" => {
+            let Some(server) = args.first().and_then(Value::as_str) else {
+                return call_error("mcp.tools requires a server name");
+            };
+            let cancellation = worker.history.cancellation().clone();
+            let result = worker.mcp.tools(server, &cancellation, worker.deadline);
+            call_result(worker, result)
+        }
+        "mcp.call" => {
+            let Some(server) = args.first().and_then(Value::as_str) else {
+                return call_error("mcp.call requires a server name");
+            };
+            let Some(tool) = args.get(1).and_then(Value::as_str) else {
+                return call_error("mcp.call requires a tool name");
+            };
+            let arguments = args.get(2).unwrap_or(&Value::Null);
+            let cancellation = worker.history.cancellation().clone();
+            let result = worker
+                .mcp
+                .call(server, tool, arguments, &cancellation, worker.deadline);
+            call_result(worker, result)
+        }
         "fs.read" => workspace::read(worker, args),
         "fs.write" => workspace::write(worker, args),
         "fs.patch" => workspace::patch(worker, args),
@@ -346,6 +400,21 @@ fn dispatch(worker: &Worker, call: &Value) -> Result<Value> {
         "process.read" => worker.history.processes().read(worker.history, args),
         "process.stop" => worker.history.processes().stop(worker.history, args),
         other => call_error(format!("unsupported method {other}")),
+    }
+}
+
+fn call_result(worker: &Worker, result: Result<Value>) -> Result<Value> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            worker.history.cancellation().check()?;
+            if error.downcast_ref::<crate::mcp::Timeout>().is_some() {
+                return Err(
+                    format!("execute timeout after {} ms", worker.options.timeout_ms).into(),
+                );
+            }
+            call_error(error.to_string())
+        }
     }
 }
 

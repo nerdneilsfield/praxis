@@ -17,3 +17,6 @@ ratatui-textarea = "0.9.5"
 tui-markdown = "0.3.15"
 eventsource-stream = "0.2.3"
 futures-util = "0.3.34"
+rmcp = { version = "3.13.0", default-features = false, features = ["client", "transport-child-process"] }
+serde-saphyr = { version = "3.0.0", default-features = false, features = ["deserialize"] }
+walkdir = "2.5.1"

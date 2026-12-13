@@ -21,7 +21,7 @@ pub struct Options {
     pub base_url: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Execution {
     pub bun: String,
@@ -46,22 +46,20 @@ impl Default for Execution {
 
 impl Execution {
     pub(crate) fn filter_env(&self, command: &mut Command, key_env: &str) {
-        if !key_env.is_empty() {
-            command.env_remove(key_env);
-        }
-        if self.env_exclude.is_empty() {
-            return;
-        }
         for (name, _) in env::vars_os() {
             let name = name.to_string_lossy();
-            if self
-                .env_exclude
-                .iter()
-                .any(|pattern| env_name_matches(pattern, &name))
-            {
+            if self.excludes_env(&name, key_env) {
                 command.env_remove(name.as_ref());
             }
         }
+    }
+
+    pub(crate) fn excludes_env(&self, name: &str, key_env: &str) -> bool {
+        name == key_env
+            || self
+                .env_exclude
+                .iter()
+                .any(|pattern| env_name_matches(pattern, name))
     }
 }
 
@@ -95,13 +93,15 @@ fn env_name_matches(pattern: &str, name: &str) -> bool {
 
 /// Model, credential variable and execution options fixed when a session is
 /// created. The token itself is read from the environment on every run.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct SessionConfig {
     pub model: SessionModel,
     pub execution: Execution,
+    #[serde(default)]
+    pub mcp: Mcp,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SessionModel {
     pub name: Option<String>,
     pub base_url: Option<String>,
@@ -149,8 +149,23 @@ struct Global {
     models: BTreeMap<String, ModelEntry>,
     #[serde(deserialize_with = "execution_with_defaults")]
     execution: Execution,
+    mcp: Mcp,
     memory: Memory,
     workspaces: BTreeMap<PathBuf, Workspace>,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Mcp {
+    pub servers: BTreeMap<String, McpServer>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpServer {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
 }
 
 fn execution_with_defaults<'de, D>(deserializer: D) -> std::result::Result<Execution, D::Error>
@@ -351,6 +366,7 @@ pub struct Config {
     pub pricing: ModelPrices,
     pub models: BTreeMap<String, ModelSpec>,
     pub execution: Execution,
+    pub mcp: Mcp,
     pub project_root: PathBuf,
     pub project_trusted: bool,
     fields: Vec<(String, String, String)>,
@@ -729,6 +745,18 @@ impl Config {
             );
         }
         let pricing = selected.pricing;
+        for (name, server) in &g.mcp.servers {
+            add(
+                &format!("mcp.servers.{name}.command"),
+                server.command.clone(),
+                &global,
+            );
+            add(
+                &format!("mcp.servers.{name}.args"),
+                serde_json::to_string(&server.args)?,
+                &global,
+            );
+        }
         let execution = g.execution;
         if execution.timeout_ms == 0
             || execution.result_bytes == 0
@@ -892,6 +920,7 @@ impl Config {
             pricing,
             models,
             execution,
+            mcp: g.mcp,
             project_root: trust.root,
             project_trusted: project_enabled,
             fields,
@@ -916,6 +945,7 @@ impl Config {
                 pre_execute: self.execution.pre_execute.clone(),
                 env_exclude: self.execution.env_exclude.clone(),
             },
+            mcp: self.mcp.clone(),
         }
     }
 

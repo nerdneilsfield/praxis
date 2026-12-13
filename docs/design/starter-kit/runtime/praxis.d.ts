@@ -71,5 +71,25 @@ interface Praxis {
       seq: number; kind: string; text: string;
     }[]>;
   };
+  agent: {
+    delegate(prompt: string): Promise<string>;
+  };
+  skills: {
+    list(): Promise<{
+      name: string; description: string; scope: "global" | "project"; path: string;
+    }[]>;
+    read(name: string): Promise<{
+      name: string; scope: "global" | "project"; path: string; text: string;
+    }>;
+  };
+  mcp: {
+    servers(): Promise<string[]>;
+    tools(server: string): Promise<{
+      name: string; description?: string;
+      inputSchema: Record<string, unknown>;
+      [key: string]: unknown;
+    }[]>;
+    call(server: string, tool: string, args?: Record<string, unknown>): Promise<unknown>;
+  };
 }
 declare const praxis: Praxis;

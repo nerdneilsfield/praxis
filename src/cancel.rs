@@ -28,19 +28,32 @@ struct Inner {
 #[derive(Clone)]
 pub(crate) struct Cancellation {
     inner: Arc<Inner>,
+    parent: Option<Arc<Inner>>,
 }
 
 impl Cancellation {
     pub(crate) fn new() -> Self {
         Self {
-            inner: Arc::new(Inner {
-                state: Mutex::new(State {
-                    phase: Phase::Running,
-                    groups: Vec::new(),
-                }),
-                wake: Condvar::new(),
-            }),
+            inner: Self::new_inner(),
+            parent: None,
         }
+    }
+
+    pub(crate) fn follow(&self) -> Self {
+        Self {
+            inner: Self::new_inner(),
+            parent: Some(self.inner.clone()),
+        }
+    }
+
+    fn new_inner() -> Arc<Inner> {
+        Arc::new(Inner {
+            state: Mutex::new(State {
+                phase: Phase::Running,
+                groups: Vec::new(),
+            }),
+            wake: Condvar::new(),
+        })
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -49,6 +62,10 @@ impl Cancellation {
 
     pub(crate) fn is_cancelled(&self) -> bool {
         self.state().phase == Phase::Cancelled
+            || self
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.state.lock().unwrap().phase == Phase::Cancelled)
     }
 
     pub(crate) fn is_completed(&self) -> bool {
@@ -125,7 +142,7 @@ impl Cancellation {
         state.phase == Phase::Cancelled
     }
 
-    fn register(&self, group: i32) -> Result<ProcessGroup> {
+    fn register(&self, group: i32) -> Result<()> {
         let mut state = self.state();
         if state.phase != Phase::Running {
             drop(state);
@@ -133,11 +150,7 @@ impl Cancellation {
             return Err("turn cancelled".into());
         }
         state.groups.push(group);
-        Ok(ProcessGroup {
-            cancellation: self.clone(),
-            group,
-            finished: false,
-        })
+        Ok(())
     }
 
     fn kill(&self, group: i32) {
@@ -147,10 +160,23 @@ impl Cancellation {
         }
     }
 
-    fn finish_group(&self, group: i32) {
+    fn unregister(&self, group: i32) {
         let mut state = self.state();
         state.groups.retain(|registered| *registered != group);
-        kill_group(group);
+    }
+
+    fn contains(&self, group: i32) -> bool {
+        self.state().groups.contains(&group)
+    }
+
+    fn process_cancellation(&self) -> Self {
+        self.parent.as_ref().map_or_else(
+            || self.clone(),
+            |parent| Self {
+                inner: parent.clone(),
+                parent: None,
+            },
+        )
     }
 }
 
@@ -164,13 +190,20 @@ pub(crate) struct ProcessGroup {
 
 impl ProcessGroup {
     pub(crate) fn new(cancellation: &Cancellation, group: i32) -> Result<Self> {
-        cancellation.register(group)
+        let cancellation = cancellation.process_cancellation();
+        cancellation.register(group)?;
+        Ok(Self {
+            cancellation,
+            group,
+            finished: false,
+        })
     }
 
     pub(crate) fn wait(&self, child: &mut Child) -> io::Result<ExitStatus> {
         loop {
             if self.observe_exit(child)?.is_some() {
-                self.cancellation.finish_group(self.group);
+                self.cancellation.unregister(self.group);
+                kill_group(self.group);
                 return child.wait();
             }
             thread::sleep(Duration::from_millis(5));
@@ -212,7 +245,8 @@ impl ProcessGroup {
     /// unreaped until the signal is sent prevents its group id from being
     /// reused by an unrelated process.
     pub(crate) fn stop(mut self, child: &mut Child) -> io::Result<ExitStatus> {
-        self.cancellation.finish_group(self.group);
+        self.cancellation.unregister(self.group);
+        kill_group(self.group);
         let status = child.wait()?;
         self.finished = true;
         Ok(status)
@@ -224,10 +258,9 @@ impl Drop for ProcessGroup {
         if self.finished {
             return;
         }
-        let mut state = self.cancellation.state();
-        if state.groups.contains(&self.group) {
+        if self.cancellation.contains(self.group) {
+            self.cancellation.unregister(self.group);
             kill_group(self.group);
-            state.groups.retain(|group| *group != self.group);
         }
     }
 }

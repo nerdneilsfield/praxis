@@ -1250,6 +1250,115 @@ fn restart_marks_execution_unknown() -> Result<()> {
 }
 
 #[test]
+fn agent_delegate_has_independent_context_and_follows_parent_cancel() -> Result<()> {
+    let root = TempDir::new()?;
+    let home = root.path.join("home");
+    let workspace = root.path.join("work");
+    let state = root.path.join("state");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir_all(&state)?;
+    let trusted = command(&home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("trust")
+        .output()?;
+    assert!(
+        trusted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&trusted.stderr)
+    );
+
+    let mut gateway = Gateway::start()?;
+    let mut daemon = Daemon::start(&home, &workspace, &state)?;
+
+    let first = run_client_prompt(&home, &workspace, &state, &gateway.base_url(), "delegate")?;
+    let (session, first_turn) = session_and_turn(first)?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(request["model"], "reconnect-test");
+    gateway.respond(function_call(
+        "return await praxis.agent.delegate('inspect from a child');",
+    ))?;
+
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(request["model"], "reconnect-test");
+    assert_eq!(request["input"].as_array().map(Vec::len), Some(1));
+    assert_eq!(request["input"][0]["content"], "inspect from a child");
+    gateway.respond(function_call(
+        "let nested;\
+         try { await praxis.agent.delegate('too deep'); nested = 'allowed'; }\
+         catch (error) { nested = String(error); }\
+         return {cwd: process.cwd(), nested};",
+    ))?;
+
+    let request = gateway.request(Duration::from_secs(10))?;
+    let child_output = request["input"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|item| item["type"] == "function_call_output")
+        .and_then(|item| item["output"].as_str())
+        .ok_or("child request has no execution output")?;
+    assert!(
+        child_output.contains(workspace.to_str().unwrap()),
+        "{child_output}"
+    );
+    assert!(
+        child_output.contains("nested delegation is not allowed"),
+        "{child_output}"
+    );
+    gateway.respond(final_answer("child result"))?;
+
+    let request = gateway.request(Duration::from_secs(10))?;
+    let parent_output = request["input"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|item| item["type"] == "function_call_output")
+        .and_then(|item| item["output"].as_str())
+        .ok_or("parent request has no execution output")?;
+    assert!(parent_output.contains("child result"), "{parent_output}");
+    gateway.respond(final_answer("parent result"))?;
+    wait_for_event(&state, &session, &first_turn, "turn_finished")?;
+
+    let second = run_client_prompt_session(
+        &home,
+        &workspace,
+        &state,
+        &gateway.base_url(),
+        Some(&session),
+        "delegate until cancelled",
+    )?;
+    let (_, second_turn) = session_and_turn(second)?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(request["model"], "reconnect-test");
+    gateway.respond(function_call(
+        "return await praxis.agent.delegate('wait in the child');",
+    ))?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(request["input"][0]["content"], "wait in the child");
+
+    let cancelled = cancel_turn(&home, &workspace, &state, &session, &second_turn)?;
+    assert!(
+        cancelled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cancelled.stderr)
+    );
+    wait_for_event(&state, &session, &second_turn, "turn_cancelled")?;
+    let child_session: String = Connection::open(state.join("history.db"))?.query_row(
+        "SELECT id FROM sessions ORDER BY rowid DESC LIMIT 1",
+        [],
+        |row| row.get(0),
+    )?;
+    wait_for_event(&state, &child_session, "t1", "turn_cancelled")?;
+
+    daemon.stop()?;
+    Ok(())
+}
+
+#[test]
 fn a2_cancel_matching_turn_stops_process_groups_and_allows_resume() -> Result<()> {
     let root = TempDir::new()?;
     let home = root.path.join("home");

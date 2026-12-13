@@ -1,7 +1,7 @@
 use praxis::{
     Provider, ProviderResponse, Result, Session,
     config::{Config, Options, ProjectTrust},
-    run_configured, run_turn,
+    run_configured,
 };
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -23,6 +23,24 @@ impl Provider for Fixture {
             .clone();
         Ok(output.into())
     }
+}
+
+fn run_turn(
+    model: &mut impl Provider,
+    workspace: &std::path::Path,
+    state: &std::path::Path,
+    prompt: &str,
+) -> Result<String> {
+    fs::create_dir_all(state)?;
+    let config_path = state.join("config.toml");
+    fs::write(&config_path, "")?;
+    let config = Config::load(Options {
+        workspace: Some(workspace.to_path_buf()),
+        config: Some(config_path),
+        state_dir: Some(state.to_path_buf()),
+        ..Default::default()
+    })?;
+    Session::create(&config)?.turn(model, prompt)
 }
 
 #[test]

@@ -42,6 +42,18 @@ const praxis = {
   history: {
     read: (after, limit) => call("history.read", [after, limit]),
   },
+  agent: {
+    delegate: (prompt) => call("agent.delegate", [prompt]),
+  },
+  skills: {
+    list: () => call("skills.list", []),
+    read: (name) => call("skills.read", [name]),
+  },
+  mcp: {
+    servers: () => call("mcp.servers", []),
+    tools: (server) => call("mcp.tools", [server]),
+    call: (server, tool, args) => call("mcp.call", [server, tool, args ?? {}]),
+  },
 };
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;

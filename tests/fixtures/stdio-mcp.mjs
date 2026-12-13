@@ -1,0 +1,60 @@
+import { appendFileSync } from "node:fs";
+
+if (process.argv[2]) {
+  appendFileSync(process.argv[2], "start\n");
+}
+
+function send(message) {
+  process.stdout.write(`${JSON.stringify(message)}\n`);
+}
+
+for await (const line of console) {
+  if (line.trim() === "") continue;
+  const message = JSON.parse(line);
+  if (message.method === "notifications/cancelled") {
+    if (process.argv[3]) {
+      appendFileSync(process.argv[3], `${message.params.requestId}\n`);
+    }
+    continue;
+  }
+  if (message.id === undefined) continue;
+  let result;
+  if (message.method === "initialize") {
+    result = {
+      protocolVersion: message.params?.protocolVersion ?? "2025-06-18",
+      capabilities: { tools: {} },
+      serverInfo: { name: "praxis-test-mcp", version: "1" },
+    };
+  } else if (message.method === "tools/list") {
+    result = {
+      tools: [{
+        name: "echo",
+        description: "Echo a text value",
+        inputSchema: {
+          type: "object",
+          properties: { text: { type: "string" } },
+          required: ["text"],
+          additionalProperties: false,
+        },
+      }],
+    };
+  } else if (message.method === "tools/call" && message.params?.name === "echo") {
+    const text = String(message.params.arguments?.text ?? "");
+    result = {
+      content: [{ type: "text", text }],
+      structuredContent: message.params.arguments,
+    };
+  } else if (message.method === "tools/call" && message.params?.name === "wait") {
+    continue;
+  } else if (message.method === "ping") {
+    result = {};
+  } else {
+    send({
+      jsonrpc: "2.0",
+      id: message.id,
+      error: { code: -32601, message: `unknown method ${message.method}` },
+    });
+    continue;
+  }
+  send({ jsonrpc: "2.0", id: message.id, result });
+}

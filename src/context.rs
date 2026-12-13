@@ -23,8 +23,13 @@ Use the execute tool for repository work. Its code argument is the body of a sta
 - praxis.process.stop(taskId) kills the task's entire process group, waits for the group leader, and returns its exitCode. Tasks are readable across execute calls in the same turn.
 - praxis.output.lines(id, {contains, limit}) reads saved combined stdout and stderr lines. contains is an optional literal substring filter, and limit is required.
 - praxis.history.read(after, limit) reads earlier events of this session after the given sequence number, up to limit events.
+- praxis.agent.delegate(prompt) runs one independent child session with the same model and workspace, waits for its result, and returns that text. Child sessions have fresh context and cannot delegate again. A parent cancellation also cancels the child.
+- praxis.skills.list() lists available global skills and, when this project is trusted, project skills. praxis.skills.read(name) reads the full SKILL.md for one listed skill.
+- praxis.mcp.servers() lists MCP servers configured by the user. praxis.mcp.tools(server) lists one server's tools lazily. praxis.mcp.call(server, tool, args) calls a tool with a JSON object.
 
 Use direct file, search, and git APIs for ordinary repository work, and use shell for commands they do not cover. Use process tasks for work that must continue while later execute calls inspect it. Use each command's exit code and saved output rather than guessing that it succeeded. Check the truncated fields and narrow the request when output is incomplete. Return JSON-compatible data when the observed value should reach you in the next model round. Console output is for diagnostics and is not the tool result.
+
+Read a skill's SKILL.md when the task matches the skill description. MCP connections are started on first use and reused for the rest of the session. A cancelled MCP call sends JSON-RPC cancellation to the server; later execute calls can reuse the same connection.
 
 An uncaught JavaScript exception is returned as a bounded JSON error for the same execute call_id. Read the error, correct the program, and retry when appropriate. API argument and lookup errors reject the awaited praxis call so the program can catch and correct them. Execution timeout, cancellation, process failures, and malformed worker protocol still terminate the turn. Cancellation, timeout, or the end of a turn kills and reaps every task process group, including background descendants.
 
@@ -88,16 +93,6 @@ pub(crate) fn assemble(config: &Config) -> Result<Snapshot> {
         documents,
         project_trusted: config.project_trusted,
     })
-}
-
-/// Snapshot of a session started without a configuration to read entries from.
-pub(crate) fn bare() -> Snapshot {
-    Snapshot {
-        base: BASE.to_owned(),
-        tools: tools(),
-        documents: Vec::new(),
-        project_trusted: false,
-    }
 }
 
 /// One entry file of a snapshot. The way to it and the file itself are
