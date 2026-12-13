@@ -436,14 +436,17 @@ impl Session {
                 .history
                 .event("turn_cancelled", &json!({"reason": "cancelled"}));
             self.cancellation.close();
-            return match (result, recorded) {
-                (_, Err(error)) => Err(error),
-                (Err(error), Ok(())) => Err(error),
-                (Ok(_), Ok(())) => Err("turn cancelled".into()),
+            let cleaned = self.history.processes().cleanup();
+            return match (result, recorded, cleaned) {
+                (_, _, Err(error)) => Err(error),
+                (Err(error), _, _) => Err(error),
+                (_, Err(error), _) => Err(error),
+                (Ok(_), Ok(()), Ok(())) => Err("turn cancelled".into()),
             };
         }
         if result.is_err() {
             self.cancellation.close();
+            self.history.processes().cleanup()?;
         }
         result
     }

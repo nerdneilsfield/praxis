@@ -248,6 +248,14 @@ fn dispatch(worker: &Worker, call: &Value) -> Result<Value> {
         "search.files" => workspace::search_files(worker, args),
         "git.status" => workspace::git_status(worker),
         "git.diff" => workspace::git_diff(worker, args),
+        "process.start" => {
+            worker
+                .history
+                .processes()
+                .start(worker.history, worker.options, worker.key_env, args)
+        }
+        "process.read" => worker.history.processes().read(worker.history, args),
+        "process.stop" => worker.history.processes().stop(worker.history, args),
         other => call_error(format!("unsupported method {other}")),
     }
 }

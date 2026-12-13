@@ -1,4 +1,6 @@
-use crate::{Result, cancel::Cancellation, config::SessionConfig};
+use crate::{
+    Result, cancel::Cancellation, config::SessionConfig, process::Registry as ProcessRegistry,
+};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::{
@@ -29,6 +31,7 @@ pub(crate) struct History {
     executions: i64,
     sink: Option<Sink>,
     cancellation: Cancellation,
+    processes: ProcessRegistry,
     _lock: File,
 }
 
@@ -189,6 +192,7 @@ impl History {
             executions: 0,
             sink: None,
             cancellation: Cancellation::new(),
+            processes: ProcessRegistry::new(),
             _lock: lock,
         })
     }
@@ -230,6 +234,7 @@ impl History {
             executions,
             sink: None,
             cancellation: Cancellation::new(),
+            processes: ProcessRegistry::new(),
             _lock: lock,
         })
     }
@@ -261,6 +266,10 @@ impl History {
 
     pub(crate) fn set_cancellation(&mut self, cancellation: Cancellation) {
         self.cancellation = cancellation;
+    }
+
+    pub(crate) fn processes(&self) -> &ProcessRegistry {
+        &self.processes
     }
 
     pub fn stored_config(&self) -> Result<String> {
@@ -347,6 +356,7 @@ impl History {
     /// Record the successful end of a turn only if cancellation has not won
     /// the race. The event and completion share one cancellation transition.
     pub fn finish_turn(&mut self, payload: &Value) -> Result<()> {
+        self.processes.cleanup()?;
         let cancellation = self.cancellation.clone();
         cancellation.commit(|| self.event("turn_finished", payload))
     }
@@ -365,6 +375,14 @@ impl History {
         self.db.execute(
             "INSERT INTO artifacts(id,session_id,path,size) VALUES (?1,?2,?3,?4)",
             params![id, self.session, path, size],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_artifact_size(&self, id: &str, size: u64) -> Result<()> {
+        self.db.execute(
+            "UPDATE artifacts SET size=?3 WHERE session_id=?1 AND id=?2",
+            params![self.session, id, size],
         )?;
         Ok(())
     }

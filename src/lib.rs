@@ -6,6 +6,7 @@ pub mod config;
 mod context;
 pub mod daemon;
 mod history;
+mod process;
 mod provider;
 mod refine;
 mod runtime;

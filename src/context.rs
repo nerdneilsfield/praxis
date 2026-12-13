@@ -18,12 +18,15 @@ Use the execute tool for repository work. Its code argument is the body of a sta
 - praxis.fs.patch(path, [{oldText, newText}], {expected}) applies literal, unique, non-overlapping replacements without writing if any edit conflicts.
 - praxis.search.text(query, {path, glob, limit}) searches literal text with rg. praxis.search.files(pattern, {path, limit}) lists matching files by rg glob.
 - praxis.git.status() returns bounded short status output. praxis.git.diff({path}) returns bounded diff output, optionally for one workspace path.
+- praxis.process.start(command) starts a background shell task in the project root and returns a random session-local taskId and an outputId. Its combined output is saved as an artifact.
+- praxis.process.read(taskId, {offset, limit}) reads appended output bytes from offset and reports nextOffset, eof, running and the exitCode when known. Use the returned offset for the next incremental read.
+- praxis.process.stop(taskId) kills the task's entire process group, waits for the group leader, and returns its exitCode. Tasks are readable across execute calls in the same turn.
 - praxis.output.lines(id, {contains, limit}) reads saved combined stdout and stderr lines. contains is an optional literal substring filter, and limit is required.
 - praxis.history.read(after, limit) reads earlier events of this session after the given sequence number, up to limit events.
 
-Use direct file, search, and git APIs for ordinary repository work, and use shell for commands they do not cover. Use the command's exit code and saved output rather than guessing that it succeeded. Check the truncated fields and narrow the request when output is incomplete. Return JSON-compatible data when the observed value should reach you in the next model round. Console output is for diagnostics and is not the tool result.
+Use direct file, search, and git APIs for ordinary repository work, and use shell for commands they do not cover. Use process tasks for work that must continue while later execute calls inspect it. Use each command's exit code and saved output rather than guessing that it succeeded. Check the truncated fields and narrow the request when output is incomplete. Return JSON-compatible data when the observed value should reach you in the next model round. Console output is for diagnostics and is not the tool result.
 
-An uncaught JavaScript exception is returned as a bounded JSON error for the same execute call_id. Read the error, correct the program, and retry when appropriate. API argument and lookup errors reject the awaited praxis call so the program can catch and correct them. Execution timeout, cancellation, process failures, and malformed worker protocol still terminate the turn.
+An uncaught JavaScript exception is returned as a bounded JSON error for the same execute call_id. Read the error, correct the program, and retry when appropriate. API argument and lookup errors reject the awaited praxis call so the program can catch and correct them. Execution timeout, cancellation, process failures, and malformed worker protocol still terminate the turn. Cancellation, timeout, or the end of a turn kills and reaps every task process group, including background descendants.
 
 Typical work includes inspecting git status and relevant source, reading command output, editing files through shell commands, running builds and focused tests, and checking the final diff. Preserve existing repository conventions and user changes.
 

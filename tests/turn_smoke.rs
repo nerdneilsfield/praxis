@@ -286,6 +286,143 @@ return {
 }
 
 #[test]
+fn process_tasks_cross_execute_observe_exit_and_cleanup_groups() -> Result<()> {
+    let root = env::temp_dir().join(format!(
+        "praxis-process-tools-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    let workspace = root.join("work");
+    fs::create_dir_all(&workspace)?;
+    let key = "PRAXIS_PROCESS_TEST_SECRET_8D7C";
+    unsafe { env::set_var(key, "must-not-reach-child") };
+    let config_path = root.join("config.toml");
+    fs::write(
+        &config_path,
+        format!("[model]\napi_key_env='{key}'\n[execution]\ntimeout_ms=3000"),
+    )?;
+    let config = Config::load(Options {
+        workspace: Some(workspace.clone()),
+        config: Some(config_path),
+        state_dir: Some(root.clone()),
+        ..Default::default()
+    })?;
+    let call = |id: &str, code: &str| {
+        json!({"output": [{
+            "type": "function_call",
+            "name": "execute",
+            "call_id": id,
+            "arguments": json!({"code": code}).to_string()
+        }]})
+    };
+    let reply = json!({"output": [{
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "ok"}]
+    }]});
+    let mut model = Fixture {
+        replies: vec![
+            call(
+                "start",
+                &format!(
+                    "const exited = await praxis.process.start(\"if [ -n \\\"${{{key}:-}}\\\" ]; then echo leaked > leaked.txt; fi; exit 7\");\
+                     const long = await praxis.process.start(\"echo $$ > long-parent.pid; sleep 30 & echo $! > long-child.pid; printf 'hello\\\\n'; wait\");\
+                     await praxis.fs.write('exit-task.txt', exited.taskId);\
+                     await praxis.fs.write('long-task.txt', long.taskId);\
+                     return {{exited, long}}"
+                ),
+            ),
+            call(
+                "read-exit-and-first-chunk",
+                "const task = (await praxis.fs.read('exit-task.txt')).text;\
+                 let exited;\
+                 for (let i = 0; i < 100; i++) {\
+                   exited = await praxis.process.read(task, {offset: 0, limit: 100});\
+                   if (exited.exitCode !== null) break;\
+                   await new Promise(resolve => setTimeout(resolve, 10));\
+                 }\
+                 await new Promise(resolve => setTimeout(resolve, 100));\
+                 const long = await praxis.process.read((await praxis.fs.read('long-task.txt')).text, {offset: 0, limit: 3});\
+                 return {exited, long}",
+            ),
+            call(
+                "read-rest-and-stop",
+                "const id = (await praxis.fs.read('long-task.txt')).text;\
+                 const rest = await praxis.process.read(id, {offset: 3, limit: 20});\
+                 const stopped = await praxis.process.stop(id);\
+                 return {rest, stopped}",
+            ),
+            call(
+                "start-cleanup",
+                "return await praxis.process.start(\"echo $$ > cleanup-parent.pid; sleep 30 & echo $! > cleanup-child.pid; wait\")",
+            ),
+            reply,
+        ]
+        .into_iter(),
+        requests: vec![],
+    };
+    assert_eq!(
+        run_configured(&mut model, &config, "exercise persistent process tasks")?,
+        "ok"
+    );
+    let output = |index: usize| -> Result<Value> {
+        let request = &model.requests[index];
+        let value = request["input"]
+            .as_array()
+            .and_then(|items| {
+                items
+                    .iter()
+                    .rev()
+                    .find(|item| item["type"] == "function_call_output")
+            })
+            .and_then(|item| item["output"].as_str())
+            .ok_or("missing execute output")?;
+        Ok(serde_json::from_str(value)?)
+    };
+    let exited = output(2)?;
+    assert_eq!(exited["exited"]["exitCode"], 7);
+    assert_eq!(exited["exited"]["running"], false);
+    assert_eq!(exited["long"]["text"], "hel");
+    assert_eq!(exited["long"]["nextOffset"], 3);
+    let stopped = output(3)?;
+    assert_eq!(stopped["rest"]["text"], "lo\n");
+    assert_eq!(stopped["rest"]["nextOffset"], 6);
+    assert!(stopped["stopped"]["exitCode"].is_number());
+    assert!(!workspace.join("leaked.txt").exists());
+
+    let pid = |name: &str| -> Result<u32> {
+        Ok(fs::read_to_string(workspace.join(name))?.trim().parse()?)
+    };
+    for name in [
+        "long-parent.pid",
+        "long-child.pid",
+        "cleanup-parent.pid",
+        "cleanup-child.pid",
+    ] {
+        let pid = pid(name)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if !std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .output()?
+                .status
+                .success()
+            {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!("process {name} with pid {pid} is still alive").into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    unsafe { env::remove_var(key) };
+    Ok(())
+}
+
+#[test]
 fn configured_execution_limits() -> Result<()> {
     let root = env::temp_dir().join(format!(
         "praxis-limits-{}-{}",
@@ -349,6 +486,27 @@ fn configured_execution_limits() -> Result<()> {
         |r| r.get(0),
     )?;
     assert_eq!(events, 1);
+    let mut model = fixture(
+        "await praxis.process.start('echo $$ > timeout-parent.pid; sleep 30 & echo $! > timeout-child.pid; wait');\
+         await new Promise(() => {})",
+    );
+    let err = run_configured(&mut model, &cfg, "process timeout").unwrap_err();
+    assert!(err.to_string().contains("timeout"), "{err}");
+    for name in ["timeout-parent.pid", "timeout-child.pid"] {
+        let pid: u32 = fs::read_to_string(root.join(name))?.trim().parse()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .output()?
+            .status
+            .success()
+        {
+            if std::time::Instant::now() >= deadline {
+                return Err(format!("timed-out process {pid} is still alive").into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
     Ok(())
 }
 

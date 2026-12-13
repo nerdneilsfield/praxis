@@ -1076,12 +1076,23 @@ fn a2_cancel_matching_turn_stops_process_groups_and_allows_resume() -> Result<()
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["model"], "reconnect-test");
     gateway.respond(function_call(
-        "await praxis.shell('echo $$ > shell.pid; sleep 30 & echo $! > child.pid; wait')",
+        "await praxis.process.start('echo $$ > process-parent.pid; sleep 30 & echo $! > process-child.pid; wait');\
+         await praxis.shell('echo $$ > shell.pid; sleep 30 & echo $! > child.pid; wait')",
     ))?;
     let shell_pid = wait_for_pid(&workspace.join("shell.pid"), Duration::from_secs(10))?;
     let child_pid = wait_for_pid(&workspace.join("child.pid"), Duration::from_secs(10))?;
+    let process_parent = wait_for_pid(
+        &workspace.join("process-parent.pid"),
+        Duration::from_secs(10),
+    )?;
+    let process_child = wait_for_pid(
+        &workspace.join("process-child.pid"),
+        Duration::from_secs(10),
+    )?;
     assert!(process_exists(shell_pid));
     assert!(process_exists(child_pid));
+    assert!(process_exists(process_parent));
+    assert!(process_exists(process_child));
 
     let started = Instant::now();
     let cancelled = cancel_turn(&home, &workspace, &state, &session, &first_turn)?;
@@ -1092,6 +1103,8 @@ fn a2_cancel_matching_turn_stops_process_groups_and_allows_resume() -> Result<()
     );
     wait_for_exit(shell_pid, Duration::from_secs(5))?;
     wait_for_exit(child_pid, Duration::from_secs(5))?;
+    wait_for_exit(process_parent, Duration::from_secs(5))?;
+    wait_for_exit(process_child, Duration::from_secs(5))?;
     wait_for_event(&state, &session, &first_turn, "turn_cancelled")?;
     assert!(
         started.elapsed() < Duration::from_secs(5),

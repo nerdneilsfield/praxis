@@ -1,6 +1,7 @@
 use crate::Result;
 use std::{
     io,
+    mem::MaybeUninit,
     process::{Child, ExitStatus},
     sync::{Arc, Condvar, Mutex, MutexGuard},
     thread,
@@ -73,6 +74,7 @@ impl Cancellation {
         for group in &state.groups {
             kill_group(*group);
         }
+        state.groups.clear();
         self.inner.wake.notify_all();
         true
     }
@@ -104,6 +106,10 @@ impl Cancellation {
     pub(crate) fn close(&self) {
         let mut state = self.state();
         state.phase = Phase::Completed;
+        for group in &state.groups {
+            kill_group(*group);
+        }
+        state.groups.clear();
         self.inner.wake.notify_all();
     }
 
@@ -130,6 +136,7 @@ impl Cancellation {
         Ok(ProcessGroup {
             cancellation: self.clone(),
             group,
+            finished: false,
         })
     }
 
@@ -139,6 +146,12 @@ impl Cancellation {
             kill_group(group);
         }
     }
+
+    fn finish_group(&self, group: i32) {
+        let mut state = self.state();
+        state.groups.retain(|registered| *registered != group);
+        kill_group(group);
+    }
 }
 
 /// A live process group. The child stays unreaped while the group is checked
@@ -146,6 +159,7 @@ impl Cancellation {
 pub(crate) struct ProcessGroup {
     cancellation: Cancellation,
     group: i32,
+    finished: bool,
 }
 
 impl ProcessGroup {
@@ -155,12 +169,10 @@ impl ProcessGroup {
 
     pub(crate) fn wait(&self, child: &mut Child) -> io::Result<ExitStatus> {
         loop {
-            let mut state = self.cancellation.state();
-            if let Some(status) = child.try_wait()? {
-                state.groups.retain(|group| *group != self.group);
-                return Ok(status);
+            if self.observe_exit(child)?.is_some() {
+                self.cancellation.finish_group(self.group);
+                return child.wait();
             }
-            drop(state);
             thread::sleep(Duration::from_millis(5));
         }
     }
@@ -168,10 +180,50 @@ impl ProcessGroup {
     pub(crate) fn kill(&self) {
         self.cancellation.kill(self.group);
     }
+
+    /// Observe a leader that has exited without reaping it. Until `stop` or
+    /// `wait` runs, the unreaped leader keeps its process-group id reserved.
+    pub(crate) fn observe_exit(&self, child: &Child) -> io::Result<Option<i64>> {
+        let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id() as libc::id_t,
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        let info = unsafe { info.assume_init() };
+        let (pid, code, status) = siginfo_fields(&info);
+        if pid == 0 {
+            return Ok(None);
+        }
+        Ok(Some(if code == libc::CLD_EXITED {
+            i64::from(status)
+        } else {
+            128 + i64::from(status)
+        }))
+    }
+
+    /// Kill the whole group before reaping its leader. Keeping the leader
+    /// unreaped until the signal is sent prevents its group id from being
+    /// reused by an unrelated process.
+    pub(crate) fn stop(mut self, child: &mut Child) -> io::Result<ExitStatus> {
+        self.cancellation.finish_group(self.group);
+        let status = child.wait()?;
+        self.finished = true;
+        Ok(status)
+    }
 }
 
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
         let mut state = self.cancellation.state();
         if state.groups.contains(&self.group) {
             kill_group(self.group);
@@ -184,4 +236,14 @@ fn kill_group(group: i32) {
     unsafe {
         libc::killpg(group, libc::SIGKILL);
     }
+}
+
+#[cfg(target_os = "linux")]
+fn siginfo_fields(info: &libc::siginfo_t) -> (libc::pid_t, libc::c_int, libc::c_int) {
+    unsafe { (info.si_pid(), info.si_code, info.si_status()) }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn siginfo_fields(info: &libc::siginfo_t) -> (libc::pid_t, libc::c_int, libc::c_int) {
+    (info.si_pid, info.si_code, info.si_status)
 }

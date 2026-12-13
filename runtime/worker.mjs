@@ -31,6 +31,11 @@ const praxis = {
     status: () => call("git.status", []),
     diff: (options) => call("git.diff", [options ?? null]),
   },
+  process: {
+    start: (command) => call("process.start", [command]),
+    read: (taskId, options) => call("process.read", [taskId, options ?? null]),
+    stop: (taskId) => call("process.stop", [taskId]),
+  },
   output: {
     lines: (id, opts) => call("output.lines", [id, opts]),
   },

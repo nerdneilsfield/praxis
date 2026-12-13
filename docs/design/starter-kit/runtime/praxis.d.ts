@@ -47,6 +47,20 @@ interface Praxis {
       text: string; truncated: boolean;
     }>;
   };
+  process: {
+    start(command: string): Promise<{
+      taskId: string; outputId: string;
+    }>;
+    read(taskId: string, options?: {
+      offset?: number; limit?: number;
+    }): Promise<{
+      text: string; nextOffset: number; eof: boolean;
+      exitCode: number | null; running: boolean;
+    }>;
+    stop(taskId: string): Promise<{
+      taskId: string; outputId: string; exitCode: number;
+    }>;
+  };
   output: {
     lines(id: string, opts: {
       contains?: string; limit: number;
