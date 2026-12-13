@@ -13,10 +13,10 @@
 
 按顺序依赖前一项。每项由同名提交范围承载，根目录执行相关集成测试，最后 cargo test --offline -j2、cargo fmt --check、cargo clippy --offline --all-targets -- -D warnings。未指定测试文件时复用既有套件。每次从首个未完成项恢复。
 
-### M5 · 进行中 · 编程行为和自纠
+### M5 · 已通过 · 编程行为和自纠
 src/context.rs、agent.rs、runtime.rs、tests/turn_smoke.rs。补充面向真实仓库的基础指令和工具契约，明确验证与自主决策。可恢复的 JS 异常以有界 JSON 错误按原 call_id 返回，模型可据此重试。超时、取消、宿主失败和协议残缺仍中止，限制重复调用。验证先出错再修正、改临时仓库并实际运行测试、历史恢复配对和有限退出。真实网关另记。
 
-### M6 · 待办 · Code Mode
+### M6 · 进行中 · Code Mode
 runtime/worker.mjs、运行时和类型声明。提供 fs.read/write/patch、search.text/files、git.status/diff，保留 shell。按字面且唯一上下文编辑，冲突不改文件。process.start/read/stop 使用会话内编号，跨 execute 读取日志和状态，取消或会话所有者退出时回收。验证空格路径、中文、脏文件、冲突、跨调用和无遗留进程。
 
 ### M7 · 待办 · 项目信任与撤销
@@ -39,3 +39,5 @@ provider、config、history、CLI、TUI。列出模型、显式切换、reasonin
 
 ## 进度与证据
 按完成顺序在下方记录实测、审阅结论和偏差。
+
+M5 · 7f98582，离线 15 项，真实模型按用户要求暂缓。Antigravity 已通过。

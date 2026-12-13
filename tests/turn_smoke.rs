@@ -93,6 +93,199 @@ fn turn_smoke() -> Result<()> {
 }
 
 #[test]
+fn code_mode_file_search_and_git_tools_are_scoped_and_conflict_safe() -> Result<()> {
+    let root = env::temp_dir().join(format!(
+        "praxis-code-tools-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    let workspace = root.join("work 空 格");
+    let state = root.join("state");
+    let directory = workspace.join("dir 中文");
+    fs::create_dir_all(&directory)?;
+    let file = directory.join("檔 名.txt");
+    fs::write(&file, "before\nline two\nTWO elsewhere\n")?;
+    let git = |args: &[&str]| -> Result<()> {
+        let output = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .arg("-C")
+            .arg(&workspace)
+            .arg("-c")
+            .arg("user.name=Praxis Test")
+            .arg("-c")
+            .arg("user.email=praxis@example.invalid")
+            .args(args)
+            .output()?;
+        if !output.status.success() {
+            return Err(format!(
+                "git {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stderr)
+            )
+            .into());
+        }
+        Ok(())
+    };
+    git(&["init", "-q"])?;
+    git(&["add", "."])?;
+    git(&["commit", "-qm", "initial"])?;
+    let fifo = directory.join("pipe 名");
+    let fifo_path =
+        std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(fifo.as_os_str()))?;
+    if unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) } != 0 {
+        return Err(format!("cannot create FIFO {}", fifo.display()).into());
+    }
+    let outside = root.join("outside 名.txt");
+    fs::write(&outside, "outside\n")?;
+    let linked = directory.join("linked 名.txt");
+    fs::hard_link(&outside, &linked)?;
+
+    let code = r#"
+const file = "dir 中文/檔 名.txt";
+const full = await praxis.fs.read(file);
+const limited = await praxis.fs.read(file, {limit: 1});
+let writeConflict = "";
+try {
+  await praxis.fs.write(file, "bad", {});
+} catch (error) {
+  writeConflict = error.message;
+}
+let patchConflict = "";
+try {
+  await praxis.fs.patch(file, [{oldText: "two", newText: "changed"}], {expected: "wrong"});
+} catch (error) {
+  patchConflict = error.message;
+}
+let escape = "";
+try {
+  await praxis.fs.write("../escape.txt", "bad");
+} catch (error) {
+  escape = error.message;
+}
+let fifoWrite = "";
+try {
+  await praxis.fs.write("dir 中文/pipe 名", "bad");
+} catch (error) {
+  fifoWrite = error.message;
+}
+let fifoPatch = "";
+try {
+  await praxis.fs.patch("dir 中文/pipe 名", [{oldText: "x", newText: "y"}]);
+} catch (error) {
+  fifoPatch = error.message;
+}
+let hardWrite = "";
+try {
+  await praxis.fs.write("dir 中文/linked 名.txt", "bad", {expected: "outside\n"});
+} catch (error) {
+  hardWrite = error.message;
+}
+let hardPatch = "";
+try {
+  await praxis.fs.patch("dir 中文/linked 名.txt", [{oldText: "outside", newText: "bad"}]);
+} catch (error) {
+  hardPatch = error.message;
+}
+await praxis.fs.patch(file, [{oldText: "two", newText: "TWO"}], {expected: full.text});
+const created = await praxis.fs.write("dir 中文/新 檔.txt", "雪\n");
+const text = await praxis.search.text("TWO", {path: "dir 中文", limit: 1});
+const files = await praxis.search.files("*.txt", {path: "dir 中文", limit: 1});
+const status = await praxis.git.status();
+const diff = await praxis.git.diff({path: file});
+return {
+  full, limited, writeConflict, patchConflict, escape,
+  fifoWrite, fifoPatch, hardWrite, hardPatch,
+  created, text, files, status, diff
+};
+"#;
+    let mut model = Fixture {
+        replies: vec![
+            json!({"output": [{
+                "type": "function_call",
+                "name": "execute",
+                "call_id": "tools",
+                "arguments": json!({"code": code}).to_string()
+            }]}),
+            json!({"output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "ok"}]
+            }]}),
+        ]
+        .into_iter(),
+        requests: vec![],
+    };
+    assert_eq!(
+        run_turn(&mut model, &workspace, &state, "exercise tools")?,
+        "ok"
+    );
+    let output: Value =
+        serde_json::from_str(model.requests[1]["input"][2]["output"].as_str().unwrap())?;
+    assert_eq!(output["full"]["text"], "before\nline two\nTWO elsewhere\n");
+    assert_eq!(output["limited"]["text"], "before\n");
+    assert_eq!(output["limited"]["truncated"], true);
+    assert!(
+        output["writeConflict"]
+            .as_str()
+            .unwrap()
+            .contains("requires expected")
+    );
+    assert!(
+        output["patchConflict"]
+            .as_str()
+            .unwrap()
+            .contains("conflict")
+    );
+    assert!(
+        output["escape"]
+            .as_str()
+            .unwrap()
+            .contains("outside the workspace")
+    );
+    for field in ["fifoWrite", "fifoPatch"] {
+        assert!(
+            output[field]
+                .as_str()
+                .unwrap()
+                .contains("requires a regular file"),
+            "{field}: {}",
+            output[field]
+        );
+    }
+    for field in ["hardWrite", "hardPatch"] {
+        assert!(
+            output[field]
+                .as_str()
+                .unwrap()
+                .contains("refuses hard-linked file"),
+            "{field}: {}",
+            output[field]
+        );
+    }
+    assert!(!root.join("escape.txt").exists());
+    assert_eq!(fs::read_to_string(&outside)?, "outside\n");
+    assert_eq!(
+        fs::read_to_string(&file)?,
+        "before\nline TWO\nTWO elsewhere\n"
+    );
+    assert_eq!(fs::read_to_string(directory.join("新 檔.txt"))?, "雪\n");
+    assert_eq!(output["created"]["created"], true);
+    assert_eq!(output["text"]["matches"][0]["path"], "dir 中文/檔 名.txt");
+    assert_eq!(output["text"]["truncated"], true);
+    assert_eq!(output["files"]["truncated"], true);
+    let status = output["status"]["text"].as_str().unwrap();
+    assert!(status.contains("dir 中文/檔 名.txt"), "{status}");
+    assert!(status.contains("dir 中文/新 檔.txt"), "{status}");
+    let diff = output["diff"]["text"].as_str().unwrap();
+    assert!(diff.contains("-line two"), "{diff}");
+    assert!(diff.contains("+line TWO"), "{diff}");
+    Ok(())
+}
+
+#[test]
 fn configured_execution_limits() -> Result<()> {
     let root = env::temp_dir().join(format!(
         "praxis-limits-{}-{}",

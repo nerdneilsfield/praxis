@@ -2,6 +2,51 @@ interface Praxis {
   shell(command: string): Promise<{
     exitCode: number; outputId: string;
   }>;
+  fs: {
+    read(path: string, options?: {
+      offset?: number; limit?: number;
+    }): Promise<{
+      path: string; text: string; offset: number; nextOffset: number;
+      eof: boolean; truncated: boolean;
+    }>;
+    write(path: string, content: string, options?: {
+      expected?: string;
+    }): Promise<{
+      path: string; created: boolean; bytes: number;
+    }>;
+    patch(path: string, edits: {
+      oldText: string; newText: string;
+    }[], options?: {
+      expected?: string;
+    }): Promise<{
+      path: string; edits: number; bytes: number;
+    }>;
+  };
+  search: {
+    text(query: string, options?: {
+      path?: string; glob?: string; limit?: number;
+    }): Promise<{
+      matches: {
+        path: string; line: number; column: number; text: string;
+      }[];
+      truncated: boolean;
+    }>;
+    files(pattern: string, options?: {
+      path?: string; limit?: number;
+    }): Promise<{
+      files: string[]; truncated: boolean;
+    }>;
+  };
+  git: {
+    status(): Promise<{
+      text: string; truncated: boolean;
+    }>;
+    diff(options?: {
+      path?: string;
+    }): Promise<{
+      text: string; truncated: boolean;
+    }>;
+  };
   output: {
     lines(id: string, opts: {
       contains?: string; limit: number;

@@ -12,6 +12,8 @@ use std::{
 };
 use std::{os::unix::process::CommandExt, sync::mpsc, thread, time::Duration};
 
+mod workspace;
+
 struct Worker<'a> {
     history: &'a History,
     options: &'a Execution,
@@ -239,6 +241,13 @@ fn dispatch(worker: &Worker, call: &Value) -> Result<Value> {
         "shell" => shell(worker, args),
         "output.lines" => output_lines(worker.history, args),
         "history.read" => history_read(worker.history, args),
+        "fs.read" => workspace::read(worker, args),
+        "fs.write" => workspace::write(worker, args),
+        "fs.patch" => workspace::patch(worker, args),
+        "search.text" => workspace::search_text(worker, args),
+        "search.files" => workspace::search_files(worker, args),
+        "git.status" => workspace::git_status(worker),
+        "git.diff" => workspace::git_diff(worker, args),
         other => call_error(format!("unsupported method {other}")),
     }
 }

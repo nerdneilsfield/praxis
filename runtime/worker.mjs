@@ -18,6 +18,19 @@ function call(method, args) {
 
 const praxis = {
   shell: (command) => call("shell", [command]),
+  fs: {
+    read: (path, options) => call("fs.read", [path, options ?? null]),
+    write: (path, content, options) => call("fs.write", [path, content, options ?? null]),
+    patch: (path, edits, options) => call("fs.patch", [path, edits, options ?? null]),
+  },
+  search: {
+    text: (query, options) => call("search.text", [query, options ?? null]),
+    files: (pattern, options) => call("search.files", [pattern, options ?? null]),
+  },
+  git: {
+    status: () => call("git.status", []),
+    diff: (options) => call("git.diff", [options ?? null]),
+  },
   output: {
     lines: (id, opts) => call("output.lines", [id, opts]),
   },

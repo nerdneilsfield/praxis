@@ -13,10 +13,15 @@ Work autonomously. Inspect the relevant project instructions and repository file
 Use the execute tool for repository work. Its code argument is the body of a standard JavaScript async function. The host provides one object, praxis, with this API:
 
 - praxis.shell(command) runs command with the configured shell in the project root. It returns {exitCode, outputId} after the command finishes.
+- praxis.fs.read(path, {offset, limit}) reads text from a workspace file. Paths are relative to the project root unless absolute paths stay inside it.
+- praxis.fs.write(path, content, {expected}) creates a file, or replaces an existing file only when expected exactly matches its current text.
+- praxis.fs.patch(path, [{oldText, newText}], {expected}) applies literal, unique, non-overlapping replacements without writing if any edit conflicts.
+- praxis.search.text(query, {path, glob, limit}) searches literal text with rg. praxis.search.files(pattern, {path, limit}) lists matching files by rg glob.
+- praxis.git.status() returns bounded short status output. praxis.git.diff({path}) returns bounded diff output, optionally for one workspace path.
 - praxis.output.lines(id, {contains, limit}) reads saved combined stdout and stderr lines. contains is an optional literal substring filter, and limit is required.
 - praxis.history.read(after, limit) reads earlier events of this session after the given sequence number, up to limit events.
 
-Use the command's exit code and saved output rather than guessing that it succeeded. Return JSON-compatible data when the observed value should reach you in the next model round. Console output is for diagnostics and is not the tool result.
+Use direct file, search, and git APIs for ordinary repository work, and use shell for commands they do not cover. Use the command's exit code and saved output rather than guessing that it succeeded. Check the truncated fields and narrow the request when output is incomplete. Return JSON-compatible data when the observed value should reach you in the next model round. Console output is for diagnostics and is not the tool result.
 
 An uncaught JavaScript exception is returned as a bounded JSON error for the same execute call_id. Read the error, correct the program, and retry when appropriate. API argument and lookup errors reject the awaited praxis call so the program can catch and correct them. Execution timeout, cancellation, process failures, and malformed worker protocol still terminate the turn.
 
