@@ -15,7 +15,7 @@ pub(crate) struct History {
 }
 
 impl History {
-    pub fn start(workspace: &Path, state: &Path) -> Result<Self> {
+    pub fn start(workspace: &Path, state: &Path, config: &Value) -> Result<Self> {
         fs::create_dir_all(state)?;
         let state = state.canonicalize()?;
         let workspace = workspace.canonicalize()?;
@@ -32,8 +32,12 @@ impl History {
             [&session],
         )?;
         tx.execute(
-            "INSERT INTO sessions(id,workspace,config,snapshot_id) VALUES (?1,?2,'{}',?1)",
-            params![session, workspace.to_str().ok_or("non UTF-8 workspace")?],
+            "INSERT INTO sessions(id,workspace,config,snapshot_id) VALUES (?1,?2,?3,?1)",
+            params![
+                session,
+                workspace.to_str().ok_or("non UTF-8 workspace")?,
+                config.to_string()
+            ],
         )?;
         tx.commit()?;
         Ok(Self {

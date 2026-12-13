@@ -1,28 +1,104 @@
-use crate::Result;
+use crate::{Result, config::Execution, history::History};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
     io::{BufRead, BufReader, BufWriter, Write},
     process::{Child, ChildStdin, Command, Stdio},
 };
+use std::{os::unix::process::CommandExt, sync::mpsc, thread, time::Duration};
 
-pub(crate) fn execute(history: &crate::history::History, code: &str) -> Result<Value> {
-    let mut child = Command::new("bun")
-        .args(["-e", include_str!("../runtime/worker.mjs")])
+struct Worker<'a> {
+    history: &'a History,
+    options: &'a Execution,
+    key_env: &'a str,
+    group: i32,
+}
+
+fn command(program: &str, key_env: &str) -> Command {
+    let mut cmd = Command::new(program);
+    if !key_env.is_empty() {
+        cmd.env_remove(key_env);
+    }
+    cmd
+}
+
+pub(crate) fn execute(
+    history: &History,
+    code: &str,
+    options: &Execution,
+    key_env: &str,
+) -> Result<Value> {
+    let mut child = command(&options.bun, key_env)
+        .args(["--no-env-file", "-e", include_str!("../runtime/worker.mjs")])
+        .process_group(0)
         .current_dir(&history.workspace)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
         .spawn()?;
-    let outcome = converse(history, code, &mut child);
-    if outcome.is_err() {
-        let _ = child.kill();
+    let group = child.id() as i32;
+    let timeout = Duration::from_millis(options.timeout_ms);
+    let (stop, rx) = mpsc::channel();
+    // Keep the group leader unreaped until the deadline watcher has stopped.
+    let watcher = thread::spawn(move || {
+        if rx.recv_timeout(timeout) == Err(mpsc::RecvTimeoutError::Timeout) {
+            unsafe {
+                libc::killpg(group, libc::SIGKILL);
+            }
+            true
+        } else {
+            false
+        }
+    });
+    let worker = Worker {
+        history,
+        options,
+        key_env,
+        group,
+    };
+    let outcome = converse(&worker, code, &mut child);
+    let _ = stop.send(());
+    let expired = watcher.join().unwrap();
+    if outcome.is_err() && !expired {
+        unsafe {
+            libc::killpg(group, libc::SIGKILL);
+        }
     }
-    let _ = child.wait();
-    outcome
+    child.wait()?;
+    if expired {
+        return Err(format!("execute timeout after {} ms", options.timeout_ms).into());
+    }
+    bounded(history, outcome?, options.result_bytes)
 }
 
-fn converse(history: &crate::history::History, code: &str, child: &mut Child) -> Result<Value> {
+fn bounded(history: &History, value: Value, limit: usize) -> Result<Value> {
+    let full = value.to_string();
+    if full.len() <= limit {
+        return Ok(value);
+    }
+    let id: String = history
+        .db
+        .query_row("SELECT hex(randomblob(16))", [], |r| r.get(0))?;
+    let path = format!("artifacts/{id}.json");
+    fs::create_dir_all(history.state.join("artifacts"))?;
+    fs::write(history.state.join(&path), &full)?;
+    history.register(&id, &path, full.len() as u64)?;
+    let mut summary = json!({"outputId":id,"preview":"","truncated":true});
+    let mut remaining = limit.saturating_sub(summary.to_string().len());
+    let mut preview = String::new();
+    for ch in full.chars() {
+        // The serialized JSON has already escaped control characters.
+        let cost = ch.len_utf8() + usize::from(matches!(ch, '"' | '\\'));
+        if cost > remaining {
+            break;
+        }
+        remaining -= cost;
+        preview.push(ch);
+    }
+    summary["preview"] = Value::String(preview);
+    Ok(summary)
+}
+
+fn converse(worker: &Worker, code: &str, child: &mut Child) -> Result<Value> {
     let mut input = BufWriter::new(child.stdin.take().ok_or("worker stdin unavailable")?);
     let mut output = BufReader::new(child.stdout.take().ok_or("worker stdout unavailable")?);
     send(&mut input, &json!({"type": "run", "code": code}))?;
@@ -36,7 +112,7 @@ fn converse(history: &crate::history::History, code: &str, child: &mut Child) ->
         match message["type"].as_str() {
             Some("call") => {
                 let id = message["id"].clone();
-                let reply = match dispatch(history, &message) {
+                let reply = match dispatch(worker, &message) {
                     Ok(value) => json!({"type": "result", "id": id, "value": value}),
                     Err(error) => json!({"type": "result", "id": id, "error": error.to_string()}),
                 };
@@ -59,18 +135,19 @@ fn send(input: &mut BufWriter<ChildStdin>, message: &Value) -> Result<()> {
     Ok(())
 }
 
-fn dispatch(history: &crate::history::History, call: &Value) -> Result<Value> {
+fn dispatch(worker: &Worker, call: &Value) -> Result<Value> {
     let method = call["method"].as_str().ok_or("call without method")?;
     let args = call["args"].as_array().ok_or("call without args")?;
     match method {
-        "shell" => shell(history, args),
-        "output.lines" => output_lines(history, args),
+        "shell" => shell(worker, args),
+        "output.lines" => output_lines(worker.history, args),
         other => Err(format!("unsupported method {other}").into()),
     }
 }
 
-fn shell(history: &crate::history::History, args: &[Value]) -> Result<Value> {
-    let command = args
+fn shell(worker: &Worker, args: &[Value]) -> Result<Value> {
+    let history = worker.history;
+    let script = args
         .first()
         .and_then(Value::as_str)
         .ok_or("shell requires a command string")?;
@@ -82,9 +159,10 @@ fn shell(history: &crate::history::History, args: &[Value]) -> Result<Value> {
     fs::create_dir_all(path.parent().ok_or("artifact path without parent")?)?;
     let file = File::create(&path)?;
     let errors = file.try_clone()?;
-    let status = Command::new("/bin/bash")
+    let status = command(&worker.options.shell, worker.key_env)
+        .process_group(worker.group)
         .arg("-c")
-        .arg(command)
+        .arg(script)
         .current_dir(&history.workspace)
         .stdin(Stdio::null())
         .stdout(Stdio::from(file))
@@ -95,7 +173,7 @@ fn shell(history: &crate::history::History, args: &[Value]) -> Result<Value> {
     Ok(json!({"exitCode": status.code().unwrap_or(-1), "outputId": id}))
 }
 
-fn output_lines(history: &crate::history::History, args: &[Value]) -> Result<Value> {
+fn output_lines(history: &History, args: &[Value]) -> Result<Value> {
     let id = args
         .first()
         .and_then(Value::as_str)

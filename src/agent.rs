@@ -1,4 +1,9 @@
-use crate::{Provider, Result, history::History, runtime};
+use crate::{
+    Provider, Result,
+    config::{Config, Execution},
+    history::History,
+    runtime,
+};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -8,7 +13,35 @@ pub fn run_turn(
     state: &Path,
     prompt: &str,
 ) -> Result<String> {
-    let mut history = History::start(workspace, state)?;
+    let history = History::start(workspace, state, &json!({}))?;
+    run(
+        model,
+        history,
+        prompt,
+        &Execution::default(),
+        "PRAXIS_API_KEY",
+    )
+}
+
+pub fn run_configured(model: &mut impl Provider, config: &Config, prompt: &str) -> Result<String> {
+    let snapshot = json!({"model":{"name":config.model,"base_url":config.base_url,"api_key_env":config.api_key_env},"execution":config.execution});
+    let history = History::start(&config.workspace, &config.state_dir, &snapshot)?;
+    run(
+        model,
+        history,
+        prompt,
+        &config.execution,
+        &config.api_key_env,
+    )
+}
+
+fn run(
+    model: &mut impl Provider,
+    mut history: History,
+    prompt: &str,
+    execution_options: &Execution,
+    key_env: &str,
+) -> Result<String> {
     let user = json!({"role":"user","content":prompt});
     history.event("user_message", &user)?;
     let mut input = vec![user];
@@ -36,7 +69,7 @@ pub fn run_turn(
             execution += 1;
             let mut event = json!({"execution_id":format!("e{execution}"),"call_id":call_id});
             history.event("execution_started", &event)?;
-            let result = runtime::execute(&history, code);
+            let result = runtime::execute(&history, code, execution_options, key_env);
             match &result {
                 Ok(value) => event["output"] = Value::String(value.to_string()),
                 Err(error) => event["error"] = Value::String(error.to_string()),

@@ -1,4 +1,8 @@
-use praxis::{Provider, Result, run_turn};
+use praxis::{
+    Provider, Result,
+    config::{Config, Options},
+    run_configured, run_turn,
+};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{env, fs};
@@ -82,5 +86,66 @@ fn turn_smoke() -> Result<()> {
     let path: String = db.query_row("SELECT path FROM artifacts WHERE size=6", [], |r| r.get(0))?;
     assert!(std::path::Path::new(&path).is_relative());
     assert_eq!(fs::read_to_string(state.join(path))?, "praxis");
+    Ok(())
+}
+
+#[test]
+fn configured_execution_limits() -> Result<()> {
+    let root = env::temp_dir().join(format!(
+        "praxis-limits-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    fs::create_dir_all(&root)?;
+    let path = root.join("config.toml");
+    fs::write(&path, "[execution]\nresult_bytes=100\ntimeout_ms=1000")?;
+    let cfg = Config::load(Options {
+        workspace: Some(root.clone()),
+        config: Some(path),
+        state_dir: Some(root.clone()),
+        ..Default::default()
+    })?;
+    let fixture = |code: &str| {
+        Fixture{
+        replies:vec![
+            json!({"output":[{"type":"function_call","name":"execute","call_id":"x","arguments":json!({"code":code}).to_string()}]}),
+            json!({"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]})
+        ].into_iter(),requests:vec![]
+    }
+    };
+    let mut model = fixture("return '雪'.repeat(200)");
+    run_configured(&mut model, &cfg, "large")?;
+    let output = model.requests[1]["input"][2]["output"].as_str().unwrap();
+    let summary: Value = serde_json::from_str(output)?;
+    assert!(output.len() <= 100 && summary["truncated"] == true);
+    let db = Connection::open(root.join("history.db"))?;
+    let path: String = db.query_row(
+        "SELECT path FROM artifacts WHERE id=?1",
+        [summary["outputId"].as_str().unwrap()],
+        |r| r.get(0),
+    )?;
+    assert_eq!(
+        fs::read_to_string(root.join(path))?,
+        json!("雪".repeat(200)).to_string()
+    );
+    let mut model = fixture("await praxis.shell('echo $$ > pid; exec sleep 15')");
+    let err = run_configured(&mut model, &cfg, "timeout").unwrap_err();
+    assert!(err.to_string().contains("timeout"), "{err}");
+    let pid = fs::read_to_string(root.join("pid"))?;
+    assert!(
+        !std::process::Command::new("kill")
+            .args(["-0", pid.trim()])
+            .output()?
+            .status
+            .success()
+    );
+    let events: i64 = db.query_row(
+        "SELECT count(*) FROM events WHERE kind='execution_finished' AND payload LIKE '%timeout%'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(events, 1);
     Ok(())
 }
