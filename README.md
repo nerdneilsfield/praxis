@@ -6,7 +6,7 @@ Praxis 不是沙箱。模型代码和项目检查以当前用户权限运行，�
 
 ## 安装
 
-需要稳定版 Rust、Bun、Git 和 Bash。从源码安装：
+需要稳定版 Rust、Bun、Git、ripgrep 和 Bash。从源码安装：
 
 ```bash
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.bun/bin:$PATH"
@@ -15,14 +15,15 @@ cargo install --path . --locked --root "$HOME/.local"
 praxis --help
 ```
 
-也可以先构建并安装发布归档：
+也可以安装对应平台的归档。以下以 Apple Silicon 为例，Linux ARM64 请将文件名换成 `praxis-0.1.0-linux-aarch64.tar.gz`。
 
 ```bash
-archive="$(ls -t praxis-*.tar.gz | head -n1)"
+archive=praxis-0.1.0-macos-aarch64.tar.gz
 bundle="$(mktemp -d)"
 tar -xzf "$archive" --strip-components=1 -C "$bundle"
 mkdir -p "$HOME/.local/bin"
 install -m 755 "$bundle/praxis" "$HOME/.local/bin/praxis"
+"$HOME/.local/bin/praxis" --help
 ```
 
 归档按构建平台生成，例如 `linux-x86_64`、`linux-aarch64` 或 `macos-aarch64`。Linux 二进制依赖构建机的 glibc 和 SQLite 动态库。运行时还需要 `ripgrep`、`bun` 在 `PATH` 中，或通过配置的 `execution.bun` 指定 Bun 的绝对路径。
