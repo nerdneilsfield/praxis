@@ -170,7 +170,7 @@ fn open_regular(path: &Path, raw: &str, method: &str, write: bool) -> Result<Opt
 }
 
 pub(super) fn read(worker: &Worker, args: &[Value]) -> Result<Value> {
-    worker.history.cancellation().check()?;
+    worker.cancellation.check()?;
     let raw = required_string(args, 0, "fs.read")?;
     let options: ReadOptions = options(args, 1, "fs.read")?;
     let limit = limit(options.limit, DEFAULT_READ_LINES, MAX_READ_LINES, "fs.read")?;
@@ -229,7 +229,7 @@ pub(super) fn read(worker: &Worker, args: &[Value]) -> Result<Value> {
             .map_err(|error| io_error("cannot read", &path, error))?
             .is_empty();
     }
-    worker.history.cancellation().check()?;
+    worker.cancellation.check()?;
     Ok(json!({
         "path": shown_path(worker.history, &path)?,
         "text": text,
@@ -241,65 +241,66 @@ pub(super) fn read(worker: &Worker, args: &[Value]) -> Result<Value> {
 }
 
 pub(super) fn write(worker: &Worker, args: &[Value]) -> Result<Value> {
-    worker.history.cancellation().check()?;
+    worker.cancellation.check()?;
     let raw = required_string(args, 0, "fs.write")?;
     let content = required_string(args, 1, "fs.write")?;
     let options: WriteOptions = options(args, 2, "fs.write")?;
     let path = scoped_path(worker.history, raw)?;
-    let current = open_regular(&path, raw, "fs.write", true)?;
-    let created = current.is_none();
-    let mut file = match current {
-        Some(file) => file,
-        None => OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|error| io_error("cannot create", &path, error))?,
-    };
-    if !created {
-        let mut current = String::new();
-        file.read_to_string(&mut current)
-            .map_err(|error| io_error("cannot read", &path, error))?;
-        match &options.expected {
-            Some(expected) if expected != &current => {
-                return call_error(format!(
-                    "fs.write conflict: {raw} changed since it was read"
-                ));
+    worker.cancellation.while_running(|| {
+        let current = open_regular(&path, raw, "fs.write", true)?;
+        let created = current.is_none();
+        let mut file = match current {
+            Some(file) => file,
+            None => OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .map_err(|error| io_error("cannot create", &path, error))?,
+        };
+        if !created {
+            let mut current = String::new();
+            file.read_to_string(&mut current)
+                .map_err(|error| io_error("cannot read", &path, error))?;
+            match &options.expected {
+                Some(expected) if expected != &current => {
+                    return call_error(format!(
+                        "fs.write conflict: {raw} changed since it was read"
+                    ));
+                }
+                None => {
+                    return call_error(format!(
+                        "fs.write requires expected content to replace existing {raw}"
+                    ));
+                }
+                Some(_) => {}
             }
-            None => {
-                return call_error(format!(
-                    "fs.write requires expected content to replace existing {raw}"
-                ));
+            file.seek(SeekFrom::Start(0))
+                .map_err(|error| io_error("cannot seek", &path, error))?;
+            let metadata = file
+                .metadata()
+                .map_err(|error| io_error("cannot inspect", &path, error))?;
+            if !metadata.file_type().is_file() || metadata.nlink() > 1 {
+                return call_error(format!("fs.write refuses changed file type: {raw}"));
             }
-            Some(_) => {}
+            file.set_len(0)
+                .map_err(|error| io_error("cannot truncate", &path, error))?;
+        } else if options.expected.is_some() {
+            return call_error(format!(
+                "fs.write expected content was given but {raw} does not exist"
+            ));
         }
-        file.seek(SeekFrom::Start(0))
-            .map_err(|error| io_error("cannot seek", &path, error))?;
-        let metadata = file
-            .metadata()
-            .map_err(|error| io_error("cannot inspect", &path, error))?;
-        if !metadata.file_type().is_file() || metadata.nlink() > 1 {
-            return call_error(format!("fs.write refuses changed file type: {raw}"));
-        }
-        file.set_len(0)
-            .map_err(|error| io_error("cannot truncate", &path, error))?;
-    } else if options.expected.is_some() {
-        return call_error(format!(
-            "fs.write expected content was given but {raw} does not exist"
-        ));
-    }
-    file.write_all(content.as_bytes())
-        .map_err(|error| io_error("cannot write", &path, error))?;
-    worker.history.cancellation().check()?;
-    Ok(json!({
-        "path": shown_path(worker.history, &path)?,
-        "created": created,
-        "bytes": content.len()
-    }))
+        file.write_all(content.as_bytes())
+            .map_err(|error| io_error("cannot write", &path, error))?;
+        Ok(json!({
+            "path": shown_path(worker.history, &path)?,
+            "created": created,
+            "bytes": content.len()
+        }))
+    })
 }
 
 pub(super) fn patch(worker: &Worker, args: &[Value]) -> Result<Value> {
-    worker.history.cancellation().check()?;
+    worker.cancellation.check()?;
     let raw = required_string(args, 0, "fs.patch")?;
     let value = args
         .get(1)
@@ -313,72 +314,73 @@ pub(super) fn patch(worker: &Worker, args: &[Value]) -> Result<Value> {
     }
     let options: PatchOptions = options(args, 2, "fs.patch")?;
     let path = scoped_path(worker.history, raw)?;
-    let Some(mut file) = open_regular(&path, raw, "fs.patch", true)? else {
-        return call_error(format!("fs.patch requires an existing file: {raw}"));
-    };
-    let mut original = String::new();
-    file.read_to_string(&mut original)
-        .map_err(|error| io_error("cannot read", &path, error))?;
-    if options
-        .expected
-        .as_ref()
-        .is_some_and(|expected| expected != &original)
-    {
-        return call_error(format!(
-            "fs.patch conflict: {raw} changed since it was read"
-        ));
-    }
-    let mut ranges = Vec::with_capacity(edits.len());
-    for edit in &edits {
-        if edit.old_text.is_empty() {
-            return call_error("fs.patch oldText must not be empty");
-        }
-        let starts = occurrence_starts(&original, &edit.old_text);
-        if starts.len() != 1 {
+    worker.cancellation.while_running(|| {
+        let Some(mut file) = open_regular(&path, raw, "fs.patch", true)? else {
+            return call_error(format!("fs.patch requires an existing file: {raw}"));
+        };
+        let mut original = String::new();
+        file.read_to_string(&mut original)
+            .map_err(|error| io_error("cannot read", &path, error))?;
+        if options
+            .expected
+            .as_ref()
+            .is_some_and(|expected| expected != &original)
+        {
             return call_error(format!(
-                "fs.patch requires oldText to occur exactly once in {raw}; found {}",
-                starts.len()
+                "fs.patch conflict: {raw} changed since it was read"
             ));
         }
-        let start = starts[0];
-        ranges.push((start, start + edit.old_text.len(), edit.new_text.as_str()));
-    }
-    ranges.sort_unstable_by_key(|range| range.0);
-    for pair in ranges.windows(2) {
-        if pair[1].0 < pair[0].1 {
-            return call_error("fs.patch edits overlap");
+        let mut ranges = Vec::with_capacity(edits.len());
+        for edit in &edits {
+            if edit.old_text.is_empty() {
+                return call_error("fs.patch oldText must not be empty");
+            }
+            let starts = occurrence_starts(&original, &edit.old_text);
+            if starts.len() != 1 {
+                return call_error(format!(
+                    "fs.patch requires oldText to occur exactly once in {raw}; found {}",
+                    starts.len()
+                ));
+            }
+            let start = starts[0];
+            ranges.push((start, start + edit.old_text.len(), edit.new_text.as_str()));
         }
-    }
-    let mut patched = original.clone();
-    for (start, end, replacement) in ranges.iter().rev() {
-        patched.replace_range(*start..*end, replacement);
-    }
-    file.seek(SeekFrom::Start(0))
-        .map_err(|error| io_error("cannot seek", &path, error))?;
-    let mut current = String::new();
-    file.read_to_string(&mut current)
-        .map_err(|error| io_error("cannot read", &path, error))?;
-    if current != original {
-        return call_error(format!("fs.patch conflict: {raw} changed while patching"));
-    }
-    let metadata = file
-        .metadata()
-        .map_err(|error| io_error("cannot inspect", &path, error))?;
-    if !metadata.file_type().is_file() || metadata.nlink() > 1 {
-        return call_error(format!("fs.patch refuses changed file type: {raw}"));
-    }
-    file.seek(SeekFrom::Start(0))
-        .map_err(|error| io_error("cannot seek", &path, error))?;
-    file.set_len(0)
-        .map_err(|error| io_error("cannot truncate", &path, error))?;
-    file.write_all(patched.as_bytes())
-        .map_err(|error| io_error("cannot write", &path, error))?;
-    worker.history.cancellation().check()?;
-    Ok(json!({
-        "path": shown_path(worker.history, &path)?,
-        "edits": edits.len(),
-        "bytes": patched.len()
-    }))
+        ranges.sort_unstable_by_key(|range| range.0);
+        for pair in ranges.windows(2) {
+            if pair[1].0 < pair[0].1 {
+                return call_error("fs.patch edits overlap");
+            }
+        }
+        let mut patched = original.clone();
+        for (start, end, replacement) in ranges.iter().rev() {
+            patched.replace_range(*start..*end, replacement);
+        }
+        file.seek(SeekFrom::Start(0))
+            .map_err(|error| io_error("cannot seek", &path, error))?;
+        let mut current = String::new();
+        file.read_to_string(&mut current)
+            .map_err(|error| io_error("cannot read", &path, error))?;
+        if current != original {
+            return call_error(format!("fs.patch conflict: {raw} changed while patching"));
+        }
+        let metadata = file
+            .metadata()
+            .map_err(|error| io_error("cannot inspect", &path, error))?;
+        if !metadata.file_type().is_file() || metadata.nlink() > 1 {
+            return call_error(format!("fs.patch refuses changed file type: {raw}"));
+        }
+        file.seek(SeekFrom::Start(0))
+            .map_err(|error| io_error("cannot seek", &path, error))?;
+        file.set_len(0)
+            .map_err(|error| io_error("cannot truncate", &path, error))?;
+        file.write_all(patched.as_bytes())
+            .map_err(|error| io_error("cannot write", &path, error))?;
+        Ok(json!({
+            "path": shown_path(worker.history, &path)?,
+            "edits": edits.len(),
+            "bytes": patched.len()
+        }))
+    })
 }
 
 fn occurrence_starts(text: &str, needle: &str) -> Vec<usize> {
@@ -604,7 +606,7 @@ fn git_root(worker: &Worker) -> Result<PathBuf> {
 }
 
 fn capture(worker: &Worker, program: &str, args: &[String], limit: usize) -> Result<Capture> {
-    worker.history.cancellation().check()?;
+    worker.cancellation.check()?;
     let mut command = command(program, worker.options, worker.key_env);
     if program == "git" {
         command
@@ -646,7 +648,7 @@ fn capture(worker: &Worker, program: &str, args: &[String], limit: usize) -> Res
         .join()
         .map_err(|_| CallError(format!("{program} stderr reader failed")))?
         .map_err(|error| CallError(format!("cannot read {program} stderr: {error}")))?;
-    worker.history.cancellation().check()?;
+    worker.cancellation.check()?;
     Ok(Capture {
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr: String::from_utf8_lossy(&stderr).into_owned(),

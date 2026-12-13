@@ -3,7 +3,9 @@ use crate::{
     cancel::Cancellation,
     check, checkpoint,
     checkpoint::PromptItem,
-    config::{Config, ModelSpec, REASONING_EFFORTS, SessionConfig, reasoning_effort},
+    config::{
+        Config, Mcp as McpConfig, ModelSpec, REASONING_EFFORTS, SessionConfig, reasoning_effort,
+    },
     context, context_budget,
     context_budget::ContextStats,
     history::{History, Sink, UNKNOWN, output_text, unfinished_executions},
@@ -191,11 +193,12 @@ impl Session {
         history: History,
         fixed: SessionConfig,
         project_trusted: bool,
+        mcp_config: McpConfig,
         skills: Skills,
     ) -> Result<Self> {
         let cancellation = history.cancellation().clone();
         let mcp = Mcp::new(
-            fixed.mcp.clone(),
+            mcp_config.clone(),
             &history.workspace,
             &fixed.execution,
             &fixed.model.api_key_env,
@@ -215,9 +218,15 @@ impl Session {
     pub fn create(config: &Config) -> Result<Self> {
         let fixed = config.session();
         let body = context::assemble(config)?.to_value();
-        let history = History::create(&config.workspace, &config.state_dir, &fixed, &body)?;
+        let history = History::create(&config.workspace, &config.state_dir, &fixed, &body, None)?;
         let skills = Skills::from_config(config);
-        Self::from_history(history, fixed, config.project_trusted, skills)
+        Self::from_history(
+            history,
+            fixed,
+            config.project_trusted,
+            config.mcp.clone(),
+            skills,
+        )
     }
 
     /// Reopen a session of this workspace with its last snapshot and its
@@ -234,7 +243,13 @@ impl Session {
         }
         let fixed: SessionConfig = serde_json::from_str(&history.stored_config()?)?;
         let skills = Skills::from_config(config);
-        Self::from_history(history, fixed, config.project_trusted, skills)
+        Self::from_history(
+            history,
+            fixed,
+            config.project_trusted,
+            config.mcp.clone(),
+            skills,
+        )
     }
 
     pub fn list(config: &Config) -> Result<Vec<String>> {
@@ -385,6 +400,13 @@ impl Session {
     /// Re-read the entry files between turns. A new snapshot is recorded only
     /// when a path or the content changed.
     pub fn reload(&mut self, config: &Config) -> Result<String> {
+        let mcp_config = config.current_mcp()?;
+        let mcp = Mcp::new(
+            mcp_config.clone(),
+            &self.history.workspace,
+            &self.fixed.execution,
+            &self.fixed.model.api_key_env,
+        )?;
         let next = context::assemble(config)?;
         let changed = self.history.snapshot()? != next;
         if changed {
@@ -392,6 +414,7 @@ impl Session {
         }
         self.project_trusted = config.project_trusted;
         self.skills = Skills::from_config(config);
+        self.mcp = mcp;
         let id = self.history.snapshot_id()?;
         let mut report = format!(
             "snapshot {id} {}",
@@ -1039,11 +1062,12 @@ impl Session {
 pub(crate) struct Delegation {
     workspace: std::path::PathBuf,
     state: std::path::PathBuf,
+    parent_session: String,
     fixed: SessionConfig,
     snapshot: Value,
     project_trusted: bool,
+    mcp_config: McpConfig,
     skills: Skills,
-    cancellation: Cancellation,
 }
 
 impl Delegation {
@@ -1051,24 +1075,32 @@ impl Delegation {
         Ok(Self {
             workspace: session.history.workspace.clone(),
             state: session.history.state.clone(),
+            parent_session: session.id().to_owned(),
             fixed: session.fixed.clone(),
             snapshot: session.history.snapshot()?.to_value(),
             project_trusted: session.project_trusted,
+            mcp_config: session.mcp.config().clone(),
             skills: session.skills.clone(),
-            cancellation: session.cancellation.clone(),
         })
     }
 
-    pub(crate) fn run(&self, prompt: &str) -> Result<String> {
-        self.cancellation.check()?;
-        let history = History::create(&self.workspace, &self.state, &self.fixed, &self.snapshot)?;
+    pub(crate) fn run(&self, prompt: &str, cancellation: &Cancellation) -> Result<String> {
+        cancellation.check()?;
+        let history = History::create(
+            &self.workspace,
+            &self.state,
+            &self.fixed,
+            &self.snapshot,
+            Some(&self.parent_session),
+        )?;
         let mut session = Session::from_history(
             history,
             self.fixed.clone(),
             self.project_trusted,
+            self.mcp_config.clone(),
             self.skills.clone(),
         )?;
-        let cancellation = self.cancellation.follow();
+        let cancellation = cancellation.follow();
         session.set_cancellation(cancellation.clone());
         let mut model = Responses::new(session.fixed())?;
         model.set_cancellation(cancellation);

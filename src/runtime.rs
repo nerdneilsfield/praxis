@@ -23,6 +23,7 @@ struct Worker<'a> {
     options: &'a Execution,
     key_env: &'a str,
     group: i32,
+    cancellation: &'a crate::cancel::Cancellation,
     mcp: &'a mut Mcp,
     skills: &'a Skills,
     deadline: Instant,
@@ -140,7 +141,7 @@ pub(crate) fn execute(
     skills: &Skills,
     delegation: Option<&Delegation>,
 ) -> Result<ExecutionResult> {
-    let cancellation = history.cancellation().clone();
+    let cancellation = history.cancellation().follow();
     cancellation.check()?;
     mcp.set_key_env(key_env);
     let deadline = Instant::now()
@@ -174,9 +175,11 @@ pub(crate) fn execute(
         }
     };
     let (stop, rx) = mpsc::channel();
+    let watcher_cancellation = cancellation.clone();
     // Keep the group leader unreaped until the deadline watcher has stopped.
     let watcher = thread::spawn(move || {
         if rx.recv_timeout(timeout) == Err(mpsc::RecvTimeoutError::Timeout) {
+            watcher_cancellation.cancel();
             unsafe {
                 libc::killpg(group, libc::SIGKILL);
             }
@@ -190,6 +193,7 @@ pub(crate) fn execute(
         options,
         key_env,
         group,
+        cancellation: &cancellation,
         mcp,
         skills,
         deadline,
@@ -202,32 +206,39 @@ pub(crate) fn execute(
         registration.kill();
     }
     registration.wait(&mut child)?;
-    cancellation.check()?;
     if expired {
         return Err(format!("execute timeout after {} ms", options.timeout_ms).into());
     }
+    cancellation.check()?;
     match outcome? {
         ExecutionResult::Returned(value) => Ok(ExecutionResult::Returned(bounded(
             history,
             value,
             options.result_bytes,
             false,
+            &cancellation,
         )?)),
         ExecutionResult::Threw(error) => Ok(ExecutionResult::Threw(bounded(
             history,
             error,
             options.result_bytes,
             true,
+            &cancellation,
         )?)),
     }
 }
 
-fn bounded(history: &History, value: Value, limit: usize, javascript_error: bool) -> Result<Value> {
+fn bounded(
+    history: &History,
+    value: Value,
+    limit: usize,
+    javascript_error: bool,
+    cancellation: &crate::cancel::Cancellation,
+) -> Result<Value> {
     let full = value.to_string();
     if full.len() <= limit {
         return Ok(value);
     }
-    let cancellation = history.cancellation();
     let id = cancellation.while_running(|| store(history, &full))?;
     let mut summary = json!({"outputId":id,"preview":"","truncated":true});
     if javascript_error {
@@ -334,7 +345,7 @@ fn send(input: &mut BufWriter<ChildStdin>, message: &Value) -> Result<()> {
 }
 
 fn dispatch(worker: &mut Worker, call: &Value) -> Result<Value> {
-    worker.history.cancellation().check()?;
+    worker.cancellation.check()?;
     let Some(method) = call["method"].as_str() else {
         return call_error("call without method");
     };
@@ -343,8 +354,8 @@ fn dispatch(worker: &mut Worker, call: &Value) -> Result<Value> {
     };
     match method {
         "shell" => shell(worker, args),
-        "output.lines" => output_lines(worker.history, args),
-        "history.read" => history_read(worker.history, args),
+        "output.lines" => output_lines(worker.history, worker.cancellation, args),
+        "history.read" => history_read(worker.history, worker.cancellation, args),
         "agent.delegate" => {
             let Some(prompt) = args.first().and_then(Value::as_str) else {
                 return call_error("agent.delegate requires a prompt");
@@ -352,7 +363,12 @@ fn dispatch(worker: &mut Worker, call: &Value) -> Result<Value> {
             let Some(delegation) = worker.delegation else {
                 return call_error("nested delegation is not allowed");
             };
-            call_result(worker, delegation.run(prompt).map(Value::String))
+            call_result(
+                worker,
+                delegation
+                    .run(prompt, worker.cancellation)
+                    .map(Value::String),
+            )
         }
         "skills.list" => Ok(worker.skills.list()),
         "skills.read" => {
@@ -366,7 +382,7 @@ fn dispatch(worker: &mut Worker, call: &Value) -> Result<Value> {
             let Some(server) = args.first().and_then(Value::as_str) else {
                 return call_error("mcp.tools requires a server name");
             };
-            let cancellation = worker.history.cancellation().clone();
+            let cancellation = worker.cancellation.clone();
             let result = worker.mcp.tools(server, &cancellation, worker.deadline);
             call_result(worker, result)
         }
@@ -378,7 +394,7 @@ fn dispatch(worker: &mut Worker, call: &Value) -> Result<Value> {
                 return call_error("mcp.call requires a tool name");
             };
             let arguments = args.get(2).unwrap_or(&Value::Null);
-            let cancellation = worker.history.cancellation().clone();
+            let cancellation = worker.cancellation.clone();
             let result = worker
                 .mcp
                 .call(server, tool, arguments, &cancellation, worker.deadline);
@@ -407,7 +423,7 @@ fn call_result(worker: &Worker, result: Result<Value>) -> Result<Value> {
     match result {
         Ok(value) => Ok(value),
         Err(error) => {
-            worker.history.cancellation().check()?;
+            worker.cancellation.check()?;
             if error.downcast_ref::<crate::mcp::Timeout>().is_some() {
                 return Err(
                     format!("execute timeout after {} ms", worker.options.timeout_ms).into(),
@@ -418,8 +434,12 @@ fn call_result(worker: &Worker, result: Result<Value>) -> Result<Value> {
     }
 }
 
-fn history_read(history: &History, args: &[Value]) -> Result<Value> {
-    history.cancellation().check()?;
+fn history_read(
+    history: &History,
+    cancellation: &crate::cancel::Cancellation,
+    args: &[Value],
+) -> Result<Value> {
+    cancellation.check()?;
     let Some(after) = args.first().and_then(Value::as_i64).filter(|n| *n >= 0) else {
         return call_error("history.read requires a non-negative integer after");
     };
@@ -443,7 +463,7 @@ fn history_read(history: &History, args: &[Value]) -> Result<Value> {
 
 fn shell(worker: &Worker, args: &[Value]) -> Result<Value> {
     let history = worker.history;
-    history.cancellation().check()?;
+    worker.cancellation.check()?;
     let Some(script) = args.first().and_then(Value::as_str) else {
         return call_error("shell requires a command string");
     };
@@ -465,15 +485,20 @@ fn shell(worker: &Worker, args: &[Value]) -> Result<Value> {
         .stderr(Stdio::from(errors))
         .spawn()?;
     let status = child.wait()?;
-    history.cancellation().check()?;
+    worker.cancellation.check()?;
     let size = fs::metadata(&path)?.len();
-    history
-        .cancellation()
+    worker
+        .cancellation
         .while_running(|| history.register(&id, &relative, size))?;
     Ok(json!({"exitCode": status.code().unwrap_or(-1), "outputId": id}))
 }
 
-fn output_lines(history: &History, args: &[Value]) -> Result<Value> {
+fn output_lines(
+    history: &History,
+    cancellation: &crate::cancel::Cancellation,
+    args: &[Value],
+) -> Result<Value> {
+    cancellation.check()?;
     let Some(id) = args.first().and_then(Value::as_str) else {
         return call_error("output.lines requires an output id");
     };

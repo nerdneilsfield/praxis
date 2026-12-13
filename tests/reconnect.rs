@@ -1258,6 +1258,13 @@ fn agent_delegate_has_independent_context_and_follows_parent_cancel() -> Result<
     fs::create_dir_all(&home)?;
     fs::create_dir_all(&workspace)?;
     fs::create_dir_all(&state)?;
+    let config = home.join(".config/praxis/config.toml");
+    fs::create_dir_all(config.parent().ok_or("config has no parent")?)?;
+    let server = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/stdio-mcp.mjs");
+    fs::write(
+        &config,
+        format!("[mcp.servers.echo]\ncommand='bun'\nargs=['{server}']\n"),
+    )?;
     let trusted = command(&home)
         .arg("--workspace")
         .arg(&workspace)
@@ -1290,7 +1297,7 @@ fn agent_delegate_has_independent_context_and_follows_parent_cancel() -> Result<
         "let nested;\
          try { await praxis.agent.delegate('too deep'); nested = 'allowed'; }\
          catch (error) { nested = String(error); }\
-         return {cwd: process.cwd(), nested};",
+         return {cwd: process.cwd(), nested, mcp: await praxis.mcp.servers()};",
     ))?;
 
     let request = gateway.request(Duration::from_secs(10))?;
@@ -1301,14 +1308,16 @@ fn agent_delegate_has_independent_context_and_follows_parent_cancel() -> Result<
         .find(|item| item["type"] == "function_call_output")
         .and_then(|item| item["output"].as_str())
         .ok_or("child request has no execution output")?;
-    assert!(
-        child_output.contains(workspace.to_str().unwrap()),
-        "{child_output}"
+    let child_output: Value = serde_json::from_str(child_output)?;
+    assert_eq!(
+        child_output["cwd"],
+        workspace.canonicalize()?.to_str().unwrap()
     );
-    assert!(
-        child_output.contains("nested delegation is not allowed"),
-        "{child_output}"
+    assert_eq!(
+        child_output["nested"],
+        "Error: nested delegation is not allowed"
     );
+    assert_eq!(child_output["mcp"], json!(["echo"]));
     gateway.respond(final_answer("child result"))?;
 
     let request = gateway.request(Duration::from_secs(10))?;
@@ -1353,6 +1362,103 @@ fn agent_delegate_has_independent_context_and_follows_parent_cancel() -> Result<
         |row| row.get(0),
     )?;
     wait_for_event(&state, &child_session, "t1", "turn_cancelled")?;
+
+    daemon.stop()?;
+    Ok(())
+}
+
+#[test]
+fn agent_delegate_inherits_the_execute_deadline_without_listing_the_child() -> Result<()> {
+    let root = TempDir::new()?;
+    let home = root.path.join("home");
+    let workspace = root.path.join("work");
+    let state = root.path.join("state");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir_all(&state)?;
+
+    let mut gateway = Gateway::start()?;
+    let config = home.join(".config/praxis/config.toml");
+    fs::create_dir_all(config.parent().ok_or("config has no parent")?)?;
+    fs::write(
+        &config,
+        format!(
+            "[model]\nname='reconnect-test'\nbase_url='{}'\n\
+             api_key_env='PRAXIS_API_KEY'\n\n[execution]\ntimeout_ms=300\n",
+            gateway.base_url()
+        ),
+    )?;
+    let mut daemon = Daemon::start(&home, &workspace, &state)?;
+
+    let first = run_client_prompt(&home, &workspace, &state, &gateway.base_url(), "delegate")?;
+    let (session, _) = session_and_turn(first)?;
+    let _request = gateway.request(Duration::from_secs(10))?;
+    gateway.respond(function_call(
+        "return await praxis.agent.delegate('finish after the parent deadline');",
+    ))?;
+    let child_request = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(
+        child_request["input"][0]["content"],
+        "finish after the parent deadline"
+    );
+
+    let attached = attach(&home, &workspace, &state, &session, 0)?;
+    let started = Instant::now();
+    let output = run_with_timeout(attached, Duration::from_secs(3))?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the parent waited {:?}",
+        started.elapsed()
+    );
+    let parent_events = session_events(&state, &session)?;
+    let timed_out = parent_events
+        .iter()
+        .find(|event| event["kind"] == "execution_finished")
+        .and_then(|event| event["payload"]["error"].as_str())
+        .ok_or("the parent execution has no timeout error")?;
+    assert!(
+        timed_out.contains("execute timeout after 300 ms"),
+        "{timed_out}"
+    );
+
+    thread::sleep(Duration::from_millis(900));
+    gateway.respond(function_call(
+        "await praxis.fs.write('late-child.txt', 'must not be written')",
+    ))?;
+    thread::sleep(Duration::from_millis(200));
+
+    let child_session: String = Connection::open(state.join("history.db"))?.query_row(
+        "SELECT id FROM sessions WHERE parent_session=?1",
+        [&session],
+        |row| row.get(0),
+    )?;
+    wait_for_event(&state, &child_session, "t1", "turn_cancelled")?;
+    let child_events = session_events(&state, &child_session)?;
+    assert!(
+        !child_events
+            .iter()
+            .any(|event| event["kind"] == "turn_finished")
+    );
+    assert!(!workspace.join("late-child.txt").exists());
+
+    let listed = command(&home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("sessions")
+        .output()?;
+    assert!(
+        listed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&listed.stdout).trim(), session);
 
     daemon.stop()?;
     Ok(())

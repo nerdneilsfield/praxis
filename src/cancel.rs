@@ -28,21 +28,23 @@ struct Inner {
 #[derive(Clone)]
 pub(crate) struct Cancellation {
     inner: Arc<Inner>,
-    parent: Option<Arc<Inner>>,
+    ancestors: Arc<Vec<Arc<Inner>>>,
 }
 
 impl Cancellation {
     pub(crate) fn new() -> Self {
         Self {
             inner: Self::new_inner(),
-            parent: None,
+            ancestors: Arc::new(Vec::new()),
         }
     }
 
     pub(crate) fn follow(&self) -> Self {
+        let mut ancestors = self.ancestors.as_ref().clone();
+        ancestors.push(self.inner.clone());
         Self {
             inner: Self::new_inner(),
-            parent: Some(self.inner.clone()),
+            ancestors: Arc::new(ancestors),
         }
     }
 
@@ -60,12 +62,30 @@ impl Cancellation {
         self.inner.state.lock().unwrap()
     }
 
+    fn ancestors_running<'a>(
+        &'a self,
+        state: &MutexGuard<'a, State>,
+    ) -> Result<Vec<MutexGuard<'a, State>>> {
+        if state.phase != Phase::Running {
+            return Err("turn cancelled".into());
+        }
+        let mut guards = Vec::with_capacity(self.ancestors.len());
+        for ancestor in self.ancestors.iter() {
+            let guard = ancestor.state.lock().unwrap();
+            if guard.phase != Phase::Running {
+                return Err("turn cancelled".into());
+            }
+            guards.push(guard);
+        }
+        Ok(guards)
+    }
+
     pub(crate) fn is_cancelled(&self) -> bool {
         self.state().phase == Phase::Cancelled
             || self
-                .parent
-                .as_ref()
-                .is_some_and(|parent| parent.state.lock().unwrap().phase == Phase::Cancelled)
+                .ancestors
+                .iter()
+                .any(|ancestor| ancestor.state.lock().unwrap().phase == Phase::Cancelled)
     }
 
     pub(crate) fn is_completed(&self) -> bool {
@@ -100,9 +120,7 @@ impl Cancellation {
     /// A cancel either prevents the event or arrives after it and is refused.
     pub(crate) fn commit<T>(&self, write: impl FnOnce() -> Result<T>) -> Result<T> {
         let mut state = self.state();
-        if state.phase != Phase::Running {
-            return Err("turn cancelled".into());
-        }
+        let _ancestors = self.ancestors_running(&state)?;
         let value = write()?;
         state.phase = Phase::Completed;
         self.inner.wake.notify_all();
@@ -112,9 +130,7 @@ impl Cancellation {
     /// Run a side effect only while the turn is still running.
     pub(crate) fn while_running<T>(&self, run: impl FnOnce() -> Result<T>) -> Result<T> {
         let state = self.state();
-        if state.phase != Phase::Running {
-            return Err("turn cancelled".into());
-        }
+        let _ancestors = self.ancestors_running(&state)?;
         run()
     }
 
@@ -144,10 +160,10 @@ impl Cancellation {
 
     fn register(&self, group: i32) -> Result<()> {
         let mut state = self.state();
-        if state.phase != Phase::Running {
+        if let Err(error) = self.ancestors_running(&state) {
             drop(state);
             kill_group(group);
-            return Err("turn cancelled".into());
+            return Err(error);
         }
         state.groups.push(group);
         Ok(())
@@ -170,11 +186,11 @@ impl Cancellation {
     }
 
     fn process_cancellation(&self) -> Self {
-        self.parent.as_ref().map_or_else(
+        self.ancestors.first().map_or_else(
             || self.clone(),
-            |parent| Self {
-                inner: parent.clone(),
-                parent: None,
+            |ancestor| Self {
+                inner: ancestor.clone(),
+                ancestors: Arc::new(Vec::new()),
             },
         )
     }

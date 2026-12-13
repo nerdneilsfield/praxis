@@ -67,6 +67,10 @@ impl Mcp {
         )
     }
 
+    pub(crate) fn config(&self) -> &McpConfig {
+        &self.config
+    }
+
     pub(crate) fn set_key_env(&mut self, key_env: &str) {
         if self.key_env != key_env {
             self.key_env = key_env.to_owned();
@@ -82,12 +86,18 @@ impl Mcp {
     ) -> Result<Value> {
         self.ensure(server, cancellation, deadline)?;
         let runtime = &self.runtime;
-        let client = &self.servers[server];
-        let tools = runtime.block_on(cancellable(
-            cancellation,
-            deadline,
-            client.peer().list_all_tools(),
-        ))?;
+        let tools = {
+            let client = &self.servers[server];
+            runtime.block_on(cancellable(
+                cancellation,
+                deadline,
+                client.peer().list_all_tools(),
+            ))
+        };
+        if tools.is_err() {
+            self.invalidate(server);
+        }
+        let tools = tools?;
         Ok(serde_json::to_value(tools)?)
     }
 
@@ -107,19 +117,30 @@ impl Mcp {
         };
         let request = CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments);
         let runtime = &self.runtime;
-        let client = &self.servers[server];
-        let result = runtime.block_on(cancellable(
-            cancellation,
-            deadline,
-            client.call_tool(request),
-        ))?;
+        let result = {
+            let client = &self.servers[server];
+            runtime.block_on(cancellable(
+                cancellation,
+                deadline,
+                client.call_tool(request),
+            ))
+        };
+        if result.is_err() {
+            self.invalidate(server);
+        }
+        let result = result?;
         Ok(serde_json::to_value(result)?)
     }
 
     fn ensure(&mut self, name: &str, cancellation: &Cancellation, deadline: Instant) -> Result<()> {
-        if self.servers.contains_key(name) {
+        if self
+            .servers
+            .get(name)
+            .is_some_and(|client| !client.is_closed())
+        {
             return cancellation.check();
         }
+        self.servers.remove(name);
         let server = self
             .config
             .servers
@@ -136,6 +157,10 @@ impl Mcp {
         }))?;
         self.servers.insert(name.to_owned(), client);
         Ok(())
+    }
+
+    fn invalidate(&mut self, name: &str) {
+        self.servers.remove(name);
     }
 
     fn command(&self, server: &McpServer) -> tokio::process::Command {

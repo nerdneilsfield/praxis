@@ -97,8 +97,6 @@ fn env_name_matches(pattern: &str, name: &str) -> bool {
 pub struct SessionConfig {
     pub model: SessionModel,
     pub execution: Execution,
-    #[serde(default)]
-    pub mcp: Mcp,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -945,8 +943,12 @@ impl Config {
                 pre_execute: self.execution.pre_execute.clone(),
                 env_exclude: self.execution.env_exclude.clone(),
             },
-            mcp: self.mcp.clone(),
         }
+    }
+
+    pub(crate) fn current_mcp(&self) -> Result<Mcp> {
+        let table = read(&self.config_path, !self.config_explicit)?;
+        Ok(decode::<Global>(&table, &self.config_path)?.mcp)
     }
 
     pub fn models_report(&self, current: Option<&str>) -> String {

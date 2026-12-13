@@ -73,21 +73,26 @@ impl Skills {
     fn find(&self) -> BTreeMap<String, Skill> {
         let mut found = BTreeMap::new();
         for root in &self.global {
-            discover(root, "global", &mut found);
+            discover(root, "global", true, &mut found);
         }
         if let Some(root) = &self.project {
-            discover(root, "project", &mut found);
+            discover(root, "project", false, &mut found);
         }
         found
     }
 }
 
-fn discover(root: &Path, scope: &'static str, found: &mut BTreeMap<String, Skill>) {
+fn discover(
+    root: &Path,
+    scope: &'static str,
+    follow_links: bool,
+    found: &mut BTreeMap<String, Skill>,
+) {
     if !root.is_dir() {
         return;
     }
     let mut walk = WalkDir::new(root)
-        .follow_links(false)
+        .follow_links(follow_links)
         .sort_by_file_name()
         .into_iter();
     while let Some(entry) = walk.next() {
@@ -108,7 +113,7 @@ fn discover(root: &Path, scope: &'static str, found: &mut BTreeMap<String, Skill
         let Ok(meta) = fs::symlink_metadata(&skill_file) else {
             continue;
         };
-        if !meta.is_file() || meta.file_type().is_symlink() {
+        if !meta.is_file() && !(follow_links && meta.file_type().is_symlink()) {
             continue;
         }
         let Ok(text) = fs::read_to_string(&skill_file) else {

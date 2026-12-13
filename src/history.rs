@@ -42,7 +42,7 @@ fn connect(state: &Path) -> Result<Connection> {
         0 => {
             db.execute_batch(include_str!("../migrations/001.sql"))?;
         }
-        2 => (),
+        3 => (),
         v => return Err(format!("unsupported history schema {v}").into()),
     }
     Ok(db)
@@ -177,6 +177,7 @@ impl History {
         state: &Path,
         config: &SessionConfig,
         body: &Value,
+        parent_session: Option<&str>,
     ) -> Result<Self> {
         fs::create_dir_all(state)?;
         let state = state.canonicalize()?;
@@ -190,11 +191,13 @@ impl History {
             params![session, body.to_string()],
         )?;
         tx.execute(
-            "INSERT INTO sessions(id,workspace,config,snapshot_id) VALUES (?1,?2,?3,?1)",
+            "INSERT INTO sessions(id,workspace,config,snapshot_id,parent_session) \
+             VALUES (?1,?2,?3,?1,?4)",
             params![
                 session,
                 workspace.to_str().ok_or("non UTF-8 workspace")?,
-                serde_json::to_string(config)?
+                serde_json::to_string(config)?,
+                parent_session
             ],
         )?;
         tx.commit()?;
@@ -262,7 +265,9 @@ impl History {
         let state = state.canonicalize()?;
         let workspace = workspace.canonicalize()?;
         let db = connect(&state)?;
-        let mut stmt = db.prepare("SELECT id FROM sessions WHERE workspace=?1 ORDER BY rowid")?;
+        let mut stmt = db.prepare(
+            "SELECT id FROM sessions WHERE workspace=?1 AND parent_session IS NULL ORDER BY rowid",
+        )?;
         let ids = stmt
             .query_map([workspace.to_str().ok_or("non UTF-8 workspace")?], |r| {
                 r.get::<_, String>(0)

@@ -27,16 +27,23 @@ for await (const line of console) {
     };
   } else if (message.method === "tools/list") {
     result = {
-      tools: [{
-        name: "echo",
-        description: "Echo a text value",
-        inputSchema: {
-          type: "object",
-          properties: { text: { type: "string" } },
-          required: ["text"],
-          additionalProperties: false,
+      tools: [
+        {
+          name: "echo",
+          description: "Echo a text value",
+          inputSchema: {
+            type: "object",
+            properties: { text: { type: "string" } },
+            required: ["text"],
+            additionalProperties: false,
+          },
         },
-      }],
+        {
+          name: "crash",
+          description: "Exit without answering",
+          inputSchema: { type: "object", properties: {} },
+        },
+      ],
     };
   } else if (message.method === "tools/call" && message.params?.name === "echo") {
     const text = String(message.params.arguments?.text ?? "");
@@ -44,6 +51,8 @@ for await (const line of console) {
       content: [{ type: "text", text }],
       structuredContent: message.params.arguments,
     };
+  } else if (message.method === "tools/call" && message.params?.name === "crash") {
+    process.exit(1);
   } else if (message.method === "tools/call" && message.params?.name === "wait") {
     continue;
   } else if (message.method === "ping") {

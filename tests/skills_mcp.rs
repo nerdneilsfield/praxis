@@ -1,8 +1,9 @@
 use praxis::{
-    Provider, ProviderResponse, Result,
+    Provider, ProviderResponse, Result, Session,
     config::{Config, Options, set_project_trust},
     run_configured,
 };
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{env, fs, thread, time::Duration};
 
@@ -73,6 +74,7 @@ fn listed_project_skill_is_read_on_demand() -> Result<()> {
     fs::create_dir_all(workspace.join(".agents/skills/review"))?;
     fs::create_dir_all(root.join("skills/review"))?;
     fs::create_dir_all(root.join("skills/global-only"))?;
+    fs::create_dir_all(root.join("linked-source/linked-skill"))?;
     fs::write(
         root.join("skills/review/SKILL.md"),
         "---\nname: review\ndescription: Global review\n---\nGlobal body.\n",
@@ -80,6 +82,14 @@ fn listed_project_skill_is_read_on_demand() -> Result<()> {
     fs::write(
         root.join("skills/global-only/SKILL.md"),
         "---\nname: global-only\ndescription: Global only\n---\nGlobal only body.\n",
+    )?;
+    fs::write(
+        root.join("linked-source/linked-skill/SKILL.md"),
+        "---\nname: linked-skill\ndescription: Linked global skill\n---\nLinked body.\n",
+    )?;
+    std::os::unix::fs::symlink(
+        root.join("linked-source/linked-skill"),
+        root.join("skills/linked-skill"),
     )?;
     fs::write(
         workspace.join(".agents/skills/review/SKILL.md"),
@@ -103,8 +113,9 @@ fn listed_project_skill_is_read_on_demand() -> Result<()> {
                 "const listed = await praxis.skills.list();\
                  const review = listed.find((skill) => skill.name === 'review');\
                  const global = listed.find((skill) => skill.name === 'global-only');\
+                 const linked = listed.find((skill) => skill.name === 'linked-skill');\
                  const skill = await praxis.skills.read(review.name);\
-                 return {listed, review, global, skill};",
+                 return {listed, review, global, linked, skill};",
             ),
             final_text("ok"),
         ]
@@ -115,6 +126,7 @@ fn listed_project_skill_is_read_on_demand() -> Result<()> {
     let output = call_output(&model.requests[1], "skills");
     assert_eq!(output["review"]["scope"], "project", "{output}");
     assert_eq!(output["global"]["scope"], "global", "{output}");
+    assert_eq!(output["linked"]["scope"], "global", "{output}");
     assert!(
         output["skill"]["text"]
             .as_str()
@@ -125,7 +137,7 @@ fn listed_project_skill_is_read_on_demand() -> Result<()> {
 }
 
 #[test]
-fn stdio_mcp_lists_calls_and_reuses_one_session_connection() -> Result<()> {
+fn stdio_mcp_reloads_and_reconnects_without_replaying() -> Result<()> {
     let root = root("stdio-mcp");
     let workspace = root.join("work");
     let state = root.join("state");
@@ -135,6 +147,35 @@ fn stdio_mcp_lists_calls_and_reuses_one_session_connection() -> Result<()> {
     let server = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/stdio-mcp.mjs");
     fs::write(
         &config_path,
+        "[model]\nname='fixture'\n\n[execution]\nresult_bytes=1000000\n",
+    )?;
+    let config = Config::load(Options {
+        workspace: Some(workspace.clone()),
+        config: Some(config_path.clone()),
+        state_dir: Some(state.clone()),
+        ..Default::default()
+    })?;
+    let mut session = Session::create(&config)?;
+    let stored: String = Connection::open(state.join("history.db"))?.query_row(
+        "SELECT config FROM sessions WHERE id=?1",
+        [session.id()],
+        |row| row.get(0),
+    )?;
+    assert!(!stored.contains("\"mcp\""), "{stored}");
+
+    let mut before = Fixture {
+        replies: vec![
+            execute("before", "return await praxis.mcp.servers();"),
+            final_text("before"),
+        ]
+        .into_iter(),
+        requests: vec![],
+    };
+    session.turn(&mut before, "list MCP servers")?;
+    assert_eq!(call_output(&before.requests[1], "before"), json!([]));
+
+    fs::write(
+        &config_path,
         format!(
             "[model]\nname='fixture'\n\n\
              [execution]\nresult_bytes=1000000\n\n\
@@ -142,34 +183,43 @@ fn stdio_mcp_lists_calls_and_reuses_one_session_connection() -> Result<()> {
             start_log.display()
         ),
     )?;
-    let config = Config::load(Options {
-        workspace: Some(workspace),
-        config: Some(config_path),
-        state_dir: Some(state),
-        ..Default::default()
-    })?;
+    session.reload(&config)?;
     let mut model = Fixture {
         replies: vec![
             execute(
-                "list",
-                "return {servers: await praxis.mcp.servers(), tools: await praxis.mcp.tools('echo')};",
-            ),
-            execute(
-                "call",
-                "return await praxis.mcp.call('echo', 'echo', {text: 'hello'});",
+                "mcp",
+                "const servers = await praxis.mcp.servers();\
+                 const tools = await praxis.mcp.tools('echo');\
+                 const first = await praxis.mcp.call('echo', 'echo', {text: 'hello'});\
+                 let crash = '';\
+                 try { await praxis.mcp.call('echo', 'crash', {}); }\
+                 catch (error) { crash = String(error); }\
+                 const recoveredTools = await praxis.mcp.tools('echo');\
+                 const second = await praxis.mcp.call('echo', 'echo', {text: 'recovered'});\
+                 return {servers, tools, first, crash, recoveredTools, second};",
             ),
             final_text("ok"),
         ]
         .into_iter(),
         requests: vec![],
     };
-    run_configured(&mut model, &config, "use the echo server")?;
-    let listed = call_output(&model.requests[1], "list");
-    assert_eq!(listed["servers"], json!(["echo"]));
-    assert_eq!(listed["tools"][0]["name"], "echo");
-    let called = call_output(&model.requests[2], "call");
-    assert_eq!(called["content"][0]["text"], "hello");
-    assert_eq!(fs::read_to_string(start_log)?.lines().count(), 1);
+    session.turn(&mut model, "use and recover the echo server")?;
+    let output = call_output(&model.requests[1], "mcp");
+    assert_eq!(output["servers"], json!(["echo"]), "{output}");
+    assert_eq!(output["tools"][0]["name"], "echo", "{output}");
+    assert_eq!(output["first"]["content"][0]["text"], "hello", "{output}");
+    assert!(
+        output["crash"]
+            .as_str()
+            .is_some_and(|error| error.contains("Transport closed")),
+        "{output}"
+    );
+    assert_eq!(output["recoveredTools"][1]["name"], "crash", "{output}");
+    assert_eq!(
+        output["second"]["content"][0]["text"], "recovered",
+        "{output}"
+    );
+    assert_eq!(fs::read_to_string(start_log)?.lines().count(), 2);
     Ok(())
 }
 
