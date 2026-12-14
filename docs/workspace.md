@@ -44,11 +44,10 @@ MCP 服务定义在 Pi 兼容的 `mcp.json` 中，顶层字段为 `mcpServers`�
 
 ### 传输类型与字段
 
-`type` 支持以下三种传输方式：
+`type` 支持以下两种传输方式：
 
 - `"stdio"`：启动本地子进程服务，支持 `command`、`args`、`env` 与 `cwd`，相对路径的 `cwd` 基于当前工作区解析；未配置 `url` 且省略 `type` 时默认使用此项。
 - `"streamable-http"`（别名 `"http"`）：通过 `url` 与可选 `headers` 连接 Streamable HTTP MCP 服务；配置了 `url` 且省略 `type` 时默认使用此项。
-- `"sse"`：通过 `url` 与可选 `headers` 连接传统 HTTP SSE MCP 服务。
 
 所有服务均支持 `enabled`（默认为 `true`）与单次请求超时 `timeout`，其中 `timeout` 单位为秒，并与当前执行的剩余截止时间取较小值。`command`、`args`、`url`、`cwd`、`env` 与 `headers` 中的 `$VAR` 或 `${VAR}` 会展开为环境变量值；若项目 `.praxis/mcp.json` 中某服务仅提供 `"enabled": false` 而不含 `command`、`url` 或 `type`，则仅切换全局同名服务的启用状态。
 

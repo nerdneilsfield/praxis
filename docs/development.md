@@ -67,7 +67,7 @@ cargo bench --bench session_resume
 | `src/undo.rs` | 按回合记录与还原工作区文件快照，细节见 [undo.md](undo.md) |
 | `src/runtime.rs` / `src/host.rs` | 启动 shell、管理进程组和输出，处理宿主请求 |
 | `src/cancel.rs` / `src/process.rs` | 基于进程组与祖先链的回合取消、截止时间传播与后台进程生命周期管理 |
-| `src/refine.rs` / `src/skills.rs` / `src/mcp.rs` | 记忆提炼、技能发现与基于 `rmcp` 的 `stdio`/`streamable-http`/`sse` MCP 客户端 |
+| `src/refine.rs` / `src/skills.rs` / `src/mcp.rs` | 记忆提炼、技能发现与基于 `rmcp` 的 `stdio`/`streamable-http` MCP 客户端 |
 | `benches/session_resume.rs` | 512 轮长会话 `resume` 与 `context_stats` Criterion 微基准 |
 
 ### Code Mode 运行时接口

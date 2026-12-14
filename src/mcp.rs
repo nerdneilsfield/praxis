@@ -3,25 +3,25 @@ use crate::{
     cancel::Cancellation,
     config::{Execution, Mcp as McpConfig, McpServer, McpTransport},
 };
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use rmcp::{
     RoleClient, ServiceExt,
     model::{
-        CallToolRequest, CallToolRequestParam, ClientRequest, ListToolsRequest,
-        PaginatedRequestParam, ServerResult,
+        CallToolRequest, CallToolRequestParams, ClientRequest, ListToolsRequest,
+        PaginatedRequestParams, ServerResult,
     },
     service::{Peer, PeerRequestOptions, RunningService, ServiceError},
     transport::{
-        SseClientTransport, StreamableHttpClientTransport, TokioChildProcess,
-        sse_client::SseClientConfig, streamable_http_client::StreamableHttpClientTransportConfig,
+        StreamableHttpClientTransport, TokioChildProcess,
+        streamable_http_client::StreamableHttpClientTransportConfig,
     },
 };
-use rmcp_reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Map, Value};
 use std::{
     collections::BTreeMap,
     path::Path,
     process::Command,
-    sync::LazyLock,
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 use tokio::runtime::Runtime;
@@ -47,7 +47,6 @@ pub(crate) fn report(config: &McpConfig) -> String {
             let transport = match server.transport {
                 Some(McpTransport::Stdio) => "stdio",
                 Some(McpTransport::StreamableHttp) => "streamable-http",
-                Some(McpTransport::Sse) => "sse",
                 None if server.url.is_some() => "streamable-http",
                 None => "stdio",
             };
@@ -84,7 +83,9 @@ pub(crate) struct Mcp {
     workspace: std::path::PathBuf,
     execution: Execution,
     env_references: Vec<String>,
-    servers: BTreeMap<String, RunningService<RoleClient, ()>>,
+    /// Shared so that calls from concurrent programs run side by side; the
+    /// lock is held only to look up, connect or drop a server.
+    servers: Mutex<BTreeMap<String, Arc<RunningService<RoleClient, ()>>>>,
 }
 
 impl Mcp {
@@ -99,7 +100,7 @@ impl Mcp {
             workspace: workspace.to_path_buf(),
             execution: execution.clone(),
             env_references: env_references.to_vec(),
-            servers: BTreeMap::new(),
+            servers: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -122,30 +123,32 @@ impl Mcp {
     pub(crate) fn set_env_references(&mut self, env_references: &[String]) {
         if self.env_references != env_references {
             self.env_references = env_references.to_vec();
-            self.servers.clear();
+            self.servers.get_mut().unwrap().clear();
         }
     }
 
     pub(crate) fn tools(
-        &mut self,
+        &self,
         server: &str,
         cancellation: &Cancellation,
         deadline: Option<Instant>,
     ) -> Result<Value> {
-        self.ensure(server, cancellation, deadline)?;
+        let client = self.ensure(server, cancellation, deadline)?;
         let (deadline, server_timeout) = request_deadline(&self.config.servers[server], deadline)?;
         let mut cursor = None;
         let mut tools = Vec::new();
         loop {
-            let wire_request = ClientRequest::ListToolsRequest(ListToolsRequest {
-                method: Default::default(),
-                params: Some(PaginatedRequestParam {
-                    cursor: cursor.clone(),
-                }),
-                extensions: Default::default(),
-            });
-            let result =
-                self.request(server, wire_request, cancellation, deadline, server_timeout)?;
+            let wire_request = ClientRequest::ListToolsRequest(ListToolsRequest::with_param(
+                PaginatedRequestParams::default().with_cursor(cursor.clone()),
+            ));
+            let result = self.request(
+                server,
+                &client,
+                wire_request,
+                cancellation,
+                deadline,
+                server_timeout,
+            )?;
             let ServerResult::ListToolsResult(result) = result else {
                 return Err("MCP server returned an unexpected tools/list result".into());
             };
@@ -159,29 +162,31 @@ impl Mcp {
     }
 
     pub(crate) fn call(
-        &mut self,
+        &self,
         server: &str,
         tool: &str,
         arguments: &Value,
         cancellation: &Cancellation,
         deadline: Option<Instant>,
     ) -> Result<Value> {
-        self.ensure(server, cancellation, deadline)?;
+        let client = self.ensure(server, cancellation, deadline)?;
         let (deadline, server_timeout) = request_deadline(&self.config.servers[server], deadline)?;
         let arguments: Map<String, Value> = match arguments {
             Value::Null => Map::new(),
             Value::Object(arguments) => arguments.clone(),
             _ => return Err(format!("MCP tool {tool:?} arguments must be an object").into()),
         };
-        let wire_request = ClientRequest::CallToolRequest(CallToolRequest {
-            method: Default::default(),
-            params: CallToolRequestParam {
-                name: tool.to_owned().into(),
-                arguments: Some(arguments),
-            },
-            extensions: Default::default(),
-        });
-        let result = self.request(server, wire_request, cancellation, deadline, server_timeout)?;
+        let wire_request = ClientRequest::CallToolRequest(CallToolRequest::new(
+            CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments),
+        ));
+        let result = self.request(
+            server,
+            &client,
+            wire_request,
+            cancellation,
+            deadline,
+            server_timeout,
+        )?;
         let ServerResult::CallToolResult(result) = result else {
             return Err("MCP server returned an unexpected tools/call result".into());
         };
@@ -189,8 +194,9 @@ impl Mcp {
     }
 
     fn request(
-        &mut self,
+        &self,
         server: &str,
+        client: &Arc<RunningService<RoleClient, ()>>,
         wire_request: ClientRequest,
         cancellation: &Cancellation,
         deadline: Option<Instant>,
@@ -204,7 +210,7 @@ impl Mcp {
             (Some(McpTransport::Stdio), _) | (None, None)
         );
         let result = RUNTIME.block_on(request(
-            self.servers[server].peer(),
+            client.peer(),
             wire_request,
             cancellation,
             deadline,
@@ -218,37 +224,46 @@ impl Mcp {
                     &error,
                     ServiceError::TransportClosed | ServiceError::TransportSend(_)
                 ) {
-                    self.servers.remove(server);
+                    self.drop_server(server, client);
                 }
                 Err(Box::new(error))
             }
             Err(RequestError::Timeout(timeout)) => {
-                self.servers.remove(server);
+                self.drop_server(server, client);
                 Err(Box::new(timeout))
             }
             Err(RequestError::Cancelled { notified }) => {
                 if !notified {
-                    self.servers.remove(server);
+                    self.drop_server(server, client);
                 }
                 Err("turn cancelled".into())
             }
         }
     }
 
+    /// Forget a broken connection unless another caller already replaced it.
+    fn drop_server(&self, name: &str, client: &Arc<RunningService<RoleClient, ()>>) {
+        let mut servers = self.servers.lock().unwrap();
+        if servers.get(name).is_some_and(|c| Arc::ptr_eq(c, client)) {
+            servers.remove(name);
+        }
+    }
+
     fn ensure(
-        &mut self,
+        &self,
         name: &str,
         cancellation: &Cancellation,
         deadline: Option<Instant>,
-    ) -> Result<()> {
-        if self
-            .servers
+    ) -> Result<Arc<RunningService<RoleClient, ()>>> {
+        let mut servers = self.servers.lock().unwrap();
+        if let Some(client) = servers
             .get(name)
-            .is_some_and(|client| !client.peer().is_transport_closed())
+            .filter(|client| !client.peer().is_transport_closed())
         {
-            return cancellation.check();
+            cancellation.check()?;
+            return Ok(client.clone());
         }
-        self.servers.remove(name);
+        servers.remove(name);
         let server = self
             .config
             .servers
@@ -285,22 +300,12 @@ impl Mcp {
                         );
                         Ok::<_, Box<dyn std::error::Error>>(().serve(transport).await?)
                     }
-                    (Some(McpTransport::Sse), url) => {
-                        let url = url.ok_or("MCP SSE server requires url")?;
-                        let config = SseClientConfig {
-                            sse_endpoint: url.to_owned().into(),
-                            ..Default::default()
-                        };
-                        let transport =
-                            SseClientTransport::start_with_client(http_client(&server)?, config)
-                                .await?;
-                        Ok::<_, Box<dyn std::error::Error>>(().serve(transport).await?)
-                    }
                 }
             },
         ))?;
-        self.servers.insert(name.to_owned(), client);
-        Ok(())
+        let client = Arc::new(client);
+        servers.insert(name.to_owned(), client.clone());
+        Ok(client)
     }
 }
 
@@ -328,7 +333,7 @@ fn command(
     Ok(command.into())
 }
 
-fn http_client(server: &McpServer) -> Result<rmcp_reqwest::Client> {
+fn http_client(server: &McpServer) -> Result<reqwest::Client> {
     let mut headers = HeaderMap::new();
     for (name, value) in &server.headers {
         headers.insert(
@@ -336,9 +341,9 @@ fn http_client(server: &McpServer) -> Result<rmcp_reqwest::Client> {
             HeaderValue::from_str(&crate::config::resolve_config_value(value)?)?,
         );
     }
-    Ok(rmcp_reqwest::Client::builder()
+    Ok(reqwest::Client::builder()
         .default_headers(headers)
-        .redirect(rmcp_reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::none())
         .build()?)
 }
 
