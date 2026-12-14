@@ -165,8 +165,7 @@ pub(crate) fn execute(
         env_references,
         deadline,
     )?;
-    let timeout = deadline.saturating_duration_since(Instant::now());
-    if timeout.is_zero() {
+    if Instant::now() >= deadline {
         return Err(format!("execute timeout after {} ms", options.timeout_ms).into());
     }
     let mut child = command(&options.bun, options, env_references)
@@ -188,7 +187,8 @@ pub(crate) fn execute(
     let watcher_cancellation = cancellation.clone();
     // Keep the group leader unreaped until the deadline watcher has stopped.
     let watcher = thread::spawn(move || {
-        if rx.recv_timeout(timeout) == Err(mpsc::RecvTimeoutError::Timeout) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if rx.recv_timeout(remaining) == Err(mpsc::RecvTimeoutError::Timeout) {
             watcher_cancellation.cancel();
             unsafe {
                 libc::killpg(group, libc::SIGKILL);
@@ -210,13 +210,14 @@ pub(crate) fn execute(
         delegation,
     };
     let outcome = converse(&mut worker, code, &mut child);
+    let finished = Instant::now();
     let _ = stop.send(());
     let expired = watcher.join().unwrap();
     if outcome.is_err() && !expired {
         registration.kill();
     }
     registration.wait(&mut child)?;
-    if expired {
+    if expired || finished >= deadline {
         return Err(format!("execute timeout after {} ms", options.timeout_ms).into());
     }
     cancellation.check()?;
