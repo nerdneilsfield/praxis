@@ -459,7 +459,7 @@ fn execute(
 }
 
 fn model(session: &Session, observer: Shared) -> Result<Responses> {
-    let mut model = Responses::new(session.fixed())?;
+    let mut model = session.responses()?;
     model.set_cancellation(session.cancellation().clone());
     model.set_delta_sink(Box::new(move |delta| {
         let line = json!({

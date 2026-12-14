@@ -1,5 +1,5 @@
 use praxis::{
-    Approver, Command, Responses, Result, Session, UndoApprover, client, command_report,
+    Approver, Command, Result, Session, UndoApprover, client, command_report,
     config::{Config, Options, ProjectTrust, TrustStatus},
     daemon,
 };
@@ -181,7 +181,7 @@ fn cli() -> Result<()> {
                 }
                 match command {
                     Command::Message(text) => {
-                        let mut provider = Responses::new(open.fixed())?;
+                        let mut provider = open.responses()?;
                         println!("{}", open.turn(&mut provider, &text)?);
                     }
                     Command::Models | Command::Model(None) | Command::Effort(None) => {
@@ -192,11 +192,11 @@ fn cli() -> Result<()> {
                     Command::Reload => println!("{}", open.reload(&config)?),
                     Command::Context => println!("{}", open.context_report()?),
                     Command::Compact => {
-                        let mut provider = Responses::new(open.fixed())?;
+                        let mut provider = open.responses()?;
                         println!("{}", open.compact_report(&mut provider)?);
                     }
                     Command::Refine { global } => {
-                        let mut provider = Responses::new(open.fixed())?;
+                        let mut provider = open.responses()?;
                         println!(
                             "{}",
                             open.refine(&config, &mut provider, global, &mut Terminal)?

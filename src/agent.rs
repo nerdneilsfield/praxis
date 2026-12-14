@@ -4,7 +4,8 @@ use crate::{
     check, checkpoint,
     checkpoint::PromptItem,
     config::{
-        Config, Mcp as McpConfig, ModelSpec, REASONING_EFFORTS, SessionConfig, reasoning_effort,
+        Config, Mcp as McpConfig, ModelCatalog, ModelSpec, REASONING_EFFORTS, SessionConfig,
+        reasoning_effort,
     },
     context, context_budget,
     context_budget::ContextStats,
@@ -77,7 +78,7 @@ struct Execute {
 }
 
 pub enum Selection {
-    Model { name: String, spec: ModelSpec },
+    Model { name: String, spec: Box<ModelSpec> },
     Effort(&'static str),
 }
 
@@ -135,12 +136,10 @@ impl Command {
     pub fn selection(&self, config: &Config) -> Result<Option<Selection>> {
         match self {
             Self::Model(Some(name)) => {
-                let spec = config
-                    .model_spec(name)
-                    .ok_or_else(|| format!("unknown model {name:?}; use /models to list models"))?;
+                let spec = config.model_spec(name)?;
                 Ok(Some(Selection::Model {
                     name: name.clone(),
-                    spec,
+                    spec: Box::new(spec),
                 }))
             }
             Self::Effort(Some(effort)) => {
@@ -181,6 +180,7 @@ pub fn command_report(
 pub struct Session {
     history: History,
     fixed: SessionConfig,
+    catalog: ModelCatalog,
     cancellation: Cancellation,
     project_trusted: bool,
     undo: undo::Workspace,
@@ -192,6 +192,7 @@ impl Session {
     fn from_history(
         history: History,
         fixed: SessionConfig,
+        catalog: ModelCatalog,
         project_trusted: bool,
         mcp_config: McpConfig,
         skills: Skills,
@@ -206,6 +207,7 @@ impl Session {
         Ok(Self {
             history,
             fixed,
+            catalog,
             cancellation,
             project_trusted,
             undo: undo::Workspace::default(),
@@ -223,6 +225,7 @@ impl Session {
         Self::from_history(
             history,
             fixed,
+            config.model_catalog(),
             config.project_trusted,
             config.mcp.clone(),
             skills,
@@ -246,6 +249,7 @@ impl Session {
         Self::from_history(
             history,
             fixed,
+            config.model_catalog(),
             config.project_trusted,
             config.mcp.clone(),
             skills,
@@ -267,7 +271,12 @@ impl Session {
     pub fn select(&mut self, selection: Selection) -> Result<String> {
         match selection {
             Selection::Model { name, spec } => {
+                let spec = *spec;
                 self.fixed.model.name = Some(name.clone());
+                self.fixed.model.key = spec.key;
+                self.fixed.model.id = spec.id;
+                self.fixed.model.provider = spec.provider;
+                self.fixed.model.api = spec.api;
                 self.fixed.model.base_url = spec.base_url;
                 self.fixed.model.api_key_env = spec.api_key_env;
                 self.fixed.model.context_window = spec.context_window;
@@ -282,6 +291,13 @@ impl Session {
                 Ok(format!("effort {effort}"))
             }
         }
+    }
+
+    pub fn responses(&self) -> Result<Responses> {
+        Responses::new(
+            self.catalog.runtime(&self.fixed.model)?,
+            self.fixed.model.effort.clone(),
+        )
     }
 
     pub fn usage_report(&self) -> Result<String> {
@@ -1064,6 +1080,7 @@ pub(crate) struct Delegation {
     state: std::path::PathBuf,
     parent_session: String,
     fixed: SessionConfig,
+    catalog: ModelCatalog,
     snapshot: Value,
     project_trusted: bool,
     mcp_config: McpConfig,
@@ -1077,6 +1094,7 @@ impl Delegation {
             state: session.history.state.clone(),
             parent_session: session.id().to_owned(),
             fixed: session.fixed.clone(),
+            catalog: session.catalog.clone(),
             snapshot: session.history.snapshot()?.to_value(),
             project_trusted: session.project_trusted,
             mcp_config: session.mcp.config().clone(),
@@ -1096,13 +1114,14 @@ impl Delegation {
         let mut session = Session::from_history(
             history,
             self.fixed.clone(),
+            self.catalog.clone(),
             self.project_trusted,
             self.mcp_config.clone(),
             self.skills.clone(),
         )?;
         let cancellation = cancellation.follow();
         session.set_cancellation(cancellation.clone());
-        let mut model = Responses::new(session.fixed())?;
+        let mut model = session.responses()?;
         model.set_cancellation(cancellation);
         session.run_turn(&mut model, prompt, false)
     }

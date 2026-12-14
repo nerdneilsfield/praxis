@@ -102,6 +102,10 @@ pub struct SessionConfig {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SessionModel {
     pub name: Option<String>,
+    pub key: String,
+    pub id: String,
+    pub provider: Option<String>,
+    pub api: ModelApi,
     pub base_url: Option<String>,
     pub api_key_env: String,
     pub context_window: usize,
@@ -113,12 +117,40 @@ impl Default for SessionModel {
     fn default() -> Self {
         Self {
             name: None,
+            key: String::new(),
+            id: String::new(),
+            provider: None,
+            api: ModelApi::OpenaiResponses,
             base_url: None,
             api_key_env: "PRAXIS_API_KEY".into(),
             context_window: DEFAULT_CONTEXT_WINDOW,
             reserve_output_tokens: DEFAULT_RESERVE_OUTPUT_TOKENS,
             effort: None,
             pricing: ModelPrices::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+pub enum ModelApi {
+    #[default]
+    #[serde(rename = "openai-responses")]
+    OpenaiResponses,
+    #[serde(rename = "openai-completions")]
+    OpenaiCompletions,
+    #[serde(rename = "anthropic-messages")]
+    AnthropicMessages,
+    #[serde(rename = "openai-codex-responses")]
+    OpenaiCodexResponses,
+}
+
+impl ModelApi {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenaiResponses => "openai-responses",
+            Self::OpenaiCompletions => "openai-completions",
+            Self::AnthropicMessages => "anthropic-messages",
+            Self::OpenaiCodexResponses => "openai-codex-responses",
         }
     }
 }
@@ -133,6 +165,11 @@ pub struct ModelPrices {
 
 #[derive(Clone, Debug)]
 pub struct ModelSpec {
+    pub key: String,
+    pub id: String,
+    pub provider: Option<String>,
+    pub display_name: Option<String>,
+    pub api: ModelApi,
     pub base_url: Option<String>,
     pub api_key_env: String,
     pub context_window: usize,
@@ -140,11 +177,30 @@ pub struct ModelSpec {
     pub pricing: ModelPrices,
 }
 
+#[derive(Clone, Default)]
+pub struct ModelCatalog {
+    models: BTreeMap<String, ModelSpec>,
+    providers: BTreeMap<String, CatalogProvider>,
+}
+
+#[derive(Clone, Default)]
+struct CatalogProvider {
+    api_key: Option<String>,
+    headers: BTreeMap<String, String>,
+}
+
+pub struct RuntimeModel {
+    pub id: String,
+    pub api: ModelApi,
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    pub headers: BTreeMap<String, String>,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Global {
     model: Model,
-    models: BTreeMap<String, ModelEntry>,
     #[serde(deserialize_with = "execution_with_defaults")]
     execution: Execution,
     mcp: Mcp,
@@ -186,15 +242,45 @@ struct Model {
     context_window: Option<usize>,
     reserve_output_tokens: Option<usize>,
 }
+
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct ModelEntry {
-    base_url: Option<String>,
-    api_key_env: Option<String>,
-    context_window: Option<usize>,
-    reserve_output_tokens: Option<usize>,
-    pricing: ModelPrices,
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct ModelsFile {
+    #[serde(rename = "$schema")]
+    _schema: Option<String>,
+    providers: BTreeMap<String, ProviderEntry>,
 }
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct ProviderEntry {
+    base_url: Option<String>,
+    api: Option<ModelApi>,
+    api_key: Option<String>,
+    headers: BTreeMap<String, String>,
+    models: Vec<ModelEntry>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct ModelEntry {
+    id: String,
+    name: Option<String>,
+    base_url: Option<String>,
+    api: Option<ModelApi>,
+    context_window: Option<usize>,
+    max_tokens: Option<usize>,
+    cost: ModelCost,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct ModelCost {
+    input: Option<f64>,
+    output: Option<f64>,
+    cache_read: Option<f64>,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Memory {
@@ -348,6 +434,7 @@ pub struct Config {
     pub workspace: PathBuf,
     pub state_dir: PathBuf,
     pub config_path: PathBuf,
+    pub models_path: PathBuf,
     /// Whether the global file was named by --config or PRAXIS_CONFIG. A
     /// default path that does not exist is not a configuration of its own,
     /// so a client must not pass it on as one.
@@ -356,13 +443,17 @@ pub struct Config {
     pub warn_lines: usize,
     pub warn_tokens: usize,
     pub model: Option<String>,
+    pub model_key: String,
+    pub model_id: String,
+    pub model_provider: Option<String>,
+    pub api: ModelApi,
     pub base_url: Option<String>,
     pub api_key_env: String,
     pub context_window: usize,
     pub reserve_output_tokens: usize,
     pub effort: Option<String>,
     pub pricing: ModelPrices,
-    pub models: BTreeMap<String, ModelSpec>,
+    pub model_catalog: ModelCatalog,
     pub execution: Execution,
     pub mcp: Mcp,
     pub project_root: PathBuf,
@@ -496,6 +587,260 @@ fn prices(prices: ModelPrices) -> Result<ModelPrices> {
     Ok(prices)
 }
 
+impl ModelCatalog {
+    fn load(path: &Path) -> Result<Self> {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(format!("{}: {error}", path.display()).into()),
+        };
+        let file: ModelsFile =
+            serde_json::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+        let mut catalog = Self::default();
+        for (provider_id, provider) in file.providers {
+            if provider_id.trim().is_empty() {
+                return Err(format!("{}: provider id must not be empty", path.display()).into());
+            }
+            let api_key_env = provider
+                .api_key
+                .as_deref()
+                .and_then(first_env_reference)
+                .unwrap_or_default()
+                .to_owned();
+            for entry in provider.models {
+                let id = entry.id.trim();
+                if id.is_empty() {
+                    return Err(format!(
+                        "{}: providers.{provider_id} model id must not be empty",
+                        path.display()
+                    )
+                    .into());
+                }
+                let key = format!("{provider_id}/{id}");
+                if catalog.models.contains_key(&key) {
+                    return Err(format!("{}: duplicate model {key:?}", path.display()).into());
+                }
+                let api = entry.api.or(provider.api).ok_or_else(|| {
+                    format!(
+                        "{}: providers.{provider_id}.models.{id}.api is required",
+                        path.display()
+                    )
+                })?;
+                let base_url = entry
+                    .base_url
+                    .clone()
+                    .or_else(|| provider.base_url.clone())
+                    .ok_or_else(|| {
+                        format!(
+                            "{}: providers.{provider_id}.models.{id}.baseUrl is required",
+                            path.display()
+                        )
+                    })?;
+                let context_window = entry.context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW);
+                let reserve_output_tokens =
+                    entry.max_tokens.unwrap_or(DEFAULT_RESERVE_OUTPUT_TOKENS);
+                if context_window == 0 || reserve_output_tokens >= context_window {
+                    return Err(format!(
+                        "{}: providers.{provider_id}.models.{id}.contextWindow must be positive \
+                         and greater than maxTokens",
+                        path.display()
+                    )
+                    .into());
+                }
+                let pricing = prices(ModelPrices {
+                    input: entry.cost.input,
+                    cached_input: entry.cost.cache_read,
+                    output: entry.cost.output,
+                })
+                .map_err(|error| {
+                    format!(
+                        "{}: providers.{provider_id}.models.{id}.cost: {error}",
+                        path.display()
+                    )
+                })?;
+                catalog.models.insert(
+                    key.clone(),
+                    ModelSpec {
+                        key,
+                        id: id.to_owned(),
+                        provider: Some(provider_id.clone()),
+                        display_name: entry.name,
+                        api,
+                        base_url: Some(base_url),
+                        api_key_env: api_key_env.clone(),
+                        context_window,
+                        reserve_output_tokens,
+                        pricing,
+                    },
+                );
+            }
+            catalog.providers.insert(
+                provider_id,
+                CatalogProvider {
+                    api_key: provider.api_key,
+                    headers: provider.headers,
+                },
+            );
+        }
+        Ok(catalog)
+    }
+
+    pub fn resolve(&self, query: &str) -> Result<(String, ModelSpec)> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Err("model is not configured; set --model, PRAXIS_MODEL or model.name".into());
+        }
+        if let Some(spec) = self.models.get(query) {
+            return Ok((query.to_owned(), spec.clone()));
+        }
+        let matches = self
+            .models
+            .iter()
+            .filter(|(_, spec)| spec.id == query)
+            .collect::<Vec<_>>();
+        match matches.as_slice() {
+            [(key, spec)] => Ok(((*key).clone(), (*spec).clone())),
+            [] => Err(format!("unknown model {query:?}; use /models to list models").into()),
+            _ => Err(format!(
+                "model id {query:?} is ambiguous; use one of {}",
+                matches
+                    .iter()
+                    .map(|(key, _)| key.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+            .into()),
+        }
+    }
+
+    pub fn runtime(&self, model: &SessionModel) -> Result<RuntimeModel> {
+        if model.provider.is_none() {
+            let api_key = if model.api_key_env.is_empty() {
+                None
+            } else {
+                Some(
+                    env::var(&model.api_key_env)
+                        .ok()
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| {
+                            format!(
+                                "environment variable {} is not set or empty",
+                                model.api_key_env
+                            )
+                        })?,
+                )
+            };
+            return Ok(RuntimeModel {
+                id: model.id.clone(),
+                api: model.api,
+                base_url: model.base_url.clone(),
+                api_key,
+                headers: BTreeMap::new(),
+            });
+        }
+        let spec = self
+            .models
+            .get(&model.key)
+            .ok_or_else(|| format!("unknown model {:?}; use /models to list models", model.key))?;
+        let provider = model
+            .provider
+            .as_ref()
+            .and_then(|provider| self.providers.get(provider))
+            .ok_or_else(|| format!("unknown model provider {:?}", model.provider))?;
+        let api_key = provider
+            .api_key
+            .as_deref()
+            .map(resolve_config_value)
+            .transpose()?
+            .filter(|value| !value.is_empty());
+        let headers = provider
+            .headers
+            .iter()
+            .map(|(name, value)| {
+                resolve_config_value(value)
+                    .map(|value| (name.clone(), value))
+                    .map_err(|error| format!("could not resolve header {name:?}: {error}").into())
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        Ok(RuntimeModel {
+            id: spec.id.clone(),
+            api: spec.api,
+            base_url: spec.base_url.clone(),
+            api_key,
+            headers,
+        })
+    }
+
+    pub fn report(&self, current: Option<&str>) -> String {
+        let current = current
+            .and_then(|name| self.resolve(name).ok())
+            .map(|(key, _)| key)
+            .or_else(|| current.map(str::to_owned));
+        self.models
+            .iter()
+            .map(|(key, model)| {
+                let display = model
+                    .display_name
+                    .as_deref()
+                    .filter(|name| *name != model.id)
+                    .map_or_else(String::new, |name| format!(" ({name})"));
+                format!(
+                    "{} {key}{display} · api {} · context {} · input {} · cached {} · output {}",
+                    if current.as_deref() == Some(key) {
+                        "*"
+                    } else {
+                        " "
+                    },
+                    model.api.as_str(),
+                    model.context_window,
+                    model.pricing.input_report(),
+                    model.pricing.cached_input_report(),
+                    model.pricing.output_report(),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+fn resolve_config_value(value: &str) -> Result<String> {
+    if let Some(command) = value.strip_prefix('!') {
+        let output = Command::new("/bin/sh")
+            .args(["-c", command])
+            .output()
+            .map_err(|_| "model config command could not run")?;
+        if !output.status.success() {
+            return Err("model config command failed".into());
+        }
+        return String::from_utf8(output.stdout)
+            .map(|value| value.trim().to_owned())
+            .map_err(|_| "model config command returned invalid UTF-8".into());
+    }
+    shellexpand::env(value)
+        .map(|value| value.into_owned())
+        .map_err(|error| format!("model config environment error: {error}").into())
+}
+
+fn first_env_reference(value: &str) -> Option<&str> {
+    let mut rest = value;
+    loop {
+        let index = rest.find('$')?;
+        rest = &rest[index + 1..];
+        if rest.starts_with('$') {
+            rest = &rest[1..];
+            continue;
+        }
+        if let Some(braced) = rest.strip_prefix('{') {
+            let end = braced.find('}')?;
+            return Some(&braced[..end]);
+        }
+        let end = rest
+            .find(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
+            .unwrap_or(rest.len());
+        return (end > 0).then_some(&rest[..end]);
+    }
+}
+
 impl ModelPrices {
     pub fn cost(
         &self,
@@ -605,19 +950,6 @@ impl Config {
         };
         let (model, s) = resolve(opts.model, "PRAXIS_MODEL", g.model.name.clone(), &global);
         add("model.name", model.clone().unwrap_or_default(), &s);
-        let model_origin = |key: &str| {
-            if model.as_deref().is_some_and(|name| {
-                table
-                    .get("models")
-                    .and_then(|models| models.get(name))
-                    .and_then(|entry| entry.get(key))
-                    .is_some()
-            }) {
-                global.as_str()
-            } else {
-                origin("model", key)
-            }
-        };
         let effort = g
             .model
             .effort
@@ -636,17 +968,9 @@ impl Config {
             effort.clone().unwrap_or_else(|| "default".into()),
             origin("model", "effort"),
         );
-        if !g.models.is_empty()
-            && model
-                .as_ref()
-                .is_some_and(|model| !g.models.contains_key(model))
-        {
-            return Err(format!(
-                "{global}: unknown model {:?}",
-                model.as_deref().unwrap_or_default()
-            )
-            .into());
-        }
+        let models_path = path.with_file_name("models.json");
+        let models_origin = models_path.display().to_string();
+        let model_catalog = ModelCatalog::load(&models_path)?;
         let (base_override, base_source) =
             resolve(opts.base_url, "PRAXIS_BASE_URL", None::<String>, &global);
         let default_base_url = g.model.base_url.clone();
@@ -660,51 +984,50 @@ impl Config {
             .model
             .reserve_output_tokens
             .unwrap_or(DEFAULT_RESERVE_OUTPUT_TOKENS);
-        let mut models = BTreeMap::new();
-        for (name, entry) in &g.models {
-            let context_window = entry.context_window.unwrap_or(default_context_window);
-            let reserve_output_tokens = entry
-                .reserve_output_tokens
-                .unwrap_or(default_reserve_output_tokens);
-            if context_window == 0 || reserve_output_tokens >= context_window {
-                return Err(format!(
-                    "{global}: models.{name}.context_window must be positive and greater than reserve_output_tokens"
-                )
-                .into());
-            }
-            let pricing = prices(entry.pricing)
-                .map_err(|error| format!("{global}: models.{name}: {error}"))?;
-            models.insert(
-                name.clone(),
-                ModelSpec {
-                    base_url: base_override
-                        .clone()
-                        .or_else(|| entry.base_url.clone())
-                        .or_else(|| default_base_url.clone()),
-                    api_key_env: entry
-                        .api_key_env
-                        .clone()
-                        .unwrap_or_else(|| default_api_key_env.clone()),
-                    context_window,
-                    reserve_output_tokens,
-                    pricing,
-                },
-            );
-        }
-        let selected = model
+        let catalog_selected = model
+            .as_deref()
+            .filter(|_| !model_catalog.models.is_empty())
+            .map(|query| model_catalog.resolve(query))
+            .transpose()?;
+        let selected_key = catalog_selected
             .as_ref()
-            .and_then(|name| models.get(name))
-            .cloned()
-            .unwrap_or_else(|| ModelSpec {
+            .map_or_else(|| model.clone().unwrap_or_default(), |(key, _)| key.clone());
+        let selected = catalog_selected.map_or_else(
+            || ModelSpec {
+                key: selected_key.clone(),
+                id: model.clone().unwrap_or_default(),
+                provider: None,
+                display_name: None,
+                api: ModelApi::OpenaiResponses,
                 base_url: base_override.clone().or_else(|| default_base_url.clone()),
                 api_key_env: default_api_key_env.clone(),
                 context_window: default_context_window,
                 reserve_output_tokens: default_reserve_output_tokens,
                 pricing: ModelPrices::default(),
-            });
+            },
+            |(_, mut spec)| {
+                spec.base_url = base_override.clone().or_else(|| spec.base_url.clone());
+                spec
+            },
+        );
+        let model_origin = |key: &str| {
+            if selected.provider.is_some() {
+                models_origin.clone()
+            } else if table
+                .get("model")
+                .and_then(|model| model.get(key))
+                .is_some()
+            {
+                global.clone()
+            } else {
+                "default".into()
+            }
+        };
         let base_url = selected.base_url.clone();
         let source = if base_override.is_some() {
             base_source.as_str()
+        } else if selected.provider.is_some() {
+            models_origin.as_str()
         } else if base_url.is_some() {
             global.as_str()
         } else {
@@ -719,11 +1042,13 @@ impl Config {
         if api_key_env.contains(['=', '\0']) {
             return Err(format!("{global}: invalid model.api_key_env").into());
         }
-        add(
-            "model.api_key_env",
-            api_key_env.clone(),
-            model_origin("api_key_env"),
-        );
+        if selected.provider.is_none() {
+            add(
+                "model.api_key_env",
+                api_key_env.clone(),
+                &model_origin("api_key_env"),
+            );
+        }
         let context_window = selected.context_window;
         let reserve_output_tokens = selected.reserve_output_tokens;
         if context_window == 0 || reserve_output_tokens >= context_window {
@@ -739,10 +1064,21 @@ impl Config {
             add(
                 &format!("model.{key}"),
                 value.to_string(),
-                model_origin(key),
+                &model_origin(key),
             );
         }
         let pricing = selected.pricing;
+        add("model.id", selected.id.clone(), &model_origin("id"));
+        add(
+            "model.provider",
+            selected.provider.clone().unwrap_or_default(),
+            &model_origin("provider"),
+        );
+        add(
+            "model.api",
+            selected.api.as_str().into(),
+            &model_origin("api"),
+        );
         for (name, server) in &g.mcp.servers {
             add(
                 &format!("mcp.servers.{name}.command"),
@@ -879,44 +1215,49 @@ impl Config {
                 if rounds_set { &local } else { "default" },
             );
         }
-        for (name, model) in &models {
+        for (key, model) in &model_catalog.models {
             add(
-                &format!("models.{name}.context_window"),
+                &format!("models.{key}.context_window"),
                 model.context_window.to_string(),
-                &global,
+                &models_origin,
             );
             add(
-                &format!("models.{name}.pricing.input"),
+                &format!("models.{key}.cost.input"),
                 price_report(model.pricing.input),
-                &global,
+                &models_origin,
             );
             add(
-                &format!("models.{name}.pricing.cached_input"),
+                &format!("models.{key}.cost.cacheRead"),
                 price_report(model.pricing.cached_input),
-                &global,
+                &models_origin,
             );
             add(
-                &format!("models.{name}.pricing.output"),
+                &format!("models.{key}.cost.output"),
                 price_report(model.pricing.output),
-                &global,
+                &models_origin,
             );
         }
         Ok(Self {
             workspace,
             state_dir,
             config_path: path,
+            models_path,
             config_explicit: !optional,
             memory_dir: dir,
             warn_lines,
             warn_tokens,
             model,
+            model_key: selected.key,
+            model_id: selected.id,
+            model_provider: selected.provider,
+            api: selected.api,
             base_url,
             api_key_env,
             context_window,
             reserve_output_tokens,
             effort,
             pricing,
-            models,
+            model_catalog,
             execution,
             mcp: g.mcp,
             project_root: trust.root,
@@ -928,6 +1269,10 @@ impl Config {
         SessionConfig {
             model: SessionModel {
                 name: self.model.clone(),
+                key: self.model_key.clone(),
+                id: self.model_id.clone(),
+                provider: self.model_provider.clone(),
+                api: self.api,
                 base_url: self.base_url.clone(),
                 api_key_env: self.api_key_env.clone(),
                 context_window: self.context_window,
@@ -952,30 +1297,21 @@ impl Config {
     }
 
     pub fn models_report(&self, current: Option<&str>) -> String {
-        if self.models.is_empty() {
+        if self.model_catalog.models.is_empty() {
             return self.model.as_deref().map_or_else(
                 || "no models configured".into(),
                 |model| format!("{model} · no model catalog configured"),
             );
         }
-        self.models
-            .iter()
-            .map(|(name, model)| {
-                format!(
-                    "{} {name} · context {} · input {} · cached {} · output {}",
-                    if current == Some(name) { "*" } else { " " },
-                    model.context_window,
-                    model.pricing.input_report(),
-                    model.pricing.cached_input_report(),
-                    model.pricing.output_report(),
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        self.model_catalog.report(current)
     }
 
-    pub fn model_spec(&self, name: &str) -> Option<ModelSpec> {
-        self.models.get(name).cloned()
+    pub fn model_spec(&self, name: &str) -> Result<ModelSpec> {
+        self.model_catalog.resolve(name).map(|(_, spec)| spec)
+    }
+
+    pub fn model_catalog(&self) -> ModelCatalog {
+        self.model_catalog.clone()
     }
 
     pub fn effort_report(effort: Option<&str>) -> String {

@@ -39,6 +39,10 @@ fn request(listener: &TcpListener) -> (TcpStream, Value) {
     let headers = headers.to_ascii_lowercase();
     assert!(headers.starts_with("post /v1/responses http/1.1"));
     assert!(headers.contains("authorization: bearer local-secret\r\n"));
+    assert!(
+        headers.contains("x-provider: header-secret\r\n"),
+        "{headers}"
+    );
     let n = headers
         .lines()
         .find_map(|s| s.strip_prefix("content-length: "))
@@ -48,7 +52,7 @@ fn request(listener: &TcpListener) -> (TcpStream, Value) {
     let mut body = vec![0; n];
     reader.read_exact(&mut body).unwrap();
     let body: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(body["model"], "local");
+    assert_eq!(body["model"], "real-local");
     assert_eq!(body["reasoning"]["effort"], "high");
     assert_eq!(body["stream"], true);
     assert_eq!(body["store"], false);
@@ -102,21 +106,38 @@ fn tool_continuation_and_interrupted_stream() {
     ));
     fs::create_dir_all(&root).unwrap();
     let config = root.join("config.toml");
-    fs::write(
-        &config,
-        "[model]\nname='local'\neffort='high'\napi_key_env='TEST_GATEWAY_KEY'\n\
-         [models.local.pricing]\ninput=3\ncached_input=0.3\noutput=15\n",
-    )
-    .unwrap();
+    fs::write(&config, "[model]\nname='real-local'\neffort='high'\n").unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let url = format!("http://{}/v1/", listener.local_addr().unwrap());
+    fs::write(
+        root.join("models.json"),
+        format!(
+            r#"{{
+              "providers": {{
+                "local": {{
+                  "baseUrl": "{url}",
+                  "api": "openai-responses",
+                  "apiKey": "$TEST_GATEWAY_KEY",
+                  "headers": {{"x-provider": "$PRAXIS_TEST_HEADER"}},
+                  "models": [{{
+                    "id": "real-local",
+                    "name": "Local",
+                    "contextWindow": 128000,
+                    "maxTokens": 16384,
+                    "cost": {{"input": 3, "cacheRead": 0.3, "output": 15}}
+                  }}]
+                }}
+              }}
+            }}"#
+        ),
+    )
+    .unwrap();
     let loaded = Config::load(Options {
         workspace: Some(root.clone()),
         config: Some(config.clone()),
         state_dir: Some(root.clone()),
-        model: Some("local".into()),
-        base_url: Some(url.clone()),
+        ..Default::default()
     })
     .unwrap();
     let created = Session::create(&loaded).unwrap();
@@ -177,6 +198,7 @@ fn tool_continuation_and_interrupted_stream() {
             .env_clear()
             .env("PATH", env::var_os("PATH").unwrap())
             .env("TEST_GATEWAY_KEY", "local-secret")
+            .env("PRAXIS_TEST_HEADER", "header-secret")
             .arg("--workspace")
             .arg(&root)
             .arg("--config")
@@ -196,7 +218,9 @@ fn tool_continuation_and_interrupted_stream() {
     assert_eq!(String::from_utf8(ok.stdout).unwrap().trim(), "雪");
     let failed = run();
     assert!(!failed.status.success());
-    assert!(!String::from_utf8_lossy(&failed.stderr).contains("local-secret"));
+    let failed_stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed_stderr.contains("local-secret"));
+    assert!(!failed_stderr.contains("header-secret"));
     let malformed = run();
     assert!(!malformed.status.success());
     assert!(
@@ -218,7 +242,8 @@ fn tool_continuation_and_interrupted_stream() {
     assert_eq!(count("user_message"), 4);
     let secrets: i64 = db
         .query_row(
-            "SELECT count(*) FROM sessions WHERE config LIKE '%local-secret%'",
+            "SELECT count(*) FROM sessions WHERE config LIKE '%local-secret%' \
+             OR config LIKE '%header-secret%' OR config LIKE '%apiKey%'",
             [],
             |r| r.get(0),
         )
@@ -263,7 +288,7 @@ fn tool_continuation_and_interrupted_stream() {
         "first token ",
         "tools 1 calls",
         "request t",
-        "model local",
+        "model real-local",
     ] {
         assert!(usage.contains(expected), "{usage}");
     }

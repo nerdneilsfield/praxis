@@ -115,16 +115,36 @@ fn model_catalog_switch_and_effort_persist() {
     ));
     fs::create_dir_all(&root).unwrap();
     let config_path = root.join("config.toml");
+    let models_path = root.join("models.json");
     let state = root.join("state");
+    fs::write(&config_path, "[model]\nname='real-alpha'\neffort='low'\n").unwrap();
     fs::write(
-        &config_path,
-        "[model]\nname='alpha'\neffort='low'\n\
-         [models.alpha]\nbase_url='http://127.0.0.1:1/v1'\napi_key_env=''\n\
-         context_window=64000\nreserve_output_tokens=1000\n\
-         [models.alpha.pricing]\ninput=1.5\ncached_input=0.15\noutput=6\n\
-         [models.beta]\nbase_url='http://127.0.0.1:1/v1'\napi_key_env=''\n\
-         context_window=128000\nreserve_output_tokens=8192\n\
-         [models.beta.pricing]\ninput=3\ncached_input=0.3\noutput=12\n",
+        &models_path,
+        r#"{
+          "providers": {
+            "primary": {
+              "baseUrl": "http://127.0.0.1:1/v1",
+              "api": "openai-responses",
+              "apiKey": "$PRAXIS_TEST_KEY",
+              "headers": {"x-provider": "$PRAXIS_TEST_HEADER"},
+              "models": [
+                {
+                  "id": "real-alpha",
+                  "name": "Alpha",
+                  "contextWindow": 64000,
+                  "maxTokens": 1000,
+                  "cost": {"input": 1.5, "cacheRead": 0.15, "output": 6}
+                },
+                {
+                  "id": "real-beta",
+                  "contextWindow": 128000,
+                  "maxTokens": 8192,
+                  "cost": {"input": 3, "cacheRead": 0.3, "output": 12}
+                }
+              ]
+            }
+          }
+        }"#,
     )
     .unwrap();
     let options = || Options {
@@ -161,36 +181,73 @@ fn model_catalog_switch_and_effort_persist() {
     assert!(empty_usage.contains("first token unknown"), "{empty_usage}");
     let shown = cli(&["config", "show", "--sources"]);
     for key in [
-        "model.api_key_env",
         "model.context_window",
         "model.reserve_output_tokens",
+        "model.id",
+        "model.api",
     ] {
         let line = shown
             .lines()
             .find(|line| line.starts_with(key))
             .unwrap_or_else(|| panic!("missing {key}: {shown}"));
         assert!(
-            line.ends_with(&format!("({})", config_path.display())),
+            line.ends_with(&format!("({})", models_path.display())),
             "{line}"
         );
     }
     let listed = cli(&["/models"]);
     assert!(
-        listed.contains("* alpha")
+        listed.contains("* primary/real-alpha (Alpha)")
             && listed.contains("cached 0.15 /M")
-            && listed.contains(" beta "),
+            && listed.contains(" primary/real-beta "),
         "{listed}"
     );
     assert_eq!(
-        cli(&["--session", &id, "/model", "beta"]).trim(),
-        "model beta"
+        cli(&["--session", &id, "/model", "primary/real-beta"]).trim(),
+        "model primary/real-beta"
     );
     assert_eq!(
         cli(&["--session", &id, "/effort", "high"]).trim(),
         "effort high"
     );
+    assert_eq!(
+        cli(&["--session", &id, "/model", "real-alpha"]).trim(),
+        "model real-alpha"
+    );
+    assert_eq!(
+        cli(&["--session", &id, "/model", "primary/real-beta"]).trim(),
+        "model primary/real-beta"
+    );
     let resumed = Session::resume(&Config::load(options()).unwrap(), &id).unwrap();
-    assert_eq!(resumed.fixed().model.name.as_deref(), Some("beta"));
+    assert_eq!(
+        resumed.fixed().model.name.as_deref(),
+        Some("primary/real-beta")
+    );
+    assert_eq!(resumed.fixed().model.key, "primary/real-beta");
+    assert_eq!(resumed.fixed().model.id, "real-beta");
     assert_eq!(resumed.fixed().model.effort.as_deref(), Some("high"));
     assert_eq!(resumed.fixed().model.pricing.output, Some(12.0));
+
+    fs::write(
+        &models_path,
+        r#"{
+          "providers": {
+            "primary": {
+              "baseUrl": "http://127.0.0.1:1/v1",
+              "api": "openai-responses",
+              "models": [{"id": "real-alpha"}]
+            },
+            "secondary": {
+              "baseUrl": "http://127.0.0.1:1/v1",
+              "api": "openai-responses",
+              "models": [{"id": "real-alpha"}]
+            }
+          }
+        }"#,
+    )
+    .unwrap();
+    let error = Config::load(options()).err().unwrap().to_string();
+    assert!(error.contains("ambiguous"), "{error}");
+    assert!(error.contains("primary/real-alpha"), "{error}");
+    assert!(error.contains("secondary/real-alpha"), "{error}");
 }

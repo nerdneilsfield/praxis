@@ -23,3 +23,4 @@ futures-util = "0.3.34"
 rmcp = { version = "3.13.0", default-features = false, features = ["client", "transport-child-process"] }
 serde-saphyr = { version = "3.0.0", default-features = false, features = ["deserialize"] }
 walkdir = "2.5.1"
+shellexpand = "3.1.2"

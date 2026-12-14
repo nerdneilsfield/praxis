@@ -1,9 +1,12 @@
 use crate::{
-    Provider, ProviderResponse, Result, cancel::Cancellation, config::SessionConfig,
+    Provider, ProviderResponse, Result,
+    cancel::Cancellation,
+    config::{ModelApi, RuntimeModel},
     provider::Usage,
 };
 use eventsource_stream::{EventStreamError, Eventsource};
 use futures_util::StreamExt;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
@@ -18,24 +21,22 @@ pub struct Responses {
     url: reqwest::Url,
     model: String,
     effort: Option<String>,
-    authorization: Option<reqwest::header::HeaderValue>,
+    headers: HeaderMap,
     cancellation: Cancellation,
     delta: Option<DeltaSink>,
     runtime: Runtime,
 }
 
 impl Responses {
-    pub fn new(config: &SessionConfig) -> Result<Self> {
-        let model = config
-            .model
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .ok_or("model is not configured; set --model, PRAXIS_MODEL or model.name")?
-            .to_owned();
+    pub fn new(config: RuntimeModel, effort: Option<String>) -> Result<Self> {
+        if config.api != ModelApi::OpenaiResponses {
+            return Err(format!("model API {} is not implemented yet", config.api.as_str()).into());
+        }
+        if config.id.trim().is_empty() {
+            return Err("model is not configured; set --model, PRAXIS_MODEL or model.name".into());
+        }
+        let model = config.id.clone();
         let base = config
-            .model
             .base_url
             .as_deref()
             .map(str::trim)
@@ -56,27 +57,19 @@ impl Responses {
         }
         let path = format!("{}/responses", url.path().trim_end_matches('/'));
         url.set_path(&path);
-        let authorization = if config.model.api_key_env.is_empty() {
-            None
-        } else {
-            let key = std::env::var(&config.model.api_key_env)
-                .ok()
-                .filter(|key| !key.is_empty())
-                .ok_or_else(|| {
-                    format!(
-                        "environment variable {} is not set or empty",
-                        config.model.api_key_env
-                    )
-                })?;
-            Some(
-                reqwest::header::HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| {
-                    format!(
-                        "the value of {} is not a valid HTTP header value",
-                        config.model.api_key_env
-                    )
-                })?,
-            )
-        };
+        let mut headers = HeaderMap::new();
+        if let Some(key) = config.api_key {
+            let value = HeaderValue::from_str(&format!("Bearer {key}"))
+                .map_err(|_| "model API key is not a valid HTTP header value")?;
+            headers.insert(reqwest::header::AUTHORIZATION, value);
+        }
+        for (name, value) in config.headers {
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| format!("invalid model header name {name:?}"))?;
+            let value = HeaderValue::from_str(&value)
+                .map_err(|_| format!("model header {name} is not a valid HTTP header value"))?;
+            headers.insert(name, value);
+        }
         let client = reqwest::Client::builder()
             // A model can spend more than 30 seconds reasoning between SSE frames.
             .connect_timeout(std::time::Duration::from_secs(30))
@@ -89,8 +82,8 @@ impl Responses {
             client,
             url,
             model,
-            effort: config.model.effort.clone(),
-            authorization,
+            effort,
+            headers,
             cancellation: Cancellation::new(),
             delta: None,
             runtime,
@@ -117,7 +110,7 @@ impl Provider for Responses {
             url,
             model: _,
             effort: _,
-            authorization,
+            headers,
             cancellation,
             delta,
             runtime,
@@ -125,7 +118,7 @@ impl Provider for Responses {
         let mut exchange = Box::pin(exchange(
             client,
             url,
-            authorization.as_ref(),
+            headers,
             cancellation,
             delta.as_mut(),
             request,
@@ -147,16 +140,16 @@ impl Provider for Responses {
 async fn exchange(
     client: &reqwest::Client,
     url: &reqwest::Url,
-    authorization: Option<&reqwest::header::HeaderValue>,
+    headers: &HeaderMap,
     cancellation: &Cancellation,
     mut delta: Option<&mut DeltaSink>,
     request: Value,
 ) -> Result<ProviderResponse> {
     let started = Instant::now();
-    let mut post = client.post(url.clone()).json(&request);
-    if let Some(authorization) = authorization {
-        post = post.header(reqwest::header::AUTHORIZATION, authorization);
-    }
+    let post = client
+        .post(url.clone())
+        .headers(headers.clone())
+        .json(&request);
     let mut response = post.send().await?;
     let status = response.status();
     if !status.is_success() {
