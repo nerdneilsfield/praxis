@@ -102,13 +102,13 @@ context.unpin(seq: int) -> None
 2. 错误响应带 `code`。
 3. `agent.wait` 和 `agent.events` 允许在最终结果之前写出多行 `{"event":...}`。客户端断开连接只结束这一次等待，不影响子智能体。
 
-新增的请求见 [Agents](agents.md#宿主请求)，另加 `session.pin` 和 `session.unpin`。这两条的宿主结果是 `{"seq":N}`；Python 的 `context.pin` / `context.unpin` 成功时返回 `None`。`delegate` 在库内是 `spawn` 后立即 `wait`，省略的 `model` 和 `effort` 不放进 `agent.spawn`。这个协程被取消时，库先调用子会话的 `cancel`，再把取消继续抛出。`praxis host delegate` 是同名组合命令，依次发送这两条请求，成功时只打印结束的那一项。
+新增的请求见 [Agents](agents.md#宿主请求)，另加 `session.pin` 和 `session.unpin`。这两条的宿主结果是 `{"seq":N}`；Python 的 `context.pin` / `context.unpin` 成功时返回 `None`。`delegate` 在库内是 `spawn` 后立即 `wait`，省略的 `model` 和 `effort` 不放进 `agent.spawn`，并显式发送 `notify: false`。这个协程被取消时，库先调用子会话的 `cancel`，再把取消继续抛出。`praxis host delegate` 是同名组合命令，依次发送这两条请求，成功时只打印结束的那一项。
 
 `wait` 和 `Agent.wait` 的 `timeout` 以秒计，传给宿主时四舍五入成毫秒。宿主结果里 `timed_out` 为真时抛出内建 `TimeoutError`。`finished` 中 `status` 为 `failed` 或 `cancelled` 时，分别抛出 `AgentFailed` 和 `Cancelled`，消息是 `reason`。`wait` 返回已经结束的那些 `Agent`，顺序与 `finished` 相同。
 
 `praxis.parent` 在每次访问时读取环境变量 `PRAXIS_PARENT`。运行时启动 Python 解释器时，若当前会话有所有者，就把所有者的会话 ID 写入该变量；顶层会话会去掉这个变量，`parent` 为 `None`。这个 `Agent` 的 `id` 是所有者的会话 ID，发给宿主的 `session_id` 固定为 `parent`。
 
-`praxis.session(ref)` 返回 `Session`。`Agent` 是它的子类，只多 `wait`。`status`、`send`、`cancel`、`events`、`watch`、`unwatch` 和 `control` 走 `session.*`。`sessions()` 对应 `session.list`。引用的解析和回调由 Daemon 完成，见 [Agents](agents.md#会话之间)。
+`praxis.session(ref)` 返回 `Session`。`Agent` 是它的子类，只多 `wait`。`status`、`send`、`cancel`、`events`、`watch`、`unwatch` 和 `control` 走 `session.*`。`sessions()` 对应 `session.list`。`send` 和 `spawn` 的 `notify` 默认真：目标回合结束、失败或打开待决定事项时，用 `queue` 把答复全文送回。引用的解析和回调由 Daemon 完成，见 [Agents](agents.md#会话之间)。
 
 ## 系统提示
 

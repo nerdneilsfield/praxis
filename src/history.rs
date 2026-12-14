@@ -52,6 +52,7 @@ pub(crate) const LIFECYCLE: &[&str] = &[
     "decision_opened",
     "decision_resolved",
     "agent_spawned",
+    "unattended_limit",
 ];
 
 /// An event of the lifecycle, with the session it belongs to.
@@ -89,18 +90,25 @@ fn connect(state: &Path) -> Result<Connection> {
             db.execute_batch(include_str!("../migrations/002.sql"))?;
             db.execute_batch(include_str!("../migrations/003.sql"))?;
             db.execute_batch(include_str!("../migrations/004.sql"))?;
+            db.execute_batch(include_str!("../migrations/005.sql"))?;
         }
         3 => {
             db.execute_batch(include_str!("../migrations/002.sql"))?;
             db.execute_batch(include_str!("../migrations/003.sql"))?;
             db.execute_batch(include_str!("../migrations/004.sql"))?;
+            db.execute_batch(include_str!("../migrations/005.sql"))?;
         }
         4 => {
             db.execute_batch(include_str!("../migrations/003.sql"))?;
             db.execute_batch(include_str!("../migrations/004.sql"))?;
+            db.execute_batch(include_str!("../migrations/005.sql"))?;
         }
-        5 => db.execute_batch(include_str!("../migrations/004.sql"))?,
-        6 => (),
+        5 => {
+            db.execute_batch(include_str!("../migrations/004.sql"))?;
+            db.execute_batch(include_str!("../migrations/005.sql"))?;
+        }
+        6 => db.execute_batch(include_str!("../migrations/005.sql"))?,
+        7 => (),
         v => return Err(format!("unsupported history schema {v}").into()),
     }
     Ok(db)
@@ -703,6 +711,7 @@ pub(crate) fn replace_watch(
     on: &[String],
     wake: bool,
     once: bool,
+    setter_depth: u32,
 ) -> Result<String> {
     let mut db = open_state(state)?;
     let id: String = db.query_row("SELECT hex(randomblob(16))", [], |row| row.get(0))?;
@@ -713,8 +722,16 @@ pub(crate) fn replace_watch(
         params![holder, target],
     )?;
     tx.execute(
-        "INSERT INTO watches(id, holder, target, on_kinds, wake, once) VALUES (?1,?2,?3,?4,?5,?6)",
-        params![id, holder, target, kinds, i64::from(wake), i64::from(once)],
+        "INSERT INTO watches(id, holder, target, on_kinds, wake, once, setter_depth) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            id,
+            holder,
+            target,
+            kinds,
+            i64::from(wake),
+            i64::from(once),
+            setter_depth
+        ],
     )?;
     tx.commit()?;
     Ok(id)
@@ -777,6 +794,8 @@ pub(crate) struct Watch {
     pub holder: String,
     pub wake: bool,
     pub once: bool,
+    /// Depth of the turn that set the watch. A wake starts at this depth.
+    pub setter_depth: u32,
 }
 
 /// Watches on target whose `on` includes this kind.
@@ -785,8 +804,9 @@ pub(crate) fn watches_on(state: &Path, target: &str, kind: &str) -> Result<Vec<W
         return Ok(Vec::new());
     }
     let db = connect(&state.canonicalize()?)?;
-    let mut stmt =
-        db.prepare("SELECT id, holder, on_kinds, wake, once FROM watches WHERE target=?1")?;
+    let mut stmt = db.prepare(
+        "SELECT id, holder, on_kinds, wake, once, setter_depth FROM watches WHERE target=?1",
+    )?;
     let rows = stmt
         .query_map([target], |row| {
             Ok((
@@ -795,11 +815,12 @@ pub(crate) fn watches_on(state: &Path, target: &str, kind: &str) -> Result<Vec<W
                 row.get::<_, String>(2)?,
                 row.get::<_, i64>(3)?,
                 row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut watches = Vec::new();
-    for (id, holder, kinds, wake, once) in rows {
+    for (id, holder, kinds, wake, once, depth) in rows {
         let on: Vec<String> = serde_json::from_str(&kinds).unwrap_or_default();
         if on.iter().any(|item| item == kind) {
             watches.push(Watch {
@@ -807,10 +828,158 @@ pub(crate) fn watches_on(state: &Path, target: &str, kind: &str) -> Result<Vec<W
                 holder,
                 wake: wake != 0,
                 once: once != 0,
+                setter_depth: depth.max(0) as u32,
             });
         }
     }
     Ok(watches)
+}
+
+/// Turns other sessions have started here since the user's last message.
+pub(crate) fn unattended_wakes(state: &Path, session: &str) -> Result<u32> {
+    let db = open_state(state)?;
+    let count: Option<i64> = db
+        .query_row(
+            "SELECT unattended_wakes FROM sessions WHERE id=?1",
+            [session],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(count.unwrap_or(0).max(0) as u32)
+}
+
+pub(crate) fn set_unattended(state: &Path, session: &str, count: u32) -> Result<()> {
+    let db = open_state(state)?;
+    db.execute(
+        "UPDATE sessions SET unattended_wakes=?2 WHERE id=?1",
+        params![session, count],
+    )?;
+    Ok(())
+}
+
+/// A still-undelivered inbox row with the same sender turn, how and text.
+pub(crate) fn duplicate_pending(
+    state: &Path,
+    session: &str,
+    sender: &str,
+    sender_turn: &str,
+    how: &str,
+    text: &str,
+) -> Result<Option<i64>> {
+    if sender_turn.is_empty() {
+        return Ok(None);
+    }
+    let kind = match how {
+        "queue" => "inbox_queued",
+        "steer" => "inbox_steered",
+        "redirect" => "inbox_redirected",
+        _ => return Ok(None),
+    };
+    let db = connect(&state.canonicalize()?)?;
+    let mut stmt = db.prepare(
+        "SELECT seq, payload FROM events
+         WHERE session_id=?1 AND kind=?2
+           AND seq NOT IN (
+             SELECT CAST(json_extract(payload,'$.source_seq') AS INTEGER)
+             FROM events
+             WHERE session_id=?1
+               AND kind IN ('user_message','inbox_dismissed')
+               AND json_extract(payload,'$.source_seq') IS NOT NULL
+           )
+         ORDER BY seq",
+    )?;
+    let rows = stmt.query_map(params![session, kind], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (seq, payload) = row?;
+        let payload: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
+        if payload["text"] == text
+            && payload["from"] == sender
+            && payload["sender_turn"] == sender_turn
+        {
+            return Ok(Some(seq));
+        }
+    }
+    Ok(None)
+}
+
+/// Mark one inbox event retained so a later turn does not pick it up.
+pub(crate) fn mark_retained(state: &Path, session: &str, seq: i64) -> Result<()> {
+    let db = open_state(state)?;
+    db.execute(
+        "UPDATE events SET turn_id='inbox', payload=json_set(payload, '$.target_turn', 'inbox')
+         WHERE session_id=?1 AND seq=?2",
+        params![session, seq],
+    )?;
+    Ok(())
+}
+
+/// One automatic callback, bound to the turn that carries a send or a spawn.
+pub(crate) struct Notify {
+    pub holder: String,
+    pub depth: u32,
+}
+
+pub(crate) fn insert_notify(
+    state: &Path,
+    holder: &str,
+    depth: u32,
+    target: &str,
+    source_seq: Option<i64>,
+    turn_id: Option<&str>,
+) -> Result<()> {
+    let db = open_state(state)?;
+    let id: String = db.query_row("SELECT hex(randomblob(16))", [], |row| row.get(0))?;
+    db.execute(
+        "INSERT INTO notifies(id, holder, depth, target, source_seq, turn_id) VALUES (?1,?2,?3,?4,?5,?6)",
+        params![id, holder, depth, target, source_seq, turn_id],
+    )?;
+    Ok(())
+}
+
+/// Attach a queued send to the turn that is about to deliver it.
+pub(crate) fn bind_notify(
+    state: &Path,
+    target: &str,
+    source_seq: i64,
+    turn_id: &str,
+) -> Result<()> {
+    let db = open_state(state)?;
+    db.execute(
+        "UPDATE notifies SET turn_id=?3 WHERE target=?1 AND source_seq=?2 AND turn_id IS NULL",
+        params![target, source_seq, turn_id],
+    )?;
+    Ok(())
+}
+
+/// Take and delete the one-shot callbacks for this turn.
+pub(crate) fn take_notifies(state: &Path, target: &str, turn_id: &str) -> Result<Vec<Notify>> {
+    if !state.join("history.db").exists() {
+        return Ok(Vec::new());
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let mut stmt =
+        db.prepare("SELECT id, holder, depth FROM notifies WHERE target=?1 AND turn_id=?2")?;
+    let rows = stmt
+        .query_map(params![target, turn_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    let mut notifies = Vec::new();
+    for (id, holder, depth) in rows {
+        db.execute("DELETE FROM notifies WHERE id=?1", [&id])?;
+        notifies.push(Notify {
+            holder,
+            depth: depth.max(0) as u32,
+        });
+    }
+    Ok(notifies)
 }
 
 /// The body of the session's current snapshot.
@@ -1271,6 +1440,10 @@ impl History {
     pub fn discard(self) -> Result<()> {
         self.db.execute(
             "DELETE FROM watches WHERE holder=?1 OR target=?1",
+            [&self.session],
+        )?;
+        self.db.execute(
+            "DELETE FROM notifies WHERE holder=?1 OR target=?1",
             [&self.session],
         )?;
         self.db

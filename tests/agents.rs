@@ -309,14 +309,26 @@ fn without_meter(value: &str) -> &str {
     value.split("\n\n[Praxis meter").next().unwrap()
 }
 
+fn visible_text(content: &str) -> String {
+    let content = without_meter(content);
+    let Some(start) = content.find("<praxis-message ") else {
+        return content.to_owned();
+    };
+    let Some(header) = content[start..].find('>') else {
+        return content.to_owned();
+    };
+    let body = &content[start + header + 1..];
+    let body = body.strip_suffix("</praxis-message>").unwrap_or(body);
+    body.replace("&lt;", "<").replace("&amp;", "&")
+}
+
 fn user_text(request: &Value) -> String {
     request["input"]
         .as_array()
         .and_then(|items| items.first())
         .and_then(|item| item["content"].as_str())
-        .map(without_meter)
+        .map(visible_text)
         .unwrap_or_default()
-        .to_owned()
 }
 
 fn tool_blob(request: &Value) -> String {
@@ -579,7 +591,17 @@ fn has_user(request: &Value, text: &str) -> bool {
             item["role"] == "user"
                 && item["content"]
                     .as_str()
-                    .is_some_and(|content| without_meter(content) == text)
+                    .is_some_and(|content| visible_text(content) == text)
+        })
+    })
+}
+
+fn raw_user(request: &Value, text: &str) -> Option<String> {
+    request["input"].as_array().and_then(|items| {
+        items.iter().find_map(|item| {
+            let content = item["content"].as_str()?;
+            (item["role"] == "user" && visible_text(content) == text)
+                .then(|| without_meter(content).to_owned())
         })
     })
 }
@@ -1094,6 +1116,455 @@ fn wake_depth_stops_another_wake() -> Result<()> {
         saw_first && saw_starter && saw_blocked,
         "first={saw_first} starter={saw_starter} blocked={saw_blocked}"
     );
+    finish(proc)?;
+    drop(daemon);
+    Ok(())
+}
+
+fn wait_idle(state: &Path, session: &str) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let listed = status(state)?;
+        let busy = listed["sessions"].as_array().is_some_and(|rows| {
+            rows.iter()
+                .any(|row| row["session_id"] == session && row["busy"] == true)
+        });
+        if !busy {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("session {session} stayed busy").into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+struct Sock {
+    reader: BufReader<UnixStream>,
+    writer: UnixStream,
+}
+
+impl Sock {
+    fn connect(state: &Path) -> Result<Self> {
+        let stream = UnixStream::connect(praxis::daemon::socket_path(state))?;
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        Ok(Self {
+            reader: BufReader::new(stream.try_clone()?),
+            writer: stream,
+        })
+    }
+
+    fn send(&mut self, value: &Value) -> Result<()> {
+        serde_json::to_writer(&mut self.writer, value)?;
+        self.writer.write_all(b"\n")?;
+        self.writer.flush()?;
+        Ok(())
+    }
+
+    fn read(&mut self) -> Result<Value> {
+        let mut line = String::new();
+        if self.reader.read_line(&mut line)? == 0 {
+            return Err("daemon closed the socket".into());
+        }
+        Ok(serde_json::from_str(line.trim())?)
+    }
+
+    fn until(&mut self, kind: &str) -> Result<Value> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if Instant::now() >= deadline {
+                return Err(format!("timed out waiting for {kind}").into());
+            }
+            let frame = self.read()?;
+            if frame["type"] == "event" && frame["kind"] == kind {
+                return Ok(frame);
+            }
+        }
+    }
+}
+
+#[test]
+fn notify_wakes_the_sender_without_adding_depth() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let sender = settle(&layout, &mut gateway, "idle sender")?;
+    let target = settle(&layout, &mut gateway, "idle target")?;
+    let proc = resume(&layout, &gateway.base_url(), &sender, "ping the other")?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&request, "ping the other"), "{request}");
+    gateway.respond(python(&format!(
+        "print('SENT', await praxis.session({target:?}).send('hello there', how='queue'))\n"
+    )))?;
+    // The sender's tool result and the woken turn race for the one gateway slot.
+    let mut saw_target = false;
+    let mut saw_sent = false;
+    let mut saw_callback = false;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline && !(saw_target && saw_sent && saw_callback) {
+        let request = gateway.request(Duration::from_secs(10))?;
+        // The callback still carries the earlier tool output, so match it before SENT.
+        if has_user(&request, "turn_finished\nthe full answer") {
+            let raw = raw_user(&request, "turn_finished\nthe full answer").unwrap_or_default();
+            assert!(raw.contains("depth=\"0\""), "{raw}");
+            let turns = payloads(&layout.state, &sender, "turn_started")?;
+            assert_eq!(turns.len(), 3, "{turns:?}");
+            assert_eq!(turns.last().unwrap()["depth"], 0, "{turns:?}");
+            saw_callback = true;
+            gateway.respond(final_answer("acked"))?;
+            continue;
+        }
+        if has_user(&request, "hello there") && !has_tool(&request) {
+            let started = payloads(&layout.state, &target, "turn_started")?;
+            assert_eq!(started.last().unwrap()["depth"], 1, "{started:?}");
+            saw_target = true;
+            gateway.respond(final_answer("the full answer"))?;
+            continue;
+        }
+        if tool_blob(&request).contains("SENT") {
+            saw_sent = true;
+            gateway.respond(final_answer("sent"))?;
+            continue;
+        }
+        return Err(format!("unexpected model call: {request}").into());
+    }
+    assert!(
+        saw_target && saw_sent && saw_callback,
+        "target={saw_target} sent={saw_sent} callback={saw_callback}"
+    );
+    finish(proc)?;
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn unattended_wakes_stop_and_a_user_message_resets_them() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::configured(
+        &layout.home,
+        &layout.workspace,
+        &layout.state,
+        "[agents]\nmax_unattended_wakes = 1\n",
+    )?;
+    let target = settle(&layout, &mut gateway, "idle capped")?;
+    let sender = settle(&layout, &mut gateway, "idle waker")?;
+    let mut watcher = watch(&layout.state)?;
+    let proc = resume(&layout, &gateway.base_url(), &sender, "wake twice")?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&request, "wake twice"), "{request}");
+    gateway.respond(python(&format!(
+        "print('ONE', await praxis.session({target:?}).send('wake one', how='queue', notify=False))\n\
+         print('TWO', await praxis.session({target:?}).send('wake two', how='queue', notify=False))\n"
+    )))?;
+    let mut saw_one = false;
+    let mut saw_two = false;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline && !(saw_one && saw_two) {
+        let request = gateway.request(Duration::from_secs(10))?;
+        if has_user(&request, "wake one") && !has_tool(&request) {
+            saw_one = true;
+            gateway.respond(final_answer("once"))?;
+            continue;
+        }
+        if tool_blob(&request).contains("TWO") {
+            saw_two = true;
+            gateway.respond(final_answer("sent"))?;
+            continue;
+        }
+        return Err(format!("unexpected model call: {request}").into());
+    }
+    assert!(saw_one && saw_two, "one={saw_one} two={saw_two}");
+    finish(proc)?;
+    // The second send can sit behind the running turn and is retained when that turn ends.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let second = loop {
+        let queued = payloads(&layout.state, &target, "inbox_queued")?;
+        if let Some(item) = queued
+            .iter()
+            .find(|item| item["text"] == "wake two" && item["target_turn"] == "inbox")
+        {
+            break item.clone();
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("the second wake was not retained: {queued:?}").into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(second["target_turn"], "inbox", "{second}");
+    assert_eq!(payloads(&layout.state, &target, "turn_started")?.len(), 2);
+    let marker = payloads(&layout.state, &target, "unattended_limit")?;
+    assert_eq!(
+        marker.last().unwrap()["text"],
+        "已达无人值守上限",
+        "{marker:?}"
+    );
+    let mut seen = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !seen {
+        for frame in watch_frames(&mut watcher, Duration::from_millis(300))? {
+            if frame["kind"] == "unattended_limit" && frame["payload"]["text"] == "已达无人值守上限"
+            {
+                seen = true;
+            }
+        }
+    }
+    assert!(seen, "watch did not show the unattended limit");
+    expect_quiet(&mut gateway)?;
+    cli(&layout, &["session", &target, "queue", "user says hi"])?;
+    let user = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&user, "user says hi"), "{user}");
+    gateway.respond(final_answer("hi"))?;
+    wait_idle(&layout.state, &target)?;
+    let proc = resume(&layout, &gateway.base_url(), &sender, "wake again")?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&request, "wake again"), "{request}");
+    gateway.respond(python(&format!(
+        "print('THREE', await praxis.session({target:?}).send('wake three', how='queue', notify=False))\n"
+    )))?;
+    let mut saw_three = false;
+    let mut saw_done = false;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline && !(saw_three && saw_done) {
+        let request = gateway.request(Duration::from_secs(10))?;
+        if has_user(&request, "wake three") && !has_tool(&request) {
+            saw_three = true;
+            gateway.respond(final_answer("three"))?;
+            continue;
+        }
+        if tool_blob(&request).contains("THREE") {
+            saw_done = true;
+            gateway.respond(final_answer("done"))?;
+            continue;
+        }
+        return Err(format!("unexpected model call: {request}").into());
+    }
+    assert!(saw_three && saw_done, "three={saw_three} done={saw_done}");
+    finish(proc)?;
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn a_repeated_send_in_one_turn_is_a_duplicate() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let target = settle(&layout, &mut gateway, "idle busy")?;
+    let sender = settle(&layout, &mut gateway, "idle duplicate")?;
+    let busy = resume(&layout, &gateway.base_url(), &target, "stay busy")?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&request, "stay busy"), "{request}");
+    gateway.respond(python_sleep(30))?;
+    let proc = resume(&layout, &gateway.base_url(), &sender, "send the same text")?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&request, "send the same text"), "{request}");
+    gateway.respond(python(&format!(
+        "import json\n\
+         a = await praxis._call('session.send', session={target:?}, text='same text', how='queue', notify=False)\n\
+         b = await praxis._call('session.send', session={target:?}, text='same text', how='queue', notify=False)\n\
+         print('DUP', json.dumps(a), json.dumps(b))\n"
+    )))?;
+    let followed = gateway.request(Duration::from_secs(10))?;
+    let output = tool_blob(&followed);
+    let parsed: Value = serde_json::from_str(without_meter(&output))?;
+    let printed = parsed["output"].as_str().unwrap_or("");
+    assert!(printed.contains("\"duplicate\": true"), "{printed}");
+    gateway.respond(final_answer("sent"))?;
+    finish(proc)?;
+    let queued = payloads(&layout.state, &target, "inbox_queued")?;
+    let copies = queued
+        .iter()
+        .filter(|item| item["text"] == "same text")
+        .count();
+    assert_eq!(copies, 1, "{queued:?}");
+    drop(busy);
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn an_open_decision_holds_steer_and_redirect() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    // The session snapshot only has project memory when the workspace was already trusted.
+    cli(&layout, &["trust", "allow"])?;
+    let target = settle(&layout, &mut gateway, "idle deciding")?;
+    let sender = settle(&layout, &mut gateway, "idle holder")?;
+    let mut refine = Sock::connect(&layout.state)?;
+    refine.send(&json!({
+        "op": "turn",
+        "workspace": layout.workspace,
+        "model": "reconnect-test",
+        "base_url": gateway.base_url(),
+        "session_id": target,
+        "turn": {"refine": {"global": false}},
+    }))?;
+    let accepted = refine.read()?;
+    assert_eq!(accepted["type"], "accepted", "{accepted}");
+    let _request = gateway.request(Duration::from_secs(10))?;
+    gateway.respond(final_answer(
+        &json!({"files": [{"path": "note.md", "content": "hello\n"}]}).to_string(),
+    ))?;
+    let opened = refine.until("decision_opened")?;
+    let decision_id = opened["payload"]["decision_id"]
+        .as_str()
+        .ok_or("decision has no id")?
+        .to_owned();
+    thread::spawn(move || while refine.read().is_ok() {});
+    let proc = resume(&layout, &gateway.base_url(), &sender, "hold both")?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&request, "hold both"), "{request}");
+    gateway.respond(python(&format!(
+        "await praxis.session({target:?}).send('hold steer', how='steer', notify=False)\n\
+         await praxis.session({target:?}).send('hold redirect', how='redirect', notify=False)\n\
+         print('HELD')\n"
+    )))?;
+    let followed = gateway.request(Duration::from_secs(10))?;
+    assert!(tool_blob(&followed).contains("HELD"), "{followed}");
+    gateway.respond(final_answer("holding"))?;
+    finish(proc)?;
+    assert!(payloads(&layout.state, &target, "turn_cancelled")?.is_empty());
+    let messages = payloads(&layout.state, &target, "user_message")?;
+    assert!(
+        messages
+            .iter()
+            .all(|item| item["content"] != "hold steer" && item["content"] != "hold redirect"),
+        "{messages:?}"
+    );
+    let decided = daemon_line(
+        &layout.state,
+        &json!({
+            "op": "decide",
+            "session_id": target,
+            "decision_id": decision_id,
+            "accepted": false,
+        }),
+    )?;
+    assert_eq!(decided["type"], "decided", "{decided}");
+    let redirected = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&redirected, "hold redirect"), "{redirected}");
+    assert!(!has_user(&redirected, "hold steer"), "{redirected}");
+    gateway.respond(final_answer("redirected"))?;
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn a_user_cancel_retains_messages_from_other_sessions() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let target = settle(&layout, &mut gateway, "idle cancelled")?;
+    let sender = settle(&layout, &mut gateway, "idle canceller")?;
+    let busy = resume(&layout, &gateway.base_url(), &target, "sleep first")?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&request, "sleep first"), "{request}");
+    gateway.respond(python_sleep(30))?;
+    let proc = resume(&layout, &gateway.base_url(), &sender, "model cancel")?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&request, "model cancel"), "{request}");
+    gateway.respond(python(&format!(
+        "await praxis.session({target:?}).send('from a model', how='queue', notify=False)\n\
+         await praxis.session({target:?}).cancel()\n\
+         print('CANCELLED')\n"
+    )))?;
+    let followed = gateway.request(Duration::from_secs(10))?;
+    assert!(tool_blob(&followed).contains("CANCELLED"), "{followed}");
+    gateway.respond(final_answer("cancelled"))?;
+    finish(proc)?;
+    wait_payload(&layout.state, &target, "turn_cancelled")?;
+    let queued = payloads(&layout.state, &target, "inbox_queued")?;
+    let model_message = queued
+        .iter()
+        .find(|item| item["text"] == "from a model")
+        .ok_or("model message missing")?;
+    assert_ne!(model_message["target_turn"], "inbox", "{model_message}");
+    drop(busy);
+    wait_idle(&layout.state, &target)?;
+
+    let busy = resume(&layout, &gateway.base_url(), &target, "sleep again")?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&request, "sleep again"), "{request}");
+    gateway.respond(python_sleep(30))?;
+    let proc = resume(&layout, &gateway.base_url(), &sender, "leave one")?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&request, "leave one"), "{request}");
+    gateway.respond(python(&format!(
+        "print('QUEUED', await praxis.session({target:?}).send('from another', how='queue', notify=False))\n"
+    )))?;
+    let followed = gateway.request(Duration::from_secs(10))?;
+    assert!(tool_blob(&followed).contains("QUEUED"), "{followed}");
+    gateway.respond(final_answer("queued"))?;
+    finish(proc)?;
+    let before = payloads(&layout.state, &target, "turn_started")?.len();
+    cli(&layout, &["session", &target, "cancel"])?;
+    wait_payload(&layout.state, &target, "turn_cancelled")?;
+    let queued = payloads(&layout.state, &target, "inbox_queued")?;
+    let foreign = queued
+        .iter()
+        .find(|item| item["text"] == "from another")
+        .ok_or("foreign message missing")?;
+    assert_eq!(foreign["target_turn"], "inbox", "{foreign}");
+    expect_quiet(&mut gateway)?;
+    assert_eq!(
+        payloads(&layout.state, &target, "turn_started")?.len(),
+        before
+    );
+    drop(busy);
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn the_daemon_stamps_the_sender_envelope() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let sender = settle(&layout, &mut gateway, "idle named")?;
+    let target = settle(&layout, &mut gateway, "idle reader")?;
+    let named = cli(&layout, &["session", &sender, "name", "builder"])?;
+    assert!(String::from_utf8(named.stdout)?.contains("name builder"));
+    let proc = resume(&layout, &gateway.base_url(), &sender, "send marked")?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&request, "send marked"), "{request}");
+    let body = "a < b & c";
+    gateway.respond(python(&format!(
+        "print('MARKED', await praxis.session({target:?}).send({body:?}, how='queue', notify=False))\n"
+    )))?;
+    let envelope = format!(
+        "<praxis-message from=\"{sender} builder\" depth=\"1\">a &lt; b &amp; c</praxis-message>"
+    );
+    let mut raw = None;
+    let mut marked = false;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline && (raw.is_none() || !marked) {
+        let request = gateway.request(Duration::from_secs(10))?;
+        if let Some(found) = raw_user(&request, body) {
+            raw = Some(found);
+            gateway.respond(final_answer("read"))?;
+            continue;
+        }
+        if tool_blob(&request).contains("MARKED") {
+            marked = true;
+            gateway.respond(final_answer("sent"))?;
+            continue;
+        }
+        return Err(format!("unexpected model call: {request}").into());
+    }
+    let raw = raw.ok_or("the model did not see the message")?;
+    assert!(marked, "the sender did not finish the send");
+    assert_eq!(raw, envelope, "{raw}");
+    let stored = payloads(&layout.state, &target, "user_message")?;
+    let message = stored
+        .iter()
+        .find(|item| item["content"] == body)
+        .ok_or("stored message missing")?;
+    assert_eq!(message["content"], body);
+    assert_eq!(message["from"], sender);
+    assert_eq!(message["from_name"], "builder");
+    assert_eq!(message["depth"], 1);
     finish(proc)?;
     drop(daemon);
     Ok(())

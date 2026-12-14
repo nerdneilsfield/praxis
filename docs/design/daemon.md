@@ -64,7 +64,7 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以在前台直接运行 Core，T
 | `agent.status` | `session_id`、`target` | 无 | `agent_status`（`agent`，字段与 `listed.agents` 的一项相同） |
 | `agent.wait` | `session_id`、`session_ids` | `any`、`timeout`（毫秒） | 每个已结束会话一条 `event`，然后 `wait`（`finished`、`timed_out`） |
 | `agent.events` | `session_id`、`target` | `after` | `event`，直到客户端断开 |
-| `agent.send` | `session_id`、`target`、`text`、`how` | 无 | `sent`（`seq`）。`target` 为 `parent` 时发给所有者，`how` 与其他目标相同 |
+| `agent.send` | `session_id`、`target`、`text`、`how` | `notify`（默认 true） | `sent`（`seq`，同回合重复时带 `duplicate`）。`target` 为 `parent` 时发给所有者，`how` 与其他目标相同 |
 | `agent.cancel` | `session_id`、`target` | 无 | `agent_done` |
 
 `agent.*` 的 `session_id` 是调用方会话，由宿主填写。`target` 是被操作的子会话。这些 op 不接受远程 `origin`。语义见 [Agents](agents.md)。

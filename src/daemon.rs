@@ -4,7 +4,7 @@
 
 use crate::{
     ControlOp, Result, TurnOp, UndoApprover,
-    agent::{Inbox, InboxMessage, Session},
+    agent::{AgentSource, Inbox, InboxMessage, Session},
     cancel::Cancellation,
     client,
     config::{
@@ -90,6 +90,12 @@ pub(crate) struct Entry {
     queue: VecDeque<InboxMessage>,
     steers: VecDeque<InboxMessage>,
     redirect: Option<InboxMessage>,
+    /// Steer and redirect that arrived while a decision was unanswered.
+    held: VecDeque<InboxMessage>,
+    /// A user cancel converted other sessions' undelivered messages to retained.
+    user_paused: bool,
+    /// Summary of the decision the active turn is waiting on.
+    decision_summary: Option<String>,
     /// Messages already taken out of the inbox for delivery. They can no
     /// longer be dismissed, even before their `user_message` is written.
     delivering: HashSet<i64>,
@@ -134,6 +140,7 @@ impl Entry {
     fn forget(&mut self, seq: i64) {
         self.queue.retain(|item| item.seq != seq);
         self.steers.retain(|item| item.seq != seq);
+        self.held.retain(|item| item.seq != seq);
         if self.redirect.as_ref().is_some_and(|item| item.seq == seq) {
             self.redirect = None;
         }
@@ -293,6 +300,7 @@ struct Work {
     origin: Option<Value>,
     /// The session that sent the message, when a session did.
     from: Option<String>,
+    from_name: Option<String>,
     turn: Arc<Turn>,
 }
 
@@ -1004,8 +1012,10 @@ fn turn(mut link: Link, request: Value, svc: Service, claim: Option<Claim>) -> R
         let subscription = Subscription::push(&session_slot.entry, &mut guard, tx, true);
         guard.active = Some(Arc::clone(&turn));
         guard.working = true;
+        guard.user_paused = false;
         subscription
     };
+    let _ = history::set_unattended(&svc.state, &id, 0);
     drop(lifecycle);
     observe(&mut session, &session_slot, &svc.watchers);
     let accepted = json!({
@@ -1023,6 +1033,7 @@ fn turn(mut link: Link, request: Value, svc: Service, claim: Option<Claim>) -> R
         source_seq: None,
         origin: origin_of(&request),
         from: request["from"].as_str().map(str::to_owned),
+        from_name: None,
         turn,
     };
     let outcome = answered(claim, &accepted);
@@ -1153,8 +1164,12 @@ fn queue(mut link: Link, request: Value, svc: Service, claim: Option<Claim>) -> 
             text: text.to_owned(),
             origin,
             from: request["from"].as_str().map(str::to_owned),
+            from_name: None,
             depth: 0,
+            how: "queue".into(),
         });
+        guard.user_paused = false;
+        let _ = history::set_unattended(&svc.state, id, 0);
         drop(guard);
         drop(_event_guard);
         drop(lifecycle);
@@ -1186,6 +1201,8 @@ fn queue(mut link: Link, request: Value, svc: Service, claim: Option<Claim>) -> 
         Err(error) => return link.error(&error.to_string()),
     };
     guard.delivering.insert(event.seq);
+    guard.user_paused = false;
+    let _ = history::set_unattended(&svc.state, id, 0);
     let next_id = match session.next_turn() {
         Ok(next_id) => next_id,
         Err(error) => return link.error(&error.to_string()),
@@ -1203,6 +1220,7 @@ fn queue(mut link: Link, request: Value, svc: Service, claim: Option<Claim>) -> 
         source_seq: Some(event.seq),
         origin,
         from: request["from"].as_str().map(str::to_owned),
+        from_name: None,
         turn,
     };
     thread::spawn(move || drive(session, config, session_slot, work, svc));
@@ -1296,13 +1314,17 @@ fn steer(mut link: Link, request: Value, svc: Service, claim: Option<Claim>) -> 
         Ok(event) => event,
         Err(error) => return link.error(&error.to_string()),
     };
+    guard.user_paused = false;
+    let _ = history::set_unattended(&svc.state, id, 0);
     let retained = if active.accepting_steer.load(Ordering::Acquire) {
         guard.steers.push_back(InboxMessage {
             seq: event.seq,
             text: text.to_owned(),
             origin,
             from: request["from"].as_str().map(str::to_owned),
+            from_name: None,
             depth: 0,
+            how: "steer".into(),
         });
         false
     } else {
@@ -1382,12 +1404,16 @@ fn redirect(mut link: Link, request: Value, svc: Service, claim: Option<Claim>) 
         guard.queue.clear();
         guard.steers.clear();
         active.accepting_steer.store(false, Ordering::Release);
+        guard.user_paused = false;
+        let _ = history::set_unattended(&svc.state, id, 0);
         let overridden = guard.set_redirect(InboxMessage {
             seq: event.seq,
             text: text.to_owned(),
             origin: origin.clone(),
             from: request["from"].as_str().map(str::to_owned),
+            from_name: None,
             depth: 0,
+            how: "redirect".into(),
         });
         // The later redirect overrides the earlier one, which is never delivered.
         if let Some(overridden) = overridden
@@ -1635,29 +1661,34 @@ fn cancel(mut link: Link, request: Value, svc: Service) -> Result<()> {
     };
     let turn_id = request["turn_id"].as_str();
     let session_slot = svc.registry.lock().unwrap().get(session_id).cloned();
-    let active = session_slot
-        .as_ref()
-        .and_then(|slot| slot.entry.lock().unwrap().active.clone());
-    match active {
-        Some(turn) if turn_id.is_none_or(|id| id == turn.id) && turn.cancellation.cancel() => {
+    if let Some(slot) = &session_slot {
+        let _events = slot.event_lock.lock().unwrap();
+        let mut guard = slot.entry.lock().unwrap();
+        if let Some(turn) = guard.active.clone()
+            && turn_id.is_none_or(|id| id == turn.id)
+            && turn.cancellation.cancel()
+        {
             turn.accepting_steer.store(false, Ordering::Release);
-            link.send(&json!({
+            guard.user_paused = true;
+            retain_foreign(&svc, slot, &mut guard);
+            drop(guard);
+            drop(_events);
+            return link.send(&json!({
                 "type": "cancelled",
                 "session_id": session_id,
                 "turn_id": turn.id,
-            }))
-        }
-        _ => {
-            let held = history::held(&svc.state, session_id).unwrap_or(false);
-            link.error(&match (held && active.is_none(), turn_id) {
-                (true, _) => foreground_message(session_id),
-                (false, Some(turn_id)) => {
-                    format!("session {session_id} has no matching active turn {turn_id}")
-                }
-                (false, None) => format!("session {session_id} has no active turn"),
-            })
+            }));
         }
     }
+    let active = session_slot.and_then(|slot| slot.entry.lock().unwrap().active.clone());
+    let held = history::held(&svc.state, session_id).unwrap_or(false);
+    link.error(&match (held && active.is_none(), turn_id) {
+        (true, _) => foreground_message(session_id),
+        (false, Some(turn_id)) => {
+            format!("session {session_id} has no matching active turn {turn_id}")
+        }
+        (false, None) => format!("session {session_id} has no active turn"),
+    })
 }
 
 /// Subscribe first, then read the events above `after` from the database, so
@@ -1895,11 +1926,24 @@ fn agent_spawn(mut link: Link, request: Value, svc: Service) -> Result<()> {
         detached: detach,
     });
     drop(lifecycle);
+    let child_turn = turn.id.clone();
+    if request["notify"].as_bool().unwrap_or(true) {
+        let _ = history::insert_notify(
+            &svc.state,
+            caller,
+            parent_depth,
+            &id,
+            None,
+            Some(&child_turn),
+        );
+    }
+    // The opening prompt is the child's own task, not a message from another session.
     let work = Work {
         op: TurnOp::Message(prompt.to_owned()),
         source_seq: None,
         origin: None,
-        from: Some(caller.to_owned()),
+        from: None,
+        from_name: None,
         turn,
     };
     thread::spawn(move || drive(session, config, session_slot, work, svc));
@@ -2092,9 +2136,9 @@ fn agent_send(mut link: Link, request: Value, svc: Service) -> Result<()> {
     if !matches!(how, "queue" | "steer" | "redirect") {
         return link.error("how must be queue, steer or redirect");
     }
-    let (dest, retain_when_idle) = if target == "parent" {
+    let dest = if target == "parent" {
         match history::identity(&svc.state, caller) {
-            Ok(Some((Some(parent), _))) => (parent, how == "steer"),
+            Ok(Some((Some(parent), _))) => parent,
             Ok(_) => return link.error("this session has no owner"),
             Err(error) => return link.error(&error.to_string()),
         }
@@ -2102,18 +2146,25 @@ fn agent_send(mut link: Link, request: Value, svc: Service) -> Result<()> {
         if let Err(error) = require_child(&svc, caller, target) {
             return link.error(&error.to_string());
         }
-        (target.to_owned(), false)
+        target.to_owned()
     };
+    let turn = sender_turn(&svc, caller);
     match post_message(
         &svc,
         &dest,
-        text,
-        how,
-        caller,
-        retain_when_idle,
-        Some(sender_depth(&svc, caller)),
+        AgentSend {
+            text,
+            how,
+            from: caller,
+            from_name: session_name(&svc, caller),
+            sender_depth: sender_depth(&svc, caller),
+            sender_turn: &turn,
+            callback: false,
+            retain_when_idle: how == "steer",
+            notify: request["notify"].as_bool().unwrap_or(true),
+        },
     ) {
-        Ok(seq) => link.send(&json!({"type": "sent", "seq": seq})),
+        Ok(posted) => link.send(&sent_frame(posted)),
         Err(error) => link.error(&error.to_string()),
     }
 }
@@ -2144,23 +2195,109 @@ fn agent_cancel(mut link: Link, request: Value, svc: Service) -> Result<()> {
     }
 }
 
-/// Deliver one message from a session to a session this daemon can reach.
-/// `sender_depth` is the depth of the turn that sent it. `None` is a user,
-/// who always starts a turn at depth 0.
-fn post_message(
-    svc: &Service,
-    id: &str,
-    text: &str,
-    how: &str,
-    from: &str,
+/// One agent-originated send. The daemon fills `from` and the depth; the model cannot.
+struct AgentSend<'a> {
+    text: &'a str,
+    how: &'a str,
+    from: &'a str,
+    from_name: Option<String>,
+    /// Depth of the turn that sent this, or that set the callback.
+    sender_depth: u32,
+    /// The sender's turn. Empty skips same-turn dedup, which callbacks use.
+    sender_turn: &'a str,
+    /// A notify or watch callback: the new turn stays at `sender_depth`.
+    callback: bool,
+    /// Steer to an idle session stays in the inbox instead of failing.
     retain_when_idle: bool,
-    sender_depth: Option<u32>,
-) -> Result<i64> {
+    notify: bool,
+}
+
+struct Posted {
+    seq: i64,
+    duplicate: bool,
+    retained: bool,
+    /// Turn this send is bound to, when it already has one.
+    turn_id: Option<String>,
+    /// The notify row was inserted before the writer thread started.
+    armed: bool,
+    /// Fire the notify immediately with this body. A steer that meets an open decision.
+    poke: Option<String>,
+}
+
+fn sent_frame(posted: Posted) -> Value {
+    let mut frame = json!({"type": "sent", "seq": posted.seq});
+    if posted.duplicate {
+        frame["duplicate"] = json!(true);
+    }
+    frame
+}
+
+fn message_depth(send: &AgentSend<'_>) -> u32 {
+    if send.callback {
+        send.sender_depth
+    } else {
+        send.sender_depth.saturating_add(1)
+    }
+}
+
+fn kind_of(how: &str) -> &'static str {
     match how {
-        "queue" => post_queue(svc, id, text, from, sender_depth),
-        "steer" => post_steer(svc, id, text, from, retain_when_idle),
-        "redirect" => post_redirect(svc, id, text, from, sender_depth),
-        _ => Err("how must be queue, steer or redirect".into()),
+        "steer" => "inbox_steered",
+        "redirect" => "inbox_redirected",
+        _ => "inbox_queued",
+    }
+}
+
+fn session_name(svc: &Service, id: &str) -> Option<String> {
+    history::identity(&svc.state, id)
+        .ok()
+        .flatten()
+        .and_then(|(_, name)| name)
+}
+
+fn sender_turn(svc: &Service, id: &str) -> String {
+    let active = svc.registry.lock().unwrap().get(id).and_then(|slot| {
+        slot.entry
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .map(|turn| turn.id.clone())
+    });
+    if let Some(active) = active {
+        return active;
+    }
+    history::latest_turn(&svc.state, id)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn send_payload(send: &AgentSend<'_>, depth: u32, target_turn: Option<&str>) -> Value {
+    let mut payload = json!({
+        "text": send.text,
+        "from": send.from,
+        "depth": depth,
+        "sender_turn": send.sender_turn,
+    });
+    if let Some(name) = &send.from_name {
+        payload["from_name"] = json!(name);
+    }
+    if let Some(turn) = target_turn {
+        payload["target_turn"] = json!(turn);
+    }
+    payload
+}
+
+fn inbox_message(seq: i64, send: &AgentSend<'_>, depth: u32) -> InboxMessage {
+    InboxMessage {
+        seq,
+        text: send.text.to_owned(),
+        origin: None,
+        from: Some(send.from.to_owned()),
+        from_name: send.from_name.clone(),
+        depth,
+        how: send.how.to_owned(),
     }
 }
 
@@ -2177,46 +2314,123 @@ fn sender_depth(svc: &Service, id: &str) -> u32 {
     active.unwrap_or_else(|| history::turn_depth(&svc.state, id).unwrap_or(0))
 }
 
-fn wake_blocked(svc: &Service, sender_depth: Option<u32>) -> bool {
-    sender_depth.is_some_and(|depth| depth >= svc.settings.agents.max_wake_depth)
-}
-
-fn next_depth(sender_depth: Option<u32>) -> u32 {
-    sender_depth
-        .map(|depth| depth.saturating_add(1))
-        .unwrap_or(0)
+fn depth_blocked(svc: &Service, send: &AgentSend<'_>) -> bool {
+    send.sender_depth >= svc.settings.agents.max_wake_depth
 }
 
 /// Keep a message for the user without starting or queueing a turn.
-fn retain_inbox(
+fn retain_send(
     svc: &Service,
     slot: &SessionSlot,
     guard: &mut Entry,
-    kind: &str,
-    text: &str,
-    from: &str,
-) -> Result<i64> {
-    let request = json!({"from": from});
+    send: &AgentSend<'_>,
+    depth: u32,
+) -> Result<Posted> {
     let event = append_inbox(
         svc,
         slot,
         guard,
         "inbox",
-        kind,
-        with_from(json!({"text": text, "target_turn": "inbox"}), &request),
+        kind_of(send.how),
+        send_payload(send, depth, Some("inbox")),
         None,
         None,
     )?;
-    Ok(event.seq)
+    Ok(Posted {
+        seq: event.seq,
+        duplicate: false,
+        retained: true,
+        turn_id: None,
+        armed: false,
+        poke: None,
+    })
 }
 
-fn post_queue(
-    svc: &Service,
-    id: &str,
-    text: &str,
-    from: &str,
-    sender_depth: Option<u32>,
-) -> Result<i64> {
+/// `true` when another session may start one more turn here. At the cap, record the marker.
+fn admit_unattended(svc: &Service, slot: &SessionSlot, guard: &mut Entry) -> Result<bool> {
+    let max = svc.settings.agents.max_unattended_wakes;
+    let count = history::unattended_wakes(&svc.state, &slot.id)?;
+    if count >= max {
+        let event = history::publish(
+            &svc.state,
+            &slot.id,
+            "inbox",
+            "unattended_limit",
+            &json!({"text": "已达无人值守上限"}),
+            |event| notify_watchers(&slot.id, &slot.workspace, &svc.watchers, event),
+        )?;
+        send_all(guard, Frame::Line(event_line(&event)));
+        return Ok(false);
+    }
+    history::set_unattended(&svc.state, &slot.id, count + 1)?;
+    Ok(true)
+}
+
+fn over_unattended(svc: &Service, slot: &SessionSlot, guard: &mut Entry) -> Result<bool> {
+    let count = history::unattended_wakes(&svc.state, &slot.id)?;
+    if count < svc.settings.agents.max_unattended_wakes {
+        return Ok(false);
+    }
+    let event = history::publish(
+        &svc.state,
+        &slot.id,
+        "inbox",
+        "unattended_limit",
+        &json!({"text": "已达无人值守上限"}),
+        |event| notify_watchers(&slot.id, &slot.workspace, &svc.watchers, event),
+    )?;
+    send_all(guard, Frame::Line(event_line(&event)));
+    Ok(true)
+}
+
+/// Deliver one message from a session to a session this daemon can reach.
+fn post_message(svc: &Service, id: &str, send: AgentSend<'_>) -> Result<Posted> {
+    if !matches!(send.how, "queue" | "steer" | "redirect") {
+        return Err("how must be queue, steer or redirect".into());
+    }
+    if let Some(seq) = history::duplicate_pending(
+        &svc.state,
+        id,
+        send.from,
+        send.sender_turn,
+        send.how,
+        send.text,
+    )? {
+        return Ok(Posted {
+            seq,
+            duplicate: true,
+            retained: false,
+            turn_id: None,
+            armed: false,
+            poke: None,
+        });
+    }
+    let mut posted = match send.how {
+        "queue" => post_queue(svc, id, &send)?,
+        "steer" => post_steer(svc, id, &send)?,
+        "redirect" => post_redirect(svc, id, &send)?,
+        _ => unreachable!(),
+    };
+    if send.notify && !posted.duplicate && !posted.retained && !posted.armed {
+        history::insert_notify(
+            &svc.state,
+            send.from,
+            send.sender_depth,
+            id,
+            Some(posted.seq),
+            posted.turn_id.as_deref(),
+        )?;
+    }
+    if let Some(body) = posted.poke.take()
+        && let Some(turn) = posted.turn_id.as_deref()
+    {
+        fire_notifies(svc, id, turn, &body);
+    }
+    Ok(posted)
+}
+
+fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
+    let depth = message_depth(send);
     let slot = slot(&svc.registry, &svc.state, id)?;
     let lifecycle = svc.lifecycle.lock().unwrap();
     if svc.stopping.load(Ordering::Relaxed) {
@@ -2227,11 +2441,8 @@ fn post_queue(
     if guard.undoing {
         return Err(format!("session {id} has an undo in progress").into());
     }
-    let request = json!({"from": from});
-    let blocked = wake_blocked(svc, sender_depth);
-    let depth = next_depth(sender_depth);
-    if blocked {
-        return retain_inbox(svc, &slot, &mut guard, "inbox_queued", text, from);
+    if guard.user_paused || depth_blocked(svc, send) {
+        return retain_send(svc, &slot, &mut guard, send, depth);
     }
     if guard.working {
         let event = append_inbox(
@@ -2240,18 +2451,19 @@ fn post_queue(
             &mut guard,
             "inbox",
             "inbox_queued",
-            with_from(json!({"text": text}), &request),
+            send_payload(send, depth, None),
             None,
             None,
         )?;
-        guard.queue.push_back(InboxMessage {
+        guard.queue.push_back(inbox_message(event.seq, send, depth));
+        return Ok(Posted {
             seq: event.seq,
-            text: text.to_owned(),
-            origin: None,
-            from: Some(from.to_owned()),
-            depth,
+            duplicate: false,
+            retained: false,
+            turn_id: None,
+            armed: false,
+            poke: None,
         });
-        return Ok(event.seq);
     }
     ensure_not_foreground(&svc.state, id, &guard)?;
     let config = Config::load_for(
@@ -2263,19 +2475,23 @@ fn post_queue(
         Some(CatalogUse::Turn),
     )?;
     let mut session = Session::resume(&config, id)?;
+    if !admit_unattended(svc, &slot, &mut guard)? {
+        return retain_send(svc, &slot, &mut guard, send, depth);
+    }
     let event = append_inbox(
         svc,
         &slot,
         &mut guard,
         "inbox",
         "inbox_queued",
-        with_from(json!({"text": text}), &request),
+        send_payload(send, depth, None),
         None,
         None,
     )?;
     guard.delivering.insert(event.seq);
     let next_id = session.next_turn()?;
     let turn = Turn::new(next_id, true, depth);
+    let turn_id = turn.id.clone();
     guard.active = Some(Arc::clone(&turn));
     guard.working = true;
     session.set_event_lock(Arc::clone(&slot.event_lock));
@@ -2283,47 +2499,53 @@ fn post_queue(
     drop(_events);
     observe(&mut session, &slot, &svc.watchers);
     drop(lifecycle);
-    let seq = event.seq;
+    let armed = send.notify
+        && history::insert_notify(
+            &svc.state,
+            send.from,
+            send.sender_depth,
+            id,
+            Some(event.seq),
+            Some(&turn_id),
+        )
+        .is_ok();
     let work = Work {
-        op: TurnOp::Message(text.to_owned()),
-        source_seq: Some(seq),
+        op: TurnOp::Message(send.text.to_owned()),
+        source_seq: Some(event.seq),
         origin: None,
-        from: Some(from.to_owned()),
+        from: Some(send.from.to_owned()),
+        from_name: send.from_name.clone(),
         turn,
     };
     let svc = svc.clone();
     thread::spawn(move || drive(session, config, slot, work, svc));
-    Ok(seq)
+    Ok(Posted {
+        seq: event.seq,
+        duplicate: false,
+        retained: false,
+        turn_id: Some(turn_id),
+        armed,
+        poke: None,
+    })
 }
 
-fn post_steer(
-    svc: &Service,
-    id: &str,
-    text: &str,
-    from: &str,
-    retain_when_idle: bool,
-) -> Result<i64> {
+fn post_steer(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
+    let depth = message_depth(send);
     let slot = slot(&svc.registry, &svc.state, id)?;
     let _events = slot.event_lock.lock().unwrap();
     let mut guard = slot.entry.lock().unwrap();
-    let request = json!({"from": from});
+    if guard.user_paused || depth_blocked(svc, send) {
+        return retain_send(svc, &slot, &mut guard, send, depth);
+    }
     let Some(active) = guard.active.clone() else {
-        if !retain_when_idle {
+        if !send.retain_when_idle {
             return Err(no_active_turn(&svc.state, id, &guard).into());
         }
-        let event = append_inbox(
-            svc,
-            &slot,
-            &mut guard,
-            "inbox",
-            "inbox_steered",
-            with_from(json!({"text": text, "target_turn": "inbox"}), &request),
-            None,
-            None,
-        )?;
-        return Ok(event.seq);
+        return retain_send(svc, &slot, &mut guard, send, depth);
     };
-    if !active.steerable {
+    let summary = guard.decision_summary.clone();
+    // An open decision holds the steer even when this turn itself does not accept one.
+    if !active.steerable && summary.is_none() {
         return Err(format!("active turn {} does not accept steer", active.id).into());
     }
     let target_turn = active.id.clone();
@@ -2333,84 +2555,213 @@ fn post_steer(
         &mut guard,
         &target_turn,
         "inbox_steered",
-        with_from(json!({"text": text, "target_turn": target_turn}), &request),
+        send_payload(send, depth, Some(&target_turn)),
         None,
         None,
     )?;
-    if active.accepting_steer.load(Ordering::Acquire) {
-        guard.steers.push_back(InboxMessage {
+    let message = inbox_message(event.seq, send, depth);
+    if summary.is_some() {
+        guard.held.push_back(message);
+    } else if active.accepting_steer.load(Ordering::Acquire) {
+        guard.steers.push_back(message);
+    } else {
+        return Ok(Posted {
             seq: event.seq,
-            text: text.to_owned(),
-            origin: None,
-            from: Some(from.to_owned()),
-            depth: 0,
+            duplicate: false,
+            retained: true,
+            turn_id: None,
+            armed: false,
+            poke: None,
         });
     }
-    Ok(event.seq)
+    Ok(Posted {
+        seq: event.seq,
+        duplicate: false,
+        retained: false,
+        turn_id: Some(target_turn),
+        armed: false,
+        poke: summary.map(|text| format!("decision_opened\n{text}")),
+    })
 }
 
-fn post_redirect(
-    svc: &Service,
-    id: &str,
-    text: &str,
-    from: &str,
-    sender_depth: Option<u32>,
-) -> Result<i64> {
+fn post_redirect(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
+    let depth = message_depth(send);
     let slot = slot(&svc.registry, &svc.state, id)?;
-    let (seq, cancellation) = {
+    let (posted, cancellation) = {
         let _events = slot.event_lock.lock().unwrap();
         let mut guard = slot.entry.lock().unwrap();
-        if wake_blocked(svc, sender_depth) {
-            return retain_inbox(svc, &slot, &mut guard, "inbox_redirected", text, from);
+        if guard.user_paused || depth_blocked(svc, send) || over_unattended(svc, &slot, &mut guard)?
+        {
+            return retain_send(svc, &slot, &mut guard, send, depth);
         }
         let Some(active) = guard.active.clone() else {
             return Err(no_active_turn(&svc.state, id, &guard).into());
         };
         let target_turn = active.id.clone();
-        let request = json!({"from": from});
-        let event = history::publish(
-            &svc.state,
-            &slot.id,
+        let event = append_inbox(
+            svc,
+            &slot,
+            &mut guard,
             &target_turn,
             "inbox_redirected",
-            &with_from(json!({"text": text, "target_turn": target_turn}), &request),
-            |event| notify_watchers(&slot.id, &slot.workspace, &svc.watchers, event),
+            send_payload(send, depth, Some(&target_turn)),
+            None,
+            None,
         )?;
-        send_all(&mut guard, Frame::Line(event_line(&event)));
+        let message = inbox_message(event.seq, send, depth);
+        if guard.decision_summary.is_some() {
+            guard.held.push_back(message);
+            return Ok(Posted {
+                seq: event.seq,
+                duplicate: false,
+                retained: false,
+                turn_id: None,
+                armed: false,
+                poke: None,
+            });
+        }
         guard.queue.clear();
         guard.steers.clear();
         active.accepting_steer.store(false, Ordering::Release);
-        let overridden = guard.set_redirect(InboxMessage {
-            seq: event.seq,
-            text: text.to_owned(),
-            origin: None,
-            from: Some(from.to_owned()),
-            depth: next_depth(sender_depth),
-        });
-        if let Some(overridden) = overridden {
+        if let Some(overridden) = guard.set_redirect(message) {
             abandon(svc, &slot, &mut guard, overridden.seq, None)?;
         }
-        (event.seq, active.cancellation.clone())
+        (
+            Posted {
+                seq: event.seq,
+                duplicate: false,
+                retained: false,
+                turn_id: None,
+                armed: false,
+                poke: None,
+            },
+            active.cancellation.clone(),
+        )
     };
     cancellation.cancel();
-    Ok(seq)
+    Ok(posted)
 }
 
-fn fire_watches(svc: &Service, target: &str, kind: &str, body: &str, depth: u32) {
+fn fire_watches(svc: &Service, target: &str, kind: &str, body: &str) {
     let watches = match history::watches_on(&svc.state, target, kind) {
         Ok(watches) => watches,
         Err(_) => return,
     };
+    let name = session_name(svc, target);
     for watch in watches {
-        let delivered = if watch.wake {
-            post_queue(svc, &watch.holder, body, target, Some(depth))
-        } else {
-            post_steer(svc, &watch.holder, body, target, true)
-        };
+        let how = if watch.wake { "queue" } else { "steer" };
+        let delivered = post_message(
+            svc,
+            &watch.holder,
+            AgentSend {
+                text: body,
+                how,
+                from: target,
+                from_name: name.clone(),
+                sender_depth: watch.setter_depth,
+                sender_turn: "",
+                callback: true,
+                retain_when_idle: true,
+                notify: false,
+            },
+        );
         if delivered.is_ok() && watch.once {
             let _ = history::delete_watch(&svc.state, &watch.holder, &watch.id);
         }
     }
+}
+
+fn fire_notifies(svc: &Service, target: &str, turn_id: &str, body: &str) {
+    let notes = match history::take_notifies(&svc.state, target, turn_id) {
+        Ok(notes) => notes,
+        Err(_) => return,
+    };
+    let name = session_name(svc, target);
+    for note in notes {
+        let _ = post_message(
+            svc,
+            &note.holder,
+            AgentSend {
+                text: body,
+                how: "queue",
+                from: target,
+                from_name: name.clone(),
+                sender_depth: note.depth,
+                sender_turn: "",
+                callback: true,
+                retain_when_idle: false,
+                notify: false,
+            },
+        );
+    }
+}
+
+/// After a user cancel, other sessions' undelivered messages stay in history and do not start a turn.
+fn retain_foreign(svc: &Service, slot: &SessionSlot, guard: &mut Entry) {
+    let mut seqs = Vec::new();
+    let mut keep = |queue: &mut VecDeque<InboxMessage>| {
+        let mut kept = VecDeque::new();
+        while let Some(message) = queue.pop_front() {
+            if message.from.is_some() {
+                seqs.push(message.seq);
+            } else {
+                kept.push_back(message);
+            }
+        }
+        *queue = kept;
+    };
+    keep(&mut guard.queue);
+    keep(&mut guard.steers);
+    keep(&mut guard.held);
+    if let Some(message) = guard.redirect.take() {
+        if message.from.is_some() {
+            seqs.push(message.seq);
+        } else {
+            guard.redirect = Some(message);
+        }
+    }
+    for seq in seqs {
+        let _ = history::mark_retained(&svc.state, &slot.id, seq);
+    }
+}
+
+/// Deliver what was held for an open decision. A redirect cancels the turn; the caller drops the locks first.
+fn flush_held(svc: &Service, slot: &SessionSlot, guard: &mut Entry) -> Option<Cancellation> {
+    if !guard.decisions.is_empty() {
+        return None;
+    }
+    let held: Vec<_> = guard.held.drain(..).collect();
+    let mut redirect = None;
+    let mut steers = Vec::new();
+    for message in held {
+        if message.how == "redirect" {
+            if let Some(previous) = redirect.replace(message) {
+                let _ = abandon(svc, slot, guard, previous.seq, None);
+            }
+        } else if message.how == "steer" {
+            steers.push(message);
+        }
+    }
+    if let Some(message) = redirect {
+        guard.queue.clear();
+        guard.steers.clear();
+        let cancel = guard.active.as_ref().map(|active| {
+            active.accepting_steer.store(false, Ordering::Release);
+            active.cancellation.clone()
+        });
+        if let Some(overridden) = guard.set_redirect(message) {
+            let _ = abandon(svc, slot, guard, overridden.seq, None);
+        }
+        return cancel;
+    }
+    let accepting = guard
+        .active
+        .as_ref()
+        .is_some_and(|active| active.accepting_steer.load(Ordering::Acquire));
+    if accepting {
+        guard.steers.extend(steers);
+    }
+    None
 }
 
 fn caller_target(svc: &Service, request: &Value) -> Result<(String, String)> {
@@ -2539,17 +2890,23 @@ fn session_send(mut link: Link, request: Value, svc: Service) -> Result<()> {
     let Some(how) = request["how"].as_str() else {
         return link.error("how must be queue, steer or redirect");
     };
-    let retain = how == "steer";
+    let turn = sender_turn(&svc, &caller);
     match post_message(
         &svc,
         &target,
-        text,
-        how,
-        &caller,
-        retain,
-        Some(sender_depth(&svc, &caller)),
+        AgentSend {
+            text,
+            how,
+            from: &caller,
+            from_name: session_name(&svc, &caller),
+            sender_depth: sender_depth(&svc, &caller),
+            sender_turn: &turn,
+            callback: false,
+            retain_when_idle: how == "steer",
+            notify: request["notify"].as_bool().unwrap_or(true),
+        },
     ) {
-        Ok(seq) => link.send(&json!({"type": "sent", "seq": seq})),
+        Ok(posted) => link.send(&sent_frame(posted)),
         Err(error) => link.error(&error.to_string()),
     }
 }
@@ -2687,7 +3044,8 @@ fn session_watch(mut link: Link, request: Value, svc: Service) -> Result<()> {
     };
     let wake = request["wake"].as_bool().unwrap_or(false);
     let once = request["once"].as_bool().unwrap_or(false);
-    match history::replace_watch(&svc.state, &caller, &target, &on, wake, once) {
+    let depth = sender_depth(&svc, &caller);
+    match history::replace_watch(&svc.state, &caller, &target, &on, wake, once, depth) {
         Ok(id) => link.send(&json!({"type": "watched", "watch_id": id})),
         Err(error) => link.error(&error.to_string()),
     }
@@ -2745,6 +3103,7 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
             source_seq,
             origin,
             from,
+            from_name,
             turn,
         } = work;
         let active = session.as_mut().unwrap();
@@ -2759,13 +3118,18 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
             .turn_started(&turn.id, op.kind(), origin.as_ref(), turn.depth)
             .and_then(|()| match op {
                 TurnOp::Message(text) => {
+                    let source = from.as_ref().map(|id| AgentSource {
+                        id: id.as_str(),
+                        name: from_name.as_deref(),
+                        depth: turn.depth,
+                    });
                     model(active, Arc::clone(&slot.entry)).and_then(|mut chat| {
                         active.turn_from(
                             &mut chat,
                             &text,
                             source_seq,
                             origin.as_ref(),
-                            from.as_deref(),
+                            source.as_ref(),
                             allow_delegation,
                         )
                     })
@@ -2789,7 +3153,7 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
             let _ = active.fail_turn(&turn.id, &error.to_string());
         }
         let parent_id = active.id().to_owned();
-        let depth = turn.depth;
+        let turn_id = turn.id.clone();
         let watch = match &outcome {
             Ok(text) => Some(("turn_finished", format!("turn_finished\n{text}"))),
             Err(error) if !turn.cancellation.is_cancelled() => {
@@ -2798,9 +3162,12 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
             _ => None,
         };
         reap_owned(&svc, &parent_id, &turn.id);
-        let next = close(&slot.entry, &turn, outcome, &mut session);
+        let next = close(&svc, &slot, &turn, outcome, &mut session);
         if let Some((kind, body)) = watch {
-            fire_watches(&svc, &slot.id, kind, &body, depth);
+            fire_watches(&svc, &slot.id, kind, &body);
+            fire_notifies(&svc, &slot.id, &turn_id, &body);
+        } else if turn.cancellation.is_cancelled() {
+            let _ = history::take_notifies(&svc.state, &slot.id, &turn_id);
         }
         match next {
             Some(next) => work = next,
@@ -2830,6 +3197,8 @@ impl Decider<'_> {
         }
         let deadline = self.rule.timeout.map(|timeout| Instant::now() + timeout);
         let id = format!("{:x}", rand::random::<u128>());
+        let body = format!("decision_opened\n{summary}");
+        let stored = summary.clone();
         let mut opened = json!({
             "decision_id": id,
             "kind": kind,
@@ -2844,23 +3213,10 @@ impl Decider<'_> {
         let answer: Answer = Arc::new(Mutex::new(None));
         self.write("decision_opened", &opened, |guard| {
             guard.decisions.insert(id.clone(), Arc::clone(&answer));
+            guard.decision_summary = Some(stored);
         })?;
-        let depth = self
-            .slot
-            .entry
-            .lock()
-            .unwrap()
-            .active
-            .as_ref()
-            .map(|turn| turn.depth)
-            .unwrap_or(0);
-        fire_watches(
-            self.svc,
-            &self.slot.id,
-            "decision_opened",
-            &format!("decision_opened\n{summary}"),
-            depth,
-        );
+        fire_watches(self.svc, &self.slot.id, "decision_opened", &body);
+        fire_notifies(self.svc, &self.slot.id, self.turn, &body);
         let (accepted, origin) = loop {
             let expired = deadline.is_some_and(|deadline| Instant::now() >= deadline);
             // The answer stays in place: a later `decide` must find it there.
@@ -2880,7 +3236,22 @@ impl Decider<'_> {
         }
         self.write("decision_resolved", &resolved, |guard| {
             guard.decisions.remove(&id);
+            if guard.decisions.is_empty() {
+                guard.decision_summary = None;
+            }
         })?;
+        let cancel = {
+            let _events = self.slot.event_lock.lock().unwrap();
+            let mut guard = self.slot.entry.lock().unwrap();
+            if guard.decisions.is_empty() {
+                flush_held(self.svc, self.slot, &mut guard)
+            } else {
+                None
+            }
+        };
+        if let Some(cancel) = cancel {
+            cancel.cancel();
+        }
         Ok(accepted)
     }
 
@@ -2973,12 +3344,14 @@ fn now_millis() -> u64 {
 /// queued message is waiting, keep the session writer open and return the next
 /// work item; otherwise drop the session lock and tell every subscriber idle.
 fn close(
-    entry: &Shared,
+    svc: &Service,
+    slot: &SessionSlot,
     turn: &Arc<Turn>,
     outcome: Result<String>,
     session: &mut Option<Session>,
 ) -> Option<Work> {
-    let mut guard = entry.lock().unwrap();
+    let _events = slot.event_lock.lock().unwrap();
+    let mut guard = slot.entry.lock().unwrap();
     if guard
         .active
         .as_ref()
@@ -2992,23 +3365,48 @@ fn close(
         Err(error) => json!({"type": "failed", "message": error.to_string()}).to_string(),
     };
     let idle = json!({"type": "idle"}).to_string();
-
-    // Any undelivered steers for this turn stay persisted in SQLite as retained.
+    let cancelled = turn.cancellation.is_cancelled();
+    // Undelivered steers stay in SQLite. A user cancel already moved other
+    // sessions' messages to retained; do not start what is left in memory.
     guard.steers.clear();
-
-    let next_message = if let Some(redirect) = guard.take_redirect() {
-        Some(redirect)
-    } else if outcome.is_ok() && !turn.cancellation.is_cancelled() {
-        guard.take_queued()
-    } else {
-        // Cancel or failure pauses queued messages; they remain persisted in SQLite.
+    if guard.user_paused {
         guard.queue.clear();
-        None
+        guard.held.clear();
+    }
+
+    let next_message = loop {
+        let message = if let Some(redirect) = guard.take_redirect() {
+            Some(redirect)
+        } else if !guard.user_paused && outcome.is_ok() && !cancelled {
+            guard.take_queued()
+        } else {
+            guard.queue.clear();
+            None
+        };
+        let Some(message) = message else {
+            break None;
+        };
+        if message.from.is_none() {
+            guard.user_paused = false;
+            let _ = history::set_unattended(&svc.state, &slot.id, 0);
+            break Some(message);
+        }
+        match admit_unattended(svc, slot, &mut guard) {
+            Ok(false) => {
+                guard.delivering.remove(&message.seq);
+                let _ = history::mark_retained(&svc.state, &slot.id, message.seq);
+                if message.how == "redirect" {
+                    break None;
+                }
+            }
+            _ => break Some(message),
+        }
     };
 
     if let Some(message) = next_message
         && let Ok(next_id) = session.as_ref().unwrap().next_turn()
     {
+        let _ = history::bind_notify(&svc.state, &slot.id, message.seq, &next_id);
         finish_run_subscribers(&mut guard, &result, &idle);
         let next_turn = Turn::new(next_id, true, message.depth);
         guard.active = Some(Arc::clone(&next_turn));
@@ -3017,6 +3415,7 @@ fn close(
             source_seq: Some(message.seq),
             origin: message.origin,
             from: message.from,
+            from_name: message.from_name,
             turn: next_turn,
         });
     }
@@ -3256,7 +3655,9 @@ mod tests {
             text: format!("m{seq}"),
             origin: None,
             from: None,
+            from_name: None,
             depth: 0,
+            how: "queue".into(),
         }
     }
 

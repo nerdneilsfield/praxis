@@ -359,15 +359,40 @@ fn request_from(request: Value) -> Result<(ChatRequest, Option<ToolChoice>)> {
 }
 
 fn content_text(item: &Value) -> String {
-    if let Some(text) = item["content"].as_str() {
-        return text.to_owned();
-    }
-    item["content"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|part| part["text"].as_str())
-        .collect()
+    let text = if let Some(text) = item["content"].as_str() {
+        text.to_owned()
+    } else {
+        item["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|part| part["text"].as_str())
+            .collect()
+    };
+    let Some(id) = item["from"].as_str() else {
+        return text;
+    };
+    let name = item["from_name"].as_str().unwrap_or("");
+    let depth = item["depth"].as_u64().unwrap_or(0);
+    let from = if name.is_empty() {
+        escape_attr(id)
+    } else {
+        format!("{} {}", escape_attr(id), escape_attr(name))
+    };
+    format!(
+        "<praxis-message from=\"{from}\" depth=\"{depth}\">{}</praxis-message>",
+        escape_body(&text)
+    )
+}
+
+fn escape_attr(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('"', "&quot;")
+}
+
+fn escape_body(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;")
 }
 
 fn take_auth_headers(headers: &mut BTreeMap<String, String>) -> Option<String> {

@@ -130,7 +130,7 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(answer, "done")
         self.assertEqual(
             host.requests[0][1],
-            {"op": "agent.spawn", "prompt": "ship it", "detach": False},
+            {"op": "agent.spawn", "prompt": "ship it", "detach": False, "notify": False},
         )
         self.assertEqual(
             host.requests[1][1],
@@ -226,7 +226,13 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(seq, 4)
             self.assertEqual(
                 host.requests[0][1],
-                {"op": "session.send", "session": "parent", "text": "hello", "how": "steer"},
+                {
+                    "op": "session.send",
+                    "session": "parent",
+                    "text": "hello",
+                    "how": "steer",
+                    "notify": True,
+                },
             )
         finally:
             os.environ.pop("PRAXIS_PARENT", None)

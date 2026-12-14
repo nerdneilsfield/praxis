@@ -36,7 +36,18 @@ pub(crate) struct InboxMessage {
     pub origin: Option<Value>,
     /// The session that sent the message, when it was not the user.
     pub from: Option<String>,
-    /// Depth of the turn this message starts. User messages are 0.
+    /// Name of that session, when it has one. The daemon fills this.
+    pub from_name: Option<String>,
+    /// Depth recorded on the message. A turn this message starts uses it.
+    pub depth: u32,
+    /// `queue`, `steer` or `redirect`.
+    pub how: String,
+}
+
+/// Who an agent message is from, filled by the daemon from the caller token.
+pub(crate) struct AgentSource<'a> {
+    pub id: &'a str,
+    pub name: Option<&'a str>,
     pub depth: u32,
 }
 
@@ -455,7 +466,12 @@ impl Session {
     pub(crate) fn run_child(&mut self, prompt: &str, from: Option<&str>) -> Result<String> {
         let mut model = self.model()?;
         model.set_cancellation(self.cancellation.clone());
-        self.run_turn(&mut model, prompt, None, None, from, false)
+        let source = from.map(|id| AgentSource {
+            id,
+            name: None,
+            depth: 0,
+        });
+        self.run_turn(&mut model, prompt, None, None, source.as_ref(), false)
     }
 
     pub(crate) fn set_name(&mut self, name: &str) -> Result<()> {
@@ -967,10 +983,10 @@ impl Session {
         prompt: &str,
         source_seq: Option<i64>,
         origin: Option<&Value>,
-        from: Option<&str>,
+        source: Option<&AgentSource>,
         allow_delegation: bool,
     ) -> Result<String> {
-        self.run_turn(model, prompt, source_seq, origin, from, allow_delegation)
+        self.run_turn(model, prompt, source_seq, origin, source, allow_delegation)
     }
 
     fn run_turn(
@@ -979,12 +995,12 @@ impl Session {
         prompt: &str,
         source_seq: Option<i64>,
         origin: Option<&Value>,
-        from: Option<&str>,
+        source: Option<&AgentSource>,
         allow_delegation: bool,
     ) -> Result<String> {
         self.prepare_turn();
         self.history.begin_turn()?;
-        let result = self.turn_inner(model, prompt, source_seq, origin, from, allow_delegation);
+        let result = self.turn_inner(model, prompt, source_seq, origin, source, allow_delegation);
         self.finish_turn(result)
     }
 
@@ -994,7 +1010,7 @@ impl Session {
         prompt: &str,
         source_seq: Option<i64>,
         origin: Option<&Value>,
-        from: Option<&str>,
+        source: Option<&AgentSource>,
         allow_delegation: bool,
     ) -> Result<String> {
         self.mark_unknown()?;
@@ -1008,8 +1024,12 @@ impl Session {
         if let Some(origin) = origin {
             user["origin"] = origin.clone();
         }
-        if let Some(from) = from {
-            user["from"] = json!(from);
+        if let Some(source) = source {
+            user["from"] = json!(source.id);
+            if let Some(name) = source.name {
+                user["from_name"] = json!(name);
+            }
+            user["depth"] = json!(source.depth);
         }
         self.history.event("user_message", &user)?;
         input.push(PromptItem::event(
@@ -1041,6 +1061,10 @@ impl Session {
             }
             if let Some(from) = message.from {
                 user["from"] = json!(from);
+                if let Some(name) = message.from_name {
+                    user["from_name"] = json!(name);
+                }
+                user["depth"] = json!(message.depth);
             }
             self.history.event("user_message", &user)?;
             input.push(PromptItem::event(
@@ -1682,10 +1706,9 @@ impl LocalAgents {
             inbox: Arc::clone(&inbox),
             running: Arc::clone(&running),
         });
-        let from = delegation.parent_session.clone();
         let prompt = prompt.to_owned();
         thread::spawn(move || {
-            drive_local(session, prompt, Some(from), inbox, slot);
+            drive_local(session, prompt, None, inbox, slot);
             running.store(false, Ordering::Release);
         });
         Ok(json!({"session_id": id}))
@@ -1767,7 +1790,9 @@ impl LocalAgents {
             text: text.to_owned(),
             origin: None,
             from: Some(from.to_owned()),
+            from_name: None,
             depth: 0,
+            how: how.to_owned(),
         };
         let mut inbox = run.inbox.lock().unwrap();
         match how {
@@ -2045,7 +2070,9 @@ mod tests {
             text: text.into(),
             origin: None,
             from: None,
+            from_name: None,
             depth: 0,
+            how: "steer".into(),
         }
     }
 

@@ -410,10 +410,18 @@ class Session:
         self.name = row.get("name")
         return _take(Status, row)
 
-    async def send(self, text, *, how="queue"):
-        """向该会话发消息。how 是 queue、steer 或 redirect，返回 seq。"""
+    async def send(self, text, *, how="queue", notify=True):
+        """向该会话发消息。how 是 queue、steer 或 redirect，返回 seq。
+
+        notify 为真时，目标的这个回合结束、失败或打开待决定事项后，用 queue
+        把答复全文送回发送方。
+        """
         result = await _call(
-            "session.send", session=self._wire_id, text=text, how=how
+            "session.send",
+            session=self._wire_id,
+            text=text,
+            how=how,
+            notify=notify,
         )
         return result["seq"]
 
@@ -492,8 +500,12 @@ def __getattr__(name):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-async def spawn(prompt, *, name=None, model=None, effort=None, detach=False):
-    """派生子会话并立即返回 Agent。不等待模型开始工作。"""
+async def spawn(prompt, *, name=None, model=None, effort=None, detach=False, notify=True):
+    """派生子会话并立即返回 Agent。不等待模型开始工作。
+
+    notify 为真时，子会话的这个回合结束、失败或打开待决定事项后，用 queue
+    把答复全文送回。
+    """
     started = await _call(
         "agent.spawn",
         prompt=prompt,
@@ -501,6 +513,7 @@ async def spawn(prompt, *, name=None, model=None, effort=None, detach=False):
         model=model,
         effort=effort,
         detach=detach,
+        notify=notify,
     )
     return Agent(started["session_id"], name=name)
 
@@ -539,9 +552,10 @@ async def sessions():
 async def delegate(prompt, *, model=None, effort=None):
     """spawn 后立即 wait，返回答复文本。
 
-    model 和 effort 省略时不发送。这个协程被取消时，先取消子会话再继续抛出。
+    model 和 effort 省略时不发送。spawn 带 notify=False，因为 wait 已经取回答复。
+    这个协程被取消时，先取消子会话再继续抛出。
     """
-    agent = await spawn(prompt, model=model, effort=effort)
+    agent = await spawn(prompt, model=model, effort=effort, notify=False)
     try:
         return await agent.wait()
     except asyncio.CancelledError:

@@ -11,6 +11,10 @@ use std::{
     os::unix::net::UnixStream,
 };
 
+fn default_notify() -> bool {
+    true
+}
+
 /// One host request. The `op` tag is the protocol. `praxis host` converts CLI
 /// arguments into this enum; the Python library sends it directly.
 #[derive(Debug, Serialize, Deserialize)]
@@ -58,6 +62,9 @@ pub(crate) enum Request {
         effort: Option<String>,
         #[serde(default)]
         detach: bool,
+        /// Queue the sender when this child turn ends, fails, or opens a decision.
+        #[serde(default = "default_notify")]
+        notify: bool,
     },
     #[serde(rename = "agent.list")]
     AgentList,
@@ -83,6 +90,8 @@ pub(crate) enum Request {
         session_id: String,
         text: String,
         how: String,
+        #[serde(default = "default_notify")]
+        notify: bool,
     },
     #[serde(rename = "agent.cancel")]
     AgentCancel { session_id: String },
@@ -101,6 +110,8 @@ pub(crate) enum Request {
         session: String,
         text: String,
         how: String,
+        #[serde(default = "default_notify")]
+        notify: bool,
     },
     #[serde(rename = "session.cancel")]
     SessionCancel { session: String },
@@ -344,7 +355,10 @@ pub(crate) fn code_of(message: &str) -> &'static str {
         || message.contains("arguments must be an object")
     {
         "invalid"
-    } else if message.contains("max_running") || message.contains("max_wake_depth") {
+    } else if message.contains("max_running")
+        || message.contains("max_wake_depth")
+        || message.contains("max_unattended_wakes")
+    {
         "limit"
     } else if message.contains("already in use")
         || message.contains("ambiguous session")
@@ -445,6 +459,7 @@ fn to_request(action: Action) -> Result<Request> {
             model,
             effort,
             detach,
+            notify: true,
         },
         Action::Agent(Agent::List) => Request::AgentList,
         Action::Agent(Agent::Status { session_id }) => Request::AgentStatus { session_id },
@@ -468,6 +483,7 @@ fn to_request(action: Action) -> Result<Request> {
             session_id,
             text,
             how,
+            notify: true,
         },
         Action::Agent(Agent::Cancel { session_id }) => Request::AgentCancel { session_id },
         Action::Session(Session::Context) => Request::SessionContext,
@@ -518,6 +534,7 @@ fn composed_delegate(
             model,
             effort,
             detach: false,
+            notify: false,
         },
     )?)?;
     let session_id = spawned["session_id"]

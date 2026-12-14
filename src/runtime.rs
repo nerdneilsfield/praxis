@@ -470,6 +470,7 @@ fn serve_agent(
             model,
             effort,
             detach,
+            notify,
         } => {
             if hosted {
                 let frame = daemon_call(
@@ -483,6 +484,7 @@ fn serve_agent(
                             "model": model,
                             "effort": effort,
                             "detach": detach,
+                            "notify": notify,
                         }),
                     ),
                     "spawned",
@@ -534,6 +536,7 @@ fn serve_agent(
             session_id,
             text,
             how,
+            notify,
         } => {
             if !hosted && session_id == "parent" {
                 host::respond(stream, retain_for_owner(history, &text, &how));
@@ -543,11 +546,11 @@ fn serve_agent(
                     agent_request(
                         history,
                         "agent.send",
-                        json!({"target": session_id, "text": text, "how": how}),
+                        json!({"target": session_id, "text": text, "how": how, "notify": notify}),
                     ),
                     "sent",
                 )
-                .map(|frame| json!({"seq": frame["seq"]}));
+                .map(|frame| sent_result(&frame));
                 host::respond(stream, result);
             } else {
                 let result =
@@ -657,17 +660,22 @@ fn serve_session(
             .map(|frame| frame["session"].clone());
             host::respond(stream, result);
         }
-        Request::SessionSend { session, text, how } => {
+        Request::SessionSend {
+            session,
+            text,
+            how,
+            notify,
+        } => {
             let result = daemon_call(
                 &history.state,
                 agent_request(
                     history,
                     "session.send",
-                    json!({"target": session, "text": text, "how": how}),
+                    json!({"target": session, "text": text, "how": how, "notify": notify}),
                 ),
                 "sent",
             )
-            .map(|frame| json!({"seq": frame["seq"]}));
+            .map(|frame| sent_result(&frame));
             host::respond(stream, result);
         }
         Request::SessionCancel { session } => {
@@ -764,7 +772,9 @@ fn serve_local_session(
     agents: &Arc<LocalAgents>,
 ) -> Result<()> {
     match req {
-        Request::SessionSend { session, text, how } if session == "parent" => {
+        Request::SessionSend {
+            session, text, how, ..
+        } if session == "parent" => {
             host::respond(stream, retain_for_owner(history, &text, &how));
         }
         Request::SessionList => {
@@ -773,7 +783,9 @@ fn serve_local_session(
         Request::SessionStatus { session } => {
             host::respond(stream, agents.status(&history.state, &session));
         }
-        Request::SessionSend { session, text, how } => host::respond(
+        Request::SessionSend {
+            session, text, how, ..
+        } => host::respond(
             stream,
             agents.send(&history.state, &session, &text, &how, &history.session),
         ),
@@ -797,6 +809,14 @@ fn serve_local_session(
         ),
     }
     Ok(())
+}
+
+fn sent_result(frame: &Value) -> Value {
+    let mut result = json!({"seq": frame["seq"]});
+    if frame["duplicate"].as_bool() == Some(true) {
+        result["duplicate"] = json!(true);
+    }
+    result
 }
 
 fn agent_request(history: &History, op: &str, mut body: Value) -> Value {

@@ -272,6 +272,9 @@ pub struct Agents {
     /// How many session-to-session wakes may follow a user turn.
     #[serde(default = "default_max_wake_depth")]
     pub max_wake_depth: u32,
+    /// Turns other sessions may start here since the user's last message.
+    #[serde(default = "default_max_unattended_wakes")]
+    pub max_unattended_wakes: u32,
 }
 
 fn default_max_running() -> u32 {
@@ -282,11 +285,16 @@ fn default_max_wake_depth() -> u32 {
     3
 }
 
+fn default_max_unattended_wakes() -> u32 {
+    20
+}
+
 impl Default for Agents {
     fn default() -> Self {
         Self {
             max_running: default_max_running(),
             max_wake_depth: default_max_wake_depth(),
+            max_unattended_wakes: default_max_unattended_wakes(),
         }
     }
 }
