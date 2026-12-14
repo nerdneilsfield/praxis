@@ -1093,7 +1093,7 @@ impl ModelCatalog {
         }
         match matches.as_slice() {
             [(key, spec)] => Ok(((*key).clone(), (*spec).clone())),
-            [] => Err(format!("unknown model {query:?}; use /models to list models").into()),
+            [] => Err(format!("unknown model {query:?}").into()),
             _ => Err(format!(
                 "model id {query:?} is ambiguous; use one of {}",
                 matches
@@ -1136,7 +1136,7 @@ impl ModelCatalog {
         let spec = self
             .models
             .get(&model.key)
-            .ok_or_else(|| format!("unknown model {:?}; use /models to list models", model.key))?;
+            .ok_or_else(|| format!("unknown model {:?}", model.key))?;
         let provider = &self.providers[provider_id];
         let oauth = auth::oauth_provider(provider_id)
             .map(|_| {

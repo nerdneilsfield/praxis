@@ -52,6 +52,7 @@ struct Ui {
     workspace: PathBuf,
     state: PathBuf,
     size: PtySize,
+    endpoint: Option<String>,
     terminal: Option<Terminal>,
     daemon: Option<Child>,
 }
@@ -69,6 +70,7 @@ impl Ui {
             root,
             workspace,
             state,
+            endpoint: None,
             size: PtySize {
                 rows,
                 cols,
@@ -127,6 +129,9 @@ impl Ui {
             cmd.env(k, v);
         }
         cmd.cwd(&self.workspace);
+        if let Some(endpoint) = &self.endpoint {
+            cmd.args(["--base-url", endpoint]);
+        }
         cmd.arg("--config");
         cmd.arg(self.root().join("config.toml"));
         cmd.arg("--state-dir");

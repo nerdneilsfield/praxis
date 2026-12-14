@@ -18,7 +18,7 @@ pub struct Connection {
 pub(crate) struct DaemonStatus {
     pub pid: u32,
     pub version: String,
-    pub version_match: bool,
+    pub build_match: bool,
     pub sessions: Vec<String>,
 }
 

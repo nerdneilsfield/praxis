@@ -30,6 +30,30 @@ fn stream(id: &str, stop_reason: &str, output_tokens: u64, content: &[(&str, Val
     anthropic(&events)
 }
 
+pub(super) fn reply_stream(reply: &str) -> String {
+    stream(
+        "msg-tui-2",
+        "end_turn",
+        5,
+        &[
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":0,
+                "content_block":{"type":"text","text":""}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,
+                "delta":{"type":"text_delta","text":reply}}),
+            ),
+            (
+                "content_block_stop",
+                json!({"type":"content_block_stop","index":0}),
+            ),
+        ],
+    )
+}
+
 #[test]
 fn conversation_tools_copy_revert_fork_and_resume() {
     let server = MockServer::start();
@@ -59,27 +83,7 @@ fn conversation_tools_copy_revert_fork_and_resume() {
             ),
         ],
     );
-    let second_body = stream(
-        "msg-tui-2",
-        "end_turn",
-        5,
-        &[
-            (
-                "content_block_start",
-                json!({"type":"content_block_start","index":0,
-                "content_block":{"type":"text","text":""}}),
-            ),
-            (
-                "content_block_delta",
-                json!({"type":"content_block_delta","index":0,
-                "delta":{"type":"text_delta","text":reply}}),
-            ),
-            (
-                "content_block_stop",
-                json!({"type":"content_block_stop","index":0}),
-            ),
-        ],
-    );
+    let second_body = reply_stream(reply);
     let tool = server.mock(|when, then| {
         when.method(POST)
             .path("/v1/messages")

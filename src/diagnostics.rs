@@ -36,7 +36,7 @@ pub fn report(config: &Config, session: Option<&str>, doctor: bool) -> Result<St
     ]);
     let mut suggestions = Vec::new();
     if !model_ok {
-        suggestions.push("choose an available model with /model or repair the model configuration");
+        suggestions.push("select an available model or set model.name");
     }
     if !bun_ok {
         suggestions.push("install Bun or set [execution].bun");
@@ -59,16 +59,13 @@ pub fn report(config: &Config, session: Option<&str>, doctor: bool) -> Result<St
             suggestions.push("repair projects.toml in the state directory");
         }
     }
-    match suggestions.as_slice() {
-        [] => {}
-        suggestions => {
-            lines.push("next:".into());
-            lines.extend(
-                suggestions
-                    .iter()
-                    .map(|suggestion| format!("- {suggestion}")),
-            );
-        }
+    if !suggestions.is_empty() {
+        lines.push("next:".into());
+        lines.extend(
+            suggestions
+                .iter()
+                .map(|suggestion| format!("- {suggestion}")),
+        );
     }
     Ok(lines.join("\n"))
 }
@@ -77,6 +74,7 @@ fn selected_model(config: &Config, session: Option<&str>) -> Result<SessionModel
     let Some(session) = session else {
         return Ok(config.session().model);
     };
+    crate::history::require_workspace(&config.workspace, &config.state_dir, session)?;
     Ok(crate::history::stored_config(&config.state_dir, session)?.model)
 }
 

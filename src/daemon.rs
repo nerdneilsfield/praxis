@@ -102,13 +102,21 @@ pub fn socket_path(state: &Path) -> PathBuf {
 
 // The package version stays unchanged across local builds. Capture the
 // executable identity before an upgrade can replace the file on disk.
-pub(crate) fn build_id() -> Result<u64> {
-    static ID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+pub(crate) fn build_id() -> Result<&'static str> {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     if let Some(id) = ID.get() {
-        return Ok(*id);
+        return Ok(id);
     }
-    let id = std::env::current_exe()?.metadata()?.ino();
-    Ok(*ID.get_or_init(|| id))
+    let file = std::env::current_exe()?.metadata()?;
+    Ok(ID.get_or_init(|| {
+        format!(
+            "{}:{}:{}:{}",
+            file.dev(),
+            file.ino(),
+            file.mtime(),
+            file.mtime_nsec()
+        )
+    }))
 }
 
 /// Manage the daemon selected by this state directory and executable.
@@ -149,7 +157,7 @@ pub fn manage(state: &Path, action: &str) -> Result<String> {
 /// asked to stop first; active work is never interrupted.
 fn ensure(state: &Path) -> Result<(&'static str, client::DaemonStatus)> {
     if let Some(status) = client::status(state)? {
-        if status.version_match {
+        if status.build_match {
             return Ok(("running", status));
         }
         if client::stop(state)? {
@@ -174,7 +182,7 @@ fn format_status(prefix: &str, status: &client::DaemonStatus) -> String {
         "{prefix} pid={} version={} build_match={} active={}",
         status.pid,
         status.version,
-        status.version_match,
+        status.build_match,
         status.sessions.len()
     )
 }
@@ -205,7 +213,7 @@ fn start_fresh(state: &Path) -> Result<client::DaemonStatus> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if let Some(status) = client::status(state)? {
-            return if status.version_match {
+            return if status.build_match {
                 Ok(status)
             } else {
                 Err(format!(
@@ -329,7 +337,7 @@ fn status(mut link: Link, request: Value, registry: Registry) -> Result<()> {
         "type": "status",
         "pid": std::process::id(),
         "version": env!("CARGO_PKG_VERSION"),
-        "version_match": request["build"] == build_id()?,
+        "build_match": request["build"] == build_id()?,
         "sessions": active_sessions(&registry),
     }))
 }

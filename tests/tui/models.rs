@@ -3,8 +3,6 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::ErrorKind,
-    net::TcpListener,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -24,28 +22,18 @@ fn selected_model(ui: &Ui) -> String {
 
 #[test]
 fn minimax_cn_login_picker_resume_and_cancel() {
-    let paid_endpoint = TcpListener::bind("127.0.0.1:0").unwrap();
-    paid_endpoint.set_nonblocking(true).unwrap();
-
+    use httpmock::prelude::*;
+    let server = MockServer::start();
+    let reply = server.mock(|when, then| {
+        when.method(POST)
+            .path("/v1/messages")
+            .body_includes("MiniMax-M3.1-Flash");
+        then.status(200)
+            .header("content-type", "text/event-stream")
+            .body(super::conversation::reply_stream("FLASH-REPLY"));
+    });
     let mut ui = Ui::new(90, 24);
-    fs::write(ui.root().join("config.toml"), "").unwrap();
-    fs::write(
-        ui.root().join("models.json"),
-        json!({
-            "providers": {
-                "minimax-cn": {
-                    "baseUrl": format!("http://{}/v1", paid_endpoint.local_addr().unwrap()),
-                    "api": "anthropic-messages",
-                    "models": [
-                        {"id": "MiniMax-M4"}
-                    ]
-                }
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
-
+    ui.endpoint = Some(format!("{}/v1", server.base_url()));
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -78,7 +66,11 @@ fn minimax_cn_login_picker_resume_and_cancel() {
     ui.resume(&flash_session);
     ui.wait("ready · attached");
     ui.wait("minimax-cn/MiniMax-M3.1-Flash");
-    assert_eq!(ui.session(), flash_session);
+    reply.assert_calls(0);
+    ui.enter("identify the active model");
+    ui.wait("FLASH-REPLY");
+    ui.wait("● ready");
+    reply.assert();
 
     ui.enter("/model");
     ui.wait("select a model · type to filter");
@@ -95,11 +87,6 @@ fn minimax_cn_login_picker_resume_and_cancel() {
 
     let screen = ui.screen();
     assert!(!screen.to_lowercase().contains("unknown"), "{screen}");
-    match paid_endpoint.accept() {
-        Err(error) => assert_eq!(error.kind(), ErrorKind::WouldBlock),
-        Ok(_) => panic!("model selection contacted the paid endpoint"),
-    }
-
     ui.send("\u{11}");
     ui.wait_exit();
 }

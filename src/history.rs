@@ -123,6 +123,26 @@ pub fn read(state: &Path, session: &str, after: i64) -> Result<Vec<Event>> {
     query(&db, session, after, i64::MAX)
 }
 
+pub fn require_workspace(workspace: &Path, state: &Path, id: &str) -> Result<()> {
+    check_workspace(
+        &connect(&state.canonicalize()?)?,
+        &workspace.canonicalize()?,
+        id,
+    )
+}
+
+fn check_workspace(db: &rusqlite::Connection, workspace: &Path, id: &str) -> Result<()> {
+    let stored: String = db
+        .query_row("SELECT workspace FROM sessions WHERE id=?1", [id], |r| {
+            r.get(0)
+        })
+        .map_err(|_| format!("unknown session {id}"))?;
+    if stored != workspace.to_str().ok_or("non UTF-8 workspace")? {
+        return Err(format!("session {id} belongs to another workspace").into());
+    }
+    Ok(())
+}
+
 pub fn stored_config(state: &Path, session: &str) -> Result<SessionConfig> {
     if !state.join("history.db").exists() {
         return Err(format!("unknown session {session}").into());
@@ -232,14 +252,7 @@ impl History {
         let state = state.canonicalize()?;
         let workspace = workspace.canonicalize()?;
         let db = connect(&state)?;
-        let stored: String = db
-            .query_row("SELECT workspace FROM sessions WHERE id=?1", [id], |r| {
-                r.get(0)
-            })
-            .map_err(|_| format!("unknown session {id}"))?;
-        if stored != workspace.to_str().ok_or("non UTF-8 workspace")? {
-            return Err(format!("session {id} belongs to another workspace").into());
-        }
+        check_workspace(&db, &workspace, id)?;
         let lock = lock(&state, id)?;
         let seq = db.query_row(
             "SELECT COALESCE(MAX(seq),0) FROM events WHERE session_id=?1",

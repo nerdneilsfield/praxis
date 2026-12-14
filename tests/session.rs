@@ -372,6 +372,11 @@ fn a1_restore_reload_history_scope_and_no_replay() -> Result<()> {
         elsewhere.contains(&other_id) && !elsewhere.contains(&id),
         "{elsewhere}"
     );
+    for args in [&["resume", &id][..], &["status", "--session", &id]] {
+        let output = cli(&other, args)?;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("workspace"));
+    }
     let refused = cli(&other, &["session", "reload", &id])?;
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("workspace"));

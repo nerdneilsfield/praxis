@@ -228,10 +228,6 @@ impl App {
             dirty: true,
             quit: false,
         };
-        match history::History::list(&app.config.workspace, &app.config.state_dir) {
-            Ok(sessions) => app.sessions = sessions,
-            Err(error) => app.system(format!("sessions unavailable: {error}")),
-        }
         let after = session
             .as_deref()
             .map(|id| app.load_history(id))
@@ -1888,6 +1884,9 @@ pub fn copy_text(text: &str) -> Result<()> {
 }
 
 pub fn run(config: Config, session: Option<String>) -> Result<()> {
+    if let Some(id) = session.as_deref() {
+        history::require_workspace(&config.workspace, &config.state_dir, id)?;
+    }
     crate::config::refresh_models_background(config.state_dir.clone());
     let mut app = App::new(config, session);
     let mut terminal = ratatui::try_init()?;
@@ -1898,7 +1897,7 @@ pub fn run(config: Config, session: Option<String>) -> Result<()> {
         .session
         .as_ref()
         .filter(|_| app.running)
-        .map(|id| format!("turn continues in background · praxis --session {id} tui"));
+        .map(|id| format!("turn continues in background · praxis resume {id}"));
     drop(_guard);
     if let Some(resume) = resume {
         eprintln!("{resume}");
