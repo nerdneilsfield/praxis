@@ -76,7 +76,7 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 | `praxis host history read --after N` | 带 seq 的事件和结果引用 | 会话历史 |
 | `praxis host process start/read/stop` | 任务、输出引用、读取位置、退出状态 | 父回合 |
 | `praxis host skills list/read`、`praxis host mcp list/tools/call` | 名称、按需取得的说明或调用结果 | 已加载的目录和服务连接 |
-| `praxis host delegate [--model ID] [--effort LEVEL] <PROMPT>` | 子会话编号和答复 | 父回合持有取消权，子会话保存自己的记录 |
+| `praxis host delegate [--model ID] [--effort LEVEL] <PROMPT>` | 结束的那一项 `{session_id, status, text, reason}` | 组合 `agent.spawn` 与 `agent.wait`，不另设请求。失败或取消时命令失败。父回合结束时取消这个子会话 |
 | `praxis host session context/fold/unfold` | 上下文占用与工作视图 | 会话写入者 |
 | `praxis host session pin/unpin SEQ` | `{"seq":N}`。`SEQ` 必须是本会话一条 `user_message` | 会话事件 |
 

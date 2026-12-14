@@ -147,6 +147,14 @@ impl Kernel {
         options.filter_env(&mut command, env_references);
         if python {
             command.env("PRAXIS_PYTHON", install_praxis(history)?);
+            match history::identity(&history.state, &history.session)? {
+                Some((Some(parent), _)) => {
+                    command.env("PRAXIS_PARENT", parent);
+                }
+                _ => {
+                    command.env_remove("PRAXIS_PARENT");
+                }
+            }
         }
         let child = command
             .process_group(0)
@@ -275,42 +283,6 @@ impl Kernels {
                 for (stream, req) in ready {
                     let cancellation = cancel.clone();
                     match req {
-                        Request::Delegate {
-                            prompt,
-                            model,
-                            effort,
-                        } => {
-                            let Some(parent) = delegation else {
-                                host::respond(
-                                    stream,
-                                    Err("nested delegation is not allowed".into()),
-                                );
-                                continue;
-                            };
-                            let child = parent.child(model, effort, &cancellation);
-                            match child {
-                                Ok(mut session) => {
-                                    let id = session.id().to_owned();
-                                    let linked = cancellation.follow();
-                                    session.set_cancellation(linked);
-                                    history.event(
-                                        "agent_spawned",
-                                        &json!({"childSessionId": id, "name": null, "detached": false}),
-                                    )?;
-                                    program
-                                        .operations
-                                        .push(json!({"method":"agent.delegate","target":id}));
-                                    let from = parent.parent_session.clone();
-                                    scope.spawn(move || {
-                                        let result = session.run_child(&prompt, Some(&from)).map(
-                                            |answer| json!({"childSessionId":id,"answer":answer}),
-                                        );
-                                        host::respond(stream, result);
-                                    });
-                                }
-                                Err(e) => host::respond(stream, Err(e)),
-                            }
-                        }
                         Request::AgentSpawn { .. }
                         | Request::AgentList
                         | Request::AgentStatus { .. }
@@ -421,8 +393,7 @@ impl Kernels {
                                         history.pin_user_message(seq, false)?;
                                         json!({"seq":seq})
                                     }
-                                    Request::Delegate { .. }
-                                    | Request::AgentSpawn { .. }
+                                    Request::AgentSpawn { .. }
                                     | Request::AgentList
                                     | Request::AgentStatus { .. }
                                     | Request::AgentWait { .. }

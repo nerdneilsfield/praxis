@@ -3,6 +3,7 @@ mod common;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     fs,
     io::{BufRead, BufReader, Write},
     os::unix::net::UnixStream,
@@ -275,6 +276,15 @@ fn function_call(command: &str) -> Value {
         "name": "shell",
         "call_id": "c1",
         "arguments": json!({"command": command}).to_string()
+    }])
+}
+
+fn python(code: &str) -> Value {
+    json!([{
+        "type": "function_call",
+        "name": "python",
+        "call_id": "c1",
+        "arguments": json!({"code": code}).to_string()
     }])
 }
 
@@ -704,5 +714,128 @@ fn foreground_detach_is_invalid() -> Result<()> {
     let output = tool_blob(&parent);
     assert!(output.contains("detach is not available"), "{output}");
     gateway.respond(final_answer("done"))?;
+    Ok(())
+}
+
+#[test]
+fn python_spawns_two_children_and_reads_both_answers() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let _exec = exec(&layout, &gateway.base_url(), false, "two children")?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(python(
+        "import asyncio\n\
+         left, right = await asyncio.gather(\n\
+             praxis.spawn('alpha'),\n\
+             praxis.spawn('beta'),\n\
+         )\n\
+         print('A', await left.wait())\n\
+         print('B', await right.wait())\n",
+    ))?;
+    let mut pending = HashSet::from(["alpha", "beta"]);
+    while !pending.is_empty() {
+        let request = gateway.request(Duration::from_secs(10))?;
+        let text = user_text(&request);
+        assert!(pending.remove(text.as_str()), "{text}");
+        gateway.respond(final_answer(&format!("answer-{text}")))?;
+    }
+    let parent = gateway.request(Duration::from_secs(10))?;
+    let output = tool_blob(&parent);
+    assert!(output.contains("answer-alpha"), "{output}");
+    assert!(output.contains("answer-beta"), "{output}");
+    gateway.respond(final_answer("combined"))?;
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn python_keeps_an_agent_handle_across_code_blocks() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let _exec = exec(&layout, &gateway.base_url(), false, "hold a handle")?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(python(
+        "agent = await praxis.spawn('remember me')\nprint('ID', agent.id)\n",
+    ))?;
+    let mut remembered = false;
+    let follow = loop {
+        let request = gateway.request(Duration::from_secs(10))?;
+        if user_text(&request) == "remember me" {
+            gateway.respond(final_answer("remembered"))?;
+            remembered = true;
+            continue;
+        }
+        break request;
+    };
+    assert!(tool_blob(&follow).contains("ID "), "{follow}");
+    gateway.respond(python("print('TEXT', await agent.wait())\n"))?;
+    if !remembered {
+        let child = gateway.request(Duration::from_secs(10))?;
+        assert_eq!(user_text(&child), "remember me", "{child}");
+        gateway.respond(final_answer("remembered"))?;
+    }
+    let parent = gateway.request(Duration::from_secs(10))?;
+    let output = tool_blob(&parent);
+    assert!(output.contains("TEXT remembered"), "{output}");
+    gateway.respond(final_answer("ok"))?;
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn python_child_sees_its_owner() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let _exec = exec(&layout, &gateway.base_url(), false, "who owns the child")?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(python(
+        "agent = await praxis.spawn('who owns me')\nimport time\ntime.sleep(2)\nprint(agent.id)\n",
+    ))?;
+    let child = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(user_text(&child), "who owns me", "{child}");
+    gateway.respond(python(
+        "print('OWNER', praxis.parent.id if praxis.parent else 'none')\n",
+    ))?;
+    let child = gateway.request(Duration::from_secs(10))?;
+    let owner = parent_id(&layout.state)?;
+    let output = tool_blob(&child);
+    assert!(output.contains(&format!("OWNER {owner}")), "{output}");
+    gateway.respond(final_answer("child done"))?;
+    let parent = gateway.request(Duration::from_secs(10))?;
+    let _ = parent;
+    gateway.respond(final_answer("ok"))?;
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn python_spawn_is_cancelled_when_the_parent_turn_ends() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let _exec = exec(
+        &layout,
+        &gateway.base_url(),
+        false,
+        "cancel the library child",
+    )?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(python(
+        "agent = await praxis.spawn('sleep please')\nimport time\ntime.sleep(2)\nprint(agent.id)\n",
+    ))?;
+    let parent = child_then_parent(&mut gateway, "sleep please", python_sleep(30))?;
+    gateway.respond(final_answer("parent done"))?;
+    let _ = parent;
+    let child_id = children(&layout.state)?
+        .into_iter()
+        .next()
+        .ok_or("no child")?
+        .0;
+    let payload = wait_payload(&layout.state, &child_id, "turn_cancelled")?;
+    assert_eq!(payload["reason"], "所有者回合已结束", "{payload}");
+    drop(daemon);
     Ok(())
 }

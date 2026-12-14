@@ -47,14 +47,6 @@ pub(crate) enum Request {
         tool: String,
         arguments: Value,
     },
-    #[serde(rename = "delegate")]
-    Delegate {
-        prompt: String,
-        #[serde(default)]
-        model: Option<String>,
-        #[serde(default)]
-        effort: Option<String>,
-    },
     #[serde(rename = "agent.spawn")]
     AgentSpawn {
         prompt: String,
@@ -140,7 +132,7 @@ pub enum Action {
     /// List MCP servers and their tools, or call a tool
     #[command(subcommand)]
     Mcp(Mcp),
-    /// Run a prompt in an independent child session and return its answer
+    /// Spawn a child session and wait for its answer. This sends `agent.spawn`, then `agent.wait`
     Delegate {
         prompt: String,
         #[arg(long)]
@@ -389,15 +381,9 @@ fn to_request(action: Action) -> Result<Request> {
                 arguments: serde_json::from_str(&args)?,
             }
         }
-        Action::Delegate {
-            prompt,
-            model,
-            effort,
-        } => Request::Delegate {
-            prompt,
-            model,
-            effort,
-        },
+        Action::Delegate { .. } => {
+            unreachable!("delegate is agent.spawn followed by agent.wait")
+        }
         Action::Agent(Agent::Spawn {
             prompt,
             name,
@@ -447,11 +433,84 @@ fn to_request(action: Action) -> Result<Request> {
 pub fn run(action: Action) -> Result<()> {
     let endpoint = env::var_os(ENDPOINT)
         .ok_or("praxis host only works inside a program that Praxis is running in a turn")?;
-    let request = to_request(action)?;
+    if let Action::Delegate {
+        prompt,
+        model,
+        effort,
+    } = action
+    {
+        return composed_delegate(&endpoint, prompt, model, effort);
+    }
+    for reply in exchange(&endpoint, &to_request(action)?)? {
+        if let Some(event) = reply.get("event") {
+            println!("{event}");
+        }
+        if reply.get("result").is_some() {
+            println!("{}", reply["result"]);
+        }
+    }
+    Ok(())
+}
+
+/// `praxis host delegate`: spawn a child, then wait for that one turn.
+/// A finished child is printed as `{session_id, status, text, reason}`.
+/// Failure and cancellation exit with `reason`. Events from the wait are not printed.
+fn composed_delegate(
+    endpoint: &std::ffi::OsStr,
+    prompt: String,
+    model: Option<String>,
+    effort: Option<String>,
+) -> Result<()> {
+    let spawned = result_of(exchange(
+        endpoint,
+        &Request::AgentSpawn {
+            prompt,
+            name: None,
+            model,
+            effort,
+            detach: false,
+        },
+    )?)?;
+    let session_id = spawned["session_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or("agent.spawn returned no session id")?
+        .to_owned();
+    let waited = result_of(exchange(
+        endpoint,
+        &Request::AgentWait {
+            session_ids: vec![session_id],
+            any: false,
+            timeout: None,
+        },
+    )?)?;
+    if waited["timed_out"].as_bool().unwrap_or(false) {
+        return Err("agent.wait timed out".into());
+    }
+    let Some(row) = waited["finished"].as_array().and_then(|rows| rows.first()) else {
+        return Err("agent.wait returned no child".into());
+    };
+    match row["status"].as_str() {
+        Some("finished") => {
+            println!("{row}");
+            Ok(())
+        }
+        Some("failed") | Some("cancelled") => Err(row["reason"]
+            .as_str()
+            .filter(|reason| !reason.is_empty())
+            .unwrap_or("agent failed")
+            .to_owned()
+            .into()),
+        _ => Err(format!("agent.wait returned {row}").into()),
+    }
+}
+
+fn exchange(endpoint: &std::ffi::OsStr, request: &Request) -> Result<Vec<Value>> {
     let mut stream = UnixStream::connect(endpoint)?;
     serde_json::to_writer(&mut stream, &(env::var(TOKEN)?, request))?;
     stream.shutdown(Shutdown::Write)?;
     let reader = io::BufReader::new(stream);
+    let mut replies = Vec::new();
     for line in reader.lines() {
         let reply: Value = serde_json::from_str(&line?)?;
         if let Some(error) = reply.get("error") {
@@ -461,15 +520,18 @@ pub fn run(action: Action) -> Result<()> {
                 .unwrap_or("host error");
             return Err(message.into());
         }
-        if let Some(event) = reply.get("event") {
-            println!("{event}");
-            continue;
-        }
-        if reply.get("result").is_some() {
-            println!("{}", reply["result"]);
-        }
+        replies.push(reply);
     }
-    Ok(())
+    Ok(replies)
+}
+
+fn result_of(replies: Vec<Value>) -> Result<Value> {
+    replies
+        .into_iter()
+        .rev()
+        .find(|reply| reply.get("result").is_some())
+        .map(|reply| reply["result"].clone())
+        .ok_or_else(|| "the host returned no result".into())
 }
 
 pub(crate) fn respond(mut stream: UnixStream, result: Result<Value>) {

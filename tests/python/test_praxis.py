@@ -20,6 +20,7 @@ class FakeHost:
         self.requests = []
         self._dir = tempfile.TemporaryDirectory()
         self.path = str(Path(self._dir.name) / "host")
+        self.release = asyncio.Event()
 
     async def __aenter__(self):
         self.server = await asyncio.start_unix_server(self._handle, self.path)
@@ -38,7 +39,13 @@ class FakeHost:
         raw = await reader.read()
         self.requests.append(json.loads(raw))
         reply = self.reply(self.requests[-1]) if callable(self.reply) else self.reply
-        if reply is not None:
+        if reply == "hold":
+            await self.release.wait()
+        elif isinstance(reply, list):
+            for line in reply:
+                writer.write(json.dumps(line).encode() + b"\n")
+            await writer.drain()
+        elif reply is not None:
             writer.write(json.dumps(reply).encode())
             await writer.drain()
         writer.close()
@@ -97,11 +104,162 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
                 await praxis.history.read()
         self.assertEqual(str(caught.exception), "宿主没有返回响应")
 
-    async def test_delegate_returns_answer_and_omits_null_options(self):
-        async with FakeHost({"result": {"childSessionId": "c1", "answer": "done"}}) as host:
+    async def test_delegate_is_spawn_then_wait_and_omits_null_options(self):
+        def reply(request):
+            op = request[1]["op"]
+            if op == "agent.spawn":
+                return {"result": {"session_id": "c1"}}
+            if op == "agent.wait":
+                return {
+                    "result": {
+                        "finished": [
+                            {
+                                "session_id": "c1",
+                                "status": "finished",
+                                "text": "done",
+                                "reason": None,
+                            }
+                        ],
+                        "timed_out": False,
+                    }
+                }
+            raise AssertionError(op)
+
+        async with FakeHost(reply) as host:
             answer = await praxis.delegate("ship it")
         self.assertEqual(answer, "done")
-        self.assertEqual(host.requests[0][1], {"op": "delegate", "prompt": "ship it"})
+        self.assertEqual(
+            host.requests[0][1],
+            {"op": "agent.spawn", "prompt": "ship it", "detach": False},
+        )
+        self.assertEqual(
+            host.requests[1][1],
+            {"op": "agent.wait", "session_ids": ["c1"], "any": False},
+        )
+
+    async def test_wait_maps_timeout_failure_and_events(self):
+        async with FakeHost({"result": {"finished": [], "timed_out": True}}) as host:
+            agent = praxis.Agent("c1")
+            with self.assertRaises(TimeoutError):
+                await agent.wait(timeout=1.5)
+        self.assertEqual(host.requests[0][1]["timeout"], 1500)
+
+        failed = {
+            "result": {
+                "finished": [
+                    {"session_id": "c1", "status": "failed", "text": None, "reason": "boom"}
+                ],
+                "timed_out": False,
+            }
+        }
+        async with FakeHost(failed):
+            with self.assertRaises(praxis.AgentFailed) as caught:
+                await praxis.Agent("c1").wait()
+        self.assertEqual(str(caught.exception), "boom")
+
+        frames = [
+            {"event": {"seq": 1, "kind": "turn_started", "payload": {}}},
+            {
+                "event": {
+                    "seq": 2,
+                    "kind": "turn_finished",
+                    "payload": {"text": "hi"},
+                }
+            },
+        ]
+        async with FakeHost(frames):
+            seen = [event async for event in praxis.Agent("c1").events(after=4)]
+        self.assertEqual(
+            [(event.seq, event.kind, event.text) for event in seen],
+            [(1, "turn_started", "{}"), (2, "turn_finished", "hi")],
+        )
+
+    async def test_spawn_list_and_status_keep_the_session_id(self):
+        def reply(request):
+            op = request[1]["op"]
+            if op == "agent.spawn":
+                return {"result": {"session_id": "c1"}}
+            if op == "agent.list":
+                return {
+                    "result": [
+                        {
+                            "session_id": "c1",
+                            "name": "scout",
+                            "status": "running",
+                            "turn_id": "t1",
+                            "usage": {
+                                "input_tokens": 1,
+                                "output_tokens": 2,
+                                "cost_usd": None,
+                            },
+                        }
+                    ]
+                }
+            if op == "agent.status":
+                return {
+                    "result": {
+                        "session_id": "c1",
+                        "name": "scout",
+                        "status": "idle",
+                        "turn_id": "t1",
+                        "usage": {"input_tokens": 3, "output_tokens": 4, "cost_usd": 0.1},
+                    }
+                }
+            raise AssertionError(op)
+
+        async with FakeHost(reply) as host:
+            agent = await praxis.spawn("look", name="scout")
+            listed = await praxis.agents()
+            status = await agent.status()
+        self.assertEqual((agent.id, agent.name), ("c1", "scout"))
+        self.assertEqual(listed[0].id, "c1")
+        self.assertEqual(status.status, "idle")
+        self.assertEqual(status.usage["input_tokens"], 3)
+        self.assertEqual(host.requests[0][1]["name"], "scout")
+
+    async def test_parent_sends_steer_to_the_owner_token(self):
+        os.environ["PRAXIS_PARENT"] = "owner-id"
+        try:
+            self.assertEqual(praxis.parent.id, "owner-id")
+            async with FakeHost({"result": {"seq": 4}}) as host:
+                seq = await praxis.parent.send("hello", how="steer")
+            self.assertEqual(seq, 4)
+            self.assertEqual(
+                host.requests[0][1],
+                {"op": "agent.send", "session_id": "parent", "text": "hello", "how": "steer"},
+            )
+        finally:
+            os.environ.pop("PRAXIS_PARENT", None)
+        self.assertIsNone(praxis.parent)
+
+    async def test_cancelling_delegate_cancels_the_child(self):
+        def reply(request):
+            op = request[1]["op"]
+            if op == "agent.spawn":
+                return {"result": {"session_id": "c1"}}
+            if op == "agent.wait":
+                return "hold"
+            if op == "agent.cancel":
+                return {"result": {}}
+            raise AssertionError(op)
+
+        async with FakeHost(reply) as host:
+            task = asyncio.create_task(praxis.delegate("ship it"))
+            try:
+                for _ in range(50):
+                    if any(item[1]["op"] == "agent.wait" for item in host.requests):
+                        break
+                    await asyncio.sleep(0.01)
+                else:
+                    self.fail(host.requests)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                self.assertIn(
+                    "agent.cancel", [item[1]["op"] for item in host.requests]
+                )
+            finally:
+                host.release.set()
 
     async def test_mcp_call_prefers_structured_content_and_maps_is_error(self):
         async with FakeHost(

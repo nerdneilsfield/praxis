@@ -38,6 +38,10 @@
 
 `delegate(prompt)` 等于 `spawn` 后立即 `wait`，在 Python 里被取消时一并取消子智能体。它保留今天的用法：一次函数调用，得到一个答复。
 
+`praxis host delegate` 不是单独的宿主请求。它向当前回连先发 `agent.spawn`（不脱离），再发 `agent.wait`。成功时只把结束的那一项 `{session_id, status, text, reason}` 写到标准输出，不打印等待期间的事件。`status` 为 `failed` 或 `cancelled` 时命令以非零状态退出，错误文本是 `reason`。这条命令被终止只断开等待，不取消子会话；子会话仍在父回合结束时被取消。
+
+Python 的 `timeout` 以秒为单位，库四舍五入成毫秒再发给宿主。`praxis.parent` 每次读取解释器环境变量 `PRAXIS_PARENT`。运行时启动该会话的 Python 进程时，若会话有所有者，就把所有者的会话 ID 写入这个变量，否则删掉它，`parent` 为 `None`。这个句柄的 `id` 是所有者的真实会话 ID，发给宿主的 `session_id` 固定为 `parent`。
+
 ## 消息
 
 智能体之间的消息复用收件箱，不另建邮箱。

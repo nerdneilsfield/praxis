@@ -1547,9 +1547,10 @@ fn agent_delegate_has_independent_context_and_follows_parent_cancel() -> Result<
             .ok_or("parent shell result has no output")?
             .trim(),
     )?;
-    assert_eq!(delegated["answer"], "child result", "{delegated}");
+    assert_eq!(delegated["text"], "child result", "{delegated}");
+    assert_eq!(delegated["status"], "finished", "{delegated}");
     assert!(
-        delegated["childSessionId"]
+        delegated["session_id"]
             .as_str()
             .is_some_and(|id| !id.is_empty()),
         "{delegated}"

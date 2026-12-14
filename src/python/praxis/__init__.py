@@ -4,8 +4,10 @@
 连接宿主。不要在导入时缓存这两个变量。句柄只保存 id，可以留给后面的代码块；
 调用本身必须发生在同一次执行里。
 
-spawn、wait、agents 和当前会话的 Agent 还不在这个库里，它们要等 Daemon 的
-Agents 改动。delegate 目前直接包装宿主的同步 delegate 请求。
+子智能体通过 agent.spawn、agent.wait、agent.list、agent.status、agent.send、
+agent.cancel 和 agent.events 调用宿主。delegate 在库内是 spawn 后立即 wait。
+praxis.parent 每次读取环境变量 PRAXIS_PARENT：有所有者时运行时写入其会话 ID，
+顶层会话不设置。该句柄发给宿主的 session_id 固定为 parent。
 """
 
 import asyncio
@@ -67,33 +69,105 @@ def _take(cls, data):
     return cls(**{key: value for key, value in data.items() if key in names})
 
 
-async def _call(op, **fields):
+def _check(reply):
+    error = reply.get("error") if isinstance(reply, dict) else None
+    if error is None:
+        return
+    code = error.get("code") if isinstance(error, dict) else None
+    message = error.get("message") if isinstance(error, dict) else str(error)
+    if code == "invalid":
+        raise ValueError(message)
+    raise _CODES.get(code, PraxisError)(message)
+
+
+async def _open():
     host = os.environ.get("PRAXIS_HOST")
     token = os.environ.get("PRAXIS_CALL_TOKEN")
     if not host or not token:
         raise PraxisError(_OUTSIDE)
+    reader, writer = await asyncio.open_unix_connection(host)
+    return reader, writer, token
+
+
+async def _request(writer, token, op, **fields):
     payload = {"op": op}
     for key, value in fields.items():
         if value is not None:
             payload[key] = value
-    reader, writer = await asyncio.open_unix_connection(host)
     writer.write(json.dumps([token, payload], ensure_ascii=False).encode())
     await writer.drain()
     writer.write_eof()
-    raw = await reader.read()
-    writer.close()
-    await writer.wait_closed()
+
+
+async def _call(op, **fields):
+    reader, writer, token = await _open()
+    try:
+        await _request(writer, token, op, **fields)
+        raw = await reader.read()
+    finally:
+        writer.close()
+        await writer.wait_closed()
     if not raw.strip():
         raise PraxisError("宿主没有返回响应")
     reply = json.loads(raw)
-    error = reply.get("error")
-    if error is not None:
-        code = error.get("code") if isinstance(error, dict) else None
-        message = error.get("message") if isinstance(error, dict) else str(error)
-        if code == "invalid":
-            raise ValueError(message)
-        raise _CODES.get(code, PraxisError)(message)
+    _check(reply)
     return reply["result"]
+
+
+async def _wait_result(session_ids, *, any=False, timeout=None):
+    """timeout 以秒计，发给宿主时四舍五入成毫秒。"""
+    reader, writer, token = await _open()
+    try:
+        milliseconds = None if timeout is None else int(round(timeout * 1000))
+        await _request(
+            writer,
+            token,
+            "agent.wait",
+            session_ids=session_ids,
+            any=any,
+            timeout=milliseconds,
+        )
+        result = None
+        while True:
+            line = await reader.readline()
+            if not line:
+                break
+            reply = json.loads(line)
+            _check(reply)
+            if "result" in reply:
+                result = reply["result"]
+    finally:
+        writer.close()
+        await writer.wait_closed()
+    if not isinstance(result, dict):
+        raise PraxisError("宿主没有返回响应")
+    if result.get("timed_out"):
+        raise TimeoutError("agent.wait timed out")
+    return result.get("finished") or []
+
+
+def _finished_text(row):
+    status = row.get("status")
+    reason = row.get("reason") or ""
+    if status == "failed":
+        raise AgentFailed(reason or "agent failed")
+    if status == "cancelled":
+        raise Cancelled(reason or "agent cancelled")
+    text = row.get("text")
+    return text if isinstance(text, str) else ""
+
+
+def _event_from(frame):
+    payload = frame.get("payload")
+    if isinstance(payload, dict) and isinstance(payload.get("text"), str):
+        text = payload["text"]
+    elif isinstance(payload, dict) and isinstance(payload.get("content"), str):
+        text = payload["content"]
+    elif payload is None:
+        text = ""
+    else:
+        text = json.dumps(payload, ensure_ascii=False)
+    return Event(seq=frame["seq"], kind=frame["kind"], text=text)
 
 
 @dataclass
@@ -309,10 +383,120 @@ class context:
         await _call("session.unpin", seq=seq)
 
 
-async def delegate(prompt, *, model=None, effort=None):
-    """在独立上下文的子会话里运行 prompt，返回答复文本。
+@dataclass
+class Status:
+    """agent.status 和 agent.list 的一项。status 是 running、idle、failed 或 cancelled。"""
 
-    这是宿主同步 delegate 请求的包装。model 和 effort 省略时不发送，由父会话决定。
+    session_id: str
+    status: str
+    name: str | None = None
+    turn_id: str | None = None
+    usage: dict | None = None
+
+
+class Agent:
+    """一个子会话的句柄。只保存 id，下一个代码块里仍可调用。"""
+
+    def __init__(self, id, name=None, *, wire_id=None):
+        self.id = id
+        self.name = name
+        self._wire_id = id if wire_id is None else wire_id
+
+    async def status(self):
+        """返回 Status，并把 name 更新为宿主当前记录的名字。"""
+        row = await _call("agent.status", session_id=self._wire_id)
+        self.name = row.get("name")
+        return _take(Status, row)
+
+    async def wait(self, *, timeout=None):
+        """等待本次回合结束并返回答复文本。失败或取消时抛出对应异常。"""
+        finished = await _wait_result([self._wire_id], timeout=timeout)
+        if not finished:
+            raise PraxisError("宿主没有返回响应")
+        return _finished_text(finished[0])
+
+    async def send(self, text, *, how="queue"):
+        """向该会话发消息。how 是 queue、steer 或 redirect，返回 seq。"""
+        result = await _call("agent.send", session_id=self._wire_id, text=text, how=how)
+        return result["seq"]
+
+    async def cancel(self):
+        """取消该会话的活动回合。"""
+        await _call("agent.cancel", session_id=self._wire_id)
+
+    async def events(self, *, after=0):
+        """逐条产出 seq 大于 after 的事件，直到连接断开。"""
+        reader, writer, token = await _open()
+        try:
+            await _request(
+                writer, token, "agent.events", session_id=self._wire_id, after=after
+            )
+            while True:
+                line = await reader.readline()
+                if not line:
+                    break
+                reply = json.loads(line)
+                _check(reply)
+                if "event" in reply:
+                    yield _event_from(reply["event"])
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+
+def __getattr__(name):
+    if name == "parent":
+        parent_id = os.environ.get("PRAXIS_PARENT")
+        if not parent_id:
+            return None
+        return Agent(parent_id, wire_id="parent")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+async def spawn(prompt, *, name=None, model=None, effort=None, detach=False):
+    """派生子会话并立即返回 Agent。不等待模型开始工作。"""
+    started = await _call(
+        "agent.spawn",
+        prompt=prompt,
+        name=name,
+        model=model,
+        effort=effort,
+        detach=detach,
+    )
+    return Agent(started["session_id"], name=name)
+
+
+async def wait(agents, *, any=False, timeout=None):
+    """等待这些子会话的当前回合结束，返回已经结束的 Agent。
+
+    any 为真时任一结束即返回。timeout 以秒计，时间到了抛出 TimeoutError。
+    结束状态是 failed 或 cancelled 时抛出 AgentFailed 或 Cancelled。
     """
-    result = await _call("delegate", prompt=prompt, model=model, effort=effort)
-    return result["answer"]
+    by_id = {agent.id: agent for agent in agents}
+    finished = await _wait_result(
+        [agent.id for agent in agents], any=any, timeout=timeout
+    )
+    done = []
+    for row in finished:
+        _finished_text(row)
+        done.append(by_id.get(row["session_id"]) or Agent(row["session_id"]))
+    return done
+
+
+async def agents():
+    """当前会话派生的子智能体。"""
+    rows = await _call("agent.list")
+    return [Agent(row["session_id"], name=row.get("name")) for row in rows]
+
+
+async def delegate(prompt, *, model=None, effort=None):
+    """spawn 后立即 wait，返回答复文本。
+
+    model 和 effort 省略时不发送。这个协程被取消时，先取消子会话再继续抛出。
+    """
+    agent = await spawn(prompt, model=model, effort=effort)
+    try:
+        return await agent.wait()
+    except asyncio.CancelledError:
+        await agent.cancel()
+        raise

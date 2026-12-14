@@ -18,9 +18,9 @@ Inside either interpreter, these `praxis host` commands return JSON:
   praxis host session context | fold [--through SEQ] | unfold | pin SEQ | unpin SEQ
   praxis host skills list | read NAME
   praxis host mcp list | tools SERVER | call SERVER TOOL [JSON or - for stdin]
-  praxis host delegate [--model ID] [--effort LEVEL] PROMPT (independent context, shared workspace)
+  praxis host delegate [--model ID] [--effort LEVEL] PROMPT (spawn a child, then wait for its answer)
 Background processes belong to this turn.
-The Python process already has the `praxis` module loaded. Example: `events = await praxis.history.read(limit=20)`. `help(praxis)` has the rest."#;
+The Python process already has the `praxis` module loaded. Example: `events = await praxis.history.read(limit=20)`. Two children, then both answers: `import asyncio; left, right = await asyncio.gather(praxis.spawn("inspect the tests"), praxis.spawn("inspect the build")); print(await left.wait(), await right.wait())`. `help(praxis)` has the rest."#;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Document {

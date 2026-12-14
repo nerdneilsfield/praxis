@@ -102,11 +102,17 @@ context.unpin(seq: int) -> None
 2. 错误响应带 `code`。
 3. `agent.wait` 和 `agent.events` 允许在最终结果之前写出多行 `{"event":...}`。客户端断开连接只结束这一次等待，不影响子智能体。
 
-新增的请求见 [Agents](agents.md#宿主请求)，另加 `session.pin` 和 `session.unpin`。这两条的宿主结果是 `{"seq":N}`；Python 的 `context.pin` / `context.unpin` 成功时返回 `None`。`spawn`、`wait`、`agents` 和 `session(...)` 还没有实现，它们依赖 Daemon 的 Agents 改动。在那之前，`delegate` 请求保留，Python 的 `delegate` 直接包装它并返回 `answer`，省略的 `model` 和 `effort` 不放进请求。`praxis host delegate` 也仍是这一条请求，不是 `spawn` 加 `wait` 的组合。
+新增的请求见 [Agents](agents.md#宿主请求)，另加 `session.pin` 和 `session.unpin`。这两条的宿主结果是 `{"seq":N}`；Python 的 `context.pin` / `context.unpin` 成功时返回 `None`。`delegate` 在库内是 `spawn` 后立即 `wait`，省略的 `model` 和 `effort` 不放进 `agent.spawn`。这个协程被取消时，库先调用子会话的 `cancel`，再把取消继续抛出。`praxis host delegate` 是同名组合命令，依次发送这两条请求，成功时只打印结束的那一项。
+
+`wait` 和 `Agent.wait` 的 `timeout` 以秒计，传给宿主时四舍五入成毫秒。宿主结果里 `timed_out` 为真时抛出内建 `TimeoutError`。`finished` 中 `status` 为 `failed` 或 `cancelled` 时，分别抛出 `AgentFailed` 和 `Cancelled`，消息是 `reason`。`wait` 返回已经结束的那些 `Agent`，顺序与 `finished` 相同。
+
+`praxis.parent` 在每次访问时读取环境变量 `PRAXIS_PARENT`。运行时启动 Python 解释器时，若当前会话有所有者，就把所有者的会话 ID 写入该变量；顶层会话会去掉这个变量，`parent` 为 `None`。这个 `Agent` 的 `id` 是所有者的会话 ID，发给宿主的 `session_id` 固定为 `parent`。
+
+`session(...)` 留到会话之间的授权做完再实现。
 
 ## 系统提示
 
-系统提示只常驻一小段：库已经加载、模块名 `praxis`，以及 `await praxis.history.read(limit=20)`。并发派生的例子要等 `spawn` 存在后再写进提示。完整说明由 `help(praxis)` 和各函数的 docstring 提供。MCP 工具的参数结构由 `mcp.tools(server)` 按需取得，不进入系统提示。
+系统提示常驻库已经加载、模块名 `praxis`、`await praxis.history.read(limit=20)`，以及并发 `spawn` 两个子智能体再分别 `wait` 并打印答复的例子。完整说明由 `help(praxis)` 和各函数的 docstring 提供。MCP 工具的参数结构由 `mcp.tools(server)` 按需取得，不进入系统提示。
 
 ## 权限
 
@@ -114,4 +120,4 @@ context.unpin(seq: int) -> None
 
 ## 测试
 
-Python 侧用 `asyncio.start_unix_server` 起一个假宿主，验证请求格式、错误映射和流式事件，不依赖 Rust。Rust 侧的集成测试在真实解释器里运行一段使用 `praxis` 的代码，覆盖并发派生、跨代码块保存句柄、执行外调用报错。
+Python 侧用 `asyncio.start_unix_server` 起一个假宿主，验证请求格式、错误映射和流式事件，不依赖 Rust。Rust 侧的集成测试在真实解释器里运行一段使用 `praxis` 的代码，覆盖并发派生、跨代码块保存句柄、父回合结束时取消子智能体，以及执行外调用报错。
