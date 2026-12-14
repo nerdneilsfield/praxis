@@ -1,56 +1,59 @@
-# CLI · 一次调用表达一个意图
+# CLI · 把一次行动交给脚本
 
-[Praxis 设计规范](SPEC.md) · [Core](core.md) · [TUI](tui.md) · [Daemon](daemon.md)
+[设计哲学](SPEC.md) · [Core](core.md) · [TUI](tui.md) · [Daemon](daemon.md)
 
-CLI 面向 shell、脚本和其他程序。调用者应当能从命令看出操作对象，从标准输出取得结果，从退出状态决定下一步。解析、补全提示和分层帮助由 clap 的同一份声明生成。
+用户在终端提出一个目标，CI 也可以从脚本提交同一个目标。两者调用相同的 Core。CLI 负责把参数翻译成明确的意图，把结果交给下一个程序。
 
-## 入口
+## 当前入口
 
-- 在交互终端运行 `praxis` 直接进入 TUI。没有交互终端且未指定命令时打印帮助。显式入口为 `praxis tui`。
-- `praxis run <PROMPT>` 完成一次任务。引号内的换行、空格和斜杠属于原文。例如 `praxis run '/models'` 向模型发送这段文字，`praxis models` 才查询目录。
-- `praxis resume [ID]` 进入指定会话，省略 ID 时继续当前工作区最近创建的会话。脚本通过 `praxis run --session ID <PROMPT>` 明确指定目标。
-- `praxis --help` 给出一条用法、一级命令及用途。`praxis session --help` 展开会话操作。`praxis session attach --help` 只解释订阅需要的参数。帮助、版本和参数错误在加载配置前处理。
+在交互终端运行 `praxis` 打开 [TUI](tui.md)。没有终端和命令时打印帮助。单次调用使用 `run`，已有工作用会话 ID 接续。
 
-## 命令空间
+```sh
+praxis run "找出发布流程中最耗时的步骤"
+praxis session list
+praxis run --session "$id" "保留调试符号，重新比较两种打包方式"
+praxis session usage "$id"
+praxis resume "$id"
+```
 
-下表省略可执行文件名。高频操作直接调用，具有独立生命周期的对象拥有自己的子命令。斜杠命令只属于 TUI。
+这里的两条消息属于先后两个回合。若第一条仍在运行，用户可以先通过 `session attach` 查看进度。向正在执行的回合补充要求是另一项操作，见下文的演进方向。
 
-| 调用 | 结果 |
+### 原文与控制操作
+
+`praxis models` 查询模型目录。`praxis run '/models'` 将这七个字符作为消息交给模型。CLI 子命令和 TUI 斜杠命令分别解析，向 Core 提交相同含义的结构化操作。脚本无须了解终端的交互语法。
+
+### 命令如何查找
+
+clap 的命令声明提供用法和参数。顶层帮助展示可做的事，下一层帮助解释操作对象。例如 `praxis session --help` 列出会话操作，`praxis session attach --help` 解释如何从某个事件序号继续。
+
+| 用户意图 | 当前命令 |
 | --- | --- |
-| `run <PROMPT>` · `tui` · `resume [ID]` | 一次性执行、进入交互、继续会话 |
-| `session list` | 当前工作区的可恢复会话 |
-| `session attach <ID> [--after N]` | 逐行输出事件，从指定序号之后开始，跟随当前回合至结束 |
-| `session cancel <ID> <TURN>` | 只取消指定会话的目标回合 |
-| `session fork <ID>` · `session copy <ID>` · `session revert <ID>` | 输出新会话 ID、复制最近答复、展示并确认回滚 |
-| `session context <ID>` · `session usage <ID>` | 上下文预算、模型用量和费用 |
-| `session compact <ID>` · `session reload <ID>` · `session refine <ID> [--global]` | 压缩、重新加载、整理记忆 |
-| `models [--refresh]` · `model [NAME]` · `effort [LEVEL]` | 列出或刷新目录，查询或设置会话选择 |
-| `login <PROVIDER>` · `logout <PROVIDER>` · `auth status` | 授权、退出授权、查看登录状态 |
-| `config show [--sources]` · `trust [status]` · `untrust` | 查看配置及来源，信任、查询或撤销工作区信任 |
-| `skills` · `mcp list` · `diff` | 查看可用知识、服务配置和相对 HEAD 的 Git 差异 |
-| `daemon start` · `stop` · `restart` · `status` · `sessions` · `run` | 后台生命周期、活动任务和前台运行，详见 [Daemon](daemon.md) |
-| `status` · `doctor` · `version` | 查看当前状态、定位配置问题、打印版本 |
+| 开始或继续 | `run <PROMPT>`、`tui`、`resume [ID]`，省略 ID 时继续当前工作区最近创建的会话 |
+| 查找与跟随 | `session list`、`session attach <ID> [--after N]`、`session cancel <ID> <TURN>` |
+| 使用已有成果 | `session fork <ID>`、`session copy <ID>`、`session revert <ID>` |
+| 查看请求成本 | `session context <ID>`、`session usage <ID>` |
+| 调整后续输入 | `session compact <ID>`、`session reload <ID>`、`session refine <ID> [--global]` |
+| 选择模型 | `models [--refresh]`、`model [NAME]`、`effort [LEVEL]` |
+| 管理授权 | `login <PROVIDER>`、`logout <PROVIDER>`、`auth status` |
+| 查看环境 | `config show [--sources]`、`skills`、`mcp list`、`diff` |
+| 工作区信任 | `trust`、`trust status`、`untrust` |
+| 后台托管 | `daemon` 下的 `start`、`stop`、`restart`、`status`、`sessions`、`run` |
+| 诊断 | `status`、`doctor`、`version`、`--version` |
 
-`--workspace`、`--config`、`--state-dir` 定位运行环境。`--model`、`--base-url` 指定本次调用的模型与端点。`--session` 将运行、查询或选择操作指向已有会话。带位置参数 ID 的操作直接以该 ID 为准。
+`--workspace`、`--config` 和 `--state-dir` 选择环境。`--model` 和 `--base-url` 指定本次调用的模型和端点。`--session` 指向已有会话。会话子命令直接接收位置参数 ID。
 
-查询模型和推理强度不创建会话。设置选择时，指定会话就更新该会话，未指定则新建会话并报告 ID。登录保存授权，切换模型更新会话，两个动作可以独立完成。
+登录保存凭据。列出模型和查询当前选择无需新建会话。设置模型或推理强度时，指定会话就更新其选择，省略会话就创建一个并报告 ID。
 
-## 输出与组合
+## 结果交给谁
 
-标准输出承载最终答复、查询结果或事件流。会话 ID、运行进度、交互提示和错误写入标准错误。退出码 0 表示命令成功，1 表示执行失败，2 表示命令用法错误。管道消费者提前关闭时正常退出。
+标准输出承载答复和查询结果。订阅输出逐行 JSON，程序可以保存最后一个已消费的事件序号。标准错误承载进度、会话 ID、交互提示和错误。退出码 0 表示命令成功，1 表示执行失败，2 表示命令用法错误。任务最终是否符合用户要求取决于交付物。
 
-`status` 说明正在使用哪个工作区、会话、模型和后台。`doctor` 进一步检查凭据来源、模型可用性、工作区信任和执行依赖。诊断只报告凭据状态，默认不请求模型。后台管理独立于模型配置，配置损坏时仍能停止服务。
+`status` 回答当前在用什么，`doctor` 解释模型、凭据、信任和运行依赖。后台生命周期操作只需要状态目录。没有登录、模型不可用或配置写错时，帮助和后台管理仍可使用。
 
-## 效率目标与规划接口
+## 演进方向
 
-会话用量报告按顺序显示请求用途和估算费用。用户可以仅凭报告区分推理、压缩和记忆整理。状态概览按待决定、受阻、运行中、最近完成排列，给出可继续操作的会话 ID。
+**让程序消费结构化结果。** 单次结果由 JSON 返回，事件流使用 JSONL。运行、用量、上下文和状态引用相同的会话、回合与产物标识。成本未知时原样表达，调用方无需从展示文字猜测。
 
-规划中的操作沿用会话命名空间。`session steer <ID> <TEXT>` 补充当前任务的要求，`session distill <ID> <GOAL>` 委托生成脚本或 Skill。沿用现有会话查询和订阅命令。
+**让另一个终端能接手。** 跨工作区状态按[需要人关注的程度](tui.md#人在别处时)排列，给出继续工作的命令。查看进度和已有结果可以与当前写入并行。
 
-详见[效率计划](../plans/2026-12-14-agent-efficiency.md)。
-
-## 验收
-
-- 在没有配置和凭据的临时目录中运行帮助、版本、状态和诊断。均能给出本地结果，不启动模型请求。
-- 分别通过直接执行和常驻服务提交以斜杠开头的提示词。模拟端点收到相同原文。查询目录时端点没有收到聊天请求。
-- 用一个终端运行任务，用另一个终端查看活动任务并订阅。关闭订阅后任务继续，按回合 ID 取消后可以再次使用同一会话。
+**让用户有机会改主意。** `session steer <ID> <TEXT>` 指向当前回合，反馈是否已交付。`session distill <ID> <GOAL>` 复用当前会话，把用户选定的工作交给普通脚本或 Skill。两者都是规划接口。
