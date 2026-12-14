@@ -1571,7 +1571,7 @@ impl App {
                     .title_bottom(help),
             );
         let total = paragraph.line_count(popup.width);
-        let visible = popup.height.saturating_sub(2).max(1) as usize;
+        let visible = usize::from(popup.height);
         confirmation.scroll = confirmation.scroll.min(total.saturating_sub(visible));
         frame.render_widget(Clear, popup);
         frame.render_widget(
