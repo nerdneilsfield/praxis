@@ -1,8 +1,8 @@
 # RPC · Daemon 的客户端协议
 
-[设计哲学](SPEC.md) · [Daemon](daemon.md) · [Bridge](bridge.md) · [TUI](tui.md) · [CLI](cli.md)
+[设计哲学](SPEC.md) · [Daemon](daemon.md) · [Bridge](bridge.md) · [Agents](agents.md) · [TUI](tui.md) · [CLI](cli.md)
 
-TUI、CLI、ACP、飞书 bridge 以及经 SSH 连接的远程终端，都通过同一套 JSON-RPC 2.0 协议使用 Daemon。本文取代 [Daemon](daemon.md#线格式) 中逐个 op 定义的线格式；旧格式直接删除，所有客户端一起迁移。
+TUI、CLI、ACP、飞书 bridge 以及经 SSH 连接的远程终端，都通过同一套 JSON-RPC 2.0 协议使用 Daemon。旧逐 op 线格式已删除，所有客户端一起迁移。
 
 旧格式一条连接只能执行一个 op，回复只能按顺序对应，帧类型逐个 op 自定，错误只有一段字符串，也没有机器可读的定义。外部语言写的 bridge 必须照着文档手抄类型。JSON-RPC 解决这些问题，而且与 ACP、LSP、codex app-server 的做法一致。
 
@@ -44,22 +44,37 @@ TUI、CLI、ACP、飞书 bridge 以及经 SSH 连接的远程终端，都通过�
 | `session/create` | `workspace`、`model?`、`effort?`、`base_url?`、`config?` | `{session_id, model, effort}` |
 | `session/revert` | `session_id`、`workspace?`、`config?` | 开启撤销预览的待决定事项，挂起等待回答或超时后返回 `{text}` |
 | `session/fork` | `session_id`、`workspace?`、`config?` | `{session_id}` |
-| `sessions/list` | `workspace?`、`all?` | `{sessions: [...]}`，每项含 `session_id`、`workspace`、`last_seq`、`state`、`turn_id`、`pending`、`parent`、`name`、`group`、`title`、`failed`、`children`、`waiting` |
+| `sessions/list` | `workspace?`、`all?`、`config?` | `{sessions: [...]}`，每项含 `session_id`、`workspace`、`last_seq`、`state`、`turn_id`、`pending`、`parent`、`name`、`group`、`title`、`failed`、`children`、`waiting` |
 | `session/show`、`session/usage`、`session/context`、`session/reply`、`session/pending` | `session_id` | 与 CLI 同名查询的 `--json` 输出相同 |
 | `session/history` | `session_id`、`after`（`>= 0`）、`limit?` | `{events: [...]}`，每项含 `seq`、`cursor`、`turn_id`、`kind`、`payload` |
-| `models/list` | `refresh?`、`workspace?`、`config?` | 模型目录，与 `praxis models --json` 相同 |
+| `models/list` | `refresh?`、`workspace?`、`config?` | `{current, models, report}`，除本机报告文本外与 `praxis models --json` 相同 |
 | `workspace/trust` | `workspace`、`set?`（`bool`） | `{trust}`（`"trusted"`、`"untrusted"` 或 `"unset"`） |
 | `workspace/diff` | `workspace` | `{diff, status}`（相对 HEAD 的差异文本，包括未跟踪文件；`status` 区分 `"changes"`、`"clean"`、`"empty_repository"`） |
 | `workspace/complete` | `workspace`、`prefix` | `{entries: [...]}`，路径补全候选（带 `origin` 时限制在工作区内） |
-| `config/show` | `workspace?`、`config?`、`sources?` | `{fields, report}`，与 `praxis config show --json` 兼容 |
+| `config/show` | `workspace?`、`config?`、`sources?`、`state_dir_cli?`、`env?` | `{fields, report}`，与 `praxis config show --json` 兼容（本机客户端可通过 `state_dir_cli` 与 `env` 传递调用方的来源标注） |
 | `skills/list` | `workspace?`、`config?` | 与 `praxis skills --json` 相同 |
 | `mcp/list` | `workspace?`、`config?` | 与 `praxis mcp --json` 相同 |
 | `doctor/run` | `workspace?`、`config?`、`session_id?` | 与 `praxis doctor --json` 相同 |
 | `auth/status` | `config?` | `{providers: [...]}`，各账号的登录状态 |
-| `daemon/status` | 无 | `{pid, version, build, build_match, sessions}` |
-| `daemon/stop` | 无 | `{}`，有活动工作时返回 `busy` |
+| `daemon/status` | 无（可选 `origin`） | `{pid, version, build, build_match, sessions}`，远程 `origin` 返回 `denied` |
+| `daemon/stop` | 无（可选 `origin`） | `{}`，有活动工作时返回 `busy`，远程 `origin` 返回 `denied` |
+| `session/resolve` | `reference` | `{session_id}` |
+| `session/name` | `session_id`、`name` | `{name}`，命名该会话；不允许远程 `origin` |
+| `session/watches` | `session_id` | `{watches: [...]}` |
+| `session/watch` | `session_id`、`target`、`on`、`wake?`、`once?` | `{watch_id}`，供宿主跨会话监视 |
+| `session/unwatch` | `session_id`、`watch?`、`target?` | `{}` |
+| `session/peers` | `session_id` | `{sessions: [...]}` |
+| `session/peerStatus` | `session_id`、`target` | `{session}` |
+| `session/send` | `session_id`、`target`、`text`、`how`、`notify?` | `{seq, duplicate?}` |
+| `session/peerCancel` | `session_id`、`target` | `{}` |
+| `session/peerControl` | `session_id`、`target`、`control` | `{report}` |
+| `agent/spawn` | `session_id`、`turn_id`、`prompt`、`name?`、`model?`、`effort?`、`detach?`、`notify?` | `{session_id}` |
+| `agent/list` | `session_id` | `{agents: [...]}` |
+| `agent/status` | `session_id`、`target` | `{agent}` |
+| `agent/send` | `session_id`、`target`、`text`、`how`、`notify?` | `{seq, duplicate?}` |
+| `agent/cancel` | `session_id`、`target` | `{}` |
 
-[Agents](agents.md) 与 [Orchestration](orchestration.md) 中给用户使用的会话命名、回调、组和 worktree 操作，以 `session/name`、`session/watches`、`session/unwatch`、`group/*`、`session/worktreeRemove` 等方法提供，参数与对应的 CLI 命令一致。模型在执行中调用的宿主请求不经过本协议，仍使用每次执行一个的宿主 socket，见 [Core](core.md)。
+子会话与同级会话方法（`agent/*`、`session/peers`、`session/peerStatus`、`session/send`、`session/peerCancel`、`session/peerControl`、`session/watch`）供宿主进程代理回合内的 `praxis host` 调用；`group/*` 与 `session/worktreeRemove` 将随 [Orchestration](orchestration.md) 接入。模型在执行中调用的宿主请求仍通过每次执行一条的宿主 socket 经宿主进程转发给 Daemon，见 [Core](core.md)。
 
 查询由 Daemon 用只读连接读取 SQLite（带 `busy_timeout`，在 `spawn_blocking` 中执行），不等待会话写入者，所以会话忙时查询也立即返回。客户端不再直接打开状态目录，本机与远程走同一条路径；除本机 `daemon status` 与本机 `doctor` 不自动拉起 Daemon 外，其余需要与 Daemon 通信的命令在 Daemon 未运行时按需启动它（`exec --foreground` 除外，它只在本地进程内运行）。
 
@@ -71,6 +86,9 @@ TUI、CLI、ACP、飞书 bridge 以及经 SSH 连接的远程终端，都通过�
 | --- | --- | --- | --- |
 | `session/subscribe` | `session/unsubscribe` | `session_id`、`after`（`>= 0`） | `session/notification`：`{"type":"event", "seq", "cursor", "turn_id", "kind", "payload"}`、`{"type":"delta", "turn_id", "delta"}`、`{"type":"state", "caught_up": true, "busy", "turn_id", "model", "effort"}` |
 | `events/watch` | `events/unwatch` | `after?`（`>= 0`，默认 `0`）、`workspace?`、`origin?` | `events/notification`：`{"type":"event", "session_id", "workspace", "seq", "cursor", "turn_id", "kind", "payload"}`、`{"type":"state", "caught_up": true}` |
+| `agent/events` | `agent/events/unwatch` | `session_id`、`target`、`after?` | `agent/events/notification`：与 `session/notification` 相同 |
+| `session/events` | `session/events/unwatch` | `session_id`、`target`、`after?` | `session/events/notification`：与 `session/notification` 相同 |
+| `agent/wait` | `agent/wait/unwait` | `session_id`、`session_ids`、`any?`、`timeout?` | `agent/wait/notification`：`{"type":"event", "event"}`、`{"type":"done", "finished", "timed_out"}` |
 
 `session/subscribe` 与旧的 `attach` 一样，先在会话注册实时接收端，再从 `after` 之后补读已提交事件，保证不漏事件；补读与实时之间可能有重复，客户端按 `seq`（或 `events/watch` 的 `cursor`）去重。补读结束后在有序队列的衔接点发一次 `state`（`caught_up: true`），确保 `busy`/`turn_id` 状态与补读末尾及后续实时事件不乱序。同一个订阅内的 `event`、`delta`、`state` 经过同一条 FIFO 通道送出，`delta` 不会乱序到该回合的 `model_output` 或结束事件之后。订阅不会因为回合结束而结束，空闲的会话之后开始的回合也会推送，所以 TUI 的每个标签页只需要一个订阅。
 
@@ -106,9 +124,10 @@ praxis exec --remote devbox --workspace /srv/app "跑一下测试"
 - `--remote HOST` 是全局选项，也可以用环境变量 `PRAXIS_REMOTE`。客户端启动 `ssh -T HOST praxis daemon proxy`（不带客户端本地配置与状态目录），在它的标准输入输出上运行本协议。`HOST` 原样交给 `ssh`，所以 `~/.ssh/config` 中的别名、跳板和密钥都可以用。
 - 鉴权完全由 SSH 负责，Praxis 不监听网络端口。
 - 远程模式下客户端不在本地加载 `Config`、不访问本地状态目录。`--workspace` 是远程机器上的路径（不能依赖本地当前工作目录）；启动需要工作区的方法时未传 `--workspace` 报用法错误，远程的 `~` 由远程 Daemon 展开。
-- TUI 恢复标签页等客户端本地状态需按远程主机与工作区隔离存储（或由服务端记录），不能与本机状态混淆。
+- TUI 恢复标签页等客户端本地状态按远程主机与工作区隔离存储（远程模式存放在本机状态目录 `tui-tabs/` 下，按 `(remote_host, workspace)` 哈希命名，不与本机路径混淆）。
 - 连接断开时，远程回合照常运行。客户端重连后用订阅的 `after` 补齐。
-- 远程机器上需要已安装同一构建的 `praxis`。`initialize` 报告 `protocol` 不一致时报错退出；`build_match` 为假时提示版本不一致并继续运行，不替远程重启 Daemon。
+- 远程机器上需要已安装同一构建的 `praxis`。`initialize` 报告 `protocol` 不一致时报错退出；`build_match` 为假时在标准错误输出提示版本不一致并继续运行，不替远程重启 Daemon。
+- `--remote` 下 `daemon` 子命令仅允许 `daemon status`（映射为 `daemon/status`）与 `daemon stop`（映射为 `daemon/stop`），其余 `daemon start/restart/run/proxy/schema` 报用法错误（退出码 `2`）。
 
 | 能力 | 远程模式下 |
 | --- | --- |

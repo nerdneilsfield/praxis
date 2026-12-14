@@ -27,13 +27,13 @@ praxis skills [--json]
 praxis mcp [--json]
 praxis trust status | allow | deny
 praxis config show [--sources] [--json]
-praxis daemon start | stop | restart | status | run
+praxis daemon start | stop | restart | status | run | proxy | schema
 praxis doctor [--json]
 praxis acp
 praxis host <宿主操作>                       只供回合内的程序使用
 ```
 
-`--workspace`、`--config` 和 `--state-dir` 是全局选项，选择工作区与状态目录。`--model`、`--effort` 和 `--base-url` 只出现在根命令与 `exec` 上，决定新会话的模型。全局选项不与任何子命令的选项同名。
+`--workspace`、`--config`、`--state-dir` 和 `--remote`（也读自 `PRAXIS_REMOTE`）是全局选项，选择工作区、状态目录或要连接的远程主机。`--remote HOST` 启动 `ssh -T HOST praxis daemon proxy` 在其标准输入输出上运行 JSON-RPC 协议，不与 `--foreground` 同时使用，也不加载本机配置或访问本机状态目录；在远程模式下需要工作区的命令要求显式传 `--workspace`。`daemon proxy` 把标准输入输出与本机 `daemon.sock` 双向转发；`daemon schema` 输出全部请求、结果与通知的 JSON Schema。`--model`、`--effort` 和 `--base-url` 只出现在根命令与 `exec` 上，决定新会话的模型。全局选项不与任何子命令的选项同名。
 
 `--version` 打印版本。没有 `version` 子命令。
 
@@ -54,14 +54,14 @@ praxis host <宿主操作>                       只供回合内的程序使用
 
 | 意图 | 操作 | 执行方式 |
 | --- | --- | --- |
-| 查看概况 | `show`、`context`、`usage`、`reply` | 客户端读库 |
-| 跟随进度 | `attach [--after SEQ]` | Daemon `attach` |
-| 停止 | `cancel [--turn TURN]` | Daemon `cancel` |
-| 运行中补充 | `queue [TEXT \| --replace SEQ TEXT]`、`steer TEXT [--turn TURN] [--replace SEQ]`、`redirect TEXT [--turn TURN]`、`dismiss SEQ`、`pending` | Daemon 收件箱操作；`pending` 读库 |
-| 调整工作视图 | `fold [--through SEQ]`、`unfold`、`pin SEQ`、`unpin SEQ`、`reload` | Daemon `control` |
-| 选择模型 | `model [NAME]`、`effort [LEVEL]` | 无参数时读库；带参数时 Daemon `control` |
-| 产生回合的整理 | `compact`、`refine [--global]`、`distill GOAL` | Daemon `turn` |
-| 使用已有成果 | `fork`、`revert` | `fork` 在客户端写新会话；`revert` 走 Daemon `undo` |
+| 查看概况 | `show`、`context`、`usage`、`reply` | Daemon 只读查询 |
+| 跟随进度 | `attach [--after SEQ]` | Daemon `session/subscribe` |
+| 停止 | `cancel [--turn TURN]` | Daemon `turn/cancel` |
+| 运行中补充 | `queue [TEXT \| --replace SEQ TEXT]`、`steer TEXT [--turn TURN] [--replace SEQ]`、`redirect TEXT [--turn TURN]`、`dismiss SEQ`、`pending` | Daemon 收件箱与只读查询 |
+| 调整工作视图 | `fold [--through SEQ]`、`unfold`、`pin SEQ`、`unpin SEQ`、`reload` | Daemon `control/apply` |
+| 选择模型 | `model [NAME]`、`effort [LEVEL]` | 无参数时 `session/show`；带参数时 Daemon `control/apply` |
+| 产生回合的整理 | `compact`、`refine [--global]`、`distill GOAL` | Daemon `turn/start` |
+| 使用已有成果 | `fork`、`revert` | Daemon `session/fork` 与 `session/revert` |
 
 `reply` 把最近一条答复原样写到标准输出，复制到剪贴板交给 `| pbcopy` 或 `| wl-copy` 这类工具。`cancel` 省略 `--turn` 时取消受理时的活动回合；脚本应带上从 `exec --json` 拿到的回合 ID。
 

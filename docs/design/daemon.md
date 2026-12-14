@@ -1,6 +1,6 @@
 # Daemon · 让工作独立于窗口
 
-[设计哲学](SPEC.md) · [Core](core.md) · [CLI](cli.md) · [TUI](tui.md)
+[设计哲学](SPEC.md) · [Core](core.md) · [RPC](rpc.md) · [CLI](cli.md) · [TUI](tui.md)
 
 用户从笔记本发起构建，合上屏幕，再从另一台机器经 SSH 回到开发机。构建属于开发机上的会话。新终端应当能看到刚发生的事，继续提供输入，或明确停止这次工作。
 
@@ -19,84 +19,38 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以在前台直接运行 Core，T
 
 ### 受理与交付
 
-本地 Unix socket（状态目录下的 `daemon.sock`）传输逐行 JSON。每个连接提交一个操作并接收返回流。控制操作携带明确的参数，用户消息保留原文。
+本地 Unix socket（状态目录下的 `daemon.sock`）与 `praxis daemon proxy` 的标准输入输出使用同一套 JSON-RPC 2.0 协议，完整的方法表、订阅格式、错误码与远程转发规范见 [RPC](rpc.md)。本节记录各操作的状态机语义。
 
-| 请求 | 语义 |
+| 领域 | 语义 |
 | --- | --- |
-| `turn` | 在会话中开始一个回合：用户消息、压缩、记忆整理或提炼。服务登记回合后返回 `accepted`，执行中转发事件，结束时返回结果和 `idle` |
-| `control` | 由会话写入者执行、不产生回合的操作：设置模型或推理强度、折叠、展开、固定、解除固定、重新加载入口 |
-| `attach` | 指定会话和最后已读序号 `after`，收到 `subscribed` 后补读历史，`caught_up` 表示追上实时进度 |
-| `watch` | 订阅所有会话的生命周期事件。先返回 `watching`，补读 `after` 之后的事件，`caught_up` 表示追上实时进度，之后持续转发 |
-| `decide` | 回答会话的一个待决定事项。先到的回答生效，返回 `decided`；事项已有回答时返回 `error`（`already_resolved`） |
-| `cancel` | 指向会话和具体回合。`cancelled` 表示已受理，最终结果由回合记录给出 |
-| `queue` | 会话忙时保存消息，当前回合正常结束后作为下一回合；会话空闲时立即开始新回合。带 `replaces` 时同时放弃一条待交付消息 |
-| `steer` | 补充到活动回合的下一次推理。回合已关闭收件箱时保留为未交付。带 `replaces` 时同时放弃一条待交付消息 |
-| `redirect` | 取消活动回合，暂停已有排队和未交付的补充，结算后以新方向开启新回合 |
-| `dismiss` | 按事件序号放弃一条待交付消息。消息已在交付中时被拒绝 |
-| `undo` | 写入 `decision_opened`，等任意客户端 `decide`，依据回答处理文件 |
-| `status`、`stop` | 查询服务身份与活动工作，或请求服务结束监听 |
+| `turn/start` | 在会话中开始一个回合：用户消息、压缩、记忆整理或提炼。服务登记回合后立即返回受理信息，事件与实时文本通过订阅到达 |
+| `control/apply` | 由会话写入者执行、不产生回合的操作：设置模型或推理强度、折叠、展开、固定、解除固定、重新加载入口 |
+| `session/subscribe` | 指定会话和最后已读序号 `after`，先注册实时接收再补读历史，衔接点发送 `state`（`caught_up: true`） |
+| `events/watch` | 订阅工作区会话的生命周期事件，先补读 `after` 之后的事件并发送 `state`（`caught_up: true`），之后持续转发 |
+| `decision/answer` | 回答会话的一个待决定事项。先到的回答生效；事项已有回答时返回 `already_resolved` |
+| `turn/cancel` | 指向会话和具体回合。受理后立即返回，最终结果由回合记录给出 |
+| `inbox/queue` | 会话忙时保存消息，当前回合正常结束后作为下一回合；会话空闲时立即开始新回合。带 `replaces` 时同时放弃一条待交付消息 |
+| `inbox/steer` | 补充到活动回合的下一次推理。回合已关闭收件箱时保留为未交付。带 `replaces` 时同时放弃一条待交付消息 |
+| `inbox/redirect` | 取消活动回合，暂停已有排队和未交付的补充，结算后以新方向开启新回合 |
+| `inbox/dismiss` | 按事件序号放弃一条待交付消息。消息已在交付中时被拒绝（`already_resolved`） |
+| `session/revert` | 写入 `decision_opened`，等任意客户端 `decision/answer`，依据回答处理文件后返回报告 |
+| `daemon/status`、`daemon/stop` | 查询服务身份与活动工作，或请求服务结束监听 |
 
-受理前的错误由 `error` 返回，受理后的失败由 `failed` 返回。
-
-查询不经过 Daemon。会话列表、用量、上下文、最近答复、待交付消息和模型目录都由客户端直接读取 SQLite WAL 或本地目录，不等待会话写入者。Daemon 只承担需要写入者、取消信号或实时订阅的操作。
-
-### 线格式
-
-请求是带 `op` 字段的 JSON 对象。服务按表中顺序返回帧，每帧一行，带 `type` 字段。任何操作在受理前都可能返回 `error`（字段 `message`），表中不再重复。
-
-| op | 必填字段 | 可选字段 | 返回的帧 |
-| --- | --- | --- | --- |
-| `turn` | `turn`（见下文）、`workspace` | `session_id`、`config`、`model`、`effort`、`base_url`、`origin`、`client_msg_id` | `accepted`（`session_id`、`turn_id`、`model`、`effort`、`created`，不含内存统计）、若干 `event` 与 `response.output_text.delta`、`result`（`text`）或 `failed`（`reason`）、`idle` |
-| `control` | `session_id`、`workspace`、`control`（见下文） | `config`、`base_url`、`origin` | `done`（`report`）。会话有活动回合或撤销，或会话由 `--foreground` 进程持有时为 `error` |
-| `attach` | `session_id`、`after`（非负） | `origin` | `subscribed`、`after` 之后的 `event`、`caught_up`。`subscribed.busy` 为真时继续转发 `event`、`delta`、`result` 或 `failed`，到 `idle` 结束；否则在 `caught_up` 后结束 |
-| `watch` | 无 | `after`（非负）、`workspace`、`origin` | `watching`、`after` 之后的 `event`、`caught_up`，之后持续转发 `event` |
-| `cancel` | `session_id` | `turn_id`、`workspace`、`origin` | `cancelled`（`turn_id`），目标不是活动回合时为 `error`。省略 `turn_id` 时取消受理时的活动回合 |
-| `queue` | `session_id`、`text`、`workspace` | `replaces`、`config`、`model`、`base_url`、`origin`、`client_msg_id` | `queued`（`seq`、`turn_id`、`replaces`）。会话忙时 `turn_id` 为空；空闲时已启动新回合，`turn_id` 为新回合 |
-| `steer` | `session_id`、`text` | `replaces`、`turn_id`、`origin`、`client_msg_id` | `steered`（`turn_id`、`seq`、`retained`、`replaces`） |
-| `redirect` | `session_id`、`text` | `turn_id`、`origin`、`client_msg_id` | `redirected`（`turn_id`、`seq`） |
-| `dismiss` | `session_id`、`seq`、`workspace` | `origin` | `dismissed`（`seq`） |
-| `undo` | `session_id`、`workspace` | `config` | 作为 `event` 的 `decision_opened` 和 `decision_resolved`，然后 `result`（`text`） |
-| `decide` | `session_id`、`decision_id`、`accepted` | `origin` | `decided`（`session_id`、`decision_id`、`accepted`），事项已有回答时为 `error`（`already_resolved`） |
-| `status` | 无 | `build` | `status`（`pid`、`version`、`build_match`、`sessions`）。`sessions` 是数组，每项含 `session_id`、`busy`、`turn_id`、`subscribers`、`parent`、`name` |
-| `stop` | 无 | 无 | `stopped`。有活动工作时为 `error` |
-| `agent.spawn` | `session_id`（调用方）、`turn_id`、`prompt` | `name`、`model`、`effort`、`detach` | `spawned`（`session_id`） |
-| `agent.list` | `session_id` | 无 | `listed`（`agents`） |
-| `agent.status` | `session_id`、`target` | 无 | `agent_status`（`agent`，字段与 `listed.agents` 的一项相同） |
-| `agent.wait` | `session_id`、`session_ids` | `any`、`timeout`（毫秒） | 每个已结束会话一条 `event`，然后 `wait`（`finished`、`timed_out`） |
-| `agent.events` | `session_id`、`target` | `after` | `event`，直到客户端断开 |
-| `agent.send` | `session_id`、`target`、`text`、`how` | `notify`（默认 true） | `sent`（`seq`，同回合重复时带 `duplicate`）。`target` 为 `parent` 时发给所有者，`how` 与其他目标相同 |
-| `agent.cancel` | `session_id`、`target` | 无 | `agent_done` |
-
-`agent.*` 的 `session_id` 是调用方会话，由宿主填写。`target` 是被操作的子会话。这些 op 不接受远程 `origin`。语义见 [Agents](agents.md)。
-
-`replaces` 是本会话一条待交付消息的 seq。`queued` 和 `steered` 只在请求带 `replaces` 时返回该字段。
-
-`turn` 字段取以下形式之一：`{"message": TEXT}`、`{"compact": {}}`、`{"refine": {"global": BOOL}}`、`{"distill": {"goal": TEXT}}`。只有 `message` 可以省略 `session_id`，此时服务新建会话，`accepted.created` 为真；`model`、`effort` 和 `base_url` 只对新建的会话生效。`message` 的文本原样交给模型，服务不解析斜杠命令。
-
-`control` 字段取以下形式之一：`{"set_model": NAME}`、`{"set_effort": LEVEL}`、`{"fold": {"through": SEQ}}`（`through` 可为 `null`，表示折叠到最新）、`{"unfold": {}}`、`{"pin": SEQ}`、`{"unpin": SEQ}`、`{"reload": {}}`。`done.report` 是给人看的结果说明。`base_url` 只用于按它解析 `set_model` 的目录。
-
-`turn`、`control`、`queue`、`steer`、`redirect`、`dismiss`、`undo`、`attach`、`cancel`、`decide` 收到不存在的 `session_id` 时返回 `error`，不为它登记任何会话状态。
-
-`event` 帧是已提交的历史事件，字段为 `seq`、`cursor`、`turn_id`、`kind` 和 `payload`，种类见 [Core](core.md#会话事件种类)。`inbox_queued`、`inbox_dismissed` 和会话级折叠不属于任何回合，`turn_id` 取固定值 `inbox` 或 `context-fold`；`undo` 的事项属于 `undo`。`cursor` 是事件在历史库中的全局顺序号，`watch` 转发的 `event` 帧另带 `session_id` 和 `workspace`。`response.output_text.delta`（字段 `delta`）只用于实时显示，不进入历史。
-
-每个经 Daemon 运行的回合以 `turn_started` 开始，在登记之后、写出第一个事件之前写入。回合在自己的结束事件之前失败或被取消时（例如压缩请求返回了工具调用），Daemon 补写 `turn_failed` 或 `turn_cancelled`；没有可压缩内容的压缩回合只有 `turn_started`。
-
-`queue`、`steer`、`redirect`、`dismiss` 受理后立即返回，不跟随回合。结果通过同一会话的 `attach` 或 `turn` 订阅者收到的 `event` 观察。`steer` 和 `redirect` 带 `turn_id` 时，必须等于受理时的活动回合，否则返回 `error`，不写事件也不取消任何东西。省略时绑定受理时的活动回合。
-
+除本机 `daemon status` 与未运行的本机 `doctor` 外，查询命令也经 Daemon 在 `spawn_blocking` 中以只读连接读取 SQLite（带 `busy_timeout`），不等待会话写入锁，从而支持本机与经 SSH 远程访问的一致视图。协议错误用标准 JSON-RPC 错误码，业务错误用 `-32000` 并附带 `data.code`，详见 [RPC](rpc.md#错误)。
 
 ### 断开与恢复
 
 同一会话按顺序写入，多个终端可订阅。服务先建立订阅，再补读指定序号以后的持久化事件。实时增量用于显示，已提交事件用于恢复。
 
-假设用户在事件 12 后离开，回来时服务已写到 17。客户端从 12 继续。即使 17 同时出现在补读和实时流中，也只显示一次。终端可以恢复答复，无需再发一次原任务。`exec` 的客户端在连接中断后用 `attach` 补读，补读到 `turn_finished` 就输出答复，补读到 `turn_failed` 或 `turn_cancelled` 就报告原因，按 [CLI](cli.md#退出码) 的退出码结束。
+假设用户在事件 12 后离开，回来时服务已写到 17。客户端从 12 继续。即使 17 同时出现在补读和实时流中，客户端按 `seq` 去重也只显示一次。终端可以恢复答复，无需再发一次原任务。`exec` 的客户端在连接中断后重连并用 `session/subscribe` 补读，读到 `turn_finished` 就输出答复，读到 `turn_failed` 或 `turn_cancelled` 就报告原因，按 [CLI](cli.md#退出码) 的退出码结束。
 
 若服务本身中断，启动时从持久化记录恢复。只留下开始记录的操作可能已经改过磁盘。保留“结果未知”这一事实，让用户或模型根据当前工作区决定下一步。
 
 ### 安装更新
 
-`daemon start` 启动或复用后台，`daemon run` 在前台提供服务。`daemon status` 展示 PID、版本、构建匹配情况和活动数。活动工作用 `sessions` 查看，该命令把 `status.sessions` 与历史合并。
+`daemon start` 启动或复用后台，`daemon run` 在前台提供服务，`daemon proxy` 把标准输入输出双向转发到本机 `daemon.sock`。`daemon status` 展示 PID、版本、构建匹配情况和活动数。活动工作用 `sessions` 查看，该命令由 Daemon 合并运行状态与历史。
 
-开发期间同一个版本号会对应不同的可执行文件。当前实现按本地安装文件识别构建。开始新工作时替换空闲的旧后台，避免用户在新版选择器中选中旧服务无法识别的模型。`daemon stop` 和 `daemon restart` 遇到活动任务会报告占用会话。
+构建标识在编译期生成，跨机器经 SSH 连接时只要源码构建一致即匹配；开始本机工作时如检测到空闲旧后台的构建不匹配会替换它，远程客户端只提示不匹配并继续工作。`daemon stop` 和 `daemon restart` 遇到活动任务会返回 `busy`。
 
 **读取与执行独立。** 同一会话由一个写入者提交事件。另一个终端查看用量、复制已有答复或浏览上下文时，通过 SQLite WAL 读取已提交的事件，无需等待会话写锁。MCP 连接复用共享的 Tokio 运行时。会话连接与运行资源按实际作用域复用，资源在所属作用域结束时释放。
 
