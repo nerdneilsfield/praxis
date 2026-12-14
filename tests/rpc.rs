@@ -9,7 +9,8 @@ use praxis::{
         client::RpcClient,
         types::{
             DecisionAnswerParams, DecisionAnswerResult, InboxQueueParams, InboxQueueResult,
-            SessionHistoryParams, SessionHistoryResult, SessionNotification, SessionsListParams,
+            SessionCreateParams, SessionCreateResult, SessionHistoryParams, SessionHistoryResult,
+            SessionIdParams, SessionNotification, SessionRunState, SessionsListParams,
             TrustStatusKind, TurnStartParams, TurnStartResult, WatchNotification,
             WorkspaceTrustParams, WorkspaceTrustResult,
         },
@@ -826,5 +827,468 @@ async fn events_watch_receives_lifecycle_and_unwatches() -> Result<()> {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     client.daemon_stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_connection_multiple_subscriptions_and_concurrent_requests() -> Result<()> {
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let ws_str = workspace.display().to_string();
+    let cfg_str = config_path.display().to_string();
+
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-test",
+        env!("CARGO_PKG_VERSION"),
+        Some(build_id().to_owned()),
+    )
+    .await?;
+
+    let s1: SessionCreateResult = client
+        .request(
+            "session/create",
+            SessionCreateParams {
+                workspace: ws_str.clone(),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str.clone()),
+                origin: None,
+            },
+        )
+        .await?;
+    let s2: SessionCreateResult = client
+        .request(
+            "session/create",
+            SessionCreateParams {
+                workspace: ws_str.clone(),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str.clone()),
+                origin: None,
+            },
+        )
+        .await?;
+
+    let (sub1_res, sub2_res, status_res, list_res) = tokio::join!(
+        client.subscribe_session(&s1.session_id, 0),
+        client.subscribe_session(&s2.session_id, 0),
+        client.daemon_status(),
+        client.sessions_list(SessionsListParams {
+            workspace: Some(ws_str.clone()),
+            ..Default::default()
+        }),
+    );
+    let mut sub1 = sub1_res?;
+    let mut sub2 = sub2_res?;
+    let _status = status_res?;
+    let listed = list_res?;
+    assert_eq!(listed.sessions.len(), 2);
+
+    let t1: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: ws_str.clone(),
+                turn: TurnOp::Message("hello-1".into()),
+                session_id: Some(s1.session_id.clone()),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str.clone()),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    gateway.next_request().await?;
+    gateway.respond(final_answer("REPLY-1"))?;
+
+    let t2: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: ws_str,
+                turn: TurnOp::Message("hello-2".into()),
+                session_id: Some(s2.session_id.clone()),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    gateway.next_request().await?;
+    gateway.respond(final_answer("REPLY-2"))?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut s1_done = false;
+    let mut s2_done = false;
+    while !s1_done {
+        let notif = tokio::time::timeout_at(deadline, sub1.next())
+            .await?
+            .ok_or("sub1 closed")??;
+        if let SessionNotification::Event { kind, turn_id, .. } = notif
+            && kind == "turn_finished"
+        {
+            assert_eq!(turn_id, t1.turn_id);
+            s1_done = true;
+        }
+    }
+    while !s2_done {
+        let notif = tokio::time::timeout_at(deadline, sub2.next())
+            .await?
+            .ok_or("sub2 closed")??;
+        if let SessionNotification::Event { kind, turn_id, .. } = notif
+            && kind == "turn_finished"
+        {
+            assert_eq!(turn_id, t2.turn_id);
+            s2_done = true;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn subscribe_reconnect_with_after_delivers_remaining_events() -> Result<()> {
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let ws_str = workspace.display().to_string();
+    let cfg_str = config_path.display().to_string();
+    let sock = daemon::socket_path(&state);
+
+    let first_client = RpcClient::connect_unix(
+        &sock,
+        "praxis-test",
+        env!("CARGO_PKG_VERSION"),
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let created: SessionCreateResult = first_client
+        .request(
+            "session/create",
+            SessionCreateParams {
+                workspace: ws_str.clone(),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str.clone()),
+                origin: None,
+            },
+        )
+        .await?;
+    let mut sub = first_client
+        .subscribe_session(&created.session_id, 0)
+        .await?;
+
+    let first_turn: TurnStartResult = first_client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: ws_str.clone(),
+                turn: TurnOp::Message("turn-1".into()),
+                session_id: Some(created.session_id.clone()),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str.clone()),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    gateway.next_request().await?;
+    gateway.respond(final_answer("ONE"))?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let last_seq;
+    loop {
+        let notif = tokio::time::timeout_at(deadline, sub.next())
+            .await?
+            .ok_or("sub1 closed")??;
+        if let SessionNotification::Event {
+            seq, kind, turn_id, ..
+        } = notif
+            && kind == "turn_finished"
+            && turn_id == first_turn.turn_id
+        {
+            last_seq = seq;
+            break;
+        }
+    }
+    drop(sub);
+    drop(first_client);
+
+    // Run a second turn while the original subscriber is disconnected.
+    let driver_client = RpcClient::connect_unix(
+        &sock,
+        "praxis-test",
+        env!("CARGO_PKG_VERSION"),
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let second_turn: TurnStartResult = driver_client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: ws_str,
+                turn: TurnOp::Message("turn-2".into()),
+                session_id: Some(created.session_id.clone()),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    gateway.next_request().await?;
+    gateway.respond(final_answer("TWO"))?;
+
+    loop {
+        let hist: SessionHistoryResult = driver_client
+            .request(
+                "session/history",
+                SessionHistoryParams {
+                    session_id: created.session_id.clone(),
+                    after: last_seq,
+                    limit: Some(100),
+                    origin: None,
+                },
+            )
+            .await?;
+        if hist
+            .events
+            .iter()
+            .any(|e| e.kind == "turn_finished" && e.turn_id == second_turn.turn_id)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Reconnect from `last_seq` and confirm every second-turn event is replayed cleanly.
+    let resumed_client = RpcClient::connect_unix(
+        &sock,
+        "praxis-test",
+        env!("CARGO_PKG_VERSION"),
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let mut resumed_sub = resumed_client
+        .subscribe_session(&created.session_id, last_seq)
+        .await?;
+    let mut replayed = Vec::new();
+    while let Some(item) = tokio::time::timeout_at(deadline, resumed_sub.next()).await? {
+        match item? {
+            SessionNotification::Event { seq, kind, .. } => {
+                assert!(
+                    seq > last_seq,
+                    "unexpected duplicate/old seq {seq} <= {last_seq}"
+                );
+                replayed.push((seq, kind));
+            }
+            SessionNotification::State {
+                caught_up: true,
+                busy,
+                ..
+            } => {
+                assert!(!busy);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let replay_kinds: Vec<&str> = replayed.iter().map(|(_, k)| k.as_str()).collect();
+    assert!(replay_kinds.contains(&"turn_started"), "{replay_kinds:?}");
+    assert!(replay_kinds.contains(&"user_message"), "{replay_kinds:?}");
+    assert!(replay_kinds.contains(&"model_output"), "{replay_kinds:?}");
+    assert!(replay_kinds.contains(&"turn_finished"), "{replay_kinds:?}");
+    assert!(
+        replayed.windows(2).all(|w| w[0].0 + 1 == w[1].0),
+        "{replayed:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn queries_return_immediately_while_session_is_busy() -> Result<()> {
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let ws_str = workspace.display().to_string();
+    let cfg_str = config_path.display().to_string();
+
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-test",
+        env!("CARGO_PKG_VERSION"),
+        Some(build_id().to_owned()),
+    )
+    .await?;
+
+    let started: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: ws_str.clone(),
+                turn: TurnOp::Message("slow turn".into()),
+                session_id: None,
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str.clone()),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    gateway.next_request().await?;
+
+    // Queries must answer right away without blocking on the in-flight turn.
+    let listed: praxis::rpc::types::SessionsListResult = tokio::time::timeout(
+        Duration::from_secs(1),
+        client.sessions_list(SessionsListParams {
+            workspace: Some(ws_str.clone()),
+            ..Default::default()
+        }),
+    )
+    .await??;
+    assert_eq!(listed.sessions.len(), 1);
+    assert_eq!(listed.sessions[0].state, SessionRunState::Running);
+
+    let shown: Value = tokio::time::timeout(
+        Duration::from_secs(1),
+        client.request(
+            "session/show",
+            SessionIdParams {
+                session_id: started.session_id.clone(),
+                workspace: Some(ws_str),
+                config: Some(cfg_str),
+                origin: None,
+            },
+        ),
+    )
+    .await??;
+    assert_eq!(shown["session_id"], started.session_id);
+
+    let history: SessionHistoryResult = tokio::time::timeout(
+        Duration::from_secs(1),
+        client.request(
+            "session/history",
+            SessionHistoryParams {
+                session_id: started.session_id,
+                after: 0,
+                limit: Some(50),
+                origin: None,
+            },
+        ),
+    )
+    .await??;
+    assert!(
+        history.events.iter().any(|e| e.kind == "turn_started"),
+        "{:?}",
+        history.events
+    );
+
+    gateway.respond(final_answer("DONE"))?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn exec_remote_runs_turn_via_fake_ssh_proxy() -> Result<()> {
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let remote_ws = root.path.join("remote-ws");
+    let remote_state = root.path.join("remote-state");
+    let local_home = root.path.join("local-home");
+    let bin_dir = root.path.join("bin");
+    for dir in [&remote_ws, &remote_state, &local_home, &bin_dir] {
+        fs::create_dir_all(dir)?;
+    }
+    let remote_cfg = root.path.join("remote-config.toml");
+    fs::write(&remote_cfg, "")?;
+    praxis::config::set_project_trust(&remote_state, &remote_ws, true)?;
+    let _guard = DaemonGuard {
+        state: remote_state.clone(),
+    };
+
+    let ssh_script = bin_dir.join("ssh");
+    fs::write(
+        &ssh_script,
+        format!(
+            "#!/bin/sh\nset -eu\n[ \"$1\" = \"-T\" ]\n[ \"$2\" = \"mock-remote\" ]\nshift 2\n[ \"$*\" = \"praxis daemon proxy\" ]\nexec \"{}\" --state-dir \"{}\" --config \"{}\" daemon proxy\n",
+            env!("CARGO_BIN_EXE_praxis"),
+            remote_state.display(),
+            remote_cfg.display(),
+        ),
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&ssh_script, fs::Permissions::from_mode(0o755))?;
+    }
+
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_praxis"));
+    cmd.env_clear()
+        .env("HOME", &local_home)
+        .env("PATH", &path_env)
+        .args([
+            "--remote",
+            "mock-remote",
+            "--workspace",
+            remote_ws.to_str().unwrap(),
+            "exec",
+            "--model",
+            "rpc-test",
+            "--base-url",
+            &gateway.base_url(),
+            "hello over ssh",
+        ]);
+    let child = thread::spawn(move || cmd.output());
+
+    gateway.next_request().await?;
+    gateway.respond(final_answer("REMOTE-SSH-REPLY"))?;
+
+    let output = child.join().map_err(|_| "exec --remote panicked")??;
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("REMOTE-SSH-REPLY"), "{stdout}");
+
+    // `--remote` and `--foreground` together must exit with usage code 2.
+    let bad = Command::new(env!("CARGO_BIN_EXE_praxis"))
+        .env_clear()
+        .env("HOME", &local_home)
+        .env("PATH", &path_env)
+        .args([
+            "--remote",
+            "mock-remote",
+            "--workspace",
+            remote_ws.to_str().unwrap(),
+            "exec",
+            "--foreground",
+            "invalid",
+        ])
+        .output()?;
+    assert_eq!(bad.status.code(), Some(2));
     Ok(())
 }

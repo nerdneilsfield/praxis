@@ -14,23 +14,37 @@ pub fn run(state: &Path, config: Option<&Path>) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(async move {
+    let result: Result<()> = runtime.block_on(async move {
         client::ensure_local(state, config).await?;
         let stream = UnixStream::connect(&sock_path).await?;
         let (mut sock_r, mut sock_w) = stream.into_split();
         let mut stdin = io::stdin();
         let mut stdout = io::stdout();
 
-        let to_sock = tokio::spawn(async move {
+        let mut to_sock = tokio::spawn(async move {
             let res = io::copy(&mut stdin, &mut sock_w).await;
             let _ = sock_w.shutdown().await;
             res
         });
 
-        let to_stdout = io::copy(&mut sock_r, &mut stdout).await;
-        let _ = stdout.flush().await;
-        to_sock.abort();
-        to_stdout?;
+        let mut to_stdout = tokio::spawn(async move {
+            let res = io::copy(&mut sock_r, &mut stdout).await;
+            let _ = stdout.flush().await;
+            res
+        });
+
+        tokio::select! {
+            res = &mut to_sock => {
+                to_stdout.abort();
+                res.map_err(std::io::Error::other)??;
+            }
+            res = &mut to_stdout => {
+                to_sock.abort();
+                res.map_err(std::io::Error::other)??;
+            }
+        }
         Ok(())
-    })
+    });
+    runtime.shutdown_background();
+    result
 }

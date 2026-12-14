@@ -139,6 +139,10 @@ impl Interrupt {
     pub fn fired(&self) -> bool {
         self.0.lock().unwrap().0
     }
+
+    fn disarm(&self) {
+        self.0.lock().unwrap().1 = None;
+    }
 }
 
 /// Turns frames into output. With `json` every event goes to standard output
@@ -597,6 +601,9 @@ pub async fn run_turn_rpc(
                         answer_decision(&client, &started.session_id, &payload, confirm).await?;
                     }
                     if printer.ended() {
+                        if let Some(interrupt) = interrupt {
+                            interrupt.disarm();
+                        }
                         return Ok(());
                     }
                 }
@@ -604,6 +611,9 @@ pub async fn run_turn_rpc(
             }
         }
         if printer.ended() {
+            if let Some(interrupt) = interrupt {
+                interrupt.disarm();
+            }
             return Ok(());
         }
         client = Arc::new(target.connect_required(true, "praxis-exec").await?);
