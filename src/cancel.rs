@@ -78,7 +78,7 @@ impl Cancellation {
         &'a self,
         state: &MutexGuard<'a, State>,
     ) -> Result<Vec<MutexGuard<'a, State>>> {
-        if state.phase != Phase::Running {
+        if state.phase != Phase::Running || self.expired() {
             return Err("turn cancelled".into());
         }
         let mut guards = Vec::with_capacity(self.ancestors.len());
@@ -92,12 +92,24 @@ impl Cancellation {
         Ok(guards)
     }
 
+    // A child can finish before the parent deadline watcher gets CPU time.
+    fn expired(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.state().phase == Phase::Cancelled
-            || self
-                .ancestors
-                .iter()
-                .any(|ancestor| ancestor.state.lock().unwrap().phase == Phase::Cancelled)
+        match self.state().phase {
+            Phase::Completed => false,
+            Phase::Cancelled => true,
+            Phase::Running => {
+                self.expired()
+                    || self
+                        .ancestors
+                        .iter()
+                        .any(|ancestor| ancestor.state.lock().unwrap().phase == Phase::Cancelled)
+            }
+        }
     }
 
     pub(crate) fn is_completed(&self) -> bool {
