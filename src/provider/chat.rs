@@ -31,7 +31,7 @@ pub struct Chat {
     max_tokens: usize,
     headers: BTreeMap<String, String>,
     api: ModelApi,
-    codex_auth: Option<AuthStore>,
+    oauth: Option<(AuthStore, String)>,
     cancellation: Cancellation,
     delta: Option<DeltaSink>,
     runtime: Runtime,
@@ -46,8 +46,10 @@ impl Chat {
             ModelApi::OpenaiCodexResponses => AdapterKind::OpenAIResp,
         };
         let (model, mut url) = runtime_model_url(&config)?;
-        if config.api == ModelApi::OpenaiCodexResponses && config.codex_auth.is_none() {
-            return Err("openai-codex requires ChatGPT login; run `praxis login`".into());
+        if config.api == ModelApi::OpenaiCodexResponses && config.oauth.is_none() {
+            return Err(
+                "openai-codex requires ChatGPT login; run `praxis login openai-codex`".into(),
+            );
         }
         let api_key = take_auth_headers(&mut config.headers)
             .or(config.api_key)
@@ -69,7 +71,7 @@ impl Chat {
             max_tokens: config.max_tokens,
             headers: config.headers,
             api: config.api,
-            codex_auth: config.codex_auth,
+            oauth: config.oauth,
             cancellation: Cancellation::new(),
             delta: None,
             runtime: tokio::runtime::Builder::new_current_thread()
@@ -101,7 +103,7 @@ impl Provider for Chat {
             max_tokens: _,
             headers,
             api: _,
-            codex_auth,
+            oauth,
             cancellation,
             delta,
             runtime,
@@ -112,7 +114,7 @@ impl Provider for Chat {
             request,
             options,
             headers,
-            codex_auth.as_ref(),
+            oauth.as_ref(),
             delta.as_mut(),
         ));
         runtime.block_on(async {
@@ -135,14 +137,19 @@ async fn exchange(
     request: ChatRequest,
     mut options: ChatOptions,
     headers: &BTreeMap<String, String>,
-    codex_auth: Option<&AuthStore>,
+    oauth: Option<&(AuthStore, String)>,
     mut delta: Option<&mut DeltaSink>,
 ) -> Result<ProviderResponse> {
     let mut headers = headers.clone();
-    if let Some(auth) = codex_auth {
-        let credentials = auth.credentials().await?;
+    if let Some((auth, provider)) = oauth {
+        let credentials = auth.credentials(provider).await?;
         target.auth = AuthData::from_single(credentials.access_token);
-        codex_headers(&mut headers, credentials.account_id);
+        if let Some(account_id) = credentials.account_id {
+            codex_headers(&mut headers, account_id);
+        }
+        if let Some(base_url) = credentials.base_url {
+            target.endpoint = Endpoint::from_owned(format!("{}/", base_url.trim_end_matches('/')));
+        }
     }
     if !headers.is_empty() {
         options = options.with_extra_headers(headers.into_iter().collect::<Vec<_>>());

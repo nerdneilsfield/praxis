@@ -1,4 +1,7 @@
-use crate::{Result, auth::AuthStore};
+use crate::{
+    Result,
+    auth::{self, AuthProvider, AuthStore},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -6,14 +9,13 @@ use std::{
     num::NonZeroU64,
     path::{Component, Path, PathBuf},
     process::Command,
+    sync::LazyLock,
 };
 
 pub const DEFAULT_CONTEXT_WINDOW: usize = 128_000;
 pub const DEFAULT_RESERVE_OUTPUT_TOKENS: usize = 16_384;
 pub const REASONING_EFFORTS: &[&str] =
     &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
-const CODEX_PROVIDER: &str = "openai-codex";
-const CODEX_DEFAULT_MODEL: &str = "gpt-6.2-sol";
 const BUILTIN_MODELS: &str = include_str!("builtin-models.json");
 
 #[derive(Default)]
@@ -198,6 +200,9 @@ pub struct ModelCatalog {
 
 #[derive(Clone, Default)]
 struct CatalogProvider {
+    name: Option<String>,
+    base_url: Option<String>,
+    default_model: Option<String>,
     api_key: Option<String>,
     headers: BTreeMap<String, String>,
 }
@@ -209,7 +214,7 @@ pub struct RuntimeModel {
     pub api_key: Option<String>,
     pub max_tokens: usize,
     pub headers: BTreeMap<String, String>,
-    pub codex_auth: Option<AuthStore>,
+    pub oauth: Option<(AuthStore, String)>,
 }
 
 #[derive(Default, Deserialize)]
@@ -295,7 +300,9 @@ struct ModelsFile {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct ProviderEntry {
+    name: Option<String>,
     base_url: Option<String>,
+    default_model: Option<String>,
     api: Option<ModelApi>,
     api_key: Option<String>,
     headers: BTreeMap<String, String>,
@@ -747,8 +754,7 @@ fn prices(prices: ModelPrices) -> Result<ModelPrices> {
 
 impl ModelCatalog {
     fn load(path: &Path) -> Result<(Self, bool)> {
-        let mut catalog = Self::default();
-        catalog.merge_json(Path::new("<builtin-models>"), BUILTIN_MODELS, false)?;
+        let mut catalog = builtin_catalog().clone();
         let user_models = match fs::read_to_string(path) {
             Ok(text) => catalog.merge_json(path, &text, true)? > 0,
             Err(error) if error.kind() == io::ErrorKind::NotFound => false,
@@ -767,13 +773,19 @@ impl ModelCatalog {
             if provider_id.trim().is_empty() {
                 return Err(format!("{}: provider id must not be empty", path.display()).into());
             }
+            let provider_name = provider.name;
+            let provider_base_url = provider.base_url;
+            let provider_default_model = provider.default_model;
+            let provider_api = provider.api;
+            let provider_api_key = provider.api_key;
+            let provider_headers = provider.headers;
             let mut api_key_envs = BTreeSet::new();
-            if let Some(api_key) = &provider.api_key {
+            if let Some(api_key) = &provider_api_key {
                 collect_env_references(api_key, &mut api_key_envs);
             }
             let api_key_env = api_key_envs.first().cloned().unwrap_or_default();
             let mut env_references = api_key_envs;
-            for value in provider.headers.values() {
+            for value in provider_headers.values() {
                 collect_env_references(value, &mut env_references);
             }
             let env_references = env_references.into_iter().collect::<Vec<_>>();
@@ -793,7 +805,7 @@ impl ModelCatalog {
                 let existing = self.models.get(&key).cloned();
                 let api = entry
                     .api
-                    .or(provider.api)
+                    .or(provider_api)
                     .or_else(|| existing.as_ref().map(|model| model.api))
                     .ok_or_else(|| {
                         format!(
@@ -804,7 +816,7 @@ impl ModelCatalog {
                 let base_url = entry
                     .base_url
                     .clone()
-                    .or_else(|| provider.base_url.clone())
+                    .or_else(|| provider_base_url.clone())
                     .or_else(|| existing.as_ref().and_then(|model| model.base_url.clone()))
                     .ok_or_else(|| {
                         format!(
@@ -854,7 +866,7 @@ impl ModelCatalog {
                     )
                 })?;
                 let provider_auth_changed =
-                    provider.api_key.is_some() || !provider.headers.is_empty();
+                    provider_api_key.is_some() || !provider_headers.is_empty();
                 self.models.insert(
                     key.clone(),
                     ModelSpec {
@@ -890,11 +902,19 @@ impl ModelCatalog {
                 );
                 model_count += 1;
             }
+            let existing = self.providers.remove(&provider_id).unwrap_or_default();
             self.providers.insert(
                 provider_id,
                 CatalogProvider {
-                    api_key: provider.api_key,
-                    headers: provider.headers,
+                    name: provider_name.or(existing.name),
+                    base_url: provider_base_url.or(existing.base_url),
+                    default_model: provider_default_model.or(existing.default_model),
+                    api_key: provider_api_key.or(existing.api_key),
+                    headers: if provider_headers.is_empty() {
+                        existing.headers
+                    } else {
+                        provider_headers
+                    },
                 },
             );
         }
@@ -914,12 +934,16 @@ impl ModelCatalog {
             .iter()
             .filter(|(_, spec)| spec.id == query)
             .collect::<Vec<_>>();
-        let non_codex = matches
+        let api_key_matches = matches
             .iter()
             .copied()
-            .filter(|(_, spec)| spec.provider.as_deref() != Some(CODEX_PROVIDER))
+            .filter(|(_, spec)| {
+                spec.provider
+                    .as_deref()
+                    .is_none_or(|provider| auth::oauth_provider(provider).is_none())
+            })
             .collect::<Vec<_>>();
-        if let [(key, spec)] = non_codex.as_slice() {
+        if let [(key, spec)] = api_key_matches.as_slice() {
             return Ok(((*key).clone(), (*spec).clone()));
         }
         match matches.as_slice() {
@@ -961,7 +985,7 @@ impl ModelCatalog {
                 api_key,
                 max_tokens: model.reserve_output_tokens,
                 headers: BTreeMap::new(),
-                codex_auth: None,
+                oauth: None,
             });
         }
         let spec = self
@@ -973,12 +997,41 @@ impl ModelCatalog {
             .as_ref()
             .and_then(|provider| self.providers.get(provider))
             .ok_or_else(|| format!("unknown model provider {:?}", model.provider))?;
-        let api_key = provider
-            .api_key
-            .as_deref()
-            .map(resolve_config_value)
-            .transpose()?
-            .filter(|value| !value.is_empty());
+        let provider_id = model.provider.as_deref().unwrap_or_default();
+        let oauth = auth::oauth_provider(provider_id)
+            .map(|_| {
+                self.config_path
+                    .as_deref()
+                    .map(|path| (AuthStore::new(path), provider_id.to_owned()))
+                    .ok_or("OAuth model catalog has no config path")
+            })
+            .transpose()?;
+        let mut api_key = None;
+        if oauth.is_none() {
+            let path = self
+                .config_path
+                .as_deref()
+                .ok_or("model catalog has no config path")?;
+            api_key = AuthStore::new(path).api_key(provider_id)?;
+        }
+        if api_key.is_none() {
+            api_key = provider
+                .api_key
+                .as_deref()
+                .map(resolve_config_value)
+                .transpose()?
+                .filter(|value| !value.is_empty());
+        }
+        if api_key.is_none()
+            && auth::builtin_provider(provider_id)
+                .is_some_and(|provider| provider.method == auth::AuthMethod::ApiKey)
+        {
+            return Err(format!(
+                "{} is not logged in; run `praxis login {provider_id}`",
+                provider.name.as_deref().unwrap_or(provider_id)
+            )
+            .into());
+        }
         let headers = provider
             .headers
             .iter()
@@ -988,30 +1041,23 @@ impl ModelCatalog {
                     .map_err(|error| format!("could not resolve header {name:?}: {error}").into())
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
-        let codex_auth = if spec.api == ModelApi::OpenaiCodexResponses {
-            if model.provider.as_deref() != Some(CODEX_PROVIDER) {
-                return Err("openai-codex credentials require the openai-codex provider".into());
-            }
-            Some(AuthStore::new(
-                self.config_path
-                    .as_deref()
-                    .ok_or("openai-codex model catalog has no config path")?,
-            ))
-        } else {
-            None
-        };
+        if spec.api == ModelApi::OpenaiCodexResponses && provider_id != "openai-codex" {
+            return Err("openai-codex credentials require the openai-codex provider".into());
+        }
         Ok(RuntimeModel {
             id: spec.id.clone(),
             api: spec.api,
-            base_url: if spec.api == ModelApi::OpenaiCodexResponses {
-                None
-            } else {
-                model.base_url.clone()
-            },
+            base_url: auth::oauth_provider(provider_id)
+                .and_then(|provider| provider.base_url.clone())
+                .or_else(|| {
+                    (spec.api != ModelApi::OpenaiCodexResponses)
+                        .then(|| model.base_url.clone())
+                        .flatten()
+                }),
             api_key,
             max_tokens: spec.reserve_output_tokens,
             headers,
-            codex_auth,
+            oauth,
         })
     }
 
@@ -1045,6 +1091,32 @@ impl ModelCatalog {
             .collect::<Vec<_>>()
             .join("\n")
     }
+}
+
+static BUILTIN_CATALOG: LazyLock<ModelCatalog> = LazyLock::new(|| {
+    let mut catalog = ModelCatalog::default();
+    catalog
+        .merge_json(Path::new("<builtin-models>"), BUILTIN_MODELS, false)
+        .unwrap_or_else(|error| panic!("invalid builtin-models.json: {error}"));
+    catalog
+});
+
+fn builtin_catalog() -> &'static ModelCatalog {
+    &BUILTIN_CATALOG
+}
+
+pub(crate) fn builtin_auth_providers() -> Vec<AuthProvider> {
+    builtin_catalog()
+        .providers
+        .iter()
+        .map(|(id, provider)| AuthProvider {
+            id: id.clone(),
+            label: provider.name.clone().unwrap_or_else(|| id.clone()),
+            method: auth::auth_method(id),
+            default_model: provider.default_model.clone(),
+            base_url: provider.base_url.clone(),
+        })
+        .collect()
 }
 
 pub(crate) fn resolve_config_value(value: &str) -> Result<String> {
@@ -1197,17 +1269,12 @@ impl Config {
             resolve(opts.base_url, "PRAXIS_BASE_URL", None::<String>, &global);
         let default_base_url = g.model.base_url.clone();
         let (mut model_catalog, user_has_models) = ModelCatalog::load(&models_path)?;
-        let needs_codex_default = model.is_none()
+        let needs_auth_default = model.is_none()
             && !user_has_models
             && base_override.is_none()
             && default_base_url.is_none();
-        let codex_logged_in = needs_codex_default
-            && matches!(
-                AuthStore::new(&path).status()?,
-                crate::auth::Status::LoggedIn { .. }
-            );
-        let model = if needs_codex_default && codex_logged_in {
-            Some(format!("openai-codex/{CODEX_DEFAULT_MODEL}"))
+        let model = if needs_auth_default {
+            AuthStore::new(&path).default_model()?.or(model)
         } else {
             model
         };
@@ -1222,7 +1289,12 @@ impl Config {
         );
         if let Some(base_url) = base_override.as_ref() {
             for spec in model_catalog.models.values_mut() {
-                if spec.api != ModelApi::OpenaiCodexResponses {
+                if spec.api != ModelApi::OpenaiCodexResponses
+                    && spec
+                        .provider
+                        .as_deref()
+                        .is_none_or(|provider| auth::oauth_provider(provider).is_none())
+                {
                     spec.base_url = Some(base_url.clone());
                 }
             }
@@ -1248,6 +1320,8 @@ impl Config {
             .filter(|query| {
                 user_has_models
                     || query.starts_with("openai-codex/")
+                    || query.starts_with("github-copilot/")
+                    || query.starts_with("kimi-coding/")
                     || (base_override.is_none()
                         && default_base_url.is_none()
                         && (model_catalog.models.contains_key(*query)
@@ -1578,6 +1652,34 @@ impl Config {
         self.model_catalog.clone()
     }
 
+    pub fn auth_providers(&self) -> Vec<AuthProvider> {
+        let mut providers = auth::builtin_providers().cloned().collect::<Vec<_>>();
+        for provider in &mut providers {
+            if let Some(name) = self
+                .model_catalog
+                .providers
+                .get(&provider.id)
+                .and_then(|provider| provider.name.as_deref())
+            {
+                provider.label = name.to_owned();
+            }
+        }
+        providers.extend(
+            self.model_catalog
+                .providers
+                .iter()
+                .filter(|(id, _)| auth::builtin_provider(id).is_none())
+                .map(|(id, provider)| AuthProvider {
+                    id: id.clone(),
+                    label: provider.name.as_deref().unwrap_or(id).to_owned(),
+                    method: auth::auth_method(id),
+                    default_model: provider.default_model.clone(),
+                    base_url: provider.base_url.clone(),
+                }),
+        );
+        providers
+    }
+
     pub fn effort_report(effort: Option<&str>) -> String {
         format!("effort {}", effort.unwrap_or("default"))
     }
@@ -1692,5 +1794,29 @@ mod tests {
         .unwrap();
         assert_eq!(direct.model_provider, None);
         assert_eq!(direct.api, ModelApi::OpenaiResponses);
+    }
+
+    #[test]
+    fn pi_api_key_credential_feeds_the_openai_catalog() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("auth.json"),
+            r#"{"openai":{"type":"api_key","key":"sk-test-local"}}"#,
+        )
+        .unwrap();
+        let path = config(root.path());
+        fs::write(&path, "[model]\nname='openai/gpt-6.2-sol'").unwrap();
+        let selected = Config::load(Options {
+            workspace: Some(root.path().to_path_buf()),
+            config: Some(path),
+            state_dir: Some(root.path().join("state")),
+            ..Default::default()
+        })
+        .unwrap();
+        let runtime = selected
+            .model_catalog()
+            .runtime(&selected.session().model)
+            .unwrap();
+        assert_eq!(runtime.api_key.as_deref(), Some("sk-test-local"));
     }
 }

@@ -54,7 +54,7 @@ mod tests {
             api_key: None,
             max_tokens: 1,
             headers: BTreeMap::new(),
-            codex_auth: None,
+            oauth: None,
         };
         let (_, url) = runtime_model_url(&config).unwrap();
         assert_eq!(url.as_str(), CODEX_ENDPOINT);

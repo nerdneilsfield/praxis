@@ -3,7 +3,7 @@
 
 use crate::{
     Result,
-    auth::AuthStore,
+    auth::{AuthCommand, AuthProvider, AuthStore},
     client,
     config::{Config, Options},
     history::{self, Event},
@@ -126,6 +126,8 @@ struct App {
     queue: VecDeque<String>,
     sessions: Vec<String>,
     session_picker: Option<usize>,
+    auth_picker: Option<usize>,
+    auth_providers: Vec<AuthProvider>,
     input_history: Vec<String>,
     history_index: Option<usize>,
     history_draft: String,
@@ -141,7 +143,7 @@ struct App {
     scroll_back: usize,
     receiver: Option<Receiver<WorkerMessage>>,
     sender: Option<Sender<WorkerMessage>>,
-    auth_request: Option<String>,
+    auth_request: Option<AuthCommand>,
     dirty: bool,
     quit: bool,
 }
@@ -168,6 +170,8 @@ impl App {
             queue: VecDeque::new(),
             sessions: Vec::new(),
             session_picker: None,
+            auth_picker: None,
+            auth_providers: Vec::new(),
             input_history: Vec::new(),
             history_index: None,
             history_draft: String::new(),
@@ -255,6 +259,20 @@ impl App {
         }
     }
 
+    fn open_auth_picker(&mut self) {
+        match self.load_config().map(|config| config.auth_providers()) {
+            Ok(providers) => {
+                self.auth_providers = providers;
+                self.auth_picker = Some(0);
+                self.status = "select a provider to log in".into();
+            }
+            Err(error) => {
+                self.error_pending = true;
+                self.status = format!("auth providers unavailable · {error}");
+            }
+        }
+    }
+
     fn switch_session(&mut self, id: String) {
         self.receiver = None;
         self.sender = None;
@@ -303,8 +321,8 @@ impl App {
                 self.dirty |= self.drain_worker();
                 self.dirty |= self.handle_terminal_event(event::read()?)?;
             }
-            if let Some(action) = self.auth_request.take() {
-                self.run_auth(terminal, &action)?;
+            if let Some(command) = self.auth_request.take() {
+                self.run_auth(terminal, command)?;
             }
         }
         Ok(())
@@ -450,7 +468,10 @@ impl App {
                 true
             }
             TerminalEvent::Paste(text) => {
-                if self.pending_confirmation.is_none() && self.session_picker.is_none() {
+                if self.pending_confirmation.is_none()
+                    && self.session_picker.is_none()
+                    && self.auth_picker.is_none()
+                {
                     self.textarea.insert_str(normalize_paste(text));
                     self.history_index = None;
                     true
@@ -486,6 +507,10 @@ impl App {
         }
         if self.pending_confirmation.is_some() {
             self.handle_confirmation_key(key);
+            return;
+        }
+        if self.auth_picker.is_some() {
+            self.handle_auth_picker_key(key);
             return;
         }
         if self.session_picker.is_some() {
@@ -632,6 +657,33 @@ impl App {
         }
     }
 
+    fn handle_auth_picker_key(&mut self, key: KeyEvent) {
+        let Some(selected) = self.auth_picker else {
+            return;
+        };
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.auth_picker = Some(selected.saturating_sub(1));
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.auth_picker =
+                    Some((selected + 1).min(self.auth_providers.len().saturating_sub(1)));
+            }
+            KeyCode::Enter => {
+                if let Some(provider) = self.auth_providers.get(selected) {
+                    self.status = format!("login · {}", provider.label);
+                    self.auth_request = Some(AuthCommand::Login(Some(provider.id.clone())));
+                    self.auth_picker = None;
+                }
+            }
+            KeyCode::Esc => {
+                self.auth_picker = None;
+                self.status = self.idle_status.clone();
+            }
+            _ => {}
+        }
+    }
+
     fn submit(&mut self) {
         let prompt = self.textarea.lines().join("\n");
         if prompt.trim().is_empty() {
@@ -639,14 +691,27 @@ impl App {
             return;
         }
         let prompt = prompt.trim().to_owned();
-        if let Some(action) = auth_command(&prompt) {
+        if let Some(command) = AuthCommand::from_slash(&prompt) {
             self.textarea.clear();
             self.history_index = None;
             if self.running {
                 self.status = "wait for the active turn before changing auth".into();
                 return;
             }
-            self.auth_request = Some(action.into());
+            let command = match command {
+                Ok(command) => command,
+                Err(error) => {
+                    self.error_pending = true;
+                    self.status = format!("auth error · {error}");
+                    self.system(error.to_string());
+                    return;
+                }
+            };
+            if let AuthCommand::Login(None) = &command {
+                self.open_auth_picker();
+                return;
+            }
+            self.auth_request = Some(command);
             self.status = format!("auth · {prompt}");
             return;
         }
@@ -685,19 +750,19 @@ impl App {
         });
     }
 
-    fn run_auth(&mut self, terminal: &mut ratatui::DefaultTerminal, action: &str) -> Result<()> {
+    fn run_auth(
+        &mut self,
+        terminal: &mut ratatui::DefaultTerminal,
+        command: AuthCommand,
+    ) -> Result<()> {
         let _ = execute!(io::stdout(), DisableBracketedPaste);
         let _ = ratatui::try_restore();
-        let store = AuthStore::new(&self.config.config_path);
-        let outcome = match action {
-            "login" => tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?
-                .block_on(store.login("openai-codex")),
-            "logout" => store.logout().map(|()| "OpenAI Codex: logged out".into()),
-            "status" => store.status_report(),
-            other => Err(format!("unknown auth command {other:?}").into()),
-        };
+        let config = self.load_config()?;
+        let store = AuthStore::new(&config.config_path);
+        let outcome = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?
+            .block_on(command.execute(&store, &config.auth_providers()));
         *terminal = ratatui::try_init()?;
         execute!(io::stdout(), EnableBracketedPaste)?;
         match outcome {
@@ -720,7 +785,15 @@ impl App {
         if self.session.is_some() {
             return Ok(());
         }
-        let options = Options {
+        let config = self.load_config()?;
+        self.model = config.model.clone();
+        self.effort = config.effort.clone();
+        self.config = WorkerConfig::from(config);
+        Ok(())
+    }
+
+    fn load_config(&self) -> Result<Config> {
+        Config::load(Options {
             workspace: Some(self.config.workspace.clone()),
             config: self
                 .config
@@ -729,12 +802,7 @@ impl App {
             state_dir: Some(self.config.state_dir.clone()),
             model: self.config.model.clone(),
             base_url: self.config.base_url.clone(),
-        };
-        let config = Config::load(options)?;
-        self.model = config.model.clone();
-        self.effort = config.effort.clone();
-        self.config = WorkerConfig::from(config);
-        Ok(())
+        })
     }
 
     fn cancel(&mut self) {
@@ -971,6 +1039,7 @@ impl App {
         index += 1;
         frame.render_widget(&self.textarea, areas[index]);
         self.draw_session_picker(frame, areas[0]);
+        self.draw_auth_picker(frame, areas[0]);
         self.draw_confirmation(frame, areas[0]);
     }
 
@@ -1143,6 +1212,60 @@ impl App {
         );
     }
 
+    fn draw_auth_picker(&self, frame: &mut Frame, area: Rect) {
+        let Some(selected) = self.auth_picker else {
+            return;
+        };
+        let height = u16::try_from(self.auth_providers.len().saturating_add(2))
+            .unwrap_or(u16::MAX)
+            .min(area.height);
+        let width = area.width.min(72);
+        let popup = Rect::new(
+            area.x + area.width.saturating_sub(width) / 2,
+            area.y + area.height.saturating_sub(height) / 2,
+            width,
+            height,
+        );
+        let store = AuthStore::new(&self.config.config_path);
+        let lines = self
+            .auth_providers
+            .iter()
+            .enumerate()
+            .map(|(index, provider)| {
+                let status = store
+                    .status_label(&provider.id)
+                    .unwrap_or("credential error");
+                let style = if index == selected {
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                Line::styled(
+                    format!(
+                        "{} {:<20} {:<8} {}",
+                        if index == selected { ">" } else { " " },
+                        provider.label,
+                        provider.method.label(),
+                        status
+                    ),
+                    style,
+                )
+            })
+            .collect::<Vec<_>>();
+        frame.render_widget(Clear, popup);
+        frame.render_widget(
+            Paragraph::new(lines).block(
+                Block::bordered()
+                    .title("Login provider")
+                    .title_bottom("↑↓/j/k select · Enter login · Esc close"),
+            ),
+            popup,
+        );
+    }
+
     fn draw_confirmation(&mut self, frame: &mut Frame, area: Rect) {
         let Some(confirmation) = &mut self.pending_confirmation else {
             return;
@@ -1229,16 +1352,6 @@ fn markdown_lines(text: &str, width: u16) -> Vec<Line<'static>> {
 
 fn normalize_paste(text: String) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
-}
-
-fn auth_command(input: &str) -> Option<&str> {
-    match input {
-        "/login" => Some("login"),
-        "/logout" => Some("logout"),
-        "/auth status" => Some("status"),
-        "/auth" => Some(""),
-        other => other.strip_prefix("/auth ").map(str::trim),
-    }
 }
 
 fn ensure_daemon(config: &WorkerConfig) -> Result<()> {
@@ -1461,7 +1574,8 @@ fn forward_event(tx: &Sender<WorkerMessage>, frame: &Value) {
 
 #[cfg(test)]
 mod tests {
-    use super::{auth_command, normalize_paste};
+    use super::normalize_paste;
+    use crate::auth::AuthCommand;
 
     #[test]
     fn paste_normalizes_crlf_and_cr_to_lf() {
@@ -1470,10 +1584,26 @@ mod tests {
 
     #[test]
     fn auth_commands_are_handled_locally() {
-        assert_eq!(auth_command("/login"), Some("login"));
-        assert_eq!(auth_command("/logout"), Some("logout"));
-        assert_eq!(auth_command("/auth status"), Some("status"));
-        assert_eq!(auth_command("/auth"), Some(""));
-        assert_eq!(auth_command("hello"), None);
+        assert_eq!(
+            AuthCommand::from_slash("/login").unwrap().unwrap(),
+            AuthCommand::Login(None)
+        );
+        assert_eq!(
+            AuthCommand::from_slash("/login github-copilot")
+                .unwrap()
+                .unwrap(),
+            AuthCommand::Login(Some("github-copilot".into()))
+        );
+        assert_eq!(
+            AuthCommand::from_slash("/logout kimi-coding")
+                .unwrap()
+                .unwrap(),
+            AuthCommand::Logout("kimi-coding".into())
+        );
+        assert_eq!(
+            AuthCommand::from_slash("/auth status").unwrap().unwrap(),
+            AuthCommand::Status
+        );
+        assert!(AuthCommand::from_slash("hello").is_none());
     }
 }

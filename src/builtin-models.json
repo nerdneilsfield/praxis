@@ -1,7 +1,9 @@
 {
   "providers": {
     "openai-codex": {
+      "name": "OpenAI Codex",
       "baseUrl": "https://chatgpt.com/backend-api",
+      "defaultModel": "gpt-6.2-sol",
       "api": "openai-codex-responses",
       "models": [
         {
@@ -9,6 +11,88 @@
           "name": "GPT-6.2 Sol",
           "contextWindow": 500000,
           "maxTokens": 128000
+        }
+      ]
+    },
+    "github-copilot": {
+      "name": "GitHub Copilot",
+      "baseUrl": "https://api.individual.githubcopilot.com",
+      "defaultModel": "gemini-4-hydrogen",
+      "api": "openai-completions",
+      "headers": {
+        "User-Agent": "GitHubCopilotChat/0.35.0",
+        "Editor-Version": "vscode/1.107.0",
+        "Editor-Plugin-Version": "copilot-chat/0.35.0",
+        "Copilot-Integration-Id": "vscode-chat"
+      },
+      "models": [
+        {
+          "id": "gemini-4-hydrogen",
+          "name": "Gemini 4 Hydrogen",
+          "contextWindow": 1048576,
+          "maxTokens": 65536,
+          "cost": {
+            "input": 1.5,
+            "cacheRead": 0.075,
+            "output": 7.5
+          }
+        }
+      ]
+    },
+    "kimi-coding": {
+      "name": "Kimi Code",
+      "baseUrl": "https://api.kimi.com/coding/v1",
+      "defaultModel": "kimi-for-coding",
+      "api": "openai-completions",
+      "models": [
+        {
+          "id": "kimi-for-coding",
+          "name": "Kimi K2.8 Preview",
+          "contextWindow": 1048576,
+          "maxTokens": 32768,
+          "cost": {
+            "input": 0.95,
+            "cacheRead": 0.19,
+            "output": 4
+          }
+        }
+      ]
+    },
+    "openai": {
+      "name": "OpenAI",
+      "baseUrl": "https://api.openai.com/v1",
+      "defaultModel": "gpt-6.2-sol",
+      "api": "openai-responses",
+      "models": [
+        {
+          "id": "gpt-6.2-sol",
+          "name": "GPT-6.2 Sol",
+          "contextWindow": 272000,
+          "maxTokens": 128000,
+          "cost": {
+            "input": 2,
+            "cacheRead": 0.1,
+            "output": 10
+          }
+        }
+      ]
+    },
+    "anthropic": {
+      "name": "Anthropic",
+      "baseUrl": "https://api.anthropic.com",
+      "defaultModel": "claude-opus-5-5",
+      "api": "anthropic-messages",
+      "models": [
+        {
+          "id": "claude-opus-5-5",
+          "name": "Claude Opus 5.5",
+          "contextWindow": 1000000,
+          "maxTokens": 128000,
+          "cost": {
+            "input": 4,
+            "cacheRead": 0.2,
+            "output": 20
+          }
         }
       ]
     }

@@ -1,6 +1,6 @@
 use praxis::{
     Approver, Command, Result, Session, UndoApprover,
-    auth::AuthStore,
+    auth::{AuthCommand, AuthStore},
     client, command_report,
     config::{Config, Options, ProjectTrust, TrustStatus},
     daemon,
@@ -12,8 +12,8 @@ use std::{
 };
 
 const USAGE: &str = "Usage: praxis [OPTIONS] config show [--sources]
-       praxis [OPTIONS] login
-       praxis [OPTIONS] logout
+       praxis [OPTIONS] login <PROVIDER>
+       praxis [OPTIONS] logout <PROVIDER>
        praxis [OPTIONS] auth status
        praxis [OPTIONS] trust
        praxis [OPTIONS] trust status
@@ -96,22 +96,16 @@ fn prepare_trust(opts: &Options) -> Result<ProjectTrust> {
     Ok(trust)
 }
 
-fn auth_action(opts: Options, action: &str) -> Result<()> {
-    let store = AuthStore::new(Config::path(&opts)?);
-    match action {
-        "login" => tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?
-            .block_on(store.login("openai-codex"))
-            .map(|report| println!("{report}")),
-        "logout" => {
-            store.logout()?;
-            println!("OpenAI Codex: logged out");
-            Ok(())
-        }
-        "status" => store.status_report().map(|report| println!("{report}")),
-        other => Err(format!("unknown auth command '{other}'").into()),
-    }
+fn auth_action(opts: Options, args: &[&str]) -> Result<()> {
+    let command = AuthCommand::parse(args)?;
+    let config = Config::load(opts)?;
+    let store = AuthStore::new(&config.config_path);
+    let providers = config.auth_providers();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(command.execute(&store, &providers))
+        .map(|report| println!("{report}"))
 }
 
 fn main() -> ExitCode {
@@ -252,15 +246,20 @@ fn cli() -> Result<()> {
                 return Ok(());
             }
             "login" | "logout" | "auth" => {
-                let action = if arg == "auth" {
-                    args.next().ok_or("expected auth status")?
+                let is_auth = arg == "auth";
+                let mut words = vec![arg];
+                if is_auth {
+                    words.push(args.next().ok_or("expected auth status")?);
                 } else {
-                    arg
-                };
-                if args.next().is_some() {
-                    return Err(format!("{action} takes no arguments").into());
+                    if let Some(provider) = args.next() {
+                        words.push(provider);
+                    }
                 }
-                return auth_action(opts, &action);
+                if args.next().is_some() {
+                    return Err("too many auth arguments".into());
+                }
+                let words = words.iter().map(String::as_str).collect::<Vec<_>>();
+                return auth_action(opts, &words);
             }
             "undo" => {
                 if args.next().is_some() {
