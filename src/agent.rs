@@ -609,21 +609,7 @@ impl Session {
 
     /// Pin or unpin one user message. The event is session-level: it opens no turn.
     pub fn pin(&mut self, seq: i64, pinned: bool) -> Result<String> {
-        let is_user_message: bool = self.history.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND seq=?2 AND kind='user_message')",
-            rusqlite::params![self.id(), seq],
-            |row| row.get(0),
-        )?;
-        if !is_user_message {
-            return Err(format!("seq {seq} is not a user message of this session").into());
-        }
-        let kind = if pinned {
-            "message_pinned"
-        } else {
-            "message_unpinned"
-        };
-        self.history
-            .event_in("context-pin", kind, &json!({"source_seq":seq}))?;
+        self.history.pin_user_message(seq, pinned)?;
         self.context_report()
     }
 

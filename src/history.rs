@@ -632,6 +632,24 @@ impl History {
         format!("e{}", self.executions)
     }
 
+    /// Pin or unpin one user message. The seq must already be a `user_message`.
+    pub fn pin_user_message(&mut self, seq: i64, pinned: bool) -> Result<()> {
+        let is_user_message: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND seq=?2 AND kind='user_message')",
+            params![self.session, seq],
+            |row| row.get(0),
+        )?;
+        if !is_user_message {
+            return Err(format!("seq {seq} is not a user message of this session").into());
+        }
+        let kind = if pinned {
+            "message_pinned"
+        } else {
+            "message_unpinned"
+        };
+        self.event_in("context-pin", kind, &json!({"source_seq": seq}))
+    }
+
     /// Ordered events of this session with a sequence number above `after`.
     pub fn events(&self, after: i64, limit: i64) -> Result<Vec<Event>> {
         query(&self.db, &self.session, after, limit)

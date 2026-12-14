@@ -69,11 +69,17 @@ context.pin(seq: int) -> None
 context.unpin(seq: int) -> None
 ```
 
-返回值是 `dataclass`，字段名与 [Core](core.md) 的宿主响应一致。`mcp.call` 的参数由库序列化为 JSON，结果按 MCP 返回的内容解析。`Process.wait` 由库轮询 `read` 实现，宿主不新增请求。
+返回值是 `dataclass`，字段名与宿主 JSON 一致，因此有的用驼峰（`nextOffset`、`taskId`、`exitCode`），`Usage` 用宿主现在实际返回的 `meter` 和 `seq`。`skills.read` 返回正文文本，`context.fold` 返回折叠到的 seq，`context.unfold` 返回 `None`。
+
+`mcp.call` 把关键字参数序列化为 JSON 对象。结果若 `isError` 为真，抛出 `McpError`，消息是 text 内容。否则有 `structuredContent` 就返回它；否则把 `type` 为 `text` 的 content 按顺序拼接，能 `json.loads` 就返回解析结果，否则返回字符串。都没有时返回原始对象。
+
+`Process.wait` 由库每 0.05 秒轮询一次 `read`，直到 `exitCode` 不是 `None`，宿主不新增请求。`timeout` 到时抛出内置 `TimeoutError`。
+
+库源码是 `src/python/praxis/__init__.py`。解释器启动时按内容的 SHA-256 写到状态目录的 `<hash>/praxis/__init__.py`，并把 `<hash>` 目录放进 `PRAXIS_PYTHON`。启动脚本把这个目录插到 `sys.path` 最前面。
 
 ## 错误
 
-宿主的错误响应从字符串改为 `{"error":{"code","message"}}`。库按 `code` 抛出对应异常，全部继承 `PraxisError`：
+宿主的错误响应从字符串改为 `{"error":{"code","message"}}`。库按 `code` 抛出对应异常。除 `invalid` 外都继承 `PraxisError`。`invalid` 用内置 `ValueError`，因为参数错误和宿主故障不是同一类；这和上一句“全部继承”不一致，以这张表为准。表里没有的 code，以及宿主尚未归类的失败，都用 `failed`。凭据不符时宿主不写响应，库收到空连接后抛出 `PraxisError("宿主没有返回响应")`。
 
 | code | 异常 | 例子 |
 | --- | --- | --- |
@@ -96,11 +102,11 @@ context.unpin(seq: int) -> None
 2. 错误响应带 `code`。
 3. `agent.wait` 和 `agent.events` 允许在最终结果之前写出多行 `{"event":...}`。客户端断开连接只结束这一次等待，不影响子智能体。
 
-新增的请求见 [Agents](agents.md#宿主请求)，另加 `session.pin` 和 `session.unpin`。`delegate` 请求删除，由库组合 `spawn` 和 `wait` 实现；`praxis host delegate` 保留为同名的组合。
+新增的请求见 [Agents](agents.md#宿主请求)，另加 `session.pin` 和 `session.unpin`。这两条的宿主结果是 `{"seq":N}`；Python 的 `context.pin` / `context.unpin` 成功时返回 `None`。`spawn`、`wait`、`agents` 和 `session(...)` 还没有实现，它们依赖 Daemon 的 Agents 改动。在那之前，`delegate` 请求保留，Python 的 `delegate` 直接包装它并返回 `answer`，省略的 `model` 和 `effort` 不放进请求。`praxis host delegate` 也仍是这一条请求，不是 `spawn` 加 `wait` 的组合。
 
 ## 系统提示
 
-系统提示只常驻一小段：库已经加载、主要模块的名字，以及一个并发派生两个子智能体再汇总结果的例子。完整说明由 `help(praxis)` 和各函数的 docstring 提供，模型需要时查看。MCP 工具的参数结构由 `mcp.tools(server)` 按需取得，不进入系统提示。
+系统提示只常驻一小段：库已经加载、模块名 `praxis`，以及 `await praxis.history.read(limit=20)`。并发派生的例子要等 `spawn` 存在后再写进提示。完整说明由 `help(praxis)` 和各函数的 docstring 提供。MCP 工具的参数结构由 `mcp.tools(server)` 按需取得，不进入系统提示。
 
 ## 权限
 

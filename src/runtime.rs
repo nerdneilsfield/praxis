@@ -4,7 +4,7 @@ use crate::{
     cancel::ProcessGroup,
     config::Execution,
     history::{History, text_of},
-    host::{self, Action, Request},
+    host::{self, Request},
     mcp::Mcp,
     skills::Skills,
 };
@@ -68,10 +68,14 @@ done
 
 const PYTHON: &str = r#"
 import os, sys, traceback, ast, asyncio, inspect
+_root = os.environ.get("PRAXIS_PYTHON")
+if _root:
+    sys.path.insert(0, _root)
+import praxis
 control = os.fdopen(os.dup(0))
 os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
 null = os.dup(1)
-ns = {"__name__": "__main__"}
+ns = {"__name__": "__main__", "praxis": praxis}
 loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
 for line in control:
@@ -105,6 +109,18 @@ for line in control:
         print(status, os.getcwd(), sep=chr(10), file=f)
 "#;
 
+fn install_praxis(history: &History) -> Result<std::path::PathBuf> {
+    use sha2::{Digest, Sha256};
+    const SOURCE: &str = include_str!("python/praxis/__init__.py");
+    let dir = history
+        .state
+        .join(format!("{:x}", Sha256::digest(SOURCE.as_bytes())));
+    let file = dir.join("praxis").join("__init__.py");
+    std::fs::create_dir_all(file.parent().unwrap())?;
+    std::fs::write(file, SOURCE)?;
+    Ok(dir)
+}
+
 impl Kernel {
     fn start(
         python: bool,
@@ -125,6 +141,9 @@ impl Kernel {
             cmd
         };
         options.filter_env(&mut command, env_references);
+        if python {
+            command.env("PRAXIS_PYTHON", install_praxis(history)?);
+        }
         let child = command
             .process_group(0)
             .env("PATH", env::join_paths(paths)?)
@@ -248,8 +267,8 @@ impl Kernels {
                 }
                 for (stream, req) in ready {
                     let cancellation = cancel.clone();
-                    match req.action {
-                        Action::Delegate {
+                    match req {
+                        Request::Delegate {
                             prompt,
                             model,
                             effort,
@@ -282,32 +301,33 @@ impl Kernels {
                                 Err(e) => host::respond(stream, Err(e)),
                             }
                         }
-                        Action::Mcp(host::Mcp::List) => host::respond(stream, Ok(servers.clone())),
-                        Action::Mcp(action) => {
+                        Request::McpServers => host::respond(stream, Ok(servers.clone())),
+                        Request::McpTools { server } => {
                             scope.spawn(move || {
-                                let client = mcp;
-                                let result = match action {
-                                    host::Mcp::Tools { server } => {
-                                        client.tools(&server, &cancellation, deadline)
-                                    }
-                                    host::Mcp::Call { server, tool, args } => serde_json::from_str(
-                                        &args,
-                                    )
-                                    .map_err(Into::into)
-                                    .and_then(|args| {
-                                        client.call(&server, &tool, &args, &cancellation, deadline)
-                                    }),
-                                    host::Mcp::List => unreachable!(),
-                                };
+                                let result = mcp
+                                    .tools(&server, &cancellation, deadline)
+                                    .map_err(host::mcp_failure);
                                 host::respond(stream, result);
                             });
                         }
-                        Action::Output(host::Output::Lines {
+                        Request::McpCall {
+                            server,
+                            tool,
+                            arguments,
+                        } => {
+                            scope.spawn(move || {
+                                let result = mcp
+                                    .call(&server, &tool, &arguments, &cancellation, deadline)
+                                    .map_err(host::mcp_failure);
+                                host::respond(stream, result);
+                            });
+                        }
+                        Request::OutputLines {
                             id,
                             offset,
                             contains,
                             limit,
-                        }) => {
+                        } => {
                             let path = history.artifact(&id).map_err(|e| e.to_string());
                             let writing = id == output_id || history.processes().writing(&id);
                             scope.spawn(move || {
@@ -325,23 +345,61 @@ impl Kernels {
                                 )
                             });
                         }
-                        action => {
+                        req => {
                             let result = (|| -> Result<Value> {
-                                Ok(match action{
-                        Action::History(host::History::Read{after,limit})=>Value::Array(history.events(after,limit)?.into_iter().map(|e|json!({"seq":e.seq,"kind":e.kind,"text":text_of(&e.kind,&e.payload)})).collect()),
-                        Action::Skills{action:Some(host::Skill::Read{name})}=>skills.read(&name)?,
-                        Action::Skills{..}=>skills.list(),
-                        Action::Process(host::Process::Start{command})=>history.processes().start(history,options,env_references,&[json!(command)])?,
-                        Action::Process(host::Process::Read{id,offset,limit})=>history.processes().read(history,&[json!(id),json!({"offset":offset,"limit":limit})])?,
-                        Action::Process(host::Process::Stop{id})=>history.processes().stop(history,&[json!(id)])?,
-                        Action::Session(host::Session::Context)=>program.context.clone(),
-                        Action::Session(op)=>{
-                            let through=match op {host::Session::Fold{through}=>through.unwrap_or(history.last_seq()).clamp(0,history.last_seq()),_=>0};
-                            history.event("context_fold",&json!({"through":through}))?;
-                            json!({"through":through})
-                        }
-                        _=>unreachable!(),
-                    })
+                                Ok(match req {
+                                    Request::HistoryRead { after, limit } => Value::Array(
+                                        history
+                                            .events(after, limit.unwrap_or(-1))?
+                                            .into_iter()
+                                            .map(|e| {
+                                                json!({"seq":e.seq,"kind":e.kind,"text":text_of(&e.kind,&e.payload)})
+                                            })
+                                            .collect(),
+                                    ),
+                                    Request::SkillsRead { name } => skills.read(&name)?,
+                                    Request::SkillsList => skills.list(),
+                                    Request::ProcessStart { command } => history.processes().start(
+                                        history,
+                                        options,
+                                        env_references,
+                                        &[json!(command)],
+                                    )?,
+                                    Request::ProcessRead { id, offset, limit } => {
+                                        history.processes().read(
+                                            history,
+                                            &[json!(id), json!({"offset":offset,"limit":limit})],
+                                        )?
+                                    }
+                                    Request::ProcessStop { id } => {
+                                        history.processes().stop(history, &[json!(id)])?
+                                    }
+                                    Request::SessionContext => program.context.clone(),
+                                    Request::SessionFold { through } => {
+                                        let through = through
+                                            .unwrap_or(history.last_seq())
+                                            .clamp(0, history.last_seq());
+                                        history.event("context_fold", &json!({"through":through}))?;
+                                        json!({"through":through})
+                                    }
+                                    Request::SessionUnfold => {
+                                        history.event("context_fold", &json!({"through":0}))?;
+                                        json!({"through":0})
+                                    }
+                                    Request::SessionPin { seq } => {
+                                        history.pin_user_message(seq, true)?;
+                                        json!({"seq":seq})
+                                    }
+                                    Request::SessionUnpin { seq } => {
+                                        history.pin_user_message(seq, false)?;
+                                        json!({"seq":seq})
+                                    }
+                                    Request::Delegate { .. }
+                                    | Request::McpServers
+                                    | Request::McpTools { .. }
+                                    | Request::McpCall { .. }
+                                    | Request::OutputLines { .. } => unreachable!(),
+                                })
                             })();
                             host::respond(stream, result);
                         }

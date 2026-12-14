@@ -264,6 +264,50 @@ fn python_keeps_objects_across_exceptions_and_awaits_at_top_level() {
 }
 
 #[test]
+fn python_praxis_reads_history_keeps_a_process_and_rejects_calls_outside_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run_calls(
+        dir.path(),
+        "",
+        vec![
+            py(r#"
+import asyncio, os, threading, time
+events = await praxis.history.read(limit=20)
+print("HIST", ",".join(event.kind for event in events))
+proc = await praxis.process.start("echo praxis-proc")
+print("TASK", proc.taskId)
+seen = {}
+def watch():
+    while os.environ.get("PRAXIS_HOST") or os.environ.get("PRAXIS_CALL_TOKEN"):
+        time.sleep(0.001)
+    try:
+        asyncio.run(praxis.history.read())
+        seen["err"] = "none"
+    except praxis.PraxisError as exc:
+        seen["err"] = str(exc)
+threading.Thread(target=watch, daemon=True).start()
+"#),
+            py(r#"
+import time
+deadline = time.monotonic() + 2
+while "err" not in seen and time.monotonic() < deadline:
+    time.sleep(0.01)
+print("CODE", await proc.wait(timeout=5))
+print("OUT", seen.get("err"))
+"#),
+        ],
+    );
+    let first = out[0]["output"].as_str().unwrap();
+    let second = out[1]["output"].as_str().unwrap();
+    assert!(first.contains("user_message"), "{first}");
+    assert!(second.contains("CODE 0"), "{second}\n{first}");
+    assert!(
+        second.contains("praxis 只能在执行中的程序里使用"),
+        "{second}\n{first}"
+    );
+}
+
+#[test]
 fn timeout_kills_the_interpreter_group_and_reports_partial_output() {
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("pid");
@@ -372,7 +416,7 @@ import os, socket, json
 def ask(token):
     s = socket.socket(socket.AF_UNIX)
     s.connect(os.environ["PRAXIS_HOST"])
-    s.sendall(json.dumps([token, {"action": {"Skills": {"action": None}}}]).encode())
+    s.sendall(json.dumps([token, {"op": "skills.list"}]).encode())
     s.shutdown(socket.SHUT_WR)
     return s.makefile().read()
 print(repr(ask("wrong")))

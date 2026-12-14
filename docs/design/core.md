@@ -78,6 +78,7 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 | `praxis host skills list/read`、`praxis host mcp list/tools/call` | 名称、按需取得的说明或调用结果 | 已加载的目录和服务连接 |
 | `praxis host delegate [--model ID] [--effort LEVEL] <PROMPT>` | 子会话编号和答复 | 父回合持有取消权，子会话保存自己的记录 |
 | `praxis host session context/fold/unfold` | 上下文占用与工作视图 | 会话写入者 |
+| `praxis host session pin/unpin SEQ` | `{"seq":N}`。`SEQ` 必须是本会话一条 `user_message` | 会话事件 |
 
 `PRAXIS_HOST` 只提供回连地址，不改变命令解析，回合内运行 `praxis exec` 与在终端中含义相同，见 [CLI](cli.md#宿主命令)。模型启动的程序继承会话和回合的引用。外部终端显式指定会话。
 
@@ -85,7 +86,7 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 
 宿主回连按连接独立处理。一个已连接但尚未发完请求的连接，不阻塞其他连接、取消和期限检查。客户端关闭写端表示请求发完。
 
-**调用回到当前宿主。** 例如 shell 执行 `praxis host delegate`，子命令向父回合的本地连接发送请求。宿主在等待程序返回期间继续接收调用。若子命令再次打开父会话写锁，它就会与等待它退出的父进程互相阻塞。回连与 Daemon 的 `daemon.sock` 是两套协议。每次 Bash 或 Python 执行，宿主在 `/tmp/prx-*` 下新建一个 Unix socket，并通过环境变量 `PRAXIS_HOST` 和 `PRAXIS_CALL_TOKEN` 把地址和本次调用的凭据交给解释器。请求是一行 JSON 二元组 `[token, Request]`，`Request` 与 `praxis host` 的子命令对应。响应是一行 `{"result": ...}` 或 `{"error": "..."}`，凭据不符时宿主直接关闭连接。直接运行和 Daemon 托管使用同一套处理函数，连接在本次执行结束后释放。两种模式下都由宿主在独立进程组启动后台任务，发起命令退出后任务仍由回合持有。具体归属见 [Daemon](daemon.md)。读取已提交事件可以直接走 SQLite WAL。
+**调用回到当前宿主。** 例如 shell 执行 `praxis host delegate`，子命令向父回合的本地连接发送请求。宿主在等待程序返回期间继续接收调用。若子命令再次打开父会话写锁，它就会与等待它退出的父进程互相阻塞。回连与 Daemon 的 `daemon.sock` 是两套协议。每次 Bash 或 Python 执行，宿主在 `/tmp/prx-*` 下新建一个 Unix socket，并通过环境变量 `PRAXIS_HOST` 和 `PRAXIS_CALL_TOKEN` 把地址和本次调用的凭据交给解释器。请求是一行 JSON 二元组 `[token, Request]`，`Request` 与 `praxis host` 的子命令对应。响应是一行 `{"result": ...}` 或 `{"error":{"code","message"}}`，凭据不符时宿主直接关闭连接。`code` 的取值见 [Python 库](python.md#错误)。直接运行和 Daemon 托管使用同一套处理函数，连接在本次执行结束后释放。两种模式下都由宿主在独立进程组启动后台任务，发起命令退出后任务仍由回合持有。具体归属见 [Daemon](daemon.md)。读取已提交事件可以直接走 SQLite WAL。
 
 ### 并发与结果归属
 
