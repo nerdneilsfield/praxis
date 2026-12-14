@@ -1,14 +1,14 @@
 //! JSON-RPC 2.0 client over Unix domain sockets and child-process stdio.
 
 use super::{
-    PROTOCOL_VERSION,
+    PROTOCOL_VERSION, build_id,
     types::{
         ClientInfo, DaemonStatusResult, DaemonStopResult, EventsWatchParams, InitializeParams,
         InitializeResult, SessionNotification, SessionSubscribeParams, SessionsListParams,
         SessionsListResult, WatchNotification,
     },
 };
-use crate::Result;
+use crate::{daemon, history};
 pub use jsonrpsee::core::client::Error as RpcClientError;
 use jsonrpsee::{
     async_client::{Client, ClientBuilder},
@@ -22,17 +22,21 @@ use jsonrpsee::{
     },
 };
 use serde::{Serialize, de::DeserializeOwned};
-use serde_json::value::RawValue;
-use std::{io, path::Path, time::Duration};
+use serde_json::{Value, value::RawValue};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     net::UnixStream,
     process::{Child, Command},
 };
 
-/// Generous request timeout so human-gated requests like `session/revert` do
-/// not abort while waiting for a decision.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+/// Effectively disable request timeouts so human-gated requests like
+/// `session/revert` do not abort while waiting for a decision.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 struct LineSender<W> {
     writer: W,
@@ -100,6 +104,58 @@ pub struct RpcClient {
     _child: Option<Child>,
 }
 
+#[derive(Debug)]
+pub struct ClientTransportError {
+    pub message: String,
+    pub io_kind: Option<io::ErrorKind>,
+}
+
+impl ClientTransportError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            io_kind: None,
+        }
+    }
+}
+
+impl std::fmt::Display for ClientTransportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ClientTransportError {}
+
+impl From<io::Error> for ClientTransportError {
+    fn from(err: io::Error) -> Self {
+        Self {
+            io_kind: Some(err.kind()),
+            message: err.to_string(),
+        }
+    }
+}
+
+impl From<RpcClientError> for ClientTransportError {
+    fn from(err: RpcClientError) -> Self {
+        Self::new(rpc_error_message(&err))
+    }
+}
+
+impl From<String> for ClientTransportError {
+    fn from(err: String) -> Self {
+        Self::new(err)
+    }
+}
+
+impl From<&str> for ClientTransportError {
+    fn from(err: &str) -> Self {
+        Self::new(err)
+    }
+}
+
+pub type SendResult<T> = std::result::Result<T, ClientTransportError>;
+
 impl RpcClient {
     /// Connect to a local daemon Unix socket and perform `initialize`.
     pub async fn connect_unix(
@@ -107,7 +163,7 @@ impl RpcClient {
         client_name: impl Into<String>,
         client_version: impl Into<String>,
         build: Option<String>,
-    ) -> Result<Self> {
+    ) -> SendResult<Self> {
         let stream = UnixStream::connect(socket).await?;
         let (reader, writer) = stream.into_split();
         Self::connect_streams(reader, writer, None, client_name, client_version, build).await
@@ -120,7 +176,7 @@ impl RpcClient {
         client_name: impl Into<String>,
         client_version: impl Into<String>,
         build: Option<String>,
-    ) -> Result<Self> {
+    ) -> SendResult<Self> {
         command
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -147,7 +203,7 @@ impl RpcClient {
         client_name: impl Into<String>,
         client_version: impl Into<String>,
         build: Option<String>,
-    ) -> Result<Self>
+    ) -> SendResult<Self>
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
@@ -262,5 +318,238 @@ impl RpcClient {
                 "events/unwatch",
             )
             .await
+    }
+}
+
+/// Where a client sends JSON-RPC requests: local `daemon.sock` or `ssh -T HOST praxis daemon proxy`.
+#[derive(Clone, Debug)]
+pub enum RpcTarget {
+    Local {
+        state_dir: PathBuf,
+        config: Option<PathBuf>,
+    },
+    Remote {
+        host: String,
+    },
+}
+
+impl RpcTarget {
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote { .. })
+    }
+
+    pub fn remote_host(&self) -> Option<&str> {
+        match self {
+            Self::Local { .. } => None,
+            Self::Remote { host } => Some(host),
+        }
+    }
+
+    pub async fn connect(
+        &self,
+        auto_start: bool,
+        client_name: &str,
+    ) -> SendResult<Option<RpcClient>> {
+        match self {
+            Self::Local { state_dir, config } => {
+                connect_local_rpc(state_dir, config.as_deref(), auto_start, client_name).await
+            }
+            Self::Remote { host } => {
+                let mut cmd = Command::new("ssh");
+                cmd.args(["-T", host, "praxis", "daemon", "proxy"]);
+                let client = RpcClient::connect_stdio_command(
+                    &mut cmd,
+                    client_name,
+                    env!("CARGO_PKG_VERSION"),
+                    Some(build_id().to_owned()),
+                )
+                .await?;
+                Ok(Some(client))
+            }
+        }
+    }
+
+    pub async fn connect_required(
+        &self,
+        auto_start: bool,
+        client_name: &str,
+    ) -> SendResult<RpcClient> {
+        self.connect(auto_start, client_name).await?.ok_or_else(|| {
+            ClientTransportError::new("no daemon is listening on this state directory")
+        })
+    }
+}
+
+pub fn warn_remote_mismatch(client: &RpcClient) {
+    let info = client.initialize_info();
+    if !info.build_match {
+        eprintln!(
+            "praxis: warning: remote daemon build ({}) differs from local client ({}); continuing",
+            info.build,
+            build_id()
+        );
+    }
+}
+
+pub async fn status_local(state: &Path) -> SendResult<Option<DaemonStatusResult>> {
+    let Some(client) = try_connect_local(state, "praxis").await? else {
+        return Ok(None);
+    };
+    Ok(Some(client.daemon_status().await?))
+}
+
+pub async fn stop_local(state: &Path) -> SendResult<bool> {
+    let Some(client) = try_connect_local(state, "praxis").await? else {
+        return Ok(false);
+    };
+    client.daemon_stop().await?;
+    drop(client);
+    daemon::wait_until_stopped(state).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+pub async fn ensure_local(
+    state: &Path,
+    config: Option<&Path>,
+) -> SendResult<(&'static str, DaemonStatusResult)> {
+    if let Some(client) = try_connect_local(state, "praxis").await? {
+        if client.initialize_info().build_match {
+            let status = client.daemon_status().await?;
+            return Ok(("running", status));
+        }
+        client.daemon_stop().await?;
+        drop(client);
+        daemon::wait_until_stopped(state).map_err(|e| e.to_string())?;
+    }
+    Ok(("started", start_fresh_local(state, config).await?))
+}
+
+pub async fn start_fresh_local(
+    state: &Path,
+    config: Option<&Path>,
+) -> SendResult<DaemonStatusResult> {
+    let mut child = daemon::spawn_background(state, config).map_err(|e| e.to_string())?;
+    let sock = daemon::socket_path(state);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = status_local(state).await? {
+            return if status.build_match {
+                Ok(status)
+            } else {
+                Err(format!(
+                    "daemon pid {} started with version {}",
+                    status.pid, status.version
+                )
+                .into())
+            };
+        }
+        if let Some(exit) = child.try_wait()? {
+            let stderr_path = state.join("daemon.stderr");
+            let log = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            let log = log.trim();
+            return Err(if log.is_empty() {
+                format!("daemon exited before accepting connections ({exit})").into()
+            } else {
+                format!("daemon exited before accepting connections ({exit}): {log}").into()
+            });
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("daemon did not accept connections on {}", sock.display()).into());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn try_connect_local(state: &Path, client_name: &str) -> SendResult<Option<RpcClient>> {
+    let sock = daemon::socket_path(state);
+    match RpcClient::connect_unix(
+        &sock,
+        client_name,
+        env!("CARGO_PKG_VERSION"),
+        Some(build_id().to_owned()),
+    )
+    .await
+    {
+        Ok(client) => Ok(Some(client)),
+        Err(error)
+            if matches!(
+                error.io_kind,
+                Some(
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::ConnectionRefused
+                        | io::ErrorKind::InvalidInput
+                )
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn connect_local_rpc(
+    state: &Path,
+    config: Option<&Path>,
+    auto_start: bool,
+    client_name: &str,
+) -> SendResult<Option<RpcClient>> {
+    if !auto_start && !daemon::socket_path(state).exists() {
+        return Ok(None);
+    }
+    if let Some(client) = try_connect_local(state, client_name).await? {
+        if client.initialize_info().build_match || !auto_start {
+            return Ok(Some(client));
+        }
+        client.daemon_stop().await?;
+        drop(client);
+        daemon::wait_until_stopped(state).map_err(|e| e.to_string())?;
+    } else if !auto_start {
+        return Ok(None);
+    }
+    start_fresh_local(state, config).await?;
+    try_connect_local(state, client_name).await
+}
+
+pub fn rpc_error_code(err: &RpcClientError) -> Option<String> {
+    let RpcClientError::Call(obj) = err else {
+        return None;
+    };
+    obj.data()
+        .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
+        .and_then(|val| val["code"].as_str().map(str::to_owned))
+}
+
+pub fn rpc_error_message(err: &RpcClientError) -> String {
+    match err {
+        RpcClientError::Call(obj) => obj.message().to_owned(),
+        other => other.to_string(),
+    }
+}
+
+pub fn rpc_error(err: RpcClientError) -> ClientTransportError {
+    ClientTransportError::new(rpc_error_message(&err))
+}
+
+pub(crate) fn watch_to_event(notif: &WatchNotification) -> Option<(String, history::Event)> {
+    match notif {
+        WatchNotification::Event {
+            session_id,
+            seq,
+            cursor,
+            turn_id,
+            kind,
+            payload,
+            ..
+        } => Some((
+            session_id.clone(),
+            history::Event {
+                seq: *seq,
+                cursor: *cursor,
+                turn: turn_id.clone(),
+                kind: kind.clone(),
+                payload: payload.clone(),
+            },
+        )),
+        WatchNotification::State { .. } => None,
     }
 }

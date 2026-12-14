@@ -11,9 +11,9 @@ use super::{
         Confirm, ConfirmKind, Pager, PagerSource, Picker, PickerKind, PickerRow, Popup, Question,
     },
 };
-use crate::{ControlOp, TurnOp, auth::AuthCommand, client, history::Event};
+use crate::{ControlOp, TurnOp, auth::AuthCommand, history::Event};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -24,12 +24,14 @@ use std::{
 pub struct WorkerConfig {
     pub workspace: PathBuf,
     pub state_dir: PathBuf,
+    pub tabs_dir: PathBuf,
     pub config_path: PathBuf,
     pub config_explicit: bool,
     pub model: Option<String>,
     pub base_url: Option<String>,
     pub effort: Option<String>,
     pub context_window: usize,
+    pub remote: Option<String>,
 }
 
 pub enum Link {
@@ -80,21 +82,31 @@ pub enum Reply {
         text: String,
     },
     /// A message the board sent to a session; the board shows the outcome.
-    Told {
-        expect: &'static str,
-    },
+    Told,
 }
 
-impl Reply {
-    pub fn expect(&self) -> &'static str {
-        match self {
-            Self::Queued { .. } => "queued",
-            Self::Steered => "steered",
-            Self::Redirected => "redirected",
-            Self::Dismissed { .. } => "dismissed",
-            Self::Told { expect } => expect,
-        }
-    }
+/// Typed inbox mutation sent over JSON-RPC.
+pub enum InboxAction {
+    Queue {
+        session: String,
+        text: String,
+        replaces: Option<i64>,
+    },
+    Steer {
+        session: String,
+        text: String,
+        turn: String,
+        replaces: Option<i64>,
+    },
+    Redirect {
+        session: String,
+        text: String,
+        turn: String,
+    },
+    Dismiss {
+        session: String,
+        seq: i64,
+    },
 }
 
 /// Work for the driver.
@@ -106,7 +118,8 @@ pub enum Effect {
         model: Option<String>,
     },
     Undo(String),
-    Send(Value, Reply),
+    Send(InboxAction, Reply),
+    Complete(String),
     Control {
         op: ControlOp,
         session: Option<String>,
@@ -175,7 +188,6 @@ pub struct Tab {
     /// The worker that follows the session now. Frames of earlier ones are dropped.
     pub generation: u64,
     pub unseen: Option<Unseen>,
-    pub cfg: WorkerConfig,
     pub session: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -226,7 +238,6 @@ pub struct Tab {
 impl Tab {
     pub fn new(
         id: u64,
-        cfg: WorkerConfig,
         session: Option<String>,
         model: Option<String>,
         effort: Option<String>,
@@ -236,7 +247,6 @@ impl Tab {
             id,
             generation: 0,
             unseen: None,
-            cfg,
             session,
             model,
             effort,
@@ -319,7 +329,7 @@ impl Tab {
         &self.stream.text[self.stream.committed..]
     }
 
-    fn delta(&mut self, delta: &str) {
+    pub fn delta(&mut self, delta: &str) {
         self.stream.text.push_str(delta);
         let rest = &self.stream.text[self.stream.committed..];
         let closed = markdown::closed_prefix(rest);
@@ -658,51 +668,7 @@ impl Tab {
         }
     }
 
-    pub fn frame(&mut self, frame: &Value) {
-        match frame["type"].as_str() {
-            Some("accepted") => {
-                if let Some(id) = frame["session_id"].as_str().filter(|id| !id.is_empty()) {
-                    self.session = Some(id.to_owned());
-                }
-                self.begin(frame["turn_id"].as_str().map(str::to_owned));
-                self.select(frame);
-            }
-            Some("subscribed") => {
-                if frame["busy"] == true {
-                    self.begin(frame["turn_id"].as_str().map(str::to_owned));
-                }
-                self.select(frame);
-            }
-            Some("event") => {
-                if let Some(event) = client::event(frame) {
-                    self.apply(event);
-                }
-            }
-            Some("response.output_text.delta") => {
-                if let Some(delta) = frame["delta"].as_str() {
-                    self.delta(delta);
-                }
-            }
-            Some("result") => {
-                let text = frame["text"].as_str().unwrap_or_default();
-                if self.plain_result && !text.is_empty() {
-                    self.notice(text);
-                }
-                self.plain_result = false;
-            }
-            Some("failed") => {
-                let message = frame["message"].as_str().unwrap_or("turn failed");
-                if message != "turn cancelled" && !self.failed_event_seen {
-                    self.unseen = Some(Unseen::Failed);
-                    self.error(message);
-                    self.end = Some(End::Failed);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn begin(&mut self, turn: Option<String>) {
+    pub fn begin(&mut self, turn: Option<String>) {
         if !self.busy {
             self.turn_started = Some(Instant::now());
             self.usage = Usage::default();
@@ -713,13 +679,20 @@ impl Tab {
         self.turn_id = turn.or(self.turn_id.take());
     }
 
-    fn select(&mut self, frame: &Value) {
-        if let Some(model) = frame["model"].as_str() {
-            self.model = Some(model.to_owned());
+    pub fn select_model(&mut self, model: Option<String>, effort: Option<String>) {
+        if let Some(model) = model {
+            self.model = Some(model);
         }
-        if let Some(effort) = frame["effort"].as_str() {
-            self.effort = Some(effort.to_owned());
+        if let Some(effort) = effort {
+            self.effort = Some(effort);
         }
+    }
+
+    pub fn set_notice(&mut self, text: &str) {
+        if self.plain_result && !text.is_empty() {
+            self.notice(text);
+        }
+        self.plain_result = false;
     }
 
     /// The worker that followed the daemon is done. A question the session
@@ -761,9 +734,9 @@ impl Tab {
                 if let Some(replaces) = replaces {
                     self.inbox.retain(|item| item.seq != replaces);
                 }
-                if frame["turn_id"].is_string() {
+                if let Some(turn_id) = frame["turn_id"].as_str() {
                     // The session was idle: the daemon started the turn at once.
-                    self.busy = true;
+                    self.begin(Some(turn_id.to_owned()));
                     if let Some(session) = self.session.clone() {
                         return vec![Effect::Attach {
                             session,
@@ -781,7 +754,7 @@ impl Tab {
                 });
             }
             Reply::Redirected => self.hint = Some(format!("正在改向 · #{seq}")),
-            Reply::Told { .. } => {}
+            Reply::Told => {}
             Reply::Dismissed { seq, text } => {
                 self.inbox.retain(|item| item.seq != seq);
                 self.editor.prepend(&text);
@@ -858,7 +831,7 @@ impl Tab {
             KeyCode::Char('z') if ctrl => return self.take_back(),
             KeyCode::Esc => return self.escape(),
             KeyCode::Enter if key.modifiers.is_empty() => return self.submit(link),
-            KeyCode::Tab => self.complete_path(),
+            KeyCode::Tab => return self.complete_path(),
             _ => {
                 if self.editor.key(key) {
                     self.menu_off = false;
@@ -942,11 +915,11 @@ impl Tab {
         Some(Vec::new())
     }
 
-    /// Tab on a path: complete it as far as the entries of its directory agree.
-    fn complete_path(&mut self) {
+    /// Tab on a path: ask the daemon for matching entries in the workspace.
+    fn complete_path(&self) -> Vec<Effect> {
         let (row, column) = self.editor.cursor();
         let Some(line) = self.editor.lines().get(row) else {
-            return;
+            return Vec::new();
         };
         let before: String = line.chars().take(column).collect();
         let word = before
@@ -954,36 +927,21 @@ impl Tab {
             .next()
             .unwrap_or_default();
         if word.is_empty() {
-            return;
+            Vec::new()
+        } else {
+            vec![Effect::Complete(word.to_owned())]
         }
-        let (dir, prefix) = word
+    }
+
+    pub fn apply_completion(&mut self, word: &str, names: &[String]) {
+        let (_, prefix) = word
             .rsplit_once('/')
             .map_or(("", word), |(dir, rest)| (dir, rest));
-        let base = if word.starts_with('/') && dir.is_empty() {
-            PathBuf::from("/")
-        } else {
-            self.cfg
-                .workspace
-                .join(if dir.is_empty() { "." } else { dir })
-        };
-        let Ok(entries) = std::fs::read_dir(&base) else {
-            return;
-        };
-        let mut names: Vec<String> = entries
-            .flatten()
-            .filter_map(|entry| {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
-                name.starts_with(prefix)
-                    .then(|| if dir { format!("{name}/") } else { name })
-            })
-            .collect();
-        names.sort();
         let Some(first) = names.first() else {
             return;
         };
         let mut common = first.clone();
-        for name in &names {
+        for name in names {
             let shared = common
                 .chars()
                 .zip(name.chars())
@@ -1013,14 +971,11 @@ impl Tab {
         let Some(session) = self.session.clone() else {
             return Vec::new();
         };
-        let request = json!({
-            "op": "dismiss",
-            "session_id": session,
-            "seq": item.seq,
-            "workspace": self.cfg.workspace.display().to_string(),
-        });
         vec![Effect::Send(
-            request,
+            InboxAction::Dismiss {
+                session,
+                seq: item.seq,
+            },
             Reply::Dismissed {
                 seq: item.seq,
                 text: item.text,
@@ -1306,9 +1261,12 @@ impl Tab {
 
     fn queue(&mut self, text: String, replaces: Option<i64>) -> Result<Vec<Effect>, String> {
         let session = self.session.clone().ok_or("等待会话编号")?;
-        let request = queue_request(&self.cfg, &session, &text, replaces);
         Ok(vec![Effect::Send(
-            request,
+            InboxAction::Queue {
+                session,
+                text: text.clone(),
+                replaces,
+            },
             Reply::Queued { text, replaces },
         )])
     }
@@ -1321,33 +1279,21 @@ impl Tab {
             .zip(self.turn_id.clone())
             .filter(|_| self.busy)
             .ok_or("没有活动回合 · 直接发送消息")?;
-        let request = json!({"op": op, "session_id": session, "text": text, "turn_id": turn});
-        Ok(vec![Effect::Send(request, reply)])
+        let action = match op {
+            "steer" => InboxAction::Steer {
+                session,
+                text,
+                turn,
+                replaces: None,
+            },
+            _ => InboxAction::Redirect {
+                session,
+                text,
+                turn,
+            },
+        };
+        Ok(vec![Effect::Send(action, reply)])
     }
-}
-
-/// The `queue` request that hands `text` to a session.
-pub fn queue_request(
-    cfg: &WorkerConfig,
-    session: &str,
-    text: &str,
-    replaces: Option<i64>,
-) -> Value {
-    let mut request = json!({
-        "op": "queue",
-        "session_id": session,
-        "text": text,
-        "workspace": cfg.workspace.display().to_string(),
-        "model": cfg.model,
-        "base_url": cfg.base_url,
-    });
-    if cfg.config_explicit {
-        request["config"] = json!(cfg.config_path.display().to_string());
-    }
-    if let Some(replaces) = replaces {
-        request["replaces"] = json!(replaces);
-    }
-    request
 }
 
 /// The channel a message came from, when it did not come from a terminal.

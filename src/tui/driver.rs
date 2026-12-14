@@ -1,21 +1,37 @@
-//! The event loop. It owns the terminal and the daemon connections, turns
-//! terminal events and daemon frames into state changes, and runs the effects
+//! The event loop. It owns the terminal and the daemon RPC connection, turns
+//! terminal events and RPC notifications into state changes, and runs the effects
 //! the state asks for.
 
 use super::{
     app::{App, Effects, Selection},
     commands::Query,
     popup::{self, PickerKind, Popup, SessionInfo},
-    state::{Effect, Reply, WorkerConfig},
+    state::{Effect, InboxAction, Reply, WorkerConfig},
     term::Term,
     theme, view,
 };
 use crate::{
-    ControlOp, Result, Session,
-    auth::{AuthCommand, AuthStore, Status as AuthStatus},
-    client,
+    ControlOp, Result,
+    auth::{AuthCommand, AuthStore},
     config::{Config, Options},
     history,
+    rpc::{
+        client::{RpcClient, RpcClientError, RpcTarget, rpc_error, watch_to_event},
+        format as rpc_format,
+        types::{
+            AuthStatusParams, AuthStatusResult, ConfigShowParams, ControlApplyParams,
+            ControlApplyResult, DecisionAnswerParams, DecisionAnswerResult, DoctorRunParams,
+            InboxDismissParams, InboxDismissResult, InboxQueueParams, InboxQueueResult,
+            InboxRedirectParams, InboxRedirectResult, InboxSteerParams, InboxSteerResult,
+            ModelsListParams, SessionCreateParams, SessionCreateResult, SessionForkResult,
+            SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionNotification,
+            SessionRevertResult, SessionRunState, SessionsListParams, SessionsListResult,
+            TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
+            WatchNotification, WorkspaceCompleteParams, WorkspaceCompleteResult,
+            WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceTrustParams,
+            WorkspaceTrustResult,
+        },
+    },
 };
 use crossterm::{
     cursor::{Hide, Show},
@@ -32,16 +48,19 @@ use crossterm::{
 };
 use futures_util::StreamExt;
 use ratatui::{backend::CrosstermBackend, layout::Size, text::Line};
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::{self, BufWriter, Stdout, Write},
-    path::Path,
-    thread,
+    path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::{
+    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    task::AbortHandle,
+};
 
 const FRAME: Duration = Duration::from_millis(16);
 const TICK: Duration = Duration::from_millis(100);
@@ -50,33 +69,60 @@ const SECOND: Duration = Duration::from_secs(1);
 /// How long the watch of the workspace waits before it tries the daemon again.
 const RETRY: Duration = Duration::from_millis(500);
 
+type BoardData = (Vec<history::BoardSession>, Vec<(String, Option<String>)>);
+
+type InboxWork = (u64, RpcTarget, Option<Arc<RpcClient>>, InboxAction, Reply);
+
 enum Msg {
-    /// A frame of the worker `generation` of the tab.
-    Frame(u64, u64, Value),
-    /// A lifecycle event of a session of the workspace. `backlog` is history
-    /// from before the terminal started; the rest happened while it runs.
+    WatchReady(Arc<RpcClient>, HashSet<String>),
+    SubState {
+        tab: u64,
+        session: String,
+        events: Vec<history::Event>,
+        busy: bool,
+        turn_id: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
+    },
+    SubEvent(u64, String, history::Event),
+    SubDelta(u64, String, Option<String>, String),
+    SubClosed(u64, String),
+    TurnAccepted(u64, u64, TurnStartResult),
+    UndoDone(u64, u64, std::result::Result<String, String>),
+    Ended(u64, u64, Option<String>),
     Watched {
         session: String,
         title: Option<String>,
         backlog: bool,
         event: history::Event,
     },
-    /// The subscription caught up: what follows happens now.
-    CaughtUp,
-    /// The daemon no longer knows this question.
+    CaughtUp(HashMap<String, String>),
     Moot(String),
-    Ended(u64, u64, Option<String>),
     Reply(u64, Reply, std::result::Result<Value, String>),
     Ready(std::result::Result<(), String>),
     Control(
         u64,
         std::result::Result<(ControlOp, String, Option<String>), String>,
     ),
+    QueryDone(std::result::Result<String, String>),
+    SessionsDone(std::result::Result<(Vec<popup::PickerRow>, usize), String>),
+    ModelsDone(std::result::Result<(Vec<popup::PickerRow>, usize), String>),
+    ProvidersDone(std::result::Result<Vec<popup::PickerRow>, String>),
+    ForkDone(std::result::Result<String, String>),
+    PeekDone(String, Selection, Vec<history::Event>),
+    BoardDone(std::result::Result<BoardData, String>),
+    DiffDone(std::result::Result<String, String>),
+    CompleteDone(u64, String, Vec<String>),
     Hint(String),
 }
 
 struct Driver {
     app: App,
+    target: RpcTarget,
+    client: Option<Arc<RpcClient>>,
+    tab_subs: HashMap<u64, (String, AbortHandle)>,
+    tabs_restored: bool,
+    inbox_tx: UnboundedSender<InboxWork>,
     term: Term<BufWriter<Stdout>>,
     alt: Option<ratatui::Terminal<CrosstermBackend<Stdout>>>,
     tx: UnboundedSender<Msg>,
@@ -92,25 +138,35 @@ struct Driver {
 }
 
 /// Run the interactive terminal front end.
-pub fn run(config: Config, session: Option<String>, first_message: Option<String>) -> Result<()> {
-    if let Some(id) = session.as_deref() {
-        history::require_workspace(&config.workspace, &config.state_dir, id)?;
+pub fn run(
+    target: RpcTarget,
+    cfg: WorkerConfig,
+    client: Option<Arc<RpcClient>>,
+    session: Option<String>,
+    first_message: Option<String>,
+) -> Result<()> {
+    if !target.is_remote() {
+        crate::config::refresh_models_background(cfg.state_dir.clone());
     }
-    crate::config::refresh_models_background(config.state_dir.clone());
-    let cfg = WorkerConfig {
-        workspace: config.workspace.clone(),
-        state_dir: config.state_dir.clone(),
-        config_path: config.config_path.clone(),
-        config_explicit: config.config_explicit,
-        model: config
-            .model_explicit
-            .then(|| config.model.clone())
-            .flatten(),
-        base_url: config.base_url_override.clone(),
-        effort: config.effort.clone(),
-        context_window: config.context_window,
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let known: HashSet<String> = match &client {
+        Some(client) => runtime
+            .block_on(client.sessions_list(SessionsListParams {
+                workspace: Some(cfg.workspace.to_string_lossy().into_owned()),
+                all: Some(false),
+                config: None,
+                origin: None,
+            }))
+            .map(|list| list.sessions.into_iter().map(|s| s.session_id).collect())
+            .unwrap_or_default(),
+        None => HashSet::new(),
     };
-    let app = App::new(cfg, config.model.clone(), config.effort.clone());
+
+    let model = cfg.model.clone();
+    let effort = cfg.effort.clone();
+    let app = App::new(cfg, model, effort);
     let (width, height, top, kitty) = setup()?;
     let _guard = Guard { kitty };
     let hook = std::panic::take_hook();
@@ -119,10 +175,28 @@ pub fn run(config: Config, session: Option<String>, first_message: Option<String
         hook(info);
     }));
     let (tx, rx) = unbounded_channel();
-    let (watching, watched) = (tx.clone(), app.cfg.clone());
-    thread::spawn(move || watch(watching, watched));
+    let (inbox_tx, mut inbox_rx) = unbounded_channel::<InboxWork>();
+    let inbox_msg_tx = tx.clone();
+    let inbox_cfg = app.cfg.clone();
+    let inbox_handle = runtime.spawn(async move {
+        while let Some((tab, target, existing, action, reply)) = inbox_rx.recv().await {
+            let result = send_inbox(&target, existing, &inbox_cfg, action).await;
+            let _ = inbox_msg_tx.send(Msg::Reply(tab, reply, result));
+        }
+    });
+    let watch_handle = runtime.spawn(watch_loop(
+        tx.clone(),
+        target.clone(),
+        app.cfg.workspace.to_string_lossy().into_owned(),
+    ));
+    let tabs_restored = client.is_some();
     let mut driver = Driver {
         app,
+        target,
+        client,
+        tab_subs: HashMap::new(),
+        tabs_restored,
+        inbox_tx,
         term: Term::new(
             BufWriter::with_capacity(1 << 16, io::stdout()),
             Size::new(width, height),
@@ -139,20 +213,31 @@ pub fn run(config: Config, session: Option<String>, first_message: Option<String
         deferred_reflow: false,
         kitty,
     };
-    driver.restore(session, first_message);
+    let _enter = runtime.enter();
+    driver.restore(session, first_message, &known);
     driver.app.reflow = false;
-    driver.effects(vec![(driver.app.id, Effect::Connect)]);
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    if driver.client.is_some() {
+        driver.effects(vec![(driver.app.id, Effect::Connect)]);
+    }
+    drop(_enter);
     let outcome = runtime.block_on(driver.run());
+    watch_handle.abort();
+    inbox_handle.abort();
+    for (_, (_, handle)) in driver.tab_subs.drain() {
+        handle.abort();
+    }
     let _ = driver.term.finish();
     let resume = driver
         .app
         .session
         .as_ref()
         .filter(|_| driver.app.busy)
-        .map(|id| format!("turn continues in background · praxis --session {id}"));
+        .map(|id| match &driver.app.cfg.remote {
+            Some(host) => {
+                format!("turn continues in background · praxis --remote {host} --session {id}")
+            }
+            None => format!("turn continues in background · praxis --session {id}"),
+        });
     drop(driver);
     drop(_guard);
     if let Some(resume) = resume {
@@ -285,6 +370,7 @@ impl Driver {
             _ => Vec::new(),
         };
         self.effects(effects);
+        self.prune_tab_subs();
     }
 
     /// The terminal has stopped changing size. A new width needs the history
@@ -309,8 +395,145 @@ impl Driver {
     fn message(&mut self, msg: Msg) {
         self.dirty = true;
         let effects = match msg {
-            Msg::Frame(tab, generation, frame) => {
-                self.app.incoming(tab, generation, &frame);
+            Msg::WatchReady(client, known) => {
+                self.client = Some(client);
+                let effects = self.app.ready(Ok(()));
+                if !self.tabs_restored {
+                    self.tabs_restored = true;
+                    let saved = load_tabs(&self.app.cfg);
+                    for id in saved.sessions {
+                        if known.contains(&id) {
+                            self.open(Some(id));
+                        }
+                    }
+                    if let Some(index) = saved.active.and_then(|id| self.app.tab_of(&id)) {
+                        self.app.switch(index);
+                    }
+                }
+                let reconnect: Vec<(u64, String, i64)> = self
+                    .app
+                    .tabs()
+                    .iter()
+                    .filter_map(|tab| {
+                        let session = tab.session.as_ref()?;
+                        if self
+                            .tab_subs
+                            .get(&tab.id)
+                            .is_some_and(|(s, _)| s == session)
+                        {
+                            return None;
+                        }
+                        Some((tab.id, session.clone(), tab.last_seq))
+                    })
+                    .collect();
+                for (tab_id, session, after) in reconnect {
+                    self.ensure_subscribed(tab_id, &session, after);
+                }
+                effects
+            }
+            Msg::SubState {
+                tab: id,
+                session,
+                events,
+                busy,
+                turn_id,
+                model,
+                effort,
+            } => {
+                let mut effects = Vec::new();
+                let is_active = self.app.id == id;
+                if let Some(tab) = self.app.find_mut(id)
+                    && tab.session.as_deref() == Some(&session)
+                {
+                    if !events.is_empty() {
+                        effects = tab.load(events).into_iter().map(|e| (id, e)).collect();
+                    }
+                    tab.select_model(model, effort);
+                    if busy {
+                        tab.begin(turn_id);
+                    } else if tab.busy {
+                        tab.ended(None);
+                    }
+                    if is_active {
+                        tab.unseen = None;
+                    }
+                }
+                effects
+            }
+            Msg::SubEvent(id, session, event) => {
+                let is_active = self.app.id == id;
+                if let Some(tab) = self.app.find_mut(id)
+                    && tab.session.as_deref() == Some(&session)
+                {
+                    let kind = event.kind.clone();
+                    let turn = event.turn.clone();
+                    let fresh = tab.apply(event);
+                    let ended = matches!(
+                        kind.as_str(),
+                        "turn_finished" | "turn_failed" | "turn_cancelled"
+                    ) && tab.busy
+                        && tab.turn_id.as_deref().is_none_or(|id| id == turn);
+                    if fresh || ended {
+                        match kind.as_str() {
+                            "turn_started" if !tab.busy => tab.begin(Some(turn)),
+                            "turn_finished" | "turn_failed" | "turn_cancelled" => {
+                                tab.ended(None);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if is_active {
+                        tab.unseen = None;
+                    }
+                }
+                Vec::new()
+            }
+            Msg::SubDelta(id, session, turn_id, delta) => {
+                let is_active = self.app.id == id;
+                if let Some(tab) = self.app.find_mut(id)
+                    && tab.session.as_deref() == Some(&session)
+                    && turn_id.is_none_or(|t| Some(t) == tab.turn_id)
+                {
+                    tab.delta(&delta);
+                    if is_active {
+                        tab.unseen = None;
+                    }
+                }
+                Vec::new()
+            }
+            Msg::SubClosed(id, session) => {
+                if self.tab_subs.get(&id).is_some_and(|(s, _)| s == &session) {
+                    self.tab_subs.remove(&id);
+                }
+                Vec::new()
+            }
+            Msg::TurnAccepted(id, generation, started) => {
+                let is_active = self.app.id == id;
+                if let Some(tab) = self.app.find_mut(id).filter(|t| t.generation == generation) {
+                    let prev = tab.session.clone();
+                    tab.session = Some(started.session_id.clone());
+                    tab.begin(Some(started.turn_id));
+                    tab.select_model(started.model, started.effort);
+                    if is_active {
+                        tab.unseen = None;
+                        if tab.session != prev {
+                            self.app.tabs_changed = true;
+                        }
+                    }
+                    self.ensure_subscribed(id, &started.session_id, 0);
+                }
+                Vec::new()
+            }
+            Msg::UndoDone(id, generation, result) => {
+                if let Some(tab) = self.app.find_mut(id).filter(|t| t.generation == generation) {
+                    match result {
+                        Ok(text) => {
+                            tab.set_notice(&text);
+                            tab.ended(None);
+                        }
+                        Err(err) => tab.ended(Some(err)),
+                    }
+                }
                 Vec::new()
             }
             Msg::Watched {
@@ -331,13 +554,9 @@ impl Driver {
                     effects
                 }
             }
-            Msg::CaughtUp => {
-                // A session that waited for a decision before the terminal
-                // started has no title from the events alone.
+            Msg::CaughtUp(titles) => {
                 for id in self.app.unnamed() {
-                    let title = history::brief(&self.app.cfg.state_dir, &id)
-                        .map(|brief| brief.title)
-                        .unwrap_or_default();
+                    let title = titles.get(&id).cloned().unwrap_or_default();
                     self.app.name(&id, title);
                 }
                 Vec::new()
@@ -354,9 +573,11 @@ impl Driver {
             Msg::Ready(result) => self.app.ready(result),
             Msg::Control(tab, Ok((op, report, created))) => {
                 if let Some(id) = created {
-                    self.app.created(tab, id);
+                    let after = self.app.find(tab).map(|t| t.last_seq).unwrap_or_default();
+                    self.app.created(tab, id.clone());
+                    self.ensure_subscribed(tab, &id, after);
                 }
-                if let Some(tab) = self.app.find(tab) {
+                if let Some(tab) = self.app.find_mut(tab) {
                     match op {
                         ControlOp::SetModel(model) => tab.model = Some(model),
                         ControlOp::SetEffort(effort) => tab.effort = Some(effort),
@@ -367,8 +588,92 @@ impl Driver {
                 Vec::new()
             }
             Msg::Control(tab, Err(error)) => {
-                if let Some(tab) = self.app.find(tab) {
+                if let Some(tab) = self.app.find_mut(tab) {
                     tab.hint = Some(error);
+                }
+                Vec::new()
+            }
+            Msg::QueryDone(result) => {
+                match result {
+                    Ok(text) => self.app.notice(text),
+                    Err(error) => self.app.hint = Some(error),
+                }
+                Vec::new()
+            }
+            Msg::SessionsDone(result) => {
+                let open = matches!(
+                    self.app.popups.last(),
+                    Some(Popup::Picker(picker)) if picker.kind == PickerKind::Sessions
+                );
+                match result {
+                    Ok((rows, selected)) => {
+                        if open {
+                            self.app.sessions_changed(rows);
+                        } else if rows.is_empty() {
+                            self.app.hint = Some("此工作区没有会话".into());
+                        } else {
+                            self.app
+                                .show_picker(PickerKind::Sessions, "会话", rows, selected);
+                        }
+                    }
+                    Err(error) => self.app.hint = Some(format!("会话不可用 · {error}")),
+                }
+                Vec::new()
+            }
+            Msg::ModelsDone(result) => {
+                match result {
+                    Ok((rows, selected)) => {
+                        self.app
+                            .show_picker(PickerKind::Models, "模型", rows, selected);
+                    }
+                    Err(error) => self.app.hint = Some(error),
+                }
+                Vec::new()
+            }
+            Msg::ProvidersDone(result) => {
+                match result {
+                    Ok(rows) => self.app.show_picker(PickerKind::Auth, "登录", rows, 0),
+                    Err(error) => self.app.hint = Some(format!("登录方式不可用 · {error}")),
+                }
+                Vec::new()
+            }
+            Msg::ForkDone(result) => {
+                match result {
+                    Ok(fork) => {
+                        self.open(Some(fork.clone()));
+                        self.app.notice(format!(
+                            "已分叉 · {}",
+                            fork.chars().take(8).collect::<String>()
+                        ));
+                    }
+                    Err(error) => self.app.hint = Some(error),
+                }
+                Vec::new()
+            }
+            Msg::PeekDone(session, selection, events) => self.app.peek(session, selection, events),
+            Msg::BoardDone(result) => match result {
+                Ok((rows, busy)) => self.app.board_data(rows, busy),
+                Err(error) => {
+                    self.app.hint = Some(format!("看板不可用 · {error}"));
+                    Vec::new()
+                }
+            },
+            Msg::DiffDone(result) => {
+                match result {
+                    Ok(text) => {
+                        let lines = text
+                            .lines()
+                            .map(|line| Line::styled(line.to_owned(), theme::diff_color(line)))
+                            .collect();
+                        self.app.show_diff(lines);
+                    }
+                    Err(error) => self.app.hint = Some(error),
+                }
+                Vec::new()
+            }
+            Msg::CompleteDone(tab_id, word, names) => {
+                if let Some(tab) = self.app.find_mut(tab_id) {
+                    tab.apply_completion(&word, &names);
                 }
                 Vec::new()
             }
@@ -378,6 +683,7 @@ impl Driver {
             }
         };
         self.effects(effects);
+        self.prune_tab_subs();
     }
 
     // ---- drawing ----------------------------------------------------------
@@ -429,47 +735,173 @@ impl Driver {
         }
     }
 
+    fn rpc_slot(&self) -> (RpcTarget, Option<Arc<RpcClient>>) {
+        (self.target.clone(), self.client.clone())
+    }
+
+    fn ensure_subscribed(&mut self, tab: u64, session: &str, after: i64) {
+        if self.tab_subs.get(&tab).is_some_and(|(s, _)| s == session) {
+            return;
+        }
+        if let Some((_, prev)) = self.tab_subs.remove(&tab) {
+            prev.abort();
+        }
+        let (target, client) = self.rpc_slot();
+        let tx = self.tx.clone();
+        let session_owned = session.to_owned();
+        let handle = tokio::spawn(subscribe_session_task(
+            tab,
+            session_owned.clone(),
+            after,
+            target,
+            client,
+            tx,
+        ));
+        self.tab_subs
+            .insert(tab, (session_owned, handle.abort_handle()));
+    }
+
+    fn prune_tab_subs(&mut self) {
+        let dead: Vec<u64> = self
+            .tab_subs
+            .keys()
+            .copied()
+            .filter(|id| !self.app.has_tab(*id))
+            .collect();
+        for id in dead {
+            if let Some((_, handle)) = self.tab_subs.remove(&id) {
+                handle.abort();
+            }
+        }
+    }
+
     fn effect(&mut self, tab: u64, effect: Effect) {
         let cfg = self.app.cfg.clone();
         let tx = self.tx.clone();
+        let (target, client) = self.rpc_slot();
         match effect {
             Effect::Connect => {
-                std::thread::spawn(move || {
-                    let ready = crate::daemon::for_work(&cfg.state_dir, true, daemon_config(&cfg))
-                        .map(|_| ())
-                        .map_err(|error| error.to_string());
+                tokio::spawn(async move {
+                    let ready = match client {
+                        Some(c) if c.inner().is_connected() => Ok(()),
+                        _ => target
+                            .connect_required(true, "praxis-tui")
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| e.to_string()),
+                    };
                     let _ = tx.send(Msg::Ready(ready));
                 });
             }
             Effect::Turn { op, session, model } => {
-                let mut request = base_request(&cfg, "turn");
-                request["turn"] = json!(op);
-                request["session_id"] = json!(session);
-                request["model"] = json!(model.or(cfg.model.clone()));
-                request["effort"] = json!(cfg.effort);
-                self.work(tab, request, session);
+                let generation = self.follow(tab);
+                if let Some(sid) = &session {
+                    let after = self.app.find(tab).map(|t| t.last_seq).unwrap_or_default();
+                    self.ensure_subscribed(tab, sid, after);
+                }
+                tokio::spawn(async move {
+                    let res = async {
+                        let client = rpc_connect(&target, client).await?;
+                        client
+                            .request::<_, TurnStartResult>(
+                                "turn/start",
+                                TurnStartParams {
+                                    workspace: cfg.workspace.to_string_lossy().into_owned(),
+                                    turn: op,
+                                    session_id: session,
+                                    model: model.or_else(|| cfg.model.clone()),
+                                    effort: cfg.effort.clone(),
+                                    base_url: cfg.base_url.clone(),
+                                    config: cfg_path(&cfg),
+                                    origin: None,
+                                    client_msg_id: None,
+                                },
+                            )
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())
+                    }
+                    .await;
+                    match res {
+                        Ok(started) => {
+                            let _ = tx.send(Msg::TurnAccepted(tab, generation, started));
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Msg::Ended(tab, generation, Some(err)));
+                        }
+                    }
+                });
             }
             Effect::Undo(session) => {
-                let mut request = base_request(&cfg, "undo");
-                request["session_id"] = json!(session);
-                self.work(tab, request, None);
+                let generation = self.follow(tab);
+                let after = self.app.find(tab).map(|t| t.last_seq).unwrap_or_default();
+                self.ensure_subscribed(tab, &session, after);
+                tokio::spawn(async move {
+                    let res = async {
+                        let client = rpc_connect(&target, client).await?;
+                        let res: SessionRevertResult = client
+                            .request(
+                                "session/revert",
+                                SessionIdParams {
+                                    session_id: session,
+                                    workspace: Some(cfg.workspace.to_string_lossy().into_owned()),
+                                    config: cfg_path(&cfg),
+                                    origin: None,
+                                },
+                            )
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())?;
+                        Ok::<_, String>(res.text)
+                    }
+                    .await;
+                    let _ = tx.send(Msg::UndoDone(tab, generation, res));
+                });
             }
-            Effect::Send(request, reply) => {
-                std::thread::spawn(move || {
-                    let result = daemon_request(&cfg.state_dir, &request, reply.expect())
-                        .map_err(|error| error.to_string());
-                    let _ = tx.send(Msg::Reply(tab, reply, result));
+            Effect::Send(action, reply) => {
+                let _ = self.inbox_tx.send((tab, target, client, action, reply));
+            }
+            Effect::Complete(word) => {
+                tokio::spawn(async move {
+                    if let Ok(client) = rpc_connect(&target, client).await
+                        && let Ok(res) = client
+                            .request::<_, WorkspaceCompleteResult>(
+                                "workspace/complete",
+                                WorkspaceCompleteParams {
+                                    workspace: cfg.workspace.to_string_lossy().into_owned(),
+                                    prefix: word.clone(),
+                                    origin: None,
+                                },
+                            )
+                            .await
+                    {
+                        let _ = tx.send(Msg::CompleteDone(tab, word, res.entries));
+                    }
                 });
             }
             Effect::Control { op, session } => {
-                std::thread::spawn(move || {
-                    let result = control(&cfg, session, op).map_err(|error| error.to_string());
+                tokio::spawn(async move {
+                    let result = apply_control(&target, client, &cfg, session, op).await;
                     let _ = tx.send(Msg::Control(tab, result));
                 });
             }
             Effect::Cancel { session, turn } => {
-                std::thread::spawn(move || {
-                    if let Err(error) = client::cancel_turn(&cfg.state_dir, &session, Some(&turn)) {
+                tokio::spawn(async move {
+                    let res = async {
+                        let client = rpc_connect(&target, client).await?;
+                        client
+                            .request::<_, TurnCancelResult>(
+                                "turn/cancel",
+                                TurnCancelParams {
+                                    session_id: session,
+                                    turn_id: Some(turn),
+                                    origin: None,
+                                },
+                            )
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())?;
+                        Ok::<_, String>(())
+                    }
+                    .await;
+                    if let Err(error) = res {
                         let _ = tx.send(Msg::Hint(format!("取消失败: {error}")));
                     }
                 });
@@ -479,11 +911,36 @@ impl Driver {
                 decision,
                 accepted,
             } => {
-                std::thread::spawn(move || {
-                    match client::decide(&cfg.state_dir, &session, &decision, accepted) {
+                tokio::spawn(async move {
+                    let res = async {
+                        let client = rpc_connect(&target, client).await?;
+                        match client
+                            .request::<_, DecisionAnswerResult>(
+                                "decision/answer",
+                                DecisionAnswerParams {
+                                    session_id: session,
+                                    decision_id: decision.clone(),
+                                    accepted,
+                                    origin: None,
+                                },
+                            )
+                            .await
+                        {
+                            Ok(r) => Ok(r.resolved),
+                            Err(RpcClientError::Call(obj))
+                                if obj.data().is_some_and(|d| {
+                                    let raw = d.get();
+                                    raw.contains("already_resolved") || raw.contains("not_found")
+                                }) =>
+                            {
+                                Ok(false)
+                            }
+                            Err(err) => Err(rpc_error(err).to_string()),
+                        }
+                    }
+                    .await;
+                    match res {
                         Ok(true) => {}
-                        // Nothing will end the question, such as after the
-                        // daemon stopped while it waited.
                         Ok(false) => {
                             let _ = tx.send(Msg::Moot(decision));
                         }
@@ -494,56 +951,46 @@ impl Driver {
                 });
             }
             Effect::Attach { session, after } => {
-                let generation = self.follow(tab);
-                std::thread::spawn(move || {
-                    let result = attach(&cfg, &session, after, generation, tab, &tx);
-                    let _ = tx.send(Msg::Ended(
-                        tab,
-                        generation,
-                        result.err().map(|e| e.to_string()),
-                    ));
+                self.ensure_subscribed(tab, &session, after);
+            }
+            Effect::Query(query) => {
+                let session = self.app.session.clone();
+                tokio::spawn(async move {
+                    let result = run_query(&target, client, &cfg, session, query).await;
+                    let _ = tx.send(Msg::QueryDone(result));
                 });
             }
-            Effect::Query(query) => match self.query(query) {
-                Ok(text) => self.app.notice(text),
-                Err(error) => self.app.hint = Some(error.to_string()),
-            },
             Effect::Sessions => {
-                // A session that waits for a decision is offered first.
-                let waiting = self.app.waiting().map(|(id, _)| id.to_owned());
-                let open = matches!(
-                    self.app.popups.last(),
-                    Some(Popup::Picker(picker)) if picker.kind == PickerKind::Sessions
-                );
-                match sessions(
-                    &cfg,
-                    self.app.session.as_deref(),
-                    waiting.as_deref(),
-                    &self.app.waiting_sessions(),
-                ) {
-                    Ok((rows, selected)) => {
-                        if open {
-                            self.app.sessions_changed(rows);
-                        } else if rows.is_empty() {
-                            let _ = selected;
-                            self.app.hint = Some("此工作区没有会话".into());
-                        } else {
-                            self.app
-                                .show_picker(PickerKind::Sessions, "会话", rows, selected);
-                        }
-                    }
-                    Err(error) => self.app.hint = Some(format!("会话不可用 · {error}")),
+                let current = self.app.session.clone();
+                let prefer = self.app.waiting().map(|(id, _)| id.to_owned());
+                let waiting = self.app.waiting_sessions();
+                tokio::spawn(async move {
+                    let result =
+                        fetch_sessions(&target, client, &cfg, current, prefer, &waiting).await;
+                    let _ = tx.send(Msg::SessionsDone(result));
+                });
+            }
+            Effect::Models => {
+                let current_model = self.app.model.clone();
+                tokio::spawn(async move {
+                    let result = fetch_models(&target, client, &cfg, current_model).await;
+                    let _ = tx.send(Msg::ModelsDone(result));
+                });
+            }
+            Effect::Providers => {
+                tokio::spawn(async move {
+                    let result = fetch_providers(&target, client, &cfg).await;
+                    let _ = tx.send(Msg::ProvidersDone(result));
+                });
+            }
+            Effect::Login(command) => {
+                if cfg.remote.is_some() {
+                    self.app.hint =
+                        Some("远程模式下不支持登录，请在远程主机上运行 praxis auth login".into());
+                } else {
+                    self.login = Some(command);
                 }
             }
-            Effect::Models => match self.models() {
-                Ok(()) => {}
-                Err(error) => self.app.hint = Some(error.to_string()),
-            },
-            Effect::Providers => match self.providers() {
-                Ok(()) => {}
-                Err(error) => self.app.hint = Some(format!("登录方式不可用 · {error}")),
-            },
-            Effect::Login(command) => self.login = Some(command),
             Effect::Copy(text) => {
                 let _ = self.term.writer().flush();
                 if let Err(error) = super::copy_text(&text) {
@@ -551,62 +998,65 @@ impl Driver {
                 }
             }
             Effect::Fork(id) => {
-                let forked = self
-                    .load_config()
-                    .and_then(|config| Session::read_only(&config, &id)?.fork());
-                match forked {
-                    Ok(fork) => {
-                        self.open(Some(fork.clone()));
-                        self.app.notice(format!(
-                            "已分叉 · {}",
-                            fork.chars().take(8).collect::<String>()
-                        ));
+                tokio::spawn(async move {
+                    let res = async {
+                        let client = rpc_connect(&target, client).await?;
+                        let forked: SessionForkResult = client
+                            .request(
+                                "session/fork",
+                                SessionIdParams {
+                                    session_id: id,
+                                    workspace: Some(cfg.workspace.to_string_lossy().into_owned()),
+                                    config: cfg_path(&cfg),
+                                    origin: None,
+                                },
+                            )
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())?;
+                        Ok::<_, String>(forked.session_id)
                     }
-                    Err(error) => self.app.hint = Some(error.to_string()),
-                }
+                    .await;
+                    let _ = tx.send(Msg::ForkDone(res));
+                });
             }
             Effect::Open(session) => self.open(session),
             Effect::Peek(session) => {
-                let (selection, events, _) = self.read(&session);
-                let effects = self.app.peek(session, selection, events);
-                self.effects(effects);
+                tokio::spawn(async move {
+                    if let Ok((selection, events)) =
+                        fetch_peek(&target, client, &cfg, &session).await
+                    {
+                        let _ = tx.send(Msg::PeekDone(session, selection, events));
+                    }
+                });
             }
             Effect::Refresh => {
-                let busy = client::status(&cfg.state_dir)
-                    .ok()
-                    .flatten()
-                    .map(|status| {
-                        status
-                            .sessions
-                            .into_iter()
-                            .filter(|session| session.busy)
-                            .map(|session| (session.session_id, session.turn_id))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                match history::board(&cfg.workspace, &cfg.state_dir) {
-                    Ok(rows) => {
-                        let effects = self.app.board_data(rows, busy);
-                        self.effects(effects);
-                    }
-                    Err(error) => self.app.hint = Some(format!("看板不可用 · {error}")),
-                }
+                tokio::spawn(async move {
+                    let res = fetch_board(&target, client, &cfg).await;
+                    let _ = tx.send(Msg::BoardDone(res));
+                });
             }
             // The app handles these itself.
             Effect::Close | Effect::Board => {}
-            Effect::Diff => match self
-                .load_config()
-                .and_then(|config| crate::inspect::report(&config, "diff"))
-            {
-                Ok(text) => {
-                    let lines = text
-                        .lines()
-                        .map(|line| Line::styled(line.to_owned(), theme::diff_color(line)))
-                        .collect();
-                    self.app.show_diff(lines);
-                }
-                Err(error) => self.app.hint = Some(error.to_string()),
-            },
+            Effect::Diff => {
+                tokio::spawn(async move {
+                    let res = async {
+                        let client = rpc_connect(&target, client).await?;
+                        let diff: WorkspaceDiffResult = client
+                            .request(
+                                "workspace/diff",
+                                WorkspaceDiffParams {
+                                    workspace: cfg.workspace.to_string_lossy().into_owned(),
+                                    origin: None,
+                                },
+                            )
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())?;
+                        Ok::<_, String>(diff.diff)
+                    }
+                    .await;
+                    let _ = tx.send(Msg::DiffDone(res));
+                });
+            }
             Effect::Quit => self.app.quit = true,
         }
     }
@@ -614,24 +1064,10 @@ impl Driver {
     /// A new worker follows the tab; the frames of the one before are dropped.
     fn follow(&mut self, tab: u64) -> u64 {
         self.generation += 1;
-        if let Some(tab) = self.app.find(tab) {
+        if let Some(tab) = self.app.find_mut(tab) {
             tab.generation = self.generation;
         }
         self.generation
-    }
-
-    /// Start a worker that carries one request to the end of its turn.
-    fn work(&mut self, tab: u64, request: Value, session: Option<String>) {
-        let generation = self.follow(tab);
-        let (cfg, tx) = (self.app.cfg.clone(), self.tx.clone());
-        std::thread::spawn(move || {
-            let result = work(&cfg, request, session, generation, tab, &tx);
-            let _ = tx.send(Msg::Ended(
-                tab,
-                generation,
-                result.err().map(|e| e.to_string()),
-            ));
-        });
     }
 
     /// The session picker shows the workspace as it is now, so it is read
@@ -642,25 +1078,6 @@ impl Driver {
             Some(Popup::Picker(picker)) if picker.kind == PickerKind::Sessions
         ) {
             self.effect(self.app.id, Effect::Sessions);
-        }
-    }
-
-    /// What the history holds of a session: the model and effort it was
-    /// given, its events, and why they could not be read.
-    fn read(&self, id: &str) -> (Selection, Vec<history::Event>, Option<String>) {
-        let state = &self.app.cfg.state_dir;
-        let selection = history::stored_config(state, id)
-            .map(|stored| {
-                let model = stored
-                    .model
-                    .name
-                    .or_else(|| self.load_config().ok().and_then(|config| config.model));
-                (model, stored.model.effort)
-            })
-            .unwrap_or_default();
-        match history::read(state, id, 0) {
-            Ok(events) => (selection, events, None),
-            Err(error) => (selection, Vec::new(), Some(format!("历史不可用 · {error}"))),
         }
     }
 
@@ -675,20 +1092,21 @@ impl Driver {
             self.app.switch(index);
             return;
         }
-        let (selection, events, error) = self.read(&id);
-        let effects = self.app.open_tab(id, selection, events);
-        if let Some(error) = error {
-            self.app.error(error);
-        }
+        let effects = self.app.open_tab(id, (None, None), Vec::new());
         self.effects(effects);
     }
 
     /// The tabs of the last run in this workspace, then the session the
     /// command line names and the first message.
-    fn restore(&mut self, session: Option<String>, first_message: Option<String>) {
+    fn restore(
+        &mut self,
+        session: Option<String>,
+        first_message: Option<String>,
+        known: &HashSet<String>,
+    ) {
         let saved = load_tabs(&self.app.cfg);
         for id in saved.sessions {
-            if history::workspace(&self.app.cfg.state_dir, &id).is_ok_and(|found| found.is_some()) {
+            if known.contains(&id) {
                 self.open(Some(id));
             }
         }
@@ -717,89 +1135,21 @@ impl Driver {
         }
     }
 
-    fn load_config(&self) -> Result<Config> {
-        Config::load(options(&self.app.cfg))
-    }
-
-    fn query(&self, query: Query) -> Result<String> {
-        let config = self.load_config()?;
-        let session = self.app.session.as_deref();
-        let read = || -> Result<Session> {
-            Session::read_only(&config, session.ok_or("没有活动会话")?)
-        };
-        Ok(match query {
-            Query::Doctor => crate::diagnostics::report(&config, session).text(),
-            Query::Usage => read()?.usage_report()?,
-            Query::Context => read()?.context_report()?,
-            Query::Config => crate::inspect::report(&config, "config")?,
-            Query::Trust => crate::inspect::report(&config, "trust")?,
-            Query::Skills => crate::inspect::report(&config, "skills")?,
-            Query::Mcp => crate::inspect::report(&config, "mcp")?,
-        })
-    }
-
-    fn models(&mut self) -> Result<()> {
-        let config = self.load_config()?;
-        let providers = config.auth_providers();
-        let statuses = AuthStore::new(&config.config_path).statuses(&providers)?;
-        let logged_in = providers
-            .iter()
-            .zip(&statuses)
-            .filter(|(_, status)| matches!(status, AuthStatus::LoggedIn { .. }))
-            .map(|(provider, _)| provider.id.clone())
-            .collect::<HashSet<_>>();
-        let current = self
-            .app
-            .model
-            .as_deref()
-            .and_then(|name| config.model_spec(name).ok())
-            .map(|spec| spec.key)
-            .unwrap_or_else(|| config.model_key.clone());
-        let mut keys: Vec<&str> = config.model_keys().collect();
-        if keys.is_empty() {
-            return Err("没有配置模型".into());
-        }
-        let provider_of = |key: &str| {
-            key.split_once('/')
-                .map_or(key.to_owned(), |(p, _)| p.to_owned())
-        };
-        keys.sort_by_key(|key| !logged_in.contains(&provider_of(key)));
-        let selected = keys.iter().position(|key| *key == current).unwrap_or(0);
-        let rows = keys
-            .iter()
-            .map(|key| {
-                popup::model_row(key, logged_in.contains(&provider_of(key)), *key == current)
-            })
-            .collect();
-        self.app
-            .show_picker(PickerKind::Models, "模型", rows, selected);
-        Ok(())
-    }
-
-    fn providers(&mut self) -> Result<()> {
-        let config = self.load_config()?;
-        let providers = config.auth_providers();
-        let statuses = AuthStore::new(&config.config_path).statuses(&providers)?;
-        let rows = providers
-            .iter()
-            .zip(&statuses)
-            .map(|(provider, status)| {
-                popup::provider_row(
-                    &provider.id,
-                    &provider.label,
-                    provider.method.label(),
-                    matches!(status, AuthStatus::LoggedIn { .. }),
-                )
-            })
-            .collect();
-        self.app.show_picker(PickerKind::Auth, "登录", rows, 0);
-        Ok(())
-    }
-
     /// Login prompts for a key or opens a browser, so the terminal goes back
     /// to normal for it and the conversation is written again afterwards.
     fn run_login(&mut self, command: AuthCommand) -> Result<()> {
-        let config = self.load_config()?;
+        let config = Config::load(Options {
+            workspace: Some(self.app.cfg.workspace.clone()),
+            config: self
+                .app
+                .cfg
+                .config_explicit
+                .then(|| self.app.cfg.config_path.clone()),
+            state_dir: Some(self.app.cfg.state_dir.clone()),
+            model: self.app.cfg.model.clone(),
+            effort: None,
+            base_url: self.app.cfg.base_url.clone(),
+        })?;
         let store = AuthStore::new(&config.config_path);
         let providers = config.auth_providers();
         let provider = match &command {
@@ -856,272 +1206,694 @@ impl Driver {
     }
 }
 
-fn options(cfg: &WorkerConfig) -> Options {
-    Options {
-        workspace: Some(cfg.workspace.clone()),
-        config: cfg.config_explicit.then(|| cfg.config_path.clone()),
-        state_dir: Some(cfg.state_dir.clone()),
-        model: cfg.model.clone(),
-        effort: None,
-        base_url: cfg.base_url.clone(),
+fn cfg_path(cfg: &WorkerConfig) -> Option<String> {
+    cfg.config_explicit
+        .then(|| cfg.config_path.to_string_lossy().into_owned())
+}
+
+async fn rpc_connect(
+    target: &RpcTarget,
+    existing: Option<Arc<RpcClient>>,
+) -> std::result::Result<Arc<RpcClient>, String> {
+    if let Some(client) = existing
+        && client.inner().is_connected()
+    {
+        return Ok(client);
+    }
+    target
+        .connect_required(true, "praxis-tui")
+        .await
+        .map(Arc::new)
+        .map_err(|e| e.to_string())
+}
+
+async fn subscribe_session_task(
+    tab: u64,
+    session: String,
+    after: i64,
+    target: RpcTarget,
+    existing: Option<Arc<RpcClient>>,
+    tx: UnboundedSender<Msg>,
+) {
+    let Ok(client) = rpc_connect(&target, existing).await else {
+        let _ = tx.send(Msg::SubClosed(tab, session));
+        return;
+    };
+    let Ok(mut sub) = client.subscribe_session(&session, after).await else {
+        let _ = tx.send(Msg::SubClosed(tab, session));
+        return;
+    };
+    let mut caught_up = false;
+    let mut backfill = Vec::new();
+    while let Some(Ok(notif)) = sub.next().await {
+        match notif {
+            SessionNotification::Event {
+                seq,
+                cursor,
+                turn_id,
+                kind,
+                payload,
+            } => {
+                let event = history::Event {
+                    seq,
+                    cursor,
+                    turn: turn_id,
+                    kind,
+                    payload,
+                };
+                if caught_up {
+                    if tx.send(Msg::SubEvent(tab, session.clone(), event)).is_err() {
+                        return;
+                    }
+                } else {
+                    backfill.push(event);
+                }
+            }
+            SessionNotification::Delta { turn_id, delta } if caught_up => {
+                if tx
+                    .send(Msg::SubDelta(tab, session.clone(), turn_id, delta))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            SessionNotification::Delta { .. } => {}
+            SessionNotification::State {
+                caught_up: true,
+                busy,
+                turn_id,
+                model,
+                effort,
+            } => {
+                caught_up = true;
+                let drained = std::mem::take(&mut backfill);
+                if tx
+                    .send(Msg::SubState {
+                        tab,
+                        session: session.clone(),
+                        events: drained,
+                        busy,
+                        turn_id,
+                        model,
+                        effort,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            SessionNotification::State { .. } => {}
+        }
+    }
+    let _ = tx.send(Msg::SubClosed(tab, session));
+}
+
+async fn send_inbox(
+    target: &RpcTarget,
+    existing: Option<Arc<RpcClient>>,
+    cfg: &WorkerConfig,
+    action: InboxAction,
+) -> std::result::Result<Value, String> {
+    let client = rpc_connect(target, existing).await?;
+    match action {
+        InboxAction::Queue {
+            session,
+            text,
+            replaces,
+        } => {
+            let res: InboxQueueResult = client
+                .request(
+                    "inbox/queue",
+                    InboxQueueParams {
+                        session_id: session,
+                        text,
+                        replaces,
+                        workspace: Some(cfg.workspace.to_string_lossy().into_owned()),
+                        model: cfg.model.clone(),
+                        base_url: cfg.base_url.clone(),
+                        config: cfg_path(cfg),
+                        origin: None,
+                        client_msg_id: None,
+                    },
+                )
+                .await
+                .map_err(|e| rpc_error(e).to_string())?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+        InboxAction::Steer {
+            session,
+            text,
+            turn,
+            replaces,
+        } => {
+            let res: InboxSteerResult = client
+                .request(
+                    "inbox/steer",
+                    InboxSteerParams {
+                        session_id: session,
+                        text,
+                        turn_id: Some(turn),
+                        replaces,
+                        origin: None,
+                        client_msg_id: None,
+                    },
+                )
+                .await
+                .map_err(|e| rpc_error(e).to_string())?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+        InboxAction::Redirect {
+            session,
+            text,
+            turn,
+        } => {
+            let res: InboxRedirectResult = client
+                .request(
+                    "inbox/redirect",
+                    InboxRedirectParams {
+                        session_id: session,
+                        text,
+                        turn_id: Some(turn),
+                        origin: None,
+                        client_msg_id: None,
+                    },
+                )
+                .await
+                .map_err(|e| rpc_error(e).to_string())?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+        InboxAction::Dismiss { session, seq } => {
+            let res: InboxDismissResult = client
+                .request(
+                    "inbox/dismiss",
+                    InboxDismissParams {
+                        session_id: session,
+                        seq,
+                        workspace: Some(cfg.workspace.to_string_lossy().into_owned()),
+                        origin: None,
+                    },
+                )
+                .await
+                .map_err(|e| rpc_error(e).to_string())?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
     }
 }
 
-fn base_request(cfg: &WorkerConfig, op: &str) -> Value {
-    let mut request = json!({
-        "op": op,
-        "workspace": cfg.workspace.display().to_string(),
-        "base_url": cfg.base_url,
-    });
-    if cfg.config_explicit {
-        request["config"] = json!(cfg.config_path.display().to_string());
-    }
-    request
-}
-
-/// Run one control operation, creating the session first when there is none.
-/// Returns the operation, the report and the id of a session that was created.
-fn control(
+async fn apply_control(
+    target: &RpcTarget,
+    existing: Option<Arc<RpcClient>>,
     cfg: &WorkerConfig,
     session: Option<String>,
     op: ControlOp,
-) -> Result<(ControlOp, String, Option<String>)> {
-    let config = Config::load(options(cfg))?;
+) -> std::result::Result<(ControlOp, String, Option<String>), String> {
+    let client = rpc_connect(target, existing).await?;
+    let ws = cfg.workspace.to_string_lossy().into_owned();
     let (id, created) = match session {
         Some(id) => (id, None),
         None => {
-            let id = Session::create(&config)?.id().to_owned();
-            (id.clone(), Some(id))
+            let res: SessionCreateResult = client
+                .request(
+                    "session/create",
+                    SessionCreateParams {
+                        workspace: ws.clone(),
+                        model: cfg.model.clone(),
+                        effort: cfg.effort.clone(),
+                        base_url: cfg.base_url.clone(),
+                        config: cfg_path(cfg),
+                        origin: None,
+                    },
+                )
+                .await
+                .map_err(|e| rpc_error(e).to_string())?;
+            (res.session_id.clone(), Some(res.session_id))
         }
     };
-    let report = client::control(&config, &id, &op)?;
-    Ok((op, report, created))
+    let res: ControlApplyResult = client
+        .request(
+            "control/apply",
+            ControlApplyParams {
+                session_id: id,
+                control: op.clone(),
+                workspace: Some(ws),
+                base_url: cfg.base_url.clone(),
+                config: cfg_path(cfg),
+                origin: None,
+            },
+        )
+        .await
+        .map_err(|e| rpc_error(e).to_string())?;
+    Ok((op, res.report, created))
 }
 
-/// The sessions of this workspace, newest first, and the one to select:
-/// `prefer` when it is among them, else the shown session.
-fn sessions(
+async fn run_query(
+    target: &RpcTarget,
+    existing: Option<Arc<RpcClient>>,
     cfg: &WorkerConfig,
-    current: Option<&str>,
-    prefer: Option<&str>,
-    waiting: &[String],
-) -> Result<(Vec<popup::PickerRow>, usize)> {
-    let busy: HashSet<String> = client::status(&cfg.state_dir)
-        .ok()
-        .flatten()
-        .map(|status| {
-            status
-                .sessions
-                .into_iter()
-                .filter(|session| session.busy)
-                .map(|session| session.session_id)
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut summaries = history::summaries(Some(&cfg.workspace), &cfg.state_dir, false)?;
-    summaries.reverse();
-    let mut rows = Vec::new();
-    for summary in &summaries {
-        let brief = history::brief(&cfg.state_dir, &summary.id)?;
-        rows.push(popup::session_row(&SessionInfo {
-            id: summary.id.clone(),
-            title: if brief.title.is_empty() {
-                "（空会话）".into()
+    session: Option<String>,
+    query: Query,
+) -> std::result::Result<String, String> {
+    let client = rpc_connect(target, existing).await?;
+    let ws = cfg.workspace.to_string_lossy().into_owned();
+    let cfg_file = cfg_path(cfg);
+    match query {
+        Query::Doctor => {
+            let session_line = format!("ok   session: {}", session.as_deref().unwrap_or("none"));
+            let val: Value = client
+                .request(
+                    "doctor/run",
+                    DoctorRunParams {
+                        workspace: Some(ws),
+                        config: cfg_file,
+                        session_id: session,
+                        origin: None,
+                    },
+                )
+                .await
+                .map_err(|e| rpc_error(e).to_string())?;
+            let report = rpc_format::doctor_report(&val);
+            if report.contains('\n') {
+                Ok(report.replacen('\n', &format!("\n{session_line}\n"), 1))
             } else {
-                brief.title
-            },
-            workspace: Path::new(&summary.workspace)
-                .file_name()
-                .map_or(summary.workspace.clone(), |name| {
-                    name.to_string_lossy().into_owned()
-                }),
-            busy: busy.contains(&summary.id),
-            waiting: waiting.contains(&summary.id),
-            failed: brief.failed,
-            pending: summary.pending,
-            children: brief.children,
-        }));
+                Ok(format!("{report}\n{session_line}"))
+            }
+        }
+        Query::Usage => {
+            let id = session.ok_or("没有活动会话")?;
+            let val: Value = client
+                .request(
+                    "session/usage",
+                    SessionIdParams {
+                        session_id: id,
+                        workspace: Some(ws),
+                        config: cfg_file,
+                        origin: None,
+                    },
+                )
+                .await
+                .map_err(|e| rpc_error(e).to_string())?;
+            Ok(rpc_format::usage_report(&val))
+        }
+        Query::Context => {
+            let id = session.ok_or("没有活动会话")?;
+            let val: Value = client
+                .request(
+                    "session/context",
+                    SessionIdParams {
+                        session_id: id,
+                        workspace: Some(ws),
+                        config: cfg_file,
+                        origin: None,
+                    },
+                )
+                .await
+                .map_err(|e| rpc_error(e).to_string())?;
+            Ok(rpc_format::context_report(&val))
+        }
+        Query::Config => {
+            let val: Value = client
+                .request(
+                    "config/show",
+                    ConfigShowParams {
+                        workspace: Some(ws),
+                        config: cfg_file,
+                        sources: Some(false),
+                        state_dir_cli: None,
+                        env: None,
+                        origin: None,
+                    },
+                )
+                .await
+                .map_err(|e| rpc_error(e).to_string())?;
+            Ok(rpc_format::config_summary(&val))
+        }
+        Query::Trust => {
+            let res: WorkspaceTrustResult = client
+                .request(
+                    "workspace/trust",
+                    WorkspaceTrustParams {
+                        workspace: ws,
+                        set: None,
+                        origin: None,
+                    },
+                )
+                .await
+                .map_err(|e| rpc_error(e).to_string())?;
+            Ok(rpc_format::trust_word(res.trust).to_owned())
+        }
+        Query::Skills => {
+            let val: Value = client
+                .request(
+                    "skills/list",
+                    WorkspaceConfigParams {
+                        workspace: Some(ws),
+                        config: cfg_file,
+                        origin: None,
+                    },
+                )
+                .await
+                .map_err(|e| rpc_error(e).to_string())?;
+            Ok(rpc_format::skills_report(&val))
+        }
+        Query::Mcp => {
+            let val: Value = client
+                .request(
+                    "mcp/list",
+                    WorkspaceConfigParams {
+                        workspace: Some(ws),
+                        config: cfg_file,
+                        origin: None,
+                    },
+                )
+                .await
+                .map_err(|e| rpc_error(e).to_string())?;
+            Ok(rpc_format::mcp_report(&val))
+        }
     }
-    let selected = |id: &str| summaries.iter().position(|summary| summary.id == id);
+}
+
+async fn fetch_sessions(
+    target: &RpcTarget,
+    existing: Option<Arc<RpcClient>>,
+    cfg: &WorkerConfig,
+    current: Option<String>,
+    prefer: Option<String>,
+    waiting: &[String],
+) -> std::result::Result<(Vec<popup::PickerRow>, usize), String> {
+    let client = rpc_connect(target, existing).await?;
+    let mut listed: SessionsListResult = client
+        .sessions_list(SessionsListParams {
+            workspace: Some(cfg.workspace.to_string_lossy().into_owned()),
+            all: Some(false),
+            config: None,
+            origin: None,
+        })
+        .await
+        .map_err(|e| rpc_error(e).to_string())?;
+    listed.sessions.reverse();
+    let rows: Vec<popup::PickerRow> = listed
+        .sessions
+        .iter()
+        .map(|s| {
+            let ws_name = PathBuf::from(&s.workspace)
+                .file_name()
+                .map_or(s.workspace.clone(), |name| {
+                    name.to_string_lossy().into_owned()
+                });
+            popup::session_row(&SessionInfo {
+                id: s.session_id.clone(),
+                title: if s.title.is_empty() {
+                    "（空会话）".into()
+                } else {
+                    s.title.clone()
+                },
+                workspace: ws_name,
+                busy: s.state == SessionRunState::Running,
+                waiting: s.waiting || waiting.contains(&s.session_id),
+                failed: s.failed,
+                pending: s.pending,
+                children: s.children,
+            })
+        })
+        .collect();
+    let find_idx = |id: &str| listed.sessions.iter().position(|s| s.session_id == id);
     let selected = prefer
-        .and_then(selected)
-        .or_else(|| current.and_then(selected))
+        .as_deref()
+        .and_then(find_idx)
+        .or_else(|| current.as_deref().and_then(find_idx))
         .unwrap_or(0);
     Ok((rows, selected))
 }
 
-/// Send one operation that the daemon answers at once, and wait for `expect`.
-fn daemon_request(state: &Path, request: &Value, expect: &str) -> Result<Value> {
-    let mut connection = client::connect(state)?.ok_or("daemon is not running")?;
-    connection.send(request)?;
-    while let Some(frame) = connection.next_frame()? {
-        match frame["type"].as_str() {
-            Some("error") => return Err(client::refusal(&frame)),
-            Some(kind) if kind == expect => return Ok(frame),
-            _ => {}
-        }
-    }
-    Err("the daemon closed the connection".into())
-}
-
-fn daemon_config(cfg: &WorkerConfig) -> Option<&Path> {
-    cfg.config_explicit.then_some(cfg.config_path.as_path())
-}
-
-/// Follow one request to the end of its turn, and the turns the daemon goes
-/// on with after it.
-fn work(
+async fn fetch_models(
+    target: &RpcTarget,
+    existing: Option<Arc<RpcClient>>,
     cfg: &WorkerConfig,
-    request: Value,
-    session: Option<String>,
-    generation: u64,
-    tab: u64,
-    tx: &UnboundedSender<Msg>,
-) -> Result<()> {
-    let mut connection =
-        crate::daemon::for_work(&cfg.state_dir, true, daemon_config(cfg))?.ok_or("no daemon")?;
-    let undoing = request["op"] == "undo";
-    let mut session = session.or_else(|| request["session_id"].as_str().map(str::to_owned));
-    connection.send(&request)?;
-    let mut cursor = 0;
-    while let Some(frame) = connection.next_frame()? {
-        cursor = cursor.max(frame["seq"].as_i64().unwrap_or_default());
-        match frame["type"].as_str() {
-            Some("idle") => {
-                return match session {
-                    Some(session) if !undoing => attach(cfg, &session, cursor, generation, tab, tx),
-                    _ => Ok(()),
-                };
-            }
-            Some("result") if undoing => {
-                let _ = tx.send(Msg::Frame(tab, generation, frame));
-                return Ok(());
-            }
-            _ => {
-                if let Some(id) = frame["session_id"]
-                    .as_str()
-                    .filter(|_| frame["type"] == "accepted")
-                {
-                    session = Some(id.to_owned());
-                }
-                if forward(frame, generation, tab, tx)? {
-                    return Ok(());
-                }
-            }
-        }
+    current_model: Option<String>,
+) -> std::result::Result<(Vec<popup::PickerRow>, usize), String> {
+    let client = rpc_connect(target, existing).await?;
+    let ws = cfg.workspace.to_string_lossy().into_owned();
+    let cfg_file = cfg_path(cfg);
+    let models_val: Value = client
+        .request(
+            "models/list",
+            ModelsListParams {
+                refresh: Some(false),
+                workspace: Some(ws),
+                config: cfg_file.clone(),
+                origin: None,
+            },
+        )
+        .await
+        .map_err(|e| rpc_error(e).to_string())?;
+    let auth: AuthStatusResult = client
+        .request(
+            "auth/status",
+            AuthStatusParams {
+                config: cfg_file,
+                origin: None,
+            },
+        )
+        .await
+        .map_err(|e| rpc_error(e).to_string())?;
+    let logged_in: HashSet<String> = auth
+        .providers
+        .into_iter()
+        .filter(|p| p.logged_in)
+        .map(|p| p.id)
+        .collect();
+    let mut keys: Vec<String> = models_val["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["key"].as_str().map(str::to_owned))
+        .collect();
+    if keys.is_empty() {
+        return Err("没有配置模型".into());
     }
-    Err("the daemon closed the connection before the turn ended".into())
+    let current = current_model
+        .or_else(|| models_val["current"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let provider_of = |key: &str| -> String {
+        key.split_once('/')
+            .map_or_else(|| key.to_owned(), |(p, _)| p.to_owned())
+    };
+    keys.sort_by_key(|key| !logged_in.contains(&provider_of(key)));
+    let selected = keys.iter().position(|key| *key == current).unwrap_or(0);
+    let rows = keys
+        .iter()
+        .map(|key| popup::model_row(key, logged_in.contains(&provider_of(key)), *key == current))
+        .collect();
+    Ok((rows, selected))
 }
 
-/// Follow a session that already has a turn running, or none.
-fn attach(
+async fn fetch_providers(
+    target: &RpcTarget,
+    existing: Option<Arc<RpcClient>>,
+    cfg: &WorkerConfig,
+) -> std::result::Result<Vec<popup::PickerRow>, String> {
+    let client = rpc_connect(target, existing).await?;
+    let auth: AuthStatusResult = client
+        .request(
+            "auth/status",
+            AuthStatusParams {
+                config: cfg_path(cfg),
+                origin: None,
+            },
+        )
+        .await
+        .map_err(|e| rpc_error(e).to_string())?;
+    Ok(auth
+        .providers
+        .into_iter()
+        .map(|p| popup::provider_row(&p.id, &p.label, "", p.logged_in))
+        .collect())
+}
+
+async fn fetch_peek(
+    target: &RpcTarget,
+    existing: Option<Arc<RpcClient>>,
     cfg: &WorkerConfig,
     session: &str,
-    after: i64,
-    generation: u64,
-    tab: u64,
-    tx: &UnboundedSender<Msg>,
-) -> Result<()> {
-    let Some(mut connection) = client::connect(&cfg.state_dir)? else {
-        return Ok(());
-    };
-    connection.send(&json!({"op": "attach", "session_id": session, "after": after}))?;
-    let mut busy = false;
-    while let Some(frame) = connection.next_frame()? {
-        match frame["type"].as_str() {
-            Some("subscribed") => busy = frame["busy"] == true,
-            Some("caught_up") if !busy => return Ok(()),
-            Some("idle") => return Ok(()),
-            _ => {}
-        }
-        if forward(frame, generation, tab, tx)? {
-            return Ok(());
-        }
-    }
-    if busy {
-        Err("the daemon closed the attachment before the turn ended".into())
-    } else {
-        Ok(())
-    }
+) -> std::result::Result<(Selection, Vec<history::Event>), String> {
+    let client = rpc_connect(target, existing).await?;
+    let shown: Value = client
+        .request(
+            "session/show",
+            SessionIdParams {
+                session_id: session.to_owned(),
+                workspace: Some(cfg.workspace.to_string_lossy().into_owned()),
+                config: cfg_path(cfg),
+                origin: None,
+            },
+        )
+        .await
+        .map_err(|e| rpc_error(e).to_string())?;
+    let hist: SessionHistoryResult = client
+        .request(
+            "session/history",
+            SessionHistoryParams {
+                session_id: session.to_owned(),
+                after: 0,
+                limit: None,
+                origin: None,
+            },
+        )
+        .await
+        .map_err(|e| rpc_error(e).to_string())?;
+    let model = shown["model"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| cfg.model.clone());
+    let effort = shown["effort"].as_str().map(str::to_owned);
+    let events = hist
+        .events
+        .into_iter()
+        .map(|e| history::Event {
+            seq: e.seq,
+            cursor: e.cursor,
+            turn: e.turn_id,
+            kind: e.kind,
+            payload: e.payload,
+        })
+        .collect();
+    Ok(((model, effort), events))
 }
 
-/// Pass a frame on. Returns whether the request is over. A question to the
-/// user arrives as the `decision_opened` event it is; the state shows it and
-/// the answer goes back with `decide` when the user gives it.
-fn forward(frame: Value, generation: u64, tab: u64, tx: &UnboundedSender<Msg>) -> Result<bool> {
-    match frame["type"].as_str() {
-        Some("error") => Err(client::refusal(&frame)),
-        Some("idle") => Ok(true),
-        _ => {
-            let _ = tx.send(Msg::Frame(tab, generation, frame));
-            Ok(false)
-        }
-    }
+async fn fetch_board(
+    target: &RpcTarget,
+    existing: Option<Arc<RpcClient>>,
+    cfg: &WorkerConfig,
+) -> std::result::Result<(Vec<history::BoardSession>, Vec<(String, Option<String>)>), String> {
+    let client = rpc_connect(target, existing).await?;
+    let listed: SessionsListResult = client
+        .sessions_list(SessionsListParams {
+            workspace: Some(cfg.workspace.to_string_lossy().into_owned()),
+            all: Some(true),
+            config: None,
+            origin: None,
+        })
+        .await
+        .map_err(|e| rpc_error(e).to_string())?;
+    let mut busy = Vec::new();
+    let mut rows: Vec<history::BoardSession> = listed
+        .sessions
+        .into_iter()
+        .map(|s| {
+            if s.state == SessionRunState::Running {
+                busy.push((s.session_id.clone(), s.turn_id.clone()));
+            }
+            history::BoardSession {
+                id: s.session_id,
+                parent: s.parent,
+                title: s.title,
+                failed: s.failed,
+                pending: s.pending,
+            }
+        })
+        .collect();
+    rows.reverse();
+    Ok((rows, busy))
 }
 
 /// Follow the lifecycle of every session of the workspace for as long as the
 /// terminal runs. A connection that ends is replaced from the last cursor.
-fn watch(tx: UnboundedSender<Msg>, cfg: WorkerConfig) {
-    let mut cursor = 0;
+async fn watch_loop(tx: UnboundedSender<Msg>, target: RpcTarget, workspace: String) {
+    let mut cursor = 0i64;
     loop {
-        let _ = watched(&cfg, cursor, &tx, &mut cursor);
-        thread::sleep(RETRY);
+        if let Err(err) = watched_once(&target, &workspace, &tx, &mut cursor).await {
+            let _ = err;
+        }
+        tokio::time::sleep(RETRY).await;
     }
 }
 
-/// Read one watch connection to its end. `cursor` moves with every event, so
-/// the next connection resumes after the last one. Only the first connection
-/// reads history; what a later one catches up on happened while the terminal
-/// ran and is treated like anything else that happens now.
-fn watched(
-    cfg: &WorkerConfig,
-    after: i64,
+async fn watched_once(
+    target: &RpcTarget,
+    workspace: &str,
     tx: &UnboundedSender<Msg>,
     cursor: &mut i64,
-) -> Result<()> {
-    let mut connection = client::connect(&cfg.state_dir)?.ok_or("the daemon is not running")?;
-    connection.send(&json!({
-        "op": "watch",
-        "workspace": cfg.workspace.display().to_string(),
-        "after": after,
-    }))?;
-    let mut backlog = after == 0;
-    while let Some(frame) = connection.next_frame()? {
-        match frame["type"].as_str() {
-            Some("watching") => {}
-            Some("caught_up") => {
+) -> std::result::Result<(), String> {
+    let client = Arc::new(
+        target
+            .connect(!target.is_remote(), "praxis-tui")
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "daemon is not running".to_owned())?,
+    );
+    let known: HashSet<String> = client
+        .sessions_list(SessionsListParams {
+            workspace: Some(workspace.to_owned()),
+            all: Some(false),
+            config: None,
+            origin: None,
+        })
+        .await
+        .map(|l| l.sessions.into_iter().map(|s| s.session_id).collect())
+        .unwrap_or_default();
+    let _ = tx.send(Msg::WatchReady(Arc::clone(&client), known));
+    let mut sub = client
+        .subscribe_watch(Some(*cursor), Some(workspace.to_owned()))
+        .await
+        .map_err(|e| rpc_error(e).to_string())?;
+    let mut backlog = *cursor == 0;
+    while let Some(item) = sub.next().await {
+        let notif = item.map_err(|e| e.to_string())?;
+        match notif {
+            WatchNotification::State { caught_up: true } => {
                 backlog = false;
-                let _ = tx.send(Msg::CaughtUp);
+                let titles: HashMap<String, String> = client
+                    .sessions_list(SessionsListParams {
+                        workspace: Some(workspace.to_owned()),
+                        all: Some(false),
+                        config: None,
+                        origin: None,
+                    })
+                    .await
+                    .map(|l| {
+                        l.sessions
+                            .into_iter()
+                            .map(|s| (s.session_id, s.title))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let _ = tx.send(Msg::CaughtUp(titles));
             }
-            Some("event") => {
-                let (Some(session), Some(event)) =
-                    (frame["session_id"].as_str(), client::event(&frame))
-                else {
+            WatchNotification::State { .. } => {}
+            WatchNotification::Event { .. } => {
+                let Some((session, event)) = watch_to_event(&notif) else {
                     continue;
                 };
-                *cursor = (*cursor).max(frame["cursor"].as_i64().unwrap_or_default());
-                // Of the history only the questions matter: which sessions
-                // still wait for an answer.
+                *cursor = (*cursor).max(event.cursor);
                 if backlog && !event.kind.starts_with("decision_") {
                     continue;
                 }
-                // The title is needed for a session the terminal does not show.
-                let title = (!backlog && event.kind == "decision_opened")
-                    .then(|| {
-                        history::brief(&cfg.state_dir, session)
-                            .map(|brief| brief.title)
-                            .ok()
-                    })
-                    .flatten();
+                let title = if !backlog && event.kind == "decision_opened" {
+                    client
+                        .sessions_list(SessionsListParams {
+                            workspace: Some(workspace.to_owned()),
+                            all: Some(false),
+                            config: None,
+                            origin: None,
+                        })
+                        .await
+                        .ok()
+                        .and_then(|l| {
+                            l.sessions
+                                .into_iter()
+                                .find(|s| s.session_id == session)
+                                .map(|s| s.title)
+                        })
+                } else {
+                    None
+                };
                 let _ = tx.send(Msg::Watched {
-                    session: session.to_owned(),
+                    session,
                     title,
                     backlog,
                     event,
                 });
             }
-            Some("error") => return Err(client::refusal(&frame)),
-            _ => {}
         }
     }
     Ok(())
@@ -1134,14 +1906,13 @@ struct SavedTabs {
     active: Option<String>,
 }
 
-fn tabs_path(cfg: &WorkerConfig) -> std::path::PathBuf {
-    let hash = format!(
-        "{:x}",
-        Sha256::digest(cfg.workspace.to_string_lossy().as_bytes())
-    );
-    cfg.state_dir
-        .join("tui-tabs")
-        .join(format!("{}.json", &hash[..16]))
+fn tabs_path(cfg: &WorkerConfig) -> PathBuf {
+    let key = match &cfg.remote {
+        Some(host) => format!("remote@{host}\0{}", cfg.workspace.to_string_lossy()),
+        None => cfg.workspace.to_string_lossy().into_owned(),
+    };
+    let hash = format!("{:x}", Sha256::digest(key.as_bytes()));
+    cfg.tabs_dir.join(format!("{}.json", &hash[..16]))
 }
 
 fn load_tabs(cfg: &WorkerConfig) -> SavedTabs {

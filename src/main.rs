@@ -1,18 +1,35 @@
 use clap::{Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
 use praxis::{
     ControlOp, Result, Session, TurnOp,
-    auth::{AuthCommand, AuthStore, Status as AuthStatus},
-    client,
+    auth::{AuthCommand, AuthStore},
     config::{CatalogUse, Config, Options, ProjectTrust, TrustStatus},
     daemon,
     exec::{self, Confirmer, Interrupt, Outcome, Printer},
+    rpc::{
+        client::{RpcClient, RpcTarget, SendResult, rpc_error, warn_remote_mismatch},
+        format as rpc_format,
+        types::{
+            AuthStatusParams, AuthStatusResult, ConfigEnvParams, ConfigShowParams,
+            ControlApplyParams, ControlApplyResult, DaemonStatusResult, DoctorRunParams,
+            EmptyResult, InboxDismissParams, InboxDismissResult, InboxQueueParams,
+            InboxQueueResult, InboxRedirectParams, InboxRedirectResult, InboxSteerParams,
+            InboxSteerResult, ModelsListParams, SessionForkResult, SessionIdParams,
+            SessionNameParams, SessionNameResult, SessionPendingResult, SessionReplyResult,
+            SessionResolveParams, SessionResolveResult, SessionUnwatchParams, SessionWatchesParams,
+            SessionWatchesResult, SessionsListParams, SessionsListResult, TrustStatusKind,
+            TurnCancelParams, TurnCancelResult, WorkspaceConfigParams, WorkspaceTrustParams,
+            WorkspaceTrustResult,
+        },
+    },
+    tui::{WorkerConfig, run as run_tui},
 };
 use serde_json::{Value, json};
 use std::{
     fmt::Display,
     io::{self, IsTerminal, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
+    sync::Arc,
 };
 
 fn out(text: impl Display) -> Result<()> {
@@ -24,20 +41,11 @@ fn out_json(value: &Value) -> Result<()> {
     out(serde_json::to_string_pretty(value)?)
 }
 
-fn prepare_trust(opts: &Options) -> Result<ProjectTrust> {
+fn prepare_trust_local(opts: &Options) -> Result<ProjectTrust> {
     let mut trust = ProjectTrust::from_options(opts)?;
     if trust.status == TrustStatus::Unset && io::stdin().is_terminal() && io::stderr().is_terminal()
     {
-        eprint!(
-            "Trust project {}? Load project instructions, memory and skills. [y/N]: ",
-            trust.root.display()
-        );
-        io::stderr().flush()?;
-        let mut answer = String::new();
-        let accepted = match io::stdin().read_line(&mut answer) {
-            Ok(_) => matches!(answer.trim(), "y" | "Y" | "yes" | "YES" | "Yes"),
-            Err(error) => return Err(error.into()),
-        };
+        let accepted = prompt_trust(&trust.root.display().to_string())?;
         trust.record(accepted)?;
         trust.status = if accepted {
             TrustStatus::Trusted
@@ -55,38 +63,61 @@ fn prepare_trust(opts: &Options) -> Result<ProjectTrust> {
     Ok(trust)
 }
 
+async fn prepare_trust_rpc(client: &RpcClient, workspace: &str) -> Result<TrustStatusKind> {
+    let mut res: WorkspaceTrustResult = client
+        .request(
+            "workspace/trust",
+            WorkspaceTrustParams {
+                workspace: workspace.to_owned(),
+                set: None,
+                origin: None,
+            },
+        )
+        .await
+        .map_err(rpc_error)?;
+    if res.trust == TrustStatusKind::Unset
+        && io::stdin().is_terminal()
+        && io::stderr().is_terminal()
+    {
+        let accepted = prompt_trust(workspace)?;
+        res = client
+            .request(
+                "workspace/trust",
+                WorkspaceTrustParams {
+                    workspace: workspace.to_owned(),
+                    set: Some(accepted),
+                    origin: None,
+                },
+            )
+            .await
+            .map_err(rpc_error)?;
+    }
+    if res.trust != TrustStatusKind::Trusted {
+        eprintln!(
+            "project files skipped for {workspace}: trust is {}. User configuration and model shell access remain available; this is not a sandbox.",
+            rpc_format::trust_word(res.trust)
+        );
+    }
+    Ok(res.trust)
+}
+
+fn prompt_trust(workspace: &str) -> Result<bool> {
+    eprint!("Trust project {workspace}? Load project instructions, memory and skills. [y/N]: ");
+    io::stderr().flush()?;
+    let mut answer = String::new();
+    match io::stdin().read_line(&mut answer) {
+        Ok(_) => Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "YES" | "Yes")),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn auth_action(opts: Options, command: AuthCommand) -> Result<()> {
     let config = Config::load(opts)?;
     let store = AuthStore::new(&config.config_path);
     let providers = config.auth_providers();
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
+    runtime()?
         .block_on(command.execute(&store, &providers))
         .and_then(out)
-}
-
-fn auth_status_json(opts: Options) -> Result<()> {
-    let config = Config::load(opts)?;
-    let providers = config.auth_providers();
-    let statuses = AuthStore::new(&config.config_path).statuses(&providers)?;
-    let providers: Vec<Value> = providers
-        .iter()
-        .zip(statuses)
-        .map(|(provider, status)| {
-            let (logged_in, account_id) = match status {
-                AuthStatus::LoggedOut => (false, None),
-                AuthStatus::LoggedIn { account_id } => (true, account_id),
-            };
-            json!({
-                "id": provider.id,
-                "label": provider.label,
-                "logged_in": logged_in,
-                "account_id": account_id,
-            })
-        })
-        .collect();
-    out_json(&json!({"providers": providers}))
 }
 
 fn main() -> ExitCode {
@@ -135,6 +166,10 @@ struct Global {
     /// Session data and local service
     #[arg(long, global = true, value_name = "DIR")]
     state_dir: Option<PathBuf>,
+    /// Connect to a remote daemon over SSH (`ssh -T HOST praxis daemon proxy`;
+    /// also read from `PRAXIS_REMOTE`)
+    #[arg(long, global = true, value_name = "HOST")]
+    remote: Option<String>,
 }
 
 /// Which session a command continues, and the model of a new one.
@@ -420,9 +455,99 @@ fn options(global: &Global, start: Option<&Start>) -> Options {
     }
 }
 
-/// The session the command continues: the one named, or the latest of the
-/// workspace, or none for a new one.
-fn continued_session(config: &Config, start: &Start) -> Result<Option<String>> {
+fn runtime() -> Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?)
+}
+
+fn absolutize(path: &Path) -> Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()?.join(path))
+    }
+}
+
+fn resolve_target(global: &Global) -> Result<RpcTarget> {
+    let host = global
+        .remote
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var("PRAXIS_REMOTE")
+                .ok()
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(host) = host {
+        return Ok(RpcTarget::Remote { host });
+    }
+    let state_dir = praxis::config::resolve_state_dir(global.state_dir.as_deref())?;
+    let config = global.config.as_deref().map(absolutize).transpose()?;
+    Ok(RpcTarget::Local { state_dir, config })
+}
+
+fn config_arg(global: &Global, target: &RpcTarget) -> Result<Option<String>> {
+    match (global.config.as_deref(), target.is_remote()) {
+        (Some(p), true) => Ok(Some(p.to_string_lossy().into_owned())),
+        (Some(p), false) => Ok(Some(absolutize(p)?.to_string_lossy().into_owned())),
+        (None, true) => Ok(None),
+        (None, false) => std::env::var("PRAXIS_CONFIG")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(|p| absolutize(Path::new(&p)).map(|abs| abs.to_string_lossy().into_owned()))
+            .transpose(),
+    }
+}
+
+fn explicit_config_arg(global: &Global, target: &RpcTarget) -> Result<Option<String>> {
+    match (global.config.as_deref(), target.is_remote()) {
+        (Some(p), true) => Ok(Some(p.to_string_lossy().into_owned())),
+        (Some(p), false) => Ok(Some(absolutize(p)?.to_string_lossy().into_owned())),
+        (None, _) => Ok(None),
+    }
+}
+
+fn workspace_arg(
+    global: &Global,
+    target: &RpcTarget,
+    required_in_remote: bool,
+) -> Result<Option<String>> {
+    if target.is_remote() {
+        match global.workspace.as_deref() {
+            Some(p) => Ok(Some(p.to_string_lossy().into_owned())),
+            None if required_in_remote => usage_error("--workspace is required with --remote"),
+            None => Ok(None),
+        }
+    } else {
+        let p = match global.workspace.as_deref() {
+            Some(p) => absolutize(p)?,
+            None => std::env::current_dir()?,
+        };
+        Ok(Some(p.to_string_lossy().into_owned()))
+    }
+}
+
+async fn connect_rpc(target: &RpcTarget, auto_start: bool) -> SendResult<Option<Arc<RpcClient>>> {
+    let Some(client) = target.connect(auto_start, "praxis").await? else {
+        return Ok(None);
+    };
+    if target.is_remote() {
+        warn_remote_mismatch(&client);
+    }
+    Ok(Some(Arc::new(client)))
+}
+
+async fn connect_required_rpc(target: &RpcTarget, auto_start: bool) -> SendResult<Arc<RpcClient>> {
+    let client = target.connect_required(auto_start, "praxis").await?;
+    if target.is_remote() {
+        warn_remote_mismatch(&client);
+    }
+    Ok(Arc::new(client))
+}
+
+fn local_continued_session(config: &Config, start: &Start) -> Result<Option<String>> {
     if start.last {
         return Ok(Some(
             Session::list(config)?
@@ -431,6 +556,48 @@ fn continued_session(config: &Config, start: &Start) -> Result<Option<String>> {
         ));
     }
     Ok(start.session.clone())
+}
+
+async fn rpc_continued_session(
+    client: &RpcClient,
+    workspace: &str,
+    start: &Start,
+) -> Result<Option<String>> {
+    if start.last {
+        let listed: SessionsListResult = client
+            .sessions_list(SessionsListParams {
+                workspace: Some(workspace.to_owned()),
+                all: Some(false),
+                config: None,
+                origin: None,
+            })
+            .await
+            .map_err(rpc_error)?;
+        return Ok(Some(
+            listed
+                .sessions
+                .into_iter()
+                .last()
+                .map(|s| s.session_id)
+                .ok_or("no sessions in this workspace")?,
+        ));
+    }
+    match start.session.as_deref() {
+        Some(reference) => {
+            let resolved: SessionResolveResult = client
+                .request(
+                    "session/resolve",
+                    SessionResolveParams {
+                        reference: reference.to_owned(),
+                        origin: None,
+                    },
+                )
+                .await
+                .map_err(rpc_error)?;
+            Ok(Some(resolved.session_id))
+        }
+        None => Ok(None),
+    }
 }
 
 fn usage_error(message: &str) -> ! {
@@ -446,111 +613,394 @@ fn cli() -> Result<ExitCode> {
         prompt,
         action,
     } = Cli::parse();
+    let target = resolve_target(&global)?;
     let Some(action) = action else {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             usage_error("the TUI needs a terminal; use `praxis exec` in a script");
         }
-        let opts = options(&global, Some(&start));
-        prepare_trust(&opts)?;
-        let config = Config::load(opts)?;
-        let session = continued_session(&config, &start)?;
-        praxis::tui::run(config, session, prompt)?;
+        if !target.is_remote() && start.session.is_none() && !start.last {
+            let opts = options(&global, Some(&start));
+            prepare_trust_local(&opts)?;
+            let config = Config::load(opts)?;
+            let worker_cfg = WorkerConfig {
+                workspace: config.workspace.clone(),
+                tabs_dir: config.state_dir.join("tui-tabs"),
+                state_dir: config.state_dir.clone(),
+                config_path: config.config_path.clone(),
+                config_explicit: config.config_explicit,
+                model: config.model.clone(),
+                base_url: config.base_url.clone(),
+                effort: config.effort.clone(),
+                context_window: config.context_window,
+                remote: None,
+            };
+            run_tui(target, worker_cfg, None, None, prompt)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        let ws = workspace_arg(&global, &target, true)?.unwrap();
+        let cfg_arg = config_arg(&global, &target)?;
+        let rt = runtime()?;
+        let (client, session, show_cfg, tabs_dir) = rt.block_on(async {
+            let client = connect_required_rpc(&target, true).await?;
+            prepare_trust_rpc(&client, &ws).await?;
+            let show_cfg: Value = client
+                .request(
+                    "config/show",
+                    ConfigShowParams {
+                        workspace: Some(ws.clone()),
+                        config: cfg_arg.clone(),
+                        sources: Some(false),
+                        state_dir_cli: (!target.is_remote()).then_some(global.state_dir.is_some()),
+                        env: None,
+                        origin: None,
+                    },
+                )
+                .await
+                .map_err(rpc_error)?;
+            let resolved_ws = rpc_format::config_field(&show_cfg, "workspace");
+            let session = rpc_continued_session(&client, resolved_ws, &start).await?;
+            if let Some(id) = &session {
+                let _shown: Value = client
+                    .request(
+                        "session/show",
+                        SessionIdParams {
+                            session_id: id.clone(),
+                            workspace: Some(resolved_ws.to_owned()),
+                            config: cfg_arg.clone(),
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)?;
+            }
+            let tabs_dir = match &target {
+                RpcTarget::Local { state_dir, .. } => state_dir.join("tui-tabs"),
+                RpcTarget::Remote { .. } => {
+                    praxis::config::resolve_state_dir(None)?.join("tui-tabs")
+                }
+            };
+            Ok::<_, Box<dyn std::error::Error>>((client, session, show_cfg, tabs_dir))
+        })?;
+        drop(rt);
+        let default_model = match rpc_format::config_field(&show_cfg, "model.name") {
+            "" => None,
+            s => Some(s.to_owned()),
+        };
+        let default_effort = match rpc_format::config_field(&show_cfg, "model.effort") {
+            "" | "default" => None,
+            s => Some(s.to_owned()),
+        };
+        let context_window = rpc_format::config_field(&show_cfg, "model.context_window")
+            .parse::<usize>()
+            .unwrap_or(272_000);
+        let resolved_ws = rpc_format::config_field(&show_cfg, "workspace");
+        let resolved_state = rpc_format::config_field(&show_cfg, "state_dir");
+        let resolved_cfg = rpc_format::config_field(&show_cfg, "config");
+        let model = start.model.or(default_model);
+        let effort = start.effort.or(default_effort);
+        let worker_cfg = WorkerConfig {
+            workspace: PathBuf::from(resolved_ws),
+            state_dir: PathBuf::from(resolved_state),
+            tabs_dir,
+            config_path: PathBuf::from(resolved_cfg),
+            config_explicit: cfg_arg.is_some(),
+            model,
+            base_url: start.base_url,
+            effort,
+            context_window,
+            remote: target.remote_host().map(str::to_owned),
+        };
+        run_tui(target, worker_cfg, Some(client), session, prompt)?;
         return Ok(ExitCode::SUCCESS);
     };
+
     let opts = options(&global, None);
+    let cfg_arg = config_arg(&global, &target)?;
     match action {
-        Action::Exec(args) => return exec_command(&global, args),
-        Action::Session { id, op } => return session_command(&global, &id, op),
-        Action::Sessions { all, json } => sessions(opts, all, json)?,
+        Action::Exec(args) => return exec_command(&global, &target, args),
+        Action::Session { id, op } => return session_command(&global, &target, &id, op),
+        Action::Sessions { all, json } => sessions(&global, &target, all, json)?,
         Action::Models { refresh, json } => {
-            if refresh && !Config::load(opts.clone())?.refresh_models(true)? {
-                return Err("could not refresh any model catalog".into());
-            }
-            let config = Config::load_for(opts, Some(CatalogUse::Listing))?;
+            let ws = workspace_arg(&global, &target, false)?;
+            let mut res: Value = runtime()?.block_on(async {
+                let client = connect_required_rpc(&target, true).await?;
+                client
+                    .request(
+                        "models/list",
+                        ModelsListParams {
+                            refresh: Some(refresh),
+                            workspace: ws,
+                            config: cfg_arg,
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)
+            })?;
             if json {
-                out_json(&config.models_json(config.model.as_deref()))?;
+                if let Some(obj) = res.as_object_mut() {
+                    obj.remove("report");
+                }
+                out_json(&res)?;
+            } else if let Some(report) = res["report"].as_str() {
+                out(report)?;
             } else {
-                out(config.models_report(config.model.as_deref()))?;
+                out(rpc_format::models_report(&res))?;
             }
         }
         Action::Auth(AuthAction::Login { provider }) => {
-            auth_action(opts, AuthCommand::Login(provider))?
+            if let Some(host) = target.remote_host() {
+                usage_error(&format!(
+                    "remote login is not supported; run `praxis auth login {provider}` directly on {host}"
+                ));
+            }
+            auth_action(opts, AuthCommand::Login(provider))?;
         }
         Action::Auth(AuthAction::Logout { provider }) => {
-            auth_action(opts, AuthCommand::Logout(provider))?
+            if let Some(host) = target.remote_host() {
+                usage_error(&format!(
+                    "remote logout is not supported; run `praxis auth logout {provider}` directly on {host}"
+                ));
+            }
+            auth_action(opts, AuthCommand::Logout(provider))?;
         }
-        Action::Auth(AuthAction::Status { json: true }) => auth_status_json(opts)?,
-        Action::Auth(AuthAction::Status { json: false }) => auth_action(opts, AuthCommand::Status)?,
-        Action::Skills { json } => {
-            let config = Config::load(opts)?;
+        Action::Auth(AuthAction::Status { json }) => {
+            let res: AuthStatusResult = runtime()?.block_on(async {
+                let client = connect_required_rpc(&target, true).await?;
+                client
+                    .request(
+                        "auth/status",
+                        AuthStatusParams {
+                            config: cfg_arg,
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)
+            })?;
             if json {
-                out_json(&praxis::inspect::skills_json(&config))?;
+                out_json(&serde_json::to_value(&res)?)?;
             } else {
-                out(praxis::inspect::report(&config, "skills")?)?;
+                out(rpc_format::auth_report(&res))?;
+            }
+        }
+        Action::Skills { json } => {
+            let ws = workspace_arg(&global, &target, false)?;
+            let res: Value = runtime()?.block_on(async {
+                let client = connect_required_rpc(&target, true).await?;
+                client
+                    .request(
+                        "skills/list",
+                        WorkspaceConfigParams {
+                            workspace: ws,
+                            config: cfg_arg,
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)
+            })?;
+            if json {
+                out_json(&res)?;
+            } else {
+                out(rpc_format::skills_report(&res))?;
             }
         }
         Action::Mcp { json } => {
-            let config = Config::load(opts)?;
+            let ws = workspace_arg(&global, &target, false)?;
+            let res: Value = runtime()?.block_on(async {
+                let client = connect_required_rpc(&target, true).await?;
+                client
+                    .request(
+                        "mcp/list",
+                        WorkspaceConfigParams {
+                            workspace: ws,
+                            config: cfg_arg,
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)
+            })?;
             if json {
-                out_json(&praxis::inspect::mcp_json(&config))?;
+                out_json(&res)?;
             } else {
-                out(praxis::inspect::report(&config, "mcp")?)?;
+                out(rpc_format::mcp_report(&res))?;
             }
         }
         Action::Trust(action) => {
-            let trust = ProjectTrust::from_options(&opts)?;
-            let status = match action {
-                TrustAction::Status => trust.status.as_str(),
-                TrustAction::Allow | TrustAction::Deny => {
-                    let allow = matches!(action, TrustAction::Allow);
-                    trust.record(allow)?;
-                    if allow { "trusted" } else { "untrusted" }
-                }
+            let ws = workspace_arg(&global, &target, true)?.unwrap();
+            let set = match action {
+                TrustAction::Status => None,
+                TrustAction::Allow => Some(true),
+                TrustAction::Deny => Some(false),
             };
-            out(format!("{status}: {}", trust.root.display()))?;
+            let res: WorkspaceTrustResult = runtime()?.block_on(async {
+                let client = connect_required_rpc(&target, true).await?;
+                client
+                    .request(
+                        "workspace/trust",
+                        WorkspaceTrustParams {
+                            workspace: ws.clone(),
+                            set,
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)
+            })?;
+            out(format!("{}: {ws}", rpc_format::trust_word(res.trust)))?;
         }
         Action::Config(ConfigAction::Show { sources, json }) => {
-            let config = Config::load(opts)?;
-            if json {
-                out_json(&praxis::inspect::config_json(&config))?;
+            let ws = workspace_arg(&global, &target, false)?;
+            let explicit_cfg = explicit_config_arg(&global, &target)?;
+            let env = if target.is_remote() {
+                None
             } else {
-                out(config.show(sources))?;
+                let env_cfg = std::env::var("PRAXIS_CONFIG")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .map(|p| {
+                        absolutize(Path::new(&p)).map(|abs| abs.to_string_lossy().into_owned())
+                    })
+                    .transpose()?;
+                Some(ConfigEnvParams {
+                    config: env_cfg,
+                    state_dir: std::env::var("PRAXIS_STATE_DIR").ok(),
+                    model: std::env::var("PRAXIS_MODEL").ok(),
+                    base_url: std::env::var("PRAXIS_BASE_URL").ok(),
+                })
+            };
+            let res: Value = runtime()?.block_on(async {
+                let client = connect_required_rpc(&target, true).await?;
+                client
+                    .request(
+                        "config/show",
+                        ConfigShowParams {
+                            workspace: ws,
+                            config: explicit_cfg,
+                            sources: Some(sources),
+                            state_dir_cli: (!target.is_remote())
+                                .then_some(global.state_dir.is_some()),
+                            env,
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)
+            })?;
+            if json {
+                out_json(&res["fields"])?;
+            } else {
+                out(res["report"].as_str().unwrap_or_default())?;
             }
         }
         Action::Daemon(DaemonAction::Schema) => {
             out_json(&praxis::rpc::schema::document())?;
         }
         Action::Daemon(DaemonAction::Proxy) => {
+            if target.is_remote() {
+                usage_error("--remote cannot run `daemon proxy`");
+            }
             let state = praxis::config::resolve_state_dir(opts.state_dir.as_deref())?;
             praxis::rpc::proxy::run(&state, global.config.as_deref())?;
         }
         Action::Daemon(op) => {
-            let state = praxis::config::resolve_state_dir(opts.state_dir.as_deref())?;
-            let op = match op {
-                DaemonAction::Run => {
-                    return daemon::serve(&state, global.config.as_deref())
-                        .map(|()| ExitCode::SUCCESS);
+            if target.is_remote() {
+                match op {
+                    DaemonAction::Status => {
+                        let status: DaemonStatusResult = runtime()?.block_on(async {
+                            let client = connect_required_rpc(&target, false).await?;
+                            client.daemon_status().await.map_err(rpc_error)
+                        })?;
+                        out(format!(
+                            "running pid={} version={} build_match={} active={}",
+                            status.pid,
+                            status.version,
+                            status.build_match,
+                            status.sessions.iter().filter(|s| s.busy).count()
+                        ))?;
+                    }
+                    DaemonAction::Stop => {
+                        runtime()?.block_on(async {
+                            let client = connect_required_rpc(&target, false).await?;
+                            client.daemon_stop().await.map_err(rpc_error)
+                        })?;
+                        out("daemon stopped")?;
+                    }
+                    DaemonAction::Start
+                    | DaemonAction::Restart
+                    | DaemonAction::Run
+                    | DaemonAction::Proxy
+                    | DaemonAction::Schema => {
+                        usage_error("--remote only supports `daemon status` and `daemon stop`");
+                    }
                 }
-                DaemonAction::Start => "start",
-                DaemonAction::Stop => "stop",
-                DaemonAction::Restart => "restart",
-                DaemonAction::Status => "status",
-                DaemonAction::Proxy | DaemonAction::Schema => unreachable!(),
-            };
-            out(daemon::manage(&state, op, global.config.as_deref())?)?;
+            } else {
+                let state = praxis::config::resolve_state_dir(opts.state_dir.as_deref())?;
+                let op = match op {
+                    DaemonAction::Run => {
+                        return daemon::serve(&state, global.config.as_deref())
+                            .map(|()| ExitCode::SUCCESS);
+                    }
+                    DaemonAction::Start => "start",
+                    DaemonAction::Stop => "stop",
+                    DaemonAction::Restart => "restart",
+                    DaemonAction::Status => "status",
+                    DaemonAction::Proxy | DaemonAction::Schema => unreachable!(),
+                };
+                out(daemon::manage(&state, op, global.config.as_deref())?)?;
+            }
         }
         Action::Doctor { json } => {
-            let report = praxis::diagnostics::run(opts);
+            let ws = workspace_arg(&global, &target, false)?;
+            let remote = target.is_remote();
+            let rt = runtime()?;
+            let rpc_result = rt.block_on(async {
+                let client = if remote {
+                    Some(connect_required_rpc(&target, false).await?)
+                } else {
+                    connect_rpc(&target, false).await?
+                };
+                match client {
+                    Some(client) => {
+                        let value: Value = client
+                            .request(
+                                "doctor/run",
+                                DoctorRunParams {
+                                    workspace: ws,
+                                    config: cfg_arg,
+                                    session_id: None,
+                                    origin: None,
+                                },
+                            )
+                            .await
+                            .map_err(rpc_error)?;
+                        Ok::<_, praxis::rpc::client::ClientTransportError>(Some(value))
+                    }
+                    None => Ok(None),
+                }
+            })?;
+            let (value, failed) = match rpc_result {
+                Some(value) => {
+                    let failed = !value["ok"].as_bool().unwrap_or(false);
+                    (value, failed)
+                }
+                None => {
+                    let report = praxis::diagnostics::run(opts);
+                    (report.json(), report.failed())
+                }
+            };
             if json {
-                out_json(&report.json())?;
+                out_json(&value)?;
             } else {
-                out(report.text())?;
+                out(rpc_format::doctor_report(&value))?;
             }
-            if report.failed() {
+            if failed {
                 return Ok(ExitCode::FAILURE);
             }
         }
-        Action::Acp => praxis::acp::run(opts)?,
+        Action::Acp => praxis::acp::run(target, opts)?,
         Action::Host(action) => praxis::host::run(action)?,
     }
     Ok(ExitCode::SUCCESS)
@@ -570,8 +1020,10 @@ fn exit_code(outcome: Outcome) -> ExitCode {
     }
 }
 
-fn exec_command(global: &Global, args: Exec) -> Result<ExitCode> {
-    let opts = options(global, Some(&args.start));
+fn exec_command(global: &Global, target: &RpcTarget, args: Exec) -> Result<ExitCode> {
+    if args.foreground && target.is_remote() {
+        usage_error("--remote cannot be combined with --foreground");
+    }
     let text = if args.prompt == "-" {
         let mut text = String::new();
         io::stdin().read_to_string(&mut text)?;
@@ -583,13 +1035,14 @@ fn exec_command(global: &Global, args: Exec) -> Result<ExitCode> {
     if op.check().is_err() {
         usage_error("the message is empty");
     }
-    prepare_trust(&opts)?;
-    let config = Config::load_for(opts, Some(CatalogUse::Turn))?;
-    let session = continued_session(&config, &args.start)?;
     let interrupt = Interrupt::install()?;
     let mut printer = Printer::new(args.json, !args.json);
     let mut confirm = Confirmer::new(args.yes);
     let run = if args.foreground {
+        let opts = options(global, Some(&args.start));
+        prepare_trust_local(&opts)?;
+        let config = Config::load_for(opts, Some(CatalogUse::Turn))?;
+        let session = local_continued_session(&config, &args.start)?;
         exec::foreground(
             &config,
             session.as_deref(),
@@ -599,16 +1052,29 @@ fn exec_command(global: &Global, args: Exec) -> Result<ExitCode> {
             Some(&interrupt),
         )
     } else {
-        daemon::for_work(&config.state_dir, true, config.daemon_config()).and_then(|connection| {
-            let mut connection = connection.ok_or("no daemon")?;
-            connection.send(&client::turn_request(&config, session.as_deref(), &op))?;
-            exec::follow(
-                connection,
-                &config.state_dir,
+        let ws = workspace_arg(global, target, true)?.unwrap();
+        let cfg_path = config_arg(global, target)?;
+        let cfg_ref = cfg_path.as_deref().map(Path::new);
+        let rt = runtime()?;
+        rt.block_on(async {
+            let client = connect_required_rpc(target, true).await?;
+            prepare_trust_rpc(&client, &ws).await?;
+            let session = rpc_continued_session(&client, &ws, &args.start).await?;
+            exec::run_turn_rpc(
+                target,
+                client,
+                Path::new(&ws),
+                session.as_deref(),
+                op,
+                args.start.model,
+                args.start.effort,
+                args.start.base_url,
+                cfg_ref,
                 &mut printer,
                 &mut confirm,
                 Some(&interrupt),
             )
+            .await
         })
     };
     if interrupt.fired() {
@@ -618,31 +1084,34 @@ fn exec_command(global: &Global, args: Exec) -> Result<ExitCode> {
     Ok(exit_code(printer.finish()?))
 }
 
-fn sessions(opts: Options, all: bool, json: bool) -> Result<()> {
-    let config = Config::load(opts)?;
-    let summaries = praxis::summaries(
-        (!all).then_some(config.workspace.as_path()),
-        &config.state_dir,
-        all,
-    )?;
-    let active = client::status(&config.state_dir)?
-        .map(|status| status.sessions)
-        .unwrap_or_default();
-    let mut rows: Vec<Value> = summaries
-        .iter()
-        .map(|summary| {
-            let running = active
-                .iter()
-                .find(|session| session.session_id == summary.id && session.busy);
+fn sessions(global: &Global, target: &RpcTarget, all: bool, json: bool) -> Result<()> {
+    let ws = workspace_arg(global, target, !all)?;
+    let cfg_arg = config_arg(global, target)?;
+    let res: SessionsListResult = runtime()?.block_on(async {
+        let client = connect_required_rpc(target, true).await?;
+        client
+            .sessions_list(SessionsListParams {
+                workspace: (!all).then_some(ws).flatten(),
+                all: Some(all),
+                config: cfg_arg,
+                origin: None,
+            })
+            .await
+            .map_err(rpc_error)
+    })?;
+    let mut rows: Vec<Value> = res
+        .sessions
+        .into_iter()
+        .map(|s| {
             json!({
-                "session_id": summary.id,
-                "workspace": summary.workspace,
-                "last_seq": summary.last_seq,
-                "state": if running.is_some() { "running" } else { "idle" },
-                "turn_id": running.and_then(|session| session.turn_id.as_deref()),
-                "pending": summary.pending,
-                "parent": summary.parent,
-                "name": summary.name,
+                "session_id": s.session_id,
+                "workspace": s.workspace,
+                "last_seq": s.last_seq,
+                "state": s.state,
+                "turn_id": s.turn_id,
+                "pending": s.pending,
+                "parent": s.parent,
+                "name": s.name,
             })
         })
         .collect();
@@ -688,203 +1157,385 @@ fn sessions(opts: Options, all: bool, json: bool) -> Result<()> {
 }
 
 /// Print a query as JSON or as the text `report` makes.
-fn query(
-    json: bool,
-    value: impl FnOnce() -> Result<Value>,
-    text: impl FnOnce() -> Result<String>,
-) -> Result<()> {
+fn query(json: bool, value: Value, text: impl FnOnce(&Value) -> String) -> Result<()> {
     if json {
-        out_json(&value()?)
+        out_json(&value)
     } else {
-        out(text()?)
+        out(text(&value))
     }
 }
 
-fn session_command(global: &Global, id: &str, op: SessionOp) -> Result<ExitCode> {
+fn session_command(
+    global: &Global,
+    target: &RpcTarget,
+    raw_id: &str,
+    op: SessionOp,
+) -> Result<ExitCode> {
     use SessionOp::*;
-    let opts = options(global, None);
-    let config = Config::load(opts.clone())?;
-    let state = &config.state_dir;
-    let resolved = praxis::resolve_session(state, id)?;
-    let id = resolved.as_str();
-    let turn = |op: TurnOp| -> Result<ExitCode> {
-        turn_command(&config, id, op, &mut Confirmer::new(false))
-    };
-    let control = |op: ControlOp| -> Result<()> { out(client::control(&config, id, &op)?) };
-    match op {
-        Show { json } => {
-            let view = Session::read_only(&config, id)?;
-            query(
-                json,
-                || view.show_json(),
-                || {
-                    let shown = view.show_json()?;
-                    Ok(format!(
-                        "session {}\nworkspace {}\nmodel {} · effort {}\nseq {} · pending {}\nlast turn {}",
-                        shown["session_id"].as_str().unwrap_or_default(),
-                        shown["workspace"].as_str().unwrap_or_default(),
-                        shown["model"].as_str().unwrap_or("not configured"),
-                        shown["effort"].as_str().unwrap_or("default"),
-                        shown["last_seq"],
-                        shown["pending"],
-                        match shown["last_turn"].as_object() {
-                            Some(turn) => format!(
-                                "{} ({})",
-                                turn["turn_id"].as_str().unwrap_or_default(),
-                                turn["state"].as_str().unwrap_or_default()
-                            ),
-                            None => "none".into(),
-                        },
-                    ))
+    let ws = workspace_arg(global, target, false)?;
+    let cfg = config_arg(global, target)?;
+    let rt = runtime()?;
+    rt.block_on(async {
+        let client = connect_required_rpc(target, true).await?;
+        let resolved: SessionResolveResult = client
+            .request(
+                "session/resolve",
+                SessionResolveParams {
+                    reference: raw_id.to_owned(),
+                    origin: None,
                 },
-            )?
-        }
-        Context { json } => {
-            let view = Session::read_only(&config, id)?;
-            query(json, || view.context_json(), || view.context_report())?
-        }
-        Usage { json } => {
-            let view = Session::read_only(&config, id)?;
-            query(json, || view.usage_json(), || view.usage_report())?
-        }
-        Reply { json } => {
-            let reply = Session::read_only(&config, id)?.last_reply()?;
-            if json {
-                out_json(&json!({"session_id": id, "text": reply}))?;
-            } else {
-                write!(io::stdout(), "{reply}")?;
+            )
+            .await
+            .map_err(rpc_error)?;
+        let id = resolved.session_id.as_str();
+        let id_params = || SessionIdParams {
+            session_id: id.to_owned(),
+            workspace: ws.clone(),
+            config: cfg.clone(),
+            origin: None,
+        };
+        let apply_control = |op: ControlOp| {
+            let client = Arc::clone(&client);
+            let base_url = (!target.is_remote())
+                .then(|| std::env::var("PRAXIS_BASE_URL").ok())
+                .flatten();
+            let params = ControlApplyParams {
+                session_id: id.to_owned(),
+                control: op,
+                workspace: ws.clone(),
+                base_url,
+                config: cfg.clone(),
+                origin: None,
+            };
+            async move {
+                let res: ControlApplyResult = client
+                    .request("control/apply", params)
+                    .await
+                    .map_err(rpc_error)?;
+                out(res.report)
             }
-        }
-        Pending { json } => {
-            let pending = Session::pending_messages(&config, id)?;
-            if json {
-                out_json(&json!({"session_id": id, "pending": pending}))?;
-            } else if pending.is_empty() {
-                out("no pending messages")?;
-            } else {
-                for entry in pending {
-                    match entry.target_turn {
-                        Some(turn) => out(format!(
-                            "seq {} · {} ({turn}) · {}",
-                            entry.seq, entry.kind, entry.text
-                        ))?,
-                        None => out(format!(
-                            "seq {} · {} · {}",
-                            entry.seq, entry.kind, entry.text
-                        ))?,
+        };
+        let run_turn = |op: TurnOp, mut confirm: Confirmer| {
+            let client = Arc::clone(&client);
+            let ws = ws.clone();
+            let cfg = cfg.clone();
+            async move {
+                let shown: Value = client
+                    .request(
+                        "session/show",
+                        SessionIdParams {
+                            session_id: id.to_owned(),
+                            workspace: ws.clone(),
+                            config: cfg.clone(),
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)?;
+                let turn_ws = ws
+                    .unwrap_or_else(|| shown["workspace"].as_str().unwrap_or_default().to_owned());
+                let mut printer = Printer::new(false, true);
+                exec::run_turn_rpc(
+                    target,
+                    client,
+                    Path::new(&turn_ws),
+                    Some(id),
+                    op,
+                    None,
+                    None,
+                    None,
+                    cfg.as_deref().map(Path::new),
+                    &mut printer,
+                    &mut confirm,
+                    None,
+                )
+                .await?;
+                let code = exit_code(printer.finish()?);
+                confirm.finish()?;
+                Ok::<_, Box<dyn std::error::Error>>(code)
+            }
+        };
+
+        match op {
+            Show { json } => {
+                let shown: Value = client
+                    .request("session/show", id_params())
+                    .await
+                    .map_err(rpc_error)?;
+                query(json, shown, rpc_format::session_show_report)?;
+            }
+            Context { json } => {
+                let value: Value = client
+                    .request("session/context", id_params())
+                    .await
+                    .map_err(rpc_error)?;
+                query(json, value, rpc_format::context_report)?;
+            }
+            Usage { json } => {
+                let value: Value = client
+                    .request("session/usage", id_params())
+                    .await
+                    .map_err(rpc_error)?;
+                query(json, value, rpc_format::usage_report)?;
+            }
+            Reply { json } => {
+                let res: SessionReplyResult = client
+                    .request("session/reply", id_params())
+                    .await
+                    .map_err(rpc_error)?;
+                if json {
+                    out_json(&json!({"session_id": res.session_id, "text": res.text}))?;
+                } else {
+                    write!(io::stdout(), "{}", res.text)?;
+                }
+            }
+            Pending { json } => {
+                let res: SessionPendingResult = client
+                    .request("session/pending", id_params())
+                    .await
+                    .map_err(rpc_error)?;
+                if json {
+                    out_json(&json!({"session_id": res.session_id, "pending": res.pending}))?;
+                } else if res.pending.is_empty() {
+                    out("no pending messages")?;
+                } else {
+                    for entry in res.pending {
+                        match entry.target_turn {
+                            Some(turn) => out(format!(
+                                "seq {} · {} ({turn}) · {}",
+                                entry.seq, entry.kind, entry.text
+                            ))?,
+                            None => out(format!(
+                                "seq {} · {} · {}",
+                                entry.seq, entry.kind, entry.text
+                            ))?,
+                        }
                     }
                 }
             }
-        }
-        Model { name: None, json } => {
-            let model = Session::read_only(&config, id)?.fixed().model.name.clone();
-            query(
-                json,
-                || Ok(json!({"session_id": id, "model": model})),
-                || {
-                    Ok(format!(
+            Model { name: None, json } => {
+                let shown: Value = client
+                    .request("session/show", id_params())
+                    .await
+                    .map_err(rpc_error)?;
+                let model = shown["model"].as_str().map(str::to_owned);
+                query(json, json!({"session_id": id, "model": model}), |_| {
+                    format!(
                         "model {}",
-                        model.as_deref().unwrap_or("not configured")
-                    ))
-                },
-            )?
-        }
-        Effort { level: None, json } => {
-            let effort = Session::read_only(&config, id)?
-                .fixed()
-                .model
-                .effort
-                .clone();
-            query(
-                json,
-                || Ok(json!({"session_id": id, "effort": effort})),
-                || Ok(Config::effort_report(effort.as_deref())),
-            )?
-        }
-        Model {
-            name: Some(name), ..
-        } => control(ControlOp::SetModel(name))?,
-        Effort {
-            level: Some(level), ..
-        } => control(ControlOp::SetEffort(level))?,
-        Fork => out(Session::read_only(&config, id)?.fork()?)?,
-        Attach { after } => client::attach(state, id, after)?,
-        Cancel { turn } => client::cancel(state, id, turn.as_deref())?,
-        Queue { text, replace } => client::queue(&config, id, &text, replace)?,
-        Steer {
-            text,
-            turn,
-            replace,
-        } => client::steer(state, id, &text, turn.as_deref(), replace)?,
-        Redirect { text, turn } => client::redirect(state, id, &text, turn.as_deref())?,
-        Dismiss { seq } => client::dismiss(&config, id, seq)?,
-        Fold { through } => control(ControlOp::Fold { through })?,
-        Unfold => control(ControlOp::Unfold {})?,
-        Pin { seq } => control(ControlOp::Pin(seq))?,
-        Unpin { seq } => control(ControlOp::Unpin(seq))?,
-        Reload => control(ControlOp::Reload {})?,
-        Compact => return turn(TurnOp::Compact {}),
-        Refine { global, yes } => {
-            prepare_trust(&opts)?;
-            return turn_command(
-                &config,
-                id,
-                TurnOp::Refine { global },
-                &mut Confirmer::new(yes),
-            );
-        }
-        Distill { goal, yes } => {
-            return turn_command(
-                &config,
-                id,
-                TurnOp::Distill { goal },
-                &mut Confirmer::new(yes),
-            );
-        }
-        Revert { yes } => {
-            let mut confirm = Confirmer::new(yes);
-            client::undo(&config, id, &mut confirm)?;
-            confirm.finish()?;
-        }
-        Name { name } => {
-            user_mutation()?;
-            praxis::rename_session(state, id, &name)?;
-            out(format!("name {name}"))?;
-        }
-        Watches => {
-            let rows = praxis::list_watches(state, id)?;
-            if rows.is_empty() {
-                out("no watches")?;
-            } else {
-                for row in rows {
+                        shown["model"].as_str().unwrap_or("not configured")
+                    )
+                })?;
+            }
+            Effort { level: None, json } => {
+                let shown: Value = client
+                    .request("session/show", id_params())
+                    .await
+                    .map_err(rpc_error)?;
+                let effort = shown["effort"].as_str().map(str::to_owned);
+                query(
+                    json,
+                    json!({"session_id": id, "effort": effort.clone()}),
+                    |_| Config::effort_report(effort.as_deref()),
+                )?;
+            }
+            Model {
+                name: Some(name), ..
+            } => apply_control(ControlOp::SetModel(name)).await?,
+            Effort {
+                level: Some(level), ..
+            } => apply_control(ControlOp::SetEffort(level)).await?,
+            Fork => {
+                let res: SessionForkResult = client
+                    .request("session/fork", id_params())
+                    .await
+                    .map_err(rpc_error)?;
+                out(res.session_id)?;
+            }
+            Attach { after } => exec::attach_rpc(target, client, id, after).await?,
+            Cancel { turn } => {
+                let res: TurnCancelResult = client
+                    .request(
+                        "turn/cancel",
+                        TurnCancelParams {
+                            session_id: id.to_owned(),
+                            turn_id: turn,
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)?;
+                out(format!("cancelled session {id} turn {}", res.turn_id))?;
+            }
+            Queue { text, replace } => {
+                let res: InboxQueueResult = client
+                    .request(
+                        "inbox/queue",
+                        InboxQueueParams {
+                            session_id: id.to_owned(),
+                            text,
+                            replaces: replace,
+                            workspace: ws,
+                            model: None,
+                            base_url: None,
+                            config: cfg,
+                            origin: None,
+                            client_msg_id: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)?;
+                if let Some(turn) = res.turn_id {
+                    out(format!("queued session {id} turn {turn} seq {}", res.seq))?;
+                } else {
+                    out(format!("queued session {id} seq {}", res.seq))?;
+                }
+            }
+            Steer {
+                text,
+                turn,
+                replace,
+            } => {
+                let res: InboxSteerResult = client
+                    .request(
+                        "inbox/steer",
+                        InboxSteerParams {
+                            session_id: id.to_owned(),
+                            text,
+                            turn_id: turn,
+                            replaces: replace,
+                            origin: None,
+                            client_msg_id: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)?;
+                if res.retained {
                     out(format!(
-                        "{}\t{}\t{}\twake={}\tonce={}",
-                        row.id, row.target, row.on_kinds, row.wake, row.once
+                        "steered session {id} turn {} seq {} retained",
+                        res.turn_id, res.seq
+                    ))?;
+                } else {
+                    out(format!(
+                        "steered session {id} turn {} seq {}",
+                        res.turn_id, res.seq
                     ))?;
                 }
             }
+            Redirect { text, turn } => {
+                let res: InboxRedirectResult = client
+                    .request(
+                        "inbox/redirect",
+                        InboxRedirectParams {
+                            session_id: id.to_owned(),
+                            text,
+                            turn_id: turn,
+                            origin: None,
+                            client_msg_id: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)?;
+                out(format!(
+                    "redirected session {id} turn {} seq {}",
+                    res.turn_id, res.seq
+                ))?;
+            }
+            Dismiss { seq } => {
+                let _: InboxDismissResult = client
+                    .request(
+                        "inbox/dismiss",
+                        InboxDismissParams {
+                            session_id: id.to_owned(),
+                            seq,
+                            workspace: ws,
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)?;
+                out(format!("dropped session {id} seq {seq}"))?;
+            }
+            Fold { through } => apply_control(ControlOp::Fold { through }).await?,
+            Unfold => apply_control(ControlOp::Unfold {}).await?,
+            Pin { seq } => apply_control(ControlOp::Pin(seq)).await?,
+            Unpin { seq } => apply_control(ControlOp::Unpin(seq)).await?,
+            Reload => apply_control(ControlOp::Reload {}).await?,
+            Compact => return run_turn(TurnOp::Compact {}, Confirmer::new(false)).await,
+            Refine { global: gl, yes } => {
+                if let Some(ws) = ws.as_deref() {
+                    prepare_trust_rpc(&client, ws).await?;
+                }
+                return run_turn(TurnOp::Refine { global: gl }, Confirmer::new(yes)).await;
+            }
+            Distill { goal, yes } => {
+                return run_turn(TurnOp::Distill { goal }, Confirmer::new(yes)).await;
+            }
+            Revert { yes } => {
+                let mut confirm = Confirmer::new(yes);
+                let text = exec::revert_rpc(
+                    &client,
+                    id,
+                    ws.as_deref().map(Path::new),
+                    cfg.as_deref().map(Path::new),
+                    &mut confirm,
+                )
+                .await?;
+                out(text)?;
+                confirm.finish()?;
+            }
+            Name { name } => {
+                user_mutation()?;
+                let res: SessionNameResult = client
+                    .request(
+                        "session/name",
+                        SessionNameParams {
+                            session_id: id.to_owned(),
+                            name,
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)?;
+                out(format!("name {}", res.name))?;
+            }
+            Watches => {
+                let res: SessionWatchesResult = client
+                    .request(
+                        "session/watches",
+                        SessionWatchesParams {
+                            session_id: id.to_owned(),
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)?;
+                if res.watches.is_empty() {
+                    out("no watches")?;
+                } else {
+                    for row in res.watches {
+                        out(format!(
+                            "{}\t{}\t{}\twake={}\tonce={}",
+                            row.id, row.target, row.on_kinds, row.wake, row.once
+                        ))?;
+                    }
+                }
+            }
+            Unwatch { watch } => {
+                let _: EmptyResult = client
+                    .request(
+                        "session/unwatch",
+                        SessionUnwatchParams {
+                            session_id: id.to_owned(),
+                            watch: Some(watch),
+                            target: None,
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)?;
+                out("unwatched")?;
+            }
         }
-        Unwatch { watch } => {
-            praxis::delete_watch(state, id, &watch)?;
-            out("unwatched")?;
-        }
-    }
-    Ok(ExitCode::SUCCESS)
-}
-
-/// Run a turn that is not a message in the daemon and print its report.
-fn turn_command(
-    config: &Config,
-    id: &str,
-    op: TurnOp,
-    confirm: &mut Confirmer,
-) -> Result<ExitCode> {
-    let mut connection =
-        daemon::for_work(&config.state_dir, true, config.daemon_config())?.ok_or("no daemon")?;
-    connection.send(&client::turn_request(config, Some(id), &op))?;
-    let mut printer = Printer::new(false, true);
-    exec::follow(connection, &config.state_dir, &mut printer, confirm, None)?;
-    let code = exit_code(printer.finish()?);
-    std::mem::take(confirm).finish()?;
-    Ok(code)
+        Ok(ExitCode::SUCCESS)
+    })
 }

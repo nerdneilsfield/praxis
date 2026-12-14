@@ -5,11 +5,18 @@
 use crate::{
     Result, Session, TurnOp,
     cancel::Cancellation,
-    client::{self, Connection},
     config::Config,
     daemon,
     history::Event,
     refine::{Approver, accept_answer},
+    rpc::{
+        client::{RpcClient, RpcClientError, RpcTarget, rpc_error},
+        types::{
+            DecisionAnswerParams, DecisionAnswerResult, SessionIdParams, SessionNotification,
+            SessionRevertResult, TurnCancelParams, TurnCancelResult, TurnStartParams,
+            TurnStartResult,
+        },
+    },
     undo::Approver as UndoApprover,
 };
 use serde_json::{Value, json};
@@ -19,6 +26,7 @@ use std::{
     path::Path,
     sync::{Arc, Mutex, mpsc},
     thread,
+    time::Duration,
 };
 
 /// How a turn ended.
@@ -203,44 +211,86 @@ impl Printer {
         Ok(())
     }
 
-    /// Take one frame of the turn. An `error` frame is returned as an error.
+    pub fn accepted(
+        &mut self,
+        session_id: &str,
+        turn_id: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+        created: bool,
+    ) -> Result<()> {
+        self.session_id = session_id.to_owned();
+        self.turn_id = Some(turn_id.to_owned());
+        if self.progress {
+            eprintln!("session {}", self.session_id);
+            eprintln!("turn {turn_id}");
+        }
+        self.emit(
+            "session.started",
+            false,
+            None,
+            json!({
+                "model": model,
+                "effort": effort,
+                "created": created,
+            }),
+        )?;
+        self.emit("turn.started", true, None, json!({}))
+    }
+
+    pub fn delta(&mut self, turn_id: Option<&str>, delta: &str) -> Result<()> {
+        if turn_id.is_some_and(|id| Some(id) != self.turn_id.as_deref()) {
+            return Ok(());
+        }
+        self.emit("message.delta", true, None, json!({"text": delta}))
+    }
+
+    pub fn apply_event(
+        &mut self,
+        seq: i64,
+        turn_id: &str,
+        kind: &str,
+        payload: &Value,
+    ) -> Result<()> {
+        if Some(turn_id) == self.turn_id.as_deref() && seq > self.last_seq {
+            self.last_seq = seq;
+            self.event(seq, kind, payload)?;
+        }
+        Ok(())
+    }
+
+    /// Take one frame of an in-process turn. An `error` frame is returned as an error.
     pub fn frame(&mut self, frame: &Value) -> Result<()> {
         match frame["type"].as_str() {
-            Some("error") => return Err(client::refusal(frame)),
+            Some("error") => {
+                let message = frame["message"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("request failed");
+                return Err(message.to_owned().into());
+            }
             Some("accepted") => {
-                self.session_id = frame["session_id"].as_str().unwrap_or_default().to_owned();
-                self.turn_id = frame["turn_id"].as_str().map(str::to_owned);
-                if self.progress {
-                    eprintln!("session {}", self.session_id);
-                    if let Some(turn) = &self.turn_id {
-                        eprintln!("turn {turn}");
-                    }
-                }
-                self.emit(
-                    "session.started",
-                    false,
-                    None,
-                    json!({
-                        "model": frame["model"],
-                        "effort": frame["effort"],
-                        "created": frame["created"],
-                    }),
+                let session_id = frame["session_id"].as_str().unwrap_or_default();
+                let turn_id = frame["turn_id"].as_str().unwrap_or_default();
+                self.accepted(
+                    session_id,
+                    turn_id,
+                    frame["model"].as_str(),
+                    frame["effort"].as_str(),
+                    frame["created"].as_bool().unwrap_or(false),
                 )?;
-                self.emit("turn.started", true, None, json!({}))?;
             }
             Some("response.output_text.delta") => {
-                self.emit("message.delta", true, None, json!({"text": frame["delta"]}))?;
+                self.delta(
+                    frame["turn_id"].as_str(),
+                    frame["delta"].as_str().unwrap_or_default(),
+                )?;
             }
-            Some("event") if frame["turn_id"].as_str() == self.turn_id.as_deref() => {
+            Some("event") => {
                 let seq = frame["seq"].as_i64().unwrap_or_default();
-                if seq > self.last_seq {
-                    self.last_seq = seq;
-                    self.event(
-                        seq,
-                        frame["kind"].as_str().unwrap_or_default(),
-                        &frame["payload"],
-                    )?;
-                }
+                let turn_id = frame["turn_id"].as_str().unwrap_or_default();
+                let kind = frame["kind"].as_str().unwrap_or_default();
+                self.apply_event(seq, turn_id, kind, &frame["payload"])?;
             }
             Some("result") if self.outcome.is_none() => {
                 self.text = frame["text"].as_str().map(str::to_owned);
@@ -394,64 +444,342 @@ impl Printer {
     }
 }
 
-/// Answer a question the turn waits for the way this terminal would: `--yes`
-/// accepts, a terminal is asked, anything else refuses at once. A question
-/// somebody answered first is left alone.
-fn decide(state: &Path, session: &str, frame: &Value, confirm: &mut Confirmer) -> Result<()> {
-    let payload = &frame["payload"];
+async fn answer_decision(
+    client: &RpcClient,
+    session_id: &str,
+    payload: &Value,
+    confirm: &mut Confirmer,
+) -> Result<()> {
     let accepted = confirm.path(
         payload["paths"][0].as_str().unwrap_or_default(),
         payload["diff"].as_str().unwrap_or_default(),
     )?;
-    client::decide(
-        state,
-        session,
+    send_decision_answer(
+        client,
+        session_id,
         payload["decision_id"].as_str().unwrap_or_default(),
         accepted,
-    )?;
-    Ok(())
+    )
+    .await
 }
 
-/// Follow a request that is already sent until its turn ends. When the
-/// connection drops first, the rest is read back with `attach`.
-pub fn follow(
-    mut connection: Connection,
-    state: &Path,
+async fn send_decision_answer(
+    client: &RpcClient,
+    session_id: &str,
+    decision_id: &str,
+    accepted: bool,
+) -> Result<()> {
+    match client
+        .request::<_, DecisionAnswerResult>(
+            "decision/answer",
+            DecisionAnswerParams {
+                session_id: session_id.to_owned(),
+                decision_id: decision_id.to_owned(),
+                accepted,
+                origin: None,
+            },
+        )
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(RpcClientError::Call(obj))
+            if obj
+                .data()
+                .is_some_and(|d| d.get().contains("already_resolved")) =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(rpc_error(err).into()),
+    }
+}
+
+/// Start one turn over JSON-RPC 2.0 and follow its subscription until the turn
+/// terminates, reconnecting on drop if needed.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_turn_rpc(
+    target: &RpcTarget,
+    mut client: Arc<RpcClient>,
+    workspace: &Path,
+    session: Option<&str>,
+    op: TurnOp,
+    model: Option<String>,
+    effort: Option<String>,
+    base_url: Option<String>,
+    config: Option<&Path>,
     printer: &mut Printer,
     confirm: &mut Confirmer,
     interrupt: Option<&Interrupt>,
 ) -> Result<()> {
+    let mut sub = match session {
+        Some(id) => Some(client.subscribe_session(id, 0).await.map_err(rpc_error)?),
+        None => None,
+    };
+
+    let started: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: workspace.to_string_lossy().into_owned(),
+                turn: op,
+                session_id: session.map(str::to_owned),
+                model,
+                effort,
+                base_url,
+                config: config.map(|p| p.to_string_lossy().into_owned()),
+                origin: None,
+                client_msg_id: None,
+            },
+        )
+        .await
+        .map_err(rpc_error)?;
+
+    printer.accepted(
+        &started.session_id,
+        &started.turn_id,
+        started.model.as_deref(),
+        started.effort.as_deref(),
+        started.created,
+    )?;
+
+    let current_client = Arc::new(Mutex::new(Arc::clone(&client)));
+    if let Some(interrupt) = interrupt {
+        let cancel_client = Arc::clone(&current_client);
+        let sid = started.session_id.clone();
+        let tid = started.turn_id.clone();
+        let rt = tokio::runtime::Handle::current();
+        interrupt.arm(move || {
+            let rpc = Arc::clone(&cancel_client.lock().unwrap());
+            let sid = sid.clone();
+            let tid = tid.clone();
+            rt.spawn(async move {
+                let _ = rpc
+                    .request::<_, TurnCancelResult>(
+                        "turn/cancel",
+                        TurnCancelParams {
+                            session_id: sid,
+                            turn_id: Some(tid),
+                            origin: None,
+                        },
+                    )
+                    .await;
+            });
+        });
+    }
+
+    if sub.is_none() {
+        sub = Some(
+            client
+                .subscribe_session(&started.session_id, 0)
+                .await
+                .map_err(rpc_error)?,
+        );
+    }
+
     loop {
-        let mut busy = true;
-        while let Some(frame) = connection.next_frame()? {
-            match frame["type"].as_str() {
-                Some("subscribed") => busy = frame["busy"] == true,
-                Some("caught_up") if !busy => return Ok(()),
-                Some("idle") => return Ok(()),
-                _ => {}
-            }
-            printer.frame(&frame)?;
-            if frame["type"] == "event" && frame["kind"] == "decision_opened" {
-                decide(state, printer.session_id(), &frame, confirm)?;
-            }
-            if frame["type"] == "accepted"
-                && let Some(interrupt) = interrupt
-            {
-                let state = state.to_owned();
-                let session = printer.session_id().to_owned();
-                let turn = printer.turn_id().map(str::to_owned);
-                interrupt.arm(move || {
-                    let _ = client::cancel_turn(&state, &session, turn.as_deref());
-                });
+        let stream = sub.as_mut().expect("subscription initialized");
+        while let Some(item) = stream.next().await {
+            let notif = item?;
+            match notif {
+                SessionNotification::Delta { turn_id, delta } => {
+                    printer.delta(turn_id.as_deref(), &delta)?;
+                }
+                SessionNotification::Event {
+                    seq,
+                    turn_id,
+                    kind,
+                    payload,
+                    ..
+                } => {
+                    let is_target = turn_id == started.turn_id;
+                    let is_new = seq > printer.last_seq;
+                    printer.apply_event(seq, &turn_id, &kind, &payload)?;
+                    if is_target && is_new && kind == "decision_opened" {
+                        answer_decision(&client, &started.session_id, &payload, confirm).await?;
+                    }
+                    if printer.ended() {
+                        return Ok(());
+                    }
+                }
+                SessionNotification::State { .. } => {}
             }
         }
         if printer.ended() {
             return Ok(());
         }
-        if printer.session_id().is_empty() {
-            return Err("the daemon closed the connection before accepting the turn".into());
+        client = Arc::new(target.connect_required(true, "praxis-exec").await?);
+        *current_client.lock().unwrap() = Arc::clone(&client);
+        sub = Some(
+            client
+                .subscribe_session(&started.session_id, printer.last_seq)
+                .await
+                .map_err(rpc_error)?,
+        );
+    }
+}
+
+/// Attach to one session and stream committed events & live deltas as JSON lines.
+pub async fn attach_rpc(
+    target: &RpcTarget,
+    mut client: Arc<RpcClient>,
+    session_id: &str,
+    after: i64,
+) -> Result<()> {
+    let mut last_seq = after;
+    loop {
+        let mut sub = client
+            .subscribe_session(session_id, last_seq)
+            .await
+            .map_err(rpc_error)?;
+        let mut caught_up = false;
+        while let Some(item) = sub.next().await {
+            let notif = item?;
+            match notif {
+                SessionNotification::State {
+                    caught_up: true,
+                    busy: is_busy,
+                    ..
+                } => {
+                    caught_up = true;
+                    if !is_busy {
+                        return Ok(());
+                    }
+                }
+                SessionNotification::State { .. } => {}
+                SessionNotification::Delta { turn_id, delta } => {
+                    let mut line = json!({
+                        "type": "response.output_text.delta",
+                        "delta": delta,
+                    });
+                    if let Some(turn_id) = turn_id {
+                        line["turn_id"] = json!(turn_id);
+                    }
+                    writeln!(io::stdout(), "{line}")?;
+                }
+                SessionNotification::Event {
+                    seq,
+                    cursor,
+                    turn_id,
+                    kind,
+                    payload,
+                } => {
+                    if seq <= last_seq {
+                        continue;
+                    }
+                    last_seq = seq;
+                    let line = json!({
+                        "type": "event",
+                        "seq": seq,
+                        "cursor": cursor,
+                        "turn_id": turn_id,
+                        "kind": kind,
+                        "payload": payload,
+                    });
+                    writeln!(io::stdout(), "{line}")?;
+                    io::stdout().flush()?;
+                    if caught_up
+                        && matches!(
+                            kind.as_str(),
+                            "turn_finished" | "turn_failed" | "turn_cancelled"
+                        )
+                        && settle_or_continue(&client, session_id, &turn_id).await?
+                    {
+                        return Ok(());
+                    }
+                }
+            }
         }
-        connection = client::attach_connection(state, printer.session_id(), printer.last_seq)?;
+        client = Arc::new(target.connect_required(true, "praxis-attach").await?);
+    }
+}
+
+/// Wait briefly after a terminal event on live attach to see whether a queued or
+/// redirected turn started immediately (`true` means the session is now idle).
+async fn settle_or_continue(
+    client: &RpcClient,
+    session_id: &str,
+    ended_turn: &str,
+) -> Result<bool> {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+    loop {
+        let status = client.daemon_status().await.map_err(rpc_error)?;
+        match status.sessions.iter().find(|s| s.session_id == session_id) {
+            Some(s) if s.busy => {
+                if s.turn_id.as_deref() != Some(ended_turn) {
+                    return Ok(false);
+                }
+            }
+            _ => return Ok(true),
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+/// Revert the last turn of a session over JSON-RPC, answering the undo decision.
+pub async fn revert_rpc(
+    client: &RpcClient,
+    session_id: &str,
+    workspace: Option<&Path>,
+    config: Option<&Path>,
+    confirm: &mut Confirmer,
+) -> Result<String> {
+    let show: Value = client
+        .request(
+            "session/show",
+            SessionIdParams {
+                session_id: session_id.to_owned(),
+                workspace: workspace.map(|p| p.to_string_lossy().into_owned()),
+                config: config.map(|p| p.to_string_lossy().into_owned()),
+                origin: None,
+            },
+        )
+        .await
+        .map_err(rpc_error)?;
+    let last_seq = show["last_seq"].as_i64().unwrap_or_default();
+    let mut sub = client
+        .subscribe_session(session_id, last_seq)
+        .await
+        .map_err(rpc_error)?;
+    let revert_fut = client.request::<_, SessionRevertResult>(
+        "session/revert",
+        SessionIdParams {
+            session_id: session_id.to_owned(),
+            workspace: workspace.map(|p| p.to_string_lossy().into_owned()),
+            config: config.map(|p| p.to_string_lossy().into_owned()),
+            origin: None,
+        },
+    );
+    tokio::pin!(revert_fut);
+    let mut last_seq = last_seq;
+    loop {
+        tokio::select! {
+            result = &mut revert_fut => {
+                return Ok(result.map_err(rpc_error)?.text);
+            }
+            notif = sub.next() => {
+                if let Some(Ok(SessionNotification::Event {
+                    seq, kind, payload, ..
+                })) = notif
+                    && seq > last_seq
+                {
+                    last_seq = seq;
+                    if kind == "decision_opened" {
+                        let accepted = confirm.undo(
+                            payload["diff"].as_str().unwrap_or_default(),
+                        )?;
+                        send_decision_answer(
+                            client,
+                            session_id,
+                            payload["decision_id"].as_str().unwrap_or_default(),
+                            accepted,
+                        )
+                        .await?;
+                    }
+                }
+            }
+        }
     }
 }
 

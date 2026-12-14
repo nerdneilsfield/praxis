@@ -81,12 +81,14 @@ fn app() -> App {
     let cfg = WorkerConfig {
         workspace: "/tmp/work".into(),
         state_dir: "/tmp/state".into(),
+        tabs_dir: "/tmp/state/tui-tabs".into(),
         config_path: "/tmp/config.toml".into(),
         config_explicit: false,
         model: None,
         base_url: None,
         effort: None,
         context_window: 100_000,
+        remote: None,
     };
     let mut app = App::new(cfg, Some("local/model".into()), None);
     app.session = Some("s1".into());
@@ -100,7 +102,8 @@ fn event(seq: i64, turn: &str, kind: &str, payload: Value) -> Event {
 }
 
 fn delta(app: &mut App, text: &str) {
-    app.frame(&json!({"type": "response.output_text.delta", "delta": text}));
+    let id = app.tabs()[app.active()].id;
+    app.find_mut(id).unwrap().delta(text);
 }
 
 fn key(code: KeyCode) -> KeyEvent {

@@ -89,6 +89,8 @@ pub struct SessionsListParams {
     #[serde(default)]
     pub all: Option<bool>,
     #[serde(default)]
+    pub config: Option<String>,
+    #[serde(default)]
     pub origin: Option<Origin>,
 }
 
@@ -536,6 +538,19 @@ pub struct WorkspaceCompleteResult {
     pub entries: Vec<String>,
 }
 
+/// Client environment overrides forwarded for `config/show`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ConfigEnvParams {
+    #[serde(default)]
+    pub config: Option<String>,
+    #[serde(default)]
+    pub state_dir: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+}
+
 /// Parameters for `config/show`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ConfigShowParams {
@@ -545,6 +560,10 @@ pub struct ConfigShowParams {
     pub config: Option<String>,
     #[serde(default)]
     pub sources: Option<bool>,
+    #[serde(default)]
+    pub state_dir_cli: Option<bool>,
+    #[serde(default)]
+    pub env: Option<ConfigEnvParams>,
     #[serde(default)]
     pub origin: Option<Origin>,
 }

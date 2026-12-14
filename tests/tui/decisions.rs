@@ -4,7 +4,7 @@ use super::{
     turns::{local_model, reply},
 };
 use httpmock::{Mock, MockServer, prelude::*};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{fs, time::Duration};
 
 /// The model proposes one memory file whenever it is asked to refine.
@@ -51,14 +51,16 @@ fn a_session_that_waits_for_a_decision_is_offered_and_asks_when_opened() {
     let session = ui.session();
 
     // Another connection asks for memory edits, and nobody answers.
-    let accepted = ui.request(json!({
-        "op": "turn",
-        "session_id": session,
-        "model": "tui-local",
-        "base_url": server.base_url(),
-        "turn": {"refine": {"global": false}},
-    }));
-    assert_eq!(accepted["type"], "accepted", "{accepted}");
+    let started: Value = ui.rpc(
+        "turn/start",
+        json!({
+            "session_id": session,
+            "model": "tui-local",
+            "base_url": server.base_url(),
+            "turn": {"refine": {"global": false}},
+        }),
+    );
+    assert!(started["turn_id"].is_string(), "{started}");
     ui.wait_events(&session, "decision_opened", 1);
 
     // A terminal that starts now learns from the workspace's history that
@@ -113,13 +115,15 @@ fn a_question_answered_by_another_connection_closes_here() {
     let (_, opened) = ui.wait_events(&session, "decision_opened", 1)[0].clone();
 
     // Another connection answers first.
-    let decided = ui.request(json!({
-        "op": "decide",
-        "session_id": session,
-        "decision_id": opened["decision_id"],
-        "accepted": true,
-    }));
-    assert_eq!(decided["type"], "decided", "{decided}");
+    let decided: Value = ui.rpc(
+        "decision/answer",
+        json!({
+            "session_id": session,
+            "decision_id": opened["decision_id"],
+            "accepted": true,
+        }),
+    );
+    assert_eq!(decided["resolved"], true, "{decided}");
     ui.wait_for(
         |screen| !screen.contains("确认写入"),
         "the question to close",

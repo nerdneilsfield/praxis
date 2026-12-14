@@ -1,0 +1,294 @@
+//! Text report formatters for JSON-RPC query results.
+
+use super::types::{AuthStatusResult, TrustStatusKind};
+use serde_json::Value;
+
+pub fn auth_report(status: &AuthStatusResult) -> String {
+    status
+        .providers
+        .iter()
+        .map(|provider| {
+            let label = &provider.label;
+            if !provider.logged_in {
+                format!("{label}: logged out")
+            } else if let Some(id) = &provider.account_id {
+                format!("{label}: logged in (account {id})")
+            } else {
+                format!("{label}: logged in")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn trust_word(kind: TrustStatusKind) -> &'static str {
+    match kind {
+        TrustStatusKind::Trusted => "trusted",
+        TrustStatusKind::Untrusted => "untrusted",
+        TrustStatusKind::Unset => "unset",
+    }
+}
+
+pub fn doctor_report(value: &Value) -> String {
+    let mut lines = vec![format!(
+        "praxis doctor {}",
+        value["version"].as_str().unwrap_or_default()
+    )];
+    for check in value["checks"].as_array().into_iter().flatten() {
+        let status = match check["status"].as_str() {
+            Some("ok") => "ok  ",
+            Some("warn") => "warn",
+            _ => "FAIL",
+        };
+        lines.push(format!(
+            "{status} {}: {}",
+            check["name"].as_str().unwrap_or_default(),
+            check["detail"].as_str().unwrap_or_default(),
+        ));
+    }
+    lines.join("\n")
+}
+
+pub fn config_field<'a>(value: &'a Value, key: &str) -> &'a str {
+    value["fields"][key]["value"].as_str().unwrap_or_default()
+}
+
+pub fn config_summary(value: &Value) -> String {
+    let model = [
+        config_field(value, "model.name"),
+        config_field(value, "model.id"),
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty())
+    .unwrap_or("not configured");
+    let provider = config_field(value, "model.provider");
+    let provider = if provider.is_empty() {
+        "none"
+    } else {
+        provider
+    };
+    let effort = config_field(value, "model.effort");
+    let effort = if effort.is_empty() { "default" } else { effort };
+    format!(
+        "workspace {}\nmodel {model}\nprovider {provider}\napi {}\neffort {effort}\ncontext {} · reserve {}\ntrust {}",
+        config_field(value, "workspace"),
+        config_field(value, "model.api"),
+        config_field(value, "model.context_window"),
+        config_field(value, "model.reserve_output_tokens"),
+        config_field(value, "project.enabled"),
+    )
+}
+
+pub fn skills_report(value: &Value) -> String {
+    let skills = value["skills"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if skills.is_empty() {
+        return "no skills configured".into();
+    }
+    skills
+        .iter()
+        .map(|skill| {
+            let invocation = if skill["model_invocation"].as_bool().unwrap_or(true) {
+                ""
+            } else {
+                " (manual only)"
+            };
+            format!(
+                "{}{} [{}] {}",
+                skill["name"].as_str().unwrap_or_default(),
+                invocation,
+                skill["scope"].as_str().unwrap_or_default(),
+                skill["path"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn mcp_report(value: &Value) -> String {
+    let servers = value["servers"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if servers.is_empty() {
+        return "no MCP servers configured".into();
+    }
+    servers
+        .iter()
+        .map(|server| {
+            let status = if server["enabled"].as_bool().unwrap_or(false) {
+                "enabled"
+            } else {
+                "disabled"
+            };
+            format!(
+                "{} [{}, {status}]",
+                server["name"].as_str().unwrap_or_default(),
+                server["transport"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn models_report(value: &Value) -> String {
+    let current = value["current"].as_str();
+    value["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|model| {
+            let key = model["key"].as_str().unwrap_or_default();
+            let mark = if current == Some(key) { "*" } else { " " };
+            format!(
+                "{mark} {key} · api {} · context {} · reserve {}",
+                model["api"].as_str().unwrap_or_default(),
+                model["context_window"].as_u64().unwrap_or_default(),
+                model["reserve_output_tokens"].as_u64().unwrap_or_default(),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn session_show_report(shown: &Value) -> String {
+    format!(
+        "session {}\nworkspace {}\nmodel {} · effort {}\nseq {} · pending {}\nlast turn {}",
+        shown["session_id"].as_str().unwrap_or_default(),
+        shown["workspace"].as_str().unwrap_or_default(),
+        shown["model"].as_str().unwrap_or("not configured"),
+        shown["effort"].as_str().unwrap_or("default"),
+        shown["last_seq"],
+        shown["pending"],
+        match shown["last_turn"].as_object() {
+            Some(turn) => format!(
+                "{} ({})",
+                turn["turn_id"].as_str().unwrap_or_default(),
+                turn["state"].as_str().unwrap_or_default()
+            ),
+            None => "none".into(),
+        },
+    )
+}
+
+fn context_stats_line(stats: &Value) -> String {
+    format!(
+        "context ~{} / {} input tokens (window {} minus output reserve {}); source compacted through seq {}",
+        stats["estimated_tokens"].as_u64().unwrap_or_default(),
+        stats["input_budget"].as_u64().unwrap_or_default(),
+        stats["context_window"].as_u64().unwrap_or_default(),
+        stats["reserve_output_tokens"].as_u64().unwrap_or_default(),
+        stats["compacted_through_seq"]
+            .as_i64()
+            .map(|seq| seq.to_string())
+            .unwrap_or_else(|| "none".into()),
+    )
+}
+
+pub fn context_report(value: &Value) -> String {
+    let mut report = context_stats_line(value);
+    let folded = value["folded_through_seq"].as_i64().unwrap_or_default();
+    if folded > 0 {
+        report.push_str(&format!(" · folded through seq {folded}"));
+    }
+    for entry in value["pinned"].as_array().into_iter().flatten() {
+        let seq = entry["seq"].as_i64().unwrap_or_default();
+        let text = entry["text"].as_str().unwrap_or_default();
+        let first_line = text.lines().next().unwrap_or_default();
+        report.push_str(&format!(
+            "\npinned seq {seq}: {}",
+            first_line.chars().take(60).collect::<String>()
+        ));
+    }
+    report
+}
+
+fn hit_rate(cached: u64, input: u64) -> String {
+    cached
+        .saturating_mul(100)
+        .checked_div(input)
+        .map_or_else(|| "-".into(), |percent| format!("{percent}%"))
+}
+
+fn format_cost(cost: f64) -> String {
+    if cost < 0.01 {
+        format!("${cost:.6}")
+    } else {
+        format!("${cost:.4}")
+    }
+}
+
+fn format_latency(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else {
+        format!("{:.2}s", ms as f64 / 1_000.0)
+    }
+}
+
+pub fn usage_report(usage: &Value) -> String {
+    let count = |n: Option<u64>| n.map_or_else(|| "unknown".into(), |n| n.to_string());
+    let cache = |input: Option<u64>, cached: Option<u64>| match (input, cached) {
+        (Some(input), Some(cached)) => format!(
+            "cached {cached} ({}) · uncached {}",
+            hit_rate(cached, input),
+            input.saturating_sub(cached)
+        ),
+        _ => "cached unknown · uncached unknown".into(),
+    };
+    let unpriced = usage["unpriced_requests"].as_u64().unwrap_or_default();
+    let cost = match usage["cost_usd"].as_f64() {
+        None => "unknown".into(),
+        Some(cost) if unpriced == 0 => format_cost(cost),
+        Some(cost) => format!("{} + {unpriced} unpriced", format_cost(cost)),
+    };
+    let requests = usage["requests"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut report = context_stats_line(&usage["context"]);
+    report.push_str(&format!(
+        "\nusage · {} requests · {} compact · input {} · {} · output {} · cost {cost} · first token {} · tools {} calls / {}",
+        requests.len(),
+        usage["compactions"].as_u64().unwrap_or_default(),
+        count(usage["input_tokens"].as_u64()),
+        cache(
+            usage["input_tokens"].as_u64(),
+            usage["cached_input_tokens"].as_u64()
+        ),
+        count(usage["output_tokens"].as_u64()),
+        usage["first_token_ms"]
+            .as_u64()
+            .map_or_else(|| "unknown".into(), format_latency),
+        usage["tool_calls"].as_u64().unwrap_or_default(),
+        format_latency(usage["tool_ms"].as_u64().unwrap_or_default()),
+    ));
+    for request in requests {
+        let write = request["cache_creation_tokens"]
+            .as_u64()
+            .map(|n| format!(" · cache write {n}"))
+            .unwrap_or_default();
+        report.push_str(&format!(
+            "\nrequest {}#{} · purpose {} · model {} · input {} · {}{write} · output {} · cost {} · first token {}",
+            request["turn"].as_str().unwrap_or_default(),
+            request["seq"].as_i64().unwrap_or_default(),
+            request["purpose"].as_str().unwrap_or_default(),
+            request["model"].as_str().unwrap_or("unknown"),
+            count(request["input_tokens"].as_u64()),
+            cache(
+                request["input_tokens"].as_u64(),
+                request["cached_input_tokens"].as_u64()
+            ),
+            count(request["output_tokens"].as_u64()),
+            request["cost_usd"]
+                .as_f64()
+                .map_or_else(|| "unknown".into(), format_cost),
+            request["first_token_ms"]
+                .as_u64()
+                .map_or_else(|| "unknown".into(), format_latency),
+        ));
+    }
+    report
+}

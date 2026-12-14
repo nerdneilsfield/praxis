@@ -63,7 +63,11 @@ struct DaemonGuard {
 
 impl Drop for DaemonGuard {
     fn drop(&mut self) {
-        let _ = daemon::manage(&self.state, "stop", None);
+        let state = self.state.clone();
+        let _ = thread::spawn(move || {
+            let _ = daemon::manage(&state, "stop", None);
+        })
+        .join();
     }
 }
 
@@ -809,6 +813,18 @@ async fn events_watch_receives_lifecycle_and_unwatches() -> Result<()> {
     }
 
     drop(watch);
+    while tokio::time::Instant::now() < deadline {
+        if client
+            .daemon_status()
+            .await?
+            .sessions
+            .iter()
+            .all(|s| !s.busy)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     client.daemon_stop().await?;
     Ok(())
 }

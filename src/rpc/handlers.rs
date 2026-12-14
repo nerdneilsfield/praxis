@@ -87,7 +87,7 @@ fn check_origin(
     Ok(())
 }
 
-fn reject_remote(
+pub(super) fn reject_remote(
     origin: Option<&Origin>,
     method: &str,
 ) -> std::result::Result<(), ErrorObjectOwned> {
@@ -213,14 +213,13 @@ pub(super) fn turn_start(
         effort: info.effort.clone(),
         duplicate: None,
     };
-    let (info, _, _) = daemon::start_turn_op(
+    let info = daemon::start_turn_op(
         svc,
         params.turn,
         params.session_id.as_deref(),
         options,
         origin_json(params.origin.as_ref()),
         claim,
-        false,
         |info| serde_json::to_value(to_result(info)).unwrap_or(Value::Null),
     )
     .map_err(map_op_err)?;
@@ -443,20 +442,6 @@ pub(super) fn session_fork(
 ) -> std::result::Result<SessionForkResult, ErrorObjectOwned> {
     reject_remote(params.origin.as_ref(), "session/fork")?;
     let ws = session_workspace(svc, &params.session_id, params.workspace.as_deref())?;
-    let slot = daemon::slot(&svc.registry, &svc.state, &params.session_id)
-        .map_err(|e| rpc_error(RpcErrorCode::NotFound, e.to_string()))?;
-    {
-        let guard = slot.entry.lock().unwrap();
-        if guard.working || guard.undoing {
-            return Err(rpc_error(
-                RpcErrorCode::Busy,
-                format!(
-                    "session {} has a turn or undo in progress",
-                    params.session_id
-                ),
-            ));
-        }
-    }
     let options = build_options(svc, Some(ws), params.config.as_deref(), None, None, None);
     let config =
         Config::load(options).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
@@ -514,8 +499,24 @@ pub(super) fn sessions_list(
         ));
     };
 
-    let summaries = history::summaries(workspace_path.as_deref(), &svc.state, true)
-        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    if workspace_path.is_some() || params.config.is_some() {
+        let options = build_options(
+            svc,
+            workspace_path.clone(),
+            params.config.as_deref(),
+            None,
+            None,
+            None,
+        );
+        Config::load(options).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    }
+
+    let summaries = history::summaries(
+        workspace_path.as_deref(),
+        &svc.state,
+        params.all.unwrap_or(false),
+    )
+    .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
 
     let live_snapshot: std::collections::HashMap<String, (bool, Option<String>, bool)> = svc
         .registry
@@ -716,7 +717,14 @@ pub(super) fn models_list(
     }
     let config = Config::load_for(options, Some(CatalogUse::Listing))
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
-    Ok(config.models_json(config.model.as_deref()))
+    let mut result = config.models_json(config.model.as_deref());
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert(
+            "report".into(),
+            Value::String(config.models_report(config.model.as_deref())),
+        );
+    }
+    Ok(result)
 }
 
 pub(super) fn workspace_trust(
@@ -834,8 +842,18 @@ pub(super) fn config_show(
     let ws = params.workspace.as_deref().map(expand_path);
     check_origin(svc, params.origin.as_ref(), Permission::Read, ws.as_deref())?;
     let options = build_options(svc, ws, params.config.as_deref(), None, None, None);
-    let config =
-        Config::load(options).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    let env_override = (params.state_dir_cli.is_some() || params.env.is_some()).then(|| {
+        let env = params.env.as_ref();
+        crate::config::ConfigEnv {
+            config: env.and_then(|e| e.config.clone()),
+            state_dir: env.and_then(|e| e.state_dir.clone()),
+            model: env.and_then(|e| e.model.clone()),
+            base_url: env.and_then(|e| e.base_url.clone()),
+            state_dir_cli: params.state_dir_cli,
+        }
+    });
+    let config = Config::load_for_env(options, None, env_override.as_ref())
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     Ok(json!({
         "fields": config.show_json(),
         "report": config.show(params.sources.unwrap_or(false)),

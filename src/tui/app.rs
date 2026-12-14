@@ -6,11 +6,11 @@
 use super::{
     board::{Board, Tell},
     popup::{PickerKind, PickerRow, Popup},
-    state::{Effect, Link, Reply, Tab, Unseen, WorkerConfig, queue_request},
+    state::{Effect, InboxAction, Link, Reply, Tab, Unseen, WorkerConfig},
 };
 use crate::history::{BoardSession, Event};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::HashMap,
     ops::{Deref, DerefMut},
@@ -70,7 +70,7 @@ fn tag(id: u64, effects: Vec<Effect>) -> Effects {
 impl App {
     /// An app with one empty tab.
     pub fn new(cfg: WorkerConfig, model: Option<String>, effort: Option<String>) -> Self {
-        let first = Tab::new(0, cfg.clone(), None, model, effort, None);
+        let first = Tab::new(0, None, model, effort, None);
         Self {
             cfg,
             link: Link::Connecting,
@@ -149,7 +149,7 @@ impl App {
                 None,
             ),
         };
-        Tab::new(id, self.cfg.clone(), session, model, effort, initial)
+        Tab::new(id, session, model, effort, initial)
     }
 
     /// An empty tab, shown. The first message goes out when the daemon is there.
@@ -453,8 +453,12 @@ impl App {
 
     /// `m` and `s` of the board: a message for a session.
     fn tell(&mut self, id: u64, tell: Tell, session: String, text: String) -> Effects {
-        let request = match tell {
-            Tell::Message => queue_request(&self.cfg, &session, &text, None),
+        let action = match tell {
+            Tell::Message => InboxAction::Queue {
+                session,
+                text,
+                replaces: None,
+            },
             Tell::Steer => {
                 let Some(turn) = self.live.get(&session).and_then(|live| live.turn.clone()) else {
                     if let Some(board) = &mut self.board {
@@ -462,14 +466,15 @@ impl App {
                     }
                     return Vec::new();
                 };
-                json!({"op": "steer", "session_id": session, "text": text, "turn_id": turn})
+                InboxAction::Steer {
+                    session,
+                    text,
+                    turn,
+                    replaces: None,
+                }
             }
         };
-        let expect = match tell {
-            Tell::Message => "queued",
-            Tell::Steer => "steered",
-        };
-        vec![(id, Effect::Send(request, Reply::Told { expect }))]
+        vec![(id, Effect::Send(action, Reply::Told))]
     }
 
     // ---- daemon -----------------------------------------------------------
@@ -494,20 +499,12 @@ impl App {
         }
     }
 
-    /// A frame of the worker that follows a tab.
-    pub fn incoming(&mut self, id: u64, generation: u64, frame: &Value) {
-        let active = self.tabs[self.active].id;
-        let Some(tab) = self.find(id).filter(|tab| tab.generation == generation) else {
-            return;
-        };
-        let session = tab.session.clone();
-        tab.frame(frame);
-        if id == active {
-            tab.unseen = None;
-            if tab.session != session {
-                self.tabs_changed = true;
-            }
-        }
+    pub fn find_mut(&mut self, id: u64) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|tab| tab.id == id)
+    }
+
+    pub fn has_tab(&self, id: u64) -> bool {
+        self.tabs.iter().any(|tab| tab.id == id)
     }
 
     /// The worker that followed a tab is done.
@@ -522,7 +519,7 @@ impl App {
     }
 
     pub fn reply(&mut self, id: u64, reply: Reply, result: Result<Value, String>) -> Effects {
-        if let Reply::Told { .. } = reply {
+        if let Reply::Told = reply {
             if let Some(board) = &mut self.board {
                 board.hint = Some(match result {
                     Ok(_) => "已发送".to_owned(),

@@ -32,7 +32,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     sync::mpsc,
     task::JoinSet,
 };
@@ -95,8 +95,16 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
         })
         .expect("register initialize");
 
+    #[derive(Default, serde::Deserialize)]
+    struct OriginOnly {
+        #[serde(default)]
+        origin: Option<Origin>,
+    }
+
     module
-        .register_method("daemon/status", |_params, ctx, ext| {
+        .register_method("daemon/status", |params, ctx, ext| {
+            let parsed: OriginOnly = parse_default(params)?;
+            handlers::reject_remote(parsed.origin.as_ref(), "daemon/status")?;
             let build_match = ext
                 .get::<Arc<ConnectionState>>()
                 .is_none_or(|conn| conn.build_match.load(Ordering::Acquire));
@@ -138,7 +146,9 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
         .expect("register daemon/status");
 
     module
-        .register_method("daemon/stop", |_params, ctx, _| {
+        .register_method("daemon/stop", |params, ctx, _| {
+            let parsed: OriginOnly = parse_default(params)?;
+            handlers::reject_remote(parsed.origin.as_ref(), "daemon/stop")?;
             handlers::daemon_stop(&ctx.svc)
         })
         .expect("register daemon/stop");
@@ -827,7 +837,7 @@ fn prepare_subscribe(
     let (tx, mut rx) = mpsc::unbounded_channel::<daemon::Frame>();
     let subscription = {
         let mut guard = slot.entry.lock().unwrap();
-        daemon::Subscription::push(&slot.entry, &mut guard, tx, false)
+        daemon::Subscription::push(&slot.entry, &mut guard, tx)
     };
 
     let config = history::stored_config(&svc.state, session_id)
@@ -868,9 +878,7 @@ async fn send_notif<T: serde::Serialize>(
 }
 
 fn frame_to_watch_notification(frame: &daemon::Frame) -> Option<WatchNotification> {
-    let daemon::Frame::Line(line) = frame else {
-        return None;
-    };
+    let daemon::Frame::Line(line) = frame;
     let value: Value = serde_json::from_str(line).ok()?;
     if value["type"].as_str()? != "event" {
         return None;
@@ -887,9 +895,7 @@ fn frame_to_watch_notification(frame: &daemon::Frame) -> Option<WatchNotificatio
 }
 
 fn frame_to_notification(frame: &daemon::Frame) -> Option<SessionNotification> {
-    let daemon::Frame::Line(line) = frame else {
-        return None;
-    };
+    let daemon::Frame::Line(line) = frame;
     let value: Value = serde_json::from_str(line).ok()?;
     match value["type"].as_str()? {
         "event" => Some(SessionNotification::Event {
@@ -907,27 +913,16 @@ fn frame_to_notification(frame: &daemon::Frame) -> Option<SessionNotification> {
     }
 }
 
-/// Serve one accepted Unix socket connection after its first line was peeked.
-pub async fn serve_unix(
-    first_line: String,
-    leftover: Vec<u8>,
-    stream: std::os::unix::net::UnixStream,
-    ctx: RpcContext,
-) -> Result<()> {
+/// Serve one accepted Unix socket connection as NDJSON JSON-RPC 2.0.
+pub async fn serve_unix(stream: std::os::unix::net::UnixStream, ctx: RpcContext) -> Result<()> {
     stream.set_nonblocking(true)?;
     let stream = tokio::net::UnixStream::from_std(stream)?;
     let (read_half, write_half) = stream.into_split();
-    let reader = std::io::Cursor::new(leftover).chain(read_half);
-    serve_ndjson(Some(first_line), reader, write_half, ctx).await
+    serve_ndjson(read_half, write_half, ctx).await
 }
 
 /// Run the per-connection NDJSON read/dispatch/write loop over arbitrary async streams.
-pub async fn serve_ndjson<R, W>(
-    first_line: Option<String>,
-    reader: R,
-    mut writer: W,
-    ctx: RpcContext,
-) -> Result<()>
+pub async fn serve_ndjson<R, W>(reader: R, mut writer: W, ctx: RpcContext) -> Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -965,19 +960,15 @@ where
     let mut in_flight: JoinSet<()> = JoinSet::new();
     let mut sub_tasks: JoinSet<()> = JoinSet::new();
     let mut lines = BufReader::new(reader);
-    let mut pending_first = first_line;
     let mut buf = String::new();
 
     loop {
-        let line = if let Some(first) = pending_first.take() {
-            first
-        } else {
-            buf.clear();
-            match lines.read_line(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => std::mem::take(&mut buf),
-            }
-        };
+        buf.clear();
+        match lines.read_line(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let line = std::mem::take(&mut buf);
 
         let trimmed = line.trim();
         if trimmed.is_empty() {

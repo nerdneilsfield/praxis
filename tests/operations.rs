@@ -68,19 +68,75 @@ fn detached_daemon_lifecycle() {
 
 #[test]
 fn a_new_installation_replaces_the_idle_daemon() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::net::UnixListener,
+    };
+
     let cli = Cli(tempfile::tempdir().unwrap());
-    let installed = cli.0.path().join("praxis");
-    std::fs::copy(env!("CARGO_BIN_EXE_praxis"), &installed).unwrap();
-    let initial = Command::new(installed)
-        .current_dir(cli.0.path())
-        .env_clear()
-        .env("HOME", cli.0.path())
-        .args(["--state-dir", "state", "daemon", "start"])
-        .output()
-        .unwrap();
-    assert!(initial.status.success());
+    let state = cli.0.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let socket = praxis::daemon::socket_path(&state);
+    let listener = UnixListener::bind(&socket).unwrap();
+    let mock = std::thread::spawn(move || {
+        loop {
+            let Ok((stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut stop_now = false;
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                line.clear();
+                let id = req["id"].clone();
+                let result = match req["method"].as_str() {
+                    Some("initialize") => serde_json::json!({
+                        "protocol": praxis::rpc::PROTOCOL_VERSION,
+                        "version": "0.0.0-old",
+                        "build": "old-build",
+                        "build_match": false,
+                        "pid": std::process::id(),
+                    }),
+                    Some("daemon/status") => serde_json::json!({
+                        "pid": std::process::id(),
+                        "version": "0.0.0-old",
+                        "build": "old-build",
+                        "build_match": false,
+                        "sessions": [],
+                    }),
+                    Some("doctor/run") => serde_json::json!({
+                        "version": "0.0.0-old",
+                        "ok": true,
+                        "checks": [{
+                            "name": "daemon",
+                            "status": "ok",
+                            "detail": format!(
+                                "running pid={} version=0.0.0-old build_match=false active=0",
+                                std::process::id()
+                            ),
+                        }],
+                    }),
+                    Some("daemon/stop") => {
+                        stop_now = true;
+                        let _ = std::fs::remove_file(&socket);
+                        serde_json::json!({})
+                    }
+                    other => panic!("unexpected method {other:?}"),
+                };
+                let resp = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result});
+                writeln!(writer, "{resp}").unwrap();
+                writer.flush().unwrap();
+                if stop_now {
+                    return;
+                }
+            }
+        }
+    });
     assert!(cli.run(&["doctor"]).contains("build_match=false"));
     assert!(cli.run(&["daemon", "start"]).contains("build_match=true"));
+    let _ = mock.join();
     cli.run(&["daemon", "stop"]);
 }
 

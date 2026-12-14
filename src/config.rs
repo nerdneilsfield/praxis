@@ -627,13 +627,11 @@ pub struct Config {
     pub config_explicit: bool,
     pub memory_dir: PathBuf,
     pub model: Option<String>,
-    pub(crate) model_explicit: bool,
     pub model_key: String,
     pub model_id: String,
     pub model_provider: Option<String>,
     pub api: ModelApi,
     pub base_url: Option<String>,
-    pub(crate) base_url_override: Option<String>,
     pub api_key_env: String,
     pub api_key_env_explicit: bool,
     pub env_references: Vec<String>,
@@ -861,14 +859,49 @@ fn resolve<T: From<String>>(
     file: Option<T>,
     path: &str,
 ) -> (Option<T>, String) {
+    resolve_with(cli, var, None, file, path)
+}
+
+fn resolve_with<T: From<String>>(
+    cli: Option<T>,
+    var: &str,
+    env_override: Option<&ConfigEnv>,
+    file: Option<T>,
+    path: &str,
+) -> (Option<T>, String) {
+    let env_value = match env_override {
+        Some(overrides) => overrides.get(var).map(str::to_owned),
+        None => env::var(var).ok(),
+    };
     if cli.is_some() {
         (cli, "CLI".into())
-    } else if let Ok(value) = env::var(var) {
+    } else if let Some(value) = env_value {
         (Some(value.into()), var.into())
     } else if file.is_some() {
         (file, path.into())
     } else {
         (None, "default".into())
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ConfigEnv {
+    pub config: Option<String>,
+    pub state_dir: Option<String>,
+    pub model: Option<String>,
+    pub base_url: Option<String>,
+    pub state_dir_cli: Option<bool>,
+}
+
+impl ConfigEnv {
+    fn get(&self, var: &str) -> Option<&str> {
+        match var {
+            "PRAXIS_CONFIG" => self.config.as_deref(),
+            "PRAXIS_STATE_DIR" => self.state_dir.as_deref(),
+            "PRAXIS_MODEL" => self.model.as_deref(),
+            "PRAXIS_BASE_URL" => self.base_url.as_deref(),
+            _ => None,
+        }
     }
 }
 
@@ -1525,6 +1558,14 @@ impl Config {
     /// Load the configuration; `wanted` says which model catalog entries the
     /// caller needs, so a stale or missing remote catalog is refreshed first.
     pub fn load_for(opts: Options, wanted: Option<CatalogUse<'_>>) -> Result<Self> {
+        Self::load_for_env(opts, wanted, None)
+    }
+
+    pub fn load_for_env(
+        opts: Options,
+        wanted: Option<CatalogUse<'_>>,
+        env_override: Option<&ConfigEnv>,
+    ) -> Result<Self> {
         let mut fields = Vec::new();
         let mut add = |key: &str, value: String, source: &str| {
             fields.push((key.to_owned(), value, source.to_owned()))
@@ -1543,18 +1584,36 @@ impl Config {
             return Err("workspace must be a directory".into());
         }
         add("workspace", workspace.display().to_string(), source);
-        let (config, source) = resolve(opts.config, "PRAXIS_CONFIG", None, "");
+        let (config, source) = resolve_with(opts.config, "PRAXIS_CONFIG", env_override, None, "");
         let optional = config.is_none();
         let path = resolved_config_path(config)?;
         let global = path.display().to_string();
         add("config", global.clone(), &source);
         let state_dir = resolve_state_dir(opts.state_dir.as_deref())?;
-        let source = if opts.state_dir.is_some() {
-            "CLI"
-        } else if env::var_os("PRAXIS_STATE_DIR").is_some() {
-            "PRAXIS_STATE_DIR"
-        } else {
-            "default"
+        let source = match env_override {
+            Some(overrides) => match overrides.state_dir_cli {
+                Some(true) => "CLI",
+                Some(false) if overrides.state_dir.is_some() => "PRAXIS_STATE_DIR",
+                Some(false) => "default",
+                None => {
+                    if opts.state_dir.is_some() {
+                        "CLI"
+                    } else if env::var_os("PRAXIS_STATE_DIR").is_some() {
+                        "PRAXIS_STATE_DIR"
+                    } else {
+                        "default"
+                    }
+                }
+            },
+            None => {
+                if opts.state_dir.is_some() {
+                    "CLI"
+                } else if env::var_os("PRAXIS_STATE_DIR").is_some() {
+                    "PRAXIS_STATE_DIR"
+                } else {
+                    "default"
+                }
+            }
         };
         add("state_dir", state_dir.display().to_string(), source);
         let trust = ProjectTrust::resolve(workspace.clone(), state_dir.clone())?;
@@ -1574,8 +1633,13 @@ impl Config {
                 "default"
             }
         };
-        let (model, s) = resolve(opts.model, "PRAXIS_MODEL", g.model.name.clone(), &global);
-        let model_explicit = s != "default";
+        let (model, s) = resolve_with(
+            opts.model,
+            "PRAXIS_MODEL",
+            env_override,
+            g.model.name.clone(),
+            &global,
+        );
         let effort = match opts.effort.as_deref() {
             Some(effort) => Some(reasoning_effort(effort).map(str::to_owned).ok_or_else(|| {
                 format!("--effort must be one of {}", REASONING_EFFORTS.join(", "))
@@ -1605,8 +1669,13 @@ impl Config {
         );
         let models_path = path.with_file_name("models.json");
         let models_origin = models_path.display().to_string();
-        let (base_override, base_source) =
-            resolve(opts.base_url, "PRAXIS_BASE_URL", None::<String>, &global);
+        let (base_override, base_source) = resolve_with(
+            opts.base_url,
+            "PRAXIS_BASE_URL",
+            env_override,
+            None::<String>,
+            &global,
+        );
         let default_base_url = g.model.base_url.clone();
         let (mut model_catalog, user_has_models) = ModelCatalog::load(&models_path, &state_dir)?;
         let needs_auth_default =
@@ -1902,13 +1971,11 @@ impl Config {
             config_explicit: !optional,
             memory_dir: dir,
             model,
-            model_explicit,
             model_key: selected.key,
             model_id: selected.id,
             model_provider: selected.provider,
             api: selected.api,
             base_url,
-            base_url_override: base_override,
             api_key_env,
             api_key_env_explicit,
             env_references,

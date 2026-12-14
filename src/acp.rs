@@ -3,10 +3,16 @@
 //! session, so the work goes on after the editor closes.
 
 use crate::{
-    Result, Session, TurnOp,
-    client::Connection,
-    config::{Config, Options},
-    daemon,
+    Result, TurnOp,
+    config::Options,
+    rpc::{
+        client::{RpcClient, RpcClientError, RpcTarget, rpc_error, warn_remote_mismatch},
+        types::{
+            DecisionAnswerParams, DecisionAnswerResult, SessionCreateParams, SessionCreateResult,
+            SessionIdParams, SessionNotification, TurnCancelParams, TurnCancelResult,
+            TurnStartParams, TurnStartResult,
+        },
+    },
 };
 use agent_client_protocol::{
     Agent, Client, Stdio,
@@ -18,16 +24,19 @@ use agent_client_protocol::{
             LoadSessionRequest, LoadSessionResponse, NewSessionRequest, NewSessionResponse,
             PermissionOption, PermissionOptionKind, PromptCapabilities, PromptRequest,
             PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, SessionId,
-            SessionNotification, SessionUpdate, StopReason, ToolCall, ToolCallContent,
-            ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+            SessionNotification as AcpSessionNotification, SessionUpdate, StopReason, ToolCall,
+            ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
         },
     },
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::HashMap,
     fmt::Display,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
 };
 
@@ -37,14 +46,17 @@ type AcpResult<T> = std::result::Result<T, agent_client_protocol::Error>;
 const PREVIEW_CHARS: usize = 4000;
 
 struct State {
+    target: RpcTarget,
     opts: Options,
     runtime: tokio::runtime::Handle,
+    client: tokio::sync::Mutex<Option<Arc<RpcClient>>>,
+    warned: AtomicBool,
     sessions: Mutex<HashMap<String, Arc<Live>>>,
 }
 
-/// A session this connection knows, with the configuration its turns run under.
+/// A session this connection knows, with the workspace it uses on the daemon.
 struct Live {
-    config: Config,
+    workspace: String,
     turn: Mutex<Turn>,
 }
 
@@ -61,13 +73,16 @@ fn internal(error: impl Display) -> agent_client_protocol::Error {
 }
 
 /// Serve one editor on stdin and stdout until it closes the connection.
-pub fn run(opts: Options) -> Result<()> {
+pub fn run(target: RpcTarget, opts: Options) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     let state = Arc::new(State {
+        target,
         opts,
         runtime: runtime.handle().clone(),
+        client: tokio::sync::Mutex::new(None),
+        warned: AtomicBool::new(false),
         sessions: Mutex::default(),
     });
     let (new, load, prompt, cancel) = (
@@ -164,27 +179,58 @@ fn live(state: &State, id: &SessionId) -> AcpResult<Arc<Live>> {
         })
 }
 
-fn open(state: &State, cwd: std::path::PathBuf, mcp_servers: usize) -> AcpResult<Arc<Live>> {
+async fn rpc(state: &State) -> AcpResult<Arc<RpcClient>> {
+    let mut guard = state.client.lock().await;
+    if let Some(client) = &*guard
+        && client.inner().is_connected()
+    {
+        return Ok(Arc::clone(client));
+    }
+    let client = Arc::new(
+        state
+            .target
+            .connect_required(true, "praxis-acp")
+            .await
+            .map_err(internal)?,
+    );
+    if state.target.is_remote() && !state.warned.swap(true, Ordering::Relaxed) {
+        warn_remote_mismatch(&client);
+    }
+    *guard = Some(Arc::clone(&client));
+    Ok(client)
+}
+
+fn open(cwd: std::path::PathBuf, mcp_servers: usize) -> Arc<Live> {
     if mcp_servers > 0 {
         eprintln!("praxis acp: ignoring {mcp_servers} MCP server(s) sent by the client");
     }
-    let config = Config::load(Options {
-        workspace: Some(cwd),
-        ..state.opts.clone()
-    })
-    .map_err(internal)?;
-    Ok(Arc::new(Live {
-        config,
+    Arc::new(Live {
+        workspace: cwd.display().to_string(),
         turn: Mutex::default(),
-    }))
+    })
 }
 
 fn new_session(state: &State, request: NewSessionRequest) -> AcpResult<SessionId> {
-    let live = open(state, request.cwd, request.mcp_servers.len())?;
-    let id = Session::create(&live.config)
-        .map_err(internal)?
-        .id()
-        .to_owned();
+    let live = open(request.cwd, request.mcp_servers.len());
+    let workspace = live.workspace.clone();
+    let created: SessionCreateResult = state.runtime.block_on(async {
+        let client = rpc(state).await?;
+        client
+            .request(
+                "session/create",
+                SessionCreateParams {
+                    workspace,
+                    model: state.opts.model.clone(),
+                    effort: state.opts.effort.clone(),
+                    base_url: state.opts.base_url.clone(),
+                    config: state.opts.config.as_ref().map(|p| p.display().to_string()),
+                    origin: None,
+                },
+            )
+            .await
+            .map_err(|e| internal(rpc_error(e)))
+    })?;
+    let id = created.session_id;
     state.sessions.lock().unwrap().insert(id.clone(), live);
     Ok(SessionId::new(id))
 }
@@ -196,30 +242,30 @@ fn load_session(
     cx: &ConnectionTo<Client>,
     request: LoadSessionRequest,
 ) -> AcpResult<()> {
-    let live = open(state, request.cwd, request.mcp_servers.len())?;
+    let live = open(request.cwd, request.mcp_servers.len());
     let id = request.session_id;
-    let mut conn = daemon::for_work(&live.config.state_dir, true, live.config.daemon_config())
-        .map_err(internal)?
-        .ok_or_else(|| internal("no daemon"))?;
-    conn.send(&json!({"op": "attach", "session_id": &*id.0, "after": 0}))
-        .map_err(internal)?;
     let mut titles = HashMap::new();
-    while let Some(frame) = conn.next_frame().map_err(internal)? {
-        match frame["type"].as_str() {
-            Some("error") => {
-                return Err(internal(
-                    frame["message"].as_str().unwrap_or("attach failed"),
-                ));
-            }
-            Some("event") => {
-                for update in updates(&frame, &mut titles, true) {
-                    notify(cx, &id, update)?;
+    state.runtime.block_on(async {
+        let client = rpc(state).await?;
+        let mut sub = client
+            .subscribe_session(&*id.0, 0)
+            .await
+            .map_err(|e| internal(rpc_error(e)))?;
+        while let Some(item) = sub.next().await {
+            match item.map_err(internal)? {
+                SessionNotification::Event { kind, payload, .. } => {
+                    for update in updates(&kind, &payload, &mut titles, true) {
+                        notify(cx, &id, update)?;
+                    }
                 }
+                SessionNotification::State {
+                    caught_up: true, ..
+                } => break,
+                _ => {}
             }
-            Some("caught_up") => break,
-            _ => {}
         }
-    }
+        Ok::<_, agent_client_protocol::Error>(())
+    })?;
     state
         .sessions
         .lock()
@@ -229,7 +275,7 @@ fn load_session(
 }
 
 fn prompt_turn(
-    state: &State,
+    state: &Arc<State>,
     cx: &ConnectionTo<Client>,
     request: PromptRequest,
 ) -> AcpResult<StopReason> {
@@ -237,105 +283,156 @@ fn prompt_turn(
     let live = live(state, &id)?;
     let text = prompt_text(&request.prompt)?;
     *live.turn.lock().unwrap() = Turn::default();
-    let config = &live.config;
-    let mut conn = daemon::for_work(&config.state_dir, true, config.daemon_config())
-        .map_err(internal)?
-        .ok_or_else(|| internal("no daemon"))?;
-    let mut run = json!({
-        "op": "turn",
-        "workspace": config.workspace.display().to_string(),
-        "model": config.model_explicit.then_some(config.model.clone()).flatten(),
-        "base_url": config.base_url_override,
-        "session_id": &*id.0,
-        "turn": TurnOp::Message(text),
+    let workspace = live.workspace.clone();
+    let result = state.runtime.block_on(async {
+        let client = rpc(state).await?;
+        let show: Value = client
+            .request(
+                "session/show",
+                SessionIdParams {
+                    session_id: (*id.0).to_owned(),
+                    workspace: None,
+                    config: None,
+                    origin: None,
+                },
+            )
+            .await
+            .map_err(|e| internal(rpc_error(e)))?;
+        let mut sub = client
+            .subscribe_session(&*id.0, show["last_seq"].as_i64().unwrap_or_default())
+            .await
+            .map_err(|e| internal(rpc_error(e)))?;
+        while let Some(item) = sub.next().await {
+            if matches!(
+                item.map_err(internal)?,
+                SessionNotification::State {
+                    caught_up: true,
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+        let started: TurnStartResult = client
+            .request(
+                "turn/start",
+                TurnStartParams {
+                    workspace,
+                    turn: TurnOp::Message(text),
+                    session_id: Some((*id.0).to_owned()),
+                    model: state.opts.model.clone(),
+                    effort: state.opts.effort.clone(),
+                    base_url: state.opts.base_url.clone(),
+                    config: state.opts.config.as_ref().map(|p| p.display().to_string()),
+                    origin: None,
+                    client_msg_id: None,
+                },
+            )
+            .await
+            .map_err(|e| internal(rpc_error(e)))?;
+        {
+            let mut slot = live.turn.lock().unwrap();
+            slot.id = Some(started.turn_id.clone());
+            if slot.cancel {
+                cancel_in_background(state, &id, started.turn_id.clone());
+            }
+        }
+        follow_turn(cx, &id, &client, &mut sub, &started.turn_id).await
     });
-    if config.config_explicit {
-        run["config"] = json!(config.config_path.display().to_string());
-    }
-    conn.send(&run).map_err(internal)?;
-    let result = follow_turn(state, cx, &id, &live, &mut conn);
     *live.turn.lock().unwrap() = Turn::default();
     result
 }
 
-/// Forward one turn's frames until the daemon reports idle. The first verdict
-/// wins: `turn_failed` carries the reason, the `failed` frame repeats it.
-fn follow_turn(
-    state: &State,
+/// Forward one turn's notifications until its terminal event arrives.
+async fn follow_turn(
     cx: &ConnectionTo<Client>,
     id: &SessionId,
-    live: &Live,
-    conn: &mut Connection,
+    client: &Arc<RpcClient>,
+    sub: &mut jsonrpsee::core::client::Subscription<SessionNotification>,
+    turn_id: &str,
 ) -> AcpResult<StopReason> {
-    let mut turn: Option<String> = None;
-    let mut verdict: Option<AcpResult<StopReason>> = None;
     let mut titles = HashMap::new();
     let mut confirms = 0;
-    while let Some(frame) = conn.next_frame().map_err(internal)? {
-        match frame["type"].as_str() {
-            Some("accepted") => {
-                turn = frame["turn_id"].as_str().map(str::to_owned);
-                let mut slot = live.turn.lock().unwrap();
-                slot.id.clone_from(&turn);
-                if slot.cancel {
-                    cancel_in_background(live, id, turn.clone());
-                }
+    while let Some(item) = sub.next().await {
+        let notif = item.map_err(internal)?;
+        match notif {
+            SessionNotification::Delta {
+                turn_id: Some(t),
+                delta,
+            } if t == turn_id => {
+                notify(
+                    cx,
+                    id,
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(delta.into())),
+                )?;
             }
-            Some("error" | "failed") => {
-                let message = frame["message"].as_str().unwrap_or("the turn failed");
-                verdict.get_or_insert_with(|| Err(internal(message)));
+            SessionNotification::Delta {
+                turn_id: None,
+                delta,
+            } => {
+                notify(
+                    cx,
+                    id,
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(delta.into())),
+                )?;
             }
-            Some("response.output_text.delta") => {
-                if let Some(delta) = frame["delta"].as_str() {
-                    notify(
-                        cx,
-                        id,
-                        SessionUpdate::AgentMessageChunk(ContentChunk::new(delta.into())),
-                    )?;
-                }
-            }
-            Some("event") if frame["kind"] == "decision_opened" => {
-                confirms += 1;
-                let accepted = confirm(state, cx, id, confirms, &frame["payload"])?;
-                crate::client::decide(
-                    &live.config.state_dir,
-                    &id.0,
-                    frame["payload"]["decision_id"].as_str().unwrap_or_default(),
-                    accepted,
-                )
-                .map_err(internal)?;
-            }
-            Some("event") if frame["turn_id"].as_str() == turn.as_deref() => {
-                let reason = frame["payload"]["reason"].as_str().unwrap_or("turn failed");
-                match frame["kind"].as_str() {
-                    Some("turn_finished") => verdict = verdict.or(Some(Ok(StopReason::EndTurn))),
-                    Some("turn_cancelled") => verdict = verdict.or(Some(Ok(StopReason::Cancelled))),
-                    Some("turn_failed") if reason == "output_limit" => {
-                        verdict = verdict.or(Some(Ok(StopReason::MaxTokens)));
+            SessionNotification::Event {
+                turn_id: ev_turn,
+                kind,
+                payload,
+                ..
+            } if ev_turn == turn_id => {
+                if kind == "decision_opened" {
+                    confirms += 1;
+                    let accepted = confirm(cx, id, confirms, &payload).await?;
+                    match client
+                        .request::<_, DecisionAnswerResult>(
+                            "decision/answer",
+                            DecisionAnswerParams {
+                                session_id: (*id.0).to_owned(),
+                                decision_id: payload["decision_id"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                                accepted,
+                                origin: None,
+                            },
+                        )
+                        .await
+                    {
+                        Ok(_) => {}
+                        Err(RpcClientError::Call(obj))
+                            if obj
+                                .data()
+                                .is_some_and(|d| d.get().contains("already_resolved")) => {}
+                        Err(err) => return Err(internal(rpc_error(err))),
                     }
-                    Some("turn_failed") => verdict = verdict.or(Some(Err(internal(reason)))),
+                    continue;
+                }
+                let reason = payload["reason"].as_str().unwrap_or("turn failed");
+                match kind.as_str() {
+                    "turn_finished" => return Ok(StopReason::EndTurn),
+                    "turn_cancelled" => return Ok(StopReason::Cancelled),
+                    "turn_failed" if reason == "output_limit" => return Ok(StopReason::MaxTokens),
+                    "turn_failed" => return Err(internal(reason)),
                     _ => {
-                        for update in updates(&frame, &mut titles, false) {
+                        for update in updates(&kind, &payload, &mut titles, false) {
                             notify(cx, id, update)?;
                         }
                     }
                 }
             }
-            Some("idle") => break,
             _ => {}
         }
     }
-    verdict.unwrap_or_else(|| {
-        Err(internal(
-            "the daemon closed the connection before the turn ended",
-        ))
-    })
+    Err(internal(
+        "the daemon closed the connection before the turn ended",
+    ))
 }
 
 /// Ask the editor whether the file may be written. A failed request counts as
 /// a refusal, as a lost terminal does for the TUI.
-fn confirm(
-    state: &State,
+async fn confirm(
     cx: &ConnectionTo<Client>,
     id: &SessionId,
     number: usize,
@@ -363,7 +460,7 @@ fn confirm(
         ],
     );
     let accepted = matches!(
-        state.runtime.block_on(cx.send_request(request).block_task()),
+        cx.send_request(request).block_task().await,
         Ok(reply) if matches!(&reply.outcome,
             RequestPermissionOutcome::Selected(selected) if &*selected.option_id.0 == "allow")
     );
@@ -383,27 +480,41 @@ fn confirm(
     Ok(accepted)
 }
 
-fn cancel_turn(state: &State, id: &SessionId) {
+fn cancel_turn(state: &Arc<State>, id: &SessionId) {
     let Ok(live) = live(state, id) else { return };
     let mut slot = live.turn.lock().unwrap();
     slot.cancel = true;
     if let Some(turn) = slot.id.clone() {
-        cancel_in_background(&live, id, Some(turn));
+        cancel_in_background(state, id, turn);
     }
 }
 
-fn cancel_in_background(live: &Live, id: &SessionId, turn: Option<String>) {
-    let Some(turn) = turn else { return };
-    let (state_dir, session) = (live.config.state_dir.clone(), (*id.0).to_owned());
-    thread::spawn(move || {
-        if let Err(error) = crate::client::cancel_turn(&state_dir, &session, Some(&turn)) {
-            eprintln!("praxis acp: cancel {session}/{turn}: {error}");
+fn cancel_in_background(state: &Arc<State>, id: &SessionId, turn: String) {
+    let runtime = state.runtime.clone();
+    let state = Arc::clone(state);
+    let session = (*id.0).to_owned();
+    runtime.spawn(async move {
+        let Ok(client) = rpc(&state).await else {
+            return;
+        };
+        if let Err(error) = client
+            .request::<_, TurnCancelResult>(
+                "turn/cancel",
+                TurnCancelParams {
+                    session_id: session.clone(),
+                    turn_id: Some(turn.clone()),
+                    origin: None,
+                },
+            )
+            .await
+        {
+            eprintln!("praxis acp: cancel {session}/{turn}: {}", rpc_error(error));
         }
     });
 }
 
 fn notify(cx: &ConnectionTo<Client>, id: &SessionId, update: SessionUpdate) -> AcpResult<()> {
-    cx.send_notification(SessionNotification::new(id.clone(), update))
+    cx.send_notification(AcpSessionNotification::new(id.clone(), update))
 }
 
 /// Text blocks are joined as they are. A link or an attached resource starts
@@ -443,18 +554,18 @@ fn prompt_text(blocks: &[ContentBlock]) -> AcpResult<String> {
 /// are only replayed: a live turn already showed them through deltas and the
 /// editor's own input.
 fn updates(
-    frame: &Value,
+    kind: &str,
+    payload: &Value,
     titles: &mut HashMap<String, String>,
     replay: bool,
 ) -> Vec<SessionUpdate> {
-    let payload = &frame["payload"];
     let chunk = |text: &str| ContentChunk::new(text.into());
-    match frame["kind"].as_str() {
-        Some("user_message") if replay => payload["content"]
+    match kind {
+        "user_message" if replay => payload["content"]
             .as_str()
             .map(|text| vec![SessionUpdate::UserMessageChunk(chunk(text))])
             .unwrap_or_default(),
-        Some("model_output") => {
+        "model_output" => {
             let mut out = Vec::new();
             for item in payload.as_array().into_iter().flatten() {
                 if item["type"] == "function_call" {
@@ -472,7 +583,7 @@ fn updates(
             }
             out
         }
-        Some("execution_started") => {
+        "execution_started" => {
             let call = payload["call_id"].as_str().unwrap_or_default();
             let title = titles
                 .get(call)
@@ -484,7 +595,7 @@ fn updates(
                     .status(ToolCallStatus::InProgress),
             )]
         }
-        Some("execution_finished") => {
+        "execution_finished" => {
             // A finished execution carries the host's JSON result as a string.
             let result: Value = payload["output"]
                 .as_str()

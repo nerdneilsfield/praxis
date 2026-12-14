@@ -1,5 +1,9 @@
 mod common;
 
+use praxis::rpc::{
+    client::RpcClient,
+    types::{SessionNotification, WatchNotification},
+};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
@@ -435,70 +439,103 @@ fn sessions_text(layout: &Layout, all: bool) -> Result<String> {
     Ok(String::from_utf8(out.stdout)?)
 }
 
+fn rpc_rt() -> Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?)
+}
+
+fn rpc_request(state: &Path, method: &str, params: Value) -> Result<Value> {
+    let sock = praxis::daemon::socket_path(state);
+    rpc_rt()?.block_on(async move {
+        let client =
+            RpcClient::connect_unix(&sock, "agents-test", env!("CARGO_PKG_VERSION"), None).await?;
+        Ok(client.request(method, params).await?)
+    })
+}
+
 fn status(state: &Path) -> Result<Value> {
-    daemon_line(state, &json!({"op": "status"}))
+    let sock = praxis::daemon::socket_path(state);
+    rpc_rt()?.block_on(async move {
+        let client =
+            RpcClient::connect_unix(&sock, "agents-test", env!("CARGO_PKG_VERSION"), None).await?;
+        Ok(serde_json::to_value(client.daemon_status().await?)?)
+    })
 }
 
-fn daemon_line(state: &Path, request: &Value) -> Result<Value> {
-    let mut stream = UnixStream::connect(praxis::daemon::socket_path(state))?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    serde_json::to_writer(&mut stream, request)?;
-    stream.write_all(b"\n")?;
-    stream.flush()?;
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line)?;
-    Ok(serde_json::from_str(line.trim())?)
+struct Watcher {
+    rt: tokio::runtime::Runtime,
+    _client: RpcClient,
+    sub: jsonrpsee::core::client::Subscription<WatchNotification>,
 }
 
-fn watch(state: &Path) -> Result<BufReader<UnixStream>> {
-    let mut stream = UnixStream::connect(praxis::daemon::socket_path(state))?;
-    stream.set_read_timeout(Some(Duration::from_millis(200)))?;
-    writeln!(stream, "{}", json!({"op": "watch"}))?;
-    let mut reader = BufReader::new(stream);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if Instant::now() >= deadline {
-            return Err("watch did not catch up".into());
-        }
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
-            Ok(0) => return Err("watch closed".into()),
-            Ok(_) if serde_json::from_str::<Value>(&line)?["type"] == "caught_up" => {
-                return Ok(reader);
+fn watch(state: &Path) -> Result<Watcher> {
+    let rt = rpc_rt()?;
+    let sock = praxis::daemon::socket_path(state);
+    let (client, sub) = rt.block_on(async move {
+        let client =
+            RpcClient::connect_unix(&sock, "agents-test", env!("CARGO_PKG_VERSION"), None).await?;
+        let mut sub = client.subscribe_watch(Some(0), None).await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match tokio::time::timeout_at(deadline, sub.next()).await {
+                Ok(Some(Ok(WatchNotification::State { caught_up: true }))) => break,
+                Ok(Some(Ok(_))) => {}
+                Ok(Some(Err(err))) => return Err::<_, Box<dyn std::error::Error>>(err.into()),
+                Ok(None) => return Err("watch closed".into()),
+                Err(_) => return Err("watch did not catch up".into()),
             }
-            Ok(_) => {}
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) => {}
-            Err(error) => return Err(error.into()),
         }
-    }
+        Ok((client, sub))
+    })?;
+    Ok(Watcher {
+        rt,
+        _client: client,
+        sub,
+    })
 }
 
-fn watch_frames(reader: &mut BufReader<UnixStream>, timeout: Duration) -> Result<Vec<Value>> {
-    let deadline = Instant::now() + timeout;
-    let mut frames = Vec::new();
-    while Instant::now() < deadline {
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => frames.push(serde_json::from_str(line.trim())?),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                if !frames.is_empty() {
-                    break;
+fn watch_frames(watcher: &mut Watcher, timeout: Duration) -> Result<Vec<Value>> {
+    watcher.rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut frames = Vec::new();
+        while tokio::time::Instant::now() < deadline {
+            let wait = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .min(Duration::from_millis(200));
+            match tokio::time::timeout(wait, watcher.sub.next()).await {
+                Ok(Some(Ok(WatchNotification::Event {
+                    session_id,
+                    workspace,
+                    seq,
+                    cursor,
+                    turn_id,
+                    kind,
+                    payload,
+                }))) => {
+                    frames.push(json!({
+                        "type": "event",
+                        "session_id": session_id,
+                        "workspace": workspace,
+                        "seq": seq,
+                        "cursor": cursor,
+                        "turn_id": turn_id,
+                        "kind": kind,
+                        "payload": payload,
+                    }));
+                }
+                Ok(Some(Ok(_))) => {}
+                Ok(None) => break,
+                Ok(Some(Err(err))) => return Err(err.into()),
+                Err(_) => {
+                    if !frames.is_empty() {
+                        break;
+                    }
                 }
             }
-            Err(error) => return Err(error.into()),
         }
-    }
-    Ok(frames)
+        Ok(frames)
+    })
 }
 
 fn top_ids(state: &Path) -> Result<Vec<String>> {
@@ -1140,46 +1177,64 @@ fn wait_idle(state: &Path, session: &str) -> Result<()> {
 }
 
 struct Sock {
-    reader: BufReader<UnixStream>,
-    writer: UnixStream,
+    rt: tokio::runtime::Runtime,
+    client: RpcClient,
+    sub: jsonrpsee::core::client::Subscription<SessionNotification>,
 }
 
 impl Sock {
-    fn connect(state: &Path) -> Result<Self> {
-        let stream = UnixStream::connect(praxis::daemon::socket_path(state))?;
-        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-        Ok(Self {
-            reader: BufReader::new(stream.try_clone()?),
-            writer: stream,
+    fn start_turn(state: &Path, session_id: &str, params: Value) -> Result<(Self, Value)> {
+        let rt = rpc_rt()?;
+        let sock = praxis::daemon::socket_path(state);
+        let (client, sub, started) = rt.block_on(async move {
+            let client =
+                RpcClient::connect_unix(&sock, "agents-test", env!("CARGO_PKG_VERSION"), None)
+                    .await?;
+            let sub = client.subscribe_session(session_id, 0).await?;
+            let started: Value = client.request("turn/start", params).await?;
+            Ok::<_, Box<dyn std::error::Error>>((client, sub, started))
+        })?;
+        Ok((Self { rt, client, sub }, started))
+    }
+
+    fn until(&mut self, kind_wanted: &str) -> Result<Value> {
+        let wanted = kind_wanted.to_owned();
+        let sub = &mut self.sub;
+        self.rt.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                match tokio::time::timeout_at(deadline, sub.next()).await {
+                    Ok(Some(Ok(SessionNotification::Event {
+                        seq,
+                        cursor,
+                        turn_id,
+                        kind,
+                        payload,
+                    }))) if kind == wanted => {
+                        return Ok(json!({
+                            "type": "event",
+                            "seq": seq,
+                            "cursor": cursor,
+                            "turn_id": turn_id,
+                            "kind": kind,
+                            "payload": payload,
+                        }));
+                    }
+                    Ok(Some(Ok(_))) => {}
+                    Ok(Some(Err(err))) => return Err(err.into()),
+                    Ok(None) => return Err("subscription closed".into()),
+                    Err(_) => return Err(format!("timed out waiting for {wanted}").into()),
+                }
+            }
         })
     }
 
-    fn send(&mut self, value: &Value) -> Result<()> {
-        serde_json::to_writer(&mut self.writer, value)?;
-        self.writer.write_all(b"\n")?;
-        self.writer.flush()?;
-        Ok(())
-    }
-
-    fn read(&mut self) -> Result<Value> {
-        let mut line = String::new();
-        if self.reader.read_line(&mut line)? == 0 {
-            return Err("daemon closed the socket".into());
-        }
-        Ok(serde_json::from_str(line.trim())?)
-    }
-
-    fn until(&mut self, kind: &str) -> Result<Value> {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if Instant::now() >= deadline {
-                return Err(format!("timed out waiting for {kind}").into());
-            }
-            let frame = self.read()?;
-            if frame["type"] == "event" && frame["kind"] == kind {
-                return Ok(frame);
-            }
-        }
+    fn drain(mut self) {
+        thread::spawn(move || {
+            let _client = self.client;
+            self.rt
+                .block_on(async move { while self.sub.next().await.is_some() {} });
+        });
     }
 }
 
@@ -1392,17 +1447,18 @@ fn an_open_decision_holds_steer_and_redirect() -> Result<()> {
     cli(&layout, &["trust", "allow"])?;
     let target = settle(&layout, &mut gateway, "idle deciding")?;
     let sender = settle(&layout, &mut gateway, "idle holder")?;
-    let mut refine = Sock::connect(&layout.state)?;
-    refine.send(&json!({
-        "op": "turn",
-        "workspace": layout.workspace,
-        "model": "reconnect-test",
-        "base_url": gateway.base_url(),
-        "session_id": target,
-        "turn": {"refine": {"global": false}},
-    }))?;
-    let accepted = refine.read()?;
-    assert_eq!(accepted["type"], "accepted", "{accepted}");
+    let (mut refine, started) = Sock::start_turn(
+        &layout.state,
+        &target,
+        json!({
+            "workspace": layout.workspace,
+            "model": "reconnect-test",
+            "base_url": gateway.base_url(),
+            "session_id": target,
+            "turn": {"refine": {"global": false}},
+        }),
+    )?;
+    assert!(started["turn_id"].is_string(), "{started}");
     let _request = gateway.request(Duration::from_secs(10))?;
     gateway.respond(final_answer(
         &json!({"files": [{"path": "note.md", "content": "hello\n"}]}).to_string(),
@@ -1412,7 +1468,7 @@ fn an_open_decision_holds_steer_and_redirect() -> Result<()> {
         .as_str()
         .ok_or("decision has no id")?
         .to_owned();
-    thread::spawn(move || while refine.read().is_ok() {});
+    refine.drain();
     let proc = resume(&layout, &gateway.base_url(), &sender, "hold both")?;
     let request = gateway.request(Duration::from_secs(10))?;
     assert!(has_user(&request, "hold both"), "{request}");
@@ -1433,16 +1489,16 @@ fn an_open_decision_holds_steer_and_redirect() -> Result<()> {
             .all(|item| item["content"] != "hold steer" && item["content"] != "hold redirect"),
         "{messages:?}"
     );
-    let decided = daemon_line(
+    let decided = rpc_request(
         &layout.state,
-        &json!({
-            "op": "decide",
+        "decision/answer",
+        json!({
             "session_id": target,
             "decision_id": decision_id,
             "accepted": false,
         }),
     )?;
-    assert_eq!(decided["type"], "decided", "{decided}");
+    assert_eq!(decided["resolved"], true, "{decided}");
     let redirected = gateway.request(Duration::from_secs(10))?;
     assert!(has_user(&redirected, "hold redirect"), "{redirected}");
     assert!(!has_user(&redirected, "hold steer"), "{redirected}");

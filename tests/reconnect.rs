@@ -1,5 +1,10 @@
 mod common;
 
+use jsonrpsee::core::client::Subscription;
+use praxis::rpc::{
+    client::{RpcClient, RpcClientError, rpc_error_code, rpc_error_message},
+    types::{SessionNotification, WatchNotification},
+};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
@@ -855,32 +860,82 @@ fn wait_for_exit(pid: i32, timeout: Duration) -> Result<()> {
 }
 
 struct TestConnection {
-    reader: BufReader<UnixStream>,
-    writer: UnixStream,
+    rt: tokio::runtime::Runtime,
+    client: RpcClient,
+    session_sub: Option<Subscription<SessionNotification>>,
+    watch_sub: Option<Subscription<WatchNotification>>,
 }
 
 impl TestConnection {
     fn connect(path: &Path) -> Result<Self> {
-        let stream = UnixStream::connect(path)?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let client = rt.block_on(RpcClient::connect_unix(
+            path,
+            "reconnect-test",
+            env!("CARGO_PKG_VERSION"),
+            None,
+        ))?;
         Ok(Self {
-            reader: BufReader::new(stream.try_clone()?),
-            writer: stream,
+            rt,
+            client,
+            session_sub: None,
+            watch_sub: None,
         })
     }
 
-    fn send(&mut self, value: Value) -> Result<()> {
-        serde_json::to_writer(&mut self.writer, &value)?;
-        self.writer.write_all(b"\n")?;
-        self.writer.flush()?;
+    fn request(&self, method: &str, params: Value) -> Result<Value> {
+        Ok(self.rt.block_on(self.client.request(method, params))?)
+    }
+
+    fn request_raw(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> std::result::Result<Value, RpcClientError> {
+        self.rt.block_on(self.client.request(method, params))
+    }
+
+    fn subscribe_session(&mut self, session_id: &str, after: i64) -> Result<()> {
+        let sub = self
+            .rt
+            .block_on(self.client.subscribe_session(session_id, after))?;
+        self.session_sub = Some(sub);
+        Ok(())
+    }
+
+    fn subscribe_watch(&mut self, after: Option<i64>, workspace: Option<&str>) -> Result<()> {
+        let sub = self.rt.block_on(
+            self.client
+                .subscribe_watch(after, workspace.map(str::to_owned)),
+        )?;
+        self.watch_sub = Some(sub);
         Ok(())
     }
 
     fn read(&mut self) -> Result<Value> {
-        let mut line = String::new();
-        if self.reader.read_line(&mut line)? == 0 {
-            return Err("daemon closed the socket".into());
+        if let Some(sub) = self.session_sub.as_mut() {
+            let notif = self.rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), sub.next())
+                    .await
+                    .map_err(|_| "timed out reading session notification")?
+                    .ok_or("subscription closed")?
+                    .map_err(|e| e.to_string())
+            })?;
+            return Ok(serde_json::to_value(notif)?);
         }
-        Ok(serde_json::from_str(&line)?)
+        if let Some(sub) = self.watch_sub.as_mut() {
+            let notif = self.rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), sub.next())
+                    .await
+                    .map_err(|_| "timed out reading watch notification")?
+                    .ok_or("watch closed")?
+                    .map_err(|e| e.to_string())
+            })?;
+            return Ok(serde_json::to_value(notif)?);
+        }
+        Err("no active subscription".into())
     }
 
     /// Read until the session asks for a decision, and return its payload.
@@ -898,11 +953,33 @@ impl TestConnection {
         }
     }
 
-    /// Read until the turn this connection follows has ended.
-    fn idle(&mut self) -> Result<()> {
-        while self.read()?["type"] != "idle" {}
-        Ok(())
+    /// Read until a terminal event ends `turn_id` (when specified) or any turn finishes.
+    fn finish_turn(&mut self, turn_id: Option<&str>) -> Result<Value> {
+        loop {
+            let frame = self.read()?;
+            if frame["type"] == "event"
+                && turn_id.is_none_or(|t| frame["turn_id"] == t)
+                && matches!(
+                    frame["kind"].as_str(),
+                    Some("turn_finished" | "turn_failed" | "turn_cancelled")
+                )
+            {
+                return Ok(frame);
+            }
+        }
     }
+}
+
+fn rpc_request(state: &Path, method: &str, params: Value) -> Result<Value> {
+    TestConnection::connect(&praxis::daemon::socket_path(state))?.request(method, params)
+}
+
+fn rpc_request_raw(
+    state: &Path,
+    method: &str,
+    params: Value,
+) -> Result<std::result::Result<Value, RpcClientError>> {
+    Ok(TestConnection::connect(&praxis::daemon::socket_path(state))?.request_raw(method, params))
 }
 
 /// The turn has been answered, but the session is only free again once the
@@ -910,11 +987,10 @@ impl TestConnection {
 fn wait_until_idle(state: &Path, session: &str) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
-        let subscribed = first_frame(
-            state,
-            json!({"op": "attach", "session_id": session, "after": last_seq(state, session)?}),
-        )?;
-        if subscribed["busy"] == false {
+        let mut conn = TestConnection::connect(&praxis::daemon::socket_path(state))?;
+        conn.subscribe_session(session, last_seq(state, session)?)?;
+        let state_frame = conn.read()?;
+        if state_frame["type"] == "state" && state_frame["busy"] == false {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(20));
@@ -1266,9 +1342,9 @@ fn context_is_local_and_compact_uses_a_model_handoff() -> Result<()> {
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["tool_choice"], "none");
     let mut listener = TestConnection::connect(&praxis::daemon::socket_path(&state))?;
-    listener
-        .send(json!({"op":"attach","session_id":session,"after":last_seq(&state,&session)?}))?;
+    listener.subscribe_session(&session, last_seq(&state, &session)?)?;
     let frame = listener.read()?;
+    assert_eq!(frame["type"], "state");
     assert_eq!(frame["busy"], true);
     assert!(frame["turn_id"].is_string());
     for action in ["context", "usage", "fork"] {
@@ -1323,12 +1399,13 @@ fn context_is_local_and_compact_uses_a_model_handoff() -> Result<()> {
         Err(TryRecvError::Empty)
     ));
 
-    // Queries are not daemon operations, and the old `run` is gone.
-    for op in ["run", "context"] {
-        let mut raw = TestConnection::connect(&praxis::daemon::socket_path(&state))?;
-        raw.send(json!({"op": op, "session_id": session}))?;
-        let refused = raw.read()?;
-        assert_eq!(refused["type"], "error", "{op}");
+    // Queries and removed ops are rejected cleanly by JSON-RPC.
+    for method in ["run", "context"] {
+        let raw = TestConnection::connect(&praxis::daemon::socket_path(&state))?;
+        let err = raw
+            .request_raw(method, json!({"session_id": session}))
+            .unwrap_err();
+        assert!(matches!(err, RpcClientError::Call(_)), "{method}: {err}");
     }
 
     let events = session_events(&state, &session)?;
@@ -1852,28 +1929,42 @@ fn a2_cancel_matching_turn_stops_process_groups_and_allows_resume() -> Result<()
     wait_for_event(&state, &session, &second_turn, "turn_cancelled")?;
 
     let mut undo = TestConnection::connect(&praxis::daemon::socket_path(&state))?;
-    undo.send(
-        json!({"op":"undo","workspace":workspace.display().to_string(),"session_id":session}),
-    )?;
+    undo.subscribe_session(&session, last_seq(&state, &session)?)?;
+    assert_eq!(undo.read()?["type"], "state");
+    let undo_task = {
+        let sock = praxis::daemon::socket_path(&state);
+        let ws = workspace.display().to_string();
+        let sess = session.clone();
+        thread::spawn(move || {
+            rpc_request(
+                sock.parent().unwrap(),
+                "session/revert",
+                json!({"workspace": ws, "session_id": sess}),
+            )
+            .map_err(|e| e.to_string())
+        })
+    };
     let opened = undo.decision()?;
     assert!(
         opened["paths"].to_string().contains("second.pid"),
         "{opened}"
     );
     assert_eq!(opened["kind"], "undo");
-    let mut decide = TestConnection::connect(&praxis::daemon::socket_path(&state))?;
-    decide.send(json!({
-        "op": "decide",
-        "session_id": session,
-        "decision_id": opened["decision_id"],
-        "accepted": true,
-    }))?;
-    assert_eq!(decide.read()?["type"], "decided");
-    let resolved = undo.read()?;
+    let decide = TestConnection::connect(&praxis::daemon::socket_path(&state))?;
+    let decided = decide.request(
+        "decision/answer",
+        json!({
+            "session_id": session,
+            "decision_id": opened["decision_id"],
+            "accepted": true,
+        }),
+    )?;
+    assert_eq!(decided["resolved"], true);
+    let resolved = undo.event("decision_resolved")?;
     assert_eq!(resolved["kind"], "decision_resolved", "{resolved}");
     assert_eq!(resolved["payload"]["accepted"], true);
-    let result = undo.read()?;
-    assert_eq!(result["type"], "result", "{result}");
+    let result = undo_task.join().unwrap().unwrap();
+    assert!(result["text"].is_string(), "{result}");
     assert!(!workspace.join("second.pid").exists(), "{result}");
     let third = run_client_prompt_session(
         &home,
@@ -1927,16 +2018,18 @@ fn a2_cancel_matching_turn_stops_process_groups_and_allows_resume() -> Result<()
     assert!(!stale.status.success());
 
     let mut refine = TestConnection::connect(&praxis::daemon::socket_path(&state))?;
-    refine.send(json!({
-        "op": "turn",
-        "workspace": workspace.display().to_string(),
-        "model": "reconnect-test",
-        "base_url": gateway.base_url(),
-        "session_id": session,
-        "turn": {"refine":{"global":false}},
-    }))?;
-    let accepted = refine.read()?;
-    assert_eq!(accepted["type"], "accepted");
+    refine.subscribe_session(&session, last_seq(&state, &session)?)?;
+    assert_eq!(refine.read()?["type"], "state");
+    let accepted = refine.request(
+        "turn/start",
+        json!({
+            "workspace": workspace.display().to_string(),
+            "model": "reconnect-test",
+            "base_url": gateway.base_url(),
+            "session_id": session,
+            "turn": {"refine":{"global":false}},
+        }),
+    )?;
     let refine_turn = accepted["turn_id"]
         .as_str()
         .ok_or("refine was accepted without a turn id")?
@@ -2042,19 +2135,19 @@ fn a2_http_cancel_and_online_delta_allow_the_session_to_continue() -> Result<()>
 
     let after = last_seq(&state, &session)?;
     let mut attached = TestConnection::connect(&praxis::daemon::socket_path(&state))?;
-    attached.send(json!({"op": "attach", "session_id": session, "after": after}))?;
+    attached.subscribe_session(&session, after)?;
     let subscribed = attached.read()?;
-    assert_eq!(subscribed["type"], "subscribed");
+    assert_eq!(subscribed["type"], "state");
+    assert_eq!(subscribed["caught_up"], true);
     assert_eq!(subscribed["busy"], true);
     assert_eq!(subscribed["turn_id"], second_turn);
-    assert_eq!(attached.read()?["type"], "caught_up");
     gateway.delta("live")?;
     assert!(matches!(
         gateway.event("second delta")?,
         StreamEvent::DeltaSent
     ));
     let delta = attached.read()?;
-    assert_eq!(delta["type"], "response.output_text.delta");
+    assert_eq!(delta["type"], "delta");
     assert_eq!(delta["delta"], "live");
 
     let cancelled = cancel_turn(&home, &workspace, &state, &session, &second_turn)?;
@@ -2068,32 +2161,19 @@ fn a2_http_cancel_and_online_delta_allow_the_session_to_continue() -> Result<()>
         StreamEvent::Closed
     ));
     wait_for_event(&state, &session, &second_turn, "turn_cancelled")?;
-    let mut saw_cancelled = false;
-    loop {
-        let frame = attached.read()?;
-        if frame["type"] == "event"
-            && frame["turn_id"] == second_turn
-            && frame["kind"] == "turn_cancelled"
-        {
-            saw_cancelled = true;
-        }
-        if frame["type"] == "idle" {
-            break;
-        }
-    }
-    assert!(saw_cancelled);
+    attached.event("turn_cancelled")?;
 
-    let mut refine = TestConnection::connect(&praxis::daemon::socket_path(&state))?;
-    refine.send(json!({
-        "op": "turn",
-        "workspace": workspace.display().to_string(),
-        "model": "reconnect-test",
-        "base_url": gateway.base_url(),
-        "session_id": session,
-        "turn": {"refine":{"global":false}},
-    }))?;
-    let accepted = refine.read()?;
-    assert_eq!(accepted["type"], "accepted");
+    let refine = TestConnection::connect(&praxis::daemon::socket_path(&state))?;
+    let accepted = refine.request(
+        "turn/start",
+        json!({
+            "workspace": workspace.display().to_string(),
+            "model": "reconnect-test",
+            "base_url": gateway.base_url(),
+            "session_id": session,
+            "turn": {"refine":{"global":false}},
+        }),
+    )?;
     let refine_turn = accepted["turn_id"]
         .as_str()
         .ok_or("refine was accepted without a turn id")?
@@ -2713,12 +2793,6 @@ fn m25_cancel_retains_undelivered_queue_and_steer_without_autorun() -> Result<()
     Ok(())
 }
 
-fn first_frame(state: &Path, request: Value) -> Result<Value> {
-    let mut conn = TestConnection::connect(&praxis::daemon::socket_path(state))?;
-    conn.send(request)?;
-    conn.read()
-}
-
 #[test]
 fn inbox_requests_follow_the_wire_format_and_a_dismissed_queue_entry_never_runs() -> Result<()> {
     let root = TempDir::new()?;
@@ -2734,18 +2808,19 @@ fn inbox_requests_follow_the_wire_format_and_a_dismissed_queue_entry_never_runs(
     let workspace_text = workspace.display().to_string();
 
     let mut run = TestConnection::connect(&praxis::daemon::socket_path(&state))?;
-    run.send(json!({
-        "op": "turn",
-        "workspace": workspace_text,
-        "model": "reconnect-test",
-        "base_url": gateway.base_url(),
-        "turn": {"message": "start build"},
-    }))?;
-    let accepted = run.read()?;
-    assert_eq!(accepted["type"], "accepted");
+    let accepted = run.request(
+        "turn/start",
+        json!({
+            "workspace": workspace_text,
+            "model": "reconnect-test",
+            "base_url": gateway.base_url(),
+            "turn": {"message": "start build"},
+        }),
+    )?;
     assert_eq!(accepted["turn_id"], "t1");
     assert_eq!(accepted["created"], true, "{accepted}");
     let session = accepted["session_id"].as_str().unwrap().to_owned();
+    run.subscribe_session(&session, 0)?;
 
     gateway.request(Duration::from_secs(10))?;
     gateway.respond(function_call(
@@ -2754,61 +2829,61 @@ fn inbox_requests_follow_the_wire_format_and_a_dismissed_queue_entry_never_runs(
     wait_for_pid(&workspace.join("build.pid"), Duration::from_secs(10))?;
 
     // Refusals happen before acceptance and write nothing.
-    let steer_stale = first_frame(
+    let steer_err = rpc_request_raw(
         &state,
-        json!({"op": "steer", "session_id": session, "text": "late", "turn_id": "t999"}),
-    )?;
-    assert_eq!(steer_stale["type"], "error");
+        "inbox/steer",
+        json!({"session_id": session, "text": "late", "turn_id": "t999"}),
+    )?
+    .unwrap_err();
     assert!(
-        steer_stale["message"]
-            .as_str()
-            .unwrap()
-            .contains("no matching active turn t999"),
-        "{steer_stale}"
+        rpc_error_message(&steer_err).contains("no matching active turn t999"),
+        "{steer_err}"
     );
-    let cancel_stale = first_frame(
+    let cancel_err = rpc_request_raw(
         &state,
-        json!({"op": "cancel", "session_id": session, "turn_id": "t999"}),
-    )?;
-    assert_eq!(cancel_stale["type"], "error");
-    for request in [
-        json!({"op": "attach", "session_id": session, "after": -1}),
-        json!({"op": "attach", "session_id": "NONEXISTENT", "after": 0}),
-        json!({"op": "dismiss", "session_id": session, "seq": 9999, "workspace": workspace_text}),
-    ] {
-        assert_eq!(
-            first_frame(&state, request.clone())?["type"],
-            "error",
-            "{request}"
-        );
-    }
+        "turn/cancel",
+        json!({"session_id": session, "turn_id": "t999"}),
+    )?
+    .unwrap_err();
+    assert!(matches!(cancel_err, RpcClientError::Call(_)));
+    let mut sub_neg = TestConnection::connect(&praxis::daemon::socket_path(&state))?;
+    assert!(sub_neg.subscribe_session(&session, -1).is_err());
+    assert!(sub_neg.subscribe_session("NONEXISTENT", 0).is_err());
+    assert!(
+        rpc_request_raw(
+            &state,
+            "inbox/dismiss",
+            json!({"session_id": session, "seq": 9999, "workspace": workspace_text}),
+        )?
+        .is_err()
+    );
     assert_eq!(count_events(&state, "inbox_steered"), 0);
 
     // A message queued while the turn runs gets a seq and no turn yet. Dismissing
     // it takes it out of the daemon's queue as well as out of the pending list.
-    let queued = first_frame(
+    let queued = rpc_request(
         &state,
+        "inbox/queue",
         json!({
-            "op": "queue", "session_id": session, "text": "never runs",
+            "session_id": session, "text": "never runs",
             "workspace": workspace_text, "model": "reconnect-test",
             "base_url": gateway.base_url(),
         }),
     )?;
-    assert_eq!(queued["type"], "queued");
     assert!(queued["turn_id"].is_null(), "{queued}");
     let queued_seq = queued["seq"].as_i64().unwrap();
-    let dismissed = first_frame(
+    let dismissed = rpc_request(
         &state,
-        json!({"op": "dismiss", "session_id": session, "seq": queued_seq, "workspace": workspace_text}),
+        "inbox/dismiss",
+        json!({"session_id": session, "seq": queued_seq, "workspace": workspace_text}),
     )?;
-    assert_eq!(dismissed["type"], "dismissed");
     assert_eq!(dismissed["seq"], queued_seq);
 
-    let steered = first_frame(
+    let steered = rpc_request(
         &state,
-        json!({"op": "steer", "session_id": session, "text": "keep ABI", "turn_id": "t1"}),
+        "inbox/steer",
+        json!({"session_id": session, "text": "keep ABI", "turn_id": "t1"}),
     )?;
-    assert_eq!(steered["type"], "steered");
     assert_eq!(steered["turn_id"], "t1");
     assert_eq!(steered["retained"], false);
 
@@ -2824,22 +2899,20 @@ fn inbox_requests_follow_the_wire_format_and_a_dismissed_queue_entry_never_runs(
     );
     gateway.respond(final_answer("done"))?;
 
-    // The submitting connection sees the frames in the order of daemon.md.
+    // The subscription delivers events and deltas in FIFO order ending at `turn_finished`.
     let mut types = Vec::new();
     loop {
         let frame = run.read()?;
         let kind = frame["type"].as_str().unwrap().to_owned();
         types.push(kind.clone());
-        if kind == "idle" {
+        if frame["type"] == "event" && frame["kind"] == "turn_finished" {
             break;
         }
     }
-    let tail = &types[types.len() - 2..];
-    assert_eq!(tail, ["result", "idle"], "{types:?}");
     assert!(
-        types[..types.len() - 2]
+        types
             .iter()
-            .all(|kind| kind == "event" || kind == "response.output_text.delta"),
+            .all(|kind| kind == "event" || kind == "delta" || kind == "state"),
         "{types:?}"
     );
 
@@ -2897,27 +2970,27 @@ fn replaces_swaps_a_pending_queue_or_steer_message_for_a_new_one() -> Result<()>
 
     let send_queue = |text: &str, replaces: Option<i64>| {
         let mut request = json!({
-            "op": "queue", "session_id": session, "text": text,
+            "session_id": session, "text": text,
             "workspace": workspace_text, "model": "reconnect-test",
             "base_url": base_url,
         });
         if let Some(seq) = replaces {
             request["replaces"] = json!(seq);
         }
-        first_frame(&state, request)
+        rpc_request_raw(&state, "inbox/queue", request)
     };
-    let draft = send_queue("first draft", None)?["seq"].as_i64().unwrap();
+    let draft = send_queue("first draft", None)?.unwrap()["seq"]
+        .as_i64()
+        .unwrap();
 
     // A message that is not pending is refused and nothing is written.
-    let missing = send_queue("x", Some(9999))?;
-    assert_eq!(missing["type"], "error", "{missing}");
+    assert!(send_queue("x", Some(9999))?.is_err());
     assert_eq!(count_events(&state, "inbox_queued"), 1);
     assert_eq!(count_events(&state, "inbox_dismissed"), 0);
 
     // Editing a queued message: the old one is dismissed first, then the new
     // one is recorded with `replaces`.
-    let edited = send_queue("second draft", Some(draft))?;
-    assert_eq!(edited["type"], "queued", "{edited}");
+    let edited = send_queue("second draft", Some(draft))?.unwrap();
     assert_eq!(edited["replaces"], draft);
     let edited_seq = edited["seq"].as_i64().unwrap();
     let events = session_events(&state, &session)?;
@@ -2931,20 +3004,19 @@ fn replaces_swaps_a_pending_queue_or_steer_message_for_a_new_one() -> Result<()>
     assert_eq!(queued["payload"]["replaces"], draft);
 
     // The dismissed message cannot be replaced a second time.
-    assert_eq!(send_queue("again", Some(draft))?["type"], "error");
+    assert!(send_queue("again", Some(draft))?.is_err());
     assert_eq!(count_events(&state, "inbox_queued"), 2);
 
     // A steer is edited the same way, and only the new text reaches the model.
     let steer = |text: &str, replaces: Option<i64>| {
-        let mut request = json!({"op": "steer", "session_id": session, "text": text});
+        let mut request = json!({"session_id": session, "text": text});
         if let Some(seq) = replaces {
             request["replaces"] = json!(seq);
         }
-        first_frame(&state, request)
+        rpc_request(&state, "inbox/steer", request)
     };
     let old = steer("old constraint", None)?["seq"].as_i64().unwrap();
     let new = steer("new constraint", Some(old))?;
-    assert_eq!(new["type"], "steered", "{new}");
     assert_eq!(new["replaces"], old);
 
     fs::write(workspace.join("go"), "")?;
@@ -2990,10 +3062,11 @@ fn replaces_requeues_a_message_paused_by_cancel() -> Result<()> {
     gateway.request(Duration::from_secs(10))?;
     gateway.respond(function_call("echo $$ > slow.pid; sleep 30"))?;
     let pid = wait_for_pid(&workspace.join("slow.pid"), Duration::from_secs(10))?;
-    let queued = first_frame(
+    let queued = rpc_request(
         &state,
+        "inbox/queue",
         json!({
-            "op": "queue", "session_id": session, "text": "after build",
+            "session_id": session, "text": "after build",
             "workspace": workspace.display().to_string(),
         }),
     )?;
@@ -3009,15 +3082,15 @@ fn replaces_requeues_a_message_paused_by_cancel() -> Result<()> {
 
     // The paused message goes back into the queue with its original text, and
     // the idle session starts it at once.
-    let requeued = first_frame(
+    let requeued = rpc_request(
         &state,
+        "inbox/queue",
         json!({
-            "op": "queue", "session_id": session, "text": "after build", "replaces": paused,
+            "session_id": session, "text": "after build", "replaces": paused,
             "workspace": workspace.display().to_string(), "model": "reconnect-test",
             "base_url": gateway.base_url(),
         }),
     )?;
-    assert_eq!(requeued["type"], "queued", "{requeued}");
     assert_eq!(requeued["turn_id"], "t2");
     assert_eq!(requeued["replaces"], paused);
     let request = gateway.request(Duration::from_secs(10))?;
@@ -3039,32 +3112,109 @@ fn run_reports_a_turn_that_failed_while_the_client_was_disconnected() -> Result<
     fs::create_dir_all(&workspace)?;
     fs::create_dir_all(&state)?;
 
-    // A daemon that accepts the turn, drops the connection, and only has the
-    // failure in the history it replays to the reattached client.
+    // A daemon that accepts the turn, drops the connection during subscription,
+    // and replays the failure on the reconnected client's backfill.
     let listener = UnixListener::bind(praxis::daemon::socket_path(&state))?;
     let server = thread::spawn(move || -> std::io::Result<()> {
-        for _ in 0..3 {
-            let (stream, _) = listener.accept()?;
-            let mut line = String::new();
-            BufReader::new(stream.try_clone()?).read_line(&mut line)?;
-            let request: Value = serde_json::from_str(&line)?;
-            let mut stream = stream;
-            let frames = match request["op"].as_str() {
-                Some("status") => vec![
-                    json!({"type": "status", "pid": 1, "version": "t", "build_match": true, "sessions": []}),
-                ],
-                Some("turn") => vec![
-                    json!({"type": "accepted", "session_id": "S", "turn_id": "t1", "model": "m", "effort": null, "created": true}),
-                ],
-                _ => vec![
-                    json!({"type": "subscribed", "session_id": "S", "busy": false, "turn_id": null}),
-                    json!({"type": "event", "seq": 3, "turn_id": "t1", "kind": "turn_failed",
-                           "payload": {"reason": "model exploded"}}),
-                    json!({"type": "caught_up"}),
-                ],
-            };
-            for frame in frames {
-                writeln!(stream, "{frame}")?;
+        let init_result = json!({
+            "protocol": 1,
+            "version": env!("CARGO_PKG_VERSION"),
+            "build": praxis::rpc::build_id(),
+            "build_match": true,
+            "pid": 1,
+        });
+        for conn_idx in 0..2 {
+            let (mut stream, _) = listener.accept()?;
+            let mut reader = BufReader::new(stream.try_clone()?);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line)? == 0 {
+                    break;
+                }
+                let req: Value = serde_json::from_str(&line)?;
+                let id = req["id"].clone();
+                match req["method"].as_str() {
+                    Some("initialize") => {
+                        writeln!(
+                            stream,
+                            "{}",
+                            json!({"jsonrpc": "2.0", "id": id, "result": init_result})
+                        )?;
+                    }
+                    Some("workspace/trust") => {
+                        writeln!(
+                            stream,
+                            "{}",
+                            json!({"jsonrpc": "2.0", "id": id, "result": {"trust": "trusted"}})
+                        )?;
+                    }
+                    Some("turn/start") => {
+                        writeln!(
+                            stream,
+                            "{}",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "session_id": "S",
+                                    "turn_id": "t1",
+                                    "created": true,
+                                    "model": "m",
+                                    "effort": null
+                                }
+                            })
+                        )?;
+                    }
+                    Some("session/subscribe") => {
+                        writeln!(
+                            stream,
+                            "{}",
+                            json!({"jsonrpc": "2.0", "id": id, "result": 1})
+                        )?;
+                        if conn_idx == 0 {
+                            break;
+                        }
+                        writeln!(
+                            stream,
+                            "{}",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/notification",
+                                "params": {
+                                    "subscription": 1,
+                                    "result": {
+                                        "type": "event",
+                                        "seq": 3,
+                                        "cursor": 3,
+                                        "turn_id": "t1",
+                                        "kind": "turn_failed",
+                                        "payload": {"reason": "model exploded"}
+                                    }
+                                }
+                            })
+                        )?;
+                        writeln!(
+                            stream,
+                            "{}",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/notification",
+                                "params": {
+                                    "subscription": 1,
+                                    "result": {
+                                        "type": "state",
+                                        "caught_up": true,
+                                        "busy": false,
+                                        "turn_id": null,
+                                        "model": null,
+                                        "effort": null
+                                    }
+                                }
+                            })
+                        )?;
+                    }
+                    _ => {}
+                }
             }
         }
         Ok(())
@@ -3126,6 +3276,11 @@ impl Fixture {
             "{}",
             String::from_utf8_lossy(&trusted.stderr)
         );
+        let _ = command(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .args(["daemon", "stop"])
+            .output()?;
         let gateway = Gateway::start()?;
         let daemon = match config {
             Some(config) => Daemon::configured(&home, &workspace, &state, config)?,
@@ -3193,16 +3348,18 @@ impl Fixture {
     /// turn and the open decision.
     fn asking(&mut self, session: &str) -> Result<(TestConnection, String, Value)> {
         let mut refine = self.connect()?;
-        refine.send(json!({
-            "op": "turn",
-            "workspace": self.workspace.display().to_string(),
-            "model": "reconnect-test",
-            "base_url": self.gateway.base_url(),
-            "session_id": session,
-            "turn": {"refine": {"global": false}},
-        }))?;
-        let accepted = refine.read()?;
-        assert_eq!(accepted["type"], "accepted", "{accepted}");
+        refine.subscribe_session(session, last_seq(&self.state, session)?)?;
+        assert_eq!(refine.read()?["type"], "state");
+        let accepted = refine.request(
+            "turn/start",
+            json!({
+                "workspace": self.workspace.display().to_string(),
+                "model": "reconnect-test",
+                "base_url": self.gateway.base_url(),
+                "session_id": session,
+                "turn": {"refine": {"global": false}},
+            }),
+        )?;
         self.gateway.request(Duration::from_secs(10))?;
         self.gateway.respond(final_answer(
             &json!({"files": [{"path": "MEMORY.md", "content": "decided\n"}]}).to_string(),
@@ -3220,25 +3377,23 @@ impl Fixture {
     }
 }
 
-/// Send `decide` on a connection of its own, as soon as the others are ready.
+/// Send `decision/answer` on a connection of its own, as soon as the others are ready.
 fn decide_at_once(
     start: &Barrier,
     state: &Path,
     session: &str,
     decision: &Value,
     accepted: bool,
-) -> std::result::Result<Value, String> {
-    let mut conn = TestConnection::connect(&praxis::daemon::socket_path(state))
+) -> std::result::Result<(bool, std::result::Result<Value, RpcClientError>), String> {
+    let conn = TestConnection::connect(&praxis::daemon::socket_path(state))
         .map_err(|error| error.to_string())?;
     let request = json!({
-        "op": "decide",
         "session_id": session,
         "decision_id": decision,
         "accepted": accepted,
     });
     start.wait();
-    conn.send(request).map_err(|error| error.to_string())?;
-    conn.read().map_err(|error| error.to_string())
+    Ok((accepted, conn.request_raw("decision/answer", request)))
 }
 
 /// Wait until `condition` holds.
@@ -3268,13 +3423,12 @@ fn bridge_watch_backfills_then_follows_and_resumes_from_a_cursor() -> Result<()>
     let first = fx.session("first")?;
 
     let mut watch = fx.connect()?;
-    watch.send(json!({"op": "watch", "after": 0}))?;
-    assert_eq!(watch.read()?["type"], "watching");
+    watch.subscribe_watch(Some(0), None)?;
     let mut seen = Vec::new();
     let mut cursors = Vec::new();
     loop {
         let frame = watch.read()?;
-        if frame["type"] == "caught_up" {
+        if frame["type"] == "state" && frame["caught_up"] == true {
             break;
         }
         assert_eq!(frame["type"], "event", "{frame}");
@@ -3315,11 +3469,12 @@ fn bridge_watch_backfills_then_follows_and_resumes_from_a_cursor() -> Result<()>
     let after = started["cursor"].as_i64().unwrap();
     drop(watch);
     let mut watch = fx.connect()?;
-    watch.send(json!({"op": "watch", "after": after}))?;
-    assert_eq!(watch.read()?["type"], "watching");
+    watch.subscribe_watch(Some(after), None)?;
     let resumed = watch.read()?;
     assert_eq!(resumed["kind"], "turn_finished", "{resumed}");
-    assert_eq!(watch.read()?["type"], "caught_up");
+    let state_frame = watch.read()?;
+    assert_eq!(state_frame["type"], "state");
+    assert_eq!(state_frame["caught_up"], true);
     let run = run_client_prompt(
         &fx.home,
         &fx.workspace,
@@ -3373,29 +3528,28 @@ fn bridge_the_first_of_two_simultaneous_decides_is_the_one_that_counts() -> Resu
         let reject = scope.spawn(|| decide_at_once(&start, &fx.state, &session, &decision, false));
         (accept.join().unwrap(), reject.join().unwrap())
     });
-    let frame = |result: std::result::Result<Value, String>| -> Result<Value> {
-        result.map_err(|error| error.into())
-    };
-    let frames = [frame(accept)?, frame(reject)?];
-    let winner: Vec<bool> = frames
-        .iter()
-        .filter(|frame| frame["type"] == "decided")
-        .map(|frame| frame["accepted"] == true)
-        .collect();
-    assert_eq!(winner.len(), 1, "{frames:?}");
-    let loser: Vec<&Value> = frames
-        .iter()
-        .filter(|frame| frame["type"] == "error")
-        .collect();
-    assert_eq!(loser.len(), 1, "{frames:?}");
-    assert_eq!(loser[0]["message"], "already_resolved");
+    let replies = [accept?, reject?];
+    let mut winners = Vec::new();
+    let mut losers = Vec::new();
+    for (accepted, res) in replies {
+        match res {
+            Ok(_) => winners.push(accepted),
+            Err(err) => losers.push(err),
+        }
+    }
+    assert_eq!(winners.len(), 1);
+    assert_eq!(losers.len(), 1);
+    assert_eq!(
+        rpc_error_code(&losers[0]).as_deref(),
+        Some("already_resolved")
+    );
 
     // The session acts on the one answer and records it.
     let resolved = refine.event("decision_resolved")?;
     assert_eq!(resolved["payload"]["decision_id"], decision);
-    assert_eq!(resolved["payload"]["accepted"], winner[0]);
-    refine.idle()?;
-    assert_eq!(fx.memory().exists(), winner[0]);
+    assert_eq!(resolved["payload"]["accepted"], winners[0]);
+    refine.finish_turn(None)?;
+    assert_eq!(fx.memory().exists(), winners[0]);
 
     fx.daemon.stop()
 }
@@ -3418,7 +3572,7 @@ fn bridge_an_unanswered_decision_times_out_with_a_recorded_origin() -> Result<()
     let resolved = refine.event("decision_resolved")?;
     assert_eq!(resolved["payload"]["accepted"], true, "{resolved}");
     assert_eq!(resolved["payload"]["origin"], json!({"channel": "timeout"}));
-    refine.idle()?;
+    refine.finish_turn(None)?;
     assert_eq!(fs::read_to_string(fx.memory())?, "decided\n");
 
     fx.daemon.stop()
@@ -3431,14 +3585,16 @@ fn bridge_a_decision_stays_open_after_its_initiator_disconnects() -> Result<()> 
     let (refine, turn, opened) = fx.asking(&session)?;
     drop(refine);
 
-    let mut other = fx.connect()?;
-    other.send(json!({
-        "op": "decide",
-        "session_id": session,
-        "decision_id": opened["decision_id"],
-        "accepted": true,
-    }))?;
-    assert_eq!(other.read()?["type"], "decided");
+    let other = fx.connect()?;
+    let decided = other.request(
+        "decision/answer",
+        json!({
+            "session_id": session,
+            "decision_id": opened["decision_id"],
+            "accepted": true,
+        }),
+    )?;
+    assert_eq!(decided["resolved"], true);
     wait_for_event(&fx.state, &session, &turn, "turn_finished")?;
     assert_eq!(fs::read_to_string(fx.memory())?, "decided\n");
     let resolved = session_events(&fx.state, &session)?
@@ -3454,51 +3610,37 @@ fn bridge_a_decision_stays_open_after_its_initiator_disconnects() -> Result<()> 
 fn bridge_a_repeated_client_msg_id_is_answered_from_the_first_run() -> Result<()> {
     let mut fx = Fixture::start(None)?;
     let turn = json!({
-        "op": "turn",
         "workspace": fx.workspace.display().to_string(),
         "model": "reconnect-test",
         "base_url": fx.gateway.base_url(),
         "turn": {"message": "once"},
         "client_msg_id": "om_1",
     });
-    let mut first = fx.connect()?;
-    first.send(turn.clone())?;
-    let accepted = first.read()?;
-    assert_eq!(accepted["type"], "accepted", "{accepted}");
+    let first = fx.connect()?;
+    let accepted = first.request("turn/start", turn.clone())?;
     assert!(accepted.get("duplicate").is_none(), "{accepted}");
     let session = accepted["session_id"].as_str().unwrap().to_owned();
     drop(first);
 
     // The same message again is answered with the first acceptance, and the
-    // connection does not follow the turn.
-    let mut again = fx.connect()?;
-    again.send(turn)?;
-    let repeated = again.read()?;
-    assert_eq!(repeated["type"], "accepted", "{repeated}");
+    // request completes immediately without starting a second turn.
+    let again = fx.connect()?;
+    let repeated = again.request("turn/start", turn)?;
     assert_eq!(repeated["duplicate"], true);
     assert_eq!(repeated["session_id"], accepted["session_id"]);
     assert_eq!(repeated["turn_id"], accepted["turn_id"]);
-    assert!(
-        again.read().is_err(),
-        "a duplicate does not follow the turn"
-    );
 
     // A queued message is recorded once for its id.
     let queue = json!({
-        "op": "queue",
         "session_id": session,
         "text": "later",
         "workspace": fx.workspace.display().to_string(),
         "client_msg_id": "om_2",
     });
-    let mut conn = fx.connect()?;
-    conn.send(queue.clone())?;
-    let queued = conn.read()?;
-    assert_eq!(queued["type"], "queued", "{queued}");
-    let mut conn = fx.connect()?;
-    conn.send(queue)?;
-    let repeated = conn.read()?;
-    assert_eq!(repeated["type"], "queued", "{repeated}");
+    let conn = fx.connect()?;
+    let queued = conn.request("inbox/queue", queue.clone())?;
+    let conn = fx.connect()?;
+    let repeated = conn.request("inbox/queue", queue)?;
     assert_eq!(repeated["duplicate"], true);
     assert_eq!(repeated["seq"], queued["seq"]);
 
@@ -3559,6 +3701,11 @@ fn bridge_a_request_from_an_origin_is_refused_unless_a_remote_allows_it() -> Res
         "{}",
         String::from_utf8_lossy(&trusted.stderr)
     );
+    let _ = command(&home)
+        .arg("--state-dir")
+        .arg(&state)
+        .args(["daemon", "stop"])
+        .output()?;
     let name = |path: &Path| {
         Ok::<String, Box<dyn std::error::Error>>(
             path.canonicalize()?.to_string_lossy().into_owned(),
@@ -3576,7 +3723,6 @@ fn bridge_a_request_from_an_origin_is_refused_unless_a_remote_allows_it() -> Res
     let phone = json!({"channel": "feishu", "user": "ou_xxx"});
     let turn = |workspace: &Path, origin: &Value| {
         json!({
-            "op": "turn",
             "workspace": workspace.display().to_string(),
             "model": "reconnect-test",
             "base_url": gateway.base_url(),
@@ -3584,45 +3730,48 @@ fn bridge_a_request_from_an_origin_is_refused_unless_a_remote_allows_it() -> Res
             "origin": origin,
         })
     };
-    // Every refused request gets an `error` that says what is wrong.
-    let refused = |request: &Value, expected: &str| -> Result<()> {
-        let mut conn = TestConnection::connect(&socket)?;
-        conn.send(request.clone())?;
-        let frame = conn.read()?;
-        assert_eq!(frame["type"], "error", "{request}: {frame}");
-        let message = frame["message"].as_str().unwrap_or_default();
-        assert!(message.contains(expected), "{request}: {message}");
+    // Every refused request gets `-32000` `denied` that says what is wrong.
+    let refused = |method: &str, params: Value, expected: &str| -> Result<()> {
+        let conn = TestConnection::connect(&socket)?;
+        let err = conn.request_raw(method, params.clone()).unwrap_err();
+        assert_eq!(
+            rpc_error_code(&err).as_deref(),
+            Some("denied"),
+            "{method}: {err}"
+        );
+        let message = rpc_error_message(&err);
+        assert!(message.contains(expected), "{method}: {message}");
         Ok(())
     };
     refused(
-        &turn(
+        "turn/start",
+        turn(
             &workspace,
             &json!({"channel": "feishu", "user": "ou_someone_else"}),
         ),
         "not a configured remote",
     )?;
     refused(
-        &json!({
-            "op": "control",
+        "control/apply",
+        json!({
             "session_id": "none",
             "workspace": workspace.display().to_string(),
             "control": {"reload": {}},
             "origin": phone,
         }),
-        "may not control",
+        "lacks required permission",
     )?;
     refused(
-        &json!({"op": "status", "origin": phone}),
-        "not available to a remote origin",
+        "daemon/status",
+        json!({"origin": phone}),
+        "not available to remote",
     )?;
-    refused(&turn(&elsewhere, &phone), "may reach")?;
-    refused(&turn(&other, &phone), "not trusted")?;
+    refused("turn/start", turn(&elsewhere, &phone), "not admitted")?;
+    refused("turn/start", turn(&other, &phone), "not admitted")?;
 
     // The admitted origin runs a message, and history says where it came from.
-    let mut conn = TestConnection::connect(&socket)?;
-    conn.send(turn(&workspace, &phone))?;
-    let accepted = conn.read()?;
-    assert_eq!(accepted["type"], "accepted", "{accepted}");
+    let conn = TestConnection::connect(&socket)?;
+    let accepted = conn.request("turn/start", turn(&workspace, &phone))?;
     let session = accepted["session_id"].as_str().unwrap().to_owned();
     gateway.respond(final_answer("done"))?;
     wait_until_idle(&state, &session)?;
@@ -3635,22 +3784,34 @@ fn bridge_a_request_from_an_origin_is_refused_unless_a_remote_allows_it() -> Res
         assert_eq!(event["payload"]["origin"], phone, "{kind}");
     }
 
-    // `watch` from the same origin sees the admitted workspace and nothing else.
+    // `events/watch` from the same origin sees the admitted workspace and nothing else.
     let mut watch = TestConnection::connect(&socket)?;
-    watch.send(json!({"op": "watch", "origin": phone}))?;
-    assert_eq!(watch.read()?["type"], "watching");
+    watch.rt.block_on(async {
+        let sub = watch
+            .client
+            .subscribe::<_, WatchNotification>(
+                "events/watch",
+                json!({"origin": phone}),
+                "events/unwatch",
+            )
+            .await?;
+        watch.watch_sub = Some(sub);
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })?;
     let frame = watch.read()?;
     assert_eq!(frame["kind"], "turn_started", "{frame}");
     assert_eq!(frame["session_id"], session);
     assert_eq!(frame["workspace"], name(&workspace)?);
     assert_eq!(watch.read()?["kind"], "turn_finished");
-    assert_eq!(watch.read()?["type"], "caught_up");
+    let state_frame = watch.read()?;
+    assert_eq!(state_frame["type"], "state");
+    assert_eq!(state_frame["caught_up"], true);
     drop(watch);
 
     // A request without an origin is the local user, who is not limited.
-    let mut conn = TestConnection::connect(&socket)?;
-    conn.send(json!({"op": "status"}))?;
-    assert_eq!(conn.read()?["type"], "status");
+    let conn = TestConnection::connect(&socket)?;
+    let status = conn.rt.block_on(conn.client.daemon_status())?;
+    assert!(status.pid > 0);
 
     daemon.stop()
 }
@@ -3785,16 +3946,18 @@ fn bridge_a_turn_that_fails_before_its_last_event_still_records_its_end() -> Res
     let session = fx.session("hello")?;
     fx.turn(&session)?;
     let mut compact = fx.connect()?;
-    compact.send(json!({
-        "op": "turn",
-        "workspace": fx.workspace.display().to_string(),
-        "model": "reconnect-test",
-        "base_url": fx.gateway.base_url(),
-        "session_id": session,
-        "turn": {"compact": {}},
-    }))?;
-    let accepted = compact.read()?;
-    assert_eq!(accepted["type"], "accepted", "{accepted}");
+    compact.subscribe_session(&session, last_seq(&fx.state, &session)?)?;
+    assert_eq!(compact.read()?["type"], "state");
+    let accepted = compact.request(
+        "turn/start",
+        json!({
+            "workspace": fx.workspace.display().to_string(),
+            "model": "reconnect-test",
+            "base_url": fx.gateway.base_url(),
+            "session_id": session,
+            "turn": {"compact": {}},
+        }),
+    )?;
     fx.gateway.request(Duration::from_secs(10))?;
     fx.gateway.respond(function_call("true"))?;
     let failed = compact.event("turn_failed")?;
@@ -3802,7 +3965,7 @@ fn bridge_a_turn_that_fails_before_its_last_event_still_records_its_end() -> Res
         failed["payload"]["reason"], "compact does not run tools",
         "{failed}"
     );
-    compact.idle()?;
+    wait_until_idle(&fx.state, &session)?;
     let events = session_events(&fx.state, &session)?;
     let turn = accepted["turn_id"].as_str().unwrap();
     assert_eq!(

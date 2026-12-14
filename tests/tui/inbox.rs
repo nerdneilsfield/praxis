@@ -3,7 +3,7 @@ use super::{
     turns::{local_model, reply},
 };
 use httpmock::{Mock, MockServer};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     fs, thread,
     time::{Duration, Instant},
@@ -225,7 +225,7 @@ fn switching_back_to_a_session_shows_its_pending_count() {
     assert!(screen.contains("● 空闲"), "{screen}");
 
     ui.send("\x10");
-    ui.wait("会话");
+    ui.wait("会话 ·");
     ui.send("\r");
     ui.wait("已暂停");
     let screen = ui.wait("1 待交付");
@@ -303,44 +303,50 @@ fn an_idle_terminal_sees_what_other_connections_do() {
     let session = ui.session();
 
     // A turn that starts elsewhere is followed from here.
-    let accepted = ui.request(json!({
-        "op": "turn",
-        "session_id": session,
-        "model": "tui-local",
-        "base_url": server.base_url(),
-        "turn": {"message": "from another terminal"},
-    }));
-    assert_eq!(accepted["type"], "accepted", "{accepted}");
+    let started: Value = ui.rpc(
+        "turn/start",
+        json!({
+            "session_id": session,
+            "model": "tui-local",
+            "base_url": server.base_url(),
+            "turn": {"message": "from another terminal"},
+        }),
+    );
+    assert!(started["turn_id"].is_string(), "{started}");
     ui.wait("› from another terminal");
     ui.wait_busy();
     wait_called(&slow);
 
     // A message queued from a phone shows where it came from.
-    let queued = ui.request(json!({
-        "op": "queue",
-        "session_id": session,
-        "text": "message-two",
-        "origin": {"channel": "feishu", "user": "ou_1"},
-    }));
-    assert_eq!(queued["type"], "queued", "{queued}");
+    let queued: Value = ui.rpc(
+        "inbox/queue",
+        json!({
+            "session_id": session,
+            "text": "message-two",
+            "origin": {"channel": "feishu", "user": "ou_1"},
+        }),
+    );
+    assert!(queued["seq"].is_i64(), "{queued}");
     let screen = ui.wait("待交付 · 1");
     assert!(
         screen.contains("· feishu") && screen.contains("message-two"),
         "{screen}"
     );
 
-    ui.request(json!({"op": "cancel", "session_id": session}));
+    let _: Value = ui.rpc("turn/cancel", json!({"session_id": session}));
     let screen = ui.wait("● 已取消");
     assert!(screen.contains("已暂停"), "{screen}");
 
     // A message queued elsewhere into the idle session starts a turn, which
     // is followed to its end.
-    ui.request(json!({
-        "op": "queue",
-        "session_id": session,
-        "text": "message-three",
-        "origin": {"channel": "feishu", "user": "ou_1"},
-    }));
+    let _: Value = ui.rpc(
+        "inbox/queue",
+        json!({
+            "session_id": session,
+            "text": "message-three",
+            "origin": {"channel": "feishu", "user": "ou_1"},
+        }),
+    );
     ui.wait("REPLY-THREE");
     let screen = ui.wait_idle();
     let seq = ui
@@ -356,12 +362,14 @@ fn an_idle_terminal_sees_what_other_connections_do() {
 
     // A message another connection gives up leaves the pending area while
     // this terminal is idle.
-    let dismissed = ui.request(json!({
-        "op": "dismiss",
-        "session_id": session,
-        "seq": queued["seq"],
-    }));
-    assert_eq!(dismissed["type"], "dismissed", "{dismissed}");
+    let dismissed: Value = ui.rpc(
+        "inbox/dismiss",
+        json!({
+            "session_id": session,
+            "seq": queued["seq"],
+        }),
+    );
+    assert_eq!(dismissed["seq"], queued["seq"], "{dismissed}");
     let screen = ui.wait_for(|screen| !screen.contains("待交付"), "no pending message");
     assert!(screen.contains("● 空闲"), "{screen}");
     hello.assert();

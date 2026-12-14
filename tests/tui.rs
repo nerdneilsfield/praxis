@@ -1,7 +1,8 @@
 //! End-to-end tests drive the shipped CLI through a real pseudo-terminal.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
-use serde_json::json;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 use std::{
     env, fs,
     io::{Read, Write},
@@ -348,14 +349,30 @@ impl Ui {
             )
             .unwrap()
     }
-    /// Send one operation on a connection of the test's own and return the
-    /// first frame the daemon answers.
-    fn request(&self, mut request: serde_json::Value) -> serde_json::Value {
-        request["workspace"] = json!(self.workspace().display().to_string());
-        request["config"] = json!(self.root().join("config.toml").display().to_string());
-        let mut connection = praxis::client::connect(self.state()).unwrap().unwrap();
-        connection.send(&request).unwrap();
-        connection.next_frame().unwrap().unwrap()
+    /// Send one JSON-RPC 2.0 request on a connection of the test's own and return the result.
+    fn rpc<R: DeserializeOwned>(&self, method: &str, mut params: Value) -> R {
+        if let Some(obj) = params.as_object_mut() {
+            obj.entry("workspace".to_owned())
+                .or_insert_with(|| json!(self.workspace().display().to_string()));
+            obj.entry("config".to_owned())
+                .or_insert_with(|| json!(self.root().join("config.toml").display().to_string()));
+        }
+        let sock = praxis::daemon::socket_path(self.state());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let client = praxis::rpc::client::RpcClient::connect_unix(
+                &sock,
+                "tui-test",
+                env!("CARGO_PKG_VERSION"),
+                None,
+            )
+            .await
+            .unwrap();
+            client.request(method, params).await.unwrap()
+        })
     }
     /// `(seq, payload)` of the events of one kind that the daemon has written.
     fn events(&self, session: &str, kind: &str) -> Vec<(i64, serde_json::Value)> {

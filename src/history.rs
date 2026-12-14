@@ -81,35 +81,41 @@ pub(crate) struct History {
     _lock: Option<SessionLock>,
 }
 
+/// Serializes SQLite schema creation/migration inside this process.
+static MIGRATE: Mutex<()> = Mutex::new(());
+
 fn connect(state: &Path) -> Result<Connection> {
     let db = Connection::open(state.join("history.db"))?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
-    match db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
-        0 => {
-            db.execute_batch(include_str!("../migrations/001.sql"))?;
-            db.execute_batch(include_str!("../migrations/002.sql"))?;
-            db.execute_batch(include_str!("../migrations/003.sql"))?;
-            db.execute_batch(include_str!("../migrations/004.sql"))?;
-            db.execute_batch(include_str!("../migrations/005.sql"))?;
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 7 {
+        let _guard = MIGRATE.lock().unwrap_or_else(|e| e.into_inner());
+        match db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
+            0 => {
+                db.execute_batch(include_str!("../migrations/001.sql"))?;
+                db.execute_batch(include_str!("../migrations/002.sql"))?;
+                db.execute_batch(include_str!("../migrations/003.sql"))?;
+                db.execute_batch(include_str!("../migrations/004.sql"))?;
+                db.execute_batch(include_str!("../migrations/005.sql"))?;
+            }
+            3 => {
+                db.execute_batch(include_str!("../migrations/002.sql"))?;
+                db.execute_batch(include_str!("../migrations/003.sql"))?;
+                db.execute_batch(include_str!("../migrations/004.sql"))?;
+                db.execute_batch(include_str!("../migrations/005.sql"))?;
+            }
+            4 => {
+                db.execute_batch(include_str!("../migrations/003.sql"))?;
+                db.execute_batch(include_str!("../migrations/004.sql"))?;
+                db.execute_batch(include_str!("../migrations/005.sql"))?;
+            }
+            5 => {
+                db.execute_batch(include_str!("../migrations/004.sql"))?;
+                db.execute_batch(include_str!("../migrations/005.sql"))?;
+            }
+            6 => db.execute_batch(include_str!("../migrations/005.sql"))?,
+            7 => (),
+            v => return Err(format!("unsupported history schema {v}").into()),
         }
-        3 => {
-            db.execute_batch(include_str!("../migrations/002.sql"))?;
-            db.execute_batch(include_str!("../migrations/003.sql"))?;
-            db.execute_batch(include_str!("../migrations/004.sql"))?;
-            db.execute_batch(include_str!("../migrations/005.sql"))?;
-        }
-        4 => {
-            db.execute_batch(include_str!("../migrations/003.sql"))?;
-            db.execute_batch(include_str!("../migrations/004.sql"))?;
-            db.execute_batch(include_str!("../migrations/005.sql"))?;
-        }
-        5 => {
-            db.execute_batch(include_str!("../migrations/004.sql"))?;
-            db.execute_batch(include_str!("../migrations/005.sql"))?;
-        }
-        6 => db.execute_batch(include_str!("../migrations/005.sql"))?,
-        7 => (),
-        v => return Err(format!("unsupported history schema {v}").into()),
     }
     Ok(db)
 }
@@ -508,42 +514,6 @@ pub(crate) struct BoardSession {
     pub pending: usize,
 }
 
-/// Every session of one workspace, children included, most recently active
-/// first.
-pub(crate) fn board(workspace: &Path, state: &Path) -> Result<Vec<BoardSession>> {
-    if !state.join("history.db").exists() {
-        return Ok(Vec::new());
-    }
-    let state = state.canonicalize()?;
-    let workspace = workspace
-        .canonicalize()?
-        .to_str()
-        .ok_or("non UTF-8 workspace")?
-        .to_owned();
-    let db = connect(&state)?;
-    let mut stmt = db.prepare(
-        "SELECT id, parent_session FROM sessions WHERE workspace=?1
-         ORDER BY COALESCE((SELECT MAX(rowid) FROM events WHERE session_id=sessions.id),0) DESC, rowid DESC",
-    )?;
-    let rows = stmt
-        .query_map([workspace], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    rows.into_iter()
-        .map(|(id, parent)| {
-            let brief = brief(&state, &id)?;
-            Ok(BoardSession {
-                pending: pending_inbox(&state, &id)?.len(),
-                id,
-                parent,
-                title: brief.title,
-                failed: brief.failed,
-            })
-        })
-        .collect()
-}
-
 /// The owner and name of a session, when the session exists.
 pub fn identity(state: &Path, session: &str) -> Result<Option<(Option<String>, Option<String>)>> {
     if !state.join("history.db").exists() {
@@ -609,6 +579,9 @@ fn open_state(state: &Path) -> Result<Connection> {
 
 /// Full id, then name, then a unique id prefix of at least six characters.
 pub fn resolve_session(state: &Path, reference: &str) -> Result<String> {
+    if !state.join("history.db").exists() {
+        return Err(format!("unknown session {reference}").into());
+    }
     let db = open_state(state)?;
     let exact: Option<String> = db
         .query_row("SELECT id FROM sessions WHERE id=?1", [reference], |row| {

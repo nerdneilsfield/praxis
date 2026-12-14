@@ -3,7 +3,6 @@ mod agent;
 pub mod auth;
 mod cancel;
 mod checkpoint;
-pub mod client;
 pub mod config;
 mod context;
 mod context_budget;
