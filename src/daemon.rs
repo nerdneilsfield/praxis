@@ -8,7 +8,7 @@ use crate::{
     cancel::Cancellation,
     config::{Config, Options},
     history::{self, Event},
-    provider::ProviderModel,
+    provider::chat::Chat,
     refine::Approver,
 };
 use serde_json::{Value, json};
@@ -458,7 +458,7 @@ fn execute(
     }
 }
 
-fn model(session: &Session, observer: Shared) -> Result<ProviderModel> {
+fn model(session: &Session, observer: Shared) -> Result<Chat> {
     let mut model = session.model()?;
     model.set_cancellation(session.cancellation().clone());
     model.set_delta_sink(Box::new(move |delta| {

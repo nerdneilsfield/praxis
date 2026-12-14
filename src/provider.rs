@@ -1,8 +1,7 @@
 pub mod chat;
-pub mod responses;
 use crate::{Result, config::RuntimeModel};
-use reqwest::Url;
 use serde_json::Value;
+use url::Url;
 
 pub(crate) type DeltaSink = Box<dyn FnMut(&str) + Send>;
 
@@ -60,34 +59,4 @@ impl From<Vec<Value>> for ProviderResponse {
 pub trait Provider {
     /// Return the output and provider-reported metrics of a completed response.
     fn respond(&mut self, request: Value) -> Result<ProviderResponse>;
-}
-
-pub enum ProviderModel {
-    Responses(responses::Responses),
-    Chat(chat::Chat),
-}
-
-impl ProviderModel {
-    pub(crate) fn set_cancellation(&mut self, cancellation: crate::cancel::Cancellation) {
-        match self {
-            Self::Responses(model) => model.set_cancellation(cancellation),
-            Self::Chat(model) => model.set_cancellation(cancellation),
-        }
-    }
-
-    pub(crate) fn set_delta_sink(&mut self, sink: DeltaSink) {
-        match self {
-            Self::Responses(model) => model.set_delta_sink(sink),
-            Self::Chat(model) => model.set_delta_sink(sink),
-        }
-    }
-}
-
-impl Provider for ProviderModel {
-    fn respond(&mut self, request: Value) -> Result<ProviderResponse> {
-        match self {
-            Self::Responses(model) => model.respond(request),
-            Self::Chat(model) => model.respond(request),
-        }
-    }
 }

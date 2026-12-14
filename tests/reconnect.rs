@@ -1,3 +1,5 @@
+mod common;
+
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
@@ -182,17 +184,25 @@ fn read_request(stream: &mut TcpStream) -> Result<Value> {
 }
 
 fn write_sse(stream: &mut TcpStream, output: &Value) -> Result<()> {
-    let data = json!({
-        "type": "response.completed",
-        "response": {"status": "completed", "output": output}
-    });
-    let body = format!("event: response.completed\ndata: {data}\n\n");
+    let mut body = String::new();
+    let text = common::text(output);
+    if !text.is_empty() {
+        body.push_str(&common::text_delta(&text));
+    }
+    body.push_str(&common::completed("reconnect-test", output, None));
     write!(
         stream,
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     )?;
+    stream.flush()?;
+    Ok(())
+}
+
+fn write_completed(stream: &mut TcpStream, output: &Value) -> Result<()> {
+    let body = common::completed("reconnect-test", output, None);
+    stream.write_all(body.as_bytes())?;
     stream.flush()?;
     Ok(())
 }
@@ -347,7 +357,7 @@ fn serve_stream(
             let Some(StreamAction::Complete(output)) = next_action(actions, stop)? else {
                 return Err("completing stream received the wrong action".into());
             };
-            write_sse(&mut stream, &output)?;
+            write_completed(&mut stream, &output)?;
             events.send(StreamEvent::Completed)?;
         }
         other => return Err(format!("unexpected streaming prompt {other:?}").into()),
@@ -365,11 +375,7 @@ fn write_stream_headers(stream: &mut TcpStream) -> Result<()> {
 }
 
 fn write_delta(stream: &mut TcpStream, delta: &str) -> Result<()> {
-    let data = json!({"type": "response.output_text.delta", "delta": delta});
-    write!(
-        stream,
-        "event: response.output_text.delta\ndata: {data}\n\n"
-    )?;
+    write!(stream, "{}", common::text_delta(delta))?;
     stream.flush()?;
     Ok(())
 }
@@ -725,6 +731,9 @@ fn event_seqs<'a>(lines: impl IntoIterator<Item = &'a str>) -> Result<Vec<i64>> 
             continue;
         }
         let value: Value = serde_json::from_str(line)?;
+        if value["type"] == "response.output_text.delta" {
+            continue;
+        }
         assert_eq!(value["type"], "event", "unexpected attach line: {line}");
         seqs.push(value["seq"].as_i64().ok_or("event without seq")?);
     }
@@ -1829,7 +1838,7 @@ fn a2_http_cancel_and_online_delta_allow_the_session_to_continue() -> Result<()>
         gateway.event("final headers")?,
         StreamEvent::HeadersSent
     ));
-    gateway.delta("online")?;
+    gateway.delta("continued")?;
     assert!(matches!(
         gateway.event("final delta")?,
         StreamEvent::DeltaSent
@@ -1851,7 +1860,7 @@ fn a2_http_cancel_and_online_delta_allow_the_session_to_continue() -> Result<()>
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("\"type\":\"response.output_text.delta\"")
-            && stderr.contains("\"delta\":\"online\""),
+            && stderr.contains("\"delta\":\"continued\""),
         "{stderr}"
     );
 

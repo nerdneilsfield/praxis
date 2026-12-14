@@ -11,7 +11,7 @@ use crate::{
     context_budget::ContextStats,
     history::{History, Sink, UNKNOWN, output_text, unfinished_executions},
     mcp::Mcp,
-    provider::{ProviderModel, ProviderResponse, chat::Chat, responses::Responses},
+    provider::{ProviderResponse, chat::Chat},
     refine::{self, Approver, Outcome},
     runtime,
     skills::Skills,
@@ -293,28 +293,9 @@ impl Session {
         }
     }
 
-    pub fn responses(&self) -> Result<Responses> {
-        Responses::new(
-            self.catalog.runtime(&self.fixed.model)?,
-            self.fixed.model.effort.clone(),
-        )
-    }
-
-    pub fn model(&self) -> Result<ProviderModel> {
+    pub fn model(&self) -> Result<Chat> {
         let config = self.catalog.runtime(&self.fixed.model)?;
-        let model = match config.api {
-            crate::config::ModelApi::OpenaiResponses => {
-                ProviderModel::Responses(Responses::new(config, self.fixed.model.effort.clone())?)
-            }
-            crate::config::ModelApi::OpenaiCompletions
-            | crate::config::ModelApi::AnthropicMessages => {
-                ProviderModel::Chat(Chat::new(config, self.fixed.model.effort.clone())?)
-            }
-            crate::config::ModelApi::OpenaiCodexResponses => {
-                return Err("openai-codex-responses is not implemented yet".into());
-            }
-        };
-        Ok(model)
+        Chat::new(config, self.fixed.model.effort.clone())
     }
 
     pub fn usage_report(&self) -> Result<String> {

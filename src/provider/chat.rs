@@ -36,9 +36,12 @@ pub struct Chat {
 impl Chat {
     pub fn new(config: RuntimeModel, effort: Option<String>) -> Result<Self> {
         let kind = match config.api {
+            ModelApi::OpenaiResponses => AdapterKind::OpenAIResp,
             ModelApi::OpenaiCompletions => AdapterKind::OpenAI,
             ModelApi::AnthropicMessages => AdapterKind::Anthropic,
-            api => return Err(format!("model API {} is not a chat API", api.as_str()).into()),
+            ModelApi::OpenaiCodexResponses => {
+                return Err("openai-codex-responses is not implemented yet".into());
+            }
         };
         let (model, mut url) = runtime_model_url(&config)?;
         url.set_path(&format!("{}/", url.path().trim_end_matches('/')));
@@ -308,6 +311,9 @@ fn reasoning_effort(effort: &str) -> Result<ReasoningEffort> {
 }
 
 fn output(end: StreamEnd, first_token_ms: Option<u64>) -> Result<ProviderResponse> {
+    if end.captured_stop_reason.is_none() {
+        return Err("model stream ended before completion".into());
+    }
     let usage = end.captured_usage.as_ref().and_then(map_usage);
     let content = end
         .captured_content
@@ -343,7 +349,11 @@ fn output(end: StreamEnd, first_token_ms: Option<u64>) -> Result<ProviderRespons
             "type": "function_call",
             "name": call.fn_name,
             "call_id": call.call_id,
-            "arguments": call.fn_arguments.to_string()
+            "arguments": call
+                .fn_arguments
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| call.fn_arguments.to_string())
         });
         if index == 0 {
             if !reasoning.is_empty() {

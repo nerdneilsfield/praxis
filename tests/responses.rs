@@ -1,3 +1,5 @@
+mod common;
+
 use praxis::{
     Session,
     config::{Config, Options},
@@ -82,15 +84,63 @@ fn usage() -> Value {
 
 fn completed(output: Value) -> String {
     format!(
-        ": ping\r\n\r\ndata: {}\r\n\r\n",
-        json!({
-            "type": "response.completed",
-            "response": {
-                "status": "completed",
-                "output": output,
-                "usage": usage()
+        ": ping\r\n\r\n{}",
+        common::completed("real-local", &output, Some(usage()))
+    )
+}
+
+fn text_stream(text: &str) -> String {
+    let mut stream = String::new();
+    stream.push_str(&common::event(
+        json!({"type": "response.created", "response": {}}),
+    ));
+    stream.push_str(&common::event(json!({
+        "type": "response.output_item.added",
+        "output_index": 0,
+        "item": {"type": "message", "role": "assistant", "content": []}
+    })));
+    stream.push_str(&common::event(json!({
+        "type": "response.content_part.added",
+        "output_index": 0,
+        "content_index": 0,
+        "part": {"type": "output_text", "text": ""}
+    })));
+    stream.push_str(&common::text_delta(text));
+    stream.push_str(&common::event(json!({
+        "type": "response.output_item.done",
+        "output_index": 0,
+        "item": common::output_text_message(text)
+    })));
+    stream.push_str(&completed(json!([common::output_text_message(text)])));
+    stream
+}
+
+fn tool_stream(call: &Value) -> String {
+    let arguments = call["arguments"].as_str().unwrap();
+    format!(
+        "{}{}{}{}{}",
+        common::event(json!({"type": "response.created", "response": {}})),
+        common::event(json!({
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {
+                "type": "function_call",
+                "name": call["name"],
+                "call_id": call["call_id"],
+                "arguments": ""
             }
-        })
+        })),
+        common::event(json!({
+            "type": "response.function_call_arguments.delta",
+            "output_index": 0,
+            "delta": arguments
+        })),
+        common::event(json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": call
+        })),
+        completed(json!([call]))
     )
 }
 
@@ -147,30 +197,21 @@ fn tool_continuation_and_interrupted_stream() {
         let (stream, body) = request(&listener);
         assert_eq!(body["input"][0]["content"], "test");
         let call = json!({"type":"function_call","name":"execute","call_id":"x","arguments":json!({"code":"const r=await praxis.shell('printf 雪');return [process.env.TEST_GATEWAY_KEY, ...await praxis.output.lines(r.outputId,{limit:1})]"}).to_string()});
-        let reasoning = json!({"type":"reasoning","id":"r","summary":[]});
-        chunked(stream, &completed(json!([reasoning, call])));
+        chunked(stream, &tool_stream(&call));
         let (stream, body) = request(&listener);
-        assert_eq!(body["input"][1], reasoning);
-        assert_eq!(body["input"][2], call);
+        assert_eq!(body["input"][1], call);
         assert_eq!(
-            body["input"][3],
+            body["input"][2],
             json!({"type":"function_call_output","call_id":"x","output":"[null,\"雪\"]"})
         );
-        chunked(
-            stream,
-            &format!(
-                "event: response.output_text.delta\ndata: {}\n\n{}",
-                json!({"type": "response.output_text.delta", "delta": "雪"}),
-                completed(
-                    json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"雪"}]}]),
-                )
-            ),
-        );
+        chunked(stream, &text_stream("雪"));
         let (stream, _) = request(&listener);
-        let partial = json!({"type":"response.output_item.done","item":call});
+        let partial = common::event(
+            json!({"type": "response.output_item.done", "output_index": 0, "item": call}),
+        );
         chunked(
             stream,
-            &format!("data: {partial}\n\ndata: {{\"type\":\"response.completed\""),
+            &format!("{partial}data: {{\"type\":\"response.completed\""),
         );
         let (stream, _) = request(&listener);
         let invalid =
@@ -191,7 +232,10 @@ fn tool_continuation_and_interrupted_stream() {
                 }]
             }
         });
-        chunked(stream, &format!("event: response.completed\ndata: {data}"));
+        chunked(
+            stream,
+            &format!("event: response.completed\r\ndata: {data}"),
+        );
     });
     let run = || {
         Command::new(env!("CARGO_BIN_EXE_praxis"))

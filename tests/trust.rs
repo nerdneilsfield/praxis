@@ -1,3 +1,5 @@
+mod common;
+
 use praxis::{
     Approver, Provider, ProviderResponse, Result, Session,
     config::{Config, Options, set_project_trust},
@@ -145,11 +147,16 @@ fn read_request(stream: &mut TcpStream) -> Result<Value> {
 }
 
 fn respond(stream: &mut TcpStream, output: Value) -> Result<()> {
-    let data = json!({
-        "type": "response.completed",
-        "response": {"status": "completed", "output": output}
-    });
-    let body = format!("event: response.completed\ndata: {data}\n\n");
+    let text = common::text(&output);
+    let body = if text.is_empty() {
+        common::completed("local", &output, None)
+    } else {
+        format!(
+            "{}{}",
+            common::text_delta(&text),
+            common::completed("local", &output, None)
+        )
+    };
     write!(
         stream,
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -170,7 +177,7 @@ fn non_tty_run_skips_project_inputs_but_keeps_shell() -> Result<()> {
     fs::create_dir_all(workspace.join(".praxis/memories"))?;
     fs::write(
         &config,
-        "[model]\nname='local'\nbase_url='http://127.0.0.1:1/v1'\napi_key_env=''\n",
+        "[model]\nname='local'\nbase_url='http://127.0.0.1:1/v1'\napi_key_env='TEST_MODEL_KEY'\n",
     )?;
     fs::write(
         config.parent().unwrap().join("AGENTS.md"),
@@ -234,6 +241,7 @@ fn non_tty_run_skips_project_inputs_but_keeps_shell() -> Result<()> {
     });
 
     let run = cli(&home, &workspace, &state, &config)
+        .env("TEST_MODEL_KEY", "test-key")
         .arg("--model")
         .arg("local")
         .arg("--base-url")
