@@ -58,7 +58,14 @@ fn minimax_cn_login_picker_resume_and_cancel() {
 
     ui.enter("/models");
     ui.wait("Models");
-    ui.enter("flash");
+    ui.send("flash");
+    let screen = ui.wait("/flash");
+    let row = screen
+        .lines()
+        .position(|line| line.contains("M3.1-Flash"))
+        .unwrap()
+        + 1;
+    ui.send(&format!("\x1b[<0;26;{row}M\x1b[<0;26;{row}m"));
     ui.wait("model minimax-cn/MiniMax-M3.1-Flash");
     let flash_session = ui.session();
     assert_eq!(selected_model(&ui), "minimax-cn/MiniMax-M3.1-Flash");

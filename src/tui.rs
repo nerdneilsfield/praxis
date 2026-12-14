@@ -13,8 +13,9 @@ mod editor;
 mod theme;
 use crossterm::{
     event::{
-        self, DisableBracketedPaste, EnableBracketedPaste, Event as TerminalEvent, KeyCode,
-        KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event as TerminalEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton,
+        MouseEventKind,
     },
     execute,
 };
@@ -103,6 +104,8 @@ enum TranscriptEntry {
     },
     Tool {
         id: String,
+        code: String,
+        operations: Vec<String>,
         output: String,
         failed: bool,
         duration_ms: Option<u64>,
@@ -169,6 +172,9 @@ struct App {
     expanded_tools: HashSet<usize>,
     selected_tool: Option<usize>,
     scroll_tool: Option<usize>,
+    tool_rows: Vec<(u16, usize)>,
+    menu: Option<(Rect, usize)>,
+    programs: std::collections::HashMap<String, String>,
     pending_confirmation: Option<Confirmation>,
     pending_user: Option<String>,
     last_turn_text: Option<String>,
@@ -217,6 +223,9 @@ impl App {
             expanded_tools: HashSet::new(),
             selected_tool: None,
             scroll_tool: None,
+            tool_rows: Vec::new(),
+            menu: None,
+            programs: Default::default(),
             pending_confirmation: None,
             pending_user: None,
             last_turn_text: None,
@@ -251,14 +260,18 @@ impl App {
 
     fn load_history(&mut self, id: &str) -> i64 {
         self.transcript.clear();
+        self.programs.clear();
         self.expanded_tools.clear();
         self.selected_tool = None;
         self.scroll_tool = None;
         self.live.clear();
         self.last_turn_text = None;
-        if let Ok(config) = history::stored_config(&self.config.state_dir, id) {
-            self.model = config.model.name.or_else(|| self.load_config().ok()?.model);
-            self.effort = config.model.effort;
+        match history::stored_config(&self.config.state_dir, id) {
+            Ok(config) => {
+                self.model = config.model.name.or_else(|| self.load_config().ok()?.model);
+                self.effort = config.model.effort;
+            }
+            Err(error) => self.system(format!("session configuration: {error}")),
         }
         match history::read(&self.config.state_dir, id, 0) {
             Ok(events) => {
@@ -574,21 +587,55 @@ impl App {
                     false
                 }
             }
-            TerminalEvent::Mouse(mouse) => match mouse.kind {
-                MouseEventKind::ScrollUp => {
-                    self.scroll_transcript(3, true);
-                    true
-                }
-                MouseEventKind::ScrollDown => {
-                    self.scroll_transcript(3, false);
-                    true
-                }
-                _ => false,
-            },
+            TerminalEvent::Mouse(mouse) => self.mouse(mouse),
             TerminalEvent::Resize(_, _) => true,
             _ => false,
         };
         Ok(changed)
+    }
+
+    fn mouse(&mut self, mouse: event::MouseEvent) -> bool {
+        let up = match mouse.kind {
+            MouseEventKind::ScrollUp => Some(true),
+            MouseEventKind::ScrollDown => Some(false),
+            MouseEventKind::Down(MouseButton::Left) => None,
+            _ => return false,
+        };
+        if self.pending_confirmation.is_some() {
+            if let Some(up) = up {
+                self.scroll_confirmation(3, up);
+            }
+            return up.is_some();
+        }
+        if let Some((rect, offset)) = self.menu {
+            let inside = rect.contains((mouse.column, mouse.row).into());
+            if inside || self.picker.is_some() {
+                let key = if let Some(up) = up {
+                    if up { KeyCode::Up } else { KeyCode::Down }
+                } else if inside {
+                    let index = offset + usize::from(mouse.row - rect.y);
+                    if let Some(picker) = &mut self.picker {
+                        picker.selected = index;
+                    } else {
+                        self.command_index = index;
+                    }
+                    KeyCode::Enter
+                } else {
+                    KeyCode::Esc
+                };
+                self.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
+                return true;
+            }
+        }
+        if let Some(up) = up {
+            self.scroll_transcript(3, up);
+        } else if let Some(&(_, index)) = self.tool_rows.iter().find(|(row, _)| *row == mouse.row) {
+            self.selected_tool = Some(index);
+            self.toggle_selected_tool();
+        } else {
+            self.leave_tools();
+        }
+        true
     }
 
     fn leave_tools(&mut self) {
@@ -822,11 +869,14 @@ impl App {
             }
             KeyCode::Enter => match picker.kind {
                 PickerKind::Sessions => {
-                    let session = self.sessions[picker.selected].clone();
-                    self.switch_session(session);
+                    if let Some(session) = self.sessions.get(picker.selected) {
+                        self.switch_session(session.clone());
+                    }
                 }
                 PickerKind::Auth => {
-                    let provider = &self.auth_providers[picker.selected];
+                    let Some(provider) = self.auth_providers.get(picker.selected) else {
+                        return;
+                    };
                     self.auth_request = Some(AuthCommand::Login(provider.id.clone()));
                     self.picker = None;
                 }
@@ -890,13 +940,22 @@ impl App {
                 self.status = "copied last reply".into();
             }
             "/new" => *self = Self::new(self.load_config()?, None),
+            "/usage" | "/context" => {
+                let id = self.session.as_deref().ok_or("no active session")?;
+                self.system(crate::Session::query(
+                    &self.load_config()?,
+                    id,
+                    &crate::Command::parse(prompt),
+                )?);
+            }
             "/fork" | "/revert" => {
-                if self.running {
+                if self.running && prompt == "/revert" {
                     return Err("wait for the active turn to finish".into());
                 }
                 let id = self.session.as_deref().ok_or("no active session")?;
                 if prompt == "/fork" {
-                    let fork = crate::Session::resume(&self.load_config()?, id)?.fork()?;
+                    let fork =
+                        crate::Session::query(&self.load_config()?, id, &crate::Command::Fork)?;
                     self.switch_session(fork.clone());
                     self.status = format!("forked · {fork}");
                 } else {
@@ -1014,13 +1073,13 @@ impl App {
             .enable_all()
             .build()?;
         if login.is_some() {
-            execute!(io::stdout(), DisableBracketedPaste)?;
+            execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste)?;
             ratatui::try_restore()?;
         }
         let outcome = runtime.block_on(command.execute(&store, &providers));
         if login.is_some() {
             *terminal = ratatui::try_init()?;
-            execute!(io::stdout(), EnableBracketedPaste)?;
+            execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
         }
         self.dirty = true;
         self.error_pending = false;
@@ -1181,23 +1240,66 @@ impl App {
                     self.last_turn_text = Some(text.to_owned());
                 }
             }
+            "model_output" => {
+                for call in event.payload.as_array().into_iter().flatten() {
+                    if let (Some(id), Some(args)) =
+                        (call["call_id"].as_str(), call["arguments"].as_str())
+                        && let Ok(program) = serde_json::from_str::<crate::agent::Execute>(args)
+                    {
+                        self.programs.insert(id.to_owned(), program.command);
+                    }
+                }
+            }
             "execution_finished" => {
-                let output = history::text_of("execution_finished", &event.payload);
-                let id = event.payload["execution_id"].as_str().unwrap_or("tool");
+                let payload = &event.payload;
+                let code = self
+                    .programs
+                    .remove(payload["call_id"].as_str().unwrap_or_default())
+                    .unwrap_or_default();
+                let operations = payload["operations"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|op| {
+                        let label = if op["method"] == "python" {
+                            "Python"
+                        } else {
+                            "Shell"
+                        };
+                        format!("{label}  {}", op["target"].as_str().unwrap_or_default())
+                            .trim_end()
+                            .to_owned()
+                    })
+                    .collect();
+                let raw = history::output_text(payload);
+                let value = serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw));
+                let failed = value["timedOut"] == true
+                    || payload["unknown"] == true
+                    || payload.get("error").is_some()
+                    || value["exitCode"].as_i64().is_some_and(|code| code != 0);
+                let output = match value["output"].as_str() {
+                    Some(text) => match serde_json::from_str::<Value>(text) {
+                        Ok(v) if v["taskId"].is_string() && v.as_object().unwrap().len() <= 2 => {
+                            format!("Task ID  {}", v["taskId"].as_str().unwrap())
+                        }
+                        _ => text.to_owned(),
+                    },
+                    None => serde_json::to_string_pretty(&value).unwrap(),
+                };
                 self.transcript.push(TranscriptEntry::Tool {
-                    id: id.to_owned(),
+                    id: payload["execution_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    code,
+                    operations,
                     output,
-                    failed: event.payload.get("error").is_some(),
-                    duration_ms: event.payload["duration_ms"].as_u64(),
+                    failed,
+                    duration_ms: payload["duration_ms"].as_u64(),
                 });
             }
             "turn_cancelled" => {
                 self.system("turn cancelled");
-            }
-            "project_check" => {
-                let code = event.payload["exit_code"].as_i64().unwrap_or(-1);
-                let log = event.payload["log"].as_str().unwrap_or_default();
-                self.system(format!("project check exited {code} · {log}"));
             }
             "context_compact" => self.system("context compacted"),
             "workspace_snapshot_unavailable" => {
@@ -1316,6 +1418,8 @@ impl App {
     }
 
     fn draw(&mut self, frame: &mut Frame) {
+        self.tool_rows.clear();
+        self.menu = None;
         let area = frame.area();
         frame
             .buffer_mut()
@@ -1388,7 +1492,7 @@ impl App {
         frame.render_widget(self.editor.textarea(), prompt_area);
         let items = self.command_matches();
         if !items.is_empty() {
-            commands::draw(
+            self.menu = Some(commands::draw(
                 frame,
                 Rect {
                     height: prompt_area.y - area.y,
@@ -1396,7 +1500,7 @@ impl App {
                 },
                 &items,
                 self.command_index.min(items.len() - 1),
-            );
+            ));
         }
         self.draw_picker(frame, area);
         self.draw_confirmation(frame, area);
@@ -1479,7 +1583,7 @@ impl App {
 
     fn draw_transcript(&mut self, frame: &mut Frame, area: Rect) {
         let content_width = area.width.saturating_sub(2).max(1);
-        let (mut lines, selected_lines) = self.transcript_lines(content_width);
+        let (mut lines, tool_lines) = self.transcript_lines(content_width);
         if !self.live.is_empty() {
             lines.extend(Self::assistant_lines(&self.live, content_width));
         }
@@ -1488,34 +1592,46 @@ impl App {
             self.draw_empty_state(frame, block.inner(area));
             return;
         }
-        let selected_rows = selected_lines.and_then(|(index, start, end)| {
-            (self.scroll_tool == Some(index)).then(|| {
-                let height = |range: &[Line<'_>]| {
-                    Paragraph::new(range)
-                        .wrap(Wrap { trim: false })
-                        .line_count(content_width)
-                };
-                let selected_top = height(&lines[..start]);
-                let selected_bottom = selected_top + height(&lines[start..end]);
-                (selected_top, selected_bottom)
-            })
-        });
+        let mut rows = Vec::new();
+        let mut previous = 0;
+        let mut top = 0;
+        for (index, start, end) in tool_lines {
+            let height = |range: &[Line<'_>]| {
+                Paragraph::new(range)
+                    .wrap(Wrap { trim: false })
+                    .line_count(content_width)
+            };
+            if previous < start {
+                top += height(&lines[previous..start]);
+            }
+            let bottom = top + height(&lines[start..end]);
+            rows.push((index, top, bottom));
+            previous = end;
+            top = bottom;
+        }
         let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
         let total = paragraph.line_count(content_width);
         let visible = usize::from(area.height);
         let max_scroll = total.saturating_sub(visible);
         self.scroll_back = self.scroll_back.min(max_scroll);
-        if let Some((selected_top, selected_bottom)) = selected_rows {
+        if let Some(&(_, selected_top, selected_bottom)) =
+            rows.iter().find(|(i, _, _)| Some(*i) == self.scroll_tool)
+        {
             let viewport_top = max_scroll.saturating_sub(self.scroll_back);
             if selected_top < viewport_top {
                 self.scroll_back = max_scroll.saturating_sub(selected_top);
             } else if selected_bottom > viewport_top.saturating_add(visible) {
-                let target_top = selected_bottom.saturating_sub(visible);
+                let target_top = selected_bottom.saturating_sub(visible).min(selected_top);
                 self.scroll_back = max_scroll.saturating_sub(target_top);
             }
             self.scroll_tool = None;
         }
         let offset = max_scroll.saturating_sub(self.scroll_back);
+        self.tool_rows.extend(
+            rows.into_iter()
+                .filter(|(_, top, _)| (offset..offset + visible).contains(top))
+                .map(|(index, top, _)| (area.y + (top - offset) as u16, index)),
+        );
         frame.render_widget(
             paragraph
                 .block(block)
@@ -1556,12 +1672,9 @@ impl App {
         frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), content);
     }
 
-    fn transcript_lines(
-        &mut self,
-        width: u16,
-    ) -> (Vec<Line<'static>>, Option<(usize, usize, usize)>) {
+    fn transcript_lines(&mut self, width: u16) -> (Vec<Line<'static>>, Vec<(usize, usize, usize)>) {
         let mut lines = Vec::new();
-        let mut selected_lines = None;
+        let mut tool_lines = Vec::new();
         let selected_tool = self.selected_tool;
         let expanded_tools = &self.expanded_tools;
         for (index, entry) in self.transcript.iter_mut().enumerate() {
@@ -1582,27 +1695,94 @@ impl App {
                 }
                 TranscriptEntry::Tool {
                     id,
+                    code,
+                    operations,
                     output,
                     failed,
                     duration_ms,
                 } => {
                     let start = lines.len();
-                    lines.extend(Self::tool_lines(
-                        id,
-                        output,
-                        *failed,
-                        *duration_ms,
-                        expanded_tools.contains(&index),
-                        selected_tool == Some(index),
-                        width,
-                    ));
-                    if selected_tool == Some(index) {
-                        selected_lines = Some((index, start, lines.len()));
+                    let expanded = expanded_tools.contains(&index);
+                    let title = operations.first().map(String::as_str).unwrap_or("Shell");
+                    let more = if operations.len() > 1 {
+                        format!("  +{}", operations.len() - 1)
+                    } else {
+                        String::new()
+                    };
+                    let duration = match duration_ms {
+                        Some(ms) if *ms >= 1000 => format!("  {:.1} s", *ms as f64 / 1000.0),
+                        Some(ms) => format!("  {ms} ms"),
+                        None => String::new(),
+                    };
+                    let marker = if expanded { "▾" } else { "▸" };
+                    let mut title = title.to_string();
+                    let room = usize::from(width).saturating_sub(6 + duration.len() + more.len());
+                    if Line::raw(&title).width() > room {
+                        let mut used = 0;
+                        title = title
+                            .chars()
+                            .take_while(|c| {
+                                used += Line::raw(c.to_string()).width();
+                                used < room
+                            })
+                            .collect();
+                        title.push('…');
                     }
+                    let mut header = Line::from(vec![
+                        Span::styled(
+                            if *failed { " ✕ " } else { " ✓ " },
+                            if *failed { theme::ERROR } else { theme::OK },
+                        ),
+                        Span::styled(format!("{marker} {title}"), theme::TEXT),
+                        Span::styled(more, theme::SKY),
+                        Span::styled(duration, theme::MUTED),
+                    ]);
+                    if selected_tool == Some(index) {
+                        header = header.style(
+                            Style::default()
+                                .bg(theme::SELECT)
+                                .add_modifier(Modifier::BOLD),
+                        );
+                    }
+                    lines.push(header);
+                    if expanded {
+                        if !operations.is_empty() {
+                            lines.push(Line::styled(format!("   Actions · {id}"), theme::ACCENT));
+                            lines.extend(
+                                operations
+                                    .iter()
+                                    .map(|op| Line::styled(format!("   │ {op}"), theme::TEXT)),
+                            );
+                        }
+                        if !code.is_empty() {
+                            lines.push(Line::styled("   Command", theme::SKY));
+                            lines
+                                .extend(code.lines().map(|line| {
+                                    Line::styled(format!("   │ {line}"), theme::MUTED)
+                                }));
+                        }
+                        lines.push(Line::styled(
+                            if *failed { "   Error" } else { "   Result" },
+                            if *failed { theme::ERROR } else { theme::ACCENT },
+                        ));
+                        if output.is_empty() {
+                            lines.push(Line::styled("   │ No output", theme::MUTED));
+                        }
+                        lines.extend(output.lines().map(|line| {
+                            Line::styled(
+                                format!("   │ {line}"),
+                                Style::default()
+                                    .fg(theme::output_color(line))
+                                    .bg(theme::PANEL),
+                            )
+                        }));
+                        lines.push(Line::default());
+                    }
+                    tool_lines.push((index, start, lines.len()));
                 }
             }
         }
-        (lines, selected_lines)
+        (lines, tool_lines)
     }
 
     fn assistant_lines(text: &str, width: u16) -> Vec<Line<'static>> {
@@ -1617,63 +1797,7 @@ impl App {
         lines
     }
 
-    fn tool_lines(
-        id: &str,
-        output_text: &str,
-        failed: bool,
-        duration_ms: Option<u64>,
-        expanded: bool,
-        selected: bool,
-        width: u16,
-    ) -> Vec<Line<'static>> {
-        let marker = if expanded { "▾" } else { "▸" };
-        let count = output_text.lines().count();
-        let mut details = String::new();
-        if width >= 36 {
-            details = format!("  {count} {}", if count == 1 { "line" } else { "lines" });
-            if let Some(ms) = duration_ms {
-                details.push_str(&format!(" · {ms} ms"));
-            }
-        }
-        let limit = usize::from(width).saturating_sub(11 + details.chars().count());
-        let id: String = id.chars().take(limit).collect();
-        let mut summary = Line::from(vec![
-            Span::styled(
-                if failed { " ✕ " } else { " ✓ " },
-                if failed { theme::ERROR } else { theme::OK },
-            ),
-            Span::styled(
-                format!("{marker} tool  {id}"),
-                if selected { theme::ACCENT } else { theme::TEXT },
-            ),
-            Span::styled(details, theme::MUTED),
-        ]);
-        if selected {
-            summary = summary.style(
-                Style::default()
-                    .bg(theme::SELECT)
-                    .add_modifier(Modifier::BOLD),
-            );
-        }
-        let mut lines = vec![summary];
-        if expanded {
-            if count == 0 {
-                lines.push(Line::styled("   No output", theme::MUTED));
-            }
-            lines.extend(output_text.lines().map(|line| {
-                Line::styled(
-                    format!("   {line}"),
-                    Style::default()
-                        .fg(theme::output_color(line))
-                        .bg(theme::PANEL),
-                )
-            }));
-            lines.push(Line::default());
-        }
-        lines
-    }
-
-    fn draw_picker(&self, frame: &mut Frame, area: Rect) {
+    fn draw_picker(&mut self, frame: &mut Frame, area: Rect) {
         let Some(picker) = &self.picker else {
             return;
         };
@@ -1754,6 +1878,7 @@ impl App {
         } else {
             " ↑↓ select · Enter confirm · Esc close "
         };
+        let count = rows.len();
         let list = ratatui::widgets::List::new(rows)
             .block(
                 Block::bordered()
@@ -1771,11 +1896,14 @@ impl App {
             )
             .highlight_symbol(" › ");
         frame.render_widget(Clear, popup);
-        frame.render_stateful_widget(
-            list,
-            popup,
-            &mut ratatui::widgets::ListState::default().with_selected(Some(selected)),
-        );
+        let mut state = ratatui::widgets::ListState::default().with_selected(Some(selected));
+        frame.render_stateful_widget(list, popup, &mut state);
+        let mut inner = popup.inner(ratatui::layout::Margin {
+            horizontal: 1,
+            vertical: 1,
+        });
+        inner.height = usize::from(inner.height).min(count.saturating_sub(state.offset())) as u16;
+        self.menu = Some((inner, state.offset()));
     }
 
     fn draw_confirmation(&mut self, frame: &mut Frame, area: Rect) {
@@ -1856,7 +1984,7 @@ struct TerminalGuard;
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        let _ = execute!(io::stdout(), DisableBracketedPaste);
+        let _ = execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste);
         let _ = ratatui::try_restore();
     }
 }
@@ -1891,7 +2019,7 @@ pub fn run(config: Config, session: Option<String>) -> Result<()> {
     let mut app = App::new(config, session);
     let mut terminal = ratatui::try_init()?;
     let _guard = TerminalGuard;
-    execute!(io::stdout(), EnableBracketedPaste)?;
+    execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
     let outcome = app.run_loop(&mut terminal);
     let resume = app
         .session

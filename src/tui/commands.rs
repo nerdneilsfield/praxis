@@ -35,8 +35,11 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/effort", "set effort"),
     ("/usage", "show usage"),
     ("/context", "show context"),
+    ("/fold", "fold tool results · optional sequence"),
+    ("/unfold", "restore tool results"),
     ("/compact", "compact context"),
     ("/reload", "reload configuration"),
+    ("/distill", "extract a script or skill"),
     ("/refine", "refine session"),
 ];
 
@@ -48,7 +51,12 @@ pub(super) fn matches(input: &str) -> Vec<(&'static str, &'static str)> {
         .collect()
 }
 
-pub(super) fn draw(frame: &mut Frame, area: Rect, items: &[(&str, &str)], selected: usize) {
+pub(super) fn draw(
+    frame: &mut Frame,
+    area: Rect,
+    items: &[(&str, &str)],
+    selected: usize,
+) -> (Rect, usize) {
     let height = (items.len() as u16).min(8).min(area.height);
     let rows = items.iter().map(|(command, description)| {
         ListItem::new(Line::from(vec![
@@ -62,9 +70,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, items: &[(&str, &str)], select
         .style(Style::default().bg(theme::PANEL))
         .highlight_symbol(" › ")
         .highlight_style(Style::default().bg(theme::SELECT));
-    frame.render_stateful_widget(
-        list,
-        rect,
-        &mut ratatui::widgets::ListState::default().with_selected(Some(selected)),
-    );
+    let mut state = ratatui::widgets::ListState::default().with_selected(Some(selected));
+    frame.render_stateful_widget(list, rect, &mut state);
+    (rect, state.offset())
 }

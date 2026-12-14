@@ -58,8 +58,8 @@ pub(super) fn reply_stream(reply: &str) -> String {
 fn conversation_tools_copy_revert_fork_and_resume() {
     let server = MockServer::start();
     let reply = "TUI-SECOND-REPLY";
-    let code = "await praxis.fs.write('created-by-tui.txt','written by bun\\n'); return 'written';";
-    let arguments = json!({"code": code}).to_string();
+    let command = "printf 'written by shell\\n' > created-by-tui.txt && printf written";
+    let arguments = json!({"command": command}).to_string();
     let first_body = stream(
         "msg-tui-1",
         "tool_use",
@@ -68,7 +68,7 @@ fn conversation_tools_copy_revert_fork_and_resume() {
             (
                 "content_block_start",
                 json!({"type":"content_block_start","index":0,"content_block":{
-                    "type":"tool_use","id":"call-tui","name":"execute","input":{}
+                    "type":"tool_use","id":"call-tui","name":"shell","input":{}
                 }}),
             ),
             (
@@ -80,6 +80,18 @@ fn conversation_tools_copy_revert_fork_and_resume() {
             (
                 "content_block_stop",
                 json!({"type":"content_block_stop","index":0}),
+            ),
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"background","name":"shell","input":{}}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":json!({"command":"praxis process start 'printf background'"}).to_string()}}),
+            ),
+            (
+                "content_block_stop",
+                json!({"type":"content_block_stop","index":1}),
             ),
         ],
     );
@@ -160,15 +172,45 @@ fn conversation_tools_copy_revert_fork_and_resume() {
     finished.assert();
     assert_eq!(
         fs::read_to_string(ui.workspace().join("created-by-tui.txt")).unwrap(),
-        "written by bun\n"
+        "written by shell\n"
     );
 
     fs::write(ui.workspace().join("tracked.txt"), "after tracked change\n").unwrap();
+    let screen = ui.screen();
+    let row = screen
+        .lines()
+        .position(|line| line.contains("▸ Shell  printf"))
+        .unwrap()
+        + 1;
+    ui.send(&format!("\x1b[<0;6;{row}M\x1b[<0;6;{row}m"));
+    let details = ui.wait("▾ Shell  printf");
+    assert!(
+        details.contains("Command")
+            && details.contains("Result")
+            && details.contains("created-by-tui.txt")
+            && details.contains("written"),
+        "{details}"
+    );
     ui.send("\u{0f}");
-    assert!(ui.wait("expanded").contains("▾ tool"));
-    ui.send("\u{0f}");
-    assert!(ui.wait("collapsed").contains("▸ tool"));
+    assert!(ui.wait("collapsed").contains("▸ Shell  printf"));
 
+    let screen = ui.wait("▸ Shell  praxis process start");
+    let row = screen
+        .lines()
+        .position(|l| l.contains("▸ Shell  praxis process start"))
+        .unwrap()
+        + 1;
+    ui.send(&format!("\x1b[<0;7;{row}M\x1b[<0;7;{row}m"));
+    let detail = ui.wait("Task ID");
+    assert!(
+        detail.contains("Command")
+            && detail.contains("Result")
+            && detail.contains("printf background")
+            && detail.contains("▸ Shell  printf"),
+        "{detail}"
+    );
+    ui.send(&format!("\x1b[<0;7;{row}M\x1b[<0;7;{row}m"));
+    ui.wait("▸ Shell  praxis process start");
     ui.enter("/copy");
     ui.wait("copied last reply");
     assert!(ui.clipboard().contains(reply), "{}", ui.clipboard());
@@ -185,6 +227,16 @@ fn conversation_tools_copy_revert_fork_and_resume() {
     ui.wait("model tui-local");
     ui.enter("/trust");
     ui.wait("trusted");
+    ui.send(&"\x1b[<64;6;5M".repeat(12));
+    let screen = ui.wait("▸ Shell  printf");
+    let row = screen
+        .lines()
+        .position(|line| line.contains("▸ Shell  printf"))
+        .unwrap()
+        + 1;
+    ui.send(&format!("\x1b[<0;6;{row}M\x1b[<0;6;{row}m"));
+    ui.wait("▾ Shell  printf");
+    ui.send("\x1b[1;5F");
 
     ui.enter("/revert");
     ui.wait("delete created-by-tui.txt");
