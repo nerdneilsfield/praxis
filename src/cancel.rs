@@ -298,3 +298,90 @@ fn siginfo_fields(info: &libc::siginfo_t) -> (libc::pid_t, libc::c_int, libc::c_
 fn siginfo_fields(info: &libc::siginfo_t) -> (libc::pid_t, libc::c_int, libc::c_int) {
     (info.si_pid, info.si_code, info.si_status)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        os::unix::process::{CommandExt, ExitStatusExt},
+        process::Command,
+    };
+
+    fn spawn_group() -> Child {
+        Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn cancelling_the_turn_kills_groups_of_nested_executions() {
+        let turn = Cancellation::new();
+        let (execution, _) = turn.follow_with_deadline(None);
+        let mut child = spawn_group();
+        let group = ProcessGroup::new(&execution, child.id() as i32).unwrap();
+        assert!(turn.cancel());
+        assert!(execution.is_cancelled());
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+        drop(group);
+        // A group registered after the cancel is killed at once.
+        let mut late = spawn_group();
+        assert!(ProcessGroup::new(&execution, late.id() as i32).is_err());
+        assert_eq!(late.wait().unwrap().signal(), Some(libc::SIGKILL));
+    }
+
+    #[test]
+    fn a_turn_commits_or_is_cancelled_but_never_both() {
+        let committed = Cancellation::new();
+        committed.commit(|| Ok(())).unwrap();
+        assert!(!committed.cancel());
+        assert!(!committed.is_cancelled());
+
+        let cancelled = Cancellation::new();
+        assert!(cancelled.cancel());
+        assert!(cancelled.commit(|| Ok(())).is_err());
+    }
+
+    #[test]
+    fn an_expired_deadline_cancels_the_execution_but_not_the_turn() {
+        let turn = Cancellation::new();
+        let (execution, deadline) = turn.follow_with_deadline(Some(Instant::now()));
+        assert!(deadline.is_some());
+        assert!(execution.is_cancelled());
+        assert!(!turn.is_cancelled());
+    }
+
+    #[test]
+    fn stopping_a_group_kills_background_members_and_reaps_the_leader() {
+        let turn = Cancellation::new();
+        let mut leader = Command::new("sh")
+            .args(["-c", "sleep 60 & echo $!; wait"])
+            .process_group(0)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(leader.stdout.take().unwrap()),
+            &mut line,
+        )
+        .unwrap();
+        let background: i32 = line.trim().parse().unwrap();
+        let group = ProcessGroup::new(&turn, leader.id() as i32).unwrap();
+        assert_eq!(group.observe_exit(&leader).unwrap(), None);
+        let status = group.stop(&mut leader).unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        // Killed members may linger as zombies until init reaps them.
+        let dead = || {
+            std::fs::read_to_string(format!("/proc/{background}/stat")).map_or(true, |stat| {
+                stat.rsplit(") ").next().is_some_and(|s| s.starts_with('Z'))
+            })
+        };
+        let end = Instant::now() + Duration::from_secs(2);
+        while !dead() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(dead());
+    }
+}

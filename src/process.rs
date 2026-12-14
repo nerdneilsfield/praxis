@@ -125,13 +125,22 @@ impl Registry {
         Ok(result)
     }
 
+    /// Whether the task's leader is still running, so its log may grow.
+    pub(crate) fn writing(&self, id: &str) -> bool {
+        let mut state = self.state.lock().unwrap();
+        state
+            .tasks
+            .get_mut(id)
+            .is_some_and(|task| task.observe_exit().is_ok() && task.exit_code.is_none())
+    }
+
     pub(crate) fn stop(&self, history: &History, args: &[Value]) -> Result<Value> {
         let task_id = task_id(args)?;
         let mut state = self.state.lock().unwrap();
         let Some(task) = state.tasks.get_mut(task_id) else {
             return call_error(format!("unknown process task {task_id}"));
         };
-        task.finish(None)?;
+        task.finish()?;
         let size = fs::metadata(&task.log)?.len();
         history.update_artifact_size(&task.output_id, size)?;
         Ok(json!({
@@ -145,7 +154,7 @@ impl Registry {
         let mut state = self.state.lock().unwrap();
         let mut first_error = None;
         for task in state.tasks.values_mut() {
-            if let Err(error) = task.finish(None)
+            if let Err(error) = task.finish()
                 && first_error.is_none()
             {
                 first_error = Some(error);
@@ -165,25 +174,24 @@ impl Drop for Registry {
 }
 
 impl Task {
+    /// Record the leader's exit. The group is left alone until the task is
+    /// stopped or the turn ends, so processes it started keep running.
     fn observe_exit(&mut self) -> Result<()> {
-        let observed = match (&self.child, &self.group) {
-            (Some(child), Some(group)) => group.observe_exit(child)?,
-            _ => None,
-        };
         if self.exit_code.is_none()
-            && let Some(exit_code) = observed
+            && let (Some(child), Some(group)) = (&self.child, &self.group)
         {
-            self.finish(Some(exit_code))?;
+            self.exit_code = group.observe_exit(child)?;
         }
         Ok(())
     }
 
-    fn finish(&mut self, observed: Option<i64>) -> Result<()> {
+    fn finish(&mut self) -> Result<()> {
         let (Some(mut child), Some(group)) = (self.child.take(), self.group.take()) else {
             return Ok(());
         };
         let status = group.stop(&mut child)?;
-        self.exit_code = Some(observed.unwrap_or_else(|| i64::from(exit_code(status))));
+        self.exit_code
+            .get_or_insert_with(|| i64::from(exit_code(status)));
         Ok(())
     }
 }

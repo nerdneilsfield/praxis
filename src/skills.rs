@@ -194,3 +194,54 @@ struct Metadata {
     #[serde(rename = "disable-model-invocation")]
     disable_model_invocation: Option<bool>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{discover, metadata};
+    use std::{collections::BTreeMap, fs};
+
+    #[test]
+    fn front_matter_survives_bom_and_crlf() {
+        let meta = metadata(
+            "\u{feff}---\r\nname: crlf\r\ndescription: Works\r\ndisable-model-invocation: true\r\n---\r\nbody",
+        );
+        assert_eq!(meta.name.as_deref(), Some("crlf"));
+        assert_eq!(meta.description, "Works");
+        assert_eq!(meta.disable_model_invocation, Some(true));
+    }
+
+    #[test]
+    fn discovery_uses_directory_name_and_skips_hidden_nested_and_linked_skills() {
+        let root = tempfile::tempdir().unwrap();
+        let write = |path: &str, text: &str| {
+            let file = root.path().join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        };
+        write("skills/plain/SKILL.md", "no front matter");
+        write("skills/group/inner/SKILL.md", "---\nname: inner\n---\n");
+        write("skills/.hidden/SKILL.md", "---\nname: hidden\n---\n");
+        write("skills/node_modules/dep/SKILL.md", "---\nname: dep\n---\n");
+        write("skills/outer/SKILL.md", "---\nname: outer\n---\n");
+        write("skills/outer/nested/SKILL.md", "---\nname: nested\n---\n");
+        write("elsewhere/linked/SKILL.md", "---\nname: linked\n---\n");
+        std::os::unix::fs::symlink(
+            root.path().join("elsewhere/linked"),
+            root.path().join("skills/linked"),
+        )
+        .unwrap();
+
+        let names = |follow_links| {
+            let mut found = BTreeMap::new();
+            discover(
+                &root.path().join("skills"),
+                "test",
+                follow_links,
+                &mut found,
+            );
+            found.into_keys().collect::<Vec<_>>()
+        };
+        assert_eq!(names(false), ["inner", "outer", "plain"]);
+        assert_eq!(names(true), ["inner", "linked", "outer", "plain"]);
+    }
+}

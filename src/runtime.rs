@@ -14,11 +14,10 @@ use std::{
     fs::File,
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::unix::{
-        net::UnixListener,
+        net::{UnixListener, UnixStream},
         process::{CommandExt, ExitStatusExt},
     },
     process::{Command, ExitStatus, Stdio},
-    sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
@@ -217,7 +216,8 @@ impl Kernels {
         let status_path = dir.path().join("status");
         mcp.set_env_references(env_references);
         let servers = mcp.servers();
-        let mcp = Mutex::new(mcp);
+        let mcp = &*mcp;
+        let mut pending = Vec::new();
         let (status, timed_out, reset, cwd) = thread::scope(|scope| -> Result<_> {
             loop {
                 if cancel.is_cancelled() {
@@ -235,92 +235,99 @@ impl Kernels {
                 if let Some(code) = kernel.group.as_ref().unwrap().observe_exit(&kernel.child)? {
                     break Ok((code as i32, false, true, None));
                 }
-                let (stream, _) = match listener.accept() {
-                    Ok(pair) => pair,
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(3));
-                        continue;
+                loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => pending.push((stream, Vec::new())),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) => return Err(e.into()),
                     }
-                    Err(e) => return Err(e.into()),
-                };
-                stream.set_nonblocking(false)?;
-                let Ok((key, req)) = serde_json::from_reader::<_, (String, Request)>(&stream)
-                else {
-                    continue;
-                };
-                if key != token {
-                    continue;
                 }
-                let cancellation = cancel.clone();
-                match req.action {
-                    Action::Delegate {
-                        prompt,
-                        model,
-                        effort,
-                    } => {
-                        let Some(parent) = delegation else {
-                            host::respond(stream, Err("nested delegation is not allowed".into()));
-                            continue;
-                        };
-                        let child = parent.child(model, effort, &cancellation);
-                        match child {
-                            Ok(mut session) => {
-                                let id = session.id().to_owned();
-                                history
-                                    .event("delegation_started", &json!({"childSessionId":id}))?;
-                                program
-                                    .operations
-                                    .push(json!({"method":"agent.delegate","target":id}));
-                                scope.spawn(move || {
-                                    let result = session
-                                        .run_child(&prompt)
-                                        .map(|answer| json!({"childSessionId":id,"answer":answer}));
-                                    host::respond(stream, result);
-                                });
-                            }
-                            Err(e) => host::respond(stream, Err(e)),
-                        }
-                    }
-                    Action::Mcp(host::Mcp::List) => host::respond(stream, Ok(servers.clone())),
-                    Action::Mcp(action) => {
-                        let mcp = &mcp;
-                        scope.spawn(move || {
-                            let mut client = mcp.lock().unwrap();
-                            let result = match action {
-                                host::Mcp::Tools { server } => {
-                                    client.tools(&server, &cancellation, deadline)
-                                }
-                                host::Mcp::Call { server, tool, args } => serde_json::from_str(
-                                    &args,
-                                )
-                                .map_err(Into::into)
-                                .and_then(|args| {
-                                    client.call(&server, &tool, &args, &cancellation, deadline)
-                                }),
-                                host::Mcp::List => unreachable!(),
+                let ready = take_requests(&mut pending, &token)?;
+                if ready.is_empty() {
+                    thread::sleep(Duration::from_millis(3));
+                }
+                for (stream, req) in ready {
+                    let cancellation = cancel.clone();
+                    match req.action {
+                        Action::Delegate {
+                            prompt,
+                            model,
+                            effort,
+                        } => {
+                            let Some(parent) = delegation else {
+                                host::respond(
+                                    stream,
+                                    Err("nested delegation is not allowed".into()),
+                                );
+                                continue;
                             };
-                            host::respond(stream, result);
-                        });
-                    }
-                    Action::Output(host::Output::Lines {
-                        id,
-                        offset,
-                        contains,
-                        limit,
-                    }) => {
-                        let path = history.artifact(&id).map_err(|e| e.to_string());
-                        scope.spawn(move || {
-                            host::respond(
-                                stream,
-                                path.map_err(Into::into).and_then(|path| {
-                                    output_lines(File::open(path)?, offset, contains, limit)
-                                }),
-                            )
-                        });
-                    }
-                    action => {
-                        let result = (|| -> Result<Value> {
-                            Ok(match action{
+                            let child = parent.child(model, effort, &cancellation);
+                            match child {
+                                Ok(mut session) => {
+                                    let id = session.id().to_owned();
+                                    history.event(
+                                        "delegation_started",
+                                        &json!({"childSessionId":id}),
+                                    )?;
+                                    program
+                                        .operations
+                                        .push(json!({"method":"agent.delegate","target":id}));
+                                    scope.spawn(move || {
+                                        let result = session.run_child(&prompt).map(
+                                            |answer| json!({"childSessionId":id,"answer":answer}),
+                                        );
+                                        host::respond(stream, result);
+                                    });
+                                }
+                                Err(e) => host::respond(stream, Err(e)),
+                            }
+                        }
+                        Action::Mcp(host::Mcp::List) => host::respond(stream, Ok(servers.clone())),
+                        Action::Mcp(action) => {
+                            scope.spawn(move || {
+                                let client = mcp;
+                                let result = match action {
+                                    host::Mcp::Tools { server } => {
+                                        client.tools(&server, &cancellation, deadline)
+                                    }
+                                    host::Mcp::Call { server, tool, args } => serde_json::from_str(
+                                        &args,
+                                    )
+                                    .map_err(Into::into)
+                                    .and_then(|args| {
+                                        client.call(&server, &tool, &args, &cancellation, deadline)
+                                    }),
+                                    host::Mcp::List => unreachable!(),
+                                };
+                                host::respond(stream, result);
+                            });
+                        }
+                        Action::Output(host::Output::Lines {
+                            id,
+                            offset,
+                            contains,
+                            limit,
+                        }) => {
+                            let path = history.artifact(&id).map_err(|e| e.to_string());
+                            let writing = id == output_id || history.processes().writing(&id);
+                            scope.spawn(move || {
+                                host::respond(
+                                    stream,
+                                    path.map_err(Into::into).and_then(|path| {
+                                        output_lines(
+                                            File::open(path)?,
+                                            offset,
+                                            contains,
+                                            limit,
+                                            writing,
+                                        )
+                                    }),
+                                )
+                            });
+                        }
+                        action => {
+                            let result = (|| -> Result<Value> {
+                                Ok(match action{
                         Action::History(host::History::Read{after,limit})=>Value::Array(history.events(after,limit)?.into_iter().map(|e|json!({"seq":e.seq,"kind":e.kind,"text":text_of(&e.kind,&e.payload)})).collect()),
                         Action::Skills{action:Some(host::Skill::Read{name})}=>skills.read(&name)?,
                         Action::Skills{..}=>skills.list(),
@@ -335,8 +342,9 @@ impl Kernels {
                         }
                         _=>unreachable!(),
                     })
-                        })();
-                        host::respond(stream, result);
+                            })();
+                            host::respond(stream, result);
+                        }
                     }
                 }
             }
@@ -363,34 +371,112 @@ impl Kernels {
         )
     }
 }
+/// Read the requests of the connections that have finished sending. A
+/// connection that has not closed its write side yet stays pending, so a
+/// silent client never blocks the caller.
+fn take_requests(
+    pending: &mut Vec<(UnixStream, Vec<u8>)>,
+    token: &str,
+) -> Result<Vec<(UnixStream, Request)>> {
+    let mut ready = Vec::new();
+    for (mut stream, mut bytes) in std::mem::take(pending) {
+        stream.set_nonblocking(true)?;
+        match stream.read_to_end(&mut bytes) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => pending.push((stream, bytes)),
+            Ok(_) => {
+                if let Ok((key, req)) = serde_json::from_slice::<(String, Request)>(&bytes)
+                    && key == token
+                {
+                    stream.set_nonblocking(false)?;
+                    ready.push((stream, req));
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(ready)
+}
+/// A last line without a newline is returned only once its writer has ended.
 fn output_lines(
     mut file: File,
     offset: u64,
     contains: Option<String>,
     limit: Option<usize>,
+    writing: bool,
 ) -> Result<Value> {
     file.seek(SeekFrom::Start(offset))?;
     let mut reader = BufReader::new(file);
     let mut lines = Vec::new();
     let mut bytes = Vec::new();
+    let mut next = offset;
+    let mut held = false;
     while limit.is_none_or(|n| lines.len() < n) {
         bytes.clear();
         if reader.read_until(b'\n', &mut bytes)? == 0 {
             break;
         }
+        if writing && !bytes.ends_with(b"\n") {
+            held = true;
+            break;
+        }
+        next += bytes.len() as u64;
         let line = String::from_utf8_lossy(&bytes);
         if contains.as_ref().is_none_or(|s| line.contains(s)) {
             lines.push(line.trim_end_matches(['\n', '\r']).to_owned());
         }
     }
-    Ok(
-        json!({"lines":lines,"nextOffset":reader.stream_position()?,"eof":reader.fill_buf()?.is_empty()}),
-    )
+    Ok(json!({"lines":lines,"nextOffset":next,"eof":held || reader.fill_buf()?.is_empty()}))
 }
 #[cfg(test)]
 mod tests {
-    use super::exit_code;
-    use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
+    use super::{exit_code, output_lines};
+    use serde_json::json;
+    use std::{fs::File, io::Write, os::unix::process::ExitStatusExt, process::ExitStatus};
+
+    fn lines(
+        content: &str,
+        offset: u64,
+        contains: Option<&str>,
+        limit: Option<usize>,
+    ) -> serde_json::Value {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(content.as_bytes()).unwrap();
+        let file: File = file;
+        output_lines(file, offset, contains.map(Into::into), limit, false).unwrap()
+    }
+
+    #[test]
+    fn output_cursor_advances_past_unmatched_lines_and_stops_after_the_limit() {
+        let log = "a\nxb\nc\nxd\n";
+        assert_eq!(
+            lines(log, 0, Some("x"), None),
+            json!({"lines":["xb","xd"],"nextOffset":10,"eof":true})
+        );
+        // Unmatched lines before the first hit are scanned and skipped.
+        assert_eq!(
+            lines(log, 0, Some("x"), Some(1)),
+            json!({"lines":["xb"],"nextOffset":5,"eof":false})
+        );
+        assert_eq!(
+            lines(log, 5, Some("x"), Some(1)),
+            json!({"lines":["xd"],"nextOffset":10,"eof":true})
+        );
+        // Nothing matches: the cursor still reaches the end.
+        assert_eq!(
+            lines(log, 0, Some("zzz"), None),
+            json!({"lines":[],"nextOffset":10,"eof":true})
+        );
+    }
+
+    #[test]
+    fn unfinished_tail_is_returned_only_after_its_writer_ends() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"a\nb").unwrap();
+        let held = output_lines(file.try_clone().unwrap(), 0, None, None, true).unwrap();
+        assert_eq!(held, json!({"lines":["a"],"nextOffset":2,"eof":true}));
+        let done = output_lines(file, 2, None, None, false).unwrap();
+        assert_eq!(done, json!({"lines":["b"],"nextOffset":3,"eof":true}));
+    }
 
     #[test]
     fn exit_code_maps_exit_and_signal() {
