@@ -4,6 +4,19 @@ use crate::{
 };
 use std::process::{Command, Output};
 
+pub fn mcp_json(config: &Config) -> serde_json::Value {
+    crate::mcp::report_json(&config.mcp)
+}
+
+pub fn skills_json(config: &Config) -> serde_json::Value {
+    crate::skills::Skills::from_config(config).report_json()
+}
+
+/// The effective configuration as a JSON object of key to value and source.
+pub fn config_json(config: &Config) -> serde_json::Value {
+    config.show_json()
+}
+
 pub fn report(config: &Config, command: &str) -> Result<String> {
     match command {
         "mcp" => Ok(crate::mcp::report(&config.mcp)),

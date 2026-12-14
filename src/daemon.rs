@@ -3,11 +3,11 @@
 //! control handle of every session.
 
 use crate::{
-    Result, UndoApprover,
-    agent::{Command, Inbox, InboxMessage, Selection, Session, command_report},
+    ControlOp, Result, TurnOp, UndoApprover,
+    agent::{Inbox, InboxMessage, Session},
     cancel::Cancellation,
     client,
-    config::{Config, Options},
+    config::{CatalogUse, Config, Options},
     history::{self, Event},
     provider::chat::Chat,
     refine::Approver,
@@ -71,7 +71,7 @@ impl Turn {
 struct Subscriber {
     id: u64,
     tx: Sender<Frame>,
-    /// `true` for `run` callers that end when their submitted turn finishes;
+    /// `true` for `turn` callers that end when their submitted turn finishes;
     /// `false` for `attach` callers that follow queued/redirected turns until idle.
     single_turn: bool,
 }
@@ -212,10 +212,9 @@ impl Inbox for DaemonInbox {
 }
 
 struct Work {
-    command: Command,
-    selection: Option<Selection>,
+    op: TurnOp,
     source_seq: Option<i64>,
-    turn: Option<Arc<Turn>>,
+    turn: Arc<Turn>,
     confirm: Sender<Frame>,
 }
 
@@ -263,11 +262,6 @@ pub fn manage(state: &Path, action: &str) -> Result<String> {
             }
             Ok(format_status("started", &start_fresh(state)?))
         }
-        "sessions" => match client::status(state)? {
-            Some(status) if status.sessions.is_empty() => Ok("no active sessions".into()),
-            Some(status) => Ok(status.sessions.join("\n")),
-            None => Ok("daemon is not running".into()),
-        },
         "status" => match client::status(state)? {
             Some(status) => Ok(format_status("running", &status)),
             None => Ok("daemon is not running".into()),
@@ -306,7 +300,11 @@ fn format_status(prefix: &str, status: &client::DaemonStatus) -> String {
         status.pid,
         status.version,
         status.build_match,
-        status.sessions.len()
+        status
+            .sessions
+            .iter()
+            .filter(|session| session.busy)
+            .count()
     )
 }
 
@@ -445,9 +443,10 @@ fn handle(
         return Ok(());
     };
     match request["op"].as_str() {
-        Some("run") => run(link, request, registry, lifecycle, state, stopping),
+        Some("turn") => turn(link, request, registry, lifecycle, state, stopping),
+        Some("control") => control(link, request, registry, lifecycle, state, stopping),
         Some("attach") => attach(link, request, registry, state),
-        Some("cancel") => cancel(link, request, registry),
+        Some("cancel") => cancel(link, request, registry, state),
         Some("queue") => queue(link, request, registry, lifecycle, state, stopping),
         Some("steer") => steer(link, request, registry, state),
         Some("redirect") => redirect(link, request, registry, state),
@@ -477,9 +476,13 @@ fn stop(
     state: &Path,
 ) -> Result<()> {
     let lifecycle = lifecycle.lock().unwrap();
-    let sessions = active_sessions(&registry);
-    if !sessions.is_empty() {
-        return link.error(&format!("active work: {}", sessions.join(", ")));
+    let busy: Vec<_> = active_sessions(&registry)
+        .into_iter()
+        .filter(|session| session["busy"] == true)
+        .map(|session| format!("{} {}", session["session_id"], session["turn_id"]))
+        .collect();
+    if !busy.is_empty() {
+        return link.error(&format!("active work: {}", busy.join(", ")));
     }
     link.send(&json!({"type": "stopped"}))?;
     stopping.store(true, Ordering::Release);
@@ -489,30 +492,47 @@ fn stop(
     Ok(())
 }
 
-fn active_sessions(registry: &Registry) -> Vec<String> {
+/// The sessions that have work or a subscriber right now.
+fn active_sessions(registry: &Registry) -> Vec<Value> {
     registry
         .lock()
         .unwrap()
         .iter()
         .filter_map(|(id, slot)| {
             let entry = slot.entry.lock().unwrap();
-            let task = if let Some(turn) = &entry.active {
-                turn.id.as_str()
-            } else if entry.undoing {
-                "undo"
-            } else if entry.working {
-                "working"
-            } else {
+            let busy = entry.working || entry.undoing;
+            if !busy && entry.subscribers.is_empty() {
                 return None;
-            };
-            Some(format!("{id} {task} clients={}", entry.subscribers.len()))
+            }
+            Some(json!({
+                "session_id": id,
+                "busy": busy,
+                "turn_id": entry.active.as_ref().map(|turn| turn.id.as_str()),
+                "subscribers": entry.subscribers.len(),
+            }))
         })
         .collect()
 }
 
+/// The options a request carries. The credential is not among them: the
+/// daemon reads it from its own environment.
+fn request_options(request: &Value, state: &Path) -> Result<Options> {
+    let text = |key: &str| request[key].as_str().map(str::to_owned);
+    Ok(Options {
+        workspace: Some(PathBuf::from(
+            text("workspace").ok_or("request without a workspace")?,
+        )),
+        config: text("config").map(PathBuf::from),
+        state_dir: Some(state.to_owned()),
+        model: text("model"),
+        effort: text("effort"),
+        base_url: text("base_url"),
+    })
+}
+
 /// Open the session, announce it, and hand the turn to a writer thread. The
 /// connection only follows the turn: losing it never stops the turn.
-fn run(
+fn turn(
     mut link: Link,
     request: Value,
     registry: Registry,
@@ -520,54 +540,23 @@ fn run(
     state: PathBuf,
     stopping: Arc<AtomicBool>,
 ) -> Result<()> {
-    let command: Command = match serde_json::from_value(request["command"].clone()) {
-        Ok(command) => command,
+    let op: TurnOp = match serde_json::from_value(request["turn"].clone()) {
+        Ok(op) => op,
         Err(err) => return link.error(&err.to_string()),
     };
-    let id = request["session_id"].as_str();
-    if command.requires_session() && id.is_none() {
-        return link.error("command requires a session");
+    if let Err(error) = op.check() {
+        return link.error(&error.to_string());
     }
-    let text = |key: &str| request[key].as_str().map(str::to_owned);
-    let options = Options {
-        workspace: text("workspace").map(PathBuf::from),
-        config: text("config").map(PathBuf::from),
-        state_dir: Some(state),
-        model: text("model"),
-        base_url: text("base_url"),
-    };
-    let config = match Config::load_for(options, Some(&command)) {
-        Ok(config) => config,
+    let id = request["session_id"].as_str();
+    if id.is_none() && !matches!(op, TurnOp::Message(_)) {
+        return link.error("this turn needs a session");
+    }
+    let options = match request_options(&request, &state) {
+        Ok(options) => options,
         Err(error) => return link.error(&error.to_string()),
     };
-    let report = match id {
-        Some(id) if command.reads_session() => match Session::query(&config, id, &command) {
-            Ok(text) => Some(text),
-            Err(error) => return link.error(&error.to_string()),
-        },
-        None => command_report(&command, &config, None),
-        _ => None,
-    };
-    if let Some(report) = report {
-        let (model, effort) = if let Some(id) = id {
-            let saved = history::stored_config(&config.state_dir, id)?.model;
-            (saved.name, saved.effort)
-        } else {
-            (config.model, config.effort)
-        };
-        link.send(&json!({
-            "type": "accepted",
-            "session_id": id,
-            "turn_id": null,
-            "stats": null,
-            "model": model,
-            "effort": effort,
-        }))?;
-        link.send(&json!({"type": "result", "text": report}))?;
-        return link.send(&json!({"type": "idle"}));
-    }
-    let selection = match command.selection(&config) {
-        Ok(selection) => selection,
+    let config = match Config::load_for(options, Some(CatalogUse::Turn)) {
+        Ok(config) => config,
         Err(error) => return link.error(&error.to_string()),
     };
     let lifecycle = lifecycle.lock().unwrap();
@@ -594,34 +583,19 @@ fn run(
             Err(error) => return link.error(&error.to_string()),
         },
     };
+    let created = id.is_none();
     let id = session.id().to_owned();
-    let stats = if request["session_id"].as_str().is_none() {
-        Some(session.report()?)
-    } else {
-        None
-    };
-    let turn = match &command {
-        Command::Models
-        | Command::Model(_)
-        | Command::Effort(_)
-        | Command::Fold(_)
-        | Command::Pin(_)
-        | Command::Unpin(_)
-        | Command::Usage
-        | Command::Reload
-        | Command::Context => None,
-        Command::Compact => Some(Turn::new(
+    let turn = match &op {
+        TurnOp::Compact {} => Ok(Turn::new(
             format!("compact-{:x}", rand::random::<u64>()),
             false,
         )),
-        Command::Message(_) => match session.next_turn() {
-            Ok(id) => Some(Turn::new(id, true)),
-            Err(error) => return link.error(&error.to_string()),
-        },
-        _ => match session.next_turn() {
-            Ok(id) => Some(Turn::new(id, false)),
-            Err(error) => return link.error(&error.to_string()),
-        },
+        TurnOp::Message(_) => session.next_turn().map(|id| Turn::new(id, true)),
+        _ => session.next_turn().map(|id| Turn::new(id, false)),
+    };
+    let turn = match turn {
+        Ok(turn) => turn,
+        Err(error) => return link.error(&error.to_string()),
     };
     let session_slot = slot(&registry, &id);
     session.set_event_lock(Arc::clone(&session_slot.event_lock));
@@ -629,7 +603,7 @@ fn run(
     let subscription = {
         let mut guard = session_slot.entry.lock().unwrap();
         let subscription = Subscription::push(&session_slot.entry, &mut guard, tx.clone(), true);
-        guard.active = turn.clone();
+        guard.active = Some(Arc::clone(&turn));
         guard.working = true;
         subscription
     };
@@ -641,16 +615,15 @@ fn run(
     let accepted = link.send(&json!({
         "type": "accepted",
         "session_id": id,
-        "turn_id": turn.as_ref().map(|turn| turn.id.clone()),
-        "stats": stats,
+        "turn_id": turn.id,
         "model": session.fixed().model.name,
         "effort": session.fixed().model.effort,
+        "created": created,
     }));
     // The turn is registered. It runs even when the terminal went away
     // before it could read the acceptance.
     let work = Work {
-        command,
-        selection,
+        op,
         source_seq: None,
         turn,
         confirm: tx,
@@ -660,6 +633,71 @@ fn run(
     let outcome = follow(link, rx);
     drop(subscription);
     outcome
+}
+
+/// Run one control operation on the session writer and report what it did.
+/// A control operation shares the exclusive flag with undo: it never overlaps
+/// a turn.
+fn control(
+    mut link: Link,
+    request: Value,
+    registry: Registry,
+    lifecycle: Arc<Mutex<()>>,
+    state: PathBuf,
+    stopping: Arc<AtomicBool>,
+) -> Result<()> {
+    let op: ControlOp = match serde_json::from_value(request["control"].clone()) {
+        Ok(op) => op,
+        Err(err) => return link.error(&err.to_string()),
+    };
+    let Some(id) = request["session_id"].as_str() else {
+        return link.error("control without a session id");
+    };
+    let options = match request_options(&request, &state) {
+        Ok(options) => options,
+        Err(error) => return link.error(&error.to_string()),
+    };
+    let wanted = match &op {
+        ControlOp::SetModel(name) => CatalogUse::Model(name),
+        _ => CatalogUse::Turn,
+    };
+    let config = match Config::load_for(options, Some(wanted)) {
+        Ok(config) => config,
+        Err(error) => return link.error(&error.to_string()),
+    };
+    let session_slot = match existing_slot(&registry, &state, id) {
+        Ok(session_slot) => session_slot,
+        Err(error) => return link.error(&error.to_string()),
+    };
+    let lifecycle = lifecycle.lock().unwrap();
+    if stopping.load(Ordering::Relaxed) {
+        return link.error("daemon is stopping");
+    }
+    {
+        let mut guard = session_slot.entry.lock().unwrap();
+        if guard.working || guard.undoing {
+            return link.error(&format!("session {id} has a turn or undo in progress"));
+        }
+        guard.undoing = true;
+    }
+    drop(lifecycle);
+    let flag = UndoFlag {
+        entry: Arc::clone(&session_slot.entry),
+    };
+    let result = (|| {
+        let mut session = Session::resume(&config, id)?;
+        session.set_event_lock(Arc::clone(&session_slot.event_lock));
+        let observer = Arc::clone(&session_slot.entry);
+        session.observe(Box::new(move |event: &Event| {
+            send(&observer, Frame::Line(event_line(event)))
+        }));
+        session.run_control(&config, op)
+    })();
+    drop(flag);
+    match result {
+        Ok(report) => link.send(&json!({"type": "done", "report": report})),
+        Err(error) => link.error(&error.to_string()),
+    }
 }
 
 /// Queue a follow-up prompt for the next turn of a session. If the session is
@@ -699,6 +737,7 @@ fn queue(
         state_dir: Some(state.clone()),
         model: field("model"),
         base_url: field("base_url"),
+        ..Default::default()
     };
     let session_slot = slot(&registry, id);
     let lifecycle = lifecycle.lock().unwrap();
@@ -732,8 +771,10 @@ fn queue(
         drop(lifecycle);
         return link.send(&queued_frame(id, event.seq, None, replaced));
     }
-    let command = Command::Message(text.to_owned());
-    let config = match Config::load_for(options, Some(&command)) {
+    if let Err(error) = ensure_not_foreground(&state, id, &guard) {
+        return link.error(&error.to_string());
+    }
+    let config = match Config::load_for(options, Some(CatalogUse::Turn)) {
         Ok(config) => config,
         Err(error) => return link.error(&error.to_string()),
     };
@@ -771,10 +812,9 @@ fn queue(
     drop(lifecycle);
     let (confirm, _) = mpsc::channel();
     let work = Work {
-        command,
-        selection: None,
+        op: TurnOp::Message(text.to_owned()),
         source_seq: Some(event.seq),
-        turn: Some(turn),
+        turn,
         confirm,
     };
     thread::spawn(move || drive(session, config, session_slot, work));
@@ -832,7 +872,7 @@ fn steer(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> 
     let _event_guard = session_slot.event_lock.lock().unwrap();
     let mut guard = session_slot.entry.lock().unwrap();
     let Some(active) = guard.active.clone() else {
-        return link.error(&format!("session {id} has no active turn"));
+        return link.error(&no_active_turn(&state, id, &guard));
     };
     if let Some(turn_id) = request["turn_id"].as_str()
         && turn_id != active.id
@@ -901,7 +941,7 @@ fn redirect(mut link: Link, request: Value, registry: Registry, state: PathBuf) 
         let _event_guard = session_slot.event_lock.lock().unwrap();
         let mut guard = session_slot.entry.lock().unwrap();
         let Some(active) = guard.active.clone() else {
-            return link.error(&format!("session {id} has no active turn"));
+            return link.error(&no_active_turn(&state, id, &guard));
         };
         if let Some(turn_id) = request["turn_id"].as_str()
             && turn_id != active.id
@@ -972,6 +1012,9 @@ fn dismiss(mut link: Link, request: Value, registry: Registry, state: PathBuf) -
     let session_slot = slot(&registry, id);
     let _event_guard = session_slot.event_lock.lock().unwrap();
     let mut guard = session_slot.entry.lock().unwrap();
+    if let Err(error) = ensure_not_foreground(&state, id, &guard) {
+        return link.error(&error.to_string());
+    }
     if let Err(error) = abandon(&state, id, &mut guard, seq) {
         return link.error(&error.to_string());
     }
@@ -1065,32 +1108,37 @@ impl UndoApprover for LinkUndo<'_> {
     }
 }
 
-/// Cancel only the turn named by both ids. Reading the active turn and
+/// Cancel the active turn, or only the turn the request names. Reading the active turn and
 /// cancelling its private handle happen under the same registry lock, so a
 /// stale id cannot reach a turn that followed it.
-fn cancel(mut link: Link, request: Value, registry: Registry) -> Result<()> {
+fn cancel(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Result<()> {
     let Some(session_id) = request["session_id"].as_str() else {
         return link.error("cancel without a session id");
     };
-    let Some(turn_id) = request["turn_id"].as_str() else {
-        return link.error("cancel without a turn id");
-    };
+    let turn_id = request["turn_id"].as_str();
     let session_slot = registry.lock().unwrap().get(session_id).cloned();
     let active = session_slot
         .as_ref()
         .and_then(|slot| slot.entry.lock().unwrap().active.clone());
     match active {
-        Some(turn) if turn.id == turn_id && turn.cancellation.cancel() => {
+        Some(turn) if turn_id.is_none_or(|id| id == turn.id) && turn.cancellation.cancel() => {
             turn.accepting_steer.store(false, Ordering::Release);
             link.send(&json!({
                 "type": "cancelled",
                 "session_id": session_id,
-                "turn_id": turn_id,
+                "turn_id": turn.id,
             }))
         }
-        _ => link.error(&format!(
-            "session {session_id} has no matching active turn {turn_id}"
-        )),
+        _ => {
+            let held = history::held(&state, session_id).unwrap_or(false);
+            link.error(&match (held && active.is_none(), turn_id) {
+                (true, _) => foreground_message(session_id),
+                (false, Some(turn_id)) => {
+                    format!("session {session_id} has no matching active turn {turn_id}")
+                }
+                (false, None) => format!("session {session_id} has no active turn"),
+            })
+        }
     }
 }
 
@@ -1147,23 +1195,6 @@ fn attach_body(
     if busy { follow(link, rx) } else { Ok(()) }
 }
 
-fn execute(
-    session: &mut Session,
-    config: &Config,
-    command: Command,
-    selection: Option<Selection>,
-    confirm: Sender<Frame>,
-    observer: Shared,
-) -> Result<String> {
-    let mut terminal = Terminal {
-        tx: confirm,
-        cancellation: session.cancellation().clone(),
-    };
-    session.execute(config, command, selection, &mut terminal, |session| {
-        model(session, observer)
-    })
-}
-
 fn model(session: &Session, observer: Shared) -> Result<Chat> {
     let mut model = session.model()?;
     model.set_cancellation(session.cancellation().clone());
@@ -1183,31 +1214,27 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
     let mut session = Some(session);
     loop {
         let active = session.as_mut().unwrap();
-        if let Some(turn) = &work.turn {
-            active.set_cancellation(turn.cancellation.clone());
-            active.set_inbox(turn.steerable.then(|| {
-                Box::new(DaemonInbox {
-                    entry: Arc::clone(&slot.entry),
-                    turn: Arc::clone(turn),
-                }) as Box<dyn Inbox>
-            }));
-        } else {
-            active.set_cancellation(Cancellation::new());
-            active.set_inbox(None);
-        }
-        let outcome = match (work.source_seq, work.command) {
-            (Some(seq), Command::Message(text)) => model(active, Arc::clone(&slot.entry))
+        active.set_cancellation(work.turn.cancellation.clone());
+        active.set_inbox(work.turn.steerable.then(|| {
+            Box::new(DaemonInbox {
+                entry: Arc::clone(&slot.entry),
+                turn: Arc::clone(&work.turn),
+            }) as Box<dyn Inbox>
+        }));
+        let outcome = match (work.source_seq, work.op) {
+            (Some(seq), TurnOp::Message(text)) => model(active, Arc::clone(&slot.entry))
                 .and_then(|mut chat| active.turn_from(&mut chat, &text, Some(seq))),
-            (_, command) => execute(
-                active,
-                &config,
-                command,
-                work.selection,
-                work.confirm,
-                Arc::clone(&slot.entry),
-            ),
+            (_, op) => {
+                let mut terminal = Terminal {
+                    tx: work.confirm,
+                    cancellation: active.cancellation().clone(),
+                };
+                active.run_turn_op(&config, op, &mut terminal, |session| {
+                    model(session, Arc::clone(&slot.entry))
+                })
+            }
         };
-        match close(&slot.entry, work.turn.as_ref(), outcome, &mut session) {
+        match close(&slot.entry, &work.turn, outcome, &mut session) {
             Some(next) => work = next,
             None => return,
         }
@@ -1219,32 +1246,22 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
 /// work item; otherwise drop the session lock and tell every subscriber idle.
 fn close(
     entry: &Shared,
-    turn: Option<&Arc<Turn>>,
+    turn: &Arc<Turn>,
     outcome: Result<String>,
     session: &mut Option<Session>,
 ) -> Option<Work> {
     let mut guard = entry.lock().unwrap();
-    if turn.is_some_and(|turn| {
-        guard
-            .active
-            .as_ref()
-            .is_none_or(|active| !Arc::ptr_eq(active, turn))
-    }) {
+    if guard
+        .active
+        .as_ref()
+        .is_none_or(|active| !Arc::ptr_eq(active, turn))
+    {
         session.take();
         return None;
     }
     let result = match &outcome {
         Ok(text) => json!({"type": "result", "text": text}).to_string(),
         Err(error) => json!({"type": "failed", "message": error.to_string()}).to_string(),
-    };
-    let selection = {
-        let fixed = &session.as_ref().unwrap().fixed().model;
-        json!({
-            "type": "selection",
-            "model": fixed.name,
-            "effort": fixed.effort,
-        })
-        .to_string()
     };
     let idle = json!({"type": "idle"}).to_string();
 
@@ -1253,7 +1270,7 @@ fn close(
 
     let next_message = if let Some(redirect) = guard.take_redirect() {
         Some(redirect)
-    } else if outcome.is_ok() && turn.is_none_or(|turn| !turn.cancellation.is_cancelled()) {
+    } else if outcome.is_ok() && !turn.cancellation.is_cancelled() {
         guard.take_queued()
     } else {
         // Cancel or failure pauses queued messages; they remain persisted in SQLite.
@@ -1264,15 +1281,14 @@ fn close(
     if let Some(message) = next_message
         && let Ok(next_id) = session.as_ref().unwrap().next_turn()
     {
-        finish_run_subscribers(&mut guard, &result, &selection, &idle);
+        finish_run_subscribers(&mut guard, &result, &idle);
         let next_turn = Turn::new(next_id, true);
         guard.active = Some(Arc::clone(&next_turn));
         let (confirm, _) = mpsc::channel();
         return Some(Work {
-            command: Command::Message(message.text),
-            selection: None,
+            op: TurnOp::Message(message.text),
             source_seq: Some(message.seq),
-            turn: Some(next_turn),
+            turn: next_turn,
             confirm,
         });
     }
@@ -1282,16 +1298,14 @@ fn close(
     guard.delivering.clear();
     send_all(&mut guard, Frame::Line(result));
     session.take();
-    send_all(&mut guard, Frame::Line(selection));
     send_all(&mut guard, Frame::End(idle));
     None
 }
 
-fn finish_run_subscribers(entry: &mut Entry, result: &str, selection: &str, idle: &str) {
+fn finish_run_subscribers(entry: &mut Entry, result: &str, idle: &str) {
     entry.subscribers.retain(|sub| {
         if sub.single_turn {
             let _ = sub.tx.send(Frame::Line(result.to_owned()));
-            let _ = sub.tx.send(Frame::Line(selection.to_owned()));
             let _ = sub.tx.send(Frame::End(idle.to_owned()));
             false
         } else {
@@ -1360,6 +1374,26 @@ fn existing_slot(registry: &Registry, state: &Path, id: &str) -> Result<SessionS
     Ok(slot(registry, id))
 }
 
+pub(crate) fn foreground_message(id: &str) -> String {
+    format!("session {id} is held by a foreground process; its inbox and cancel are not available")
+}
+
+/// A session that no turn of this daemon owns but another process has locked
+/// belongs to a foreground run, which accepts no inbox operation.
+fn ensure_not_foreground(state: &Path, id: &str, entry: &Entry) -> Result<()> {
+    if !entry.working && !entry.undoing && history::held(state, id)? {
+        return Err(foreground_message(id).into());
+    }
+    Ok(())
+}
+
+fn no_active_turn(state: &Path, id: &str, entry: &Entry) -> String {
+    match ensure_not_foreground(state, id, entry) {
+        Err(error) => error.to_string(),
+        Ok(()) => format!("session {id} has no active turn"),
+    }
+}
+
 /// Give up one pending message for good: it is recorded as dismissed and
 /// removed from the in-memory inbox. A message that is already being
 /// delivered, or is not pending, is refused before anything is written.
@@ -1415,7 +1449,7 @@ fn send_all(entry: &mut Entry, frame: Frame) {
         .retain(|sub| sub.tx.send(frame.clone()).is_ok());
 }
 
-fn event_line(event: &Event) -> String {
+pub(crate) fn event_frame(event: &Event) -> Value {
     json!({
         "type": "event",
         "seq": event.seq,
@@ -1423,7 +1457,10 @@ fn event_line(event: &Event) -> String {
         "kind": event.kind,
         "payload": event.payload,
     })
-    .to_string()
+}
+
+fn event_line(event: &Event) -> String {
+    event_frame(event).to_string()
 }
 
 struct Link {

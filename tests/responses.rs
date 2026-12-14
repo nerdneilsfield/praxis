@@ -279,7 +279,7 @@ fn tool_continuation_and_interrupted_stream() {
             .arg(&config)
             .arg("--state-dir")
             .arg(&root)
-            .args(["--session", &session, "run", "test"])
+            .args(["exec", "--foreground", "--session", &session, "test"])
             .output()
             .unwrap()
     };
@@ -345,7 +345,7 @@ fn tool_continuation_and_interrupted_stream() {
         .arg(&config)
         .arg("--state-dir")
         .arg(&root)
-        .args(["session", "usage", &session])
+        .args(["session", &session, "usage"])
         .output()
         .unwrap();
     assert!(

@@ -88,7 +88,7 @@ fn diagnostics_are_local_without_credentials() {
     ui.enter("/doctor");
     let screen = ui.wait("trust:");
     assert!(screen.contains("daemon: running"));
-    assert!(screen.contains("model config: missing"));
+    assert!(screen.contains("model: not configured"));
     ui.enter("/quit");
     ui.wait_exit();
 }

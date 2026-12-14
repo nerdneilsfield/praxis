@@ -50,10 +50,10 @@ fn native_shell_turn() -> Result<()> {
     let root = tempfile::tempdir()?;
     let commands = [
         "printf ran$CARGO_PKG_NAME > result; cat result; exit 7",
-        "praxis process start 'printf hello$CARGO_PKG_NAME' > task; cat task",
-        "praxis process read $(cut -d '\"' -f4 task)",
-        "praxis output lines $(cut -d '\"' -f4 task) --contains hello",
-        "praxis session context",
+        "praxis host process start 'printf hello$CARGO_PKG_NAME' > task; cat task",
+        "praxis host process read $(cut -d '\"' -f4 task)",
+        "praxis host output lines $(cut -d '\"' -f4 task) --contains hello",
+        "praxis host session context",
         "printf '%02048d' 1",
     ];
     let mut replies = Vec::new();
@@ -340,7 +340,7 @@ fn excluded_and_api_key_variables_reach_no_child_process() {
     let replies = vec![
         json!({"output":[{"type":"function_call","name":"shell","call_id":"a","arguments":json!({"command":probe}).to_string()}]}),
         json!({"output":[{"type":"function_call","name":"python","call_id":"b","arguments":json!({"command":"import os; print(sorted(k for k in os.environ if k.startswith('PRX_SMOKE_')))"}).to_string()}]}),
-        json!({"output":[{"type":"function_call","name":"shell","call_id":"c","arguments":json!({"command":format!("'{bin}' process start '{probe}' > task; sleep 0.5; '{bin}' process read $(cut -d '\"' -f4 task)", bin = env!("CARGO_BIN_EXE_praxis"))}).to_string()}]}),
+        json!({"output":[{"type":"function_call","name":"shell","call_id":"c","arguments":json!({"command":format!("'{bin}' host process start '{probe}' > task; sleep 0.5; '{bin}' host process read $(cut -d '\"' -f4 task)", bin = env!("CARGO_BIN_EXE_praxis"))}).to_string()}]}),
         final_text("done"),
     ];
     let mut model = Fixture {
@@ -387,7 +387,7 @@ fn process_belongs_to_the_turn_and_is_reaped_when_it_ends() {
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("pid");
     let start = format!(
-        "praxis process start 'echo one; echo $$ > {}; exec sleep 60'",
+        "praxis host process start 'echo one; echo $$ > {}; exec sleep 60'",
         pid_file.display()
     );
     let out = run_calls(
@@ -408,14 +408,14 @@ fn process_belongs_to_the_turn_and_is_reaped_when_it_ends() {
 #[test]
 fn process_read_reports_end_of_output_apart_from_exit() {
     let dir = tempfile::tempdir().unwrap();
-    let start = "praxis process start 'echo first; sleep 1; echo second' | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"taskId\"])' > task";
+    let start = "praxis host process start 'echo first; sleep 1; echo second' | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"taskId\"])' > task";
     let out = run_calls(
         dir.path(),
         "",
         vec![
             sh(start),
-            sh("sleep 0.4; praxis process read $(cat task)"),
-            sh("sleep 1.5; praxis process read $(cat task) --offset 6"),
+            sh("sleep 0.4; praxis host process read $(cat task)"),
+            sh("sleep 1.5; praxis host process read $(cat task) --offset 6"),
         ],
     );
     let first: Value = serde_json::from_str(out[1]["output"].as_str().unwrap()).unwrap();
@@ -432,7 +432,7 @@ fn process_read_reports_end_of_output_apart_from_exit() {
 fn observing_the_leader_exit_leaves_the_rest_of_the_process_group_to_the_turn() {
     let dir = tempfile::tempdir().unwrap();
     let start = format!(
-        "praxis process start 'sleep 60 & echo $! > {}' > task; sleep 0.5; praxis process read $(cut -d '\"' -f4 task)",
+        "praxis host process start 'sleep 60 & echo $! > {}' > task; sleep 0.5; praxis host process read $(cut -d '\"' -f4 task)",
         dir.path().join("pid").display()
     );
     let out = run_calls(
@@ -454,7 +454,7 @@ fn a_silent_host_connection_blocks_neither_other_calls_nor_the_deadline() {
     let dir = tempfile::tempdir().unwrap();
     let hang = "import os, socket\nhung = socket.socket(socket.AF_UNIX)\nhung.connect(os.environ[\"PRAXIS_HOST\"])\n";
     let read = format!(
-        "{hang}import subprocess\nr = subprocess.run([{:?}, 'history', 'read'], capture_output=True, timeout=10)\nprint(r.returncode)\n",
+        "{hang}import subprocess\nr = subprocess.run([{:?}, 'host', 'history', 'read'], capture_output=True, timeout=10)\nprint(r.returncode)\n",
         env!("CARGO_BIN_EXE_praxis")
     );
     let out = run_calls(
@@ -474,14 +474,14 @@ fn a_silent_host_connection_blocks_neither_other_calls_nor_the_deadline() {
 fn output_lines_hold_back_an_unfinished_tail_until_its_writer_ends() {
     let dir = tempfile::tempdir().unwrap();
     let start =
-        "praxis process start 'printf \"one\\ntwo\"; sleep 1.5; printf \"three\\n\"' > task";
+        "praxis host process start 'printf \"one\\ntwo\"; sleep 1.5; printf \"three\\n\"' > task";
     let out = run_calls(
         dir.path(),
         "",
         vec![
             sh(start),
-            sh("sleep 0.4; praxis output lines $(cut -d '\"' -f4 task)"),
-            sh("sleep 1.5; praxis output lines $(cut -d '\"' -f4 task) --offset 4"),
+            sh("sleep 0.4; praxis host output lines $(cut -d '\"' -f4 task)"),
+            sh("sleep 1.5; praxis host output lines $(cut -d '\"' -f4 task) --offset 4"),
         ],
     );
     let running: Value = serde_json::from_str(out[1]["output"].as_str().unwrap()).unwrap();

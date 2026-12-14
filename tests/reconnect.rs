@@ -501,15 +501,12 @@ fn run_client_prompt_session(
         .arg(workspace)
         .arg("--state-dir")
         .arg(state)
-        .arg("--model")
-        .arg("reconnect-test")
-        .arg("--base-url")
+        .args(["exec", "--model", "reconnect-test", "--base-url"])
         .arg(base_url);
     if let Some(session) = session {
         command.arg("--session").arg(session);
     }
     Ok(command
-        .arg("run")
         .arg(prompt)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -520,7 +517,6 @@ fn session_command(
     home: &Path,
     workspace: &Path,
     state: &Path,
-    base_url: &str,
     session: &str,
     action: &str,
 ) -> Result<Child> {
@@ -529,13 +525,9 @@ fn session_command(
         .arg("--workspace")
         .arg(workspace)
         .arg("--state-dir")
-        .arg(state)
-        .arg("--model")
-        .arg("reconnect-test")
-        .arg("--base-url")
-        .arg(base_url);
+        .arg(state);
     Ok(child
-        .args(["session", action, session])
+        .args(["session", session, action])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?)
@@ -598,9 +590,9 @@ fn attach(home: &Path, workspace: &Path, state: &Path, session: &str, after: i64
         .arg(workspace)
         .arg("--state-dir")
         .arg(state)
-        .args(["session", "attach"])
+        .args(["session"])
         .arg(session)
-        .arg("--after")
+        .args(["attach", "--after"])
         .arg(after.to_string())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -760,8 +752,9 @@ fn cancel_turn(
         .arg(workspace)
         .arg("--state-dir")
         .arg(state)
-        .args(["session", "cancel"])
+        .args(["session"])
         .arg(session)
+        .args(["cancel", "--turn"])
         .arg(turn)
         .output()?)
 }
@@ -920,7 +913,7 @@ fn assert_meter_status(request: &Value) {
 }
 
 #[test]
-fn run_without_daemon_stays_in_process() -> Result<()> {
+fn exec_foreground_stays_in_process() -> Result<()> {
     let root = TempDir::new()?;
     let home = root.path.join("home");
     let workspace = root.path.join("work");
@@ -935,11 +928,14 @@ fn run_without_daemon_stays_in_process() -> Result<()> {
         .arg(&workspace)
         .arg("--state-dir")
         .arg(&state)
-        .arg("--model")
-        .arg("reconnect-test")
-        .arg("--base-url")
+        .args([
+            "exec",
+            "--foreground",
+            "--model",
+            "reconnect-test",
+            "--base-url",
+        ])
         .arg(gateway.base_url())
-        .arg("run")
         .arg("/models")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1023,7 +1019,11 @@ fn reconnect_attach_twice_runs_once() -> Result<()> {
             .args(["daemon", action])
             .output()
     };
-    let active = control("sessions")?;
+    let active = command(&home)
+        .arg("--state-dir")
+        .arg(&state)
+        .args(["sessions", "--all", "--json"])
+        .output()?;
     assert!(String::from_utf8_lossy(&active.stdout).contains(&session));
     let refused = control("restart")?;
     assert!(!refused.status.success());
@@ -1135,7 +1135,7 @@ fn persistent_interpreters_across_daemon_turns() -> Result<()> {
     )?;
     gateway.request(timeout)?;
     gateway.respond(function_call(
-        "add; basename \"$PWD\"; praxis session context >/dev/null",
+        "add; basename \"$PWD\"; praxis host session context >/dev/null",
     ))?;
     let request = gateway.request(timeout)?;
     let result: Value = serde_json::from_str(without_meter(
@@ -1147,7 +1147,7 @@ fn persistent_interpreters_across_daemon_turns() -> Result<()> {
     assert_eq!(result["exitCode"], 0);
     let mut call = function_call("");
     call[0]["name"] = json!("python");
-    call[0]["arguments"]=json!({"code":"await asyncio.sleep(0)\nprint(n+1)\nsubprocess.check_output(['praxis','session','context'])"}).to_string().into();
+    call[0]["arguments"]=json!({"code":"await asyncio.sleep(0)\nprint(n+1)\nsubprocess.check_output(['praxis','host','session','context'])"}).to_string().into();
     gateway.respond(call)?;
     let request = gateway.request(timeout)?;
     let result: Value = serde_json::from_str(without_meter(
@@ -1204,14 +1204,7 @@ fn context_is_local_and_compact_uses_a_model_handoff() -> Result<()> {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let context = session_command(
-        &home,
-        &workspace,
-        &state,
-        &gateway.base_url(),
-        &session,
-        "context",
-    )?;
+    let context = session_command(&home, &workspace, &state, &session, "context")?;
     let output = run_with_timeout(context, Duration::from_secs(10))?;
     assert!(
         output.status.success(),
@@ -1229,14 +1222,7 @@ fn context_is_local_and_compact_uses_a_model_handoff() -> Result<()> {
         Err(TryRecvError::Empty)
     ));
 
-    let compact = session_command(
-        &home,
-        &workspace,
-        &state,
-        &gateway.base_url(),
-        &session,
-        "compact",
-    )?;
+    let compact = session_command(&home, &workspace, &state, &session, "compact")?;
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["tool_choice"], "none");
     let mut listener = TestConnection::connect(&praxis::daemon::socket_path(&state))?;
@@ -1246,14 +1232,7 @@ fn context_is_local_and_compact_uses_a_model_handoff() -> Result<()> {
     assert_eq!(frame["busy"], true);
     assert!(frame["turn_id"].is_string());
     for action in ["context", "usage", "fork"] {
-        let query = session_command(
-            &home,
-            &workspace,
-            &state,
-            &gateway.base_url(),
-            &session,
-            action,
-        )?;
+        let query = session_command(&home, &workspace, &state, &session, action)?;
         let output = run_with_timeout(query, Duration::from_secs(10))?;
         assert!(
             output.status.success(),
@@ -1278,14 +1257,7 @@ fn context_is_local_and_compact_uses_a_model_handoff() -> Result<()> {
     let cancelled = run_with_timeout(compact, Duration::from_secs(3))?;
     assert!(!cancelled.status.success());
     gateway.respond(final_answer("discarded"))?;
-    let compact = session_command(
-        &home,
-        &workspace,
-        &state,
-        &gateway.base_url(),
-        &session,
-        "compact",
-    )?;
+    let compact = session_command(&home, &workspace, &state, &session, "compact")?;
     assert_eq!(
         gateway.request(Duration::from_secs(10))?["tool_choice"],
         "none"
@@ -1311,25 +1283,13 @@ fn context_is_local_and_compact_uses_a_model_handoff() -> Result<()> {
         Err(TryRecvError::Empty)
     ));
 
-    let mut raw = TestConnection::connect(&praxis::daemon::socket_path(&state))?;
-    raw.send(json!({
-        "op": "run",
-        "workspace": workspace.display().to_string(),
-        "model": "reconnect-test",
-        "base_url": gateway.base_url(),
-        "session_id": session,
-        "command": "context",
-    }))?;
-    let accepted = raw.read()?;
-    assert_eq!(accepted["type"], "accepted");
-    let result = raw.read()?;
-    assert_eq!(result["type"], "result");
-    let text = result["text"].as_str().unwrap_or_default();
-    assert!(text.contains("context ~"), "{text}");
-    assert!(matches!(
-        gateway.requests.try_recv(),
-        Err(TryRecvError::Empty)
-    ));
+    // Queries are not daemon operations, and the old `run` is gone.
+    for op in ["run", "context"] {
+        let mut raw = TestConnection::connect(&praxis::daemon::socket_path(&state))?;
+        raw.send(json!({"op": op, "session_id": session}))?;
+        let refused = raw.read()?;
+        assert_eq!(refused["type"], "error", "{op}");
+    }
 
     let events = session_events(&state, &session)?;
     assert_eq!(
@@ -1467,7 +1427,7 @@ fn agent_delegate_has_independent_context_and_follows_parent_cancel() -> Result<
         .arg(&workspace)
         .arg("--state-dir")
         .arg(&state)
-        .arg("trust")
+        .args(["trust", "allow"])
         .output()?;
     assert!(
         trusted.status.success(),
@@ -1482,7 +1442,7 @@ fn agent_delegate_has_independent_context_and_follows_parent_cancel() -> Result<
     let (session, first_turn) = session_and_turn(first)?;
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["model"], "reconnect-test");
-    gateway.respond(function_call("praxis delegate 'inspect from a child'"))?;
+    gateway.respond(function_call("praxis host delegate 'inspect from a child'"))?;
 
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["model"], "reconnect-test");
@@ -1494,9 +1454,9 @@ fn agent_delegate_has_independent_context_and_follows_parent_cancel() -> Result<
     assert_meter_status(&request);
     gateway.respond(function_call(
         "cwd=$(pwd)\n\
-         nested_err=$(praxis delegate 'too deep' 2>&1)\n\
+         nested_err=$(praxis host delegate 'too deep' 2>&1)\n\
          nested_rc=$?\n\
-         mcp=$(praxis mcp list) || exit $?\n\
+         mcp=$(praxis host mcp list) || exit $?\n\
          printf 'CWD=%s\\nNESTED_RC=%s\\nNESTED_ERR=%s\\nMCP=%s\\n' \"$cwd\" \"$nested_rc\" \"$nested_err\" \"$mcp\"",
     ))?;
 
@@ -1568,7 +1528,7 @@ fn agent_delegate_has_independent_context_and_follows_parent_cancel() -> Result<
     let (_, second_turn) = session_and_turn(second)?;
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["model"], "reconnect-test");
-    gateway.respond(function_call("praxis delegate 'wait in the child'"))?;
+    gateway.respond(function_call("praxis host delegate 'wait in the child'"))?;
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(
         without_meter(request["input"][0]["content"].as_str().unwrap()),
@@ -1622,7 +1582,7 @@ fn agent_delegate_inherits_the_execute_deadline_without_listing_the_child() -> R
     let _request = gateway.request(Duration::from_secs(10))?;
     let started = Instant::now();
     gateway.respond(function_call(
-        "sleep 0.4; praxis delegate 'sleep in the child'",
+        "sleep 0.4; praxis host delegate 'sleep in the child'",
     ))?;
     let child_request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(
@@ -1710,14 +1670,16 @@ fn agent_delegate_inherits_the_execute_deadline_without_listing_the_child() -> R
         .arg(&workspace)
         .arg("--state-dir")
         .arg(&state)
-        .args(["session", "list"])
+        .args(["sessions", "--json"])
         .output()?;
     assert!(
         listed.status.success(),
         "{}",
         String::from_utf8_lossy(&listed.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&listed.stdout).trim(), session);
+    let listed: Value = serde_json::from_slice(&listed.stdout)?;
+    assert_eq!(listed["sessions"][0]["session_id"], session.as_str());
+    assert_eq!(listed["sessions"].as_array().map(Vec::len), Some(1));
 
     daemon.stop()?;
     Ok(())
@@ -1737,7 +1699,7 @@ fn a2_cancel_matching_turn_stops_process_groups_and_allows_resume() -> Result<()
         .arg(&workspace)
         .arg("--state-dir")
         .arg(&state)
-        .arg("trust")
+        .args(["trust", "allow"])
         .output()?;
     assert!(
         trusted.status.success(),
@@ -1759,7 +1721,7 @@ fn a2_cancel_matching_turn_stops_process_groups_and_allows_resume() -> Result<()
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["model"], "reconnect-test");
     gateway.respond(function_call(
-        "praxis process start 'echo $$ > process-parent.pid; sleep 30 & echo $! > process-child.pid; wait' >/dev/null || exit $?\n\
+        "praxis host process start 'echo $$ > process-parent.pid; sleep 30 & echo $! > process-child.pid; wait' >/dev/null || exit $?\n\
          echo $$ > shell.pid; sleep 30 & echo $! > child.pid; wait",
     ))?;
     let shell_pid = wait_for_pid(&workspace.join("shell.pid"), Duration::from_secs(10))?;
@@ -1911,12 +1873,12 @@ fn a2_cancel_matching_turn_stops_process_groups_and_allows_resume() -> Result<()
 
     let mut refine = TestConnection::connect(&praxis::daemon::socket_path(&state))?;
     refine.send(json!({
-        "op": "run",
+        "op": "turn",
         "workspace": workspace.display().to_string(),
         "model": "reconnect-test",
         "base_url": gateway.base_url(),
         "session_id": session,
-        "command": {"refine":{"global":false}},
+        "turn": {"refine":{"global":false}},
     }))?;
     let accepted = refine.read()?;
     assert_eq!(accepted["type"], "accepted");
@@ -1974,7 +1936,7 @@ fn a2_http_cancel_and_online_delta_allow_the_session_to_continue() -> Result<()>
         .arg(&workspace)
         .arg("--state-dir")
         .arg(&state)
-        .arg("trust")
+        .args(["trust", "allow"])
         .output()?;
     assert!(
         trusted.status.success(),
@@ -2065,12 +2027,12 @@ fn a2_http_cancel_and_online_delta_allow_the_session_to_continue() -> Result<()>
 
     let mut refine = TestConnection::connect(&praxis::daemon::socket_path(&state))?;
     refine.send(json!({
-        "op": "run",
+        "op": "turn",
         "workspace": workspace.display().to_string(),
         "model": "reconnect-test",
         "base_url": gateway.base_url(),
         "session_id": session,
-        "command": {"refine":{"global":false}},
+        "turn": {"refine":{"global":false}},
     }))?;
     let accepted = refine.read()?;
     assert_eq!(accepted["type"], "accepted");
@@ -2126,12 +2088,6 @@ fn a2_http_cancel_and_online_delta_allow_the_session_to_continue() -> Result<()>
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "continued");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("\"type\":\"response.output_text.delta\"")
-            && stderr.contains("\"delta\":\"continued\""),
-        "{stderr}"
-    );
 
     assert_eq!(count_events(&state, "response.output_text.delta"), 0);
     assert_eq!(count_events(&state, "turn_finished"), 1);
@@ -2195,7 +2151,7 @@ fn m25_steer_mid_tool_and_before_finish_plus_queue_next_turn() -> Result<()> {
         .arg(&workspace)
         .arg("--state-dir")
         .arg(&state)
-        .args(["session", "steer", &session, "keep ABI"])
+        .args(["session", &session, "steer", "keep ABI"])
         .output()?;
     assert!(
         steer1.status.success(),
@@ -2211,7 +2167,7 @@ fn m25_steer_mid_tool_and_before_finish_plus_queue_next_turn() -> Result<()> {
         .arg(&workspace)
         .arg("--state-dir")
         .arg(&state)
-        .args(["session", "steer", &session, "keep symbols"])
+        .args(["session", &session, "steer", "keep symbols"])
         .output()?;
     assert!(
         steer2.status.success(),
@@ -2231,7 +2187,7 @@ fn m25_steer_mid_tool_and_before_finish_plus_queue_next_turn() -> Result<()> {
         .arg("reconnect-test")
         .arg("--base-url")
         .arg(gateway.base_url())
-        .args(["session", "queue", &session, "build ARM package"])
+        .args(["session", &session, "queue", "build ARM package"])
         .output()?;
     assert!(
         queued.status.success(),
@@ -2260,7 +2216,7 @@ fn m25_steer_mid_tool_and_before_finish_plus_queue_next_turn() -> Result<()> {
         .arg(&workspace)
         .arg("--state-dir")
         .arg(&state)
-        .args(["session", "steer", &session, "also check exports"])
+        .args(["session", &session, "steer", "also check exports"])
         .output()?;
     assert!(
         steer3.status.success(),
@@ -2339,7 +2295,7 @@ fn m25_steer_mid_tool_and_before_finish_plus_queue_next_turn() -> Result<()> {
         .arg(&workspace)
         .arg("--state-dir")
         .arg(&state)
-        .args(["session", "queue", &session])
+        .args(["session", &session, "pending"])
         .output()?;
     assert!(pending.status.success());
     assert!(
@@ -2405,7 +2361,7 @@ fn m25_redirect_cancels_pauses_old_queue_and_can_read_prior_artifacts() -> Resul
         .arg("reconnect-test")
         .arg("--base-url")
         .arg(gateway.base_url())
-        .args(["session", "queue", &session, "old queued job"])
+        .args(["session", &session, "queue", "old queued job"])
         .output()?;
     assert!(queued.status.success());
     let q_seq = parse_seq(&String::from_utf8_lossy(&queued.stdout))?;
@@ -2415,7 +2371,7 @@ fn m25_redirect_cancels_pauses_old_queue_and_can_read_prior_artifacts() -> Resul
         .arg(&workspace)
         .arg("--state-dir")
         .arg(&state)
-        .args(["session", "steer", &session, "undelivered steer"])
+        .args(["session", &session, "steer", "undelivered steer"])
         .output()?;
     assert!(steered.status.success());
     let s_seq = parse_seq(&String::from_utf8_lossy(&steered.stdout))?;
@@ -2431,8 +2387,8 @@ fn m25_redirect_cancels_pauses_old_queue_and_can_read_prior_artifacts() -> Resul
         .arg(&state)
         .args([
             "session",
-            "redirect",
             &session,
+            "redirect",
             "wrong target",
             "--turn",
             "t999",
@@ -2451,7 +2407,7 @@ fn m25_redirect_cancels_pauses_old_queue_and_can_read_prior_artifacts() -> Resul
         .arg(&workspace)
         .arg("--state-dir")
         .arg(&state)
-        .args(["session", "redirect", &session, "check duplicate packaging"])
+        .args(["session", &session, "redirect", "check duplicate packaging"])
         .output()?;
     assert!(
         redirected.status.success(),
@@ -2465,7 +2421,7 @@ fn m25_redirect_cancels_pauses_old_queue_and_can_read_prior_artifacts() -> Resul
     wait_for_exit(slow_pid, Duration::from_secs(5))?;
     wait_for_event(&state, &session, &first_turn, "turn_cancelled")?;
 
-    // Redirected turn starts as t2 and can read t1's artifact via praxis output lines.
+    // Redirected turn starts as t2 and can read t1's artifact via praxis host output lines.
     let t2_req = gateway.request(Duration::from_secs(10))?;
     let last_user = t2_req["input"]
         .as_array()
@@ -2475,7 +2431,9 @@ fn m25_redirect_cancels_pauses_old_queue_and_can_read_prior_artifacts() -> Resul
         .map(without_meter)
         .unwrap_or_default();
     assert_eq!(last_user, "check duplicate packaging");
-    gateway.respond(function_call(&format!("praxis output lines {artifact_id}")))?;
+    gateway.respond(function_call(&format!(
+        "praxis host output lines {artifact_id}"
+    )))?;
 
     let t2_after_read = gateway.request(Duration::from_secs(10))?;
     assert!(
@@ -2509,7 +2467,7 @@ fn m25_redirect_cancels_pauses_old_queue_and_can_read_prior_artifacts() -> Resul
             .arg(&workspace)
             .arg("--state-dir")
             .arg(&state)
-            .args(["session", "queue", &session])
+            .args(["session", &session, "pending"])
             .output()
     };
     let listed = list_pending()?;
@@ -2547,7 +2505,7 @@ fn m25_redirect_cancels_pauses_old_queue_and_can_read_prior_artifacts() -> Resul
         .arg(&workspace)
         .arg("--state-dir")
         .arg(&state)
-        .args(["session", "queue", &session, "--drop", &s_seq.to_string()])
+        .args(["session", &session, "dismiss", &s_seq.to_string()])
         .output()?;
     assert!(
         dropped.status.success(),
@@ -2597,7 +2555,7 @@ fn m25_cancel_retains_undelivered_queue_and_steer_without_autorun() -> Result<()
         .arg("reconnect-test")
         .arg("--base-url")
         .arg(gateway.base_url())
-        .args(["session", "queue", &session, "after build"])
+        .args(["session", &session, "queue", "after build"])
         .output()?;
     assert!(queued.status.success());
     let q_seq = parse_seq(&String::from_utf8_lossy(&queued.stdout))?;
@@ -2607,7 +2565,7 @@ fn m25_cancel_retains_undelivered_queue_and_steer_without_autorun() -> Result<()
         .arg(&workspace)
         .arg("--state-dir")
         .arg(&state)
-        .args(["session", "steer", &session, "keep ABI"])
+        .args(["session", &session, "steer", "keep ABI"])
         .output()?;
     assert!(steered.status.success());
     let s_seq = parse_seq(&String::from_utf8_lossy(&steered.stdout))?;
@@ -2630,7 +2588,7 @@ fn m25_cancel_retains_undelivered_queue_and_steer_without_autorun() -> Result<()
         .arg(&workspace)
         .arg("--state-dir")
         .arg(&state)
-        .args(["session", "queue", &session])
+        .args(["session", &session, "pending"])
         .output()?;
     assert!(listed.status.success());
     let listed_text = String::from_utf8_lossy(&listed.stdout);
@@ -2649,7 +2607,7 @@ fn m25_cancel_retains_undelivered_queue_and_steer_without_autorun() -> Result<()
         .arg(&workspace)
         .arg("--state-dir")
         .arg(&state)
-        .args(["session", "steer", &session, "too late"])
+        .args(["session", &session, "steer", "too late"])
         .output()?;
     assert!(!idle_steer.status.success());
     let idle_redirect = command(&home)
@@ -2657,7 +2615,7 @@ fn m25_cancel_retains_undelivered_queue_and_steer_without_autorun() -> Result<()
         .arg(&workspace)
         .arg("--state-dir")
         .arg(&state)
-        .args(["session", "redirect", &session, "too late"])
+        .args(["session", &session, "redirect", "too late"])
         .output()?;
     assert!(!idle_redirect.status.success());
 
@@ -2671,7 +2629,7 @@ fn m25_cancel_retains_undelivered_queue_and_steer_without_autorun() -> Result<()
         .arg("reconnect-test")
         .arg("--base-url")
         .arg(gateway.base_url())
-        .args(["session", "queue", &session, "rescheduled task"])
+        .args(["session", &session, "queue", "rescheduled task"])
         .output()?;
     assert!(
         rescheduled.status.success(),
@@ -2719,16 +2677,16 @@ fn inbox_requests_follow_the_wire_format_and_a_dismissed_queue_entry_never_runs(
 
     let mut run = TestConnection::connect(&praxis::daemon::socket_path(&state))?;
     run.send(json!({
-        "op": "run",
+        "op": "turn",
         "workspace": workspace_text,
         "model": "reconnect-test",
         "base_url": gateway.base_url(),
-        "command": {"message": "start build"},
+        "turn": {"message": "start build"},
     }))?;
     let accepted = run.read()?;
     assert_eq!(accepted["type"], "accepted");
     assert_eq!(accepted["turn_id"], "t1");
-    assert!(accepted["stats"].is_string(), "{accepted}");
+    assert_eq!(accepted["created"], true, "{accepted}");
     let session = accepted["session_id"].as_str().unwrap().to_owned();
 
     gateway.request(Duration::from_secs(10))?;
@@ -2818,10 +2776,10 @@ fn inbox_requests_follow_the_wire_format_and_a_dismissed_queue_entry_never_runs(
             break;
         }
     }
-    let tail = &types[types.len() - 3..];
-    assert_eq!(tail, ["result", "selection", "idle"], "{types:?}");
+    let tail = &types[types.len() - 2..];
+    assert_eq!(tail, ["result", "idle"], "{types:?}");
     assert!(
-        types[..types.len() - 3]
+        types[..types.len() - 2]
             .iter()
             .all(|kind| kind == "event" || kind == "response.output_text.delta"),
         "{types:?}"
@@ -3037,8 +2995,8 @@ fn run_reports_a_turn_that_failed_while_the_client_was_disconnected() -> Result<
                 Some("status") => vec![
                     json!({"type": "status", "pid": 1, "version": "t", "build_match": true, "sessions": []}),
                 ],
-                Some("run") => vec![
-                    json!({"type": "accepted", "session_id": "S", "turn_id": "t1", "stats": null}),
+                Some("turn") => vec![
+                    json!({"type": "accepted", "session_id": "S", "turn_id": "t1", "model": "m", "effort": null, "created": true}),
                 ],
                 _ => vec![
                     json!({"type": "subscribed", "session_id": "S", "busy": false, "turn_id": null}),
@@ -3060,12 +3018,13 @@ fn run_reports_a_turn_that_failed_while_the_client_was_disconnected() -> Result<
         .arg("--state-dir")
         .arg(&state)
         .args([
+            "exec",
             "--model",
             "reconnect-test",
             "--base-url",
             "http://127.0.0.1:1",
+            "hello",
         ])
-        .args(["run", "hello"])
         .output()?;
     server.join().map_err(|_| "fake daemon panicked")??;
     assert_eq!(output.status.code(), Some(1));

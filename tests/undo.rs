@@ -525,24 +525,16 @@ impl Drop for Daemon {
 }
 
 fn cli_undo(workspace: &Path, config: &Path, state: &Path, session: &str) -> Result<Output> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_praxis"))
+    Ok(Command::new(env!("CARGO_BIN_EXE_praxis"))
         .arg("--workspace")
         .arg(workspace)
         .arg("--config")
         .arg(config)
         .arg("--state-dir")
         .arg(state)
-        .args(["session", "revert", session])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    child
-        .stdin
-        .take()
-        .ok_or("undo stdin unavailable")?
-        .write_all(b"y\n")?;
-    Ok(child.wait_with_output()?)
+        .args(["session", session, "revert", "--yes"])
+        .stdin(Stdio::null())
+        .output()?)
 }
 
 #[test]
@@ -691,8 +683,63 @@ fn undo_restores_files_deleted_together_with_their_directory() -> Result<()> {
     Ok(())
 }
 
+/// Run `praxis session ID revert` on a pseudo-terminal, send `answer` once it
+/// asks, and return the exit status and everything it printed.
+fn revert_on_terminal(
+    workspace: &Path,
+    root: &Path,
+    id: &str,
+    answer: &str,
+) -> Result<(bool, String)> {
+    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+    use std::io::Read;
+    let pair = native_pty_system().openpty(PtySize {
+        rows: 24,
+        cols: 200,
+        pixel_width: 0,
+        pixel_height: 0,
+    })?;
+    let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_praxis"));
+    cmd.args(["--workspace"]);
+    cmd.arg(workspace);
+    cmd.arg("--config");
+    cmd.arg(root.join("config.toml"));
+    cmd.arg("--state-dir");
+    cmd.arg(root.join("state"));
+    cmd.args(["session", id, "revert"]);
+    let mut child = pair.slave.spawn_command(cmd)?;
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader()?;
+    let mut writer = pair.master.take_writer()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = [0; 4096];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut screen = String::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !screen.contains("[y/N]") {
+        let chunk = rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| format!("no question: {screen}"))?;
+        screen.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    writer.write_all(answer.as_bytes())?;
+    writer.flush()?;
+    let status = child.wait()?;
+    drop(writer);
+    while let Ok(chunk) = rx.recv_timeout(Duration::from_millis(200)) {
+        screen.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    Ok((status.success(), screen))
+}
+
 #[test]
-fn cli_revert_changes_nothing_unless_the_answer_is_a_plain_yes() -> Result<()> {
+fn cli_revert_asks_on_a_terminal_and_never_accepts_without_one() -> Result<()> {
     let root = root("undo-cli-answers")?;
     let workspace = root.join("work");
     fs::create_dir_all(&workspace)?;
@@ -706,7 +753,7 @@ fn cli_revert_changes_nothing_unless_the_answer_is_a_plain_yes() -> Result<()> {
     session.turn(&mut model, "change a file")?;
     drop(session);
 
-    let revert = |input: &[u8]| -> Result<Output> {
+    let revert = |input: &[u8], extra: &[&str]| -> Result<Output> {
         let mut child = Command::new(env!("CARGO_BIN_EXE_praxis"))
             .arg("--workspace")
             .arg(&workspace)
@@ -714,7 +761,8 @@ fn cli_revert_changes_nothing_unless_the_answer_is_a_plain_yes() -> Result<()> {
             .arg(root.join("config.toml"))
             .arg("--state-dir")
             .arg(root.join("state"))
-            .args(["session", "revert", &id])
+            .args(["session", &id, "revert"])
+            .args(extra)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -722,24 +770,58 @@ fn cli_revert_changes_nothing_unless_the_answer_is_a_plain_yes() -> Result<()> {
         drop(child.stdin.take().map(|mut stdin| stdin.write_all(input)));
         Ok(child.wait_with_output()?)
     };
-    for input in [&b""[..], b"\n", b"n\n", b"yes please\n", b"y\x1b\n"] {
-        let output = revert(input)?;
+    let unchanged = || -> Result<()> {
+        assert_eq!(fs::read_to_string(workspace.join("a.txt"))?, "agent\n");
+        Ok(())
+    };
+    // Standard input that is not a terminal is never an answer, even a yes.
+    for input in [&b""[..], b"y\n", b"yes\n"] {
+        let output = revert(input, &[])?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{input:?}");
+        assert_eq!(output.status.code(), Some(1), "{input:?}");
         assert!(stderr.contains("a.txt"), "{stderr}");
-        assert!(!stdout.contains("[y/N]"), "{stdout}");
+        assert!(stderr.contains("refused revert"), "{stderr}");
+        assert!(!stderr.contains("[y/N]"), "{stderr}");
         assert!(
             stdout.contains("no files were changed"),
             "{input:?}: {stdout}"
         );
-        assert_eq!(fs::read_to_string(workspace.join("a.txt"))?, "agent\n");
+        unchanged()?;
     }
-    let output = revert(b" YES \n")?;
+    // On a terminal only a plain yes counts.
+    for answer in ["\r", "n\r", "yes please\r", "y\x1b\r", "\x04"] {
+        let (success, screen) = revert_on_terminal(&workspace, &root, &id, answer)?;
+        assert!(success, "{answer:?}: {screen}");
+        assert!(screen.contains("a.txt"), "{screen}");
+        assert!(
+            screen.contains("no files were changed"),
+            "{answer:?}: {screen}"
+        );
+        unchanged()?;
+    }
+    let (success, screen) = revert_on_terminal(&workspace, &root, &id, " YES \r")?;
+    assert!(success, "{screen}");
+    assert_eq!(fs::read_to_string(workspace.join("a.txt"))?, "base\n");
+
+    // `--yes` is the way a script accepts.
+    let mut model = Fixture {
+        replies: VecDeque::from([call("printf 'again\\n' > a.txt; echo done"), reply("done")]),
+    };
+    let mut session = Session::resume(&config, &id)?;
+    session.turn(&mut model, "change it again")?;
+    drop(session);
+    let output = revert(b"", &["--yes"])?;
     assert!(output.status.success());
     assert_eq!(fs::read_to_string(workspace.join("a.txt"))?, "base\n");
-    let output = revert(b"y\n")?;
+    let output = revert(b"", &["--yes"])?;
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("no recorded workspace changes"));
+    // The revert started a daemon for this state directory.
+    Command::new(env!("CARGO_BIN_EXE_praxis"))
+        .arg("--state-dir")
+        .arg(root.join("state"))
+        .args(["daemon", "stop"])
+        .output()?;
     Ok(())
 }

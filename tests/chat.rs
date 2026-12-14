@@ -203,7 +203,7 @@ fn run_chat(
         .arg(&config)
         .arg("--state-dir")
         .arg(&root)
-        .args(["run", "test"])
+        .args(["exec", "--foreground", "test"])
         .output()
         .unwrap();
     assert!(

@@ -1,32 +1,27 @@
+use clap::{Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
 use praxis::{
-    Approver, Command, Result, Session, UndoApprover,
-    auth::{AuthCommand, AuthStore},
-    client, command_report,
-    config::{Config, Options, ProjectTrust, TrustStatus},
+    ControlOp, Result, Session, TurnOp,
+    auth::{AuthCommand, AuthStore, Status as AuthStatus},
+    client,
+    config::{CatalogUse, Config, Options, ProjectTrust, TrustStatus},
     daemon,
+    exec::{self, Confirmer, Interrupt, Outcome, Printer},
 };
+use serde_json::{Value, json};
 use std::{
-    io::{self, IsTerminal, Write},
+    fmt::Display,
+    io::{self, IsTerminal, Read, Write},
+    path::PathBuf,
     process::ExitCode,
 };
 
-use clap::{CommandFactory, Parser, Subcommand};
-/// Shows a diff and asks on the terminal. An answer that is not a plain yes,
-/// or no answer at all, leaves the file as it is.
-struct Terminal;
-
-impl Approver for Terminal {
-    fn confirm(&mut self, path: &str, diff: &str) -> Result<bool> {
-        client::ask(path, diff)
-    }
+fn out(text: impl Display) -> Result<()> {
+    writeln!(io::stdout(), "{text}")?;
+    Ok(())
 }
 
-struct UndoTerminal;
-
-impl UndoApprover for UndoTerminal {
-    fn confirm(&mut self, preview: &str) -> Result<bool> {
-        client::confirm_undo(preview)
-    }
+fn out_json(value: &Value) -> Result<()> {
+    out(serde_json::to_string_pretty(value)?)
 }
 
 fn prepare_trust(opts: &Options) -> Result<ProjectTrust> {
@@ -68,12 +63,35 @@ fn auth_action(opts: Options, command: AuthCommand) -> Result<()> {
         .enable_all()
         .build()?
         .block_on(command.execute(&store, &providers))
-        .map(|report| println!("{report}"))
+        .and_then(out)
+}
+
+fn auth_status_json(opts: Options) -> Result<()> {
+    let config = Config::load(opts)?;
+    let providers = config.auth_providers();
+    let statuses = AuthStore::new(&config.config_path).statuses(&providers)?;
+    let providers: Vec<Value> = providers
+        .iter()
+        .zip(statuses)
+        .map(|(provider, status)| {
+            let (logged_in, account_id) = match status {
+                AuthStatus::LoggedOut => (false, None),
+                AuthStatus::LoggedIn { account_id } => (true, account_id),
+            };
+            json!({
+                "id": provider.id,
+                "label": provider.label,
+                "logged_in": logged_in,
+                "account_id": account_id,
+            })
+        })
+        .collect();
+    out_json(&json!({"providers": providers}))
 }
 
 fn main() -> ExitCode {
     match cli() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err)
             if err
                 .downcast_ref::<io::Error>()
@@ -91,89 +109,164 @@ fn main() -> ExitCode {
 #[derive(Parser)]
 #[command(
     version,
-    about = "Praxis · a programmable coding agent. Run without a command to open the TUI."
+    about = "Praxis · a programmable coding agent. Run without a command to open the TUI.",
+    args_conflicts_with_subcommands = false
 )]
 struct Cli {
     #[command(flatten)]
-    opts: Options,
-    /// Use an existing session
-    #[arg(long, global = true, value_name = "ID")]
-    session: Option<String>,
+    global: Global,
+    #[command(flatten)]
+    start: Start,
+    /// First message of the TUI
+    prompt: Option<String>,
     #[command(subcommand)]
     action: Option<Action>,
 }
 
+/// Where the workspace, the configuration and the state live.
+#[derive(Args)]
+struct Global {
+    /// Project root
+    #[arg(long, global = true, value_name = "DIR")]
+    workspace: Option<PathBuf>,
+    /// Global configuration
+    #[arg(long, global = true, value_name = "FILE")]
+    config: Option<PathBuf>,
+    /// Session data and local service
+    #[arg(long, global = true, value_name = "DIR")]
+    state_dir: Option<PathBuf>,
+}
+
+/// Which session a command continues, and the model of a new one.
+#[derive(Args, Default)]
+struct Start {
+    /// Continue this session
+    #[arg(long, value_name = "ID", conflicts_with = "last")]
+    session: Option<String>,
+    /// Continue the most recent session of this workspace
+    #[arg(long)]
+    last: bool,
+    /// Model of a new session
+    #[arg(long, value_name = "NAME")]
+    model: Option<String>,
+    /// Reasoning effort of a new session
+    #[arg(long, value_name = "LEVEL")]
+    effort: Option<String>,
+    /// Override the model endpoint of a new session
+    #[arg(long, value_name = "URL")]
+    base_url: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum Action {
-    /// Send a prompt and print the final answer
-    Run { prompt: String },
-    /// Open the interactive terminal
-    Tui,
-    /// Serve the Agent Client Protocol on stdio for an editor
-    Acp,
-    /// Continue a conversation (defaults to the latest in this workspace)
-    Resume { id: Option<String> },
-    /// List, observe or change a conversation
-    #[command(subcommand)]
-    Session(SessionAction),
+    /// Send a message, wait for the turn and print the answer
+    Exec(Exec),
+    /// List the sessions of this workspace
+    Sessions {
+        /// Every workspace
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read, follow or change one session
+    Session {
+        id: String,
+        #[command(subcommand)]
+        op: SessionOp,
+    },
     /// List available models
     Models {
         #[arg(long)]
         refresh: bool,
+        #[arg(long)]
+        json: bool,
     },
-    /// Show or select the session model
-    Model { name: Option<String> },
-    /// Show or select reasoning effort
-    Effort { level: Option<String> },
+    /// Sign in, sign out or check provider accounts
+    #[command(subcommand)]
+    Auth(AuthAction),
+    /// List available skills
+    Skills {
+        #[arg(long)]
+        json: bool,
+    },
+    /// List MCP servers
+    Mcp {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show or decide the trust of this project
+    #[command(subcommand)]
+    Trust(TrustAction),
+    /// Show the effective configuration
+    #[command(subcommand)]
+    Config(ConfigAction),
+    /// Manage the local background service
+    #[command(subcommand)]
+    Daemon(DaemonAction),
+    /// Check the workspace, the configuration and the tools Praxis needs
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Serve the Agent Client Protocol on stdio for an editor
+    Acp,
+    /// Operations for a program that runs inside a turn
+    #[command(subcommand)]
+    Host(praxis::host::Action),
+}
+
+#[derive(Args)]
+struct Exec {
+    #[command(flatten)]
+    start: Start,
+    /// Print JSONL events instead of the answer
+    #[arg(long)]
+    json: bool,
+    /// Run the turn in this process instead of the daemon
+    #[arg(long)]
+    foreground: bool,
+    /// Accept every confirmation
+    #[arg(long)]
+    yes: bool,
+    /// The message; `-` reads it from standard input
+    prompt: String,
+}
+
+#[derive(Subcommand)]
+enum AuthAction {
     /// Sign in or save a provider key
     Login { provider: String },
     /// Remove a saved credential
     Logout { provider: String },
-    /// Inspect account connections
-    Auth { action: AuthAction },
-    /// Show workspace changes
-    Diff,
-    /// List available skills
-    Skills,
-    /// Inspect MCP servers
-    Mcp { action: McpAction },
-    /// Show effective configuration
-    #[command(subcommand)]
-    Config(ConfigAction),
-    /// Trust the workspace or check its trust status
-    Trust { action: Option<TrustAction> },
-    /// Revoke workspace trust
-    Untrust,
-    /// Manage the local background service
-    #[command(subcommand)]
-    Daemon(DaemonAction),
-    /// Show the current workspace, model and service
-    Status,
-    /// Diagnose local setup and credentials
-    Doctor,
-    /// Print the installed version
-    Version,
+    /// Show the sign-in state of every provider
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
 }
-#[derive(Clone, clap::ValueEnum)]
-enum AuthAction {
-    Status,
-}
-#[derive(Clone, clap::ValueEnum)]
+
+#[derive(Subcommand)]
 enum TrustAction {
+    /// Show whether this project is trusted
     Status,
+    /// Trust this project
+    Allow,
+    /// Do not trust this project
+    Deny,
 }
-#[derive(Clone, clap::ValueEnum)]
-enum McpAction {
-    List,
-}
+
 #[derive(Subcommand)]
 enum ConfigAction {
     /// Print configuration and optionally its sources
     Show {
         #[arg(long)]
         sources: bool,
+        #[arg(long)]
+        json: bool,
     },
 }
+
 #[derive(Subcommand)]
 enum DaemonAction {
     /// Start in the background
@@ -184,317 +277,534 @@ enum DaemonAction {
     Restart,
     /// Show PID, build match and activity
     Status,
-    /// List active sessions and turn IDs
-    Sessions,
     /// Serve in the foreground
     Run,
 }
+
 #[derive(Subcommand)]
-enum SessionAction {
-    /// List conversations in this workspace
-    List,
+enum SessionOp {
+    /// Show the session
+    Show {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the context budget
+    Context {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show token usage and cost
+    Usage {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the last answer as it is
+    Reply {
+        #[arg(long)]
+        json: bool,
+    },
+    /// List messages that are not yet delivered
+    Pending {
+        #[arg(long)]
+        json: bool,
+    },
     /// Follow events after a sequence number
     Attach {
-        id: String,
         #[arg(long, default_value_t = 0)]
         after: i64,
     },
-    /// Stop the specified turn
-    Cancel { id: String, turn: String },
-    /// Queue a message for the next turn, or list pending messages
+    /// Stop the active turn
+    Cancel {
+        /// The turn to stop; it must still be the active one
+        #[arg(long)]
+        turn: Option<String>,
+    },
+    /// Queue a message for the next turn
     Queue {
-        id: String,
-        text: Option<String>,
-        #[arg(long, conflicts_with = "text")]
-        drop: Option<i64>,
+        text: String,
         /// Replace the pending message with this seq
-        #[arg(long, requires = "text")]
+        #[arg(long, value_name = "SEQ")]
         replace: Option<i64>,
     },
     /// Send a follow-up constraint to the active turn
     Steer {
-        id: String,
         text: String,
         #[arg(long)]
         turn: Option<String>,
         /// Replace the pending message with this seq
-        #[arg(long)]
+        #[arg(long, value_name = "SEQ")]
         replace: Option<i64>,
     },
     /// Cancel the active turn and start a new direction
     Redirect {
-        id: String,
         text: String,
         #[arg(long)]
         turn: Option<String>,
     },
-    /// Branch from a conversation
-    Fork { id: String },
-    /// Copy the last answer
-    Copy { id: String },
-    /// Preview and revert the last change
-    Revert { id: String },
-    /// Show the context budget
-    Context { id: String },
-    /// Show token usage and cost
-    Usage { id: String },
-    /// Compress earlier turns
-    Compact { id: String },
+    /// Drop a pending message
+    Dismiss { seq: i64 },
     /// Fold tool outputs through an event sequence number
-    Fold { id: String, through: Option<i64> },
+    Fold {
+        #[arg(long)]
+        through: Option<i64>,
+    },
     /// Restore folded outputs
-    Unfold { id: String },
+    Unfold,
+    /// Keep one of your messages in the context
+    Pin { seq: i64 },
+    /// Stop keeping a message
+    Unpin { seq: i64 },
     /// Reload instructions and memory
-    Reload { id: String },
-    /// Extract a reusable script or skill
-    Distill { id: String, goal: String },
+    Reload,
+    /// Show or select the model of the session
+    Model {
+        name: Option<String>,
+        #[arg(long, conflicts_with = "name")]
+        json: bool,
+    },
+    /// Show or select the reasoning effort of the session
+    Effort {
+        level: Option<String>,
+        #[arg(long, conflicts_with = "level")]
+        json: bool,
+    },
+    /// Compress earlier turns
+    Compact,
     /// Propose memory edits for review
     Refine {
-        id: String,
         #[arg(long)]
         global: bool,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Extract a reusable script or skill
+    Distill {
+        goal: String,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Start a new session from this one
+    Fork,
+    /// Revert the files of the last turn that changed some
+    Revert {
+        #[arg(long)]
+        yes: bool,
     },
 }
 
-fn cli() -> Result<()> {
-    if std::env::var_os(praxis::host::ENDPOINT).is_some() {
-        return praxis::host::run();
+fn options(global: &Global, start: Option<&Start>) -> Options {
+    Options {
+        workspace: global.workspace.clone(),
+        config: global.config.clone(),
+        state_dir: global.state_dir.clone(),
+        model: start.and_then(|start| start.model.clone()),
+        effort: start.and_then(|start| start.effort.clone()),
+        base_url: start.and_then(|start| start.base_url.clone()),
     }
+}
+
+/// The session the command continues: the one named, or the latest of the
+/// workspace, or none for a new one.
+fn continued_session(config: &Config, start: &Start) -> Result<Option<String>> {
+    if start.last {
+        return Ok(Some(
+            Session::list(config)?
+                .pop()
+                .ok_or("no sessions in this workspace")?,
+        ));
+    }
+    Ok(start.session.clone())
+}
+
+fn usage_error(message: &str) -> ! {
+    Cli::command()
+        .error(ErrorKind::InvalidValue, message)
+        .exit()
+}
+
+fn cli() -> Result<ExitCode> {
     let Cli {
-        opts,
-        session,
+        global,
+        start,
+        prompt,
         action,
     } = Cli::parse();
-    use Action as A;
+    let Some(action) = action else {
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            usage_error("the TUI needs a terminal; use `praxis exec` in a script");
+        }
+        let opts = options(&global, Some(&start));
+        prepare_trust(&opts)?;
+        let config = Config::load(opts)?;
+        let session = continued_session(&config, &start)?;
+        praxis::tui::run(config, session, prompt)?;
+        return Ok(ExitCode::SUCCESS);
+    };
+    let opts = options(&global, None);
     match action {
-        None if !io::stdin().is_terminal() || !io::stdout().is_terminal() => {
-            Cli::command().print_help()?
-        }
-        None | Some(A::Tui) => {
-            prepare_trust(&opts)?;
-            return praxis::tui::run(Config::load(opts)?, session);
-        }
-        Some(A::Resume { id }) => {
-            prepare_trust(&opts)?;
-            let config = Config::load(opts)?;
-            let id = match id {
-                Some(id) => id,
-                None => Session::list(&config)?
-                    .pop()
-                    .ok_or("no sessions in this workspace")?,
-            };
-            return praxis::tui::run(config, Some(id));
-        }
-        Some(A::Acp) => return praxis::acp::run(opts),
-        Some(A::Session(action)) => return session_action(opts, action),
-        Some(A::Run { prompt }) => return execute(opts, session, Command::Message(prompt)),
-        Some(A::Model { name }) => return execute(opts, session, Command::Model(name)),
-        Some(A::Effort { level }) => return execute(opts, session, Command::Effort(level)),
-        Some(A::Models { refresh }) => {
+        Action::Exec(args) => return exec_command(&global, args),
+        Action::Session { id, op } => return session_command(&global, &id, op),
+        Action::Sessions { all, json } => sessions(opts, all, json)?,
+        Action::Models { refresh, json } => {
             if refresh && !Config::load(opts.clone())?.refresh_models(true)? {
                 return Err("could not refresh any model catalog".into());
             }
-            return execute(opts, session, Command::Models);
+            let config = Config::load_for(opts, Some(CatalogUse::Listing))?;
+            if json {
+                out_json(&config.models_json(config.model.as_deref()))?;
+            } else {
+                out(config.models_report(config.model.as_deref()))?;
+            }
         }
-        Some(A::Login { provider }) => return auth_action(opts, AuthCommand::Login(provider)),
-        Some(A::Logout { provider }) => return auth_action(opts, AuthCommand::Logout(provider)),
-        Some(A::Auth { .. }) => return auth_action(opts, AuthCommand::Status),
-        Some(A::Config(ConfigAction::Show { sources })) => {
-            writeln!(io::stdout(), "{}", Config::load(opts)?.show(sources))?
+        Action::Auth(AuthAction::Login { provider }) => {
+            auth_action(opts, AuthCommand::Login(provider))?
         }
-        Some(A::Trust { action: Some(_) }) => {
+        Action::Auth(AuthAction::Logout { provider }) => {
+            auth_action(opts, AuthCommand::Logout(provider))?
+        }
+        Action::Auth(AuthAction::Status { json: true }) => auth_status_json(opts)?,
+        Action::Auth(AuthAction::Status { json: false }) => auth_action(opts, AuthCommand::Status)?,
+        Action::Skills { json } => {
+            let config = Config::load(opts)?;
+            if json {
+                out_json(&praxis::inspect::skills_json(&config))?;
+            } else {
+                out(praxis::inspect::report(&config, "skills")?)?;
+            }
+        }
+        Action::Mcp { json } => {
+            let config = Config::load(opts)?;
+            if json {
+                out_json(&praxis::inspect::mcp_json(&config))?;
+            } else {
+                out(praxis::inspect::report(&config, "mcp")?)?;
+            }
+        }
+        Action::Trust(action) => {
             let trust = ProjectTrust::from_options(&opts)?;
-            println!("{}: {}", trust.status.as_str(), trust.root.display());
-        }
-        Some(A::Trust { .. } | A::Untrust) => {
-            let trust = ProjectTrust::from_options(&opts)?;
-            let trusted = matches!(action, Some(A::Trust { .. }));
-            trust.record(trusted)?;
-            println!(
-                "{}: {}",
-                if trusted { "trusted" } else { "untrusted" },
-                trust.root.display()
-            );
-        }
-        Some(A::Diff | A::Skills | A::Mcp { .. }) => {
-            let name = match action {
-                Some(A::Diff) => "diff",
-                Some(A::Skills) => "skills",
-                _ => "mcp",
+            let status = match action {
+                TrustAction::Status => trust.status.as_str(),
+                TrustAction::Allow | TrustAction::Deny => {
+                    let allow = matches!(action, TrustAction::Allow);
+                    trust.record(allow)?;
+                    if allow { "trusted" } else { "untrusted" }
+                }
             };
-            writeln!(
-                io::stdout(),
-                "{}",
-                praxis::inspect::report(&Config::load(opts)?, name)?
-            )?;
+            out(format!("{status}: {}", trust.root.display()))?;
         }
-        Some(A::Daemon(op)) => {
+        Action::Config(ConfigAction::Show { sources, json }) => {
+            let config = Config::load(opts)?;
+            if json {
+                out_json(&praxis::inspect::config_json(&config))?;
+            } else {
+                out(config.show(sources))?;
+            }
+        }
+        Action::Daemon(op) => {
             let state = praxis::config::resolve_state_dir(opts.state_dir.as_deref())?;
-            use DaemonAction::*;
             let op = match op {
-                Run => return daemon::serve(&state),
-                Start => "start",
-                Stop => "stop",
-                Restart => "restart",
-                Sessions => "sessions",
-                Status => "status",
+                DaemonAction::Run => return daemon::serve(&state).map(|()| ExitCode::SUCCESS),
+                DaemonAction::Start => "start",
+                DaemonAction::Stop => "stop",
+                DaemonAction::Restart => "restart",
+                DaemonAction::Status => "status",
             };
-            println!("{}", daemon::manage(&state, op)?);
+            out(daemon::manage(&state, op)?)?;
         }
-        Some(A::Status | A::Doctor) => println!(
-            "{}",
-            praxis::diagnostics::report(
-                &Config::load(opts)?,
-                session.as_deref(),
-                matches!(action, Some(A::Doctor))
-            )?
-        ),
-        Some(A::Version) => println!("praxis {}", env!("CARGO_PKG_VERSION")),
+        Action::Doctor { json } => {
+            let report = praxis::diagnostics::run(opts);
+            if json {
+                out_json(&report.json())?;
+            } else {
+                out(report.text())?;
+            }
+            if report.failed() {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+        Action::Acp => praxis::acp::run(opts)?,
+        Action::Host(action) => praxis::host::run(action)?,
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn exit_code(outcome: Outcome) -> ExitCode {
+    match outcome {
+        Outcome::Completed => ExitCode::SUCCESS,
+        Outcome::Failed(reason) => {
+            eprintln!("praxis: {reason}");
+            ExitCode::FAILURE
+        }
+        Outcome::Cancelled(reason) => {
+            eprintln!("praxis: {reason}");
+            ExitCode::from(3)
+        }
+    }
+}
+
+fn exec_command(global: &Global, args: Exec) -> Result<ExitCode> {
+    let opts = options(global, Some(&args.start));
+    let text = if args.prompt == "-" {
+        let mut text = String::new();
+        io::stdin().read_to_string(&mut text)?;
+        text
+    } else {
+        args.prompt
+    };
+    let op = TurnOp::Message(text);
+    if op.check().is_err() {
+        usage_error("the message is empty");
+    }
+    prepare_trust(&opts)?;
+    let config = Config::load_for(opts, Some(CatalogUse::Turn))?;
+    let session = continued_session(&config, &args.start)?;
+    let interrupt = Interrupt::install()?;
+    let mut printer = Printer::new(args.json, !args.json);
+    let mut confirm = Confirmer::new(args.yes);
+    let run = if args.foreground {
+        exec::foreground(
+            &config,
+            session.as_deref(),
+            op,
+            &mut printer,
+            &mut confirm,
+            Some(&interrupt),
+        )
+    } else {
+        daemon::for_work(&config.state_dir, true).and_then(|connection| {
+            let mut connection = connection.ok_or("no daemon")?;
+            connection.send(&client::turn_request(&config, session.as_deref(), &op))?;
+            exec::follow(
+                connection,
+                &config.state_dir,
+                &mut printer,
+                &mut confirm,
+                Some(&interrupt),
+            )
+        })
+    };
+    if interrupt.fired() {
+        return Ok(ExitCode::from(130));
+    }
+    run?;
+    Ok(exit_code(printer.finish()?))
+}
+
+fn sessions(opts: Options, all: bool, json: bool) -> Result<()> {
+    let config = Config::load(opts)?;
+    let summaries = praxis::summaries(
+        (!all).then_some(config.workspace.as_path()),
+        &config.state_dir,
+    )?;
+    let active = client::status(&config.state_dir)?
+        .map(|status| status.sessions)
+        .unwrap_or_default();
+    let rows: Vec<Value> = summaries
+        .iter()
+        .map(|summary| {
+            let running = active
+                .iter()
+                .find(|session| session.session_id == summary.id && session.busy);
+            json!({
+                "session_id": summary.id,
+                "workspace": summary.workspace,
+                "last_seq": summary.last_seq,
+                "state": if running.is_some() { "running" } else { "idle" },
+                "turn_id": running.and_then(|session| session.turn_id.as_deref()),
+                "pending": summary.pending,
+            })
+        })
+        .collect();
+    if json {
+        return out_json(&json!({"sessions": rows}));
+    }
+    for row in &rows {
+        out(format!(
+            "{}\t{}\tseq {}\t{}\t{}\tpending {}",
+            row["session_id"].as_str().unwrap_or_default(),
+            row["workspace"].as_str().unwrap_or_default(),
+            row["last_seq"],
+            row["state"].as_str().unwrap_or_default(),
+            row["turn_id"].as_str().unwrap_or("-"),
+            row["pending"],
+        ))?;
     }
     Ok(())
 }
 
-fn session_action(opts: Options, action: SessionAction) -> Result<()> {
-    use SessionAction::*;
-    let (id, command) = match action {
-        List => {
-            for id in Session::list(&Config::load(opts)?)? {
-                writeln!(io::stdout(), "{id}")?;
-            }
-            return Ok(());
+/// Print a query as JSON or as the text `report` makes.
+fn query(
+    json: bool,
+    value: impl FnOnce() -> Result<Value>,
+    text: impl FnOnce() -> Result<String>,
+) -> Result<()> {
+    if json {
+        out_json(&value()?)
+    } else {
+        out(text()?)
+    }
+}
+
+fn session_command(global: &Global, id: &str, op: SessionOp) -> Result<ExitCode> {
+    use SessionOp::*;
+    let opts = options(global, None);
+    let config = Config::load(opts.clone())?;
+    let state = &config.state_dir;
+    let turn = |op: TurnOp| -> Result<ExitCode> {
+        turn_command(&config, id, op, &mut Confirmer::new(false))
+    };
+    let control = |op: ControlOp| -> Result<()> { out(client::control(&config, id, &op)?) };
+    match op {
+        Show { json } => {
+            let view = Session::read_only(&config, id)?;
+            query(
+                json,
+                || view.show_json(),
+                || {
+                    let shown = view.show_json()?;
+                    Ok(format!(
+                        "session {}\nworkspace {}\nmodel {} · effort {}\nseq {} · pending {}\nlast turn {}",
+                        shown["session_id"].as_str().unwrap_or_default(),
+                        shown["workspace"].as_str().unwrap_or_default(),
+                        shown["model"].as_str().unwrap_or("not configured"),
+                        shown["effort"].as_str().unwrap_or("default"),
+                        shown["last_seq"],
+                        shown["pending"],
+                        match shown["last_turn"].as_object() {
+                            Some(turn) => format!(
+                                "{} ({})",
+                                turn["turn_id"].as_str().unwrap_or_default(),
+                                turn["state"].as_str().unwrap_or_default()
+                            ),
+                            None => "none".into(),
+                        },
+                    ))
+                },
+            )?
         }
-        Attach { id, after } => {
-            return client::attach(
-                &praxis::config::resolve_state_dir(opts.state_dir.as_deref())?,
-                &id,
-                after,
-            );
+        Context { json } => {
+            let view = Session::read_only(&config, id)?;
+            query(json, || view.context_json(), || view.context_report())?
         }
-        Cancel { id, turn } => {
-            return client::cancel(
-                &praxis::config::resolve_state_dir(opts.state_dir.as_deref())?,
-                &id,
-                &turn,
-            );
+        Usage { json } => {
+            let view = Session::read_only(&config, id)?;
+            query(json, || view.usage_json(), || view.usage_report())?
         }
-        Queue {
-            id,
-            text,
-            drop,
-            replace,
-        } => {
-            let cfg = Config::load(opts)?;
-            if let Some(text) = text {
-                return client::queue(&cfg, &id, &text, replace);
+        Reply { json } => {
+            let reply = Session::read_only(&config, id)?.last_reply()?;
+            if json {
+                out_json(&json!({"session_id": id, "text": reply}))?;
+            } else {
+                write!(io::stdout(), "{reply}")?;
             }
-            if let Some(seq) = drop {
-                return client::dismiss(&cfg, &id, seq);
-            }
-            let pending = Session::pending_messages(&cfg, &id)?;
-            if pending.is_empty() {
-                println!("no pending messages");
+        }
+        Pending { json } => {
+            let pending = Session::pending_messages(&config, id)?;
+            if json {
+                out_json(&json!({"session_id": id, "pending": pending}))?;
+            } else if pending.is_empty() {
+                out("no pending messages")?;
             } else {
                 for entry in pending {
-                    if let Some(turn) = entry.target_turn {
-                        println!(
+                    match entry.target_turn {
+                        Some(turn) => out(format!(
                             "seq {} · {} ({turn}) · {}",
                             entry.seq, entry.kind, entry.text
-                        );
-                    } else {
-                        println!("seq {} · {} · {}", entry.seq, entry.kind, entry.text);
+                        ))?,
+                        None => out(format!(
+                            "seq {} · {} · {}",
+                            entry.seq, entry.kind, entry.text
+                        ))?,
                     }
                 }
             }
-            return Ok(());
         }
+        Model { name: None, json } => {
+            let model = Session::read_only(&config, id)?.fixed().model.name.clone();
+            query(
+                json,
+                || Ok(json!({"session_id": id, "model": model})),
+                || {
+                    Ok(format!(
+                        "model {}",
+                        model.as_deref().unwrap_or("not configured")
+                    ))
+                },
+            )?
+        }
+        Effort { level: None, json } => {
+            let effort = Session::read_only(&config, id)?
+                .fixed()
+                .model
+                .effort
+                .clone();
+            query(
+                json,
+                || Ok(json!({"session_id": id, "effort": effort})),
+                || Ok(Config::effort_report(effort.as_deref())),
+            )?
+        }
+        Model {
+            name: Some(name), ..
+        } => control(ControlOp::SetModel(name))?,
+        Effort {
+            level: Some(level), ..
+        } => control(ControlOp::SetEffort(level))?,
+        Fork => out(Session::read_only(&config, id)?.fork()?)?,
+        Attach { after } => client::attach(state, id, after)?,
+        Cancel { turn } => client::cancel(state, id, turn.as_deref())?,
+        Queue { text, replace } => client::queue(&config, id, &text, replace)?,
         Steer {
-            id,
             text,
             turn,
             replace,
-        } => {
-            return client::steer(
-                &praxis::config::resolve_state_dir(opts.state_dir.as_deref())?,
-                &id,
-                &text,
-                turn.as_deref(),
-                replace,
+        } => client::steer(state, id, &text, turn.as_deref(), replace)?,
+        Redirect { text, turn } => client::redirect(state, id, &text, turn.as_deref())?,
+        Dismiss { seq } => client::dismiss(&config, id, seq)?,
+        Fold { through } => control(ControlOp::Fold { through })?,
+        Unfold => control(ControlOp::Unfold {})?,
+        Pin { seq } => control(ControlOp::Pin(seq))?,
+        Unpin { seq } => control(ControlOp::Unpin(seq))?,
+        Reload => control(ControlOp::Reload {})?,
+        Compact => return turn(TurnOp::Compact {}),
+        Refine { global, yes } => {
+            prepare_trust(&opts)?;
+            return turn_command(
+                &config,
+                id,
+                TurnOp::Refine { global },
+                &mut Confirmer::new(yes),
             );
         }
-        Redirect { id, text, turn } => {
-            return client::redirect(
-                &praxis::config::resolve_state_dir(opts.state_dir.as_deref())?,
-                &id,
-                &text,
-                turn.as_deref(),
+        Distill { goal, yes } => {
+            return turn_command(
+                &config,
+                id,
+                TurnOp::Distill { goal },
+                &mut Confirmer::new(yes),
             );
         }
-        Fork { id } => {
-            let cfg = Config::load(opts)?;
-            println!("{}", Session::query(&cfg, &id, &Command::Fork)?);
-            return Ok(());
+        Revert { yes } => {
+            let mut confirm = Confirmer::new(yes);
+            client::undo(&config, id, &mut confirm)?;
+            confirm.finish()?;
         }
-        Copy { id } => {
-            let cfg = Config::load(opts)?;
-            return praxis::tui::copy_text(&Session::query(&cfg, &id, &Command::Copy)?);
-        }
-        Revert { id } => {
-            let cfg = Config::load(opts)?;
-            if let Some(mut conn) = daemon::for_work(&cfg.state_dir, false)? {
-                return client::undo(&mut conn, &cfg, &id);
-            }
-            println!("{}", Session::resume(&cfg, &id)?.undo(&mut UndoTerminal)?);
-            return Ok(());
-        }
-        Context { id } => (id, Command::Context),
-        Usage { id } => (id, Command::Usage),
-        Fold { id, through } => (id, Command::Fold(through)),
-        Unfold { id } => (id, Command::Fold(Some(0))),
-        Compact { id } => (id, Command::Compact),
-        Reload { id } => (id, Command::Reload),
-        Distill { id, goal } => (id, Command::Distill(goal)),
-        Refine { id, global } => (id, Command::Refine { global }),
-    };
-    execute(opts, Some(id), command)
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
-fn execute(opts: Options, session: Option<String>, command: Command) -> Result<()> {
-    if matches!(command, Command::Message(_) | Command::Refine { .. }) {
-        prepare_trust(&opts)?;
-    }
-    let config = Config::load_for(opts, Some(&command))?;
-    if session.is_none()
-        && let Some(report) = command_report(&command, &config, None)
-    {
-        writeln!(io::stdout(), "{report}")?;
-        return Ok(());
-    }
-    if let Some(id) = session.as_deref()
-        && command.reads_session()
-    {
-        println!("{}", Session::query(&config, id, &command)?);
-        return Ok(());
-    }
-    // A service that exists takes the command. Once the command
-    // is handed over it is never run a second time here.
-    if let Some(mut conn) = daemon::for_work(&config.state_dir, false)? {
-        return client::run(&mut conn, &config, session.as_deref(), &command);
-    }
-    let selection = command.selection(&config)?;
-    let mut open = match &session {
-        Some(id) => Session::resume(&config, id)?,
-        None => {
-            let created = Session::create(&config)?;
-            eprintln!("session {}", created.id());
-            let stats = created.report()?;
-            if !stats.is_empty() {
-                eprintln!("{stats}");
-            }
-            created
-        }
-    };
-
-    let answer = open.execute(&config, command, selection, &mut Terminal, Session::model)?;
-    writeln!(io::stdout(), "{answer}")?;
-    Ok(())
+/// Run a turn that is not a message in the daemon and print its report.
+fn turn_command(
+    config: &Config,
+    id: &str,
+    op: TurnOp,
+    confirm: &mut Confirmer,
+) -> Result<ExitCode> {
+    let mut connection = daemon::for_work(&config.state_dir, true)?.ok_or("no daemon")?;
+    connection.send(&client::turn_request(config, Some(id), &op))?;
+    let mut printer = Printer::new(false, true);
+    exec::follow(connection, &config.state_dir, &mut printer, confirm, None)?;
+    let code = exit_code(printer.finish()?);
+    std::mem::take(confirm).finish()?;
+    Ok(code)
 }

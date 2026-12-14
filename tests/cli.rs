@@ -1,0 +1,309 @@
+use httpmock::prelude::*;
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    io::{BufRead, BufReader},
+    path::PathBuf,
+    process::{Command, Output, Stdio},
+    time::{Duration, Instant},
+};
+
+struct Fixture {
+    root: PathBuf,
+    server: MockServer,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let root = env::temp_dir().join(format!("praxis-cli-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let server = MockServer::start();
+        fs::write(root.join("config.toml"), "[model]\nname='local/m'\n").unwrap();
+        fs::write(
+            root.join("models.json"),
+            json!({"providers": {"local": {
+                "baseUrl": format!("{}/v1", server.base_url()),
+                "api": "openai-completions",
+                "apiKey": "key",
+                "models": [{"id": "m", "contextWindow": 128000, "maxTokens": 4096}]
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        Self { root, server }
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_praxis"));
+        command
+            .env_clear()
+            .env("PATH", env::var_os("PATH").unwrap())
+            .env("HOME", &self.root)
+            .args(["--workspace"])
+            .arg(&self.root)
+            .arg("--config")
+            .arg(self.root.join("config.toml"))
+            .arg("--state-dir")
+            .arg(&self.root);
+        command
+    }
+
+    fn exec(&self, args: &[&str]) -> Output {
+        self.command().arg("exec").args(args).output().unwrap()
+    }
+
+    fn reply(&self, text: &str) {
+        self.server.mock(|when, then| {
+            when.method(POST).path("/v1/chat/completions");
+            then.status(200)
+                .header("content-type", "text/event-stream")
+                .body(sse(text));
+        });
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = self.command().args(["daemon", "stop"]).output();
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn sse(text: &str) -> String {
+    let chunks = [
+        json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":"stop"}]}),
+        json!({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2}}),
+    ];
+    let mut body: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
+    body.push_str("data: [DONE]\n\n");
+    body
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn exec_prints_the_answer_or_the_event_sequence() {
+    let fixture = Fixture::new("output");
+    fixture.reply("hello there");
+    let output = fixture.exec(&["--foreground", "greet"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "hello there"
+    );
+    assert!(stderr(&output).contains("session "));
+
+    let output = fixture.exec(&["--foreground", "--json", "greet"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let events: Vec<Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let kinds: Vec<&str> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
+    assert_eq!(kinds.first(), Some(&"session.started"));
+    assert_eq!(kinds[1], "turn.started");
+    assert!(kinds.contains(&"message.delta"));
+    assert_eq!(
+        &kinds[kinds.len() - 2..],
+        ["message.completed", "turn.completed"]
+    );
+}
+
+#[test]
+fn exit_codes_distinguish_failure_and_usage() {
+    let fixture = Fixture::new("exit");
+    // 2: usage errors, including an empty prompt and a root command without a terminal.
+    assert_eq!(fixture.exec(&["--foreground", ""]).status.code(), Some(2));
+    assert_eq!(fixture.exec(&["--bogus"]).status.code(), Some(2));
+    let root = fixture.command().stdin(Stdio::null()).output().unwrap();
+    assert_eq!(root.status.code(), Some(2));
+    // 1: the turn failed.
+    fixture.server.mock(|when, then| {
+        when.method(POST).path("/v1/chat/completions");
+        then.status(500).body("boom");
+    });
+    let failed = fixture.exec(&["--foreground", "x"]);
+    assert_eq!(failed.status.code(), Some(1), "{}", stderr(&failed));
+}
+
+#[test]
+fn foreground_exec_rejects_other_terminals_and_exits_130_on_interrupt() {
+    let fixture = Fixture::new("foreground");
+    fixture.server.mock(|when, then| {
+        when.method(POST).path("/v1/chat/completions");
+        then.status(200)
+            .header("content-type", "text/event-stream")
+            .delay(Duration::from_secs(30))
+            .body(sse("late"));
+    });
+    let mut child = fixture
+        .command()
+        .args(["exec", "--foreground", "wait"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let session = loop {
+        let line = lines.next().expect("exec exited early").unwrap();
+        if let Some(id) = line.strip_prefix("session ") {
+            break id.trim().to_owned();
+        }
+    };
+    for args in [
+        vec!["queue", "more"],
+        vec!["steer", "more"],
+        vec!["redirect", "more"],
+        vec!["dismiss", "1"],
+        vec!["cancel"],
+    ] {
+        let output = fixture
+            .command()
+            .args(["session", &session])
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(
+            stderr(&output).contains("foreground"),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+    // Queries still work against the committed records.
+    let show = fixture
+        .command()
+        .args(["session", &session, "show", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(show.status.code(), Some(0), "{}", stderr(&show));
+
+    let pid = child.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "exec did not stop after SIGINT");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(130));
+}
+
+#[test]
+fn host_namespace_only_works_inside_a_turn() {
+    let fixture = Fixture::new("host");
+    let output = fixture
+        .command()
+        .args(["host", "history", "read"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("only works inside"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn programs_in_a_turn_run_the_user_cli_for_exec_and_sessions() {
+    let fixture = Fixture::new("program");
+    let command = "praxis sessions --json; praxis exec --foreground ''; echo code=$?";
+    let tool = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+        "index":0,"id":"call_1","type":"function",
+        "function":{"name":"shell","arguments":json!({"command":command}).to_string()}
+    }]}}]});
+    let first = format!(
+        "data: {tool}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]})
+    );
+    fixture.server.mock(|when, then| {
+        when.method(POST)
+            .path("/v1/chat/completions")
+            .body_excludes("tool_call_id");
+        then.status(200)
+            .header("content-type", "text/event-stream")
+            .body(first);
+    });
+    let second = fixture.server.mock(|when, then| {
+        when.method(POST)
+            .path("/v1/chat/completions")
+            .body_includes("tool_call_id")
+            .body_includes("code=2");
+        then.status(200)
+            .header("content-type", "text/event-stream")
+            .body(sse("done"));
+    });
+    let output = fixture.exec(&["--foreground", "go"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    second.assert();
+}
+
+#[test]
+fn doctor_lists_a_config_error_as_a_failed_check() {
+    let fixture = Fixture::new("doctor");
+    fs::write(
+        fixture.root.join("config.toml"),
+        "[model]\nname='local/m'\nbogus_key=1\n",
+    )
+    .unwrap();
+    let output = fixture.command().arg("doctor").output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("FAIL config"), "{text}");
+    assert!(
+        text.contains("bogus_key") && text.contains("config.toml"),
+        "{text}"
+    );
+    assert!(text.contains("workspace"), "{text}");
+}
+
+#[test]
+fn exec_exits_3_when_another_terminal_cancels_the_turn() {
+    let fixture = Fixture::new("cancel");
+    fixture.server.mock(|when, then| {
+        when.method(POST).path("/v1/chat/completions");
+        then.status(200)
+            .header("content-type", "text/event-stream")
+            .delay(Duration::from_secs(30))
+            .body(sse("late"));
+    });
+    let mut child = fixture
+        .command()
+        .args(["exec", "wait"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let session = loop {
+        let line = lines.next().expect("exec exited early").unwrap();
+        if let Some(id) = line.strip_prefix("session ") {
+            break id.trim().to_owned();
+        }
+    };
+    let cancel = fixture
+        .command()
+        .args(["session", &session, "cancel"])
+        .output()
+        .unwrap();
+    assert_eq!(cancel.status.code(), Some(0), "{}", stderr(&cancel));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "exec did not stop after cancel");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(3));
+}

@@ -224,7 +224,7 @@ fn a1_restore_reload_history_scope_and_no_replay() -> Result<()> {
         replies: VecDeque::from([
             call(
                 "c1",
-                "praxis history read --limit 100; praxis history read --after 2 --limit 1",
+                "praxis host history read --limit 100; praxis host history read --after 2 --limit 1",
             ),
             reply("read"),
         ]),
@@ -358,7 +358,7 @@ fn a1_restore_reload_history_scope_and_no_replay() -> Result<()> {
             .args(args)
             .output()?)
     };
-    let listed = cli(&workspace, &["session", "list"])?;
+    let listed = cli(&workspace, &["sessions", "--json"])?;
     assert!(
         listed.status.success(),
         "{}",
@@ -369,21 +369,21 @@ fn a1_restore_reload_history_scope_and_no_replay() -> Result<()> {
         assert!(listed.contains(known), "{listed}");
     }
     assert!(!listed.contains(&other_id), "{listed}");
-    let elsewhere = cli(&other, &["session", "list"])?;
+    let elsewhere = cli(&other, &["sessions", "--json"])?;
     let elsewhere = String::from_utf8(elsewhere.stdout)?;
     assert!(
         elsewhere.contains(&other_id) && !elsewhere.contains(&id),
         "{elsewhere}"
     );
-    for args in [&["resume", &id][..], &["status", "--session", &id]] {
+    for args in [&["session", &id, "show"][..], &["session", &id, "context"]] {
         let output = cli(&other, args)?;
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains("workspace"));
     }
-    let refused = cli(&other, &["session", "reload", &id])?;
+    let refused = cli(&other, &["session", &id, "reload"])?;
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("workspace"));
-    let reloaded = cli(&workspace, &["session", "reload", &id])?;
+    let reloaded = cli(&workspace, &["session", &id, "reload"])?;
     assert!(
         reloaded.status.success(),
         "{}",
@@ -392,7 +392,7 @@ fn a1_restore_reload_history_scope_and_no_replay() -> Result<()> {
     assert!(String::from_utf8(reloaded.stdout)?.contains("unchanged"));
 
     // A new session reports its id on stderr before any model call.
-    let failed = cli(&workspace, &["run", "hello"])?;
+    let failed = cli(&workspace, &["exec", "--foreground", "hello"])?;
     assert!(!failed.status.success());
     let stderr = String::from_utf8(failed.stderr)?;
     assert!(
@@ -400,6 +400,8 @@ fn a1_restore_reload_history_scope_and_no_replay() -> Result<()> {
             && stderr.contains("tokens (estimated)"),
         "{stderr}"
     );
+    // `reload` started a daemon for this state directory.
+    cli(&workspace, &["daemon", "stop"])?;
     Ok(())
 }
 

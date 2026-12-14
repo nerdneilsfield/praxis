@@ -64,6 +64,18 @@ impl Skills {
             .join("\n")
     }
 
+    pub(crate) fn report_json(&self) -> Value {
+        json!({
+            "skills": self.find().into_values().map(|skill| json!({
+                "name": skill.name,
+                "description": skill.description,
+                "scope": skill.scope,
+                "path": skill.path,
+                "model_invocation": skill.model_invocation,
+            })).collect::<Vec<_>>(),
+        })
+    }
+
     pub(crate) fn list(&self) -> Value {
         Value::Array(
             self.find()

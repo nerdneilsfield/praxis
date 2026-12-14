@@ -149,7 +149,7 @@ fn listed_project_skill_is_read_on_demand() -> Result<()> {
         replies: vec![
             execute(
                 "skills",
-                "praxis skills list; praxis skills read disabled; praxis skills read review",
+                "praxis host skills list; praxis host skills read disabled; praxis host skills read review",
             ),
             final_text("ok"),
         ]
@@ -206,7 +206,11 @@ fn stdio_mcp_reloads_and_reconnects_without_replaying() -> Result<()> {
     assert!(!stored.contains("\"mcp\""), "{stored}");
 
     let mut before = Fixture {
-        replies: vec![execute("before", "praxis mcp list"), final_text("before")].into_iter(),
+        replies: vec![
+            execute("before", "praxis host mcp list"),
+            final_text("before"),
+        ]
+        .into_iter(),
         requests: vec![],
     };
     session.turn(&mut before, "list MCP servers")?;
@@ -237,7 +241,7 @@ fn stdio_mcp_reloads_and_reconnects_without_replaying() -> Result<()> {
         replies: vec![
             execute(
                 "mcp",
-                "praxis mcp list; praxis mcp tools echo; praxis mcp call echo echo '{\"text\":\"hello\"}'; praxis mcp call echo error; praxis mcp call echo echo '{\"text\":\"still connected\"}'; praxis mcp call echo crash; praxis mcp tools echo; praxis mcp call echo echo '{\"text\":\"recovered\"}' ",
+                "praxis host mcp list; praxis host mcp tools echo; praxis host mcp call echo echo '{\"text\":\"hello\"}'; praxis host mcp call echo error; praxis host mcp call echo echo '{\"text\":\"still connected\"}'; praxis host mcp call echo crash; praxis host mcp tools echo; praxis host mcp call echo echo '{\"text\":\"recovered\"}' ",
             ),
             final_text("ok"),
         ]
@@ -308,7 +312,7 @@ fn execute_timeout_cancels_stdio_mcp_request() -> Result<()> {
     })?;
     let mut model = Fixture {
         replies: vec![
-            execute("wait", "praxis mcp call echo wait"),
+            execute("wait", "praxis host mcp call echo wait"),
             final_text("continued"),
         ]
         .into_iter(),
@@ -444,7 +448,7 @@ fn a_pending_mcp_call_does_not_block_other_host_calls() -> Result<()> {
         replies: vec![
             execute(
                 "parallel",
-                "praxis mcp call echo wait >/dev/null 2>&1 &\nsleep 0.5\npraxis mcp call echo echo '{\"text\":\"hi\"}'",
+                "praxis host mcp call echo wait >/dev/null 2>&1 &\nsleep 0.5\npraxis host mcp call echo echo '{\"text\":\"hi\"}'",
             ),
             final_text("ok"),
         ]

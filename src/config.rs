@@ -26,22 +26,19 @@ fn subscription_model(name: &str) -> bool {
     })
 }
 
-#[derive(Clone, Default, clap::Args)]
+#[derive(Clone, Default)]
 pub struct Options {
     /// Project root
-    #[arg(long, global = true, value_name = "DIR")]
     pub workspace: Option<PathBuf>,
     /// Global configuration
-    #[arg(long, global = true, value_name = "FILE")]
     pub config: Option<PathBuf>,
     /// Session data and local service
-    #[arg(long, global = true, value_name = "DIR")]
     pub state_dir: Option<PathBuf>,
-    /// Model for this invocation
-    #[arg(long, global = true, value_name = "NAME")]
+    /// Model for a new session
     pub model: Option<String>,
+    /// Reasoning effort for a new session
+    pub effort: Option<String>,
     /// Override the model endpoint
-    #[arg(long, global = true, value_name = "URL")]
     pub base_url: Option<String>,
 }
 
@@ -194,6 +191,17 @@ pub struct ModelPrices {
     pub cached_input: Option<f64>,
     pub cache_write: Option<f64>,
     pub output: Option<f64>,
+}
+
+/// What a caller wants from the model catalog when it loads the configuration.
+#[derive(Clone, Copy)]
+pub enum CatalogUse<'a> {
+    /// Run a turn with the configured model.
+    Turn,
+    /// List every model.
+    Listing,
+    /// Select this model by name.
+    Model(&'a str),
 }
 
 #[derive(Clone, Debug)]
@@ -1162,6 +1170,23 @@ impl ModelCatalog {
         })
     }
 
+    pub fn json(&self, current: Option<&str>) -> serde_json::Value {
+        let current = current
+            .and_then(|name| self.resolve(name).ok())
+            .map(|(key, _)| key);
+        serde_json::json!({
+            "current": current,
+            "models": self.models.iter().map(|(key, model)| serde_json::json!({
+                "key": key,
+                "id": model.id,
+                "provider": model.provider,
+                "api": model.api.as_str(),
+                "context_window": model.context_window,
+                "reserve_output_tokens": model.reserve_output_tokens,
+            })).collect::<Vec<_>>(),
+        })
+    }
+
     pub fn report(&self, current: Option<&str>) -> String {
         let current = current
             .and_then(|name| self.resolve(name).ok())
@@ -1335,7 +1360,9 @@ impl Config {
         Self::load_for(opts, None)
     }
 
-    pub fn load_for(opts: Options, command: Option<&crate::Command>) -> Result<Self> {
+    /// Load the configuration; `wanted` says which model catalog entries the
+    /// caller needs, so a stale or missing remote catalog is refreshed first.
+    pub fn load_for(opts: Options, wanted: Option<CatalogUse<'_>>) -> Result<Self> {
         let mut fields = Vec::new();
         let mut add = |key: &str, value: String, source: &str| {
             fields.push((key.to_owned(), value, source.to_owned()))
@@ -1387,23 +1414,32 @@ impl Config {
         };
         let (model, s) = resolve(opts.model, "PRAXIS_MODEL", g.model.name.clone(), &global);
         let model_explicit = s != "default";
-        let effort = g
-            .model
-            .effort
-            .as_deref()
-            .map(|effort| {
-                reasoning_effort(effort).map(str::to_owned).ok_or_else(|| {
-                    format!(
-                        "{global}: model.effort must be one of {}",
-                        REASONING_EFFORTS.join(", ")
-                    )
+        let effort = match opts.effort.as_deref() {
+            Some(effort) => Some(reasoning_effort(effort).map(str::to_owned).ok_or_else(|| {
+                format!("--effort must be one of {}", REASONING_EFFORTS.join(", "))
+            })?),
+            None => g
+                .model
+                .effort
+                .as_deref()
+                .map(|effort| {
+                    reasoning_effort(effort).map(str::to_owned).ok_or_else(|| {
+                        format!(
+                            "{global}: model.effort must be one of {}",
+                            REASONING_EFFORTS.join(", ")
+                        )
+                    })
                 })
-            })
-            .transpose()?;
+                .transpose()?,
+        };
         add(
             "model.effort",
             effort.clone().unwrap_or_else(|| "default".into()),
-            origin("model", "effort"),
+            if opts.effort.is_some() {
+                "CLI"
+            } else {
+                origin("model", "effort")
+            },
         );
         let models_path = path.with_file_name("models.json");
         let models_origin = models_path.display().to_string();
@@ -1428,15 +1464,11 @@ impl Config {
             },
         );
         let direct = base_override.is_some() || default_base_url.is_some();
-        if let Some(command) = command {
+        if let Some(use_) = wanted {
             let missing = |name: &str| subscription_model(name) && !model_catalog.contains(name);
             let unknown = (!direct && model.as_deref().is_some_and(missing))
-                || matches!(command, crate::Command::Model(Some(name)) if missing(name));
-            if (unknown
-                || matches!(
-                    command,
-                    crate::Command::Models | crate::Command::Model(None)
-                ))
+                || matches!(use_, CatalogUse::Model(name) if missing(name));
+            if (unknown || matches!(use_, CatalogUse::Listing))
                 && catalog::refresh(&state_dir, unknown)?
             {
                 model_catalog = ModelCatalog::load(&models_path, &state_dir)?.0;
@@ -1807,6 +1839,24 @@ impl Config {
         format!("effort {}", effort.unwrap_or("default"))
     }
 
+    pub fn show_json(&self) -> serde_json::Value {
+        serde_json::Value::Object(
+            self.fields
+                .iter()
+                .map(|(key, value, source)| {
+                    (
+                        key.clone(),
+                        serde_json::json!({"value": value, "source": source}),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    pub fn models_json(&self, current: Option<&str>) -> serde_json::Value {
+        self.model_catalog.json(current)
+    }
+
     pub fn show(&self, sources: bool) -> String {
         self.fields
             .iter()
@@ -1986,6 +2036,7 @@ mod tests {
                 state_dir: Some(root.path().join("state")),
                 model: Some(model.into()),
                 base_url: Some(base_url.into()),
+                ..Default::default()
             })
             .unwrap();
             assert_eq!(selected.model_provider.as_deref(), Some(provider));
@@ -2143,6 +2194,7 @@ mod tests {
                 state_dir: Some(root.path().join("state")),
                 model: Some(model.into()),
                 base_url: Some("http://127.0.0.1:12/v1".into()),
+                ..Default::default()
             })
             .unwrap();
             let spec = selected.model_spec(model).unwrap();

@@ -80,7 +80,7 @@ fn config_sources_and_project_boundary() {
         );
         String::from_utf8(out.stdout).unwrap()
     };
-    let trusted = cli().arg("trust").output().unwrap();
+    let trusted = cli().args(["trust", "allow"]).output().unwrap();
     assert!(
         trusted.status.success(),
         "{}",
@@ -99,18 +99,17 @@ fn config_sources_and_project_boundary() {
     cmd.env("PRAXIS_CONFIG", &global)
         .env("PRAXIS_MODEL", "env-model")
         .env("PRAXIS_BASE_URL", "https://env.invalid")
-        .env("TEST_KEY", "private-token")
-        .args(["--model", "cli-model"]);
+        .env("TEST_KEY", "private-token");
     let shown = show(&mut cmd);
     for value in [
-        "cli-model",
+        "env-model",
         "https://env.invalid",
         "PRAXIS_BASE_URL",
         "TEST_KEY",
     ] {
         assert!(shown.contains(value), "{shown}");
     }
-    for value in ["private-token", "env-model", "file-model", "file.invalid"] {
+    for value in ["private-token", "file-model", "file.invalid"] {
         assert!(!shown.contains(value), "{shown}");
     }
     fs::write(
@@ -240,7 +239,7 @@ fn model_catalog_switch_and_effort_persist() {
         String::from_utf8(output.stdout).unwrap()
     };
     let _daemon = Daemon::start(&root, &config_path, &state);
-    let empty_usage = cli(&["session", "usage", &id]);
+    let empty_usage = cli(&["session", &id, "usage"]);
     assert!(empty_usage.contains("first token unknown"), "{empty_usage}");
     let shown = cli(&["config", "show", "--sources"]);
     for key in [
@@ -266,19 +265,19 @@ fn model_catalog_switch_and_effort_persist() {
         "{listed}"
     );
     assert_eq!(
-        cli(&["--session", &id, "model", "primary/real-beta"]).trim(),
+        cli(&["session", &id, "model", "primary/real-beta"]).trim(),
         "model primary/real-beta"
     );
     assert_eq!(
-        cli(&["--session", &id, "effort", "high"]).trim(),
+        cli(&["session", &id, "effort", "high"]).trim(),
         "effort high"
     );
     assert_eq!(
-        cli(&["--session", &id, "model", "real-alpha"]).trim(),
+        cli(&["session", &id, "model", "real-alpha"]).trim(),
         "model real-alpha"
     );
     assert_eq!(
-        cli(&["--session", &id, "model", "primary/real-beta"]).trim(),
+        cli(&["session", &id, "model", "primary/real-beta"]).trim(),
         "model primary/real-beta"
     );
     let resumed = Session::resume(&Config::load(options()).unwrap(), &id).unwrap();
@@ -344,8 +343,8 @@ fn praxis(root: &std::path::Path, args: &[&str]) -> std::process::Output {
 }
 
 #[test]
-fn model_and_effort_without_a_session_create_one_and_report_its_id() {
-    let root = scratch("model-new-session");
+fn selecting_a_model_or_effort_never_creates_a_session() {
+    let root = scratch("model-no-session");
     let config_path = root.join("config.toml");
     let state = root.join("state");
     fs::write(&config_path, "").unwrap();
@@ -355,6 +354,17 @@ fn model_and_effort_without_a_session_create_one_and_report_its_id() {
             "models":[{"id":"real-alpha"},{"id":"real-beta"}]}}}"#,
     )
     .unwrap();
+    let options = || Options {
+        workspace: Some(root.clone()),
+        config: Some(config_path.clone()),
+        state_dir: Some(state.clone()),
+        ..Default::default()
+    };
+    let first = Session::create(&Config::load(options()).unwrap())
+        .unwrap()
+        .id()
+        .to_owned();
+    let _daemon = Daemon::start(&root, &config_path, &state);
     let cli = |args: &[&str]| {
         let mut all = vec![
             "--workspace",
@@ -368,27 +378,18 @@ fn model_and_effort_without_a_session_create_one_and_report_its_id() {
         praxis(&root, &all)
     };
     let sessions = || {
-        let out = cli(&["session", "list"]);
+        let out = cli(&["sessions", "--json"]);
         assert!(out.status.success());
-        String::from_utf8(out.stdout)
+        let listed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        listed["sessions"]
+            .as_array()
             .unwrap()
-            .lines()
-            .map(str::to_owned)
+            .iter()
+            .map(|session| session["session_id"].as_str().unwrap().to_owned())
             .collect::<Vec<_>>()
     };
-    let reported = |out: &std::process::Output| {
-        String::from_utf8_lossy(&out.stderr)
-            .lines()
-            .find_map(|line| line.strip_prefix("session ").map(str::to_owned))
-            .unwrap_or_else(|| {
-                panic!(
-                    "no session id on stderr: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                )
-            })
-    };
 
-    let out = cli(&["model", "primary/real-beta"]);
+    let out = cli(&["session", &first, "model", "primary/real-beta"]);
     assert!(
         out.status.success(),
         "{}",
@@ -398,33 +399,41 @@ fn model_and_effort_without_a_session_create_one_and_report_its_id() {
         String::from_utf8_lossy(&out.stdout).trim(),
         "model primary/real-beta"
     );
-    let first = reported(&out);
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("session "));
     assert_eq!(sessions(), std::slice::from_ref(&first));
 
-    let out = cli(&["--session", &first, "effort", "high"]);
+    let out = cli(&["session", &first, "effort", "high"]);
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "effort high");
     assert!(!String::from_utf8_lossy(&out.stderr).contains("session "));
     assert_eq!(sessions(), std::slice::from_ref(&first));
 
-    let out = cli(&["effort", "max"]);
-    let second = reported(&out);
-    assert_ne!(first, second);
-    assert_eq!(sessions(), [first.clone(), second]);
+    // Without a name the same operations only read.
+    let shown = cli(&["session", &first, "model"]);
+    assert_eq!(
+        String::from_utf8_lossy(&shown.stdout).trim(),
+        "model primary/real-beta"
+    );
+    let shown = cli(&["session", &first, "effort", "--json"]);
+    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(shown["effort"], "high");
 
-    let config = Config::load(Options {
-        workspace: Some(root.clone()),
-        config: Some(config_path.clone()),
-        state_dir: Some(state.clone()),
-        ..Default::default()
-    })
-    .unwrap();
-    let stored = Session::resume(&config, &first).unwrap();
+    let stored = Session::resume(&Config::load(options()).unwrap(), &first).unwrap();
     assert_eq!(stored.fixed().model.key, "primary/real-beta");
     assert_eq!(stored.fixed().model.effort.as_deref(), Some("high"));
+    drop(stored);
 
-    let out = cli(&["effort", "bogus"]);
-    assert_eq!(out.status.code(), Some(1));
-    assert_eq!(sessions().len(), 2);
+    // A bad level and an unknown session fail and leave no new session behind.
+    assert_eq!(
+        cli(&["session", &first, "effort", "bogus"]).status.code(),
+        Some(1)
+    );
+    for args in [
+        ["session", "no-such-session", "model", "primary/real-beta"],
+        ["session", "no-such-session", "effort", "high"],
+    ] {
+        assert_eq!(cli(&args).status.code(), Some(1), "{args:?}");
+    }
+    assert_eq!(sessions(), std::slice::from_ref(&first));
 }
 
 #[test]
@@ -476,7 +485,7 @@ fn bad_configuration_names_file_and_key_and_leaves_help_and_daemon_status_usable
 
     // Help, version and background management work with a broken config.
     fs::write(&config_path, "bogus_key=1").unwrap();
-    for args in [&["--help"][..], &["version"], &["daemon", "status"]] {
+    for args in [&["--help"][..], &["--version"], &["daemon", "status"]] {
         let out = cli(args);
         assert!(
             out.status.success(),
@@ -487,13 +496,14 @@ fn bad_configuration_names_file_and_key_and_leaves_help_and_daemon_status_usable
     }
     // Usage errors exit 2 and execution failures exit 1.
     for args in [
-        &["session", "cancel", "only-id"][..],
+        &["session", "only-id"][..],
+        &["session", "only-id", "cancel", "--bogus"],
         &["trust", "nope"],
         &["no-such-command"],
     ] {
         assert_eq!(cli(args).status.code(), Some(2), "{args:?}");
     }
-    assert_eq!(cli(&["status"]).status.code(), Some(1));
+    assert_eq!(cli(&["sessions"]).status.code(), Some(1));
 }
 
 #[test]
@@ -526,11 +536,12 @@ fn credentials_never_reach_configuration_or_diagnostic_output() {
     ] {
         for args in [
             &["config", "show", "--sources"][..],
-            &["status"],
             &["doctor"],
+            &["doctor", "--json"],
             &["auth", "status"],
+            &["auth", "status", "--json"],
             &["models"],
-            &["model"],
+            &["models", "--json"],
         ] {
             let mut all = vec![
                 "--workspace",
@@ -539,8 +550,6 @@ fn credentials_never_reach_configuration_or_diagnostic_output() {
                 config_path.to_str().unwrap(),
                 "--state-dir",
                 state.to_str().unwrap(),
-                "--model",
-                model,
             ];
             all.extend_from_slice(args);
             let out = Command::new(env!("CARGO_BIN_EXE_praxis"))
@@ -548,6 +557,7 @@ fn credentials_never_reach_configuration_or_diagnostic_output() {
                 .env("HOME", &root)
                 .env("PATH", env::var_os("PATH").unwrap())
                 .env("PRAXIS_API_KEY", "ENV-KEY-SECRET")
+                .env("PRAXIS_MODEL", model)
                 .args(&all)
                 .output()
                 .unwrap();

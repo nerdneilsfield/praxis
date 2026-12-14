@@ -69,10 +69,12 @@ impl Fixture {
         })
     }
 
-    fn env(&self) -> [(&'static str, String); 2] {
+    fn env(&self) -> [(&'static str, String); 4] {
         [
             ("HOME", self.root.join("home").display().to_string()),
             ("PRAXIS_API_KEY", "acp-test-key".into()),
+            ("PRAXIS_MODEL", "acp-test".into()),
+            ("PRAXIS_BASE_URL", self.base_url.clone()),
         ]
     }
 
@@ -82,10 +84,6 @@ impl Fixture {
             self.state.display().to_string(),
             "--workspace".into(),
             self.workspace.display().to_string(),
-            "--model".into(),
-            "acp-test".into(),
-            "--base-url".into(),
-            self.base_url.clone(),
         ];
         args.extend(rest.iter().map(|arg| (*arg).to_owned()));
         args
@@ -312,10 +310,10 @@ fn session_outlives_the_editor_and_can_be_loaded() -> Result<()> {
         Ok(())
     })?;
     let id = id.lock().unwrap().clone();
-    assert!(fixture.cli(&["session", "list"]).contains(&id));
+    assert!(fixture.cli(&["sessions", "--json"]).contains(&id));
     assert!(
         fixture
-            .cli(&["session", "attach", &id])
+            .cli(&["session", &id, "attach"])
             .contains("turn_finished")
     );
 

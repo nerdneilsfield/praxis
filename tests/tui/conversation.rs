@@ -87,7 +87,7 @@ fn conversation_tools_copy_revert_fork_and_resume() {
             ),
             (
                 "content_block_delta",
-                json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":json!({"command":"praxis process start 'printf background'"}).to_string()}}),
+                json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":json!({"command":"praxis host process start 'printf background'"}).to_string()}}),
             ),
             (
                 "content_block_stop",
@@ -194,10 +194,10 @@ fn conversation_tools_copy_revert_fork_and_resume() {
     ui.send("\u{0f}");
     assert!(ui.wait("collapsed").contains("▸ Shell  printf"));
 
-    let screen = ui.wait("▸ Shell  praxis process start");
+    let screen = ui.wait("▸ Shell  praxis host process start");
     let row = screen
         .lines()
-        .position(|l| l.contains("▸ Shell  praxis process start"))
+        .position(|l| l.contains("▸ Shell  praxis host process start"))
         .unwrap()
         + 1;
     ui.send(&format!("\x1b[<0;7;{row}M\x1b[<0;7;{row}m"));
@@ -210,7 +210,7 @@ fn conversation_tools_copy_revert_fork_and_resume() {
         "{detail}"
     );
     ui.send(&format!("\x1b[<0;7;{row}M\x1b[<0;7;{row}m"));
-    ui.wait("▸ Shell  praxis process start");
+    ui.wait("▸ Shell  praxis host process start");
     ui.enter("/copy");
     ui.wait("copied last reply");
     assert!(ui.clipboard().contains(reply), "{}", ui.clipboard());

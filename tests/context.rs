@@ -235,7 +235,7 @@ fn model_can_fold_previous_outputs_and_set_one_call_timeout() -> Result<()> {
     let root = root("model-fold");
     let config = config(&root, None)?;
     let mut wait = call("wait", "");
-    wait["output"][0]["arguments"]=json!({"timeout_ms":2500,"command":concat!(env!("CARGO_BIN_EXE_praxis")," session fold >/dev/null; echo partial; sleep 20")}).to_string().into();
+    wait["output"][0]["arguments"]=json!({"timeout_ms":2500,"command":concat!(env!("CARGO_BIN_EXE_praxis")," host session fold >/dev/null; echo partial; sleep 20")}).to_string().into();
     let mut model = Fixture {
         replies: VecDeque::from([call("one", "echo earlier"), wait, reply("continued")]),
         compactions: VecDeque::new(),

@@ -141,9 +141,7 @@ impl Ui {
         cmd.arg("--state-dir");
         cmd.arg(&self.state);
         if let Some(id) = session {
-            cmd.args(["resume", id]);
-        } else {
-            cmd.arg("tui");
+            cmd.args(["--session", id]);
         }
         let child = pair.slave.spawn_command(cmd).unwrap();
         let mut reader = pair.master.try_clone_reader().unwrap();

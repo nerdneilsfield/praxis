@@ -2914,6 +2914,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "shellexpand",
+ "signal-hook",
  "tempfile",
  "tokio",
  "toml",

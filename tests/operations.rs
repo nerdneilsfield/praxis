@@ -39,18 +39,16 @@ impl Drop for Cli {
 #[test]
 fn version_and_local_diagnostics_without_a_model() {
     let cli = Cli(tempfile::tempdir().unwrap());
-    for arg in ["version", "--version", "-V"] {
+    for arg in ["--version", "-V"] {
         assert_eq!(
             cli.run(&[arg]).trim(),
             concat!("praxis ", env!("CARGO_PKG_VERSION"))
         );
     }
-    for arg in ["status", "doctor"] {
-        let report = cli.run(&[arg]);
-        assert!(report.contains("not configured"), "{report}");
-        assert!(!report.contains("test-only-secret"));
-        assert!(report.contains("not running"));
-    }
+    let report = cli.run(&["doctor"]);
+    assert!(report.contains("not configured"), "{report}");
+    assert!(!report.contains("test-only-secret"));
+    assert!(report.contains("not running"));
 }
 
 #[test]
@@ -89,7 +87,7 @@ fn a_new_installation_replaces_the_idle_daemon() {
 #[test]
 fn workspace_commands_run_without_credentials() {
     let cli = Cli(tempfile::tempdir().unwrap());
-    for args in [&["mcp", "list"][..], &["skills"], &["models"], &["help"]] {
+    for args in [&["mcp"][..], &["skills"], &["models"], &["help"]] {
         assert!(!cli.run(args).trim().is_empty(), "{args:?}");
     }
 }

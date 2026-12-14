@@ -91,7 +91,10 @@ fn cli_trust_status_is_independent_of_project_config() -> Result<()> {
     assert!(!state.join("projects.toml").exists());
     assert_eq!(fs::read_to_string(&project)?, project_text);
 
-    output(&mut cli(&home, &workspace, &state, &config), &["trust"])?;
+    output(
+        &mut cli(&home, &workspace, &state, &config),
+        &["trust", "allow"],
+    )?;
     let status = output(
         &mut cli(&home, &workspace, &state, &config),
         &["trust", "status"],
@@ -109,7 +112,10 @@ fn cli_trust_status_is_independent_of_project_config() -> Result<()> {
     assert!(state.join("projects.toml").exists());
     assert_eq!(fs::read_to_string(&project)?, project_text);
 
-    output(&mut cli(&home, &workspace, &state, &config), &["untrust"])?;
+    output(
+        &mut cli(&home, &workspace, &state, &config),
+        &["trust", "deny"],
+    )?;
     let status = output(
         &mut cli(&home, &workspace, &state, &config),
         &["trust", "status"],
@@ -243,11 +249,9 @@ fn non_tty_run_skips_project_inputs_but_keeps_shell() -> Result<()> {
 
     let run = cli(&home, &workspace, &state, &config)
         .env("TEST_MODEL_KEY", "test-key")
-        .arg("--model")
-        .arg("local")
-        .arg("--base-url")
+        .args(["exec", "--foreground", "--model", "local", "--base-url"])
         .arg(base_url)
-        .args(["run", "test"])
+        .arg("test")
         .stdin(Stdio::null())
         .output()?;
     assert!(
@@ -406,24 +410,30 @@ fn project_skills_and_mcp_servers_load_only_while_the_workspace_is_trusted() -> 
         Ok(String::from_utf8(out.stdout)?)
     };
 
-    for status in [None, Some("untrust")] {
+    for status in [None, Some("deny")] {
         if let Some(command) = status {
-            output(&mut cli(&home, &workspace, &state, &config), &[command])?;
+            output(
+                &mut cli(&home, &workspace, &state, &config),
+                &["trust", command],
+            )?;
         }
         let skills = listing(&["skills"])?;
         assert!(
             skills.contains("mine") && !skills.contains("shared"),
             "{skills}"
         );
-        assert!(!listing(&["mcp", "list"])?.contains("project-server"));
+        assert!(!listing(&["mcp"])?.contains("project-server"));
     }
 
-    output(&mut cli(&home, &workspace, &state, &config), &["trust"])?;
+    output(
+        &mut cli(&home, &workspace, &state, &config),
+        &["trust", "allow"],
+    )?;
     let skills = listing(&["skills"])?;
     assert!(
         skills.contains("mine") && skills.contains("shared"),
         "{skills}"
     );
-    assert!(listing(&["mcp", "list"])?.contains("project-server"));
+    assert!(listing(&["mcp"])?.contains("project-server"));
     Ok(())
 }

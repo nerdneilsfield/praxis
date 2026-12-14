@@ -524,8 +524,8 @@ impl App {
                 }
             }
             WorkerMessage::Selection { model, effort } => {
-                self.model = model;
-                self.effort = effort;
+                self.model = model.or(self.model.take());
+                self.effort = effort.or(self.effort.take());
             }
             WorkerMessage::Event(event) => {
                 self.show_event(event);
@@ -930,6 +930,19 @@ impl App {
                     if let Some(model) = models().nth(picker.selected) {
                         let prompt = format!("/model {}", model.key);
                         self.picker = None;
+                        // The selection belongs to a session: make one first.
+                        if self.session.is_none() {
+                            match self
+                                .load_config()
+                                .and_then(|config| crate::Session::create(&config))
+                            {
+                                Ok(session) => self.session = Some(session.id().to_owned()),
+                                Err(error) => {
+                                    self.status = error.to_string();
+                                    return;
+                                }
+                            }
+                        }
                         self.start_prompt(prompt);
                     }
                 }
@@ -958,11 +971,9 @@ impl App {
     fn local_command(&mut self, prompt: &str) -> Result<bool> {
         match prompt {
             "/version" => self.system(concat!("praxis ", env!("CARGO_PKG_VERSION"))),
-            "/doctor" | "/status" => self.system(crate::diagnostics::report(
-                &self.load_config()?,
-                self.session.as_deref(),
-                prompt == "/doctor",
-            )?),
+            "/doctor" | "/status" => self.system(
+                crate::diagnostics::report(&self.load_config()?, self.session.as_deref()).text(),
+            ),
             "/quit" | "/exit" => self.quit = true,
             "/model" | "/models" => self.open_model_picker()?,
             "/help" => self.set_input("/".into()),
@@ -988,11 +999,23 @@ impl App {
             "/new" => *self = Self::new(self.load_config()?, None),
             "/usage" | "/context" => {
                 let id = self.session.as_deref().ok_or("no active session")?;
-                self.system(crate::Session::query(
-                    &self.load_config()?,
-                    id,
-                    &crate::Command::parse(prompt)?,
-                )?);
+                let view = crate::Session::read_only(&self.load_config()?, id)?;
+                self.system(if prompt == "/usage" {
+                    view.usage_report()?
+                } else {
+                    view.context_report()?
+                });
+            }
+            "/effort" => {
+                let effort = match self.session.as_deref() {
+                    Some(id) => crate::Session::read_only(&self.load_config()?, id)?
+                        .fixed()
+                        .model
+                        .effort
+                        .clone(),
+                    None => self.effort.clone(),
+                };
+                self.system(Config::effort_report(effort.as_deref()));
             }
             "/fork" | "/revert" => {
                 if self.running && prompt == "/revert" {
@@ -1000,8 +1023,7 @@ impl App {
                 }
                 let id = self.session.as_deref().ok_or("no active session")?;
                 if prompt == "/fork" {
-                    let fork =
-                        crate::Session::query(&self.load_config()?, id, &crate::Command::Fork)?;
+                    let fork = crate::Session::read_only(&self.load_config()?, id)?.fork()?;
                     self.switch_session(fork.clone());
                     self.status = format!("forked · {fork}");
                 } else {
@@ -1033,7 +1055,7 @@ impl App {
                 return;
             }
             None => {
-                if let Err(error) = crate::Command::parse(&text) {
+                if let Err(error) = commands::parse(&text) {
                     self.status = error.to_string();
                     return;
                 }
@@ -1089,7 +1111,7 @@ impl App {
             self.start_prompt(text);
             return;
         }
-        let queued = if matches!(crate::Command::parse(&text), Ok(crate::Command::Message(_))) {
+        let queued = if commands::parse(&text).is_ok_and(|input| input.is_message()) {
             self.queue_message(&text, None)
         } else {
             Err("wait for the active turn to finish".into())
@@ -1238,11 +1260,8 @@ impl App {
     }
 
     fn start_prompt(&mut self, prompt: String) {
-        self.plain_result = prompt == "/revert"
-            || !matches!(
-                crate::Command::parse(&prompt),
-                Ok(crate::Command::Message(_))
-            );
+        self.plain_result =
+            prompt == "/revert" || !commands::parse(&prompt).is_ok_and(|input| input.is_message());
         self.pending_user = None;
         if !self.plain_result {
             self.message("›", &prompt, theme::VIOLET);
@@ -1352,6 +1371,7 @@ impl App {
                 .then(|| self.config.config_path.clone()),
             state_dir: Some(self.config.state_dir.clone()),
             model: self.config.model.clone(),
+            effort: None,
             base_url: self.config.base_url.clone(),
         }
     }
@@ -1367,7 +1387,7 @@ impl App {
         };
         self.status = format!("cancelling {turn}");
         thread::spawn(move || {
-            if let Err(error) = client::cancel_turn(&state, &session, &turn) {
+            if let Err(error) = client::cancel_turn(&state, &session, Some(&turn)) {
                 let _ = tx.send(WorkerMessage::Notice(format!("cancel failed: {error}")));
             }
         });
@@ -2322,12 +2342,15 @@ pub fn copy_text(text: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn run(config: Config, session: Option<String>) -> Result<()> {
+pub fn run(config: Config, session: Option<String>, first_message: Option<String>) -> Result<()> {
     if let Some(id) = session.as_deref() {
         history::require_workspace(&config.workspace, &config.state_dir, id)?;
     }
     crate::config::refresh_models_background(config.state_dir.clone());
     let mut app = App::new(config, session);
+    if let Some(message) = first_message {
+        app.start_prompt(message);
+    }
     let mut terminal = ratatui::try_init()?;
     let _guard = TerminalGuard;
     execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
@@ -2336,7 +2359,7 @@ pub fn run(config: Config, session: Option<String>) -> Result<()> {
         .session
         .as_ref()
         .filter(|_| app.running)
-        .map(|id| format!("turn continues in background · praxis resume {id}"));
+        .map(|id| format!("turn continues in background · praxis --session {id}"));
     drop(_guard);
     if let Some(resume) = resume {
         eprintln!("{resume}");
@@ -2479,6 +2502,7 @@ fn run_worker(
 ) -> Result<()> {
     let mut connection = crate::daemon::for_work(&config.state_dir, true)?.unwrap();
     let reverting = prompt == "/revert";
+    let mut control = None;
     let mut request = if reverting {
         json!({
             "op": "undo",
@@ -2486,14 +2510,26 @@ fn run_worker(
             "session_id": session.as_deref().ok_or("/revert requires a session")?,
         })
     } else {
-        json!({
-            "op": "run",
+        let base = json!({
             "workspace": config.workspace.display().to_string(),
             "model": config.model,
             "base_url": config.base_url,
             "session_id": session,
-            "command": crate::Command::parse(&prompt)?,
-        })
+        });
+        let mut request = match commands::parse(&prompt)? {
+            commands::Input::Turn(op) => json!({"op": "turn", "turn": op}),
+            commands::Input::Control(op) => {
+                session.as_deref().ok_or("no active session")?;
+                let request = json!({"op": "control", "control": op});
+                control = Some(op);
+                request
+            }
+            commands::Input::Query => return Err("not a daemon operation".into()),
+        };
+        for (key, value) in base.as_object().into_iter().flatten() {
+            request[key] = value.clone();
+        }
+        request
     };
     if config.config_explicit {
         request["config"] = json!(config.config_path.display().to_string());
@@ -2517,6 +2553,25 @@ fn run_worker(
                     model: frame["model"].as_str().map(str::to_owned),
                     effort: frame["effort"].as_str().map(str::to_owned),
                 });
+            }
+            Some("done") => {
+                let _ = tx.send(WorkerMessage::Result(
+                    frame["report"].as_str().unwrap_or_default().to_owned(),
+                ));
+                let _ = match control {
+                    Some(crate::ControlOp::SetModel(model)) => tx.send(WorkerMessage::Selection {
+                        model: Some(model),
+                        effort: None,
+                    }),
+                    Some(crate::ControlOp::SetEffort(effort)) => {
+                        tx.send(WorkerMessage::Selection {
+                            model: None,
+                            effort: Some(effort),
+                        })
+                    }
+                    _ => Ok(()),
+                };
+                return Ok(());
             }
             // The daemon may go on with a queued or redirected turn.
             Some("idle") => {
@@ -2626,12 +2681,6 @@ fn dispatch_frame(
         Some("result") => {
             let text = frame["text"].as_str().unwrap_or_default().to_owned();
             let _ = tx.send(WorkerMessage::Result(text));
-        }
-        Some("selection") => {
-            let _ = tx.send(WorkerMessage::Selection {
-                model: frame["model"].as_str().map(str::to_owned),
-                effort: frame["effort"].as_str().map(str::to_owned),
-            });
         }
         Some("failed") => {
             let error = frame["message"]

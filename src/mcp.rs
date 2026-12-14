@@ -36,29 +36,40 @@ static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
         .expect("failed to build shared MCP runtime")
 });
 
+/// The configured servers as (name, transport, enabled).
+fn servers(config: &McpConfig) -> impl Iterator<Item = (&String, &'static str, bool)> {
+    config.servers.iter().map(|(name, server)| {
+        let transport = match server.transport {
+            Some(McpTransport::Stdio) => "stdio",
+            Some(McpTransport::StreamableHttp) => "streamable-http",
+            None if server.url.is_some() => "streamable-http",
+            None => "stdio",
+        };
+        (name, transport, server.enabled.unwrap_or(true))
+    })
+}
+
 pub(crate) fn report(config: &McpConfig) -> String {
     if config.servers.is_empty() {
         return "no MCP servers configured".into();
     }
-    config
-        .servers
-        .iter()
-        .map(|(name, server)| {
-            let transport = match server.transport {
-                Some(McpTransport::Stdio) => "stdio",
-                Some(McpTransport::StreamableHttp) => "streamable-http",
-                None if server.url.is_some() => "streamable-http",
-                None => "stdio",
-            };
-            let status = if server.enabled.unwrap_or(true) {
-                "enabled"
-            } else {
-                "disabled"
-            };
+    servers(config)
+        .map(|(name, transport, enabled)| {
+            let status = if enabled { "enabled" } else { "disabled" };
             format!("{name} [{transport}, {status}]")
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+pub(crate) fn report_json(config: &McpConfig) -> Value {
+    serde_json::json!({
+        "servers": servers(config)
+            .map(|(name, transport, enabled)| {
+                serde_json::json!({"name": name, "transport": transport, "enabled": enabled})
+            })
+            .collect::<Vec<_>>(),
+    })
 }
 
 #[derive(Debug)]

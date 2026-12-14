@@ -85,141 +85,140 @@ pub(crate) struct Execute {
     pub operations: Vec<Value>,
 }
 
-pub enum Selection {
-    Model {
-        name: String,
-        spec: Box<crate::config::ModelSpec>,
-    },
-    Effort(&'static str),
+/// An operation that opens a turn. The writer gives it a turn id.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOp {
+    Message(String),
+    Compact {},
+    Refine { global: bool },
+    Distill { goal: String },
 }
 
-/// Input accepted by the run entry point.
-#[derive(serde::Serialize, serde::Deserialize)]
+impl TurnOp {
+    /// Refuse a message that is nothing but whitespace.
+    pub fn check(&self) -> Result<()> {
+        match self {
+            Self::Message(text) if text.trim().is_empty() => Err("empty message".into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// An operation the session writer runs without opening a turn.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Command {
-    Message(String),
-    Models,
-    Model(Option<String>),
-    Effort(Option<String>),
-    Usage,
-    Copy,
-    Fork,
-    Fold(Option<i64>),
+pub enum ControlOp {
+    SetModel(String),
+    SetEffort(String),
+    Fold { through: Option<i64> },
+    Unfold {},
     Pin(i64),
     Unpin(i64),
-    Distill(String),
-    Reload,
-    Context,
-    Compact,
-    Refine { global: bool },
+    Reload {},
 }
 
-impl Command {
-    /// Read one line of input. Only a known command name makes it a command;
-    /// its arguments must be valid. Everything else is a message, kept as typed.
-    pub fn parse(input: &str) -> Result<Self> {
-        let text = input.trim();
-        if text.is_empty() {
-            return Err("empty message".into());
-        }
-        let (name, arg) = text
-            .split_once(char::is_whitespace)
-            .map_or((text, ""), |(name, arg)| (name, arg.trim()));
-        let bare = |command| {
-            if arg.is_empty() {
-                Ok(command)
-            } else {
-                Err(format!("usage: {name}").into())
-            }
-        };
-        let seq = |usage: &str| {
-            arg.parse::<i64>()
-                .ok()
-                .filter(|seq| *seq >= 0)
-                .ok_or_else(|| format!("usage: {usage}"))
-        };
-        let optional = || (!arg.is_empty()).then(|| arg.to_owned());
-        match name {
-            "/models" => bare(Self::Models),
-            "/usage" => bare(Self::Usage),
-            "/reload" => bare(Self::Reload),
-            "/context" => bare(Self::Context),
-            "/compact" => bare(Self::Compact),
-            "/unfold" => bare(Self::Fold(Some(0))),
-            "/model" => Ok(Self::Model(optional())),
-            "/effort" => Ok(Self::Effort(optional())),
-            "/fold" if arg.is_empty() => Ok(Self::Fold(None)),
-            "/fold" => Ok(Self::Fold(Some(seq("/fold [seq]")?))),
-            "/pin" => Ok(Self::Pin(seq("/pin <seq>")?)),
-            "/unpin" => Ok(Self::Unpin(seq("/unpin <seq>")?)),
-            "/distill" => Ok(Self::Distill(optional().ok_or("usage: /distill <goal>")?)),
-            "/refine" => match arg {
-                "" => Ok(Self::Refine { global: false }),
-                "global" => Ok(Self::Refine { global: true }),
-                _ => Err("usage: /refine [global]".into()),
-            },
-            _ => Ok(Self::Message(input.to_owned())),
-        }
-    }
-
-    pub fn reads_session(&self) -> bool {
-        matches!(self, Self::Usage | Self::Context | Self::Copy | Self::Fork)
-    }
-
-    pub fn requires_session(&self) -> bool {
-        matches!(
-            self,
-            Self::Usage
-                | Self::Copy
-                | Self::Fork
-                | Self::Distill(_)
-                | Self::Fold(_)
-                | Self::Pin(_)
-                | Self::Unpin(_)
-                | Self::Reload
-                | Self::Context
-                | Self::Compact
-                | Self::Refine { .. }
-        )
-    }
-
-    pub fn selection(&self, config: &Config) -> Result<Option<Selection>> {
-        match self {
-            Self::Model(Some(name)) => Ok(Some(Selection::Model {
-                name: name.clone(),
-                spec: Box::new(config.model_spec(name)?),
-            })),
-            Self::Effort(Some(effort)) => {
-                let effort = reasoning_effort(effort).ok_or_else(|| {
-                    format!(
-                        "unknown effort {effort:?}; expected one of {}",
-                        REASONING_EFFORTS.join(", ")
-                    )
-                })?;
-                Ok(Some(Selection::Effort(effort)))
-            }
-            _ => Ok(None),
-        }
-    }
+#[derive(serde::Serialize)]
+pub struct RequestUsage {
+    pub turn: String,
+    pub seq: i64,
+    pub purpose: String,
+    pub model: Option<String>,
+    pub input_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    pub cache_creation_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cost_usd: Option<f64>,
+    pub first_token_ms: Option<u64>,
 }
 
-pub fn command_report(
-    command: &Command,
-    config: &Config,
-    session: Option<&Session>,
-) -> Option<String> {
-    let (model, effort) = match session {
-        Some(session) => (
-            session.fixed().model.name.as_deref(),
-            session.fixed().model.effort.as_deref(),
-        ),
-        None => (config.model.as_deref(), config.effort.as_deref()),
-    };
-    match command {
-        Command::Models => Some(config.models_report(model)),
-        Command::Model(None) => Some(format!("model {}", model.unwrap_or("not configured"))),
-        Command::Effort(None) => Some(Config::effort_report(effort)),
-        _ => None,
+#[derive(serde::Serialize)]
+pub struct Usage {
+    pub requests: Vec<RequestUsage>,
+    pub compactions: usize,
+    pub input_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cost_usd: Option<f64>,
+    pub unpriced_requests: usize,
+    /// The mean over the requests that reported it.
+    pub first_token_ms: Option<u64>,
+    pub tool_calls: u64,
+    pub tool_ms: u64,
+    #[serde(serialize_with = "serialize_context")]
+    pub context: ContextStats,
+}
+
+fn serialize_context<S: serde::Serializer>(
+    stats: &ContextStats,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(
+        &json!({
+            "estimated_tokens": stats.estimated_tokens,
+            "input_budget": stats.input_budget,
+            "context_window": stats.context_window,
+            "reserve_output_tokens": stats.reserve_output_tokens,
+            "compacted_through_seq": stats.compacted_through_seq,
+        }),
+        serializer,
+    )
+}
+
+impl Usage {
+    fn report(&self) -> String {
+        let count = |n: Option<u64>| n.map_or_else(|| "unknown".into(), |n| n.to_string());
+        let cache = |input: Option<u64>, cached: Option<u64>| match (input, cached) {
+            (Some(input), Some(cached)) => format!(
+                "cached {cached} ({}) · uncached {}",
+                hit_rate(cached, input),
+                input.saturating_sub(cached)
+            ),
+            _ => "cached unknown · uncached unknown".into(),
+        };
+        let cost = match self.cost_usd {
+            None => "unknown".into(),
+            Some(cost) if self.unpriced_requests == 0 => format_cost(cost),
+            Some(cost) => format!(
+                "{} + {} unpriced",
+                format_cost(cost),
+                self.unpriced_requests
+            ),
+        };
+        let mut report = self.context.report(false);
+        report.push_str(&format!(
+            "\nusage · {} requests · {} compact · input {} · {} · output {} · cost {cost} · first token {} · tools {} calls / {}",
+            self.requests.len(),
+            self.compactions,
+            count(self.input_tokens),
+            cache(self.input_tokens, self.cached_input_tokens),
+            count(self.output_tokens),
+            self.first_token_ms
+                .map_or_else(|| "unknown".into(), format_latency),
+            self.tool_calls,
+            format_latency(self.tool_ms),
+        ));
+        for request in &self.requests {
+            let write = request
+                .cache_creation_tokens
+                .map(|n| format!(" · cache write {n}"))
+                .unwrap_or_default();
+            report.push_str(&format!(
+                "\nrequest {}#{} · purpose {} · model {} · input {} · {}{write} · output {} · cost {} · first token {}",
+                request.turn,
+                request.seq,
+                request.purpose,
+                request.model.as_deref().unwrap_or("unknown"),
+                count(request.input_tokens),
+                cache(request.input_tokens, request.cached_input_tokens),
+                count(request.output_tokens),
+                request.cost_usd.map_or_else(|| "unknown".into(), format_cost),
+                request
+                    .first_token_ms
+                    .map_or_else(|| "unknown".into(), format_latency),
+            ));
+        }
+        report
     }
 }
 
@@ -290,15 +289,10 @@ impl Session {
         Self::open(config, id, true)
     }
 
-    pub fn query(config: &Config, id: &str, command: &Command) -> Result<String> {
-        let view = Self::open(config, id, false)?;
-        match command {
-            Command::Context => view.context_report(),
-            Command::Usage => view.usage_report(),
-            Command::Copy => view.last_reply(),
-            Command::Fork => view.fork(),
-            _ => Err("expected a session query".into()),
-        }
+    /// Open a session for reading only. It takes no write lock, so it works
+    /// while another process runs a turn.
+    pub fn read_only(config: &Config, id: &str) -> Result<Self> {
+        Self::open(config, id, false)
     }
 
     pub fn pending_messages(config: &Config, id: &str) -> Result<Vec<InboxEntry>> {
@@ -360,64 +354,68 @@ impl Session {
         &self.fixed
     }
 
-    pub fn execute(
+    pub fn run_turn_op(
         &mut self,
         config: &Config,
-        command: Command,
-        selection: Option<Selection>,
+        op: TurnOp,
         approver: &mut impl Approver,
         make_model: impl FnOnce(&Session) -> Result<Chat>,
     ) -> Result<String> {
-        if let Some(selection) = selection {
-            return self.select(selection);
-        }
-        if let Some(report) = command_report(&command, config, Some(self)) {
-            return Ok(report);
-        }
-        match command {
-            Command::Usage => self.usage_report(),
-            Command::Copy => self.last_reply(),
-            Command::Fork => self.fork(),
-            Command::Distill(goal) => self.distill(&mut make_model(self)?, &goal, approver),
-            Command::Fold(seq) => self.fold(seq),
-            Command::Pin(seq) => self.pin(seq, true),
-            Command::Unpin(seq) => self.pin(seq, false),
-            Command::Reload => self.reload(config),
-            Command::Context => self.context_report(),
-            Command::Compact => self.compact_report(&mut make_model(self)?),
-            Command::Message(text) => self.turn(&mut make_model(self)?, &text),
-            Command::Refine { global } => {
+        op.check()?;
+        match op {
+            TurnOp::Message(text) => self.turn(&mut make_model(self)?, &text),
+            TurnOp::Compact {} => self.compact_report(&mut make_model(self)?),
+            TurnOp::Refine { global } => {
                 self.refine(config, &mut make_model(self)?, global, approver)
             }
-            Command::Models | Command::Model(_) | Command::Effort(_) => unreachable!(),
+            TurnOp::Distill { goal } => self.distill(&mut make_model(self)?, &goal, approver),
         }
     }
 
-    pub fn select(&mut self, selection: Selection) -> Result<String> {
-        match selection {
-            Selection::Model { name, spec } => {
-                let spec = *spec;
-                self.fixed.model.name = Some(name.clone());
-                self.fixed.model.key = spec.key;
-                self.fixed.model.id = spec.id;
-                self.fixed.model.provider = spec.provider;
-                self.fixed.model.api = spec.api;
-                self.fixed.model.base_url = spec.base_url;
-                self.fixed.model.api_key_env = spec.api_key_env;
-                self.fixed.model.api_key_env_explicit = spec.api_key_env_explicit;
-                self.fixed.model.env_references = spec.env_references;
-                self.fixed.model.context_window = spec.context_window;
-                self.fixed.model.reserve_output_tokens = spec.reserve_output_tokens;
-                self.fixed.model.pricing = spec.pricing;
-                self.history.update_config(&self.fixed)?;
-                Ok(format!("model {name}"))
+    pub fn run_control(&mut self, config: &Config, op: ControlOp) -> Result<String> {
+        match op {
+            ControlOp::SetModel(name) => {
+                let spec = config.model_spec(&name)?;
+                self.select_model(name, spec)
             }
-            Selection::Effort(effort) => {
-                self.fixed.model.effort = Some(effort.to_owned());
-                self.history.update_config(&self.fixed)?;
-                Ok(format!("effort {effort}"))
+            ControlOp::SetEffort(level) => {
+                let effort = reasoning_effort(&level).ok_or_else(|| {
+                    format!(
+                        "unknown effort {level:?}; expected one of {}",
+                        REASONING_EFFORTS.join(", ")
+                    )
+                })?;
+                self.select_effort(effort)
             }
+            ControlOp::Fold { through } => self.fold(through),
+            ControlOp::Unfold {} => self.fold(Some(0)),
+            ControlOp::Pin(seq) => self.pin(seq, true),
+            ControlOp::Unpin(seq) => self.pin(seq, false),
+            ControlOp::Reload {} => self.reload(config),
         }
+    }
+
+    fn select_model(&mut self, name: String, spec: crate::config::ModelSpec) -> Result<String> {
+        self.fixed.model.name = Some(name.clone());
+        self.fixed.model.key = spec.key;
+        self.fixed.model.id = spec.id;
+        self.fixed.model.provider = spec.provider;
+        self.fixed.model.api = spec.api;
+        self.fixed.model.base_url = spec.base_url;
+        self.fixed.model.api_key_env = spec.api_key_env;
+        self.fixed.model.api_key_env_explicit = spec.api_key_env_explicit;
+        self.fixed.model.env_references = spec.env_references;
+        self.fixed.model.context_window = spec.context_window;
+        self.fixed.model.reserve_output_tokens = spec.reserve_output_tokens;
+        self.fixed.model.pricing = spec.pricing;
+        self.history.update_config(&self.fixed)?;
+        Ok(format!("model {name}"))
+    }
+
+    fn select_effort(&mut self, effort: &'static str) -> Result<String> {
+        self.fixed.model.effort = Some(effort.to_owned());
+        self.history.update_config(&self.fixed)?;
+        Ok(format!("effort {effort}"))
     }
 
     pub(crate) fn run_child(&mut self, prompt: &str) -> Result<String> {
@@ -444,99 +442,108 @@ impl Session {
         Chat::new(config, self.fixed.model.effort.clone())
     }
 
-    pub fn usage_report(&self) -> Result<String> {
+    /// Token, cost and latency totals of the session. A figure that some
+    /// request did not report is `None`, never 0.
+    pub fn usage(&self) -> Result<Usage> {
         let events = self.history.usage_events()?;
-        let mut requests = Vec::new();
-        let mut input_tokens = Some(0u64);
-        let mut cached_input_tokens = Some(0u64);
-        let mut output_tokens = Some(0u64);
-        let mut compactions = 0;
-        let mut cost = 0.0;
-        let mut unpriced = 0;
-        let mut first_token_total = 0u64;
-        let mut first_token_count = 0u64;
-        let count = |n: Option<u64>| n.map_or_else(|| "unknown".into(), |n| n.to_string());
-        let cache = |input: Option<u64>, cached: Option<u64>| match (input, cached) {
-            (Some(input), Some(cached)) => format!(
-                "cached {cached} ({}) · uncached {}",
-                hit_rate(cached, input),
-                input.saturating_sub(cached)
-            ),
-            _ => "cached unknown · uncached unknown".into(),
+        let mut usage = Usage {
+            requests: Vec::new(),
+            compactions: 0,
+            input_tokens: Some(0),
+            cached_input_tokens: Some(0),
+            output_tokens: Some(0),
+            cost_usd: None,
+            unpriced_requests: 0,
+            first_token_ms: None,
+            tool_calls: 0,
+            tool_ms: 0,
+            context: self.context_stats()?,
         };
+        let mut cost = 0.0;
+        let mut priced = 0;
+        let (mut first_token_total, mut first_token_count) = (0u64, 0u64);
         for event in events.iter().filter(|event| event.kind == "model_usage") {
-            let add = |total: &mut Option<u64>, key: &str| {
-                let value = event.payload[key].as_u64();
-                *total = total.zip(value).map(|(sum, n)| sum + n);
-                value
+            let payload = &event.payload;
+            let request = RequestUsage {
+                turn: event.turn.clone(),
+                seq: event.seq,
+                purpose: payload["purpose"].as_str().unwrap().to_owned(),
+                model: payload["model"].as_str().map(str::to_owned),
+                input_tokens: payload["input_tokens"].as_u64(),
+                cached_input_tokens: payload["cached_input_tokens"].as_u64(),
+                cache_creation_tokens: payload["cache_creation_tokens"].as_u64(),
+                output_tokens: payload["output_tokens"].as_u64(),
+                cost_usd: payload["cost_usd"].as_f64(),
+                first_token_ms: payload["first_token_ms"].as_u64(),
             };
-            let input = add(&mut input_tokens, "input_tokens");
-            let cached = add(&mut cached_input_tokens, "cached_input_tokens");
-            let output = add(&mut output_tokens, "output_tokens");
-            let purpose = event.payload["purpose"].as_str().unwrap();
-            if purpose == "compact" {
-                compactions += 1;
+            let add = |total: &mut Option<u64>, value: Option<u64>| {
+                *total = total.zip(value).map(|(sum, n)| sum + n);
+            };
+            add(&mut usage.input_tokens, request.input_tokens);
+            add(&mut usage.cached_input_tokens, request.cached_input_tokens);
+            add(&mut usage.output_tokens, request.output_tokens);
+            if request.purpose == "compact" {
+                usage.compactions += 1;
             }
-            let write = event.payload["cache_creation_tokens"]
-                .as_u64()
-                .map(|n| format!(" · cache write {n}"))
-                .unwrap_or_default();
-            let request_cost = event.payload["cost_usd"].as_f64();
-            if let Some(request_cost) = request_cost {
+            if let Some(request_cost) = request.cost_usd {
                 cost += request_cost;
+                priced += 1;
             } else {
-                unpriced += 1;
+                usage.unpriced_requests += 1;
             }
-            let first_token = event.payload["first_token_ms"].as_u64();
-            if let Some(first_token) = first_token {
+            if let Some(first_token) = request.first_token_ms {
                 first_token_total = first_token_total.saturating_add(first_token);
                 first_token_count += 1;
             }
-            requests.push(format!(
-                "request {}#{} · purpose {purpose} · model {} · input {} · {}{write} · output {} · cost {} · first token {}",
-                event.turn,
-                event.seq,
-                event.payload["model"].as_str().unwrap_or("unknown"),
-                count(input),cache(input,cached),count(output),
-                request_cost.map_or_else(|| "unknown".into(), format_cost),
-                first_token.map_or_else(|| "unknown".into(), format_latency),
-            ));
+            usage.requests.push(request);
         }
-
-        let mut tool_total = 0u64;
-        let mut tool_count = 0u64;
+        usage.cost_usd = (priced > 0).then_some(cost);
+        usage.first_token_ms = first_token_total.checked_div(first_token_count);
         for event in events
             .iter()
             .filter(|event| event.kind == "execution_finished")
         {
             if let Some(duration) = event.payload["duration_ms"].as_u64() {
-                tool_total = tool_total.saturating_add(duration);
-                tool_count += 1;
+                usage.tool_ms = usage.tool_ms.saturating_add(duration);
+                usage.tool_calls += 1;
             }
         }
+        Ok(usage)
+    }
 
-        let cost = if requests.is_empty() || (cost == 0.0 && unpriced == requests.len()) {
-            "unknown".into()
-        } else if unpriced == 0 {
-            format_cost(cost)
-        } else {
-            format!("{} + {unpriced} unpriced", format_cost(cost))
+    pub fn usage_report(&self) -> Result<String> {
+        Ok(self.usage()?.report())
+    }
+
+    pub fn usage_json(&self) -> Result<Value> {
+        Ok(serde_json::to_value(self.usage()?)?)
+    }
+
+    /// The session as `praxis session <ID> show` reports it.
+    pub fn show_json(&self) -> Result<Value> {
+        let last_turn = self.history.db.query_row(
+            "SELECT turn_id, kind FROM events WHERE session_id=?1
+             AND kind IN ('turn_finished','turn_cancelled','turn_failed') ORDER BY seq DESC LIMIT 1",
+            [self.id()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        );
+        let last_turn = match last_turn {
+            Ok((turn_id, kind)) => Some(json!({
+                "turn_id": turn_id,
+                "state": kind.trim_start_matches("turn_"),
+            })),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(error) => return Err(error.into()),
         };
-        let first_token = first_token_total
-            .checked_div(first_token_count)
-            .map_or_else(|| "unknown".into(), format_latency);
-        let request_count = requests.len();
-        let mut report = self.context_stats()?.report(false);
-        report.push_str(&format!(
-            "\nusage · {request_count} requests · {compactions} compact · input {} · {} · output {} · cost {cost} · first token {first_token} · tools {tool_count} calls / {}",
-            count(input_tokens),cache(input_tokens,cached_input_tokens),count(output_tokens),
-            format_latency(tool_total),
-        ));
-        for request in requests {
-            report.push('\n');
-            report.push_str(&request);
-        }
-        Ok(report)
+        Ok(json!({
+            "session_id": self.id(),
+            "workspace": self.history.workspace,
+            "model": self.fixed.model.name,
+            "effort": self.fixed.model.effort,
+            "last_seq": self.history.last_seq(),
+            "last_turn": last_turn,
+            "pending": crate::history::pending_inbox(&self.history.state, self.id())?.len(),
+        }))
     }
 
     pub(crate) fn cancellation(&self) -> &Cancellation {
@@ -685,6 +692,25 @@ impl Session {
             self.kernels.lock().unwrap().active()
         ));
         Ok(line)
+    }
+
+    pub fn context_json(&self) -> Result<Value> {
+        let stats = self.context_stats()?;
+        let pinned: Vec<Value> = self
+            .pinned()?
+            .into_iter()
+            .map(|(seq, text)| json!({"seq": seq, "text": text}))
+            .collect();
+        Ok(json!({
+            "session_id": self.id(),
+            "estimated_tokens": stats.estimated_tokens,
+            "input_budget": stats.input_budget,
+            "context_window": stats.context_window,
+            "reserve_output_tokens": stats.reserve_output_tokens,
+            "compacted_through_seq": stats.compacted_through_seq,
+            "folded_through_seq": self.folded_through()?,
+            "pinned": pinned,
+        }))
     }
 
     pub fn context_report(&self) -> Result<String> {
@@ -1454,15 +1480,10 @@ impl Delegation {
         session.set_cancellation(cancellation.clone());
         if let Some(name) = model {
             let (_, spec) = self.catalog.resolve(&name)?;
-            session.select(Selection::Model {
-                name,
-                spec: Box::new(spec),
-            })?;
+            session.select_model(name, spec)?;
         }
         if let Some(level) = effort {
-            session.select(Selection::Effort(
-                reasoning_effort(&level).ok_or("unknown reasoning effort")?,
-            ))?;
+            session.select_effort(reasoning_effort(&level).ok_or("unknown reasoning effort")?)?;
         }
         Ok(session)
     }
@@ -1667,55 +1688,5 @@ mod tests {
             )
             .unwrap();
         assert_eq!(started, 1);
-    }
-
-    #[test]
-    fn context_commands_parse_as_documented() {
-        use Command::*;
-        let parse = |input| Command::parse(input).unwrap();
-        assert!(matches!(parse("/fold"), Fold(None)));
-        assert!(matches!(parse("/fold 20"), Fold(Some(20))));
-        assert!(matches!(parse("/unfold"), Fold(Some(0))));
-        assert!(matches!(parse("/pin 12"), Pin(12)));
-        assert!(matches!(parse("/unpin 12"), Unpin(12)));
-        assert!(matches!(parse("/compact"), Compact));
-        assert!(matches!(parse("/reload"), Reload));
-        assert!(matches!(parse("/refine"), Refine { global: false }));
-        assert!(matches!(parse("/refine global"), Refine { global: true }));
-        assert!(matches!(parse("/model"), Model(None)));
-        assert!(matches!(parse("/model fast"), Model(Some(name)) if name == "fast"));
-        assert!(matches!(parse("/effort high"), Effort(Some(level)) if level == "high"));
-        assert!(matches!(parse(" /distill speed up \n"), Distill(goal) if goal == "speed up"));
-    }
-
-    #[test]
-    fn messages_keep_their_text_and_bad_arguments_are_usage_errors() {
-        use Command::*;
-        for text in [
-            "  indented\nsecond line\n",
-            "/unknown word",
-            "fold the laundry ",
-        ] {
-            assert!(matches!(Command::parse(text).unwrap(), Message(sent) if sent == text));
-        }
-        for text in ["", " \n\t"] {
-            assert!(Command::parse(text).is_err(), "{text:?}");
-        }
-        for text in [
-            "/fold abc",
-            "/fold -1",
-            "/distill",
-            "/distill  ",
-            "/pin x",
-            "/pin",
-            "/unpin 1 2",
-            "/models now",
-            "/refine local",
-        ] {
-            let error = Command::parse(text)
-                .err()
-                .unwrap_or_else(|| panic!("{text}"));
-            assert!(error.to_string().starts_with("usage: /"), "{text}: {error}");
-        }
     }
 }

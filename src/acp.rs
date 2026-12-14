@@ -3,7 +3,7 @@
 //! session, so the work goes on after the editor closes.
 
 use crate::{
-    Command, Result, Session,
+    Result, Session, TurnOp,
     client::Connection,
     config::{Config, Options},
     daemon,
@@ -242,12 +242,12 @@ fn prompt_turn(
         .map_err(internal)?
         .ok_or_else(|| internal("no daemon"))?;
     let mut run = json!({
-        "op": "run",
+        "op": "turn",
         "workspace": config.workspace.display().to_string(),
         "model": config.model_explicit.then_some(config.model.clone()).flatten(),
         "base_url": config.base_url_override,
         "session_id": &*id.0,
-        "command": Command::Message(text),
+        "turn": TurnOp::Message(text),
     });
     if config.config_explicit {
         run["config"] = json!(config.config_path.display().to_string());
@@ -391,7 +391,7 @@ fn cancel_in_background(live: &Live, id: &SessionId, turn: Option<String>) {
     let Some(turn) = turn else { return };
     let (state_dir, session) = (live.config.state_dir.clone(), (*id.0).to_owned());
     thread::spawn(move || {
-        if let Err(error) = crate::client::cancel_turn(&state_dir, &session, &turn) {
+        if let Err(error) = crate::client::cancel_turn(&state_dir, &session, Some(&turn)) {
             eprintln!("praxis acp: cancel {session}/{turn}: {error}");
         }
     });

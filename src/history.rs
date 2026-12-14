@@ -248,6 +248,63 @@ pub fn stored_config(state: &Path, session: &str) -> Result<SessionConfig> {
     Ok(serde_json::from_str(&config)?)
 }
 
+/// A session as the session list shows it.
+pub struct Summary {
+    pub id: String,
+    pub workspace: String,
+    pub last_seq: i64,
+    pub pending: usize,
+}
+
+/// The top-level sessions of one workspace, or of all of them, least
+/// recently active first. Reads through a connection of its own.
+pub fn summaries(workspace: Option<&Path>, state: &Path) -> Result<Vec<Summary>> {
+    if !state.join("history.db").exists() {
+        return Ok(Vec::new());
+    }
+    let state = state.canonicalize()?;
+    let workspace = match workspace {
+        Some(path) => Some(
+            path.canonicalize()?
+                .to_str()
+                .ok_or("non UTF-8 workspace")?
+                .to_owned(),
+        ),
+        None => None,
+    };
+    let db = connect(&state)?;
+    let mut stmt = db.prepare(
+        "SELECT id, workspace, COALESCE((SELECT MAX(seq) FROM events WHERE session_id=sessions.id),0)
+         FROM sessions WHERE parent_session IS NULL AND (?1 IS NULL OR workspace=?1)
+         ORDER BY COALESCE((SELECT MAX(rowid) FROM events WHERE session_id=sessions.id),0), rowid",
+    )?;
+    let rows = stmt
+        .query_map([workspace], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(|(id, workspace, last_seq)| {
+            let pending = pending_inbox(&state, &id)?.len();
+            Ok(Summary {
+                id,
+                workspace,
+                last_seq,
+                pending,
+            })
+        })
+        .collect()
+}
+
+/// Whether another process holds the write lock of this session.
+pub fn held(state: &Path, session: &str) -> Result<bool> {
+    Ok(try_lock(state, session)?.is_none())
+}
+
 /// Close the records of executions that started and never finished, in every
 /// session that no other writer holds. Returns the sessions that were marked.
 /// Such an execution is never run again.
@@ -373,22 +430,12 @@ impl History {
         })
     }
 
+    /// The top-level sessions of one workspace, least recently active first.
     pub fn list(workspace: &Path, state: &Path) -> Result<Vec<String>> {
-        if !state.join("history.db").exists() {
-            return Ok(Vec::new());
-        }
-        let state = state.canonicalize()?;
-        let workspace = workspace.canonicalize()?;
-        let db = connect(&state)?;
-        let mut stmt = db.prepare(
-            "SELECT id FROM sessions WHERE workspace=?1 AND parent_session IS NULL ORDER BY rowid",
-        )?;
-        let ids = stmt
-            .query_map([workspace.to_str().ok_or("non UTF-8 workspace")?], |r| {
-                r.get::<_, String>(0)
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(ids)
+        Ok(summaries(Some(workspace), state)?
+            .into_iter()
+            .map(|summary| summary.id)
+            .collect())
     }
 
     pub(crate) fn fork(&self) -> Result<String> {
