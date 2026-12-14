@@ -693,6 +693,7 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let conn_id = ConnectionId(NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed));
+    let svc_stop = ctx.svc.clone();
     let methods: Methods = build_module(ctx).into();
     let conn_state = Arc::new(ConnectionState::default());
     let mut ext = Extensions::new();
@@ -714,6 +715,9 @@ where
             }
             if writer.flush().await.is_err() {
                 break;
+            }
+            if svc_stop.stopping.load(Ordering::Acquire) {
+                daemon::wake_accept(&svc_stop);
             }
         }
     });

@@ -170,7 +170,7 @@ fn build_options(
 pub(super) fn daemon_stop(
     svc: &Service,
 ) -> std::result::Result<DaemonStopResult, ErrorObjectOwned> {
-    daemon::stop_service(svc).map_err(map_op_err)?;
+    daemon::begin_stop(svc).map_err(map_op_err)?;
     Ok(DaemonStopResult {})
 }
 

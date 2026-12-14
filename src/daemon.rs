@@ -603,6 +603,10 @@ fn listen(
 /// End the service: the connection that wakes the accept loop is dropped there.
 fn halt(svc: &Service) {
     svc.stopping.store(true, Ordering::Release);
+    wake_accept(svc);
+}
+
+pub(crate) fn wake_accept(svc: &Service) {
     let _ = UnixStream::connect(socket_path(&svc.state));
 }
 
@@ -933,9 +937,9 @@ pub(crate) struct StartedTurnInfo {
     pub(crate) created: bool,
 }
 
-pub(crate) fn stop_service(svc: &Service) -> std::result::Result<(), OpError> {
+pub(crate) fn begin_stop(svc: &Service) -> std::result::Result<(), OpError> {
     let lifecycle = svc.lifecycle.lock().unwrap();
-    let busy: Vec<_> = active_sessions(&svc)
+    let busy: Vec<_> = active_sessions(svc)
         .into_iter()
         .filter(|session| session["busy"] == true)
         .map(|session| {
@@ -952,17 +956,19 @@ pub(crate) fn stop_service(svc: &Service) -> std::result::Result<(), OpError> {
             format!("active work: {}", busy.join(", ")),
         ));
     }
-    // Wake the blocking accept without polling while the daemon is idle.
-    halt(svc);
+    svc.stopping.store(true, Ordering::Release);
     drop(lifecycle);
     Ok(())
 }
 
 fn stop(mut link: Link, svc: Service) -> Result<()> {
-    if let Err(err) = stop_service(&svc) {
+    if let Err(err) = begin_stop(&svc) {
         return link.error(&err.message);
     }
-    link.send(&json!({"type": "stopped"}))
+    link.send(&json!({"type": "stopped"}))?;
+    // Wake the blocking accept without polling while the daemon is idle.
+    halt(&svc);
+    Ok(())
 }
 
 /// The sessions that have work or a subscriber right now.
