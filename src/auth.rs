@@ -678,6 +678,43 @@ mod tests {
     }
 
     #[test]
+    fn logout_removes_only_the_named_credential_and_keeps_the_file_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let store = AuthStore::new(root.path().join("config.toml"));
+        fs::write(
+            &store.path,
+            r#"{"openai":{"type":"api_key","key":"sk-a"},"anthropic":{"type":"api_key","key":"sk-b"}}"#,
+        )
+        .unwrap();
+        store.logout("openai").unwrap();
+        assert_eq!(store.status("openai").unwrap(), Status::LoggedOut);
+        assert_eq!(store.api_key("anthropic").unwrap().as_deref(), Some("sk-b"));
+        assert_eq!(
+            fs::metadata(&store.path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        store.logout("openai").unwrap();
+        store.logout("anthropic").unwrap();
+        assert!(!store.path.exists());
+    }
+
+    #[test]
+    fn a_broken_credential_is_reported_instead_of_treated_as_logged_out() {
+        let root = tempfile::tempdir().unwrap();
+        let store = AuthStore::new(root.path().join("config.toml"));
+        fs::write(
+            &store.path,
+            r#"{"openai":{"type":"api_key","key":""},"openai-codex":{"type":"oauth","access":"a","refresh":"r","expires":1}}"#,
+        )
+        .unwrap();
+        assert!(store.status("openai").is_err());
+        assert!(store.api_key("openai").is_err());
+        assert!(store.status("openai-codex").is_err());
+        assert!(store.api_key("openai-codex").is_err());
+    }
+
+    #[test]
     fn oauth_flows_use_the_device_grant_and_provider_token_shapes() {
         let server = MockServer::start();
         let device = server.mock(|when, then| {

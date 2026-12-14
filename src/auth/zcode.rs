@@ -321,3 +321,65 @@ fn business_code_value(value: &Value) -> Option<i64> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn envelope<T: DeserializeOwned>(status: u16, value: Value) -> Result<T> {
+        decode_envelope((StatusCode::from_u16(status).unwrap(), value), "test")
+    }
+
+    #[test]
+    fn envelope_accepts_success_codes_and_reports_failures_without_the_body() {
+        let ok: BusinessToken =
+            envelope(200, json!({"code": "200", "data": {"accessToken": "t"}})).unwrap();
+        assert_eq!(ok.access_token, "t");
+        let ok: BusinessToken = envelope(200, json!({"data": {"access_token": "t"}})).unwrap();
+        assert_eq!(ok.access_token, "t");
+        let error = envelope::<BusinessToken>(
+            200,
+            json!({"code": 1001, "data": {"accessToken": "SECRET"}}),
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            error.contains("code 1001") && !error.contains("SECRET"),
+            "{error}"
+        );
+        assert!(envelope::<BusinessToken>(500, json!({"data": {"accessToken": "t"}})).is_err());
+        assert!(
+            envelope::<BusinessToken>(200, json!({"success": false, "data": {"accessToken": "t"}}))
+                .is_err()
+        );
+        assert!(envelope::<BusinessToken>(200, json!({"code": 0})).is_err());
+    }
+
+    #[test]
+    fn default_project_prefers_the_default_names_then_the_first_entry() {
+        let customer: CustomerInfo = serde_json::from_value(json!({"organizations": [
+            {"organizationId": "o1", "projects": [{"projectId": "p1"}]},
+            {"organizationId": "o2", "organizationName": "默认机构", "projects": [
+                {"projectId": "p2"}, {"projectId": "p3", "projectName": "默认项目"}]}
+        ]}))
+        .unwrap();
+        let (organization, project) = default_project(&customer).unwrap();
+        assert_eq!(
+            (
+                organization.organization_id.as_str(),
+                project.project_id.as_str()
+            ),
+            ("o2", "p3")
+        );
+        let customer: CustomerInfo = serde_json::from_value(json!({"organizations": [
+            {"organizationId": "o1", "projects": [{"projectId": "p1"}, {"projectId": "p2"}]}
+        ]}))
+        .unwrap();
+        assert_eq!(default_project(&customer).unwrap().1.project_id, "p1");
+        let empty: CustomerInfo =
+            serde_json::from_value(json!({"organizations": [{"organizationId": "o1"}]})).unwrap();
+        assert!(default_project(&empty).is_err());
+    }
+}
