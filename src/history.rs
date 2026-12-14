@@ -77,7 +77,7 @@ pub(crate) struct History {
     event_lock: Option<Arc<Mutex<()>>>,
     cancellation: Cancellation,
     processes: ProcessRegistry,
-    _lock: Option<File>,
+    _lock: Option<SessionLock>,
 }
 
 fn connect(state: &Path) -> Result<Connection> {
@@ -96,18 +96,30 @@ fn connect(state: &Path) -> Result<Connection> {
 
 /// One writer per session: the lock file stays open for the lifetime of the
 /// handle, so a second process fails instead of interleaving events.
-fn try_lock(state: &Path, session: &str) -> Result<Option<File>> {
+fn try_lock(state: &Path, session: &str) -> Result<Option<SessionLock>> {
     let dir = state.join("locks");
     fs::create_dir_all(&dir)?;
     let file = File::create(dir.join(format!("{session}.lock")))?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(SessionLock(file))),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
     }
 }
 
-fn lock(state: &Path, session: &str) -> Result<File> {
+/// The write lock of a session. It is released before the descriptor closes:
+/// a child this process forks gets a copy of the descriptor and keeps it until
+/// it execs, so a lock released only by closing would go on refusing the
+/// session after its writer is gone.
+pub(crate) struct SessionLock(File);
+
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock(state: &Path, session: &str) -> Result<SessionLock> {
     try_lock(state, session)?
         .ok_or_else(|| format!("session {session} is already open in another process").into())
 }
