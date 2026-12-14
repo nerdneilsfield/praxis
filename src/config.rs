@@ -278,8 +278,6 @@ pub enum McpTransport {
     Stdio,
     #[serde(rename = "streamable-http", alias = "http")]
     StreamableHttp,
-    #[serde(rename = "sse")]
-    Sse,
 }
 
 #[derive(Default, Deserialize)]
@@ -1212,8 +1210,24 @@ fn builtin_catalog() -> &'static ModelCatalog {
     &BUILTIN_CATALOG
 }
 
+/// Provider ids in the order `builtin-models.json` lists them. The catalog
+/// keeps them sorted by id, but the default model follows the file order.
+fn builtin_provider_order() -> Vec<String> {
+    #[derive(Deserialize)]
+    struct File {
+        providers: indexmap::IndexMap<String, serde::de::IgnoredAny>,
+    }
+    serde_json::from_str::<File>(BUILTIN_MODELS)
+        .expect("builtin-models.json was validated when the catalog loaded")
+        .providers
+        .into_keys()
+        .collect()
+}
+
 pub(crate) fn builtin_auth_providers() -> Vec<AuthProvider> {
-    builtin_catalog()
+    let order = builtin_provider_order();
+    let rank = |id: &str| order.iter().position(|ordered| ordered == id);
+    let mut providers = builtin_catalog()
         .providers
         .iter()
         .map(|(id, provider)| AuthProvider {
@@ -1223,7 +1237,9 @@ pub(crate) fn builtin_auth_providers() -> Vec<AuthProvider> {
             default_model: provider.default_model.clone(),
             base_url: provider.base_url.clone(),
         })
-        .collect()
+        .collect::<Vec<_>>();
+    providers.sort_by_key(|provider| rank(&provider.id).unwrap_or(usize::MAX));
+    providers
 }
 
 pub(crate) fn resolve_config_value(value: &str) -> Result<String> {
@@ -1902,6 +1918,27 @@ mod tests {
         .unwrap();
         assert_eq!(direct.model_provider, None);
         assert_eq!(direct.api, ModelApi::OpenaiResponses);
+    }
+
+    #[test]
+    fn default_model_follows_builtin_order_not_alphabetical_order() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("auth.json"),
+            r#"{"anthropic":{"type":"api_key","key":"sk-test"},
+                "openai-codex":{"type":"oauth","access":"a","refresh":"r","expires":1,"accountId":"acct"}}"#,
+        )
+        .unwrap();
+        let path = config(root.path());
+        fs::write(&path, "").unwrap();
+        let selected = Config::load(Options {
+            workspace: Some(root.path().to_path_buf()),
+            config: Some(path),
+            state_dir: Some(root.path().join("state")),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(selected.model_key, "openai-codex/gpt-6.2-sol");
     }
 
     #[test]
