@@ -16,7 +16,7 @@ praxis session usage "$id"
 praxis resume "$id"
 ```
 
-这里的两条消息属于先后两个回合。若第一条仍在运行，用户可以先通过 `session attach` 查看进度。向正在执行的回合补充要求是另一项操作，见下文的演进方向。
+这里的两条消息属于先后两个回合。若第一条仍在运行，用户可以先通过 `session attach` 查看进度。向正在执行的回合补充要求是另一项操作，见命令表中的“在运行中交付消息”。
 
 ### 原文与控制操作
 
@@ -32,7 +32,8 @@ clap 的命令声明提供用法和参数。顶层帮助展示可做的事，下
 | 查找与跟随 | `session list`、`session attach <ID> [--after N]`、`session cancel <ID> <TURN>` |
 | 使用已有成果 | `session fork <ID>`、`session copy <ID>`、`session revert <ID>` |
 | 查看请求成本 | `session context <ID>`、`session usage <ID>` |
-| 调整后续输入 | `session fold <ID> [THROUGH]`、`session unfold <ID>`、`session compact <ID>`、`session reload <ID>`、`session refine <ID> [--global]` |
+| 在运行中交付消息 | `session queue <ID> [TEXT] [--drop SEQ]`（不带 TEXT 时列出待交付消息）、`session steer <ID> <TEXT> [--turn TURN]`、`session redirect <ID> <TEXT> [--turn TURN]` |
+| 调整后续输入 | `session fold <ID> [THROUGH]`、`session unfold <ID>`、`session compact <ID>`、`session reload <ID>`、`session refine <ID> [--global]`、`session distill <ID> <GOAL>` |
 | 选择模型 | `models [--refresh]`、`model [NAME]`、`effort [LEVEL]` |
 | 管理授权 | `login <PROVIDER>`、`logout <PROVIDER>`、`auth status` |
 | 查看环境 | `config show [--sources]`、`skills`、`mcp list`、`diff` |
@@ -56,17 +57,13 @@ clap 的命令声明提供用法和参数。顶层帮助展示可做的事，下
 
 **让另一个终端能接手。** 跨工作区状态按[需要人关注的程度](tui.md#人在别处时)排列，给出继续工作的命令。查看进度和已有结果可以与当前写入并行。
 
-**任务进行中的输入。** 以下命令为规划接口，语义见 [Core](core.md) 和 [Daemon](daemon.md)。
+**固定原话。** 以下命令为规划接口，语义见 [Core](core.md) 和 [Daemon](daemon.md)。
 
 | 操作 | 目标命令 |
 | --- | --- |
-| 下一回合开始新任务 | `session queue <ID> <TEXT>` |
-| 向当前回合补充原话 | `session steer <ID> <TEXT>` |
-| 中断当前工作并直接改向 | `session redirect <ID> <TEXT>` |
 | 固定或解除一条原话 | `session pin <ID> <SEQ>`、`session unpin <ID> <SEQ>` |
-| 提炼脚本或 Skill | `session distill <ID> <GOAL>` |
 
-steer 和 redirect 在受理时绑定当时的活动回合。提交者收到消息序号和目标回合，随后通过 attach 查看交付结果。
+提交 queue、steer 或 redirect 后会收到消息序号，steer 和 redirect 还会收到目标回合，随后通过 attach 查看交付结果。可用 `--turn` 指定 steer 和 redirect 的目标回合，与活动回合不一致时拒绝。省略时绑定受理时的活动回合。
 
 **脚本调用宿主。** 目标接口由当前宿主连接提供会话编号。模型脚本用 `praxis session fold --through 20`，外部终端用 `praxis session fold <ID> --through 20`。位置参数始终指会话，折叠位置由命名选项表达。当前版本的写法仍见上表。
 

@@ -62,7 +62,7 @@ M21 已具备单一 execute、输出引用、会话快照、压缩、按需读�
 
 **源码对照**　[terminal-notifications](https://github.com/MiniMax-AI/minimax-code/blob/787f87af8420e55fb7f3c51e254db696e6eb3ab2/packages/tui/src/tui/platform/terminal-notifications.ts) 使用焦点和事件标识去重。Praxis 在状态查询和当前终端内先实现这组语义。
 
-## M25 · P1 · 给执行中的工作补充约束
+## M25 · queue、steer、redirect 已实现，pin、unpin 未实现 · P1 · 给执行中的工作补充约束
 
 **使用场景**　构建运行期间，用户补充“保持 ABI 兼容”。构建继续，模型在下一次决策前看到原话。
 

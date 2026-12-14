@@ -20,6 +20,12 @@ print(build.returncode, len(crates))
 
 用户追问哪些依赖与网络有关。下一次调用直接执行 `print(sorted(c for c in crates if "http" in c))`。原始输出仍在 `build.stdout` 里，进入对话的只有两次打印的结果。
 
+### 用户输入如何解析
+
+只有去掉首尾空白后以 `/` 开头、且第一个词是已知命令名的输入才是斜杠命令。其余输入都是消息，原样交给模型，首行缩进和末尾换行都保留。全是空白的消息被拒绝。
+
+已知命令名后的参数不合法时，返回用法错误，不发给模型。例如 `/fold abc`、`/distill`（没有目标）、`/pin x`。未知的 `/word` 仍然是普通消息。`praxis run <PROMPT>` 不解析斜杠命令，`praxis run '/models'` 把这七个字符作为消息交给模型。
+
 ### 四种不同的结束方式
 
 | 发生了什么 | 哪一部分停止 | 接下来能做什么 |
@@ -30,6 +36,8 @@ print(build.returncode, len(crates))
 | 终端断开 | 这个客户端的订阅 | Daemon 继续托管工作，其他终端按会话序号接入 |
 
 模型可用 `timeout_ms` 选择本次等待时间。用户设置了 `execution.timeout_ms` 时，两者取较短者。两者都省略时，Praxis 不设置执行期限。单独启动的 `process.start` 进程属于回合，可以跨多次调用读取，回合结束时回收。
+
+模型因输出上限停止时，本次响应中的调用一个也不执行，包括已经完整的调用。已有文本照常记录和显示，回合以 `turn_failed` 结束，`reason` 为 `output_limit`。三种协议的触发条件不同：Anthropic 是 `stop_reason=max_tokens`，Chat Completions 是 `finish_reason=length`，Responses 是 `incomplete` 且原因为 `max_output_tokens`。纯文本回答被截断时同样如此，不记为 `turn_finished`。被截断的调用不进入后续上下文。
 
 取消或失败后，已完成的操作及结果进入后续上下文。缺少结果的调用记为中断或未知。服务进程本身退出时，磁盘可能已经改变，内存中的撤销基线也可能丢失。恢复依据已提交事件，不自动重跑命令。
 
@@ -54,7 +62,7 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 
 命令可以自行读写工作区。只有 Praxis 持有的会话状态、长期运行的进程、外部连接和模型调用需要回到 Rust。把下面的能力做成同一个 `praxis` 可执行文件的子命令。脚本从标准输入接收数据，用标准输出串联下一步。
 
-| 目标接口 | 返回什么 | 谁持有状态 |
+| 接口 | 返回什么 | 谁持有状态 |
 | --- | --- | --- |
 | `praxis output lines <outputId> [--offset N] [--contains TEXT] [--limit N]` | 匹配行、下一字节位置、是否读到当前末尾 | 产物存储 |
 | `praxis history read --after N` | 带 seq 的事件和结果引用 | 会话历史 |
@@ -65,7 +73,11 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 
 已经存在的 CLI 命令与宿主能力共用实现，具体可用命令见 [CLI](cli.md)。模型启动的程序继承会话和回合的引用。外部终端显式指定会话。
 
-**调用回到当前宿主。** 例如 shell 执行 `praxis delegate`，子命令向父回合的本地连接发送请求。宿主在等待程序返回期间继续接收调用。若子命令再次打开父会话写锁，它就会与等待它退出的父进程互相阻塞。直接运行和 Daemon 托管都使用同一套 Rust 处理函数及现有本地通信协议。直接运行由本次进程提供连接，退出后释放。两种模式下都由宿主在独立进程组启动后台任务，发起命令退出后任务仍由回合持有。具体归属见 [Daemon](daemon.md)。读取已提交事件可以直接走 SQLite WAL。
+`output lines` 遇到日志末尾没有换行的一段时，若写入方仍在写，这一段不返回，`nextOffset` 停在它之前，`eof` 表示读到当前末尾。写入方结束后，这一段作为最后一行返回。本次执行的日志在执行返回前算在写，`process start` 的日志在其首进程退出前算在写，其余产物均已写完。
+
+宿主回连按连接独立处理。一个已连接但尚未发完请求的连接，不阻塞其他连接、取消和期限检查。客户端关闭写端表示请求发完。
+
+**调用回到当前宿主。** 例如 shell 执行 `praxis delegate`，子命令向父回合的本地连接发送请求。宿主在等待程序返回期间继续接收调用。若子命令再次打开父会话写锁，它就会与等待它退出的父进程互相阻塞。回连与 Daemon 的 `daemon.sock` 是两套协议。每次 Bash 或 Python 执行，宿主在 `/tmp/prx-*` 下新建一个 Unix socket，并通过环境变量 `PRAXIS_HOST` 和 `PRAXIS_CALL_TOKEN` 把地址和本次调用的凭据交给解释器。请求是一行 JSON 二元组 `[token, Request]`，`Request` 与 `praxis` 子命令对应。响应是一行 `{"result": ...}` 或 `{"error": "..."}`，凭据不符时宿主直接关闭连接。直接运行和 Daemon 托管使用同一套处理函数，连接在本次执行结束后释放。两种模式下都由宿主在独立进程组启动后台任务，发起命令退出后任务仍由回合持有。具体归属见 [Daemon](daemon.md)。读取已提交事件可以直接走 SQLite WAL。
 
 ### 并发与结果归属
 
@@ -106,13 +118,15 @@ Core 通过会话收件箱读取补充消息。工具调用和结果全部配对
 
 **长期知识**由用户控制。新会话固定当时的指令和记忆。重新连接沿用原快照，重新加载才采纳磁盘变化。整理记忆时，模型提出差异，用户选择是否应用。整理不修改行为规范。
 
-### 演进 · 折叠、压缩与用户原话
+### 当前 · 折叠、压缩与用户原话
 
 折叠替换工作视图中的工具输出。第一次替换的位置也可能成为下一次前缀缓存失效的位置。`session context` 分开列出稳定前缀、对话和工具输出占用，并列出占用较大的结果及 seq。用户与模型都可以据此选择折叠范围。用量来自正常请求，折叠本身没有模型调用。
 
 显式压缩使用当时可见的工作视图。交接摘要保留已折叠部分的来源范围。新检查点生效后，最近保留的完整回合按原文恢复，之前的折叠位置随旧窗口结束。例：折叠到 20，压缩覆盖 1–10，保留 11–20。新视图中 1–10 由摘要表示，11–20 恢复原始结果。后续展开只作用于新窗口，早期原文仍可按 seq 查询。
 
-用户可以对消息执行 `pin` 和 `unpin`。事件引用原消息的 seq。有效原话已经出现在保留区时只展示一次。当来源落到摘要覆盖区时，在摘要旁保留原文和出处。解除固定只改变后续工作视图。模型无需从聊天中猜出哪些话构成永久规则。
+用户用 `/pin <seq>` 固定一条自己的消息，用 `/unpin <seq>` 解除。`seq` 必须是本会话某条 `user_message` 的序号，否则报错。两个命令不开回合，不调用模型，各写一条会话级事件，事件引用原消息的 `source_seq`。工作视图按这些事件的先后得出当前固定的集合。
+
+固定的原话还在保留区时只展示一次，位置不变。来源落到压缩摘要覆盖的范围时，在摘要之后补一条用户消息，带出处 seq 和原文。解除固定只改变之后的工作视图，已发出的请求和原始历史不变。`session context` 的报告逐条列出当前固定的消息及 seq。模型无需从聊天中猜出哪些话构成永久规则。
 
 ### 演进 · 从完成一次到重复使用
 
@@ -124,9 +138,36 @@ Responses、Chat Completions 和 Anthropic Messages 共用会话语义。适配�
 
 模型与 MCP 目录采用 Pi 风格 JSON，其他配置使用 TOML。凭据单独存储或由环境提供。生效的模型选择随会话保存。更新供应商目录和更新运行时是两件独立的事。
 
-每个完成的模型响应记录用途、输入、输出、缓存读写、首字延迟和估算费用。总输入包含缓存读取。未命中量等于总输入减读取量，其中缓存写入按供应商价格单独计算。缺失的统计保留为未知。压缩前后的账单都要看，历史变短与实际费用降低可能发生在不同时间。
+每个完成的模型响应记录用途、输入、输出、缓存读写、首字延迟和估算费用。总输入包含缓存读取。未命中量等于总输入减读取量，其中缓存写入按供应商价格单独计算。供应商明确报告为 0 的统计记为 0，没有报告的统计保留为未知。压缩前后的账单都要看，历史变短与实际费用降低可能发生在不同时间。
 
 ## 交付给其他模块的事实
+
+### 会话事件种类
+
+事件写入会话历史，`kind` 区分种类。`inbox_queued`、`inbox_dismissed`、会话级折叠和固定不属于任何回合，`turn_id` 取固定值 `inbox`、`context-fold` 或 `context-pin`。下表只列关键的 payload 字段。
+
+| kind | 含义 | payload |
+| --- | --- | --- |
+| `user_message` | 用户消息进入模型输入 | `role`、`content`。来自 queue 或 steer 的消息带 `source_seq` |
+| `model_output` | 模型一次响应的输出项 | 输出项数组 |
+| `model_usage` | 一次模型请求的用量 | `purpose`、`input_tokens`、`cached_input_tokens`、`cache_creation_tokens`、`output_tokens`、`cost_usd`、`first_token_ms` |
+| `execution_started` | 宿主开始执行一次程序 | `execution_id`、`call_id` |
+| `execution_finished` | 程序结束，或恢复时标记结果未知 | `execution_id`、`call_id`、`operations`、`duration_ms`、`output`，失败时有 `error`，未知时有 `unknown` |
+| `turn_finished` | 回合正常结束 | `text` |
+| `turn_cancelled` | 回合被取消 | `reason` |
+| `turn_failed` | 回合失败 | `reason`。模型因输出上限停止时为 `output_limit` |
+| `context_fold` | 工作视图折叠到某个序号 | `through` |
+| `message_pinned` | 固定一条用户消息 | `source_seq` |
+| `message_unpinned` | 解除固定 | `source_seq` |
+| `context_compact` | 显式压缩形成的检查点 | `from_seq`、`to_seq`、`summary`、`tail_start_seq` |
+| `delegation_started` | 父调用开始委派 | `childSessionId` |
+| `workspace_snapshot_unavailable` | 撤销基线无法记录 | `error` |
+| `inbox_queued` | 接收一条排队消息 | `text` |
+| `inbox_steered` | 接收一条补充消息 | `text`、`target_turn` |
+| `inbox_redirected` | 接收一个新方向 | `text`、`target_turn` |
+| `inbox_dismissed` | 放弃一条待交付消息 | `source_seq`，指向被放弃消息的 seq |
+
+### 标识
 
 | 标识 | 含义 |
 | --- | --- |
