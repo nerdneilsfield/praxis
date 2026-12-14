@@ -4,7 +4,7 @@ use praxis::{
 };
 
 use serde_json::{Value, json};
-use std::fs;
+use std::{env, fs};
 
 struct Fixture {
     replies: std::vec::IntoIter<Value>,
@@ -92,4 +92,403 @@ fn native_shell_turn() -> Result<()> {
     assert_eq!(outputs[5]["truncated"], true);
     assert_eq!(outputs[5]["output"].as_str().unwrap().len(), 1024);
     Ok(())
+}
+
+fn final_text(text: &str) -> Value {
+    json!({"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}]})
+}
+
+struct Call {
+    python: bool,
+    command: String,
+    timeout_ms: Option<u64>,
+    reset: bool,
+}
+
+fn sh(command: &str) -> Call {
+    Call {
+        python: false,
+        command: command.replace("praxis ", &format!("'{}' ", env!("CARGO_BIN_EXE_praxis"))),
+        timeout_ms: None,
+        reset: false,
+    }
+}
+
+fn py(code: &str) -> Call {
+    Call {
+        python: true,
+        command: code.into(),
+        timeout_ms: None,
+        reset: false,
+    }
+}
+
+impl Call {
+    fn timeout(mut self, ms: u64) -> Self {
+        self.timeout_ms = Some(ms);
+        self
+    }
+    fn reset(mut self) -> Self {
+        self.reset = true;
+        self
+    }
+}
+
+/// Run one turn in which the model issues the calls one after another, and
+/// return the parsed result of each call.
+fn run_calls(workspace: &std::path::Path, execution: &str, calls: Vec<Call>) -> Vec<Value> {
+    let state = workspace.join("state-dir");
+    fs::create_dir_all(&state).unwrap();
+    let config_path = state.join("config.toml");
+    fs::write(&config_path, format!("[execution]\n{execution}\n")).unwrap();
+    let config = Config::load(Options {
+        workspace: Some(workspace.to_path_buf()),
+        config: Some(config_path),
+        state_dir: Some(state),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut replies: Vec<Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(index, call)| {
+            let mut args = json!({"command": call.command, "reset": call.reset});
+            if let Some(ms) = call.timeout_ms {
+                args["timeout_ms"] = ms.into();
+            }
+            json!({"output":[{
+                "type":"function_call",
+                "name": if call.python { "python" } else { "shell" },
+                "call_id": index.to_string(),
+                "arguments": args.to_string()
+            }]})
+        })
+        .collect();
+    replies.push(final_text("done"));
+    let mut model = Fixture {
+        replies: replies.into_iter(),
+        requests: vec![],
+    };
+    Session::create(&config)
+        .unwrap()
+        .turn(&mut model, "go")
+        .unwrap();
+    model.requests.last().unwrap()["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "function_call_output")
+        .map(|item| serde_json::from_str(item["output"].as_str().unwrap()).unwrap())
+        .collect()
+}
+
+fn alive(pid: &str) -> bool {
+    // A killed process may stay a zombie until init reaps it.
+    fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
+        .is_ok_and(|stat| !stat.rsplit(") ").next().is_some_and(|s| s.starts_with('Z')))
+}
+
+#[test]
+fn bash_keeps_state_and_exit_or_reset_starts_a_fresh_shell() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run_calls(
+        dir.path(),
+        "",
+        vec![
+            sh("x=5; f() { echo fn$x; }; export Y=7; mkdir sub; cd sub"),
+            sh("f; echo $Y; basename \"$PWD\""),
+            sh("exit 3"),
+            sh("echo ${x-unset}; basename \"$PWD\""),
+            sh("x=9"),
+            sh("echo ${x-unset}").reset(),
+            sh("set -e; false; echo not reached"),
+            sh("echo alive"),
+        ],
+    );
+    assert_eq!(out[0]["stateReset"], false);
+    assert_eq!(out[0]["exitCode"], 0);
+    assert_eq!(out[1]["output"], "fn5\n7\nsub\n");
+    assert_eq!(
+        (out[2]["exitCode"].as_i64(), &out[2]["stateReset"]),
+        (Some(3), &json!(true))
+    );
+    let fresh = out[3]["output"].as_str().unwrap();
+    assert!(
+        fresh.starts_with("unset\n") && !fresh.contains("sub"),
+        "{fresh}"
+    );
+    assert_ne!(out[3]["cwd"], out[1]["cwd"]);
+    assert_eq!(out[5]["output"], "unset\n");
+    assert_eq!(out[5]["stateReset"], false);
+    assert_eq!(out[6]["stateReset"], true);
+    assert_eq!(out[6]["exitCode"], 1);
+    assert_eq!(out[6]["output"], "");
+    assert_eq!(out[7]["output"], "alive\n");
+}
+
+#[test]
+fn python_keeps_objects_across_exceptions_and_awaits_at_top_level() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run_calls(
+        dir.path(),
+        "",
+        vec![
+            py(
+                "import asyncio, os\nvalue = 41\nos.makedirs('pydir', exist_ok=True); os.chdir('pydir')\ndef bump(): return value + 1",
+            ),
+            py("raise RuntimeError('boom')"),
+            py(
+                "print(bump())\nawait asyncio.sleep(0.01)\nprint('awaited', os.path.basename(os.getcwd()))",
+            ),
+            py("import sys; sys.exit(4)"),
+            py("print(value)"),
+            sh("pwd -P | xargs basename"),
+            py("print(value)").reset(),
+        ],
+    );
+    assert_eq!(out[1]["exitCode"], 1);
+    assert_eq!(out[1]["stateReset"], false);
+    assert!(
+        out[1]["output"]
+            .as_str()
+            .unwrap()
+            .contains("RuntimeError: boom")
+    );
+    assert_eq!(out[2]["output"], "42\nawaited pydir\n");
+    assert_eq!(out[3]["exitCode"], 4);
+    assert_eq!(out[4]["output"], "41\n");
+    // Bash and Python keep separate working directories.
+    assert_ne!(out[5]["output"], "pydir\n");
+    assert_eq!(out[6]["exitCode"], 1);
+    assert!(out[6]["output"].as_str().unwrap().contains("NameError"));
+}
+
+#[test]
+fn timeout_kills_the_interpreter_group_and_reports_partial_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("pid");
+    let out = run_calls(
+        dir.path(),
+        "",
+        vec![
+            sh("x=1"),
+            sh(&format!(
+                "echo partial; sleep 60 & echo $! > '{}'; wait",
+                pid_file.display()
+            ))
+            .timeout(300),
+            sh("echo ${x-unset}"),
+        ],
+    );
+    let timed = &out[1];
+    assert_eq!(timed["timedOut"], true);
+    assert_eq!(timed["stateReset"], true);
+    assert!(timed["elapsedMs"].as_u64().unwrap() < 5000);
+    assert!(timed["outputId"].as_str().is_some());
+    assert!(timed.get("exitCode").is_none());
+    assert_eq!(out[2]["output"], "unset\n");
+    let pid = fs::read_to_string(pid_file).unwrap();
+    assert!(
+        !alive(&pid),
+        "background job of the timed-out program survived"
+    );
+}
+
+#[test]
+fn the_shorter_of_call_and_configured_timeout_applies() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run_calls(
+        dir.path(),
+        "timeout_ms=300",
+        vec![sh("sleep 20").timeout(60_000), sh("sleep 20")],
+    );
+    assert_eq!(out[0]["timedOut"], true);
+    assert_eq!(out[1]["timedOut"], true);
+    let out = run_calls(
+        dir.path(),
+        "",
+        vec![sh("sleep 20").timeout(300), sh("sleep 0.5; echo ok")],
+    );
+    assert_eq!(out[0]["timedOut"], true);
+    assert_eq!(out[1]["output"], "ok\n");
+}
+
+#[test]
+fn excluded_and_api_key_variables_reach_no_child_process() {
+    let dir = tempfile::tempdir().unwrap();
+    // Names are unique to this test; nothing else reads them.
+    unsafe {
+        env::set_var("PRX_SMOKE_KEY", "key-secret");
+        env::set_var("PRX_SMOKE_HIDDEN_1", "hidden-secret");
+        env::set_var("PRX_SMOKE_VISIBLE", "visible");
+    }
+    let config = dir.path().join("config.toml");
+    fs::write(
+        &config,
+        "[model]\nname='m'\napi_key_env='PRX_SMOKE_KEY'\n[execution]\nenv_exclude=['PRX_SMOKE_HIDDEN_*']\n",
+    )
+    .unwrap();
+    let state = dir.path().join("state-dir");
+    let config = Config::load(Options {
+        workspace: Some(dir.path().to_path_buf()),
+        config: Some(config),
+        state_dir: Some(state),
+        ..Default::default()
+    })
+    .unwrap();
+    let probe = "env | grep -c PRX_SMOKE_";
+    let replies = vec![
+        json!({"output":[{"type":"function_call","name":"shell","call_id":"a","arguments":json!({"command":probe}).to_string()}]}),
+        json!({"output":[{"type":"function_call","name":"python","call_id":"b","arguments":json!({"command":"import os; print(sorted(k for k in os.environ if k.startswith('PRX_SMOKE_')))"}).to_string()}]}),
+        json!({"output":[{"type":"function_call","name":"shell","call_id":"c","arguments":json!({"command":format!("'{bin}' process start '{probe}' > task; sleep 0.5; '{bin}' process read $(cut -d '\"' -f4 task)", bin = env!("CARGO_BIN_EXE_praxis"))}).to_string()}]}),
+        final_text("done"),
+    ];
+    let mut model = Fixture {
+        replies: replies.into_iter(),
+        requests: vec![],
+    };
+    Session::create(&config)
+        .unwrap()
+        .turn(&mut model, "go")
+        .unwrap();
+    let outputs: Vec<Value> = model.requests.last().unwrap()["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "function_call_output")
+        .map(|item| serde_json::from_str(item["output"].as_str().unwrap()).unwrap())
+        .collect();
+    assert_eq!(outputs[0]["output"], "1\n");
+    assert_eq!(outputs[1]["output"], "['PRX_SMOKE_VISIBLE']\n");
+    let read: Value = serde_json::from_str(outputs[2]["output"].as_str().unwrap()).unwrap();
+    assert_eq!(read["text"], "1\n");
+}
+
+#[test]
+fn host_connection_with_a_wrong_token_is_closed_without_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"
+import os, socket, json
+def ask(token):
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(os.environ["PRAXIS_HOST"])
+    s.sendall(json.dumps([token, {"action": {"Skills": {"action": None}}}]).encode())
+    s.shutdown(socket.SHUT_WR)
+    return s.makefile().read()
+print(repr(ask("wrong")))
+print("result" in ask(os.environ["PRAXIS_CALL_TOKEN"]))
+"#;
+    let out = run_calls(dir.path(), "", vec![py(script)]);
+    assert_eq!(out[0]["output"], "''\nTrue\n");
+}
+
+#[test]
+fn process_belongs_to_the_turn_and_is_reaped_when_it_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("pid");
+    let start = format!(
+        "praxis process start 'echo one; echo $$ > {}; exec sleep 60'",
+        pid_file.display()
+    );
+    let out = run_calls(
+        dir.path(),
+        "",
+        vec![
+            sh(&start),
+            sh("sleep 0.5"),
+            sh(&format!("cat '{}'", pid_file.display())),
+        ],
+    );
+    assert_eq!(out[2]["exitCode"], 0);
+    let pid = out[2]["output"].as_str().unwrap();
+    assert!(!alive(pid), "process survived the end of its turn");
+    assert_ne!(out[0]["exitCode"], json!(null));
+}
+
+#[test]
+fn process_read_reports_end_of_output_apart_from_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = "praxis process start 'echo first; sleep 1; echo second' | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"taskId\"])' > task";
+    let out = run_calls(
+        dir.path(),
+        "",
+        vec![
+            sh(start),
+            sh("sleep 0.4; praxis process read $(cat task)"),
+            sh("sleep 1.5; praxis process read $(cat task) --offset 6"),
+        ],
+    );
+    let first: Value = serde_json::from_str(out[1]["output"].as_str().unwrap()).unwrap();
+    assert_eq!(first["text"], "first\n");
+    assert_eq!(first["eof"], true);
+    assert_eq!(first["running"], true);
+    let rest: Value = serde_json::from_str(out[2]["output"].as_str().unwrap()).unwrap();
+    assert_eq!(rest["text"], "second\n");
+    assert_eq!(rest["running"], false);
+    assert_eq!(rest["exitCode"], 0);
+}
+
+#[test]
+fn observing_the_leader_exit_leaves_the_rest_of_the_process_group_to_the_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = format!(
+        "praxis process start 'sleep 60 & echo $! > {}' > task; sleep 0.5; praxis process read $(cut -d '\"' -f4 task)",
+        dir.path().join("pid").display()
+    );
+    let out = run_calls(
+        dir.path(),
+        "",
+        vec![sh(&start), sh("kill -0 $(cat pid) && echo alive")],
+    );
+    assert!(
+        out[0]["output"]
+            .as_str()
+            .unwrap()
+            .contains("\"running\":false")
+    );
+    assert_eq!(out[1]["output"], "alive\n");
+}
+
+#[test]
+fn a_silent_host_connection_blocks_neither_other_calls_nor_the_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let hang = "import os, socket\nhung = socket.socket(socket.AF_UNIX)\nhung.connect(os.environ[\"PRAXIS_HOST\"])\n";
+    let read = format!(
+        "{hang}import subprocess\nr = subprocess.run([{:?}, 'history', 'read'], capture_output=True, timeout=10)\nprint(r.returncode)\n",
+        env!("CARGO_BIN_EXE_praxis")
+    );
+    let out = run_calls(
+        dir.path(),
+        "",
+        vec![
+            py(&read),
+            py(&format!("{hang}import time\ntime.sleep(60)")).timeout(500),
+        ],
+    );
+    assert_eq!(out[0]["output"], "0\n");
+    assert_eq!(out[1]["timedOut"], true);
+    assert!(out[1]["elapsedMs"].as_u64().unwrap() < 5000);
+}
+
+#[test]
+fn output_lines_hold_back_an_unfinished_tail_until_its_writer_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let start =
+        "praxis process start 'printf \"one\\ntwo\"; sleep 1.5; printf \"three\\n\"' > task";
+    let out = run_calls(
+        dir.path(),
+        "",
+        vec![
+            sh(start),
+            sh("sleep 0.4; praxis output lines $(cut -d '\"' -f4 task)"),
+            sh("sleep 1.5; praxis output lines $(cut -d '\"' -f4 task) --offset 4"),
+        ],
+    );
+    let running: Value = serde_json::from_str(out[1]["output"].as_str().unwrap()).unwrap();
+    assert_eq!(running, json!({"lines":["one"],"nextOffset":4,"eof":true}));
+    let ended: Value = serde_json::from_str(out[2]["output"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        ended,
+        json!({"lines":["twothree"],"nextOffset":13,"eof":true})
+    );
 }

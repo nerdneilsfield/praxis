@@ -414,3 +414,61 @@ fn mcp_json_merges_project_entries_only_when_trusted() -> Result<()> {
     assert!(!shown.contains("mcp.servers"), "{shown}");
     Ok(())
 }
+
+#[test]
+fn a_pending_mcp_call_does_not_block_other_host_calls() -> Result<()> {
+    let root = root("mcp-concurrent");
+    let workspace = root.join("work");
+    let state = root.join("state");
+    let config_path = root.join("config.toml");
+    fs::create_dir_all(&workspace)?;
+    let server = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/stdio-mcp.mjs");
+    fs::write(
+        &config_path,
+        "[model]\nname='fixture'\n\n[execution]\ntimeout_ms=4000\nresult_bytes=1000000\n",
+    )?;
+    fs::write(
+        root.join("mcp.json"),
+        serde_json::to_string(
+            &json!({"mcpServers": {"echo": {"command": "bun", "args": [server]}}}),
+        )?,
+    )?;
+    let config = Config::load(Options {
+        workspace: Some(workspace),
+        config: Some(config_path),
+        state_dir: Some(state),
+        ..Default::default()
+    })?;
+    // `wait` never answers. Meanwhile an independent call must still complete.
+    let mut model = Fixture {
+        replies: vec![
+            execute(
+                "parallel",
+                "praxis mcp call echo wait >/dev/null 2>&1 &\nsleep 0.5\npraxis mcp call echo echo '{\"text\":\"hi\"}'",
+            ),
+            final_text("ok"),
+        ]
+        .into_iter(),
+        requests: vec![],
+    };
+    let started = std::time::Instant::now();
+    run_configured(&mut model, &config, "parallel")?;
+    let output: Value = serde_json::from_str(
+        model.requests[1]["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "function_call_output" && item["call_id"] == "parallel")
+            .unwrap()["output"]
+            .as_str()
+            .unwrap(),
+    )?;
+    assert!(
+        output["output"]
+            .as_str()
+            .is_some_and(|text| text.contains("hi")),
+        "{output} after {:?}",
+        started.elapsed()
+    );
+    Ok(())
+}
