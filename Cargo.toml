@@ -40,6 +40,7 @@ tempfile = "3"
 oauth2 = { version = "5.0.0", default-features = false, features = ["reqwest", "rustls-tls"] }
 rpassword = "7"
 rand = "0.9"
+webbrowser = { version = "1.2.8", default-features = false }
 
 [dev-dependencies]
 base64 = "0.22"
@@ -49,3 +50,6 @@ httpmock = { version = "0.9", default-features = false }
 [[bench]]
 name = "session_resume"
 harness = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+openssl = { version = "0.10.82", features = ["vendored"] }

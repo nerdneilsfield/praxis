@@ -252,23 +252,12 @@ impl AuthStore {
         credential_status(provider, self.read_map()?.remove(provider))
     }
 
-    pub fn status_report(&self, providers: &[AuthProvider]) -> Result<String> {
+    pub fn statuses(&self, providers: &[AuthProvider]) -> Result<Vec<Status>> {
         let mut data = self.read_map()?;
         providers
             .iter()
-            .map(|info| {
-                Ok(match credential_status(&info.id, data.remove(&info.id))? {
-                    Status::LoggedOut => format!("{}: logged out", info.label),
-                    Status::LoggedIn {
-                        account_id: Some(account_id),
-                    } => format!("{}: logged in (account {account_id})", info.label),
-                    Status::LoggedIn { account_id: None } => {
-                        format!("{}: logged in", info.label)
-                    }
-                })
-            })
-            .collect::<Result<Vec<_>>>()
-            .map(|lines| lines.join("\n"))
+            .map(|info| credential_status(&info.id, data.remove(&info.id)))
+            .collect()
     }
 
     pub fn api_key(&self, provider: &str) -> Result<Option<String>> {
@@ -417,7 +406,24 @@ impl AuthCommand {
                 store.logout(&provider)?;
                 Ok(format!("{label}: logged out"))
             }
-            Self::Status => store.status_report(providers),
+            Self::Status => {
+                let statuses = store.statuses(providers)?;
+                Ok(providers
+                    .iter()
+                    .zip(statuses)
+                    .map(|(provider, status)| {
+                        let label = &provider.label;
+                        match status {
+                            Status::LoggedOut => format!("{label}: logged out"),
+                            Status::LoggedIn { account_id: None } => format!("{label}: logged in"),
+                            Status::LoggedIn {
+                                account_id: Some(id),
+                            } => format!("{label}: logged in (account {id})"),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"))
+            }
         }
     }
 }

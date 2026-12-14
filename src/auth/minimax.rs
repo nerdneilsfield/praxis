@@ -11,7 +11,6 @@ const CLIENT_ID: &str = "mcode-public";
 const SCOPE: &str = "agent.default";
 const AUDIENCE: &str = "agent-backend";
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
-const DEFAULT_EXPIRES_IN: u64 = 10 * 60;
 
 #[derive(Clone, Copy)]
 struct Site {
@@ -37,7 +36,7 @@ struct DeviceFlow {
     user_code: String,
     verification_uri: String,
     expires_in: u64,
-    interval_secs: u64,
+    interval: Duration,
 }
 
 #[derive(Deserialize)]
@@ -62,11 +61,11 @@ pub(super) async fn login(http: &reqwest::Client, provider: &str) -> Result<Stor
         ],
     )
     .await?;
-    if !status.is_success() || body.get("error").is_some() {
+    if !status.is_success() || text(&body, "error").is_some() {
         return Err(oauth_error(status, &body).into());
     }
     let device: DeviceAuthorization = serde_json::from_value(body)?;
-    let flow = DeviceFlow::parse(device, verifier.secret().clone());
+    let flow = DeviceFlow::parse(device, verifier.secret().clone())?;
 
     println!("Open {}", flow.verification_uri);
     println!("Enter code: {}", flow.user_code);
@@ -93,7 +92,7 @@ pub(super) async fn refresh(
         ],
     )
     .await?;
-    if !status.is_success() || body.get("error").is_some() {
+    if !status.is_success() || text(&body, "error").is_some() {
         return Err(oauth_error(status, &body).into());
     }
     let grant = serde_json::from_value(body)?;
@@ -101,41 +100,48 @@ pub(super) async fn refresh(
 }
 
 impl DeviceFlow {
-    fn parse(authorization: DeviceAuthorization, verifier: String) -> Self {
+    fn parse(authorization: DeviceAuthorization, verifier: String) -> Result<Self> {
         let user_code = authorization.user_code.trim().to_owned();
         let device_code = nonempty(authorization.device_code.as_deref());
-        let by_user = device_code.is_none();
+        let account_expires_in = authorization.expired_in.and_then(expired_in_seconds);
+        let by_user = device_code.is_none() && account_expires_in.is_some();
         let poll_field = if by_user { "user_code" } else { "device_code" };
-        let poll_code = device_code.unwrap_or(&user_code).to_owned();
+        let poll_code = match (device_code, by_user) {
+            (Some(device_code), _) => device_code.to_owned(),
+            (None, true) => user_code.clone(),
+            (None, false) => {
+                return Err("MiniMax OAuth invalid_device_authorization_response".into());
+            }
+        };
         let verification_uri = nonempty(authorization.verification_uri_complete.as_deref())
             .or_else(|| nonempty(authorization.verification_uri.as_deref()))
-            .unwrap_or_default()
+            .ok_or("MiniMax OAuth invalid_device_authorization_response")?
             .to_owned();
         let expires_in = authorization
             .expires_in
             .filter(|expires_in| *expires_in > 0)
-            .or_else(|| authorization.expired_in.and_then(expired_in_seconds))
-            .unwrap_or(DEFAULT_EXPIRES_IN);
-        let interval_secs = authorization
+            .or(account_expires_in)
+            .ok_or("MiniMax OAuth invalid_device_authorization_response")?;
+        let interval = authorization
             .interval
+            .filter(|interval| *interval > 0)
             .map(|interval| {
                 if by_user {
-                    (interval / 1_000).max(1)
+                    Duration::from_millis(interval)
                 } else {
-                    interval
+                    Duration::from_secs(interval)
                 }
             })
-            .unwrap_or(5)
-            .max(1);
-        Self {
+            .unwrap_or(Duration::from_secs(5));
+        Ok(Self {
             verifier,
             poll_field,
             poll_code,
             user_code,
             verification_uri,
             expires_in,
-            interval_secs,
-        }
+            interval,
+        })
     }
 }
 
@@ -145,13 +151,12 @@ async fn poll_device_token(
     flow: &DeviceFlow,
 ) -> Result<TokenGrant> {
     let deadline = Instant::now() + Duration::from_secs(flow.expires_in);
-    let mut interval = Duration::from_secs(flow.interval_secs);
+    let mut interval = flow.interval;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err("MiniMax OAuth device authorization expired".into());
         }
-        tokio::time::sleep(interval.min(remaining)).await;
 
         let (status, body) = post_form(
             http,
@@ -167,13 +172,17 @@ async fn poll_device_token(
         let state = text(&body, "status");
         let error = text(&body, "error");
         if state == Some("pending") || error == Some("authorization_pending") {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            tokio::time::sleep(interval.min(remaining)).await;
             continue;
         }
         if state == Some("slow_down") || error == Some("slow_down") {
             interval += Duration::from_secs(5);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            tokio::time::sleep(interval.min(remaining)).await;
             continue;
         }
-        if !status.is_success() || error.is_some() || state.is_some() {
+        if !status.is_success() || error.is_some() {
             return Err(oauth_error(status, &body).into());
         }
         return Ok(serde_json::from_value(body)?);
