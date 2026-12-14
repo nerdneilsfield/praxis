@@ -126,7 +126,7 @@ impl Mcp {
         &mut self,
         server: &str,
         cancellation: &Cancellation,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> Result<Value> {
         self.ensure(server, cancellation, deadline)?;
         let (deadline, server_timeout) = request_deadline(&self.config.servers[server], deadline)?;
@@ -160,7 +160,7 @@ impl Mcp {
         tool: &str,
         arguments: &Value,
         cancellation: &Cancellation,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> Result<Value> {
         self.ensure(server, cancellation, deadline)?;
         let (deadline, server_timeout) = request_deadline(&self.config.servers[server], deadline)?;
@@ -189,7 +189,7 @@ impl Mcp {
         server: &str,
         wire_request: ClientRequest,
         cancellation: &Cancellation,
-        deadline: Instant,
+        deadline: Option<Instant>,
         server_timeout: bool,
     ) -> Result<ServerResult> {
         let notify_cancel = matches!(
@@ -231,7 +231,12 @@ impl Mcp {
         }
     }
 
-    fn ensure(&mut self, name: &str, cancellation: &Cancellation, deadline: Instant) -> Result<()> {
+    fn ensure(
+        &mut self,
+        name: &str,
+        cancellation: &Cancellation,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
         if self
             .servers
             .get(name)
@@ -336,7 +341,7 @@ fn http_client(server: &McpServer) -> Result<rmcp_reqwest::Client> {
 
 async fn cancellable<T, E, F>(
     cancellation: &Cancellation,
-    deadline: Instant,
+    deadline: Option<Instant>,
     server_timeout: bool,
     future: F,
 ) -> std::result::Result<T, Box<dyn std::error::Error>>
@@ -357,7 +362,7 @@ where
                     return Err(error);
                 }
             },
-            _ = tokio::time::sleep_until(deadline.into()) => {
+            _ = wait_until(deadline) => {
                 drop(future);
                 tokio::task::yield_now().await;
                 return Err(Box::new(Timeout { execute: !server_timeout }));
@@ -376,7 +381,7 @@ async fn request(
     client: &Peer<RoleClient>,
     request: ClientRequest,
     cancellation: &Cancellation,
-    deadline: Instant,
+    deadline: Option<Instant>,
     server_timeout: bool,
     notify_cancel: bool,
 ) -> std::result::Result<ServerResult, RequestError> {
@@ -396,7 +401,7 @@ async fn request(
                         break Err(RequestError::Cancelled { notified: false });
                     }
                 }
-                _ = tokio::time::sleep_until(deadline.into()) => {
+                _ = wait_until(deadline) => {
                     break Err(RequestError::Timeout(Timeout {
                         execute: !server_timeout,
                     }));
@@ -431,11 +436,30 @@ async fn request(
     }
 }
 
-fn request_deadline(server: &McpServer, deadline: Instant) -> Result<(Instant, bool)> {
-    let server_deadline = Instant::now()
-        .checked_add(Duration::from_secs(
-            server.timeout.map_or(60, |value| value.get()),
-        ))
-        .ok_or("MCP timeout is too large")?;
-    Ok((deadline.min(server_deadline), server_deadline < deadline))
+async fn wait_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn request_deadline(
+    server: &McpServer,
+    deadline: Option<Instant>,
+) -> Result<(Option<Instant>, bool)> {
+    let server_deadline = server
+        .timeout
+        .map(|value| {
+            Instant::now()
+                .checked_add(Duration::from_secs(value.get()))
+                .ok_or("MCP timeout is too large")
+        })
+        .transpose()?;
+    Ok(match (deadline, server_deadline) {
+        (Some(deadline), Some(server_deadline)) if deadline <= server_deadline => {
+            (Some(deadline), false)
+        }
+        (_, Some(server_deadline)) => (Some(server_deadline), true),
+        (deadline, None) => (deadline, false),
+    })
 }

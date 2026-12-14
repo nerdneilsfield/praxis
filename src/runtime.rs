@@ -27,11 +27,11 @@ struct Worker<'a> {
     cancellation: &'a crate::cancel::Cancellation,
     mcp: &'a mut Mcp,
     skills: &'a Skills,
-    deadline: Instant,
+    deadline: Option<Instant>,
     delegation: Option<&'a Delegation>,
 }
 
-pub(crate) enum ExecutionResult {
+enum ExecutionResult {
     Returned(Value),
     Threw(Value),
 }
@@ -70,7 +70,7 @@ fn pre_execute(
     code: &str,
     options: &Execution,
     env_references: &[String],
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<()> {
     let Some((program, args)) = options.pre_execute.split_first() else {
         return Ok(());
@@ -111,24 +111,24 @@ fn pre_execute(
                 return Err(error.into());
             }
         }
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|end| Instant::now() >= end) {
             break Some(false);
         }
         thread::sleep(Duration::from_millis(5));
     };
     let status = registration.stop(&mut child);
     let _ = writer.join();
-    cancellation.check()?;
     if outcome.is_none() {
         return Err("turn cancelled".into());
     }
     if outcome == Some(false) {
         return Err(format!(
             "execute timeout after {} ms in pre_execute hook",
-            options.timeout_ms
+            options.timeout_ms.unwrap()
         )
         .into());
     }
+    cancellation.check()?;
     let status = status?;
     if status.success() {
         return Ok(());
@@ -148,10 +148,15 @@ pub(crate) fn execute(
     mcp: &mut Mcp,
     skills: &Skills,
     delegation: Option<&Delegation>,
-) -> Result<ExecutionResult> {
-    let requested_deadline = Instant::now()
-        .checked_add(Duration::from_millis(options.timeout_ms))
-        .ok_or("execute timeout is too large")?;
+) -> Result<Value> {
+    let requested_deadline = options
+        .timeout_ms
+        .map(|ms| {
+            Instant::now()
+                .checked_add(Duration::from_millis(ms))
+                .ok_or("execute timeout is too large")
+        })
+        .transpose()?;
     let (cancellation, deadline) = history
         .cancellation()
         .follow_with_deadline(requested_deadline);
@@ -165,8 +170,8 @@ pub(crate) fn execute(
         env_references,
         deadline,
     )?;
-    if Instant::now() >= deadline {
-        return Err(format!("execute timeout after {} ms", options.timeout_ms).into());
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Err(format!("execute timeout after {} ms", options.timeout_ms.unwrap()).into());
     }
     let mut child = command(&options.bun, options, env_references)
         .args(["--no-env-file", "-e", include_str!("../runtime/worker.mjs")])
@@ -183,20 +188,23 @@ pub(crate) fn execute(
             return Err(error);
         }
     };
-    let (stop, rx) = mpsc::channel();
-    let watcher_cancellation = cancellation.clone();
-    // Keep the group leader unreaped until the deadline watcher has stopped.
-    let watcher = thread::spawn(move || {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if rx.recv_timeout(remaining) == Err(mpsc::RecvTimeoutError::Timeout) {
-            watcher_cancellation.cancel();
-            unsafe {
-                libc::killpg(group, libc::SIGKILL);
+    let watcher = deadline.map(|end| {
+        let (stop, rx) = mpsc::channel();
+        let timer = cancellation.clone();
+        let handle = thread::spawn(move || {
+            if rx
+                .recv_timeout(end.saturating_duration_since(Instant::now()))
+                .is_err()
+            {
+                timer.cancel();
+                // The process group belongs to the parent turn, not this timer.
+                // The leader is reaped only after the watcher joins.
+                unsafe {
+                    libc::killpg(group, libc::SIGKILL);
+                }
             }
-            true
-        } else {
-            false
-        }
+        });
+        (stop, handle)
     });
     let mut worker = Worker {
         history,
@@ -210,33 +218,24 @@ pub(crate) fn execute(
         delegation,
     };
     let outcome = converse(&mut worker, code, &mut child);
-    let finished = Instant::now();
-    let _ = stop.send(());
-    let expired = watcher.join().unwrap();
-    if outcome.is_err() && !expired {
+    let expired = deadline.is_some_and(|end| Instant::now() >= end);
+    if let Some((stop, handle)) = watcher {
+        let _ = stop.send(());
+        handle.join().unwrap();
+    }
+    if outcome.is_err() {
         registration.kill();
     }
     registration.wait(&mut child)?;
-    if expired || finished >= deadline {
-        return Err(format!("execute timeout after {} ms", options.timeout_ms).into());
+    if expired {
+        return Err(format!("execute timeout after {} ms", options.timeout_ms.unwrap()).into());
     }
     cancellation.check()?;
-    match outcome? {
-        ExecutionResult::Returned(value) => Ok(ExecutionResult::Returned(bounded(
-            history,
-            value,
-            options.result_bytes,
-            false,
-            &cancellation,
-        )?)),
-        ExecutionResult::Threw(error) => Ok(ExecutionResult::Threw(bounded(
-            history,
-            error,
-            options.result_bytes,
-            true,
-            &cancellation,
-        )?)),
-    }
+    let (value, threw) = match outcome? {
+        ExecutionResult::Returned(value) => (value, false),
+        ExecutionResult::Threw(error) => (error, true),
+    };
+    bounded(history, value, options.result_bytes, threw, &cancellation)
 }
 
 fn bounded(
@@ -437,9 +436,11 @@ fn call_result(worker: &Worker, result: Result<Value>) -> Result<Value> {
                 .downcast_ref::<crate::mcp::Timeout>()
                 .is_some_and(|timeout| timeout.execute)
             {
-                return Err(
-                    format!("execute timeout after {} ms", worker.options.timeout_ms).into(),
-                );
+                return Err(format!(
+                    "execute timeout after {} ms",
+                    worker.options.timeout_ms.unwrap()
+                )
+                .into());
             }
             call_error(error.to_string())
         }
@@ -582,7 +583,7 @@ mod tests {
                 "-c".into(),
                 "printf rejected >&2; exit 7".into(),
             ],
-            timeout_ms: 1000,
+            timeout_ms: Some(1000),
             ..Execution::default()
         };
         let error = pre_execute(
@@ -591,21 +592,25 @@ mod tests {
             "return 1",
             &options,
             &[],
-            std::time::Instant::now() + Duration::from_millis(options.timeout_ms),
+            options
+                .timeout_ms
+                .map(|ms| std::time::Instant::now() + Duration::from_millis(ms)),
         )
         .unwrap_err();
         assert!(error.to_string().contains("exit code 7"), "{error}");
         assert!(error.to_string().contains("rejected"), "{error}");
 
         options.pre_execute = vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()];
-        options.timeout_ms = 25;
+        options.timeout_ms = Some(25);
         let error = pre_execute(
             &root,
             &cancellation,
             "return 1",
             &options,
             &[],
-            std::time::Instant::now() + Duration::from_millis(options.timeout_ms),
+            options
+                .timeout_ms
+                .map(|ms| std::time::Instant::now() + Duration::from_millis(ms)),
         )
         .unwrap_err();
         assert!(error.to_string().contains("timeout"), "{error}");
@@ -621,7 +626,7 @@ mod tests {
                 "-c".into(),
                 format!("echo $$ > '{}'; sleep 30", pid_file.display()),
             ],
-            timeout_ms: 5000,
+            timeout_ms: Some(5000),
             ..Execution::default()
         };
         let cancellation = Cancellation::new();
@@ -641,7 +646,9 @@ mod tests {
             "return 1",
             &options,
             &[],
-            std::time::Instant::now() + Duration::from_millis(options.timeout_ms),
+            options
+                .timeout_ms
+                .map(|ms| std::time::Instant::now() + Duration::from_millis(ms)),
         )
         .unwrap_err();
         waiter.join().unwrap();

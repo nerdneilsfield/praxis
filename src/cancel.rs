@@ -51,12 +51,13 @@ impl Cancellation {
         }
     }
 
-    pub(crate) fn follow_with_deadline(&self, deadline: Instant) -> (Self, Instant) {
+    pub(crate) fn follow_with_deadline(
+        &self,
+        deadline: Option<Instant>,
+    ) -> (Self, Option<Instant>) {
         let mut cancellation = self.follow();
-        let deadline = self
-            .deadline
-            .map_or(deadline, |parent| parent.min(deadline));
-        cancellation.deadline = Some(deadline);
+        let deadline = self.deadline.into_iter().chain(deadline).min();
+        cancellation.deadline = deadline;
         (cancellation, deadline)
     }
 

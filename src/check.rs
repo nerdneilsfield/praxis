@@ -6,13 +6,12 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::hash_map::DefaultHasher,
-    fs::{self, File},
-    hash::Hasher,
-    io::{self, Read},
+    collections::BTreeMap,
+    fs,
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::SystemTime,
 };
 
 /// One run of the configured check, with the log it left behind.
@@ -99,29 +98,41 @@ pub(crate) fn run(
     })
 }
 
-/// A digest of what the workspace looks like right now. In a repository it
-/// covers the HEAD commit, the index and the content of every modified,
-/// deleted or untracked file, so that a later edit of a file that was already
-/// dirty is noticed. Outside a repository the directory tree is walked
-/// instead. The state directory is left out either way, so the logs and the
-/// database of a session never count as a project change.
-pub(crate) fn fingerprint(workspace: &Path, state: &Path) -> String {
-    let mut hasher = DefaultHasher::new();
-    match repository(workspace, state) {
-        Some(repository) => {
-            hasher.write(b"repository");
-            hasher.write(&repository.fixed);
-            for path in &repository.changed {
-                hasher.write(path.as_os_str().as_encoded_bytes());
-                entry(&repository.top.join(path), &mut hasher);
-            }
-        }
-        None => {
-            hasher.write(b"tree");
-            tree(workspace, state, &mut hasher);
-        }
-    }
-    format!("{:016x}", hasher.finish())
+// Only projects with a configured check need change detection.
+#[derive(PartialEq)]
+pub(crate) struct Changes {
+    git: Vec<u8>,
+    modified: BTreeMap<PathBuf, SystemTime>,
+}
+
+pub(crate) fn changes(workspace: &Path, state: &Path) -> Changes {
+    let (git, paths) = match repository(workspace, state) {
+        Some(repo) => (
+            repo.fixed,
+            repo.changed
+                .into_iter()
+                .map(|p| repo.top.join(p))
+                .collect::<Vec<_>>(),
+        ),
+        None => (
+            Vec::new(),
+            walkdir::WalkDir::new(workspace)
+                .into_iter()
+                .filter_entry(|e| e.path() != state && e.file_name() != ".git")
+                .filter_map(|e| e.ok())
+                .filter(|e| !e.file_type().is_dir())
+                .map(|e| e.into_path())
+                .collect(),
+        ),
+    };
+    let modified = paths
+        .into_iter()
+        .filter_map(|path| {
+            let time = fs::symlink_metadata(&path).ok()?.modified().ok()?;
+            Some((path, time))
+        })
+        .collect();
+    Changes { git, modified }
 }
 
 /// What a repository contributes: the commit and the index as they are now,
@@ -168,89 +179,6 @@ fn repository(workspace: &Path, state: &Path) -> Option<Repository> {
     })
 }
 
-/// Walk the workspace without Git. The state directory and the metadata of
-/// Git are left out, links are never followed and the order is fixed, so two
-/// walks of the same tree give the same digest.
-fn tree(workspace: &Path, state: &Path, hasher: &mut DefaultHasher) {
-    let mut pending = vec![workspace.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            hasher.write(b"unreadable");
-            continue;
-        };
-        let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
-        paths.sort();
-        for path in paths {
-            if path == state || path.file_name().is_some_and(|name| name == ".git") {
-                continue;
-            }
-            if let Ok(relative) = path.strip_prefix(workspace) {
-                hasher.write(relative.as_os_str().as_encoded_bytes());
-            }
-            entry(&path, hasher);
-            if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
-                pending.push(path);
-            }
-        }
-    }
-}
-
-/// What one path contributes to a digest. A link is recorded by its own
-/// target and never followed, and anything that is not a regular file or a
-/// directory is recorded by its kind and never opened.
-fn entry(path: &Path, hasher: &mut DefaultHasher) {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            hasher.write(b"missing");
-            return;
-        }
-        Err(_) => {
-            hasher.write(b"unreadable");
-            return;
-        }
-    };
-    let kind = meta.file_type();
-    if kind.is_symlink() {
-        hasher.write(b"link");
-        match fs::read_link(path) {
-            Ok(target) => hasher.write(target.as_os_str().as_encoded_bytes()),
-            Err(_) => hasher.write(b"?"),
-        }
-    } else if kind.is_dir() {
-        hasher.write(b"dir");
-    } else if !kind.is_file() {
-        hasher.write(b"special");
-    } else {
-        hasher.write(b"file");
-        content(path, hasher);
-    }
-}
-
-/// The content digest of a regular file. It streams through a fixed buffer,
-/// so a large file is never held in memory, and it depends on the bytes
-/// alone, never on the size or the modification time of the file.
-fn content(path: &Path, hasher: &mut DefaultHasher) {
-    let Ok(mut file) = File::open(path) else {
-        hasher.write(b"unreadable");
-        return;
-    };
-    let mut buffer = [0u8; 8192];
-    loop {
-        match file.read(&mut buffer) {
-            Ok(0) => return,
-            Ok(read) => hasher.write(&buffer[..read]),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => {
-                hasher.write(b"unreadable");
-                return;
-            }
-        }
-    }
-}
-
-/// Run one Git command in the workspace and return its output. The index is
-/// not refreshed, so reading the state never competes with another writer.
 fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let out = Command::new("git")
         .arg("--no-optional-locks")

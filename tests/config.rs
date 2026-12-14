@@ -87,7 +87,7 @@ fn config_sources_and_project_boundary() {
         String::from_utf8_lossy(&trusted.stderr)
     );
     let defaults = show(&mut cli());
-    assert!(defaults.contains("execution.bun") && defaults.contains("120000"));
+    assert!(defaults.contains("execution.bun"));
     assert!(!root.join(".config").exists());
     fs::write(
         &global,

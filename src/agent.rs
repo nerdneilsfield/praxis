@@ -19,17 +19,6 @@ use crate::{
 use serde_json::{Value, json};
 use std::{path::Path, time::Instant};
 
-const MAX_MODEL_ROUNDS: usize = 64;
-const MAX_EXECUTIONS: usize = 128;
-const MAX_IDENTICAL_JAVASCRIPT_ERRORS: usize = 3;
-fn javascript_error_signature(error: &Value) -> String {
-    json!({
-        "error": error.get("error"),
-        "preview": error.get("preview")
-    })
-    .to_string()
-}
-
 /// The final text of a response, taken from its assistant messages.
 fn final_text(items: &[Value]) -> String {
     items
@@ -682,13 +671,13 @@ impl Session {
         let project = crate::config::project_check(&self.history.workspace, self.project_trusted)?;
         let before = project
             .as_ref()
-            .map(|_| check::fingerprint(&self.history.workspace, &self.history.state));
+            .map(|_| check::changes(&self.history.workspace, &self.history.state));
         let text = self.converse(model, &mut input, &snapshot, allow_delegation)?;
         self.cancellation.check()?;
         let mut report = String::new();
         if let Some(settings) = &project {
-            let after = check::fingerprint(&self.history.workspace, &self.history.state);
-            if before.as_deref() != Some(after.as_str()) {
+            let after = check::changes(&self.history.workspace, &self.history.state);
+            if before != Some(after) {
                 let run = check::run(
                     &self.history,
                     settings,
@@ -754,18 +743,8 @@ impl Session {
         let delegation = allow_delegation
             .then(|| Delegation::new(self))
             .transpose()?;
-        let mut rounds = 0;
-        let mut executions = 0;
-        let mut last_failure = None;
-        let mut identical_failures = 0;
         loop {
             self.cancellation.check()?;
-            if rounds == MAX_MODEL_ROUNDS {
-                return Err(
-                    format!("model round limit reached ({MAX_MODEL_ROUNDS} per turn)").into(),
-                );
-            }
-            rounds += 1;
             let instructions = snapshot.instructions();
             let tools = snapshot.tools();
             let request_input = context_budget::fit(
@@ -809,12 +788,6 @@ impl Session {
             }
             for (call_id, code) in &calls {
                 self.cancellation.check()?;
-                if executions == MAX_EXECUTIONS {
-                    return Err(
-                        format!("execute call limit reached ({MAX_EXECUTIONS} per turn)").into(),
-                    );
-                }
-                executions += 1;
                 if let Err(error) = self.undo.begin(&mut self.history) {
                     self.history.event(
                         "workspace_snapshot_unavailable",
@@ -840,31 +813,11 @@ impl Session {
                 event["duration_ms"] =
                     json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
                 match &result {
-                    Ok(runtime::ExecutionResult::Returned(value)) => {
-                        last_failure = None;
-                        identical_failures = 0;
-                        event["output"] = Value::String(value.to_string())
-                    }
-                    Ok(runtime::ExecutionResult::Threw(error)) => {
-                        let failure = (code.clone(), javascript_error_signature(error));
-                        if last_failure.as_ref() == Some(&failure) {
-                            identical_failures += 1;
-                        } else {
-                            last_failure = Some(failure);
-                            identical_failures = 1;
-                        }
-                        event["output"] = Value::String(error.to_string())
-                    }
+                    Ok(value) => event["output"] = Value::String(value.to_string()),
                     Err(error) => event["error"] = Value::String(error.to_string()),
                 }
                 self.history.event("execution_finished", &event)?;
                 result?;
-                if identical_failures == MAX_IDENTICAL_JAVASCRIPT_ERRORS {
-                    return Err(format!(
-                        "identical JavaScript error limit reached ({MAX_IDENTICAL_JAVASCRIPT_ERRORS} consecutive failures)"
-                    )
-                    .into());
-                }
                 let output = json!({
                     "type": "function_call_output",
                     "call_id": call_id,

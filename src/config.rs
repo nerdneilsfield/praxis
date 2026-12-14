@@ -50,7 +50,7 @@ pub struct Options {
 pub struct Execution {
     pub bun: String,
     pub shell: String,
-    pub timeout_ms: u64,
+    pub timeout_ms: Option<u64>,
     pub result_bytes: usize,
     pub pre_execute: Vec<String>,
     pub env_exclude: Vec<String>,
@@ -60,7 +60,7 @@ impl Default for Execution {
         Self {
             bun: "bun".into(),
             shell: "/bin/bash".into(),
-            timeout_ms: 120000,
+            timeout_ms: None,
             result_bytes: 16384,
             pre_execute: Vec::new(),
             env_exclude: Vec::new(),
@@ -1653,7 +1653,7 @@ impl Config {
         env_references.extend(mcp_env_references.iter().cloned());
         let mcp_env_references = mcp_env_references.into_iter().collect();
         let execution = g.execution;
-        if execution.timeout_ms == 0
+        if execution.timeout_ms == Some(0)
             || execution.result_bytes == 0
             || execution.bun.is_empty()
             || execution.shell.is_empty()
@@ -1852,14 +1852,7 @@ impl Config {
                 effort: self.effort.clone(),
                 pricing: self.pricing,
             },
-            execution: Execution {
-                bun: self.execution.bun.clone(),
-                shell: self.execution.shell.clone(),
-                timeout_ms: self.execution.timeout_ms,
-                result_bytes: self.execution.result_bytes,
-                pre_execute: self.execution.pre_execute.clone(),
-                env_exclude: self.execution.env_exclude.clone(),
-            },
+            execution: self.execution.clone(),
             mcp_env_references: self.mcp_env_references.clone(),
         }
     }
