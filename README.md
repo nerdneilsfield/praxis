@@ -26,7 +26,7 @@ install -m 755 "$bundle/praxis" "$HOME/.local/bin/praxis"
 "$HOME/.local/bin/praxis" --help
 ```
 
-归档按构建平台生成，例如 `linux-x86_64`、`linux-aarch64` 或 `macos-aarch64`。Linux 二进制依赖构建机的 glibc 和 SQLite 动态库。运行时还需要 `ripgrep`、`bun` 在 `PATH` 中，或通过配置的 `execution.bun` 指定 Bun 的绝对路径。
+归档按构建平台生成，例如 `linux-x86_64`、`linux-aarch64` 或 `macos-aarch64`。默认原生构建使用系统 SQLite；`bundled-sqlite` feature 会把 SQLite 编入二进制。运行时还需要 `ripgrep`、`bun` 在 `PATH` 中，或通过配置的 `execution.bun` 指定 Bun 的绝对路径。
 
 ## 配置
 
@@ -199,7 +199,7 @@ export PATH="$HOME/.bun/bin:$PATH"
 mkdir -p "$HOME/.local/bin"
 ```
 
-只运行发布二进制时至少需要 `libsqlite3-0`、`git`、`bash`、`ripgrep` 和 Bun。不同发行版需要提供 C 编译器和基础开发工具。发布归档不捆绑 Rust、Bun、Git、Bash、ripgrep 或 SQLite。
+默认构建的发布二进制需要 `libsqlite3-0`；使用 `bundled-sqlite` 时不需要运行时 SQLite 库。两种构建都需要 `git`、`bash`、`ripgrep` 和 Bun。不同发行版需要提供 C 编译器和基础开发工具。发布归档不捆绑 Rust、Bun、Git、Bash 或 ripgrep。
 
 ## 检查与打包
 
@@ -211,4 +211,22 @@ cargo build --release --locked
 ./scripts/package-release.sh
 ```
 
-`package-release.sh` 根据当前系统与架构命名归档，并将二进制、`LICENSE`、`README.md` 放入同一顶层目录。Ubuntu CI 使用 stable Rust、`--locked` Cargo 和 Bun，执行相同检查并调用同一打包脚本。CI 只产出构建 artifact，不发布 release。
+Linux 交叉编译需要 Zig、`cargo-zigbuild` 和两个 GNU Rust target：
+
+```bash
+cargo install cargo-zigbuild --locked
+rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+cargo zig-linux
+./scripts/package-release.sh x86_64-unknown-linux-gnu
+./scripts/package-release.sh aarch64-unknown-linux-gnu
+```
+
+以下命令在 macOS 上执行：
+
+```bash
+rustup target add x86_64-apple-darwin
+cargo zigbuild --locked --release --features bundled-sqlite --target x86_64-apple-darwin
+./scripts/package-release.sh x86_64-apple-darwin
+```
+
+`package-release.sh [triple]` 从 `target/<triple>/release/praxis` 取二进制；省略 triple 时按宿主系统与架构从 `target/release/praxis` 打包。归档包含二进制、`LICENSE` 和 `README.md`。Ubuntu CI 仍执行原生构建与打包。CI 只产出构建 artifact，不发布 release。

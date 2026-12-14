@@ -1,0 +1,12 @@
+[alias]
+zig-linux = [
+  "zigbuild",
+  "--locked",
+  "--release",
+  "--features",
+  "bundled-sqlite",
+  "--target",
+  "x86_64-unknown-linux-gnu",
+  "--target",
+  "aarch64-unknown-linux-gnu",
+]
