@@ -3,7 +3,7 @@ use httpmock::{Mock, MockServer, prelude::*};
 use serde_json::json;
 use std::{fs, time::Duration};
 
-fn local_model(ui: &Ui, server: &MockServer) {
+pub(super) fn local_model(ui: &Ui, server: &MockServer) {
     fs::write(ui.root().join("config.toml"), "[model]\nname='tui-local'\n").unwrap();
     fs::write(
         ui.root().join("models.json"),
@@ -20,7 +20,7 @@ fn local_model(ui: &Ui, server: &MockServer) {
 /// A reply to the request whose newest message is `message`. The history of
 /// later requests contains earlier messages, so each mock excludes the ones
 /// that follow it.
-fn reply<'a>(
+pub(super) fn reply<'a>(
     server: &'a MockServer,
     message: &str,
     later: &[&str],
@@ -43,7 +43,7 @@ fn reply<'a>(
 }
 
 #[test]
-fn queued_messages_are_sent_in_order_and_ctrl_z_takes_one_back() {
+fn queued_messages_belong_to_the_daemon_and_ctrl_z_takes_one_back() {
     let server = MockServer::start();
     let first = reply(
         &server,
@@ -68,9 +68,17 @@ fn queued_messages_are_sent_in_order_and_ctrl_z_takes_one_back() {
     ui.wait("running");
     ui.enter("message-two");
     ui.enter("message-three");
-    ui.wait("2 waiting");
+    let screen = ui.wait("Pending · 2");
+    let session = ui.session();
+    let queued = ui.wait_events(&session, "inbox_queued", 2);
+    assert_eq!(queued[1].1["text"], "message-three");
+    for (seq, _) in &queued {
+        assert!(screen.contains(&format!("#{seq}")), "{screen}");
+    }
     ui.send("\x1a");
-    ui.wait("last queued prompt restored to draft");
+    ui.wait("taken back into the draft");
+    let dismissed = ui.wait_events(&session, "inbox_dismissed", 1);
+    assert_eq!(dismissed[0].1["source_seq"], queued[1].0);
 
     ui.wait("REPLY-TWO");
     let screen = ui.wait("● ready");
@@ -83,6 +91,12 @@ fn queued_messages_are_sent_in_order_and_ctrl_z_takes_one_back() {
         at("REPLY-ONE") < at("› message-two") && at("› message-two") < at("REPLY-TWO"),
         "{screen}"
     );
+    let delivered = ui.events(&session, "user_message");
+    let (seq, _) = delivered
+        .iter()
+        .find(|(_, payload)| payload["content"] == "message-two")
+        .unwrap();
+    assert!(screen.contains(&format!("message-two  #{seq}")), "{screen}");
     assert!(
         screen.contains("message-three"),
         "the draft keeps it\n{screen}"
@@ -90,35 +104,6 @@ fn queued_messages_are_sent_in_order_and_ctrl_z_takes_one_back() {
     first.assert();
     second.assert();
     third.assert_calls(0);
-}
-
-#[test]
-fn esc_cancels_the_turn_and_keeps_queued_messages_out_of_the_daemon() {
-    let server = MockServer::start();
-    let slow = reply(
-        &server,
-        "message-one",
-        &["message-two"],
-        "REPLY-ONE",
-        Duration::from_secs(30),
-    );
-    let next = reply(&server, "message-two", &[], "REPLY-TWO", Duration::ZERO);
-    let mut ui = Ui::new(90, 30);
-    local_model(&ui, &server);
-    ui.start();
-
-    ui.enter("message-one");
-    ui.wait("running");
-    ui.enter("message-two");
-    ui.wait("1 waiting");
-    ui.send("\x1b");
-    ui.wait("turn cancelled · 1 queued in ↑");
-    ui.wait("● turn cancelled");
-    assert!(!ui.screen().contains("message-two"));
-    ui.send("\x1b[A");
-    ui.wait("message-two");
-    next.assert_calls(0);
-    slow.assert_calls(1);
 }
 
 #[test]
@@ -169,4 +154,31 @@ fn pasted_lines_reach_the_model_unchanged() {
     ui.send("\r");
     ui.wait("PASTE-REPLY");
     seen.assert();
+}
+
+#[test]
+fn the_message_is_submitted_with_its_whitespace() {
+    let server = MockServer::start();
+    let seen = reply(
+        &server,
+        "\"  lead\\n  trail",
+        &[],
+        "SPACE-REPLY",
+        Duration::ZERO,
+    );
+    let mut ui = Ui::new(90, 30);
+    local_model(&ui, &server);
+    ui.start();
+
+    ui.send("\x1b[200~  lead\r\n  trail  \x1b[201~");
+    ui.wait("trail");
+    ui.send("\r");
+    ui.wait("SPACE-REPLY");
+    seen.assert();
+    // The history keeps the message exactly as typed.
+    let session = ui.session();
+    assert_eq!(
+        ui.events(&session, "user_message")[0].1["content"],
+        "  lead\n  trail  "
+    );
 }

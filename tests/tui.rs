@@ -14,6 +14,8 @@ use std::{
 
 #[path = "tui/conversation.rs"]
 mod conversation;
+#[path = "tui/inbox.rs"]
+mod inbox;
 #[path = "tui/keys.rs"]
 mod keys;
 #[path = "tui/models.rs"]
@@ -215,6 +217,38 @@ impl Ui {
                 |row| row.get(0),
             )
             .unwrap()
+    }
+    /// `(seq, payload)` of the events of one kind that the daemon has written.
+    fn events(&self, session: &str, kind: &str) -> Vec<(i64, serde_json::Value)> {
+        let db = rusqlite::Connection::open(self.state.join("history.db")).unwrap();
+        let mut statement = db
+            .prepare("SELECT seq, payload FROM events WHERE session_id=?1 AND kind=?2 ORDER BY seq")
+            .unwrap();
+        statement
+            .query_map([session, kind], |row| {
+                let payload: String = row.get(1)?;
+                Ok((row.get(0)?, serde_json::from_str(&payload).unwrap()))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+    /// Wait until the daemon has written `count` events of one kind.
+    fn wait_events(
+        &self,
+        session: &str,
+        kind: &str,
+        count: usize,
+    ) -> Vec<(i64, serde_json::Value)> {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let events = self.events(session, kind);
+            if events.len() >= count {
+                return events;
+            }
+            assert!(Instant::now() < deadline, "no {kind} x{count}: {events:?}");
+            thread::sleep(Duration::from_millis(20));
+        }
     }
     fn wait_exit(&mut self) {
         let deadline = Instant::now() + TIMEOUT;
