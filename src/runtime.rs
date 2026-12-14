@@ -1,15 +1,17 @@
 use crate::{
     Result,
-    agent::{Delegation, Execute},
+    agent::{Delegation, Execute, LocalAgents},
     cancel::ProcessGroup,
+    client,
     config::Execution,
-    history::{History, text_of},
+    history::{self, History, TurnWatch, text_of},
     host::{self, Request},
     mcp::Mcp,
     skills::Skills,
 };
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     env,
     fs::File,
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
@@ -17,7 +19,9 @@ use std::{
         net::{UnixListener, UnixStream},
         process::{CommandExt, ExitStatusExt},
     },
+    path::Path,
     process::{Command, ExitStatus, Stdio},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -168,6 +172,7 @@ impl Kernels {
             (false, false) => "none",
         }
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute(
         &mut self,
         history: &mut History,
@@ -176,6 +181,8 @@ impl Kernels {
         mcp: &mut Mcp,
         skills: &Skills,
         delegation: Option<&Delegation>,
+        hosted: bool,
+        agents: &Arc<LocalAgents>,
     ) -> Result<Value> {
         let options = &config.execution;
         let env_references = &config.env_references()[..];
@@ -284,15 +291,18 @@ impl Kernels {
                             match child {
                                 Ok(mut session) => {
                                     let id = session.id().to_owned();
+                                    let linked = cancellation.follow();
+                                    session.set_cancellation(linked);
                                     history.event(
-                                        "delegation_started",
-                                        &json!({"childSessionId":id}),
+                                        "agent_spawned",
+                                        &json!({"childSessionId": id, "name": null, "detached": false}),
                                     )?;
                                     program
                                         .operations
                                         .push(json!({"method":"agent.delegate","target":id}));
+                                    let from = parent.parent_session.clone();
                                     scope.spawn(move || {
-                                        let result = session.run_child(&prompt).map(
+                                        let result = session.run_child(&prompt, Some(&from)).map(
                                             |answer| json!({"childSessionId":id,"answer":answer}),
                                         );
                                         host::respond(stream, result);
@@ -300,6 +310,23 @@ impl Kernels {
                                 }
                                 Err(e) => host::respond(stream, Err(e)),
                             }
+                        }
+                        Request::AgentSpawn { .. }
+                        | Request::AgentList
+                        | Request::AgentStatus { .. }
+                        | Request::AgentWait { .. }
+                        | Request::AgentEvents { .. }
+                        | Request::AgentSend { .. }
+                        | Request::AgentCancel { .. } => {
+                            serve_agent(
+                                stream,
+                                req,
+                                history,
+                                delegation,
+                                &cancellation,
+                                hosted,
+                                agents,
+                            )?;
                         }
                         Request::McpServers => host::respond(stream, Ok(servers.clone())),
                         Request::McpTools { server } => {
@@ -395,6 +422,13 @@ impl Kernels {
                                         json!({"seq":seq})
                                     }
                                     Request::Delegate { .. }
+                                    | Request::AgentSpawn { .. }
+                                    | Request::AgentList
+                                    | Request::AgentStatus { .. }
+                                    | Request::AgentWait { .. }
+                                    | Request::AgentEvents { .. }
+                                    | Request::AgentSend { .. }
+                                    | Request::AgentCancel { .. }
                                     | Request::McpServers
                                     | Request::McpTools { .. }
                                     | Request::McpCall { .. }
@@ -429,6 +463,455 @@ impl Kernels {
         )
     }
 }
+/// Run one `agent.*` request. Waiting and event streams run on their own
+/// thread so this turn can keep accepting host requests.
+fn serve_agent(
+    stream: UnixStream,
+    req: Request,
+    history: &mut History,
+    delegation: Option<&Delegation>,
+    cancellation: &crate::cancel::Cancellation,
+    hosted: bool,
+    agents: &Arc<LocalAgents>,
+) -> Result<()> {
+    match req {
+        Request::AgentSpawn {
+            prompt,
+            name,
+            model,
+            effort,
+            detach,
+        } => {
+            if hosted {
+                let frame = daemon_call(
+                    &history.state,
+                    agent_request(
+                        history,
+                        "agent.spawn",
+                        json!({
+                            "prompt": prompt,
+                            "name": name,
+                            "model": model,
+                            "effort": effort,
+                            "detach": detach,
+                        }),
+                    ),
+                    "spawned",
+                );
+                host::respond(
+                    stream,
+                    frame.map(|frame| json!({"session_id": frame["session_id"]})),
+                );
+            } else if let Some(parent) = delegation {
+                let cancel = cancellation.clone();
+                let result = agents.spawn(
+                    history, parent, &cancel, &prompt, name, model, effort, detach,
+                );
+                host::respond(stream, result);
+            } else {
+                host::respond(
+                    stream,
+                    Err(host::failure("denied", "nested delegation is not allowed")),
+                );
+            }
+        }
+        Request::AgentList => {
+            let result = if hosted {
+                daemon_call(
+                    &history.state,
+                    agent_request(history, "agent.list", json!({})),
+                    "listed",
+                )
+                .map(|frame| frame["agents"].clone())
+            } else {
+                agents.list(&history.state, &history.session)
+            };
+            host::respond(stream, result);
+        }
+        Request::AgentStatus { session_id } => {
+            let result = if hosted {
+                daemon_call(
+                    &history.state,
+                    agent_request(history, "agent.status", json!({"target": session_id})),
+                    "agent_status",
+                )
+                .map(|frame| frame["agent"].clone())
+            } else {
+                agents.status(&history.state, &session_id)
+            };
+            host::respond(stream, result);
+        }
+        Request::AgentSend {
+            session_id,
+            text,
+            how,
+        } => {
+            if !hosted && session_id == "parent" {
+                host::respond(stream, retain_for_owner(history, &text, &how));
+            } else if hosted {
+                let result = daemon_call(
+                    &history.state,
+                    agent_request(
+                        history,
+                        "agent.send",
+                        json!({"target": session_id, "text": text, "how": how}),
+                    ),
+                    "sent",
+                )
+                .map(|frame| json!({"seq": frame["seq"]}));
+                host::respond(stream, result);
+            } else {
+                let result =
+                    agents.send(&history.state, &session_id, &text, &how, &history.session);
+                host::respond(stream, result);
+            }
+        }
+        Request::AgentCancel { session_id } => {
+            let result = if hosted {
+                daemon_call(
+                    &history.state,
+                    agent_request(history, "agent.cancel", json!({"target": session_id})),
+                    "agent_done",
+                )
+                .map(|_| json!({}))
+            } else {
+                agents.cancel(&session_id)
+            };
+            host::respond(stream, result);
+        }
+        Request::AgentWait {
+            session_ids,
+            any,
+            timeout,
+        } => {
+            if session_ids.is_empty() {
+                host::respond(
+                    stream,
+                    Err(host::failure("invalid", "agent.wait needs a session id")),
+                );
+                return Ok(());
+            }
+            if hosted {
+                let state = history.state.clone();
+                let caller = history.session.clone();
+                let turn = history.turn_id().to_owned();
+                thread::spawn(move || {
+                    stream_daemon_wait(&state, &caller, &turn, &session_ids, any, timeout, stream);
+                });
+            } else {
+                let state = history.state.clone();
+                let agents = Arc::clone(agents);
+                thread::spawn(move || {
+                    stream_local_wait(&agents, &state, &session_ids, any, timeout, stream);
+                });
+            }
+        }
+        Request::AgentEvents { session_id, after } => {
+            if hosted {
+                let state = history.state.clone();
+                let caller = history.session.clone();
+                let turn = history.turn_id().to_owned();
+                thread::spawn(move || {
+                    stream_daemon_events(&state, &caller, &turn, &session_id, after, stream);
+                });
+            } else {
+                let state = history.state.clone();
+                let agents = Arc::clone(agents);
+                thread::spawn(move || {
+                    stream_local_events(&agents, &state, &session_id, after, stream);
+                });
+            }
+        }
+        _ => host::respond(
+            stream,
+            Err(host::failure("invalid", "not an agent request")),
+        ),
+    }
+    Ok(())
+}
+
+fn agent_request(history: &History, op: &str, mut body: Value) -> Value {
+    body["op"] = json!(op);
+    body["session_id"] = json!(history.session);
+    body["turn_id"] = json!(history.turn_id());
+    body
+}
+
+/// Foreground has no live inbox. A child's steer is retained for the owner.
+fn retain_for_owner(history: &History, text: &str, how: &str) -> Result<Value> {
+    if how != "steer" {
+        return Err(host::failure("denied", "a child may only steer its owner"));
+    }
+    if text.trim().is_empty() {
+        return Err(host::failure("invalid", "agent.send needs text"));
+    }
+    let parent = history::identity(&history.state, &history.session)?
+        .and_then(|(parent, _)| parent)
+        .ok_or("this session has no owner")?;
+    let event = history::publish(
+        &history.state,
+        &parent,
+        "inbox",
+        "inbox_steered",
+        &json!({"text": text, "target_turn": "inbox", "from": history.session}),
+        |_| {},
+    )?;
+    Ok(json!({"seq": event.seq}))
+}
+
+fn daemon_call(state: &Path, request: Value, kind: &str) -> Result<Value> {
+    let mut conn =
+        client::connect(state)?.ok_or("no daemon is listening on this state directory")?;
+    conn.send(&request)?;
+    loop {
+        let Some(frame) = conn.next_frame()? else {
+            return Err("the daemon closed the connection".into());
+        };
+        match frame["type"].as_str() {
+            Some("error") => {
+                return Err(frame["message"]
+                    .as_str()
+                    .unwrap_or("the daemon refused the request")
+                    .to_owned()
+                    .into());
+            }
+            Some(found) if found == kind => return Ok(frame),
+            _ => {}
+        }
+    }
+}
+
+fn stream_daemon_wait(
+    state: &Path,
+    caller: &str,
+    turn: &str,
+    ids: &[String],
+    any: bool,
+    timeout: Option<u64>,
+    stream: UnixStream,
+) {
+    let request = json!({
+        "op": "agent.wait",
+        "session_id": caller,
+        "turn_id": turn,
+        "session_ids": ids,
+        "any": any,
+        "timeout": timeout,
+    });
+    let mut conn = match client::connect(state) {
+        Ok(Some(conn)) => conn,
+        Ok(None) => {
+            host::respond(
+                stream,
+                Err("no daemon is listening on this state directory".into()),
+            );
+            return;
+        }
+        Err(error) => {
+            host::respond(stream, Err(error));
+            return;
+        }
+    };
+    if let Err(error) = conn.send(&request) {
+        host::respond(stream, Err(error));
+        return;
+    }
+    loop {
+        let frame = match conn.next_frame() {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return,
+            Err(error) => {
+                host::respond(stream, Err(error));
+                return;
+            }
+        };
+        match frame["type"].as_str() {
+            Some("error") => {
+                host::respond(
+                    stream,
+                    Err(frame["message"]
+                        .as_str()
+                        .unwrap_or("the daemon refused the request")
+                        .to_owned()
+                        .into()),
+                );
+                return;
+            }
+            Some("event") => {
+                let mut out = match stream.try_clone() {
+                    Ok(out) => out,
+                    Err(_) => return,
+                };
+                if writeln!(out, "{}", json!({"event": frame})).is_err() {
+                    return;
+                }
+            }
+            Some("wait") => {
+                host::respond(
+                    stream,
+                    Ok(json!({"finished": frame["finished"], "timed_out": frame["timed_out"]})),
+                );
+                return;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn stream_local_wait(
+    agents: &LocalAgents,
+    state: &Path,
+    ids: &[String],
+    any: bool,
+    timeout: Option<u64>,
+    mut stream: UnixStream,
+) {
+    for id in ids {
+        if let Err(error) = agents.status(state, id) {
+            host::respond(stream, Err(error));
+            return;
+        }
+    }
+    let deadline = timeout.map(|ms| Instant::now() + Duration::from_millis(ms));
+    let mut reported = HashSet::new();
+    loop {
+        let mut finished = Vec::new();
+        for id in ids {
+            let watched = match history::turn_watch(state, id) {
+                Ok(watched) => watched,
+                Err(error) => {
+                    host::respond(stream, Err(error));
+                    return;
+                }
+            };
+            if let TurnWatch::Finished(event) = watched {
+                if reported.insert(id.clone())
+                    && writeln!(
+                        stream,
+                        "{}",
+                        json!({"event": crate::daemon::event_frame(&event)})
+                    )
+                    .is_err()
+                {
+                    return;
+                }
+                finished.push(history::end_row(id, &event));
+            }
+        }
+        let ready = if any {
+            !finished.is_empty()
+        } else {
+            finished.len() == ids.len()
+        };
+        let timed_out = deadline.is_some_and(|deadline| Instant::now() >= deadline);
+        if ready || timed_out {
+            host::respond(
+                stream,
+                Ok(json!({"finished": finished, "timed_out": timed_out && !ready})),
+            );
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn stream_daemon_events(
+    state: &Path,
+    caller: &str,
+    turn: &str,
+    target: &str,
+    after: i64,
+    mut stream: UnixStream,
+) {
+    let request = json!({
+        "op": "agent.events",
+        "session_id": caller,
+        "turn_id": turn,
+        "target": target,
+        "after": after,
+    });
+    let mut conn = match client::connect(state) {
+        Ok(Some(conn)) => conn,
+        Ok(None) => {
+            host::respond(
+                stream,
+                Err("no daemon is listening on this state directory".into()),
+            );
+            return;
+        }
+        Err(error) => {
+            host::respond(stream, Err(error));
+            return;
+        }
+    };
+    if let Err(error) = conn.send(&request) {
+        host::respond(stream, Err(error));
+        return;
+    }
+    loop {
+        let frame = match conn.next_frame() {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return,
+            Err(error) => {
+                host::respond(stream, Err(error));
+                return;
+            }
+        };
+        match frame["type"].as_str() {
+            Some("error") => {
+                host::respond(
+                    stream,
+                    Err(frame["message"]
+                        .as_str()
+                        .unwrap_or("the daemon refused the request")
+                        .to_owned()
+                        .into()),
+                );
+                return;
+            }
+            Some("event") if writeln!(stream, "{}", json!({"event": frame})).is_err() => {
+                return;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn stream_local_events(
+    agents: &LocalAgents,
+    state: &Path,
+    id: &str,
+    mut after: i64,
+    mut stream: UnixStream,
+) {
+    if let Err(error) = agents.status(state, id) {
+        host::respond(stream, Err(error));
+        return;
+    }
+    loop {
+        let events = match history::read(state, id, after) {
+            Ok(events) => events,
+            Err(error) => {
+                host::respond(stream, Err(error));
+                return;
+            }
+        };
+        for event in events {
+            after = event.seq;
+            if writeln!(
+                stream,
+                "{}",
+                json!({"event": crate::daemon::event_frame(&event)})
+            )
+            .is_err()
+            {
+                return;
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Read the requests of the connections that have finished sending. A
 /// connection that has not closed its write side yet stays pending, so a
 /// silent client never blocks the caller.

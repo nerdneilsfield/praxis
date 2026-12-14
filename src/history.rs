@@ -82,13 +82,19 @@ pub(crate) struct History {
 
 fn connect(state: &Path) -> Result<Connection> {
     let db = Connection::open(state.join("history.db"))?;
+    db.busy_timeout(std::time::Duration::from_secs(5))?;
     match db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
         0 => {
             db.execute_batch(include_str!("../migrations/001.sql"))?;
             db.execute_batch(include_str!("../migrations/002.sql"))?;
+            db.execute_batch(include_str!("../migrations/003.sql"))?;
         }
-        3 => db.execute_batch(include_str!("../migrations/002.sql"))?,
-        4 => (),
+        3 => {
+            db.execute_batch(include_str!("../migrations/002.sql"))?;
+            db.execute_batch(include_str!("../migrations/003.sql"))?;
+        }
+        4 => db.execute_batch(include_str!("../migrations/003.sql"))?,
+        5 => (),
         v => return Err(format!("unsupported history schema {v}").into()),
     }
     Ok(db)
@@ -416,11 +422,14 @@ pub struct Summary {
     pub workspace: String,
     pub last_seq: i64,
     pub pending: usize,
+    pub parent: Option<String>,
+    pub name: Option<String>,
 }
 
-/// The top-level sessions of one workspace, or of all of them, least
-/// recently active first. Reads through a connection of its own.
-pub fn summaries(workspace: Option<&Path>, state: &Path) -> Result<Vec<Summary>> {
+/// Sessions of one workspace, or of all of them, least recently active first.
+/// `children` includes sessions that have an owner. Reads through a connection
+/// of its own.
+pub fn summaries(workspace: Option<&Path>, state: &Path, children: bool) -> Result<Vec<Summary>> {
     if !state.join("history.db").exists() {
         return Ok(Vec::new());
     }
@@ -436,27 +445,32 @@ pub fn summaries(workspace: Option<&Path>, state: &Path) -> Result<Vec<Summary>>
     };
     let db = connect(&state)?;
     let mut stmt = db.prepare(
-        "SELECT id, workspace, COALESCE((SELECT MAX(seq) FROM events WHERE session_id=sessions.id),0)
-         FROM sessions WHERE parent_session IS NULL AND (?1 IS NULL OR workspace=?1)
+        "SELECT id, workspace, COALESCE((SELECT MAX(seq) FROM events WHERE session_id=sessions.id),0),
+                parent_session, name
+         FROM sessions WHERE (?2 OR parent_session IS NULL) AND (?1 IS NULL OR workspace=?1)
          ORDER BY COALESCE((SELECT MAX(rowid) FROM events WHERE session_id=sessions.id),0), rowid",
     )?;
     let rows = stmt
-        .query_map([workspace], |r| {
+        .query_map(params![workspace, children], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, i64>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     rows.into_iter()
-        .map(|(id, workspace, last_seq)| {
+        .map(|(id, workspace, last_seq, parent, name)| {
             let pending = pending_inbox(&state, &id)?.len();
             Ok(Summary {
                 id,
                 workspace,
                 last_seq,
                 pending,
+                parent,
+                name,
             })
         })
         .collect()
@@ -505,6 +519,208 @@ pub(crate) fn board(workspace: &Path, state: &Path) -> Result<Vec<BoardSession>>
             })
         })
         .collect()
+}
+
+/// The owner and name of a session, when the session exists.
+pub fn identity(state: &Path, session: &str) -> Result<Option<(Option<String>, Option<String>)>> {
+    if !state.join("history.db").exists() {
+        return Ok(None);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    Ok(db
+        .query_row(
+            "SELECT parent_session, name FROM sessions WHERE id=?1",
+            [session],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
+/// Sessions owned by `parent`, in creation order.
+pub fn children_of(state: &Path, parent: &str) -> Result<Vec<(String, Option<String>)>> {
+    if !state.join("history.db").exists() {
+        return Ok(Vec::new());
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let mut stmt =
+        db.prepare("SELECT id, name FROM sessions WHERE parent_session=?1 ORDER BY rowid")?;
+    let rows = stmt
+        .query_map([parent], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub(crate) fn latest_turn(state: &Path, session: &str) -> Result<Option<String>> {
+    if !state.join("history.db").exists() {
+        return Ok(None);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    Ok(db
+        .query_row(
+            "SELECT turn_id FROM events WHERE session_id=?1 AND kind='turn_started' ORDER BY seq DESC LIMIT 1",
+            [session],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// Whether some session already carries this name.
+pub fn name_taken(state: &Path, name: &str) -> Result<bool> {
+    if !state.join("history.db").exists() {
+        return Ok(false);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE name=?1)",
+        [name],
+        |row| row.get(0),
+    )?)
+}
+
+/// The body of the session's current snapshot.
+pub fn snapshot_body(state: &Path, session: &str) -> Result<Value> {
+    let db = connect(&state.canonicalize()?)?;
+    let body: String = db
+        .query_row(
+            "SELECT body FROM snapshots WHERE id=(SELECT snapshot_id FROM sessions WHERE id=?1)",
+            [session],
+            |row| row.get(0),
+        )
+        .map_err(|_| format!("unknown session {session}"))?;
+    Ok(serde_json::from_str(&body)?)
+}
+
+/// Token totals recorded for one session.
+pub fn usage_value(state: &Path, session: &str) -> Result<Value> {
+    if !state.join("history.db").exists() {
+        return Ok(json!({}));
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let (input, output, cost): (Option<i64>, Option<i64>, Option<f64>) = db.query_row(
+        "SELECT SUM(json_extract(payload,'$.input_tokens')),
+                SUM(json_extract(payload,'$.output_tokens')),
+                SUM(json_extract(payload,'$.cost_usd'))
+         FROM events WHERE session_id=?1 AND kind='model_usage'",
+        [session],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    Ok(json!({
+        "input_tokens": input,
+        "output_tokens": output,
+        "cost_usd": cost,
+    }))
+}
+
+/// One child as `agent.list` and `agent.status` report it.
+pub fn describe_agent(
+    state: &Path,
+    id: &str,
+    name: Option<&str>,
+    running: bool,
+    turn_id: Option<&str>,
+) -> Result<Value> {
+    let outcome = turn_outcome(state, id)?;
+    let active_turn = if running {
+        turn_id
+            .map(str::to_owned)
+            .or(latest_turn(state, id).ok().flatten())
+    } else {
+        None
+    };
+    let (status, turn) = if running {
+        ("running", active_turn)
+    } else {
+        match outcome.as_ref().map(|event| event.kind.as_str()) {
+            Some("turn_failed") => ("failed", outcome.as_ref().map(|event| event.turn.clone())),
+            Some("turn_cancelled") => (
+                "cancelled",
+                outcome.as_ref().map(|event| event.turn.clone()),
+            ),
+            _ => ("idle", outcome.as_ref().map(|event| event.turn.clone())),
+        }
+    };
+    Ok(json!({
+        "session_id": id,
+        "name": name,
+        "status": status,
+        "turn_id": turn,
+        "usage": usage_value(state, id)?,
+    }))
+}
+
+/// A turn that is still open, or the event that closed the latest one.
+pub(crate) enum TurnWatch {
+    Pending,
+    Finished(Event),
+}
+
+/// Whether the latest turn of a session has ended. A session with no turn yet is pending.
+pub(crate) fn turn_watch(state: &Path, session: &str) -> Result<TurnWatch> {
+    let started = latest_turn(state, session)?;
+    let outcome = turn_outcome(state, session)?;
+    match (started, outcome) {
+        (Some(started), Some(event)) if event.turn == started => Ok(TurnWatch::Finished(event)),
+        _ => Ok(TurnWatch::Pending),
+    }
+}
+
+/// One finished child, as `agent.wait` returns it.
+pub(crate) fn end_row(id: &str, event: &Event) -> Value {
+    let (status, text, reason) =
+        end_status(event).unwrap_or(("failed", None, Some("unknown end".into())));
+    json!({
+        "session_id": id,
+        "status": status,
+        "text": text,
+        "reason": reason,
+    })
+}
+
+/// The status, text and reason of a turn that has ended, taken from its last event.
+pub fn end_status(event: &Event) -> Option<(&'static str, Option<String>, Option<String>)> {
+    let text = event.payload["text"].as_str().map(str::to_owned);
+    let reason = event.payload["reason"].as_str().map(str::to_owned);
+    match event.kind.as_str() {
+        "turn_finished" => Some(("finished", text, None)),
+        "turn_failed" => Some(("failed", None, reason)),
+        "turn_cancelled" => Some(("cancelled", None, reason)),
+        _ => None,
+    }
+}
+
+/// The latest terminal event of a session, if a turn has ended.
+pub fn turn_outcome(state: &Path, session: &str) -> Result<Option<Event>> {
+    if !state.join("history.db").exists() {
+        return Ok(None);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let row: Option<(i64, i64, String, String, String)> = db
+        .query_row(
+            "SELECT rowid, seq, turn_id, kind, payload FROM events
+             WHERE session_id=?1 AND kind IN ('turn_finished','turn_failed','turn_cancelled')
+             ORDER BY seq DESC LIMIT 1",
+            [session],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    row.map(|(cursor, seq, turn, kind, payload)| {
+        Ok(Event {
+            cursor,
+            seq,
+            turn,
+            kind,
+            payload: serde_json::from_str(&payload)?,
+        })
+    })
+    .transpose()
 }
 
 /// What the session picker shows of a session besides its id.
@@ -689,7 +905,7 @@ impl History {
 
     /// The top-level sessions of one workspace, least recently active first.
     pub fn list(workspace: &Path, state: &Path) -> Result<Vec<String>> {
-        Ok(summaries(Some(workspace), state)?
+        Ok(summaries(Some(workspace), state, false)?
             .into_iter()
             .map(|summary| summary.id)
             .collect())
@@ -794,6 +1010,33 @@ impl History {
             params![self.session, id],
         )?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Give this session a name. A name another session already has is refused.
+    pub fn set_name(&self, name: &str) -> Result<()> {
+        match self.db.execute(
+            "UPDATE sessions SET name=?2 WHERE id=?1",
+            params![self.session, name],
+        ) {
+            Ok(_) => Ok(()),
+            Err(error)
+                if error
+                    .to_string()
+                    .contains("UNIQUE constraint failed: sessions.name") =>
+            {
+                Err(format!("name {name} is already in use").into())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Remove a session that was created and then not started.
+    pub fn discard(self) -> Result<()> {
+        self.db
+            .execute("DELETE FROM snapshots WHERE session_id=?1", [&self.session])?;
+        self.db
+            .execute("DELETE FROM sessions WHERE id=?1", [&self.session])?;
         Ok(())
     }
 

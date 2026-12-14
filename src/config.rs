@@ -260,6 +260,27 @@ struct Global {
     decisions: Decisions,
     remote: Vec<Remote>,
     bridge: Vec<Bridge>,
+    agents: Agents,
+}
+
+/// How many child agents may run at once, set by the user.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Agents {
+    #[serde(default = "default_max_running")]
+    pub max_running: u32,
+}
+
+fn default_max_running() -> u32 {
+    4
+}
+
+impl Default for Agents {
+    fn default() -> Self {
+        Self {
+            max_running: default_max_running(),
+        }
+    }
 }
 
 /// What a user of a remote channel may ask of the daemon.
@@ -334,6 +355,7 @@ pub struct Daemon {
     pub remote: Vec<Remote>,
     pub bridge: Vec<Bridge>,
     pub decisions: Decisions,
+    pub agents: Agents,
 }
 
 impl Daemon {
@@ -371,6 +393,7 @@ impl Daemon {
             remote,
             bridge: global.bridge,
             decisions: global.decisions,
+            agents: global.agents,
         })
     }
 }
@@ -608,6 +631,7 @@ pub struct Config {
     pub mcp_env_references: Vec<String>,
     pub project_root: PathBuf,
     pub project_trusted: bool,
+    pub agents: Agents,
     fields: Vec<(String, String, String)>,
 }
 
@@ -1882,6 +1906,7 @@ impl Config {
             mcp_env_references,
             project_root: trust.root,
             project_trusted: project_enabled,
+            agents: g.agents,
             fields,
         })
     }

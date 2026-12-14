@@ -8,7 +8,7 @@ use crate::{
     },
     context, context_budget,
     context_budget::ContextStats,
-    history::{History, InboxEntry, Sink, UNKNOWN, output_text, unfinished_executions},
+    history::{self, History, InboxEntry, Sink, UNKNOWN, output_text, unfinished_executions},
     mcp::Mcp,
     provider::{ProviderResponse, chat::Chat},
     refine::{self, Approver, Outcome},
@@ -18,8 +18,13 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
     time::Instant,
 };
 
@@ -29,6 +34,8 @@ pub(crate) struct InboxMessage {
     pub text: String,
     /// The channel user the message came from, when it did not come from a terminal.
     pub origin: Option<Value>,
+    /// The session that sent the message, when it was not the user.
+    pub from: Option<String>,
 }
 
 pub(crate) trait Inbox: Send {
@@ -246,6 +253,10 @@ pub struct Session {
     mcp: Mcp,
     skills: Skills,
     inbox: Option<Box<dyn Inbox>>,
+    /// Child agents started in this process. A daemon-hosted session leaves
+    /// this empty and forwards `agent.*` to the daemon instead.
+    local: std::sync::Arc<LocalAgents>,
+    hosted: bool,
 }
 
 impl Session {
@@ -256,6 +267,7 @@ impl Session {
         project_trusted: bool,
         mcp_config: McpConfig,
         skills: Skills,
+        max_running: u32,
     ) -> Result<Self> {
         let cancellation = history.cancellation().clone();
         let env_references = fixed.env_references();
@@ -276,7 +288,13 @@ impl Session {
             skills,
             kernels: Default::default(),
             inbox: None,
+            local: std::sync::Arc::new(LocalAgents::new(max_running)),
+            hosted: false,
         })
+    }
+
+    pub(crate) fn set_hosted(&mut self) {
+        self.hosted = true;
     }
 
     /// Start a session with a snapshot of the entry files as they are now.
@@ -292,6 +310,7 @@ impl Session {
             config.project_trusted,
             config.mcp.clone(),
             skills,
+            config.agents.max_running,
         )
     }
 
@@ -351,6 +370,7 @@ impl Session {
             config.project_trusted,
             config.mcp.clone(),
             skills,
+            config.agents.max_running,
         )
     }
 
@@ -430,10 +450,19 @@ impl Session {
         Ok(format!("effort {effort}"))
     }
 
-    pub(crate) fn run_child(&mut self, prompt: &str) -> Result<String> {
+    pub(crate) fn run_child(&mut self, prompt: &str, from: Option<&str>) -> Result<String> {
         let mut model = self.model()?;
         model.set_cancellation(self.cancellation.clone());
-        self.run_turn(&mut model, prompt, None, None, false)
+        self.run_turn(&mut model, prompt, None, None, from, false)
+    }
+
+    pub(crate) fn set_name(&mut self, name: &str) -> Result<()> {
+        self.history.set_name(name)
+    }
+
+    /// Delete a session that was created and then not started.
+    pub(crate) fn discard(self) -> Result<()> {
+        self.history.discard()
     }
 
     /// Close a turn that left no end of its own: a compaction or a refinement
@@ -926,7 +955,7 @@ impl Session {
     }
 
     pub fn turn(&mut self, model: &mut impl Provider, prompt: &str) -> Result<String> {
-        self.run_turn(model, prompt, None, None, true)
+        self.run_turn(model, prompt, None, None, None, true)
     }
 
     pub(crate) fn turn_from(
@@ -935,8 +964,10 @@ impl Session {
         prompt: &str,
         source_seq: Option<i64>,
         origin: Option<&Value>,
+        from: Option<&str>,
+        allow_delegation: bool,
     ) -> Result<String> {
-        self.run_turn(model, prompt, source_seq, origin, true)
+        self.run_turn(model, prompt, source_seq, origin, from, allow_delegation)
     }
 
     fn run_turn(
@@ -945,11 +976,12 @@ impl Session {
         prompt: &str,
         source_seq: Option<i64>,
         origin: Option<&Value>,
+        from: Option<&str>,
         allow_delegation: bool,
     ) -> Result<String> {
         self.prepare_turn();
         self.history.begin_turn()?;
-        let result = self.turn_inner(model, prompt, source_seq, origin, allow_delegation);
+        let result = self.turn_inner(model, prompt, source_seq, origin, from, allow_delegation);
         self.finish_turn(result)
     }
 
@@ -959,6 +991,7 @@ impl Session {
         prompt: &str,
         source_seq: Option<i64>,
         origin: Option<&Value>,
+        from: Option<&str>,
         allow_delegation: bool,
     ) -> Result<String> {
         self.mark_unknown()?;
@@ -971,6 +1004,9 @@ impl Session {
         }
         if let Some(origin) = origin {
             user["origin"] = origin.clone();
+        }
+        if let Some(from) = from {
+            user["from"] = json!(from);
         }
         self.history.event("user_message", &user)?;
         input.push(PromptItem::event(
@@ -999,6 +1035,9 @@ impl Session {
             });
             if let Some(origin) = message.origin {
                 user["origin"] = origin;
+            }
+            if let Some(from) = message.from {
+                user["from"] = json!(from);
             }
             self.history.event("user_message", &user)?;
             input.push(PromptItem::event(
@@ -1087,6 +1126,8 @@ impl Session {
                 program.operations.push(json!({"method":if program.python {"python"}else{"shell"},"target":program.command.lines().next().unwrap_or_default()}));
                 self.history.event("execution_started", &event)?;
                 let started = Instant::now();
+                let hosted = self.hosted;
+                let agents = Arc::clone(&self.local);
                 let result = self.kernels.lock().unwrap().execute(
                     &mut self.history,
                     program,
@@ -1094,6 +1135,8 @@ impl Session {
                     &mut self.mcp,
                     &self.skills,
                     delegation.as_ref(),
+                    hosted,
+                    &agents,
                 );
                 event["operations"] = Value::Array(std::mem::take(&mut program.operations));
                 event["duration_ms"] =
@@ -1334,14 +1377,17 @@ impl Session {
     }
 
     fn finish_turn(&mut self, result: Result<String>) -> Result<String> {
+        self.local.reap();
         let cancelled = self.cancellation.is_cancelled();
+        // `close` marks the cancellation completed, which drops the reason.
+        let reason = self.cancellation.reason();
         if cancelled || result.is_err() {
             self.cancellation.close();
             let cleanup = self.history.processes().cleanup();
             self.save_changes()?;
             if cancelled {
                 self.history
-                    .event("turn_cancelled", &json!({"reason":"cancelled"}))?;
+                    .event("turn_cancelled", &json!({"reason": reason}))?;
             } else if let Err(error) = &result {
                 self.history
                     .event("turn_failed", &json!({"reason":error.to_string()}))?;
@@ -1476,10 +1522,305 @@ impl Session {
     }
 }
 
+/// Child agents running in this process. The daemon does not use it.
+pub(crate) struct LocalAgents {
+    max_running: u32,
+    runs: Mutex<Vec<LocalRun>>,
+}
+
+struct LocalRun {
+    id: String,
+    name: Option<String>,
+    cancellation: Arc<Mutex<Cancellation>>,
+    inbox: Arc<Mutex<LocalInbox>>,
+    running: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct LocalInbox {
+    steers: VecDeque<InboxMessage>,
+    queue: VecDeque<InboxMessage>,
+    redirect: Option<InboxMessage>,
+    open: bool,
+}
+
+struct SharedInbox {
+    inner: Arc<Mutex<LocalInbox>>,
+}
+
+impl Inbox for SharedInbox {
+    fn drain_steers(&mut self) -> Vec<InboxMessage> {
+        let mut inbox = self.inner.lock().unwrap();
+        if !inbox.open {
+            return Vec::new();
+        }
+        inbox.steers.drain(..).collect()
+    }
+
+    fn close_or_drain(&mut self) -> Vec<InboxMessage> {
+        let mut inbox = self.inner.lock().unwrap();
+        if inbox.steers.is_empty() {
+            inbox.open = false;
+            Vec::new()
+        } else {
+            inbox.steers.drain(..).collect()
+        }
+    }
+}
+
+const OWNER_ENDED: &str = "所有者回合已结束";
+
+impl LocalAgents {
+    fn new(max_running: u32) -> Self {
+        Self {
+            max_running,
+            runs: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Cancel every child this process started. The owner's turn is over.
+    fn reap(&self) {
+        for run in self.runs.lock().unwrap().iter() {
+            if run.running.load(Ordering::Acquire) {
+                run.cancellation.lock().unwrap().cancel_because(OWNER_ENDED);
+            }
+        }
+    }
+
+    fn run(&self, id: &str) -> Result<LocalRun> {
+        self.runs
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|run| run.id == id)
+            .map(|run| LocalRun {
+                id: run.id.clone(),
+                name: run.name.clone(),
+                cancellation: Arc::clone(&run.cancellation),
+                inbox: Arc::clone(&run.inbox),
+                running: Arc::clone(&run.running),
+            })
+            .ok_or_else(|| format!("{id} is not a child of this session").into())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn(
+        &self,
+        parent: &mut History,
+        delegation: &Delegation,
+        parent_cancel: &Cancellation,
+        prompt: &str,
+        name: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
+        detach: bool,
+    ) -> Result<Value> {
+        if detach {
+            return Err(crate::host::failure(
+                "invalid",
+                "detach is not available without a daemon",
+            ));
+        }
+        if prompt.trim().is_empty() {
+            return Err(crate::host::failure(
+                "invalid",
+                "agent.spawn needs a prompt",
+            ));
+        }
+        let running = self
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|run| run.running.load(Ordering::Acquire))
+            .count() as u32;
+        if running >= self.max_running {
+            return Err(crate::host::failure(
+                "limit",
+                format!("max_running {} reached", self.max_running),
+            ));
+        }
+        if let Some(name) = &name
+            && history::name_taken(&delegation.state, name)?
+        {
+            return Err(crate::host::failure(
+                "invalid",
+                format!("name {name} is already in use"),
+            ));
+        }
+        let mut session = delegation.child(model, effort, parent_cancel)?;
+        if let Some(name) = &name
+            && let Err(error) = session.set_name(name)
+        {
+            session.history.discard()?;
+            return Err(error);
+        }
+        let id = session.id().to_owned();
+        let cancel = Cancellation::new();
+        session.set_cancellation(cancel.clone());
+        let inbox = Arc::new(Mutex::new(LocalInbox {
+            open: true,
+            ..LocalInbox::default()
+        }));
+        let running = Arc::new(AtomicBool::new(true));
+        let slot = Arc::new(Mutex::new(cancel.clone()));
+        parent.event(
+            "agent_spawned",
+            &json!({
+                "childSessionId": id,
+                "name": name,
+                "detached": false,
+            }),
+        )?;
+        self.runs.lock().unwrap().push(LocalRun {
+            id: id.clone(),
+            name: name.clone(),
+            cancellation: Arc::clone(&slot),
+            inbox: Arc::clone(&inbox),
+            running: Arc::clone(&running),
+        });
+        let from = delegation.parent_session.clone();
+        let prompt = prompt.to_owned();
+        thread::spawn(move || {
+            drive_local(session, prompt, Some(from), inbox, slot);
+            running.store(false, Ordering::Release);
+        });
+        Ok(json!({"session_id": id}))
+    }
+
+    pub(crate) fn list(&self, state: &Path, parent: &str) -> Result<Value> {
+        let runs = history::children_of(state, parent)?;
+        let mut rows = Vec::new();
+        for (id, name) in runs {
+            let running = self
+                .runs
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|run| run.id == id)
+                .is_some_and(|run| run.running.load(Ordering::Acquire));
+            rows.push(history::describe_agent(
+                state,
+                &id,
+                name.as_deref(),
+                running,
+                None,
+            )?);
+        }
+        Ok(Value::Array(rows))
+    }
+
+    pub(crate) fn status(&self, state: &Path, id: &str) -> Result<Value> {
+        let run = self.run(id)?;
+        history::describe_agent(
+            state,
+            id,
+            run.name.as_deref(),
+            run.running.load(Ordering::Acquire),
+            None,
+        )
+    }
+
+    pub(crate) fn cancel(&self, id: &str) -> Result<Value> {
+        let run = self.run(id)?;
+        run.cancellation.lock().unwrap().cancel();
+        Ok(json!({}))
+    }
+
+    pub(crate) fn send(
+        &self,
+        state: &Path,
+        id: &str,
+        text: &str,
+        how: &str,
+        from: &str,
+    ) -> Result<Value> {
+        if text.trim().is_empty() {
+            return Err(crate::host::failure("invalid", "agent.send needs text"));
+        }
+        let run = self.run(id)?;
+        let running = run.running.load(Ordering::Acquire);
+        let turn = history::latest_turn(state, id)?.unwrap_or_else(|| "inbox".into());
+        let (kind, turn_id, deliver) = match how {
+            "queue" => ("inbox_queued", "inbox", false),
+            "steer" if running => ("inbox_steered", turn.as_str(), true),
+            "steer" => ("inbox_steered", "inbox", false),
+            "redirect" if running => ("inbox_redirected", turn.as_str(), true),
+            "redirect" => return Err("session has no active turn".into()),
+            _ => {
+                return Err(crate::host::failure(
+                    "invalid",
+                    "how must be queue, steer or redirect",
+                ));
+            }
+        };
+        let mut payload = json!({"text": text, "from": from});
+        if how != "queue" {
+            payload["target_turn"] = json!(turn_id);
+        }
+        let event = history::publish(state, id, turn_id, kind, &payload, |_| {})?;
+        let message = InboxMessage {
+            seq: event.seq,
+            text: text.to_owned(),
+            origin: None,
+            from: Some(from.to_owned()),
+        };
+        let mut inbox = run.inbox.lock().unwrap();
+        match how {
+            "queue" => inbox.queue.push_back(message),
+            "steer" if deliver && inbox.open => inbox.steers.push_back(message),
+            "redirect" if deliver => {
+                inbox.redirect = Some(message);
+                inbox.open = false;
+                run.cancellation.lock().unwrap().cancel();
+            }
+            _ => {}
+        }
+        Ok(json!({"seq": event.seq}))
+    }
+}
+
+fn drive_local(
+    mut session: Session,
+    mut text: String,
+    mut from: Option<String>,
+    inbox: Arc<Mutex<LocalInbox>>,
+    slot: Arc<Mutex<Cancellation>>,
+) {
+    let mut cancel = slot.lock().unwrap().clone();
+    loop {
+        session.set_cancellation(cancel.clone());
+        session.set_inbox(Some(Box::new(SharedInbox {
+            inner: Arc::clone(&inbox),
+        })));
+        let outcome = session.run_child(&text, from.as_deref());
+        let ended = cancel.is_cancelled();
+        let next = {
+            let mut guard = inbox.lock().unwrap();
+            if let Some(message) = guard.redirect.take() {
+                Some(message)
+            } else if outcome.is_ok() && !ended {
+                guard.queue.pop_front()
+            } else {
+                guard.queue.clear();
+                None
+            }
+        };
+        let Some(message) = next else {
+            break;
+        };
+        text = message.text;
+        from = message.from;
+        cancel = Cancellation::new();
+        *slot.lock().unwrap() = cancel.clone();
+        inbox.lock().unwrap().open = true;
+    }
+}
+
 pub(crate) struct Delegation {
     workspace: std::path::PathBuf,
     state: std::path::PathBuf,
-    parent_session: String,
+    pub(crate) parent_session: String,
     fixed: SessionConfig,
     catalog: ModelCatalog,
     snapshot: Value,
@@ -1524,9 +1865,8 @@ impl Delegation {
             self.project_trusted,
             self.mcp_config.clone(),
             self.skills.clone(),
+            0,
         )?;
-        let cancellation = cancellation.follow();
-        session.set_cancellation(cancellation.clone());
         if let Some(name) = model {
             let (_, spec) = self.catalog.resolve(&name)?;
             session.select_model(name, spec)?;
@@ -1536,6 +1876,71 @@ impl Delegation {
         }
         Ok(session)
     }
+}
+
+/// Open a child session of `parent` without starting its turn. The caller holds
+/// the new session's lock and starts the turn itself.
+pub(crate) fn open_spawned(
+    config: &Config,
+    parent: &str,
+    name: Option<&str>,
+    model: Option<String>,
+    effort: Option<String>,
+) -> Result<Session> {
+    let workspace = history::workspace(&config.state_dir, parent)?
+        .ok_or_else(|| format!("unknown session {parent}"))?;
+    let fixed = history::stored_config(&config.state_dir, parent)?;
+    let body = history::snapshot_body(&config.state_dir, parent)?;
+    let trusted = body
+        .get("project_trusted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let history = History::create(
+        Path::new(&workspace),
+        &config.state_dir,
+        &fixed,
+        &body,
+        Some(parent),
+    )?;
+    let mut session = Session::from_history(
+        history,
+        fixed,
+        config.model_catalog(),
+        trusted,
+        config.mcp.clone(),
+        Skills::from_config(config),
+        0,
+    )?;
+    if let Some(name) = name
+        && let Err(error) = session.set_name(name)
+    {
+        session.history.discard()?;
+        return Err(error);
+    }
+    if let Some(model) = model {
+        let spec = match config.model_catalog().resolve(&model) {
+            Ok((_, spec)) => spec,
+            Err(error) => {
+                session.history.discard()?;
+                return Err(error);
+            }
+        };
+        if let Err(error) = session.select_model(model, spec) {
+            session.history.discard()?;
+            return Err(error);
+        }
+    }
+    if let Some(level) = effort {
+        let Some(effort) = reasoning_effort(&level) else {
+            session.history.discard()?;
+            return Err("unknown reasoning effort".into());
+        };
+        if let Err(error) = session.select_effort(effort) {
+            session.history.discard()?;
+            return Err(error);
+        }
+    }
+    Ok(session)
 }
 
 pub fn run_configured(model: &mut impl Provider, config: &Config, prompt: &str) -> Result<String> {
@@ -1635,6 +2040,7 @@ mod tests {
             seq,
             text: text.into(),
             origin: None,
+            from: None,
         }
     }
 

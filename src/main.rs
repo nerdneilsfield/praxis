@@ -163,7 +163,7 @@ enum Action {
     Exec(Exec),
     /// List the sessions of this workspace
     Sessions {
-        /// Every workspace
+        /// Every workspace, with child sessions indented under their owner
         #[arg(long)]
         all: bool,
         #[arg(long)]
@@ -610,11 +610,12 @@ fn sessions(opts: Options, all: bool, json: bool) -> Result<()> {
     let summaries = praxis::summaries(
         (!all).then_some(config.workspace.as_path()),
         &config.state_dir,
+        all,
     )?;
     let active = client::status(&config.state_dir)?
         .map(|status| status.sessions)
         .unwrap_or_default();
-    let rows: Vec<Value> = summaries
+    let mut rows: Vec<Value> = summaries
         .iter()
         .map(|summary| {
             let running = active
@@ -627,15 +628,41 @@ fn sessions(opts: Options, all: bool, json: bool) -> Result<()> {
                 "state": if running.is_some() { "running" } else { "idle" },
                 "turn_id": running.and_then(|session| session.turn_id.as_deref()),
                 "pending": summary.pending,
+                "parent": summary.parent,
+                "name": summary.name,
             })
         })
         .collect();
+    rows.sort_by(|left, right| {
+        let group = |row: &Value| -> String {
+            if let Some(parent) = row["parent"].as_str() {
+                parent.to_owned()
+            } else {
+                row["session_id"].as_str().unwrap_or_default().to_owned()
+            }
+        };
+        let id = |row: &Value| row["session_id"].as_str().unwrap_or_default().to_owned();
+        group(left)
+            .cmp(&group(right))
+            .then(
+                left["parent"]
+                    .is_null()
+                    .cmp(&right["parent"].is_null())
+                    .reverse(),
+            )
+            .then(id(left).cmp(&id(right)))
+    });
     if json {
         return out_json(&json!({"sessions": rows}));
     }
     for row in &rows {
+        let indent = if row["parent"].is_null() { "" } else { "  " };
+        let name = row["name"]
+            .as_str()
+            .map(|name| format!("\t{name}"))
+            .unwrap_or_default();
         out(format!(
-            "{}\t{}\tseq {}\t{}\t{}\tpending {}",
+            "{indent}{}\t{}\tseq {}\t{}\t{}{name}\tpending {}",
             row["session_id"].as_str().unwrap_or_default(),
             row["workspace"].as_str().unwrap_or_default(),
             row["last_seq"],

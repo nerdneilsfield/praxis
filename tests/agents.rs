@@ -1,0 +1,708 @@
+mod common;
+
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new() -> Result<Self> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let path = PathBuf::from(format!(
+            "/tmp/prx-{}-{}-{}",
+            std::process::id(),
+            nanos,
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn command(home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_praxis"));
+    cmd.env("HOME", home)
+        .env("PRAXIS_API_KEY", "agents-test-key")
+        .env_remove("PRAXIS_CONFIG")
+        .env_remove("PRAXIS_MODEL")
+        .env_remove("PRAXIS_BASE_URL")
+        .env_remove("PRAXIS_STATE_DIR")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("all_proxy")
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy");
+    cmd
+}
+
+struct Gateway {
+    addr: std::net::SocketAddr,
+    requests: Receiver<Value>,
+    responses: Option<Sender<Value>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Gateway {
+    fn start() -> Result<Self> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let (requests_tx, requests_rx) = mpsc::channel();
+        let (responses_tx, responses_rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_in_thread = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            loop {
+                if stop_in_thread.load(Ordering::Relaxed) {
+                    break;
+                }
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if stream.set_nonblocking(false).is_err() {
+                            continue;
+                        }
+                        if serve(stream, &requests_tx, &responses_rx).is_err() {
+                            continue;
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(Self {
+            addr,
+            requests: requests_rx,
+            responses: Some(responses_tx),
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn request(&mut self, timeout: Duration) -> Result<Value> {
+        Ok(self.requests.recv_timeout(timeout)?)
+    }
+
+    fn respond(&self, output: Value) -> Result<()> {
+        self.responses
+            .as_ref()
+            .ok_or("gateway closed")?
+            .send(output)?;
+        Ok(())
+    }
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        self.responses.take();
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn serve(
+    mut stream: std::net::TcpStream,
+    requests: &Sender<Value>,
+    responses: &Receiver<Value>,
+) -> Result<()> {
+    let request = read_request(&mut stream)?;
+    requests
+        .send(request)
+        .map_err(|_| "the test dropped the request channel")?;
+    let output = responses
+        .recv()
+        .map_err(|_| "the test dropped the response channel")?;
+    let mut body = String::new();
+    let text = common::text(&output);
+    if !text.is_empty() {
+        body.push_str(&common::text_delta(&text));
+    }
+    body.push_str(&common::completed("reconnect-test", &output, None));
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )?;
+    Ok(())
+}
+
+fn read_request(stream: &mut std::net::TcpStream) -> Result<Value> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    let mut length = 0usize;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            return Err("the gateway connection closed before the request ended".into());
+        }
+        let text = line.trim_end();
+        if text.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = text.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse()?;
+        }
+    }
+    let mut body = vec![0; length];
+    std::io::Read::read_exact(&mut reader, &mut body)?;
+    Ok(serde_json::from_slice(&body)?)
+}
+
+struct Daemon {
+    child: Child,
+}
+
+impl Daemon {
+    fn start(home: &Path, workspace: &Path, state: &Path) -> Result<Self> {
+        Self::spawn(home, workspace, state, Stdio::null())
+    }
+
+    fn configured(home: &Path, workspace: &Path, state: &Path, config: &str) -> Result<Self> {
+        let dir = home.join(".config/praxis");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("config.toml"), config)?;
+        Self::spawn(home, workspace, state, Stdio::null())
+    }
+
+    fn spawn(home: &Path, workspace: &Path, state: &Path, stderr: Stdio) -> Result<Self> {
+        let child = command(home)
+            .arg("--workspace")
+            .arg(workspace)
+            .arg("--state-dir")
+            .arg(state)
+            .args(["daemon", "run"])
+            .stdout(Stdio::null())
+            .stderr(stderr)
+            .spawn()?;
+        let daemon = Self { child };
+        let path = praxis::daemon::socket_path(state);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if UnixStream::connect(&path).is_ok() {
+                return Ok(daemon);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        Err(format!("no daemon is listening on {}", path.display()).into())
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct Proc(Child);
+
+impl Drop for Proc {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct Layout {
+    #[allow(dead_code)]
+    root: TempDir,
+    home: PathBuf,
+    workspace: PathBuf,
+    state: PathBuf,
+}
+
+impl Layout {
+    fn new() -> Result<Self> {
+        let root = TempDir::new()?;
+        let home = root.path.join("home");
+        let workspace = root.path.join("work");
+        let state = root.path.join("state");
+        fs::create_dir_all(&home)?;
+        fs::create_dir_all(&workspace)?;
+        fs::create_dir_all(&state)?;
+        Ok(Self {
+            root,
+            home,
+            workspace,
+            state,
+        })
+    }
+}
+
+fn function_call(command: &str) -> Value {
+    json!([{
+        "type": "function_call",
+        "name": "shell",
+        "call_id": "c1",
+        "arguments": json!({"command": command}).to_string()
+    }])
+}
+
+fn python_sleep(seconds: u64) -> Value {
+    json!([{
+        "type": "function_call",
+        "name": "python",
+        "call_id": "c1",
+        "arguments": json!({"code": format!("import time\ntime.sleep({seconds})")}).to_string()
+    }])
+}
+
+fn final_answer(text: &str) -> Value {
+    json!([{
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": text}]
+    }])
+}
+
+fn without_meter(value: &str) -> &str {
+    value.split("\n\n[Praxis meter").next().unwrap()
+}
+
+fn user_text(request: &Value) -> String {
+    request["input"]
+        .as_array()
+        .and_then(|items| items.first())
+        .and_then(|item| item["content"].as_str())
+        .map(without_meter)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn tool_blob(request: &Value) -> String {
+    request["input"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["type"] == "function_call_output")
+        .filter_map(|item| item["output"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn exec(layout: &Layout, base_url: &str, foreground: bool, prompt: &str) -> Result<Proc> {
+    let mut cmd = command(&layout.home);
+    cmd.arg("--workspace")
+        .arg(&layout.workspace)
+        .arg("--state-dir")
+        .arg(&layout.state)
+        .arg("exec");
+    if foreground {
+        cmd.arg("--foreground");
+    }
+    cmd.args(["--model", "reconnect-test", "--base-url"])
+        .arg(base_url)
+        .arg(prompt)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    Ok(Proc(cmd.spawn()?))
+}
+
+fn db(state: &Path) -> Result<Connection> {
+    let db = Connection::open(state.join("history.db"))?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    Ok(db)
+}
+
+fn payloads(state: &Path, session: &str, kind: &str) -> Result<Vec<Value>> {
+    let db = db(state)?;
+    let mut stmt =
+        db.prepare("SELECT payload FROM events WHERE session_id=?1 AND kind=?2 ORDER BY seq")?;
+    let rows = stmt.query_map((session, kind), |row| row.get::<_, String>(0))?;
+    rows.map(|text| Ok(serde_json::from_str(&text?)?)).collect()
+}
+
+fn wait_payload(state: &Path, session: &str, kind: &str) -> Result<Value> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(payload) = payloads(state, session, kind)?.pop() {
+            return Ok(payload);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("timed out waiting for {kind} on {session}").into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn children(state: &Path) -> Result<Vec<(String, Option<String>, String)>> {
+    let db = db(state)?;
+    let mut stmt = db.prepare(
+        "SELECT id, name, parent_session FROM sessions WHERE parent_session IS NOT NULL ORDER BY rowid",
+    )?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
+fn parent_id(state: &Path) -> Result<String> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let db = db(state)?;
+        let id: Option<String> = db
+            .query_row(
+                "SELECT id FROM sessions WHERE parent_session IS NULL ORDER BY rowid LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .ok();
+        if let Some(id) = id {
+            return Ok(id);
+        }
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for the parent session".into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn sessions_text(layout: &Layout, all: bool) -> Result<String> {
+    let mut cmd = command(&layout.home);
+    cmd.arg("--workspace")
+        .arg(&layout.workspace)
+        .arg("--state-dir")
+        .arg(&layout.state)
+        .arg("sessions");
+    if all {
+        cmd.arg("--all");
+    }
+    let out = cmd.output()?;
+    if !out.status.success() {
+        return Err(format!("sessions failed: {}", String::from_utf8_lossy(&out.stderr)).into());
+    }
+    Ok(String::from_utf8(out.stdout)?)
+}
+
+fn status(state: &Path) -> Result<Value> {
+    daemon_line(state, &json!({"op": "status"}))
+}
+
+fn daemon_line(state: &Path, request: &Value) -> Result<Value> {
+    let mut stream = UnixStream::connect(praxis::daemon::socket_path(state))?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    serde_json::to_writer(&mut stream, request)?;
+    stream.write_all(b"\n")?;
+    stream.flush()?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line)?;
+    Ok(serde_json::from_str(line.trim())?)
+}
+
+fn watch(state: &Path) -> Result<BufReader<UnixStream>> {
+    let mut stream = UnixStream::connect(praxis::daemon::socket_path(state))?;
+    stream.set_read_timeout(Some(Duration::from_millis(200)))?;
+    writeln!(stream, "{}", json!({"op": "watch"}))?;
+    let mut reader = BufReader::new(stream);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if Instant::now() >= deadline {
+            return Err("watch did not catch up".into());
+        }
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => return Err("watch closed".into()),
+            Ok(_) if serde_json::from_str::<Value>(&line)?["type"] == "caught_up" => {
+                return Ok(reader);
+            }
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn watch_frames(reader: &mut BufReader<UnixStream>, timeout: Duration) -> Result<Vec<Value>> {
+    let deadline = Instant::now() + timeout;
+    let mut frames = Vec::new();
+    while Instant::now() < deadline {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => frames.push(serde_json::from_str(line.trim())?),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if !frames.is_empty() {
+                    break;
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(frames)
+}
+
+/// The gateway serves one HTTP call at a time. Answer the child before reading
+/// the parent's next call.
+fn child_then_parent(
+    gateway: &mut Gateway,
+    child_prompt: &str,
+    child_output: Value,
+) -> Result<Value> {
+    let child = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(user_text(&child), child_prompt, "{child}");
+    gateway.respond(child_output)?;
+    let parent = gateway.request(Duration::from_secs(10))?;
+    Ok(parent)
+}
+
+#[test]
+fn spawn_is_listed_under_its_parent_and_watched() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let mut watcher = watch(&layout.state)?;
+    let _exec = exec(&layout, &gateway.base_url(), false, "spawn one named child")?;
+    let parent = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(user_text(&parent), "spawn one named child");
+    gateway.respond(function_call(
+        "raw=$(praxis host agent spawn --name scout 'report from scout')\n\
+         id=$(printf '%s\\n' \"$raw\" | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"session_id\"])')\n\
+         praxis host agent wait \"$id\"\n\
+         printf '%s\\n' \"$raw\"",
+    ))?;
+    let followed = child_then_parent(
+        &mut gateway,
+        "report from scout",
+        final_answer("scout done"),
+    )?;
+    let output = tool_blob(&followed);
+    assert!(
+        output.contains("scout done") || output.contains("finished"),
+        "{output}"
+    );
+    gateway.respond(final_answer("parent done"))?;
+
+    let parent_id = parent_id(&layout.state)?;
+    let spawned = wait_payload(&layout.state, &parent_id, "agent_spawned")?;
+    let child_id = spawned["childSessionId"]
+        .as_str()
+        .ok_or("agent_spawned has no child")?
+        .to_owned();
+    assert_eq!(spawned["name"], "scout");
+    assert_eq!(spawned["detached"], false);
+    let rows = children(&layout.state)?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, child_id);
+    assert_eq!(rows[0].1.as_deref(), Some("scout"));
+    assert_eq!(rows[0].2, parent_id);
+
+    let hidden = sessions_text(&layout, false)?;
+    assert!(!hidden.contains(&child_id), "{hidden}");
+    assert!(hidden.contains(&parent_id), "{hidden}");
+    let shown = sessions_text(&layout, true)?;
+    let indented = shown
+        .lines()
+        .find(|line| line.contains(&child_id))
+        .ok_or("child missing from sessions --all")?;
+    assert!(indented.starts_with("  "), "{indented}");
+    assert!(indented.contains("scout"), "{indented}");
+
+    let frames = watch_frames(&mut watcher, Duration::from_secs(2))?;
+    assert!(
+        frames.iter().any(|frame| {
+            frame["kind"] == "agent_spawned" && frame["payload"]["childSessionId"] == child_id
+        }),
+        "{frames:?}"
+    );
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn parent_end_cancels_a_child_that_is_still_running() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let _exec = exec(&layout, &gateway.base_url(), false, "cancel with me")?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(function_call(
+        "praxis host agent spawn 'sleep please'\nsleep 2",
+    ))?;
+    let parent = child_then_parent(&mut gateway, "sleep please", python_sleep(30))?;
+    gateway.respond(final_answer("parent done"))?;
+    let _ = parent;
+    let child_id = children(&layout.state)?
+        .into_iter()
+        .next()
+        .ok_or("no child")?
+        .0;
+    let payload = wait_payload(&layout.state, &child_id, "turn_cancelled")?;
+    assert_eq!(payload["reason"], "所有者回合已结束", "{payload}");
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn detached_child_survives_the_parent_turn() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let _exec = exec(&layout, &gateway.base_url(), false, "detach")?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(function_call(
+        "praxis host agent spawn --detach 'stay up'\nsleep 2",
+    ))?;
+    let _parent = child_then_parent(&mut gateway, "stay up", python_sleep(30))?;
+    gateway.respond(final_answer("parent done"))?;
+    let parent_id = parent_id(&layout.state)?;
+    wait_payload(&layout.state, &parent_id, "turn_finished")?;
+    thread::sleep(Duration::from_millis(300));
+    let child_id = children(&layout.state)?
+        .into_iter()
+        .next()
+        .ok_or("no child")?
+        .0;
+    assert!(
+        payloads(&layout.state, &child_id, "turn_cancelled")?.is_empty(),
+        "a detached child was cancelled with its owner"
+    );
+    let live = status(&layout.state)?;
+    let row = live["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|row| row["session_id"] == child_id)
+        .ok_or_else(|| format!("detached child missing from status: {live}"))?;
+    assert_eq!(row["busy"], true, "{row}");
+    assert_eq!(row["parent"], parent_id);
+    assert!(row["name"].is_null(), "{row}");
+
+    let cancelled = command(&layout.home)
+        .arg("--workspace")
+        .arg(&layout.workspace)
+        .arg("--state-dir")
+        .arg(&layout.state)
+        .args(["session", &child_id, "cancel"])
+        .output()?;
+    assert!(
+        cancelled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cancelled.stderr)
+    );
+    let payload = wait_payload(&layout.state, &child_id, "turn_cancelled")?;
+    assert_eq!(payload["reason"], "cancelled", "{payload}");
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn max_running_rejects_another_spawn() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::configured(
+        &layout.home,
+        &layout.workspace,
+        &layout.state,
+        "[agents]\nmax_running = 1\n",
+    )?;
+    let _exec = exec(&layout, &gateway.base_url(), false, "two children")?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(function_call(
+        "a=$(praxis host agent spawn 'first child' 2>&1 || true)\n\
+         b=$(praxis host agent spawn 'second child' 2>&1 || true)\n\
+         printf '%s\\n%s\\n' \"$a\" \"$b\"\n\
+         sleep 2",
+    ))?;
+    let child = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(user_text(&child), "first child", "{child}");
+    thread::sleep(Duration::from_millis(300));
+    gateway.respond(final_answer("first done"))?;
+    let parent = gateway.request(Duration::from_secs(10))?;
+    let output = tool_blob(&parent);
+    assert!(output.contains("max_running"), "{output}");
+    assert_eq!(children(&layout.state)?.len(), 1);
+    gateway.respond(final_answer("parent done"))?;
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn a_child_cannot_spawn() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let _exec = exec(&layout, &gateway.base_url(), false, "nest")?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(function_call(
+        "raw=$(praxis host agent spawn 'try to nest')\n\
+         id=$(printf '%s\\n' \"$raw\" | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"session_id\"])')\n\
+         praxis host agent wait \"$id\"",
+    ))?;
+    let child = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(user_text(&child), "try to nest", "{child}");
+    gateway.respond(function_call("praxis host agent spawn 'too deep'"))?;
+    let child = gateway.request(Duration::from_secs(10))?;
+    let output = tool_blob(&child);
+    assert!(output.contains("not allowed"), "{output}");
+    gateway.respond(final_answer("child done"))?;
+    let parent = gateway.request(Duration::from_secs(10))?;
+    assert!(
+        tool_blob(&parent).contains("child done") || tool_blob(&parent).contains("finished"),
+        "{parent}"
+    );
+    gateway.respond(final_answer("parent done"))?;
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn foreground_detach_is_invalid() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let _exec = exec(&layout, &gateway.base_url(), true, "no daemon")?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(function_call("praxis host agent spawn --detach 'nowhere'"))?;
+    let parent = gateway.request(Duration::from_secs(10))?;
+    let output = tool_blob(&parent);
+    assert!(output.contains("detach is not available"), "{output}");
+    gateway.respond(final_answer("done"))?;
+    Ok(())
+}

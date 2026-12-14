@@ -314,7 +314,7 @@ fn list_sessions(
         ));
     };
 
-    let summaries = history::summaries(workspace_path.as_deref(), &svc.state)
+    let summaries = history::summaries(workspace_path.as_deref(), &svc.state, true)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
 
     let live_snapshot: std::collections::HashMap<String, (bool, Option<String>, bool)> = svc
@@ -356,8 +356,8 @@ fn list_sessions(
             },
             turn_id,
             pending: summary.pending,
-            parent: None,
-            name: None,
+            parent: summary.parent,
+            name: summary.name,
             group: None,
             title: brief.title,
             failed: brief.failed,

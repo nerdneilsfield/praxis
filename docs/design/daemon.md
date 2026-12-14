@@ -57,8 +57,17 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以在前台直接运行 Core，T
 | `dismiss` | `session_id`、`seq`、`workspace` | `origin` | `dismissed`（`seq`） |
 | `undo` | `session_id`、`workspace` | `config` | 作为 `event` 的 `decision_opened` 和 `decision_resolved`，然后 `result`（`text`） |
 | `decide` | `session_id`、`decision_id`、`accepted` | `origin` | `decided`（`session_id`、`decision_id`、`accepted`），事项已有回答时为 `error`（`already_resolved`） |
-| `status` | 无 | `build` | `status`（`pid`、`version`、`build_match`、`sessions`）。`sessions` 是数组，每项含 `session_id`、`busy`、`turn_id`、`subscribers` |
+| `status` | 无 | `build` | `status`（`pid`、`version`、`build_match`、`sessions`）。`sessions` 是数组，每项含 `session_id`、`busy`、`turn_id`、`subscribers`、`parent`、`name` |
 | `stop` | 无 | 无 | `stopped`。有活动工作时为 `error` |
+| `agent.spawn` | `session_id`（调用方）、`turn_id`、`prompt` | `name`、`model`、`effort`、`detach` | `spawned`（`session_id`） |
+| `agent.list` | `session_id` | 无 | `listed`（`agents`） |
+| `agent.status` | `session_id`、`target` | 无 | `agent_status`（`agent`，字段与 `listed.agents` 的一项相同） |
+| `agent.wait` | `session_id`、`session_ids` | `any`、`timeout`（毫秒） | 每个已结束会话一条 `event`，然后 `wait`（`finished`、`timed_out`） |
+| `agent.events` | `session_id`、`target` | `after` | `event`，直到客户端断开 |
+| `agent.send` | `session_id`、`target`、`text`、`how` | 无 | `sent`（`seq`）。`target` 为 `parent` 时 `how` 只能是 `steer` |
+| `agent.cancel` | `session_id`、`target` | 无 | `agent_done` |
+
+`agent.*` 的 `session_id` 是调用方会话，由宿主填写。`target` 是被操作的子会话。这些 op 不接受远程 `origin`。语义见 [Agents](agents.md)。
 
 `replaces` 是本会话一条待交付消息的 seq。`queued` 和 `steered` 只在请求带 `replaces` 时返回该字段。
 
@@ -147,7 +156,7 @@ Daemon 按 `session_id` 持有 Bash 和 Python 进程。第一次调用某种语
 
 直接运行时由进程内的 Core 持有任务和宿主调用连接。跨终端补充与改向面向 Daemon 托管的回合。单独的脚本若只想读取历史、用量和上下文，可直接访问已提交记录。
 
-直跑和托管使用相同的回连方式。宿主给每次 Bash 或 Python 调用提供临时本地连接地址和本次调用的凭据。宿主从连接确定 session_id、turn_id 和 execution_id，子命令沿用当前会话的写入者与取消信号。本次调用结束后释放回连端点。委派和等待中的外部请求随所属调用取消。回连是独立于 `daemon.sock` 的另一套协议，不经过 Daemon，每次执行各自建立连接，格式见 [Core](core.md#哪些能力仍然需要宿主)。
+直跑和托管使用相同的回连方式。宿主给每次 Bash 或 Python 调用提供临时本地连接地址和本次调用的凭据。宿主从连接确定 session_id、turn_id 和 execution_id，子命令沿用当前会话的写入者与取消信号。本次调用结束后释放回连端点。回连是独立于 `daemon.sock` 的另一套协议，每次执行各自建立连接，格式见 [Core](core.md#哪些能力仍然需要宿主)。`delegate` 仍在这次调用的进程内等待，随所属调用取消。`agent.*` 由宿主转给 Daemon 执行，见上表。`agent.wait` 和 `agent.events` 只在这条回连上流动；客户端断开只结束这次等待或这次事件流，不取消子会话。
 
 `praxis host process start` 把进程交给回合。宿主用独立进程组启动它，返回 taskId 和 outputId。发起它的调用返回或超时后，下一条命令仍能读取同一任务。显式停止或回合结束时，宿主回收进程组，日志仍可通过 outputId 查询。
 

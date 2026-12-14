@@ -17,6 +17,7 @@ enum Phase {
 struct State {
     phase: Phase,
     groups: Vec<i32>,
+    reason: String,
 }
 
 struct Inner {
@@ -65,6 +66,7 @@ impl Cancellation {
             state: Mutex::new(State {
                 phase: Phase::Running,
                 groups: Vec::new(),
+                reason: "cancelled".into(),
             }),
             wake: Condvar::new(),
         })
@@ -127,10 +129,16 @@ impl Cancellation {
     /// Move an active turn to cancelled and kill the process groups it has
     /// registered. A turn that has already completed cannot be cancelled.
     pub(crate) fn cancel(&self) -> bool {
+        self.cancel_because("cancelled")
+    }
+
+    /// Cancel for a stated reason. The reason is what `turn_cancelled` records.
+    pub(crate) fn cancel_because(&self, reason: &str) -> bool {
         let mut state = self.state();
         if state.phase != Phase::Running {
             return false;
         }
+        state.reason = reason.to_owned();
         state.phase = Phase::Cancelled;
         for group in &state.groups {
             kill_group(*group);
@@ -138,6 +146,21 @@ impl Cancellation {
         state.groups.clear();
         self.inner.wake.notify_all();
         true
+    }
+
+    /// The reason recorded for a cancellation, including one inherited from
+    /// the turn that owns this one.
+    pub(crate) fn reason(&self) -> String {
+        let state = self.state();
+        if state.phase == Phase::Cancelled {
+            return state.reason.clone();
+        }
+        drop(state);
+        if self.is_cancelled() {
+            "所有者回合已结束".into()
+        } else {
+            "cancelled".into()
+        }
     }
 
     /// Write a successful turn event and close cancellation as one transition.

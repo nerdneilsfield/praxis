@@ -918,7 +918,7 @@ fn sessions(
                 .collect()
         })
         .unwrap_or_default();
-    let mut summaries = history::summaries(Some(&cfg.workspace), &cfg.state_dir)?;
+    let mut summaries = history::summaries(Some(&cfg.workspace), &cfg.state_dir, false)?;
     summaries.reverse();
     let mut rows = Vec::new();
     for summary in &summaries {

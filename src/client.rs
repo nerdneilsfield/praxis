@@ -27,6 +27,12 @@ pub struct ActiveSession {
     pub busy: bool,
     pub turn_id: Option<String>,
     pub subscribers: usize,
+    /// The owning session, when this session was spawned.
+    #[serde(default)]
+    pub parent: Option<String>,
+    /// The session's name, when it has one.
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 #[derive(serde::Deserialize)]

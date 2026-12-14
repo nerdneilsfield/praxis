@@ -10,7 +10,7 @@
 
 子智能体是一个普通会话，带有所有者（父会话）和可选的名字。它有自己的历史、解释器、收件箱和撤销记录，Daemon 用管理其他会话的方式管理它。所以用户可以 `attach` 一个子智能体跟随进度，用 `steer` 补充要求，用 `cancel` 停止它，用 `revert` 撤销它的写入，不需要新的命令。
 
-名字在同一个父会话下唯一，只作为句柄，便于模型和用户辨认。运行时不解释名字的含义。
+名字在 Daemon 内全局唯一，只作为句柄，便于模型和用户辨认。运行时不解释名字的含义。`spawn` 时重名则拒绝。没有名字的会话可以同时有很多个。
 
 会话表增加 `name` 列，沿用已有的 `parent_session`。父会话历史里的 `delegation_started` 改名为 `agent_spawned`，带 `childSessionId`、`name` 和 `detached`。
 
@@ -30,7 +30,9 @@
 
 `spawn` 在 Daemon 受理后立即返回会话 ID，不等待模型开始工作。
 
-`wait` 等待一个或多个子智能体的当前回合结束，返回其答复。`any=True` 时任一结束即返回。子智能体的回合失败或被取消时，`wait` 抛出 `AgentFailed` 或 `Cancelled`。答复就是子会话 `turn_finished` 事件的文本，不另设结果通道，所以等待中断后可以从历史重新取得。
+`wait` 等待一个或多个子智能体的当前回合结束。`any=True` 时任一结束即返回。宿主结果是 `{finished, timed_out}`。`finished` 列出已经结束的子会话，每项为 `{session_id, status, text, reason}`，`status` 取 `finished`、`failed` 或 `cancelled`。`timeout` 以毫秒计，省略则一直等到条件成立。时间到了还有会话没结束时，`timed_out` 为真，已经结束的仍留在 `finished` 里，这次等待不返回错误。Python 在 `timed_out` 为真时抛出内建的 `TimeoutError`。
+
+子智能体的回合失败或被取消时，Python 的 `wait` 抛出 `AgentFailed` 或 `Cancelled`。答复就是子会话 `turn_finished` 事件的文本，不另设结果通道，所以等待中断后可以从历史重新取得。`agent.status` 返回的对象与 `agent.list` 的一项相同，包含 `session_id` 和 `name`。`status` 在回合进行中为 `running`，否则按最近一次结束事件取 `failed`、`cancelled` 或 `idle`。
 
 `events(after=seq)` 流式返回子会话的事件，与 `attach` 一样先订阅再补读。父程序可以据此观察进度，也可以只取 `turn_finished`。
 
@@ -41,7 +43,7 @@
 智能体之间的消息复用收件箱，不另建邮箱。
 
 - 所有者可以对子智能体使用 `queue`、`steer` 和 `redirect`，语义与用户在终端里使用时相同。子智能体空闲时，`queue` 开始一个新回合。
-- 子智能体只能给自己的所有者发消息，且只能用 `steer`。所有者有活动回合时，消息在下一次模型请求前交付；所有者空闲时，消息进入 `retained` 状态，显示在用户的待交付区，由用户决定是否 `/requeue`。子智能体发出的消息不会让所有者开始新回合。
+- 子智能体只能给自己的所有者发消息，且只能用 `steer`。所有者有活动回合时，消息在下一次模型请求前交付；所有者空闲时，消息进入 `retained` 状态，显示在用户的待交付区，由用户决定是否 `/requeue`。子智能体发出的消息不会让所有者开始新回合。`--foreground` 没有活动收件箱，这条 `steer` 写成 `inbox_steered`（`turn_id` 为 `inbox`，带 `from`），留在待交付区，不插入正在运行的父回合。
 - 父子之外的通信，包括兄弟之间和两个顶层会话之间，按[会话之间](#会话之间)的授权规则进行。
 
 前两条相当于所有者对子智能体拥有全部授权，子智能体对所有者只有不唤醒的 `message` 授权。
@@ -54,7 +56,7 @@
 
 一个会话只能控制自己派生的子智能体，以及给自己的所有者发 `steer`。对其他会话的任何操作返回 `denied`。子智能体在父会话的工作区里运行，继承父会话的信任状态、模型凭据和执行设置。
 
-用户在配置中设定同时运行的子智能体上限 `[agents] max_running`，默认 4。超出时 `spawn` 返回 `limit`，已经运行的子智能体不受影响。子会话的用量照旧计入父会话的合计。费用上限不在本设计范围内。
+用户在配置中设定同时运行的子智能体上限 `[agents] max_running`，默认 4。超出时 `spawn` 返回 `limit`，已经运行的子智能体不受影响。这个上限按整个 Daemon 统计：所有正在运行的子会话都占一个名额，包括已经脱离、自己的回合还没结束的。`--foreground` 没有 Daemon，上限只计当前进程里正在运行的子会话。子会话的用量照旧计入父会话的合计。费用上限不在本设计范围内。
 
 ## 工作区
 
@@ -68,8 +70,8 @@
 | --- | --- | --- |
 | `agent.spawn` | `prompt`、`name`、`model`、`effort`、`detach` | `{session_id}` |
 | `agent.list` | 无 | `[{session_id, name, status, turn_id, usage}]` |
-| `agent.status` | `session_id` | `{status, turn_id, usage}` |
-| `agent.wait` | `session_ids`、`any`、`timeout` | 已结束的 `[{session_id, status, text, reason}]` |
+| `agent.status` | `session_id` | `{session_id, name, status, turn_id, usage}`，与列表中的一项相同 |
+| `agent.wait` | `session_ids`、`any`、`timeout`（毫秒，可省略） | `{finished, timed_out}`。`finished` 是已结束的 `[{session_id, status, text, reason}]` |
 | `agent.events` | `session_id`、`after` | 逐行 `{"event"}`，直到客户端断开 |
 | `agent.send` | `session_id`、`text`、`how` | `{seq}` |
 | `agent.cancel` | `session_id` | `{}` |
@@ -85,7 +87,9 @@
 - 按调用方身份检查权限；
 - 让 `wait` 和 `events` 基于已提交的事件返回。
 
-`status.sessions` 的每项增加 `parent` 和 `name`。`praxis sessions` 默认隐藏子会话，`--all` 时按父会话缩进显示。`praxis session <ID> ...` 可以直接作用于子会话。
+`status.sessions` 的每项增加 `parent` 和 `name`。`praxis sessions` 默认只列出当前工作区的顶层会话。`--all` 列出每个工作区，并把子会话用两个空格缩进在其父会话下面。`praxis session <ID> ...` 可以直接作用于子会话。
+
+宿主协议里的 `session_id` 是操作目标。转到 Daemon 时，调用方放在 `session_id`，目标放在 `target`。`agent.*` 不接受带 `origin` 的远程请求。
 
 ## 会话之间
 

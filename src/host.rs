@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     env, error, fmt,
-    io::{self, Read, Write},
+    io::{self, BufRead, Read, Write},
     net::Shutdown,
     os::unix::net::UnixStream,
 };
@@ -55,6 +55,45 @@ pub(crate) enum Request {
         #[serde(default)]
         effort: Option<String>,
     },
+    #[serde(rename = "agent.spawn")]
+    AgentSpawn {
+        prompt: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        effort: Option<String>,
+        #[serde(default)]
+        detach: bool,
+    },
+    #[serde(rename = "agent.list")]
+    AgentList,
+    #[serde(rename = "agent.status")]
+    AgentStatus { session_id: String },
+    #[serde(rename = "agent.wait")]
+    AgentWait {
+        session_ids: Vec<String>,
+        #[serde(default)]
+        any: bool,
+        /// Milliseconds. Absent waits until the requested children have ended.
+        #[serde(default)]
+        timeout: Option<u64>,
+    },
+    #[serde(rename = "agent.events")]
+    AgentEvents {
+        session_id: String,
+        #[serde(default)]
+        after: i64,
+    },
+    #[serde(rename = "agent.send")]
+    AgentSend {
+        session_id: String,
+        text: String,
+        how: String,
+    },
+    #[serde(rename = "agent.cancel")]
+    AgentCancel { session_id: String },
     #[serde(rename = "process.start")]
     ProcessStart { command: String },
     #[serde(rename = "process.read")]
@@ -109,6 +148,9 @@ pub enum Action {
         #[arg(long)]
         effort: Option<String>,
     },
+    /// Spawn, watch and message a child session of this turn
+    #[command(subcommand)]
+    Agent(Agent),
     /// Show, fold, or pin the context of this session
     #[command(subcommand)]
     Session(Session),
@@ -169,6 +211,52 @@ pub enum Mcp {
     },
 }
 #[derive(Subcommand)]
+pub enum Agent {
+    /// Start a child session and return its id
+    Spawn {
+        prompt: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
+        /// Keep the child running after this turn ends
+        #[arg(long)]
+        detach: bool,
+    },
+    /// List the child sessions of this turn's session
+    List,
+    /// Status of one child session
+    Status { session_id: String },
+    /// Wait until child turns end. `timeout` is milliseconds
+    Wait {
+        session_ids: Vec<String>,
+        /// Return when any one of them ends
+        #[arg(long)]
+        any: bool,
+        /// Stop waiting after this many milliseconds
+        #[arg(long)]
+        timeout: Option<u64>,
+    },
+    /// Stream one child session's events until this command is interrupted
+    Events {
+        session_id: String,
+        #[arg(long, default_value_t = 0)]
+        after: i64,
+    },
+    /// Send a message to a child, or `parent` to steer this session's owner
+    Send {
+        session_id: String,
+        text: String,
+        /// `queue`, `steer` or `redirect`
+        #[arg(long)]
+        how: String,
+    },
+    /// Cancel a child's active turn
+    Cancel { session_id: String },
+}
+#[derive(Subcommand)]
 pub enum Session {
     Context,
     Fold {
@@ -222,8 +310,26 @@ pub(crate) fn code_of(message: &str) -> &'static str {
         || message.contains("arguments must be an object")
     {
         "invalid"
-    } else if message.contains("not allowed") {
+    } else if message.contains("max_running") {
+        "limit"
+    } else if message.contains("already in use")
+        || message.contains("detach is not available")
+        || message.contains("needs a prompt")
+        || message.contains("needs text")
+        || message.contains("needs a session id")
+        || message.contains("needs session_ids")
+        || message.starts_with("how must be")
+        || message == "unknown reasoning effort"
+        || message.contains("unknown model")
+    {
+        "invalid"
+    } else if message.contains("not allowed")
+        || message.contains("not a child")
+        || message.contains("only steer")
+    {
         "denied"
+    } else if message.starts_with("unknown session") {
+        "not_found"
     } else {
         "failed"
     }
@@ -292,6 +398,43 @@ fn to_request(action: Action) -> Result<Request> {
             model,
             effort,
         },
+        Action::Agent(Agent::Spawn {
+            prompt,
+            name,
+            model,
+            effort,
+            detach,
+        }) => Request::AgentSpawn {
+            prompt,
+            name,
+            model,
+            effort,
+            detach,
+        },
+        Action::Agent(Agent::List) => Request::AgentList,
+        Action::Agent(Agent::Status { session_id }) => Request::AgentStatus { session_id },
+        Action::Agent(Agent::Wait {
+            session_ids,
+            any,
+            timeout,
+        }) => Request::AgentWait {
+            session_ids,
+            any,
+            timeout,
+        },
+        Action::Agent(Agent::Events { session_id, after }) => {
+            Request::AgentEvents { session_id, after }
+        }
+        Action::Agent(Agent::Send {
+            session_id,
+            text,
+            how,
+        }) => Request::AgentSend {
+            session_id,
+            text,
+            how,
+        },
+        Action::Agent(Agent::Cancel { session_id }) => Request::AgentCancel { session_id },
         Action::Session(Session::Context) => Request::SessionContext,
         Action::Session(Session::Fold { through }) => Request::SessionFold { through },
         Action::Session(Session::Unfold) => Request::SessionUnfold,
@@ -308,15 +451,24 @@ pub fn run(action: Action) -> Result<()> {
     let mut stream = UnixStream::connect(endpoint)?;
     serde_json::to_writer(&mut stream, &(env::var(TOKEN)?, request))?;
     stream.shutdown(Shutdown::Write)?;
-    let reply: Value = serde_json::from_reader(io::BufReader::new(stream))?;
-    if let Some(error) = reply.get("error") {
-        let message = error
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("host error");
-        return Err(message.into());
+    let reader = io::BufReader::new(stream);
+    for line in reader.lines() {
+        let reply: Value = serde_json::from_str(&line?)?;
+        if let Some(error) = reply.get("error") {
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("host error");
+            return Err(message.into());
+        }
+        if let Some(event) = reply.get("event") {
+            println!("{event}");
+            continue;
+        }
+        if reply.get("result").is_some() {
+            println!("{}", reply["result"]);
+        }
     }
-    println!("{}", reply["result"]);
     Ok(())
 }
 
@@ -354,6 +506,18 @@ mod tests {
             "invalid"
         );
         assert_eq!(code_of("nested delegation is not allowed"), "denied");
+        assert_eq!(code_of("max_running 4 reached"), "limit");
+        assert_eq!(code_of("name worker is already in use"), "invalid");
+        assert_eq!(
+            code_of("detach is not available without a daemon"),
+            "invalid"
+        );
+        assert_eq!(
+            code_of("session abc is not a child of this session"),
+            "denied"
+        );
+        assert_eq!(code_of("a child may only steer its owner"), "denied");
+        assert_eq!(code_of("unknown session abc"), "not_found");
         assert_eq!(code_of("Transport closed"), "failed");
     }
 }
