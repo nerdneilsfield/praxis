@@ -503,13 +503,16 @@ fn cli() -> Result<ExitCode> {
         Action::Daemon(op) => {
             let state = praxis::config::resolve_state_dir(opts.state_dir.as_deref())?;
             let op = match op {
-                DaemonAction::Run => return daemon::serve(&state).map(|()| ExitCode::SUCCESS),
+                DaemonAction::Run => {
+                    return daemon::serve(&state, global.config.as_deref())
+                        .map(|()| ExitCode::SUCCESS);
+                }
                 DaemonAction::Start => "start",
                 DaemonAction::Stop => "stop",
                 DaemonAction::Restart => "restart",
                 DaemonAction::Status => "status",
             };
-            out(daemon::manage(&state, op)?)?;
+            out(daemon::manage(&state, op, global.config.as_deref())?)?;
         }
         Action::Doctor { json } => {
             let report = praxis::diagnostics::run(opts);
@@ -571,7 +574,7 @@ fn exec_command(global: &Global, args: Exec) -> Result<ExitCode> {
             Some(&interrupt),
         )
     } else {
-        daemon::for_work(&config.state_dir, true).and_then(|connection| {
+        daemon::for_work(&config.state_dir, true, config.daemon_config()).and_then(|connection| {
             let mut connection = connection.ok_or("no daemon")?;
             connection.send(&client::turn_request(&config, session.as_deref(), &op))?;
             exec::follow(
@@ -800,7 +803,8 @@ fn turn_command(
     op: TurnOp,
     confirm: &mut Confirmer,
 ) -> Result<ExitCode> {
-    let mut connection = daemon::for_work(&config.state_dir, true)?.ok_or("no daemon")?;
+    let mut connection =
+        daemon::for_work(&config.state_dir, true, config.daemon_config())?.ok_or("no daemon")?;
     connection.send(&client::turn_request(config, Some(id), &op))?;
     let mut printer = Printer::new(false, true);
     exec::follow(connection, &config.state_dir, &mut printer, confirm, None)?;

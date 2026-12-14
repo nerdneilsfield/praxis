@@ -3,6 +3,7 @@ mod common;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
@@ -10,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{
-        Arc,
+        Arc, Barrier,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, Sender, TryRecvError},
     },
@@ -432,6 +433,24 @@ struct Daemon {
 
 impl Daemon {
     fn start(home: &Path, workspace: &Path, state: &Path) -> Result<Self> {
+        Self::spawn(home, workspace, state, Stdio::inherit())
+    }
+
+    /// Start a daemon that reads this user configuration, keeping what it
+    /// prints on standard error in `state/test-daemon.stderr`.
+    fn configured(home: &Path, workspace: &Path, state: &Path, config: &str) -> Result<Self> {
+        let dir = home.join(".config/praxis");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("config.toml"), config)?;
+        Self::spawn(
+            home,
+            workspace,
+            state,
+            Stdio::from(fs::File::create(state.join("test-daemon.stderr"))?),
+        )
+    }
+
+    fn spawn(home: &Path, workspace: &Path, state: &Path, stderr: Stdio) -> Result<Self> {
         let child = command(home)
             .arg("--workspace")
             .arg(workspace)
@@ -440,7 +459,7 @@ impl Daemon {
             .arg("daemon")
             .arg("run")
             .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
+            .stderr(stderr)
             .spawn()?;
         let daemon = Self { child };
         wait_for_socket(state, Duration::from_secs(10))?;
@@ -863,6 +882,27 @@ impl TestConnection {
         }
         Ok(serde_json::from_str(&line)?)
     }
+
+    /// Read until the session asks for a decision, and return its payload.
+    fn decision(&mut self) -> Result<Value> {
+        Ok(self.event("decision_opened")?["payload"].clone())
+    }
+
+    /// Read until an event of this kind arrives, and return its frame.
+    fn event(&mut self, kind: &str) -> Result<Value> {
+        loop {
+            let frame = self.read()?;
+            if frame["type"] == "event" && frame["kind"] == kind {
+                return Ok(frame);
+            }
+        }
+    }
+
+    /// Read until the turn this connection follows has ended.
+    fn idle(&mut self) -> Result<()> {
+        while self.read()?["type"] != "idle" {}
+        Ok(())
+    }
 }
 
 /// The turn has been answered, but the session is only free again once the
@@ -1039,13 +1079,13 @@ fn reconnect_attach_twice_runs_once() -> Result<()> {
     assert_meter_status(&request);
 
     let first = attach(&home, &workspace, &state, &session, 0)?;
-    let lines = first_attach_events(first, &gateway, final_answer("done"), 5)?;
+    let lines = first_attach_events(first, &gateway, final_answer("done"), 6)?;
     let seqs = event_seqs(lines.iter().map(String::as_str))?;
-    assert_eq!(seqs, (1..=8).collect::<Vec<_>>());
+    assert_eq!(seqs, (1..=9).collect::<Vec<_>>());
     let marker = fs::read_to_string(workspace.join("marker"))?;
     assert_eq!(marker.matches("run").count(), 1);
 
-    let second = attach(&home, &workspace, &state, &session, 8)?;
+    let second = attach(&home, &workspace, &state, &session, 9)?;
     let output = run_with_timeout(second, Duration::from_secs(10))?;
     assert!(
         output.status.success(),
@@ -1069,7 +1109,7 @@ fn reconnect_attach_twice_runs_once() -> Result<()> {
         String::from_utf8_lossy(&output.stderr)
     );
     let seqs = event_seqs(std::str::from_utf8(&output.stdout)?.lines())?;
-    assert_eq!(seqs, (1..=8).collect::<Vec<_>>());
+    assert_eq!(seqs, (1..=9).collect::<Vec<_>>());
     assert_eq!(marker.matches("run").count(), 1);
     assert!(matches!(
         gateway.requests.try_recv(),
@@ -1292,12 +1332,13 @@ fn context_is_local_and_compact_uses_a_model_handoff() -> Result<()> {
     }
 
     let events = session_events(&state, &session)?;
+    // Two message turns and two compactions, one of them cancelled.
     assert_eq!(
         events
             .iter()
             .filter(|event| event["kind"] == "turn_started")
             .count(),
-        0
+        4
     );
     assert_eq!(
         events
@@ -1364,7 +1405,7 @@ fn restart_marks_execution_unknown() -> Result<()> {
     );
     let text = std::str::from_utf8(&output.stdout)?;
     let seqs = event_seqs(text.lines())?;
-    assert_eq!(seqs, (1..=5).collect::<Vec<_>>());
+    assert_eq!(seqs, (1..=6).collect::<Vec<_>>());
     let events: Vec<Value> = text
         .lines()
         .map(serde_json::from_str)
@@ -1813,10 +1854,23 @@ fn a2_cancel_matching_turn_stops_process_groups_and_allows_resume() -> Result<()
     undo.send(
         json!({"op":"undo","workspace":workspace.display().to_string(),"session_id":session}),
     )?;
-    let preview = undo.read()?;
-    assert_eq!(preview["type"], "undo_confirm", "{preview}");
-    assert!(preview["preview"].as_str().unwrap().contains("second.pid"));
-    undo.send(json!({"type":"answer","accepted":true}))?;
+    let opened = undo.decision()?;
+    assert!(
+        opened["paths"].to_string().contains("second.pid"),
+        "{opened}"
+    );
+    assert_eq!(opened["kind"], "undo");
+    let mut decide = TestConnection::connect(&praxis::daemon::socket_path(&state))?;
+    decide.send(json!({
+        "op": "decide",
+        "session_id": session,
+        "decision_id": opened["decision_id"],
+        "accepted": true,
+    }))?;
+    assert_eq!(decide.read()?["type"], "decided");
+    let resolved = undo.read()?;
+    assert_eq!(resolved["kind"], "decision_resolved", "{resolved}");
+    assert_eq!(resolved["payload"]["accepted"], true);
     let result = undo.read()?;
     assert_eq!(result["type"], "result", "{result}");
     assert!(!workspace.join("second.pid").exists(), "{result}");
@@ -1897,12 +1951,15 @@ fn a2_cancel_matching_turn_stops_process_groups_and_allows_resume() -> Result<()
         })
         .to_string(),
     ))?;
-    loop {
-        let frame = refine.read()?;
-        if frame["type"] == "confirm" {
-            break;
-        }
-    }
+    let opened = refine.decision()?;
+    assert_eq!(opened["kind"], "write");
+    assert_eq!(opened["paths"], json!(["MEMORY.md"]));
+    assert!(
+        opened["diff"]
+            .as_str()
+            .unwrap()
+            .contains("must not be written")
+    );
     let cancelled = cancel_turn(&home, &workspace, &state, &session, &refine_turn)?;
     assert!(
         cancelled.status.success(),
@@ -3034,4 +3091,727 @@ fn run_reports_a_turn_that_failed_while_the_client_was_disconnected() -> Result<
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(())
+}
+
+/// A daemon on a trusted workspace, with a model gateway in front of it.
+struct Fixture {
+    home: PathBuf,
+    workspace: PathBuf,
+    state: PathBuf,
+    gateway: Gateway,
+    daemon: Daemon,
+    _root: TempDir,
+}
+
+impl Fixture {
+    /// `config` is the user configuration the daemon and the CLI read.
+    fn start(config: Option<&str>) -> Result<Self> {
+        let root = TempDir::new()?;
+        let home = root.path.join("home");
+        let workspace = root.path.join("work");
+        let state = root.path.join("state");
+        fs::create_dir_all(&home)?;
+        fs::create_dir_all(workspace.join(".praxis/memories"))?;
+        fs::create_dir_all(&state)?;
+        let trusted = command(&home)
+            .arg("--workspace")
+            .arg(&workspace)
+            .arg("--state-dir")
+            .arg(&state)
+            .args(["trust", "allow"])
+            .output()?;
+        assert!(
+            trusted.status.success(),
+            "{}",
+            String::from_utf8_lossy(&trusted.stderr)
+        );
+        let gateway = Gateway::start()?;
+        let daemon = match config {
+            Some(config) => Daemon::configured(&home, &workspace, &state, config)?,
+            None => Daemon::start(&home, &workspace, &state)?,
+        };
+        Ok(Self {
+            home,
+            workspace,
+            state,
+            gateway,
+            daemon,
+            _root: root,
+        })
+    }
+
+    fn connect(&self) -> Result<TestConnection> {
+        TestConnection::connect(&praxis::daemon::socket_path(&self.state))
+    }
+
+    /// Run one message turn to its end and return its session.
+    fn session(&mut self, prompt: &str) -> Result<String> {
+        let run = run_client_prompt(
+            &self.home,
+            &self.workspace,
+            &self.state,
+            &self.gateway.base_url(),
+            prompt,
+        )?;
+        let (session, _) = session_and_turn(run)?;
+        self.settle(&session)?;
+        Ok(session)
+    }
+
+    /// Run one more message turn of a session to its end.
+    fn turn(&mut self, session: &str) -> Result<()> {
+        let run = run_client_prompt_session(
+            &self.home,
+            &self.workspace,
+            &self.state,
+            &self.gateway.base_url(),
+            Some(session),
+            "hello again",
+        )?;
+        let (continued, _) = session_and_turn(run)?;
+        self.settle(&continued)
+    }
+
+    /// Answer the model request that is waiting, then wait for the session to
+    /// be idle.
+    fn settle(&mut self, session: &str) -> Result<()> {
+        self.gateway.request(Duration::from_secs(10))?;
+        self.answer("hello");
+        wait_until_idle(&self.state, session)
+    }
+
+    /// Answer the model request that is waiting with a final text.
+    fn answer(&mut self, text: &str) {
+        self.gateway
+            .respond(final_answer(text))
+            .expect("the gateway answers");
+    }
+
+    /// Start a refine turn that proposes one memory file. The session then
+    /// waits for a decision; return the connection that follows the turn, the
+    /// turn and the open decision.
+    fn asking(&mut self, session: &str) -> Result<(TestConnection, String, Value)> {
+        let mut refine = self.connect()?;
+        refine.send(json!({
+            "op": "turn",
+            "workspace": self.workspace.display().to_string(),
+            "model": "reconnect-test",
+            "base_url": self.gateway.base_url(),
+            "session_id": session,
+            "turn": {"refine": {"global": false}},
+        }))?;
+        let accepted = refine.read()?;
+        assert_eq!(accepted["type"], "accepted", "{accepted}");
+        self.gateway.request(Duration::from_secs(10))?;
+        self.gateway.respond(final_answer(
+            &json!({"files": [{"path": "MEMORY.md", "content": "decided\n"}]}).to_string(),
+        ))?;
+        let opened = refine.decision()?;
+        Ok((
+            refine,
+            accepted["turn_id"].as_str().unwrap().to_owned(),
+            opened,
+        ))
+    }
+
+    fn memory(&self) -> PathBuf {
+        self.workspace.join(".praxis/memories/MEMORY.md")
+    }
+}
+
+/// Send `decide` on a connection of its own, as soon as the others are ready.
+fn decide_at_once(
+    start: &Barrier,
+    state: &Path,
+    session: &str,
+    decision: &Value,
+    accepted: bool,
+) -> std::result::Result<Value, String> {
+    let mut conn = TestConnection::connect(&praxis::daemon::socket_path(state))
+        .map_err(|error| error.to_string())?;
+    let request = json!({
+        "op": "decide",
+        "session_id": session,
+        "decision_id": decision,
+        "accepted": accepted,
+    });
+    start.wait();
+    conn.send(request).map_err(|error| error.to_string())?;
+    conn.read().map_err(|error| error.to_string())
+}
+
+/// Wait until `condition` holds.
+fn wait_until(mut condition: impl FnMut() -> bool, what: &str) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !condition() {
+        if Instant::now() >= deadline {
+            return Err(format!("timed out waiting for {what}").into());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+fn kinds(frames: &[Value]) -> Vec<&str> {
+    frames
+        .iter()
+        .map(|frame| frame["kind"].as_str().unwrap_or_default())
+        .collect()
+}
+
+#[test]
+fn bridge_watch_backfills_then_follows_and_resumes_from_a_cursor() -> Result<()> {
+    let mut fx = Fixture::start(None)?;
+    let workspace = fx.workspace.canonicalize()?;
+    let workspace = workspace.to_str().unwrap();
+    let first = fx.session("first")?;
+
+    let mut watch = fx.connect()?;
+    watch.send(json!({"op": "watch", "after": 0}))?;
+    assert_eq!(watch.read()?["type"], "watching");
+    let mut seen = Vec::new();
+    let mut cursors = Vec::new();
+    loop {
+        let frame = watch.read()?;
+        if frame["type"] == "caught_up" {
+            break;
+        }
+        assert_eq!(frame["type"], "event", "{frame}");
+        assert_eq!(frame["session_id"], first, "{frame}");
+        assert_eq!(frame["workspace"], workspace, "{frame}");
+        cursors.push(frame["cursor"].as_i64().unwrap());
+        seen.push(frame.clone());
+    }
+    assert!(
+        cursors.windows(2).all(|pair| pair[0] < pair[1]),
+        "{cursors:?}"
+    );
+    assert_eq!(kinds(&seen), ["turn_started", "turn_finished"]);
+    assert_eq!(
+        seen[1]["payload"]["text"], "hello",
+        "a watcher gets the whole answer"
+    );
+
+    // A turn of another session arrives while the watcher is connected.
+    let run = run_client_prompt(
+        &fx.home,
+        &fx.workspace,
+        &fx.state,
+        &fx.gateway.base_url(),
+        "second",
+    )?;
+    let (second, _) = session_and_turn(run)?;
+    let started = watch.read()?;
+    assert_eq!(started["kind"], "turn_started", "{started}");
+    assert_eq!(started["session_id"], second);
+    assert!(started["cursor"].as_i64().unwrap() > *cursors.last().unwrap());
+    fx.answer("second done");
+    let finished = watch.event("turn_finished")?;
+    seen.extend([started.clone(), finished]);
+
+    // Reconnecting with the cursor of a frame skips it and everything before it,
+    // and the new connection follows on from there.
+    let after = started["cursor"].as_i64().unwrap();
+    drop(watch);
+    let mut watch = fx.connect()?;
+    watch.send(json!({"op": "watch", "after": after}))?;
+    assert_eq!(watch.read()?["type"], "watching");
+    let resumed = watch.read()?;
+    assert_eq!(resumed["kind"], "turn_finished", "{resumed}");
+    assert_eq!(watch.read()?["type"], "caught_up");
+    let run = run_client_prompt(
+        &fx.home,
+        &fx.workspace,
+        &fx.state,
+        &fx.gateway.base_url(),
+        "third",
+    )?;
+    let (third, _) = session_and_turn(run)?;
+    let started = watch.read()?;
+    assert_eq!(started["kind"], "turn_started", "{started}");
+    assert_eq!(started["session_id"], third);
+    fx.answer("third done");
+    seen.extend([resumed, started, watch.event("turn_finished")?]);
+
+    // Taken once per cursor, the frames are exactly the lifecycle events that
+    // history holds: nothing was missed and nothing was repeated.
+    wait_until_idle(&fx.state, &third)?;
+    let mut unique: BTreeMap<i64, String> = BTreeMap::new();
+    for frame in &seen {
+        unique.insert(
+            frame["cursor"].as_i64().unwrap(),
+            frame["kind"].as_str().unwrap().to_owned(),
+        );
+    }
+    let db = Connection::open(fx.state.join("history.db"))?;
+    let stored = db
+        .prepare(
+            "SELECT rowid, kind FROM events
+             WHERE kind IN ('turn_started','turn_finished','turn_failed','turn_cancelled','inbox_queued',
+                            'inbox_steered','inbox_redirected','inbox_dismissed','decision_opened',
+                            'decision_resolved')
+             ORDER BY rowid",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
+    assert_eq!(unique.into_iter().collect::<Vec<_>>(), stored);
+
+    fx.daemon.stop()
+}
+
+#[test]
+fn bridge_the_first_of_two_simultaneous_decides_is_the_one_that_counts() -> Result<()> {
+    let mut fx = Fixture::start(None)?;
+    let session = fx.session("hello")?;
+    let (mut refine, _, opened) = fx.asking(&session)?;
+    let decision = opened["decision_id"].clone();
+
+    let start = Barrier::new(2);
+    let (accept, reject) = thread::scope(|scope| {
+        let accept = scope.spawn(|| decide_at_once(&start, &fx.state, &session, &decision, true));
+        let reject = scope.spawn(|| decide_at_once(&start, &fx.state, &session, &decision, false));
+        (accept.join().unwrap(), reject.join().unwrap())
+    });
+    let frame = |result: std::result::Result<Value, String>| -> Result<Value> {
+        result.map_err(|error| error.into())
+    };
+    let frames = [frame(accept)?, frame(reject)?];
+    let winner: Vec<bool> = frames
+        .iter()
+        .filter(|frame| frame["type"] == "decided")
+        .map(|frame| frame["accepted"] == true)
+        .collect();
+    assert_eq!(winner.len(), 1, "{frames:?}");
+    let loser: Vec<&Value> = frames
+        .iter()
+        .filter(|frame| frame["type"] == "error")
+        .collect();
+    assert_eq!(loser.len(), 1, "{frames:?}");
+    assert_eq!(loser[0]["message"], "already_resolved");
+
+    // The session acts on the one answer and records it.
+    let resolved = refine.event("decision_resolved")?;
+    assert_eq!(resolved["payload"]["decision_id"], decision);
+    assert_eq!(resolved["payload"]["accepted"], winner[0]);
+    refine.idle()?;
+    assert_eq!(fx.memory().exists(), winner[0]);
+
+    fx.daemon.stop()
+}
+
+#[test]
+fn bridge_an_unanswered_decision_times_out_with_a_recorded_origin() -> Result<()> {
+    let mut fx = Fixture::start(Some(
+        "[decisions.write]\ntimeout = \"1s\"\non_timeout = \"accept\"\n",
+    ))?;
+    let session = fx.session("hello")?;
+    let (mut refine, _, opened) = fx.asking(&session)?;
+    assert_eq!(opened["on_timeout"], "accept");
+    let soon = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+    assert!(
+        opened["expires_at"].as_u64().is_some_and(|at| at > soon),
+        "{opened}"
+    );
+
+    // Nobody answers: after the timeout the daemon accepts and says so.
+    let resolved = refine.event("decision_resolved")?;
+    assert_eq!(resolved["payload"]["accepted"], true, "{resolved}");
+    assert_eq!(resolved["payload"]["origin"], json!({"channel": "timeout"}));
+    refine.idle()?;
+    assert_eq!(fs::read_to_string(fx.memory())?, "decided\n");
+
+    fx.daemon.stop()
+}
+
+#[test]
+fn bridge_a_decision_stays_open_after_its_initiator_disconnects() -> Result<()> {
+    let mut fx = Fixture::start(None)?;
+    let session = fx.session("hello")?;
+    let (refine, turn, opened) = fx.asking(&session)?;
+    drop(refine);
+
+    let mut other = fx.connect()?;
+    other.send(json!({
+        "op": "decide",
+        "session_id": session,
+        "decision_id": opened["decision_id"],
+        "accepted": true,
+    }))?;
+    assert_eq!(other.read()?["type"], "decided");
+    wait_for_event(&fx.state, &session, &turn, "turn_finished")?;
+    assert_eq!(fs::read_to_string(fx.memory())?, "decided\n");
+    let resolved = session_events(&fx.state, &session)?
+        .into_iter()
+        .find(|event| event["kind"] == "decision_resolved")
+        .ok_or("the decision has no resolution")?;
+    assert_eq!(resolved["payload"]["accepted"], true, "{resolved}");
+
+    fx.daemon.stop()
+}
+
+#[test]
+fn bridge_a_repeated_client_msg_id_is_answered_from_the_first_run() -> Result<()> {
+    let mut fx = Fixture::start(None)?;
+    let turn = json!({
+        "op": "turn",
+        "workspace": fx.workspace.display().to_string(),
+        "model": "reconnect-test",
+        "base_url": fx.gateway.base_url(),
+        "turn": {"message": "once"},
+        "client_msg_id": "om_1",
+    });
+    let mut first = fx.connect()?;
+    first.send(turn.clone())?;
+    let accepted = first.read()?;
+    assert_eq!(accepted["type"], "accepted", "{accepted}");
+    assert!(accepted.get("duplicate").is_none(), "{accepted}");
+    let session = accepted["session_id"].as_str().unwrap().to_owned();
+    drop(first);
+
+    // The same message again is answered with the first acceptance, and the
+    // connection does not follow the turn.
+    let mut again = fx.connect()?;
+    again.send(turn)?;
+    let repeated = again.read()?;
+    assert_eq!(repeated["type"], "accepted", "{repeated}");
+    assert_eq!(repeated["duplicate"], true);
+    assert_eq!(repeated["session_id"], accepted["session_id"]);
+    assert_eq!(repeated["turn_id"], accepted["turn_id"]);
+    assert!(
+        again.read().is_err(),
+        "a duplicate does not follow the turn"
+    );
+
+    // A queued message is recorded once for its id.
+    let queue = json!({
+        "op": "queue",
+        "session_id": session,
+        "text": "later",
+        "workspace": fx.workspace.display().to_string(),
+        "client_msg_id": "om_2",
+    });
+    let mut conn = fx.connect()?;
+    conn.send(queue.clone())?;
+    let queued = conn.read()?;
+    assert_eq!(queued["type"], "queued", "{queued}");
+    let mut conn = fx.connect()?;
+    conn.send(queue)?;
+    let repeated = conn.read()?;
+    assert_eq!(repeated["type"], "queued", "{repeated}");
+    assert_eq!(repeated["duplicate"], true);
+    assert_eq!(repeated["seq"], queued["seq"]);
+
+    // Each message reached the model exactly once.
+    let last_user = |request: &Value| {
+        request["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|item| item["role"] == "user")
+            .and_then(|item| item["content"].as_str())
+            .unwrap()
+            .to_owned()
+    };
+    let request = fx.gateway.request(Duration::from_secs(10))?;
+    assert_eq!(without_meter(&last_user(&request)), "once");
+    fx.answer("done");
+    let request = fx.gateway.request(Duration::from_secs(10))?;
+    assert_eq!(without_meter(&last_user(&request)), "later");
+    fx.answer("done");
+    wait_until_idle(&fx.state, &session)?;
+    let events = session_events(&fx.state, &session)?;
+    let count = |kind: &str, text: &str| {
+        events
+            .iter()
+            .filter(|event| event["kind"] == kind)
+            .filter(|event| event["payload"]["text"] == text || event["payload"]["content"] == text)
+            .count()
+    };
+    assert_eq!(count("inbox_queued", "later"), 1);
+    assert_eq!(count("user_message", "once"), 1);
+    assert_eq!(count("user_message", "later"), 1);
+
+    fx.daemon.stop()
+}
+
+#[test]
+fn bridge_a_request_from_an_origin_is_refused_unless_a_remote_allows_it() -> Result<()> {
+    let root = TempDir::new()?;
+    let home = root.path.join("home");
+    let workspace = root.path.join("work");
+    let other = root.path.join("other");
+    let elsewhere = root.path.join("elsewhere");
+    let state = root.path.join("state");
+    for dir in [&home, &workspace, &other, &elsewhere, &state] {
+        fs::create_dir_all(dir)?;
+    }
+    let trusted = command(&home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--state-dir")
+        .arg(&state)
+        .args(["trust", "allow"])
+        .output()?;
+    assert!(
+        trusted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&trusted.stderr)
+    );
+    let name = |path: &Path| {
+        Ok::<String, Box<dyn std::error::Error>>(
+            path.canonicalize()?.to_string_lossy().into_owned(),
+        )
+    };
+    // `other` is listed but never trusted; `elsewhere` is not listed.
+    let config = format!(
+        "[[remote]]\nchannel = \"feishu\"\nuser = \"ou_xxx\"\nallow = [\"read\", \"message\", \"decide\"]\nworkspaces = [\"{}\", \"{}\"]\n",
+        name(&workspace)?,
+        name(&other)?
+    );
+    let gateway = Gateway::start()?;
+    let mut daemon = Daemon::configured(&home, &workspace, &state, &config)?;
+    let socket = praxis::daemon::socket_path(&state);
+    let phone = json!({"channel": "feishu", "user": "ou_xxx"});
+    let turn = |workspace: &Path, origin: &Value| {
+        json!({
+            "op": "turn",
+            "workspace": workspace.display().to_string(),
+            "model": "reconnect-test",
+            "base_url": gateway.base_url(),
+            "turn": {"message": "from the phone"},
+            "origin": origin,
+        })
+    };
+    // Every refused request gets an `error` that says what is wrong.
+    let refused = |request: &Value, expected: &str| -> Result<()> {
+        let mut conn = TestConnection::connect(&socket)?;
+        conn.send(request.clone())?;
+        let frame = conn.read()?;
+        assert_eq!(frame["type"], "error", "{request}: {frame}");
+        let message = frame["message"].as_str().unwrap_or_default();
+        assert!(message.contains(expected), "{request}: {message}");
+        Ok(())
+    };
+    refused(
+        &turn(
+            &workspace,
+            &json!({"channel": "feishu", "user": "ou_someone_else"}),
+        ),
+        "not a configured remote",
+    )?;
+    refused(
+        &json!({
+            "op": "control",
+            "session_id": "none",
+            "workspace": workspace.display().to_string(),
+            "control": {"reload": {}},
+            "origin": phone,
+        }),
+        "may not control",
+    )?;
+    refused(
+        &json!({"op": "status", "origin": phone}),
+        "not available to a remote origin",
+    )?;
+    refused(&turn(&elsewhere, &phone), "may reach")?;
+    refused(&turn(&other, &phone), "not trusted")?;
+
+    // The admitted origin runs a message, and history says where it came from.
+    let mut conn = TestConnection::connect(&socket)?;
+    conn.send(turn(&workspace, &phone))?;
+    let accepted = conn.read()?;
+    assert_eq!(accepted["type"], "accepted", "{accepted}");
+    let session = accepted["session_id"].as_str().unwrap().to_owned();
+    gateway.respond(final_answer("done"))?;
+    wait_until_idle(&state, &session)?;
+    let events = session_events(&state, &session)?;
+    for kind in ["turn_started", "user_message"] {
+        let event = events
+            .iter()
+            .find(|event| event["kind"] == kind)
+            .ok_or(kind)?;
+        assert_eq!(event["payload"]["origin"], phone, "{kind}");
+    }
+
+    // `watch` from the same origin sees the admitted workspace and nothing else.
+    let mut watch = TestConnection::connect(&socket)?;
+    watch.send(json!({"op": "watch", "origin": phone}))?;
+    assert_eq!(watch.read()?["type"], "watching");
+    let frame = watch.read()?;
+    assert_eq!(frame["kind"], "turn_started", "{frame}");
+    assert_eq!(frame["session_id"], session);
+    assert_eq!(frame["workspace"], name(&workspace)?);
+    assert_eq!(watch.read()?["kind"], "turn_finished");
+    assert_eq!(watch.read()?["type"], "caught_up");
+    drop(watch);
+
+    // A request without an origin is the local user, who is not limited.
+    let mut conn = TestConnection::connect(&socket)?;
+    conn.send(json!({"op": "status"}))?;
+    assert_eq!(conn.read()?["type"], "status");
+
+    daemon.stop()
+}
+
+#[test]
+fn bridge_processes_start_and_stop_with_the_daemon() -> Result<()> {
+    let root = TempDir::new()?;
+    let home = root.path.join("home");
+    let workspace = root.path.join("work");
+    let state = root.path.join("state");
+    for dir in [&home, &workspace, &state] {
+        fs::create_dir_all(dir)?;
+    }
+    let pid_file = state.join("bridge.pid");
+    let config = format!(
+        "[[bridge]]\nname = \"probe\"\ncommand = \"sh\"\nargs = [\"-c\", \"echo started; echo $$ > '{}'; exec sleep 60\"]\n\n[[bridge]]\nname = \"quick\"\ncommand = \"sh\"\nargs = [\"-c\", \"echo bye; exit 3\"]\n",
+        pid_file.display()
+    );
+    let log = |name: &str| {
+        fs::read_to_string(state.join(format!("bridge-{name}.log"))).unwrap_or_default()
+    };
+    let mut daemon = Daemon::configured(&home, &workspace, &state, &config)?;
+    let pid = wait_for_pid(&pid_file, Duration::from_secs(10))?;
+    wait_until(|| log("probe").contains("started"), "the probe to start")?;
+    wait_until(
+        || log("quick").contains("bye"),
+        "the quick bridge to write its log",
+    )?;
+
+    // `daemon stop` ends the bridges and reports them before the daemon leaves.
+    let stopped = command(&home)
+        .arg("--state-dir")
+        .arg(&state)
+        .args(["daemon", "stop"])
+        .output()?;
+    assert!(
+        stopped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+    let status = daemon.child.wait()?;
+    assert!(status.success(), "{status}");
+    wait_for_exit(pid, Duration::from_secs(1))?;
+    let stderr = fs::read_to_string(state.join("test-daemon.stderr"))?;
+    assert!(
+        stderr.contains("bridge quick exited with exit status: 3"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("bridge probe exited with signal: 15 (SIGTERM)"),
+        "{stderr}"
+    );
+    // One that exited while the daemon ran was not restarted.
+    assert_eq!(log("quick").matches("bye").count(), 1);
+
+    // A signal ends the daemon the same way.
+    fs::remove_file(&pid_file)?;
+    let mut daemon = Daemon::configured(&home, &workspace, &state, &config)?;
+    let pid = wait_for_pid(&pid_file, Duration::from_secs(10))?;
+    assert_eq!(
+        unsafe { libc::kill(daemon.child.id() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+    let status = daemon.child.wait()?;
+    assert!(status.success(), "{status}");
+    wait_for_exit(pid, Duration::from_secs(5))?;
+    Ok(())
+}
+
+#[test]
+fn bridge_exec_refuses_a_write_without_a_terminal_and_accepts_it_with_yes() -> Result<()> {
+    let mut fx = Fixture::start(None)?;
+    let session = fx.session("hello")?;
+    // Standard input is an empty pipe, never a terminal.
+    let run = |yes: bool| -> Result<Child> {
+        let mut command = command(&fx.home);
+        command
+            .arg("--workspace")
+            .arg(&fx.workspace)
+            .arg("--state-dir")
+            .arg(&fx.state)
+            .args(["session", &session, "refine"]);
+        if yes {
+            command.arg("--yes");
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        drop(child.stdin.take());
+        Ok(child)
+    };
+    let proposal = || json!({"files": [{"path": "MEMORY.md", "content": "decided\n"}]}).to_string();
+
+    // Without a terminal the question is refused at once and the command fails.
+    let refused = run(false)?;
+    fx.gateway.request(Duration::from_secs(10))?;
+    fx.gateway.respond(final_answer(&proposal()))?;
+    let output = refused.wait_with_output()?;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("refused MEMORY.md"), "{stderr}");
+    assert!(!fx.memory().exists());
+
+    // `--yes` answers every question with yes.
+    let accepted = run(true)?;
+    fx.gateway.request(Duration::from_secs(10))?;
+    fx.gateway.respond(final_answer(&proposal()))?;
+    let output = accepted.wait_with_output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read_to_string(fx.memory())?, "decided\n");
+
+    // History holds one resolution per question, each without an origin.
+    let resolved: Vec<bool> = session_events(&fx.state, &session)?
+        .iter()
+        .filter(|event| event["kind"] == "decision_resolved")
+        .map(|event| {
+            assert!(event["payload"].get("origin").is_none(), "{event}");
+            event["payload"]["accepted"] == true
+        })
+        .collect();
+    assert_eq!(resolved, [false, true]);
+
+    fx.daemon.stop()
+}
+
+#[test]
+fn bridge_a_turn_that_fails_before_its_last_event_still_records_its_end() -> Result<()> {
+    let mut fx = Fixture::start(None)?;
+    // Two turns give a compaction something to ask the model about.
+    let session = fx.session("hello")?;
+    fx.turn(&session)?;
+    let mut compact = fx.connect()?;
+    compact.send(json!({
+        "op": "turn",
+        "workspace": fx.workspace.display().to_string(),
+        "model": "reconnect-test",
+        "base_url": fx.gateway.base_url(),
+        "session_id": session,
+        "turn": {"compact": {}},
+    }))?;
+    let accepted = compact.read()?;
+    assert_eq!(accepted["type"], "accepted", "{accepted}");
+    fx.gateway.request(Duration::from_secs(10))?;
+    fx.gateway.respond(function_call("true"))?;
+    let failed = compact.event("turn_failed")?;
+    assert_eq!(
+        failed["payload"]["reason"], "compact does not run tools",
+        "{failed}"
+    );
+    compact.idle()?;
+    let events = session_events(&fx.state, &session)?;
+    let turn = accepted["turn_id"].as_str().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["turn_id"] == turn)
+            .map(|event| event["kind"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["turn_started", "turn_failed"]
+    );
+
+    fx.daemon.stop()
 }

@@ -198,7 +198,7 @@ fn load_session(
 ) -> AcpResult<()> {
     let live = open(state, request.cwd, request.mcp_servers.len())?;
     let id = request.session_id;
-    let mut conn = daemon::for_work(&live.config.state_dir, true)
+    let mut conn = daemon::for_work(&live.config.state_dir, true, live.config.daemon_config())
         .map_err(internal)?
         .ok_or_else(|| internal("no daemon"))?;
     conn.send(&json!({"op": "attach", "session_id": &*id.0, "after": 0}))
@@ -238,7 +238,7 @@ fn prompt_turn(
     let text = prompt_text(&request.prompt)?;
     *live.turn.lock().unwrap() = Turn::default();
     let config = &live.config;
-    let mut conn = daemon::for_work(&config.state_dir, true)
+    let mut conn = daemon::for_work(&config.state_dir, true, config.daemon_config())
         .map_err(internal)?
         .ok_or_else(|| internal("no daemon"))?;
     let mut run = json!({
@@ -294,6 +294,17 @@ fn follow_turn(
                     )?;
                 }
             }
+            Some("event") if frame["kind"] == "decision_opened" => {
+                confirms += 1;
+                let accepted = confirm(state, cx, id, confirms, &frame["payload"])?;
+                crate::client::decide(
+                    &live.config.state_dir,
+                    &id.0,
+                    frame["payload"]["decision_id"].as_str().unwrap_or_default(),
+                    accepted,
+                )
+                .map_err(internal)?;
+            }
             Some("event") if frame["turn_id"].as_str() == turn.as_deref() => {
                 let reason = frame["payload"]["reason"].as_str().unwrap_or("turn failed");
                 match frame["kind"].as_str() {
@@ -309,12 +320,6 @@ fn follow_turn(
                         }
                     }
                 }
-            }
-            Some("confirm") => {
-                confirms += 1;
-                let accepted = confirm(state, cx, id, confirms, &frame)?;
-                conn.send(&json!({"type": "answer", "accepted": accepted}))
-                    .map_err(internal)?;
             }
             Some("idle") => break,
             _ => {}
@@ -334,11 +339,11 @@ fn confirm(
     cx: &ConnectionTo<Client>,
     id: &SessionId,
     number: usize,
-    frame: &Value,
+    payload: &Value,
 ) -> AcpResult<bool> {
     let call_id = format!("confirm-{number}");
-    let path = frame["path"].as_str().unwrap_or_default();
-    let diff = frame["diff"].as_str().unwrap_or_default();
+    let path = payload["paths"][0].as_str().unwrap_or_default();
+    let diff = payload["diff"].as_str().unwrap_or_default();
     notify(
         cx,
         id,

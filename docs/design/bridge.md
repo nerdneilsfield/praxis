@@ -10,7 +10,18 @@
 
 Bridge 是普通进程，像 TUI 和 ACP 一样连接 `state/daemon.sock`，使用 [Daemon 线格式](daemon.md#线格式)。用户可以用任何语言写 bridge；协议是逐行 JSON，不需要 SDK。
 
-Daemon 可以代为启动 bridge。配置中每个 `[[bridge]]` 项给出命令和参数，Daemon 启动时运行它们，停止时结束它们，bridge 的输出写入 `state/bridge-<name>.log`。Bridge 退出后 Daemon 记录退出码，不自动重启。不在配置中的 bridge 可以由 systemd 等外部工具启动，行为相同。
+Daemon 可以代为启动 bridge。配置中每个 `[[bridge]]` 项给出名称、命令和参数：
+
+```toml
+[[bridge]]
+name = "feishu"
+command = "praxis-feishu"
+args = ["--config", "~/.config/praxis-feishu.toml"]
+```
+
+Daemon 启动时运行它们，停止时结束它们，bridge 的输出写入 `state/bridge-<name>.log`，每次启动时清空。Bridge 退出后 Daemon 把退出状态写进自己的标准错误，不自动重启；启动失败的也只记录。停止时 Daemon 先向 bridge 发出 SIGTERM，五秒后仍在的进程被强制结束。不在配置中的 bridge 可以由 systemd 等外部工具启动，行为相同。
+
+`[[bridge]]`、`[[remote]]` 和 `[decisions]` 只从 Daemon 自己的用户配置读取：`--config`、`PRAXIS_CONFIG` 或默认路径，`praxis daemon start` 会把调用方用 `--config` 指定的文件传给后台。Daemon 启动时读一次，修改后要重启。
 
 不采用 Daemon 内置 HTTP 服务，因为它要求 Daemon 自己处理网络鉴权，扩大了攻击面。不复用 ACP，因为 ACP 是编辑器协议，没有会话列表、收件箱、跨会话通知和待决定事项。
 
@@ -39,6 +50,8 @@ workspaces = ["~/src/praxis"]
 
 带 `origin` 的请求只能作用于 `workspaces` 中且已被信任的工作区。不在配置中的来源一律返回 `error`。没有 `origin` 的请求来自本机用户，权限不受限制。Daemon socket 仍是 `0600`，只有同一用户的进程能连接；bridge 进程本身是可信的，它对 `origin` 的声明是 Daemon 执行策略的依据。
 
+`workspaces` 里的路径可以带 `~`，展开后必须是绝对路径；请求到达时解析成实际目录再比较。工作区是否已信任在请求到达时检查，`watch` 在订阅时检查。表中没有列出的 op（`undo`、`status`、`stop`）对远程来源一律返回 `error`。带 `origin` 的 `watch` 不带 `workspace` 时，只转发该来源被允许且已信任的工作区。
+
 带 `origin` 的写操作把它记入产生的历史事件（`inbox_queued`、`user_message`、`decision_resolved` 等的 `origin` 字段）。用户在任何终端都能看到某条消息或某次批准来自哪个渠道的谁。
 
 ## Daemon 侧
@@ -56,6 +69,10 @@ workspaces = ["~/src/praxis"]
 `watch` 只转发会话生命周期事件：`turn_started`、`turn_finished`（带答复全文）、`turn_failed`、`turn_cancelled`、收件箱事件、`decision_opened`、`decision_resolved`、`agent_spawned`。其中 `turn_started` 是新增的事件种类，在回合登记时写入，字段为回合类型（消息、压缩、整理、提炼）和 `origin`；新会话的第一个 `turn_started` 就是它出现的信号。`watch` 不转发模型输出的增量，需要实时显示答复的客户端再对具体会话 `attach`。
 
 每个 `event` 帧在 `seq` 之外带 `cursor`，即事件在历史库中的全局顺序号。客户端保存最后处理的 `cursor`，重连时作为 `after` 传入，Daemon 从历史库补读中间的事件。Bridge 由此在重启后恢复，不需要自己保存会话状态。
+
+`watching` 帧没有其他字段，`after` 省略时取 0。转发的 `event` 帧另带 `session_id` 和 `workspace`。同一条连接上，实时事件按 `cursor` 递增到达；`caught_up` 之后的最初几帧可能与补读重复，`cursor` 相同，按 `cursor` 去重即可。
+
+`turn_started` 的 payload 是 `kind`（`message`、`compact`、`refine`、`distill`）和 `origin`。只有经 Daemon 运行的回合写它；`exec --foreground` 直跑和子智能体的回合没有这个事件。回合在自己的结束事件之前失败或被取消时（例如压缩请求返回了工具调用），Daemon 补写 `turn_failed` 或 `turn_cancelled`，bridge 据此定稿卡片；没有可压缩内容的压缩回合只写 `turn_started`。
 
 ### 待决定事项
 
@@ -81,15 +98,19 @@ timeout = "10m"
 on_timeout = "deny"
 ```
 
-设定了超时的事项，`decision_opened` 带 `expires_at` 和 `on_timeout`，TUI 和远程卡片据此显示倒计时和到期后的结果。到期时 Daemon 按 `on_timeout` 回答，`decision_resolved` 的 `origin` 为 `{"channel": "timeout"}`，用户事后能看出这次写入是自动批准的。到期前任何人回答，都以人的回答为准。这两项只从用户配置读取，工作区里的配置文件不能设置，避免仓库内容替用户批准写入。
+设定了超时的事项，`decision_opened` 带 `expires_at` 和 `on_timeout`，TUI 和远程卡片据此显示倒计时和到期后的结果。到期时 Daemon 按 `on_timeout` 回答，`decision_resolved` 的 `origin` 为 `{"channel": "timeout"}`，用户事后能看出这次写入是自动批准的。到期前任何人回答，都以人的回答为准。这两项只从用户配置读取，工作区里的配置文件不能设置，避免仓库内容替用户批准写入。`timeout` 的写法如 `90s`、`20m`、`1h`；`on_timeout` 省略时为 `deny`。
+
+几个字段的取值：`decision_id` 是随机的 128 位十六进制串。`summary` 对写入是 `write <路径>`，对撤销是预览的首行；`paths` 是涉及的文件；`diff` 对撤销是预览全文。`expires_at` 是 Unix 毫秒时间戳。`decision_resolved` 的 payload 是 `decision_id`、`accepted` 和回答者的 `origin`，本机用户回答时不带 `origin`。回合被取消时，没有回答的事项按拒绝写入 `decision_resolved`，不带 `origin`。`decide` 和其他 op 一样独占一条连接。
 
 ### 幂等
 
 渠道会重复投递同一条消息。`turn`、`queue`、`steer` 和 `redirect` 接受可选的 `client_msg_id`。Daemon 在历史库中记录它与产生的会话和 seq；同一 `client_msg_id` 再次到达时，返回第一次的结果并标记 `duplicate: true`，不再执行。飞书 bridge 直接用飞书的 `message_id`。
 
+第一次请求没有被受理时，这个 id 不保留，重发会再执行一次；上一个 Daemon 留下的、没有回答的 id 在启动时清理。重复的 `turn` 只得到 `accepted`，不跟随回合，需要答复时对会话 `attach`。
+
 ### 来源字段
 
-上述写操作都接受可选的 `origin`，按[信任模型](#信任模型)检查权限并记入事件。
+上述写操作都接受可选的 `origin`，按[信任模型](#信任模型)检查权限并记入事件：`turn_started`、收件箱事件、消息回合的 `user_message` 和 `decision_resolved`。`cancel` 产生的 `turn_cancelled` 不带 `origin`。
 
 ## Bridge 侧的职责
 

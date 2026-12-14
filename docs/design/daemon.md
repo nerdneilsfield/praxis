@@ -26,12 +26,14 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以在前台直接运行 Core，T
 | `turn` | 在会话中开始一个回合：用户消息、压缩、记忆整理或提炼。服务登记回合后返回 `accepted`，执行中转发事件，结束时返回结果和 `idle` |
 | `control` | 由会话写入者执行、不产生回合的操作：设置模型或推理强度、折叠、展开、固定、解除固定、重新加载入口 |
 | `attach` | 指定会话和最后已读序号 `after`，收到 `subscribed` 后补读历史，`caught_up` 表示追上实时进度 |
+| `watch` | 订阅所有会话的生命周期事件。先返回 `watching`，补读 `after` 之后的事件，`caught_up` 表示追上实时进度，之后持续转发 |
+| `decide` | 回答会话的一个待决定事项。先到的回答生效，返回 `decided`；事项已有回答时返回 `error`（`already_resolved`） |
 | `cancel` | 指向会话和具体回合。`cancelled` 表示已受理，最终结果由回合记录给出 |
 | `queue` | 会话忙时保存消息，当前回合正常结束后作为下一回合；会话空闲时立即开始新回合。带 `replaces` 时同时放弃一条待交付消息 |
 | `steer` | 补充到活动回合的下一次推理。回合已关闭收件箱时保留为未交付。带 `replaces` 时同时放弃一条待交付消息 |
 | `redirect` | 取消活动回合，暂停已有排队和未交付的补充，结算后以新方向开启新回合 |
 | `dismiss` | 按事件序号放弃一条待交付消息。消息已在交付中时被拒绝 |
-| `undo` | 向发起端交付 `undo_confirm` 预览，依据 `answer` 处理文件 |
+| `undo` | 写入 `decision_opened`，等任意客户端 `decide`，依据回答处理文件 |
 | `status`、`stop` | 查询服务身份与活动工作，或请求服务结束监听 |
 
 受理前的错误由 `error` 返回，受理后的失败由 `failed` 返回。
@@ -44,15 +46,17 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以在前台直接运行 Core，T
 
 | op | 必填字段 | 可选字段 | 返回的帧 |
 | --- | --- | --- | --- |
-| `turn` | `turn`（见下文）、`workspace` | `session_id`、`config`、`model`、`effort`、`base_url` | `accepted`（`session_id`、`turn_id`、`model`、`effort`、`created`，不含内存统计）、若干 `event` 与 `response.output_text.delta`、可能的 `confirm`、`result`（`text`）或 `failed`（`reason`）、`idle` |
-| `control` | `session_id`、`workspace`、`control`（见下文） | `config`、`base_url` | `done`（`report`）。会话有活动回合或撤销，或会话由 `--foreground` 进程持有时为 `error` |
-| `attach` | `session_id`、`after`（非负） | 无 | `subscribed`、`after` 之后的 `event`、`caught_up`。`subscribed.busy` 为真时继续转发 `event`、`delta`、`result` 或 `failed`，到 `idle` 结束；否则在 `caught_up` 后结束 |
-| `cancel` | `session_id` | `turn_id`、`workspace` | `cancelled`（`turn_id`），目标不是活动回合时为 `error`。省略 `turn_id` 时取消受理时的活动回合 |
-| `queue` | `session_id`、`text`、`workspace` | `replaces`、`config`、`model`、`base_url` | `queued`（`seq`、`turn_id`、`replaces`）。会话忙时 `turn_id` 为空；空闲时已启动新回合，`turn_id` 为新回合 |
-| `steer` | `session_id`、`text` | `replaces`、`turn_id` | `steered`（`turn_id`、`seq`、`retained`、`replaces`） |
-| `redirect` | `session_id`、`text` | `turn_id` | `redirected`（`turn_id`、`seq`） |
-| `dismiss` | `session_id`、`seq`、`workspace` | 无 | `dismissed`（`seq`） |
-| `undo` | `session_id`、`workspace` | `config` | `undo_confirm`（`preview`）、`result`（`text`） |
+| `turn` | `turn`（见下文）、`workspace` | `session_id`、`config`、`model`、`effort`、`base_url`、`origin`、`client_msg_id` | `accepted`（`session_id`、`turn_id`、`model`、`effort`、`created`，不含内存统计）、若干 `event` 与 `response.output_text.delta`、`result`（`text`）或 `failed`（`reason`）、`idle` |
+| `control` | `session_id`、`workspace`、`control`（见下文） | `config`、`base_url`、`origin` | `done`（`report`）。会话有活动回合或撤销，或会话由 `--foreground` 进程持有时为 `error` |
+| `attach` | `session_id`、`after`（非负） | `origin` | `subscribed`、`after` 之后的 `event`、`caught_up`。`subscribed.busy` 为真时继续转发 `event`、`delta`、`result` 或 `failed`，到 `idle` 结束；否则在 `caught_up` 后结束 |
+| `watch` | 无 | `after`（非负）、`workspace`、`origin` | `watching`、`after` 之后的 `event`、`caught_up`，之后持续转发 `event` |
+| `cancel` | `session_id` | `turn_id`、`workspace`、`origin` | `cancelled`（`turn_id`），目标不是活动回合时为 `error`。省略 `turn_id` 时取消受理时的活动回合 |
+| `queue` | `session_id`、`text`、`workspace` | `replaces`、`config`、`model`、`base_url`、`origin`、`client_msg_id` | `queued`（`seq`、`turn_id`、`replaces`）。会话忙时 `turn_id` 为空；空闲时已启动新回合，`turn_id` 为新回合 |
+| `steer` | `session_id`、`text` | `replaces`、`turn_id`、`origin`、`client_msg_id` | `steered`（`turn_id`、`seq`、`retained`、`replaces`） |
+| `redirect` | `session_id`、`text` | `turn_id`、`origin`、`client_msg_id` | `redirected`（`turn_id`、`seq`） |
+| `dismiss` | `session_id`、`seq`、`workspace` | `origin` | `dismissed`（`seq`） |
+| `undo` | `session_id`、`workspace` | `config` | 作为 `event` 的 `decision_opened` 和 `decision_resolved`，然后 `result`（`text`） |
+| `decide` | `session_id`、`decision_id`、`accepted` | `origin` | `decided`（`session_id`、`decision_id`、`accepted`），事项已有回答时为 `error`（`already_resolved`） |
 | `status` | 无 | `build` | `status`（`pid`、`version`、`build_match`、`sessions`）。`sessions` 是数组，每项含 `session_id`、`busy`、`turn_id`、`subscribers` |
 | `stop` | 无 | 无 | `stopped`。有活动工作时为 `error` |
 
@@ -62,11 +66,11 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以在前台直接运行 Core，T
 
 `control` 字段取以下形式之一：`{"set_model": NAME}`、`{"set_effort": LEVEL}`、`{"fold": {"through": SEQ}}`（`through` 可为 `null`，表示折叠到最新）、`{"unfold": {}}`、`{"pin": SEQ}`、`{"unpin": SEQ}`、`{"reload": {}}`。`done.report` 是给人看的结果说明。`base_url` 只用于按它解析 `set_model` 的目录。
 
-`turn`、`control`、`queue`、`steer`、`redirect`、`dismiss`、`undo`、`attach`、`cancel` 收到不存在的 `session_id` 时返回 `error`，不为它登记任何会话状态。
+`turn`、`control`、`queue`、`steer`、`redirect`、`dismiss`、`undo`、`attach`、`cancel`、`decide` 收到不存在的 `session_id` 时返回 `error`，不为它登记任何会话状态。
 
-`confirm`（`path`、`diff`）和 `undo_confirm` 要求发起端在同一连接上回复 `{"type": "answer", "accepted": true}`。断开、超时或其他回复都按拒绝处理。
+`event` 帧是已提交的历史事件，字段为 `seq`、`cursor`、`turn_id`、`kind` 和 `payload`，种类见 [Core](core.md#会话事件种类)。`inbox_queued`、`inbox_dismissed` 和会话级折叠不属于任何回合，`turn_id` 取固定值 `inbox` 或 `context-fold`；`undo` 的事项属于 `undo`。`cursor` 是事件在历史库中的全局顺序号，`watch` 转发的 `event` 帧另带 `session_id` 和 `workspace`。`response.output_text.delta`（字段 `delta`）只用于实时显示，不进入历史。
 
-`event` 帧是已提交的历史事件，字段为 `seq`、`turn_id`、`kind` 和 `payload`，种类见 [Core](core.md#会话事件种类)。`inbox_queued`、`inbox_dismissed` 和会话级折叠不属于任何回合，`turn_id` 取固定值 `inbox` 或 `context-fold`。`response.output_text.delta`（字段 `delta`）只用于实时显示，不进入历史。
+每个经 Daemon 运行的回合以 `turn_started` 开始，在登记之后、写出第一个事件之前写入。回合在自己的结束事件之前失败或被取消时（例如压缩请求返回了工具调用），Daemon 补写 `turn_failed` 或 `turn_cancelled`；没有可压缩内容的压缩回合只有 `turn_started`。
 
 `queue`、`steer`、`redirect`、`dismiss` 受理后立即返回，不跟随回合。结果通过同一会话的 `attach` 或 `turn` 订阅者收到的 `event` 观察。`steer` 和 `redirect` 带 `turn_id` 时，必须等于受理时的活动回合，否则返回 `error`，不写事件也不取消任何东西。省略时绑定受理时的活动回合。
 
@@ -113,6 +117,24 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以在前台直接运行 Core，T
 **一条消息要么被放弃，要么被交付。** 服务把消息从队列取出准备交付的那一刻，就在同一把锁下把它标为交付中。此后对它的 `dismiss` 或 `replaces` 返回 `error`（already delivered），消息照常进入模型输入。
 
 **连续两次改向。** 同一回合结算前再次 `redirect`，后一次覆盖前一次。前一次记为 `inbox_dismissed`，不再待交付，也不会开启回合。
+
+### 待决定事项
+
+`refine`、`distill` 和 `undo` 需要人决定时，会话的写入者写入 `decision_opened`（`decision_id`、`kind`、`summary`、`paths`、`diff`；设定了超时时还有 `expires_at` 和 `on_timeout`）。订阅该会话的连接和所有 `watch` 都收到它。任何客户端在另一条连接上发送 `decide`：先到的回答生效，随后写入 `decision_resolved`（`decision_id`、`accepted`、回答者的 `origin`），后到的回答得到 `error`（`already_resolved`）。发起者断开不再影响事项。
+
+没有人回答时，事项按用户配置的 `[decisions.write]` 和 `[decisions.undo]` 处理。`timeout` 到期后按 `on_timeout` 回答，`decision_resolved` 的 `origin` 为 `{"channel": "timeout"}`；没有设定 `timeout` 时一直等到回合被取消，此时按拒绝记录。这两项只从 Daemon 启动时读取的用户配置取得，见 [Bridge](bridge.md#待决定事项)。
+
+### 幂等与来源
+
+`turn`、`queue`、`steer`、`redirect` 可以带 `client_msg_id`。Daemon 在状态库的 `client_messages` 表里记录它和第一次的返回帧；同一 `client_msg_id` 再次到达时返回那一帧并加 `duplicate: true`，不再执行。重复的 `turn` 只得到 `accepted`，不跟随回合，需要结果时对会话 `attach`。第一次请求没有被受理时，这个 id 不保留。
+
+请求可以带可选的 `origin`（`{"channel": ..., "user": ...}`）。带 `origin` 的请求按用户配置的 `[[remote]]` 检查，权限分级和允许的工作区见 [Bridge](bridge.md#信任模型)；不在配置中的来源、权限不够的 op、不在允许范围内或未信任的工作区，都返回 `error`。没有 `origin` 的请求来自本机用户，不受限制。Daemon 把 `origin` 记入它产生的事件：`turn_started`、收件箱事件、消息回合的 `user_message` 和 `decision_resolved`。
+
+### 启动与配置
+
+Daemon 启动时读取一次自己的用户配置（`--config`、`PRAXIS_CONFIG` 或默认路径；`daemon start` 把调用方用 `--config` 指定的文件传给后台），从中取得 `[[bridge]]`、`[[remote]]` 和 `[decisions]`，之后修改这几项需要重启 Daemon。工作区配置没有这些项。
+
+配置中的每个 `[[bridge]]`（`name`、`command`、`args`）在监听建立后启动，标准输出和标准错误写入 `state/bridge-<name>.log`，每次启动时清空。命令退出时 Daemon 把退出状态写进自己的标准错误，不重启；启动失败的也只记录。`stop`、SIGTERM 和 SIGINT 结束 Daemon 时，先向各 bridge 发出 SIGTERM，五秒后仍在的进程被强制结束，然后 Daemon 才退出。
 
 
 ### 会话与解释器

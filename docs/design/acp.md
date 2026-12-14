@@ -31,7 +31,7 @@
 | `response.output_text.delta` | `agent_message_chunk` |
 | `execution_started` | `tool_call`：kind 为 `execute`，状态 `in_progress`，标题取模型发出的 Bash 命令或 Python 代码的首个非空行 |
 | `execution_finished` | `tool_call_update`：状态 `completed` 或 `failed`，内容是输出的前 4000 个字符。执行出错、结果未知或退出码非 0 为 `failed` |
-| `confirm` 帧 | 见下文的权限 |
+| `decision_opened` 事件（`kind` 为 `write`） | 见下文的权限 |
 
 `session/load` 回放已提交的事件，因此还包括 `user_message` 对应的 `user_message_chunk` 和 `model_output` 里的文本对应的 `agent_message_chunk`。实时回合不重复这两项：编辑器已经显示了用户输入，文本已经通过增量到达。
 
@@ -48,7 +48,7 @@
 
 取消只停止回合，已完成的调用和写入仍是事实，与 [TUI](tui.md) 里取消的含义一致。`session/cancel` 之后回合照常记录 `turn_cancelled`，`session/prompt` 以 `cancelled` 返回。
 
-Daemon 要求确认写文件时（例如 `refine`），`acp` 先发一个 kind 为 `edit`、内容为差异的 `tool_call`，再发 `session/request_permission`，选项是允许一次和拒绝。只有选中允许才回复 `accepted: true`。编辑器取消、请求失败或连接断开都按拒绝处理，与 Daemon 对断开终端的规则相同。
+Daemon 要求确认写文件时（例如 `refine`），会话写入 `decision_opened`。`acp` 先发一个 kind 为 `edit`、内容为差异的 `tool_call`，再发 `session/request_permission`，选项是允许一次和拒绝，编辑器的回答经 Daemon 的 `decide` 提交。只有选中允许才回答接受；编辑器取消或请求失败都回答拒绝。别人先回答时，`decide` 得到 `already_resolved`，编辑器的回答不再生效。回合等待期间，待决定事项不因编辑器断开而关闭，见 [Daemon](daemon.md#待决定事项)。
 
 ## 暂不支持
 

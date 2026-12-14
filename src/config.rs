@@ -10,6 +10,7 @@ use std::{
     path::{Component, Path, PathBuf},
     process::Command,
     sync::LazyLock,
+    time::Duration,
 };
 
 pub const DEFAULT_CONTEXT_WINDOW: usize = 128_000;
@@ -256,6 +257,122 @@ struct Global {
     #[serde(deserialize_with = "execution_with_defaults")]
     execution: Execution,
     workspaces: BTreeMap<PathBuf, Workspace>,
+    decisions: Decisions,
+    remote: Vec<Remote>,
+    bridge: Vec<Bridge>,
+}
+
+/// What a user of a remote channel may ask of the daemon.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Permission {
+    Read,
+    Message,
+    Control,
+    Decide,
+}
+
+/// One user of one channel that reaches the daemon through a bridge.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Remote {
+    pub channel: String,
+    pub user: String,
+    #[serde(default)]
+    pub allow: Vec<Permission>,
+    #[serde(default)]
+    pub workspaces: Vec<PathBuf>,
+}
+
+/// A bridge the daemon starts with itself and stops with itself.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bridge {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+/// How long a kind of decision may wait for a person, and what is answered
+/// when the time is up.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Decision {
+    #[serde(deserialize_with = "duration")]
+    pub timeout: Option<Duration>,
+    pub on_timeout: OnTimeout,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnTimeout {
+    Accept,
+    #[default]
+    Deny,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Decisions {
+    pub write: Decision,
+    pub undo: Decision,
+}
+
+fn duration<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Duration>, D::Error> {
+    let text = Option::<String>::deserialize(deserializer)?;
+    text.map(|text| humantime::parse_duration(&text).map_err(serde::de::Error::custom))
+        .transpose()
+}
+
+/// The parts of the user configuration that belong to the daemon: the bridges
+/// it starts, the origins it admits and how it answers unattended decisions.
+#[derive(Clone, Debug, Default)]
+pub struct Daemon {
+    pub remote: Vec<Remote>,
+    pub bridge: Vec<Bridge>,
+    pub decisions: Decisions,
+}
+
+impl Daemon {
+    /// Read the daemon's sections of the user configuration. Only that file
+    /// carries them: a project file has no way to admit a remote origin, to
+    /// start a process or to answer a decision.
+    pub fn load(config: Option<&Path>) -> Result<Self> {
+        let options = Options {
+            config: config.map(Path::to_path_buf),
+            ..Default::default()
+        };
+        let path = Config::path(&options)?;
+        // A configuration the user named must exist, as for every other command.
+        let (named, _) = resolve(options.config, "PRAXIS_CONFIG", None, "");
+        let global: Global = decode(&read(&path, named.is_none())?, &path)?;
+        let mut remote = global.remote;
+        for origin in &mut remote {
+            for workspace in &mut origin.workspaces {
+                *workspace = PathBuf::from(expand_config_value(
+                    workspace.to_str().ok_or("non UTF-8 workspace")?,
+                )?);
+                if !workspace.is_absolute() {
+                    return Err(
+                        format!("{}: remote workspaces must be absolute", path.display()).into(),
+                    );
+                }
+            }
+        }
+        for bridge in &global.bridge {
+            if bridge.name.is_empty() || bridge.name.contains('/') {
+                return Err(format!("{}: bridge name must be a file name", path.display()).into());
+            }
+        }
+        Ok(Self {
+            remote,
+            bridge: global.bridge,
+            decisions: global.decisions,
+        })
+    }
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -1354,6 +1471,11 @@ impl Config {
 
     pub fn refresh_models(&self, force: bool) -> Result<bool> {
         catalog::refresh(&self.state_dir, force)
+    }
+
+    /// The configuration file the daemon should read, when the user named one.
+    pub fn daemon_config(&self) -> Option<&Path> {
+        self.config_explicit.then_some(self.config_path.as_path())
     }
 
     pub fn load(opts: Options) -> Result<Self> {

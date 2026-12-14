@@ -18,9 +18,10 @@ const MAX_CHANGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SNAPSHOTS: i64 = 16;
 const MAX_GIT_OUTPUT: usize = 64 * 1024 * 1024;
 
-/// Confirms one complete undo plan. A rejection leaves every file untouched.
+/// Confirms one complete undo plan: the files it touches and what the user
+/// gets to see. A rejection leaves every file untouched.
 pub trait Approver {
-    fn confirm(&mut self, preview: &str) -> Result<bool>;
+    fn confirm(&mut self, paths: &[String], preview: &str) -> Result<bool>;
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -39,6 +40,7 @@ struct Change {
 struct Prepared {
     turn: String,
     changes: Vec<Change>,
+    paths: Vec<String>,
     preview: String,
 }
 
@@ -188,7 +190,7 @@ pub(crate) fn undo(history: &mut History, approver: &mut impl Approver) -> Resul
         )
         .into());
     }
-    if !approver.confirm(&prepared.preview)? {
+    if !approver.confirm(&prepared.paths, &prepared.preview)? {
         return Ok("undo cancelled; no files were changed".into());
     }
 
@@ -252,6 +254,7 @@ fn prepare(history: &History) -> Result<Prepared> {
     }
     Ok(Prepared {
         turn,
+        paths: changes.iter().map(|change| change.path.clone()).collect(),
         changes,
         preview,
     })

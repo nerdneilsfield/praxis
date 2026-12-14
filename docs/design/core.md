@@ -153,11 +153,12 @@ Responses、Chat Completions 和 Anthropic Messages 共用会话语义。适配�
 
 ### 会话事件种类
 
-事件写入会话历史，`kind` 区分种类。`inbox_queued`、`inbox_dismissed`、会话级折叠和固定不属于任何回合，`turn_id` 取固定值 `inbox`、`context-fold` 或 `context-pin`。下表只列关键的 payload 字段。
+事件写入会话历史，`kind` 区分种类。`inbox_queued`、`inbox_dismissed`、会话级折叠和固定不属于任何回合，`turn_id` 取固定值 `inbox`、`context-fold` 或 `context-pin`；`undo` 的待决定事项属于 `undo`。`turn_started` 和两种 `decision` 事件只由 Daemon 托管的会话写入。下表只列关键的 payload 字段。
 
 | kind | 含义 | payload |
 | --- | --- | --- |
-| `user_message` | 用户消息进入模型输入 | `role`、`content`。来自 queue 或 steer 的消息带 `source_seq` |
+| `turn_started` | Daemon 登记了一个回合 | `kind`（`message`、`compact`、`refine`、`distill`）。来自远程渠道时带 `origin` |
+| `user_message` | 用户消息进入模型输入 | `role`、`content`。来自 queue 或 steer 的消息带 `source_seq`；来自远程渠道时带 `origin` |
 | `model_output` | 模型一次响应的输出项 | 输出项数组 |
 | `model_usage` | 一次模型请求的用量 | `purpose`、`input_tokens`、`cached_input_tokens`、`cache_creation_tokens`、`output_tokens`、`cost_usd`、`first_token_ms` |
 | `execution_started` | 宿主开始执行一次程序 | `execution_id`、`call_id` |
@@ -171,10 +172,12 @@ Responses、Chat Completions 和 Anthropic Messages 共用会话语义。适配�
 | `context_compact` | 显式压缩形成的检查点 | `from_seq`、`to_seq`、`summary`、`tail_start_seq` |
 | `delegation_started` | 父调用开始委派 | `childSessionId` |
 | `workspace_snapshot_unavailable` | 撤销基线无法记录 | `error` |
-| `inbox_queued` | 接收一条排队消息 | `text` |
-| `inbox_steered` | 接收一条补充消息 | `text`、`target_turn` |
-| `inbox_redirected` | 接收一个新方向 | `text`、`target_turn` |
+| `inbox_queued` | 接收一条排队消息 | `text`。来自远程渠道时带 `origin` |
+| `inbox_steered` | 接收一条补充消息 | `text`、`target_turn`。来自远程渠道时带 `origin` |
+| `inbox_redirected` | 接收一个新方向 | `text`、`target_turn`。来自远程渠道时带 `origin` |
 | `inbox_dismissed` | 放弃一条待交付消息 | `source_seq`，指向被放弃消息的 seq |
+| `decision_opened` | 会话等待人来决定 | `decision_id`、`kind`（`write` 或 `undo`）、`summary`、`paths`、`diff`；设定了超时时有 `expires_at` 和 `on_timeout` |
+| `decision_resolved` | 待决定事项有了回答 | `decision_id`、`accepted`，回答者的 `origin`。超时回答时为 `{"channel": "timeout"}` |
 
 ### 标识
 

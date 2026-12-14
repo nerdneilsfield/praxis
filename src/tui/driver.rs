@@ -283,6 +283,9 @@ impl Driver {
         self.dirty = true;
         let effects = match msg {
             Msg::Frame(generation, frame) if generation == self.generation => {
+                if frame["kind"] == "decision_resolved" && self.answer.take().is_some() {
+                    self.app.close_confirm();
+                }
                 self.app.frame(&frame);
                 Vec::new()
             }
@@ -372,7 +375,7 @@ impl Driver {
         match effect {
             Effect::Connect => {
                 std::thread::spawn(move || {
-                    let ready = crate::daemon::for_work(&cfg.state_dir, true)
+                    let ready = crate::daemon::for_work(&cfg.state_dir, true, daemon_config(&cfg))
                         .map(|_| ())
                         .map_err(|error| error.to_string());
                     let _ = tx.send(Msg::Ready(ready));
@@ -767,6 +770,10 @@ fn daemon_request(state: &Path, request: &Value, expect: &str) -> Result<Value> 
     Err("the daemon closed the connection".into())
 }
 
+fn daemon_config(cfg: &WorkerConfig) -> Option<&Path> {
+    cfg.config_explicit.then_some(cfg.config_path.as_path())
+}
+
 /// Follow one request to the end of its turn, and the turns the daemon goes
 /// on with after it.
 fn work(
@@ -776,10 +783,11 @@ fn work(
     generation: u64,
     tx: &UnboundedSender<Msg>,
 ) -> Result<()> {
-    let mut connection = crate::daemon::for_work(&cfg.state_dir, true)?.ok_or("no daemon")?;
+    let mut connection =
+        crate::daemon::for_work(&cfg.state_dir, true, daemon_config(cfg))?.ok_or("no daemon")?;
     let undoing = request["op"] == "undo";
+    let mut session = session.or_else(|| request["session_id"].as_str().map(str::to_owned));
     connection.send(&request)?;
-    let mut session = session;
     let mut cursor = 0;
     while let Some(frame) = connection.next_frame()? {
         cursor = cursor.max(frame["seq"].as_i64().unwrap_or_default());
@@ -801,7 +809,12 @@ fn work(
                 {
                     session = Some(id.to_owned());
                 }
-                if forward(&mut connection, frame, generation, tx)? {
+                let following = Following {
+                    state: &cfg.state_dir,
+                    session: session.as_deref().unwrap_or_default(),
+                    live: true,
+                };
+                if forward(&following, frame, generation, tx)? {
                     return Ok(());
                 }
             }
@@ -823,19 +836,21 @@ fn attach(
     };
     connection.send(&json!({"op": "attach", "session_id": session, "after": after}))?;
     let mut busy = false;
+    let mut live = false;
     while let Some(frame) = connection.next_frame()? {
         match frame["type"].as_str() {
             Some("subscribed") => busy = frame["busy"] == true,
-            Some("caught_up") if !busy => {
-                return Ok(());
-            }
+            Some("caught_up") if !busy => return Ok(()),
+            Some("caught_up") => live = true,
             Some("idle") => return Ok(()),
             _ => {}
         }
-        if frame["type"] == "idle" {
-            return Ok(());
-        }
-        if forward(&mut connection, frame, generation, tx)? {
+        let following = Following {
+            state: &cfg.state_dir,
+            session,
+            live,
+        };
+        if forward(&following, frame, generation, tx)? {
             return Ok(());
         }
     }
@@ -846,42 +861,54 @@ fn attach(
     }
 }
 
-/// Pass a frame on. A question to the user is asked and its answer sent back.
-/// Returns whether the request is over.
+/// The session a worker follows.
+struct Following<'a> {
+    state: &'a Path,
+    session: &'a str,
+    /// Questions from the backfill were put to whoever watched then; only
+    /// questions asked while this terminal watches are put to the user.
+    live: bool,
+}
+
+/// Pass a frame on. A question to the user is asked, and answered with
+/// `decide` without holding up the frames that follow. Returns whether the
+/// request is over.
 fn forward(
-    connection: &mut client::Connection,
+    following: &Following,
     frame: Value,
     generation: u64,
     tx: &UnboundedSender<Msg>,
 ) -> Result<bool> {
     match frame["type"].as_str() {
-        Some(kind @ ("confirm" | "undo_confirm")) => {
-            let (confirm, path, diff) = if kind == "confirm" {
-                (
-                    ConfirmKind::Write,
-                    frame["path"].as_str().unwrap_or_default(),
-                    frame["diff"].as_str().unwrap_or_default(),
-                )
+        Some("event") if frame["kind"] == "decision_opened" && following.live => {
+            let payload = &frame["payload"];
+            let (kind, path) = if payload["kind"] == "undo" {
+                (ConfirmKind::Revert, String::new())
             } else {
-                (
-                    ConfirmKind::Revert,
-                    "",
-                    frame["preview"].as_str().unwrap_or_default(),
-                )
+                let path = payload["paths"][0]
+                    .as_str()
+                    .or(payload["summary"].as_str())
+                    .unwrap_or_default();
+                (ConfirmKind::Write, path.to_owned())
             };
+            let diff = payload["diff"].as_str().unwrap_or_default().to_owned();
+            let decision = payload["decision_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
             let (reply, answer) = mpsc::channel();
-            let accepted = tx
-                .send(Msg::Confirm(
-                    generation,
-                    confirm,
-                    path.to_owned(),
-                    diff.to_owned(),
-                    reply,
-                ))
-                .ok()
-                .and_then(|()| answer.recv().ok())
-                .unwrap_or(false);
-            connection.send(&json!({"type": "answer", "accepted": accepted}))?;
+            let _ = tx.send(Msg::Confirm(generation, kind, path, diff, reply));
+            let state = following.state.to_owned();
+            let session = following.session.to_owned();
+            let hint = tx.clone();
+            std::thread::spawn(move || {
+                if let Ok(accepted) = answer.recv()
+                    && let Err(error) = client::decide(&state, &session, &decision, accepted)
+                {
+                    let _ = hint.send(Msg::Hint(format!("回答失败: {error}")));
+                }
+            });
+            let _ = tx.send(Msg::Frame(generation, frame));
         }
         Some("error") => return Err(client::refusal(&frame)),
         Some("idle") => return Ok(true),

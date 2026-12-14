@@ -637,6 +637,12 @@ impl App {
         }));
     }
 
+    /// Another client answered the question this terminal was asking.
+    pub fn close_confirm(&mut self) {
+        self.popups
+            .retain(|popup| !matches!(popup, Popup::Confirm(_)));
+    }
+
     pub fn reply(&mut self, reply: Reply, result: Result<Value, String>) -> Vec<Effect> {
         let frame = match result {
             Ok(frame) => frame,

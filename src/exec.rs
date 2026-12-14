@@ -87,7 +87,7 @@ impl Approver for Confirmer {
 }
 
 impl UndoApprover for Confirmer {
-    fn confirm(&mut self, preview: &str) -> Result<bool> {
+    fn confirm(&mut self, _paths: &[String], preview: &str) -> Result<bool> {
         self.undo(preview)
     }
 }
@@ -394,8 +394,22 @@ impl Printer {
     }
 }
 
-fn answer(connection: &mut Connection, accepted: bool) -> Result<()> {
-    connection.send(&json!({"type": "answer", "accepted": accepted}))
+/// Answer a question the turn waits for the way this terminal would: `--yes`
+/// accepts, a terminal is asked, anything else refuses at once. A question
+/// somebody answered first is left alone.
+fn decide(state: &Path, session: &str, frame: &Value, confirm: &mut Confirmer) -> Result<()> {
+    let payload = &frame["payload"];
+    let accepted = confirm.path(
+        payload["paths"][0].as_str().unwrap_or_default(),
+        payload["diff"].as_str().unwrap_or_default(),
+    )?;
+    client::decide(
+        state,
+        session,
+        payload["decision_id"].as_str().unwrap_or_default(),
+        accepted,
+    )?;
+    Ok(())
 }
 
 /// Follow a request that is already sent until its turn ends. When the
@@ -411,20 +425,15 @@ pub fn follow(
         let mut busy = true;
         while let Some(frame) = connection.next_frame()? {
             match frame["type"].as_str() {
-                Some("confirm") => {
-                    let accepted = confirm.path(
-                        frame["path"].as_str().unwrap_or_default(),
-                        frame["diff"].as_str().unwrap_or_default(),
-                    )?;
-                    answer(&mut connection, accepted)?;
-                    continue;
-                }
                 Some("subscribed") => busy = frame["busy"] == true,
                 Some("caught_up") if !busy => return Ok(()),
                 Some("idle") => return Ok(()),
                 _ => {}
             }
             printer.frame(&frame)?;
+            if frame["type"] == "event" && frame["kind"] == "decision_opened" {
+                decide(state, printer.session_id(), &frame, confirm)?;
+            }
             if frame["type"] == "accepted"
                 && let Some(interrupt) = interrupt
             {

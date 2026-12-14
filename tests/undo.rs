@@ -62,7 +62,7 @@ impl Script {
 }
 
 impl UndoApprover for Script {
-    fn confirm(&mut self, preview: &str) -> Result<bool> {
+    fn confirm(&mut self, _paths: &[String], preview: &str) -> Result<bool> {
         self.seen.push(preview.to_owned());
         if let Some((path, content)) = self.touch.take() {
             fs::write(path, content)?;

@@ -159,9 +159,31 @@ pub fn turn_request(config: &Config, session: Option<&str>, op: &TurnOp) -> Valu
     request
 }
 
+/// Answer an open decision of a session: a write the turn asks about, or an
+/// undo somebody asked for. `Ok(false)` means it was resolved already, by an
+/// answer that arrived first or by a timeout.
+pub fn decide(state: &Path, session: &str, decision: &str, accepted: bool) -> Result<bool> {
+    let mut conn = connect(state)?.ok_or_else(|| no_daemon(state, session))?;
+    conn.send(&json!({
+        "op": "decide",
+        "session_id": session,
+        "decision_id": decision,
+        "accepted": accepted,
+    }))?;
+    let frame = conn
+        .next_frame()?
+        .ok_or("the daemon closed the connection")?;
+    match frame["type"].as_str() {
+        Some("decided") => Ok(true),
+        Some("error") if frame["message"] == "already_resolved" => Ok(false),
+        _ => Err(refusal(&frame)),
+    }
+}
+
 /// Run one control operation through the daemon, starting it when needed.
 pub fn control(config: &Config, session: &str, op: &ControlOp) -> Result<String> {
-    let mut conn = daemon::for_work(&config.state_dir, true)?.ok_or("no daemon")?;
+    let mut conn =
+        daemon::for_work(&config.state_dir, true, config.daemon_config())?.ok_or("no daemon")?;
     let mut request = json!({
         "op": "control",
         "control": op,
@@ -245,7 +267,8 @@ pub fn cancel_turn(state: &Path, session: &str, turn: Option<&str>) -> Result<St
 
 /// Queue a follow-up message for the next turn of a session.
 pub fn queue(config: &Config, session: &str, text: &str, replaces: Option<i64>) -> Result<()> {
-    let mut conn = daemon::for_work(&config.state_dir, true)?.ok_or("no daemon")?;
+    let mut conn =
+        daemon::for_work(&config.state_dir, true, config.daemon_config())?.ok_or("no daemon")?;
     let mut request = json!({
         "op": "queue",
         "session_id": session,
@@ -324,7 +347,8 @@ pub fn redirect(state: &Path, session: &str, text: &str, turn: Option<&str>) -> 
 
 /// Dismiss one pending or retained message by event sequence number.
 pub fn dismiss(config: &Config, session: &str, seq: i64) -> Result<()> {
-    let mut conn = daemon::for_work(&config.state_dir, true)?.ok_or("no daemon")?;
+    let mut conn =
+        daemon::for_work(&config.state_dir, true, config.daemon_config())?.ok_or("no daemon")?;
     conn.send(&json!({
         "op": "dismiss",
         "session_id": session,
@@ -339,7 +363,8 @@ pub fn dismiss(config: &Config, session: &str, seq: i64) -> Result<()> {
 /// Undo the newest complete file-changing ordinary turn through the daemon so
 /// the same session lock and active-turn registry are used as for a turn.
 pub fn undo(config: &Config, session: &str, confirm: &mut Confirmer) -> Result<()> {
-    let mut conn = daemon::for_work(&config.state_dir, true)?.ok_or("no daemon")?;
+    let mut conn =
+        daemon::for_work(&config.state_dir, true, config.daemon_config())?.ok_or("no daemon")?;
     let mut request = json!({
         "op": "undo",
         "workspace": config.workspace.display().to_string(),
@@ -352,9 +377,15 @@ pub fn undo(config: &Config, session: &str, confirm: &mut Confirmer) -> Result<(
     while let Some(frame) = conn.next_frame()? {
         match frame["type"].as_str() {
             Some("error") => return Err(refusal(&frame)),
-            Some("undo_confirm") => {
-                let accepted = confirm.undo(frame["preview"].as_str().unwrap_or_default())?;
-                conn.send(&json!({"type": "answer", "accepted": accepted}))?;
+            Some("event") if frame["kind"] == "decision_opened" => {
+                let payload = &frame["payload"];
+                let accepted = confirm.undo(payload["diff"].as_str().unwrap_or_default())?;
+                decide(
+                    &config.state_dir,
+                    session,
+                    payload["decision_id"].as_str().unwrap_or_default(),
+                    accepted,
+                )?;
             }
             Some("result") => {
                 println!("{}", frame["text"].as_str().unwrap_or_default());

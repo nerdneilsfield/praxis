@@ -7,7 +7,10 @@ use crate::{
     agent::{Inbox, InboxMessage, Session},
     cancel::Cancellation,
     client,
-    config::{CatalogUse, Config, Options},
+    config::{
+        Bridge, CatalogUse, Config, Daemon as Settings, Decision, OnTimeout, Options, Permission,
+        ProjectTrust, Remote,
+    },
     history::{self, Event},
     provider::chat::Chat,
     refine::Approver,
@@ -23,14 +26,14 @@ use std::{
         process::CommandExt,
     },
     path::{Path, PathBuf},
-    process::{Command as ProcessCommand, Stdio},
+    process::{Child, Command as ProcessCommand, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// What a connection is sent, in the order the session produced it.
@@ -39,12 +42,6 @@ pub(crate) enum Frame {
     Line(String),
     /// The last frame of a turn. The connection closes after it.
     End(String),
-    /// A question for the terminal of the connection that submitted the
-    /// command, with the channel its answer comes back on.
-    Confirm {
-        line: String,
-        reply: Sender<bool>,
-    },
 }
 
 /// The control handle of the turn that runs right now. The writer thread, the
@@ -76,12 +73,17 @@ struct Subscriber {
     single_turn: bool,
 }
 
+/// Where the first answer to an open decision lands: `accepted`, and the
+/// origin of whoever gave it.
+type Answer = Arc<Mutex<Option<(bool, Option<Value>)>>>;
+
 #[derive(Default)]
 struct Entry {
     subscribers: Vec<Subscriber>,
     active: Option<Arc<Turn>>,
     working: bool,
     undoing: bool,
+    decisions: HashMap<String, Answer>,
     queue: VecDeque<InboxMessage>,
     steers: VecDeque<InboxMessage>,
     redirect: Option<InboxMessage>,
@@ -135,14 +137,64 @@ impl Entry {
 struct SessionSlot {
     kernels: Arc<Mutex<crate::runtime::Kernels>>,
     entry: Shared,
+    /// The session of the slot and its workspace, as history records them.
+    id: String,
+    workspace: String,
     /// Always acquired before `entry` when persisting an event and broadcasting it.
     event_lock: Arc<Mutex<()>>,
 }
 
 type Shared = Arc<Mutex<Entry>>;
 type Registry = Arc<Mutex<HashMap<String, SessionSlot>>>;
+type Watchers = Arc<Mutex<Vec<Watcher>>>;
+
+/// What every connection and every writer thread of one daemon shares.
+#[derive(Clone)]
+struct Service {
+    state: PathBuf,
+    settings: Arc<Settings>,
+    registry: Registry,
+    watchers: Watchers,
+    lifecycle: Arc<Mutex<()>>,
+    stopping: Arc<AtomicBool>,
+}
+
+/// A connection that follows the lifecycle of every session, or of the
+/// sessions of the listed workspaces.
+struct Watcher {
+    id: u64,
+    tx: Sender<Frame>,
+    /// Empty for every workspace.
+    workspaces: Vec<String>,
+}
+
+/// A watcher that leaves nothing behind when its connection goes away.
+struct Watching(Watchers, u64);
+
+impl Watching {
+    fn push(watchers: &Watchers, tx: Sender<Frame>, workspaces: Vec<String>) -> Self {
+        let id = NEXT_SUBSCRIBER.fetch_add(1, Ordering::Relaxed);
+        watchers
+            .lock()
+            .unwrap()
+            .push(Watcher { id, tx, workspaces });
+        Self(Arc::clone(watchers), id)
+    }
+}
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap()
+            .retain(|watcher| watcher.id != self.1);
+    }
+}
 
 static NEXT_SUBSCRIBER: AtomicU64 = AtomicU64::new(0);
+
+/// The turn a decision about an undo belongs to: none.
+const UNDO: &str = "undo";
 
 /// A connection that receives the events of a session. Dropping it removes
 /// the subscriber, so a connection that goes away leaves nothing behind.
@@ -214,8 +266,56 @@ impl Inbox for DaemonInbox {
 struct Work {
     op: TurnOp,
     source_seq: Option<i64>,
+    /// Where the message of this turn came from, when not from a terminal.
+    origin: Option<Value>,
     turn: Arc<Turn>,
-    confirm: Sender<Frame>,
+}
+
+/// The `client_msg_id` of a request while it runs. A request that is answered
+/// records that answer; one that fails for any reason gives the id up.
+struct Claim {
+    state: PathBuf,
+    id: String,
+    answered: bool,
+}
+
+impl Claim {
+    fn commit(mut self, frame: &Value) -> Result<()> {
+        history::answer_message(&self.state, &self.id, frame)?;
+        self.answered = true;
+        Ok(())
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if !self.answered {
+            let _ = history::release_message(&self.state, &self.id);
+        }
+    }
+}
+
+/// Record the answer of a request that carried a `client_msg_id`.
+fn answered(claim: Option<Claim>, frame: &Value) -> Result<()> {
+    if let Some(claim) = claim {
+        claim.commit(frame)?;
+    }
+    Ok(())
+}
+
+/// Who a request says it comes from: a channel and a user of that channel.
+#[derive(serde::Deserialize)]
+struct Origin {
+    channel: String,
+    user: String,
+}
+
+/// The `origin` of a request, when it has one.
+fn origin_of(request: &Value) -> Option<Value> {
+    request
+        .get("origin")
+        .filter(|value| !value.is_null())
+        .cloned()
 }
 
 pub fn socket_path(state: &Path) -> PathBuf {
@@ -241,11 +341,13 @@ pub(crate) fn build_id() -> Result<&'static str> {
     }))
 }
 
-/// Manage the daemon selected by this state directory and executable.
-pub fn manage(state: &Path, action: &str) -> Result<String> {
+/// Manage the daemon selected by this state directory and executable. The
+/// daemon reads the bridges, the remote origins and the decision timeouts of
+/// the configuration the caller names when it starts.
+pub fn manage(state: &Path, action: &str, config: Option<&Path>) -> Result<String> {
     match action {
         "start" => {
-            let (label, status) = ensure(state)?;
+            let (label, status) = ensure(state, config)?;
             Ok(format_status(label, &status))
         }
         "stop" => {
@@ -260,7 +362,7 @@ pub fn manage(state: &Path, action: &str) -> Result<String> {
             if client::stop(state)? {
                 wait_until_stopped(state)?;
             }
-            Ok(format_status("started", &start_fresh(state)?))
+            Ok(format_status("started", &start_fresh(state, config)?))
         }
         "status" => match client::status(state)? {
             Some(status) => Ok(format_status("running", &status)),
@@ -272,7 +374,7 @@ pub fn manage(state: &Path, action: &str) -> Result<String> {
 
 /// Start a current daemon when needed. An idle daemon from another version is
 /// asked to stop first; active work is never interrupted.
-fn ensure(state: &Path) -> Result<(&'static str, client::DaemonStatus)> {
+fn ensure(state: &Path, config: Option<&Path>) -> Result<(&'static str, client::DaemonStatus)> {
     if let Some(status) = client::status(state)? {
         if status.build_match {
             return Ok(("running", status));
@@ -281,14 +383,18 @@ fn ensure(state: &Path) -> Result<(&'static str, client::DaemonStatus)> {
             wait_until_stopped(state)?;
         }
     }
-    Ok(("started", start_fresh(state)?))
+    Ok(("started", start_fresh(state, config)?))
 }
 
-pub fn for_work(state: &Path, auto_start: bool) -> Result<Option<client::Connection>> {
+pub fn for_work(
+    state: &Path,
+    auto_start: bool,
+    config: Option<&Path>,
+) -> Result<Option<client::Connection>> {
     if !auto_start && !socket_path(state).exists() {
         return Ok(None);
     }
-    ensure(state)?;
+    ensure(state, config)?;
     Ok(Some(
         client::connect(state)?.ok_or("daemon did not accept connections")?,
     ))
@@ -308,7 +414,7 @@ fn format_status(prefix: &str, status: &client::DaemonStatus) -> String {
     )
 }
 
-fn start_fresh(state: &Path) -> Result<client::DaemonStatus> {
+fn start_fresh(state: &Path, config: Option<&Path>) -> Result<client::DaemonStatus> {
     fs::create_dir_all(state)?;
     let stderr_path = state.join("daemon.stderr");
     let stderr = fs::File::create(&stderr_path)?;
@@ -316,7 +422,11 @@ fn start_fresh(state: &Path) -> Result<client::DaemonStatus> {
     command
         .arg("--state-dir")
         .arg(state)
-        .args(["daemon", "run"])
+        .args(["daemon", "run"]);
+    if let Some(config) = config {
+        command.arg("--config").arg(config);
+    }
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(stderr));
@@ -372,10 +482,11 @@ fn wait_until_stopped(state: &Path) -> Result<()> {
 }
 
 /// Listen on the socket of this state directory until the process ends.
-pub fn serve(state: &Path) -> Result<()> {
+pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
     fs::create_dir_all(state)?;
     let state = state.canonicalize()?;
     build_id()?;
+    let settings = Arc::new(Settings::load(config)?);
     let path = socket_path(&state);
     clear(&path)?;
     // Recovery runs before the socket exists, so a client that sees the
@@ -383,30 +494,128 @@ pub fn serve(state: &Path) -> Result<()> {
     for id in history::recover(&state)? {
         eprintln!("praxis: session {id} has an execution whose result is unknown");
     }
+    history::release_unanswered(&state)?;
     let listener = UnixListener::bind(&path)?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
     eprintln!("praxis: listening on {}", path.display());
-    let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
-    let lifecycle = Arc::new(Mutex::new(()));
-    let stopping = Arc::new(AtomicBool::new(false));
+    let svc = Service {
+        state,
+        settings,
+        registry: Arc::new(Mutex::new(HashMap::new())),
+        watchers: Arc::new(Mutex::new(Vec::new())),
+        lifecycle: Arc::new(Mutex::new(())),
+        stopping: Arc::new(AtomicBool::new(false)),
+    };
+    // A signal ends the service the way `stop` does, bridges included. It is
+    // watched before the first bridge starts.
+    let mut signals = signal_hook::iterator::Signals::new([
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGINT,
+    ])?;
+    let signalled = svc.clone();
+    thread::spawn(move || {
+        // The first signal ends the service. The handler goes with it, so a
+        // second signal kills the daemon.
+        signals.forever().next();
+        halt(&signalled);
+    });
+    let bridges = supervise(&svc.settings.bridge, &svc.state, Arc::clone(&svc.stopping));
+    let outcome = listen(&listener, &svc);
+    let _ = fs::remove_file(path);
+    drop(listener);
+    halt(&svc);
+    if let Some(bridges) = bridges {
+        let _ = bridges.join();
+    }
+    outcome
+}
+
+/// Accept connections until the service is asked to stop.
+fn listen(listener: &UnixListener, svc: &Service) -> Result<()> {
     for stream in listener.incoming() {
         let stream = stream?;
-        if stopping.load(Ordering::Acquire) {
+        if svc.stopping.load(Ordering::Acquire) {
             break;
         }
-        let registry = Arc::clone(&registry);
-        let lifecycle = Arc::clone(&lifecycle);
-        let stopping = Arc::clone(&stopping);
-        let state = state.clone();
+        let svc = svc.clone();
         thread::spawn(move || {
-            if let Err(error) = handle(stream, registry, lifecycle, state, stopping) {
+            if let Err(error) = handle(stream, svc) {
                 eprintln!("praxis: {error}");
             }
         });
     }
-    let _ = fs::remove_file(path);
-    drop(listener);
     Ok(())
+}
+
+/// End the service: the connection that wakes the accept loop is dropped there.
+fn halt(svc: &Service) {
+    svc.stopping.store(true, Ordering::Release);
+    let _ = UnixStream::connect(socket_path(&svc.state));
+}
+
+/// Start the configured bridges and watch them from a thread of their own. One
+/// that exits is reported and not restarted. When the service stops they are
+/// asked to end and, if five seconds later some are still there, killed.
+fn supervise(
+    config: &[Bridge],
+    state: &Path,
+    stopping: Arc<AtomicBool>,
+) -> Option<thread::JoinHandle<()>> {
+    let bridges: Vec<(String, Child)> = config
+        .iter()
+        .filter_map(|bridge| {
+            let child = fs::File::create(state.join(format!("bridge-{}.log", bridge.name)))
+                .and_then(|log| {
+                    ProcessCommand::new(&bridge.command)
+                        .args(&bridge.args)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::from(log.try_clone()?))
+                        .stderr(Stdio::from(log))
+                        .spawn()
+                });
+            match child {
+                Ok(child) => Some((bridge.name.clone(), child)),
+                Err(error) => {
+                    eprintln!("praxis: bridge {} did not start: {error}", bridge.name);
+                    None
+                }
+            }
+        })
+        .collect();
+    (!bridges.is_empty()).then(|| thread::spawn(move || watch_bridges(bridges, stopping)))
+}
+
+fn watch_bridges(mut bridges: Vec<(String, Child)>, stopping: Arc<AtomicBool>) {
+    let mut deadline = None;
+    while !bridges.is_empty() {
+        let mut index = 0;
+        while index < bridges.len() {
+            if let Ok(Some(status)) = bridges[index].1.try_wait() {
+                let (name, _) = bridges.swap_remove(index);
+                eprintln!("praxis: bridge {name} exited with {status}");
+            } else {
+                index += 1;
+            }
+        }
+        if bridges.is_empty() {
+            break;
+        }
+        if stopping.load(Ordering::Acquire) {
+            let end = *deadline.get_or_insert_with(|| {
+                for (_, child) in &bridges {
+                    // The child is unreaped, so its id is still its own.
+                    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+                }
+                Instant::now() + Duration::from_secs(5)
+            });
+            if Instant::now() >= end {
+                for (_, child) in &mut bridges {
+                    let _ = child.kill();
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Free the path for a new listener. Only a socket that nothing listens on is
@@ -431,52 +640,156 @@ fn clear(path: &Path) -> Result<()> {
     }
 }
 
-fn handle(
-    stream: UnixStream,
-    registry: Registry,
-    lifecycle: Arc<Mutex<()>>,
-    state: PathBuf,
-    stopping: Arc<AtomicBool>,
-) -> Result<()> {
+/// Serve one connection: one request and the frames it asks for. A request
+/// that names an origin is admitted only as far as `[[remote]]` allows, and a
+/// request that carries a `client_msg_id` is run once for that id.
+fn handle(stream: UnixStream, svc: Service) -> Result<()> {
     let mut link = Link::new(stream)?;
     let Some(request) = link.next()? else {
         return Ok(());
     };
-    match request["op"].as_str() {
-        Some("turn") => turn(link, request, registry, lifecycle, state, stopping),
-        Some("control") => control(link, request, registry, lifecycle, state, stopping),
-        Some("attach") => attach(link, request, registry, state),
-        Some("cancel") => cancel(link, request, registry, state),
-        Some("queue") => queue(link, request, registry, lifecycle, state, stopping),
-        Some("steer") => steer(link, request, registry, state),
-        Some("redirect") => redirect(link, request, registry, state),
-        Some("dismiss") => dismiss(link, request, registry, state),
-        Some("undo") => undo(link, request, registry, lifecycle, state, stopping),
-        Some("status") => status(link, request, registry),
-        Some("stop") => stop(link, registry, lifecycle, stopping, &state),
+    let op = request["op"].as_str();
+    if let Err(error) = admit(&svc, &request, op) {
+        return link.error(&error.to_string());
+    }
+    let claim = match request["client_msg_id"].as_str() {
+        Some(id) if matches!(op, Some("turn" | "queue" | "steer" | "redirect")) => {
+            match history::claim_message(&svc.state, id) {
+                Ok(None) => Some(Claim {
+                    state: svc.state.clone(),
+                    id: id.to_owned(),
+                    answered: false,
+                }),
+                Ok(Some(mut frame)) => {
+                    frame["duplicate"] = json!(true);
+                    return link.send(&frame);
+                }
+                Err(error) => return link.error(&error.to_string()),
+            }
+        }
+        _ => None,
+    };
+    match op {
+        Some("turn") => turn(link, request, svc, claim),
+        Some("control") => control(link, request, svc),
+        Some("attach") => attach(link, request, svc),
+        Some("cancel") => cancel(link, request, svc),
+        Some("queue") => queue(link, request, svc, claim),
+        Some("steer") => steer(link, request, svc, claim),
+        Some("redirect") => redirect(link, request, svc, claim),
+        Some("dismiss") => dismiss(link, request, svc),
+        Some("undo") => undo(link, request, svc),
+        Some("decide") => decide(link, request, svc),
+        Some("watch") => watch(link, request, svc),
+        Some("status") => status(link, request, svc),
+        Some("stop") => stop(link, svc),
         other => link.error(&format!("unknown op {other:?}")),
     }
 }
 
-fn status(mut link: Link, request: Value, registry: Registry) -> Result<()> {
+/// What a remote origin needs to ask for this operation. `None` is an
+/// operation that no remote origin may ask for.
+fn permission(op: &str, request: &Value) -> Option<Permission> {
+    match op {
+        "watch" | "attach" => Some(Permission::Read),
+        "turn" => Some(if request["turn"]["message"].is_string() {
+            Permission::Message
+        } else {
+            Permission::Control
+        }),
+        "control" => Some(Permission::Control),
+        "decide" => Some(Permission::Decide),
+        "queue" | "steer" | "redirect" | "dismiss" | "cancel" => Some(Permission::Message),
+        _ => None,
+    }
+}
+
+/// The `[[remote]]` entry of a request's origin, when there is one.
+fn remote<'a>(settings: &'a Settings, origin: &Value) -> Result<&'a Remote> {
+    let origin: Origin =
+        serde_json::from_value(origin.clone()).map_err(|_| "origin needs a channel and a user")?;
+    settings
+        .remote
+        .iter()
+        .find(|remote| remote.channel == origin.channel && remote.user == origin.user)
+        .ok_or_else(|| {
+            format!(
+                "origin {}/{} is not a configured remote",
+                origin.channel, origin.user
+            )
+            .into()
+        })
+}
+
+/// The workspaces of a remote that exist and are trusted, named as history
+/// names them.
+fn admitted(svc: &Service, remote: &Remote) -> Vec<String> {
+    remote
+        .workspaces
+        .iter()
+        .filter_map(|path| path.canonicalize().ok())
+        .filter(|path| {
+            ProjectTrust::resolve(path.clone(), svc.state.clone())
+                .is_ok_and(|trust| trust.status.is_trusted())
+        })
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// Admit a request that names an origin. It must come from a configured
+/// remote, that remote must hold the permission the operation needs, and the
+/// workspace it acts on must be one of the remote's and trusted. A request
+/// without an origin comes from the local user, who is not limited.
+fn admit(svc: &Service, request: &Value, op: Option<&str>) -> Result<()> {
+    let Some(origin) = request.get("origin").filter(|value| !value.is_null()) else {
+        return Ok(());
+    };
+    let op = op.unwrap_or_default();
+    let remote = remote(&svc.settings, origin)?;
+    let needed = permission(op, request)
+        .ok_or_else(|| format!("op {op} is not available to a remote origin"))?;
+    if !remote.allow.contains(&needed) {
+        return Err(format!("remote {}/{} may not {op}", remote.channel, remote.user).into());
+    }
+    // `watch` without a workspace is limited to the admitted workspaces when
+    // it subscribes; every other operation names a session or a workspace.
+    let workspace = match request["workspace"].as_str() {
+        Some(workspace) => Some(PathBuf::from(workspace)),
+        None => match request["session_id"].as_str() {
+            Some(id) => Some(PathBuf::from(
+                history::workspace(&svc.state, id)?
+                    .ok_or_else(|| format!("unknown session {id}"))?,
+            )),
+            None => None,
+        },
+    };
+    if let Some(workspace) = workspace {
+        let workspace = workspace.canonicalize()?;
+        let name = workspace.to_string_lossy().into_owned();
+        if !admitted(svc, remote).contains(&name) {
+            return Err(format!(
+                "workspace {name} is not one of the workspaces remote {}/{} may reach, or it is not trusted",
+                remote.channel, remote.user
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn status(mut link: Link, request: Value, svc: Service) -> Result<()> {
     link.send(&json!({
         "type": "status",
         "pid": std::process::id(),
         "version": env!("CARGO_PKG_VERSION"),
         "build_match": request["build"] == build_id()?,
-        "sessions": active_sessions(&registry),
+        "sessions": active_sessions(&svc.registry),
     }))
 }
 
-fn stop(
-    mut link: Link,
-    registry: Registry,
-    lifecycle: Arc<Mutex<()>>,
-    stopping: Arc<AtomicBool>,
-    state: &Path,
-) -> Result<()> {
-    let lifecycle = lifecycle.lock().unwrap();
-    let busy: Vec<_> = active_sessions(&registry)
+fn stop(mut link: Link, svc: Service) -> Result<()> {
+    let lifecycle = svc.lifecycle.lock().unwrap();
+    let busy: Vec<_> = active_sessions(&svc.registry)
         .into_iter()
         .filter(|session| session["busy"] == true)
         .map(|session| format!("{} {}", session["session_id"], session["turn_id"]))
@@ -485,10 +798,9 @@ fn stop(
         return link.error(&format!("active work: {}", busy.join(", ")));
     }
     link.send(&json!({"type": "stopped"}))?;
-    stopping.store(true, Ordering::Release);
-    drop(lifecycle);
     // Wake the blocking accept without polling while the daemon is idle.
-    UnixStream::connect(socket_path(state))?;
+    halt(&svc);
+    drop(lifecycle);
     Ok(())
 }
 
@@ -532,14 +844,7 @@ fn request_options(request: &Value, state: &Path) -> Result<Options> {
 
 /// Open the session, announce it, and hand the turn to a writer thread. The
 /// connection only follows the turn: losing it never stops the turn.
-fn turn(
-    mut link: Link,
-    request: Value,
-    registry: Registry,
-    lifecycle: Arc<Mutex<()>>,
-    state: PathBuf,
-    stopping: Arc<AtomicBool>,
-) -> Result<()> {
+fn turn(mut link: Link, request: Value, svc: Service, claim: Option<Claim>) -> Result<()> {
     let op: TurnOp = match serde_json::from_value(request["turn"].clone()) {
         Ok(op) => op,
         Err(err) => return link.error(&err.to_string()),
@@ -551,7 +856,7 @@ fn turn(
     if id.is_none() && !matches!(op, TurnOp::Message(_)) {
         return link.error("this turn needs a session");
     }
-    let options = match request_options(&request, &state) {
+    let options = match request_options(&request, &svc.state) {
         Ok(options) => options,
         Err(error) => return link.error(&error.to_string()),
     };
@@ -559,12 +864,12 @@ fn turn(
         Ok(config) => config,
         Err(error) => return link.error(&error.to_string()),
     };
-    let lifecycle = lifecycle.lock().unwrap();
-    if stopping.load(Ordering::Relaxed) {
+    let lifecycle = svc.lifecycle.lock().unwrap();
+    if svc.stopping.load(Ordering::Relaxed) {
         return link.error("daemon is stopping");
     }
     if let Some(id) = id {
-        let existing = match existing_slot(&registry, config.state_dir.as_path(), id) {
+        let existing = match slot(&svc.registry, &svc.state, id) {
             Ok(existing) => existing,
             Err(error) => return link.error(&error.to_string()),
         };
@@ -597,40 +902,41 @@ fn turn(
         Ok(turn) => turn,
         Err(error) => return link.error(&error.to_string()),
     };
-    let session_slot = slot(&registry, &id);
+    let session_slot = match slot(&svc.registry, &svc.state, &id) {
+        Ok(session_slot) => session_slot,
+        Err(error) => return link.error(&error.to_string()),
+    };
     session.set_event_lock(Arc::clone(&session_slot.event_lock));
     let (tx, rx) = mpsc::channel();
     let subscription = {
         let mut guard = session_slot.entry.lock().unwrap();
-        let subscription = Subscription::push(&session_slot.entry, &mut guard, tx.clone(), true);
+        let subscription = Subscription::push(&session_slot.entry, &mut guard, tx, true);
         guard.active = Some(Arc::clone(&turn));
         guard.working = true;
         subscription
     };
     drop(lifecycle);
-    let observer = Arc::clone(&session_slot.entry);
-    session.observe(Box::new(move |event: &Event| {
-        send(&observer, Frame::Line(event_line(event)))
-    }));
-    let accepted = link.send(&json!({
+    observe(&mut session, &session_slot, &svc.watchers);
+    let accepted = json!({
         "type": "accepted",
         "session_id": id,
         "turn_id": turn.id,
         "model": session.fixed().model.name,
         "effort": session.fixed().model.effort,
         "created": created,
-    }));
+    });
     // The turn is registered. It runs even when the terminal went away
     // before it could read the acceptance.
     let work = Work {
         op,
         source_seq: None,
+        origin: origin_of(&request),
         turn,
-        confirm: tx,
     };
-    thread::spawn(move || drive(session, config, session_slot, work));
-    accepted?;
-    let outcome = follow(link, rx);
+    let outcome = answered(claim, &accepted);
+    thread::spawn(move || drive(session, config, session_slot, work, svc));
+    outcome?;
+    let outcome = link.send(&accepted).and_then(|()| follow(link, rx));
     drop(subscription);
     outcome
 }
@@ -638,14 +944,7 @@ fn turn(
 /// Run one control operation on the session writer and report what it did.
 /// A control operation shares the exclusive flag with undo: it never overlaps
 /// a turn.
-fn control(
-    mut link: Link,
-    request: Value,
-    registry: Registry,
-    lifecycle: Arc<Mutex<()>>,
-    state: PathBuf,
-    stopping: Arc<AtomicBool>,
-) -> Result<()> {
+fn control(mut link: Link, request: Value, svc: Service) -> Result<()> {
     let op: ControlOp = match serde_json::from_value(request["control"].clone()) {
         Ok(op) => op,
         Err(err) => return link.error(&err.to_string()),
@@ -653,7 +952,7 @@ fn control(
     let Some(id) = request["session_id"].as_str() else {
         return link.error("control without a session id");
     };
-    let options = match request_options(&request, &state) {
+    let options = match request_options(&request, &svc.state) {
         Ok(options) => options,
         Err(error) => return link.error(&error.to_string()),
     };
@@ -665,12 +964,12 @@ fn control(
         Ok(config) => config,
         Err(error) => return link.error(&error.to_string()),
     };
-    let session_slot = match existing_slot(&registry, &state, id) {
+    let session_slot = match slot(&svc.registry, &svc.state, id) {
         Ok(session_slot) => session_slot,
         Err(error) => return link.error(&error.to_string()),
     };
-    let lifecycle = lifecycle.lock().unwrap();
-    if stopping.load(Ordering::Relaxed) {
+    let lifecycle = svc.lifecycle.lock().unwrap();
+    if svc.stopping.load(Ordering::Relaxed) {
         return link.error("daemon is stopping");
     }
     {
@@ -687,10 +986,7 @@ fn control(
     let result = (|| {
         let mut session = Session::resume(&config, id)?;
         session.set_event_lock(Arc::clone(&session_slot.event_lock));
-        let observer = Arc::clone(&session_slot.entry);
-        session.observe(Box::new(move |event: &Event| {
-            send(&observer, Frame::Line(event_line(event)))
-        }));
+        observe(&mut session, &session_slot, &svc.watchers);
         session.run_control(&config, op)
     })();
     drop(flag);
@@ -703,14 +999,7 @@ fn control(
 /// Queue a follow-up prompt for the next turn of a session. If the session is
 /// busy, it runs after the current turn finishes normally. If the session is
 /// idle, it starts immediately.
-fn queue(
-    mut link: Link,
-    request: Value,
-    registry: Registry,
-    lifecycle: Arc<Mutex<()>>,
-    state: PathBuf,
-    stopping: Arc<AtomicBool>,
-) -> Result<()> {
+fn queue(mut link: Link, request: Value, svc: Service, claim: Option<Claim>) -> Result<()> {
     let Some(id) = request["session_id"].as_str() else {
         return link.error("queue without a session id");
     };
@@ -727,21 +1016,25 @@ fn queue(
     let Some(workspace) = request["workspace"].as_str() else {
         return link.error("queue without a workspace");
     };
-    if let Err(error) = history::require_workspace(Path::new(workspace), &state, id) {
+    if let Err(error) = history::require_workspace(Path::new(workspace), &svc.state, id) {
         return link.error(&error.to_string());
     }
     let field = |key: &str| request[key].as_str().map(str::to_owned);
     let options = Options {
         workspace: Some(PathBuf::from(workspace)),
         config: field("config").map(PathBuf::from),
-        state_dir: Some(state.clone()),
+        state_dir: Some(svc.state.clone()),
         model: field("model"),
         base_url: field("base_url"),
         ..Default::default()
     };
-    let session_slot = slot(&registry, id);
-    let lifecycle = lifecycle.lock().unwrap();
-    if stopping.load(Ordering::Relaxed) {
+    let origin = origin_of(&request);
+    let session_slot = match slot(&svc.registry, &svc.state, id) {
+        Ok(session_slot) => session_slot,
+        Err(error) => return link.error(&error.to_string()),
+    };
+    let lifecycle = svc.lifecycle.lock().unwrap();
+    if svc.stopping.load(Ordering::Relaxed) {
         return link.error("daemon is stopping");
     }
     let _event_guard = session_slot.event_lock.lock().unwrap();
@@ -751,13 +1044,14 @@ fn queue(
     }
     if guard.working {
         let event = match append_inbox(
-            &state,
-            id,
+            &svc,
+            &session_slot,
             &mut guard,
             "inbox",
             "inbox_queued",
             json!({"text": text}),
             replaced,
+            origin.as_ref(),
         ) {
             Ok(event) => event,
             Err(error) => return link.error(&error.to_string()),
@@ -765,13 +1059,15 @@ fn queue(
         guard.queue.push_back(InboxMessage {
             seq: event.seq,
             text: text.to_owned(),
+            origin,
         });
         drop(guard);
         drop(_event_guard);
         drop(lifecycle);
-        return link.send(&queued_frame(id, event.seq, None, replaced));
+        let frame = queued_frame(id, event.seq, None, replaced);
+        return answered(claim, &frame).and_then(|()| link.send(&frame));
     }
-    if let Err(error) = ensure_not_foreground(&state, id, &guard) {
+    if let Err(error) = ensure_not_foreground(&svc.state, id, &guard) {
         return link.error(&error.to_string());
     }
     let config = match Config::load_for(options, Some(CatalogUse::Turn)) {
@@ -783,13 +1079,14 @@ fn queue(
         Err(error) => return link.error(&error.to_string()),
     };
     let event = match append_inbox(
-        &state,
-        id,
+        &svc,
+        &session_slot,
         &mut guard,
         "inbox",
         "inbox_queued",
         json!({"text": text}),
         replaced,
+        origin.as_ref(),
     ) {
         Ok(event) => event,
         Err(error) => return link.error(&error.to_string()),
@@ -803,22 +1100,19 @@ fn queue(
     guard.active = Some(Arc::clone(&turn));
     guard.working = true;
     session.set_event_lock(Arc::clone(&session_slot.event_lock));
-    let observer = Arc::clone(&session_slot.entry);
-    session.observe(Box::new(move |event: &Event| {
-        send(&observer, Frame::Line(event_line(event)))
-    }));
+    observe(&mut session, &session_slot, &svc.watchers);
     drop(guard);
     drop(_event_guard);
     drop(lifecycle);
-    let (confirm, _) = mpsc::channel();
     let work = Work {
         op: TurnOp::Message(text.to_owned()),
         source_seq: Some(event.seq),
+        origin,
         turn,
-        confirm,
     };
-    thread::spawn(move || drive(session, config, session_slot, work));
-    link.send(&queued_frame(id, event.seq, Some(&next_id), replaced))
+    thread::spawn(move || drive(session, config, session_slot, work, svc));
+    let frame = queued_frame(id, event.seq, Some(&next_id), replaced);
+    answered(claim, &frame).and_then(|()| link.send(&frame))
 }
 
 fn queued_frame(id: &str, seq: i64, turn: Option<&str>, replaced: Option<i64>) -> Value {
@@ -831,19 +1125,27 @@ fn queued_frame(id: &str, seq: i64, turn: Option<&str>, replaced: Option<i64>) -
 
 /// Write a new queued or steered message. When it replaces a pending one, that
 /// one is dismissed first, under the same locks.
+#[allow(clippy::too_many_arguments)]
 fn append_inbox(
-    state: &Path,
-    id: &str,
+    svc: &Service,
+    slot: &SessionSlot,
     guard: &mut Entry,
     turn: &str,
     kind: &str,
-    payload: Value,
+    mut payload: Value,
     replaced: Option<i64>,
+    origin: Option<&Value>,
 ) -> Result<Event> {
     if let Some(seq) = replaced {
-        abandon(state, id, guard, seq)?;
+        abandon(svc, slot, guard, seq, origin)?;
+        payload["replaces"] = json!(seq);
     }
-    let event = history::append(state, id, turn, kind, &inbox_payload(payload, replaced))?;
+    if let Some(origin) = origin {
+        payload["origin"] = origin.clone();
+    }
+    let event = history::publish(&svc.state, &slot.id, turn, kind, &payload, |event| {
+        notify_watchers(&slot.id, &slot.workspace, &svc.watchers, event)
+    })?;
     send_all(guard, Frame::Line(event_line(&event)));
     Ok(event)
 }
@@ -851,7 +1153,7 @@ fn append_inbox(
 /// Bind a follow-up constraint to the active turn. Delivered after paired tool
 /// outputs or before the turn closes; if the turn has already closed its inbox,
 /// the message is kept in SQLite as retained/undelivered.
-fn steer(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Result<()> {
+fn steer(mut link: Link, request: Value, svc: Service, claim: Option<Claim>) -> Result<()> {
     let Some(id) = request["session_id"].as_str() else {
         return link.error("steer without a session id");
     };
@@ -865,14 +1167,15 @@ fn steer(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> 
         Ok(replaced) => replaced,
         Err(message) => return link.error(message),
     };
-    let session_slot = match existing_slot(&registry, &state, id) {
+    let session_slot = match slot(&svc.registry, &svc.state, id) {
         Ok(session_slot) => session_slot,
         Err(error) => return link.error(&error.to_string()),
     };
+    let origin = origin_of(&request);
     let _event_guard = session_slot.event_lock.lock().unwrap();
     let mut guard = session_slot.entry.lock().unwrap();
     let Some(active) = guard.active.clone() else {
-        return link.error(&no_active_turn(&state, id, &guard));
+        return link.error(&no_active_turn(&svc.state, id, &guard));
     };
     if let Some(turn_id) = request["turn_id"].as_str()
         && turn_id != active.id
@@ -886,13 +1189,14 @@ fn steer(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> 
     }
     let target_turn = active.id.clone();
     let event = match append_inbox(
-        &state,
-        id,
+        &svc,
+        &session_slot,
         &mut guard,
         &target_turn,
         "inbox_steered",
         json!({"text": text, "target_turn": target_turn}),
         replaced,
+        origin.as_ref(),
     ) {
         Ok(event) => event,
         Err(error) => return link.error(&error.to_string()),
@@ -901,6 +1205,7 @@ fn steer(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> 
         guard.steers.push_back(InboxMessage {
             seq: event.seq,
             text: text.to_owned(),
+            origin,
         });
         false
     } else {
@@ -918,12 +1223,12 @@ fn steer(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> 
     if let Some(replaced) = replaced {
         frame["replaces"] = json!(replaced);
     }
-    link.send(&frame)
+    answered(claim, &frame).and_then(|()| link.send(&frame))
 }
 
 /// Cancel the active turn, pause any pending queue/steer messages so they stay
 /// retained in history, and start the new direction once the active turn settles.
-fn redirect(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Result<()> {
+fn redirect(mut link: Link, request: Value, svc: Service, claim: Option<Claim>) -> Result<()> {
     let Some(id) = request["session_id"].as_str() else {
         return link.error("redirect without a session id");
     };
@@ -933,15 +1238,16 @@ fn redirect(mut link: Link, request: Value, registry: Registry, state: PathBuf) 
     if text.trim().is_empty() {
         return link.error("redirect message cannot be empty");
     }
-    let session_slot = match existing_slot(&registry, &state, id) {
+    let session_slot = match slot(&svc.registry, &svc.state, id) {
         Ok(session_slot) => session_slot,
         Err(error) => return link.error(&error.to_string()),
     };
+    let origin = origin_of(&request);
     let (target_turn, seq, cancellation) = {
         let _event_guard = session_slot.event_lock.lock().unwrap();
         let mut guard = session_slot.entry.lock().unwrap();
         let Some(active) = guard.active.clone() else {
-            return link.error(&no_active_turn(&state, id, &guard));
+            return link.error(&no_active_turn(&svc.state, id, &guard));
         };
         if let Some(turn_id) = request["turn_id"].as_str()
             && turn_id != active.id
@@ -951,12 +1257,24 @@ fn redirect(mut link: Link, request: Value, registry: Registry, state: PathBuf) 
             ));
         }
         let target_turn = active.id.clone();
-        let event = match history::append(
-            &state,
-            id,
+        let mut payload = json!({"text": text, "target_turn": target_turn});
+        if let Some(origin) = &origin {
+            payload["origin"] = origin.clone();
+        }
+        let event = match history::publish(
+            &svc.state,
+            &session_slot.id,
             &target_turn,
             "inbox_redirected",
-            &json!({"text": text, "target_turn": target_turn}),
+            &payload,
+            |event| {
+                notify_watchers(
+                    &session_slot.id,
+                    &session_slot.workspace,
+                    &svc.watchers,
+                    event,
+                )
+            },
         ) {
             Ok(event) => event,
             Err(error) => return link.error(&error.to_string()),
@@ -970,33 +1288,34 @@ fn redirect(mut link: Link, request: Value, registry: Registry, state: PathBuf) 
         let overridden = guard.set_redirect(InboxMessage {
             seq: event.seq,
             text: text.to_owned(),
+            origin: origin.clone(),
         });
         // The later redirect overrides the earlier one, which is never delivered.
-        if let Some(overridden) = overridden {
-            match history::append(
-                &state,
-                id,
-                "inbox",
-                "inbox_dismissed",
-                &json!({"source_seq": overridden.seq}),
-            ) {
-                Ok(event) => send_all(&mut guard, Frame::Line(event_line(&event))),
-                Err(error) => return link.error(&error.to_string()),
-            }
+        if let Some(overridden) = overridden
+            && let Err(error) = abandon(
+                &svc,
+                &session_slot,
+                &mut guard,
+                overridden.seq,
+                origin.as_ref(),
+            )
+        {
+            return link.error(&error.to_string());
         }
         (target_turn, event.seq, active.cancellation.clone())
     };
     cancellation.cancel();
-    link.send(&json!({
+    let frame = json!({
         "type": "redirected",
         "session_id": id,
         "turn_id": target_turn,
         "seq": seq,
-    }))
+    });
+    answered(claim, &frame).and_then(|()| link.send(&frame))
 }
 
 /// Dismiss one pending or retained inbox message by its event sequence number.
-fn dismiss(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Result<()> {
+fn dismiss(mut link: Link, request: Value, svc: Service) -> Result<()> {
     let Some(id) = request["session_id"].as_str() else {
         return link.error("dismiss without a session id");
     };
@@ -1006,16 +1325,20 @@ fn dismiss(mut link: Link, request: Value, registry: Registry, state: PathBuf) -
     let Some(workspace) = request["workspace"].as_str() else {
         return link.error("dismiss without a workspace");
     };
-    if let Err(error) = history::require_workspace(Path::new(workspace), &state, id) {
+    if let Err(error) = history::require_workspace(Path::new(workspace), &svc.state, id) {
         return link.error(&error.to_string());
     }
-    let session_slot = slot(&registry, id);
+    let session_slot = match slot(&svc.registry, &svc.state, id) {
+        Ok(session_slot) => session_slot,
+        Err(error) => return link.error(&error.to_string()),
+    };
+    let origin = origin_of(&request);
     let _event_guard = session_slot.event_lock.lock().unwrap();
     let mut guard = session_slot.entry.lock().unwrap();
-    if let Err(error) = ensure_not_foreground(&state, id, &guard) {
+    if let Err(error) = ensure_not_foreground(&svc.state, id, &guard) {
         return link.error(&error.to_string());
     }
-    if let Err(error) = abandon(&state, id, &mut guard, seq) {
+    if let Err(error) = abandon(&svc, &session_slot, &mut guard, seq, origin.as_ref()) {
         return link.error(&error.to_string());
     }
     drop(guard);
@@ -1028,16 +1351,11 @@ fn dismiss(mut link: Link, request: Value, registry: Registry, state: PathBuf) -
 }
 
 /// Undo through the same registry and history lock as a running turn. The
-/// session stays open while the submitting terminal decides, then the complete
-/// plan is checked again before any file is changed.
-fn undo(
-    mut link: Link,
-    request: Value,
-    registry: Registry,
-    lifecycle: Arc<Mutex<()>>,
-    state: PathBuf,
-    stopping: Arc<AtomicBool>,
-) -> Result<()> {
+/// connection subscribes to the session and a thread writes what the session
+/// produces, while this thread holds the session open until anybody answers
+/// the one decision an undo asks. The complete plan is checked again before
+/// any file is changed.
+fn undo(mut link: Link, request: Value, svc: Service) -> Result<()> {
     let Some(id) = request["session_id"].as_str() else {
         return link.error("undo without a session id");
     };
@@ -1048,15 +1366,15 @@ fn undo(
     let options = Options {
         workspace: Some(PathBuf::from(workspace)),
         config: text("config").map(PathBuf::from),
-        state_dir: Some(state.clone()),
+        state_dir: Some(svc.state.clone()),
         ..Default::default()
     };
-    let session_slot = match existing_slot(&registry, &state, id) {
+    let session_slot = match slot(&svc.registry, &svc.state, id) {
         Ok(session_slot) => session_slot,
         Err(error) => return link.error(&error.to_string()),
     };
-    let lifecycle = lifecycle.lock().unwrap();
-    if stopping.load(Ordering::Relaxed) {
+    let lifecycle = svc.lifecycle.lock().unwrap();
+    if svc.stopping.load(Ordering::Relaxed) {
         return link.error("daemon is stopping");
     }
     {
@@ -1070,17 +1388,39 @@ fn undo(
     let flag = UndoFlag {
         entry: Arc::clone(&session_slot.entry),
     };
+    let (tx, rx) = mpsc::channel();
+    let subscription = {
+        let mut guard = session_slot.entry.lock().unwrap();
+        Subscription::push(&session_slot.entry, &mut guard, tx.clone(), false)
+    };
+    let writer = thread::spawn(move || follow(link, rx).map_err(|error| error.to_string()));
     let result = (|| {
         let config = Config::load(options)?;
         let mut session = Session::resume(&config, id)?;
-        let mut approver = LinkUndo { link: &mut link };
-        session.undo(&mut approver)
+        session.set_event_lock(Arc::clone(&session_slot.event_lock));
+        observe(&mut session, &session_slot, &svc.watchers);
+        let mut decider = Decider {
+            svc: &svc,
+            slot: &session_slot,
+            turn: UNDO,
+            cancellation: None,
+            rule: svc.settings.decisions.undo,
+        };
+        session.undo(&mut decider)
     })();
     drop(flag);
-    match result {
-        Ok(text) => link.send(&json!({"type": "result", "text": text})),
-        Err(error) => link.error(&error.to_string()),
-    }
+    let end = match &result {
+        Ok(text) => json!({"type": "result", "text": text}).to_string(),
+        Err(error) => json!({"type": "error", "message": error.to_string()}).to_string(),
+    };
+    // Only this connection ends; other subscribers of the session stay attached.
+    let _ = tx.send(Frame::End(end));
+    drop(subscription);
+    // The thread reports a string: the daemon's error type cannot cross a thread.
+    writer
+        .join()
+        .unwrap_or(Err("the connection thread panicked".into()))
+        .map_err(Into::into)
 }
 
 struct UndoFlag {
@@ -1093,30 +1433,109 @@ impl Drop for UndoFlag {
     }
 }
 
-struct LinkUndo<'a> {
-    link: &'a mut Link,
+/// Answer an open decision of a session. The first answer is the one the
+/// session writer acts on; every later one learns that the decision is
+/// resolved.
+fn decide(mut link: Link, request: Value, svc: Service) -> Result<()> {
+    let (Some(id), Some(decision), Some(accepted)) = (
+        request["session_id"].as_str(),
+        request["decision_id"].as_str(),
+        request["accepted"].as_bool(),
+    ) else {
+        return link.error("decide needs a session id, a decision id and accepted");
+    };
+    let session_slot = match slot(&svc.registry, &svc.state, id) {
+        Ok(session_slot) => session_slot,
+        Err(error) => return link.error(&error.to_string()),
+    };
+    let answered = {
+        let guard = session_slot.entry.lock().unwrap();
+        match guard.decisions.get(decision) {
+            None => false,
+            Some(answer) => {
+                let mut answer = answer.lock().unwrap();
+                if answer.is_some() {
+                    false
+                } else {
+                    *answer = Some((accepted, origin_of(&request)));
+                    true
+                }
+            }
+        }
+    };
+    if !answered {
+        return link.error("already_resolved");
+    }
+    link.send(&json!({
+        "type": "decided",
+        "session_id": id,
+        "decision_id": decision,
+        "accepted": accepted,
+    }))
 }
 
-impl UndoApprover for LinkUndo<'_> {
-    fn confirm(&mut self, preview: &str) -> Result<bool> {
-        self.link.send(&json!({
-            "type": "undo_confirm",
-            "preview": preview,
-        }))?;
-        Ok(matches!(self.link.next(), Ok(Some(answer))
-            if answer["type"] == "answer" && answer["accepted"] == true))
+/// Follow the lifecycle of every session, or of the sessions of some
+/// workspaces. Like `attach`, the subscription comes before the backfill: an
+/// event written in between arrives twice at most, and the client drops the
+/// copy whose cursor it already has.
+fn watch(mut link: Link, request: Value, svc: Service) -> Result<()> {
+    let after = match &request["after"] {
+        Value::Null => 0,
+        value => match value.as_i64().filter(|after| *after >= 0) {
+            Some(after) => after,
+            None => return link.error("watch needs a non-negative after"),
+        },
+    };
+    let workspaces = match watched_workspaces(&request, &svc) {
+        Ok(workspaces) => workspaces,
+        Err(error) => return link.error(&error.to_string()),
+    };
+    let (tx, rx) = mpsc::channel();
+    let watching = Watching::push(&svc.watchers, tx, workspaces.clone());
+    let outcome = (|| {
+        link.send(&json!({"type": "watching"}))?;
+        for watched in history::lifecycle(&svc.state, after)? {
+            if workspaces.is_empty() || workspaces.contains(&watched.workspace) {
+                link.line(&watch_line(
+                    &watched.session,
+                    &watched.workspace,
+                    &watched.event,
+                ))?;
+            }
+        }
+        link.send(&json!({"type": "caught_up"}))?;
+        follow(link, rx)
+    })();
+    drop(watching);
+    outcome
+}
+
+/// The workspaces a `watch` request follows: the one it names, or for a
+/// remote origin that names none, every workspace it is admitted to.
+fn watched_workspaces(request: &Value, svc: &Service) -> Result<Vec<String>> {
+    if let Some(workspace) = request["workspace"].as_str() {
+        return Ok(vec![
+            Path::new(workspace)
+                .canonicalize()?
+                .to_string_lossy()
+                .into_owned(),
+        ]);
+    }
+    match request.get("origin").filter(|value| !value.is_null()) {
+        Some(origin) => Ok(admitted(svc, remote(&svc.settings, origin)?)),
+        None => Ok(Vec::new()),
     }
 }
 
 /// Cancel the active turn, or only the turn the request names. Reading the active turn and
 /// cancelling its private handle happen under the same registry lock, so a
 /// stale id cannot reach a turn that followed it.
-fn cancel(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Result<()> {
+fn cancel(mut link: Link, request: Value, svc: Service) -> Result<()> {
     let Some(session_id) = request["session_id"].as_str() else {
         return link.error("cancel without a session id");
     };
     let turn_id = request["turn_id"].as_str();
-    let session_slot = registry.lock().unwrap().get(session_id).cloned();
+    let session_slot = svc.registry.lock().unwrap().get(session_id).cloned();
     let active = session_slot
         .as_ref()
         .and_then(|slot| slot.entry.lock().unwrap().active.clone());
@@ -1130,7 +1549,7 @@ fn cancel(mut link: Link, request: Value, registry: Registry, state: PathBuf) ->
             }))
         }
         _ => {
-            let held = history::held(&state, session_id).unwrap_or(false);
+            let held = history::held(&svc.state, session_id).unwrap_or(false);
             link.error(&match (held && active.is_none(), turn_id) {
                 (true, _) => foreground_message(session_id),
                 (false, Some(turn_id)) => {
@@ -1145,14 +1564,14 @@ fn cancel(mut link: Link, request: Value, registry: Registry, state: PathBuf) ->
 /// Subscribe first, then read the events above `after` from the database, so
 /// an event written in between arrives twice at most and the client can drop
 /// the copy it already has.
-fn attach(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Result<()> {
+fn attach(mut link: Link, request: Value, svc: Service) -> Result<()> {
     let Some(id) = request["session_id"].as_str() else {
         return link.error("attach without a session id");
     };
     let Some(after) = request["after"].as_i64().filter(|after| *after >= 0) else {
         return link.error("attach needs a non-negative after");
     };
-    let session_slot = match existing_slot(&registry, &state, id) {
+    let session_slot = match slot(&svc.registry, &svc.state, id) {
         Ok(session_slot) => session_slot,
         Err(error) => return link.error(&error.to_string()),
     };
@@ -1163,7 +1582,7 @@ fn attach(mut link: Link, request: Value, registry: Registry, state: PathBuf) ->
         let active = guard.active.as_ref().map(|turn| turn.id.clone());
         (subscription, active, guard.working)
     };
-    let outcome = attach_body(link, rx, &state, id, after, active, busy);
+    let outcome = attach_body(link, rx, &svc.state, id, after, active, busy);
     drop(subscription);
     outcome
 }
@@ -1209,36 +1628,213 @@ fn model(session: &Session, observer: Shared) -> Result<Chat> {
     Ok(model)
 }
 
-fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work) {
+/// Hand every event a session writes to its subscribers, and every lifecycle
+/// event to the watchers.
+fn observe(session: &mut Session, slot: &SessionSlot, watchers: &Watchers) {
+    let (id, workspace) = (slot.id.clone(), slot.workspace.clone());
+    let watchers = Arc::clone(watchers);
+    session.set_publisher(Box::new(move |event: &Event| {
+        notify_watchers(&id, &workspace, &watchers, event)
+    }));
+    let entry = Arc::clone(&slot.entry);
+    session.observe(Box::new(move |event: &Event| {
+        send(&entry, Frame::Line(event_line(event)))
+    }));
+}
+
+/// Run the turns of a session one after another while it has work: the one
+/// that was submitted, then the queued or redirected ones.
+fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work, svc: Service) {
     session.kernels = slot.kernels.clone();
     let mut session = Some(session);
     loop {
+        let Work {
+            op,
+            source_seq,
+            origin,
+            turn,
+        } = work;
         let active = session.as_mut().unwrap();
-        active.set_cancellation(work.turn.cancellation.clone());
-        active.set_inbox(work.turn.steerable.then(|| {
+        active.set_cancellation(turn.cancellation.clone());
+        active.set_inbox(turn.steerable.then(|| {
             Box::new(DaemonInbox {
                 entry: Arc::clone(&slot.entry),
-                turn: Arc::clone(&work.turn),
+                turn: Arc::clone(&turn),
             }) as Box<dyn Inbox>
         }));
-        let outcome = match (work.source_seq, work.op) {
-            (Some(seq), TurnOp::Message(text)) => model(active, Arc::clone(&slot.entry))
-                .and_then(|mut chat| active.turn_from(&mut chat, &text, Some(seq))),
-            (_, op) => {
-                let mut terminal = Terminal {
-                    tx: work.confirm,
-                    cancellation: active.cancellation().clone(),
-                };
-                active.run_turn_op(&config, op, &mut terminal, |session| {
-                    model(session, Arc::clone(&slot.entry))
-                })
-            }
-        };
-        match close(&slot.entry, &work.turn, outcome, &mut session) {
+        let outcome = active
+            .turn_started(&turn.id, op.kind(), origin.as_ref())
+            .and_then(|()| match op {
+                TurnOp::Message(text) => {
+                    model(active, Arc::clone(&slot.entry)).and_then(|mut chat| {
+                        active.turn_from(&mut chat, &text, source_seq, origin.as_ref())
+                    })
+                }
+                op => {
+                    let mut decider = Decider {
+                        svc: &svc,
+                        slot: &slot,
+                        turn: &turn.id,
+                        cancellation: Some(active.cancellation().clone()),
+                        rule: svc.settings.decisions.write,
+                    };
+                    active.run_turn_op(&config, op, &mut decider, |session| {
+                        model(session, Arc::clone(&slot.entry))
+                    })
+                }
+            });
+        // A failure before the turn's last event leaves no end in history;
+        // whoever follows the session must still learn that the turn is over.
+        if let Err(error) = &outcome {
+            let _ = active.fail_turn(&turn.id, &error.to_string());
+        }
+        match close(&slot.entry, &turn, outcome, &mut session) {
             Some(next) => work = next,
             None => return,
         }
     }
+}
+
+/// Ask for a decision inside the session writer. Every subscriber and every
+/// watcher sees the question. The first `decide` answers it; when nobody
+/// does, the timeout of its kind or the turn's cancellation does.
+struct Decider<'a> {
+    svc: &'a Service,
+    slot: &'a SessionSlot,
+    /// The turn the decision belongs to.
+    turn: &'a str,
+    cancellation: Option<Cancellation>,
+    rule: Decision,
+}
+
+impl Decider<'_> {
+    /// Write the question, wait for its answer and record it. The answer is
+    /// `false` when the turn was cancelled while the question was open.
+    fn ask(&mut self, kind: &str, summary: String, paths: Vec<String>, diff: &str) -> Result<bool> {
+        if self.cancelled() {
+            return Ok(false);
+        }
+        let deadline = self.rule.timeout.map(|timeout| Instant::now() + timeout);
+        let id = format!("{:x}", rand::random::<u128>());
+        let mut opened = json!({
+            "decision_id": id,
+            "kind": kind,
+            "summary": summary,
+            "paths": paths,
+            "diff": diff,
+        });
+        if let Some(timeout) = self.rule.timeout {
+            opened["expires_at"] = json!(now_millis() + timeout.as_millis() as u64);
+            opened["on_timeout"] = json!(self.rule.on_timeout);
+        }
+        let answer: Answer = Arc::new(Mutex::new(None));
+        self.write("decision_opened", &opened, |guard| {
+            guard.decisions.insert(id.clone(), Arc::clone(&answer));
+        })?;
+        let (accepted, origin) = loop {
+            let expired = deadline.is_some_and(|deadline| Instant::now() >= deadline);
+            // The answer stays in place: a later `decide` must find it there.
+            let mut slot = answer.lock().unwrap();
+            if let Some(answer) = slot.clone() {
+                break answer;
+            }
+            if self.cancelled() || expired {
+                break slot.get_or_insert(self.default()).clone();
+            }
+            drop(slot);
+            self.wait();
+        };
+        let mut resolved = json!({"decision_id": id, "accepted": accepted});
+        if let Some(origin) = origin {
+            resolved["origin"] = origin;
+        }
+        self.write("decision_resolved", &resolved, |guard| {
+            guard.decisions.remove(&id);
+        })?;
+        Ok(accepted)
+    }
+
+    /// Persist one event of the decision under the locks that order it with
+    /// every other event, and give it to the subscribers and the watchers.
+    fn write(&self, kind: &str, payload: &Value, decisions: impl FnOnce(&mut Entry)) -> Result<()> {
+        let _events = self.slot.event_lock.lock().unwrap();
+        let mut guard = self.slot.entry.lock().unwrap();
+        let event = history::publish(
+            &self.svc.state,
+            &self.slot.id,
+            self.turn,
+            kind,
+            payload,
+            |event| {
+                notify_watchers(
+                    &self.slot.id,
+                    &self.slot.workspace,
+                    &self.svc.watchers,
+                    event,
+                )
+            },
+        )?;
+        decisions(&mut guard);
+        send_all(&mut guard, Frame::Line(event_line(&event)));
+        Ok(())
+    }
+
+    /// The answer nobody gave: a cancelled turn rejects, an expired one
+    /// follows the configured rule and records that the timeout answered.
+    fn default(&self) -> (bool, Option<Value>) {
+        if self.cancelled() {
+            return (false, None);
+        }
+        (
+            self.rule.on_timeout == OnTimeout::Accept,
+            Some(json!({"channel": "timeout"})),
+        )
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancellation
+            .as_ref()
+            .is_some_and(Cancellation::is_cancelled)
+    }
+
+    /// Give an answer or a cancellation a moment to arrive.
+    fn wait(&self) {
+        match &self.cancellation {
+            Some(cancellation) => {
+                cancellation.wait(Duration::from_millis(50));
+            }
+            None => thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+impl Approver for Decider<'_> {
+    fn confirm(&mut self, path: &str, diff: &str) -> Result<bool> {
+        self.ask(
+            "write",
+            format!("write {path}"),
+            vec![path.to_owned()],
+            diff,
+        )
+    }
+}
+
+impl UndoApprover for Decider<'_> {
+    fn confirm(&mut self, paths: &[String], preview: &str) -> Result<bool> {
+        self.ask(
+            "undo",
+            preview.lines().next().unwrap_or(UNDO).to_owned(),
+            paths.to_vec(),
+            preview,
+        )
+    }
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 /// End one turn. If a redirect is pending, or the turn finished normally and a
@@ -1284,12 +1880,11 @@ fn close(
         finish_run_subscribers(&mut guard, &result, &idle);
         let next_turn = Turn::new(next_id, true);
         guard.active = Some(Arc::clone(&next_turn));
-        let (confirm, _) = mpsc::channel();
         return Some(Work {
             op: TurnOp::Message(message.text),
             source_seq: Some(message.seq),
+            origin: message.origin,
             turn: next_turn,
-            confirm,
         });
     }
 
@@ -1321,57 +1916,29 @@ fn follow(mut link: Link, rx: Receiver<Frame>) -> Result<()> {
         match frame {
             Frame::Line(line) => link.line(&line)?,
             Frame::End(line) => return link.line(&line),
-            Frame::Confirm { line, reply } => {
-                link.line(&line)?;
-                // A terminal that is gone, or answers anything but a plain
-                // acceptance, leaves the file as it is.
-                let accepted = matches!(link.next(), Ok(Some(answer)) if answer["type"] == "answer"
-                    && answer["accepted"] == true);
-                let _ = reply.send(accepted);
-            }
         }
     }
     Ok(())
 }
 
-/// Asks the terminal that submitted the command. A lost terminal rejects.
-struct Terminal {
-    tx: Sender<Frame>,
-    cancellation: Cancellation,
-}
-
-impl Approver for Terminal {
-    fn confirm(&mut self, path: &str, diff: &str) -> Result<bool> {
-        let (reply, answer) = mpsc::channel();
-        let line = json!({"type": "confirm", "path": path, "diff": diff}).to_string();
-        if self.tx.send(Frame::Confirm { line, reply }).is_err() {
-            return Ok(false);
-        }
-        loop {
-            match answer.recv_timeout(Duration::from_millis(50)) {
-                Ok(accepted) => return Ok(accepted),
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(false),
-                Err(mpsc::RecvTimeoutError::Timeout) if self.cancellation.wait(Duration::ZERO) => {
-                    return Ok(false);
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-            }
-        }
-    }
-}
-
-fn slot(registry: &Registry, id: &str) -> SessionSlot {
-    let mut guard = registry.lock().unwrap();
-    guard.entry(id.to_owned()).or_default().clone()
-}
-
 /// The slot of a session that exists in history. An id from a request that
 /// names no session never gets a registry entry.
-fn existing_slot(registry: &Registry, state: &Path, id: &str) -> Result<SessionSlot> {
-    if !history::exists(state, id)? {
-        return Err(format!("unknown session {id}").into());
+fn slot(registry: &Registry, state: &Path, id: &str) -> Result<SessionSlot> {
+    let mut guard = registry.lock().unwrap();
+    if let Some(slot) = guard.get(id) {
+        return Ok(slot.clone());
     }
-    Ok(slot(registry, id))
+    let workspace =
+        history::workspace(state, id)?.ok_or_else(|| format!("unknown session {id}"))?;
+    Ok(guard
+        .entry(id.to_owned())
+        .or_insert_with(|| SessionSlot {
+            entry: Arc::new(Mutex::new(Entry::default())),
+            id: id.to_owned(),
+            workspace,
+            ..Default::default()
+        })
+        .clone())
 }
 
 pub(crate) fn foreground_message(id: &str) -> String {
@@ -1397,24 +1964,35 @@ fn no_active_turn(state: &Path, id: &str, entry: &Entry) -> String {
 /// Give up one pending message for good: it is recorded as dismissed and
 /// removed from the in-memory inbox. A message that is already being
 /// delivered, or is not pending, is refused before anything is written.
-fn abandon(state: &Path, id: &str, guard: &mut Entry, seq: i64) -> Result<Event> {
-    guard.ensure_undelivered(id, seq)?;
-    if !history::pending_inbox(state, id)?
+fn abandon(
+    svc: &Service,
+    slot: &SessionSlot,
+    guard: &mut Entry,
+    seq: i64,
+    origin: Option<&Value>,
+) -> Result<()> {
+    guard.ensure_undelivered(&slot.id, seq)?;
+    if !history::pending_inbox(&svc.state, &slot.id)?
         .iter()
         .any(|entry| entry.seq == seq)
     {
-        return Err(format!("session {id} has no pending message seq {seq}").into());
+        return Err(format!("session {} has no pending message seq {seq}", slot.id).into());
     }
-    let event = history::append(
-        state,
-        id,
+    let mut payload = json!({"source_seq": seq});
+    if let Some(origin) = origin {
+        payload["origin"] = origin.clone();
+    }
+    let event = history::publish(
+        &svc.state,
+        &slot.id,
         "inbox",
         "inbox_dismissed",
-        &json!({"source_seq": seq}),
+        &payload,
+        |event| notify_watchers(&slot.id, &slot.workspace, &svc.watchers, event),
     )?;
     send_all(guard, Frame::Line(event_line(&event)));
     guard.forget(seq);
-    Ok(event)
+    Ok(())
 }
 
 /// The optional `replaces` of a queue or steer request.
@@ -1426,14 +2004,6 @@ fn replaces(request: &Value) -> std::result::Result<Option<i64>, &'static str> {
             .map(Some)
             .ok_or("replaces must be a message seq"),
     }
-}
-
-/// The payload of a new inbox event, with `replaces` when it replaces one.
-fn inbox_payload(mut payload: Value, replaces: Option<i64>) -> Value {
-    if let Some(seq) = replaces {
-        payload["replaces"] = json!(seq);
-    }
-    payload
 }
 
 /// Give one frame to every live subscriber. A subscriber that went away is
@@ -1449,14 +2019,42 @@ fn send_all(entry: &mut Entry, frame: Frame) {
         .retain(|sub| sub.tx.send(frame.clone()).is_ok());
 }
 
+/// Give a lifecycle event to every watcher of its workspace, with the session
+/// and the workspace it belongs to. It runs while the event is written, so
+/// that every watcher receives the events in cursor order.
+fn notify_watchers(id: &str, workspace: &str, watchers: &Mutex<Vec<Watcher>>, event: &Event) {
+    if !history::LIFECYCLE.contains(&event.kind.as_str()) {
+        return;
+    }
+    let line = watch_line(id, workspace, event);
+    watchers.lock().unwrap().retain(|watcher| {
+        (watcher.workspaces.is_empty()
+            || watcher
+                .workspaces
+                .iter()
+                .any(|watched| watched == workspace))
+            && watcher.tx.send(Frame::Line(line.clone())).is_ok()
+    });
+}
+
 pub(crate) fn event_frame(event: &Event) -> Value {
     json!({
         "type": "event",
         "seq": event.seq,
+        "cursor": event.cursor,
         "turn_id": event.turn,
         "kind": event.kind,
         "payload": event.payload,
     })
+}
+
+/// One event as a watcher gets it: the frame of the session's subscribers,
+/// with the session and the workspace it belongs to.
+fn watch_line(id: &str, workspace: &str, event: &Event) -> String {
+    let mut frame = event_frame(event);
+    frame["session_id"] = json!(id);
+    frame["workspace"] = json!(workspace);
+    frame.to_string()
 }
 
 fn event_line(event: &Event) -> String {
@@ -1508,6 +2106,7 @@ mod tests {
         InboxMessage {
             seq,
             text: format!("m{seq}"),
+            origin: None,
         }
     }
 
@@ -1540,9 +2139,7 @@ mod tests {
     fn an_unknown_session_gets_no_registry_entry() {
         let state = tempfile::tempdir().unwrap();
         let registry = Registry::default();
-        let error = existing_slot(&registry, state.path(), "nope")
-            .err()
-            .unwrap();
+        let error = slot(&registry, state.path(), "nope").err().unwrap();
         assert!(
             error.to_string().contains("unknown session nope"),
             "{error}"

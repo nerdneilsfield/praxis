@@ -27,6 +27,8 @@ use std::{
 pub(crate) struct InboxMessage {
     pub seq: i64,
     pub text: String,
+    /// The channel user the message came from, when it did not come from a terminal.
+    pub origin: Option<Value>,
 }
 
 pub(crate) trait Inbox: Send {
@@ -96,6 +98,16 @@ pub enum TurnOp {
 }
 
 impl TurnOp {
+    /// The kind of turn this is, as `turn_started` records it.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::Message(_) => "message",
+            Self::Compact {} => "compact",
+            Self::Refine { .. } => "refine",
+            Self::Distill { .. } => "distill",
+        }
+    }
+
     /// Refuse a message that is nothing but whitespace.
     pub fn check(&self) -> Result<()> {
         match self {
@@ -421,7 +433,43 @@ impl Session {
     pub(crate) fn run_child(&mut self, prompt: &str) -> Result<String> {
         let mut model = self.model()?;
         model.set_cancellation(self.cancellation.clone());
-        self.run_turn(&mut model, prompt, None, false)
+        self.run_turn(&mut model, prompt, None, None, false)
+    }
+
+    /// Close a turn that left no end of its own: a compaction or a refinement
+    /// that stopped before it wrote a final event. A turn the session already
+    /// closed is left alone.
+    pub(crate) fn fail_turn(&mut self, turn: &str, reason: &str) -> Result<()> {
+        let ended: bool = self.history.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND turn_id=?2
+             AND kind IN ('turn_finished','turn_failed','turn_cancelled'))",
+            [self.history.session.as_str(), turn],
+            |row| row.get(0),
+        )?;
+        if !ended {
+            let (kind, payload) = if self.cancellation.is_cancelled() {
+                ("turn_cancelled", json!({"reason": "cancelled"}))
+            } else {
+                ("turn_failed", json!({"reason": reason}))
+            };
+            self.history.event_in(turn, kind, &payload)?;
+        }
+        Ok(())
+    }
+
+    /// Record that a turn was registered, before it writes anything else. A
+    /// watcher learns from this that a session has work.
+    pub(crate) fn turn_started(
+        &mut self,
+        turn: &str,
+        kind: &str,
+        origin: Option<&Value>,
+    ) -> Result<()> {
+        let mut payload = json!({"kind": kind});
+        if let Some(origin) = origin {
+            payload["origin"] = origin.clone();
+        }
+        self.history.event_in(turn, "turn_started", &payload)
     }
 
     pub fn model(&self) -> Result<Chat> {
@@ -558,6 +606,12 @@ impl Session {
     /// Hand every event of this session to `sink` as it is written.
     pub(crate) fn observe(&mut self, sink: Sink) {
         self.history.observe(sink);
+    }
+
+    /// Hand every lifecycle event of this session to `publish` while it is
+    /// being written, before the sink of `observe` sees it.
+    pub(crate) fn set_publisher(&mut self, publish: Sink) {
+        self.history.set_publisher(publish);
     }
 
     pub(crate) fn set_event_lock(&mut self, lock: Arc<Mutex<()>>) {
@@ -872,7 +926,7 @@ impl Session {
     }
 
     pub fn turn(&mut self, model: &mut impl Provider, prompt: &str) -> Result<String> {
-        self.run_turn(model, prompt, None, true)
+        self.run_turn(model, prompt, None, None, true)
     }
 
     pub(crate) fn turn_from(
@@ -880,8 +934,9 @@ impl Session {
         model: &mut impl Provider,
         prompt: &str,
         source_seq: Option<i64>,
+        origin: Option<&Value>,
     ) -> Result<String> {
-        self.run_turn(model, prompt, source_seq, true)
+        self.run_turn(model, prompt, source_seq, origin, true)
     }
 
     fn run_turn(
@@ -889,11 +944,12 @@ impl Session {
         model: &mut impl Provider,
         prompt: &str,
         source_seq: Option<i64>,
+        origin: Option<&Value>,
         allow_delegation: bool,
     ) -> Result<String> {
         self.prepare_turn();
         self.history.begin_turn()?;
-        let result = self.turn_inner(model, prompt, source_seq, allow_delegation);
+        let result = self.turn_inner(model, prompt, source_seq, origin, allow_delegation);
         self.finish_turn(result)
     }
 
@@ -902,6 +958,7 @@ impl Session {
         model: &mut impl Provider,
         prompt: &str,
         source_seq: Option<i64>,
+        origin: Option<&Value>,
         allow_delegation: bool,
     ) -> Result<String> {
         self.mark_unknown()?;
@@ -911,6 +968,9 @@ impl Session {
         let mut user = json!({"role": "user", "content": prompt});
         if let Some(seq) = source_seq {
             user["source_seq"] = json!(seq);
+        }
+        if let Some(origin) = origin {
+            user["origin"] = origin.clone();
         }
         self.history.event("user_message", &user)?;
         input.push(PromptItem::event(
@@ -932,11 +992,14 @@ impl Session {
         steers: Vec<InboxMessage>,
     ) -> Result<()> {
         for message in steers {
-            let user = json!({
+            let mut user = json!({
                 "role": "user",
                 "content": message.text,
                 "source_seq": message.seq,
             });
+            if let Some(origin) = message.origin {
+                user["origin"] = origin;
+            }
             self.history.event("user_message", &user)?;
             input.push(PromptItem::event(
                 user,
@@ -1571,6 +1634,7 @@ mod tests {
         InboxMessage {
             seq,
             text: text.into(),
+            origin: None,
         }
     }
 
