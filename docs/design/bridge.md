@@ -61,13 +61,27 @@ workspaces = ["~/src/praxis"]
 
 今天，写入确认（`confirm`）和撤销预览（`undo_confirm`）只发给发起请求的那条连接，发起者断开就按拒绝处理。远程渠道往往不是发起者，于是无法回答。
 
-改为：需要人决定时，会话写入事件 `decision_opened`，字段为 `decision_id`、`kind`（`write` 或 `undo`）、`summary`、`paths` 和 `diff`。所有订阅该会话的连接和所有 `watch` 都会收到它。任何有权限的客户端用 `decide` 回答：
+改为：需要人决定时，会话写入事件 `decision_opened`，字段为 `decision_id`、`kind`（`write`、`undo` 或 `grant`，见 [Agents](agents.md#授权)）、`summary`、`paths` 和 `diff`。所有订阅该会话的连接和所有 `watch` 都会收到它。任何有权限的客户端用 `decide` 回答：
 
 | op | 必填字段 | 可选字段 | 返回的帧 |
 | --- | --- | --- | --- |
 | `decide` | `session_id`、`decision_id`、`accepted` | `origin` | `decided`，或 `error`（`already_resolved`） |
 
-先到的回答生效，Daemon 在会话的写入者里完成判断，随后写入 `decision_resolved`（带 `accepted` 和 `origin`），其他客户端据此关闭各自的确认框或卡片。没有人回答时，事项一直等待，直到被回答或回合被取消；发起者断开不再视为拒绝。`praxis exec` 在非终端下立即回答拒绝，`--yes` 时回答接受，行为与 [CLI](cli.md) 的规定一致。
+先到的回答生效，Daemon 在会话的写入者里完成判断，随后写入 `decision_resolved`（带 `accepted` 和 `origin`），其他客户端据此关闭各自的确认框或卡片。发起者断开不再视为拒绝。`praxis exec` 在非终端下立即回答拒绝，`--yes` 时回答接受，行为与 [CLI](cli.md) 的规定一致。
+
+没有人回答时，事项默认一直等待，直到被回答或回合被取消。长时间任务可以按事项种类设定超时后的默认回答：
+
+```toml
+[decisions.write]
+timeout = "20m"
+on_timeout = "accept"   # 或 "deny"
+
+[decisions.undo]
+timeout = "10m"
+on_timeout = "deny"
+```
+
+设定了超时的事项，`decision_opened` 带 `expires_at` 和 `on_timeout`，TUI 和远程卡片据此显示倒计时和到期后的结果。到期时 Daemon 按 `on_timeout` 回答，`decision_resolved` 的 `origin` 为 `{"channel": "timeout"}`，用户事后能看出这次写入是自动批准的。到期前任何人回答，都以人的回答为准。这两项只从用户配置读取，工作区里的配置文件不能设置，避免仓库内容替用户批准写入。
 
 ### 幂等
 

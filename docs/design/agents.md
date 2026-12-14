@@ -1,10 +1,10 @@
-# Agents · 派生、等待与控制
+# Agents · 派生、通信与控制
 
 [设计哲学](SPEC.md) · [Core](core.md) · [Daemon](daemon.md) · [Python 库](python.md)
 
 今天的委派是同步的：`praxis host delegate` 在执行内部起一个线程运行子会话，等它结束才返回答复。父程序不能同时做别的事，不能中途补充要求或单独取消某个子会话；子会话也不在 Daemon 里，用户无法从终端看到它在做什么。
 
-本设计让模型用程序管理多个子智能体，同时不引入固定的团队结构。运行时只提供四件事：派生、等待、发消息和取消。谁做协调者、何时并发、怎样汇总，由模型写在 Python 里，见“委派也是函数”。没有频道、计划板、角色或调度器。
+本设计让模型用程序管理多个子智能体，也让用户分别打开的几个会话互相通信和控制，同时不引入固定的团队结构。运行时只提供几件事：派生、等待、发消息、控制、回调，以及用户对模型的授权。谁做协调者、何时并发、怎样汇总，由模型写在 Python 里，见“委派也是函数”。没有频道、计划板、角色或调度器。
 
 ## 智能体就是会话
 
@@ -42,9 +42,9 @@
 
 - 所有者可以对子智能体使用 `queue`、`steer` 和 `redirect`，语义与用户在终端里使用时相同。子智能体空闲时，`queue` 开始一个新回合。
 - 子智能体只能给自己的所有者发消息，且只能用 `steer`。所有者有活动回合时，消息在下一次模型请求前交付；所有者空闲时，消息进入 `retained` 状态，显示在用户的待交付区，由用户决定是否 `/requeue`。子智能体发出的消息不会让所有者开始新回合。
-- 同一所有者下的子智能体之间不能直接通信。需要交换信息时经所有者转达，或在工作区里读写文件。
+- 父子之外的通信，包括兄弟之间和两个顶层会话之间，按[会话之间](#会话之间)的授权规则进行。
 
-这三条规则让消息只能沿派生树向下启动工作，向上只能补充正在进行的工作，智能体之间不会互相唤醒形成循环，所以不需要频率限制或跳数计数。
+前两条相当于所有者对子智能体拥有全部授权，子智能体对所有者只有不唤醒的 `message` 授权。
 
 收件箱事件增加 `from` 字段，记录发送方的会话 ID；用户发出的消息没有该字段。消息交付为 `user_message` 时保留 `from`，模型据此知道这句话来自哪个子智能体。
 
@@ -87,6 +87,74 @@
 
 `status.sessions` 的每项增加 `parent` 和 `name`。`praxis sessions` 默认隐藏子会话，`--all` 时按父会话缩进显示。`praxis session <ID> ...` 可以直接作用于子会话。
 
+## 会话之间
+
+用户在终端 A 和终端 B 各开一个会话，两边的模型可以互相发消息，A 可以控制 B，也可以在 B 上设置回调，例如“B 的回合结束时通知我”。这与父子派生是同一套机制，区别只在授权从哪里来。
+
+### 寻址
+
+会话可以有名字，用 `/name` 或 `praxis session <ID> name <NAME>` 设置，名字在 Daemon 内全局唯一，重名时拒绝。引用会话时按完整 ID、名字、至少 6 位的 ID 前缀的顺序解析；前缀匹配到多个会话时报错，不猜测。子智能体的名字也在这个全局空间里，`spawn` 时重名同样拒绝。
+
+### 授权
+
+用户本人在任何终端、CLI 或已授权的远程渠道上，可以对任何会话执行任何操作，这与今天一致。限制只针对模型：会话 A 的模型要作用于会话 B，需要用户授予“A 对 B”的授权，分三级，高一级包含低一级：
+
+| 级别 | 允许 A 对 B 做的事 |
+| --- | --- |
+| `message` | `steer`。B 有活动回合时进入该回合；B 空闲时进入 `retained`，不开始新回合 |
+| `wake` | 另加 `queue`。B 空闲时开始新回合 |
+| `control` | 另加 `redirect`、`cancel`，以及 `set_model`、`set_effort`、`fold`、`unfold`、`pin`、`unpin` |
+
+读取 B 的状态、事件和设置回调不需要授权，它们不改变 B。`revert` 不在任何级别里，撤销文件只能由用户执行。
+
+授权属于用户，保存在 Daemon 的状态库里，不在会话历史中，A 和 B 都不能修改自己的授权。用户用 `/grant <会话> <级别>`、`/revoke <会话>` 或 CLI 的对应命令授予和收回。
+
+模型缺少授权时，调用返回 `denied`，也可以用 `request_grant` 申请。申请作为一个待决定事项（`kind = "grant"`）出现在用户的 TUI 和远程渠道里，选项是“仅此一次”“一直允许”“拒绝”，复用 [Bridge](bridge.md#待决定事项) 中的待决定事项机制，包括按种类配置的超时默认回答。
+
+### 回调
+
+A 在 B 上设置回调，由 Daemon 持有：
+
+```python
+await praxis.session("builder").watch(on=["turn_finished", "turn_failed"], wake=True, once=True)
+```
+
+`on` 取 `turn_finished`、`turn_failed`、`decision_opened`。触发时，Daemon 向 A 的收件箱投递一条消息，`from` 为 B，正文是 B 的事件摘要，`turn_finished` 带答复全文。`wake=False` 时消息以 `steer` 投递，A 空闲时进入 `retained`；`wake=True` 时以 `queue` 投递，A 空闲时开始新回合。回调唤醒的是设置者自己，因此不需要授权。
+
+回调保存在状态库的 `watches` 表中，Daemon 重启后恢复。`once=True` 时触发一次后删除；否则一直有效，直到 A 用 `unwatch` 删除，或用户在 TUI 里删除。同一对 A、B 的新回调替换旧回调。A 或 B 被删除时，回调随之删除。
+
+回调与 Python 里的 `events()` 不同。`events()` 只在 A 的一个代码块里存活，适合在一次执行中跟随 B 的进度；回调在 A 空闲甚至 A 的终端关闭后仍然有效，适合“B 做完叫我”。两者读取同一份已提交事件。
+
+### 防止循环
+
+授权 `wake` 之后，A 唤醒 B、B 的回调又唤醒 A，会无限循环并持续花费。Daemon 为每个回合记录起因：用户发起的回合深度为 0；由其他会话的消息或回调开始的回合，深度为来源回合的深度加 1。深度达到上限（`[agents] max_wake_depth`，默认 3）的回合发出的消息不能再唤醒任何会话，只能以 `retained` 投递，等用户处理。任何一条链在用户介入前最多唤醒 3 次。
+
+深度由 Daemon 记录，不由模型声明。TUI 在被唤醒的回合开头标出“由 builder 唤醒”，在状态行显示本会话上的回调数量。
+
+### 宿主请求与命令
+
+| 宿主请求 | 参数 | 所需授权 |
+| --- | --- | --- |
+| `session.list` | 无 | 无 |
+| `session.status`、`session.events` | `session` | 无 |
+| `session.send` | `session`、`text`、`how` | `how` 对应的级别 |
+| `session.control` | `session`、`control` | `control` |
+| `session.cancel` | `session` | `control` |
+| `session.watch`、`session.unwatch` | `session`、`on`、`wake`、`once` | 无 |
+| `session.request_grant` | `session`、`level`、`reason` | 无，结果由用户决定 |
+
+Python 库提供 `praxis.session(ref)` 句柄，方法与 `Agent` 相同：`send`、`status`、`events`、`watch`、`unwatch`、`cancel`、`control`。`Agent` 是 `Session` 的子类，只多一个 `wait`。
+
+用户侧的命令：
+
+| TUI | CLI |
+| --- | --- |
+| `/name <名字>` | `praxis session <ID> name <NAME>` |
+| `/grant <会话> <级别>`、`/revoke <会话>`、`/grants` | `praxis session <ID> grant <会话> <级别>`、`revoke <会话>`、`grants` |
+| `/watches` | `praxis session <ID> watches`、`unwatch <WATCH_ID>` |
+
+用户自己要给另一个会话发消息时，直接用已有的 `praxis session <ID> queue|steer|redirect`，或在 TUI 里切到那个会话。
+
 ## 不做的事
 
-不提供兄弟智能体之间的直接消息、广播或频道。不提供任务依赖图或协调者角色。不由运行时创建 git worktree。不允许多层派生。这些都可以由模型在程序里组合出来，或者在出现实际需求后再讨论。
+不提供广播、频道或 `@all` 这类组地址。不提供任务依赖图或协调者角色。不由运行时创建 git worktree。不允许多层派生。不往其他会话的终端模拟按键；会话之间只通过收件箱交换消息。
