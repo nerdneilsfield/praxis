@@ -63,6 +63,107 @@
         }
       ]
     },
+    "clinepass": {
+      "name": "ClinePass",
+      "baseUrl": "https://api.cline.bot/api/v1",
+      "defaultModel": "cline-pass/glm-5.3",
+      "api": "openai-completions",
+      "apiKeyEnv": "CLINE_API_KEY",
+      "headers": {
+        "User-Agent": "praxis/0.1.0",
+        "X-Response-Format": "openai"
+      },
+      "models": [
+        {
+          "id": "cline-pass/deepseek-v4-pro",
+          "name": "DeepSeek V4 Pro (ClinePass)",
+          "contextWindow": 1000000,
+          "maxTokens": 384000,
+          "cost": {
+            "input": 1.32,
+            "cacheRead": 0.044,
+            "output": 3.96
+          }
+        },
+        {
+          "id": "cline-pass/deepseek-v4.1-flash-1017",
+          "name": "DeepSeek V4.1 Flash 1017 (ClinePass)",
+          "contextWindow": 1000000,
+          "maxTokens": 384000,
+          "cost": {
+            "input": 0.3,
+            "cacheRead": 0.006,
+            "output": 1.2
+          }
+        },
+        {
+          "id": "cline-pass/glm-5.3",
+          "name": "GLM-5.3 (ClinePass)",
+          "contextWindow": 1048576,
+          "maxTokens": 131072,
+          "cost": {
+            "input": 1.4,
+            "cacheRead": 0.26,
+            "output": 4.4
+          }
+        },
+        {
+          "id": "cline-pass/glm-5.3-flash",
+          "name": "GLM-5.3 Flash (ClinePass)",
+          "contextWindow": 1048576,
+          "maxTokens": 131072,
+          "cost": {
+            "input": 0.15,
+            "cacheRead": 0.03,
+            "output": 0.5
+          }
+        },
+        {
+          "id": "cline-pass/kimi-k3.1-pro",
+          "name": "Kimi K3.1 Pro (ClinePass)",
+          "contextWindow": 1048576,
+          "maxTokens": 131072,
+          "cost": {
+            "input": 2,
+            "cacheRead": 0.2,
+            "output": 10
+          }
+        },
+        {
+          "id": "cline-pass/kimi-k3",
+          "name": "Kimi K3 (ClinePass)",
+          "contextWindow": 1048576,
+          "maxTokens": 131072,
+          "cost": {
+            "input": 3,
+            "cacheRead": 0.3,
+            "output": 15
+          }
+        },
+        {
+          "id": "cline-pass/qwen3.8-max",
+          "name": "Qwen3.8 Max (ClinePass)",
+          "contextWindow": 1000000,
+          "maxTokens": 131072,
+          "cost": {
+            "input": 2,
+            "cacheRead": 0.17,
+            "output": 6
+          }
+        },
+        {
+          "id": "cline-pass/minimax-m3.1-flash",
+          "name": "MiniMax M3.1 Flash (ClinePass)",
+          "contextWindow": 1048576,
+          "maxTokens": 131072,
+          "cost": {
+            "input": 0.15,
+            "cacheRead": 0.015,
+            "output": 0.6
+          }
+        }
+      ]
+    },
     "openai": {
       "name": "OpenAI",
       "baseUrl": "https://api.openai.com/v1",

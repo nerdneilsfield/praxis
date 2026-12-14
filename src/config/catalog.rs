@@ -11,6 +11,8 @@ use std::{
 
 const CACHE_FILE: &str = "catalog.cache";
 const BASE_URL: &str = "https://pi.dev";
+const CLINE_BASE_URL: &str = "https://api.cline.bot";
+const CLINEPASS_PROVIDER: &str = "clinepass";
 const REFRESH_INTERVAL_MS: u64 = 4 * 60 * 60 * 1000;
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
 
@@ -139,6 +141,26 @@ fn parse_models(provider_id: &str, value: &Value) -> Vec<ModelEntry> {
         .collect()
 }
 
+fn parse_clinepass_models(value: &Value) -> Vec<ModelEntry> {
+    value
+        .get("clinePass")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|model| {
+            model["id"]
+                .as_str()
+                .and_then(|id| id.strip_prefix("cline-pass/"))
+                .is_some_and(|name| !name.is_empty() && !name.contains(['/', ' ']))
+        })
+        .filter_map(|model| {
+            let mut entry = sanitize_model(CLINEPASS_PROVIDER, model)?;
+            entry.name = None;
+            Some(entry)
+        })
+        .collect()
+}
+
 pub(super) fn cached_models(state_dir: &Path) -> Option<ModelsFile> {
     let cache = read_cache(state_dir);
     let mut file = ModelsFile::default();
@@ -179,17 +201,22 @@ pub(super) fn cached_models(state_dir: &Path) -> Option<ModelsFile> {
 
 async fn refresh_provider(
     client: &reqwest::Client,
-    base_url: &str,
+    pi_base_url: &str,
+    cline_base_url: &str,
     provider_id: &str,
     checked_at: u64,
     cached: CachedProvider,
 ) -> (CachedProvider, bool) {
     let mut next = cached;
     next.checked_at = checked_at;
+    let clinepass = provider_id == CLINEPASS_PROVIDER;
+    let url = if clinepass {
+        format!("{cline_base_url}/api/v1/ai/cline/recommended-models")
+    } else {
+        format!("{pi_base_url}/api/models/providers/{provider_id}?types=chat")
+    };
     let mut request = client
-        .get(format!(
-            "{base_url}/api/models/providers/{provider_id}?types=chat"
-        ))
+        .get(url)
         .header("accept", "application/json")
         .header("user-agent", concat!("praxis/", env!("CARGO_PKG_VERSION")));
     if !next.models.is_empty()
@@ -225,12 +252,21 @@ async fn refresh_provider(
     let Ok(value) = serde_json::from_slice::<Value>(&body) else {
         return (next, false);
     };
-    next.models = parse_models(provider_id, &value);
+    next.models = if clinepass {
+        parse_clinepass_models(&value)
+    } else {
+        parse_models(provider_id, &value)
+    };
     next.etag = etag;
     (next, true)
 }
 
-async fn refresh_from(state_dir: &Path, force: bool, base_url: &str) -> Result<bool> {
+async fn refresh_from(
+    state_dir: &Path,
+    force: bool,
+    pi_base_url: &str,
+    cline_base_url: &str,
+) -> Result<bool> {
     let client = reqwest::Client::builder()
         .timeout(ATTEMPT_TIMEOUT)
         .build()?;
@@ -250,8 +286,15 @@ async fn refresh_from(state_dir: &Path, force: bool, base_url: &str) -> Result<b
             if !force && checked_at.saturating_sub(cached.checked_at) < REFRESH_INTERVAL_MS {
                 return None;
             }
-            let (provider, fetched) =
-                refresh_provider(&client, base_url, provider_id, checked_at, cached).await;
+            let (provider, fetched) = refresh_provider(
+                &client,
+                pi_base_url,
+                cline_base_url,
+                provider_id,
+                checked_at,
+                cached,
+            )
+            .await;
             Some((provider_id.clone(), provider, fetched))
         }
     });
@@ -276,7 +319,7 @@ pub(super) fn refresh(state_dir: &Path, force: bool) -> Result<bool> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(refresh_from(state_dir, force, BASE_URL))
+        .block_on(refresh_from(state_dir, force, BASE_URL, CLINE_BASE_URL))
 }
 
 pub(crate) fn refresh_background(state_dir: PathBuf) {
@@ -422,7 +465,44 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(refresh_from(state, force, base_url))
+            .block_on(refresh_from(state, force, base_url, base_url))
             .unwrap()
+    }
+
+    #[test]
+    fn clinepass_refresh_uses_only_the_official_pass_bucket() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let server = MockServer::start();
+        let lineup = server.mock(|when, then| {
+            when.method(GET).path("/api/v1/ai/cline/recommended-models");
+            then.status(200).json_body(json!({
+                "recommended": [{"id": "openai/gpt-6-astra"}],
+                "free": [{"id": "cline-free/free-model"}],
+                "clinePass": [
+                    {
+                        "id": "cline-pass/glm-5.3",
+                        "name": "GLM-5.3 (ClinePass)"
+                    },
+                    {
+                        "id": "cline-pass/kimi-k3",
+                        "name": "Kimi K3 (ClinePass)"
+                    },
+                    {"id": "openai/gpt-6-astra"},
+                    {"id": "cline-pass/bad/model"}
+                ],
+                "clineCloud": [{"id": "cline-cloud/paid-model"}]
+            }));
+        });
+
+        assert!(run_refresh(&state, true, &server.base_url()));
+        lineup.assert();
+        let cache = read_cache(&state);
+        let ids = cache.providers[CLINEPASS_PROVIDER]
+            .models
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["cline-pass/glm-5.3", "cline-pass/kimi-k3"]);
     }
 }
