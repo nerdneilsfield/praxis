@@ -101,7 +101,9 @@ pub(super) async fn refresh(
 
 impl DeviceFlow {
     fn parse(authorization: DeviceAuthorization, verifier: String) -> Result<Self> {
-        let user_code = authorization.user_code.trim().to_owned();
+        let user_code = nonempty(Some(&authorization.user_code))
+            .ok_or("MiniMax OAuth missing user code")?
+            .to_owned();
         let device_code = nonempty(authorization.device_code.as_deref());
         let account_expires_in = authorization.expired_in.and_then(expired_in_seconds);
         let by_user = device_code.is_none() && account_expires_in.is_some();

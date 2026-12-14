@@ -119,7 +119,7 @@ async fn oauth_poll(client: &Client, poll_token: &str, init: InitData) -> Result
         .expires_at
         .saturating_sub(init.server_time.unwrap_or_else(|| super::now_ms() / 1000));
     let deadline = Instant::now() + Duration::from_secs(lifetime);
-    let interval = Duration::from_secs(init.poll_interval_sec);
+    let interval = Duration::from_secs(init.poll_interval_sec.max(1));
     let flow_id = url::form_urlencoded::byte_serialize(init.flow_id.as_bytes()).collect::<String>();
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());

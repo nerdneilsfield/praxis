@@ -61,7 +61,7 @@ impl AuthMethod {
     pub fn label(self) -> &'static str {
         match self {
             Self::OAuth => "OAuth",
-            Self::ApiKey => "API key",
+            Self::ApiKey => "Key",
         }
     }
 }

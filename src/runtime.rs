@@ -249,7 +249,8 @@ fn bounded(
     if full.len() <= limit {
         return Ok(value);
     }
-    let id = cancellation.while_running(|| store(history, &full))?;
+    cancellation.check()?;
+    let id = store(history, &full)?;
     let mut summary = json!({"outputId":id,"preview":"","truncated":true});
     if javascript_error {
         summary["error"] = Value::String("javascript".into());
