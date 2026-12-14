@@ -881,7 +881,12 @@ fn git(root: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Option<GitOut
     };
     if let Some(input) = input {
         let mut stdin = child.stdin.take().ok_or("git stdin unavailable")?;
-        stdin.write_all(input)?;
+        // git may exit before reading, for instance outside a repository. Its
+        // exit status and stderr report that.
+        match stdin.write_all(input) {
+            Err(error) if error.kind() != io::ErrorKind::BrokenPipe => return Err(error.into()),
+            _ => {}
+        }
     }
     let stdout = child.stdout.take().ok_or("git stdout unavailable")?;
     let stderr = child.stderr.take().ok_or("git stderr unavailable")?;
