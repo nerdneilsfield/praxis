@@ -78,6 +78,10 @@ impl PromptEditor {
         self.size == PromptSize::Full
     }
 
+    pub(crate) fn reset_size(&mut self) {
+        self.size = PromptSize::Auto;
+    }
+
     fn content_rows(&self, width: u16) -> u16 {
         let width = usize::from(width.saturating_sub(2).max(1));
         self.textarea

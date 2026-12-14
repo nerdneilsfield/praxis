@@ -3,7 +3,7 @@
 
 use crate::{
     Result,
-    auth::{AuthCommand, AuthMethod, AuthProvider, AuthStore, Status as AuthStatus},
+    auth::{AuthCommand, AuthProvider, AuthStore, Status as AuthStatus},
     client,
     config::{Config, Options},
     history::{self, Event},
@@ -490,6 +490,7 @@ impl App {
                 {
                     self.editor.textarea_mut().insert_str(normalize_paste(text));
                     self.history_index = None;
+                    self.leave_tools();
                     true
                 } else {
                     false
@@ -512,6 +513,13 @@ impl App {
         Ok(changed)
     }
 
+    fn leave_tools(&mut self) {
+        if self.selected_tool.take().is_some() {
+            self.scroll_tool = None;
+            self.status = self.idle_status.clone();
+        }
+    }
+
     fn handle_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -531,10 +539,6 @@ impl App {
         }
         if self.session_picker.is_some() {
             self.handle_session_picker_key(key);
-            return;
-        }
-        if self.editor.handle_key(key) {
-            self.selected_tool = None;
             return;
         }
         if key.code == KeyCode::Char('c') && ctrl {
@@ -560,22 +564,33 @@ impl App {
             self.undo_queued();
             return;
         }
-        if key.code == KeyCode::Esc && (self.selected_tool.is_some() || self.running) {
-            if self.selected_tool.take().is_some() {
-                self.scroll_tool = None;
-                self.status = self.idle_status.clone();
-                return;
+        if self.editor.handle_key(key) {
+            self.leave_tools();
+            return;
+        }
+        if key.code == KeyCode::Esc {
+            if self.selected_tool.is_some() {
+                self.leave_tools();
+            } else if self.running {
+                self.cancel();
             }
-            self.cancel();
             return;
         }
-        if key.code == KeyCode::Up && self.selected_tool.is_some() {
-            self.move_tool_selection(true);
-            return;
-        }
-        if key.code == KeyCode::Down && self.selected_tool.is_some() {
-            self.move_tool_selection(false);
-            return;
+        if self.selected_tool.is_some()
+            && key.modifiers.is_empty()
+            && self.editor.textarea().lines().len() == 1
+        {
+            match key.code {
+                KeyCode::Up => {
+                    self.move_tool_selection(true);
+                    return;
+                }
+                KeyCode::Down => {
+                    self.move_tool_selection(false);
+                    return;
+                }
+                _ => {}
+            }
         }
         if key.code == KeyCode::Enter && !alt && !shift && !ctrl {
             self.submit();
@@ -584,6 +599,7 @@ impl App {
         if (key.code == KeyCode::Enter && (alt || shift))
             || (key.code == KeyCode::Char('j') && ctrl)
         {
+            self.leave_tools();
             self.editor.textarea_mut().insert_newline();
             self.history_index = None;
             return;
@@ -613,6 +629,7 @@ impl App {
         }
         if self.editor.textarea_mut().input(key) {
             self.history_index = None;
+            self.leave_tools();
         }
     }
 
@@ -714,11 +731,13 @@ impl App {
     }
 
     fn submit(&mut self) {
+        self.leave_tools();
         let prompt = self.editor.textarea().lines().join("\n");
         if prompt.trim().is_empty() {
             self.status = "input is empty".into();
             return;
         }
+        self.editor.reset_size();
         let prompt = prompt.trim().to_owned();
         if prompt == "/login" {
             self.editor.textarea_mut().clear();
@@ -1100,7 +1119,7 @@ impl App {
             ..area
         };
         let input_height = self.editor.height(editor_capacity);
-        let mut constraints = vec![Constraint::Length(1), Constraint::Min(5)];
+        let mut constraints = vec![Constraint::Length(1), Constraint::Fill(1)];
         if queue_height > 0 {
             constraints.push(Constraint::Length(queue_height));
         }
@@ -1147,9 +1166,9 @@ impl App {
             false,
         );
         frame.render_widget(self.editor.textarea(), prompt_area);
-        self.draw_session_picker(frame, transcript_area);
-        self.draw_auth_picker(frame, transcript_area);
-        self.draw_confirmation(frame, transcript_area);
+        self.draw_session_picker(frame, area);
+        self.draw_auth_picker(frame, area);
+        self.draw_confirmation(frame, area);
     }
 
     fn draw_header(&self, frame: &mut Frame, area: Rect) {
@@ -1290,23 +1309,18 @@ impl App {
         }
         let selected_rows = selected_lines.and_then(|(index, start, end)| {
             (self.scroll_tool == Some(index)).then(|| {
-                let width = usize::from(content_width);
-                let selected_top = lines[..start]
-                    .iter()
-                    .map(|line| line.width().div_ceil(width).max(1))
-                    .sum::<usize>();
-                let selected_bottom = selected_top.saturating_add(
-                    lines[start..end]
-                        .iter()
-                        .map(|line| line.width().div_ceil(width).max(1))
-                        .sum::<usize>(),
-                );
+                let height = |range: &[Line<'_>]| {
+                    Paragraph::new(range)
+                        .wrap(Wrap { trim: false })
+                        .line_count(content_width)
+                };
+                let selected_top = height(&lines[..start]);
+                let selected_bottom = selected_top + height(&lines[start..end]);
                 (selected_top, selected_bottom)
             })
         });
-        let total = Paragraph::new(lines.as_slice())
-            .wrap(Wrap { trim: false })
-            .line_count(area.width.saturating_sub(2).max(1));
+        let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+        let total = paragraph.line_count(content_width);
         let visible = area.height.saturating_sub(2).max(1) as usize;
         let max_scroll = total.saturating_sub(visible);
         self.scroll_back = self.scroll_back.min(max_scroll);
@@ -1322,8 +1336,7 @@ impl App {
         }
         let offset = max_scroll.saturating_sub(self.scroll_back);
         frame.render_widget(
-            Paragraph::new(lines)
-                .wrap(Wrap { trim: false })
+            paragraph
                 .block(block)
                 .scroll((u16::try_from(offset).unwrap_or(u16::MAX), 0)),
             area,
@@ -1614,10 +1627,7 @@ impl App {
                     AuthStatus::LoggedIn { .. } => "●",
                     AuthStatus::LoggedOut => "○",
                 };
-                let method = match provider.method {
-                    AuthMethod::OAuth => "OAuth",
-                    AuthMethod::ApiKey => "Key",
-                };
+                let method = provider.method.label();
                 let style = if index == selected {
                     Style::default()
                         .fg(Color::Black)
