@@ -6,7 +6,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    os::unix::net::UnixStream,
+    os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{
@@ -872,6 +872,23 @@ impl TestConnection {
     }
 }
 
+/// The turn has been answered, but the session is only free again once the
+/// daemon has closed it. A run submitted before that is refused as busy.
+fn wait_until_idle(state: &Path, session: &str) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let subscribed = first_frame(
+            state,
+            json!({"op": "attach", "session_id": session, "after": last_seq(state, session)?}),
+        )?;
+        if subscribed["busy"] == false {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Err(format!("session {session} stayed busy").into())
+}
+
 fn function_call(command: &str) -> Value {
     json!([{
         "type": "function_call",
@@ -1166,6 +1183,7 @@ fn context_is_local_and_compact_uses_a_model_handoff() -> Result<()> {
     assert_eq!(request["input"].as_array().map(Vec::len), Some(3));
     assert_meter_status(&request);
     gateway.respond(final_answer("done"))?;
+    wait_until_idle(&state, &session)?;
 
     let second = run_client_prompt_session(
         &home,
@@ -1299,7 +1317,7 @@ fn context_is_local_and_compact_uses_a_model_handoff() -> Result<()> {
         "workspace": workspace.display().to_string(),
         "model": "reconnect-test",
         "base_url": gateway.base_url(),
-        "session": session,
+        "session_id": session,
         "command": "context",
     }))?;
     let accepted = raw.read()?;
@@ -1897,7 +1915,7 @@ fn a2_cancel_matching_turn_stops_process_groups_and_allows_resume() -> Result<()
         "workspace": workspace.display().to_string(),
         "model": "reconnect-test",
         "base_url": gateway.base_url(),
-        "session": session,
+        "session_id": session,
         "command": {"refine":{"global":false}},
     }))?;
     let accepted = refine.read()?;
@@ -2051,7 +2069,7 @@ fn a2_http_cancel_and_online_delta_allow_the_session_to_continue() -> Result<()>
         "workspace": workspace.display().to_string(),
         "model": "reconnect-test",
         "base_url": gateway.base_url(),
-        "session": session,
+        "session_id": session,
         "command": {"refine":{"global":false}},
     }))?;
     let accepted = refine.read()?;
@@ -2405,6 +2423,29 @@ fn m25_redirect_cancels_pauses_old_queue_and_can_read_prior_artifacts() -> Resul
     // Attach before redirect: must follow across t1 cancellation and t2 completion until idle.
     let follower = attach(&home, &workspace, &state, &session, 0)?;
 
+    // A redirect aimed at another turn is refused and cancels nothing.
+    let wrong = command(&home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--state-dir")
+        .arg(&state)
+        .args([
+            "session",
+            "redirect",
+            &session,
+            "wrong target",
+            "--turn",
+            "t999",
+        ])
+        .output()?;
+    assert!(!wrong.status.success());
+    assert!(
+        String::from_utf8_lossy(&wrong.stderr).contains("no matching active turn t999"),
+        "{}",
+        String::from_utf8_lossy(&wrong.stderr)
+    );
+    assert!(process_exists(slow_pid));
+
     let redirected = command(&home)
         .arg("--workspace")
         .arg(&workspace)
@@ -2653,5 +2694,385 @@ fn m25_cancel_retains_undelivered_queue_and_steer_without_autorun() -> Result<()
     wait_for_event(&state, &session, "t2", "turn_finished")?;
 
     daemon.stop()?;
+    Ok(())
+}
+
+fn first_frame(state: &Path, request: Value) -> Result<Value> {
+    let mut conn = TestConnection::connect(&praxis::daemon::socket_path(state))?;
+    conn.send(request)?;
+    conn.read()
+}
+
+#[test]
+fn inbox_requests_follow_the_wire_format_and_a_dismissed_queue_entry_never_runs() -> Result<()> {
+    let root = TempDir::new()?;
+    let home = root.path.join("home");
+    let workspace = root.path.join("work");
+    let state = root.path.join("state");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir_all(&state)?;
+
+    let mut gateway = Gateway::start()?;
+    let mut daemon = Daemon::start(&home, &workspace, &state)?;
+    let workspace_text = workspace.display().to_string();
+
+    let mut run = TestConnection::connect(&praxis::daemon::socket_path(&state))?;
+    run.send(json!({
+        "op": "run",
+        "workspace": workspace_text,
+        "model": "reconnect-test",
+        "base_url": gateway.base_url(),
+        "command": {"message": "start build"},
+    }))?;
+    let accepted = run.read()?;
+    assert_eq!(accepted["type"], "accepted");
+    assert_eq!(accepted["turn_id"], "t1");
+    assert!(accepted["stats"].is_string(), "{accepted}");
+    let session = accepted["session_id"].as_str().unwrap().to_owned();
+
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(function_call(
+        "echo $$ > build.pid; while [ ! -f go ]; do sleep 0.02; done",
+    ))?;
+    wait_for_pid(&workspace.join("build.pid"), Duration::from_secs(10))?;
+
+    // Refusals happen before acceptance and write nothing.
+    let steer_stale = first_frame(
+        &state,
+        json!({"op": "steer", "session_id": session, "text": "late", "turn_id": "t999"}),
+    )?;
+    assert_eq!(steer_stale["type"], "error");
+    assert!(
+        steer_stale["message"]
+            .as_str()
+            .unwrap()
+            .contains("no matching active turn t999"),
+        "{steer_stale}"
+    );
+    let cancel_stale = first_frame(
+        &state,
+        json!({"op": "cancel", "session_id": session, "turn_id": "t999"}),
+    )?;
+    assert_eq!(cancel_stale["type"], "error");
+    for request in [
+        json!({"op": "attach", "session_id": session, "after": -1}),
+        json!({"op": "attach", "session_id": "NONEXISTENT", "after": 0}),
+        json!({"op": "dismiss", "session_id": session, "seq": 9999, "workspace": workspace_text}),
+    ] {
+        assert_eq!(
+            first_frame(&state, request.clone())?["type"],
+            "error",
+            "{request}"
+        );
+    }
+    assert_eq!(count_events(&state, "inbox_steered"), 0);
+
+    // A message queued while the turn runs gets a seq and no turn yet. Dismissing
+    // it takes it out of the daemon's queue as well as out of the pending list.
+    let queued = first_frame(
+        &state,
+        json!({
+            "op": "queue", "session_id": session, "text": "never runs",
+            "workspace": workspace_text, "model": "reconnect-test",
+            "base_url": gateway.base_url(),
+        }),
+    )?;
+    assert_eq!(queued["type"], "queued");
+    assert!(queued["turn_id"].is_null(), "{queued}");
+    let queued_seq = queued["seq"].as_i64().unwrap();
+    let dismissed = first_frame(
+        &state,
+        json!({"op": "dismiss", "session_id": session, "seq": queued_seq, "workspace": workspace_text}),
+    )?;
+    assert_eq!(dismissed["type"], "dismissed");
+    assert_eq!(dismissed["seq"], queued_seq);
+
+    let steered = first_frame(
+        &state,
+        json!({"op": "steer", "session_id": session, "text": "keep ABI", "turn_id": "t1"}),
+    )?;
+    assert_eq!(steered["type"], "steered");
+    assert_eq!(steered["turn_id"], "t1");
+    assert_eq!(steered["retained"], false);
+
+    fs::write(workspace.join("go"), "")?;
+    let second = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(
+        without_meter(
+            second["input"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap()
+        ),
+        "keep ABI"
+    );
+    gateway.respond(final_answer("done"))?;
+
+    // The submitting connection sees the frames in the order of daemon.md.
+    let mut types = Vec::new();
+    loop {
+        let frame = run.read()?;
+        let kind = frame["type"].as_str().unwrap().to_owned();
+        types.push(kind.clone());
+        if kind == "idle" {
+            break;
+        }
+    }
+    let tail = &types[types.len() - 3..];
+    assert_eq!(tail, ["result", "selection", "idle"], "{types:?}");
+    assert!(
+        types[..types.len() - 3]
+            .iter()
+            .all(|kind| kind == "event" || kind == "response.output_text.delta"),
+        "{types:?}"
+    );
+
+    thread::sleep(Duration::from_millis(150));
+    assert!(matches!(
+        gateway.requests.try_recv(),
+        Err(TryRecvError::Empty)
+    ));
+    let events = session_events(&state, &session)?;
+    assert!(
+        events.iter().any(|event| event["kind"] == "inbox_dismissed"
+            && event["payload"]["source_seq"] == queued_seq)
+    );
+    assert!(
+        events
+            .iter()
+            .filter(|event| event["kind"] == "user_message")
+            .all(|event| event["payload"]["source_seq"] != queued_seq)
+    );
+
+    daemon.stop()?;
+    Ok(())
+}
+
+fn last_user_text(request: &Value) -> &str {
+    without_meter(
+        request["input"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap(),
+    )
+}
+
+#[test]
+fn replaces_swaps_a_pending_queue_or_steer_message_for_a_new_one() -> Result<()> {
+    let root = TempDir::new()?;
+    let home = root.path.join("home");
+    let workspace = root.path.join("work");
+    let state = root.path.join("state");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir_all(&state)?;
+
+    let mut gateway = Gateway::start()?;
+    let mut daemon = Daemon::start(&home, &workspace, &state)?;
+    let workspace_text = workspace.display().to_string();
+    let base_url = gateway.base_url();
+
+    let first = run_client_prompt(&home, &workspace, &state, &base_url, "start")?;
+    let (session, _) = session_and_turn(first)?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(function_call(
+        "echo $$ > build.pid; while [ ! -f go ]; do sleep 0.02; done",
+    ))?;
+    wait_for_pid(&workspace.join("build.pid"), Duration::from_secs(10))?;
+
+    let send_queue = |text: &str, replaces: Option<i64>| {
+        let mut request = json!({
+            "op": "queue", "session_id": session, "text": text,
+            "workspace": workspace_text, "model": "reconnect-test",
+            "base_url": base_url,
+        });
+        if let Some(seq) = replaces {
+            request["replaces"] = json!(seq);
+        }
+        first_frame(&state, request)
+    };
+    let draft = send_queue("first draft", None)?["seq"].as_i64().unwrap();
+
+    // A message that is not pending is refused and nothing is written.
+    let missing = send_queue("x", Some(9999))?;
+    assert_eq!(missing["type"], "error", "{missing}");
+    assert_eq!(count_events(&state, "inbox_queued"), 1);
+    assert_eq!(count_events(&state, "inbox_dismissed"), 0);
+
+    // Editing a queued message: the old one is dismissed first, then the new
+    // one is recorded with `replaces`.
+    let edited = send_queue("second draft", Some(draft))?;
+    assert_eq!(edited["type"], "queued", "{edited}");
+    assert_eq!(edited["replaces"], draft);
+    let edited_seq = edited["seq"].as_i64().unwrap();
+    let events = session_events(&state, &session)?;
+    let dismissed = events
+        .iter()
+        .find(|event| event["kind"] == "inbox_dismissed")
+        .unwrap();
+    assert_eq!(dismissed["payload"]["source_seq"], draft);
+    assert_eq!(dismissed["seq"].as_i64().unwrap() + 1, edited_seq);
+    let queued = events.iter().find(|e| e["seq"] == edited_seq).unwrap();
+    assert_eq!(queued["payload"]["replaces"], draft);
+
+    // The dismissed message cannot be replaced a second time.
+    assert_eq!(send_queue("again", Some(draft))?["type"], "error");
+    assert_eq!(count_events(&state, "inbox_queued"), 2);
+
+    // A steer is edited the same way, and only the new text reaches the model.
+    let steer = |text: &str, replaces: Option<i64>| {
+        let mut request = json!({"op": "steer", "session_id": session, "text": text});
+        if let Some(seq) = replaces {
+            request["replaces"] = json!(seq);
+        }
+        first_frame(&state, request)
+    };
+    let old = steer("old constraint", None)?["seq"].as_i64().unwrap();
+    let new = steer("new constraint", Some(old))?;
+    assert_eq!(new["type"], "steered", "{new}");
+    assert_eq!(new["replaces"], old);
+
+    fs::write(workspace.join("go"), "")?;
+    let second = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(last_user_text(&second), "new constraint");
+    assert!(!second.to_string().contains("old constraint"));
+    gateway.respond(final_answer("done"))?;
+
+    // The edited queue message runs as the next turn; the first draft never does.
+    let next = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(last_user_text(&next), "second draft");
+    gateway.respond(final_answer("done again"))?;
+    wait_for_event(&state, &session, "t2", "turn_finished")?;
+    assert!(
+        session_events(&state, &session)?
+            .iter()
+            .filter(|event| event["kind"] == "user_message")
+            .all(|event| {
+                let text = event["payload"]["content"].as_str().unwrap_or_default();
+                text != "first draft" && text != "old constraint"
+            })
+    );
+
+    daemon.stop()?;
+    Ok(())
+}
+
+#[test]
+fn replaces_requeues_a_message_paused_by_cancel() -> Result<()> {
+    let root = TempDir::new()?;
+    let home = root.path.join("home");
+    let workspace = root.path.join("work");
+    let state = root.path.join("state");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir_all(&state)?;
+
+    let mut gateway = Gateway::start()?;
+    let mut daemon = Daemon::start(&home, &workspace, &state)?;
+
+    let first = run_client_prompt(&home, &workspace, &state, &gateway.base_url(), "start")?;
+    let (session, turn) = session_and_turn(first)?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(function_call("echo $$ > slow.pid; sleep 30"))?;
+    let pid = wait_for_pid(&workspace.join("slow.pid"), Duration::from_secs(10))?;
+    let queued = first_frame(
+        &state,
+        json!({
+            "op": "queue", "session_id": session, "text": "after build",
+            "workspace": workspace.display().to_string(),
+        }),
+    )?;
+    let paused = queued["seq"].as_i64().unwrap();
+    assert!(
+        cancel_turn(&home, &workspace, &state, &session, &turn)?
+            .status
+            .success()
+    );
+    wait_for_exit(pid, Duration::from_secs(5))?;
+    wait_for_event(&state, &session, &turn, "turn_cancelled")?;
+    wait_until_idle(&state, &session)?;
+
+    // The paused message goes back into the queue with its original text, and
+    // the idle session starts it at once.
+    let requeued = first_frame(
+        &state,
+        json!({
+            "op": "queue", "session_id": session, "text": "after build", "replaces": paused,
+            "workspace": workspace.display().to_string(), "model": "reconnect-test",
+            "base_url": gateway.base_url(),
+        }),
+    )?;
+    assert_eq!(requeued["type"], "queued", "{requeued}");
+    assert_eq!(requeued["turn_id"], "t2");
+    assert_eq!(requeued["replaces"], paused);
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(last_user_text(&request), "after build");
+    gateway.respond(final_answer("done"))?;
+    wait_for_event(&state, &session, "t2", "turn_finished")?;
+
+    daemon.stop()?;
+    Ok(())
+}
+
+#[test]
+fn run_reports_a_turn_that_failed_while_the_client_was_disconnected() -> Result<()> {
+    let root = TempDir::new()?;
+    let home = root.path.join("home");
+    let workspace = root.path.join("work");
+    let state = root.path.join("state");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir_all(&state)?;
+
+    // A daemon that accepts the turn, drops the connection, and only has the
+    // failure in the history it replays to the reattached client.
+    let listener = UnixListener::bind(praxis::daemon::socket_path(&state))?;
+    let server = thread::spawn(move || -> std::io::Result<()> {
+        for _ in 0..3 {
+            let (stream, _) = listener.accept()?;
+            let mut line = String::new();
+            BufReader::new(stream.try_clone()?).read_line(&mut line)?;
+            let request: Value = serde_json::from_str(&line)?;
+            let mut stream = stream;
+            let frames = match request["op"].as_str() {
+                Some("status") => vec![
+                    json!({"type": "status", "pid": 1, "version": "t", "build_match": true, "sessions": []}),
+                ],
+                Some("run") => vec![
+                    json!({"type": "accepted", "session_id": "S", "turn_id": "t1", "stats": null}),
+                ],
+                _ => vec![
+                    json!({"type": "subscribed", "session_id": "S", "busy": false, "turn_id": null}),
+                    json!({"type": "event", "seq": 3, "turn_id": "t1", "kind": "turn_failed",
+                           "payload": {"reason": "model exploded"}}),
+                    json!({"type": "caught_up"}),
+                ],
+            };
+            for frame in frames {
+                writeln!(stream, "{frame}")?;
+            }
+        }
+        Ok(())
+    });
+
+    let output = command(&home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--state-dir")
+        .arg(&state)
+        .args([
+            "--model",
+            "reconnect-test",
+            "--base-url",
+            "http://127.0.0.1:1",
+        ])
+        .args(["run", "hello"])
+        .output()?;
+    server.join().map_err(|_| "fake daemon panicked")??;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("model exploded"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     Ok(())
 }
