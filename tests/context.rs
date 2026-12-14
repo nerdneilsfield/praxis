@@ -316,3 +316,181 @@ fn compaction_that_does_not_shorten_context_is_not_recorded() -> Result<()> {
     assert_eq!(count, 0);
     Ok(())
 }
+
+fn long(label: &str) -> String {
+    format!("{label} {}", "filler ".repeat(600))
+}
+
+fn tool_output<'a>(request: &'a Value, call_id: &str) -> &'a str {
+    values(request)
+        .iter()
+        .find(|item| item["type"] == "function_call_output" && item["call_id"] == call_id)
+        .and_then(|item| item["output"].as_str())
+        .unwrap_or_else(|| panic!("no output for {call_id}"))
+}
+
+#[test]
+fn compaction_after_a_fold_restores_the_kept_turn_unfolded() -> Result<()> {
+    let root = root("fold-compact");
+    let config = config(&root, None)?;
+    let mut model = Fixture {
+        replies: VecDeque::from([
+            reply("r1"),
+            reply("r2"),
+            call("tail", "printf '%03000d' 0"),
+            reply("r3"),
+            reply("r4"),
+            reply("r5"),
+        ]),
+        compactions: VecDeque::from([reply("SUMMARY of the first two requests")]),
+        requests: vec![],
+    };
+    let mut session = Session::create(&config)?;
+    session.turn(&mut model, &long("first"))?;
+    session.turn(&mut model, &long("second"))?;
+    session.turn(&mut model, "third")?;
+    let original = tool_output(&model.requests[3], "tail").to_owned();
+    assert!(original.len() > 3000);
+
+    // Compaction reads the working view, where the kept turn is folded.
+    session.fold(None)?;
+    assert!(session.context_report()?.contains("folded through"));
+    session.compact(&mut model)?;
+    let folded: Value = serde_json::from_str(tool_output(model.requests.last().unwrap(), "tail"))?;
+    assert_eq!(folded["folded"], true);
+
+    // The checkpoint covers the older turns and ends the fold: the kept turn
+    // comes back verbatim.
+    assert!(session.context_report()?.contains("compacted through seq"));
+    assert!(!session.context_report()?.contains("folded through"));
+    session.turn(&mut model, "fourth")?;
+    let request = model.requests.last().unwrap();
+    assert!(request.to_string().contains("SUMMARY of the first two"));
+    assert!(!request.to_string().contains("filler"));
+    assert_eq!(tool_output(request, "tail"), original);
+
+    // A later fold applies to the new window only.
+    session.fold(None)?;
+    session.turn(&mut model, "fifth")?;
+    let folded: Value = serde_json::from_str(tool_output(model.requests.last().unwrap(), "tail"))?;
+    assert_eq!(folded["folded"], true);
+    Ok(())
+}
+
+#[test]
+fn a_failed_compaction_keeps_the_previous_checkpoint() -> Result<()> {
+    let root = root("failed-compact");
+    let config = config(&root, None)?;
+    let mut model = Fixture {
+        replies: VecDeque::from([
+            reply("r1"),
+            reply("r2"),
+            reply("r3"),
+            reply("r4"),
+            reply("r5"),
+            reply("r6"),
+        ]),
+        compactions: VecDeque::from([
+            reply("FIRST checkpoint"),
+            call("bad", "return 'must not run'"),
+            reply(""),
+        ]),
+        requests: vec![],
+    };
+    let mut session = Session::create(&config)?;
+    session.turn(&mut model, &long("one"))?;
+    session.turn(&mut model, &long("two"))?;
+    session.turn(&mut model, "three")?;
+    session.compact(&mut model)?;
+    let kept = session.context_stats()?;
+    session.turn(&mut model, &long("four"))?;
+    session.turn(&mut model, &long("five"))?;
+    let before = session.context_stats()?.compacted_through_seq;
+    assert_eq!(before, kept.compacted_through_seq);
+
+    for expected in ["does not run tools", "no summary text"] {
+        let error = session.compact(&mut model).unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(session.context_stats()?.compacted_through_seq, before);
+    }
+    session.turn(&mut model, "six")?;
+    let request = model.requests.last().unwrap();
+    assert_eq!(values(request)[0]["role"], "user");
+    assert!(values(request)[0].to_string().contains("FIRST checkpoint"));
+    assert!(request.to_string().contains("five"));
+    Ok(())
+}
+
+#[test]
+fn pinned_user_message_survives_compaction_once_until_unpinned() -> Result<()> {
+    let root = root("pin");
+    let config = config(&root, None)?;
+    let mut model = Fixture {
+        replies: VecDeque::from([
+            reply("r1"),
+            reply("r2"),
+            reply("r3"),
+            reply("r4"),
+            reply("r5"),
+            reply("r6"),
+        ]),
+        compactions: VecDeque::from([reply("SUMMARY of the early turns")]),
+        requests: vec![],
+    };
+    let mut session = Session::create(&config)?;
+    session.turn(&mut model, &long("first"))?;
+    session.turn(&mut model, &long("RULE-ALWAYS-FRENCH"))?;
+    session.turn(&mut model, "third")?;
+    let db = Connection::open(root.join("state/history.db"))?;
+    let seq_of = |kind: &str, text: &str| -> rusqlite::Result<i64> {
+        db.query_row(
+            "SELECT seq FROM events WHERE kind=?1 AND payload LIKE ?2 ORDER BY seq LIMIT 1",
+            [kind, &format!("%{text}%")],
+            |row| row.get(0),
+        )
+    };
+    let rule = seq_of("user_message", "RULE-ALWAYS-FRENCH")?;
+    let count = |request: &Value| request.to_string().matches("RULE-ALWAYS-FRENCH").count();
+
+    // Only a user message of this session can be pinned.
+    assert!(session.pin(seq_of("model_output", "r2")?, true).is_err());
+    assert!(session.pin(9999, true).is_err());
+
+    // In the kept window the pinned text is shown once, where it already is.
+    let report = session.pin(rule, true)?;
+    assert!(
+        report.contains(&format!("pinned seq {rule}: RULE-ALWAYS-FRENCH")),
+        "{report}"
+    );
+    session.turn(&mut model, "fourth")?;
+    assert_eq!(count(model.requests.last().unwrap()), 1);
+
+    // Once a summary covers it, the original text and its seq stay beside the summary.
+    session.compact(&mut model)?;
+    session.turn(&mut model, "fifth")?;
+    let request = model.requests.last().unwrap();
+    assert!(request.to_string().contains("SUMMARY of the early turns"));
+    assert_eq!(count(request), 1);
+    assert!(request.to_string().contains(&format!("seq {rule}")));
+
+    // Unpinning changes only later views.
+    let report = session.pin(rule, false)?;
+    assert!(!report.contains("pinned seq"), "{report}");
+    session.turn(&mut model, "sixth")?;
+    assert_eq!(count(model.requests.last().unwrap()), 0);
+
+    // Pin events belong to no turn, so turn numbering does not skip.
+    let mut statement =
+        db.prepare("SELECT turn_id FROM events WHERE kind='user_message' ORDER BY seq")?;
+    let turns = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(turns, ["t1", "t2", "t3", "t4", "t5", "t6"]);
+    let pins: i64 = db.query_row(
+        "SELECT COUNT(*) FROM events WHERE turn_id='context-pin' AND kind IN ('message_pinned','message_unpinned')",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(pins, 2);
+    Ok(())
+}

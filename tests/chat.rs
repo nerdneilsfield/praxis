@@ -1,3 +1,5 @@
+mod common;
+
 use httpmock::prelude::*;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, env, fs, process::Command};
@@ -260,4 +262,619 @@ fn local_gateway_runs_without_a_key() {
         "tool_call_id",
         "openai-ok",
     );
+}
+
+mod scripted {
+    use super::{anthropic, openai};
+    use praxis::{
+        Session,
+        config::{Config, Options},
+    };
+    use serde_json::{Value, json};
+    use std::{
+        env, fs,
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        path::PathBuf,
+        sync::{Arc, Mutex},
+        thread,
+    };
+
+    pub struct Gateway {
+        pub root: PathBuf,
+        pub config: Config,
+        pub bodies: Arc<Mutex<Vec<Value>>>,
+    }
+
+    /// Serve the scripted SSE bodies in order and record every request body.
+    pub fn gateway(api: &str, bodies: Vec<String>) -> Gateway {
+        let test = thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .replace("::", "-");
+        let root = env::temp_dir().join(format!(
+            "praxis-chat-{test}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = seen.clone();
+        thread::spawn(move || {
+            for body in bodies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                        length = n.trim().parse().unwrap();
+                    }
+                }
+                let mut request = vec![0; length];
+                reader.read_exact(&mut request).unwrap();
+                record
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_slice(&request).unwrap());
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        fs::write(root.join("config.toml"), "[model]\nname='local-chat'\n").unwrap();
+        fs::write(
+            root.join("models.json"),
+            json!({"providers": {"local": {
+                "baseUrl": url, "api": api, "apiKey": "key",
+                "models": [{"id": "local-chat", "contextWindow": 128000, "maxTokens": 16384}]
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let config = Config::load(Options {
+            workspace: Some(root.clone()),
+            config: Some(root.join("config.toml")),
+            state_dir: Some(root.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        Gateway {
+            root,
+            config,
+            bodies: seen,
+        }
+    }
+
+    pub fn session(gateway: &Gateway) -> Session {
+        Session::create(&gateway.config).unwrap()
+    }
+
+    pub fn tool_use(index: usize, id: &str, input: &str) -> Vec<(&'static str, Value)> {
+        vec![
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":index,"content_block":{
+                    "type":"tool_use","id":id,"name":"shell","input":{}}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":index,"delta":{
+                    "type":"input_json_delta","partial_json":input}}),
+            ),
+            (
+                "content_block_stop",
+                json!({"type":"content_block_stop","index":index}),
+            ),
+        ]
+    }
+
+    pub fn anthropic_message(blocks: Vec<(&'static str, Value)>, stop: &str) -> String {
+        let mut events = vec![(
+            "message_start",
+            json!({"type":"message_start","message":{
+                "id":"m","type":"message","role":"assistant",
+                "usage":{"input_tokens":10,"output_tokens":0}}}),
+        )];
+        events.extend(blocks);
+        events.push((
+            "message_delta",
+            json!({"type":"message_delta","delta":{"stop_reason":stop},"usage":{"output_tokens":5}}),
+        ));
+        events.push(("message_stop", json!({"type":"message_stop"})));
+        anthropic(&events)
+    }
+
+    pub fn completions_calls(calls: &[(&str, &str)], finish: &str) -> String {
+        let mut chunks: Vec<Value> = calls
+            .iter()
+            .enumerate()
+            .map(|(index, (id, arguments))| {
+                json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+                    "index":index,"id":id,"type":"function",
+                    "function":{"name":"shell","arguments":arguments}}]}}]})
+            })
+            .collect();
+        chunks.push(json!({"choices":[{"index":0,"delta":{},"finish_reason":finish}]}));
+        openai(&chunks)
+    }
+
+    pub fn completions_text(text: &str) -> String {
+        openai(&[json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":"stop"}]})])
+    }
+
+    pub fn anthropic_text(text: &str) -> String {
+        anthropic_message(
+            vec![
+                (
+                    "content_block_start",
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                ),
+                (
+                    "content_block_delta",
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+                ),
+                (
+                    "content_block_stop",
+                    json!({"type":"content_block_stop","index":0}),
+                ),
+            ],
+            "end_turn",
+        )
+    }
+}
+
+fn calls_of(api: &str, commands: &[(&str, &str)]) -> String {
+    use scripted::*;
+    if api == "anthropic-messages" {
+        let blocks = commands
+            .iter()
+            .enumerate()
+            .flat_map(|(index, (id, command))| {
+                tool_use(index, id, &json!({"command": command}).to_string())
+            })
+            .collect();
+        anthropic_message(blocks, "tool_use")
+    } else {
+        let arguments: Vec<String> = commands
+            .iter()
+            .map(|(_, command)| json!({"command": command}).to_string())
+            .collect();
+        let calls: Vec<(&str, &str)> = commands
+            .iter()
+            .zip(&arguments)
+            .map(|((id, _), arguments)| (*id, arguments.as_str()))
+            .collect();
+        completions_calls(&calls, "tool_calls")
+    }
+}
+
+fn text_of(api: &str, text: &str) -> String {
+    if api == "anthropic-messages" {
+        scripted::anthropic_text(text)
+    } else {
+        scripted::completions_text(text)
+    }
+}
+
+const APIS: [&str; 2] = ["anthropic-messages", "openai-completions"];
+
+#[test]
+fn parallel_calls_run_in_order_and_return_together() {
+    for api in APIS {
+        let g = scripted::gateway(
+            api,
+            vec![
+                calls_of(
+                    api,
+                    &[
+                        ("call_a", "echo one >> order.txt"),
+                        ("call_b", "echo two >> order.txt"),
+                    ],
+                ),
+                text_of(api, "done"),
+            ],
+        );
+        let mut session = scripted::session(&g);
+        let mut model = session.model().unwrap();
+        session.turn(&mut model, "go").unwrap();
+        assert_eq!(
+            fs::read_to_string(g.root.join("order.txt")).unwrap(),
+            "one\ntwo\n"
+        );
+        let messages = g.bodies.lock().unwrap()[1]["messages"].clone();
+        let messages = messages.as_array().unwrap();
+        if api == "anthropic-messages" {
+            // Every tool_result of one response goes into the single user message after it.
+            let ids = |message: &Value, key: &str| -> Vec<String> {
+                message["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|part| part[key].as_str().unwrap().to_owned())
+                    .collect()
+            };
+            assert_eq!(messages.len(), 3, "{messages:?}");
+            assert_eq!(ids(&messages[1], "id"), ["call_a", "call_b"]);
+            assert_eq!(ids(&messages[2], "tool_use_id"), ["call_a", "call_b"]);
+        } else {
+            let called: Vec<&str> = messages[2]["tool_calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|call| call["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(called, ["call_a", "call_b"]);
+            assert_eq!(messages[3]["role"], "tool");
+            assert_eq!(messages[3]["tool_call_id"], "call_a");
+            assert_eq!(messages[4]["role"], "tool");
+            assert_eq!(messages[4]["tool_call_id"], "call_b");
+        }
+    }
+}
+
+#[test]
+fn a_response_with_cut_off_call_arguments_runs_nothing() {
+    for api in APIS {
+        let cut = json!({"command": "echo run > marker.txt"}).to_string();
+        let cut = &cut[..cut.len() - 3];
+        let body = if api == "anthropic-messages" {
+            let mut blocks = scripted::tool_use(
+                0,
+                "call_ok",
+                &json!({"command": "echo run > marker.txt"}).to_string(),
+            );
+            blocks.extend(scripted::tool_use(1, "call_cut", cut));
+            scripted::anthropic_message(blocks, "max_tokens")
+        } else {
+            scripted::completions_calls(
+                &[
+                    (
+                        "call_ok",
+                        &json!({"command": "echo run > marker.txt"}).to_string(),
+                    ),
+                    ("call_cut", cut),
+                ],
+                "length",
+            )
+        };
+        let g = scripted::gateway(api, vec![body]);
+        let mut session = scripted::session(&g);
+        let mut model = session.model().unwrap();
+        assert!(session.turn(&mut model, "go").is_err());
+        assert!(
+            !g.root.join("marker.txt").exists(),
+            "{api} ran a call of a cut-off response"
+        );
+        let db = rusqlite::Connection::open(g.root.join("history.db")).unwrap();
+        let count = |kind: &str| -> i64 {
+            db.query_row("SELECT COUNT(*) FROM events WHERE kind=?1", [kind], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        assert_eq!((count("execution_started"), count("turn_failed")), (0, 1));
+    }
+}
+
+#[test]
+fn compaction_declares_tools_but_forbids_calling_them() {
+    for api in APIS {
+        let g = scripted::gateway(
+            api,
+            vec![
+                text_of(api, "one"),
+                text_of(api, "two"),
+                text_of(api, "summary"),
+            ],
+        );
+        let mut session = scripted::session(&g);
+        let mut model = session.model().unwrap();
+        session.turn(&mut model, "a").unwrap();
+        session.turn(&mut model, "b").unwrap();
+        session.compact(&mut model).unwrap();
+        let bodies = g.bodies.lock().unwrap();
+        let (turn, compact) = (&bodies[1], &bodies[2]);
+        let system = |body: &Value| body["system"].clone();
+        if api == "anthropic-messages" {
+            assert_eq!(system(compact), system(turn));
+        } else {
+            assert_eq!(compact["messages"][0], turn["messages"][0]);
+        }
+        assert_eq!(compact["tools"], turn["tools"], "{api}");
+        let forbidden = &compact["tool_choice"];
+        assert!(
+            forbidden == "none" || forbidden["type"] == "none",
+            "{api}: {forbidden}"
+        );
+        assert!(
+            turn["tool_choice"].is_null()
+                || turn["tool_choice"] == "auto"
+                || turn["tool_choice"]["type"] == "auto",
+            "{api}"
+        );
+    }
+}
+
+#[test]
+fn total_input_includes_cache_reads_and_missing_statistics_stay_unknown() {
+    use scripted::*;
+    let reply = |usage: Option<Value>| {
+        let mut chunks =
+            vec![json!({"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]})];
+        if let Some(usage) = usage {
+            chunks.push(json!({"choices":[],"usage":usage}));
+        }
+        openai(&chunks)
+    };
+    let g = gateway(
+        "openai-completions",
+        vec![
+            reply(Some(json!({"prompt_tokens":1000,"completion_tokens":10,
+                "prompt_tokens_details":{"cached_tokens":800}}))),
+            reply(None),
+        ],
+    );
+    let mut session = session(&g);
+    let mut model = session.model().unwrap();
+    session.turn(&mut model, "a").unwrap();
+    let report = session.usage_report().unwrap();
+    assert!(
+        report.contains("input 1000 · cached 800 (80%) · uncached 200"),
+        "{report}"
+    );
+    session.turn(&mut model, "b").unwrap();
+    let report = session.usage_report().unwrap();
+    assert!(report.contains("2 requests"), "{report}");
+    // One request without statistics makes the totals unknown instead of a partial sum.
+    assert!(
+        report.contains("input unknown · cached unknown · uncached unknown"),
+        "{report}"
+    );
+    assert!(report.contains("output unknown"), "{report}");
+    let last = report.lines().last().unwrap();
+    assert!(
+        last.contains("input unknown") && last.contains("cost unknown"),
+        "{last}"
+    );
+}
+
+#[test]
+fn incomplete_or_failed_responses_run_nothing() {
+    let call = json!({"type":"function_call","name":"shell","call_id":"c",
+        "arguments":json!({"command":"echo run > marker.txt"}).to_string()});
+    let item_done =
+        common::event(json!({"type":"response.output_item.done","output_index":0,"item":call}));
+    for (kind, status) in [
+        ("response.incomplete", "incomplete"),
+        ("response.failed", "failed"),
+    ] {
+        let end = common::event(json!({"type":kind,"response":{
+            "id":"resp-test","model":"local-chat",
+            "status":status,"output":[call],
+            "incomplete_details":{"reason":"max_output_tokens"}}}));
+        let g = scripted::gateway("openai-responses", vec![format!("{item_done}{end}")]);
+        let mut session = scripted::session(&g);
+        let mut model = session.model().unwrap();
+        assert!(session.turn(&mut model, "go").is_err(), "{kind}");
+        assert!(!g.root.join("marker.txt").exists(), "{kind} ran its call");
+    }
+}
+
+fn events_of(root: &std::path::Path, kind: &str) -> Vec<Value> {
+    let db = rusqlite::Connection::open(root.join("history.db")).unwrap();
+    let mut statement = db
+        .prepare("SELECT payload FROM events WHERE kind=?1 ORDER BY seq")
+        .unwrap();
+    statement
+        .query_map([kind], |row| row.get::<_, String>(0))
+        .unwrap()
+        .map(|payload| serde_json::from_str(&payload.unwrap()).unwrap())
+        .collect()
+}
+
+/// A response cut off by the output limit in each protocol: scripted text,
+/// optionally followed by one complete call.
+fn limited_body(api: &str, with_call: bool) -> String {
+    let call = json!({"command": "echo run > marker.txt"}).to_string();
+    match api {
+        "anthropic-messages" => {
+            let mut blocks = vec![
+                (
+                    "content_block_start",
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                ),
+                (
+                    "content_block_delta",
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}),
+                ),
+                (
+                    "content_block_stop",
+                    json!({"type":"content_block_stop","index":0}),
+                ),
+            ];
+            if with_call {
+                blocks.extend(scripted::tool_use(1, "call_ok", &call));
+            }
+            scripted::anthropic_message(blocks, "max_tokens")
+        }
+        "openai-completions" => {
+            let mut chunks = vec![json!({"choices":[{"index":0,"delta":{"content":"partial"}}]})];
+            if with_call {
+                chunks.push(json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+                    "index":0,"id":"call_ok","type":"function",
+                    "function":{"name":"shell","arguments":call}}]}}]}));
+            }
+            chunks.push(json!({"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}));
+            openai(&chunks)
+        }
+        _ => {
+            let message = json!({"type":"message","role":"assistant",
+                "content":[{"type":"output_text","text":"partial"}]});
+            let mut output = vec![message];
+            let mut body = common::text_delta("partial");
+            if with_call {
+                let call = json!({"type":"function_call","name":"shell","call_id":"call_ok",
+                    "arguments":call});
+                body.push_str(&common::event(
+                    json!({"type":"response.output_item.done","output_index":1,"item":call}),
+                ));
+                output.push(call);
+            }
+            body.push_str(&common::event(
+                json!({"type":"response.incomplete","response":{
+                "id":"resp-test","model":"local-chat",
+                "status":"incomplete","output":output,
+                "incomplete_details":{"reason":"max_output_tokens"}}}),
+            ));
+            body
+        }
+    }
+}
+
+#[test]
+fn an_output_limit_runs_no_call_keeps_the_text_and_fails_the_turn() {
+    for api in [
+        "anthropic-messages",
+        "openai-completions",
+        "openai-responses",
+    ] {
+        for with_call in [true, false] {
+            let g = scripted::gateway(api, vec![limited_body(api, with_call)]);
+            let mut session = scripted::session(&g);
+            let mut model = session.model().unwrap();
+            assert!(session.turn(&mut model, "go").is_err(), "{api}");
+            let case = format!("{api} with_call={with_call}");
+            assert!(!g.root.join("marker.txt").exists(), "{case} ran its call");
+            let failed = events_of(&g.root, "turn_failed");
+            assert_eq!(failed.len(), 1, "{case}");
+            assert_eq!(failed[0]["reason"], "output_limit", "{case}");
+            assert!(events_of(&g.root, "turn_finished").is_empty(), "{case}");
+            assert!(events_of(&g.root, "execution_started").is_empty(), "{case}");
+            let output = events_of(&g.root, "model_output");
+            assert_eq!(output.len(), 1, "{case}");
+            assert!(output[0].to_string().contains("partial"), "{case}");
+            assert!(!output[0].to_string().contains("function_call"), "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_reported_zero_is_zero_and_a_missing_statistic_is_unknown() {
+    use scripted::*;
+    let completions = |details: Option<Value>| {
+        let mut usage = json!({"prompt_tokens":100,"completion_tokens":5});
+        if let Some(details) = details {
+            usage["prompt_tokens_details"] = details;
+        }
+        openai(&[
+            json!({"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}),
+            json!({"choices":[],"usage":usage}),
+        ])
+    };
+    let messages = |cache: Option<(u64, u64)>| {
+        let mut usage = json!({"input_tokens":100,"output_tokens":0});
+        if let Some((read, creation)) = cache {
+            usage["cache_read_input_tokens"] = json!(read);
+            usage["cache_creation_input_tokens"] = json!(creation);
+        }
+        anthropic(&[
+            (
+                "message_start",
+                json!({"type":"message_start","message":{
+                    "id":"m","type":"message","role":"assistant","usage":usage}}),
+            ),
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}),
+            ),
+            (
+                "content_block_stop",
+                json!({"type":"content_block_stop","index":0}),
+            ),
+            (
+                "message_delta",
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}),
+            ),
+            ("message_stop", json!({"type":"message_stop"})),
+        ])
+    };
+    let responses = |details: Option<Value>| {
+        let mut usage = json!({"input_tokens":100,"output_tokens":5});
+        if let Some(details) = details {
+            usage["input_tokens_details"] = details;
+        }
+        let output = json!([{"type":"message","role":"assistant",
+            "content":[{"type":"output_text","text":"hi"}]}]);
+        format!(
+            "{}{}",
+            common::text_delta("hi"),
+            common::completed("local-chat", &output, Some(usage))
+        )
+    };
+    // (api, body, cached read, cache write) as the provider reported them.
+    let cases = [
+        (
+            "openai-completions",
+            completions(Some(json!({"cached_tokens":0}))),
+            json!(0),
+            Value::Null,
+        ),
+        (
+            "openai-completions",
+            completions(None),
+            Value::Null,
+            Value::Null,
+        ),
+        (
+            "anthropic-messages",
+            messages(Some((0, 0))),
+            json!(0),
+            json!(0),
+        ),
+        (
+            "anthropic-messages",
+            messages(None),
+            Value::Null,
+            Value::Null,
+        ),
+        (
+            "openai-responses",
+            responses(Some(json!({"cached_tokens":0}))),
+            json!(0),
+            Value::Null,
+        ),
+        (
+            "openai-responses",
+            responses(None),
+            Value::Null,
+            Value::Null,
+        ),
+    ];
+    for (api, body, cached, creation) in cases {
+        let g = gateway(api, vec![body]);
+        let mut session = session(&g);
+        let mut model = session.model().unwrap();
+        session.turn(&mut model, "go").unwrap();
+        let usage = &events_of(&g.root, "model_usage")[0];
+        assert_eq!(usage["input_tokens"], 100, "{api}");
+        assert_eq!(usage["cached_input_tokens"], cached, "{api} {usage}");
+        assert_eq!(usage["cache_creation_tokens"], creation, "{api} {usage}");
+    }
 }
