@@ -526,9 +526,7 @@ fn cli_undo(workspace: &Path, config: &Path, state: &Path, session: &str) -> Res
         .arg(config)
         .arg("--state-dir")
         .arg(state)
-        .arg("--session")
-        .arg(session)
-        .arg("undo")
+        .args(["session", "revert", session])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -579,11 +577,11 @@ fn daemon_undo_keeps_the_session_usable() -> Result<()> {
         .arg(&config_path)
         .arg("--state-dir")
         .arg(&state)
-        .args(["daemon", "start"])
+        .args(["daemon", "run"])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()?;
-    let socket = state.join("daemon.sock");
+    let socket = praxis::daemon::socket_path(&state);
     let deadline = Instant::now() + Duration::from_secs(5);
     while !socket.exists() {
         if let Some(status) = child.try_wait()? {

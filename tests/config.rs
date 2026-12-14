@@ -24,12 +24,12 @@ impl Daemon {
             .arg(config)
             .arg("--state-dir")
             .arg(state)
-            .args(["daemon", "start"])
+            .args(["daemon", "run"])
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()
             .unwrap();
-        let socket = state.join("daemon.sock");
+        let socket = praxis::daemon::socket_path(state);
         let deadline = Instant::now() + Duration::from_secs(10);
         while UnixStream::connect(&socket).is_err() {
             assert!(
@@ -250,7 +250,7 @@ fn model_catalog_switch_and_effort_persist() {
         String::from_utf8(output.stdout).unwrap()
     };
     let _daemon = Daemon::start(&root, &config_path, &state);
-    let empty_usage = cli(&["--session", &id, "usage"]);
+    let empty_usage = cli(&["session", "usage", &id]);
     assert!(empty_usage.contains("first token unknown"), "{empty_usage}");
     let shown = cli(&["config", "show", "--sources"]);
     for key in [
@@ -268,7 +268,7 @@ fn model_catalog_switch_and_effort_persist() {
             "{line}"
         );
     }
-    let listed = cli(&["/models"]);
+    let listed = cli(&["models"]);
     assert!(
         listed.contains("* primary/real-alpha (Alpha)")
             && listed.contains("cached 0.15 /M")
@@ -276,19 +276,19 @@ fn model_catalog_switch_and_effort_persist() {
         "{listed}"
     );
     assert_eq!(
-        cli(&["--session", &id, "/model", "primary/real-beta"]).trim(),
+        cli(&["--session", &id, "model", "primary/real-beta"]).trim(),
         "model primary/real-beta"
     );
     assert_eq!(
-        cli(&["--session", &id, "/effort", "high"]).trim(),
+        cli(&["--session", &id, "effort", "high"]).trim(),
         "effort high"
     );
     assert_eq!(
-        cli(&["--session", &id, "/model", "real-alpha"]).trim(),
+        cli(&["--session", &id, "model", "real-alpha"]).trim(),
         "model real-alpha"
     );
     assert_eq!(
-        cli(&["--session", &id, "/model", "primary/real-beta"]).trim(),
+        cli(&["--session", &id, "model", "primary/real-beta"]).trim(),
         "model primary/real-beta"
     );
     let resumed = Session::resume(&Config::load(options()).unwrap(), &id).unwrap();

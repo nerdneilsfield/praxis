@@ -323,7 +323,7 @@ fn tool_continuation_and_interrupted_stream() {
         .arg(&config)
         .arg("--state-dir")
         .arg(&root)
-        .args(["--session", &session, "usage"])
+        .args(["session", "usage", &session])
         .output()
         .unwrap();
     assert!(

@@ -1,4 +1,4 @@
-//! The client side of daemon.sock: one line of JSON per message.
+//! The local daemon client: one line of JSON per message.
 
 use crate::{Result, config::Config, daemon::socket_path, history::Event, refine::accept_answer};
 use serde_json::{Value, json};
@@ -12,6 +12,14 @@ use std::{
 pub struct Connection {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct DaemonStatus {
+    pub pid: u32,
+    pub version: String,
+    pub version_match: bool,
+    pub sessions: Vec<String>,
 }
 
 /// Connect to the daemon of this state directory. `Ok(None)` means there is
@@ -39,6 +47,24 @@ pub fn connect(state: &Path) -> Result<Option<Connection>> {
     }
 }
 
+pub(crate) fn status(state: &Path) -> Result<Option<DaemonStatus>> {
+    let Some(mut conn) = connect(state)? else {
+        return Ok(None);
+    };
+    conn.send(&json!({"op": "status", "build":crate::daemon::build_id()?}))?;
+    let frame = conn.expect("status")?;
+    Ok(Some(serde_json::from_value(frame)?))
+}
+
+pub(crate) fn stop(state: &Path) -> Result<bool> {
+    let Some(mut conn) = connect(state)? else {
+        return Ok(false);
+    };
+    conn.send(&json!({"op": "stop"}))?;
+    conn.expect("stopped")?;
+    Ok(true)
+}
+
 impl Connection {
     pub fn send(&mut self, value: &Value) -> Result<()> {
         serde_json::to_writer(&mut self.writer, value)?;
@@ -50,8 +76,18 @@ impl Connection {
     /// Read the next frame of a streaming request.
     pub fn next_frame(&mut self) -> Result<Option<Value>> {
         let mut line = String::new();
-        if self.reader.read_line(&mut line)? == 0 {
-            return Ok(None);
+        match self.reader.read_line(&mut line) {
+            Ok(0) => return Ok(None),
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
         }
         Ok(Some(serde_json::from_str(&line)?))
     }
@@ -81,59 +117,13 @@ pub(crate) fn event(frame: &Value) -> Option<Event> {
     serde::Deserialize::deserialize(frame).ok()
 }
 
-/// Submit one command to the daemon and follow it until its turn ends. Only
-/// the startup options, the message and the workspace go over the socket: the
-/// daemon reads the credential from its own environment.
-pub fn run(
-    conn: &mut Connection,
-    config: &Config,
-    session: Option<&str>,
-    prompt: &str,
-) -> Result<()> {
-    let mut request = json!({
-        "op": "run",
-        "workspace": config.workspace.display().to_string(),
-        "model": config.model,
-        "base_url": config.base_url_override,
-        "session": session,
-        "prompt": prompt,
-    });
-    // A default path that does not exist is not a configuration file. The
-    // daemon resolves its own default, and passing the path on would make it
-    // an explicit file that must exist.
-    if config.config_explicit {
-        request["config"] = json!(config.config_path.display().to_string());
-    }
-    conn.send(&request)?;
-    let accepted = conn.expect("accepted")?;
-    let id = accepted["session_id"].as_str().unwrap_or_default();
-    if !id.is_empty() {
-        eprintln!("session {id}");
-    }
-    if let Some(turn) = accepted["turn_id"].as_str() {
-        eprintln!("turn {turn}");
-    }
-    if let Some(stats) = accepted["stats"].as_str().filter(|stats| !stats.is_empty()) {
-        eprintln!("{stats}");
-    }
-    let mut text = None;
-    let mut failure = None;
-    while let Some(frame) = conn.next_frame()? {
-        match frame["type"].as_str() {
-            Some("confirm") => {
-                let accepted = ask(
-                    frame["path"].as_str().unwrap_or_default(),
-                    frame["diff"].as_str().unwrap_or_default(),
-                )?;
-                conn.send(&json!({"type": "answer", "accepted": accepted}))?;
-            }
-            Some("result") => text = frame["text"].as_str().map(str::to_owned),
-            Some("failed") => failure = Some(refusal(&frame)),
-            Some("response.output_text.delta") => eprintln!("{frame}"),
-            Some("idle") => break,
-            _ => {}
-        }
-    }
+fn attach_connection(state: &Path, id: &str, after: i64) -> Result<Connection> {
+    let mut conn = connect(state)?.ok_or("no daemon is listening on this state directory")?;
+    conn.send(&json!({"op": "attach", "session_id": id, "after": after}))?;
+    Ok(conn)
+}
+
+fn finish_run(text: Option<String>, failure: Option<Box<dyn std::error::Error>>) -> Result<()> {
     match (failure, text) {
         (Some(failure), _) => Err(failure),
         (None, Some(text)) => {
@@ -144,33 +134,126 @@ pub fn run(
     }
 }
 
+/// Submit one command to the daemon and follow it until its turn ends. Only
+/// the startup options, the message and the workspace go over the socket: the
+/// daemon reads the credential from its own environment.
+pub fn run(
+    conn: &mut Connection,
+    config: &Config,
+    session: Option<&str>,
+    command: &crate::Command,
+) -> Result<()> {
+    let mut request = json!({
+        "op": "run",
+        "workspace": config.workspace.display().to_string(),
+        "model": config.model,
+        "base_url": config.base_url_override,
+        "session": session,
+        "command": command,
+    });
+    // A default path that does not exist is not a configuration file. The
+    // daemon resolves its own default, and passing the path on would make it
+    // an explicit file that must exist.
+    if config.config_explicit {
+        request["config"] = json!(config.config_path.display().to_string());
+    }
+    conn.send(&request)?;
+    let accepted = conn.expect("accepted")?;
+    let session_id = accepted["session_id"].as_str().unwrap_or_default();
+    if !session_id.is_empty() {
+        eprintln!("session {session_id}");
+    }
+    if let Some(turn) = accepted["turn_id"].as_str() {
+        eprintln!("turn {turn}");
+    }
+    if let Some(stats) = accepted["stats"].as_str().filter(|stats| !stats.is_empty()) {
+        eprintln!("{stats}");
+    }
+    let turn = accepted["turn_id"].as_str().map(str::to_owned);
+    let mut busy = turn.is_some();
+    let mut cursor = 0;
+    let mut text = None;
+    let mut failure = None;
+    let mut resumed;
+    let mut connection = conn;
+    loop {
+        while let Some(frame) = connection.next_frame()? {
+            if let Some(seq) = frame["seq"].as_i64() {
+                cursor = cursor.max(seq);
+            }
+            match frame["type"].as_str() {
+                Some("error") => failure = Some(refusal(&frame)),
+                Some("confirm") => {
+                    let accepted = ask(
+                        frame["path"].as_str().unwrap_or_default(),
+                        frame["diff"].as_str().unwrap_or_default(),
+                    )?;
+                    connection.send(&json!({"type": "answer", "accepted": accepted}))?;
+                }
+                Some("result") => text = frame["text"].as_str().map(str::to_owned),
+                Some("failed") => failure = Some(refusal(&frame)),
+                Some("response.output_text.delta") => eprintln!("{frame}"),
+                Some("subscribed") => busy = frame["busy"] == true,
+                Some("caught_up") if !busy => return finish_run(text, failure),
+                Some("event") if frame["turn_id"].as_str() == turn.as_deref() => {
+                    match frame["kind"].as_str() {
+                        Some("turn_finished") => {
+                            text = frame["payload"]["text"].as_str().map(str::to_owned);
+                        }
+                        Some("turn_cancelled") => failure = Some("turn cancelled".into()),
+                        _ => {}
+                    }
+                }
+                Some("idle") => return finish_run(text, failure),
+                _ => {}
+            }
+        }
+        if !busy {
+            return finish_run(text, failure);
+        }
+        if session_id.is_empty() {
+            return Err("the daemon closed before identifying the session".into());
+        }
+        resumed = attach_connection(config.state_dir.as_path(), session_id, cursor)?;
+        connection = &mut resumed;
+        busy = true;
+    }
+}
+
 /// Print the events of a session above `after`, one JSON object per line,
 /// until the turn that is running now ends. Events that arrive both from the
 /// subscription and from the database are printed once.
 pub fn attach(state: &Path, id: &str, after: i64) -> Result<()> {
-    let mut conn = connect(state)?.ok_or("no daemon is listening on this state directory")?;
-    conn.send(&json!({"op": "attach", "session_id": id, "after": after}))?;
+    let mut conn = attach_connection(state, id, after)?;
     let mut seen = HashSet::new();
     let mut busy = false;
-    while let Some(frame) = conn.next_frame()? {
-        match frame["type"].as_str() {
-            Some("error") => return Err(refusal(&frame)),
-            Some("subscribed") => busy = frame["busy"] == true,
-            Some("event") => {
-                let Some(event) = event(&frame) else {
-                    continue;
-                };
-                if event.seq > after && seen.insert(event.seq) {
-                    println!("{frame}");
+    let mut cursor = after;
+    loop {
+        while let Some(frame) = conn.next_frame()? {
+            match frame["type"].as_str() {
+                Some("error") => return Err(refusal(&frame)),
+                Some("subscribed") => {
+                    busy = frame["busy"] == true;
                 }
+                Some("event") => {
+                    let Some(event) = event(&frame) else {
+                        continue;
+                    };
+                    cursor = cursor.max(event.seq);
+                    if event.seq > after && seen.insert(event.seq) {
+                        println!("{frame}");
+                    }
+                }
+                Some("response.output_text.delta") => println!("{frame}"),
+                Some("caught_up") if !busy => return Ok(()),
+                Some("idle") => return Ok(()),
+                _ => {}
             }
-            Some("response.output_text.delta") => println!("{frame}"),
-            Some("caught_up") if !busy => break,
-            Some("idle") => break,
-            _ => {}
         }
+
+        conn = attach_connection(state, id, cursor)?;
+        busy = true;
     }
-    Ok(())
 }
 
 /// Cancel the named turn if it is still the active turn of that session.

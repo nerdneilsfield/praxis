@@ -437,7 +437,7 @@ impl Daemon {
             .arg("--state-dir")
             .arg(state)
             .arg("daemon")
-            .arg("start")
+            .arg("run")
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .spawn()?;
@@ -461,7 +461,7 @@ impl Drop for Daemon {
 }
 
 fn wait_for_socket(state: &Path, timeout: Duration) -> Result<()> {
-    let path = state.join("daemon.sock");
+    let path = praxis::daemon::socket_path(state);
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if UnixStream::connect(&path).is_ok() {
@@ -515,13 +515,13 @@ fn run_client_prompt_session(
         .spawn()?)
 }
 
-fn run_client_alias(
+fn session_command(
     home: &Path,
     workspace: &Path,
     state: &Path,
     base_url: &str,
-    session: Option<&str>,
-    alias: &str,
+    session: &str,
+    action: &str,
 ) -> Result<Child> {
     let mut child = command(home);
     child
@@ -533,11 +533,8 @@ fn run_client_alias(
         .arg("reconnect-test")
         .arg("--base-url")
         .arg(base_url);
-    if let Some(session) = session {
-        child.arg("--session").arg(session);
-    }
     Ok(child
-        .arg(alias)
+        .args(["session", action, session])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?)
@@ -600,7 +597,7 @@ fn attach(home: &Path, workspace: &Path, state: &Path, session: &str, after: i64
         .arg(workspace)
         .arg("--state-dir")
         .arg(state)
-        .arg("attach")
+        .args(["session", "attach"])
         .arg(session)
         .arg("--after")
         .arg(after.to_string())
@@ -762,7 +759,7 @@ fn cancel_turn(
         .arg(workspace)
         .arg("--state-dir")
         .arg(state)
-        .arg("cancel")
+        .args(["session", "cancel"])
         .arg(session)
         .arg(turn)
         .output()?)
@@ -912,13 +909,14 @@ fn run_without_daemon_stays_in_process() -> Result<()> {
         .arg("--base-url")
         .arg(gateway.base_url())
         .arg("run")
-        .arg("say done")
+        .arg("/models")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
 
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["model"], "reconnect-test");
+    assert_eq!(request["input"][0]["content"], "/models");
     gateway.respond(function_call("await praxis.shell('echo run >> marker')"))?;
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["input"].as_array().map(Vec::len), Some(3));
@@ -969,10 +967,23 @@ fn reconnect_attach_twice_runs_once() -> Result<()> {
         String::from_utf8_lossy(&missing.stderr)
     );
 
-    let run = run_client(&home, &workspace, &state, &gateway.base_url())?;
+    let run = run_client_prompt(&home, &workspace, &state, &gateway.base_url(), "/models")?;
     let (session, _) = session_and_turn(run)?;
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["model"], "reconnect-test");
+    assert_eq!(request["input"][0]["content"], "/models");
+    let control = |action: &str| {
+        command(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .args(["daemon", action])
+            .output()
+    };
+    let active = control("sessions")?;
+    assert!(String::from_utf8_lossy(&active.stdout).contains(&session));
+    let refused = control("restart")?;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains(&session));
     gateway.respond(function_call("await praxis.shell('echo run >> marker')"))?;
 
     let request = gateway.request(Duration::from_secs(10))?;
@@ -1062,12 +1073,12 @@ fn context_is_local_and_compact_uses_a_model_handoff() -> Result<()> {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let context = run_client_alias(
+    let context = session_command(
         &home,
         &workspace,
         &state,
         &gateway.base_url(),
-        Some(&session),
+        &session,
         "context",
     )?;
     let output = run_with_timeout(context, Duration::from_secs(10))?;
@@ -1087,12 +1098,12 @@ fn context_is_local_and_compact_uses_a_model_handoff() -> Result<()> {
         Err(TryRecvError::Empty)
     ));
 
-    let compact = run_client_alias(
+    let compact = session_command(
         &home,
         &workspace,
         &state,
         &gateway.base_url(),
-        Some(&session),
+        &session,
         "compact",
     )?;
     let request = gateway.request(Duration::from_secs(10))?;
@@ -1124,14 +1135,14 @@ fn context_is_local_and_compact_uses_a_model_handoff() -> Result<()> {
         Err(TryRecvError::Empty)
     ));
 
-    let mut raw = TestConnection::connect(&state.join("daemon.sock"))?;
+    let mut raw = TestConnection::connect(&praxis::daemon::socket_path(&state))?;
     raw.send(json!({
         "op": "run",
         "workspace": workspace.display().to_string(),
         "model": "reconnect-test",
         "base_url": gateway.base_url(),
         "session": session,
-        "prompt": "/context",
+        "command": "context",
     }))?;
     let accepted = raw.read()?;
     assert_eq!(accepted["type"], "accepted");
@@ -1466,7 +1477,7 @@ fn agent_delegate_inherits_the_execute_deadline_without_listing_the_child() -> R
         .arg(&workspace)
         .arg("--state-dir")
         .arg(&state)
-        .arg("sessions")
+        .args(["session", "list"])
         .output()?;
     assert!(
         listed.status.success(),
@@ -1643,14 +1654,14 @@ fn a2_cancel_matching_turn_stops_process_groups_and_allows_resume() -> Result<()
     let stale = cancel_turn(&home, &workspace, &state, &session, &second_turn)?;
     assert!(!stale.status.success());
 
-    let mut refine = TestConnection::connect(&state.join("daemon.sock"))?;
+    let mut refine = TestConnection::connect(&praxis::daemon::socket_path(&state))?;
     refine.send(json!({
         "op": "run",
         "workspace": workspace.display().to_string(),
         "model": "reconnect-test",
         "base_url": gateway.base_url(),
         "session": session,
-        "prompt": "/refine",
+        "command": {"refine":{"global":false}},
     }))?;
     let accepted = refine.read()?;
     assert_eq!(accepted["type"], "accepted");
@@ -1755,7 +1766,7 @@ fn a2_http_cancel_and_online_delta_allow_the_session_to_continue() -> Result<()>
     ));
 
     let after = last_seq(&state, &session)?;
-    let mut attached = TestConnection::connect(&state.join("daemon.sock"))?;
+    let mut attached = TestConnection::connect(&praxis::daemon::socket_path(&state))?;
     attached.send(json!({"op": "attach", "session_id": session, "after": after}))?;
     let subscribed = attached.read()?;
     assert_eq!(subscribed["type"], "subscribed");
@@ -1797,14 +1808,14 @@ fn a2_http_cancel_and_online_delta_allow_the_session_to_continue() -> Result<()>
     }
     assert!(saw_cancelled);
 
-    let mut refine = TestConnection::connect(&state.join("daemon.sock"))?;
+    let mut refine = TestConnection::connect(&praxis::daemon::socket_path(&state))?;
     refine.send(json!({
         "op": "run",
         "workspace": workspace.display().to_string(),
         "model": "reconnect-test",
         "base_url": gateway.base_url(),
         "session": session,
-        "prompt": "/refine",
+        "command": {"refine":{"global":false}},
     }))?;
     let accepted = refine.read()?;
     assert_eq!(accepted["type"], "accepted");

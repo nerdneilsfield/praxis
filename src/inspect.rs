@@ -1,0 +1,78 @@
+use crate::{
+    Result,
+    config::{Config, ProjectTrust},
+};
+use std::process::{Command, Output};
+
+pub fn report(config: &Config, command: &str) -> Result<String> {
+    match command {
+        "mcp" => Ok(crate::mcp::report(&config.mcp)),
+        "skills" => Ok(crate::skills::Skills::from_config(config).report()),
+        "diff" => diff(config),
+        "trust" => Ok(
+            ProjectTrust::resolve(config.workspace.clone(), config.state_dir.clone())?
+                .status
+                .as_str()
+                .into(),
+        ),
+        "config" => Ok(config_report(config)),
+        _ => Err(format!("unknown command {command:?}").into()),
+    }
+}
+
+fn config_report(config: &Config) -> String {
+    let model = [
+        config.model.as_deref(),
+        Some(config.model_key.as_str()),
+        Some(config.model_id.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|value| !value.is_empty())
+    .unwrap_or("not configured");
+    format!(
+        "workspace {}\nmodel {model}\nprovider {}\napi {}\neffort {}\ncontext {} · reserve {}\ntrust {}",
+        config.workspace.display(),
+        config.model_provider.as_deref().unwrap_or("none"),
+        config.api.as_str(),
+        config.effort.as_deref().unwrap_or("default"),
+        config.context_window,
+        config.reserve_output_tokens,
+        config.project_trusted,
+    )
+}
+
+fn diff(config: &Config) -> Result<String> {
+    let output = git(config, &["diff", "HEAD"])?;
+    if output.status.success() {
+        let diff = String::from_utf8(output.stdout)?;
+        return Ok(if diff.trim().is_empty() {
+            "no changes".into()
+        } else {
+            diff
+        });
+    }
+
+    let head = git(config, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
+    let repository = git(config, &["rev-parse", "--is-inside-work-tree"])?;
+    if !head.status.success()
+        && repository.status.success()
+        && repository.stdout.trim_ascii() == b"true"
+    {
+        return Ok("empty repository".into());
+    }
+    Err(format!(
+        "git diff HEAD failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    )
+    .into())
+}
+
+fn git(config: &Config, args: &[&str]) -> Result<Output> {
+    Ok(Command::new("git")
+        .arg("--no-optional-locks")
+        .args(args)
+        .current_dir(&config.workspace)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()?)
+}

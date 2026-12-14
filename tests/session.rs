@@ -355,7 +355,7 @@ fn a1_restore_reload_history_scope_and_no_replay() -> Result<()> {
             .args(args)
             .output()?)
     };
-    let listed = cli(&workspace, &["sessions"])?;
+    let listed = cli(&workspace, &["session", "list"])?;
     assert!(
         listed.status.success(),
         "{}",
@@ -366,16 +366,16 @@ fn a1_restore_reload_history_scope_and_no_replay() -> Result<()> {
         assert!(listed.contains(known), "{listed}");
     }
     assert!(!listed.contains(&other_id), "{listed}");
-    let elsewhere = cli(&other, &["sessions"])?;
+    let elsewhere = cli(&other, &["session", "list"])?;
     let elsewhere = String::from_utf8(elsewhere.stdout)?;
     assert!(
         elsewhere.contains(&other_id) && !elsewhere.contains(&id),
         "{elsewhere}"
     );
-    let refused = cli(&other, &["--session", &id, "run", "/reload"])?;
+    let refused = cli(&other, &["session", "reload", &id])?;
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("workspace"));
-    let reloaded = cli(&workspace, &["--session", &id, "run", "/reload"])?;
+    let reloaded = cli(&workspace, &["session", "reload", &id])?;
     assert!(
         reloaded.status.success(),
         "{}",

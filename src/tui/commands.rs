@@ -10,6 +10,9 @@ use super::theme;
 
 const COMMANDS: &[(&str, &str)] = &[
     ("/help", "show commands"),
+    ("/status", "show session and daemon"),
+    ("/doctor", "diagnose local setup"),
+    ("/version", "show Praxis version"),
     ("/quit", "exit Praxis"),
     ("/exit", "exit Praxis"),
     ("/copy", "copy latest reply"),
@@ -17,6 +20,13 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/fork", "fork this session"),
     ("/new", "start new session"),
     ("/sessions", "browse sessions"),
+    ("/resume", "resume a session"),
+    ("/cancel", "cancel the active turn"),
+    ("/diff", "show git changes"),
+    ("/mcp", "show MCP servers"),
+    ("/skills", "list skills"),
+    ("/config", "show configuration"),
+    ("/trust", "show workspace trust"),
     ("/login", "sign in"),
     ("/logout", "sign out · provider"),
     ("/auth status", "show auth status"),

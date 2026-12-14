@@ -85,6 +85,8 @@ pub enum Selection {
 }
 
 /// Input accepted by the run entry point.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Command {
     Message(String),
     Models,
@@ -282,6 +284,33 @@ impl Session {
         let mut references = self.fixed.model.env_references.clone();
         references.extend(self.fixed.mcp_env_references.iter().cloned());
         references
+    }
+
+    pub fn execute(
+        &mut self,
+        config: &Config,
+        command: Command,
+        selection: Option<Selection>,
+        approver: &mut impl Approver,
+        make_model: impl FnOnce(&Session) -> Result<Chat>,
+    ) -> Result<String> {
+        if let Some(selection) = selection {
+            return self.select(selection);
+        }
+        if let Some(report) = command_report(&command, config, Some(self)) {
+            return Ok(report);
+        }
+        match command {
+            Command::Usage => self.usage_report(),
+            Command::Reload => self.reload(config),
+            Command::Context => self.context_report(),
+            Command::Compact => self.compact_report(&mut make_model(self)?),
+            Command::Message(text) => self.turn(&mut make_model(self)?, &text),
+            Command::Refine { global } => {
+                self.refine(config, &mut make_model(self)?, global, approver)
+            }
+            Command::Models | Command::Model(_) | Command::Effort(_) => unreachable!(),
+        }
     }
 
     pub fn select(&mut self, selection: Selection) -> Result<String> {

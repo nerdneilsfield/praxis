@@ -1,4 +1,4 @@
-//! The service behind daemon.sock: one thread per connection, one writer
+//! The local daemon: one thread per connection, one writer
 //! thread per session, and a registry that keeps the subscribers and the
 //! control handle of every session.
 
@@ -6,6 +6,7 @@ use crate::{
     Result, UndoApprover,
     agent::{Command, Selection, Session, command_report},
     cancel::Cancellation,
+    client,
     config::{Config, Options},
     history::{self, Event},
     provider::chat::Chat,
@@ -17,17 +18,19 @@ use std::{
     fs,
     io::{self, BufRead, BufReader, Write},
     os::unix::{
-        fs::{FileTypeExt, PermissionsExt},
+        fs::{FileTypeExt, MetadataExt, PermissionsExt},
         net::{UnixListener, UnixStream},
+        process::CommandExt,
     },
     path::{Path, PathBuf},
+    process::{Command as ProcessCommand, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// What a connection is sent, in the order the session produced it.
@@ -56,6 +59,7 @@ pub(crate) struct Turn {
 struct Entry {
     subscribers: Vec<(u64, Sender<Frame>)>,
     active: Option<Arc<Turn>>,
+    working: bool,
     undoing: bool,
 }
 
@@ -93,13 +97,156 @@ impl Drop for Subscription {
 }
 
 pub fn socket_path(state: &Path) -> PathBuf {
-    state.join("daemon.sock")
+    state.join("rpc.sock")
+}
+
+// The package version stays unchanged across local builds. Capture the
+// executable identity before an upgrade can replace the file on disk.
+pub(crate) fn build_id() -> Result<u64> {
+    static ID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(id) = ID.get() {
+        return Ok(*id);
+    }
+    let id = std::env::current_exe()?.metadata()?.ino();
+    Ok(*ID.get_or_init(|| id))
+}
+
+/// Manage the daemon selected by this state directory and executable.
+pub fn manage(state: &Path, action: &str) -> Result<String> {
+    match action {
+        "start" => {
+            let (label, status) = ensure(state)?;
+            Ok(format_status(label, &status))
+        }
+        "stop" => {
+            if client::stop(state)? {
+                wait_until_stopped(state)?;
+                Ok("daemon stopped".into())
+            } else {
+                Ok("daemon is not running".into())
+            }
+        }
+        "restart" => {
+            if client::stop(state)? {
+                wait_until_stopped(state)?;
+            }
+            Ok(format_status("started", &start_fresh(state)?))
+        }
+        "sessions" => match client::status(state)? {
+            Some(status) if status.sessions.is_empty() => Ok("no active sessions".into()),
+            Some(status) => Ok(status.sessions.join("\n")),
+            None => Ok("daemon is not running".into()),
+        },
+        "status" => match client::status(state)? {
+            Some(status) => Ok(format_status("running", &status)),
+            None => Ok("daemon is not running".into()),
+        },
+        other => Err(format!("unknown daemon action {other:?}").into()),
+    }
+}
+
+/// Start a current daemon when needed. An idle daemon from another version is
+/// asked to stop first; active work is never interrupted.
+fn ensure(state: &Path) -> Result<(&'static str, client::DaemonStatus)> {
+    if let Some(status) = client::status(state)? {
+        if status.version_match {
+            return Ok(("running", status));
+        }
+        if client::stop(state)? {
+            wait_until_stopped(state)?;
+        }
+    }
+    Ok(("started", start_fresh(state)?))
+}
+
+pub fn for_work(state: &Path, auto_start: bool) -> Result<Option<client::Connection>> {
+    if !auto_start && !socket_path(state).exists() {
+        return Ok(None);
+    }
+    ensure(state)?;
+    Ok(Some(
+        client::connect(state)?.ok_or("daemon did not accept connections")?,
+    ))
+}
+
+fn format_status(prefix: &str, status: &client::DaemonStatus) -> String {
+    format!(
+        "{prefix} pid={} version={} build_match={} active={}",
+        status.pid,
+        status.version,
+        status.version_match,
+        status.sessions.len()
+    )
+}
+
+fn start_fresh(state: &Path) -> Result<client::DaemonStatus> {
+    fs::create_dir_all(state)?;
+    let stderr_path = state.join("daemon.stderr");
+    let stderr = fs::File::create(&stderr_path)?;
+    let mut command = ProcessCommand::new(std::env::current_exe()?);
+    command
+        .arg("--state-dir")
+        .arg(state)
+        .args(["daemon", "run"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr));
+    // The service must outlive the terminal that asked for it.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    let mut child = command.spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = client::status(state)? {
+            return if status.version_match {
+                Ok(status)
+            } else {
+                Err(format!(
+                    "daemon pid {} started with version {}",
+                    status.pid, status.version
+                )
+                .into())
+            };
+        }
+        if let Some(exit) = child.try_wait()? {
+            let log = fs::read_to_string(&stderr_path).unwrap_or_default();
+            let log = log.trim();
+            return Err(if log.is_empty() {
+                format!("daemon exited before accepting connections ({exit})").into()
+            } else {
+                format!("daemon exited before accepting connections ({exit}): {log}").into()
+            });
+        }
+        if Instant::now() >= deadline {
+            return Err("daemon did not accept connections".into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_until_stopped(state: &Path) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while socket_path(state).exists() {
+        if Instant::now() >= deadline {
+            return Err("daemon did not stop".into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
 }
 
 /// Listen on the socket of this state directory until the process ends.
 pub fn serve(state: &Path) -> Result<()> {
     fs::create_dir_all(state)?;
     let state = state.canonicalize()?;
+    build_id()?;
     let path = socket_path(&state);
     clear(&path)?;
     // Recovery runs before the socket exists, so a client that sees the
@@ -111,16 +258,25 @@ pub fn serve(state: &Path) -> Result<()> {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
     eprintln!("praxis: listening on {}", path.display());
     let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+    let lifecycle = Arc::new(Mutex::new(()));
+    let stopping = Arc::new(AtomicBool::new(false));
     for stream in listener.incoming() {
         let stream = stream?;
+        if stopping.load(Ordering::Acquire) {
+            break;
+        }
         let registry = Arc::clone(&registry);
+        let lifecycle = Arc::clone(&lifecycle);
+        let stopping = Arc::clone(&stopping);
         let state = state.clone();
         thread::spawn(move || {
-            if let Err(error) = handle(stream, registry, state) {
+            if let Err(error) = handle(stream, registry, lifecycle, state, stopping) {
                 eprintln!("praxis: {error}");
             }
         });
     }
+    let _ = fs::remove_file(path);
+    drop(listener);
     Ok(())
 }
 
@@ -146,30 +302,96 @@ fn clear(path: &Path) -> Result<()> {
     }
 }
 
-fn handle(stream: UnixStream, registry: Registry, state: PathBuf) -> Result<()> {
+fn handle(
+    stream: UnixStream,
+    registry: Registry,
+    lifecycle: Arc<Mutex<()>>,
+    state: PathBuf,
+    stopping: Arc<AtomicBool>,
+) -> Result<()> {
     let mut link = Link::new(stream)?;
     let Some(request) = link.next()? else {
         return Ok(());
     };
     match request["op"].as_str() {
-        Some("run") => run(link, request, registry, state),
+        Some("run") => run(link, request, registry, lifecycle, state, stopping),
         Some("attach") => attach(link, request, registry, state),
         Some("cancel") => cancel(link, request, registry),
-        Some("undo") => undo(link, request, registry, state),
+        Some("undo") => undo(link, request, registry, lifecycle, state, stopping),
+        Some("status") => status(link, request, registry),
+        Some("stop") => stop(link, registry, lifecycle, stopping, &state),
         other => link.error(&format!("unknown op {other:?}")),
     }
 }
 
+fn status(mut link: Link, request: Value, registry: Registry) -> Result<()> {
+    link.send(&json!({
+        "type": "status",
+        "pid": std::process::id(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "version_match": request["build"] == build_id()?,
+        "sessions": active_sessions(&registry),
+    }))
+}
+
+fn stop(
+    mut link: Link,
+    registry: Registry,
+    lifecycle: Arc<Mutex<()>>,
+    stopping: Arc<AtomicBool>,
+    state: &Path,
+) -> Result<()> {
+    let lifecycle = lifecycle.lock().unwrap();
+    let sessions = active_sessions(&registry);
+    if !sessions.is_empty() {
+        return link.error(&format!("active work: {}", sessions.join(", ")));
+    }
+    link.send(&json!({"type": "stopped"}))?;
+    stopping.store(true, Ordering::Release);
+    drop(lifecycle);
+    // Wake the blocking accept without polling while the daemon is idle.
+    UnixStream::connect(socket_path(state))?;
+    Ok(())
+}
+
+fn active_sessions(registry: &Registry) -> Vec<String> {
+    registry
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(id, entry)| {
+            let entry = entry.lock().unwrap();
+            let task = if let Some(turn) = &entry.active {
+                turn.id.as_str()
+            } else if entry.undoing {
+                "undo"
+            } else if entry.working {
+                "working"
+            } else {
+                return None;
+            };
+            Some(format!("{id} {task} clients={}", entry.subscribers.len()))
+        })
+        .collect()
+}
+
 /// Open the session, announce it, and hand the turn to a writer thread. The
 /// connection only follows the turn: losing it never stops the turn.
-fn run(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Result<()> {
-    let Some(prompt) = request["prompt"].as_str() else {
-        return link.error("run without a prompt");
+fn run(
+    mut link: Link,
+    request: Value,
+    registry: Registry,
+    lifecycle: Arc<Mutex<()>>,
+    state: PathBuf,
+    stopping: Arc<AtomicBool>,
+) -> Result<()> {
+    let command: Command = match serde_json::from_value(request["command"].clone()) {
+        Ok(command) => command,
+        Err(err) => return link.error(&err.to_string()),
     };
-    let command = Command::parse(prompt);
     let id = request["session"].as_str();
     if command.requires_session() && id.is_none() {
-        return link.error(&format!("{prompt} requires --session ID"));
+        return link.error("command requires a session");
     }
     let text = |key: &str| request[key].as_str().map(str::to_owned);
     let options = Options {
@@ -238,6 +460,10 @@ fn run(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Re
         .map(|turn| turn.cancellation.clone())
         .unwrap_or_else(Cancellation::new);
     session.set_cancellation(cancellation);
+    let lifecycle = lifecycle.lock().unwrap();
+    if stopping.load(Ordering::Relaxed) {
+        return link.error("daemon is stopping");
+    }
     let entry = entry(&registry, &id);
     let (tx, rx) = mpsc::channel();
     let subscription = {
@@ -247,8 +473,10 @@ fn run(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Re
         }
         let subscription = Subscription::push(&entry, &mut guard, tx.clone());
         guard.active = turn.clone();
+        guard.working = true;
         subscription
     };
+    drop(lifecycle);
     let observer = Arc::clone(&entry);
     session.observe(Box::new(move |event: &Event| {
         send(&observer, Frame::Line(event_line(event)))
@@ -277,7 +505,14 @@ fn run(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Re
 /// Undo through the same registry and history lock as a running turn. The
 /// session stays open while the submitting terminal decides, then the complete
 /// plan is checked again before any file is changed.
-fn undo(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Result<()> {
+fn undo(
+    mut link: Link,
+    request: Value,
+    registry: Registry,
+    lifecycle: Arc<Mutex<()>>,
+    state: PathBuf,
+    stopping: Arc<AtomicBool>,
+) -> Result<()> {
     let Some(id) = request["session_id"].as_str() else {
         return link.error("undo without a session id");
     };
@@ -292,6 +527,10 @@ fn undo(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> R
         ..Default::default()
     };
     let entry = entry(&registry, id);
+    let lifecycle = lifecycle.lock().unwrap();
+    if stopping.load(Ordering::Relaxed) {
+        return link.error("daemon is stopping");
+    }
     {
         let mut guard = entry.lock().unwrap();
         if guard.active.is_some() || guard.undoing {
@@ -299,6 +538,7 @@ fn undo(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> R
         }
         guard.undoing = true;
     }
+    drop(lifecycle);
     let flag = UndoFlag {
         entry: Arc::clone(&entry),
     };
@@ -427,35 +667,13 @@ fn execute(
     confirm: Sender<Frame>,
     observer: Shared,
 ) -> Result<String> {
-    if let Some(selection) = selection {
-        return session.select(selection);
-    }
-    if let Some(report) = command_report(&command, config, Some(session)) {
-        return Ok(report);
-    }
-    match command {
-        Command::Models | Command::Model(None) | Command::Effort(None) => unreachable!(),
-        Command::Model(Some(_)) | Command::Effort(Some(_)) => unreachable!(),
-        Command::Usage => session.usage_report(),
-        Command::Reload => session.reload(config),
-        Command::Context => session.context_report(),
-        Command::Compact => {
-            let mut model = model(session, observer)?;
-            session.compact_report(&mut model)
-        }
-        Command::Message(text) => {
-            let mut model = model(session, observer)?;
-            session.turn(&mut model, &text)
-        }
-        Command::Refine { global } => {
-            let mut model = model(session, observer)?;
-            let mut approver = Terminal {
-                tx: confirm,
-                cancellation: session.cancellation().clone(),
-            };
-            session.refine(config, &mut model, global, &mut approver)
-        }
-    }
+    let mut terminal = Terminal {
+        tx: confirm,
+        cancellation: session.cancellation().clone(),
+    };
+    session.execute(config, command, selection, &mut terminal, |session| {
+        model(session, observer)
+    })
 }
 
 fn model(session: &Session, observer: Shared) -> Result<Chat> {
@@ -485,6 +703,7 @@ fn close(entry: &Shared, turn: Option<&Arc<Turn>>, outcome: Result<String>, sess
         return;
     }
     guard.active = None;
+    guard.working = false;
     let result = match &outcome {
         Ok(text) => json!({"type": "result", "text": text}),
         Err(error) => json!({"type": "failed", "message": error.to_string()}),

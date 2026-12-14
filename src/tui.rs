@@ -30,10 +30,8 @@ use ratatui_textarea::{TextArea, WrapMode};
 use serde_json::{Value, json};
 use std::{
     collections::{HashSet, VecDeque},
-    fs, io,
-    os::unix::process::CommandExt,
+    io,
     path::PathBuf,
-    process::{Command, Stdio},
     sync::mpsc::{self, Receiver, Sender},
     thread,
     time::Duration,
@@ -867,10 +865,21 @@ impl App {
 
     fn local_command(&mut self, prompt: &str) -> Result<bool> {
         match prompt {
+            "/version" => self.system(concat!("praxis ", env!("CARGO_PKG_VERSION"))),
+            "/doctor" | "/status" => self.system(crate::diagnostics::report(
+                &self.load_config()?,
+                self.session.as_deref(),
+                prompt == "/doctor",
+            )?),
             "/quit" | "/exit" => self.quit = true,
             "/model" | "/models" => self.open_model_picker()?,
             "/help" => self.set_input("/".into()),
-            "/sessions" => self.open_session_picker(),
+            "/sessions" | "/resume" => self.open_session_picker(),
+            "/cancel" => self.cancel(),
+            "/auth" => self.open_auth_picker(),
+            "/config" | "/trust" | "/mcp" | "/skills" | "/diff" => {
+                self.system(crate::inspect::report(&self.load_config()?, &prompt[1..])?)
+            }
             "/copy" => {
                 let reply = self
                     .transcript
@@ -1860,7 +1869,10 @@ impl Drop for TerminalGuard {
 pub fn copy_text(text: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     if std::env::var_os("SSH_CONNECTION").is_none() {
-        use std::io::Write;
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+        };
         let mut child = Command::new("pbcopy").stdin(Stdio::piped()).spawn()?;
         child.stdin.take().unwrap().write_all(text.as_bytes())?;
         if !child.wait()?.success() {
@@ -1973,77 +1985,13 @@ fn model_filter_matches(key: &str, query: &str) -> bool {
     query.is_empty() || key.to_ascii_lowercase().contains(query)
 }
 
-fn ensure_daemon(config: &WorkerConfig) -> Result<()> {
-    if client::connect(&config.state_dir)?.is_some() {
-        return Ok(());
-    }
-    let executable = std::env::current_exe()?;
-    let mut command = Command::new(executable);
-    command
-        .arg("--workspace")
-        .arg(&config.workspace)
-        .arg("--state-dir")
-        .arg(&config.state_dir);
-    if config.config_explicit {
-        command.arg("--config").arg(&config.config_path);
-    }
-    // Keep a turn alive when the terminal that started the daemon goes away.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() == -1 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
-        });
-    }
-    fs::create_dir_all(&config.state_dir)?;
-    let stderr_path = config.state_dir.join("daemon.stderr");
-    let stderr = fs::File::create(&stderr_path)?;
-    let mut child = command
-        .arg("daemon")
-        .arg("start")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(stderr))
-        .spawn()?;
-    for _ in 0..100 {
-        if client::connect(&config.state_dir)?.is_some() {
-            return Ok(());
-        }
-        if child.try_wait()?.is_some() {
-            let status = child.wait()?;
-            let stderr = fs::read_to_string(&stderr_path)?;
-            let stderr = stderr.trim();
-            let message = if stderr.is_empty() {
-                format!("daemon exited before accepting connections ({status})")
-            } else {
-                format!("daemon exited before accepting connections ({status}): {stderr}")
-            };
-            return Err(message.into());
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    let _ = child.kill();
-    child.wait()?;
-    let stderr = fs::read_to_string(&stderr_path)?;
-    let stderr = stderr.trim();
-    if stderr.is_empty() {
-        Err("daemon did not accept connections".into())
-    } else {
-        Err(format!("daemon did not accept connections: {stderr}").into())
-    }
-}
-
 fn run_worker(
     config: WorkerConfig,
     session: Option<String>,
     prompt: String,
     tx: Sender<WorkerMessage>,
 ) -> Result<()> {
-    ensure_daemon(&config)?;
-    let mut connection =
-        client::connect(&config.state_dir)?.ok_or("daemon did not accept connections")?;
+    let mut connection = crate::daemon::for_work(&config.state_dir, true)?.unwrap();
     let reverting = prompt == "/revert";
     let mut request = if reverting {
         json!({
@@ -2058,7 +2006,7 @@ fn run_worker(
             "model": config.model,
             "base_url": config.base_url,
             "session": session,
-            "prompt": prompt,
+            "command": crate::Command::parse(&prompt),
         })
     };
     if config.config_explicit {

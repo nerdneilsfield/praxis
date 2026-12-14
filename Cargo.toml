@@ -41,11 +41,14 @@ oauth2 = { version = "5.0.0", default-features = false, features = ["reqwest", "
 rpassword = "7"
 rand = "0.9"
 webbrowser = { version = "1.2.8", default-features = false }
+clap = { version = "4.6", features = ["derive"] }
 
 [dev-dependencies]
 base64 = "0.22"
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 httpmock = { version = "0.9", default-features = false }
+portable-pty = "0.9"
+vt100 = "0.16"
 
 [[bench]]
 name = "session_resume"

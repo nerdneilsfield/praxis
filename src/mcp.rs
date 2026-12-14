@@ -28,6 +28,32 @@ use tokio::runtime::Runtime;
 const CANCEL_POLL: Duration = Duration::from_millis(25);
 const CANCEL_TIMEOUT: Duration = Duration::from_millis(100);
 
+pub(crate) fn report(config: &McpConfig) -> String {
+    if config.servers.is_empty() {
+        return "no MCP servers configured".into();
+    }
+    config
+        .servers
+        .iter()
+        .map(|(name, server)| {
+            let transport = match server.transport {
+                Some(McpTransport::Stdio) => "stdio",
+                Some(McpTransport::StreamableHttp) => "streamable-http",
+                Some(McpTransport::Sse) => "sse",
+                None if server.url.is_some() => "streamable-http",
+                None => "stdio",
+            };
+            let status = if server.enabled.unwrap_or(true) {
+                "enabled"
+            } else {
+                "disabled"
+            };
+            format!("{name} [{transport}, {status}]")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[derive(Debug)]
 pub(crate) struct Timeout {
     pub(crate) execute: bool,

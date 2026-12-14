@@ -26,12 +26,22 @@ fn subscription_model(name: &str) -> bool {
     })
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, clap::Args)]
 pub struct Options {
+    /// Project root
+    #[arg(long, global = true, value_name = "DIR")]
     pub workspace: Option<PathBuf>,
+    /// Global configuration
+    #[arg(long, global = true, value_name = "FILE")]
     pub config: Option<PathBuf>,
+    /// Session data and local service
+    #[arg(long, global = true, value_name = "DIR")]
     pub state_dir: Option<PathBuf>,
+    /// Model for this invocation
+    #[arg(long, global = true, value_name = "NAME")]
     pub model: Option<String>,
+    /// Override the model endpoint
+    #[arg(long, global = true, value_name = "URL")]
     pub base_url: Option<String>,
 }
 
@@ -678,7 +688,7 @@ fn project_root(workspace: &Path) -> Result<PathBuf> {
     Ok(workspace.to_path_buf())
 }
 
-fn resolve_state_dir(cli: Option<&Path>) -> Result<PathBuf> {
+pub fn resolve_state_dir(cli: Option<&Path>) -> Result<PathBuf> {
     let state = match cli {
         Some(path) => path.to_path_buf(),
         None => match env::var_os("PRAXIS_STATE_DIR") {
@@ -776,6 +786,12 @@ enum MergeMode {
 }
 
 impl ModelCatalog {
+    pub(crate) fn has_api_key(&self, provider: &str) -> bool {
+        self.providers
+            .get(provider)
+            .is_some_and(|p| p.api_key.is_some())
+    }
+
     fn load(path: &Path, state_dir: &Path) -> Result<(Self, bool)> {
         let mut catalog = builtin_catalog().clone();
         catalog.remote_catalog_path = Some(catalog::path(state_dir));
