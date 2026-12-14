@@ -2,7 +2,7 @@
 
 ## 信任管理
 
-工作区信任控制 Praxis 是否读取项目内的 `AGENTS.md`、项目记忆、项目技能与 `.praxis/project.toml` 检查命令；模型执行的 Shell 命令仍以当前用户权限运行。授权或调整当前目录信任状态：
+工作区信任控制 Praxis 是否读取项目内的 `AGENTS.md`、项目记忆、项目技能、`.praxis/project.toml` 以及项目级 `.praxis/mcp.json`；模型执行的 Shell 命令仍以当前用户权限运行。授权或调整当前目录信任状态：
 
 ```bash
 praxis trust
@@ -54,12 +54,38 @@ Inspect the diff and callers, then report concrete defects.
 
 ## MCP 服务
 
-Praxis 通过 stdio 传输启动 MCP 服务，配置写在全局 `config.toml` 的 `[mcp.servers.<name>]` 下，服务工作目录为当前工作区根目录。启动 MCP 子进程时，系统会自动移除模型密钥环境变量以及 `execution.env_exclude` 匹配的变量。
+MCP 服务定义在 Pi 兼容的 `mcp.json` 中，顶层字段为 `mcpServers`。Praxis 先读取全局配置目录（默认 `$HOME/.config/praxis/mcp.json`），工作区受信任时再叠加读取 `.praxis/mcp.json`。
 
-```toml
-[mcp.servers.files]
-command = "bun"
-args = ["/absolute/path/to/mcp-files.ts", "/path/to/repo"]
+### 传输类型与字段
+
+`type` 支持以下三种传输方式：
+
+- `"stdio"`：启动本地子进程服务，支持 `command`、`args`、`env` 与 `cwd`，相对路径的 `cwd` 基于当前工作区解析；未配置 `url` 且省略 `type` 时默认使用此项。
+- `"streamable-http"`（别名 `"http"`）：通过 `url` 与可选 `headers` 连接 Streamable HTTP MCP 服务；配置了 `url` 且省略 `type` 时默认使用此项。
+- `"sse"`：通过 `url` 与可选 `headers` 连接传统 HTTP SSE MCP 服务。
+
+所有服务均支持 `enabled`（默认为 `true`）与单次请求超时 `timeout`，其中 `timeout` 单位为秒，并与当前执行的剩余截止时间取较小值。`command`、`args`、`url`、`cwd`、`env` 与 `headers` 中的 `$VAR` 或 `${VAR}` 会展开为环境变量值；若项目 `.praxis/mcp.json` 中某服务仅提供 `"enabled": false` 而不含 `command`、`url` 或 `type`，则仅切换全局同名服务的启用状态。
+
+```json
+{
+  "mcpServers": {
+    "files": {
+      "type": "stdio",
+      "command": "bun",
+      "args": ["/absolute/path/to/mcp-files.ts", "/path/to/repo"],
+      "timeout": 15
+    },
+    "remote-docs": {
+      "type": "streamable-http",
+      "url": "https://mcp.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${MCP_TOKEN}"
+      }
+    }
+  }
+}
 ```
 
-MCP 服务在首次被模型调用时按需连接并在会话内复用；修改全局配置中的服务列表后，在会话中执行 `/reload` 即可重新加载配置。
+### 隔离与重载
+
+启动本地 MCP 子进程时，Praxis 会自动移除模型和 `mcp.json` 中引用到的敏感环境变量，以及全局 `execution.env_exclude` 匹配的变量。MCP 服务在首次被模型列出或调用时按需连接并在会话内复用，连接断线或异常会在后续调用时自动重连；修改 `mcp.json` 或调整工作区信任状态后，在会话中执行 `/reload` 即可重新加载服务配置。

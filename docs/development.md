@@ -22,14 +22,14 @@ curl -fsSL https://bun.sh/install | bash
 export PATH="$HOME/.bun/bin:$PATH"
 ```
 
-原生构建默认链接系统 SQLite；开启 `bundled-sqlite` feature 会将 SQLite 静态编入二进制：
+原生构建默认链接系统 SQLite；开启 `bundled-sqlite` feature 会将 SQLite 静态编入二进制。Linux 目标依赖在 `Cargo.toml` 中启用了 `openssl` 的 `vendored` 特性，直接通过 Cargo 编入静态 OpenSSL：
 
 ```bash
 cargo build --release --locked
 cargo install --path . --locked --features bundled-sqlite
 ```
 
-## 测试与静态检查
+## 测试、基准与静态检查
 
 检查命令以 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 为准：
 
@@ -41,24 +41,32 @@ cargo clippy --locked --all-targets -- -D warnings
 
 集成测试位于 `tests/` 目录，会在临时目录拉起二进制子进程并绑定 `127.0.0.1` 回环端口模拟模型网关，运行完整测试集时环境需允许本地回环通信与子进程执行。
 
+长会话恢复与上下文预算估算的基准测试位于 [`benches/session_resume.rs`](../benches/session_resume.rs)，通过构造 512 轮历史的 SQLite 会话，测量 `Session::resume` 与 `Session::context_stats` 耗时：
+
+```bash
+cargo bench --bench session_resume
+```
+
 ## 代码结构
 
-追踪调用路径从 [`src/lib.rs`](../src/lib.rs) 与 [`src/main.rs`](../src/main.rs) 切入，各主要模块职责如下：
+追踪调用路径从 [`src/lib.rs`](../src/lib.rs) 与 [`src/main.rs`](../src/main.rs) 切入，各模块职责如下：
 
 | 路径 | 职责 |
 | --- | --- |
-| `src/main.rs` | 参数解析、首次工作区信任提示，以及直连运行或经客户端转发的 CLI 分发 |
+| `src/main.rs` | 参数解析、首次工作区信任提示、更新命令、认证子命令以及直连或经客户端转发的 CLI 分发 |
 | `src/daemon.rs` / `src/client.rs` | 基于状态目录 `daemon.sock` 的后台服务、单写者会话锁、事件广播与断线重连 |
-| `src/tui.rs` | 基于 `ratatui` 与 `crossterm` 的交互式终端界面、输入排队与 diff 确认弹窗 |
+| `src/tui.rs` / `src/tui/editor.rs` | 基于 `ratatui` 与 `crossterm` 的 TUI 主循环、`PromptEditor` 高度状态、账户与会话弹窗以及 diff 确认 |
 | `src/agent.rs` | `Session` 生命周期、斜杠命令解析、回合循环与子会话委派（`Delegation`） |
-| `src/config.rs` | 全局 `config.toml`、`models.json` 目录、项目 `.praxis/project.toml` 与信任状态加载 |
-| `src/provider/responses.rs` | OpenAI Responses API SSE 流式请求、增量转发与错误分类 |
-| `src/context.rs` / `context_budget.rs` / `checkpoint.rs` | `AGENTS.md` / `MEMORY.md` 入口快照、上下文预算估算与对话压缩边界 |
-| `src/history.rs` / `migrations/001.sql` | WAL 模式 SQLite 持久化、崩溃未完成调用恢复与事件序列读写 |
+| `src/config.rs` / `src/config/catalog.rs` / `src/builtin-models.json` | 全局 `config.toml`、`models.json`、`mcp.json`、内置与远端 `catalog.cache` 合并、模型选择与信任状态加载 |
+| `src/auth.rs` / `src/auth/minimax.rs` / `src/auth/zcode.rs` | `auth.json` 读写、OAuth 登录与刷新（Codex、Copilot、Kimi Code、MiniMax Code、ZCode）以及 API key 管理 |
+| `src/provider.rs` / `src/provider/chat.rs` | 基于 `genai` 的多协议（Responses、Chat Completions、Anthropic Messages、Codex）流式转发、用量统计与错误映射 |
+| `src/context.rs` / `context_budget.rs` / `checkpoint.rs` | `AGENTS.md` / `MEMORY.md` 入口快照、增量上下文预算裁剪与对话压缩边界 |
+| `src/history.rs` / `migrations/001.sql` | WAL 模式 SQLite 持久化、崩溃未完成调用恢复、产物归档与会话事件/恢复查询 |
 | `src/undo.rs` | 按回合记录与还原工作区文件快照，细节见 [undo.md](undo.md) |
-| `src/runtime.rs` / `runtime/worker.mjs` | Bun Code Mode 宿主机调度与工作区隔离调用 |
-| `src/cancel.rs` / `src/process.rs` | 基于进程组的回合取消、超时控制与后台进程生命周期管理 |
-| `src/check.rs` / `src/refine.rs` / `src/skills.rs` / `src/mcp.rs` | 项目自动检查、记忆提炼、技能发现与基于 `rmcp` 的 stdio MCP 客户端 |
+| `src/runtime.rs` / `src/runtime/workspace.rs` / `runtime/worker.mjs` | Bun Code Mode 宿主机调度、共享绝对超时截止控制与工作区文件操作 |
+| `src/cancel.rs` / `src/process.rs` | 基于进程组与祖先链的回合取消、截止时间传播与后台进程生命周期管理 |
+| `src/check.rs` / `src/refine.rs` / `src/skills.rs` / `src/mcp.rs` | 项目自动检查、记忆提炼、技能发现与基于 `rmcp` 的 `stdio`/`streamable-http`/`sse` MCP 客户端 |
+| `benches/session_resume.rs` | 512 轮长会话 `resume` 与 `context_stats` Criterion 微基准 |
 
 ### Code Mode 运行时接口
 
