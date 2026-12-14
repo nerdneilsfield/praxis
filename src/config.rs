@@ -976,13 +976,13 @@ impl Config {
         let models_origin = models_path.display().to_string();
         let (base_override, base_source) =
             resolve(opts.base_url, "PRAXIS_BASE_URL", None::<String>, &global);
+        let default_base_url = g.model.base_url.clone();
         let mut model_catalog = ModelCatalog::load(&models_path)?;
-        if let Some(base_url) = &base_override {
+        if let Some(base_url) = base_override.as_ref().or(default_base_url.as_ref()) {
             for spec in model_catalog.models.values_mut() {
                 spec.base_url = Some(base_url.clone());
             }
         }
-        let default_base_url = g.model.base_url.clone();
         let default_api_key_env = g
             .model
             .api_key_env
@@ -1040,6 +1040,8 @@ impl Config {
         let base_url = selected.base_url.clone();
         let source = if base_override.is_some() {
             base_source.as_str()
+        } else if default_base_url.is_some() {
+            global.as_str()
         } else if selected.provider.is_some() {
             models_origin.as_str()
         } else if base_url.is_some() {

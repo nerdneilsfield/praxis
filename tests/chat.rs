@@ -1,6 +1,6 @@
 use httpmock::prelude::*;
 use serde_json::{Value, json};
-use std::{env, fs, process::Command};
+use std::{collections::BTreeMap, env, fs, process::Command};
 
 fn anthropic(events: &[(&str, Value)]) -> String {
     events
@@ -17,7 +17,15 @@ fn openai(chunks: &[Value]) -> String {
     format!("{events}data: [DONE]\n\n")
 }
 
-fn run_chat(api: &str, path: &str, auth: (&str, &str), marker: &str, final_text: &str) {
+fn run_chat(
+    api: &str,
+    path: &str,
+    auth: Option<(&str, &str)>,
+    provider_api_key: Option<&str>,
+    auth_headers: &[(&str, &str)],
+    marker: &str,
+    final_text: &str,
+) {
     let root = env::temp_dir().join(format!(
         "praxis-chat-{}-{}",
         std::process::id(),
@@ -31,26 +39,24 @@ fn run_chat(api: &str, path: &str, auth: (&str, &str), marker: &str, final_text:
     fs::write(&config, "[model]\nname='local-chat'\n").unwrap();
 
     let server = MockServer::start();
+    let mut headers = BTreeMap::from([("x-provider", "$PRAXIS_TEST_HEADER")]);
+    headers.extend(auth_headers.iter().copied());
+    let mut provider = json!({
+        "baseUrl": format!("{}/v1", server.base_url()),
+        "api": api,
+        "headers": headers,
+        "models": [{
+            "id": "local-chat",
+            "contextWindow": 128000,
+            "maxTokens": 16384
+        }]
+    });
+    if let Some(api_key) = provider_api_key {
+        provider["apiKey"] = json!(api_key);
+    }
     fs::write(
         root.join("models.json"),
-        format!(
-            r#"{{
-              "providers": {{
-                "local": {{
-                  "baseUrl": "{}/v1",
-                  "api": "{api}",
-                  "apiKey": "$TEST_GATEWAY_KEY",
-                  "headers": {{"x-provider": "$PRAXIS_TEST_HEADER"}},
-                  "models": [{{
-                    "id": "local-chat",
-                    "contextWindow": 128000,
-                    "maxTokens": 16384
-                  }}]
-                }}
-              }}
-            }}"#,
-            server.base_url()
-        ),
+        json!({"providers": {"local": provider}}).to_string(),
     )
     .unwrap();
 
@@ -146,21 +152,35 @@ fn run_chat(api: &str, path: &str, auth: (&str, &str), marker: &str, final_text:
     };
 
     let tool_call = server.mock(|when, then| {
-        when.method(POST)
+        let when = when
+            .method(POST)
             .path(path)
-            .header(auth.0, auth.1)
             .header("x-provider", "header-secret")
             .body_excludes(marker);
+        if let Some((name, value)) = auth {
+            if value.is_empty() {
+                when.header_exists(name);
+            } else {
+                when.header_count(format!("(?i)^{name}$"), format!("^{value}$"), 1);
+            }
+        }
         then.status(200)
             .header("content-type", "text/event-stream")
             .body(first_body);
     });
     let final_reply = server.mock(|when, then| {
-        when.method(POST)
+        let when = when
+            .method(POST)
             .path(path)
-            .header(auth.0, auth.1)
             .header("x-provider", "header-secret")
             .body_includes(marker);
+        if let Some((name, value)) = auth {
+            if value.is_empty() {
+                when.header_exists(name);
+            } else {
+                when.header_count(format!("(?i)^{name}$"), format!("^{value}$"), 1);
+            }
+        }
         then.status(200)
             .header("content-type", "text/event-stream")
             .body(second_body);
@@ -196,15 +216,32 @@ fn streams_real_tool_round_trip_for_both_apis() {
     run_chat(
         "openai-completions",
         "/v1/chat/completions",
-        ("authorization", "Bearer gateway-token"),
+        Some(("authorization", "Bearer gateway-token")),
+        Some("wrong-token"),
+        &[("Authorization", "Bearer $TEST_GATEWAY_KEY")],
         "tool_call_id",
         "openai-ok",
     );
     run_chat(
         "anthropic-messages",
         "/v1/messages",
-        ("x-api-key", "gateway-token"),
+        Some(("x-api-key", "gateway-token")),
+        Some("wrong-token"),
+        &[("x-api-key", "$TEST_GATEWAY_KEY")],
         "tool_result",
         "anthropic-ok",
+    );
+}
+
+#[test]
+fn local_gateway_runs_without_a_key() {
+    run_chat(
+        "openai-completions",
+        "/v1/chat/completions",
+        Some(("authorization", "")),
+        None,
+        &[],
+        "tool_call_id",
+        "openai-ok",
     );
 }

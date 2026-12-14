@@ -171,7 +171,12 @@ fn model_catalog_switch_and_effort_persist() {
             .as_nanos()
     ));
     let override_url = "http://127.0.0.1:2/v1";
-    fs::write(&config_path, "[model]\nname='real-alpha'\neffort='low'\n").unwrap();
+    let model_url = "http://127.0.0.1:3/v1";
+    fs::write(
+        &config_path,
+        format!("[model]\nname='real-alpha'\neffort='low'\nbase_url='{model_url}'\n"),
+    )
+    .unwrap();
     fs::write(
         &models_path,
         r#"{
@@ -201,6 +206,14 @@ fn model_catalog_switch_and_effort_persist() {
         }"#,
     )
     .unwrap();
+    let without_override = Config::load(Options {
+        workspace: Some(root.clone()),
+        config: Some(config_path.clone()),
+        state_dir: Some(state.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(without_override.base_url.as_deref(), Some(model_url));
     let options = || Options {
         workspace: Some(root.clone()),
         config: Some(config_path.clone()),

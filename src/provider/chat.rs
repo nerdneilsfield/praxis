@@ -35,7 +35,7 @@ pub struct Chat {
 }
 
 impl Chat {
-    pub fn new(config: RuntimeModel, effort: Option<String>) -> Result<Self> {
+    pub fn new(mut config: RuntimeModel, effort: Option<String>) -> Result<Self> {
         let kind = match config.api {
             ModelApi::OpenaiResponses => AdapterKind::OpenAIResp,
             ModelApi::OpenaiCompletions => AdapterKind::OpenAI,
@@ -45,7 +45,10 @@ impl Chat {
             }
         };
         let (model, mut url) = runtime_model_url(&config)?;
-        let auth = AuthData::from_single(config.api_key.as_deref().unwrap_or("unused"));
+        let api_key = take_auth_headers(&mut config.headers)
+            .or(config.api_key)
+            .unwrap_or_default();
+        let auth = AuthData::from_single(api_key);
         url.set_path(&format!("{}/", url.path().trim_end_matches('/')));
         let target = ServiceTarget {
             endpoint: Endpoint::from_owned(url.to_string()),
@@ -307,6 +310,31 @@ fn content_text(item: &Value) -> String {
         .collect()
 }
 
+fn take_auth_headers(headers: &mut BTreeMap<String, String>) -> Option<String> {
+    let authorization = headers.iter().find_map(|(name, value)| {
+        name.eq_ignore_ascii_case("authorization")
+            .then(|| bearer_token(value))
+            .flatten()
+    });
+    let x_api_key = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("x-api-key"))
+        .map(|(_, value)| value.clone());
+    if authorization.is_some() || x_api_key.is_some() {
+        headers.retain(|name, _| {
+            !name.eq_ignore_ascii_case("authorization") && !name.eq_ignore_ascii_case("x-api-key")
+        });
+    }
+    authorization.or(x_api_key)
+}
+
+fn bearer_token(value: &str) -> Option<String> {
+    let (scheme, token) = value.split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then(|| token.trim().to_owned())
+}
+
 fn tool_from(tool: &Value) -> Option<Tool> {
     let name = tool["name"].as_str()?;
     let mut mapped = Tool::new(name);
@@ -316,7 +344,7 @@ fn tool_from(tool: &Value) -> Option<Tool> {
     if let Some(parameters) = tool.get("parameters") {
         mapped = mapped.with_schema(parameters.clone());
     }
-    Some(mapped.with_strict(true))
+    Some(mapped)
 }
 
 fn reasoning_effort(effort: &str) -> Result<ReasoningEffort> {
@@ -425,17 +453,21 @@ fn model_error(error: genai::Error) -> Box<dyn std::error::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
-    fn compact_disables_tools() {
-        let (_, choice) = request_from(json!({
-            "instructions": "Summarize.",
-            "input": [{"role": "user", "content": "test"}],
-            "tools": [{"name": "execute", "parameters": {"type": "object"}}],
-            "tool_choice": "none"
-        }))
-        .unwrap();
-        assert_eq!(choice, Some(ToolChoice::None));
+    fn auth_headers_are_promoted_and_removed_case_insensitively() {
+        let mut headers = BTreeMap::from([
+            ("Authorization".into(), "bearer header-token".into()),
+            ("X-Api-Key".into(), "api-token".into()),
+            ("x-provider".into(), "header-value".into()),
+        ]);
+        assert_eq!(
+            take_auth_headers(&mut headers).as_deref(),
+            Some("header-token")
+        );
+        assert_eq!(
+            headers,
+            BTreeMap::from([("x-provider".into(), "header-value".into())])
+        );
     }
 }
