@@ -1,4 +1,5 @@
 mod agent;
+pub mod auth;
 mod cancel;
 mod check;
 mod checkpoint;

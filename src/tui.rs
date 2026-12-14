@@ -2,8 +2,10 @@
 //! daemon requests and daemon frames into visible transcript state.
 
 use crate::{
-    Result, client,
-    config::Config,
+    Result,
+    auth::AuthStore,
+    client,
+    config::{Config, Options},
     history::{self, Event},
 };
 use crossterm::{
@@ -139,6 +141,7 @@ struct App {
     scroll_back: usize,
     receiver: Option<Receiver<WorkerMessage>>,
     sender: Option<Sender<WorkerMessage>>,
+    auth_request: Option<String>,
     dirty: bool,
     quit: bool,
 }
@@ -180,6 +183,7 @@ impl App {
             scroll_back: 0,
             receiver: None,
             sender: None,
+            auth_request: None,
             dirty: true,
             quit: false,
         };
@@ -298,6 +302,9 @@ impl App {
             if event::poll(Duration::from_millis(33))? {
                 self.dirty |= self.drain_worker();
                 self.dirty |= self.handle_terminal_event(event::read()?)?;
+            }
+            if let Some(action) = self.auth_request.take() {
+                self.run_auth(terminal, &action)?;
             }
         }
         Ok(())
@@ -631,6 +638,18 @@ impl App {
             self.status = "input is empty".into();
             return;
         }
+        let prompt = prompt.trim().to_owned();
+        if let Some(action) = auth_command(&prompt) {
+            self.textarea.clear();
+            self.history_index = None;
+            if self.running {
+                self.status = "wait for the active turn before changing auth".into();
+                return;
+            }
+            self.auth_request = Some(action.into());
+            self.status = format!("auth · {prompt}");
+            return;
+        }
         self.textarea.clear();
         self.history_index = None;
         self.record_input(&prompt);
@@ -664,6 +683,58 @@ impl App {
             }
             let _ = tx.send(WorkerMessage::Idle);
         });
+    }
+
+    fn run_auth(&mut self, terminal: &mut ratatui::DefaultTerminal, action: &str) -> Result<()> {
+        let _ = execute!(io::stdout(), DisableBracketedPaste);
+        let _ = ratatui::try_restore();
+        let store = AuthStore::new(&self.config.config_path);
+        let outcome = match action {
+            "login" => tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?
+                .block_on(store.login("openai-codex")),
+            "logout" => store.logout().map(|()| "OpenAI Codex: logged out".into()),
+            "status" => store.status_report(),
+            other => Err(format!("unknown auth command {other:?}").into()),
+        };
+        *terminal = ratatui::try_init()?;
+        execute!(io::stdout(), EnableBracketedPaste)?;
+        match outcome {
+            Ok(report) => {
+                self.system(report);
+                self.reload_model()?;
+                self.status = self.idle_status.clone();
+            }
+            Err(error) => {
+                self.error_pending = true;
+                self.status = format!("auth error · {error}");
+                self.system(error.to_string());
+            }
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn reload_model(&mut self) -> Result<()> {
+        if self.session.is_some() {
+            return Ok(());
+        }
+        let options = Options {
+            workspace: Some(self.config.workspace.clone()),
+            config: self
+                .config
+                .config_explicit
+                .then(|| self.config.config_path.clone()),
+            state_dir: Some(self.config.state_dir.clone()),
+            model: self.config.model.clone(),
+            base_url: self.config.base_url.clone(),
+        };
+        let config = Config::load(options)?;
+        self.model = config.model.clone();
+        self.effort = config.effort.clone();
+        self.config = WorkerConfig::from(config);
+        Ok(())
     }
 
     fn cancel(&mut self) {
@@ -1160,6 +1231,16 @@ fn normalize_paste(text: String) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
+fn auth_command(input: &str) -> Option<&str> {
+    match input {
+        "/login" => Some("login"),
+        "/logout" => Some("logout"),
+        "/auth status" => Some("status"),
+        "/auth" => Some(""),
+        other => other.strip_prefix("/auth ").map(str::trim),
+    }
+}
+
 fn ensure_daemon(config: &WorkerConfig) -> Result<()> {
     if client::connect(&config.state_dir)?.is_some() {
         return Ok(());
@@ -1380,10 +1461,19 @@ fn forward_event(tx: &Sender<WorkerMessage>, frame: &Value) {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_paste;
+    use super::{auth_command, normalize_paste};
 
     #[test]
     fn paste_normalizes_crlf_and_cr_to_lf() {
         assert_eq!(normalize_paste("a\r\nb\rc\n".into()), "a\nb\nc\n");
+    }
+
+    #[test]
+    fn auth_commands_are_handled_locally() {
+        assert_eq!(auth_command("/login"), Some("login"));
+        assert_eq!(auth_command("/logout"), Some("logout"));
+        assert_eq!(auth_command("/auth status"), Some("status"));
+        assert_eq!(auth_command("/auth"), Some(""));
+        assert_eq!(auth_command("hello"), None);
     }
 }

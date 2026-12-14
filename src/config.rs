@@ -1,4 +1,4 @@
-use crate::Result;
+use crate::{Result, auth::AuthStore};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -12,6 +12,9 @@ pub const DEFAULT_CONTEXT_WINDOW: usize = 128_000;
 pub const DEFAULT_RESERVE_OUTPUT_TOKENS: usize = 16_384;
 pub const REASONING_EFFORTS: &[&str] =
     &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const CODEX_PROVIDER: &str = "openai-codex";
+const CODEX_DEFAULT_MODEL: &str = "gpt-6.2-sol";
+const BUILTIN_MODELS: &str = include_str!("builtin-models.json");
 
 #[derive(Default)]
 pub struct Options {
@@ -188,6 +191,7 @@ pub struct ModelSpec {
 
 #[derive(Clone, Default)]
 pub struct ModelCatalog {
+    config_path: Option<PathBuf>,
     models: BTreeMap<String, ModelSpec>,
     providers: BTreeMap<String, CatalogProvider>,
 }
@@ -205,6 +209,7 @@ pub struct RuntimeModel {
     pub api_key: Option<String>,
     pub max_tokens: usize,
     pub headers: BTreeMap<String, String>,
+    pub codex_auth: Option<AuthStore>,
 }
 
 #[derive(Default, Deserialize)]
@@ -668,6 +673,21 @@ fn resolve_state_dir(cli: Option<&Path>) -> Result<PathBuf> {
     })
 }
 
+fn resolved_config_path(config: Option<PathBuf>) -> Result<PathBuf> {
+    let path = match config {
+        Some(path) => path,
+        None => env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or("HOME is not set")?
+            .join(".config/praxis/config.toml"),
+    };
+    Ok(if path.is_relative() {
+        env::current_dir()?.join(path)
+    } else {
+        path
+    })
+}
+
 fn read_trust(state_dir: &Path, root: &Path) -> Result<TrustStatus> {
     let path = state_dir.join("projects.toml");
     let text = match fs::read_to_string(&path) {
@@ -726,15 +746,23 @@ fn prices(prices: ModelPrices) -> Result<ModelPrices> {
 }
 
 impl ModelCatalog {
-    fn load(path: &Path) -> Result<Self> {
-        let text = match fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+    fn load(path: &Path) -> Result<(Self, bool)> {
+        let mut catalog = Self::default();
+        catalog.merge_json(Path::new("<builtin-models>"), BUILTIN_MODELS, false)?;
+        let user_models = match fs::read_to_string(path) {
+            Ok(text) => catalog.merge_json(path, &text, true)? > 0,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(format!("{}: {error}", path.display()).into()),
         };
+        catalog.config_path = Some(path.with_file_name("config.toml"));
+        Ok((catalog, user_models))
+    }
+
+    fn merge_json(&mut self, path: &Path, text: &str, replace: bool) -> Result<usize> {
         let file: ModelsFile =
-            serde_json::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
-        let mut catalog = Self::default();
+            serde_json::from_str(text).map_err(|error| format!("{}: {error}", path.display()))?;
+        let mut seen = BTreeSet::new();
+        let mut model_count = 0;
         for (provider_id, provider) in file.providers {
             if provider_id.trim().is_empty() {
                 return Err(format!("{}: provider id must not be empty", path.display()).into());
@@ -759,28 +787,43 @@ impl ModelCatalog {
                     .into());
                 }
                 let key = format!("{provider_id}/{id}");
-                if catalog.models.contains_key(&key) {
+                if !seen.insert(key.clone()) || (!replace && self.models.contains_key(&key)) {
                     return Err(format!("{}: duplicate model {key:?}", path.display()).into());
                 }
-                let api = entry.api.or(provider.api).ok_or_else(|| {
-                    format!(
-                        "{}: providers.{provider_id}.models.{id}.api is required",
-                        path.display()
-                    )
-                })?;
+                let existing = self.models.get(&key).cloned();
+                let api = entry
+                    .api
+                    .or(provider.api)
+                    .or_else(|| existing.as_ref().map(|model| model.api))
+                    .ok_or_else(|| {
+                        format!(
+                            "{}: providers.{provider_id}.models.{id}.api is required",
+                            path.display()
+                        )
+                    })?;
                 let base_url = entry
                     .base_url
                     .clone()
                     .or_else(|| provider.base_url.clone())
+                    .or_else(|| existing.as_ref().and_then(|model| model.base_url.clone()))
                     .ok_or_else(|| {
                         format!(
                             "{}: providers.{provider_id}.models.{id}.baseUrl is required",
                             path.display()
                         )
                     })?;
-                let context_window = entry.context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW);
-                let reserve_output_tokens =
-                    entry.max_tokens.unwrap_or(DEFAULT_RESERVE_OUTPUT_TOKENS);
+                let context_window = entry.context_window.unwrap_or_else(|| {
+                    existing
+                        .as_ref()
+                        .map_or(DEFAULT_CONTEXT_WINDOW, |model| model.context_window)
+                });
+                let reserve_output_tokens = entry.max_tokens.unwrap_or_else(|| {
+                    existing
+                        .as_ref()
+                        .map_or(DEFAULT_RESERVE_OUTPUT_TOKENS, |model| {
+                            model.reserve_output_tokens
+                        })
+                });
                 if context_window == 0 || reserve_output_tokens >= context_window {
                     return Err(format!(
                         "{}: providers.{provider_id}.models.{id}.contextWindow must be positive \
@@ -790,9 +833,19 @@ impl ModelCatalog {
                     .into());
                 }
                 let pricing = prices(ModelPrices {
-                    input: entry.cost.input,
-                    cached_input: entry.cost.cache_read,
-                    output: entry.cost.output,
+                    input: entry
+                        .cost
+                        .input
+                        .or_else(|| existing.as_ref().and_then(|model| model.pricing.input)),
+                    cached_input: entry.cost.cache_read.or_else(|| {
+                        existing
+                            .as_ref()
+                            .and_then(|model| model.pricing.cached_input)
+                    }),
+                    output: entry
+                        .cost
+                        .output
+                        .or_else(|| existing.as_ref().and_then(|model| model.pricing.output)),
                 })
                 .map_err(|error| {
                     format!(
@@ -800,25 +853,44 @@ impl ModelCatalog {
                         path.display()
                     )
                 })?;
-                catalog.models.insert(
+                let provider_auth_changed =
+                    provider.api_key.is_some() || !provider.headers.is_empty();
+                self.models.insert(
                     key.clone(),
                     ModelSpec {
                         key,
                         id: id.to_owned(),
                         provider: Some(provider_id.clone()),
-                        display_name: entry.name,
+                        display_name: entry.name.or_else(|| {
+                            existing
+                                .as_ref()
+                                .and_then(|model| model.display_name.clone())
+                        }),
                         api,
                         base_url: Some(base_url),
-                        api_key_env: api_key_env.clone(),
+                        api_key_env: if provider_auth_changed {
+                            api_key_env.clone()
+                        } else {
+                            existing
+                                .as_ref()
+                                .map_or(api_key_env.clone(), |model| model.api_key_env.clone())
+                        },
                         api_key_env_explicit: false,
-                        env_references: env_references.clone(),
+                        env_references: if provider_auth_changed {
+                            env_references.clone()
+                        } else {
+                            existing.as_ref().map_or(env_references.clone(), |model| {
+                                model.env_references.clone()
+                            })
+                        },
                         context_window,
                         reserve_output_tokens,
                         pricing,
                     },
                 );
+                model_count += 1;
             }
-            catalog.providers.insert(
+            self.providers.insert(
                 provider_id,
                 CatalogProvider {
                     api_key: provider.api_key,
@@ -826,7 +898,7 @@ impl ModelCatalog {
                 },
             );
         }
-        Ok(catalog)
+        Ok(model_count)
     }
 
     pub fn resolve(&self, query: &str) -> Result<(String, ModelSpec)> {
@@ -842,6 +914,14 @@ impl ModelCatalog {
             .iter()
             .filter(|(_, spec)| spec.id == query)
             .collect::<Vec<_>>();
+        let non_codex = matches
+            .iter()
+            .copied()
+            .filter(|(_, spec)| spec.provider.as_deref() != Some(CODEX_PROVIDER))
+            .collect::<Vec<_>>();
+        if let [(key, spec)] = non_codex.as_slice() {
+            return Ok(((*key).clone(), (*spec).clone()));
+        }
         match matches.as_slice() {
             [(key, spec)] => Ok(((*key).clone(), (*spec).clone())),
             [] => Err(format!("unknown model {query:?}; use /models to list models").into()),
@@ -881,6 +961,7 @@ impl ModelCatalog {
                 api_key,
                 max_tokens: model.reserve_output_tokens,
                 headers: BTreeMap::new(),
+                codex_auth: None,
             });
         }
         let spec = self
@@ -907,13 +988,30 @@ impl ModelCatalog {
                     .map_err(|error| format!("could not resolve header {name:?}: {error}").into())
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
+        let codex_auth = if spec.api == ModelApi::OpenaiCodexResponses {
+            if model.provider.as_deref() != Some(CODEX_PROVIDER) {
+                return Err("openai-codex credentials require the openai-codex provider".into());
+            }
+            Some(AuthStore::new(
+                self.config_path
+                    .as_deref()
+                    .ok_or("openai-codex model catalog has no config path")?,
+            ))
+        } else {
+            None
+        };
         Ok(RuntimeModel {
             id: spec.id.clone(),
             api: spec.api,
-            base_url: model.base_url.clone(),
+            base_url: if spec.api == ModelApi::OpenaiCodexResponses {
+                None
+            } else {
+                model.base_url.clone()
+            },
             api_key,
             max_tokens: spec.reserve_output_tokens,
             headers,
+            codex_auth,
         })
     }
 
@@ -1019,15 +1117,15 @@ fn price_report(price: Option<f64>) -> String {
 }
 
 impl Config {
+    pub fn path(opts: &Options) -> Result<PathBuf> {
+        let (config, _) = resolve(opts.config.clone(), "PRAXIS_CONFIG", None, "");
+        resolved_config_path(config)
+    }
+
     pub fn load(opts: Options) -> Result<Self> {
         let mut fields = Vec::new();
         let mut add = |key: &str, value: String, source: &str| {
             fields.push((key.to_owned(), value, source.to_owned()))
-        };
-        let home = || {
-            env::var_os("HOME")
-                .map(PathBuf::from)
-                .ok_or("HOME is not set")
         };
         let source = if opts.workspace.is_some() {
             "CLI"
@@ -1045,18 +1143,7 @@ impl Config {
         add("workspace", workspace.display().to_string(), source);
         let (config, source) = resolve(opts.config, "PRAXIS_CONFIG", None, "");
         let optional = config.is_none();
-        let path = match config {
-            Some(p) => p,
-            None => home()?.join(".config/praxis/config.toml"),
-        };
-        // A relative path would mean a different file in every directory a
-        // session is reopened from, so it is fixed to the directory it was
-        // resolved in.
-        let path = if path.is_relative() {
-            env::current_dir()?.join(path)
-        } else {
-            path
-        };
+        let path = resolved_config_path(config)?;
         let global = path.display().to_string();
         add("config", global.clone(), &source);
         let state_dir = resolve_state_dir(opts.state_dir.as_deref())?;
@@ -1086,7 +1173,6 @@ impl Config {
             }
         };
         let (model, s) = resolve(opts.model, "PRAXIS_MODEL", g.model.name.clone(), &global);
-        add("model.name", model.clone().unwrap_or_default(), &s);
         let effort = g
             .model
             .effort
@@ -1110,10 +1196,35 @@ impl Config {
         let (base_override, base_source) =
             resolve(opts.base_url, "PRAXIS_BASE_URL", None::<String>, &global);
         let default_base_url = g.model.base_url.clone();
-        let mut model_catalog = ModelCatalog::load(&models_path)?;
+        let (mut model_catalog, user_has_models) = ModelCatalog::load(&models_path)?;
+        let needs_codex_default = model.is_none()
+            && !user_has_models
+            && base_override.is_none()
+            && default_base_url.is_none();
+        let codex_logged_in = needs_codex_default
+            && matches!(
+                AuthStore::new(&path).status()?,
+                crate::auth::Status::LoggedIn { .. }
+            );
+        let model = if needs_codex_default && codex_logged_in {
+            Some(format!("openai-codex/{CODEX_DEFAULT_MODEL}"))
+        } else {
+            model
+        };
+        add(
+            "model.name",
+            model.clone().unwrap_or_default(),
+            if s == "default" && model.is_some() {
+                "default model"
+            } else {
+                &s
+            },
+        );
         if let Some(base_url) = base_override.as_ref() {
             for spec in model_catalog.models.values_mut() {
-                spec.base_url = Some(base_url.clone());
+                if spec.api != ModelApi::OpenaiCodexResponses {
+                    spec.base_url = Some(base_url.clone());
+                }
             }
         }
         let default_api_key_env = g
@@ -1134,7 +1245,14 @@ impl Config {
             .unwrap_or(DEFAULT_RESERVE_OUTPUT_TOKENS);
         let catalog_selected = model
             .as_deref()
-            .filter(|_| !model_catalog.models.is_empty())
+            .filter(|query| {
+                user_has_models
+                    || query.starts_with("openai-codex/")
+                    || (base_override.is_none()
+                        && default_base_url.is_none()
+                        && (model_catalog.models.contains_key(*query)
+                            || model_catalog.models.values().any(|spec| spec.id == **query)))
+            })
             .map(|query| model_catalog.resolve(query))
             .transpose()?;
         let selected_key = catalog_selected
@@ -1481,7 +1599,12 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
-    use super::{ModelPrices, env_name_matches};
+    use super::{Config, ModelApi, ModelCatalog, ModelPrices, Options, env_name_matches};
+    use std::{fs, path::Path};
+
+    fn config(root: &Path) -> std::path::PathBuf {
+        root.join("config.toml")
+    }
 
     #[test]
     fn environment_patterns_support_common_wildcards() {
@@ -1504,5 +1627,70 @@ mod tests {
         };
         assert_eq!(prices.cost(1_000_000, 0, 100_000), Some(1.4));
         assert_eq!(prices.cost(1_000_000, 1, 0), None);
+    }
+
+    #[test]
+    fn builtin_codex_catalog_is_overridable() {
+        let root = tempfile::tempdir().unwrap();
+        let models_path = root.path().join("models.json");
+        fs::write(
+            &models_path,
+            r#"{
+              "providers": {
+                "openai-codex": {
+                  "models": [{
+                    "id": "gpt-6.2-sol",
+                    "name": "Custom Codex",
+                    "contextWindow": 200000,
+                    "maxTokens": 4096
+                  }]
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        let (catalog, user_models) = ModelCatalog::load(&models_path).unwrap();
+        assert!(user_models);
+        let (_, model) = catalog.resolve("openai-codex/gpt-6.2-sol").unwrap();
+        assert_eq!(model.display_name.as_deref(), Some("Custom Codex"));
+        assert_eq!(model.context_window, 200_000);
+        assert_eq!(model.reserve_output_tokens, 4096);
+        assert_eq!(model.pricing.input, None);
+    }
+
+    #[test]
+    fn codex_login_selects_default_without_taking_over_direct_models() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("auth.json"),
+            r#"{"openai-codex":{"type":"oauth","access":"access-test","refresh":"refresh-test","expires":1,"accountId":"acct-test"}}"#,
+        )
+        .unwrap();
+        let path = config(root.path());
+        fs::write(&path, "").unwrap();
+        let selected = Config::load(Options {
+            workspace: Some(root.path().to_path_buf()),
+            config: Some(path.clone()),
+            state_dir: Some(root.path().join("state")),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(selected.model_key, "openai-codex/gpt-6.2-sol");
+        assert_eq!(selected.api, ModelApi::OpenaiCodexResponses);
+
+        fs::write(
+            &path,
+            "[model]\nname='direct-model'\nbase_url='https://direct.invalid/v1'",
+        )
+        .unwrap();
+        let direct = Config::load(Options {
+            workspace: Some(root.path().to_path_buf()),
+            config: Some(path),
+            state_dir: Some(root.path().join("state")),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(direct.model_provider, None);
+        assert_eq!(direct.api, ModelApi::OpenaiResponses);
     }
 }

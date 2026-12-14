@@ -1,5 +1,6 @@
 use crate::{
     Provider, ProviderResponse, Result,
+    auth::AuthStore,
     cancel::Cancellation,
     config::{ModelApi, RuntimeModel},
     provider::{DeltaSink, Usage, runtime_model_url},
@@ -29,6 +30,8 @@ pub struct Chat {
     effort: Option<String>,
     max_tokens: usize,
     headers: BTreeMap<String, String>,
+    api: ModelApi,
+    codex_auth: Option<AuthStore>,
     cancellation: Cancellation,
     delta: Option<DeltaSink>,
     runtime: Runtime,
@@ -40,11 +43,12 @@ impl Chat {
             ModelApi::OpenaiResponses => AdapterKind::OpenAIResp,
             ModelApi::OpenaiCompletions => AdapterKind::OpenAI,
             ModelApi::AnthropicMessages => AdapterKind::Anthropic,
-            ModelApi::OpenaiCodexResponses => {
-                return Err("openai-codex-responses is not implemented yet".into());
-            }
+            ModelApi::OpenaiCodexResponses => AdapterKind::OpenAIResp,
         };
         let (model, mut url) = runtime_model_url(&config)?;
+        if config.api == ModelApi::OpenaiCodexResponses && config.codex_auth.is_none() {
+            return Err("openai-codex requires ChatGPT login; run `praxis login`".into());
+        }
         let api_key = take_auth_headers(&mut config.headers)
             .or(config.api_key)
             .unwrap_or_default();
@@ -64,6 +68,8 @@ impl Chat {
             effort,
             max_tokens: config.max_tokens,
             headers: config.headers,
+            api: config.api,
+            codex_auth: config.codex_auth,
             cancellation: Cancellation::new(),
             delta: None,
             runtime: tokio::runtime::Builder::new_current_thread()
@@ -84,23 +90,7 @@ impl Chat {
 impl Provider for Chat {
     fn respond(&mut self, request: Value) -> Result<ProviderResponse> {
         let (request, tool_choice) = request_from(request)?;
-        let mut options = ChatOptions::default()
-            .with_capture_content(true)
-            .with_capture_tool_calls(true)
-            .with_capture_reasoning_content(true)
-            .with_capture_usage(true)
-            .with_max_tokens(u32::try_from(self.max_tokens)?);
-        if let Some(effort) = self.effort.as_deref() {
-            options = options.with_reasoning_effort(reasoning_effort(effort)?);
-        }
-        if !self.headers.is_empty() {
-            options = options.with_extra_headers(
-                self.headers
-                    .iter()
-                    .map(|(name, value)| (name.clone(), value.clone()))
-                    .collect::<Vec<_>>(),
-            );
-        }
+        let mut options = request_options(self.api, self.max_tokens, self.effort.as_deref())?;
         if let Some(tool_choice) = tool_choice {
             options = options.with_tool_choice(tool_choice);
         }
@@ -109,7 +99,9 @@ impl Provider for Chat {
             target,
             effort: _,
             max_tokens: _,
-            headers: _,
+            headers,
+            api: _,
+            codex_auth,
             cancellation,
             delta,
             runtime,
@@ -119,6 +111,8 @@ impl Provider for Chat {
             target.clone(),
             request,
             options,
+            headers,
+            codex_auth.as_ref(),
             delta.as_mut(),
         ));
         runtime.block_on(async {
@@ -137,11 +131,22 @@ impl Provider for Chat {
 
 async fn exchange(
     client: &Client,
-    target: ServiceTarget,
+    mut target: ServiceTarget,
     request: ChatRequest,
-    options: ChatOptions,
+    mut options: ChatOptions,
+    headers: &BTreeMap<String, String>,
+    codex_auth: Option<&AuthStore>,
     mut delta: Option<&mut DeltaSink>,
 ) -> Result<ProviderResponse> {
+    let mut headers = headers.clone();
+    if let Some(auth) = codex_auth {
+        let credentials = auth.credentials().await?;
+        target.auth = AuthData::from_single(credentials.access_token);
+        codex_headers(&mut headers, credentials.account_id);
+    }
+    if !headers.is_empty() {
+        options = options.with_extra_headers(headers.into_iter().collect::<Vec<_>>());
+    }
     let started = Instant::now();
     let mut response = client
         .exec_chat_stream(target, request, Some(&options))
@@ -167,6 +172,30 @@ async fn exchange(
         }
     }
     Err("model stream ended before completion".into())
+}
+
+fn request_options(api: ModelApi, max_tokens: usize, effort: Option<&str>) -> Result<ChatOptions> {
+    let mut options = ChatOptions::default()
+        .with_capture_content(true)
+        .with_capture_tool_calls(true)
+        .with_capture_reasoning_content(true)
+        .with_capture_usage(true);
+    if api != ModelApi::OpenaiCodexResponses {
+        options = options.with_max_tokens(u32::try_from(max_tokens)?);
+    }
+    if let Some(effort) = effort {
+        options = options.with_reasoning_effort(reasoning_effort(effort)?);
+    }
+    Ok(options)
+}
+
+fn codex_headers(headers: &mut BTreeMap<String, String>, account_id: String) {
+    headers.insert("chatgpt-account-id".to_owned(), account_id);
+    headers.insert("originator".to_owned(), "praxis".to_owned());
+    headers.insert(
+        "OpenAI-Beta".to_owned(),
+        "responses=experimental".to_owned(),
+    );
 }
 
 fn request_from(request: Value) -> Result<(ChatRequest, Option<ToolChoice>)> {
@@ -469,5 +498,25 @@ mod tests {
             headers,
             BTreeMap::from([("x-provider".into(), "header-value".into())])
         );
+    }
+
+    #[test]
+    fn codex_omits_output_limit_and_sets_protocol_headers() {
+        assert!(
+            request_options(ModelApi::OpenaiCodexResponses, 16_384, None)
+                .unwrap()
+                .max_tokens
+                .is_none()
+        );
+        assert_eq!(
+            request_options(ModelApi::OpenaiResponses, 16_384, None)
+                .unwrap()
+                .max_tokens,
+            Some(16_384)
+        );
+        let mut headers = BTreeMap::new();
+        codex_headers(&mut headers, "acct-test".into());
+        assert_eq!(headers["chatgpt-account-id"], "acct-test");
+        assert_eq!(headers["originator"], "praxis");
     }
 }

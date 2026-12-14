@@ -1,5 +1,7 @@
 use praxis::{
-    Approver, Command, Result, Session, UndoApprover, client, command_report,
+    Approver, Command, Result, Session, UndoApprover,
+    auth::AuthStore,
+    client, command_report,
     config::{Config, Options, ProjectTrust, TrustStatus},
     daemon,
 };
@@ -10,6 +12,9 @@ use std::{
 };
 
 const USAGE: &str = "Usage: praxis [OPTIONS] config show [--sources]
+       praxis [OPTIONS] login
+       praxis [OPTIONS] logout
+       praxis [OPTIONS] auth status
        praxis [OPTIONS] trust
        praxis [OPTIONS] trust status
        praxis [OPTIONS] untrust
@@ -89,6 +94,24 @@ fn prepare_trust(opts: &Options) -> Result<ProjectTrust> {
         );
     }
     Ok(trust)
+}
+
+fn auth_action(opts: Options, action: &str) -> Result<()> {
+    let store = AuthStore::new(Config::path(&opts)?);
+    match action {
+        "login" => tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?
+            .block_on(store.login("openai-codex"))
+            .map(|report| println!("{report}")),
+        "logout" => {
+            store.logout()?;
+            println!("OpenAI Codex: logged out");
+            Ok(())
+        }
+        "status" => store.status_report().map(|report| println!("{report}")),
+        other => Err(format!("unknown auth command '{other}'").into()),
+    }
 }
 
 fn main() -> ExitCode {
@@ -227,6 +250,17 @@ fn cli() -> Result<()> {
                 trust.record(false)?;
                 println!("untrusted: {}", trust.root.display());
                 return Ok(());
+            }
+            "login" | "logout" | "auth" => {
+                let action = if arg == "auth" {
+                    args.next().ok_or("expected auth status")?
+                } else {
+                    arg
+                };
+                if args.next().is_some() {
+                    return Err(format!("{action} takes no arguments").into());
+                }
+                return auth_action(opts, &action);
             }
             "undo" => {
                 if args.next().is_some() {
