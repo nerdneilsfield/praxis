@@ -1,21 +1,34 @@
+mod common;
+
 use praxis::{
-    Result, Session,
+    Result, Session, TurnOp,
     config::{Config, Options},
     daemon,
     rpc::{
         PROTOCOL_VERSION, build_id,
         client::RpcClient,
-        types::{SessionNotification, SessionsListParams},
+        types::{
+            DecisionAnswerParams, DecisionAnswerResult, InboxQueueParams, InboxQueueResult,
+            SessionHistoryParams, SessionHistoryResult, SessionNotification, SessionsListParams,
+            TrustStatusKind, TurnStartParams, TurnStartResult, WatchNotification,
+            WorkspaceTrustParams, WorkspaceTrustResult,
+        },
     },
 };
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
+    thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -266,5 +279,536 @@ async fn daemon_proxy_stdio_initialize_and_schema() -> Result<()> {
     assert!(schema["subscriptions"]["session/subscribe"].is_object());
     assert!(schema["$defs"].is_object());
 
+    Ok(())
+}
+
+struct StubGateway {
+    addr: SocketAddr,
+    requests: tokio::sync::mpsc::UnboundedReceiver<Value>,
+    responses: Option<Sender<Value>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl StubGateway {
+    fn start() -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let (req_tx, req_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (resp_tx, resp_rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !stop_thread.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if stream.set_nonblocking(false).is_err() {
+                            continue;
+                        }
+                        if let Err(err) = serve_stub_gateway(stream, &req_tx, &resp_rx) {
+                            eprintln!("stub gateway: {err}");
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(err) => {
+                        eprintln!("stub gateway accept: {err}");
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            addr,
+            requests: req_rx,
+            responses: Some(resp_tx),
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    async fn next_request(&mut self) -> Result<Value> {
+        tokio::time::timeout(Duration::from_secs(10), self.requests.recv())
+            .await?
+            .ok_or_else(|| "stub gateway request channel closed".into())
+    }
+
+    fn respond(&self, output: Value) -> Result<()> {
+        self.responses
+            .as_ref()
+            .ok_or("stub gateway closed")?
+            .send(output)?;
+        Ok(())
+    }
+}
+
+impl Drop for StubGateway {
+    fn drop(&mut self) {
+        self.responses.take();
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn serve_stub_gateway(
+    mut stream: TcpStream,
+    requests: &tokio::sync::mpsc::UnboundedSender<Value>,
+    responses: &Receiver<Value>,
+) -> Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    let mut length = 0usize;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            return Err("stub gateway EOF before headers".into());
+        }
+        let text = line.trim_end();
+        if text.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = text.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse()?;
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body)?;
+    let req: Value = serde_json::from_slice(&body)?;
+    let _ = requests.send(req);
+    let output = responses.recv()?;
+
+    let mut sse = String::new();
+    let text = common::text(&output);
+    if !text.is_empty() {
+        sse.push_str(&common::text_delta(&text));
+    }
+    sse.push_str(&common::completed("rpc-test", &output, None));
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        sse.len(),
+        sse
+    )?;
+    stream.flush()?;
+    Ok(())
+}
+
+fn final_answer(text: &str) -> Value {
+    json!([{
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": text}]
+    }])
+}
+
+fn setup_gateway_daemon(
+    root: &Path,
+    base_url: &str,
+) -> Result<(PathBuf, PathBuf, PathBuf, DaemonGuard)> {
+    let home = root.join("home");
+    let workspace = root.join("ws");
+    let state = root.join("state");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir_all(&state)?;
+    let config_path = root.join("config.toml");
+    fs::write(
+        &config_path,
+        format!(
+            "[model]\nname = \"rpc-test\"\nbase_url = \"{base_url}\"\n[execution]\nenv_exclude = ['CARGO_PKG_*']\nresult_bytes = 1024\n"
+        ),
+    )?;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_praxis"));
+    cmd.env("HOME", &home)
+        .env("PRAXIS_API_KEY", "rpc-test-key")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("all_proxy")
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--config")
+        .arg(&config_path)
+        .args(["daemon", "start"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let output = cmd.output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "daemon start failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok((workspace, state.clone(), config_path, DaemonGuard { state }))
+}
+
+async fn wait_turn_finished(
+    sub: &mut jsonrpsee::core::client::Subscription<SessionNotification>,
+    expected_turn: &str,
+) -> Result<Value> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let item = tokio::time::timeout_at(deadline, sub.next())
+            .await?
+            .ok_or("subscription ended unexpectedly")??;
+        if let SessionNotification::Event {
+            turn_id,
+            kind,
+            payload,
+            ..
+        } = item
+            && turn_id == expected_turn
+        {
+            if kind == "turn_finished" {
+                return Ok(payload);
+            }
+            if kind == "turn_failed" {
+                return Err(format!("turn {turn_id} failed: {payload}").into());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn rpc_full_turn_queue_decision_and_history() -> Result<()> {
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let ws_str = workspace.display().to_string();
+    let cfg_str = config_path.display().to_string();
+
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-rpc-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+
+    let trust: WorkspaceTrustResult = client
+        .request(
+            "workspace/trust",
+            WorkspaceTrustParams {
+                workspace: ws_str.clone(),
+                set: Some(true),
+                origin: None,
+            },
+        )
+        .await?;
+    assert_eq!(trust.trust, TrustStatusKind::Trusted);
+
+    let first: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: ws_str.clone(),
+                turn: TurnOp::Message("hello rpc".into()),
+                session_id: None,
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str.clone()),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert!(first.created);
+
+    let mut sub = client.subscribe_session(&first.session_id, 0).await?;
+    gateway.next_request().await?;
+    gateway.respond(final_answer("first rpc reply"))?;
+    let first_payload = wait_turn_finished(&mut sub, &first.turn_id).await?;
+    assert_eq!(first_payload["text"], json!("first rpc reply"));
+
+    let queued: InboxQueueResult = client
+        .request(
+            "inbox/queue",
+            InboxQueueParams {
+                session_id: first.session_id.clone(),
+                text: "queued rpc follow-up".into(),
+                replaces: None,
+                workspace: Some(ws_str.clone()),
+                model: Some("rpc-test".into()),
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str.clone()),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    let queued_turn = queued.turn_id.ok_or("queued turn id missing")?;
+    gateway.next_request().await?;
+    gateway.respond(final_answer("queued rpc reply"))?;
+    let queued_payload = wait_turn_finished(&mut sub, &queued_turn).await?;
+    assert_eq!(queued_payload["text"], json!("queued rpc reply"));
+
+    // Refine triggers `decision_opened` for a workspace write and blocks until `decision/answer`.
+    let refine: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: ws_str.clone(),
+                turn: TurnOp::Refine { global: false },
+                session_id: Some(first.session_id.clone()),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    gateway.next_request().await?;
+    let proposal =
+        json!({"files": [{"path": "MEMORY.md", "content": "rpc decided\n"}]}).to_string();
+    gateway.respond(final_answer(&proposal))?;
+
+    let decision_id = loop {
+        let item = tokio::time::timeout(Duration::from_secs(10), sub.next())
+            .await?
+            .ok_or("subscription closed before decision_opened")??;
+        if let SessionNotification::Event {
+            turn_id,
+            kind,
+            payload,
+            ..
+        } = item
+            && turn_id == refine.turn_id
+            && kind == "decision_opened"
+        {
+            break payload["decision_id"]
+                .as_str()
+                .ok_or("decision_id missing")?
+                .to_owned();
+        }
+    };
+
+    let answered: DecisionAnswerResult = client
+        .request(
+            "decision/answer",
+            DecisionAnswerParams {
+                session_id: first.session_id.clone(),
+                decision_id,
+                accepted: true,
+                origin: None,
+            },
+        )
+        .await?;
+    assert!(answered.resolved);
+    wait_turn_finished(&mut sub, &refine.turn_id).await?;
+    assert_eq!(
+        fs::read_to_string(workspace.join(".praxis/memories/MEMORY.md"))?,
+        "rpc decided\n"
+    );
+
+    let history: SessionHistoryResult = client
+        .request(
+            "session/history",
+            SessionHistoryParams {
+                session_id: first.session_id,
+                after: 0,
+                limit: Some(100),
+                origin: None,
+            },
+        )
+        .await?;
+    let kinds: Vec<&str> = history.events.iter().map(|e| e.kind.as_str()).collect();
+    assert!(kinds.contains(&"turn_started"), "{kinds:?}");
+    assert!(kinds.contains(&"inbox_queued"), "{kinds:?}");
+    assert!(kinds.contains(&"decision_opened"), "{kinds:?}");
+    assert!(kinds.contains(&"decision_resolved"), "{kinds:?}");
+    assert!(kinds.contains(&"turn_finished"), "{kinds:?}");
+    assert!(history.events.windows(2).all(|w| w[0].seq < w[1].seq));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn events_watch_receives_lifecycle_and_unwatches() -> Result<()> {
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let ws_str = workspace.display().to_string();
+    let cfg_str = config_path.display().to_string();
+
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-rpc-watch-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+
+    let mut watch = client
+        .subscribe_watch(Some(0), Some(ws_str.clone()))
+        .await?;
+    let first_msg = tokio::time::timeout(Duration::from_secs(5), watch.next())
+        .await
+        .map_err(|_| "timeout waiting for watch caught_up")?
+        .ok_or("watch ended before caught_up")??;
+    assert!(matches!(
+        first_msg,
+        WatchNotification::State { caught_up: true }
+    ));
+
+    let started: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: ws_str.clone(),
+                turn: TurnOp::Message("hello watch".into()),
+                session_id: None,
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str.clone()),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    gateway
+        .next_request()
+        .await
+        .map_err(|e| format!("timeout waiting for first request: {e}"))?;
+    gateway.respond(final_answer("watch reply"))?;
+
+    let mut saw_started = false;
+    let mut saw_finished = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !(saw_started && saw_finished) {
+        let notif = tokio::time::timeout_at(deadline, watch.next())
+            .await
+            .map_err(|_| {
+                format!("timeout waiting for watch events (started={saw_started}, finished={saw_finished})")
+            })?
+            .ok_or("watch closed early")??;
+        if let WatchNotification::Event {
+            session_id,
+            turn_id,
+            kind,
+            ..
+        } = notif
+            && session_id == started.session_id
+            && turn_id == started.turn_id
+        {
+            if kind == "turn_started" {
+                saw_started = true;
+            } else if kind == "turn_finished" {
+                saw_finished = true;
+            }
+        }
+    }
+
+    // Second turn gives compaction enough history to ask the model for a handoff.
+    let second: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: ws_str.clone(),
+                turn: TurnOp::Message("second turn".into()),
+                session_id: Some(started.session_id.clone()),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str.clone()),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    gateway
+        .next_request()
+        .await
+        .map_err(|e| format!("timeout waiting for second request: {e}"))?;
+    gateway.respond(final_answer("second watch reply"))?;
+    loop {
+        let notif = tokio::time::timeout_at(deadline, watch.next())
+            .await
+            .map_err(|_| "timeout waiting for second turn_finished")?
+            .ok_or("watch closed early")??;
+        if let WatchNotification::Event {
+            session_id,
+            turn_id,
+            kind,
+            ..
+        } = notif
+            && session_id == started.session_id
+            && turn_id == second.turn_id
+            && kind == "turn_finished"
+        {
+            break;
+        }
+    }
+
+    // Verify compact turns also emit `turn_finished` with report text and reach watchers.
+    let compact: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: ws_str,
+                turn: TurnOp::Compact {},
+                session_id: Some(started.session_id.clone()),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    gateway
+        .next_request()
+        .await
+        .map_err(|e| format!("timeout waiting for compact request: {e}"))?;
+    gateway.respond(final_answer("compact handoff report"))?;
+
+    loop {
+        let notif = tokio::time::timeout_at(deadline, watch.next())
+            .await
+            .map_err(|_| "timeout waiting for compact turn_finished")?
+            .ok_or("watch closed before compact finished")??;
+        if let WatchNotification::Event {
+            session_id,
+            turn_id,
+            kind,
+            payload,
+            ..
+        } = notif
+            && session_id == started.session_id
+            && turn_id == compact.turn_id
+            && kind == "turn_finished"
+        {
+            let text = payload["text"]
+                .as_str()
+                .ok_or("compact turn_finished missing payload.text")?;
+            assert!(text.contains("input tokens"), "unexpected report: {text}");
+            break;
+        }
+    }
+
+    drop(watch);
+    client.daemon_stop().await?;
     Ok(())
 }
