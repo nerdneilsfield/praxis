@@ -4,7 +4,7 @@ Praxis 是一个终端代码代理，提供交互式 TUI、单轮 CLI 调用与�
 
 ## 安装
 
-运行时需要在 `PATH` 中提供 `Git`、`ripgrep` 与 `Bash`，使用 Python 工具时还需要 `python3`。`Bash` 的路径可在全局配置 `execution.shell` 中指定，默认 `/bin/bash`。官方发布归档已编入 SQLite 并在 Linux 目标下静态链接 OpenSSL。
+运行时需要在 `PATH` 中提供 `Git`、`ripgrep` 与 `Bash`，使用 Python 工具时还需要 `python3`。`Bash` 的路径可在全局配置 `execution.shell` 中指定，默认 `/bin/bash`。发布的 Linux 二进制（musl 目标）完全静态链接，不依赖任何动态库，SQLite 与 TLS 均已编入；macOS 二进制仅链接系统自带库。
 
 从 [GitHub Releases](https://github.com/nerdneilsfield/praxis/releases) 下载对应平台的 `praxis-<version>-<target>.tar.gz` 与 `SHA256SUMS`。其中 `<version>` 为发布版本号，如 `0.1.0`；`<target>` 取 `linux-x86_64`、`linux-aarch64`、`macos-x86_64` 或 `macos-aarch64`。
 

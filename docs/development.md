@@ -13,7 +13,7 @@ Ubuntu / Debian 上安装原生编译与运行时依赖：
 sudo apt-get update
 sudo apt-get install -y \
   build-essential curl git pkg-config unzip \
-  libsqlite3-dev ripgrep sqlite3
+  ripgrep sqlite3
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
   | sh -s -- -y --profile minimal --default-toolchain stable \
       -c rustfmt -c clippy
@@ -24,11 +24,11 @@ curl -fsSL https://bun.sh/install | bash
 export PATH="$HOME/.bun/bin:$PATH"
 ```
 
-原生构建默认链接系统 SQLite；开启 `bundled-sqlite` feature 会将 SQLite 静态编入二进制。Linux 目标依赖在 `Cargo.toml` 中启用了 `openssl` 的 `vendored` 特性，直接通过 Cargo 编入静态 OpenSSL：
+SQLite 由 `rusqlite` 的 `bundled` 特性始终静态编入二进制，不需要系统 `libsqlite3`。Linux 目标依赖在 `Cargo.toml` 中启用了 `openssl` 的 `vendored` 特性，直接通过 Cargo 编入静态 OpenSSL：
 
 ```bash
 cargo build --release --locked
-cargo install --path . --locked --features bundled-sqlite
+cargo install --path . --locked
 ```
 
 ## 测试、基准与静态检查
@@ -76,21 +76,21 @@ cargo bench --bench session_resume
 
 ## 交叉编译与打包
 
-Ubuntu 环境下交叉编译 `linux-x86_64` 与 `linux-aarch64` 发布归档需安装 `Zig`（发布工作流固定使用 `0.17.1`）与 `cargo-zigbuild`（`0.25.0`），并复用 [`.cargo/config.toml`](../.cargo/config.toml) 中的 `zig-linux` 别名：
+Ubuntu 环境下交叉编译 `linux-x86_64` 与 `linux-aarch64` 发布归档（目标为 `*-unknown-linux-musl`，产物完全静态链接）需安装 `Zig`（发布工作流固定使用 `0.17.1`）与 `cargo-zigbuild`（`0.25.0`），并复用 [`.cargo/config.toml`](../.cargo/config.toml) 中的 `zig-linux` 别名：
 
 ```bash
 cargo install cargo-zigbuild --version 0.25.0 --locked
-rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 cargo zig-linux
-./scripts/package-release.sh x86_64-unknown-linux-gnu
-./scripts/package-release.sh aarch64-unknown-linux-gnu
+./scripts/package-release.sh x86_64-unknown-linux-musl
+./scripts/package-release.sh aarch64-unknown-linux-musl
 ```
 
 在 macOS 上交叉打包两个架构的命令：
 
 ```bash
 rustup target add x86_64-apple-darwin aarch64-apple-darwin
-cargo zigbuild --release --locked --features bundled-sqlite \
+cargo zigbuild --release --locked \
   --target x86_64-apple-darwin \
   --target aarch64-apple-darwin
 ./scripts/package-release.sh x86_64-apple-darwin
