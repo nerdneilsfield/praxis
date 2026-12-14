@@ -7,13 +7,13 @@
 ## 已交付
 
 ### M5 · 已通过 · 编程与纠错
-模型自主选择工作方法。JavaScript 异常按原调用编号回传，模型可以继续修正代码并执行。参考 FreeHand 的 run_turn 和 jcode 的 response_recovery。提交 7f98582。
+模型自主选择工作方法。JavaScript 异常按原调用编号回传，模型可以继续修正代码并执行。参考 FreeHand 的 run_turn 和 jcode 的 response_recovery。提交 5849e7f。
 
 ### M6 · 已通过 · Code Mode
-支持文件读写、精确补丁、搜索、Git 状态与差异，以及跨工具调用的后台任务。参考 jcode 的 edit 和 Prime Agent 的 persistent_shells，后台进程由当前回合管理。提交 9924d3c、96bac17、c3b16af。
+支持文件读写、精确补丁、搜索、Git 状态与差异，以及跨工具调用的后台任务。参考 jcode 的 edit 和 Prime Agent 的 persistent_shells，后台进程由当前回合管理。提交 c8f4932、33e9cca、04b2657。
 
 ### M7 · 已通过 · 项目信任和撤销
-采用 FreeHand 的项目级信任，模型自主执行。用户可设置执行前 Hook 和环境过滤。参考 FreeHand 快照与 OpenCode 的 revert，按回合撤销文件变更，保留用户原有工作。提交 c92cc96、1300f34、30e4375、5448c8b。
+采用 FreeHand 的项目级信任，模型自主执行。用户可设置执行前 Hook 和环境过滤。参考 FreeHand 快照与 OpenCode 的 revert，按回合撤销文件变更，保留用户原有工作。提交 2d6bc69、f4971eb、60b9c19、fc3e230。
 
 ## 实施顺序
 
@@ -36,12 +36,12 @@ CLI 和 TUI 共享模型列表、切换和推理强度。展示上下文、缓�
 
 ## 进度与证据
 
-M8 · 44e1515、9ef5f22、8699f41、7215fc9 删除两项旧版测试，0f7b308 合并建表 SQL，38 项离线测试通过。Antigravity 已通过。
+M8 · 42ed82b、1acfc29、9d4b9fe、360f096 删除两项旧版测试，23de977 合并建表 SQL，38 项离线测试通过。Antigravity 已通过。
 
-M9 · 592d210、2923c66、7588f1d，39 项测试与专项 PTY 验证通过。Antigravity 已通过。
+M9 · 348c30a、3e6c711、85d3b55，39 项测试与专项 PTY 验证通过。Antigravity 已通过。
 
-M10 · cf82424、cabe576、ea369dd，41 项测试和本地网关验收通过。Antigravity 已通过。
+M10 · fa57040、d407e3b、06c5066，41 项测试和本地网关验收通过。Antigravity 已通过。
 
-M11 · 366d3e7、970fc62、19c4a3d，46 项测试通过，600 ms 父超时实测 668 ms 退出。Antigravity 已通过。
+M11 · a0e17d0、30c6e83、9f1b725，46 项测试通过，600 ms 父超时实测 668 ms 退出。Antigravity 已通过。
 
-M12 · d857526、0391d52、fcadae5，macOS 与 Ubuntu ARM64 各 46 项测试通过，完成两端打包、解包运行及 macOS 安装验证。GitHub Actions 未触发。Antigravity 已通过。
+M12 · ac936be、e6033a7、572252e，macOS 与 Ubuntu ARM64 各 46 项测试通过，完成两端打包、解包运行及 macOS 安装验证。GitHub Actions 未触发。Antigravity 已通过。
