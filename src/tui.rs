@@ -47,12 +47,13 @@ struct WorkerConfig {
 
 impl From<Config> for WorkerConfig {
     fn from(config: Config) -> Self {
+        let model = config.model_explicit.then_some(config.model).flatten();
         Self {
             workspace: config.workspace,
             state_dir: config.state_dir,
             config_path: config.config_path,
             config_explicit: config.config_explicit,
-            model: config.model,
+            model,
             base_url: config.base_url_override,
         }
     }
@@ -1573,8 +1574,12 @@ fn forward_event(tx: &Sender<WorkerMessage>, frame: &Value) {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_paste;
-    use crate::auth::AuthCommand;
+    use super::{WorkerConfig, normalize_paste};
+    use crate::{
+        auth::AuthCommand,
+        config::{Config, Options},
+    };
+    use std::fs;
 
     #[test]
     fn paste_normalizes_crlf_and_cr_to_lf() {
@@ -1604,5 +1609,26 @@ mod tests {
             AuthCommand::Status
         );
         assert!(AuthCommand::from_slash("hello").is_none());
+    }
+
+    #[test]
+    fn worker_config_ignores_auth_derived_model() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("auth.json"),
+            r#"{"openai-codex":{"type":"oauth","access":"access-test","refresh":"refresh-test","expires":1,"accountId":"acct-test"}}"#,
+        )
+        .unwrap();
+        let config_path = root.path().join("config.toml");
+        fs::write(&config_path, "").unwrap();
+        let config = Config::load(Options {
+            workspace: Some(root.path().to_path_buf()),
+            config: Some(config_path),
+            state_dir: Some(root.path().join("state")),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(config.model.as_deref(), Some("openai-codex/gpt-6.2-sol"));
+        assert_eq!(WorkerConfig::from(config).model, None);
     }
 }

@@ -491,6 +491,7 @@ pub struct Config {
     pub warn_lines: usize,
     pub warn_tokens: usize,
     pub model: Option<String>,
+    pub(crate) model_explicit: bool,
     pub model_key: String,
     pub model_id: String,
     pub model_provider: Option<String>,
@@ -1287,6 +1288,7 @@ impl Config {
             }
         };
         let (model, s) = resolve(opts.model, "PRAXIS_MODEL", g.model.name.clone(), &global);
+        let model_explicit = s != "default";
         let effort = g
             .model
             .effort
@@ -1402,6 +1404,7 @@ impl Config {
         }
         if builtin_api_key_provider
             && !selected_user_base_url
+            && base_override.is_none()
             && let Some(base_url) = default_base_url.as_ref()
         {
             selected.base_url = Some(base_url.clone());
@@ -1649,6 +1652,7 @@ impl Config {
             warn_lines,
             warn_tokens,
             model,
+            model_explicit,
             model_key: selected.key,
             model_id: selected.id,
             model_provider: selected.provider,
@@ -1937,6 +1941,17 @@ mod tests {
         .unwrap();
         assert_eq!(selected.model_provider.as_deref(), Some("openai"));
         assert_eq!(selected.base_url.as_deref(), Some(configured_url));
+
+        let cli_url = "http://127.0.0.1:14/v1";
+        let selected = Config::load(Options {
+            workspace: Some(root.path().to_path_buf()),
+            config: Some(path.clone()),
+            state_dir: Some(root.path().join("state")),
+            base_url: Some(cli_url.into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(selected.base_url.as_deref(), Some(cli_url));
 
         let user_url = "http://127.0.0.1:13/v1";
         fs::write(
