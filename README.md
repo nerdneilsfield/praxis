@@ -31,7 +31,7 @@ Praxis 以当前用户权限在工作区中执行模型生成的代码与本地�
    - 登录订阅或内置账户：运行以下命令完成 OAuth 授权或录入 API key，凭据保存于 `$HOME/.config/praxis/auth.json`（Unix 权限 `0600`）。支持 OAuth 登录的账户包括 `openai-codex`、`github-copilot`、`kimi-coding`、`zcode`、`minimax-code` 与 `minimax-code-global`；内置 API key provider（如 `clinepass`）及自定义目录项也可用同一命令保存密钥，或直接导出对应环境变量。未显式设置默认模型且无自定义 `models.json` 时，Praxis 自动选用首个已登录账户的默认模型。
 
      ```bash
-     praxis login openai-codex
+     praxis auth login openai-codex
      ```
 
    - 或接入直连网关：在 `$HOME/.config/praxis/config.toml` 配置默认模型与 OpenAI Responses API 的 `/v1` 根路径，并导出密钥环境变量；连接无鉴权本地网关时，将 `api_key_env` 设为空字符串 `""`。
@@ -70,7 +70,7 @@ Praxis 以当前用户权限在工作区中执行模型生成的代码与本地�
 3. **发起第一轮对话**：进入目标项目目录后直接运行 `praxis` 打开 TUI，或在终端执行单轮命令：
 
    ```bash
-   praxis run "说明这个仓库的入口与主要模块"
+   praxis exec "说明这个仓库的入口与主要模块"
    ```
 
    首次在交互终端进入尚未记录信任状态的工作区时，Praxis 询问是否信任该项目。任务完成后，`stderr` 打印新建会话编号 `session <id>`，`stdout` 输出回答文本。
@@ -79,13 +79,13 @@ Praxis 以当前用户权限在工作区中执行模型生成的代码与本地�
 
 ```bash
 praxis                                      # 打开当前工作区 TUI
-praxis login minimax-code                   # 完成 MiniMax Code (China) OAuth 登录
+praxis auth login minimax-code                   # 完成 MiniMax Code (China) OAuth 登录
 praxis auth status                          # 查看全部已配置账户的登录状态
-praxis update --models                      # 立即更新本地远端模型目录缓存
-praxis /models                              # 列出可用模型、协议与单价
-praxis --session <id> run "继续修复测试"     # 在已有会话中续接任务
+praxis models --refresh                    # 立即更新本地远端模型目录缓存
+praxis models                              # 列出可用模型、协议与单价
+praxis exec --session <id> "继续修复测试"  # 在已有会话中续接任务
 praxis sessions                             # 列出当前工作区的会话编号
-praxis --session <id> undo                  # 确认后撤销最近一轮工作区文件改动
+praxis session <id> revert                # 确认后撤销最近一轮工作区文件改动
 ```
 
 在 TUI 内可输入 `/login` 打开账户选择框，`Ctrl+E` 切换编辑框高度（自适应、半屏、全屏），`Ctrl+O` 展开或折叠工具调用结果；完整命令与按键列表见 [CLI 与 TUI 手册](docs/cli-and-tui.md)。

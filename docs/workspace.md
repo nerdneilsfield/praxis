@@ -5,12 +5,12 @@
 工作区信任控制 Praxis 是否读取项目内的 `AGENTS.md`、项目记忆、项目技能、`.praxis/project.toml` 以及项目级 `.praxis/mcp.json`；模型执行的 Shell 命令仍以当前用户权限运行。授权或调整当前目录信任状态：
 
 ```bash
-praxis trust
+praxis trust allow
 praxis trust status
-praxis untrust
+praxis trust deny
 ```
 
-信任状态按仓库根目录记录在状态目录的 `projects.toml` 中。执行 `praxis untrust` 撤销信任后，曾在受信任状态下创建的会话需要重新执行 `praxis trust` 才能恢复。
+信任状态按仓库根目录记录在状态目录的 `projects.toml` 中。执行 `praxis trust deny` 撤销信任后，曾在受信任状态下创建的会话需要重新执行 `praxis trust allow` 才能恢复。
 
 ## 指令文件与记忆
 

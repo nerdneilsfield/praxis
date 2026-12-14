@@ -1,8 +1,8 @@
 # Workspace undo
 
-`praxis session revert ID` restores files from the most recent turn with recorded changes, including a cancelled or failed turn. It prints every affected path, asks once, checks all paths again after confirmation, and changes nothing when stdin reaches EOF, the answer is not a plain yes, or a preflight check fails.
+`praxis session revert ID` restores files from the most recent turn with recorded changes, including a cancelled or failed turn. It prints every affected path, asks once, checks all paths again after confirmation, and changes nothing when stdin is not a terminal (unless `--yes` is given), the terminal answer is not a plain yes, or a preflight check fails.
 
-The command uses the session writer lock. When the daemon owns the session state directory, the request goes through the daemon, which marks the session as busy while the confirmation is pending. An ordinary `run` cannot overlap the undo. A later run can continue the same conversation after undo completes.
+The command uses the session writer lock. When the daemon owns the session state directory, the request goes through the daemon, which marks the session as busy while the confirmation is pending. An ordinary `exec` cannot overlap the undo. A later turn can continue the same conversation after undo completes.
 
 ## Recorded changes
 

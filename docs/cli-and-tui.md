@@ -24,33 +24,31 @@
 
 ## 命令与斜杠命令
 
-带 `--session <id>` 的命令限在对应工作区内调用；以 `/` 开头的命令既可作为 CLI 参数传入，也可以在 TUI 输入框内直接发送。其中 `/login`、`/logout` 与 `/auth status` 在 TUI 本地执行。
+以 `/` 开头的斜杠命令只在 TUI 输入框内发送，CLI 使用下表的子命令。其中 `/login`、`/logout` 与 `/auth status` 在 TUI 本地执行。
 
 | 命令 | 说明 |
 | --- | --- |
-| `praxis` / `praxis tui` | 在当前工作区打开 TUI，加 `--session <id>` 恢复指定会话，启动时后台按需更新模型目录缓存 |
-| `praxis login <provider>` / `/login [<provider>]` | 通过 OAuth 授权或终端输入保存 `<provider>` 凭据到 `auth.json`；TUI 内无参数输入 `/login` 打开可滚动账户选择框 |
-| `praxis logout <provider>` / `/logout <provider>` | 从 `auth.json` 移除 `<provider>` 凭据 |
-| `praxis auth status` / `/auth status` | 查看所有内置与自定义 provider 的登录状态与账号标识 |
-| `praxis update --models` | 强制从远端更新全部支持同步的 provider 模型目录到 `catalog.cache` |
-| `praxis /models` | 列出目录中的模型、协议、上下文窗口与单价，加 `--session <id>` 标出当前模型；首次列表或缓存过期时自动按需同步 |
-| `praxis /model [<name>]` | 查看模型，或配合 `--session <id>` 校验并持久化切换会话模型；若 `<name>` 属内置订阅且尚未缓存在本地，先触发远端刷新 |
-| `praxis /effort [<level>]` | 查看或设置推理强度：`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max` |
-| `praxis run "<prompt>"` | 新建会话或配合 `--session <id>` 续接会话并执行一轮任务 |
-| `praxis sessions` | 列出当前工作区的全部会话编号 |
-| `praxis session usage <id>` / `/usage` | 查看上下文占用、请求次数、缓存命中率、费用、首 token 延迟与工具耗时 |
-| `praxis session context <id>` / `/context` | 查看当前输入 token 估算与可用预算 |
-| `praxis session fold <id> [through]` / `/fold [seq]` | 将指定序号及之前的工具输出折叠为引用，省略序号时折叠当前全部工具输出 |
-| `praxis session unfold <id>` / `/unfold` | 恢复当前上下文中的工具输出原文 |
-| `praxis session compact <id>` / `/compact` | 压缩较早的已完成回合以释放上下文空间 |
-| `praxis --session <id> /reload` | 重新加载入口文件、信任状态、项目技能以及全局和受信任项目的 `mcp.json` |
-| `praxis --session <id> /refine` | 基于当前会话整理工作区记忆，展示 diff 并确认后写入；在 TUI 输入 `/refine global` 或 CLI 传入 `"/refine global"` 整理全局记忆 |
-| `praxis session revert <id>` | 展示变更路径并确认后，撤销最近一次有文件变更的回合，包括取消和失败的回合，还原文件内容与权限；设计细节见 [undo.md](undo.md) |
-| `praxis daemon start` | 在当前进程显式启动后台守护进程，供多客户端共享 |
-| `praxis attach <session_id> [--after <n>]` | 以 JSON 行格式订阅会话事件与流式文本，`--after <n>` 仅输出序号大于 `<n>` 的事件 |
-| `praxis cancel <session_id> <turn_id>` | 取消指定会话中正在执行的回合及关联子进程 |
-| `praxis config show [--sources]` | 输出合并后的生效配置及来源，不含密钥值 |
-| `praxis trust` / `trust status` / `untrust` | 授权、查询或撤销当前工作区的信任状态 |
+| `praxis [--session <id>｜--last] [PROMPT]` | 在当前工作区打开 TUI，可带首条消息；无终端时以退出码 2 失败 |
+| `praxis exec [PROMPT｜-]` | 非交互执行一轮：默认把回答写到 stdout、进度写到 stderr，`--json` 输出事件 JSONL；`--session`/`--last` 续接会话，`--foreground` 在本进程内执行，`--yes` 自动确认 |
+| `praxis sessions [--all] [--json]` | 列出当前工作区（`--all` 为全部）的会话 |
+| `praxis session <id> show｜context｜usage｜reply｜pending` | 直接读取会话数据库的查询，会话忙碌时也立即返回，均支持 `--json` |
+| `praxis session <id> model [<name>]` / `effort [<level>]` | 查看或切换会话模型与推理强度（`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`），不会创建会话 |
+| `praxis session <id> fold [--through <seq>]｜unfold｜pin｜unpin｜reload` | 调整上下文，`reload` 重新加载入口文件、信任状态、项目技能与 `mcp.json` |
+| `praxis session <id> compact｜refine [--global]｜distill <goal>` | 占用一个回合的操作；`refine`、`distill` 展示 diff 后确认 |
+| `praxis session <id> attach [--after <n>]` | 以 JSON 行订阅会话事件与流式文本 |
+| `praxis session <id> cancel [--turn <id>]｜queue｜steer｜redirect｜dismiss` | 向守护进程中的会话取消回合、排队、转向、改道或撤销待处理消息 |
+| `praxis session <id> fork` | 复制会话为新会话 |
+| `praxis session <id> revert [--yes]` | 展示变更路径并确认后，撤销最近一次有文件变更的回合；设计细节见 [undo.md](undo.md) |
+| `praxis models [--refresh] [--json]` | 列出目录中的模型、协议、上下文窗口与单价；`--refresh` 强制同步远端目录缓存 |
+| `praxis auth login｜logout｜status <provider>` | 保存、移除凭据或查看登录状态 |
+| `praxis skills` / `praxis mcp` | 列出技能与 MCP 服务器 |
+| `praxis config show [--sources] [--json]` | 输出合并后的生效配置及来源，不含密钥值 |
+| `praxis trust status｜allow｜deny` | 查询、授权或撤销当前工作区的信任状态 |
+| `praxis daemon start｜stop｜restart｜status` | 管理后台守护进程 |
+| `praxis doctor [--json]` | 检查配置、凭据、信任、守护进程与外部工具，任一检查失败时退出码为 1 |
+| `praxis host <action>` | 仅在回合内的程序中可用，调用宿主操作；回合外报错 |
+
+退出码：0 成功，1 失败，2 用法错误，3 回合被取消，130 被第二次 Ctrl+C 中断。需要确认的操作在非终端下拒绝并以 1 退出，传 `--yes` 自动确认。
 
 ## TUI 交互
 

@@ -72,7 +72,7 @@ cargo bench --bench session_resume
 
 ### Code Mode 运行时接口
 
-模型用 `shell(command)` 和 `python(code)` 分别调用会话的 Bash 和 Python 3。Rust 把 stdout 和 stderr 写入同一份日志，返回退出码、输出片段和 `outputId`。在命令里运行 `praxis --help` 可以查看当前回合提供的宿主操作。例如 `praxis history read --after 12` 读取序号 12 之后的事件。详见[核心设计](design/core.md)。
+模型用 `shell(command)` 和 `python(code)` 分别调用会话的 Bash 和 Python 3。Rust 把 stdout 和 stderr 写入同一份日志，返回退出码、输出片段和 `outputId`。在命令里运行 `praxis host --help` 可以查看当前回合提供的宿主操作。例如 `praxis host history read --after 12` 读取序号 12 之后的事件。详见[核心设计](design/core.md)。
 
 ## 交叉编译与打包
 

@@ -14,7 +14,7 @@
 
 ## 账户认证与内置订阅
 
-登录凭据保存在与 `config.toml` 同级的 `auth.json` 中（Unix 下权限设为 `0600`）。运行 `praxis login <provider>`（或在 TUI 输入 `/login`）可完成对应账户授权；运行 `praxis logout <provider>` 移除凭据，运行 `praxis auth status` 查看全部状态。
+登录凭据保存在与 `config.toml` 同级的 `auth.json` 中（Unix 下权限设为 `0600`）。运行 `praxis auth login <provider>`（或在 TUI 输入 `/login`）可完成对应账户授权；运行 `praxis auth logout <provider>` 移除凭据，运行 `praxis auth status` 查看全部状态。
 
 未显式指定 `--model`、`PRAXIS_MODEL` 或 `[model].name`，且未使用自定义 `models.json` 或 `--base-url` / `[model].base_url` 时，Praxis 按内置顺序选择第一个已登录账户的默认模型。
 
@@ -37,7 +37,7 @@
 
 内置目录中其余 provider（以及用户在 `models.json` 中添加的自定义 provider）均采用 API key 方式认证。凭据按以下顺序读取：
 
-1. `auth.json` 中通过 `praxis login <provider>` 保存的密钥
+1. `auth.json` 中通过 `praxis auth login <provider>` 保存的密钥
 2. `api_key_env` 指定的环境变量（未显式覆盖时使用下表默认环境变量）
 3. `models.json` 中该 provider 声明的 `apiKey`
 
@@ -65,9 +65,9 @@ Praxis 将远端拉取的模型列表写入状态目录下的 `catalog.cache`。
 
 刷新触发规则如下：
 
-- 手动强制刷新：运行 `praxis update --models`。
+- 手动强制刷新：运行 `praxis models --refresh`。
 - 启动后台刷新：打开 TUI 时在后台按 4 小时有效期执行非强制刷新，不阻塞界面启动。
-- 命令按需刷新：执行 `/models`、无参 `/model` 或指定尚未出现在本地目录中的订阅模型标识（如 `cline-pass/...`）时触发刷新；仅当明确指定的订阅模型在本地缺失时强制请求远端，非订阅或直连模式不触发联网刷新。
+- 命令按需刷新：执行 `praxis models`、无参 `/model` 或指定尚未出现在本地目录中的订阅模型标识（如 `cline-pass/...`）时触发刷新；仅当明确指定的订阅模型在本地缺失时强制请求远端，非订阅或直连模式不触发联网刷新。
 
 ## 全局 `config.toml`
 

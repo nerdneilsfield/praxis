@@ -44,10 +44,10 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以在前台直接运行 Core，T
 
 | op | 必填字段 | 可选字段 | 返回的帧 |
 | --- | --- | --- | --- |
-| `turn` | `turn`（见下文）、`workspace` | `session_id`、`config`、`model`、`effort`、`base_url` | `accepted`（`session_id`、`turn_id`、`model`、`effort`、`created`）、若干 `event` 与 `response.output_text.delta`、可能的 `confirm`、`result`（`text`）或 `failed`（`reason`）、`idle` |
-| `control` | `session_id`、`workspace`、`control`（见下文） | `config` | `done`（`report`）。会话有活动回合或撤销时为 `error` |
+| `turn` | `turn`（见下文）、`workspace` | `session_id`、`config`、`model`、`effort`、`base_url` | `accepted`（`session_id`、`turn_id`、`model`、`effort`、`created`，不含内存统计）、若干 `event` 与 `response.output_text.delta`、可能的 `confirm`、`result`（`text`）或 `failed`（`reason`）、`idle` |
+| `control` | `session_id`、`workspace`、`control`（见下文） | `config`、`base_url` | `done`（`report`）。会话有活动回合或撤销，或会话由 `--foreground` 进程持有时为 `error` |
 | `attach` | `session_id`、`after`（非负） | 无 | `subscribed`、`after` 之后的 `event`、`caught_up`。`subscribed.busy` 为真时继续转发 `event`、`delta`、`result` 或 `failed`，到 `idle` 结束；否则在 `caught_up` 后结束 |
-| `cancel` | `session_id`、`turn_id` | 无 | `cancelled`，目标不是活动回合时为 `error` |
+| `cancel` | `session_id` | `turn_id`、`workspace` | `cancelled`（`turn_id`），目标不是活动回合时为 `error`。省略 `turn_id` 时取消受理时的活动回合 |
 | `queue` | `session_id`、`text`、`workspace` | `replaces`、`config`、`model`、`base_url` | `queued`（`seq`、`turn_id`、`replaces`）。会话忙时 `turn_id` 为空；空闲时已启动新回合，`turn_id` 为新回合 |
 | `steer` | `session_id`、`text` | `replaces`、`turn_id` | `steered`（`turn_id`、`seq`、`retained`、`replaces`） |
 | `redirect` | `session_id`、`text` | `turn_id` | `redirected`（`turn_id`、`seq`） |
@@ -60,7 +60,7 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以在前台直接运行 Core，T
 
 `turn` 字段取以下形式之一：`{"message": TEXT}`、`{"compact": {}}`、`{"refine": {"global": BOOL}}`、`{"distill": {"goal": TEXT}}`。只有 `message` 可以省略 `session_id`，此时服务新建会话，`accepted.created` 为真；`model`、`effort` 和 `base_url` 只对新建的会话生效。`message` 的文本原样交给模型，服务不解析斜杠命令。
 
-`control` 字段取以下形式之一：`{"set_model": NAME}`、`{"set_effort": LEVEL}`、`{"fold": {"through": SEQ}}`（`through` 可为 `null`，表示折叠到最新）、`{"unfold": {}}`、`{"pin": SEQ}`、`{"unpin": SEQ}`、`{"reload": {}}`。`done.report` 是给人看的结果说明。
+`control` 字段取以下形式之一：`{"set_model": NAME}`、`{"set_effort": LEVEL}`、`{"fold": {"through": SEQ}}`（`through` 可为 `null`，表示折叠到最新）、`{"unfold": {}}`、`{"pin": SEQ}`、`{"unpin": SEQ}`、`{"reload": {}}`。`done.report` 是给人看的结果说明。`base_url` 只用于按它解析 `set_model` 的目录。
 
 `turn`、`control`、`queue`、`steer`、`redirect`、`dismiss`、`undo`、`attach`、`cancel` 收到不存在的 `session_id` 时返回 `error`，不为它登记任何会话状态。
 
@@ -81,7 +81,7 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以在前台直接运行 Core，T
 
 ### 安装更新
 
-`daemon start` 启动或复用后台，`daemon run` 在前台提供服务。`daemon status` 展示 PID、版本、构建匹配情况和活动数。`daemon sessions` 列出当前工作，`session list` 列出可以恢复的历史。
+`daemon start` 启动或复用后台，`daemon run` 在前台提供服务。`daemon status` 展示 PID、版本、构建匹配情况和活动数。活动工作用 `sessions` 查看，该命令把 `status.sessions` 与历史合并。
 
 开发期间同一个版本号会对应不同的可执行文件。当前实现按本地安装文件识别构建。开始新工作时替换空闲的旧后台，避免用户在新版选择器中选中旧服务无法识别的模型。`daemon stop` 和 `daemon restart` 遇到活动任务会报告占用会话。
 
