@@ -190,6 +190,7 @@ impl ModelApi {
 pub struct ModelPrices {
     pub input: Option<f64>,
     pub cached_input: Option<f64>,
+    pub cache_write: Option<f64>,
     pub output: Option<f64>,
 }
 
@@ -768,10 +769,15 @@ pub fn reasoning_effort(value: &str) -> Option<&'static str> {
 }
 
 fn prices(prices: ModelPrices) -> Result<ModelPrices> {
-    if [prices.input, prices.cached_input, prices.output]
-        .into_iter()
-        .flatten()
-        .any(|price| !price.is_finite() || price < 0.0)
+    if [
+        prices.input,
+        prices.cached_input,
+        prices.cache_write,
+        prices.output,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|price| !price.is_finite() || price < 0.0)
     {
         return Err("model pricing must be finite and non-negative".into());
     }
@@ -961,6 +967,11 @@ impl ModelCatalog {
                         .cost
                         .input
                         .or_else(|| existing.as_ref().and_then(|model| model.pricing.input)),
+                    cache_write: entry.cost.cache_write.or_else(|| {
+                        existing
+                            .as_ref()
+                            .and_then(|model| model.pricing.cache_write)
+                    }),
                     cached_input: entry.cost.cache_read.or_else(|| {
                         existing
                             .as_ref()
@@ -1300,6 +1311,7 @@ impl ModelPrices {
         &self,
         input_tokens: u64,
         cached_input_tokens: u64,
+        written: u64,
         output_tokens: u64,
     ) -> Option<f64> {
         let input = self.input?;
@@ -1309,10 +1321,14 @@ impl ModelPrices {
         } else {
             self.cached_input?
         };
-        let fresh_input = input_tokens.saturating_sub(cached_input_tokens);
+        let write_price = if written == 0 { 0.0 } else { self.cache_write? };
+        let fresh_input = input_tokens
+            .saturating_sub(cached_input_tokens)
+            .saturating_sub(written);
         Some(
             (fresh_input as f64 * input
                 + cached_input_tokens as f64 * cached_input
+                + written as f64 * write_price
                 + output_tokens as f64 * output)
                 / 1_000_000.0,
         )
@@ -1943,10 +1959,11 @@ mod tests {
         let prices = ModelPrices {
             input: Some(1.0),
             cached_input: None,
+            cache_write: None,
             output: Some(4.0),
         };
-        assert_eq!(prices.cost(1_000_000, 0, 100_000), Some(1.4));
-        assert_eq!(prices.cost(1_000_000, 1, 0), None);
+        assert_eq!(prices.cost(1_000_000, 0, 0, 100_000), Some(1.4));
+        assert_eq!(prices.cost(1_000_000, 1, 0, 0), None);
     }
 
     #[test]

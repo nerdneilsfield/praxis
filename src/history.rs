@@ -446,6 +446,19 @@ impl History {
         query(&self.db, &self.session, after, limit)
     }
 
+    pub(crate) fn usage_events(&self) -> Result<Vec<Event>> {
+        query_events(
+            &self.db,
+            "SELECT seq, turn_id, kind,
+                CASE WHEN kind='execution_finished'
+                     THEN json_object('duration_ms', json_extract(payload,'$.duration_ms'))
+                     ELSE payload END
+             FROM events WHERE session_id=?1 AND kind IN ('model_usage','execution_finished')
+             ORDER BY seq",
+            params![&self.session],
+        )
+    }
+
     pub(crate) fn execution_events(&self) -> Result<Vec<Event>> {
         query_events(
             &self.db,

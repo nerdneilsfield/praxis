@@ -111,7 +111,18 @@ pub(crate) fn compaction_input(
     tools: &Value,
     budget: usize,
 ) -> Result<Vec<Value>> {
-    let prompt = "Create the handoff summary now.";
+    let prompt = json!({
+        "role":"user",
+        "content":"Create a handoff summary from the previous summary, new conversation, and \
+            latest state. Include the goal, constraints, decisions, completed work, blockers, \
+            next steps, and relevant files. Omit empty categories. Return only the handoff summary."
+    });
+    let prompt_tokens = context::estimate_tokens(&prompt.to_string());
+    if estimate(instructions, tools, items) + prompt_tokens <= budget {
+        let mut input = values(items);
+        input.push(prompt);
+        return Ok(input);
+    }
     let originals = tool_outputs(items);
     let mut trimmed = items.to_vec();
     trim_tool_outputs(
@@ -119,10 +130,10 @@ pub(crate) fn compaction_input(
         &originals,
         instructions,
         tools,
-        budget.saturating_sub(context::estimate_tokens(prompt)),
+        budget.saturating_sub(prompt_tokens),
         |_| true,
     );
-    let estimated = estimate(instructions, tools, &trimmed) + context::estimate_tokens(prompt);
+    let estimated = estimate(instructions, tools, &trimmed) + prompt_tokens;
     if estimated > budget {
         return Err(format!(
             "compaction input needs about {estimated} tokens, exceeding the {budget}-token \
@@ -132,7 +143,7 @@ pub(crate) fn compaction_input(
         .into());
     }
     let mut values = values(&trimmed);
-    values.push(json!({"role": "user", "content": prompt}));
+    values.push(prompt);
     Ok(values)
 }
 

@@ -88,9 +88,11 @@ fn turn_smoke() -> Result<()> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let expected = [
         "user_message",
+        "model_usage",
         "model_output",
         "execution_started",
         "execution_finished",
+        "model_usage",
         "model_output",
         "turn_finished",
     ];
@@ -100,11 +102,11 @@ fn turn_smoke() -> Result<()> {
         assert_eq!(kind, expected[i]);
     }
     let payload = |i: usize| serde_json::from_str::<Value>(&rows[i].2).unwrap();
-    assert!(payload(2)["execution_id"].is_string());
-    assert_eq!(payload(2)["execution_id"], payload(3)["execution_id"]);
-    assert_eq!(payload(3)["call_id"], "c1");
-    assert_eq!(payload(3)["output"], input[2]["output"]);
-    assert_eq!(payload(5)["text"], "praxis");
+    assert!(payload(3)["execution_id"].is_string());
+    assert_eq!(payload(3)["execution_id"], payload(4)["execution_id"]);
+    assert_eq!(payload(4)["call_id"], "c1");
+    assert_eq!(payload(4)["output"], input[2]["output"]);
+    assert_eq!(payload(7)["text"], "praxis");
     let path: String = db.query_row("SELECT path FROM artifacts WHERE size=6", [], |r| r.get(0))?;
     assert!(std::path::Path::new(&path).is_relative());
     assert_eq!(fs::read_to_string(state.join(path))?, "praxis");

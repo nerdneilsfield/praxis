@@ -52,7 +52,8 @@ fn run_chat(
         "models": [{
             "id": "local-chat",
             "contextWindow": 128000,
-            "maxTokens": 16384
+            "maxTokens": 16384,
+            "cost":{"input":1,"cacheRead":0.1,"cacheWrite":2,"output":4}
         }]
     });
     if let Some(api_key) = provider_api_key {
@@ -84,7 +85,7 @@ fn run_chat(
                 "message_start",
                 json!({"type":"message_start","message":{
                     "id":"msg","type":"message","role":"assistant",
-                    "usage":{"input_tokens":100,"output_tokens":0}
+                    "usage":{"input_tokens":100,"cache_read_input_tokens":800,"cache_creation_input_tokens":100,"output_tokens":0}
                 }}),
             ),
             (
@@ -124,7 +125,7 @@ fn run_chat(
                 "message_start",
                 json!({"type":"message_start","message":{
                     "id":"msg2","type":"message","role":"assistant",
-                    "usage":{"input_tokens":100,"output_tokens":0}
+                    "usage":{"input_tokens":100,"cache_read_input_tokens":800,"cache_creation_input_tokens":100,"output_tokens":0}
                 }}),
             ),
             (
@@ -213,6 +214,19 @@ fn run_chat(
     assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), final_text);
     tool_call.assert();
     final_reply.assert();
+    if api == "anthropic-messages" {
+        let db = rusqlite::Connection::open(root.join("history.db")).unwrap();
+        let payload: String = db
+            .query_row(
+                "SELECT payload FROM events WHERE kind='model_usage' ORDER BY seq LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let usage: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(usage["input_tokens"], 1000);
+        assert_eq!(usage["cost_usd"], 0.00042);
+    }
 }
 
 #[test]

@@ -336,10 +336,12 @@ fn tool_continuation_and_interrupted_stream() {
         "usage · 3 requests",
         "input 3000",
         "cached 2400 (80%)",
+        "uncached 600",
         "cost $0.007020",
         "first token ",
         "tools 1 calls",
         "request t",
+        "purpose turn",
         "model real-local",
     ] {
         assert!(usage.contains(expected), "{usage}");

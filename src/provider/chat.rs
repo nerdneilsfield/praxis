@@ -468,11 +468,16 @@ fn map_usage(usage: &GenaiUsage) -> Option<Usage> {
         .prompt_tokens_details
         .as_ref()
         .and_then(|details| details.cached_tokens)
-        .and_then(|tokens| u64::try_from(tokens).ok())
-        .unwrap_or_default();
+        .and_then(|tokens| u64::try_from(tokens).ok());
+    let cache_creation_tokens = usage
+        .prompt_tokens_details
+        .as_ref()
+        .and_then(|details| details.cache_creation_tokens)
+        .and_then(|tokens| u64::try_from(tokens).ok());
     Some(Usage {
         input_tokens,
         cached_input_tokens,
+        cache_creation_tokens,
         output_tokens,
     })
 }

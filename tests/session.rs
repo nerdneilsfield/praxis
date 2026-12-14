@@ -244,7 +244,7 @@ fn a1_restore_reload_history_scope_and_no_replay() -> Result<()> {
     )?;
     let all = read["all"].as_array().expect("all events");
     let seqs: Vec<i64> = all.iter().map(|e| e["seq"].as_i64().unwrap()).collect();
-    assert_eq!(seqs, vec![1, 2, 3]);
+    assert_eq!(seqs, vec![1, 2, 3, 4]);
     let texts: Vec<&str> = all.iter().map(|e| e["text"].as_str().unwrap()).collect();
     assert!(texts.contains(&"delta"), "{texts:?}");
     assert!(

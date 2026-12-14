@@ -177,9 +177,19 @@ fn long_secondary_compaction_keeps_initial_recent_and_source() -> Result<()> {
     session.turn(&mut model, "third request")?;
 
     let first = session.compact(&mut model)?;
+    let previous_request = &model.requests[model.requests.len() - 2];
     let first_request = model.requests.last().unwrap();
     assert_eq!(first_request["tool_choice"], "none");
-    assert_eq!(first_request["tools"][0]["name"], "execute");
+    assert_eq!(
+        first_request["instructions"],
+        previous_request["instructions"]
+    );
+    assert_eq!(first_request["tools"], previous_request["tools"]);
+    assert!(
+        values(first_request).starts_with(values(previous_request)),
+        "compaction did not reuse the previous request history prefix"
+    );
+    assert_eq!(values(first_request).last().unwrap()["role"], "user");
     assert!(
         last_user(first_request)
             .unwrap()
@@ -191,6 +201,9 @@ fn long_secondary_compaction_keeps_initial_recent_and_source() -> Result<()> {
     session.turn(&mut model, "fifth request")?;
     let second = session.compact(&mut model)?;
     assert!(second.compacted_through_seq > first.compacted_through_seq);
+    let usage = session.usage_report()?;
+    assert!(usage.contains("7 requests · 2 compact"), "{usage}");
+    assert!(usage.contains("cached unknown"), "{usage}");
     let second_request = model.requests.last().unwrap();
     assert!(second_request.to_string().contains("first handoff"));
     assert!(second_request.to_string().contains("fourth request"));

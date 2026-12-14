@@ -22,11 +22,6 @@ use std::{path::Path, time::Instant};
 const MAX_MODEL_ROUNDS: usize = 64;
 const MAX_EXECUTIONS: usize = 128;
 const MAX_IDENTICAL_JAVASCRIPT_ERRORS: usize = 3;
-const COMPACTION_INSTRUCTIONS: &str = "Summarize the previous summary, new conversation, and \
-latest state for continuing this coding session. Include the goal, constraints, decisions, \
-completed work, blockers, next steps, and relevant files. Omit empty categories. Return only \
-the handoff summary.";
-
 fn javascript_error_signature(error: &Value) -> String {
     json!({
         "error": error.get("error"),
@@ -359,24 +354,42 @@ impl Session {
     }
 
     pub fn usage_report(&self) -> Result<String> {
-        let events = self.history.events(0, i64::MAX)?;
+        let events = self.history.usage_events()?;
         let mut requests = Vec::new();
-        let mut input_tokens = 0u64;
-        let mut cached_input_tokens = 0u64;
-        let mut output_tokens = 0u64;
+        let mut input_tokens = Some(0u64);
+        let mut cached_input_tokens = Some(0u64);
+        let mut output_tokens = Some(0u64);
+        let mut compactions = 0;
         let mut cost = 0.0;
         let mut unpriced = 0;
         let mut first_token_total = 0u64;
         let mut first_token_count = 0u64;
+        let count = |n: Option<u64>| n.map_or_else(|| "unknown".into(), |n| n.to_string());
+        let cache = |input: Option<u64>, cached: Option<u64>| match (input, cached) {
+            (Some(input), Some(cached)) => format!(
+                "cached {cached} ({}) · uncached {}",
+                hit_rate(cached, input),
+                input.saturating_sub(cached)
+            ),
+            _ => "cached unknown · uncached unknown".into(),
+        };
         for event in events.iter().filter(|event| event.kind == "model_usage") {
-            let input = event.payload["input_tokens"].as_u64().unwrap_or_default();
-            let cached = event.payload["cached_input_tokens"]
+            let add = |total: &mut Option<u64>, key: &str| {
+                let value = event.payload[key].as_u64();
+                *total = total.zip(value).map(|(sum, n)| sum + n);
+                value
+            };
+            let input = add(&mut input_tokens, "input_tokens");
+            let cached = add(&mut cached_input_tokens, "cached_input_tokens");
+            let output = add(&mut output_tokens, "output_tokens");
+            let purpose = event.payload["purpose"].as_str().unwrap();
+            if purpose == "compact" {
+                compactions += 1;
+            }
+            let write = event.payload["cache_creation_tokens"]
                 .as_u64()
+                .map(|n| format!(" · cache write {n}"))
                 .unwrap_or_default();
-            let output = event.payload["output_tokens"].as_u64().unwrap_or_default();
-            input_tokens = input_tokens.saturating_add(input);
-            cached_input_tokens = cached_input_tokens.saturating_add(cached);
-            output_tokens = output_tokens.saturating_add(output);
             let request_cost = event.payload["cost_usd"].as_f64();
             if let Some(request_cost) = request_cost {
                 cost += request_cost;
@@ -389,11 +402,11 @@ impl Session {
                 first_token_count += 1;
             }
             requests.push(format!(
-                "request {}#{} · model {} · input {input} · cached {cached} ({}) · output {output} · cost {} · first token {}",
+                "request {}#{} · purpose {purpose} · model {} · input {} · {}{write} · output {} · cost {} · first token {}",
                 event.turn,
                 event.seq,
                 event.payload["model"].as_str().unwrap_or("unknown"),
-                hit_rate(cached, input),
+                count(input),cache(input,cached),count(output),
                 request_cost.map_or_else(|| "unknown".into(), format_cost),
                 first_token.map_or_else(|| "unknown".into(), format_latency),
             ));
@@ -424,8 +437,8 @@ impl Session {
         let request_count = requests.len();
         let mut report = self.context_stats()?.report(false);
         report.push_str(&format!(
-            "\nusage · {request_count} requests · input {input_tokens} · cached {cached_input_tokens} ({}) · output {output_tokens} · cost {cost} · first token {first_token} · tools {tool_count} calls / {}",
-            hit_rate(cached_input_tokens, input_tokens),
+            "\nusage · {request_count} requests · {compactions} compact · input {} · {} · output {} · cost {cost} · first token {first_token} · tools {tool_count} calls / {}",
+            count(input_tokens),cache(input_tokens,cached_input_tokens),count(output_tokens),
             format_latency(tool_total),
         ));
         for request in requests {
@@ -540,7 +553,6 @@ impl Session {
         let snapshot = self.history.snapshot()?;
         let items = self.restore()?;
         let budget = self.context_budget();
-        let events = self.history.events(0, i64::MAX)?;
         Ok(ContextStats {
             context_window: self.fixed.model.context_window,
             reserve_output_tokens: self.fixed.model.reserve_output_tokens,
@@ -550,10 +562,9 @@ impl Session {
                 &snapshot.tools(),
                 &items,
             ),
-            compacted_through_seq: events
-                .iter()
-                .rev()
-                .find(|event| event.kind == "context_compact")
+            compacted_through_seq: self
+                .history
+                .latest_context_compact()?
                 .and_then(|event| event.payload["to_seq"].as_i64()),
         })
     }
@@ -567,17 +578,18 @@ impl Session {
         if units.len() <= 1 {
             return self.context_stats();
         }
-        let input =
-            context_budget::compaction_input(&items, COMPACTION_INSTRUCTIONS, &tools, budget)?;
+        let instructions = snapshot.instructions();
+        let turn = &units[units.len() - 1].turn;
+        let input = context_budget::compaction_input(&items, &instructions, &tools, budget)?;
         let response = model.respond(json!({
             "input": input,
-            "instructions": COMPACTION_INSTRUCTIONS,
+            "instructions": instructions,
             "tools": tools,
             "tool_choice": "none",
             "store": false,
             "stream": true
         }))?;
-        self.record_response_usage(&response)?;
+        self.record_response_usage(&response, "compact", Some(turn))?;
         self.cancellation.check()?;
         let output = response.output;
         if output.iter().any(|item| item["type"] == "function_call") {
@@ -598,7 +610,7 @@ impl Session {
             &units[units.len() - 1],
             source_from_seq,
             source_to_seq,
-            &snapshot.instructions(),
+            &instructions,
             &tools,
         ) else {
             return self.context_stats();
@@ -611,14 +623,8 @@ impl Session {
             )
             .into());
         }
-        let turn = self
-            .history
-            .events(0, i64::MAX)?
-            .last()
-            .map(|event| event.turn.clone())
-            .unwrap_or_default();
         self.history.event_in(
-            &turn,
+            turn,
             "context_compact",
             &json!({
                 "from_seq": compacted.source_from_seq,
@@ -777,7 +783,7 @@ impl Session {
                 "store": false,
                 "stream": true
             }))?;
-            self.record_response_usage(&response)?;
+            self.record_response_usage(&response, "turn", None)?;
             self.cancellation.check()?;
             let items = response.output;
             self.history.event("model_output", &json!(items))?;
@@ -961,7 +967,7 @@ impl Session {
             "store": false,
             "stream": true
         }))?;
-        self.record_response_usage(&response)?;
+        self.record_response_usage(&response, "refine", None)?;
         self.cancellation.check()?;
         let items = response.output;
         self.history.event("model_output", &json!(items))?;
@@ -1008,26 +1014,35 @@ impl Session {
         }
     }
 
-    fn record_response_usage(&mut self, response: &ProviderResponse) -> Result<()> {
-        let Some(usage) = response.usage else {
-            return Ok(());
-        };
-        let cost = self.fixed.model.pricing.cost(
-            usage.input_tokens,
-            usage.cached_input_tokens,
-            usage.output_tokens,
-        );
-        self.history.event(
-            "model_usage",
-            &json!({
-                "model": self.fixed.model.name,
-                "input_tokens": usage.input_tokens,
-                "cached_input_tokens": usage.cached_input_tokens,
-                "output_tokens": usage.output_tokens,
-                "cost_usd": cost,
-                "first_token_ms": response.first_token_ms,
-            }),
-        )
+    fn record_response_usage(
+        &mut self,
+        response: &ProviderResponse,
+        purpose: &str,
+        turn: Option<&str>,
+    ) -> Result<()> {
+        let usage = response.usage;
+        let cost = usage.and_then(|u| {
+            self.fixed.model.pricing.cost(
+                u.input_tokens,
+                u.cached_input_tokens?,
+                u.cache_creation_tokens.unwrap_or(0),
+                u.output_tokens,
+            )
+        });
+        let payload = json!({
+            "model":self.fixed.model.name,
+            "purpose":purpose,
+            "input_tokens":usage.map(|u|u.input_tokens),
+            "cached_input_tokens":usage.and_then(|u|u.cached_input_tokens),
+            "cache_creation_tokens":usage.and_then(|u|u.cache_creation_tokens),
+            "output_tokens":usage.map(|u|u.output_tokens),
+            "cost_usd":cost,
+            "first_token_ms":response.first_token_ms,
+        });
+        match turn {
+            Some(id) => self.history.event_in(id, "model_usage", &payload),
+            None => self.history.event("model_usage", &payload),
+        }
     }
 
     fn finish_turn(&mut self, result: Result<String>) -> Result<String> {
