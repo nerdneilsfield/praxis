@@ -77,7 +77,10 @@ struct Execute {
 }
 
 pub enum Selection {
-    Model { name: String },
+    Model {
+        name: String,
+        spec: Box<crate::config::ModelSpec>,
+    },
     Effort(&'static str),
 }
 
@@ -132,9 +135,12 @@ impl Command {
         )
     }
 
-    pub fn selection(&self) -> Result<Option<Selection>> {
+    pub fn selection(&self, config: &Config) -> Result<Option<Selection>> {
         match self {
-            Self::Model(Some(name)) => Ok(Some(Selection::Model { name: name.clone() })),
+            Self::Model(Some(name)) => Ok(Some(Selection::Model {
+                name: name.clone(),
+                spec: Box::new(config.model_spec(name)?),
+            })),
             Self::Effort(Some(effort)) => {
                 let effort = reasoning_effort(effort).ok_or_else(|| {
                     format!(
@@ -272,8 +278,8 @@ impl Session {
 
     pub fn select(&mut self, selection: Selection) -> Result<String> {
         match selection {
-            Selection::Model { name } => {
-                let spec = self.catalog.resolve(&name)?.1;
+            Selection::Model { name, spec } => {
+                let spec = *spec;
                 self.fixed.model.name = Some(name.clone());
                 self.fixed.model.key = spec.key;
                 self.fixed.model.id = spec.id;

@@ -164,12 +164,7 @@ fn cli() -> Result<()> {
                     return Err(format!("{prompt} requires --session ID").into());
                 }
                 prepare_trust(&opts)?;
-                let mut config = Config::load(opts.clone())?;
-                if matches!(&command, Command::Models | Command::Model(_))
-                    && config.refresh_models(matches!(&command, Command::Model(Some(_))))?
-                {
-                    config = Config::load(opts.clone())?;
-                }
+                let config = Config::load_for(opts, Some(&command))?;
                 if session.is_none()
                     && let Some(report) = command_report(&command, &config, None)
                 {
@@ -181,7 +176,7 @@ fn cli() -> Result<()> {
                 if let Some(mut conn) = client::connect(&config.state_dir)? {
                     return client::run(&mut conn, &config, session.as_deref(), &prompt);
                 }
-                let selection = command.selection()?;
+                let selection = command.selection(&config)?;
                 let mut open = match &session {
                     Some(id) => Session::resume(&config, id)?,
                     None => {

@@ -179,7 +179,7 @@ fn run(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Re
         model: text("model"),
         base_url: text("base_url"),
     };
-    let config = match Config::load(options) {
+    let config = match Config::load_for(options, Some(&command)) {
         Ok(config) => config,
         Err(error) => return link.error(&error.to_string()),
     };
@@ -197,7 +197,7 @@ fn run(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Re
         link.send(&json!({"type": "result", "text": report}))?;
         return link.send(&json!({"type": "idle"}));
     }
-    let selection = match command.selection() {
+    let selection = match command.selection(&config) {
         Ok(selection) => selection,
         Err(error) => return link.error(&error.to_string()),
     };

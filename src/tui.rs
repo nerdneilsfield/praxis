@@ -1719,18 +1719,6 @@ fn run_worker(
     prompt: String,
     tx: Sender<WorkerMessage>,
 ) -> Result<()> {
-    match crate::Command::parse(&prompt) {
-        crate::Command::Models | crate::Command::Model(None) => {
-            let _ = crate::config::refresh_models(&config.state_dir, false);
-        }
-        crate::Command::Model(Some(name)) => {
-            let _ = crate::config::refresh_models(
-                &config.state_dir,
-                crate::config::subscription_model(&name),
-            );
-        }
-        _ => {}
-    }
     ensure_daemon(&config)?;
     let mut connection =
         client::connect(&config.state_dir)?.ok_or("daemon did not accept connections")?;

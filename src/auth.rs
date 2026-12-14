@@ -286,9 +286,12 @@ impl AuthStore {
     }
 
     pub fn default_model(&self) -> Result<Option<String>> {
+        let mut data = self.read_map()?;
         for info in builtin_providers() {
-            if matches!(self.status(&info.id)?, Status::LoggedIn { .. })
-                && let Some(model) = &info.default_model
+            if matches!(
+                credential_status(&info.id, data.remove(&info.id))?,
+                Status::LoggedIn { .. }
+            ) && let Some(model) = &info.default_model
             {
                 return Ok(Some(format!("{}/{}", info.id, model)));
             }

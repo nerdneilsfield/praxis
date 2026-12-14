@@ -18,11 +18,9 @@ pub const REASONING_EFFORTS: &[&str] =
     &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 const BUILTIN_MODELS: &str = include_str!("builtin-models.json");
 mod catalog;
-pub(crate) use catalog::{
-    refresh as refresh_models, refresh_background as refresh_models_background,
-};
+pub(crate) use catalog::refresh_background as refresh_models_background;
 
-pub(crate) fn subscription_model(name: &str) -> bool {
+fn subscription_model(name: &str) -> bool {
     name.split_once('/').is_some_and(|(provider, _)| {
         provider == "cline-pass" || auth::builtin_provider(provider).is_some()
     })
@@ -1332,6 +1330,10 @@ impl Config {
     }
 
     pub fn load(opts: Options) -> Result<Self> {
+        Self::load_for(opts, None)
+    }
+
+    pub fn load_for(opts: Options, command: Option<&crate::Command>) -> Result<Self> {
         let mut fields = Vec::new();
         let mut add = |key: &str, value: String, source: &str| {
             fields.push((key.to_owned(), value, source.to_owned()))
@@ -1425,12 +1427,20 @@ impl Config {
                 &s
             },
         );
-        if let Some(name) = model.as_deref()
-            && subscription_model(name)
-            && !model_catalog.contains(name)
-            && catalog::refresh(&state_dir, true)?
-        {
-            model_catalog = ModelCatalog::load(&models_path, &state_dir)?.0;
+        let direct = base_override.is_some() || default_base_url.is_some();
+        if let Some(command) = command {
+            let missing = |name: &str| subscription_model(name) && !model_catalog.contains(name);
+            let unknown = (!direct && model.as_deref().is_some_and(missing))
+                || matches!(command, crate::Command::Model(Some(name)) if missing(name));
+            if (unknown
+                || matches!(
+                    command,
+                    crate::Command::Models | crate::Command::Model(None)
+                ))
+                && catalog::refresh(&state_dir, unknown)?
+            {
+                model_catalog = ModelCatalog::load(&models_path, &state_dir)?.0;
+            }
         }
         if let Some(base_url) = base_override.as_ref() {
             for spec in model_catalog.models.values_mut() {
@@ -1462,7 +1472,8 @@ impl Config {
         let catalog_selected = model
             .as_deref()
             .filter(|query| {
-                user_has_models || subscription_model(query) || model_catalog.contains(query)
+                model_catalog.contains(query)
+                    || (!direct && (user_has_models || subscription_model(query)))
             })
             .map(|query| model_catalog.resolve(query))
             .transpose()?;
