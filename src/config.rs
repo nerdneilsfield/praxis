@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs, io,
+    num::NonZeroU64,
     path::{Component, Path, PathBuf},
     process::Command,
 };
@@ -235,7 +236,7 @@ pub struct McpServer {
     #[serde(rename = "type")]
     pub transport: Option<McpTransport>,
     pub enabled: Option<bool>,
-    pub timeout: Option<u64>,
+    pub timeout: Option<NonZeroU64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
@@ -552,12 +553,8 @@ fn load_mcp(
     }
 
     for server in servers.values_mut() {
-        if server.timeout == Some(0) {
-            return Err(format!(
-                "{}: MCP timeout must be a positive number of seconds",
-                config_path.display()
-            )
-            .into());
+        if server.enabled == Some(false) {
+            continue;
         }
         let cwd = server.cwd.as_ref().map(|path| path.to_string_lossy());
         for value in server

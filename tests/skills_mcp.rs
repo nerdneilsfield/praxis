@@ -383,7 +383,7 @@ fn mcp_json_merges_project_entries_only_when_trusted() -> Result<()> {
         Some("project")
     );
     let project = &trusted.mcp.servers["project"];
-    assert_eq!(project.timeout, Some(4));
+    assert_eq!(project.timeout.map(std::num::NonZeroU64::get), Some(4));
     assert_eq!(project.env["TOKEN"], "${MCP_TOKEN}");
     assert_eq!(
         project.cwd.as_deref(),

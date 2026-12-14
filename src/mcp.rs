@@ -26,6 +26,7 @@ use std::{
 use tokio::runtime::Runtime;
 
 const CANCEL_POLL: Duration = Duration::from_millis(25);
+const CANCEL_TIMEOUT: Duration = Duration::from_millis(100);
 
 #[derive(Debug)]
 pub(crate) struct Timeout {
@@ -113,13 +114,8 @@ impl Mcp {
                 }),
                 extensions: Default::default(),
             });
-            let result = self.runtime.block_on(request(
-                self.servers[server].peer(),
-                wire_request,
-                cancellation,
-                deadline,
-                server_timeout,
-            ))?;
+            let result =
+                self.request(server, wire_request, cancellation, deadline, server_timeout)?;
             let ServerResult::ListToolsResult(result) = result else {
                 return Err("MCP server returned an unexpected tools/list result".into());
             };
@@ -155,17 +151,58 @@ impl Mcp {
             },
             extensions: Default::default(),
         });
+        let result = self.request(server, wire_request, cancellation, deadline, server_timeout)?;
+        let ServerResult::CallToolResult(result) = result else {
+            return Err("MCP server returned an unexpected tools/call result".into());
+        };
+        Ok(serde_json::to_value(result)?)
+    }
+
+    fn request(
+        &mut self,
+        server: &str,
+        wire_request: ClientRequest,
+        cancellation: &Cancellation,
+        deadline: Instant,
+        server_timeout: bool,
+    ) -> Result<ServerResult> {
+        let notify_cancel = matches!(
+            (
+                self.config.servers[server].transport,
+                self.config.servers[server].url.as_deref()
+            ),
+            (Some(McpTransport::Stdio), _) | (None, None)
+        );
         let result = self.runtime.block_on(request(
             self.servers[server].peer(),
             wire_request,
             cancellation,
             deadline,
             server_timeout,
-        ))?;
-        let ServerResult::CallToolResult(result) = result else {
-            return Err("MCP server returned an unexpected tools/call result".into());
-        };
-        Ok(serde_json::to_value(result)?)
+            notify_cancel,
+        ));
+        match result {
+            Ok(result) => Ok(result),
+            Err(RequestError::Service(error)) => {
+                if matches!(
+                    &error,
+                    ServiceError::TransportClosed | ServiceError::TransportSend(_)
+                ) {
+                    self.servers.remove(server);
+                }
+                Err(Box::new(error))
+            }
+            Err(RequestError::Timeout(timeout)) => {
+                self.servers.remove(server);
+                Err(Box::new(timeout))
+            }
+            Err(RequestError::Cancelled { notified }) => {
+                if !notified {
+                    self.servers.remove(server);
+                }
+                Err("turn cancelled".into())
+            }
+        }
     }
 
     fn ensure(&mut self, name: &str, cancellation: &Cancellation, deadline: Instant) -> Result<()> {
@@ -267,6 +304,7 @@ fn http_client(server: &McpServer) -> Result<rmcp_reqwest::Client> {
     }
     Ok(rmcp_reqwest::Client::builder()
         .default_headers(headers)
+        .redirect(rmcp_reqwest::redirect::Policy::none())
         .build()?)
 }
 
@@ -302,47 +340,76 @@ where
     }
 }
 
+enum RequestError {
+    Service(ServiceError),
+    Cancelled { notified: bool },
+    Timeout(Timeout),
+}
+
 async fn request(
     client: &Peer<RoleClient>,
     request: ClientRequest,
     cancellation: &Cancellation,
     deadline: Instant,
     server_timeout: bool,
-) -> std::result::Result<ServerResult, Box<dyn std::error::Error>> {
+    notify_cancel: bool,
+) -> std::result::Result<ServerResult, RequestError> {
     let mut handle = client
         .send_cancellable_request(request, PeerRequestOptions::no_options())
         .await
-        .map_err(|error| std::io::Error::other(error.to_string()))?;
+        .map_err(RequestError::Service)?;
     let received = {
-        let response = &mut handle.rx;
-        cancellable(cancellation, deadline, server_timeout, response).await
-    };
-    match received {
-        Ok(result) => result.map_err(service_error),
-        Err(error) => {
-            if cancellation.is_cancelled() || error.downcast_ref::<Timeout>().is_some() {
-                let _ = handle.cancel(Some(error.to_string())).await;
-            }
-            if error.to_string() == "channel closed" {
-                Err("Transport closed".into())
-            } else {
-                Err(error)
+        let mut response = &mut handle.rx;
+        loop {
+            tokio::select! {
+                result = &mut response => {
+                    break result.map_err(|_| RequestError::Service(ServiceError::TransportClosed));
+                }
+                _ = tokio::time::sleep(CANCEL_POLL) => {
+                    if cancellation.is_cancelled() {
+                        break Err(RequestError::Cancelled { notified: false });
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline.into()) => {
+                    break Err(RequestError::Timeout(Timeout {
+                        execute: !server_timeout,
+                    }));
+                }
             }
         }
-    }
-}
-
-fn service_error(error: ServiceError) -> Box<dyn std::error::Error> {
-    if matches!(error, ServiceError::TransportClosed) || error.to_string() == "channel closed" {
-        "Transport closed".into()
-    } else {
-        std::io::Error::other(error.to_string()).into()
+    };
+    match received {
+        Ok(result) => result.map_err(RequestError::Service),
+        Err(RequestError::Cancelled { .. }) => {
+            if notify_cancel {
+                let notified = tokio::time::timeout(
+                    CANCEL_TIMEOUT,
+                    handle.cancel(Some("turn cancelled".into())),
+                )
+                .await
+                .is_ok_and(|result| result.is_ok());
+                Err(RequestError::Cancelled { notified })
+            } else {
+                Err(RequestError::Cancelled { notified: false })
+            }
+        }
+        Err(RequestError::Timeout(timeout)) => {
+            if notify_cancel {
+                let _ =
+                    tokio::time::timeout(CANCEL_TIMEOUT, handle.cancel(Some(timeout.to_string())))
+                        .await;
+            }
+            Err(RequestError::Timeout(timeout))
+        }
+        Err(error) => Err(error),
     }
 }
 
 fn request_deadline(server: &McpServer, deadline: Instant) -> Result<(Instant, bool)> {
     let server_deadline = Instant::now()
-        .checked_add(Duration::from_secs(server.timeout.unwrap_or(60)))
+        .checked_add(Duration::from_secs(
+            server.timeout.map_or(60, |value| value.get()),
+        ))
         .ok_or("MCP timeout is too large")?;
     Ok((deadline.min(server_deadline), server_deadline < deadline))
 }
