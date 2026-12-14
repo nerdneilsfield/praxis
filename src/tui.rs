@@ -536,12 +536,15 @@ impl App {
                 self.queue.clear();
                 self.error_pending = !cancelled;
                 self.cancelled_pending = cancelled;
-                self.status = if cancelled {
-                    "turn cancelled".into()
-                } else if restored > 0 {
-                    format!("failed · {restored} queued in ↑")
+                let state = if cancelled {
+                    "turn cancelled"
                 } else {
-                    "failed".into()
+                    "failed"
+                };
+                self.status = if restored > 0 {
+                    format!("{state} · {restored} queued in ↑")
+                } else {
+                    state.into()
                 };
                 if !cancelled {
                     self.message("×", &error, theme::ERROR);
@@ -795,8 +798,14 @@ impl App {
     fn handle_confirmation_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if key.code == KeyCode::Char('c') && ctrl {
+            let write = matches!(
+                self.pending_confirmation.as_ref().map(|c| c.kind),
+                Some(ConfirmationKind::Write)
+            );
             self.answer_confirmation(false);
-            self.cancel();
+            if write {
+                self.cancel();
+            }
             return;
         }
         match key.code {
@@ -945,7 +954,7 @@ impl App {
                 self.system(crate::Session::query(
                     &self.load_config()?,
                     id,
-                    &crate::Command::parse(prompt),
+                    &crate::Command::parse(prompt)?,
                 )?);
             }
             "/fork" | "/revert" => {
@@ -1028,7 +1037,10 @@ impl App {
 
     fn start_prompt(&mut self, prompt: String) {
         self.plain_result = prompt == "/revert"
-            || !matches!(crate::Command::parse(&prompt), crate::Command::Message(_));
+            || !matches!(
+                crate::Command::parse(&prompt),
+                Ok(crate::Command::Message(_))
+            );
         if !self.plain_result {
             self.message("›", &prompt, theme::VIOLET);
         }
@@ -2132,8 +2144,8 @@ fn run_worker(
             "workspace": config.workspace.display().to_string(),
             "model": config.model,
             "base_url": config.base_url,
-            "session": session,
-            "command": crate::Command::parse(&prompt),
+            "session_id": session,
+            "command": crate::Command::parse(&prompt)?,
         })
     };
     if config.config_explicit {
@@ -2282,12 +2294,231 @@ fn dispatch_frame(
 
 #[cfg(test)]
 mod tests {
-    use super::{WorkerConfig, normalize_paste};
+    use super::{
+        App, Confirmation, ConfirmationKind, WorkerConfig, WorkerMessage, normalize_paste,
+    };
     use crate::{
         auth::AuthCommand,
         config::{Config, Options},
     };
-    use std::fs;
+    use crossterm::event::{Event as TerminalEvent, KeyCode, KeyEvent, KeyModifiers};
+    use std::{fs, sync::mpsc};
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    fn ctrl(ch: char) -> KeyEvent {
+        key(KeyCode::Char(ch), KeyModifiers::CONTROL)
+    }
+
+    fn press(app: &mut App, event: KeyEvent) {
+        app.handle_key(event);
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for ch in text.chars() {
+            press(app, key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+    }
+
+    fn draft(app: &App) -> String {
+        app.editor.textarea().lines().join("\n")
+    }
+
+    /// An app with a model and no daemon, so key handling can be driven
+    /// without a terminal. Workers fail to reach the daemon and stay silent.
+    fn app(root: &tempfile::TempDir) -> App {
+        let config_path = root.path().join("config.toml");
+        fs::write(&config_path, "").unwrap();
+        let config = Config::load(Options {
+            workspace: Some(root.path().to_path_buf()),
+            config: Some(config_path),
+            state_dir: Some(root.path().join("state")),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut app = App::new(config, None);
+        app.model = Some("local/model".into());
+        app
+    }
+
+    fn running_turn(app: &mut App) {
+        let (tx, rx) = mpsc::channel();
+        app.sender = Some(tx);
+        app.receiver = Some(rx);
+        app.session = Some("s1".into());
+        app.active_turn = Some("t1".into());
+        app.running = true;
+    }
+
+    fn confirm(app: &mut App, kind: ConfirmationKind) -> mpsc::Receiver<bool> {
+        let (reply, answer) = mpsc::channel();
+        app.pending_confirmation = Some(Confirmation {
+            kind,
+            path: "a.txt".into(),
+            diff: "+x".into(),
+            reply,
+            scroll: 0,
+        });
+        answer
+    }
+
+    #[test]
+    fn esc_leaves_expanded_editor_before_cancelling_the_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(&root);
+        running_turn(&mut app);
+        type_text(&mut app, "draft");
+        press(&mut app, ctrl('e'));
+        assert!(app.editor.is_expanded());
+
+        press(&mut app, key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.editor.is_expanded());
+        assert_ne!(app.status, "cancelling t1");
+        assert_eq!(draft(&app), "draft");
+
+        press(&mut app, key(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.status, "cancelling t1");
+    }
+
+    #[test]
+    fn esc_closes_picker_without_cancelling_the_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(&root);
+        running_turn(&mut app);
+        app.open_auth_picker();
+        assert!(app.picker.is_some());
+
+        press(&mut app, key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.picker.is_none());
+        assert_ne!(app.status, "cancelling t1");
+    }
+
+    #[test]
+    fn ctrl_c_cancels_a_running_turn_and_clears_an_idle_draft() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(&root);
+        type_text(&mut app, "draft");
+        press(&mut app, ctrl('c'));
+        assert_eq!(draft(&app), "");
+
+        running_turn(&mut app);
+        type_text(&mut app, "kept");
+        press(&mut app, ctrl('c'));
+        assert_eq!(app.status, "cancelling t1");
+        assert_eq!(draft(&app), "kept");
+    }
+
+    #[test]
+    fn rejecting_a_confirmation_does_not_cancel_the_turn() {
+        for rejection in [
+            key(KeyCode::Esc, KeyModifiers::NONE),
+            key(KeyCode::Char('n'), KeyModifiers::NONE),
+        ] {
+            for kind in [ConfirmationKind::Write, ConfirmationKind::Revert] {
+                let root = tempfile::tempdir().unwrap();
+                let mut app = app(&root);
+                running_turn(&mut app);
+                let answer = confirm(&mut app, kind);
+                press(&mut app, rejection);
+                assert_eq!(answer.try_recv(), Ok(false));
+                assert!(app.pending_confirmation.is_none());
+                assert!(app.status.starts_with("rejected"), "{}", app.status);
+            }
+        }
+    }
+
+    #[test]
+    fn ctrl_c_in_a_revert_confirmation_only_rejects_the_undo() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(&root);
+        running_turn(&mut app);
+        app.active_turn = None;
+        let answer = confirm(&mut app, ConfirmationKind::Revert);
+        press(&mut app, ctrl('c'));
+        assert_eq!(answer.try_recv(), Ok(false));
+        assert_eq!(app.status, "rejected revert");
+    }
+
+    #[test]
+    fn ctrl_c_in_a_write_confirmation_rejects_and_cancels_the_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(&root);
+        running_turn(&mut app);
+        let answer = confirm(&mut app, ConfirmationKind::Write);
+        press(&mut app, ctrl('c'));
+        assert_eq!(answer.try_recv(), Ok(false));
+        assert_eq!(app.status, "cancelling t1");
+    }
+
+    #[test]
+    fn ctrl_z_puts_the_last_queued_message_before_the_draft() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(&root);
+        running_turn(&mut app);
+        for text in ["first", "second"] {
+            type_text(&mut app, text);
+            press(&mut app, key(KeyCode::Enter, KeyModifiers::NONE));
+        }
+        assert_eq!(app.queue, ["first", "second"]);
+        type_text(&mut app, "draft");
+        press(&mut app, ctrl('z'));
+        assert_eq!(app.queue, ["first"]);
+        assert_eq!(draft(&app), "second\n\ndraft");
+    }
+
+    #[test]
+    fn cancel_and_failure_say_where_queued_messages_went() {
+        for (error, prefix) in [("turn cancelled", "turn cancelled"), ("boom", "failed")] {
+            let root = tempfile::tempdir().unwrap();
+            let mut app = app(&root);
+            running_turn(&mut app);
+            type_text(&mut app, "later");
+            press(&mut app, key(KeyCode::Enter, KeyModifiers::NONE));
+            app.handle_worker(WorkerMessage::Failed(error.into()));
+            assert!(app.queue.is_empty());
+            assert_eq!(app.status, format!("{prefix} · 1 queued in ↑"));
+            press(&mut app, key(KeyCode::Up, KeyModifiers::NONE));
+            assert_eq!(draft(&app), "later");
+        }
+    }
+
+    #[test]
+    fn no_model_keeps_the_draft_and_offers_login() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(&root);
+        app.model = None;
+        type_text(&mut app, "hello");
+        press(&mut app, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.picker.is_some());
+        assert_eq!(draft(&app), "hello");
+        press(&mut app, key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.picker.is_none());
+        assert_eq!(draft(&app), "hello");
+        press(&mut app, ctrl('q'));
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn closing_the_model_picker_keeps_the_header_model() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(&root);
+        app.open_model_picker().unwrap();
+        press(&mut app, key(KeyCode::Down, KeyModifiers::NONE));
+        press(&mut app, key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.picker.is_none());
+        assert_eq!(app.model.as_deref(), Some("local/model"));
+    }
+
+    #[test]
+    fn paste_keeps_multiline_text_as_typed() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(&root);
+        app.handle_terminal_event(TerminalEvent::Paste("a\r\n\tb\r\n  c".into()))
+            .unwrap();
+        assert_eq!(draft(&app), "a\n\tb\n  c");
+    }
 
     #[test]
     fn paste_normalizes_crlf_and_cr_to_lf() {
