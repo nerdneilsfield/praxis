@@ -28,6 +28,7 @@ const USAGE: &str = "Usage: praxis [OPTIONS] config show [--sources]
        praxis [OPTIONS] --session ID usage
        praxis [OPTIONS] /model [NAME]
        praxis [OPTIONS] /effort [LEVEL]
+       praxis [OPTIONS] update --models
        praxis [OPTIONS] tui
        praxis [OPTIONS] attach SESSION_ID [--after N]
        praxis [OPTIONS] cancel SESSION_ID TURN_ID
@@ -163,7 +164,24 @@ fn cli() -> Result<()> {
                     return Err(format!("{prompt} requires --session ID").into());
                 }
                 prepare_trust(&opts)?;
-                let config = Config::load(opts)?;
+                let mut config = Config::load(opts.clone())?;
+                let requested = opts.model.clone().or_else(|| match &command {
+                    Command::Model(Some(name)) => Some(name.clone()),
+                    _ => None,
+                });
+                let unknown = requested.as_deref().is_some_and(|name| {
+                    name.split_once('/').is_some_and(|(provider, _)| {
+                        praxis::auth::builtin_provider(provider).is_some()
+                            && config.model_spec(name).is_err()
+                    })
+                });
+                if matches!(&command, Command::Models | Command::Model(None)) || unknown {
+                    let _ = config.refresh_models(unknown);
+                    config = Config::load(opts.clone())?;
+                    if unknown {
+                        config.model_spec(requested.as_deref().unwrap_or_default())?;
+                    }
+                }
                 if session.is_none()
                     && let Some(report) = command_report(&command, &config, None)
                 {
@@ -321,6 +339,15 @@ fn cli() -> Result<()> {
                 let config = Config::load(opts)?;
                 for id in Session::list(&config)? {
                     println!("{id}");
+                }
+                return Ok(());
+            }
+            "update" => {
+                if args.next().as_deref() != Some("--models") || args.next().is_some() {
+                    return Err("expected update --models".into());
+                }
+                if Config::load(opts)?.refresh_models(true)? {
+                    println!("model catalog updated");
                 }
                 return Ok(());
             }

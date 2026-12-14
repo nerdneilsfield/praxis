@@ -719,6 +719,12 @@ impl App {
         self.textarea.clear();
         self.history_index = None;
         self.record_input(&prompt);
+        if matches!(
+            crate::Command::parse(&prompt),
+            crate::Command::Models | crate::Command::Model(_)
+        ) {
+            crate::config::refresh_models_background(self.config.state_dir.clone());
+        }
         if self.running {
             self.queue.push_back(prompt);
             self.status = format!("queued · {} waiting", self.queue.len());
@@ -1299,6 +1305,7 @@ impl Drop for TerminalGuard {
 
 /// Run the interactive terminal front end.
 pub fn run(config: Config, session: Option<String>) -> Result<()> {
+    crate::config::refresh_models_background(config.state_dir.clone());
     let mut app = App::new(config, session);
     let mut terminal = ratatui::try_init()?;
     let _guard = TerminalGuard;

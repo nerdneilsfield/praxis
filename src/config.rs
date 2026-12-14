@@ -17,8 +17,10 @@ pub const DEFAULT_RESERVE_OUTPUT_TOKENS: usize = 16_384;
 pub const REASONING_EFFORTS: &[&str] =
     &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 const BUILTIN_MODELS: &str = include_str!("builtin-models.json");
+mod catalog;
+pub(crate) use catalog::refresh_background as refresh_models_background;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Options {
     pub workspace: Option<PathBuf>,
     pub config: Option<PathBuf>,
@@ -197,6 +199,8 @@ pub struct ModelCatalog {
     models: BTreeMap<String, ModelSpec>,
     providers: BTreeMap<String, CatalogProvider>,
     user_base_urls: BTreeSet<String>,
+    remote_models: BTreeSet<String>,
+    remote_catalog_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Default)]
@@ -311,7 +315,7 @@ struct ProviderEntry {
     models: Vec<ModelEntry>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct ModelEntry {
     id: String,
@@ -323,12 +327,13 @@ struct ModelEntry {
     cost: ModelCost,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct ModelCost {
     input: Option<f64>,
     output: Option<f64>,
     cache_read: Option<f64>,
+    cache_write: Option<f64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -755,11 +760,22 @@ fn prices(prices: ModelPrices) -> Result<ModelPrices> {
     Ok(prices)
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum MergeMode {
+    Builtin,
+    Remote,
+    User,
+}
+
 impl ModelCatalog {
-    fn load(path: &Path) -> Result<(Self, bool)> {
+    fn load(path: &Path, state_dir: &Path) -> Result<(Self, bool)> {
         let mut catalog = builtin_catalog().clone();
+        catalog.remote_catalog_path = Some(catalog::path(state_dir));
+        if let Some(models) = catalog::cached_models(state_dir) {
+            let _ = catalog.merge_file(&catalog::path(state_dir), models, MergeMode::Remote);
+        }
         let user_models = match fs::read_to_string(path) {
-            Ok(text) => catalog.merge_json(path, &text, true)? > 0,
+            Ok(text) => catalog.merge_json(path, &text, MergeMode::User)? > 0,
             Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(format!("{}: {error}", path.display()).into()),
         };
@@ -793,9 +809,13 @@ impl ModelCatalog {
         }
     }
 
-    fn merge_json(&mut self, path: &Path, text: &str, replace: bool) -> Result<usize> {
+    fn merge_json(&mut self, path: &Path, text: &str, mode: MergeMode) -> Result<usize> {
         let file: ModelsFile =
             serde_json::from_str(text).map_err(|error| format!("{}: {error}", path.display()))?;
+        self.merge_file(path, file, mode)
+    }
+
+    fn merge_file(&mut self, path: &Path, file: ModelsFile, mode: MergeMode) -> Result<usize> {
         let mut seen = BTreeSet::new();
         let mut model_count = 0;
         for (provider_id, provider) in file.providers {
@@ -836,11 +856,13 @@ impl ModelCatalog {
                     .into());
                 }
                 let key = format!("{provider_id}/{id}");
-                if !seen.insert(key.clone()) || (!replace && self.models.contains_key(&key)) {
+                if !seen.insert(key.clone())
+                    || (mode == MergeMode::Builtin && self.models.contains_key(&key))
+                {
                     return Err(format!("{}: duplicate model {key:?}", path.display()).into());
                 }
                 let entry_has_base_url = entry.base_url.is_some();
-                if replace {
+                if mode == MergeMode::User {
                     if entry_has_base_url || provider_has_base_url {
                         self.user_base_urls.insert(key.clone());
                     } else {
@@ -913,6 +935,11 @@ impl ModelCatalog {
                 let provider_auth_changed = provider_api_key.is_some()
                     || provider_api_key_env.is_some()
                     || !provider_headers.is_empty();
+                if mode == MergeMode::Remote {
+                    self.remote_models.insert(key.clone());
+                } else if mode == MergeMode::User {
+                    self.remote_models.remove(&key);
+                }
                 self.models.insert(
                     key.clone(),
                     ModelSpec {
@@ -1148,7 +1175,11 @@ impl ModelCatalog {
 static BUILTIN_CATALOG: LazyLock<ModelCatalog> = LazyLock::new(|| {
     let mut catalog = ModelCatalog::default();
     catalog
-        .merge_json(Path::new("<builtin-models>"), BUILTIN_MODELS, false)
+        .merge_json(
+            Path::new("<builtin-models>"),
+            BUILTIN_MODELS,
+            MergeMode::Builtin,
+        )
         .unwrap_or_else(|error| panic!("invalid builtin-models.json: {error}"));
     catalog
 });
@@ -1246,6 +1277,10 @@ impl Config {
         resolved_config_path(config)
     }
 
+    pub fn refresh_models(&self, force: bool) -> Result<bool> {
+        catalog::refresh(&self.state_dir, force)
+    }
+
     pub fn load(opts: Options) -> Result<Self> {
         let mut fields = Vec::new();
         let mut add = |key: &str, value: String, source: &str| {
@@ -1321,7 +1356,7 @@ impl Config {
         let (base_override, base_source) =
             resolve(opts.base_url, "PRAXIS_BASE_URL", None::<String>, &global);
         let default_base_url = g.model.base_url.clone();
-        let (mut model_catalog, user_has_models) = ModelCatalog::load(&models_path)?;
+        let (mut model_catalog, user_has_models) = ModelCatalog::load(&models_path, &state_dir)?;
         let needs_auth_default = model.is_none()
             && !user_has_models
             && base_override.is_none()
@@ -1418,9 +1453,20 @@ impl Config {
         {
             selected.base_url = Some(base_url.clone());
         }
+        let catalog_source = |key: &str| {
+            if model_catalog.remote_models.contains(key) {
+                model_catalog
+                    .remote_catalog_path
+                    .as_ref()
+                    .map_or_else(|| models_origin.clone(), |path| path.display().to_string())
+            } else {
+                models_origin.clone()
+            }
+        };
+        let selected_model_source = catalog_source(&selected_key);
         let model_origin = |key: &str| {
             if selected.provider.is_some() {
-                models_origin.clone()
+                selected_model_source.clone()
             } else if table
                 .get("model")
                 .and_then(|model| model.get(key))
@@ -1444,7 +1490,7 @@ impl Config {
         {
             global.as_str()
         } else if selected.provider.is_some() {
-            models_origin.as_str()
+            selected_model_source.as_str()
         } else if base_url.is_some() {
             global.as_str()
         } else {
@@ -1631,25 +1677,26 @@ impl Config {
             );
         }
         for (key, model) in &model_catalog.models {
+            let source = catalog_source(key);
             add(
                 &format!("models.{key}.context_window"),
                 model.context_window.to_string(),
-                &models_origin,
+                &source,
             );
             add(
                 &format!("models.{key}.cost.input"),
                 price_report(model.pricing.input),
-                &models_origin,
+                &source,
             );
             add(
                 &format!("models.{key}.cost.cacheRead"),
                 price_report(model.pricing.cached_input),
-                &models_origin,
+                &source,
             );
             add(
                 &format!("models.{key}.cost.output"),
                 price_report(model.pricing.output),
-                &models_origin,
+                &source,
             );
         }
         Ok(Self {
@@ -1830,7 +1877,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let (catalog, user_models) = ModelCatalog::load(&models_path).unwrap();
+        let (catalog, user_models) = ModelCatalog::load(&models_path, root.path()).unwrap();
         assert!(user_models);
         let (_, model) = catalog.resolve("openai-codex/gpt-6.2-sol").unwrap();
         assert_eq!(model.display_name.as_deref(), Some("Custom Codex"));
@@ -1906,18 +1953,12 @@ mod tests {
         fs::write(&path, "").unwrap();
         let base_url = "http://127.0.0.1:9/v1";
 
-        for (model, provider, api, api_key_env) in [
-            (
-                "openai/gpt-6.2-sol",
-                "openai",
-                ModelApi::OpenaiResponses,
-                "PRAXIS_API_KEY",
-            ),
+        for (model, provider, api) in [
+            ("openai/gpt-6.2-sol", "openai", ModelApi::OpenaiResponses),
             (
                 "anthropic/claude-opus-5-5",
                 "anthropic",
                 ModelApi::AnthropicMessages,
-                "PRAXIS_API_KEY",
             ),
         ] {
             let selected = Config::load(Options {
@@ -1931,7 +1972,7 @@ mod tests {
             assert_eq!(selected.model_provider.as_deref(), Some(provider));
             assert_eq!(selected.api, api);
             assert_eq!(selected.base_url.as_deref(), Some(base_url));
-            assert_eq!(selected.api_key_env, api_key_env);
+            assert_eq!(selected.api_key_env, "PRAXIS_API_KEY");
 
             let mut session = selected.session().model;
             session.api_key_env = "PATH".into();
