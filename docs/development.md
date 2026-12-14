@@ -5,7 +5,7 @@
 Praxis 使用稳定版 Rust 2024，依赖由 Cargo 管理并锁定在 `Cargo.lock`。开发环境需要安装以下工具：
 
 - 稳定版 Rust 工具链，包含 `rustfmt` 与 `clippy`
-- 运行时依赖：`Bun`、`Git`、`ripgrep`、`Bash`
+- 运行时依赖：`Git`、`ripgrep`、`Bash`，Python 执行需要 `python3`
 
 Ubuntu / Debian 上安装原生编译与运行时依赖：
 
@@ -18,6 +18,8 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
   | sh -s -- -y --profile minimal --default-toolchain stable \
       -c rustfmt -c clippy
 . "$HOME/.cargo/env"
+
+# 运行 stdio MCP 集成测试时安装 Bun
 curl -fsSL https://bun.sh/install | bash
 export PATH="$HOME/.bun/bin:$PATH"
 ```
@@ -63,23 +65,14 @@ cargo bench --bench session_resume
 | `src/context.rs` / `context_budget.rs` / `checkpoint.rs` | `AGENTS.md` / `MEMORY.md` 入口快照、增量上下文预算裁剪与对话压缩边界 |
 | `src/history.rs` / `migrations/001.sql` | WAL 模式 SQLite 持久化、崩溃未完成调用恢复、产物归档与会话事件/恢复查询 |
 | `src/undo.rs` | 按回合记录与还原工作区文件快照，细节见 [undo.md](undo.md) |
-| `src/runtime.rs` / `src/runtime/workspace.rs` / `runtime/worker.mjs` | Bun Code Mode 宿主机调度、共享绝对超时截止控制与工作区文件操作 |
+| `src/runtime.rs` / `src/host.rs` | 启动 shell、管理进程组和输出，处理宿主请求 |
 | `src/cancel.rs` / `src/process.rs` | 基于进程组与祖先链的回合取消、截止时间传播与后台进程生命周期管理 |
-| `src/check.rs` / `src/refine.rs` / `src/skills.rs` / `src/mcp.rs` | 项目自动检查、记忆提炼、技能发现与基于 `rmcp` 的 `stdio`/`streamable-http`/`sse` MCP 客户端 |
+| `src/refine.rs` / `src/skills.rs` / `src/mcp.rs` | 记忆提炼、技能发现与基于 `rmcp` 的 `stdio`/`streamable-http`/`sse` MCP 客户端 |
 | `benches/session_resume.rs` | 512 轮长会话 `resume` 与 `context_stats` Criterion 微基准 |
 
 ### Code Mode 运行时接口
 
-模型端通过单一工具 `execute` 传入异步 JavaScript 函数体。Rust 侧通过 [`src/runtime.rs`](../src/runtime.rs) 先执行 `pre_execute` 钩子，再拉起 [`runtime/worker.mjs`](../runtime/worker.mjs) 在 Bun 中运行该脚本；脚本通过行分隔 JSON 协议向宿主请求能力，全局注入的 `praxis` 对象提供以下方法：
-
-- `praxis.shell(command)`
-- `praxis.fs.read(path, options)`、`praxis.fs.write(path, content, options)`、`praxis.fs.patch(path, edits, options)`
-- `praxis.search.text(query, options)`、`praxis.search.files(pattern, options)`
-- `praxis.git.status()`、`praxis.git.diff(options)`
-- `praxis.process.start(command)`、`praxis.process.read(taskId, options)`、`praxis.process.stop(taskId)`
-- `praxis.output.lines(id, opts)`、`praxis.history.read(after, limit)`、`praxis.agent.delegate(prompt)`
-- `praxis.skills.list()`、`praxis.skills.read(name)`
-- `praxis.mcp.servers()`、`praxis.mcp.tools(server)`、`praxis.mcp.call(server, tool, args)`
+模型用 `shell(command)` 和 `python(code)` 分别调用会话的 Bash 和 Python 3。Rust 把 stdout 和 stderr 写入同一份日志，返回退出码、输出片段和 `outputId`。在命令里运行 `praxis --help` 可以查看当前回合提供的宿主操作。例如 `praxis history read --after 12` 读取序号 12 之后的事件。详见[核心设计](design/core.md)。
 
 ## 交叉编译与打包
 

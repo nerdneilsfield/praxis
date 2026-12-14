@@ -18,20 +18,6 @@ Praxis 在创建会话时读取全局配置目录（默认 `$HOME/.config/praxis
 
 - 修改上述入口文件后，在会话中执行 `/reload` 可使最新内容生效。
 - 在会话中执行 `/refine` 整理工作区记忆，或执行 `/refine global`（CLI 传参时写作 `"/refine global"`）整理全局记忆；Praxis 会先展示每个待改文件的完整 diff，输入 `y` 或 `yes` 才写入磁盘。
-- 记忆体积超过全局 `config.toml` `[memory]` 中的 `warn_lines`（默认 `100`）或 `warn_tokens`（默认 `1500`）时，会在创建会话与 `/reload` 时提醒。
-
-## 自动检查
-
-在受信任的工作区配置 `.praxis/project.toml` 的 `[check]` 后，当某轮对话改动了工作区文件，Praxis 会在回合结束时执行指定命令并将日志保存为产出物：
-
-```toml
-[check]
-command = ["cargo", "test", "--locked"]
-on = "workspace_changed"
-repair_rounds = 1
-```
-
-`repair_rounds` 为 `0` 时仅报告退出码与日志路径；设为 `1` 时，检查失败会触发模型读取检查日志并执行一轮修复后再次检查。项目配置在每轮开始前重读，修改后无需重启会话。
 
 ## 自定义技能
 

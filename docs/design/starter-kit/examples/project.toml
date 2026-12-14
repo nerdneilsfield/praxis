@@ -1,7 +1,2 @@
 [memory]
 dir = ".praxis/memories"
-
-[check]
-command = ["bash", "scripts/check-registration.sh"]
-on = "workspace_changed"
-repair_rounds = 0

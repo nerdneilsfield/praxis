@@ -38,19 +38,23 @@
 | `praxis /effort [<level>]` | 查看或设置推理强度：`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max` |
 | `praxis run "<prompt>"` | 新建会话或配合 `--session <id>` 续接会话并执行一轮任务 |
 | `praxis sessions` | 列出当前工作区的全部会话编号 |
-| `praxis --session <id> usage` / `/usage` | 查看上下文占用、请求次数、缓存命中率、费用、首 token 延迟与工具耗时 |
-| `praxis --session <id> context` / `/context` | 查看当前输入 token 估算与可用预算 |
-| `praxis --session <id> compact` / `/compact` | 压缩较早的已完成回合以释放上下文空间 |
+| `praxis session usage <id>` / `/usage` | 查看上下文占用、请求次数、缓存命中率、费用、首 token 延迟与工具耗时 |
+| `praxis session context <id>` / `/context` | 查看当前输入 token 估算与可用预算 |
+| `praxis session fold <id> [through]` / `/fold [seq]` | 将指定序号及之前的工具输出折叠为引用，省略序号时折叠当前全部工具输出 |
+| `praxis session unfold <id>` / `/unfold` | 恢复当前上下文中的工具输出原文 |
+| `praxis session compact <id>` / `/compact` | 压缩较早的已完成回合以释放上下文空间 |
 | `praxis --session <id> /reload` | 重新加载入口文件、信任状态、项目技能以及全局和受信任项目的 `mcp.json` |
 | `praxis --session <id> /refine` | 基于当前会话整理工作区记忆，展示 diff 并确认后写入；在 TUI 输入 `/refine global` 或 CLI 传入 `"/refine global"` 整理全局记忆 |
-| `praxis --session <id> undo` | 展示变更路径并确认后，撤销最近一次已完成且改动工作区文件的普通回合，还原文件内容与权限；设计细节见 [undo.md](undo.md) |
+| `praxis session revert <id>` | 展示变更路径并确认后，撤销最近一次有文件变更的回合，包括取消和失败的回合，还原文件内容与权限；设计细节见 [undo.md](undo.md) |
 | `praxis daemon start` | 在当前进程显式启动后台守护进程，供多客户端共享 |
 | `praxis attach <session_id> [--after <n>]` | 以 JSON 行格式订阅会话事件与流式文本，`--after <n>` 仅输出序号大于 `<n>` 的事件 |
 | `praxis cancel <session_id> <turn_id>` | 取消指定会话中正在执行的回合及关联子进程 |
 | `praxis config show [--sources]` | 输出合并后的生效配置及来源，不含密钥值 |
 | `praxis trust` / `trust status` / `untrust` | 授权、查询或撤销当前工作区的信任状态 |
 
-## TUI 交互按键
+## TUI 交互
+
+点击工具标题展开或收起。后台任务显示启动命令，展开后可查看任务编号、程序和结果。滚轮滚动时间线或当前弹窗，列表中的命令、模型、会话和登录方式都可点击选择。
 
 | 场景 | 按键 | 作用 |
 | --- | --- | --- |

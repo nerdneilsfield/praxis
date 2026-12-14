@@ -32,7 +32,7 @@ clap 的命令声明提供用法和参数。顶层帮助展示可做的事，下
 | 查找与跟随 | `session list`、`session attach <ID> [--after N]`、`session cancel <ID> <TURN>` |
 | 使用已有成果 | `session fork <ID>`、`session copy <ID>`、`session revert <ID>` |
 | 查看请求成本 | `session context <ID>`、`session usage <ID>` |
-| 调整后续输入 | `session compact <ID>`、`session reload <ID>`、`session refine <ID> [--global]` |
+| 调整后续输入 | `session fold <ID> [THROUGH]`、`session unfold <ID>`、`session compact <ID>`、`session reload <ID>`、`session refine <ID> [--global]` |
 | 选择模型 | `models [--refresh]`、`model [NAME]`、`effort [LEVEL]` |
 | 管理授权 | `login <PROVIDER>`、`logout <PROVIDER>`、`auth status` |
 | 查看环境 | `config show [--sources]`、`skills`、`mcp list`、`diff` |
@@ -56,4 +56,20 @@ clap 的命令声明提供用法和参数。顶层帮助展示可做的事，下
 
 **让另一个终端能接手。** 跨工作区状态按[需要人关注的程度](tui.md#人在别处时)排列，给出继续工作的命令。查看进度和已有结果可以与当前写入并行。
 
-**让用户有机会改主意。** `session steer <ID> <TEXT>` 指向当前回合，反馈是否已交付。`session distill <ID> <GOAL>` 复用当前会话，把用户选定的工作交给普通脚本或 Skill。两者都是规划接口。
+**任务进行中的输入。** 以下命令为规划接口，语义见 [Core](core.md) 和 [Daemon](daemon.md)。
+
+| 操作 | 目标命令 |
+| --- | --- |
+| 下一回合开始新任务 | `session queue <ID> <TEXT>` |
+| 向当前回合补充原话 | `session steer <ID> <TEXT>` |
+| 中断当前工作并直接改向 | `session redirect <ID> <TEXT>` |
+| 固定或解除一条原话 | `session pin <ID> <SEQ>`、`session unpin <ID> <SEQ>` |
+| 提炼脚本或 Skill | `session distill <ID> <GOAL>` |
+
+steer 和 redirect 在受理时绑定当时的活动回合。提交者收到消息序号和目标回合，随后通过 attach 查看交付结果。
+
+**脚本调用宿主。** 目标接口由当前宿主连接提供会话编号。模型脚本用 `praxis session fold --through 20`，外部终端用 `praxis session fold <ID> --through 20`。位置参数始终指会话，折叠位置由命名选项表达。当前版本的写法仍见上表。
+
+`praxis skills` 扩展为 `praxis skills list` 和 `praxis skills read <NAME>`，无参时列出目录。`praxis mcp list` 列出服务，`tools` 和 `call` 访问指定服务。输出、历史、进程和委派命令见 [Core 的宿主接口](core.md#哪些能力仍然需要宿主)。
+
+交互方向是让 Ctrl+C 取消本次 run，管道断开只释放订阅。用户可以重新连接后台任务。

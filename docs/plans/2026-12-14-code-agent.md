@@ -2,8 +2,6 @@
 
 目标是让 Praxis 在终端里独立完成读代码、修改、运行、纠错和交付。沿用 Rust 宿主、Bun Code Mode、SQLite 和单一 execute 入口。交互和脚本共享会话及执行逻辑。
 
-每个里程碑先比较相关 Agent 的源码。主代理负责设计取舍、整合和提交，多位子代理按任务顺序实现。优先使用 scnet DeepSeek 和 GLM 5.3 Flash。每个里程碑交给现有 Antigravity CLI 窗口审阅，修复后复审，再进入下一项。先完成离线开发，真实模型评测单独安排。
-
 ## 已交付
 
 ### M5 · 已通过 · 编程与纠错
@@ -13,7 +11,7 @@
 支持文件读写、精确补丁、搜索、Git 状态与差异，以及跨工具调用的后台任务。参考 jcode 的 edit 和 Prime Agent 的 persistent_shells，后台进程由当前回合管理。提交 c8f4932、33e9cca、04b2657。
 
 ### M7 · 已通过 · 项目信任和撤销
-采用 FreeHand 的项目级信任，模型自主执行。用户可设置执行前 Hook 和环境过滤。参考 FreeHand 快照与 OpenCode 的 revert，按回合撤销文件变更，保留用户原有工作。提交 2d6bc69、f4971eb、60b9c19、fc3e230。
+采用 FreeHand 的项目级信任，模型自主执行。用户可设置环境过滤。参考 FreeHand 快照与 OpenCode 的 revert，按回合撤销文件变更，保留用户原有工作。提交 2d6bc69、f4971eb、60b9c19、fc3e230。
 
 ## 实施顺序
 
@@ -30,7 +28,7 @@ CLI 和 TUI 共享模型列表、切换和推理强度。展示上下文、缓�
 模型按任务读取技能、调用 MCP 工具、委派子任务。用官方 Rust SDK 接入 stdio MCP 和 JSON-RPC。子代理独立持有上下文，向主会话返回结果，跟随父任务取消。
 
 ### M12 · 已通过 · 实际开发任务与交付
-在临时 Rust 项目中运行 `cargo test --offline --quiet`，复现折扣取整和余数分配错误。Praxis 读取 4 个文件，修改 `src/discount.rs` 和 `src/split.rs`，保持原测试不变。两项测试从失败变为通过，退出码从 101 变为 0，项目检查通过。
+在临时 Rust 项目中运行 `cargo test --offline --quiet`，复现折扣取整和余数分配错误。Praxis 读取 4 个文件，修改 `src/discount.rs` 和 `src/split.rs`，保持原测试不变。两项测试从失败变为通过，退出码从 101 变为 0。
 
 在 macOS 上使用本地 Responses 预设网关和 Bun 1.4.5，共完成 9 个回合、13 次请求、3 次实际执行。显式 `compact` 将估算上下文从 3651 降至 1569 tokens，重启 CLI 后同一会话再次运行测试通过。预设响应指定工具调用和摘要，这次验收覆盖执行和恢复流程，真实模型的决策质量另行评测。
 

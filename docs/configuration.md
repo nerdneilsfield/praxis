@@ -81,17 +81,13 @@ Praxis 对 `config.toml` 使用严格字段校验，未知字段会报错拒绝�
 | `[model].api_key_env` | `"PRAXIS_API_KEY"` | 读取模型密钥的环境变量名；直连模式下设为空字符串时不要求环境变量 |
 | `[model].context_window` | `128000` | 默认模型上下文窗口上限 |
 | `[model].reserve_output_tokens` | `16384` | 为响应预留的输出 token 上限，须小于 `context_window` |
-| `[execution].bun` | `"bun"` | Bun 可执行文件名或绝对路径 |
 | `[execution].shell` | `"/bin/bash"` | 执行 Shell 命令使用的路径 |
-| `[execution].timeout_ms` | `120000` | 单次工具执行、`pre_execute` 钩子、MCP 调用与子会话共享的超时毫秒数 |
+| `[execution].timeout_ms` | `未设置` | 单次工具执行、MCP 调用与子会话共享的超时毫秒数 |
 | `[execution].result_bytes` | `16384` | 单次执行结果的截断字节上限 |
-| `[execution].pre_execute` | `[]` | 执行前检查命令及参数数组，经 `stdin` 接收待执行 JS 代码，非零退出码拒绝执行 |
 | `[execution].env_exclude` | `[]` | 从模型 Shell 与 MCP 子进程移除的环境变量列表，支持精确名与 `*` 通配符 |
-| `[memory].warn_lines` | `100` | 创建会话或 `/reload` 时的记忆文件行数提醒阈值 |
-| `[memory].warn_tokens` | `1500` | 创建会话或 `/reload` 时的记忆文件 token 提醒阈值 |
 | `[workspaces."<abs_path>"].memory_dir` | 无 | 为指定绝对路径工作区覆盖项目记忆目录，须为工作区内相对路径且不含 `..` |
 
-`[execution]` 仅存在于全局配置中，项目仓库内的配置文件无法修改 `pre_execute` 与 `env_exclude`。
+`[execution]` 仅存在于全局配置中，项目仓库内的配置文件无法修改 `env_exclude`。
 
 ## 多模型目录 `models.json`
 
@@ -134,16 +130,11 @@ Praxis 对 `config.toml` 使用严格字段校验，未知字段会报错拒绝�
 
 ## 项目配置 `.praxis/project.toml`
 
-项目配置文件位于受信任工作区的 `.praxis/project.toml`，仅接受 `[memory]` 与 `[check]` 两节：
+项目配置文件位于受信任工作区的 `.praxis/project.toml`，可指定项目记忆目录：
 
 ```toml
 [memory]
 dir = ".praxis/memories"
-
-[check]
-command = ["cargo", "test", "--locked"]
-on = "workspace_changed"
-repair_rounds = 1
 ```
 
-其中 `memory.dir` 必须为工作区内的相对路径且不含 `..`；`check.on` 设为 `"workspace_changed"`，`check.repair_rounds` 默认为 `0`，最高为 `1`。
+其中 `memory.dir` 必须为工作区内的相对路径且不含 `..`。
