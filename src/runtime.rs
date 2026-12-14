@@ -9,7 +9,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    fs::{self, File},
+    fs::File,
     io::{BufRead, BufReader, BufWriter, Write},
     os::unix::process::{CommandExt, ExitStatusExt},
     process::{Child, ChildStdin, Command, ExitStatus, Stdio},
@@ -270,13 +270,10 @@ fn bounded(
 }
 
 fn store(history: &History, full: &str) -> Result<String> {
-    let id: String = history
-        .db
-        .query_row("SELECT hex(randomblob(16))", [], |r| r.get(0))?;
-    let path = format!("artifacts/{id}.json");
-    fs::create_dir_all(history.state.join("artifacts"))?;
-    fs::write(history.state.join(&path), full)?;
-    history.register(&id, &path, full.len() as u64)?;
+    let (id, _, ()) = history.archive("json", |mut file| {
+        file.write_all(full.as_bytes())?;
+        Ok(())
+    })?;
     Ok(id)
 }
 
@@ -480,29 +477,19 @@ fn shell(worker: &Worker, args: &[Value]) -> Result<Value> {
     let Some(script) = args.first().and_then(Value::as_str) else {
         return call_error("shell requires a command string");
     };
-    let id: String = history
-        .db
-        .query_row("SELECT hex(randomblob(16))", [], |r| r.get(0))?;
-    let relative = format!("artifacts/{id}.log");
-    let path = history.state.join(&relative);
-    fs::create_dir_all(path.parent().ok_or("artifact path without parent")?)?;
-    let file = File::create(&path)?;
-    let errors = file.try_clone()?;
-    let mut child = command(&worker.options.shell, worker.options, worker.env_references)
-        .process_group(worker.group)
-        .arg("-c")
-        .arg(script)
-        .current_dir(&history.workspace)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(file))
-        .stderr(Stdio::from(errors))
-        .spawn()?;
-    let status = child.wait()?;
-    worker.cancellation.check()?;
-    let size = fs::metadata(&path)?.len();
-    worker
-        .cancellation
-        .while_running(|| history.register(&id, &relative, size))?;
+    let (id, _, status) = history.archive("log", |file| {
+        let errors = file.try_clone()?;
+        let mut child = command(&worker.options.shell, worker.options, worker.env_references)
+            .process_group(worker.group)
+            .arg("-c")
+            .arg(script)
+            .current_dir(&history.workspace)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(file))
+            .stderr(Stdio::from(errors))
+            .spawn()?;
+        Ok(child.wait()?)
+    })?;
     Ok(json!({"exitCode": exit_code(status), "outputId": id}))
 }
 

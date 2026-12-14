@@ -12,8 +12,10 @@ use std::{
 pub(crate) const UNKNOWN: &str =
     "result unknown: the execution did not finish before the session ended";
 
+#[derive(serde::Deserialize)]
 pub(crate) struct Event {
     pub seq: i64,
+    #[serde(rename = "turn_id")]
     pub turn: String,
     pub kind: String,
     pub payload: Value,
@@ -542,4 +544,26 @@ pub(crate) fn unfinished_executions(events: &[Event]) -> Vec<(String, String, St
         }
     }
     pending
+}
+
+impl History {
+    pub(crate) fn archive<T>(
+        &self,
+        extension: &str,
+        write: impl FnOnce(File) -> Result<T>,
+    ) -> Result<(String, PathBuf, T)> {
+        self.cancellation.check()?;
+        let id: String = self
+            .db
+            .query_row("SELECT hex(randomblob(16))", [], |row| row.get(0))?;
+        let relative = format!("artifacts/{id}.{extension}");
+        let path = self.state.join(&relative);
+        fs::create_dir_all(self.state.join("artifacts"))?;
+        let file = File::create(&path)?;
+        let value = write(file)?;
+        let size = fs::metadata(&path)?.len();
+        self.cancellation
+            .while_running(|| self.register(&id, &relative, size))?;
+        Ok((id, path, value))
+    }
 }

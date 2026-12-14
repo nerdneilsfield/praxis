@@ -44,14 +44,16 @@ pub(crate) struct CompactedSummary {
     pub estimated_after: usize,
 }
 
+fn item_tokens(item: &PromptItem) -> usize {
+    context::estimate_tokens(&item.value.to_string()).max(8)
+}
+
+fn fixed_tokens(instructions: &str, tools: &Value) -> usize {
+    context::estimate_tokens(instructions) + context::estimate_tokens(&tools.to_string()) + 16
+}
+
 pub(crate) fn estimate(instructions: &str, tools: &Value, items: &[PromptItem]) -> usize {
-    context::estimate_tokens(instructions)
-        + context::estimate_tokens(&tools.to_string())
-        + items
-            .iter()
-            .map(|item| context::estimate_tokens(&item.value.to_string()).max(8))
-            .sum::<usize>()
-        + 16
+    fixed_tokens(instructions, tools) + items.iter().map(item_tokens).sum::<usize>()
 }
 
 pub(crate) fn fit(
@@ -179,13 +181,8 @@ fn drop_old_turns(
     let current = units.iter().position(|unit| unit.turn == current_turn)?;
     let goal = checkpoint::initial_goal(items);
     let (from_seq, _) = units[0].seq_range();
-    let fixed_tokens =
-        context::estimate_tokens(instructions) + context::estimate_tokens(&tools.to_string()) + 16;
-    let item_tokens = |item: &PromptItem| context::estimate_tokens(&item.value.to_string()).max(8);
-    let summary_tokens = summaries
-        .iter()
-        .map(|item| item_tokens(item))
-        .sum::<usize>();
+    let base_tokens = fixed_tokens(instructions, tools);
+    let summary_tokens = summaries.iter().copied().map(item_tokens).sum::<usize>();
     let unit_tokens = units
         .iter()
         .map(|unit| unit.items.iter().map(item_tokens).sum::<usize>())
@@ -197,7 +194,7 @@ fn drop_old_turns(
         let (_, to_seq) = units[cutoff - 1].seq_range();
         let hint = checkpoint::history_hint(from_seq, to_seq, goal);
         let hint_tokens = item_tokens(&hint);
-        if fixed_tokens + summary_tokens + hint_tokens + tail_tokens <= budget {
+        if base_tokens + summary_tokens + hint_tokens + tail_tokens <= budget {
             let mut candidate = summaries
                 .iter()
                 .map(|item| (*item).clone())

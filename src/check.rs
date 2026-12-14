@@ -70,41 +70,30 @@ pub(crate) fn run(
     options: &Execution,
     env_references: &[String],
 ) -> Result<Run> {
-    history.cancellation().check()?;
-    let id: String = history
-        .db
-        .query_row("SELECT hex(randomblob(16))", [], |r| r.get(0))?;
-    let relative = format!("artifacts/{id}.log");
-    let log = history.state.join(&relative);
-    fs::create_dir_all(log.parent().ok_or("artifact path without parent")?)?;
-    let file = File::create(&log)?;
-    let errors = file.try_clone()?;
-    let mut command = Command::new(&check.command[0]);
-    options.filter_env(&mut command, env_references);
-    command
-        .args(&check.command[1..])
-        .process_group(0)
-        .current_dir(&history.workspace)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(file))
-        .stderr(Stdio::from(errors));
-    let mut child = command.spawn()?;
-    let registration = match ProcessGroup::new(history.cancellation(), child.id() as i32) {
-        Ok(registration) => registration,
-        Err(error) => {
-            child.wait()?;
-            return Err(error);
-        }
-    };
-    let status = registration.wait(&mut child)?;
-    history.cancellation().check()?;
-    let size = fs::metadata(&log)?.len();
-    history
-        .cancellation()
-        .while_running(|| history.register(&id, &relative, size))?;
+    let (id, log, status) = history.archive("log", |file| {
+        let errors = file.try_clone()?;
+        let mut command = Command::new(&check.command[0]);
+        options.filter_env(&mut command, env_references);
+        command
+            .args(&check.command[1..])
+            .process_group(0)
+            .current_dir(&history.workspace)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(file))
+            .stderr(Stdio::from(errors));
+        let mut child = command.spawn()?;
+        let registration = match ProcessGroup::new(history.cancellation(), child.id() as i32) {
+            Ok(registration) => registration,
+            Err(error) => {
+                child.wait()?;
+                return Err(error);
+            }
+        };
+        Ok(registration.wait(&mut child)?)
+    })?;
     Ok(Run {
         ok: status.success(),
-        exit: status.code().unwrap_or(-1) as i64,
+        exit: i64::from(crate::runtime::exit_code(status)),
         output_id: id,
         log,
     })

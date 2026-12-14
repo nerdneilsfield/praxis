@@ -1,6 +1,6 @@
 //! The client side of daemon.sock: one line of JSON per message.
 
-use crate::{Result, config::Config, daemon::socket_path, refine::accept_answer};
+use crate::{Result, config::Config, daemon::socket_path, history::Event, refine::accept_answer};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
@@ -75,6 +75,10 @@ fn refusal(frame: &Value) -> Box<dyn std::error::Error> {
         .unwrap_or("the daemon refused the request")
         .to_owned()
         .into()
+}
+
+pub(crate) fn event(frame: &Value) -> Option<Event> {
+    serde::Deserialize::deserialize(frame).ok()
 }
 
 /// Submit one command to the daemon and follow it until its turn ends. Only
@@ -153,8 +157,10 @@ pub fn attach(state: &Path, id: &str, after: i64) -> Result<()> {
             Some("error") => return Err(refusal(&frame)),
             Some("subscribed") => busy = frame["busy"] == true,
             Some("event") => {
-                let seq = frame["seq"].as_i64().unwrap_or_default();
-                if seq > after && seen.insert(seq) {
+                let Some(event) = event(&frame) else {
+                    continue;
+                };
+                if event.seq > after && seen.insert(event.seq) {
                     println!("{frame}");
                 }
             }

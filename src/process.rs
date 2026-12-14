@@ -51,39 +51,28 @@ impl Registry {
         let Some(script) = args.first().and_then(Value::as_str) else {
             return call_error("process.start requires a command string");
         };
-        let output_id: String = history
-            .db
-            .query_row("SELECT hex(randomblob(16))", [], |row| row.get(0))?;
-        let relative = format!("artifacts/{output_id}.log");
-        let log = history.state.join(&relative);
-        fs::create_dir_all(log.parent().ok_or("artifact path without parent")?)?;
-        let stdout = File::create(&log)?;
-        let stderr = stdout.try_clone()?;
-        let mut command = Command::new(&options.shell);
-        options.filter_env(&mut command, env_references);
-        let mut child = command
-            .process_group(0)
-            .arg("-c")
-            .arg(script)
-            .current_dir(&history.workspace)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(stdout))
-            .stderr(Stdio::from(stderr))
-            .spawn()?;
-        let group = match ProcessGroup::new(history.cancellation(), child.id() as i32) {
-            Ok(group) => group,
-            Err(error) => {
-                child.wait()?;
-                return Err(error);
-            }
-        };
-        if let Err(error) = history
-            .cancellation()
-            .while_running(|| history.register(&output_id, &relative, 0))
-        {
-            group.stop(&mut child)?;
-            return Err(error);
-        }
+        let (output_id, log, (child, group)) = history.archive("log", |stdout| {
+            let stderr = stdout.try_clone()?;
+            let mut command = Command::new(&options.shell);
+            options.filter_env(&mut command, env_references);
+            let mut child = command
+                .process_group(0)
+                .arg("-c")
+                .arg(script)
+                .current_dir(&history.workspace)
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(stdout))
+                .stderr(Stdio::from(stderr))
+                .spawn()?;
+            let group = match ProcessGroup::new(history.cancellation(), child.id() as i32) {
+                Ok(group) => group,
+                Err(error) => {
+                    child.wait()?;
+                    return Err(error);
+                }
+            };
+            Ok((child, group))
+        })?;
         let mut state = self.state.lock().unwrap();
         state.tasks.insert(
             output_id.clone(),
