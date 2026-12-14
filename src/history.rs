@@ -403,7 +403,8 @@ impl History {
             "INSERT INTO events(session_id,seq,turn_id,kind,payload) \
              SELECT ?1,seq,turn_id,kind,payload FROM events WHERE session_id=?2
              AND (kind IN ('context_fold','context_compact') OR turn_id IN
-                 (SELECT turn_id FROM events WHERE session_id=?2 AND (kind IN ('turn_finished','turn_cancelled','turn_failed') OR (kind='execution_finished' AND json_extract(payload,'$.unknown')=1))))",
+                 (SELECT turn_id FROM events WHERE session_id=?2 AND (kind IN ('turn_finished','turn_cancelled','turn_failed') OR (kind='execution_finished' AND json_extract(payload,'$.unknown')=1))))
+             AND kind NOT IN ('inbox_queued','inbox_steered','inbox_redirected','inbox_dismissed')",
             params![session, self.session],
         )?;
         tx.execute(
@@ -496,10 +497,12 @@ impl History {
     }
 
     /// The id the next turn of this session gets. Reading it does not open
-    /// the turn, so a caller can announce it before the turn starts.
+    /// the turn, so a caller can announce it before the turn starts. A steer
+    /// or redirect may name the announced turn before it writes an event, so
+    /// those records do not count as the turn having started.
     pub fn peek_turn(&self) -> Result<String> {
         let turns: i64 = self.db.query_row(
-            "SELECT COUNT(DISTINCT turn_id) FROM events WHERE session_id=?1 AND turn_id NOT IN ('context-fold','inbox')",
+            "SELECT COUNT(DISTINCT turn_id) FROM events WHERE session_id=?1 AND turn_id NOT IN ('context-fold','context-pin','inbox') AND kind NOT IN ('inbox_steered','inbox_redirected')",
             [&self.session],
             |r| r.get(0),
         )?;
@@ -718,5 +721,211 @@ impl History {
         self.cancellation
             .while_running(|| self.register(&id, &relative, size))?;
         Ok((id, path, value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixture {
+        _root: tempfile::TempDir,
+        state: PathBuf,
+        history: History,
+    }
+
+    fn fixture() -> Fixture {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let workspace = root.path().join("work");
+        fs::create_dir_all(&workspace).unwrap();
+        let history = History::create(
+            &workspace,
+            &state,
+            &SessionConfig::default(),
+            &json!({}),
+            None,
+        )
+        .unwrap();
+        Fixture {
+            state: history.state.clone(),
+            history,
+            _root: root,
+        }
+    }
+
+    #[test]
+    fn a_steer_recorded_before_the_turn_opens_does_not_take_its_id() {
+        // The daemon announces turn t1 as soon as it accepts the work, and a
+        // steer may name it before Core writes the first event of t1. The
+        // steer must not make Core open t2 instead.
+        let mut fx = fixture();
+        assert_eq!(fx.history.peek_turn().unwrap(), "t1");
+        append(
+            &fx.state,
+            &fx.history.session,
+            "t1",
+            "inbox_steered",
+            &json!({"text": "keep ABI", "target_turn": "t1"}),
+        )
+        .unwrap();
+        fx.history.begin_turn().unwrap();
+        assert_eq!(fx.history.turn_id(), "t1");
+    }
+
+    #[test]
+    fn pending_inbox_follows_delivery_dismissal_and_redirect() {
+        let mut fx = fixture();
+        let id = fx.history.session.clone();
+        fx.history.begin_turn().unwrap();
+        fx.history
+            .event("user_message", &json!({"role": "user", "content": "go"}))
+            .unwrap();
+        let inbox = |kind: &str, text: &str, turn: &str| {
+            append(
+                &fx.state,
+                &id,
+                turn,
+                kind,
+                &json!({"text": text, "target_turn": turn}),
+            )
+            .unwrap()
+            .seq
+        };
+        let queued = inbox("inbox_queued", "queued", "inbox");
+        let steered = inbox("inbox_steered", "steered", "t1");
+        let redirected = inbox("inbox_redirected", "redirected", "t1");
+        let dropped = inbox("inbox_queued", "dropped", "inbox");
+        let kept = inbox("inbox_steered", "kept", "t1");
+        let kinds = |entries: Vec<InboxEntry>| {
+            entries
+                .into_iter()
+                .map(|entry| (entry.seq, entry.kind, entry.text))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pending_inbox(&fx.state, &id).unwrap().len(), 5);
+
+        // The redirect starts its turn, a steer is delivered and one queued
+        // message is dismissed; the old queue entry and the late steer stay.
+        fx.history
+            .event_in(
+                "t2",
+                "user_message",
+                &json!({"role": "user", "content": "redirected", "source_seq": redirected}),
+            )
+            .unwrap();
+        fx.history
+            .event_in(
+                "t1",
+                "user_message",
+                &json!({"role": "user", "content": "steered", "source_seq": steered}),
+            )
+            .unwrap();
+        fx.history
+            .event_in("inbox", "inbox_dismissed", &json!({"source_seq": dropped}))
+            .unwrap();
+        assert_eq!(
+            kinds(pending_inbox(&fx.state, &id).unwrap()),
+            [
+                (queued, "queue".to_owned(), "queued".to_owned()),
+                (kept, "steer".to_owned(), "kept".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_fork_has_no_pending_messages_and_keeps_delivered_ones() {
+        let mut fx = fixture();
+        let id = fx.history.session.clone();
+        fx.history.begin_turn().unwrap();
+        let steered = append(
+            &fx.state,
+            &id,
+            "t1",
+            "inbox_steered",
+            &json!({"text": "delivered", "target_turn": "t1"}),
+        )
+        .unwrap()
+        .seq;
+        fx.history
+            .event(
+                "user_message",
+                &json!({"role": "user", "content": "delivered", "source_seq": steered}),
+            )
+            .unwrap();
+        append(
+            &fx.state,
+            &id,
+            "t1",
+            "inbox_steered",
+            &json!({"text": "late", "target_turn": "t1"}),
+        )
+        .unwrap();
+        append(
+            &fx.state,
+            &id,
+            "inbox",
+            "inbox_queued",
+            &json!({"text": "next"}),
+        )
+        .unwrap();
+        fx.history.finish_turn(&json!({"text": "done"})).unwrap();
+        assert_eq!(pending_inbox(&fx.state, &id).unwrap().len(), 2);
+
+        let forked = fx.history.fork().unwrap();
+        assert!(pending_inbox(&fx.state, &forked).unwrap().is_empty());
+        let kinds: Vec<_> = read(&fx.state, &forked, 0)
+            .unwrap()
+            .into_iter()
+            .map(|event| event.kind)
+            .collect();
+        assert!(kinds.contains(&"user_message".to_owned()), "{kinds:?}");
+        assert!(
+            kinds.iter().all(|kind| !kind.starts_with("inbox_")),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
+    fn recovery_marks_only_executions_that_started_and_never_finished() {
+        let mut fx = fixture();
+        let id = fx.history.session.clone();
+        let h = &mut fx.history;
+        h.event_in("t1", "model_output", &json!([])).unwrap();
+        h.event_in(
+            "t1",
+            "execution_started",
+            &json!({"execution_id": "e1", "call_id": "c1"}),
+        )
+        .unwrap();
+        h.event_in(
+            "t1",
+            "execution_finished",
+            &json!({"execution_id": "e1", "call_id": "c1", "output": "ok"}),
+        )
+        .unwrap();
+        h.event_in(
+            "t1",
+            "execution_started",
+            &json!({"execution_id": "e2", "call_id": "c2"}),
+        )
+        .unwrap();
+        // c3 was requested by the model but never started.
+        h.event_in("t1", "model_output", &json!([{"call_id": "c3"}]))
+            .unwrap();
+        let before = h.written_seq();
+        let state = fx.state.clone();
+        drop(fx.history);
+
+        assert_eq!(recover(&state).unwrap(), std::slice::from_ref(&id));
+        let events = read(&state, &id, before).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "execution_finished");
+        assert_eq!(events[0].turn, "t1");
+        assert_eq!(events[0].payload["execution_id"], "e2");
+        assert_eq!(events[0].payload["call_id"], "c2");
+        assert_eq!(events[0].payload["unknown"], true);
+        assert_eq!(events[0].payload["output"], UNKNOWN);
+        assert!(recover(&state).unwrap().is_empty());
     }
 }

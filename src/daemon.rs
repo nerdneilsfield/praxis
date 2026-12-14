@@ -14,7 +14,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     io::{self, BufRead, BufReader, Write},
     os::unix::{
@@ -85,6 +85,50 @@ struct Entry {
     queue: VecDeque<InboxMessage>,
     steers: VecDeque<InboxMessage>,
     redirect: Option<InboxMessage>,
+    /// Messages already taken out of the inbox for delivery. They can no
+    /// longer be dismissed, even before their `user_message` is written.
+    delivering: HashSet<i64>,
+}
+
+impl Entry {
+    fn take_queued(&mut self) -> Option<InboxMessage> {
+        let message = self.queue.pop_front()?;
+        self.delivering.insert(message.seq);
+        Some(message)
+    }
+
+    fn take_steers(&mut self) -> Vec<InboxMessage> {
+        let steers: Vec<_> = self.steers.drain(..).collect();
+        self.delivering
+            .extend(steers.iter().map(|message| message.seq));
+        steers
+    }
+
+    fn take_redirect(&mut self) -> Option<InboxMessage> {
+        let message = self.redirect.take()?;
+        self.delivering.insert(message.seq);
+        Some(message)
+    }
+
+    /// Install a redirect and return the one it overrides.
+    fn set_redirect(&mut self, message: InboxMessage) -> Option<InboxMessage> {
+        self.redirect.replace(message)
+    }
+
+    fn ensure_undelivered(&self, id: &str, seq: i64) -> Result<()> {
+        if self.delivering.contains(&seq) {
+            return Err(format!("session {id} message seq {seq} is already delivered").into());
+        }
+        Ok(())
+    }
+
+    fn forget(&mut self, seq: i64) {
+        self.queue.retain(|item| item.seq != seq);
+        self.steers.retain(|item| item.seq != seq);
+        if self.redirect.as_ref().is_some_and(|item| item.seq == seq) {
+            self.redirect = None;
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -147,7 +191,7 @@ impl Inbox for DaemonInbox {
         {
             return Vec::new();
         }
-        guard.steers.drain(..).collect()
+        guard.take_steers()
     }
 
     fn close_or_drain(&mut self) -> Vec<InboxMessage> {
@@ -160,7 +204,7 @@ impl Inbox for DaemonInbox {
             return Vec::new();
         }
         if !guard.steers.is_empty() {
-            return guard.steers.drain(..).collect();
+            return guard.take_steers();
         }
         self.turn.accepting_steer.store(false, Ordering::Release);
         Vec::new()
@@ -176,7 +220,7 @@ struct Work {
 }
 
 pub fn socket_path(state: &Path) -> PathBuf {
-    state.join("rpc.sock")
+    state.join("daemon.sock")
 }
 
 // The package version stays unchanged across local builds. Capture the
@@ -480,7 +524,7 @@ fn run(
         Ok(command) => command,
         Err(err) => return link.error(&err.to_string()),
     };
-    let id = request["session"].as_str();
+    let id = request["session_id"].as_str();
     if command.requires_session() && id.is_none() {
         return link.error("command requires a session");
     }
@@ -531,7 +575,10 @@ fn run(
         return link.error("daemon is stopping");
     }
     if let Some(id) = id {
-        let existing = slot(&registry, id);
+        let existing = match existing_slot(&registry, config.state_dir.as_path(), id) {
+            Ok(existing) => existing,
+            Err(error) => return link.error(&error.to_string()),
+        };
         let guard = existing.entry.lock().unwrap();
         if guard.working || guard.undoing {
             return link.error(&format!("session {id} has a turn or undo in progress"));
@@ -548,7 +595,7 @@ fn run(
         },
     };
     let id = session.id().to_owned();
-    let stats = if request["session"].as_str().is_none() {
+    let stats = if request["session_id"].as_str().is_none() {
         Some(session.report()?)
     } else {
         None
@@ -558,6 +605,8 @@ fn run(
         | Command::Model(_)
         | Command::Effort(_)
         | Command::Fold(_)
+        | Command::Pin(_)
+        | Command::Unpin(_)
         | Command::Usage
         | Command::Reload
         | Command::Context => None,
@@ -633,6 +682,10 @@ fn queue(
     if text.trim().is_empty() {
         return link.error("queue message cannot be empty");
     }
+    let replaced = match replaces(&request) {
+        Ok(replaced) => replaced,
+        Err(message) => return link.error(message),
+    };
     let Some(workspace) = request["workspace"].as_str() else {
         return link.error("queue without a workspace");
     };
@@ -658,12 +711,18 @@ fn queue(
         return link.error(&format!("session {id} has an undo in progress"));
     }
     if guard.working {
-        let event =
-            match history::append(&state, id, "inbox", "inbox_queued", &json!({"text": text})) {
-                Ok(event) => event,
-                Err(error) => return link.error(&error.to_string()),
-            };
-        send_all(&mut guard, Frame::Line(event_line(&event)));
+        let event = match append_inbox(
+            &state,
+            id,
+            &mut guard,
+            "inbox",
+            "inbox_queued",
+            json!({"text": text}),
+            replaced,
+        ) {
+            Ok(event) => event,
+            Err(error) => return link.error(&error.to_string()),
+        };
         guard.queue.push_back(InboxMessage {
             seq: event.seq,
             text: text.to_owned(),
@@ -671,12 +730,7 @@ fn queue(
         drop(guard);
         drop(_event_guard);
         drop(lifecycle);
-        return link.send(&json!({
-            "type": "queued",
-            "session_id": id,
-            "seq": event.seq,
-            "turn_id": null,
-        }));
+        return link.send(&queued_frame(id, event.seq, None, replaced));
     }
     let command = Command::Message(text.to_owned());
     let config = match Config::load_for(options, Some(&command)) {
@@ -687,11 +741,19 @@ fn queue(
         Ok(session) => session,
         Err(error) => return link.error(&error.to_string()),
     };
-    let event = match history::append(&state, id, "inbox", "inbox_queued", &json!({"text": text})) {
+    let event = match append_inbox(
+        &state,
+        id,
+        &mut guard,
+        "inbox",
+        "inbox_queued",
+        json!({"text": text}),
+        replaced,
+    ) {
         Ok(event) => event,
         Err(error) => return link.error(&error.to_string()),
     };
-    send_all(&mut guard, Frame::Line(event_line(&event)));
+    guard.delivering.insert(event.seq);
     let next_id = match session.next_turn() {
         Ok(next_id) => next_id,
         Err(error) => return link.error(&error.to_string()),
@@ -716,12 +778,34 @@ fn queue(
         confirm,
     };
     thread::spawn(move || drive(session, config, session_slot, work));
-    link.send(&json!({
-        "type": "queued",
-        "session_id": id,
-        "seq": event.seq,
-        "turn_id": next_id,
-    }))
+    link.send(&queued_frame(id, event.seq, Some(&next_id), replaced))
+}
+
+fn queued_frame(id: &str, seq: i64, turn: Option<&str>, replaced: Option<i64>) -> Value {
+    let mut frame = json!({"type": "queued", "session_id": id, "seq": seq, "turn_id": turn});
+    if let Some(replaced) = replaced {
+        frame["replaces"] = json!(replaced);
+    }
+    frame
+}
+
+/// Write a new queued or steered message. When it replaces a pending one, that
+/// one is dismissed first, under the same locks.
+fn append_inbox(
+    state: &Path,
+    id: &str,
+    guard: &mut Entry,
+    turn: &str,
+    kind: &str,
+    payload: Value,
+    replaced: Option<i64>,
+) -> Result<Event> {
+    if let Some(seq) = replaced {
+        abandon(state, id, guard, seq)?;
+    }
+    let event = history::append(state, id, turn, kind, &inbox_payload(payload, replaced))?;
+    send_all(guard, Frame::Line(event_line(&event)));
+    Ok(event)
 }
 
 /// Bind a follow-up constraint to the active turn. Delivered after paired tool
@@ -737,30 +821,42 @@ fn steer(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> 
     if text.trim().is_empty() {
         return link.error("steer message cannot be empty");
     }
-    if !history::exists(&state, id)? {
-        return link.error(&format!("unknown session {id}"));
-    }
-    let session_slot = slot(&registry, id);
+    let replaced = match replaces(&request) {
+        Ok(replaced) => replaced,
+        Err(message) => return link.error(message),
+    };
+    let session_slot = match existing_slot(&registry, &state, id) {
+        Ok(session_slot) => session_slot,
+        Err(error) => return link.error(&error.to_string()),
+    };
     let _event_guard = session_slot.event_lock.lock().unwrap();
     let mut guard = session_slot.entry.lock().unwrap();
     let Some(active) = guard.active.clone() else {
         return link.error(&format!("session {id} has no active turn"));
     };
+    if let Some(turn_id) = request["turn_id"].as_str()
+        && turn_id != active.id
+    {
+        return link.error(&format!(
+            "session {id} has no matching active turn {turn_id}"
+        ));
+    }
     if !active.steerable {
         return link.error(&format!("active turn {} does not accept steer", active.id));
     }
     let target_turn = active.id.clone();
-    let event = match history::append(
+    let event = match append_inbox(
         &state,
         id,
+        &mut guard,
         &target_turn,
         "inbox_steered",
-        &json!({"text": text, "target_turn": target_turn}),
+        json!({"text": text, "target_turn": target_turn}),
+        replaced,
     ) {
         Ok(event) => event,
         Err(error) => return link.error(&error.to_string()),
     };
-    send_all(&mut guard, Frame::Line(event_line(&event)));
     let retained = if active.accepting_steer.load(Ordering::Acquire) {
         guard.steers.push_back(InboxMessage {
             seq: event.seq,
@@ -772,13 +868,17 @@ fn steer(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> 
     };
     drop(guard);
     drop(_event_guard);
-    link.send(&json!({
+    let mut frame = json!({
         "type": "steered",
         "session_id": id,
         "turn_id": target_turn,
         "seq": event.seq,
         "retained": retained,
-    }))
+    });
+    if let Some(replaced) = replaced {
+        frame["replaces"] = json!(replaced);
+    }
+    link.send(&frame)
 }
 
 /// Cancel the active turn, pause any pending queue/steer messages so they stay
@@ -793,16 +893,23 @@ fn redirect(mut link: Link, request: Value, registry: Registry, state: PathBuf) 
     if text.trim().is_empty() {
         return link.error("redirect message cannot be empty");
     }
-    if !history::exists(&state, id)? {
-        return link.error(&format!("unknown session {id}"));
-    }
-    let session_slot = slot(&registry, id);
+    let session_slot = match existing_slot(&registry, &state, id) {
+        Ok(session_slot) => session_slot,
+        Err(error) => return link.error(&error.to_string()),
+    };
     let (target_turn, seq, cancellation) = {
         let _event_guard = session_slot.event_lock.lock().unwrap();
         let mut guard = session_slot.entry.lock().unwrap();
         let Some(active) = guard.active.clone() else {
             return link.error(&format!("session {id} has no active turn"));
         };
+        if let Some(turn_id) = request["turn_id"].as_str()
+            && turn_id != active.id
+        {
+            return link.error(&format!(
+                "session {id} has no matching active turn {turn_id}"
+            ));
+        }
         let target_turn = active.id.clone();
         let event = match history::append(
             &state,
@@ -820,10 +927,23 @@ fn redirect(mut link: Link, request: Value, registry: Registry, state: PathBuf) 
         guard.queue.clear();
         guard.steers.clear();
         active.accepting_steer.store(false, Ordering::Release);
-        guard.redirect = Some(InboxMessage {
+        let overridden = guard.set_redirect(InboxMessage {
             seq: event.seq,
             text: text.to_owned(),
         });
+        // The later redirect overrides the earlier one, which is never delivered.
+        if let Some(overridden) = overridden {
+            match history::append(
+                &state,
+                id,
+                "inbox",
+                "inbox_dismissed",
+                &json!({"source_seq": overridden.seq}),
+            ) {
+                Ok(event) => send_all(&mut guard, Frame::Line(event_line(&event))),
+                Err(error) => return link.error(&error.to_string()),
+            }
+        }
         (target_turn, event.seq, active.cancellation.clone())
     };
     cancellation.cancel();
@@ -852,29 +972,9 @@ fn dismiss(mut link: Link, request: Value, registry: Registry, state: PathBuf) -
     let session_slot = slot(&registry, id);
     let _event_guard = session_slot.event_lock.lock().unwrap();
     let mut guard = session_slot.entry.lock().unwrap();
-    let pending = match history::pending_inbox(&state, id) {
-        Ok(pending) => pending,
-        Err(error) => return link.error(&error.to_string()),
-    };
-    if !pending.iter().any(|entry| entry.seq == seq) {
-        return link.error(&format!("session {id} has no pending message seq {seq}"));
+    if let Err(error) = abandon(&state, id, &mut guard, seq) {
+        return link.error(&error.to_string());
     }
-    guard.queue.retain(|item| item.seq != seq);
-    guard.steers.retain(|item| item.seq != seq);
-    if guard.redirect.as_ref().is_some_and(|item| item.seq == seq) {
-        guard.redirect = None;
-    }
-    let event = match history::append(
-        &state,
-        id,
-        "inbox",
-        "inbox_dismissed",
-        &json!({"source_seq": seq}),
-    ) {
-        Ok(event) => event,
-        Err(error) => return link.error(&error.to_string()),
-    };
-    send_all(&mut guard, Frame::Line(event_line(&event)));
     drop(guard);
     drop(_event_guard);
     link.send(&json!({
@@ -905,10 +1005,13 @@ fn undo(
     let options = Options {
         workspace: Some(PathBuf::from(workspace)),
         config: text("config").map(PathBuf::from),
-        state_dir: Some(state),
+        state_dir: Some(state.clone()),
         ..Default::default()
     };
-    let session_slot = slot(&registry, id);
+    let session_slot = match existing_slot(&registry, &state, id) {
+        Ok(session_slot) => session_slot,
+        Err(error) => return link.error(&error.to_string()),
+    };
     let lifecycle = lifecycle.lock().unwrap();
     if stopping.load(Ordering::Relaxed) {
         return link.error("daemon is stopping");
@@ -1001,10 +1104,10 @@ fn attach(mut link: Link, request: Value, registry: Registry, state: PathBuf) ->
     let Some(after) = request["after"].as_i64().filter(|after| *after >= 0) else {
         return link.error("attach needs a non-negative after");
     };
-    if !history::exists(&state, id)? {
-        return link.error(&format!("unknown session {id}"));
-    }
-    let session_slot = slot(&registry, id);
+    let session_slot = match existing_slot(&registry, &state, id) {
+        Ok(session_slot) => session_slot,
+        Err(error) => return link.error(&error.to_string()),
+    };
     let (tx, rx) = mpsc::channel();
     let (subscription, active, busy) = {
         let mut guard = session_slot.entry.lock().unwrap();
@@ -1148,10 +1251,10 @@ fn close(
     // Any undelivered steers for this turn stay persisted in SQLite as retained.
     guard.steers.clear();
 
-    let next_message = if let Some(redirect) = guard.redirect.take() {
+    let next_message = if let Some(redirect) = guard.take_redirect() {
         Some(redirect)
     } else if outcome.is_ok() && turn.is_none_or(|turn| !turn.cancellation.is_cancelled()) {
-        guard.queue.pop_front()
+        guard.take_queued()
     } else {
         // Cancel or failure pauses queued messages; they remain persisted in SQLite.
         guard.queue.clear();
@@ -1176,6 +1279,7 @@ fn close(
 
     guard.active = None;
     guard.working = false;
+    guard.delivering.clear();
     send_all(&mut guard, Frame::Line(result));
     session.take();
     send_all(&mut guard, Frame::Line(selection));
@@ -1247,6 +1351,57 @@ fn slot(registry: &Registry, id: &str) -> SessionSlot {
     guard.entry(id.to_owned()).or_default().clone()
 }
 
+/// The slot of a session that exists in history. An id from a request that
+/// names no session never gets a registry entry.
+fn existing_slot(registry: &Registry, state: &Path, id: &str) -> Result<SessionSlot> {
+    if !history::exists(state, id)? {
+        return Err(format!("unknown session {id}").into());
+    }
+    Ok(slot(registry, id))
+}
+
+/// Give up one pending message for good: it is recorded as dismissed and
+/// removed from the in-memory inbox. A message that is already being
+/// delivered, or is not pending, is refused before anything is written.
+fn abandon(state: &Path, id: &str, guard: &mut Entry, seq: i64) -> Result<Event> {
+    guard.ensure_undelivered(id, seq)?;
+    if !history::pending_inbox(state, id)?
+        .iter()
+        .any(|entry| entry.seq == seq)
+    {
+        return Err(format!("session {id} has no pending message seq {seq}").into());
+    }
+    let event = history::append(
+        state,
+        id,
+        "inbox",
+        "inbox_dismissed",
+        &json!({"source_seq": seq}),
+    )?;
+    send_all(guard, Frame::Line(event_line(&event)));
+    guard.forget(seq);
+    Ok(event)
+}
+
+/// The optional `replaces` of a queue or steer request.
+fn replaces(request: &Value) -> std::result::Result<Option<i64>, &'static str> {
+    match &request["replaces"] {
+        Value::Null => Ok(None),
+        value => value
+            .as_i64()
+            .map(Some)
+            .ok_or("replaces must be a message seq"),
+    }
+}
+
+/// The payload of a new inbox event, with `replaces` when it replaces one.
+fn inbox_payload(mut payload: Value, replaces: Option<i64>) -> Value {
+    if let Some(seq) = replaces {
+        payload["replaces"] = json!(seq);
+    }
+    payload
+}
+
 /// Give one frame to every live subscriber. A subscriber that went away is
 /// dropped, so the writer of the session never waits for a terminal.
 fn send(entry: &Shared, frame: Frame) {
@@ -1305,5 +1460,56 @@ impl Link {
 
     fn error(&mut self, message: &str) -> Result<()> {
         self.send(&json!({"type": "error", "message": message}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(seq: i64) -> InboxMessage {
+        InboxMessage {
+            seq,
+            text: format!("m{seq}"),
+        }
+    }
+
+    #[test]
+    fn a_message_taken_for_delivery_can_no_longer_be_dismissed() {
+        let mut entry = Entry::default();
+        entry.queue.extend([message(1), message(2)]);
+        entry.steers.push_back(message(3));
+        assert!(entry.ensure_undelivered("s", 1).is_ok());
+
+        assert_eq!(entry.take_queued().unwrap().seq, 1);
+        assert_eq!(entry.take_steers().len(), 1);
+        for seq in [1, 3] {
+            let error = entry.ensure_undelivered("s", seq).unwrap_err();
+            assert!(error.to_string().contains("already delivered"), "{error}");
+        }
+        assert!(entry.ensure_undelivered("s", 2).is_ok());
+    }
+
+    #[test]
+    fn a_second_redirect_overrides_the_first() {
+        let mut entry = Entry::default();
+        assert!(entry.set_redirect(message(1)).is_none());
+        assert_eq!(entry.set_redirect(message(2)).unwrap().seq, 1);
+        assert_eq!(entry.take_redirect().unwrap().seq, 2);
+        assert!(entry.take_redirect().is_none());
+    }
+
+    #[test]
+    fn an_unknown_session_gets_no_registry_entry() {
+        let state = tempfile::tempdir().unwrap();
+        let registry = Registry::default();
+        let error = existing_slot(&registry, state.path(), "nope")
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("unknown session nope"),
+            "{error}"
+        );
+        assert!(registry.lock().unwrap().is_empty());
     }
 }

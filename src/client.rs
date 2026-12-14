@@ -148,7 +148,7 @@ pub fn run(
         "workspace": config.workspace.display().to_string(),
         "model": config.model,
         "base_url": config.base_url_override,
-        "session": session,
+        "session_id": session,
         "command": command,
     });
     // A default path that does not exist is not a configuration file. The
@@ -201,6 +201,15 @@ pub fn run(
                             text = frame["payload"]["text"].as_str().map(str::to_owned);
                         }
                         Some("turn_cancelled") => failure = Some("turn cancelled".into()),
+                        Some("turn_failed") => {
+                            failure = Some(
+                                frame["payload"]["reason"]
+                                    .as_str()
+                                    .unwrap_or("turn failed")
+                                    .to_owned()
+                                    .into(),
+                            );
+                        }
                         _ => {}
                     }
                 }
@@ -276,7 +285,7 @@ pub fn cancel_turn(state: &Path, session: &str, turn: &str) -> Result<()> {
 }
 
 /// Queue a follow-up message for the next turn of a session.
-pub fn queue(config: &Config, session: &str, text: &str) -> Result<()> {
+pub fn queue(config: &Config, session: &str, text: &str, replaces: Option<i64>) -> Result<()> {
     let mut conn =
         connect(&config.state_dir)?.ok_or("no daemon is listening on this state directory")?;
     let mut request = json!({
@@ -290,6 +299,9 @@ pub fn queue(config: &Config, session: &str, text: &str) -> Result<()> {
     if config.config_explicit {
         request["config"] = json!(config.config_path.display().to_string());
     }
+    if let Some(replaces) = replaces {
+        request["replaces"] = json!(replaces);
+    }
     conn.send(&request)?;
     let frame = conn.expect("queued")?;
     let seq = frame["seq"].as_i64().unwrap_or_default();
@@ -302,13 +314,26 @@ pub fn queue(config: &Config, session: &str, text: &str) -> Result<()> {
 }
 
 /// Send a follow-up constraint to the active turn of a session.
-pub fn steer(state: &Path, session: &str, text: &str) -> Result<()> {
+pub fn steer(
+    state: &Path,
+    session: &str,
+    text: &str,
+    turn: Option<&str>,
+    replaces: Option<i64>,
+) -> Result<()> {
     let mut conn = connect(state)?.ok_or("no daemon is listening on this state directory")?;
-    conn.send(&json!({
+    let mut request = json!({
         "op": "steer",
         "session_id": session,
         "text": text,
-    }))?;
+    });
+    if let Some(turn) = turn {
+        request["turn_id"] = json!(turn);
+    }
+    if let Some(replaces) = replaces {
+        request["replaces"] = json!(replaces);
+    }
+    conn.send(&request)?;
     let frame = conn.expect("steered")?;
     let turn = frame["turn_id"].as_str().unwrap_or_default();
     let seq = frame["seq"].as_i64().unwrap_or_default();
@@ -321,13 +346,17 @@ pub fn steer(state: &Path, session: &str, text: &str) -> Result<()> {
 }
 
 /// Cancel the active turn and start a new direction once it settles.
-pub fn redirect(state: &Path, session: &str, text: &str) -> Result<()> {
+pub fn redirect(state: &Path, session: &str, text: &str, turn: Option<&str>) -> Result<()> {
     let mut conn = connect(state)?.ok_or("no daemon is listening on this state directory")?;
-    conn.send(&json!({
+    let mut request = json!({
         "op": "redirect",
         "session_id": session,
         "text": text,
-    }))?;
+    });
+    if let Some(turn) = turn {
+        request["turn_id"] = json!(turn);
+    }
+    conn.send(&request)?;
     let frame = conn.expect("redirected")?;
     let turn = frame["turn_id"].as_str().unwrap_or_default();
     let seq = frame["seq"].as_i64().unwrap_or_default();
@@ -384,9 +413,9 @@ pub fn undo(conn: &mut Connection, config: &Config, session: &str) -> Result<()>
 /// Show the complete path list and ask once. EOF and every answer except a
 /// plain yes leave the files untouched.
 pub fn confirm_undo(preview: &str) -> Result<bool> {
-    println!("{}", preview.trim_end());
-    print!("undo these changes? [y/N] ");
-    io::stdout().flush()?;
+    eprintln!("{}", preview.trim_end());
+    eprint!("undo these changes? [y/N] ");
+    io::stderr().flush()?;
     let mut answer = String::new();
     if io::stdin().read_line(&mut answer)? == 0 {
         return Ok(false);
@@ -397,9 +426,9 @@ pub fn confirm_undo(preview: &str) -> Result<bool> {
 /// Show a diff and ask on the terminal. An answer that is not a plain yes, or
 /// no answer at all, leaves the file as it is.
 pub fn ask(path: &str, diff: &str) -> Result<bool> {
-    println!("{path}\n{diff}");
-    print!("write {path}? [y/N] ");
-    io::stdout().flush()?;
+    eprintln!("{path}\n{diff}");
+    eprint!("write {path}? [y/N] ");
+    io::stderr().flush()?;
     let mut answer = String::new();
     if io::stdin().read_line(&mut answer)? == 0 {
         return Ok(false);

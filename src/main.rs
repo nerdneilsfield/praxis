@@ -205,11 +205,27 @@ enum SessionAction {
         text: Option<String>,
         #[arg(long, conflicts_with = "text")]
         drop: Option<i64>,
+        /// Replace the pending message with this seq
+        #[arg(long, requires = "text")]
+        replace: Option<i64>,
     },
     /// Send a follow-up constraint to the active turn
-    Steer { id: String, text: String },
+    Steer {
+        id: String,
+        text: String,
+        #[arg(long)]
+        turn: Option<String>,
+        /// Replace the pending message with this seq
+        #[arg(long)]
+        replace: Option<i64>,
+    },
     /// Cancel the active turn and start a new direction
-    Redirect { id: String, text: String },
+    Redirect {
+        id: String,
+        text: String,
+        #[arg(long)]
+        turn: Option<String>,
+    },
     /// Branch from a conversation
     Fork { id: String },
     /// Copy the last answer
@@ -358,10 +374,15 @@ fn session_action(opts: Options, action: SessionAction) -> Result<()> {
                 &turn,
             );
         }
-        Queue { id, text, drop } => {
+        Queue {
+            id,
+            text,
+            drop,
+            replace,
+        } => {
             let cfg = Config::load(opts)?;
             if let Some(text) = text {
-                return client::queue(&cfg, &id, &text);
+                return client::queue(&cfg, &id, &text, replace);
             }
             if let Some(seq) = drop {
                 return client::dismiss(&cfg, &id, seq);
@@ -383,18 +404,26 @@ fn session_action(opts: Options, action: SessionAction) -> Result<()> {
             }
             return Ok(());
         }
-        Steer { id, text } => {
+        Steer {
+            id,
+            text,
+            turn,
+            replace,
+        } => {
             return client::steer(
                 &praxis::config::resolve_state_dir(opts.state_dir.as_deref())?,
                 &id,
                 &text,
+                turn.as_deref(),
+                replace,
             );
         }
-        Redirect { id, text } => {
+        Redirect { id, text, turn } => {
             return client::redirect(
                 &praxis::config::resolve_state_dir(opts.state_dir.as_deref())?,
                 &id,
                 &text,
+                turn.as_deref(),
             );
         }
         Fork { id } => {
