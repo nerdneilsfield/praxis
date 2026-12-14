@@ -1,76 +1,141 @@
 # Praxis
 
-Praxis 是一个运行在终端里的代码 Agent。Rust 负责模型调用、会话、上下文、信任和终端界面，Bun 运行模型生成的 JavaScript，并通过统一的 `execute` 入口访问文件、Shell、Git、后台进程、技能、MCP 和子代理。
-
-Praxis 不是沙箱。模型代码和项目检查以当前用户权限运行，只应在可信模型网关、可信工作区和审查过的技能或 MCP 服务中使用。
+Praxis 是一个终端代码代理，提供交互式 TUI、单轮 CLI 调用与跨终端后台会话，用于在本地工作区执行命令、读写与修改文件、检索代码、查看 Git 状态以及调用 MCP 服务。支持 Linux 的 x86_64、ARM64 架构与 macOS 的 x86_64、Apple Silicon 架构，遵循 [MIT License](LICENSE)。
 
 ## 安装
 
-需要稳定版 Rust、Bun、Git、ripgrep 和 Bash。从源码安装：
+运行时需要在 `PATH` 中提供 `Bun`、`Git`、`ripgrep` 与 `Bash`，也可通过全局配置 `execution.bun` 指定 `Bun` 可执行文件的绝对路径。官方发布归档在构建时已编入 SQLite，无需系统 SQLite 运行库。
+
+从 [GitHub Releases](https://github.com/nerdneilsfield/praxis/releases) 下载对应平台的归档文件 `praxis-<version>-<target>.tar.gz` 与 `SHA256SUMS`。其中 `<version>` 为发布版本号，例如 `0.1.0`；`<target>` 取 `linux-x86_64`、`linux-aarch64`、`macos-x86_64` 或 `macos-aarch64`。
+
+校验归档并将可执行文件安装到 `$HOME/.local/bin`，Linux 下将 `shasum -a 256 -c -` 替换为 `sha256sum -c -`：
 
 ```bash
-export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.bun/bin:$PATH"
+grep "praxis-<version>-<target>.tar.gz" SHA256SUMS | shasum -a 256 -c -
+bundle="$(mktemp -d)"
+tar -xzf "praxis-<version>-<target>.tar.gz" --strip-components=1 -C "$bundle"
 mkdir -p "$HOME/.local/bin"
-cargo install --path . --locked --root "$HOME/.local"
+install -m 755 "$bundle/praxis" "$HOME/.local/bin/praxis"
+export PATH="$HOME/.local/bin:$PATH"
 praxis --help
 ```
 
-也可以安装对应平台的归档。以下以 Apple Silicon 为例，Linux ARM64 请将文件名换成 `praxis-0.1.0-linux-aarch64.tar.gz`。
+命令成功后输出版本号与子命令帮助。若直接从当前仓库源码编译，安装稳定版 Rust 工具链后运行：
 
 ```bash
-archive=praxis-0.1.0-macos-aarch64.tar.gz
-bundle="$(mktemp -d)"
-tar -xzf "$archive" --strip-components=1 -C "$bundle"
-mkdir -p "$HOME/.local/bin"
-install -m 755 "$bundle/praxis" "$HOME/.local/bin/praxis"
-"$HOME/.local/bin/praxis" --help
+cargo install --path . --locked --features bundled-sqlite
 ```
 
-归档按构建平台生成，例如 `linux-x86_64`、`linux-aarch64` 或 `macos-aarch64`。默认原生构建使用系统 SQLite；`bundled-sqlite` feature 会把 SQLite 编入二进制。运行时还需要 `ripgrep`、`bun` 在 `PATH` 中，或通过配置的 `execution.bun` 指定 Bun 的绝对路径。
+## 快速开始
 
-## 配置
+Praxis 以当前用户权限在工作区中执行模型生成的代码与本地命令，使用时应接入可信模型网关。如需过滤敏感环境变量或拦截待执行代码，可在全局 `[execution]` 中配置 `env_exclude` 与 `pre_execute`。
 
-全局配置默认位于 `$HOME/.config/praxis/config.toml`。`PRAXIS_CONFIG` 和 `--config FILE` 可以覆盖路径。
+1. **写入全局配置并导出密钥**：在 `$HOME/.config/praxis/config.toml` 配置默认模型与 OpenAI Responses API 的 `/v1` 根路径。Praxis 向该路径下的 `/responses` 发送请求，随后读取环境变量中的密钥；连接无鉴权本地网关时，将 `api_key_env` 设为空字符串 `""`。
 
-```toml
-[model]
-name = "main"
-base_url = "https://gateway.example/v1"
-api_key_env = "PRAXIS_API_KEY"
-context_window = 128000
-reserve_output_tokens = 16384
-effort = "medium"
+   ```toml
+   [model]
+   name = "gpt-5.4"
+   base_url = "https://gateway.example/v1"
+   api_key_env = "PRAXIS_API_KEY"
+   ```
 
-[models.main.pricing]
-input = 1.0
-cached_input = 0.1
-output = 4.0
+   ```bash
+   export PRAXIS_API_KEY="<your_api_key>"
+   ```
 
-[models.fast.pricing]
-input = 1.0
-cached_input = 0.1
-output = 4.0
+2. **核对生效配置**：确认配置路径与字段已正确加载，该命令输出不含密钥值。
 
-[execution]
-bun = "bun"
-shell = "/bin/bash"
-timeout_ms = 120000
-result_bytes = 16384
-# pre_execute = ["/path/to/execution-hook"]
-# env_exclude = ["AWS_*", "*_SECRET"]
+   ```bash
+   praxis config show --sources
+   ```
 
-[memory]
-warn_lines = 100
-warn_tokens = 1500
+   输出类似如下，末尾括号标注各项配置来源：
+
+   ```text
+   workspace = /path/to/repo (default)
+   config = /home/user/.config/praxis/config.toml (default)
+   state_dir = /home/user/.local/state/praxis (default)
+   project.trust = unset (trust state)
+   project.enabled = false (trust state)
+   model.name = gpt-5.4 (/home/user/.config/praxis/config.toml)
+   model.effort = default (default)
+   model.base_url = https://gateway.example/v1 (/home/user/.config/praxis/config.toml)
+   ...
+   ```
+
+3. **发起第一轮对话**：进入目标项目目录后直接运行 `praxis` 启动 TUI，或执行 `praxis run` 运行单轮任务。
+
+   ```bash
+   praxis run "说明这个仓库的入口与主要模块"
+   ```
+
+   首次在交互终端进入尚未记录信任状态的工作区时，Praxis 会提示确认是否信任该项目。任务结束后，`stderr` 打印新建会话编号 `session <id>`，`stdout` 输出模型回答。
+
+## 日常使用
+
+### 工作区与会话
+
+未传入 `--workspace` 时，Praxis 在 Git 仓库中自动定位仓库根目录，在非 Git 目录中使用当前目录。会话历史、模型选择与文件变更快照保存在默认状态目录 `$HOME/.local/state/praxis` 下的 `history.db` 中。
+
+在 TUI 中首次提交消息时，若后台尚未运行服务，Praxis 会自动启动守护进程；关闭 TUI 时进行中的回合在后台继续执行，终端会打印重连命令 `praxis --session <id> tui`。守护进程从其启动环境读取凭据变量，应在导出环境变量的同一终端启动 TUI 或 `daemon start`。直接运行单轮 CLI 命令且后台未启动服务时，命令在当前进程执行。
+
+### CLI 与斜杠命令
+
+全局选项位于子命令之前，包括 `--workspace <dir>`、`--config <file>`、`--state-dir <dir>`、`--session <id>`、`--model <name>` 与 `--base-url <url>`。其中 `--session <id>` 用于续接当前工作区的已有会话；以 `/` 开头的命令既可作为 CLI 参数执行，也可在 TUI 输入框内直接发送。
+
+| 命令 | 说明 |
+| --- | --- |
+| `praxis` / `praxis tui` | 在当前工作区打开 TUI，加 `--session <id>` 恢复指定会话 |
+| `praxis run "<prompt>"` | 新建会话或配合 `--session <id>` 续接会话并执行一轮任务 |
+| `praxis sessions` | 列出当前工作区的全部会话编号 |
+| `praxis /models` | 列出配置中的模型、协议、上下文窗口与单价，加 `--session <id>` 标出当前模型 |
+| `praxis /model [<name>]` | 查看模型，或配合 `--session <id>` 切换并持久化该会话的模型 |
+| `praxis /effort [<level>]` | 查看或设置推理强度：`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max` |
+| `praxis --session <id> usage` / `/usage` | 查看上下文占用、请求次数、缓存命中率、费用、首 token 延迟与工具耗时 |
+| `praxis --session <id> context` / `/context` | 查看当前输入 token 估算与可用预算 |
+| `praxis --session <id> compact` / `/compact` | 压缩较早的已完成回合以释放上下文空间 |
+| `praxis --session <id> /reload` | 重新加载入口文件、信任状态、项目技能及 `config.toml` 中的 MCP 服务 |
+| `praxis --session <id> /refine` | 基于当前会话整理工作区记忆，展示 diff 并确认后写入；在 TUI 输入 `/refine global` 或在 CLI 传入 `"/refine global"` 整理全局记忆 |
+| `praxis --session <id> undo` | 展示变更路径并确认后，撤销最近一次已完成且改动工作区文件的普通回合，还原文件内容与权限，每会话保留最近 16 个快照 |
+| `praxis daemon start` | 显式启动后台守护进程，供多客户端共享 |
+| `praxis attach <session_id> [--after <n>]` | 以 JSON 行格式订阅会话事件与流式文本，`--after <n>` 仅读取序号大于 `<n>` 的事件 |
+| `praxis cancel <session_id> <turn_id>` | 取消指定会话中正在执行的回合及关联子进程 |
+| `praxis config show [--sources]` | 输出合并后的生效配置及配置来源 |
+
+### TUI 按键
+
+| 场景 | 按键 | 作用 |
+| --- | --- | --- |
+| 输入与排队 | `Enter` | 发送任务，运行中发送的新输入进入队列 |
+| 输入与排队 | `Shift+Enter` / `Alt+Enter` / `Ctrl+J` | 插入换行 |
+| 输入与排队 | `Ctrl+Z` | 取出最近一条排队输入放回编辑框 |
+| 输入与排队 | `↑` / `↓` | 在首行或末行翻阅输入历史，也可配合 `Alt` 使用 |
+| 取消与清空 | `Esc` / `Ctrl+C` | 取消运行中的回合，未执行的排队输入退回 `↑` 历史；空闲时 `Ctrl+C` 清空输入 |
+| 会话与视图 | `Ctrl+P` | 打开工作区会话列表，用 `↑` / `↓` 选择、`Enter` 切换、`Esc` 关闭 |
+| 会话与视图 | `Ctrl+O` | 展开或折叠工具调用输出 |
+| 会话与视图 | `PageUp` / `PageDown` / 鼠标滚轮 | 滚动会话记录，按 `Ctrl+End` 跳回底部 |
+| 会话与视图 | `Ctrl+Q` | 退出 TUI |
+| 写入确认框 | `y` / `n` / `Esc` | 同意或拒绝写入 diff；`Ctrl+C` 拒绝并取消回合，`PageUp`/`PageDown`/`↑`/`↓` 滚动 diff |
+
+## 工作区配置与扩展
+
+### 信任管理
+
+工作区信任控制 Praxis 是否读取项目内的 `AGENTS.md`、项目记忆、项目技能与 `.praxis/project.toml` 检查命令；模型执行的 Shell 命令仍以当前用户权限运行。
+
+```bash
+praxis trust
+praxis trust status
+praxis untrust
 ```
 
-`base_url` 应指向 Responses API 的 `/v1` 根路径，Praxis 会请求其下的 `/responses`。密钥只从 `api_key_env` 指定的环境变量读取，`config show` 不显示密钥。本地无鉴权网关可设为空字符串。模型条目未写的网关、密钥变量、上下文窗口和输出预留值继承 `[model]`。模型、网关和状态目录也可分别用 `--model`、`--base-url`、`--state-dir`，或 `PRAXIS_MODEL`、`PRAXIS_BASE_URL`、`PRAXIS_STATE_DIR` 覆盖。
+执行 `praxis untrust` 撤销信任后，曾在受信任状态下创建的会话需要重新执行 `praxis trust` 才能恢复。
 
-`models.*.pricing` 的单位是美元/百万 token。`input` 是新输入，`cached_input` 是缓存命中输入，`output` 是输出；缺少所需价格时费用显示为未知。
+### 指令文件、记忆与自动检查
 
-`execution.pre_execute` 只放在全局配置中。该程序从标准输入接收模型代码，退出码非零会拒绝执行。`env_exclude` 使用精确名称或 `*` 通配符，从模型 Shell 和 MCP 子进程中移除匹配的环境变量。
+Praxis 在创建会话时读取全局配置目录 `$HOME/.config/praxis/` 下的 `AGENTS.md` 与 `memories/MEMORY.md`；在受信任工作区同时读取仓库根目录的 `AGENTS.md` 与 `<memory_dir>/MEMORY.md`，`<memory_dir>` 默认为 `.praxis/memories`。修改入口文件后，在会话中执行 `/reload` 即可重新加载；执行 `/refine` 或 `/refine global` 会先展示完整 diff，输入 `y` 或 `yes` 后写入记忆文件。
 
-项目配置位于 `.praxis/project.toml`：
+在受信任的工作区创建 `.praxis/project.toml`，可自定义记忆目录与代码修改后的自动检查命令：
 
 ```toml
 [memory]
@@ -79,89 +144,29 @@ dir = ".praxis/memories"
 [check]
 command = ["cargo", "test", "--locked"]
 on = "workspace_changed"
-repair_rounds = 0
+repair_rounds = 1
 ```
 
-项目配置、项目 `AGENTS.md`、项目记忆、项目技能和检查只在工作区受信任后启用。项目检查在回合产生工作区变更后运行，`repair_rounds` 最多为 `1`。
+其中 `on` 设为 `"workspace_changed"`，`repair_rounds` 默认为 `0`，设为 `1` 时会在检查失败后自动进入一轮修复。
 
-## CLI
+### 自定义技能
 
-```bash
-# 启动 TUI
-praxis
-praxis --workspace /path/to/repo tui
-
-# 跑一轮任务；新会话 ID 输出到 stderr
-praxis run "解释这个仓库的入口"
-
-# 恢复同一工作区的会话
-praxis sessions
-praxis --session SESSION_ID run "继续修复失败测试"
-
-# 模型与用量
-praxis /models
-praxis --session SESSION_ID /model fast
-praxis --session SESSION_ID /effort high
-praxis --session SESSION_ID usage
-
-# 上下文、撤销和后台会话
-praxis --session SESSION_ID context
-praxis --session SESSION_ID compact
-praxis --session SESSION_ID undo
-praxis attach SESSION_ID
-praxis cancel SESSION_ID TURN_ID
-
-# 查看最终配置来源，不输出密钥
-praxis config show --sources
-```
-
-同一终端中的 `praxis run`、TUI 和后续会话共享持久化历史与执行逻辑。`daemon start` 让后台客户端共享服务，`attach` 和 `cancel` 连接该服务。
-
-## TUI
-
-输入任务后按 `Enter` 发送。`Shift+Enter`、`Alt+Enter` 或 `Ctrl+J` 插入换行。运行中可继续输入，任务会在当前回合结束后排队。
-
-- `Esc` 或 `Ctrl+C` 取消正在执行的回合。空闲时 `Ctrl+C` 清空输入。
-- `Ctrl+O` 展开或折叠工具结果。`Ctrl+P` 打开会话选择器。
-- `Ctrl+Z` 把最近一个排队任务放回输入。`Ctrl+Q` 退出。
-- `PageUp` / `PageDown` 滚动记录。文件差异确认使用 `y` / `n`。
-
-## 信任
-
-首次在终端进入未设置信任的工作区时，Praxis 会询问是否信任。也可以显式管理：
-
-```bash
-praxis trust
-praxis trust status
-praxis untrust
-```
-
-信任只控制项目输入和检查，不限制 Shell。撤销信任后，恢复曾在受信任状态下创建的会话会被拒绝。
-
-## 技能
-
-技能是包含 YAML front matter 和 `SKILL.md` 的目录。全局搜索路径为 `$HOME/.agents/skills` 和配置文件同目录的 `skills`。项目技能位于受信任工作区的 `.agents/skills`。
+每个技能是一个包含 `SKILL.md` 的目录，文件顶部通过 YAML front matter 声明名称与触发说明。Praxis 依次搜索全局 `$HOME/.agents/skills`、全局配置同级目录 `skills/` 以及受信任工作区的 `.agents/skills/`：
 
 ```markdown
 ---
 name: review
-description: Review a change for correctness and regressions
+description: Review changes for correctness and regressions
 ---
 
-Read the diff, inspect callers, then report concrete defects.
+Inspect the diff and callers, then report concrete defects.
 ```
 
-模型按需发现和读取技能：
+若某个技能只由人工参照而不交给模型检索，在 front matter 中添加 `disable-model-invocation: true`。
 
-```javascript
-const skills = await praxis.skills.list();
-const review = await praxis.skills.read("review");
-return review.text;
-```
+### MCP 服务
 
-## MCP
-
-Praxis 通过 stdio 启动 MCP 服务。服务配置只接受 `command` 和 `args`，并在工作目录中启动。修改全局配置后，在已有会话中执行 `/reload`。
+在全局 `config.toml` 中通过 `[mcp.servers.<name>]` 以 stdio 方式接入 MCP 服务。服务在工作区根目录启动，子进程环境中自动移除模型密钥变量以及 `execution.env_exclude` 匹配的变量。修改服务配置后在会话中执行 `/reload` 即可生效：
 
 ```toml
 [mcp.servers.files]
@@ -169,68 +174,76 @@ command = "bun"
 args = ["/absolute/path/to/mcp-files.ts", "/path/to/repo"]
 ```
 
-模型代码先列工具，再按服务声明的 schema 调用：
+## 配置参考
 
-```javascript
-const tools = await praxis.mcp.tools("files");
-const result = await praxis.mcp.call("files", "read_file", {
-  path: "README.md",
-});
-return {tools, result};
+### 覆盖优先级
+
+同名配置按以下顺序覆盖，由高到低生效：
+
+1. 命令行选项：`--workspace`、`--config`、`--state-dir`、`--model`、`--base-url`
+2. 环境变量：`PRAXIS_CONFIG`、`PRAXIS_STATE_DIR`、`PRAXIS_MODEL`、`PRAXIS_BASE_URL`
+3. 配置文件：`models.json` 与 `config.toml`
+4. 内置默认值
+
+全局配置文件与模型目录始终位于同一目录；通过 `--config` 或 `PRAXIS_CONFIG` 指定其他配置文件时，同目录下的 `models.json`、`AGENTS.md`、`memories/MEMORY.md` 与 `skills/` 同步切换。
+
+### 全局 `config.toml`
+
+| 节与键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `[model].name` | 无 | 默认模型名或 `models.json` 中的模型标识 |
+| `[model].effort` | 无 | 推理强度：`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max` |
+| `[model].base_url` | 无 | OpenAI Responses API `/v1` 根地址，未配置 `models.json` 时生效 |
+| `[model].api_key_env` | `"PRAXIS_API_KEY"` | 读取模型密钥的环境变量名，空字符串时不发送认证头 |
+| `[model].context_window` | `128000` | 模型上下文窗口上限 |
+| `[model].reserve_output_tokens` | `16384` | 为响应预留的输出 token 上限，须小于 `context_window` |
+| `[execution].bun` | `"bun"` | Bun 可执行文件名或绝对路径 |
+| `[execution].shell` | `"/bin/bash"` | 执行 Shell 命令使用的路径 |
+| `[execution].timeout_ms` | `120000` | 单次工具执行与 `pre_execute` 钩子的超时毫秒数 |
+| `[execution].result_bytes` | `16384` | 单次执行结果的截断字节上限 |
+| `[execution].pre_execute` | `[]` | 执行前检查命令及参数数组，经 `stdin` 接收待执行 JS 代码，非零退出码拒绝执行 |
+| `[execution].env_exclude` | `[]` | 从模型 Shell 与 MCP 子进程移除的环境变量列表，支持精确名与 `*` 通配符 |
+| `[memory].warn_lines` | `100` | 创建会话或 `/reload` 时的记忆文件行数提醒阈值 |
+| `[memory].warn_tokens` | `1500` | 创建会话或 `/reload` 时的记忆文件 token 提醒阈值 |
+| `[workspaces."<abs_path>"].memory_dir` | 无 | 为指定绝对路径工作区覆盖项目记忆目录，须为工作区内相对路径 |
+| `[mcp.servers.<name>]` | 无 | MCP 服务启动命令 `command` 与参数数组 `args` |
+
+### 多模型目录 `models.json`
+
+需要管理多个模型、自定义请求头、外部命令取密钥或统计 token 费用时，在全局 `config.toml` 同目录创建 `models.json`。目录非空时，所选模型按目录解析，模型级 `baseUrl`、`api`、`contextWindow`、`maxTokens` 与 `cost` 取自该文件；命令行 `--base-url` 与环境变量 `PRAXIS_BASE_URL` 仍可覆盖 `baseUrl`。
+
+```json
+{
+  "providers": {
+    "gateway": {
+      "baseUrl": "https://gateway.example/v1",
+      "api": "openai-responses",
+      "apiKey": "$PRAXIS_API_KEY",
+      "headers": {
+        "x-project": "$PRAXIS_PROJECT"
+      },
+      "models": [
+        {
+          "id": "gpt-5.4",
+          "name": "GPT-5.4",
+          "contextWindow": 128000,
+          "maxTokens": 16384,
+          "cost": {
+            "input": 2.5,
+            "cacheRead": 0.25,
+            "output": 10.0
+          }
+        }
+      ]
+    }
+  }
+}
 ```
 
-`praxis.mcp.servers()` 返回已配置的服务名。MCP 子进程不会收到模型密钥变量，并受 `execution.env_exclude` 和回合超时约束。
+目录中的模型以 `<provider>/<id>` 注册；通过 `[model].name`、`--model`、`PRAXIS_MODEL` 或 `/model` 指定模型时，可传入 `<provider>/<id>`，当某个 `id` 在目录中唯一时也可直接使用 `<id>`。单条模型配置中可覆写所在 provider 的 `baseUrl` 与 `api`，目前实现的协议值为 `"openai-responses"`。
 
-## Linux 依赖
+`apiKey` 与 `headers` 的字符串支持用 `$VAR` 或 `${VAR}` 展开环境变量，或以 `!` 开头执行 Shell 命令获取标准输出，例如 `"!pass show api/openai"`。`apiKey` 中引用到的第一个环境变量会自动加入子进程环境变量过滤列表，解析后的密钥与自定义请求头不写入 `history.db`。`cost` 中的 `input`、`cacheRead` 与 `output` 单位均为美元 / 百万 token。
 
-Ubuntu/Debian 构建环境可安装：
+## 许可证
 
-```bash
-sudo apt-get update
-sudo apt-get install -y \
-  build-essential curl git pkg-config unzip \
-  libsqlite3-dev ripgrep sqlite3
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-  | sh -s -- -y --profile minimal --default-toolchain stable \
-      -c rustfmt -c clippy
-. "$HOME/.cargo/env"
-curl -fsSL https://bun.sh/install | bash
-export PATH="$HOME/.bun/bin:$PATH"
-mkdir -p "$HOME/.local/bin"
-```
-
-默认构建的发布二进制需要 `libsqlite3-0`；使用 `bundled-sqlite` 时不需要运行时 SQLite 库。两种构建都需要 `git`、`bash`、`ripgrep` 和 Bun。不同发行版需要提供 C 编译器和基础开发工具。发布归档不捆绑 Rust、Bun、Git、Bash 或 ripgrep。
-
-## 检查与打包
-
-```bash
-cargo fmt --all -- --check
-cargo test --locked
-cargo clippy --locked --all-targets -- -D warnings
-cargo build --release --locked
-./scripts/package-release.sh
-```
-
-Linux 交叉编译需要 Zig、`cargo-zigbuild` 和两个 GNU Rust target：
-
-```bash
-cargo install cargo-zigbuild --locked
-rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
-cargo zig-linux
-./scripts/package-release.sh x86_64-unknown-linux-gnu
-./scripts/package-release.sh aarch64-unknown-linux-gnu
-```
-
-以下命令在 macOS 上执行：
-
-```bash
-rustup target add x86_64-apple-darwin
-cargo zigbuild --locked --release --features bundled-sqlite --target x86_64-apple-darwin
-./scripts/package-release.sh x86_64-apple-darwin
-```
-
-`package-release.sh [triple]` 从 `target/<triple>/release/praxis` 取二进制；省略 triple 时按宿主系统与架构从 `target/release/praxis` 打包。归档包含二进制、`LICENSE` 和 `README.md`。Ubuntu CI 仍执行原生构建与打包，CI 只产出构建 artifact。
-
-## 发布
-
-推送与 `Cargo.toml` 中 `package.version` 完全一致的 `v数字.数字.数字` 标签会构建 Linux x86_64/AArch64 和 macOS x86_64/Apple Silicon 四个归档。全部构建成功后，release workflow 创建 GitHub Release，并附上四个归档与 `SHA256SUMS`。
+Praxis 采用 [MIT License](LICENSE)。
