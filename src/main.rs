@@ -181,7 +181,7 @@ fn cli() -> Result<()> {
                 }
                 match command {
                     Command::Message(text) => {
-                        let mut provider = open.responses()?;
+                        let mut provider = open.model()?;
                         println!("{}", open.turn(&mut provider, &text)?);
                     }
                     Command::Models | Command::Model(None) | Command::Effort(None) => {
@@ -192,11 +192,11 @@ fn cli() -> Result<()> {
                     Command::Reload => println!("{}", open.reload(&config)?),
                     Command::Context => println!("{}", open.context_report()?),
                     Command::Compact => {
-                        let mut provider = open.responses()?;
+                        let mut provider = open.model()?;
                         println!("{}", open.compact_report(&mut provider)?);
                     }
                     Command::Refine { global } => {
-                        let mut provider = open.responses()?;
+                        let mut provider = open.model()?;
                         println!(
                             "{}",
                             open.refine(&config, &mut provider, global, &mut Terminal)?

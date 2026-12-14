@@ -1,0 +1,410 @@
+use crate::{
+    Provider, ProviderResponse, Result,
+    cancel::Cancellation,
+    config::{ModelApi, RuntimeModel},
+    provider::{DeltaSink, Usage, runtime_model_url},
+};
+use futures_util::StreamExt;
+use genai::{
+    Client, ModelIden, ServiceTarget,
+    adapter::AdapterKind,
+    chat::{
+        ChatMessage, ChatOptions, ChatRequest, ChatStreamEvent, ContentPart, MessageContent,
+        ReasoningEffort, StreamEnd, Tool, ToolCall, ToolChoice, ToolResponse, Usage as GenaiUsage,
+    },
+    resolver::{AuthData, Endpoint},
+};
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+use tokio::runtime::Runtime;
+
+const CANCEL_POLL: Duration = Duration::from_millis(25);
+
+pub struct Chat {
+    client: Client,
+    target: ServiceTarget,
+    effort: Option<String>,
+    headers: BTreeMap<String, String>,
+    cancellation: Cancellation,
+    delta: Option<DeltaSink>,
+    runtime: Runtime,
+}
+
+impl Chat {
+    pub fn new(config: RuntimeModel, effort: Option<String>) -> Result<Self> {
+        let kind = match config.api {
+            ModelApi::OpenaiCompletions => AdapterKind::OpenAI,
+            ModelApi::AnthropicMessages => AdapterKind::Anthropic,
+            api => return Err(format!("model API {} is not a chat API", api.as_str()).into()),
+        };
+        let (model, mut url) = runtime_model_url(&config)?;
+        url.set_path(&format!("{}/", url.path().trim_end_matches('/')));
+        let target = ServiceTarget {
+            endpoint: Endpoint::from_owned(url.to_string()),
+            auth: config
+                .api_key
+                .map(AuthData::from_single)
+                .unwrap_or(AuthData::None),
+            model: ModelIden::new(kind, model),
+        };
+        Ok(Self {
+            client: Client::new()?,
+            target,
+            effort,
+            headers: config.headers,
+            cancellation: Cancellation::new(),
+            delta: None,
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?,
+        })
+    }
+
+    pub(crate) fn set_cancellation(&mut self, cancellation: Cancellation) {
+        self.cancellation = cancellation;
+    }
+
+    pub(crate) fn set_delta_sink(&mut self, sink: DeltaSink) {
+        self.delta = Some(sink);
+    }
+}
+
+impl Provider for Chat {
+    fn respond(&mut self, request: Value) -> Result<ProviderResponse> {
+        let (request, tool_choice) = request_from(request)?;
+        let mut options = ChatOptions::default()
+            .with_capture_content(true)
+            .with_capture_tool_calls(true)
+            .with_capture_reasoning_content(true)
+            .with_capture_usage(true);
+        if let Some(effort) = self.effort.as_deref() {
+            options = options.with_reasoning_effort(reasoning_effort(effort)?);
+        }
+        if !self.headers.is_empty() {
+            options = options.with_extra_headers(
+                self.headers
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        if let Some(tool_choice) = tool_choice {
+            options = options.with_tool_choice(tool_choice);
+        }
+        let Self {
+            client,
+            target,
+            effort: _,
+            headers: _,
+            cancellation,
+            delta,
+            runtime,
+        } = self;
+        let mut exchange = Box::pin(exchange(
+            client,
+            target.clone(),
+            request,
+            options,
+            delta.as_mut(),
+        ));
+        runtime.block_on(async {
+            loop {
+                match tokio::time::timeout(CANCEL_POLL, &mut exchange).await {
+                    Ok(result) => return result,
+                    Err(_) if cancellation.is_cancelled() => {
+                        return Err("turn cancelled".into());
+                    }
+                    Err(_) => {}
+                }
+            }
+        })
+    }
+}
+
+async fn exchange(
+    client: &Client,
+    target: ServiceTarget,
+    request: ChatRequest,
+    options: ChatOptions,
+    mut delta: Option<&mut DeltaSink>,
+) -> Result<ProviderResponse> {
+    let started = Instant::now();
+    let mut response = client
+        .exec_chat_stream(target, request, Some(&options))
+        .await
+        .map_err(model_error)?;
+    let mut first_token_ms = None;
+    while let Some(event) = response.stream.next().await {
+        match event.map_err(model_error)? {
+            ChatStreamEvent::Chunk(chunk) => {
+                if let Some(sink) = delta.as_deref_mut() {
+                    sink(&chunk.content);
+                }
+                first_token_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
+            }
+            ChatStreamEvent::End(end) => {
+                return output(end, first_token_ms);
+            }
+            ChatStreamEvent::Start
+            | ChatStreamEvent::ReasoningChunk(_)
+            | ChatStreamEvent::ThoughtSignatureChunk(_)
+            | ChatStreamEvent::ToolCallChunk(_)
+            | ChatStreamEvent::Heartbeat => {}
+        }
+    }
+    Err("model stream ended before completion".into())
+}
+
+fn request_from(request: Value) -> Result<(ChatRequest, Option<ToolChoice>)> {
+    let instructions = request["instructions"]
+        .as_str()
+        .ok_or("model request has no instructions")?;
+    let input = request["input"]
+        .as_array()
+        .ok_or("model request has no input array")?;
+    let mut messages = Vec::new();
+    let mut index = 0;
+    while index < input.len() {
+        let item = &input[index];
+        if item["role"] == "user" {
+            messages.push(ChatMessage::user(content_text(item)));
+            index += 1;
+            continue;
+        }
+        if item["type"] == "function_call_output" {
+            let mut responses = Vec::new();
+            while index < input.len() && input[index]["type"] == "function_call_output" {
+                let output = &input[index];
+                responses.push(ToolResponse::new(
+                    output["call_id"]
+                        .as_str()
+                        .ok_or("function_call_output has no call_id")?,
+                    output["output"].as_str().unwrap_or_default(),
+                ));
+                index += 1;
+            }
+            messages.push(ChatMessage::tool(MessageContent::from_tool_responses(
+                responses,
+            )));
+            continue;
+        }
+        if item["type"] == "message" || item["type"] == "function_call" {
+            let mut parts = Vec::new();
+            let mut reasoning = Vec::new();
+            let mut signatures = Vec::new();
+            while index < input.len()
+                && input[index]["role"] != "user"
+                && input[index]["type"] != "function_call_output"
+            {
+                let item = &input[index];
+                if item["type"] == "message" {
+                    for part in item["content"].as_array().into_iter().flatten() {
+                        if part["type"]
+                            .as_str()
+                            .is_some_and(|kind| matches!(kind, "output_text" | "text"))
+                            && let Some(text) = part["text"].as_str()
+                        {
+                            parts.push(ContentPart::Text(text.to_owned()));
+                        }
+                    }
+                } else if item["type"] == "function_call" {
+                    let arguments = item["arguments"]
+                        .as_str()
+                        .ok_or("function_call has no arguments")?;
+                    let arguments = serde_json::from_str(arguments)
+                        .map_err(|_| "function_call arguments are not valid JSON")?;
+                    parts.push(ContentPart::ToolCall(ToolCall {
+                        call_id: item["call_id"]
+                            .as_str()
+                            .ok_or("function_call has no call_id")?
+                            .to_owned(),
+                        fn_name: item["name"]
+                            .as_str()
+                            .ok_or("function_call has no name")?
+                            .to_owned(),
+                        fn_arguments: arguments,
+                        thought_signatures: item["thought_signatures"].as_array().map(|values| {
+                            values
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        }),
+                    }));
+                    reasoning.extend(
+                        item["reasoning_content"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .map(|text| ContentPart::ReasoningContent(text.to_owned())),
+                    );
+                    signatures.extend(
+                        item["thought_signatures"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .map(|signature| ContentPart::ThoughtSignature(signature.to_owned())),
+                    );
+                }
+                index += 1;
+            }
+            parts.extend(reasoning);
+            parts.extend(signatures);
+            if !parts.is_empty() {
+                messages.push(ChatMessage::assistant(MessageContent::from_parts(parts)));
+            }
+            continue;
+        }
+        index += 1;
+    }
+    let mut chat = ChatRequest::new(messages).with_system(instructions);
+    if let Some(tools) = request["tools"].as_array() {
+        chat = chat.with_tools(tools.iter().filter_map(tool_from));
+    }
+    let tool_choice = match request["tool_choice"].as_str() {
+        Some(choice) => Some(match choice {
+            "none" => ToolChoice::None,
+            "auto" => ToolChoice::Auto,
+            "required" => ToolChoice::Required,
+            _ => return Err(format!("unsupported tool_choice {choice:?}").into()),
+        }),
+        None => None,
+    };
+    Ok((chat, tool_choice))
+}
+
+fn content_text(item: &Value) -> String {
+    if let Some(text) = item["content"].as_str() {
+        return text.to_owned();
+    }
+    item["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part["text"].as_str())
+        .collect()
+}
+
+fn tool_from(tool: &Value) -> Option<Tool> {
+    let name = tool["name"].as_str()?;
+    let mut mapped = Tool::new(name);
+    if let Some(description) = tool["description"].as_str() {
+        mapped = mapped.with_description(description);
+    }
+    if let Some(parameters) = tool.get("parameters") {
+        mapped = mapped.with_schema(parameters.clone());
+    }
+    Some(mapped)
+}
+
+fn reasoning_effort(effort: &str) -> Result<ReasoningEffort> {
+    ReasoningEffort::from_keyword(effort)
+        .ok_or_else(|| format!("unknown reasoning effort {effort:?}").into())
+}
+
+fn output(end: StreamEnd, first_token_ms: Option<u64>) -> Result<ProviderResponse> {
+    let usage = end.captured_usage.as_ref().and_then(map_usage);
+    let content = end
+        .captured_content
+        .ok_or("model stream completed without content")?;
+    let mut text = String::new();
+    let mut reasoning = Vec::new();
+    let mut signatures = Vec::new();
+    let mut calls = Vec::new();
+    for part in content {
+        match part {
+            ContentPart::Text(chunk) => text.push_str(&chunk),
+            ContentPart::ReasoningContent(chunk) => reasoning.push(chunk),
+            ContentPart::ThoughtSignature(signature) => signatures.push(signature),
+            ContentPart::ToolCall(call) => calls.push(call),
+            ContentPart::Binary(_) | ContentPart::ToolResponse(_) | ContentPart::Custom(_) => {}
+        }
+    }
+    if reasoning.is_empty()
+        && let Some(content) = end.captured_reasoning_content
+    {
+        reasoning.push(content);
+    }
+    let mut output = Vec::new();
+    if !text.is_empty() {
+        output.push(serde_json::json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": text}]
+        }));
+    }
+    for (index, call) in calls.into_iter().enumerate() {
+        let mut item = serde_json::json!({
+            "type": "function_call",
+            "name": call.fn_name,
+            "call_id": call.call_id,
+            "arguments": call.fn_arguments.to_string()
+        });
+        if index == 0 {
+            if !reasoning.is_empty() {
+                item["reasoning_content"] = reasoning.clone().into();
+            }
+            if !signatures.is_empty() {
+                item["thought_signatures"] = signatures.clone().into();
+            }
+        }
+        output.push(item);
+    }
+    if output.is_empty() {
+        return Err("model stream completed without text or tool calls".into());
+    }
+    Ok(ProviderResponse {
+        output,
+        usage,
+        first_token_ms,
+    })
+}
+
+fn map_usage(usage: &GenaiUsage) -> Option<Usage> {
+    let input_tokens = u64::try_from(usage.prompt_tokens?).ok()?;
+    let output_tokens = u64::try_from(usage.completion_tokens?).ok()?;
+    let cached_input_tokens = usage
+        .prompt_tokens_details
+        .as_ref()
+        .and_then(|details| details.cached_tokens)
+        .and_then(|tokens| u64::try_from(tokens).ok())
+        .unwrap_or_default();
+    Some(Usage {
+        input_tokens,
+        cached_input_tokens,
+        output_tokens,
+    })
+}
+
+fn model_error(error: genai::Error) -> Box<dyn std::error::Error> {
+    let error = error.to_string();
+    if error.contains("context_length_exceeded") {
+        "model endpoint: the model context window is full (context_length_exceeded); start a new session"
+            .into()
+    } else {
+        format!("model stream failed: {error}").into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn compact_disables_tools() {
+        let (_, choice) = request_from(json!({
+            "instructions": "Summarize.",
+            "input": [{"role": "user", "content": "test"}],
+            "tools": [{"name": "execute", "parameters": {"type": "object"}}],
+            "tool_choice": "none"
+        }))
+        .unwrap();
+        assert_eq!(choice, Some(ToolChoice::None));
+    }
+}

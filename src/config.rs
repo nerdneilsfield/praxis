@@ -434,7 +434,6 @@ pub struct Config {
     pub workspace: PathBuf,
     pub state_dir: PathBuf,
     pub config_path: PathBuf,
-    pub models_path: PathBuf,
     /// Whether the global file was named by --config or PRAXIS_CONFIG. A
     /// default path that does not exist is not a configuration of its own,
     /// so a client must not pass it on as one.
@@ -1241,7 +1240,6 @@ impl Config {
             workspace,
             state_dir,
             config_path: path,
-            models_path,
             config_explicit: !optional,
             memory_dir: dir,
             warn_lines,

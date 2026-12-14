@@ -2,7 +2,7 @@ use crate::{
     Provider, ProviderResponse, Result,
     cancel::Cancellation,
     config::{ModelApi, RuntimeModel},
-    provider::Usage,
+    provider::{DeltaSink, Usage, runtime_model_url},
 };
 use eventsource_stream::{EventStreamError, Eventsource};
 use futures_util::StreamExt;
@@ -13,8 +13,6 @@ use tokio::runtime::Runtime;
 
 const CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
 const CANCEL_POLL: Duration = Duration::from_millis(25);
-
-type DeltaSink = Box<dyn FnMut(&str) + Send>;
 
 pub struct Responses {
     client: reqwest::Client,
@@ -32,29 +30,7 @@ impl Responses {
         if config.api != ModelApi::OpenaiResponses {
             return Err(format!("model API {} is not implemented yet", config.api.as_str()).into());
         }
-        if config.id.trim().is_empty() {
-            return Err("model is not configured; set --model, PRAXIS_MODEL or model.name".into());
-        }
-        let model = config.id.clone();
-        let base = config
-            .base_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|url| !url.is_empty())
-            .ok_or("model.base_url is not configured; set --base-url, PRAXIS_BASE_URL or model.base_url")?;
-        let mut url = reqwest::Url::parse(base).map_err(|_| "model.base_url is not a valid URL")?;
-        if !matches!(url.scheme(), "http" | "https")
-            || url.host_str().is_none()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
-            return Err(
-                "model.base_url must be an http or https URL without user info, query or fragment"
-                    .into(),
-            );
-        }
+        let (model, mut url) = runtime_model_url(&config)?;
         let path = format!("{}/responses", url.path().trim_end_matches('/'));
         url.set_path(&path);
         let mut headers = HeaderMap::new();
@@ -102,6 +78,16 @@ impl Responses {
 impl Provider for Responses {
     fn respond(&mut self, mut request: Value) -> Result<ProviderResponse> {
         request["model"] = Value::String(self.model.clone());
+        if let Some(items) = request["input"].as_array_mut() {
+            for item in items {
+                if item["type"] == "function_call"
+                    && let Some(item) = item.as_object_mut()
+                {
+                    item.remove("reasoning_content");
+                    item.remove("thought_signatures");
+                }
+            }
+        }
         if let Some(effort) = &self.effort {
             request["reasoning"] = serde_json::json!({"effort": effort});
         }

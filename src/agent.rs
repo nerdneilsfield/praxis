@@ -11,7 +11,7 @@ use crate::{
     context_budget::ContextStats,
     history::{History, Sink, UNKNOWN, output_text, unfinished_executions},
     mcp::Mcp,
-    provider::{ProviderResponse, responses::Responses},
+    provider::{ProviderModel, ProviderResponse, chat::Chat, responses::Responses},
     refine::{self, Approver, Outcome},
     runtime,
     skills::Skills,
@@ -298,6 +298,23 @@ impl Session {
             self.catalog.runtime(&self.fixed.model)?,
             self.fixed.model.effort.clone(),
         )
+    }
+
+    pub fn model(&self) -> Result<ProviderModel> {
+        let config = self.catalog.runtime(&self.fixed.model)?;
+        let model = match config.api {
+            crate::config::ModelApi::OpenaiResponses => {
+                ProviderModel::Responses(Responses::new(config, self.fixed.model.effort.clone())?)
+            }
+            crate::config::ModelApi::OpenaiCompletions
+            | crate::config::ModelApi::AnthropicMessages => {
+                ProviderModel::Chat(Chat::new(config, self.fixed.model.effort.clone())?)
+            }
+            crate::config::ModelApi::OpenaiCodexResponses => {
+                return Err("openai-codex-responses is not implemented yet".into());
+            }
+        };
+        Ok(model)
     }
 
     pub fn usage_report(&self) -> Result<String> {
@@ -1121,7 +1138,7 @@ impl Delegation {
         )?;
         let cancellation = cancellation.follow();
         session.set_cancellation(cancellation.clone());
-        let mut model = session.responses()?;
+        let mut model = session.model()?;
         model.set_cancellation(cancellation);
         session.run_turn(&mut model, prompt, false)
     }

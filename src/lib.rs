@@ -19,7 +19,7 @@ mod undo;
 
 pub use agent::{Command, Selection, Session, command_report, run_configured};
 pub use context_budget::ContextStats;
-pub use provider::{Provider, ProviderResponse, responses::Responses};
+pub use provider::{Provider, ProviderModel, ProviderResponse, responses::Responses};
 pub use refine::{Approver, accept_answer};
 pub use undo::Approver as UndoApprover;
 

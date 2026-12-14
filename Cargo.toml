@@ -24,3 +24,7 @@ rmcp = { version = "3.13.0", default-features = false, features = ["client", "tr
 serde-saphyr = { version = "3.0.0", default-features = false, features = ["deserialize"] }
 walkdir = "2.5.1"
 shellexpand = "3.1.2"
+genai = "0.7"
+
+[dev-dependencies]
+httpmock = { version = "0.9", default-features = false }
