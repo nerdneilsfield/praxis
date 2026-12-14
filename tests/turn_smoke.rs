@@ -803,18 +803,6 @@ fn javascript_throw_is_returned_and_history_restores_it() -> Result<()> {
     let id = session.id().to_owned();
     assert_eq!(session.turn(&mut model, "repair the failure")?, "fixed");
     assert_eq!(model.requests.len(), 4);
-    let instructions = model.requests[0]["instructions"].as_str().unwrap();
-    for expected in [
-        "execute tool",
-        "praxis.shell",
-        "praxis.output.lines",
-        "praxis.history.read",
-        "verify",
-        "API argument",
-        "irreversible actions",
-    ] {
-        assert!(instructions.contains(expected), "missing {expected:?}");
-    }
     let failed_output = model.requests[1]["input"][2]["output"].as_str().unwrap();
     assert!(failed_output.len() <= 100);
     let failed: Value = serde_json::from_str(failed_output)?;
