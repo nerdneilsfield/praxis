@@ -522,4 +522,28 @@ mod tests {
         assert!(!root.path().join("scripts/ok.sh").exists());
         Ok(())
     }
+
+    #[test]
+    fn proposals_may_be_fenced_and_names_stay_inside_the_memory_directory() -> Result<()> {
+        let body = r#"{"files":[{"path":"MEMORY.md","content":"a\n```\nb"}]}"#;
+        for text in [
+            body.to_owned(),
+            format!("```json\n{body}\n```"),
+            format!("```\n{body}\n```"),
+        ] {
+            let patches = parse(&text)?;
+            assert_eq!(patches.len(), 1, "{text}");
+            assert_eq!(patches[0].content, "a\n```\nb");
+        }
+        assert!(parse(r#"{"files":[{"path":"MEMORY.md"}]}"#).is_err());
+        assert!(parse("here is the patch").is_err());
+
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("memories");
+        for bad in ["agents.md", "Agents.MD", "../x.md", "sub/x.md", "x.txt", ""] {
+            assert!(target(root.path(), &dir, bad).is_err(), "{bad}");
+        }
+        assert_eq!(target(root.path(), &dir, "topic.MD")?, dir.join("topic.MD"));
+        Ok(())
+    }
 }

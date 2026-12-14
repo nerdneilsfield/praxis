@@ -105,6 +105,8 @@ pub enum Command {
     Copy,
     Fork,
     Fold(Option<i64>),
+    Pin(i64),
+    Unpin(i64),
     Distill(String),
     Reload,
     Context,
@@ -113,43 +115,50 @@ pub enum Command {
 }
 
 impl Command {
-    pub fn parse(input: &str) -> Self {
-        let input = input.trim();
-        match input {
-            "/models" => Self::Models,
-            "/model" => Self::Model(None),
-            "/effort" => Self::Effort(None),
-            "/usage" => Self::Usage,
-            "/reload" => Self::Reload,
-            "/context" => Self::Context,
-            s if let Some(goal) = s.strip_prefix("/distill ") => Self::Distill(goal.into()),
-            "/fold" => Self::Fold(None),
-            "/unfold" => Self::Fold(Some(0)),
-            other
-                if let Some(seq) = other
-                    .strip_prefix("/fold ")
-                    .and_then(|s| s.trim().parse().ok()) =>
-            {
-                Self::Fold(Some(seq))
+    /// Read one line of input. Only a known command name makes it a command;
+    /// its arguments must be valid. Everything else is a message, kept as typed.
+    pub fn parse(input: &str) -> Result<Self> {
+        let text = input.trim();
+        if text.is_empty() {
+            return Err("empty message".into());
+        }
+        let (name, arg) = text
+            .split_once(char::is_whitespace)
+            .map_or((text, ""), |(name, arg)| (name, arg.trim()));
+        let bare = |command| {
+            if arg.is_empty() {
+                Ok(command)
+            } else {
+                Err(format!("usage: {name}").into())
             }
-            "/compact" => Self::Compact,
-            "/refine" => Self::Refine { global: false },
-            "/refine global" => Self::Refine { global: true },
-            other if other.strip_prefix("/model ").is_some() => Self::Model(
-                other
-                    .strip_prefix("/model ")
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_owned),
-            ),
-            other if other.strip_prefix("/effort ").is_some() => Self::Effort(
-                other
-                    .strip_prefix("/effort ")
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_owned),
-            ),
-            other => Self::Message(other.to_owned()),
+        };
+        let seq = |usage: &str| {
+            arg.parse::<i64>()
+                .ok()
+                .filter(|seq| *seq >= 0)
+                .ok_or_else(|| format!("usage: {usage}"))
+        };
+        let optional = || (!arg.is_empty()).then(|| arg.to_owned());
+        match name {
+            "/models" => bare(Self::Models),
+            "/usage" => bare(Self::Usage),
+            "/reload" => bare(Self::Reload),
+            "/context" => bare(Self::Context),
+            "/compact" => bare(Self::Compact),
+            "/unfold" => bare(Self::Fold(Some(0))),
+            "/model" => Ok(Self::Model(optional())),
+            "/effort" => Ok(Self::Effort(optional())),
+            "/fold" if arg.is_empty() => Ok(Self::Fold(None)),
+            "/fold" => Ok(Self::Fold(Some(seq("/fold [seq]")?))),
+            "/pin" => Ok(Self::Pin(seq("/pin <seq>")?)),
+            "/unpin" => Ok(Self::Unpin(seq("/unpin <seq>")?)),
+            "/distill" => Ok(Self::Distill(optional().ok_or("usage: /distill <goal>")?)),
+            "/refine" => match arg {
+                "" => Ok(Self::Refine { global: false }),
+                "global" => Ok(Self::Refine { global: true }),
+                _ => Err("usage: /refine [global]".into()),
+            },
+            _ => Ok(Self::Message(input.to_owned())),
         }
     }
 
@@ -165,6 +174,8 @@ impl Command {
                 | Self::Fork
                 | Self::Distill(_)
                 | Self::Fold(_)
+                | Self::Pin(_)
+                | Self::Unpin(_)
                 | Self::Reload
                 | Self::Context
                 | Self::Compact
@@ -369,6 +380,8 @@ impl Session {
             Command::Fork => self.fork(),
             Command::Distill(goal) => self.distill(&mut make_model(self)?, &goal, approver),
             Command::Fold(seq) => self.fold(seq),
+            Command::Pin(seq) => self.pin(seq, true),
+            Command::Unpin(seq) => self.pin(seq, false),
             Command::Reload => self.reload(config),
             Command::Context => self.context_report(),
             Command::Compact => self.compact_report(&mut make_model(self)?),
@@ -587,6 +600,55 @@ impl Session {
         self.context_report()
     }
 
+    /// Pin or unpin one user message. The event is session-level: it opens no turn.
+    pub fn pin(&mut self, seq: i64, pinned: bool) -> Result<String> {
+        let is_user_message: bool = self.history.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND seq=?2 AND kind='user_message')",
+            rusqlite::params![self.id(), seq],
+            |row| row.get(0),
+        )?;
+        if !is_user_message {
+            return Err(format!("seq {seq} is not a user message of this session").into());
+        }
+        let kind = if pinned {
+            "message_pinned"
+        } else {
+            "message_unpinned"
+        };
+        self.history
+            .event_in("context-pin", kind, &json!({"source_seq":seq}))?;
+        self.context_report()
+    }
+
+    /// The pinned user messages in seq order, with their text.
+    fn pinned(&self) -> Result<Vec<(i64, String)>> {
+        let mut statement = self.history.db.prepare(
+            "SELECT kind, json_extract(payload,'$.source_seq') FROM events
+             WHERE session_id=?1 AND kind IN ('message_pinned','message_unpinned') ORDER BY seq",
+        )?;
+        let mut seqs = std::collections::BTreeSet::new();
+        for row in statement.query_map([self.id()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })? {
+            let (kind, seq) = row?;
+            if kind == "message_pinned" {
+                seqs.insert(seq);
+            } else {
+                seqs.remove(&seq);
+            }
+        }
+        seqs.into_iter()
+            .map(|seq| {
+                let text = self.history.db.query_row(
+                    "SELECT json_extract(payload,'$.content') FROM events WHERE session_id=?1 AND seq=?2",
+                    rusqlite::params![self.id(), seq],
+                    |row| row.get(0),
+                )?;
+                Ok((seq, text))
+            })
+            .collect()
+    }
+
     fn view<'a>(&self, items: &'a [PromptItem]) -> Result<std::borrow::Cow<'a, [PromptItem]>> {
         Ok(context_budget::project(items, self.folded_through()?))
     }
@@ -630,6 +692,13 @@ impl Session {
         let seq = self.folded_through()?;
         if seq > 0 {
             report.push_str(&format!(" · folded through seq {seq}"));
+        }
+        for (seq, text) in self.pinned()? {
+            let first_line = text.lines().next().unwrap_or_default();
+            report.push_str(&format!(
+                "\npinned seq {seq}: {}",
+                first_line.chars().take(60).collect::<String>()
+            ));
         }
         Ok(report)
     }
@@ -737,6 +806,9 @@ impl Session {
         }))?;
         self.record_response_usage(&response, "compact", Some(turn))?;
         self.cancellation.check()?;
+        if response.output_limit {
+            return Err("compact response hit the output limit".into());
+        }
         let output = response.output;
         if output.iter().any(|item| item["type"] == "function_call") {
             return Err("compact does not run tools".into());
@@ -895,6 +967,16 @@ impl Session {
             self.record_response_usage(&response, "turn", None)?;
             self.cancellation.check()?;
             let items = response.output;
+            if response.output_limit {
+                let text: Vec<&Value> = items
+                    .iter()
+                    .filter(|i| i["type"] != "function_call")
+                    .collect();
+                if !text.is_empty() {
+                    self.history.event("model_output", &json!(text))?;
+                }
+                return Err("output_limit".into());
+            }
             let mut calls = Vec::new();
             for call in items.iter().filter(|i| i["type"] == "function_call") {
                 if call["name"] != "shell" && call["name"] != "python" {
@@ -1243,6 +1325,22 @@ impl Session {
                     .as_i64()
                     .ok_or("context_compact has no to_seq")?,
             ));
+            for (seq, text) in self
+                .pinned()?
+                .into_iter()
+                .filter(|(seq, _)| *seq < replay_from)
+            {
+                input.push(PromptItem::event(
+                    json!({
+                        "role": "user",
+                        "content": format!(
+                            "Pinned user message (seq {seq}), summarized above but still in force:\n{text}"
+                        ),
+                    }),
+                    seq,
+                    "context-pin".into(),
+                ));
+            }
         }
         let events = self.history.restore_events(replay_from)?;
         let mut pending = Vec::<(Value, i64, String)>::new();
@@ -1372,4 +1470,252 @@ impl Delegation {
 
 pub fn run_configured(model: &mut impl Provider, config: &Config, prompt: &str) -> Result<String> {
     Session::create(config)?.turn(model, prompt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Options;
+    use std::collections::VecDeque;
+
+    struct Script {
+        replies: VecDeque<Vec<Value>>,
+        requests: Vec<Value>,
+    }
+
+    impl Provider for Script {
+        fn respond(&mut self, request: Value) -> Result<ProviderResponse> {
+            self.requests.push(request);
+            Ok(self
+                .replies
+                .pop_front()
+                .ok_or("unexpected model request")?
+                .into())
+        }
+    }
+
+    fn script(replies: impl IntoIterator<Item = Vec<Value>>) -> Script {
+        Script {
+            replies: replies.into_iter().collect(),
+            requests: Vec::new(),
+        }
+    }
+
+    fn call(id: &str, command: &str) -> Value {
+        json!({"type": "function_call", "name": "shell", "call_id": id,
+            "arguments": json!({"command": command}).to_string()})
+    }
+
+    fn text(text: &str) -> Value {
+        json!({"type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": text}]})
+    }
+
+    fn session(root: &Path) -> Session {
+        let workspace = root.join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(
+            root.join("config.toml"),
+            "[model]\nname='local'\nbase_url='http://127.0.0.1:1/v1'\napi_key_env=''\n",
+        )
+        .unwrap();
+        let config = Config::load(Options {
+            workspace: Some(workspace),
+            config: Some(root.join("config.toml")),
+            state_dir: Some(root.join("state")),
+            ..Default::default()
+        })
+        .unwrap();
+        Session::create(&config).unwrap()
+    }
+
+    fn shape(request: &Value) -> Vec<String> {
+        request["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| match item["type"].as_str() {
+                Some("function_call_output") => {
+                    format!("output {}", item["call_id"].as_str().unwrap())
+                }
+                Some("function_call") => format!("call {}", item["call_id"].as_str().unwrap()),
+                Some("message") => "assistant".to_owned(),
+                _ => format!("user {}", item["content"].as_str().unwrap_or_default()),
+            })
+            .collect()
+    }
+
+    struct Steers {
+        after_calls: VecDeque<Vec<InboxMessage>>,
+        before_close: VecDeque<Vec<InboxMessage>>,
+    }
+
+    impl Inbox for Steers {
+        fn drain_steers(&mut self) -> Vec<InboxMessage> {
+            self.after_calls.pop_front().unwrap_or_default()
+        }
+
+        fn close_or_drain(&mut self) -> Vec<InboxMessage> {
+            self.before_close.pop_front().unwrap_or_default()
+        }
+    }
+
+    fn steer(seq: i64, text: &str) -> InboxMessage {
+        InboxMessage {
+            seq,
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn steers_join_after_all_results_and_after_the_final_text() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = session(root.path());
+        session.set_inbox(Some(Box::new(Steers {
+            after_calls: VecDeque::from([vec![steer(7, "keep symbols")]]),
+            before_close: VecDeque::from([vec![steer(9, "also exports")]]),
+        })));
+        let mut model = script([
+            vec![call("c1", "echo a"), call("c2", "echo b")],
+            vec![text("intermediate")],
+            vec![text("final")],
+        ]);
+        assert_eq!(session.turn(&mut model, "build").unwrap(), "final");
+        assert_eq!(
+            shape(&model.requests[1]),
+            [
+                "user build",
+                "call c1",
+                "call c2",
+                "output c1",
+                "output c2",
+                "user keep symbols"
+            ]
+        );
+        assert_eq!(
+            shape(&model.requests[2]),
+            [
+                "user build",
+                "call c1",
+                "call c2",
+                "output c1",
+                "output c2",
+                "user keep symbols",
+                "assistant",
+                "user also exports"
+            ]
+        );
+        let sources: Vec<i64> = session
+            .history
+            .events(0, 100)
+            .unwrap()
+            .iter()
+            .filter(|event| event.kind == "user_message")
+            .filter_map(|event| event.payload["source_seq"].as_i64())
+            .collect();
+        assert_eq!(sources, [7, 9]);
+    }
+
+    #[test]
+    fn cancelling_a_call_pairs_the_calls_that_never_started() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = session(root.path());
+        let workspace = root.path().join("work");
+        let cancellation = session.cancellation().clone();
+        let started = workspace.join("started");
+        let watcher = std::thread::spawn({
+            let started = started.clone();
+            move || {
+                while !started.exists() {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                cancellation.cancel();
+            }
+        });
+        let mut model = script([vec![
+            call("c1", "touch started; sleep 30"),
+            call("c2", "touch second"),
+        ]]);
+        let error = session.turn(&mut model, "go").unwrap_err().to_string();
+        watcher.join().unwrap();
+        assert!(error.contains("cancelled"), "{error}");
+        assert!(!workspace.join("second").exists());
+
+        let mut model = script([vec![text("ok")]]);
+        session.turn(&mut model, "next").unwrap();
+        assert_eq!(
+            shape(&model.requests[0]),
+            [
+                "user go",
+                "call c1",
+                "call c2",
+                "output c1",
+                "output c2",
+                "user next"
+            ]
+        );
+        let input = model.requests[0]["input"].as_array().unwrap();
+        assert!(input[3]["output"].as_str().unwrap().contains("cancelled"));
+        assert!(input[4]["output"].as_str().unwrap().contains("interrupted"));
+        let started: i64 = session
+            .history
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE kind='execution_started'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(started, 1);
+    }
+
+    #[test]
+    fn context_commands_parse_as_documented() {
+        use Command::*;
+        let parse = |input| Command::parse(input).unwrap();
+        assert!(matches!(parse("/fold"), Fold(None)));
+        assert!(matches!(parse("/fold 20"), Fold(Some(20))));
+        assert!(matches!(parse("/unfold"), Fold(Some(0))));
+        assert!(matches!(parse("/pin 12"), Pin(12)));
+        assert!(matches!(parse("/unpin 12"), Unpin(12)));
+        assert!(matches!(parse("/compact"), Compact));
+        assert!(matches!(parse("/reload"), Reload));
+        assert!(matches!(parse("/refine"), Refine { global: false }));
+        assert!(matches!(parse("/refine global"), Refine { global: true }));
+        assert!(matches!(parse("/model"), Model(None)));
+        assert!(matches!(parse("/model fast"), Model(Some(name)) if name == "fast"));
+        assert!(matches!(parse("/effort high"), Effort(Some(level)) if level == "high"));
+        assert!(matches!(parse(" /distill speed up \n"), Distill(goal) if goal == "speed up"));
+    }
+
+    #[test]
+    fn messages_keep_their_text_and_bad_arguments_are_usage_errors() {
+        use Command::*;
+        for text in [
+            "  indented\nsecond line\n",
+            "/unknown word",
+            "fold the laundry ",
+        ] {
+            assert!(matches!(Command::parse(text).unwrap(), Message(sent) if sent == text));
+        }
+        for text in ["", " \n\t"] {
+            assert!(Command::parse(text).is_err(), "{text:?}");
+        }
+        for text in [
+            "/fold abc",
+            "/fold -1",
+            "/distill",
+            "/distill  ",
+            "/pin x",
+            "/pin",
+            "/unpin 1 2",
+            "/models now",
+            "/refine local",
+        ] {
+            let error = Command::parse(text)
+                .err()
+                .unwrap_or_else(|| panic!("{text}"));
+            assert!(error.to_string().starts_with("usage: /"), "{text}: {error}");
+        }
+    }
 }

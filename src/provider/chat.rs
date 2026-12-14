@@ -18,6 +18,7 @@ use genai::{
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::runtime::Runtime;
@@ -155,6 +156,15 @@ async fn exchange(
     if !headers.is_empty() {
         options = options.with_extra_headers(headers.into_iter().collect::<Vec<_>>());
     }
+    // genai reads a cache count of 0 as absent. The raw frames tell a reported 0
+    // from a missing field.
+    let reported = Arc::new(Mutex::new(ReportedCache::default()));
+    let frames = Arc::clone(&reported);
+    options = options.with_raw_frame_fn(move |_, frame| {
+        if let Some(frame) = frame.json() {
+            frames.lock().unwrap().scan(&frame);
+        }
+    });
     let started = Instant::now();
     let mut response = client
         .exec_chat_stream(target, request, Some(&options))
@@ -170,7 +180,8 @@ async fn exchange(
                 first_token_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
             }
             ChatStreamEvent::End(end) => {
-                return output(end, first_token_ms);
+                let reported = *reported.lock().unwrap();
+                return output(end, first_token_ms, reported);
             }
             ChatStreamEvent::Start
             | ChatStreamEvent::ReasoningChunk(_)
@@ -401,14 +412,57 @@ fn reasoning_effort(effort: &str) -> Result<ReasoningEffort> {
         .ok_or_else(|| format!("unknown reasoning effort {effort:?}").into())
 }
 
-fn output(end: StreamEnd, first_token_ms: Option<u64>) -> Result<ProviderResponse> {
-    if end.captured_stop_reason.is_none() {
-        return Err("model stream ended before completion".into());
+/// Cache counts the provider put on the wire, 0 included.
+#[derive(Clone, Copy, Default)]
+struct ReportedCache {
+    read: Option<u64>,
+    creation: Option<u64>,
+}
+
+impl ReportedCache {
+    fn scan(&mut self, frame: &Value) {
+        let Some(usage) = ["/usage", "/message/usage", "/response/usage"]
+            .into_iter()
+            .find_map(|path| frame.pointer(path))
+        else {
+            return;
+        };
+        let count = |paths: [&str; 3]| {
+            paths
+                .into_iter()
+                .find_map(|path| usage.pointer(path))
+                .and_then(Value::as_u64)
+        };
+        self.read = count([
+            "/cache_read_input_tokens",
+            "/prompt_tokens_details/cached_tokens",
+            "/input_tokens_details/cached_tokens",
+        ])
+        .or(self.read);
+        self.creation = count([
+            "/cache_creation_input_tokens",
+            "/prompt_tokens_details/cache_write_tokens",
+            "/input_tokens_details/cache_write_tokens",
+        ])
+        .or(self.creation);
     }
-    let usage = end.captured_usage.as_ref().and_then(map_usage);
-    let content = end
-        .captured_content
-        .ok_or("model stream completed without content")?;
+}
+
+fn output(
+    end: StreamEnd,
+    first_token_ms: Option<u64>,
+    reported: ReportedCache,
+) -> Result<ProviderResponse> {
+    let stop = end
+        .captured_stop_reason
+        .as_ref()
+        .ok_or("model stream ended before completion")?;
+    let output_limit = matches!(stop.raw(), "max_tokens" | "length" | "max_output_tokens");
+    let usage = end
+        .captured_usage
+        .as_ref()
+        .and_then(|usage| map_usage(usage, reported));
+    let content = end.captured_content.unwrap_or_default();
     let mut text = String::new();
     let mut reasoning = Vec::new();
     let mut signatures = Vec::new();
@@ -463,29 +517,32 @@ fn output(end: StreamEnd, first_token_ms: Option<u64>) -> Result<ProviderRespons
         }
         output.push(item);
     }
-    if output.is_empty() {
+    if output.is_empty() && !output_limit {
         return Err("model stream completed without text or tool calls".into());
     }
     Ok(ProviderResponse {
         output,
         usage,
         first_token_ms,
+        output_limit,
     })
 }
 
-fn map_usage(usage: &GenaiUsage) -> Option<Usage> {
+fn map_usage(usage: &GenaiUsage, reported: ReportedCache) -> Option<Usage> {
     let input_tokens = u64::try_from(usage.prompt_tokens?).ok()?;
     let output_tokens = u64::try_from(usage.completion_tokens?).ok()?;
     let cached_input_tokens = usage
         .prompt_tokens_details
         .as_ref()
         .and_then(|details| details.cached_tokens)
-        .and_then(|tokens| u64::try_from(tokens).ok());
+        .and_then(|tokens| u64::try_from(tokens).ok())
+        .or(reported.read);
     let cache_creation_tokens = usage
         .prompt_tokens_details
         .as_ref()
         .and_then(|details| details.cache_creation_tokens)
-        .and_then(|tokens| u64::try_from(tokens).ok());
+        .and_then(|tokens| u64::try_from(tokens).ok())
+        .or(reported.creation);
     Some(Usage {
         input_tokens,
         cached_input_tokens,

@@ -43,6 +43,8 @@ pub struct ProviderResponse {
     pub output: Vec<Value>,
     pub usage: Option<Usage>,
     pub first_token_ms: Option<u64>,
+    /// The model stopped because it reached its output limit.
+    pub output_limit: bool,
 }
 
 impl From<Vec<Value>> for ProviderResponse {
