@@ -229,4 +229,8 @@ cargo zigbuild --locked --release --features bundled-sqlite --target x86_64-appl
 ./scripts/package-release.sh x86_64-apple-darwin
 ```
 
-`package-release.sh [triple]` 从 `target/<triple>/release/praxis` 取二进制；省略 triple 时按宿主系统与架构从 `target/release/praxis` 打包。归档包含二进制、`LICENSE` 和 `README.md`。Ubuntu CI 仍执行原生构建与打包。CI 只产出构建 artifact，不发布 release。
+`package-release.sh [triple]` 从 `target/<triple>/release/praxis` 取二进制；省略 triple 时按宿主系统与架构从 `target/release/praxis` 打包。归档包含二进制、`LICENSE` 和 `README.md`。Ubuntu CI 仍执行原生构建与打包，CI 只产出构建 artifact。
+
+## 发布
+
+推送与 `Cargo.toml` 中 `package.version` 完全一致的 `v数字.数字.数字` 标签会构建 Linux x86_64/AArch64 和 macOS x86_64/Apple Silicon 四个归档。全部构建成功后，release workflow 创建 GitHub Release，并附上四个归档与 `SHA256SUMS`。

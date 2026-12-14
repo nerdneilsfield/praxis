@@ -1,0 +1,86 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check release tag
+        run: |
+          pkgid="$(cargo pkgid)"
+          version="${GITHUB_REF_NAME#v}"
+          test "$version" = "${pkgid##*#}"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Install cargo-zigbuild
+        run: cargo install cargo-zigbuild --version 0.25.0 --locked
+
+      - name: Build and package Linux
+        if: runner.os == 'Linux'
+        run: |
+          rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+          cargo zig-linux
+          ./scripts/package-release.sh x86_64-unknown-linux-gnu
+          ./scripts/package-release.sh aarch64-unknown-linux-gnu
+
+      - name: Build and package macOS
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+          cargo zigbuild --release --locked --features bundled-sqlite \
+            --target x86_64-apple-darwin \
+            --target aarch64-apple-darwin
+          ./scripts/package-release.sh x86_64-apple-darwin
+          ./scripts/package-release.sh aarch64-apple-darwin
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: praxis-${{ runner.os }}
+          path: praxis-${{ env.VERSION }}-*.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: praxis-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        working-directory: release-assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum praxis-*.tar.gz > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --generate-notes \
+            praxis-*.tar.gz SHA256SUMS
