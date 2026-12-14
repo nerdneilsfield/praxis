@@ -29,7 +29,8 @@ const GITHUB_ACCESS_TOKEN_URL: &str = "https://github.com/login/oauth/access_tok
 const GITHUB_COPILOT_TOKEN_URL: &str = "https://api.github.com/copilot_internal/v2/token";
 const KIMI_DEVICE_CODE_URL: &str = "https://auth.kimi.com/api/oauth/device_authorization";
 const KIMI_TOKEN_URL: &str = "https://auth.kimi.com/api/oauth/token";
-const OAUTH_USER_AGENT: &str = "GitHubCopilotChat/0.35.0";
+const GITHUB_COPILOT_USER_AGENT: &str = "GitHubCopilotChat/0.35.0";
+const PRAXIS_USER_AGENT: &str = concat!("praxis/", env!("CARGO_PKG_VERSION"));
 const REFRESH_MARGIN_MS: u64 = 5 * 60 * 1000;
 const EXTRA_AUTH_PARAMS: &[(&str, &str)] = &[
     ("id_token_add_organizations", "true"),
@@ -37,10 +38,15 @@ const EXTRA_AUTH_PARAMS: &[(&str, &str)] = &[
     ("originator", "praxis"),
 ];
 const COPILOT_HEADERS: &[(&str, &str)] = &[
-    ("User-Agent", OAUTH_USER_AGENT),
-    ("Editor-Version", "vscode/1.107.0"),
-    ("Editor-Plugin-Version", "copilot-chat/0.35.0"),
-    ("Copilot-Integration-Id", "vscode-chat"),
+    ("user-agent", GITHUB_COPILOT_USER_AGENT),
+    ("editor-version", "vscode/1.107.0"),
+    ("editor-plugin-version", "copilot-chat/0.35.0"),
+    ("copilot-integration-id", "vscode-chat"),
+];
+const KIMI_HEADERS: &[(&str, &str)] = &[
+    ("user-agent", PRAXIS_USER_AGENT),
+    ("x-msh-platform", "praxis"),
+    ("x-msh-version", env!("CARGO_PKG_VERSION")),
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -93,7 +99,6 @@ pub fn oauth_provider(provider: &str) -> Option<&'static AuthProvider> {
 pub struct Credentials {
     pub access_token: String,
     pub account_id: Option<String>,
-    pub base_url: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -146,13 +151,9 @@ impl AuthStore {
             })?;
             self.write_oauth(provider, &current)?;
         }
-        let base_url = (provider == GITHUB_COPILOT)
-            .then(|| copilot_base_url(&current.access))
-            .flatten();
         Ok(Credentials {
             access_token: current.access,
             account_id: current.account_id,
-            base_url,
         })
     }
 
@@ -164,7 +165,7 @@ impl AuthStore {
         let credential = match provider.id.as_str() {
             OPENAI_CODEX => stored_credential(motosan_ai_oauth::login(&oauth_config()).await?)?,
             GITHUB_COPILOT => {
-                let http = oauth_http()?;
+                let http = oauth_http(GITHUB_COPILOT)?;
                 let token = device_token(
                     &http,
                     GITHUB_COPILOT_CLIENT_ID,
@@ -182,7 +183,7 @@ impl AuthStore {
                 .await?
             }
             KIMI_CODING => {
-                let http = oauth_http()?;
+                let http = oauth_http(KIMI_CODING)?;
                 let token = device_token(
                     &http,
                     KIMI_CODING_CLIENT_ID,
@@ -335,7 +336,7 @@ impl AuthStore {
                 motosan_ai_oauth::refresh(&oauth_config(), &current.refresh).await?,
             ),
             GITHUB_COPILOT => {
-                let http = oauth_http()?;
+                let http = oauth_http(GITHUB_COPILOT)?;
                 exchange_copilot_token(
                     &http,
                     GITHUB_COPILOT_TOKEN_URL,
@@ -345,7 +346,7 @@ impl AuthStore {
                 .await
             }
             KIMI_CODING => {
-                let http = oauth_http()?;
+                let http = oauth_http(KIMI_CODING)?;
                 refresh_kimi(&http, KIMI_TOKEN_URL, &current.refresh, &info.label).await
             }
             _ => unreachable!(),
@@ -420,17 +421,28 @@ fn oauth_credential(provider: &str, value: Value) -> Result<StoredCredential> {
     Ok(credential)
 }
 
-fn oauth_http() -> Result<OAuthHttpClient> {
-    let mut headers = HeaderMap::new();
-    headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
-    headers.insert(
-        header::USER_AGENT,
-        HeaderValue::from_static(OAUTH_USER_AGENT),
-    );
+fn oauth_http(provider: &str) -> Result<OAuthHttpClient> {
     OAuthHttpClient::builder()
-        .default_headers(headers)
+        .default_headers(oauth_headers(provider))
         .build()
         .map_err(|error| format!("could not build OAuth HTTP client: {error}").into())
+}
+
+fn oauth_headers(provider: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
+    let provider_headers = match provider {
+        GITHUB_COPILOT => COPILOT_HEADERS,
+        KIMI_CODING => KIMI_HEADERS,
+        _ => &[],
+    };
+    for &(name, value) in provider_headers {
+        headers.insert(
+            oauth2::http::HeaderName::from_static(name),
+            HeaderValue::from_static(value),
+        );
+    }
+    headers
 }
 
 async fn device_token(
@@ -526,16 +538,6 @@ fn kimi_credential(token: &BasicTokenResponse) -> Result<StoredCredential> {
         expires: now_ms().saturating_add(expires_in),
         account_id: None,
     })
-}
-
-fn copilot_base_url(token: &str) -> Option<String> {
-    let proxy = token
-        .split(';')
-        .find_map(|part| part.strip_prefix("proxy-ep="))?;
-    let host = proxy
-        .strip_prefix("proxy.")
-        .map_or_else(|| proxy.to_owned(), |rest| format!("api.{rest}"));
-    (!host.is_empty()).then(|| format!("https://{host}"))
 }
 
 fn login_report(info: &AuthProvider, credential: &StoredCredential) -> String {
@@ -655,7 +657,9 @@ mod tests {
         let device = server.mock(|when, then| {
             when.method(POST)
                 .path("/device")
-                .header("accept", "application/json");
+                .header("accept", "application/json")
+                .header("user-agent", PRAXIS_USER_AGENT)
+                .header("x-msh-platform", "praxis");
             then.status(200)
                 .header("content-type", "application/json")
                 .body(
@@ -674,6 +678,7 @@ mod tests {
             when.method(GET)
                 .path("/copilot")
                 .header("accept", "application/json")
+                .header("user-agent", GITHUB_COPILOT_USER_AGENT)
                 .header("authorization", "Bearer github-token");
             then.status(200)
                 .header("content-type", "application/json")
@@ -687,9 +692,9 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let http = oauth_http().unwrap();
+            let kimi_http = oauth_http(KIMI_CODING).unwrap();
             let device_token = device_token(
-                &http,
+                &kimi_http,
                 "client-test",
                 &format!("{}/device", server.base_url()),
                 &format!("{}/token", server.base_url()),
@@ -701,8 +706,9 @@ mod tests {
             assert_eq!(kimi.access, "kimi-access");
             assert_eq!(kimi.refresh, "kimi-refresh");
 
+            let copilot_http = oauth_http(GITHUB_COPILOT).unwrap();
             let copilot = exchange_copilot_token(
-                &http,
+                &copilot_http,
                 &format!("{}/copilot", server.base_url()),
                 "github-token",
                 "GitHub Copilot",
@@ -710,8 +716,8 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(
-                copilot_base_url(&copilot.access).as_deref(),
-                Some("https://api.individual.githubcopilot.com")
+                copilot.access,
+                "tid=test;proxy-ep=proxy.individual.githubcopilot.com;"
             );
         });
         device.assert();

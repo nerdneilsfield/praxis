@@ -44,6 +44,11 @@
       "baseUrl": "https://api.kimi.com/coding/v1",
       "defaultModel": "kimi-for-coding",
       "api": "openai-completions",
+      "headers": {
+        "User-Agent": "praxis/0.1.0",
+        "X-Msh-Platform": "praxis",
+        "X-Msh-Version": "0.1.0"
+      },
       "models": [
         {
           "id": "kimi-for-coding",

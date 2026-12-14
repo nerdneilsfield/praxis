@@ -147,9 +147,6 @@ async fn exchange(
         if let Some(account_id) = credentials.account_id {
             codex_headers(&mut headers, account_id);
         }
-        if let Some(base_url) = credentials.base_url {
-            target.endpoint = Endpoint::from_owned(format!("{}/", base_url.trim_end_matches('/')));
-        }
     }
     if !headers.is_empty() {
         options = options.with_extra_headers(headers.into_iter().collect::<Vec<_>>());

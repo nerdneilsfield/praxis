@@ -196,6 +196,7 @@ pub struct ModelCatalog {
     config_path: Option<PathBuf>,
     models: BTreeMap<String, ModelSpec>,
     providers: BTreeMap<String, CatalogProvider>,
+    user_base_urls: BTreeSet<String>,
 }
 
 #[derive(Clone, Default)]
@@ -760,8 +761,34 @@ impl ModelCatalog {
             Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(format!("{}: {error}", path.display()).into()),
         };
+        catalog.normalize_oauth_base_urls();
         catalog.config_path = Some(path.with_file_name("config.toml"));
         Ok((catalog, user_models))
+    }
+
+    fn normalize_oauth_base_urls(&mut self) {
+        let oauth_base_urls = auth::builtin_providers()
+            .filter(|provider| provider.method == auth::AuthMethod::OAuth)
+            .filter_map(|provider| {
+                provider
+                    .base_url
+                    .as_ref()
+                    .map(|base_url| (provider.id.as_str(), base_url.clone()))
+            })
+            .collect::<BTreeMap<_, _>>();
+        for (provider_id, provider) in &mut self.providers {
+            if let Some(base_url) = oauth_base_urls.get(provider_id.as_str()) {
+                provider.base_url = Some(base_url.clone());
+            }
+        }
+        for spec in self.models.values_mut() {
+            let Some(provider_id) = spec.provider.as_deref() else {
+                continue;
+            };
+            if let Some(base_url) = oauth_base_urls.get(provider_id) {
+                spec.base_url = Some(base_url.clone());
+            }
+        }
     }
 
     fn merge_json(&mut self, path: &Path, text: &str, replace: bool) -> Result<usize> {
@@ -775,6 +802,7 @@ impl ModelCatalog {
             }
             let provider_name = provider.name;
             let provider_base_url = provider.base_url;
+            let provider_has_base_url = provider_base_url.is_some();
             let provider_default_model = provider.default_model;
             let provider_api = provider.api;
             let provider_api_key = provider.api_key;
@@ -801,6 +829,14 @@ impl ModelCatalog {
                 let key = format!("{provider_id}/{id}");
                 if !seen.insert(key.clone()) || (!replace && self.models.contains_key(&key)) {
                     return Err(format!("{}: duplicate model {key:?}", path.display()).into());
+                }
+                let entry_has_base_url = entry.base_url.is_some();
+                if replace {
+                    if entry_has_base_url || provider_has_base_url {
+                        self.user_base_urls.insert(key.clone());
+                    } else {
+                        self.user_base_urls.remove(&key);
+                    }
                 }
                 let existing = self.models.get(&key).cloned();
                 let api = entry
@@ -1022,6 +1058,18 @@ impl ModelCatalog {
                 .transpose()?
                 .filter(|value| !value.is_empty());
         }
+        if api_key.is_none() && !model.api_key_env.is_empty() {
+            api_key = env::var(&model.api_key_env)
+                .ok()
+                .filter(|value| !value.is_empty());
+            if api_key.is_none() && model.api_key_env_explicit {
+                return Err(format!(
+                    "environment variable {} is not set or empty",
+                    model.api_key_env
+                )
+                .into());
+            }
+        }
         if api_key.is_none()
             && auth::builtin_provider(provider_id)
                 .is_some_and(|provider| provider.method == auth::AuthMethod::ApiKey)
@@ -1047,13 +1095,7 @@ impl ModelCatalog {
         Ok(RuntimeModel {
             id: spec.id.clone(),
             api: spec.api,
-            base_url: auth::oauth_provider(provider_id)
-                .and_then(|provider| provider.base_url.clone())
-                .or_else(|| {
-                    (spec.api != ModelApi::OpenaiCodexResponses)
-                        .then(|| model.base_url.clone())
-                        .flatten()
-                }),
+            base_url: model.base_url.clone(),
             api_key,
             max_tokens: spec.reserve_output_tokens,
             headers,
@@ -1319,20 +1361,18 @@ impl Config {
             .as_deref()
             .filter(|query| {
                 user_has_models
-                    || query.starts_with("openai-codex/")
-                    || query.starts_with("github-copilot/")
-                    || query.starts_with("kimi-coding/")
-                    || (base_override.is_none()
-                        && default_base_url.is_none()
-                        && (model_catalog.models.contains_key(*query)
-                            || model_catalog.models.values().any(|spec| spec.id == **query)))
+                    || model_catalog.models.contains_key(*query)
+                    || model_catalog.models.values().any(|spec| spec.id == **query)
             })
             .map(|query| model_catalog.resolve(query))
             .transpose()?;
         let selected_key = catalog_selected
             .as_ref()
             .map_or_else(|| model.clone().unwrap_or_default(), |(key, _)| key.clone());
-        let selected = catalog_selected.map_or_else(
+        let selected_user_base_url = catalog_selected
+            .as_ref()
+            .is_some_and(|(key, _)| model_catalog.user_base_urls.contains(key));
+        let mut selected = catalog_selected.map_or_else(
             || ModelSpec {
                 key: selected_key.clone(),
                 id: model.clone().unwrap_or_default(),
@@ -1349,6 +1389,23 @@ impl Config {
             },
             |(_, spec)| spec,
         );
+        let builtin_api_key_provider = selected.provider.as_deref().is_some_and(|provider_id| {
+            auth::builtin_provider(provider_id)
+                .is_some_and(|provider| provider.method == auth::AuthMethod::ApiKey)
+        });
+        if builtin_api_key_provider && (selected.api_key_env.is_empty() || api_key_env_explicit) {
+            selected.api_key_env = default_api_key_env.clone();
+            selected.api_key_env_explicit = api_key_env_explicit;
+            if !selected.env_references.contains(&selected.api_key_env) {
+                selected.env_references.push(selected.api_key_env.clone());
+            }
+        }
+        if builtin_api_key_provider
+            && !selected_user_base_url
+            && let Some(base_url) = default_base_url.as_ref()
+        {
+            selected.base_url = Some(base_url.clone());
+        }
         let model_origin = |key: &str| {
             if selected.provider.is_some() {
                 models_origin.clone()
@@ -1363,8 +1420,17 @@ impl Config {
             }
         };
         let base_url = selected.base_url.clone();
-        let source = if base_override.is_some() {
+        let oauth_base_url = selected
+            .provider
+            .as_deref()
+            .is_some_and(|provider_id| auth::oauth_provider(provider_id).is_some());
+        let source = if oauth_base_url {
+            "builtin model catalog"
+        } else if base_override.is_some() {
             base_source.as_str()
+        } else if default_base_url.is_some() && builtin_api_key_provider && !selected_user_base_url
+        {
+            global.as_str()
         } else if selected.provider.is_some() {
             models_origin.as_str()
         } else if base_url.is_some() {
@@ -1787,7 +1853,7 @@ mod tests {
         .unwrap();
         let direct = Config::load(Options {
             workspace: Some(root.path().to_path_buf()),
-            config: Some(path),
+            config: Some(path.clone()),
             state_dir: Some(root.path().join("state")),
             ..Default::default()
         })
@@ -1808,7 +1874,7 @@ mod tests {
         fs::write(&path, "[model]\nname='openai/gpt-6.2-sol'").unwrap();
         let selected = Config::load(Options {
             workspace: Some(root.path().to_path_buf()),
-            config: Some(path),
+            config: Some(path.clone()),
             state_dir: Some(root.path().join("state")),
             ..Default::default()
         })
@@ -1818,5 +1884,150 @@ mod tests {
             .runtime(&selected.session().model)
             .unwrap();
         assert_eq!(runtime.api_key.as_deref(), Some("sk-test-local"));
+    }
+
+    #[test]
+    fn base_override_keeps_builtin_api_models_and_uses_their_env_key() {
+        let root = tempfile::tempdir().unwrap();
+        let path = config(root.path());
+        fs::write(&path, "").unwrap();
+        let base_url = "http://127.0.0.1:9/v1";
+
+        for (model, provider, api) in [
+            ("openai/gpt-6.2-sol", "openai", ModelApi::OpenaiResponses),
+            (
+                "anthropic/claude-opus-5-5",
+                "anthropic",
+                ModelApi::AnthropicMessages,
+            ),
+        ] {
+            let selected = Config::load(Options {
+                workspace: Some(root.path().to_path_buf()),
+                config: Some(path.clone()),
+                state_dir: Some(root.path().join("state")),
+                model: Some(model.into()),
+                base_url: Some(base_url.into()),
+            })
+            .unwrap();
+            assert_eq!(selected.model_provider.as_deref(), Some(provider));
+            assert_eq!(selected.api, api);
+            assert_eq!(selected.base_url.as_deref(), Some(base_url));
+            assert_eq!(selected.api_key_env, "PRAXIS_API_KEY");
+
+            let mut session = selected.session().model;
+            session.api_key_env = "PATH".into();
+            let runtime = selected.model_catalog().runtime(&session).unwrap();
+            assert_eq!(runtime.api, api);
+            assert_eq!(runtime.base_url.as_deref(), Some(base_url));
+            assert!(runtime.api_key.is_some());
+        }
+
+        let configured_url = "http://127.0.0.1:10/v1";
+        fs::write(
+            &path,
+            format!("[model]\nname='openai/gpt-6.2-sol'\nbase_url='{configured_url}'"),
+        )
+        .unwrap();
+        let selected = Config::load(Options {
+            workspace: Some(root.path().to_path_buf()),
+            config: Some(path.clone()),
+            state_dir: Some(root.path().join("state")),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(selected.model_provider.as_deref(), Some("openai"));
+        assert_eq!(selected.base_url.as_deref(), Some(configured_url));
+
+        let user_url = "http://127.0.0.1:13/v1";
+        fs::write(
+            root.path().join("models.json"),
+            format!(
+                r#"{{"providers":{{"openai":{{"baseUrl":"{user_url}","models":[{{"id":"gpt-6.2-sol"}}]}}}}}}"#
+            ),
+        )
+        .unwrap();
+        let selected = Config::load(Options {
+            workspace: Some(root.path().to_path_buf()),
+            config: Some(path.clone()),
+            state_dir: Some(root.path().join("state")),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(selected.base_url.as_deref(), Some(user_url));
+
+        let cli_url = "http://127.0.0.1:14/v1";
+        let selected = Config::load(Options {
+            workspace: Some(root.path().to_path_buf()),
+            config: Some(path),
+            state_dir: Some(root.path().join("state")),
+            base_url: Some(cli_url.into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(selected.base_url.as_deref(), Some(cli_url));
+    }
+
+    #[test]
+    fn oauth_sessions_use_builtin_official_base_urls() {
+        let root = tempfile::tempdir().unwrap();
+        let path = config(root.path());
+        fs::write(&path, "").unwrap();
+        fs::write(
+            root.path().join("models.json"),
+            r#"{
+              "providers": {
+                "kimi-coding": {
+                  "baseUrl": "http://127.0.0.1:7/v1",
+                  "models": [{"id": "kimi-for-coding"}]
+                },
+                "openai-codex": {
+                  "baseUrl": "http://127.0.0.1:8/v1",
+                  "models": [{"id": "gpt-6.2-sol"}]
+                },
+                "github-copilot": {
+                  "baseUrl": "http://127.0.0.1:11/v1",
+                  "models": [{"id": "gemini-4-hydrogen"}]
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        for (model, official_url) in [
+            (
+                "kimi-coding/kimi-for-coding",
+                "https://api.kimi.com/coding/v1",
+            ),
+            (
+                "github-copilot/gemini-4-hydrogen",
+                "https://api.individual.githubcopilot.com",
+            ),
+            (
+                "openai-codex/gpt-6.2-sol",
+                "https://chatgpt.com/backend-api",
+            ),
+        ] {
+            let selected = Config::load(Options {
+                workspace: Some(root.path().to_path_buf()),
+                config: Some(path.clone()),
+                state_dir: Some(root.path().join("state")),
+                model: Some(model.into()),
+                base_url: Some("http://127.0.0.1:12/v1".into()),
+            })
+            .unwrap();
+            let spec = selected.model_spec(model).unwrap();
+            let runtime = selected
+                .model_catalog()
+                .runtime(&selected.session().model)
+                .unwrap();
+            assert_eq!(spec.base_url.as_deref(), Some(official_url));
+            assert_eq!(selected.base_url.as_deref(), Some(official_url));
+            assert_eq!(runtime.base_url, selected.base_url);
+            assert!(
+                selected
+                    .show(false)
+                    .contains(&format!("model.base_url = {official_url}"))
+            );
+        }
     }
 }

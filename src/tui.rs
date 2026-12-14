@@ -788,7 +788,6 @@ impl App {
         let config = self.load_config()?;
         self.model = config.model.clone();
         self.effort = config.effort.clone();
-        self.config = WorkerConfig::from(config);
         Ok(())
     }
 
