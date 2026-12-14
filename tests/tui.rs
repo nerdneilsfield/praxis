@@ -18,6 +18,8 @@ mod conversation;
 mod keys;
 #[path = "tui/models.rs"]
 mod models;
+#[path = "tui/turns.rs"]
+mod turns;
 
 const BIN: &str = env!("CARGO_BIN_EXE_praxis");
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -158,8 +160,8 @@ impl Ui {
             input,
             output,
             parser: vt100::Parser::new_with_callbacks(
-                self.size.rows,
-                self.size.cols,
+                std::num::NonZeroU16::new(self.size.rows).unwrap(),
+                std::num::NonZeroU16::new(self.size.cols).unwrap(),
                 0,
                 Clipboard::default(),
             ),

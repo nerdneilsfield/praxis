@@ -228,7 +228,19 @@ fn conversation_tools_copy_revert_fork_and_resume() {
     ui.enter("/trust");
     ui.wait("trusted");
     ui.send(&"\x1b[<64;6;5M".repeat(12));
-    let screen = ui.wait("▸ Shell  printf");
+    // The tool row is on screen before the wheel events are processed, so wait
+    // until the transcript has reached its top, where the layout stops moving.
+    let screen = loop {
+        let screen = ui.wait("▸ Shell  printf");
+        if screen
+            .lines()
+            .nth(1)
+            .is_some_and(|line| line.contains("› write one file"))
+        {
+            break screen;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
     let row = screen
         .lines()
         .position(|line| line.contains("▸ Shell  printf"))
