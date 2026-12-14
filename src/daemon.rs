@@ -178,15 +178,15 @@ pub(crate) struct Service {
     pub(crate) state: PathBuf,
     pub(crate) settings: Arc<Settings>,
     pub(crate) registry: Registry,
-    watchers: Watchers,
-    lifecycle: Arc<Mutex<()>>,
-    stopping: Arc<AtomicBool>,
+    pub(crate) watchers: Watchers,
+    pub(crate) lifecycle: Arc<Mutex<()>>,
+    pub(crate) stopping: Arc<AtomicBool>,
     spawned: Arc<Mutex<Vec<Spawned>>>,
 }
 
 /// A connection that follows the lifecycle of every session, or of the
 /// sessions of the listed workspaces.
-struct Watcher {
+pub(crate) struct Watcher {
     id: u64,
     tx: Sender<Frame>,
     /// Empty for every workspace.
@@ -194,10 +194,10 @@ struct Watcher {
 }
 
 /// A watcher that leaves nothing behind when its connection goes away.
-struct Watching(Watchers, u64);
+pub(crate) struct Watching(Watchers, u64);
 
 impl Watching {
-    fn push(watchers: &Watchers, tx: Sender<Frame>, workspaces: Vec<String>) -> Self {
+    pub(crate) fn push(watchers: &Watchers, tx: Sender<Frame>, workspaces: Vec<String>) -> Self {
         let id = NEXT_SUBSCRIBER.fetch_add(1, Ordering::Relaxed);
         watchers
             .lock()
@@ -306,13 +306,21 @@ struct Work {
 
 /// The `client_msg_id` of a request while it runs. A request that is answered
 /// records that answer; one that fails for any reason gives the id up.
-struct Claim {
+pub(crate) struct Claim {
     state: PathBuf,
     id: String,
     answered: bool,
 }
 
 impl Claim {
+    pub(crate) fn new(state: PathBuf, id: String) -> Self {
+        Self {
+            state,
+            id,
+            answered: false,
+        }
+    }
+
     fn commit(mut self, frame: &Value) -> Result<()> {
         history::answer_message(&self.state, &self.id, frame)?;
         self.answered = true;
@@ -329,7 +337,7 @@ impl Drop for Claim {
 }
 
 /// Record the answer of a request that carried a `client_msg_id`.
-fn answered(claim: Option<Claim>, frame: &Value) -> Result<()> {
+pub(crate) fn answered(claim: Option<Claim>, frame: &Value) -> Result<()> {
     if let Some(claim) = claim {
         claim.commit(frame)?;
     }
@@ -341,15 +349,6 @@ fn answered(claim: Option<Claim>, frame: &Value) -> Result<()> {
 struct Origin {
     channel: String,
     user: String,
-}
-
-/// The sending session of a request, recorded on inbox events and the
-/// user message they become.
-fn with_from(mut payload: Value, request: &Value) -> Value {
-    if let Some(from) = request["from"].as_str() {
-        payload["from"] = json!(from);
-    }
-    payload
 }
 
 /// The `origin` of a request, when it has one.
@@ -879,21 +878,91 @@ fn status(mut link: Link, request: Value, svc: Service) -> Result<()> {
     }))
 }
 
-fn stop(mut link: Link, svc: Service) -> Result<()> {
+pub(crate) struct OpError {
+    pub(crate) code: crate::rpc::types::RpcErrorCode,
+    pub(crate) message: String,
+}
+
+impl OpError {
+    fn new(code: crate::rpc::types::RpcErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn classify(error: impl std::fmt::Display) -> Self {
+        use crate::rpc::types::RpcErrorCode;
+        let message = error.to_string();
+        let code = if message.contains("unknown session")
+            || message.contains("no pending message")
+            || message.contains("no assistant reply")
+        {
+            RpcErrorCode::NotFound
+        } else if message.contains("in progress") || message.contains("active work:") {
+            RpcErrorCode::Busy
+        } else if message.contains("already_resolved") || message.contains("already delivered") {
+            RpcErrorCode::AlreadyResolved
+        } else if message.contains("not a configured remote")
+            || message.contains("may not")
+            || message.contains("not one of the workspaces")
+        {
+            RpcErrorCode::Denied
+        } else if message.contains("foreground")
+            || message.contains("belongs to another workspace")
+            || message.contains("no active turn")
+            || message.contains("no matching active turn")
+            || message.contains("does not accept steer")
+            || message.contains("cannot be empty")
+            || message.contains("empty message")
+            || message.contains("needs a session")
+        {
+            RpcErrorCode::Invalid
+        } else {
+            RpcErrorCode::Failed
+        };
+        Self { code, message }
+    }
+}
+
+pub(crate) struct StartedTurnInfo {
+    pub(crate) session_id: String,
+    pub(crate) turn_id: String,
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
+    pub(crate) created: bool,
+}
+
+pub(crate) fn stop_service(svc: &Service) -> std::result::Result<(), OpError> {
     let lifecycle = svc.lifecycle.lock().unwrap();
     let busy: Vec<_> = active_sessions(&svc)
         .into_iter()
         .filter(|session| session["busy"] == true)
-        .map(|session| format!("{} {}", session["session_id"], session["turn_id"]))
+        .map(|session| {
+            format!(
+                "{} {}",
+                session["session_id"].as_str().unwrap_or_default(),
+                session["turn_id"].as_str().unwrap_or("undo")
+            )
+        })
         .collect();
     if !busy.is_empty() {
-        return link.error(&format!("active work: {}", busy.join(", ")));
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Busy,
+            format!("active work: {}", busy.join(", ")),
+        ));
     }
-    link.send(&json!({"type": "stopped"}))?;
     // Wake the blocking accept without polling while the daemon is idle.
-    halt(&svc);
+    halt(svc);
     drop(lifecycle);
     Ok(())
+}
+
+fn stop(mut link: Link, svc: Service) -> Result<()> {
+    if let Err(err) = stop_service(&svc) {
+        return link.error(&err.message);
+    }
+    link.send(&json!({"type": "stopped"}))
 }
 
 /// The sessions that have work or a subscriber right now.
@@ -940,54 +1009,54 @@ fn request_options(request: &Value, state: &Path) -> Result<Options> {
     })
 }
 
-/// Open the session, announce it, and hand the turn to a writer thread. The
-/// connection only follows the turn: losing it never stops the turn.
-fn turn(mut link: Link, request: Value, svc: Service, claim: Option<Claim>) -> Result<()> {
-    let op: TurnOp = match serde_json::from_value(request["turn"].clone()) {
-        Ok(op) => op,
-        Err(err) => return link.error(&err.to_string()),
-    };
-    if let Err(error) = op.check() {
-        return link.error(&error.to_string());
-    }
-    let id = request["session_id"].as_str();
+pub(crate) type StartTurnOutcome = (
+    StartedTurnInfo,
+    Option<Subscription>,
+    Option<Receiver<Frame>>,
+);
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_turn_op(
+    svc: &Service,
+    op: TurnOp,
+    id: Option<&str>,
+    options: Options,
+    origin: Option<Value>,
+    claim: Option<Claim>,
+    subscribe: bool,
+    make_claim: impl FnOnce(&StartedTurnInfo) -> Value,
+) -> std::result::Result<StartTurnOutcome, OpError> {
+    op.check().map_err(OpError::classify)?;
     if id.is_none() && !matches!(op, TurnOp::Message(_)) {
-        return link.error("this turn needs a session");
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            "this turn needs a session",
+        ));
     }
-    let options = match request_options(&request, &svc.state) {
-        Ok(options) => options,
-        Err(error) => return link.error(&error.to_string()),
-    };
-    let config = match Config::load_for(options, Some(CatalogUse::Turn)) {
-        Ok(config) => config,
-        Err(error) => return link.error(&error.to_string()),
-    };
+    let config = Config::load_for(options, Some(CatalogUse::Turn)).map_err(OpError::classify)?;
     let lifecycle = svc.lifecycle.lock().unwrap();
     if svc.stopping.load(Ordering::Relaxed) {
-        return link.error("daemon is stopping");
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Failed,
+            "daemon is stopping",
+        ));
     }
     if let Some(id) = id {
-        let existing = match slot(&svc.registry, &svc.state, id) {
-            Ok(existing) => existing,
-            Err(error) => return link.error(&error.to_string()),
-        };
+        let existing = slot(&svc.registry, &svc.state, id).map_err(OpError::classify)?;
         let guard = existing.entry.lock().unwrap();
         if guard.working || guard.undoing {
-            return link.error(&format!("session {id} has a turn or undo in progress"));
+            return Err(OpError::new(
+                crate::rpc::types::RpcErrorCode::Busy,
+                format!("session {id} has a turn or undo in progress"),
+            ));
         }
     }
     let mut session = match id {
-        Some(id) => match Session::resume(&config, id) {
-            Ok(session) => session,
-            Err(error) => return link.error(&error.to_string()),
-        },
-        None => match Session::create(&config) {
-            Ok(session) => session,
-            Err(error) => return link.error(&error.to_string()),
-        },
+        Some(id) => Session::resume(&config, id).map_err(OpError::classify)?,
+        None => Session::create(&config).map_err(OpError::classify)?,
     };
     let created = id.is_none();
-    let id = session.id().to_owned();
+    let session_id = session.id().to_owned();
     let turn = match &op {
         TurnOp::Compact {} => Ok(Turn::new(
             format!("compact-{:x}", rand::random::<u64>()),
@@ -996,52 +1065,141 @@ fn turn(mut link: Link, request: Value, svc: Service, claim: Option<Claim>) -> R
         )),
         TurnOp::Message(_) => session.next_turn().map(|id| Turn::new(id, true, 0)),
         _ => session.next_turn().map(|id| Turn::new(id, false, 0)),
-    };
-    let turn = match turn {
-        Ok(turn) => turn,
-        Err(error) => return link.error(&error.to_string()),
-    };
-    let session_slot = match slot(&svc.registry, &svc.state, &id) {
-        Ok(session_slot) => session_slot,
-        Err(error) => return link.error(&error.to_string()),
-    };
+    }
+    .map_err(OpError::classify)?;
+    let session_slot = slot(&svc.registry, &svc.state, &session_id).map_err(OpError::classify)?;
     session.set_event_lock(Arc::clone(&session_slot.event_lock));
-    let (tx, rx) = mpsc::channel();
-    let subscription = {
+    let (subscription, rx) = {
         let mut guard = session_slot.entry.lock().unwrap();
-        let subscription = Subscription::push(&session_slot.entry, &mut guard, tx, true);
+        let (sub, rx) = if subscribe {
+            let (tx, rx) = mpsc::channel();
+            (
+                Some(Subscription::push(
+                    &session_slot.entry,
+                    &mut guard,
+                    tx,
+                    true,
+                )),
+                Some(rx),
+            )
+        } else {
+            (None, None)
+        };
         guard.active = Some(Arc::clone(&turn));
         guard.working = true;
         guard.user_paused = false;
-        subscription
+        (sub, rx)
     };
-    let _ = history::set_unattended(&svc.state, &id, 0);
+    let _ = history::set_unattended(&svc.state, &session_id, 0);
     drop(lifecycle);
     observe(&mut session, &session_slot, &svc.watchers);
-    let accepted = json!({
-        "type": "accepted",
-        "session_id": id,
-        "turn_id": turn.id,
-        "model": session.fixed().model.name,
-        "effort": session.fixed().model.effort,
-        "created": created,
-    });
-    // The turn is registered. It runs even when the terminal went away
-    // before it could read the acceptance.
+    let info = StartedTurnInfo {
+        session_id,
+        turn_id: turn.id.clone(),
+        model: session.fixed().model.name.clone(),
+        effort: session.fixed().model.effort.clone(),
+        created,
+    };
     let work = Work {
         op,
         source_seq: None,
-        origin: origin_of(&request),
-        from: request["from"].as_str().map(str::to_owned),
+        origin,
+        from: None,
         from_name: None,
         turn,
     };
-    let outcome = answered(claim, &accepted);
-    thread::spawn(move || drive(session, config, session_slot, work, svc));
-    outcome?;
-    let outcome = link.send(&accepted).and_then(|()| follow(link, rx));
+    let claim_value = make_claim(&info);
+    let outcome = answered(claim, &claim_value);
+    let svc_clone = svc.clone();
+    thread::spawn(move || drive(session, config, session_slot, work, svc_clone));
+    outcome.map_err(OpError::classify)?;
+    Ok((info, subscription, rx))
+}
+
+/// Open the session, announce it, and hand the turn to a writer thread. The
+/// connection only follows the turn: losing it never stops the turn.
+fn turn(mut link: Link, request: Value, svc: Service, claim: Option<Claim>) -> Result<()> {
+    let op: TurnOp = match serde_json::from_value(request["turn"].clone()) {
+        Ok(op) => op,
+        Err(err) => return link.error(&err.to_string()),
+    };
+    let id = request["session_id"].as_str();
+    let options = match request_options(&request, &svc.state) {
+        Ok(options) => options,
+        Err(error) => return link.error(&error.to_string()),
+    };
+    let accepted_json = |info: &StartedTurnInfo| {
+        json!({
+            "type": "accepted",
+            "session_id": info.session_id,
+            "turn_id": info.turn_id,
+            "model": info.model,
+            "effort": info.effort,
+            "created": info.created,
+        })
+    };
+    let (info, subscription, rx) = match start_turn_op(
+        &svc,
+        op,
+        id,
+        options,
+        origin_of(&request),
+        claim,
+        true,
+        accepted_json,
+    ) {
+        Ok(started) => started,
+        Err(err) => return link.error(&err.message),
+    };
+    let accepted = accepted_json(&info);
+    let outcome = link
+        .send(&accepted)
+        .and_then(|()| follow(link, rx.unwrap()));
     drop(subscription);
     outcome
+}
+
+pub(crate) fn run_control_op(
+    svc: &Service,
+    id: &str,
+    op: ControlOp,
+    options: Options,
+) -> std::result::Result<String, OpError> {
+    let wanted = match &op {
+        ControlOp::SetModel(name) => CatalogUse::Model(name),
+        _ => CatalogUse::Turn,
+    };
+    let config = Config::load_for(options, Some(wanted)).map_err(OpError::classify)?;
+    let session_slot = slot(&svc.registry, &svc.state, id).map_err(OpError::classify)?;
+    let lifecycle = svc.lifecycle.lock().unwrap();
+    if svc.stopping.load(Ordering::Relaxed) {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Failed,
+            "daemon is stopping",
+        ));
+    }
+    {
+        let mut guard = session_slot.entry.lock().unwrap();
+        if guard.working || guard.undoing {
+            return Err(OpError::new(
+                crate::rpc::types::RpcErrorCode::Busy,
+                format!("session {id} has a turn or undo in progress"),
+            ));
+        }
+        guard.undoing = true;
+    }
+    drop(lifecycle);
+    let flag = UndoFlag {
+        entry: Arc::clone(&session_slot.entry),
+    };
+    let result = (|| {
+        let mut session = Session::resume(&config, id)?;
+        session.set_event_lock(Arc::clone(&session_slot.event_lock));
+        observe(&mut session, &session_slot, &svc.watchers);
+        session.run_control(&config, op)
+    })();
+    drop(flag);
+    result.map_err(OpError::classify)
 }
 
 /// Run one control operation on the session writer and report what it did.
@@ -1059,111 +1217,69 @@ fn control(mut link: Link, request: Value, svc: Service) -> Result<()> {
         Ok(options) => options,
         Err(error) => return link.error(&error.to_string()),
     };
-    let wanted = match &op {
-        ControlOp::SetModel(name) => CatalogUse::Model(name),
-        _ => CatalogUse::Turn,
-    };
-    let config = match Config::load_for(options, Some(wanted)) {
-        Ok(config) => config,
-        Err(error) => return link.error(&error.to_string()),
-    };
-    let session_slot = match slot(&svc.registry, &svc.state, id) {
-        Ok(session_slot) => session_slot,
-        Err(error) => return link.error(&error.to_string()),
-    };
-    let lifecycle = svc.lifecycle.lock().unwrap();
-    if svc.stopping.load(Ordering::Relaxed) {
-        return link.error("daemon is stopping");
-    }
-    {
-        let mut guard = session_slot.entry.lock().unwrap();
-        if guard.working || guard.undoing {
-            return link.error(&format!("session {id} has a turn or undo in progress"));
-        }
-        guard.undoing = true;
-    }
-    drop(lifecycle);
-    let flag = UndoFlag {
-        entry: Arc::clone(&session_slot.entry),
-    };
-    let result = (|| {
-        let mut session = Session::resume(&config, id)?;
-        session.set_event_lock(Arc::clone(&session_slot.event_lock));
-        observe(&mut session, &session_slot, &svc.watchers);
-        session.run_control(&config, op)
-    })();
-    drop(flag);
-    match result {
+    match run_control_op(&svc, id, op, options) {
         Ok(report) => link.send(&json!({"type": "done", "report": report})),
-        Err(error) => link.error(&error.to_string()),
+        Err(error) => link.error(&error.message),
     }
 }
 
-/// Queue a follow-up prompt for the next turn of a session. If the session is
-/// busy, it runs after the current turn finishes normally. If the session is
-/// idle, it starts immediately.
-fn queue(mut link: Link, request: Value, svc: Service, claim: Option<Claim>) -> Result<()> {
-    let Some(id) = request["session_id"].as_str() else {
-        return link.error("queue without a session id");
-    };
-    let Some(text) = request["text"].as_str() else {
-        return link.error("queue without message text");
-    };
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn queue_op(
+    svc: &Service,
+    id: &str,
+    text: &str,
+    replaced: Option<i64>,
+    options: Options,
+    origin: Option<Value>,
+    claim: Option<Claim>,
+    make_claim: impl FnOnce(i64, Option<&str>) -> Value,
+) -> std::result::Result<(i64, Option<String>), OpError> {
     if text.trim().is_empty() {
-        return link.error("queue message cannot be empty");
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            "queue message cannot be empty",
+        ));
     }
-    let replaced = match replaces(&request) {
-        Ok(replaced) => replaced,
-        Err(message) => return link.error(message),
-    };
-    let Some(workspace) = request["workspace"].as_str() else {
-        return link.error("queue without a workspace");
-    };
-    if let Err(error) = history::require_workspace(Path::new(workspace), &svc.state, id) {
-        return link.error(&error.to_string());
-    }
-    let field = |key: &str| request[key].as_str().map(str::to_owned);
-    let options = Options {
-        workspace: Some(PathBuf::from(workspace)),
-        config: field("config").map(PathBuf::from),
-        state_dir: Some(svc.state.clone()),
-        model: field("model"),
-        base_url: field("base_url"),
-        ..Default::default()
-    };
-    let origin = origin_of(&request);
-    let session_slot = match slot(&svc.registry, &svc.state, id) {
-        Ok(session_slot) => session_slot,
-        Err(error) => return link.error(&error.to_string()),
-    };
+    let workspace = options.workspace.as_deref().ok_or_else(|| {
+        OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            "queue without a workspace",
+        )
+    })?;
+    history::require_workspace(workspace, &svc.state, id).map_err(OpError::classify)?;
+    let session_slot = slot(&svc.registry, &svc.state, id).map_err(OpError::classify)?;
     let lifecycle = svc.lifecycle.lock().unwrap();
     if svc.stopping.load(Ordering::Relaxed) {
-        return link.error("daemon is stopping");
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Failed,
+            "daemon is stopping",
+        ));
     }
     let _event_guard = session_slot.event_lock.lock().unwrap();
     let mut guard = session_slot.entry.lock().unwrap();
     if guard.undoing {
-        return link.error(&format!("session {id} has an undo in progress"));
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Busy,
+            format!("session {id} has an undo in progress"),
+        ));
     }
     if guard.working {
-        let event = match append_inbox(
-            &svc,
+        let event = append_inbox(
+            svc,
             &session_slot,
             &mut guard,
             "inbox",
             "inbox_queued",
-            with_from(json!({"text": text}), &request),
+            json!({"text": text}),
             replaced,
             origin.as_ref(),
-        ) {
-            Ok(event) => event,
-            Err(error) => return link.error(&error.to_string()),
-        };
+        )
+        .map_err(OpError::classify)?;
         guard.queue.push_back(InboxMessage {
             seq: event.seq,
             text: text.to_owned(),
             origin,
-            from: request["from"].as_str().map(str::to_owned),
+            from: None,
             from_name: None,
             depth: 0,
             how: "queue".into(),
@@ -1173,40 +1289,28 @@ fn queue(mut link: Link, request: Value, svc: Service, claim: Option<Claim>) -> 
         drop(guard);
         drop(_event_guard);
         drop(lifecycle);
-        let frame = queued_frame(id, event.seq, None, replaced);
-        return answered(claim, &frame).and_then(|()| link.send(&frame));
+        let claim_val = make_claim(event.seq, None);
+        answered(claim, &claim_val).map_err(OpError::classify)?;
+        return Ok((event.seq, None));
     }
-    if let Err(error) = ensure_not_foreground(&svc.state, id, &guard) {
-        return link.error(&error.to_string());
-    }
-    let config = match Config::load_for(options, Some(CatalogUse::Turn)) {
-        Ok(config) => config,
-        Err(error) => return link.error(&error.to_string()),
-    };
-    let mut session = match Session::resume(&config, id) {
-        Ok(session) => session,
-        Err(error) => return link.error(&error.to_string()),
-    };
-    let event = match append_inbox(
-        &svc,
+    ensure_not_foreground(&svc.state, id, &guard).map_err(OpError::classify)?;
+    let config = Config::load_for(options, Some(CatalogUse::Turn)).map_err(OpError::classify)?;
+    let mut session = Session::resume(&config, id).map_err(OpError::classify)?;
+    let event = append_inbox(
+        svc,
         &session_slot,
         &mut guard,
         "inbox",
         "inbox_queued",
-        with_from(json!({"text": text}), &request),
+        json!({"text": text}),
         replaced,
         origin.as_ref(),
-    ) {
-        Ok(event) => event,
-        Err(error) => return link.error(&error.to_string()),
-    };
+    )
+    .map_err(OpError::classify)?;
     guard.delivering.insert(event.seq);
     guard.user_paused = false;
     let _ = history::set_unattended(&svc.state, id, 0);
-    let next_id = match session.next_turn() {
-        Ok(next_id) => next_id,
-        Err(error) => return link.error(&error.to_string()),
-    };
+    let next_id = session.next_turn().map_err(OpError::classify)?;
     let turn = Turn::new(next_id.clone(), true, 0);
     guard.active = Some(Arc::clone(&turn));
     guard.working = true;
@@ -1219,13 +1323,56 @@ fn queue(mut link: Link, request: Value, svc: Service, claim: Option<Claim>) -> 
         op: TurnOp::Message(text.to_owned()),
         source_seq: Some(event.seq),
         origin,
-        from: request["from"].as_str().map(str::to_owned),
+        from: None,
         from_name: None,
         turn,
     };
-    thread::spawn(move || drive(session, config, session_slot, work, svc));
-    let frame = queued_frame(id, event.seq, Some(&next_id), replaced);
-    answered(claim, &frame).and_then(|()| link.send(&frame))
+    let svc_clone = svc.clone();
+    thread::spawn(move || drive(session, config, session_slot, work, svc_clone));
+    let claim_val = make_claim(event.seq, Some(&next_id));
+    answered(claim, &claim_val).map_err(OpError::classify)?;
+    Ok((event.seq, Some(next_id)))
+}
+
+/// Queue a follow-up prompt for the next turn of a session. If the session is
+/// busy, it runs after the current turn finishes normally. If the session is
+/// idle, it starts immediately.
+fn queue(mut link: Link, request: Value, svc: Service, claim: Option<Claim>) -> Result<()> {
+    let Some(id) = request["session_id"].as_str() else {
+        return link.error("queue without a session id");
+    };
+    let Some(text) = request["text"].as_str() else {
+        return link.error("queue without message text");
+    };
+    let replaced = match replaces(&request) {
+        Ok(replaced) => replaced,
+        Err(message) => return link.error(message),
+    };
+    let Some(workspace) = request["workspace"].as_str() else {
+        return link.error("queue without a workspace");
+    };
+    let field = |key: &str| request[key].as_str().map(str::to_owned);
+    let options = Options {
+        workspace: Some(PathBuf::from(workspace)),
+        config: field("config").map(PathBuf::from),
+        state_dir: Some(svc.state.clone()),
+        model: field("model"),
+        base_url: field("base_url"),
+        ..Default::default()
+    };
+    match queue_op(
+        &svc,
+        id,
+        text,
+        replaced,
+        options,
+        origin_of(&request),
+        claim,
+        |seq, turn| queued_frame(id, seq, turn, replaced),
+    ) {
+        Ok((seq, turn)) => link.send(&queued_frame(id, seq, turn.as_deref(), replaced)),
+        Err(error) => link.error(&error.message),
+    }
 }
 
 fn queued_frame(id: &str, seq: i64, turn: Option<&str>, replaced: Option<i64>) -> Value {
@@ -1263,57 +1410,55 @@ fn append_inbox(
     Ok(event)
 }
 
-/// Bind a follow-up constraint to the active turn. Delivered after paired tool
-/// outputs or before the turn closes; if the turn has already closed its inbox,
-/// the message is kept in SQLite as retained/undelivered.
-fn steer(mut link: Link, request: Value, svc: Service, claim: Option<Claim>) -> Result<()> {
-    let Some(id) = request["session_id"].as_str() else {
-        return link.error("steer without a session id");
-    };
-    let Some(text) = request["text"].as_str() else {
-        return link.error("steer without message text");
-    };
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn steer_op(
+    svc: &Service,
+    id: &str,
+    text: &str,
+    turn_id: Option<&str>,
+    replaced: Option<i64>,
+    origin: Option<Value>,
+    claim: Option<Claim>,
+    make_claim: impl FnOnce(&str, i64, bool) -> Value,
+) -> std::result::Result<(String, i64, bool), OpError> {
     if text.trim().is_empty() {
-        return link.error("steer message cannot be empty");
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            "steer message cannot be empty",
+        ));
     }
-    let replaced = match replaces(&request) {
-        Ok(replaced) => replaced,
-        Err(message) => return link.error(message),
-    };
-    let session_slot = match slot(&svc.registry, &svc.state, id) {
-        Ok(session_slot) => session_slot,
-        Err(error) => return link.error(&error.to_string()),
-    };
-    let origin = origin_of(&request);
+    let session_slot = slot(&svc.registry, &svc.state, id).map_err(OpError::classify)?;
     let _event_guard = session_slot.event_lock.lock().unwrap();
     let mut guard = session_slot.entry.lock().unwrap();
     let Some(active) = guard.active.clone() else {
-        return link.error(&no_active_turn(&svc.state, id, &guard));
+        return Err(OpError::classify(no_active_turn(&svc.state, id, &guard)));
     };
-    if let Some(turn_id) = request["turn_id"].as_str()
+    if let Some(turn_id) = turn_id
         && turn_id != active.id
     {
-        return link.error(&format!(
-            "session {id} has no matching active turn {turn_id}"
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            format!("session {id} has no matching active turn {turn_id}"),
         ));
     }
     if !active.steerable {
-        return link.error(&format!("active turn {} does not accept steer", active.id));
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            format!("active turn {} does not accept steer", active.id),
+        ));
     }
     let target_turn = active.id.clone();
-    let event = match append_inbox(
-        &svc,
+    let event = append_inbox(
+        svc,
         &session_slot,
         &mut guard,
         &target_turn,
         "inbox_steered",
-        with_from(json!({"text": text, "target_turn": target_turn}), &request),
+        json!({"text": text, "target_turn": target_turn}),
         replaced,
         origin.as_ref(),
-    ) {
-        Ok(event) => event,
-        Err(error) => return link.error(&error.to_string()),
-    };
+    )
+    .map_err(OpError::classify)?;
     guard.user_paused = false;
     let _ = history::set_unattended(&svc.state, id, 0);
     let retained = if active.accepting_steer.load(Ordering::Acquire) {
@@ -1321,7 +1466,7 @@ fn steer(mut link: Link, request: Value, svc: Service, claim: Option<Claim>) -> 
             seq: event.seq,
             text: text.to_owned(),
             origin,
-            from: request["from"].as_str().map(str::to_owned),
+            from: None,
             from_name: None,
             depth: 0,
             how: "steer".into(),
@@ -1332,55 +1477,91 @@ fn steer(mut link: Link, request: Value, svc: Service, claim: Option<Claim>) -> 
     };
     drop(guard);
     drop(_event_guard);
-    let mut frame = json!({
-        "type": "steered",
-        "session_id": id,
-        "turn_id": target_turn,
-        "seq": event.seq,
-        "retained": retained,
-    });
-    if let Some(replaced) = replaced {
-        frame["replaces"] = json!(replaced);
-    }
-    answered(claim, &frame).and_then(|()| link.send(&frame))
+    let claim_val = make_claim(&target_turn, event.seq, retained);
+    answered(claim, &claim_val).map_err(OpError::classify)?;
+    Ok((target_turn, event.seq, retained))
 }
 
-/// Cancel the active turn, pause any pending queue/steer messages so they stay
-/// retained in history, and start the new direction once the active turn settles.
-fn redirect(mut link: Link, request: Value, svc: Service, claim: Option<Claim>) -> Result<()> {
+/// Bind a follow-up constraint to the active turn. Delivered after paired tool
+/// outputs or before the turn closes; if the turn has already closed its inbox,
+/// the message is kept in SQLite as retained/undelivered.
+fn steer(mut link: Link, request: Value, svc: Service, claim: Option<Claim>) -> Result<()> {
     let Some(id) = request["session_id"].as_str() else {
-        return link.error("redirect without a session id");
+        return link.error("steer without a session id");
     };
     let Some(text) = request["text"].as_str() else {
-        return link.error("redirect without message text");
+        return link.error("steer without message text");
     };
-    if text.trim().is_empty() {
-        return link.error("redirect message cannot be empty");
+    let replaced = match replaces(&request) {
+        Ok(replaced) => replaced,
+        Err(message) => return link.error(message),
+    };
+    let turn_id = request["turn_id"].as_str();
+    let steered_json = |target_turn: &str, seq: i64, retained: bool| {
+        let mut frame = json!({
+            "type": "steered",
+            "session_id": id,
+            "turn_id": target_turn,
+            "seq": seq,
+            "retained": retained,
+        });
+        if let Some(replaced) = replaced {
+            frame["replaces"] = json!(replaced);
+        }
+        frame
+    };
+    match steer_op(
+        &svc,
+        id,
+        text,
+        turn_id,
+        replaced,
+        origin_of(&request),
+        claim,
+        steered_json,
+    ) {
+        Ok((target_turn, seq, retained)) => link.send(&steered_json(&target_turn, seq, retained)),
+        Err(error) => link.error(&error.message),
     }
-    let session_slot = match slot(&svc.registry, &svc.state, id) {
-        Ok(session_slot) => session_slot,
-        Err(error) => return link.error(&error.to_string()),
-    };
-    let origin = origin_of(&request);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn redirect_op(
+    svc: &Service,
+    id: &str,
+    text: &str,
+    turn_id: Option<&str>,
+    origin: Option<Value>,
+    claim: Option<Claim>,
+    make_claim: impl FnOnce(&str, i64) -> Value,
+) -> std::result::Result<(String, i64), OpError> {
+    if text.trim().is_empty() {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            "redirect message cannot be empty",
+        ));
+    }
+    let session_slot = slot(&svc.registry, &svc.state, id).map_err(OpError::classify)?;
     let (target_turn, seq, cancellation) = {
         let _event_guard = session_slot.event_lock.lock().unwrap();
         let mut guard = session_slot.entry.lock().unwrap();
         let Some(active) = guard.active.clone() else {
-            return link.error(&no_active_turn(&svc.state, id, &guard));
+            return Err(OpError::classify(no_active_turn(&svc.state, id, &guard)));
         };
-        if let Some(turn_id) = request["turn_id"].as_str()
+        if let Some(turn_id) = turn_id
             && turn_id != active.id
         {
-            return link.error(&format!(
-                "session {id} has no matching active turn {turn_id}"
+            return Err(OpError::new(
+                crate::rpc::types::RpcErrorCode::Invalid,
+                format!("session {id} has no matching active turn {turn_id}"),
             ));
         }
         let target_turn = active.id.clone();
-        let mut payload = with_from(json!({"text": text, "target_turn": target_turn}), &request);
+        let mut payload = json!({"text": text, "target_turn": target_turn});
         if let Some(origin) = &origin {
             payload["origin"] = origin.clone();
         }
-        let event = match history::publish(
+        let event = history::publish(
             &svc.state,
             &session_slot.id,
             &target_turn,
@@ -1394,10 +1575,8 @@ fn redirect(mut link: Link, request: Value, svc: Service, claim: Option<Claim>) 
                     event,
                 )
             },
-        ) {
-            Ok(event) => event,
-            Err(error) => return link.error(&error.to_string()),
-        };
+        )
+        .map_err(OpError::classify)?;
         send_all(&mut guard, Frame::Line(event_line(&event)));
         // Pause existing queued items and undelivered steers: they remain
         // persisted in SQLite as undelivered and will not auto-run.
@@ -1410,33 +1589,78 @@ fn redirect(mut link: Link, request: Value, svc: Service, claim: Option<Claim>) 
             seq: event.seq,
             text: text.to_owned(),
             origin: origin.clone(),
-            from: request["from"].as_str().map(str::to_owned),
+            from: None,
             from_name: None,
             depth: 0,
             how: "redirect".into(),
         });
         // The later redirect overrides the earlier one, which is never delivered.
-        if let Some(overridden) = overridden
-            && let Err(error) = abandon(
-                &svc,
+        if let Some(overridden) = overridden {
+            abandon(
+                svc,
                 &session_slot,
                 &mut guard,
                 overridden.seq,
                 origin.as_ref(),
             )
-        {
-            return link.error(&error.to_string());
+            .map_err(OpError::classify)?;
         }
         (target_turn, event.seq, active.cancellation.clone())
     };
     cancellation.cancel();
-    let frame = json!({
-        "type": "redirected",
-        "session_id": id,
-        "turn_id": target_turn,
-        "seq": seq,
-    });
-    answered(claim, &frame).and_then(|()| link.send(&frame))
+    let claim_val = make_claim(&target_turn, seq);
+    answered(claim, &claim_val).map_err(OpError::classify)?;
+    Ok((target_turn, seq))
+}
+
+/// Cancel the active turn, pause any pending queue/steer messages so they stay
+/// retained in history, and start the new direction once the active turn settles.
+fn redirect(mut link: Link, request: Value, svc: Service, claim: Option<Claim>) -> Result<()> {
+    let Some(id) = request["session_id"].as_str() else {
+        return link.error("redirect without a session id");
+    };
+    let Some(text) = request["text"].as_str() else {
+        return link.error("redirect without message text");
+    };
+    let turn_id = request["turn_id"].as_str();
+    let redirected_json = |target_turn: &str, seq: i64| {
+        json!({
+            "type": "redirected",
+            "session_id": id,
+            "turn_id": target_turn,
+            "seq": seq,
+        })
+    };
+    match redirect_op(
+        &svc,
+        id,
+        text,
+        turn_id,
+        origin_of(&request),
+        claim,
+        redirected_json,
+    ) {
+        Ok((target_turn, seq)) => link.send(&redirected_json(&target_turn, seq)),
+        Err(error) => link.error(&error.message),
+    }
+}
+
+pub(crate) fn dismiss_op(
+    svc: &Service,
+    id: &str,
+    seq: i64,
+    workspace: Option<&Path>,
+    origin: Option<Value>,
+) -> std::result::Result<(), OpError> {
+    if let Some(workspace) = workspace {
+        history::require_workspace(workspace, &svc.state, id).map_err(OpError::classify)?;
+    }
+    let session_slot = slot(&svc.registry, &svc.state, id).map_err(OpError::classify)?;
+    let _event_guard = session_slot.event_lock.lock().unwrap();
+    let mut guard = session_slot.entry.lock().unwrap();
+    ensure_not_foreground(&svc.state, id, &guard).map_err(OpError::classify)?;
+    abandon(svc, &session_slot, &mut guard, seq, origin.as_ref()).map_err(OpError::classify)?;
+    Ok(())
 }
 
 /// Dismiss one pending or retained inbox message by its event sequence number.
@@ -1450,29 +1674,69 @@ fn dismiss(mut link: Link, request: Value, svc: Service) -> Result<()> {
     let Some(workspace) = request["workspace"].as_str() else {
         return link.error("dismiss without a workspace");
     };
-    if let Err(error) = history::require_workspace(Path::new(workspace), &svc.state, id) {
-        return link.error(&error.to_string());
+    if let Err(error) = dismiss_op(
+        &svc,
+        id,
+        seq,
+        Some(Path::new(workspace)),
+        origin_of(&request),
+    ) {
+        return link.error(&error.message);
     }
-    let session_slot = match slot(&svc.registry, &svc.state, id) {
-        Ok(session_slot) => session_slot,
-        Err(error) => return link.error(&error.to_string()),
-    };
-    let origin = origin_of(&request);
-    let _event_guard = session_slot.event_lock.lock().unwrap();
-    let mut guard = session_slot.entry.lock().unwrap();
-    if let Err(error) = ensure_not_foreground(&svc.state, id, &guard) {
-        return link.error(&error.to_string());
-    }
-    if let Err(error) = abandon(&svc, &session_slot, &mut guard, seq, origin.as_ref()) {
-        return link.error(&error.to_string());
-    }
-    drop(guard);
-    drop(_event_guard);
     link.send(&json!({
         "type": "dismissed",
         "session_id": id,
         "seq": seq,
     }))
+}
+
+pub(crate) fn acquire_undo(
+    svc: &Service,
+    id: &str,
+) -> std::result::Result<(SessionSlot, UndoFlag), OpError> {
+    let session_slot = slot(&svc.registry, &svc.state, id).map_err(OpError::classify)?;
+    let lifecycle = svc.lifecycle.lock().unwrap();
+    if svc.stopping.load(Ordering::Relaxed) {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Failed,
+            "daemon is stopping",
+        ));
+    }
+    {
+        let mut guard = session_slot.entry.lock().unwrap();
+        if guard.working || guard.undoing {
+            return Err(OpError::new(
+                crate::rpc::types::RpcErrorCode::Busy,
+                format!("session {id} has a turn or undo in progress"),
+            ));
+        }
+        guard.undoing = true;
+    }
+    drop(lifecycle);
+    let flag = UndoFlag {
+        entry: Arc::clone(&session_slot.entry),
+    };
+    Ok((session_slot, flag))
+}
+
+pub(crate) fn execute_undo(
+    svc: &Service,
+    session_slot: &SessionSlot,
+    id: &str,
+    options: Options,
+) -> Result<String> {
+    let config = Config::load(options)?;
+    let mut session = Session::resume(&config, id)?;
+    session.set_event_lock(Arc::clone(&session_slot.event_lock));
+    observe(&mut session, session_slot, &svc.watchers);
+    let mut decider = Decider {
+        svc,
+        slot: session_slot,
+        turn: UNDO,
+        cancellation: None,
+        rule: svc.settings.decisions.undo,
+    };
+    session.undo(&mut decider)
 }
 
 /// Undo through the same registry and history lock as a running turn. The
@@ -1494,24 +1758,9 @@ fn undo(mut link: Link, request: Value, svc: Service) -> Result<()> {
         state_dir: Some(svc.state.clone()),
         ..Default::default()
     };
-    let session_slot = match slot(&svc.registry, &svc.state, id) {
-        Ok(session_slot) => session_slot,
-        Err(error) => return link.error(&error.to_string()),
-    };
-    let lifecycle = svc.lifecycle.lock().unwrap();
-    if svc.stopping.load(Ordering::Relaxed) {
-        return link.error("daemon is stopping");
-    }
-    {
-        let mut guard = session_slot.entry.lock().unwrap();
-        if guard.working || guard.undoing {
-            return link.error(&format!("session {id} has a turn or undo in progress"));
-        }
-        guard.undoing = true;
-    }
-    drop(lifecycle);
-    let flag = UndoFlag {
-        entry: Arc::clone(&session_slot.entry),
+    let (session_slot, flag) = match acquire_undo(&svc, id) {
+        Ok(acquired) => acquired,
+        Err(error) => return link.error(&error.message),
     };
     let (tx, rx) = mpsc::channel();
     let subscription = {
@@ -1519,20 +1768,7 @@ fn undo(mut link: Link, request: Value, svc: Service) -> Result<()> {
         Subscription::push(&session_slot.entry, &mut guard, tx.clone(), false)
     };
     let writer = thread::spawn(move || follow(link, rx).map_err(|error| error.to_string()));
-    let result = (|| {
-        let config = Config::load(options)?;
-        let mut session = Session::resume(&config, id)?;
-        session.set_event_lock(Arc::clone(&session_slot.event_lock));
-        observe(&mut session, &session_slot, &svc.watchers);
-        let mut decider = Decider {
-            svc: &svc,
-            slot: &session_slot,
-            turn: UNDO,
-            cancellation: None,
-            rule: svc.settings.decisions.undo,
-        };
-        session.undo(&mut decider)
-    })();
+    let result = execute_undo(&svc, &session_slot, id, options);
     drop(flag);
     let end = match &result {
         Ok(text) => json!({"type": "result", "text": text}).to_string(),
@@ -1548,7 +1784,7 @@ fn undo(mut link: Link, request: Value, svc: Service) -> Result<()> {
         .map_err(Into::into)
 }
 
-struct UndoFlag {
+pub(crate) struct UndoFlag {
     entry: Shared,
 }
 
@@ -1556,6 +1792,38 @@ impl Drop for UndoFlag {
     fn drop(&mut self) {
         self.entry.lock().unwrap().undoing = false;
     }
+}
+
+pub(crate) fn answer_decision_op(
+    svc: &Service,
+    id: &str,
+    decision: &str,
+    accepted: bool,
+    origin: Option<Value>,
+) -> std::result::Result<(), OpError> {
+    let session_slot = slot(&svc.registry, &svc.state, id).map_err(OpError::classify)?;
+    let answered = {
+        let guard = session_slot.entry.lock().unwrap();
+        match guard.decisions.get(decision) {
+            None => false,
+            Some(answer) => {
+                let mut answer = answer.lock().unwrap();
+                if answer.is_some() {
+                    false
+                } else {
+                    *answer = Some((accepted, origin));
+                    true
+                }
+            }
+        }
+    };
+    if !answered {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::AlreadyResolved,
+            "already_resolved",
+        ));
+    }
+    Ok(())
 }
 
 /// Answer an open decision of a session. The first answer is the one the
@@ -1569,27 +1837,8 @@ fn decide(mut link: Link, request: Value, svc: Service) -> Result<()> {
     ) else {
         return link.error("decide needs a session id, a decision id and accepted");
     };
-    let session_slot = match slot(&svc.registry, &svc.state, id) {
-        Ok(session_slot) => session_slot,
-        Err(error) => return link.error(&error.to_string()),
-    };
-    let answered = {
-        let guard = session_slot.entry.lock().unwrap();
-        match guard.decisions.get(decision) {
-            None => false,
-            Some(answer) => {
-                let mut answer = answer.lock().unwrap();
-                if answer.is_some() {
-                    false
-                } else {
-                    *answer = Some((accepted, origin_of(&request)));
-                    true
-                }
-            }
-        }
-    };
-    if !answered {
-        return link.error("already_resolved");
+    if let Err(error) = answer_decision_op(&svc, id, decision, accepted, origin_of(&request)) {
+        return link.error(&error.message);
     }
     link.send(&json!({
         "type": "decided",
@@ -1652,14 +1901,11 @@ fn watched_workspaces(request: &Value, svc: &Service) -> Result<Vec<String>> {
     }
 }
 
-/// Cancel the active turn, or only the turn the request names. Reading the active turn and
-/// cancelling its private handle happen under the same registry lock, so a
-/// stale id cannot reach a turn that followed it.
-fn cancel(mut link: Link, request: Value, svc: Service) -> Result<()> {
-    let Some(session_id) = request["session_id"].as_str() else {
-        return link.error("cancel without a session id");
-    };
-    let turn_id = request["turn_id"].as_str();
+pub(crate) fn cancel_turn_op(
+    svc: &Service,
+    session_id: &str,
+    turn_id: Option<&str>,
+) -> std::result::Result<String, OpError> {
     let session_slot = svc.registry.lock().unwrap().get(session_id).cloned();
     if let Some(slot) = &session_slot {
         let _events = slot.event_lock.lock().unwrap();
@@ -1670,25 +1916,44 @@ fn cancel(mut link: Link, request: Value, svc: Service) -> Result<()> {
         {
             turn.accepting_steer.store(false, Ordering::Release);
             guard.user_paused = true;
-            retain_foreign(&svc, slot, &mut guard);
-            drop(guard);
-            drop(_events);
-            return link.send(&json!({
-                "type": "cancelled",
-                "session_id": session_id,
-                "turn_id": turn.id,
-            }));
+            retain_foreign(svc, slot, &mut guard);
+            return Ok(turn.id.clone());
         }
     }
     let active = session_slot.and_then(|slot| slot.entry.lock().unwrap().active.clone());
     let held = history::held(&svc.state, session_id).unwrap_or(false);
-    link.error(&match (held && active.is_none(), turn_id) {
-        (true, _) => foreground_message(session_id),
-        (false, Some(turn_id)) => {
-            format!("session {session_id} has no matching active turn {turn_id}")
-        }
-        (false, None) => format!("session {session_id} has no active turn"),
+    Err(match (held && active.is_none(), turn_id) {
+        (true, _) => OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            foreground_message(session_id),
+        ),
+        (false, Some(turn_id)) => OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            format!("session {session_id} has no matching active turn {turn_id}"),
+        ),
+        (false, None) => OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            format!("session {session_id} has no active turn"),
+        ),
     })
+}
+
+/// Cancel the active turn, or only the turn the request names. Reading the active turn and
+/// cancelling its private handle happen under the same registry lock, so a
+/// stale id cannot reach a turn that followed it.
+fn cancel(mut link: Link, request: Value, svc: Service) -> Result<()> {
+    let Some(session_id) = request["session_id"].as_str() else {
+        return link.error("cancel without a session id");
+    };
+    let turn_id = request["turn_id"].as_str();
+    match cancel_turn_op(&svc, session_id, turn_id) {
+        Ok(turn_id) => link.send(&json!({
+            "type": "cancelled",
+            "session_id": session_id,
+            "turn_id": turn_id,
+        })),
+        Err(error) => link.error(&error.message),
+    }
 }
 
 /// Subscribe first, then read the events above `after` from the database, so
@@ -3062,12 +3327,14 @@ fn session_unwatch(mut link: Link, request: Value, svc: Service) -> Result<()> {
     link.send(&json!({"type": "unwatched"}))
 }
 
-fn model(session: &Session, observer: Shared) -> Result<Chat> {
+fn model(session: &Session, observer: Shared, turn_id: &str) -> Result<Chat> {
     let mut model = session.model()?;
     model.set_cancellation(session.cancellation().clone());
+    let turn_id = turn_id.to_owned();
     model.set_delta_sink(Box::new(move |delta| {
         let line = json!({
             "type": "response.output_text.delta",
+            "turn_id": turn_id,
             "delta": delta,
         })
         .to_string();
@@ -3106,6 +3373,7 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
             from_name,
             turn,
         } = work;
+        let is_compact = matches!(op, TurnOp::Compact {});
         let active = session.as_mut().unwrap();
         active.set_cancellation(turn.cancellation.clone());
         active.set_inbox(turn.steerable.then(|| {
@@ -3123,7 +3391,7 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
                         name: from_name.as_deref(),
                         depth: turn.depth,
                     });
-                    model(active, Arc::clone(&slot.entry)).and_then(|mut chat| {
+                    model(active, Arc::clone(&slot.entry), &turn.id).and_then(|mut chat| {
                         active.turn_from(
                             &mut chat,
                             &text,
@@ -3143,10 +3411,13 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
                         rule: svc.settings.decisions.write,
                     };
                     active.run_turn_op(&config, op, &mut decider, |session| {
-                        model(session, Arc::clone(&slot.entry))
+                        model(session, Arc::clone(&slot.entry), &turn.id)
                     })
                 }
             });
+        if is_compact && let Ok(report) = &outcome {
+            let _ = active.finish_compact(&turn.id, report);
+        }
         // A failure before the turn's last event leaves no end in history;
         // whoever follows the session must still learn that the turn is over.
         if let Err(error) = &outcome {

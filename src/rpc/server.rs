@@ -1,11 +1,11 @@
 //! NDJSON JSON-RPC 2.0 server transport and method registry.
 
 use super::{
-    PROTOCOL_VERSION, build_id, rpc_error,
+    PROTOCOL_VERSION, build_id, handlers, rpc_error,
     types::{
-        ActiveSessionInfo, ClientInfo, DaemonStatusResult, InitializeParams, InitializeResult,
-        RpcErrorCode, SessionNotification, SessionRunState, SessionSubscribeParams, SessionSummary,
-        SessionsListParams, SessionsListResult,
+        ActiveSessionInfo, ClientInfo, DaemonStatusResult, EventsWatchParams, InitializeParams,
+        InitializeResult, RpcErrorCode, SessionNotification, SessionSubscribeParams,
+        WatchNotification,
     },
 };
 use crate::{Result, config::Permission, daemon, history};
@@ -18,11 +18,11 @@ use jsonrpsee::{
             MethodSink, Methods, SubscriptionMessage, SubscriptionSink, SubscriptionState,
         },
     },
-    types::{ErrorObjectOwned, Id, Request, error::ErrorCode},
+    types::{ErrorObjectOwned, Id, Params, Request, error::ErrorCode},
 };
 use serde_json::{Value, value::RawValue};
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -132,16 +132,42 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
         .expect("register daemon/status");
 
     module
-        .register_async_method("sessions/list", |params, ctx, _| async move {
-            let params: SessionsListParams = match params.as_str() {
-                None | Some("null") => SessionsListParams::default(),
-                Some(_) => params.parse()?,
-            };
-            tokio::task::spawn_blocking(move || list_sessions(&ctx.svc, params))
-                .await
-                .map_err(|err| rpc_error(RpcErrorCode::Failed, format!("task failed: {err}")))?
+        .register_method("daemon/stop", |_params, ctx, _| {
+            handlers::daemon_stop(&ctx.svc)
         })
-        .expect("register sessions/list");
+        .expect("register daemon/stop");
+
+    register_blocking(&mut module, "turn/start", handlers::turn_start);
+    register_blocking(&mut module, "turn/cancel", handlers::turn_cancel);
+    register_blocking(&mut module, "inbox/queue", handlers::inbox_queue);
+    register_blocking(&mut module, "inbox/steer", handlers::inbox_steer);
+    register_blocking(&mut module, "inbox/redirect", handlers::inbox_redirect);
+    register_blocking(&mut module, "inbox/dismiss", handlers::inbox_dismiss);
+    register_blocking(&mut module, "control/apply", handlers::control_apply);
+    register_blocking(&mut module, "decision/answer", handlers::decision_answer);
+    register_blocking(&mut module, "session/create", handlers::session_create);
+    register_blocking(&mut module, "session/revert", handlers::session_revert);
+    register_blocking(&mut module, "session/fork", handlers::session_fork);
+    register_blocking_default(&mut module, "sessions/list", handlers::sessions_list);
+    register_blocking(&mut module, "session/show", handlers::session_show);
+    register_blocking(&mut module, "session/usage", handlers::session_usage);
+    register_blocking(&mut module, "session/context", handlers::session_context);
+    register_blocking(&mut module, "session/reply", handlers::session_reply);
+    register_blocking(&mut module, "session/pending", handlers::session_pending);
+    register_blocking(&mut module, "session/history", handlers::session_history);
+    register_blocking_default(&mut module, "models/list", handlers::models_list);
+    register_blocking(&mut module, "workspace/trust", handlers::workspace_trust);
+    register_blocking(&mut module, "workspace/diff", handlers::workspace_diff);
+    register_blocking(
+        &mut module,
+        "workspace/complete",
+        handlers::workspace_complete,
+    );
+    register_blocking_default(&mut module, "config/show", handlers::config_show);
+    register_blocking_default(&mut module, "skills/list", handlers::skills_list);
+    register_blocking_default(&mut module, "mcp/list", handlers::mcp_list);
+    register_blocking_default(&mut module, "doctor/run", handlers::doctor_run);
+    register_blocking_default(&mut module, "auth/status", handlers::auth_status);
 
     module
         .register_subscription(
@@ -261,18 +287,186 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
         .expect("register session/subscribe");
 
     module
+        .register_subscription(
+            "events/watch",
+            "events/notification",
+            "events/unwatch",
+            |params, pending, ctx, _| async move {
+                let params: EventsWatchParams = match parse_default(params) {
+                    Ok(params) => params,
+                    Err(err) => {
+                        pending.reject(err).await;
+                        return;
+                    }
+                };
+                let after = params.after.unwrap_or(0);
+                if after < 0 {
+                    pending
+                        .reject(ErrorObjectOwned::owned(
+                            ErrorCode::InvalidParams.code(),
+                            "after must be non-negative",
+                            None::<()>,
+                        ))
+                        .await;
+                    return;
+                }
+                let setup = tokio::task::spawn_blocking({
+                    let ctx = ctx.clone();
+                    move || prepare_watch(&ctx.svc, &params, after)
+                })
+                .await;
+
+                let (watching, std_rx, events, drained) = match setup {
+                    Ok(Ok(data)) => data,
+                    Ok(Err(err)) => {
+                        pending.reject(err).await;
+                        return;
+                    }
+                    Err(err) => {
+                        pending
+                            .reject(rpc_error(
+                                RpcErrorCode::Failed,
+                                format!("task failed: {err}"),
+                            ))
+                            .await;
+                        return;
+                    }
+                };
+
+                let Ok(sink) = pending.accept().await else {
+                    return;
+                };
+
+                let mut max_cursor = after;
+                for watched in events {
+                    max_cursor = max_cursor.max(watched.event.cursor);
+                    let notif = WatchNotification::Event {
+                        session_id: watched.session,
+                        workspace: watched.workspace,
+                        seq: watched.event.seq,
+                        cursor: watched.event.cursor,
+                        turn_id: watched.event.turn,
+                        kind: watched.event.kind,
+                        payload: watched.event.payload,
+                    };
+                    if send_notif(&sink, &notif).await.is_err() {
+                        return;
+                    }
+                }
+                for frame in drained {
+                    if let Some(notif) = frame_to_watch_notification(&frame) {
+                        if let WatchNotification::Event { cursor, .. } = &notif
+                            && *cursor <= max_cursor
+                        {
+                            continue;
+                        }
+                        if send_notif(&sink, &notif).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                if send_notif(&sink, &WatchNotification::State { caught_up: true })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+
+                let (live_tx, mut live_rx) = mpsc::channel::<daemon::Frame>(LIVE_CHANNEL_CAP);
+                tokio::task::spawn_blocking(move || {
+                    while let Ok(frame) = std_rx.recv() {
+                        if live_tx.blocking_send(frame).is_err() {
+                            break;
+                        }
+                    }
+                });
+
+                loop {
+                    tokio::select! {
+                        _ = sink.closed() => break,
+                        maybe = live_rx.recv() => match maybe {
+                            Some(frame) => {
+                                if let Some(notif) = frame_to_watch_notification(&frame)
+                                    && send_notif(&sink, &notif).await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                }
+                drop(live_rx);
+                drop(watching);
+            },
+        )
+        .expect("register events/watch");
+
+    module
 }
 
-fn list_sessions(
+fn parse_default<P: serde::de::DeserializeOwned + Default>(
+    params: Params<'_>,
+) -> std::result::Result<P, ErrorObjectOwned> {
+    match params.as_str() {
+        None | Some("null") => Ok(P::default()),
+        Some(_) => Ok(params.parse()?),
+    }
+}
+
+fn register_blocking<P, R>(
+    module: &mut RpcModule<RpcContext>,
+    name: &'static str,
+    handler: fn(&daemon::Service, P) -> std::result::Result<R, ErrorObjectOwned>,
+) where
+    P: serde::de::DeserializeOwned + Send + 'static,
+    R: serde::Serialize + Clone + Send + Sync + 'static,
+{
+    module
+        .register_async_method(name, move |params, ctx, _| async move {
+            let parsed: P = params.parse()?;
+            tokio::task::spawn_blocking(move || handler(&ctx.svc, parsed))
+                .await
+                .map_err(|err| rpc_error(RpcErrorCode::Failed, format!("task failed: {err}")))?
+        })
+        .unwrap_or_else(|err| panic!("register {name}: {err}"));
+}
+
+fn register_blocking_default<P, R>(
+    module: &mut RpcModule<RpcContext>,
+    name: &'static str,
+    handler: fn(&daemon::Service, P) -> std::result::Result<R, ErrorObjectOwned>,
+) where
+    P: serde::de::DeserializeOwned + Default + Send + 'static,
+    R: serde::Serialize + Clone + Send + Sync + 'static,
+{
+    module
+        .register_async_method(name, move |params, ctx, _| async move {
+            let parsed: P = parse_default(params)?;
+            tokio::task::spawn_blocking(move || handler(&ctx.svc, parsed))
+                .await
+                .map_err(|err| rpc_error(RpcErrorCode::Failed, format!("task failed: {err}")))?
+        })
+        .unwrap_or_else(|err| panic!("register {name}: {err}"));
+}
+
+#[allow(clippy::type_complexity)]
+fn prepare_watch(
     svc: &daemon::Service,
-    params: SessionsListParams,
-) -> std::result::Result<SessionsListResult, ErrorObjectOwned> {
-    let origin_value = params
-        .origin
-        .as_ref()
-        .map(|o| serde_json::json!({"channel": o.channel, "user": o.user}));
-    let admitted_workspaces = if let Some(origin) = origin_value.as_ref() {
-        let remote = daemon::remote(&svc.settings, origin)
+    params: &EventsWatchParams,
+    after: i64,
+) -> std::result::Result<
+    (
+        daemon::Watching,
+        std::sync::mpsc::Receiver<daemon::Frame>,
+        Vec<history::Watched>,
+        Vec<daemon::Frame>,
+    ),
+    ErrorObjectOwned,
+> {
+    let remote_admitted = if let Some(origin) = &params.origin {
+        let origin_val = serde_json::json!({"channel": origin.channel, "user": origin.user});
+        let remote = daemon::remote(&svc.settings, &origin_val)
             .map_err(|e| rpc_error(RpcErrorCode::Denied, e.to_string()))?;
         if !remote.allow.contains(&Permission::Read) {
             return Err(rpc_error(
@@ -285,88 +479,53 @@ fn list_sessions(
         None
     };
 
-    let all = params.all.unwrap_or(false);
-    let workspace_path = if let Some(ws) = params.workspace.as_deref() {
+    let workspaces = if let Some(ws) = params.workspace.as_deref() {
         let expanded = shellexpand::tilde(ws);
-        let path = PathBuf::from(expanded.as_ref());
-        let canon = path
+        let canon = Path::new(expanded.as_ref())
             .canonicalize()
             .map_err(|e| rpc_error(RpcErrorCode::Invalid, format!("workspace {ws}: {e}")))?;
-        if let Some((remote, admitted)) = &admitted_workspaces {
-            let name = canon.to_string_lossy();
-            if !admitted.iter().any(|allowed| allowed == name.as_ref()) {
-                return Err(rpc_error(
-                    RpcErrorCode::Denied,
-                    format!(
-                        "workspace {name} is not admitted for remote {}/{}",
-                        remote.channel, remote.user
-                    ),
-                ));
-            }
+        let canon_str = canon.to_string_lossy().into_owned();
+        if let Some((remote, admitted)) = &remote_admitted
+            && !admitted.iter().any(|allowed| allowed == &canon_str)
+        {
+            return Err(rpc_error(
+                RpcErrorCode::Denied,
+                format!(
+                    "workspace {canon_str} is not admitted for remote {}/{}",
+                    remote.channel, remote.user
+                ),
+            ));
         }
-        Some(canon)
-    } else if all || admitted_workspaces.is_some() {
-        None
+        vec![canon_str]
+    } else if let Some((remote, admitted)) = remote_admitted {
+        if admitted.is_empty() {
+            return Err(rpc_error(
+                RpcErrorCode::Denied,
+                format!(
+                    "no admitted workspaces for remote {}/{}",
+                    remote.channel, remote.user
+                ),
+            ));
+        }
+        admitted
     } else {
-        return Err(rpc_error(
-            RpcErrorCode::Invalid,
-            "workspace is required unless all is true",
-        ));
+        Vec::new()
     };
 
-    let summaries = history::summaries(workspace_path.as_deref(), &svc.state, true)
-        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    let (std_tx, std_rx) = std::sync::mpsc::channel::<daemon::Frame>();
+    let watching = daemon::Watching::push(&svc.watchers, std_tx, workspaces.clone());
 
-    let live_snapshot: std::collections::HashMap<String, (bool, Option<String>, bool)> = svc
-        .registry
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|(id, slot)| {
-            let entry = slot.entry.lock().unwrap();
-            let busy = entry.working || entry.undoing;
-            let turn_id = entry.active.as_ref().map(|t| t.id.clone());
-            let waiting = !entry.decisions.is_empty();
-            (id.clone(), (busy, turn_id, waiting))
-        })
+    let events: Vec<_> = history::lifecycle(&svc.state, after)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
+        .into_iter()
+        .filter(|watched| workspaces.is_empty() || workspaces.contains(&watched.workspace))
         .collect();
+    let drained: Vec<_> = {
+        let _guard = svc.watchers.lock().unwrap();
+        std_rx.try_iter().collect()
+    };
 
-    let mut sessions = Vec::with_capacity(summaries.len());
-    for summary in summaries {
-        if let Some((_, admitted)) = &admitted_workspaces
-            && params.workspace.is_none()
-            && !admitted.iter().any(|allowed| allowed == &summary.workspace)
-        {
-            continue;
-        }
-        let brief = history::brief(&svc.state, &summary.id)
-            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
-        let (busy, turn_id, waiting) = live_snapshot
-            .get(&summary.id)
-            .cloned()
-            .unwrap_or((false, None, false));
-        sessions.push(SessionSummary {
-            session_id: summary.id,
-            workspace: summary.workspace,
-            last_seq: summary.last_seq,
-            state: if busy {
-                SessionRunState::Running
-            } else {
-                SessionRunState::Idle
-            },
-            turn_id,
-            pending: summary.pending,
-            parent: summary.parent,
-            name: summary.name,
-            group: None,
-            title: brief.title,
-            failed: brief.failed,
-            children: brief.children,
-            waiting,
-        });
-    }
-
-    Ok(SessionsListResult { sessions })
+    Ok((watching, std_rx, events, drained))
 }
 
 #[allow(clippy::type_complexity)]
@@ -459,13 +618,32 @@ fn prepare_subscribe(
     ))
 }
 
-async fn send_notif(
+async fn send_notif<T: serde::Serialize>(
     sink: &SubscriptionSink,
-    notif: &SessionNotification,
+    notif: &T,
 ) -> std::result::Result<(), ()> {
     let msg = SubscriptionMessage::new(sink.method_name(), sink.subscription_id(), notif)
         .map_err(|_| ())?;
     sink.send(msg).await.map_err(|_| ())
+}
+
+fn frame_to_watch_notification(frame: &daemon::Frame) -> Option<WatchNotification> {
+    let daemon::Frame::Line(line) = frame else {
+        return None;
+    };
+    let value: Value = serde_json::from_str(line).ok()?;
+    if value["type"].as_str()? != "event" {
+        return None;
+    }
+    Some(WatchNotification::Event {
+        session_id: value["session_id"].as_str()?.to_owned(),
+        workspace: value["workspace"].as_str()?.to_owned(),
+        seq: value["seq"].as_i64()?,
+        cursor: value["cursor"].as_i64().unwrap_or_default(),
+        turn_id: value["turn_id"].as_str()?.to_owned(),
+        kind: value["kind"].as_str()?.to_owned(),
+        payload: value["payload"].clone(),
+    })
 }
 
 fn frame_to_notification(frame: &daemon::Frame) -> Option<SessionNotification> {

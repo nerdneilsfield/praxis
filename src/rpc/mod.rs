@@ -1,6 +1,7 @@
 //! JSON-RPC 2.0 protocol layer for daemon clients and remote proxies.
 
 pub mod client;
+mod handlers;
 pub mod proxy;
 pub mod schema;
 pub mod server;

@@ -3,8 +3,9 @@
 use super::{
     PROTOCOL_VERSION,
     types::{
-        ClientInfo, DaemonStatusResult, InitializeParams, InitializeResult, SessionNotification,
-        SessionSubscribeParams, SessionsListParams, SessionsListResult,
+        ClientInfo, DaemonStatusResult, DaemonStopResult, EventsWatchParams, InitializeParams,
+        InitializeResult, SessionNotification, SessionSubscribeParams, SessionsListParams,
+        SessionsListResult, WatchNotification,
     },
 };
 use crate::Result;
@@ -202,6 +203,10 @@ impl RpcClient {
             .await
     }
 
+    pub async fn daemon_stop(&self) -> std::result::Result<DaemonStopResult, RpcClientError> {
+        self.inner.request("daemon/stop", ObjectParams::new()).await
+    }
+
     pub async fn sessions_list(
         &self,
         params: SessionsListParams,
@@ -225,6 +230,24 @@ impl RpcClient {
                     origin: None,
                 }),
                 "session/unsubscribe",
+            )
+            .await
+    }
+
+    pub async fn subscribe_watch(
+        &self,
+        after: Option<i64>,
+        workspace: Option<String>,
+    ) -> std::result::Result<Subscription<WatchNotification>, RpcClientError> {
+        self.inner
+            .subscribe(
+                "events/watch",
+                NamedParams(EventsWatchParams {
+                    after,
+                    workspace,
+                    origin: None,
+                }),
+                "events/unwatch",
             )
             .await
     }

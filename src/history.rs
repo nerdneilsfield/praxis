@@ -390,11 +390,20 @@ pub fn pending_inbox(state: &Path, session: &str) -> Result<Vec<InboxEntry>> {
 /// Events of one session above `after`, read through a connection of its own
 /// so that a reader never waits for the writer of the session.
 pub fn read(state: &Path, session: &str, after: i64) -> Result<Vec<Event>> {
+    read_limit(state, session, after, i64::MAX)
+}
+
+pub(crate) fn read_limit(
+    state: &Path,
+    session: &str,
+    after: i64,
+    limit: i64,
+) -> Result<Vec<Event>> {
     if !state.join("history.db").exists() {
         return Ok(Vec::new());
     }
     let db = connect(&state.canonicalize()?)?;
-    query(&db, session, after, i64::MAX)
+    query(&db, session, after, limit)
 }
 
 pub fn require_workspace(workspace: &Path, state: &Path, id: &str) -> Result<()> {
@@ -1470,7 +1479,7 @@ impl History {
     /// to no turn.
     pub fn peek_turn(&self) -> Result<String> {
         let turns: i64 = self.db.query_row(
-            "SELECT COUNT(DISTINCT turn_id) FROM events WHERE session_id=?1 AND turn_id NOT IN ('context-fold','context-pin','inbox','undo') AND kind NOT IN ('inbox_steered','inbox_redirected','turn_started')",
+            "SELECT COUNT(DISTINCT turn_id) FROM events WHERE session_id=?1 AND turn_id NOT IN ('context-fold','context-pin','inbox','undo') AND turn_id NOT LIKE 'compact-%' AND kind NOT IN ('inbox_steered','inbox_redirected','turn_started')",
             [&self.session],
             |r| r.get(0),
         )?;

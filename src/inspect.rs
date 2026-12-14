@@ -21,7 +21,7 @@ pub fn report(config: &Config, command: &str) -> Result<String> {
     match command {
         "mcp" => Ok(crate::mcp::report(&config.mcp)),
         "skills" => Ok(crate::skills::Skills::from_config(config).report()),
-        "diff" => diff(config),
+        "diff" => diff_with_status(config).map(|(text, _)| text),
         "trust" => Ok(
             ProjectTrust::resolve(config.workspace.clone(), config.state_dir.clone())?
                 .status
@@ -55,7 +55,7 @@ fn config_report(config: &Config) -> String {
     )
 }
 
-fn diff(config: &Config) -> Result<String> {
+pub(crate) fn diff_with_status(config: &Config) -> Result<(String, &'static str)> {
     let output = git(config, &["diff", "HEAD"])?;
     if output.status.success() {
         let mut diff = String::from_utf8(output.stdout)?;
@@ -74,9 +74,9 @@ fn diff(config: &Config) -> Result<String> {
             diff.push_str(&String::from_utf8_lossy(&added.stdout));
         }
         return Ok(if diff.trim().is_empty() {
-            "no changes".into()
+            ("no changes".into(), "clean")
         } else {
-            diff
+            (diff, "changes")
         });
     }
 
@@ -86,7 +86,7 @@ fn diff(config: &Config) -> Result<String> {
         && repository.status.success()
         && repository.stdout.trim_ascii() == b"true"
     {
-        return Ok("empty repository".into());
+        return Ok(("empty repository".into(), "empty_repository"));
     }
     Err(format!(
         "git diff HEAD failed: {}",

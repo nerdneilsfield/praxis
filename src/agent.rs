@@ -504,6 +504,11 @@ impl Session {
         Ok(())
     }
 
+    pub(crate) fn finish_compact(&mut self, turn: &str, report: &str) -> Result<()> {
+        self.history
+            .event_in(turn, "turn_finished", &json!({"text": report}))
+    }
+
     /// Record that a turn was registered, before it writes anything else. A
     /// watcher learns from this that a session has work.
     pub(crate) fn turn_started(
@@ -676,7 +681,7 @@ impl Session {
 
     pub fn last_reply(&self) -> Result<String> {
         self.history.db.query_row(
-            "SELECT json_extract(payload,'$.text') FROM events WHERE session_id=?1 AND kind='turn_finished' ORDER BY seq DESC LIMIT 1",
+            "SELECT json_extract(payload,'$.text') FROM events WHERE session_id=?1 AND kind='turn_finished' AND turn_id NOT LIKE 'compact-%' ORDER BY seq DESC LIMIT 1",
             [self.id()], |row| row.get(0)
         ).map_err(|err| match err {
             rusqlite::Error::QueryReturnedNoRows => "no assistant reply to copy".into(),

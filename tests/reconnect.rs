@@ -1345,7 +1345,7 @@ fn context_is_local_and_compact_uses_a_model_handoff() -> Result<()> {
             .iter()
             .filter(|event| event["kind"] == "turn_finished")
             .count(),
-        2
+        3
     );
     assert_eq!(
         events

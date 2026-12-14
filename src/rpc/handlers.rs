@@ -1,0 +1,910 @@
+//! JSON-RPC 2.0 method handlers backed by `daemon`, `history`, `config`, and `inspect`.
+
+use super::{
+    rpc_error,
+    types::{
+        AuthProviderStatus, AuthStatusParams, AuthStatusResult, ConfigShowParams,
+        ControlApplyParams, ControlApplyResult, DaemonStopResult, DecisionAnswerParams,
+        DecisionAnswerResult, DoctorRunParams, InboxDismissParams, InboxDismissResult,
+        InboxQueueParams, InboxQueueResult, InboxRedirectParams, InboxRedirectResult,
+        InboxSteerParams, InboxSteerResult, ModelsListParams, Origin, RpcErrorCode,
+        SessionCreateParams, SessionCreateResult, SessionEvent, SessionForkResult,
+        SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionPendingResult,
+        SessionReplyResult, SessionRevertResult, SessionRunState, SessionSummary,
+        SessionsListParams, SessionsListResult, TrustStatusKind, TurnCancelParams,
+        TurnCancelResult, TurnStartParams, TurnStartResult, WorkspaceCompleteParams,
+        WorkspaceCompleteResult, WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult,
+        WorkspaceDiffStatus, WorkspaceTrustParams, WorkspaceTrustResult,
+    },
+};
+use crate::{
+    Session,
+    auth::{AuthStore, Status as AuthStatus},
+    config::{CatalogUse, Config, Options, Permission, ProjectTrust, TrustStatus},
+    daemon::{self, OpError, Service, StartedTurnInfo},
+    diagnostics, history, inspect,
+};
+use jsonrpsee::types::{ErrorObjectOwned, error::ErrorCode};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+
+fn map_op_err(err: OpError) -> ErrorObjectOwned {
+    rpc_error(err.code, err.message)
+}
+
+fn expand_path(raw: &str) -> PathBuf {
+    PathBuf::from(shellexpand::tilde(raw).as_ref())
+}
+
+fn origin_json(origin: Option<&Origin>) -> Option<Value> {
+    origin.map(|o| json!({"channel": o.channel, "user": o.user}))
+}
+
+fn check_origin(
+    svc: &Service,
+    origin: Option<&Origin>,
+    needed: Permission,
+    workspace: Option<&Path>,
+) -> std::result::Result<(), ErrorObjectOwned> {
+    let Some(origin) = origin else {
+        return Ok(());
+    };
+    let origin_val = json!({"channel": origin.channel, "user": origin.user});
+    let remote = daemon::remote(&svc.settings, &origin_val)
+        .map_err(|e| rpc_error(RpcErrorCode::Denied, e.to_string()))?;
+    if !remote.allow.contains(&needed) {
+        return Err(rpc_error(
+            RpcErrorCode::Denied,
+            format!(
+                "remote {}/{} lacks required permission",
+                remote.channel, remote.user
+            ),
+        ));
+    }
+    if let Some(ws) = workspace {
+        let canon = ws
+            .canonicalize()
+            .map_err(|e| rpc_error(RpcErrorCode::Invalid, format!("{}: {e}", ws.display())))?;
+        let name = canon.to_string_lossy();
+        let admitted = daemon::admitted(svc, remote);
+        if !admitted.iter().any(|allowed| allowed == name.as_ref()) {
+            return Err(rpc_error(
+                RpcErrorCode::Denied,
+                format!(
+                    "workspace {name} is not admitted for remote {}/{}",
+                    remote.channel, remote.user
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn reject_remote(
+    origin: Option<&Origin>,
+    method: &str,
+) -> std::result::Result<(), ErrorObjectOwned> {
+    if let Some(origin) = origin {
+        return Err(rpc_error(
+            RpcErrorCode::Denied,
+            format!(
+                "method {method} is not available to remote {}/{}",
+                origin.channel, origin.user
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn session_workspace(
+    svc: &Service,
+    session_id: &str,
+    explicit: Option<&str>,
+) -> std::result::Result<PathBuf, ErrorObjectOwned> {
+    if let Some(ws) = explicit {
+        return Ok(expand_path(ws));
+    }
+    let ws = history::workspace(&svc.state, session_id)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
+        .ok_or_else(|| {
+            rpc_error(
+                RpcErrorCode::NotFound,
+                format!("unknown session {session_id}"),
+            )
+        })?;
+    Ok(PathBuf::from(ws))
+}
+
+fn claim_id(
+    svc: &Service,
+    client_msg_id: Option<&str>,
+) -> std::result::Result<(Option<daemon::Claim>, Option<Value>), ErrorObjectOwned> {
+    let Some(id) = client_msg_id else {
+        return Ok((None, None));
+    };
+    match history::claim_message(&svc.state, id) {
+        Ok(None) => Ok((
+            Some(daemon::Claim::new(svc.state.clone(), id.to_owned())),
+            None,
+        )),
+        Ok(Some(mut cached)) => {
+            cached["duplicate"] = json!(true);
+            Ok((None, Some(cached)))
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            let code = if msg.contains("still in progress") {
+                RpcErrorCode::Busy
+            } else {
+                RpcErrorCode::Failed
+            };
+            Err(rpc_error(code, msg))
+        }
+    }
+}
+
+fn decode_cached<T: DeserializeOwned>(value: Value) -> std::result::Result<T, ErrorObjectOwned> {
+    serde_json::from_value(value)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, format!("invalid cached reply: {e}")))
+}
+
+fn build_options(
+    svc: &Service,
+    workspace: Option<PathBuf>,
+    config: Option<&str>,
+    model: Option<String>,
+    effort: Option<String>,
+    base_url: Option<String>,
+) -> Options {
+    Options {
+        workspace,
+        config: config.map(expand_path),
+        state_dir: Some(svc.state.clone()),
+        model,
+        effort,
+        base_url,
+    }
+}
+
+pub(super) fn daemon_stop(
+    svc: &Service,
+) -> std::result::Result<DaemonStopResult, ErrorObjectOwned> {
+    daemon::stop_service(svc).map_err(map_op_err)?;
+    Ok(DaemonStopResult {})
+}
+
+pub(super) fn turn_start(
+    svc: &Service,
+    params: TurnStartParams,
+) -> std::result::Result<TurnStartResult, ErrorObjectOwned> {
+    let needed = if matches!(params.turn, crate::TurnOp::Message(_)) {
+        Permission::Message
+    } else {
+        Permission::Control
+    };
+    let ws = expand_path(&params.workspace);
+    check_origin(svc, params.origin.as_ref(), needed, Some(&ws))?;
+
+    let (claim, cached) = claim_id(svc, params.client_msg_id.as_deref())?;
+    if let Some(cached) = cached {
+        return decode_cached(cached);
+    }
+
+    let options = build_options(
+        svc,
+        Some(ws),
+        params.config.as_deref(),
+        params.model,
+        params.effort,
+        params.base_url,
+    );
+    let to_result = |info: &StartedTurnInfo| TurnStartResult {
+        session_id: info.session_id.clone(),
+        turn_id: info.turn_id.clone(),
+        created: info.created,
+        model: info.model.clone(),
+        effort: info.effort.clone(),
+        duplicate: None,
+    };
+    let (info, _, _) = daemon::start_turn_op(
+        svc,
+        params.turn,
+        params.session_id.as_deref(),
+        options,
+        origin_json(params.origin.as_ref()),
+        claim,
+        false,
+        |info| serde_json::to_value(to_result(info)).unwrap_or(Value::Null),
+    )
+    .map_err(map_op_err)?;
+    Ok(to_result(&info))
+}
+
+pub(super) fn turn_cancel(
+    svc: &Service,
+    params: TurnCancelParams,
+) -> std::result::Result<TurnCancelResult, ErrorObjectOwned> {
+    let ws = session_workspace(svc, &params.session_id, None)?;
+    check_origin(svc, params.origin.as_ref(), Permission::Message, Some(&ws))?;
+    let turn_id = daemon::cancel_turn_op(svc, &params.session_id, params.turn_id.as_deref())
+        .map_err(map_op_err)?;
+    Ok(TurnCancelResult { turn_id })
+}
+
+pub(super) fn inbox_queue(
+    svc: &Service,
+    params: InboxQueueParams,
+) -> std::result::Result<InboxQueueResult, ErrorObjectOwned> {
+    let ws = session_workspace(svc, &params.session_id, params.workspace.as_deref())?;
+    check_origin(svc, params.origin.as_ref(), Permission::Message, Some(&ws))?;
+
+    let (claim, cached) = claim_id(svc, params.client_msg_id.as_deref())?;
+    if let Some(cached) = cached {
+        return decode_cached(cached);
+    }
+
+    let options = build_options(
+        svc,
+        Some(ws),
+        params.config.as_deref(),
+        params.model,
+        None,
+        params.base_url,
+    );
+    let replaces = params.replaces;
+    let to_result = |seq: i64, turn_id: Option<&str>| InboxQueueResult {
+        seq,
+        turn_id: turn_id.map(str::to_owned),
+        replaces,
+        duplicate: None,
+    };
+    let (seq, turn_id) = daemon::queue_op(
+        svc,
+        &params.session_id,
+        &params.text,
+        replaces,
+        options,
+        origin_json(params.origin.as_ref()),
+        claim,
+        |seq, turn_id| serde_json::to_value(to_result(seq, turn_id)).unwrap_or(Value::Null),
+    )
+    .map_err(map_op_err)?;
+    Ok(to_result(seq, turn_id.as_deref()))
+}
+
+pub(super) fn inbox_steer(
+    svc: &Service,
+    params: InboxSteerParams,
+) -> std::result::Result<InboxSteerResult, ErrorObjectOwned> {
+    let ws = session_workspace(svc, &params.session_id, None)?;
+    check_origin(svc, params.origin.as_ref(), Permission::Message, Some(&ws))?;
+
+    let (claim, cached) = claim_id(svc, params.client_msg_id.as_deref())?;
+    if let Some(cached) = cached {
+        return decode_cached(cached);
+    }
+
+    let replaces = params.replaces;
+    let to_result = |turn_id: &str, seq: i64, retained: bool| InboxSteerResult {
+        seq,
+        turn_id: turn_id.to_owned(),
+        retained,
+        replaces,
+        duplicate: None,
+    };
+    let (turn_id, seq, retained) = daemon::steer_op(
+        svc,
+        &params.session_id,
+        &params.text,
+        params.turn_id.as_deref(),
+        replaces,
+        origin_json(params.origin.as_ref()),
+        claim,
+        |turn_id, seq, retained| {
+            serde_json::to_value(to_result(turn_id, seq, retained)).unwrap_or(Value::Null)
+        },
+    )
+    .map_err(map_op_err)?;
+    Ok(to_result(&turn_id, seq, retained))
+}
+
+pub(super) fn inbox_redirect(
+    svc: &Service,
+    params: InboxRedirectParams,
+) -> std::result::Result<InboxRedirectResult, ErrorObjectOwned> {
+    let ws = session_workspace(svc, &params.session_id, None)?;
+    check_origin(svc, params.origin.as_ref(), Permission::Message, Some(&ws))?;
+
+    let (claim, cached) = claim_id(svc, params.client_msg_id.as_deref())?;
+    if let Some(cached) = cached {
+        return decode_cached(cached);
+    }
+
+    let to_result = |turn_id: &str, seq: i64| InboxRedirectResult {
+        seq,
+        turn_id: turn_id.to_owned(),
+        duplicate: None,
+    };
+    let (turn_id, seq) = daemon::redirect_op(
+        svc,
+        &params.session_id,
+        &params.text,
+        params.turn_id.as_deref(),
+        origin_json(params.origin.as_ref()),
+        claim,
+        |turn_id, seq| serde_json::to_value(to_result(turn_id, seq)).unwrap_or(Value::Null),
+    )
+    .map_err(map_op_err)?;
+    Ok(to_result(&turn_id, seq))
+}
+
+pub(super) fn inbox_dismiss(
+    svc: &Service,
+    params: InboxDismissParams,
+) -> std::result::Result<InboxDismissResult, ErrorObjectOwned> {
+    let ws = session_workspace(svc, &params.session_id, params.workspace.as_deref())?;
+    check_origin(svc, params.origin.as_ref(), Permission::Message, Some(&ws))?;
+    daemon::dismiss_op(
+        svc,
+        &params.session_id,
+        params.seq,
+        params.workspace.as_deref().map(expand_path).as_deref(),
+        origin_json(params.origin.as_ref()),
+    )
+    .map_err(map_op_err)?;
+    Ok(InboxDismissResult { seq: params.seq })
+}
+
+pub(super) fn control_apply(
+    svc: &Service,
+    params: ControlApplyParams,
+) -> std::result::Result<ControlApplyResult, ErrorObjectOwned> {
+    let ws = session_workspace(svc, &params.session_id, params.workspace.as_deref())?;
+    check_origin(svc, params.origin.as_ref(), Permission::Control, Some(&ws))?;
+    let options = build_options(
+        svc,
+        Some(ws),
+        params.config.as_deref(),
+        None,
+        None,
+        params.base_url,
+    );
+    let report = daemon::run_control_op(svc, &params.session_id, params.control, options)
+        .map_err(map_op_err)?;
+    Ok(ControlApplyResult { report })
+}
+
+pub(super) fn decision_answer(
+    svc: &Service,
+    params: DecisionAnswerParams,
+) -> std::result::Result<DecisionAnswerResult, ErrorObjectOwned> {
+    let ws = session_workspace(svc, &params.session_id, None)?;
+    check_origin(svc, params.origin.as_ref(), Permission::Decide, Some(&ws))?;
+    daemon::answer_decision_op(
+        svc,
+        &params.session_id,
+        &params.decision_id,
+        params.accepted,
+        origin_json(params.origin.as_ref()),
+    )
+    .map_err(map_op_err)?;
+    Ok(DecisionAnswerResult { resolved: true })
+}
+
+pub(super) fn session_create(
+    svc: &Service,
+    params: SessionCreateParams,
+) -> std::result::Result<SessionCreateResult, ErrorObjectOwned> {
+    let ws = expand_path(&params.workspace);
+    check_origin(svc, params.origin.as_ref(), Permission::Message, Some(&ws))?;
+    let options = build_options(
+        svc,
+        Some(ws),
+        params.config.as_deref(),
+        params.model,
+        params.effort,
+        params.base_url,
+    );
+    let config = Config::load_for(options, Some(CatalogUse::Turn))
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    let session =
+        Session::create(&config).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    Ok(SessionCreateResult {
+        session_id: session.id().to_owned(),
+        model: session.fixed().model.name.clone(),
+        effort: session.fixed().model.effort.clone(),
+    })
+}
+
+pub(super) fn session_revert(
+    svc: &Service,
+    params: SessionIdParams,
+) -> std::result::Result<SessionRevertResult, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "session/revert")?;
+    let ws = session_workspace(svc, &params.session_id, params.workspace.as_deref())?;
+    let options = build_options(svc, Some(ws), params.config.as_deref(), None, None, None);
+    let (slot, flag) = daemon::acquire_undo(svc, &params.session_id).map_err(map_op_err)?;
+    let result = daemon::execute_undo(svc, &slot, &params.session_id, options);
+    drop(flag);
+    let text = result.map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    Ok(SessionRevertResult { text })
+}
+
+pub(super) fn session_fork(
+    svc: &Service,
+    params: SessionIdParams,
+) -> std::result::Result<SessionForkResult, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "session/fork")?;
+    let ws = session_workspace(svc, &params.session_id, params.workspace.as_deref())?;
+    let slot = daemon::slot(&svc.registry, &svc.state, &params.session_id)
+        .map_err(|e| rpc_error(RpcErrorCode::NotFound, e.to_string()))?;
+    {
+        let guard = slot.entry.lock().unwrap();
+        if guard.working || guard.undoing {
+            return Err(rpc_error(
+                RpcErrorCode::Busy,
+                format!(
+                    "session {} has a turn or undo in progress",
+                    params.session_id
+                ),
+            ));
+        }
+    }
+    let options = build_options(svc, Some(ws), params.config.as_deref(), None, None, None);
+    let config =
+        Config::load(options).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    let view = Session::read_only(&config, &params.session_id)
+        .map_err(|e| rpc_error(RpcErrorCode::NotFound, e.to_string()))?;
+    let session_id = view
+        .fork()
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    Ok(SessionForkResult { session_id })
+}
+
+pub(super) fn sessions_list(
+    svc: &Service,
+    params: SessionsListParams,
+) -> std::result::Result<SessionsListResult, ErrorObjectOwned> {
+    let origin_value = origin_json(params.origin.as_ref());
+    let admitted_workspaces = if let Some(origin) = origin_value.as_ref() {
+        let remote = daemon::remote(&svc.settings, origin)
+            .map_err(|e| rpc_error(RpcErrorCode::Denied, e.to_string()))?;
+        if !remote.allow.contains(&Permission::Read) {
+            return Err(rpc_error(
+                RpcErrorCode::Denied,
+                format!("remote {}/{} may not read", remote.channel, remote.user),
+            ));
+        }
+        Some((remote, daemon::admitted(svc, remote)))
+    } else {
+        None
+    };
+
+    let all = params.all.unwrap_or(false);
+    let workspace_path = if let Some(ws) = params.workspace.as_deref() {
+        let canon = expand_path(ws)
+            .canonicalize()
+            .map_err(|e| rpc_error(RpcErrorCode::Invalid, format!("workspace {ws}: {e}")))?;
+        if let Some((remote, admitted)) = &admitted_workspaces {
+            let name = canon.to_string_lossy();
+            if !admitted.iter().any(|allowed| allowed == name.as_ref()) {
+                return Err(rpc_error(
+                    RpcErrorCode::Denied,
+                    format!(
+                        "workspace {name} is not admitted for remote {}/{}",
+                        remote.channel, remote.user
+                    ),
+                ));
+            }
+        }
+        Some(canon)
+    } else if all || admitted_workspaces.is_some() {
+        None
+    } else {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            "workspace is required unless all is true",
+        ));
+    };
+
+    let summaries = history::summaries(workspace_path.as_deref(), &svc.state, true)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+
+    let live_snapshot: std::collections::HashMap<String, (bool, Option<String>, bool)> = svc
+        .registry
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(id, slot)| {
+            let entry = slot.entry.lock().unwrap();
+            let busy = entry.working || entry.undoing;
+            let turn_id = entry.active.as_ref().map(|t| t.id.clone());
+            let waiting = !entry.decisions.is_empty();
+            (id.clone(), (busy, turn_id, waiting))
+        })
+        .collect();
+
+    let mut sessions = Vec::with_capacity(summaries.len());
+    for summary in summaries {
+        if let Some((_, admitted)) = &admitted_workspaces
+            && params.workspace.is_none()
+            && !admitted.iter().any(|allowed| allowed == &summary.workspace)
+        {
+            continue;
+        }
+        let brief = history::brief(&svc.state, &summary.id)
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+        let (busy, turn_id, waiting) = live_snapshot
+            .get(&summary.id)
+            .cloned()
+            .unwrap_or((false, None, false));
+        sessions.push(SessionSummary {
+            session_id: summary.id,
+            workspace: summary.workspace,
+            last_seq: summary.last_seq,
+            state: if busy {
+                SessionRunState::Running
+            } else {
+                SessionRunState::Idle
+            },
+            turn_id,
+            pending: summary.pending,
+            parent: summary.parent,
+            name: summary.name,
+            group: None,
+            title: brief.title,
+            failed: brief.failed,
+            children: brief.children,
+            waiting,
+        });
+    }
+
+    Ok(SessionsListResult { sessions })
+}
+
+fn open_read_only(
+    svc: &Service,
+    params: &SessionIdParams,
+) -> std::result::Result<Session, ErrorObjectOwned> {
+    let ws = session_workspace(svc, &params.session_id, params.workspace.as_deref())?;
+    check_origin(svc, params.origin.as_ref(), Permission::Read, Some(&ws))?;
+    let options = build_options(svc, Some(ws), params.config.as_deref(), None, None, None);
+    let config =
+        Config::load(options).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    Session::read_only(&config, &params.session_id).map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("unknown session") {
+            rpc_error(RpcErrorCode::NotFound, msg)
+        } else if msg.contains("belongs to another workspace") {
+            rpc_error(RpcErrorCode::Invalid, msg)
+        } else {
+            rpc_error(RpcErrorCode::Failed, msg)
+        }
+    })
+}
+
+pub(super) fn session_show(
+    svc: &Service,
+    params: SessionIdParams,
+) -> std::result::Result<Value, ErrorObjectOwned> {
+    open_read_only(svc, &params)?
+        .show_json()
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
+}
+
+pub(super) fn session_usage(
+    svc: &Service,
+    params: SessionIdParams,
+) -> std::result::Result<Value, ErrorObjectOwned> {
+    open_read_only(svc, &params)?
+        .usage_json()
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
+}
+
+pub(super) fn session_context(
+    svc: &Service,
+    params: SessionIdParams,
+) -> std::result::Result<Value, ErrorObjectOwned> {
+    open_read_only(svc, &params)?
+        .context_json()
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
+}
+
+pub(super) fn session_reply(
+    svc: &Service,
+    params: SessionIdParams,
+) -> std::result::Result<SessionReplyResult, ErrorObjectOwned> {
+    let view = open_read_only(svc, &params)?;
+    let text = view.last_reply().map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("no assistant reply") {
+            rpc_error(RpcErrorCode::NotFound, msg)
+        } else {
+            rpc_error(RpcErrorCode::Failed, msg)
+        }
+    })?;
+    Ok(SessionReplyResult {
+        session_id: params.session_id,
+        text,
+    })
+}
+
+pub(super) fn session_pending(
+    svc: &Service,
+    params: SessionIdParams,
+) -> std::result::Result<SessionPendingResult, ErrorObjectOwned> {
+    let ws = session_workspace(svc, &params.session_id, params.workspace.as_deref())?;
+    check_origin(svc, params.origin.as_ref(), Permission::Read, Some(&ws))?;
+    if params.workspace.is_some() {
+        history::require_workspace(&ws, &svc.state, &params.session_id)
+            .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
+    }
+    let pending = history::pending_inbox(&svc.state, &params.session_id)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    Ok(SessionPendingResult {
+        session_id: params.session_id,
+        pending,
+    })
+}
+
+pub(super) fn session_history(
+    svc: &Service,
+    params: SessionHistoryParams,
+) -> std::result::Result<SessionHistoryResult, ErrorObjectOwned> {
+    if params.after < 0 {
+        return Err(ErrorObjectOwned::owned(
+            ErrorCode::InvalidParams.code(),
+            "after must be non-negative",
+            None::<()>,
+        ));
+    }
+    if let Some(limit) = params.limit
+        && limit < 0
+    {
+        return Err(ErrorObjectOwned::owned(
+            ErrorCode::InvalidParams.code(),
+            "limit must be non-negative",
+            None::<()>,
+        ));
+    }
+    let ws = session_workspace(svc, &params.session_id, None)?;
+    check_origin(svc, params.origin.as_ref(), Permission::Read, Some(&ws))?;
+    let events = history::read_limit(
+        &svc.state,
+        &params.session_id,
+        params.after,
+        params.limit.unwrap_or(i64::MAX),
+    )
+    .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    Ok(SessionHistoryResult {
+        events: events
+            .into_iter()
+            .map(|e| SessionEvent {
+                seq: e.seq,
+                cursor: e.cursor,
+                turn_id: e.turn,
+                kind: e.kind,
+                payload: e.payload,
+            })
+            .collect(),
+    })
+}
+
+pub(super) fn models_list(
+    svc: &Service,
+    params: ModelsListParams,
+) -> std::result::Result<Value, ErrorObjectOwned> {
+    let ws = params.workspace.as_deref().map(expand_path);
+    check_origin(svc, params.origin.as_ref(), Permission::Read, ws.as_deref())?;
+    let options = build_options(svc, ws, params.config.as_deref(), None, None, None);
+    if params.refresh.unwrap_or(false)
+        && !Config::load(options.clone())
+            .and_then(|cfg| cfg.refresh_models(true))
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
+    {
+        return Err(rpc_error(
+            RpcErrorCode::Failed,
+            "could not refresh any model catalog",
+        ));
+    }
+    let config = Config::load_for(options, Some(CatalogUse::Listing))
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    Ok(config.models_json(config.model.as_deref()))
+}
+
+pub(super) fn workspace_trust(
+    svc: &Service,
+    params: WorkspaceTrustParams,
+) -> std::result::Result<WorkspaceTrustResult, ErrorObjectOwned> {
+    let ws = expand_path(&params.workspace);
+    let options = build_options(svc, Some(ws.clone()), None, None, None, None);
+    if let Some(allow) = params.set {
+        reject_remote(params.origin.as_ref(), "workspace/trust")?;
+        let trust = ProjectTrust::from_options(&options)
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+        trust
+            .record(allow)
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+        return Ok(WorkspaceTrustResult {
+            trust: if allow {
+                TrustStatusKind::Trusted
+            } else {
+                TrustStatusKind::Untrusted
+            },
+        });
+    }
+    check_origin(svc, params.origin.as_ref(), Permission::Read, Some(&ws))?;
+    let trust = ProjectTrust::from_options(&options)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    let status = match trust.status {
+        TrustStatus::Trusted => TrustStatusKind::Trusted,
+        TrustStatus::Untrusted => TrustStatusKind::Untrusted,
+        TrustStatus::Unset => TrustStatusKind::Unset,
+    };
+    Ok(WorkspaceTrustResult { trust: status })
+}
+
+pub(super) fn workspace_diff(
+    svc: &Service,
+    params: WorkspaceDiffParams,
+) -> std::result::Result<WorkspaceDiffResult, ErrorObjectOwned> {
+    let ws = expand_path(&params.workspace);
+    check_origin(svc, params.origin.as_ref(), Permission::Read, Some(&ws))?;
+    let options = build_options(svc, Some(ws), None, None, None, None);
+    let config =
+        Config::load(options).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    let (diff, status_str) = inspect::diff_with_status(&config)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    let status = match status_str {
+        "clean" => WorkspaceDiffStatus::Clean,
+        "empty_repository" => WorkspaceDiffStatus::EmptyRepository,
+        _ => WorkspaceDiffStatus::Changes,
+    };
+    Ok(WorkspaceDiffResult { diff, status })
+}
+
+pub(super) fn workspace_complete(
+    svc: &Service,
+    params: WorkspaceCompleteParams,
+) -> std::result::Result<WorkspaceCompleteResult, ErrorObjectOwned> {
+    let ws = expand_path(&params.workspace);
+    check_origin(svc, params.origin.as_ref(), Permission::Read, Some(&ws))?;
+    let root = ws
+        .canonicalize()
+        .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
+    let (dir, prefix) = params
+        .prefix
+        .rsplit_once('/')
+        .map_or(("", params.prefix.as_str()), |(dir, rest)| (dir, rest));
+    let base = if params.prefix.starts_with('/') {
+        if params.origin.is_some() {
+            return Err(rpc_error(
+                RpcErrorCode::Denied,
+                "absolute completion paths are not allowed for remote origins",
+            ));
+        }
+        if dir.is_empty() {
+            PathBuf::from("/")
+        } else {
+            PathBuf::from(dir)
+        }
+    } else {
+        root.join(if dir.is_empty() { "." } else { dir })
+    };
+    if params.origin.is_some() {
+        let resolved = base
+            .canonicalize()
+            .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
+        if !resolved.starts_with(&root) {
+            return Err(rpc_error(
+                RpcErrorCode::Denied,
+                "completion path escapes workspace",
+            ));
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(&base) else {
+        return Ok(WorkspaceCompleteResult {
+            entries: Vec::new(),
+        });
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+            name.starts_with(prefix)
+                .then(|| if is_dir { format!("{name}/") } else { name })
+        })
+        .collect();
+    names.sort();
+    Ok(WorkspaceCompleteResult { entries: names })
+}
+
+pub(super) fn config_show(
+    svc: &Service,
+    params: ConfigShowParams,
+) -> std::result::Result<Value, ErrorObjectOwned> {
+    let ws = params.workspace.as_deref().map(expand_path);
+    check_origin(svc, params.origin.as_ref(), Permission::Read, ws.as_deref())?;
+    let options = build_options(svc, ws, params.config.as_deref(), None, None, None);
+    let config =
+        Config::load(options).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    Ok(json!({
+        "fields": config.show_json(),
+        "report": config.show(params.sources.unwrap_or(false)),
+    }))
+}
+
+pub(super) fn skills_list(
+    svc: &Service,
+    params: WorkspaceConfigParams,
+) -> std::result::Result<Value, ErrorObjectOwned> {
+    let ws = params.workspace.as_deref().map(expand_path);
+    check_origin(svc, params.origin.as_ref(), Permission::Read, ws.as_deref())?;
+    let options = build_options(svc, ws, params.config.as_deref(), None, None, None);
+    let config =
+        Config::load(options).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    Ok(inspect::skills_json(&config))
+}
+
+pub(super) fn mcp_list(
+    svc: &Service,
+    params: WorkspaceConfigParams,
+) -> std::result::Result<Value, ErrorObjectOwned> {
+    let ws = params.workspace.as_deref().map(expand_path);
+    check_origin(svc, params.origin.as_ref(), Permission::Read, ws.as_deref())?;
+    let options = build_options(svc, ws, params.config.as_deref(), None, None, None);
+    let config =
+        Config::load(options).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    Ok(inspect::mcp_json(&config))
+}
+
+pub(super) fn doctor_run(
+    svc: &Service,
+    params: DoctorRunParams,
+) -> std::result::Result<Value, ErrorObjectOwned> {
+    let ws = params.workspace.as_deref().map(expand_path);
+    check_origin(svc, params.origin.as_ref(), Permission::Read, ws.as_deref())?;
+    let options = build_options(svc, ws, params.config.as_deref(), None, None, None);
+    let report = match params.session_id.as_deref() {
+        Some(session) => {
+            let config = Config::load(options)
+                .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+            diagnostics::report(&config, Some(session))
+        }
+        None => diagnostics::run(options),
+    };
+    Ok(report.json())
+}
+
+pub(super) fn auth_status(
+    svc: &Service,
+    params: AuthStatusParams,
+) -> std::result::Result<AuthStatusResult, ErrorObjectOwned> {
+    check_origin(svc, params.origin.as_ref(), Permission::Read, None)?;
+    let options = build_options(svc, None, params.config.as_deref(), None, None, None);
+    let config =
+        Config::load(options).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    let providers = config.auth_providers();
+    let statuses = AuthStore::new(&config.config_path)
+        .statuses(&providers)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    let providers = providers
+        .into_iter()
+        .zip(statuses)
+        .map(|(provider, status)| {
+            let (logged_in, account_id) = match status {
+                AuthStatus::LoggedOut => (false, None),
+                AuthStatus::LoggedIn { account_id } => (true, account_id),
+            };
+            AuthProviderStatus {
+                id: provider.id,
+                label: provider.label,
+                logged_in,
+                account_id,
+            }
+        })
+        .collect();
+    Ok(AuthStatusResult { providers })
+}
