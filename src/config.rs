@@ -306,6 +306,7 @@ struct ProviderEntry {
     default_model: Option<String>,
     api: Option<ModelApi>,
     api_key: Option<String>,
+    api_key_env: Option<String>,
     headers: BTreeMap<String, String>,
     models: Vec<ModelEntry>,
 }
@@ -807,13 +808,20 @@ impl ModelCatalog {
             let provider_default_model = provider.default_model;
             let provider_api = provider.api;
             let provider_api_key = provider.api_key;
+            let provider_api_key_env = provider.api_key_env;
             let provider_headers = provider.headers;
-            let mut api_key_envs = BTreeSet::new();
+            let mut key_envs = BTreeSet::new();
             if let Some(api_key) = &provider_api_key {
-                collect_env_references(api_key, &mut api_key_envs);
+                collect_env_references(api_key, &mut key_envs);
             }
-            let api_key_env = api_key_envs.first().cloned().unwrap_or_default();
-            let mut env_references = api_key_envs;
+            if let Some(api_key_env) = &provider_api_key_env {
+                key_envs.insert(api_key_env.clone());
+            }
+            let api_key_env = provider_api_key_env
+                .clone()
+                .or_else(|| key_envs.first().cloned())
+                .unwrap_or_default();
+            let mut env_references = key_envs;
             for value in provider_headers.values() {
                 collect_env_references(value, &mut env_references);
             }
@@ -902,8 +910,9 @@ impl ModelCatalog {
                         path.display()
                     )
                 })?;
-                let provider_auth_changed =
-                    provider_api_key.is_some() || !provider_headers.is_empty();
+                let provider_auth_changed = provider_api_key.is_some()
+                    || provider_api_key_env.is_some()
+                    || !provider_headers.is_empty();
                 self.models.insert(
                     key.clone(),
                     ModelSpec {
@@ -1051,14 +1060,6 @@ impl ModelCatalog {
                 .ok_or("model catalog has no config path")?;
             api_key = AuthStore::new(path).api_key(provider_id)?;
         }
-        if api_key.is_none() {
-            api_key = provider
-                .api_key
-                .as_deref()
-                .map(resolve_config_value)
-                .transpose()?
-                .filter(|value| !value.is_empty());
-        }
         if api_key.is_none() && !model.api_key_env.is_empty() {
             api_key = env::var(&model.api_key_env)
                 .ok()
@@ -1070,6 +1071,14 @@ impl ModelCatalog {
                 )
                 .into());
             }
+        }
+        if api_key.is_none() {
+            api_key = provider
+                .api_key
+                .as_deref()
+                .map(resolve_config_value)
+                .transpose()?
+                .filter(|value| !value.is_empty());
         }
         if api_key.is_none()
             && auth::builtin_provider(provider_id)
@@ -1395,7 +1404,7 @@ impl Config {
             auth::builtin_provider(provider_id)
                 .is_some_and(|provider| provider.method == auth::AuthMethod::ApiKey)
         });
-        if builtin_api_key_provider && (selected.api_key_env.is_empty() || api_key_env_explicit) {
+        if api_key_env_explicit {
             selected.api_key_env = default_api_key_env.clone();
             selected.api_key_env_explicit = api_key_env_explicit;
             if !selected.env_references.contains(&selected.api_key_env) {
@@ -1897,12 +1906,18 @@ mod tests {
         fs::write(&path, "").unwrap();
         let base_url = "http://127.0.0.1:9/v1";
 
-        for (model, provider, api) in [
-            ("openai/gpt-6.2-sol", "openai", ModelApi::OpenaiResponses),
+        for (model, provider, api, api_key_env) in [
+            (
+                "openai/gpt-6.2-sol",
+                "openai",
+                ModelApi::OpenaiResponses,
+                "PRAXIS_API_KEY",
+            ),
             (
                 "anthropic/claude-opus-5-5",
                 "anthropic",
                 ModelApi::AnthropicMessages,
+                "PRAXIS_API_KEY",
             ),
         ] {
             let selected = Config::load(Options {
@@ -1916,7 +1931,7 @@ mod tests {
             assert_eq!(selected.model_provider.as_deref(), Some(provider));
             assert_eq!(selected.api, api);
             assert_eq!(selected.base_url.as_deref(), Some(base_url));
-            assert_eq!(selected.api_key_env, "PRAXIS_API_KEY");
+            assert_eq!(selected.api_key_env, api_key_env);
 
             let mut session = selected.session().model;
             session.api_key_env = "PATH".into();
@@ -1980,6 +1995,46 @@ mod tests {
         })
         .unwrap();
         assert_eq!(selected.base_url.as_deref(), Some(cli_url));
+    }
+
+    #[test]
+    fn plan_key_and_user_override_share_the_catalog() {
+        let root = tempfile::tempdir().unwrap();
+        let path = config(root.path());
+        fs::write(&path, "").unwrap();
+        let selected = Config::load(Options {
+            workspace: Some(root.path().to_path_buf()),
+            config: Some(path.clone()),
+            state_dir: Some(root.path().join("state")),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let spec = selected.model_spec("minimax/MiniMax-M4").unwrap();
+        assert_eq!(spec.api_key_env, "MINIMAX_M_PLAN_API_KEY");
+        assert_eq!(
+            spec.env_references,
+            vec!["MINIMAX_M_PLAN_API_KEY".to_owned()]
+        );
+
+        let user_url = "http://127.0.0.1:15/v1";
+        fs::write(
+            root.path().join("models.json"),
+            format!(
+                r#"{{"providers":{{"minimax":{{"baseUrl":"{user_url}","apiKeyEnv":"CUSTOM_MINIMAX_KEY","models":[{{"id":"MiniMax-M4"}}]}}}}}}"#
+            ),
+        )
+        .unwrap();
+        let selected = Config::load(Options {
+            workspace: Some(root.path().to_path_buf()),
+            config: Some(path),
+            state_dir: Some(root.path().join("state")),
+            ..Default::default()
+        })
+        .unwrap();
+        let spec = selected.model_spec("minimax/MiniMax-M4").unwrap();
+        assert_eq!(spec.base_url.as_deref(), Some(user_url));
+        assert_eq!(spec.api_key_env, "CUSTOM_MINIMAX_KEY");
     }
 
     #[test]

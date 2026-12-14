@@ -68,6 +68,7 @@
       "baseUrl": "https://api.openai.com/v1",
       "defaultModel": "gpt-6.2-sol",
       "api": "openai-responses",
+      "apiKeyEnv": "PRAXIS_API_KEY",
       "models": [
         {
           "id": "gpt-6.2-sol",
@@ -84,9 +85,10 @@
     },
     "anthropic": {
       "name": "Anthropic",
-      "baseUrl": "https://api.anthropic.com",
+      "baseUrl": "https://api.anthropic.com/v1",
       "defaultModel": "claude-opus-5-5",
       "api": "anthropic-messages",
+      "apiKeyEnv": "PRAXIS_API_KEY",
       "models": [
         {
           "id": "claude-opus-5-5",
@@ -97,6 +99,246 @@
             "input": 4,
             "cacheRead": 0.2,
             "output": 20
+          }
+        }
+      ]
+    },
+    "zai": {
+      "name": "Z.AI",
+      "baseUrl": "https://api.z.ai/api/coding/paas/v4",
+      "defaultModel": "glm-5.4",
+      "api": "openai-completions",
+      "apiKeyEnv": "ZAI_API_KEY",
+      "models": [
+        {
+          "id": "glm-5.4",
+          "name": "GLM-5.4",
+          "contextWindow": 1000000,
+          "maxTokens": 131072,
+          "cost": {
+            "input": 1.4,
+            "cacheRead": 0.26,
+            "output": 4.4
+          }
+        }
+      ]
+    },
+    "zai-coding-cn": {
+      "name": "Z.AI Coding CN",
+      "baseUrl": "https://open.bigmodel.cn/api/coding/paas/v4",
+      "defaultModel": "glm-5.4",
+      "api": "openai-completions",
+      "apiKeyEnv": "ZAI_CODING_CN_API_KEY",
+      "models": [
+        {
+          "id": "glm-5.4",
+          "name": "GLM-5.4",
+          "contextWindow": 1000000,
+          "maxTokens": 131072,
+          "cost": {
+            "input": 1.4,
+            "cacheRead": 0.26,
+            "output": 4.4
+          }
+        }
+      ]
+    },
+    "minimax": {
+      "name": "MiniMax M Plan",
+      "baseUrl": "https://api.minimax.io/anthropic/v1",
+      "defaultModel": "MiniMax-M4",
+      "api": "anthropic-messages",
+      "apiKeyEnv": "MINIMAX_M_PLAN_API_KEY",
+      "models": [
+        {
+          "id": "MiniMax-M4",
+          "name": "MiniMax-M4",
+          "contextWindow": 1000000,
+          "maxTokens": 262144,
+          "cost": {
+            "input": 0.8,
+            "cacheRead": 0.05,
+            "output": 3.1
+          }
+        }
+      ]
+    },
+    "minimax-cn": {
+      "name": "MiniMax M Plan CN",
+      "baseUrl": "https://api.minimaxi.com/anthropic/v1",
+      "defaultModel": "MiniMax-M4",
+      "api": "anthropic-messages",
+      "apiKeyEnv": "MINIMAX_M_PLAN_CN_API_KEY",
+      "models": [
+        {
+          "id": "MiniMax-M4",
+          "name": "MiniMax-M4",
+          "contextWindow": 1000000,
+          "maxTokens": 262144,
+          "cost": {
+            "input": 0.7491,
+            "cacheRead": 0.0449,
+            "output": 2.9963
+          }
+        }
+      ]
+    },
+    "qwen-token-plan": {
+      "name": "Qwen Token Plan Team",
+      "baseUrl": "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1",
+      "defaultModel": "qwen4-max",
+      "api": "openai-completions",
+      "apiKeyEnv": "QWEN_TOKEN_PLAN_TEAM_API_KEY",
+      "models": [
+        {
+          "id": "qwen4-max",
+          "name": "Qwen4 Max",
+          "contextWindow": 1000000,
+          "maxTokens": 262144,
+          "cost": {
+            "input": 0,
+            "cacheRead": 0,
+            "output": 0
+          }
+        }
+      ]
+    },
+    "qwen-token-plan-cn": {
+      "name": "Qwen Token Plan Team CN",
+      "baseUrl": "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1",
+      "defaultModel": "qwen4-max",
+      "api": "openai-completions",
+      "apiKeyEnv": "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY",
+      "models": [
+        {
+          "id": "qwen4-max",
+          "name": "Qwen4 Max",
+          "contextWindow": 1000000,
+          "maxTokens": 262144,
+          "cost": {
+            "input": 0,
+            "cacheRead": 0,
+            "output": 0
+          }
+        }
+      ]
+    },
+    "qwen-token-plan-individual": {
+      "name": "Qwen Token Plan Individual",
+      "baseUrl": "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1",
+      "defaultModel": "qwen4-max",
+      "api": "openai-completions",
+      "apiKeyEnv": "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY",
+      "models": [
+        {
+          "id": "qwen4-max",
+          "name": "Qwen4 Max",
+          "contextWindow": 1000000,
+          "maxTokens": 262144,
+          "cost": {
+            "input": 0,
+            "cacheRead": 0,
+            "output": 0
+          }
+        }
+      ]
+    },
+    "qwen-token-plan-individual-cn": {
+      "name": "Qwen Token Plan Individual CN",
+      "baseUrl": "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1",
+      "defaultModel": "qwen4-max",
+      "api": "openai-completions",
+      "apiKeyEnv": "QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY",
+      "models": [
+        {
+          "id": "qwen4-max",
+          "name": "Qwen4 Max",
+          "contextWindow": 1000000,
+          "maxTokens": 262144,
+          "cost": {
+            "input": 0,
+            "cacheRead": 0,
+            "output": 0
+          }
+        }
+      ]
+    },
+    "xiaomi-token-plan-ams": {
+      "name": "Xiaomi Token Plan AMS",
+      "baseUrl": "https://token-plan-ams.xiaomimimo.com/v1",
+      "defaultModel": "mimo-v2.6-flash",
+      "api": "openai-completions",
+      "apiKeyEnv": "XIAOMI_TOKEN_PLAN_AMS_API_KEY",
+      "models": [
+        {
+          "id": "mimo-v2.6-flash",
+          "name": "MiMo-V2.6-Flash",
+          "contextWindow": 1048576,
+          "maxTokens": 131072,
+          "cost": {
+            "input": 0,
+            "cacheRead": 0,
+            "output": 0
+          }
+        }
+      ]
+    },
+    "xiaomi-token-plan-cn": {
+      "name": "Xiaomi Token Plan CN",
+      "baseUrl": "https://token-plan-cn.xiaomimimo.com/v1",
+      "defaultModel": "mimo-v2.6-flash",
+      "api": "openai-completions",
+      "apiKeyEnv": "XIAOMI_TOKEN_PLAN_CN_API_KEY",
+      "models": [
+        {
+          "id": "mimo-v2.6-flash",
+          "name": "MiMo-V2.6-Flash",
+          "contextWindow": 1048576,
+          "maxTokens": 131072,
+          "cost": {
+            "input": 0,
+            "cacheRead": 0,
+            "output": 0
+          }
+        }
+      ]
+    },
+    "xiaomi-token-plan-sgp": {
+      "name": "Xiaomi Token Plan SGP",
+      "baseUrl": "https://token-plan-sgp.xiaomimimo.com/v1",
+      "defaultModel": "mimo-v2.6-flash",
+      "api": "openai-completions",
+      "apiKeyEnv": "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
+      "models": [
+        {
+          "id": "mimo-v2.6-flash",
+          "name": "MiMo-V2.6-Flash",
+          "contextWindow": 1048576,
+          "maxTokens": 131072,
+          "cost": {
+            "input": 0,
+            "cacheRead": 0,
+            "output": 0
+          }
+        }
+      ]
+    },
+    "opencode-go": {
+      "name": "OpenCode Go",
+      "baseUrl": "https://opencode.ai/inference/go/openai/v1",
+      "defaultModel": "glm-5.4",
+      "api": "openai-completions",
+      "apiKeyEnv": "OPENCODE_API_KEY",
+      "models": [
+        {
+          "id": "glm-5.4",
+          "name": "GLM-5.4",
+          "contextWindow": 1000000,
+          "maxTokens": 131072,
+          "cost": {
+            "input": 1.4,
+            "cacheRead": 0.26,
+            "output": 4.4
           }
         }
       ]

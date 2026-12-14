@@ -305,7 +305,17 @@ impl Session {
     }
 
     pub fn model(&self) -> Result<Chat> {
-        let config = self.catalog.runtime(&self.fixed.model)?;
+        let mut config = self.catalog.runtime(&self.fixed.model)?;
+        if self.fixed.model.provider.as_deref() == Some("opencode-go")
+            && !config
+                .headers
+                .keys()
+                .any(|name| name.eq_ignore_ascii_case("x-opencode-session"))
+        {
+            config
+                .headers
+                .insert("x-opencode-session".into(), self.id().into());
+        }
         Chat::new(config, self.fixed.model.effort.clone())
     }
 
