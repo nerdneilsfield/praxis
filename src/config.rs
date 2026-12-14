@@ -97,6 +97,8 @@ fn env_name_matches(pattern: &str, name: &str) -> bool {
 pub struct SessionConfig {
     pub model: SessionModel,
     pub execution: Execution,
+    #[serde(default)]
+    pub mcp_env_references: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -210,23 +212,49 @@ struct Global {
     model: Model,
     #[serde(deserialize_with = "execution_with_defaults")]
     execution: Execution,
-    mcp: Mcp,
     memory: Memory,
     workspaces: BTreeMap<PathBuf, Workspace>,
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct Mcp {
+    #[serde(rename = "mcpServers")]
     pub servers: BTreeMap<String, McpServer>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct McpServer {
-    pub command: String,
-    #[serde(default)]
+    pub command: Option<String>,
     pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub cwd: Option<PathBuf>,
+    pub url: Option<String>,
+    pub headers: BTreeMap<String, String>,
+    #[serde(rename = "type")]
+    pub transport: Option<McpTransport>,
+    pub enabled: Option<bool>,
+    pub timeout: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
+pub enum McpTransport {
+    #[serde(rename = "stdio")]
+    Stdio,
+    #[serde(rename = "streamable-http", alias = "http")]
+    StreamableHttp,
+    #[serde(rename = "sse")]
+    Sse,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct McpFile {
+    #[serde(rename = "$schema")]
+    _schema: Option<String>,
+    #[serde(rename = "mcpServers")]
+    servers: BTreeMap<String, McpServer>,
 }
 
 fn execution_with_defaults<'de, D>(deserializer: D) -> std::result::Result<Execution, D::Error>
@@ -465,6 +493,7 @@ pub struct Config {
     pub model_catalog: ModelCatalog,
     pub execution: Execution,
     pub mcp: Mcp,
+    pub mcp_env_references: Vec<String>,
     pub project_root: PathBuf,
     pub project_trusted: bool,
     fields: Vec<(String, String, String)>,
@@ -484,6 +513,109 @@ fn decode<T: serde::de::DeserializeOwned>(table: &toml::Table, path: &Path) -> R
         .clone()
         .try_into()
         .map_err(|e: toml::de::Error| format!("{}: {e}", path.display()).into())
+}
+
+fn load_mcp(
+    config_path: &Path,
+    workspace: &Path,
+    project_trusted: bool,
+    env_references: &mut BTreeSet<String>,
+) -> Result<Mcp> {
+    let global_path = config_path.with_file_name("mcp.json");
+    let mut servers = read_mcp(&global_path)?.servers;
+    if project_trusted {
+        let project_path = project_config(workspace).with_file_name("mcp.json");
+        for (name, server) in read_mcp(&project_path)?.servers {
+            let overrides_only =
+                server.command.is_none() && server.url.is_none() && server.transport.is_none();
+            if overrides_only {
+                if !overrides_only_fields(&server) {
+                    return Err(format!(
+                        "{}: server {name:?} needs command or url, or only enabled for an override",
+                        project_path.display()
+                    )
+                    .into());
+                }
+                let base = servers.get_mut(&name).ok_or_else(|| {
+                    format!(
+                        "{}: server {name:?} needs command or url, or a global server to override",
+                        project_path.display()
+                    )
+                })?;
+                if server.enabled.is_some() {
+                    base.enabled = server.enabled;
+                }
+            } else {
+                servers.insert(name, server);
+            }
+        }
+    }
+
+    for server in servers.values_mut() {
+        if server.timeout == Some(0) {
+            return Err(format!(
+                "{}: MCP timeout must be a positive number of seconds",
+                config_path.display()
+            )
+            .into());
+        }
+        let cwd = server.cwd.as_ref().map(|path| path.to_string_lossy());
+        for value in server
+            .command
+            .iter()
+            .map(String::as_str)
+            .chain(server.args.iter().map(String::as_str))
+            .chain(server.env.values().map(String::as_str))
+            .chain(server.url.iter().map(String::as_str))
+            .chain(server.headers.values().map(String::as_str))
+            .chain(cwd.iter().map(|value| value.as_ref()))
+        {
+            collect_env_references(value, env_references);
+        }
+        expand_option(&mut server.command)?;
+        expand_values(&mut server.args)?;
+        expand_option(&mut server.url)?;
+        if let Some(cwd) = server.cwd.take() {
+            let cwd = PathBuf::from(expand_config_value(&cwd.to_string_lossy())?);
+            server.cwd = Some(if cwd.is_relative() {
+                workspace.join(cwd)
+            } else {
+                cwd
+            });
+        }
+    }
+    Ok(Mcp { servers })
+}
+
+fn read_mcp(path: &Path) -> Result<McpFile> {
+    match fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|error| format!("{}: {error}", path.display()).into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(McpFile::default()),
+        Err(error) => Err(format!("{}: {error}", path.display()).into()),
+    }
+}
+
+fn overrides_only_fields(server: &McpServer) -> bool {
+    server.args.is_empty()
+        && server.env.is_empty()
+        && server.cwd.is_none()
+        && server.headers.is_empty()
+        && server.timeout.is_none()
+}
+
+fn expand_option(value: &mut Option<String>) -> Result<()> {
+    if let Some(raw) = value {
+        *raw = expand_config_value(raw)?;
+    }
+    Ok(())
+}
+
+fn expand_values(values: &mut [String]) -> Result<()> {
+    for value in values {
+        *value = expand_config_value(value)?;
+    }
+    Ok(())
 }
 
 fn workspace() -> Result<PathBuf> {
@@ -820,7 +952,7 @@ impl ModelCatalog {
     }
 }
 
-fn resolve_config_value(value: &str) -> Result<String> {
+pub(crate) fn resolve_config_value(value: &str) -> Result<String> {
     if let Some(command) = value.strip_prefix('!') {
         let output = Command::new("/bin/sh")
             .args(["-c", command])
@@ -833,9 +965,13 @@ fn resolve_config_value(value: &str) -> Result<String> {
             .map(|value| value.trim().to_owned())
             .map_err(|_| "model config command returned invalid UTF-8".into());
     }
-    shellexpand::env_with_context(value, |name| env::var(name).map(Some))
+    expand_config_value(value)
+}
+
+fn expand_config_value(value: &str) -> Result<String> {
+    shellexpand::full(value)
         .map(|value| value.into_owned())
-        .map_err(|error| format!("model config environment error: {error}").into())
+        .map_err(|error| format!("config environment error: {error}").into())
 }
 
 fn collect_env_references(value: &str, references: &mut BTreeSet<String>) {
@@ -1040,8 +1176,6 @@ impl Config {
         let base_url = selected.base_url.clone();
         let source = if base_override.is_some() {
             base_source.as_str()
-        } else if default_base_url.is_some() {
-            global.as_str()
         } else if selected.provider.is_some() {
             models_origin.as_str()
         } else if base_url.is_some() {
@@ -1056,7 +1190,7 @@ impl Config {
         );
         let api_key_env = selected.api_key_env.clone();
         let api_key_env_explicit = selected.api_key_env_explicit;
-        let env_references = selected.env_references.clone();
+        let mut env_references = selected.env_references.clone();
         if api_key_env.contains(['=', '\0']) {
             return Err(format!("{global}: invalid model.api_key_env").into());
         }
@@ -1097,18 +1231,10 @@ impl Config {
             selected.api.as_str().into(),
             &model_origin("api"),
         );
-        for (name, server) in &g.mcp.servers {
-            add(
-                &format!("mcp.servers.{name}.command"),
-                server.command.clone(),
-                &global,
-            );
-            add(
-                &format!("mcp.servers.{name}.args"),
-                serde_json::to_string(&server.args)?,
-                &global,
-            );
-        }
+        let mut mcp_env_references = BTreeSet::new();
+        let mcp = load_mcp(&path, &workspace, project_enabled, &mut mcp_env_references)?;
+        env_references.extend(mcp_env_references.iter().cloned());
+        let mcp_env_references = mcp_env_references.into_iter().collect();
         let execution = g.execution;
         if execution.timeout_ms == 0
             || execution.result_bytes == 0
@@ -1283,7 +1409,8 @@ impl Config {
             pricing,
             model_catalog,
             execution,
-            mcp: g.mcp,
+            mcp,
+            mcp_env_references,
             project_root: trust.root,
             project_trusted: project_enabled,
             fields,
@@ -1314,12 +1441,8 @@ impl Config {
                 pre_execute: self.execution.pre_execute.clone(),
                 env_exclude: self.execution.env_exclude.clone(),
             },
+            mcp_env_references: self.mcp_env_references.clone(),
         }
-    }
-
-    pub(crate) fn current_mcp(&self) -> Result<Mcp> {
-        let table = read(&self.config_path, !self.config_explicit)?;
-        Ok(decode::<Global>(&table, &self.config_path)?.mcp)
     }
 
     pub fn models_report(&self, current: Option<&str>) -> String {

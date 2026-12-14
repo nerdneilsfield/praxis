@@ -158,6 +158,7 @@ fn stdio_mcp_reloads_and_reconnects_without_replaying() -> Result<()> {
     let workspace = root.join("work");
     let state = root.join("state");
     let config_path = root.join("config.toml");
+    let mcp_path = root.join("mcp.json");
     let start_log = root.join("starts.log");
     fs::create_dir_all(&workspace)?;
     let server = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/stdio-mcp.mjs");
@@ -191,14 +192,25 @@ fn stdio_mcp_reloads_and_reconnects_without_replaying() -> Result<()> {
     assert_eq!(call_output(&before.requests[1], "before"), json!([]));
 
     fs::write(
-        &config_path,
-        format!(
-            "[model]\nname='fixture'\n\n\
-             [execution]\nresult_bytes=1000000\n\n\
-             [mcp.servers.echo]\ncommand='bun'\nargs=['{server}', '{}']\n",
-            start_log.display()
-        ),
+        &mcp_path,
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "echo": {
+                    "command": "bun",
+                    "args": [server],
+                    "env": {"START_LOG": start_log},
+                    "cwd": workspace.display().to_string(),
+                    "timeout": 5
+                }
+            }
+        }))?,
     )?;
+    let config = Config::load(Options {
+        workspace: Some(workspace.clone()),
+        config: Some(config_path.clone()),
+        state_dir: Some(state.clone()),
+        ..Default::default()
+    })?;
     session.reload(&config)?;
     let mut model = Fixture {
         replies: vec![
@@ -259,18 +271,25 @@ fn execute_timeout_cancels_stdio_mcp_request() -> Result<()> {
     let workspace = root.join("work");
     let state = root.join("state");
     let config_path = root.join("config.toml");
+    let mcp_path = root.join("mcp.json");
     let cancel_log = root.join("cancels.log");
     fs::create_dir_all(&workspace)?;
     let server = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/stdio-mcp.mjs");
     fs::write(
         &config_path,
-        format!(
-            "[model]\nname='fixture'\n\n\
-             [execution]\ntimeout_ms=1000\nresult_bytes=1000000\n\n\
-             [mcp.servers.echo]\ncommand='bun'\nargs=['{server}', '{}', '{}']\n",
-            "",
-            cancel_log.display()
-        ),
+        "[model]\nname='fixture'\n\n\
+         [execution]\ntimeout_ms=1000\nresult_bytes=1000000\n",
+    )?;
+    fs::write(
+        &mcp_path,
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "echo": {
+                    "command": "bun",
+                    "args": [server, "", cancel_log]
+                }
+            }
+        }))?,
     )?;
     let config = Config::load(Options {
         workspace: Some(workspace),
@@ -298,5 +317,90 @@ fn execute_timeout_cancels_stdio_mcp_request() -> Result<()> {
         );
         thread::sleep(Duration::from_millis(10));
     }
+    Ok(())
+}
+
+#[test]
+fn mcp_json_merges_project_entries_only_when_trusted() -> Result<()> {
+    let root = root("mcp-json");
+    let workspace = root.join("work");
+    let state = root.join("state");
+    let config_path = root.join("config.toml");
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir_all(workspace.join(".praxis"))?;
+    fs::write(&config_path, "[model]\nname='fixture'\n")?;
+    fs::write(
+        root.join("mcp.json"),
+        serde_json::to_string(&json!({
+            "mcpServers": {
+                "shared": {"command": "old"},
+                "replace": {"command": "global"},
+                "remote": {
+                    "url": "${PATH}",
+                    "headers": {"Authorization": "Bearer ${MCP_TOKEN}"},
+                    "type": "streamable-http"
+                }
+            }
+        }))?,
+    )?;
+    fs::write(workspace.join(".praxis/mcp.json"), "{bad")?;
+    let options = || Options {
+        workspace: Some(workspace.clone()),
+        config: Some(config_path.clone()),
+        state_dir: Some(state.clone()),
+        ..Default::default()
+    };
+    let untrusted = Config::load(options())?;
+    assert!(!untrusted.project_trusted);
+    assert_eq!(untrusted.mcp.servers.len(), 3);
+
+    fs::write(
+        workspace.join(".praxis/mcp.json"),
+        serde_json::to_string(&json!({
+            "mcpServers": {
+                "shared": {"enabled": false},
+                "replace": {"command": "project"},
+                "project": {
+                    "command": "${PATH}",
+                    "args": ["${PATH}"],
+                    "env": {"TOKEN": "${MCP_TOKEN}"},
+                    "cwd": "~/mcp-work",
+                    "timeout": 4
+                }
+            }
+        }))?,
+    )?;
+    set_project_trust(&state, &workspace, true)?;
+    let trusted = Config::load(options())?;
+    assert!(trusted.project_trusted);
+    assert_eq!(
+        trusted.mcp.servers["shared"].command.as_deref(),
+        Some("old")
+    );
+    assert_eq!(trusted.mcp.servers["shared"].enabled, Some(false));
+    assert_eq!(
+        trusted.mcp.servers["replace"].command.as_deref(),
+        Some("project")
+    );
+    let project = &trusted.mcp.servers["project"];
+    assert_eq!(project.timeout, Some(4));
+    assert_eq!(project.env["TOKEN"], "${MCP_TOKEN}");
+    assert_eq!(
+        project.cwd.as_deref(),
+        Some(
+            std::path::PathBuf::from(env::var_os("HOME").unwrap())
+                .join("mcp-work")
+                .as_path()
+        )
+    );
+    assert!(
+        trusted
+            .mcp_env_references
+            .iter()
+            .any(|name| name == "MCP_TOKEN")
+    );
+    let shown = trusted.show(true);
+    assert!(!shown.contains("MCP_TOKEN"), "{shown}");
+    assert!(!shown.contains("mcp.servers"), "{shown}");
     Ok(())
 }

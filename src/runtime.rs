@@ -426,7 +426,10 @@ fn call_result(worker: &Worker, result: Result<Value>) -> Result<Value> {
         Ok(value) => Ok(value),
         Err(error) => {
             worker.cancellation.check()?;
-            if error.downcast_ref::<crate::mcp::Timeout>().is_some() {
+            if error
+                .downcast_ref::<crate::mcp::Timeout>()
+                .is_some_and(|timeout| timeout.execute)
+            {
                 return Err(
                     format!("execute timeout after {} ms", worker.options.timeout_ms).into(),
                 );

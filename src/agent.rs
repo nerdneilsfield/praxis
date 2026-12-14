@@ -198,11 +198,13 @@ impl Session {
         skills: Skills,
     ) -> Result<Self> {
         let cancellation = history.cancellation().clone();
+        let mut env_references = fixed.model.env_references.clone();
+        env_references.extend(fixed.mcp_env_references.iter().cloned());
         let mcp = Mcp::new(
             mcp_config.clone(),
             &history.workspace,
             &fixed.execution,
-            &fixed.model.env_references,
+            &env_references,
         )?;
         Ok(Self {
             history,
@@ -244,7 +246,8 @@ impl Session {
             )
             .into());
         }
-        let fixed: SessionConfig = serde_json::from_str(&history.stored_config()?)?;
+        let mut fixed: SessionConfig = serde_json::from_str(&history.stored_config()?)?;
+        fixed.mcp_env_references = config.mcp_env_references.clone();
         let skills = Skills::from_config(config);
         Self::from_history(
             history,
@@ -266,6 +269,12 @@ impl Session {
 
     pub fn fixed(&self) -> &SessionConfig {
         &self.fixed
+    }
+
+    fn env_references(&self) -> Vec<String> {
+        let mut references = self.fixed.model.env_references.clone();
+        references.extend(self.fixed.mcp_env_references.iter().cloned());
+        references
     }
 
     pub fn select(&mut self, selection: Selection) -> Result<String> {
@@ -416,12 +425,14 @@ impl Session {
     /// Re-read the entry files between turns. A new snapshot is recorded only
     /// when a path or the content changed.
     pub fn reload(&mut self, config: &Config) -> Result<String> {
-        let mcp_config = config.current_mcp()?;
+        let mcp_config = config.mcp.clone();
+        let mut env_references = self.fixed.model.env_references.clone();
+        env_references.extend(config.mcp_env_references.iter().cloned());
         let mcp = Mcp::new(
             mcp_config.clone(),
             &self.history.workspace,
             &self.fixed.execution,
-            &self.fixed.model.env_references,
+            &env_references,
         )?;
         let next = context::assemble(config)?;
         let changed = self.history.snapshot()? != next;
@@ -429,6 +440,8 @@ impl Session {
             self.history.switch_snapshot(&next.to_value())?;
         }
         self.project_trusted = config.project_trusted;
+        self.fixed.mcp_env_references = config.mcp_env_references.clone();
+        self.history.update_config(&self.fixed)?;
         self.skills = Skills::from_config(config);
         self.mcp = mcp;
         let id = self.history.snapshot_id()?;
@@ -599,6 +612,7 @@ impl Session {
             self.history.turn_id().to_owned(),
         ));
         let snapshot = self.history.snapshot()?;
+        let env_references = self.env_references();
         // The closing check compares the workspace as it was before the model
         // was asked with the workspace as it is after the executions of this
         // turn. A project without a check is never scanned.
@@ -616,7 +630,7 @@ impl Session {
                     &self.history,
                     settings,
                     &self.fixed.execution,
-                    &self.fixed.model.env_references,
+                    &env_references,
                 )?;
                 self.history.event("project_check", &run.event(1))?;
                 report.push_str(&run.line());
@@ -639,7 +653,7 @@ impl Session {
                         &self.history,
                         settings,
                         &self.fixed.execution,
-                        &self.fixed.model.env_references,
+                        &env_references,
                     )?;
                     self.history.event("project_check", &run.event(2))?;
                     report.push('\n');
@@ -750,11 +764,12 @@ impl Session {
                 });
                 self.history.event("execution_started", &event)?;
                 let started = Instant::now();
+                let env_references = self.env_references();
                 let result = runtime::execute(
                     &self.history,
                     code,
                     &self.fixed.execution,
-                    &self.fixed.model.env_references,
+                    &env_references,
                     &mut self.mcp,
                     &self.skills,
                     delegation.as_ref(),

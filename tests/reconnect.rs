@@ -1270,9 +1270,12 @@ fn agent_delegate_has_independent_context_and_follows_parent_cancel() -> Result<
     let config = home.join(".config/praxis/config.toml");
     fs::create_dir_all(config.parent().ok_or("config has no parent")?)?;
     let server = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/stdio-mcp.mjs");
+    fs::write(&config, "")?;
     fs::write(
-        &config,
-        format!("[mcp.servers.echo]\ncommand='bun'\nargs=['{server}']\n"),
+        config.with_file_name("mcp.json"),
+        serde_json::to_string(&json!({
+            "mcpServers": {"echo": {"command": "bun", "args": [server]}}
+        }))?,
     )?;
     let trusted = command(&home)
         .arg("--workspace")

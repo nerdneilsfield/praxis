@@ -1,16 +1,26 @@
 use crate::{
     Result,
     cancel::Cancellation,
-    config::{Execution, Mcp as McpConfig, McpServer},
+    config::{Execution, Mcp as McpConfig, McpServer, McpTransport},
 };
 use rmcp::{
-    RoleClient, ServiceExt, model::CallToolRequestParams, service::RunningService,
-    transport::TokioChildProcess,
+    RoleClient, ServiceExt,
+    model::{
+        CallToolRequest, CallToolRequestParam, ClientRequest, ListToolsRequest,
+        PaginatedRequestParam, ServerResult,
+    },
+    service::{Peer, PeerRequestOptions, RunningService, ServiceError},
+    transport::{
+        SseClientTransport, StreamableHttpClientTransport, TokioChildProcess,
+        sse_client::SseClientConfig, streamable_http_client::StreamableHttpClientTransportConfig,
+    },
 };
+use rmcp_reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Map, Value};
 use std::{
     collections::BTreeMap,
     path::Path,
+    process::Command,
     time::{Duration, Instant},
 };
 use tokio::runtime::Runtime;
@@ -18,11 +28,17 @@ use tokio::runtime::Runtime;
 const CANCEL_POLL: Duration = Duration::from_millis(25);
 
 #[derive(Debug)]
-pub(crate) struct Timeout;
+pub(crate) struct Timeout {
+    pub(crate) execute: bool,
+}
 
 impl std::fmt::Display for Timeout {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("execute timeout")
+        f.write_str(if self.execute {
+            "execute timeout"
+        } else {
+            "MCP server timeout"
+        })
     }
 }
 
@@ -60,8 +76,9 @@ impl Mcp {
         Value::Array(
             self.config
                 .servers
-                .keys()
-                .cloned()
+                .iter()
+                .filter(|(_, server)| server.enabled.unwrap_or(true))
+                .map(|(name, _)| name.clone())
                 .map(Value::String)
                 .collect(),
         )
@@ -85,13 +102,33 @@ impl Mcp {
         deadline: Instant,
     ) -> Result<Value> {
         self.ensure(server, cancellation, deadline)?;
-        let runtime = &self.runtime;
-        let client = &self.servers[server];
-        let tools = runtime.block_on(cancellable(
-            cancellation,
-            deadline,
-            client.peer().list_all_tools(),
-        ))?;
+        let (deadline, server_timeout) = request_deadline(&self.config.servers[server], deadline)?;
+        let mut cursor = None;
+        let mut tools = Vec::new();
+        loop {
+            let wire_request = ClientRequest::ListToolsRequest(ListToolsRequest {
+                method: Default::default(),
+                params: Some(PaginatedRequestParam {
+                    cursor: cursor.clone(),
+                }),
+                extensions: Default::default(),
+            });
+            let result = self.runtime.block_on(request(
+                self.servers[server].peer(),
+                wire_request,
+                cancellation,
+                deadline,
+                server_timeout,
+            ))?;
+            let ServerResult::ListToolsResult(result) = result else {
+                return Err("MCP server returned an unexpected tools/list result".into());
+            };
+            tools.extend(result.tools);
+            cursor = result.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
         Ok(serde_json::to_value(tools)?)
     }
 
@@ -104,19 +141,30 @@ impl Mcp {
         deadline: Instant,
     ) -> Result<Value> {
         self.ensure(server, cancellation, deadline)?;
+        let (deadline, server_timeout) = request_deadline(&self.config.servers[server], deadline)?;
         let arguments: Map<String, Value> = match arguments {
             Value::Null => Map::new(),
             Value::Object(arguments) => arguments.clone(),
             _ => return Err(format!("MCP tool {tool:?} arguments must be an object").into()),
         };
-        let request = CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments);
-        let runtime = &self.runtime;
-        let client = &self.servers[server];
-        let result = runtime.block_on(cancellable(
+        let wire_request = ClientRequest::CallToolRequest(CallToolRequest {
+            method: Default::default(),
+            params: CallToolRequestParam {
+                name: tool.to_owned().into(),
+                arguments: Some(arguments),
+            },
+            extensions: Default::default(),
+        });
+        let result = self.runtime.block_on(request(
+            self.servers[server].peer(),
+            wire_request,
             cancellation,
             deadline,
-            client.call_tool(request),
+            server_timeout,
         ))?;
+        let ServerResult::CallToolResult(result) = result else {
+            return Err("MCP server returned an unexpected tools/call result".into());
+        };
         Ok(serde_json::to_value(result)?)
     }
 
@@ -124,7 +172,7 @@ impl Mcp {
         if self
             .servers
             .get(name)
-            .is_some_and(|client| !client.is_closed() && !client.peer().is_transport_closed())
+            .is_some_and(|client| !client.peer().is_transport_closed())
         {
             return cancellation.check();
         }
@@ -135,37 +183,97 @@ impl Mcp {
             .get(name)
             .cloned()
             .ok_or_else(|| format!("unknown MCP server {name:?}"))?;
-        let command = self.command(&server);
+        if !server.enabled.unwrap_or(true) {
+            return Err(format!("MCP server {name:?} is disabled").into());
+        }
+        let (deadline, server_timeout) = request_deadline(&server, deadline)?;
+        let workspace = self.workspace.clone();
+        let execution = self.execution.clone();
+        let env_references = self.env_references.clone();
         let runtime = &self.runtime;
-        let client = runtime.block_on(cancellable(cancellation, deadline, async move {
-            let transport = TokioChildProcess::new(command)?;
-            ().serve(transport)
-                .await
-                .map_err(|error| std::io::Error::other(error.to_string()))
-        }))?;
+        let client = runtime.block_on(cancellable(
+            cancellation,
+            deadline,
+            server_timeout,
+            async move {
+                match (server.transport, server.url.as_deref()) {
+                    (Some(McpTransport::Stdio), _) | (None, None) => {
+                        let command = command(&server, &workspace, &execution, &env_references)?;
+                        let transport = TokioChildProcess::new(command)?;
+                        Ok::<_, Box<dyn std::error::Error>>(().serve(transport).await?)
+                    }
+                    (Some(McpTransport::StreamableHttp), _) | (None, Some(_)) => {
+                        let url = server
+                            .url
+                            .as_deref()
+                            .ok_or("MCP Streamable HTTP server requires url")?;
+                        let config = StreamableHttpClientTransportConfig::with_uri(url.to_owned());
+                        let transport = StreamableHttpClientTransport::with_client(
+                            http_client(&server)?,
+                            config,
+                        );
+                        Ok::<_, Box<dyn std::error::Error>>(().serve(transport).await?)
+                    }
+                    (Some(McpTransport::Sse), url) => {
+                        let url = url.ok_or("MCP SSE server requires url")?;
+                        let config = SseClientConfig {
+                            sse_endpoint: url.to_owned().into(),
+                            ..Default::default()
+                        };
+                        let transport =
+                            SseClientTransport::start_with_client(http_client(&server)?, config)
+                                .await?;
+                        Ok::<_, Box<dyn std::error::Error>>(().serve(transport).await?)
+                    }
+                }
+            },
+        ))?;
         self.servers.insert(name.to_owned(), client);
         Ok(())
     }
+}
 
-    fn command(&self, server: &McpServer) -> tokio::process::Command {
-        let mut command = tokio::process::Command::new(&server.command);
-        command
-            .args(&server.args)
-            .current_dir(&self.workspace)
-            .env_clear();
-        for (name, value) in std::env::vars_os() {
-            let name = name.to_string_lossy();
-            if !self.execution.excludes_env(&name, &self.env_references) {
-                command.env(name.as_ref(), value);
-            }
-        }
-        command
+fn command(
+    server: &McpServer,
+    workspace: &Path,
+    execution: &Execution,
+    env_references: &[String],
+) -> Result<tokio::process::Command> {
+    let command_path = server
+        .command
+        .as_deref()
+        .ok_or("stdio MCP server requires command")?;
+    let mut command = Command::new(command_path);
+    command
+        .args(&server.args)
+        .current_dir(server.cwd.as_deref().unwrap_or(workspace));
+    execution.filter_env(&mut command, env_references);
+    let env = server
+        .env
+        .iter()
+        .map(|(name, value)| crate::config::resolve_config_value(value).map(|value| (name, value)))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    command.envs(env);
+    Ok(command.into())
+}
+
+fn http_client(server: &McpServer) -> Result<rmcp_reqwest::Client> {
+    let mut headers = HeaderMap::new();
+    for (name, value) in &server.headers {
+        headers.insert(
+            HeaderName::from_bytes(name.as_bytes())?,
+            HeaderValue::from_str(&crate::config::resolve_config_value(value)?)?,
+        );
     }
+    Ok(rmcp_reqwest::Client::builder()
+        .default_headers(headers)
+        .build()?)
 }
 
 async fn cancellable<T, E, F>(
     cancellation: &Cancellation,
     deadline: Instant,
+    server_timeout: bool,
     future: F,
 ) -> std::result::Result<T, Box<dyn std::error::Error>>
 where
@@ -188,8 +296,53 @@ where
             _ = tokio::time::sleep_until(deadline.into()) => {
                 drop(future);
                 tokio::task::yield_now().await;
-                return Err(Box::new(Timeout));
+                return Err(Box::new(Timeout { execute: !server_timeout }));
             },
         }
     }
+}
+
+async fn request(
+    client: &Peer<RoleClient>,
+    request: ClientRequest,
+    cancellation: &Cancellation,
+    deadline: Instant,
+    server_timeout: bool,
+) -> std::result::Result<ServerResult, Box<dyn std::error::Error>> {
+    let mut handle = client
+        .send_cancellable_request(request, PeerRequestOptions::no_options())
+        .await
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let received = {
+        let response = &mut handle.rx;
+        cancellable(cancellation, deadline, server_timeout, response).await
+    };
+    match received {
+        Ok(result) => result.map_err(service_error),
+        Err(error) => {
+            if cancellation.is_cancelled() || error.downcast_ref::<Timeout>().is_some() {
+                let _ = handle.cancel(Some(error.to_string())).await;
+            }
+            if error.to_string() == "channel closed" {
+                Err("Transport closed".into())
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+fn service_error(error: ServiceError) -> Box<dyn std::error::Error> {
+    if matches!(error, ServiceError::TransportClosed) || error.to_string() == "channel closed" {
+        "Transport closed".into()
+    } else {
+        std::io::Error::other(error.to_string()).into()
+    }
+}
+
+fn request_deadline(server: &McpServer, deadline: Instant) -> Result<(Instant, bool)> {
+    let server_deadline = Instant::now()
+        .checked_add(Duration::from_secs(server.timeout.unwrap_or(60)))
+        .ok_or("MCP timeout is too large")?;
+    Ok((deadline.min(server_deadline), server_deadline < deadline))
 }

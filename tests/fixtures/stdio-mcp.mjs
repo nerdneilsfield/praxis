@@ -1,7 +1,8 @@
 import { appendFileSync } from "node:fs";
 
-if (process.argv[2]) {
-  appendFileSync(process.argv[2], "start\n");
+const startLog = process.env.START_LOG || process.argv[2];
+if (startLog) {
+  appendFileSync(startLog, "start\n");
 }
 
 function send(message) {
