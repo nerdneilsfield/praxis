@@ -35,6 +35,11 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/effort", "set effort"),
     ("/usage", "show usage"),
     ("/context", "show context"),
+    ("/steer", "add to the running turn · <text>"),
+    ("/redirect", "cancel and start over · <text>"),
+    ("/requeue", "queue a pending message again · <seq>"),
+    ("/pin", "pin a message · <seq>"),
+    ("/unpin", "unpin a message · <seq>"),
     ("/fold", "fold tool results · optional sequence"),
     ("/unfold", "restore tool results"),
     ("/compact", "compact context"),
@@ -42,6 +47,15 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/distill", "extract a script or skill"),
     ("/refine", "refine session"),
 ];
+
+/// Commands that cannot run without an argument: completion leaves the cursor
+/// after a space instead of submitting.
+pub(super) fn takes_argument(name: &str) -> bool {
+    matches!(
+        name,
+        "/steer" | "/redirect" | "/requeue" | "/pin" | "/unpin" | "/distill"
+    )
+}
 
 pub(super) fn matches(input: &str) -> Vec<(&'static str, &'static str)> {
     COMMANDS

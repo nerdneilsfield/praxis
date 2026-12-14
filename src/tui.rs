@@ -30,9 +30,9 @@ use ratatui::{
 use ratatui_textarea::{TextArea, WrapMode};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::HashSet,
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, Sender},
     thread,
     time::Duration,
@@ -97,6 +97,7 @@ enum TranscriptEntry {
         label: String,
         text: String,
         color: Color,
+        seq: Option<i64>,
     },
     Assistant {
         text: String,
@@ -139,6 +140,33 @@ struct PickerState {
     query: String,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum InboxKind {
+    Queue,
+    Steer,
+    Redirect,
+}
+
+/// One message the daemon holds for the session. Built only from inbox events.
+#[derive(Clone)]
+struct InboxItem {
+    seq: i64,
+    kind: InboxKind,
+    text: String,
+    /// The turn a steer or redirect was sent to.
+    turn: Option<String>,
+    /// A steer that entered its turn. It leaves when that turn ends.
+    delivered: bool,
+    /// A queued message the daemon will not start by itself any more.
+    paused: bool,
+}
+
+enum InboxCommand {
+    Steer(String),
+    Redirect(String),
+    Requeue(i64),
+}
+
 struct ModelOption {
     key: String,
     logged_in: bool,
@@ -155,7 +183,9 @@ struct App {
     live: String,
     status: String,
     idle_status: String,
-    queue: VecDeque<String>,
+    inbox: Vec<InboxItem>,
+    ended_turns: HashSet<String>,
+    last_seq: i64,
     sessions: Vec<String>,
     command_index: usize,
     picker: Option<PickerState>,
@@ -176,7 +206,9 @@ struct App {
     menu: Option<(Rect, usize)>,
     programs: std::collections::HashMap<String, String>,
     pending_confirmation: Option<Confirmation>,
-    pending_user: Option<String>,
+    /// The text of the message echoed for a turn this terminal started, and its
+    /// place in the transcript, until the daemon's `user_message` gives it a seq.
+    pending_user: Option<(String, usize)>,
     last_turn_text: Option<String>,
     plain_result: bool,
     scroll_back: usize,
@@ -206,7 +238,9 @@ impl App {
                 "ready".into()
             },
             idle_status: "ready".into(),
-            queue: VecDeque::new(),
+            inbox: Vec::new(),
+            ended_turns: HashSet::new(),
+            last_seq: 0,
             sessions: Vec::new(),
             command_index: 0,
             picker: None,
@@ -252,7 +286,7 @@ impl App {
         match client::connect(&self.config.state_dir) {
             Ok(Some(_)) => self.start_attach(id, after),
             Ok(None) => {
-                self.status = "ready".into();
+                self.status = self.ready_status();
             }
             Err(error) => self.status = format!("offline · {error}"),
         }
@@ -266,6 +300,9 @@ impl App {
         self.scroll_tool = None;
         self.live.clear();
         self.last_turn_text = None;
+        self.inbox.clear();
+        self.ended_turns.clear();
+        self.last_seq = 0;
         match history::stored_config(&self.config.state_dir, id) {
             Ok(config) => {
                 self.model = config.model.name.or_else(|| self.load_config().ok()?.model);
@@ -385,7 +422,6 @@ impl App {
         self.sender = None;
         self.pending_confirmation = None;
         self.session = Some(id.clone());
-        self.queue.clear();
         self.active_turn = None;
         self.running = false;
         self.error_pending = false;
@@ -479,12 +515,13 @@ impl App {
                     self.model = model;
                 }
                 self.effort = effort;
-                self.idle_status = "ready · attached".into();
-                self.status = if self.running {
-                    "following an active turn · Esc cancels".into()
-                } else {
-                    "ready · attached".into()
-                };
+                if self.running {
+                    self.error_pending = false;
+                    self.cancelled_pending = false;
+                    self.status = "following an active turn · Esc cancels".into();
+                } else if self.status == "attaching to daemon" || self.status == "loading session" {
+                    self.status = self.ready_status();
+                }
             }
             WorkerMessage::Selection { model, effort } => {
                 self.model = model;
@@ -532,8 +569,7 @@ impl App {
                 self.live.clear();
                 self.pending_confirmation = None;
                 let cancelled = error == "turn cancelled";
-                let restored = self.queue.len();
-                self.queue.clear();
+                let pending = self.pending_count();
                 self.error_pending = !cancelled;
                 self.cancelled_pending = cancelled;
                 let state = if cancelled {
@@ -541,8 +577,8 @@ impl App {
                 } else {
                     "failed"
                 };
-                self.status = if restored > 0 {
-                    format!("{state} · {restored} queued in ↑")
+                self.status = if pending > 0 {
+                    format!("{state} · {pending} pending")
                 } else {
                     state.into()
                 };
@@ -564,12 +600,9 @@ impl App {
                 self.last_turn_text = None;
                 self.plain_result = false;
                 if !self.error_pending && !self.cancelled_pending {
-                    self.status = self.idle_status.clone();
+                    self.status = self.ready_status();
                 }
                 self.cancelled_pending = false;
-                if let Some(prompt) = self.queue.pop_front() {
-                    self.start_prompt(prompt);
-                }
             }
         }
     }
@@ -669,10 +702,14 @@ impl App {
             }
             KeyCode::Tab | KeyCode::Enter => {
                 let name = items[index].0;
-                self.set_input(name.to_owned());
                 self.command_index = 0;
-                if key.code == KeyCode::Enter {
-                    self.submit();
+                if commands::takes_argument(name) {
+                    self.set_input(format!("{name} "));
+                } else {
+                    self.set_input(name.to_owned());
+                    if key.code == KeyCode::Enter {
+                        self.submit();
+                    }
                 }
             }
             _ => {
@@ -706,9 +743,7 @@ impl App {
         if key.code == KeyCode::Char('c') && ctrl {
             if self.running {
                 self.cancel();
-            } else if self.editor.textarea().is_empty() {
-                self.system("input already empty");
-            } else {
+            } else if !self.editor.textarea().is_empty() {
                 self.editor.textarea_mut().clear();
                 self.history_index = None;
             }
@@ -723,7 +758,11 @@ impl App {
             return;
         }
         if key.code == KeyCode::Char('z') && ctrl {
-            self.undo_queued();
+            self.take_back();
+            return;
+        }
+        if key.code == KeyCode::Esc && self.selected_tool.is_some() {
+            self.leave_tools();
             return;
         }
         if self.editor.handle_key(key) {
@@ -731,9 +770,7 @@ impl App {
             return;
         }
         if key.code == KeyCode::Esc {
-            if self.selected_tool.is_some() {
-                self.leave_tools();
-            } else if self.running {
+            if self.running {
                 self.cancel();
             }
             return;
@@ -978,21 +1015,42 @@ impl App {
 
     fn submit(&mut self) {
         self.leave_tools();
-        let prompt = self.editor.textarea().lines().join("\n");
-        if prompt.trim().is_empty() {
+        let text = self.editor.textarea().lines().join("\n");
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
             self.status = "input is empty".into();
             return;
         }
         self.editor.reset_size();
-        let prompt = prompt.trim().to_owned();
-        if !prompt.starts_with('/') && self.model.is_none() {
+        if !trimmed.starts_with('/') && self.model.is_none() {
             self.open_auth_picker();
             return;
         }
+        let inbox = match parse_inbox_command(&text) {
+            Some(Ok(command)) => Some(command),
+            Some(Err(error)) => {
+                self.status = error.to_string();
+                return;
+            }
+            None => {
+                if let Err(error) = crate::Command::parse(&text) {
+                    self.status = error.to_string();
+                    return;
+                }
+                None
+            }
+        };
         self.editor.textarea_mut().clear();
         self.history_index = None;
         self.command_index = 0;
-        match self.local_command(&prompt) {
+        if let Some(command) = inbox {
+            if let Err(error) = self.inbox_command(command) {
+                self.status = error.to_string();
+                self.set_input(text);
+            }
+            return;
+        }
+        match self.local_command(trimmed) {
             Ok(true) => return,
             Err(error) => {
                 self.status = error.to_string();
@@ -1000,7 +1058,7 @@ impl App {
             }
             Ok(false) => {}
         }
-        if prompt == "/login" {
+        if trimmed == "/login" {
             if self.running {
                 self.status = "wait for the active turn before changing auth".into();
                 return;
@@ -1008,7 +1066,7 @@ impl App {
             self.open_auth_picker();
             return;
         }
-        if let Some(command) = AuthCommand::from_slash(&prompt) {
+        if let Some(command) = AuthCommand::from_slash(trimmed) {
             if self.running {
                 self.status = "wait for the active turn before changing auth".into();
                 return;
@@ -1023,16 +1081,160 @@ impl App {
                 }
             };
             self.auth_request = Some(command);
-            self.status = format!("auth · {prompt}");
+            self.status = format!("auth · {trimmed}");
             return;
         }
-        self.record_input(&prompt);
-        if self.running {
-            self.queue.push_back(prompt);
-            self.status = format!("queued · {} waiting", self.queue.len());
+        self.record_input(&text);
+        if !self.running {
+            self.start_prompt(text);
             return;
         }
-        self.start_prompt(prompt);
+        let queued = if matches!(crate::Command::parse(&text), Ok(crate::Command::Message(_))) {
+            self.queue_message(&text, None)
+        } else {
+            Err("wait for the active turn to finish".into())
+        };
+        if let Err(error) = queued {
+            self.status = error.to_string();
+            self.set_input(text);
+        }
+    }
+
+    fn inbox_command(&mut self, command: InboxCommand) -> Result<()> {
+        match command {
+            InboxCommand::Requeue(seq) => {
+                let text = self
+                    .inbox
+                    .iter()
+                    .find(|item| item.seq == seq && !item.delivered)
+                    .map(|item| item.text.clone())
+                    .ok_or_else(|| format!("no pending message #{seq}"))?;
+                self.queue_message(&text, Some(seq))
+            }
+            InboxCommand::Steer(text) => self.change_direction(true, text),
+            InboxCommand::Redirect(text) => self.change_direction(false, text),
+        }
+    }
+
+    /// `/steer` adds to the active turn, `/redirect` replaces it.
+    fn change_direction(&mut self, steer: bool, text: String) -> Result<()> {
+        let (session, turn) = self
+            .session
+            .clone()
+            .zip(self.active_turn.clone())
+            .ok_or("no active turn · send a message instead")?;
+        let (op, expect) = if steer {
+            ("steer", "steered")
+        } else {
+            ("redirect", "redirected")
+        };
+        let request = json!({"op": op, "session_id": session, "text": text, "turn_id": turn});
+        let frame = daemon_request(&self.config.state_dir, &request, expect)?;
+        let seq = frame["seq"].as_i64().unwrap_or_default();
+        self.status = match (steer, frame["retained"] == true) {
+            (true, true) => format!("steer #{seq} retained · the turn had closed its inbox"),
+            (true, false) => format!("steer #{seq} sent"),
+            (false, _) => format!("redirecting · #{seq}"),
+        };
+        Ok(())
+    }
+
+    /// Hand a message to the daemon. With `replaces` the daemon drops that
+    /// pending message in the same write.
+    fn queue_message(&mut self, text: &str, replaces: Option<i64>) -> Result<()> {
+        let session = self.session.clone().ok_or("waiting for the session id")?;
+        let mut request = json!({
+            "op": "queue",
+            "session_id": session,
+            "text": text,
+            "workspace": self.config.workspace.display().to_string(),
+            "model": self.config.model,
+            "base_url": self.config.base_url,
+        });
+        if self.config.config_explicit {
+            request["config"] = json!(self.config.config_path.display().to_string());
+        }
+        if let Some(replaces) = replaces {
+            request["replaces"] = json!(replaces);
+        }
+        let frame = daemon_request(&self.config.state_dir, &request, "queued")?;
+        let seq = frame["seq"].as_i64().unwrap_or_default();
+        if let Some(replaces) = replaces {
+            self.inbox.retain(|item| item.seq != replaces);
+        }
+        if frame["turn_id"].is_string() {
+            // The session was idle: the daemon started the turn at once.
+            self.start_attach(session, self.last_seq);
+            return Ok(());
+        }
+        self.add_inbox(InboxItem {
+            seq,
+            kind: InboxKind::Queue,
+            text: text.to_owned(),
+            turn: None,
+            delivered: false,
+            paused: false,
+        });
+        self.status = format!("queued · #{seq}");
+        Ok(())
+    }
+
+    /// Give the newest queued message back to the draft.
+    fn take_back(&mut self) {
+        let Some(item) = self
+            .inbox
+            .iter()
+            .rev()
+            .find(|item| item.kind == InboxKind::Queue)
+            .cloned()
+        else {
+            self.status = "no queued message to take back".into();
+            return;
+        };
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let request = json!({
+            "op": "dismiss",
+            "session_id": session,
+            "seq": item.seq,
+            "workspace": self.config.workspace.display().to_string(),
+        });
+        match daemon_request(&self.config.state_dir, &request, "dismissed") {
+            Ok(_) => {
+                self.inbox.retain(|other| other.seq != item.seq);
+                let draft = self.editor.textarea().lines().join("\n");
+                let text = if draft.trim().is_empty() {
+                    item.text
+                } else {
+                    format!("{}\n\n{draft}", item.text)
+                };
+                self.set_input(text);
+                self.history_index = None;
+                self.status = format!("#{} taken back into the draft", item.seq);
+            }
+            Err(error) if error.to_string().contains("already delivered") => {
+                self.status = format!("#{} already delivered · the model has it", item.seq);
+            }
+            Err(error) => self.status = error.to_string(),
+        }
+    }
+
+    fn add_inbox(&mut self, item: InboxItem) {
+        if self.inbox.iter().all(|other| other.seq != item.seq) {
+            self.inbox.push(item);
+        }
+    }
+
+    fn pending_count(&self) -> usize {
+        self.inbox.iter().filter(|item| !item.delivered).count()
+    }
+
+    fn ready_status(&self) -> String {
+        match self.pending_count() {
+            0 => self.idle_status.clone(),
+            count => format!("{} · {count} pending", self.idle_status),
+        }
     }
 
     fn start_prompt(&mut self, prompt: String) {
@@ -1041,10 +1243,11 @@ impl App {
                 crate::Command::parse(&prompt),
                 Ok(crate::Command::Message(_))
             );
+        self.pending_user = None;
         if !self.plain_result {
             self.message("›", &prompt, theme::VIOLET);
+            self.pending_user = Some((prompt.clone(), self.transcript.len() - 1));
         }
-        self.pending_user = Some(prompt.clone());
         self.running = true;
         self.error_pending = false;
         self.active_turn = None;
@@ -1060,8 +1263,9 @@ impl App {
             config.model = self.model.clone();
         }
         let session = self.session.clone();
+        let after = self.last_seq;
         thread::spawn(move || {
-            if let Err(error) = run_worker(config, session, prompt, tx.clone()) {
+            if let Err(error) = run_worker(config, session, prompt, after, tx.clone()) {
                 let _ = tx.send(WorkerMessage::Failed(error.to_string()));
             }
             let _ = tx.send(WorkerMessage::Idle);
@@ -1169,21 +1373,6 @@ impl App {
         });
     }
 
-    fn undo_queued(&mut self) {
-        let Some(prompt) = self.queue.pop_back() else {
-            return;
-        };
-        let draft = self.editor.textarea().lines().join("\n");
-        let text = if draft.trim().is_empty() {
-            prompt
-        } else {
-            format!("{prompt}\n\n{draft}")
-        };
-        self.set_input(text);
-        self.history_index = None;
-        self.status = "last queued prompt restored to draft".into();
-    }
-
     fn previous_history(&mut self) {
         if self.input_history.is_empty() {
             return;
@@ -1224,22 +1413,44 @@ impl App {
     }
 
     fn record_input(&mut self, prompt: &str) {
-        let prompt = prompt.trim();
-        if !prompt.is_empty() && self.input_history.last().is_none_or(|last| last != prompt) {
+        if !prompt.trim().is_empty() && self.input_history.last().is_none_or(|last| last != prompt)
+        {
             self.input_history.push(prompt.to_owned());
         }
     }
 
     fn show_event(&mut self, event: Event) {
+        self.last_seq = self.last_seq.max(event.seq);
+        self.track_inbox(&event);
+        // A subscriber that follows a chain of turns gets no `result` frame
+        // between them, so the committed end of a turn also ends its stream.
+        if matches!(
+            event.kind.as_str(),
+            "turn_finished" | "turn_cancelled" | "turn_failed"
+        ) {
+            self.live.clear();
+        }
         match event.kind.as_str() {
             "user_message" => {
                 let text = event.payload["content"].as_str().unwrap_or_default();
-                let matched = self.pending_user.as_deref() == Some(text);
-                if matched {
+                let echoed = match &self.pending_user {
+                    Some((pending, index)) if pending == text => Some(*index),
+                    _ => None,
+                };
+                if let Some(index) = echoed {
                     self.pending_user = None;
-                }
-                if !matched && !text.is_empty() && !Self::is_refine_request(text) {
-                    self.message("›", text, theme::VIOLET);
+                    if let Some(TranscriptEntry::Message { seq, .. }) =
+                        self.transcript.get_mut(index)
+                    {
+                        *seq = Some(event.seq);
+                    }
+                } else if !text.is_empty() && !Self::is_refine_request(text) {
+                    self.transcript.push(TranscriptEntry::Message {
+                        label: "›".into(),
+                        text: text.to_owned(),
+                        color: theme::VIOLET,
+                        seq: Some(event.seq),
+                    });
                 }
                 if !Self::is_refine_request(text) {
                     self.record_input(text);
@@ -1322,6 +1533,62 @@ impl App {
         }
     }
 
+    /// Keep the pending messages in step with the daemon's inbox events.
+    fn track_inbox(&mut self, event: &Event) {
+        let payload = &event.payload;
+        match event.kind.as_str() {
+            "inbox_queued" | "inbox_steered" | "inbox_redirected" => {
+                let kind = match event.kind.as_str() {
+                    "inbox_queued" => InboxKind::Queue,
+                    "inbox_steered" => InboxKind::Steer,
+                    _ => InboxKind::Redirect,
+                };
+                if kind == InboxKind::Redirect {
+                    self.pause_queue();
+                }
+                self.add_inbox(InboxItem {
+                    seq: event.seq,
+                    kind,
+                    text: payload["text"].as_str().unwrap_or_default().to_owned(),
+                    turn: payload["target_turn"].as_str().map(str::to_owned),
+                    delivered: false,
+                    paused: false,
+                });
+            }
+            "inbox_dismissed" => {
+                let seq = payload["source_seq"].as_i64();
+                self.inbox.retain(|item| Some(item.seq) != seq);
+            }
+            "user_message" => {
+                let Some(source) = payload["source_seq"].as_i64() else {
+                    return;
+                };
+                if let Some(item) = self.inbox.iter_mut().find(|item| item.seq == source) {
+                    item.delivered = item.kind == InboxKind::Steer;
+                }
+                self.inbox
+                    .retain(|item| item.seq != source || item.kind == InboxKind::Steer);
+            }
+            "turn_finished" | "turn_cancelled" | "turn_failed" => {
+                if event.kind != "turn_finished" {
+                    self.pause_queue();
+                }
+                self.inbox
+                    .retain(|item| !(item.delivered && item.turn.as_deref() == Some(&event.turn)));
+                self.ended_turns.insert(event.turn.clone());
+            }
+            _ => {}
+        }
+    }
+
+    /// Cancel, failure and redirect leave the queued messages with the daemon
+    /// but it no longer starts them.
+    fn pause_queue(&mut self) {
+        for item in &mut self.inbox {
+            item.paused |= item.kind == InboxKind::Queue;
+        }
+    }
+
     fn is_refine_request(text: &str) -> bool {
         text.starts_with("Refine the project memory of this session.")
             || text.starts_with("Refine the global memory of this session.")
@@ -1332,6 +1599,7 @@ impl App {
             label: label.to_owned(),
             text: text.to_owned(),
             color,
+            seq: None,
         });
     }
 
@@ -1342,13 +1610,22 @@ impl App {
         });
     }
 
-    fn message_lines(label: &str, text: &str, color: Color) -> Vec<Line<'static>> {
+    fn message_lines(
+        label: &str,
+        text: &str,
+        color: Color,
+        seq: Option<i64>,
+    ) -> Vec<Line<'static>> {
         let style = Style::default().fg(color).add_modifier(Modifier::BOLD);
         let mut lines = text.lines();
-        let mut output = vec![Line::from(vec![
+        let mut first = Line::from(vec![
             Span::styled(format!("{label} "), style),
             Span::raw(lines.next().unwrap_or_default().to_owned()),
-        ])];
+        ]);
+        if let Some(seq) = seq {
+            first.push_span(Span::styled(format!("  #{seq}"), theme::MUTED));
+        }
+        let mut output = vec![first];
         output.extend(lines.map(|line| Line::raw(line.to_owned())));
         output.push(Line::default());
         output
@@ -1443,10 +1720,10 @@ impl App {
             self.draw_confirmation(frame, area);
             return;
         }
-        let queue_height = if self.queue.is_empty() {
+        let queue_height = if self.inbox.is_empty() {
             0
         } else {
-            (self.queue.len() as u16 + 2).clamp(3, 6)
+            (self.inbox.len() as u16 + 2).clamp(3, 6)
         };
         let editor_capacity = Rect {
             height: area.height.saturating_sub(2 + queue_height),
@@ -1469,23 +1746,22 @@ impl App {
         self.draw_transcript(frame, transcript_area);
         let mut index = 2;
         if queue_height > 0 {
-            let queued = self
-                .queue
+            let rows = self
+                .inbox
                 .iter()
-                .enumerate()
-                .map(|(index, prompt)| {
-                    let first = prompt.lines().next().unwrap_or_default();
-                    format!("{}. {}", index + 1, first)
+                .map(|item| {
+                    let first = item.text.lines().next().unwrap_or_default();
+                    format!("#{:<5}{:<16}{first}", item.seq, self.inbox_state(item))
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
             frame.render_widget(
-                Paragraph::new(queued).block(
+                Paragraph::new(rows).block(
                     Block::bordered()
                         .border_type(ratatui::widgets::BorderType::Rounded)
                         .border_style(Style::default().fg(theme::EDGE))
-                        .title(" Queue ")
-                        .title_bottom("Ctrl+Z restores the last item"),
+                        .title(format!(" Pending · {} ", self.inbox.len()))
+                        .title_bottom(" Ctrl+Z takes back the last queued · /requeue <seq> "),
                 ),
                 areas[index],
             );
@@ -1516,6 +1792,24 @@ impl App {
         }
         self.draw_picker(frame, area);
         self.draw_confirmation(frame, area);
+    }
+
+    fn inbox_state(&self, item: &InboxItem) -> &'static str {
+        match item.kind {
+            InboxKind::Queue if item.paused => "paused",
+            InboxKind::Queue => "queued",
+            InboxKind::Redirect => "redirect pending",
+            InboxKind::Steer if item.delivered => "steer delivered",
+            InboxKind::Steer
+                if item
+                    .turn
+                    .as_ref()
+                    .is_some_and(|turn| self.ended_turns.contains(turn)) =>
+            {
+                "steer retained"
+            }
+            InboxKind::Steer => "steer pending",
+        }
     }
 
     fn draw_header(&self, frame: &mut Frame, area: Rect) {
@@ -1691,8 +1985,13 @@ impl App {
         let expanded_tools = &self.expanded_tools;
         for (index, entry) in self.transcript.iter_mut().enumerate() {
             match entry {
-                TranscriptEntry::Message { label, text, color } => {
-                    lines.extend(Self::message_lines(label, text, *color));
+                TranscriptEntry::Message {
+                    label,
+                    text,
+                    color,
+                    seq,
+                } => {
+                    lines.extend(Self::message_lines(label, text, *color, *seq));
                 }
                 TranscriptEntry::Assistant { text, rendered } => {
                     if rendered
@@ -2124,10 +2423,58 @@ fn model_filter_matches(key: &str, query: &str) -> bool {
     query.is_empty() || key.to_ascii_lowercase().contains(query)
 }
 
+/// `/steer`, `/redirect` and `/requeue` are handled by the terminal itself.
+/// `None` means the text is not one of them.
+fn parse_inbox_command(text: &str) -> Option<Result<InboxCommand>> {
+    let text = text.trim_start();
+    let (name, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    let rest = rest.trim_start();
+    let message = |usage: &str, command: fn(String) -> InboxCommand| {
+        if rest.trim().is_empty() {
+            Err(format!("usage: {usage}").into())
+        } else {
+            Ok(command(rest.to_owned()))
+        }
+    };
+    Some(match name {
+        "/steer" => message("/steer <text>", InboxCommand::Steer),
+        "/redirect" => message("/redirect <text>", InboxCommand::Redirect),
+        "/requeue" => rest
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|seq| *seq >= 0)
+            .map(InboxCommand::Requeue)
+            .ok_or_else(|| "usage: /requeue <seq>".into()),
+        _ => return None,
+    })
+}
+
+/// Send one operation that the daemon answers at once, and wait for `expect`.
+fn daemon_request(state: &Path, request: &Value, expect: &str) -> Result<Value> {
+    let mut connection = client::connect(state)?.ok_or("daemon is not running")?;
+    connection.send(request)?;
+    while let Some(frame) = connection.next_frame()? {
+        match frame["type"].as_str() {
+            Some("error") => {
+                return Err(frame["message"]
+                    .as_str()
+                    .unwrap_or("the daemon refused the request")
+                    .to_owned()
+                    .into());
+            }
+            Some(kind) if kind == expect => return Ok(frame),
+            _ => {}
+        }
+    }
+    Err("the daemon closed the connection".into())
+}
+
 fn run_worker(
     config: WorkerConfig,
     session: Option<String>,
     prompt: String,
+    after: i64,
     tx: Sender<WorkerMessage>,
 ) -> Result<()> {
     let mut connection = crate::daemon::for_work(&config.state_dir, true)?.unwrap();
@@ -2153,9 +2500,17 @@ fn run_worker(
     }
     connection.send(&request)?;
     let mut seen = HashSet::new();
+    let mut session = session;
+    let mut cursor = after;
     while let Some(frame) = connection.next_frame()? {
+        cursor = cursor.max(frame["seq"].as_i64().unwrap_or_default());
         match frame["type"].as_str() {
             Some("accepted") => {
+                session = frame["session_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .or(session);
                 let _ = tx.send(WorkerMessage::Accepted {
                     session: frame["session_id"].as_str().unwrap_or_default().to_owned(),
                     turn: frame["turn_id"].as_str().map(str::to_owned),
@@ -2163,7 +2518,13 @@ fn run_worker(
                     effort: frame["effort"].as_str().map(str::to_owned),
                 });
             }
-            Some("idle") => return Ok(()),
+            // The daemon may go on with a queued or redirected turn.
+            Some("idle") => {
+                return match session {
+                    Some(session) if !reverting => attach_worker(config, session, cursor, tx),
+                    _ => Ok(()),
+                };
+            }
             Some("result") if reverting => {
                 dispatch_frame(&mut connection, &frame, &tx, &mut seen, 0, false)?;
                 return Ok(());
@@ -2295,13 +2656,15 @@ fn dispatch_frame(
 #[cfg(test)]
 mod tests {
     use super::{
-        App, Confirmation, ConfirmationKind, WorkerConfig, WorkerMessage, normalize_paste,
+        App, Confirmation, ConfirmationKind, TranscriptEntry, WorkerConfig, WorkerMessage,
+        normalize_paste,
     };
     use crate::{
         auth::AuthCommand,
         config::{Config, Options},
     };
     use crossterm::event::{Event as TerminalEvent, KeyCode, KeyEvent, KeyModifiers};
+    use serde_json::json;
     use std::{fs, sync::mpsc};
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
@@ -2452,36 +2815,215 @@ mod tests {
         assert_eq!(app.status, "cancelling t1");
     }
 
-    #[test]
-    fn ctrl_z_puts_the_last_queued_message_before_the_draft() {
-        let root = tempfile::tempdir().unwrap();
-        let mut app = app(&root);
-        running_turn(&mut app);
-        for text in ["first", "second"] {
-            type_text(&mut app, text);
-            press(&mut app, key(KeyCode::Enter, KeyModifiers::NONE));
-        }
-        assert_eq!(app.queue, ["first", "second"]);
-        type_text(&mut app, "draft");
-        press(&mut app, ctrl('z'));
-        assert_eq!(app.queue, ["first"]);
-        assert_eq!(draft(&app), "second\n\ndraft");
+    fn event(
+        seq: i64,
+        turn: &str,
+        kind: &str,
+        payload: serde_json::Value,
+    ) -> crate::history::Event {
+        serde_json::from_value(
+            json!({"seq": seq, "turn_id": turn, "kind": kind, "payload": payload}),
+        )
+        .unwrap()
+    }
+
+    fn states(app: &App) -> Vec<(i64, &'static str)> {
+        app.inbox
+            .iter()
+            .map(|item| (item.seq, app.inbox_state(item)))
+            .collect()
     }
 
     #[test]
-    fn cancel_and_failure_say_where_queued_messages_went() {
-        for (error, prefix) in [("turn cancelled", "turn cancelled"), ("boom", "failed")] {
+    fn inbox_events_give_the_pending_messages_and_their_states() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(&root);
+        let mut show = |seq, turn, kind, payload| app.show_event(event(seq, turn, kind, payload));
+        show(5, "inbox", "inbox_queued", json!({"text": "later"}));
+        show(6, "inbox", "inbox_queued", json!({"text": "dropped"}));
+        show(
+            7,
+            "t1",
+            "inbox_steered",
+            json!({"text": "keep symbols", "target_turn": "t1"}),
+        );
+        show(
+            8,
+            "t1",
+            "inbox_steered",
+            json!({"text": "too late", "target_turn": "t1"}),
+        );
+        show(9, "inbox", "inbox_dismissed", json!({"source_seq": 6}));
+        assert_eq!(
+            states(&app),
+            [(5, "queued"), (7, "steer pending"), (8, "steer pending")]
+        );
+
+        let mut show = |seq, turn, kind, payload| app.show_event(event(seq, turn, kind, payload));
+        show(
+            10,
+            "t1",
+            "user_message",
+            json!({"role": "user", "content": "keep symbols", "source_seq": 7}),
+        );
+        assert_eq!(
+            states(&app),
+            [(5, "queued"), (7, "steer delivered"), (8, "steer pending")]
+        );
+        assert!(matches!(
+            app.transcript.last(),
+            Some(TranscriptEntry::Message { seq: Some(10), .. })
+        ));
+
+        // The turn ends with one steer delivered and one never taken.
+        let mut show = |seq, turn, kind, payload| app.show_event(event(seq, turn, kind, payload));
+        show(11, "t1", "turn_cancelled", json!({"reason": "cancelled"}));
+        assert_eq!(states(&app), [(5, "paused"), (8, "steer retained")]);
+    }
+
+    #[test]
+    fn a_delivered_queue_message_leaves_the_pending_area() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(&root);
+        app.show_event(event(5, "inbox", "inbox_queued", json!({"text": "next"})));
+        app.show_event(event(
+            6,
+            "t2",
+            "user_message",
+            json!({"role": "user", "content": "next", "source_seq": 5}),
+        ));
+        assert!(app.inbox.is_empty());
+    }
+
+    #[test]
+    fn cancel_and_failure_say_how_many_messages_are_still_pending() {
+        for (error, kind, prefix) in [
+            ("turn cancelled", "turn_cancelled", "turn cancelled"),
+            ("boom", "turn_failed", "failed"),
+        ] {
             let root = tempfile::tempdir().unwrap();
             let mut app = app(&root);
             running_turn(&mut app);
-            type_text(&mut app, "later");
-            press(&mut app, key(KeyCode::Enter, KeyModifiers::NONE));
+            app.show_event(event(5, "inbox", "inbox_queued", json!({"text": "later"})));
+            app.show_event(event(6, "t1", kind, json!({"reason": error})));
             app.handle_worker(WorkerMessage::Failed(error.into()));
-            assert!(app.queue.is_empty());
-            assert_eq!(app.status, format!("{prefix} · 1 queued in ↑"));
-            press(&mut app, key(KeyCode::Up, KeyModifiers::NONE));
-            assert_eq!(draft(&app), "later");
+            assert_eq!(app.status, format!("{prefix} · 1 pending"));
+            assert_eq!(states(&app), [(5, "paused")]);
         }
+    }
+
+    #[test]
+    fn a_redirect_pauses_the_queued_messages() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(&root);
+        app.show_event(event(5, "inbox", "inbox_queued", json!({"text": "later"})));
+        app.show_event(event(
+            6,
+            "t1",
+            "inbox_redirected",
+            json!({"text": "new way", "target_turn": "t1"}),
+        ));
+        assert_eq!(states(&app), [(5, "paused"), (6, "redirect pending")]);
+    }
+
+    #[test]
+    fn a_replayed_event_does_not_duplicate_a_pending_message() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(&root);
+        for _ in 0..2 {
+            app.show_event(event(5, "inbox", "inbox_queued", json!({"text": "later"})));
+        }
+        assert_eq!(app.inbox.len(), 1);
+    }
+
+    #[test]
+    fn ctrl_z_without_a_queued_message_only_says_so() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(&root);
+        running_turn(&mut app);
+        type_text(&mut app, "draft");
+        press(&mut app, ctrl('z'));
+        assert_eq!(app.status, "no queued message to take back");
+        assert_eq!(draft(&app), "draft");
+    }
+
+    #[test]
+    fn bad_command_arguments_show_the_usage_and_keep_the_draft() {
+        for (text, usage) in [
+            ("/pin x", "usage: /pin <seq>"),
+            ("/unpin ", "usage: /unpin <seq>"),
+            ("/fold abc", "usage: /fold [seq]"),
+            ("/steer  ", "usage: /steer <text>"),
+            ("/redirect ", "usage: /redirect <text>"),
+            ("/requeue x", "usage: /requeue <seq>"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mut app = app(&root);
+            running_turn(&mut app);
+            type_text(&mut app, text);
+            press(&mut app, key(KeyCode::Enter, KeyModifiers::NONE));
+            assert_eq!(app.status, usage, "{text}");
+            assert_eq!(draft(&app), text);
+            assert!(app.transcript.is_empty());
+        }
+    }
+
+    #[test]
+    fn steer_without_an_active_turn_keeps_the_draft() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(&root);
+        type_text(&mut app, "/steer more");
+        press(&mut app, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.status, "no active turn · send a message instead");
+        assert_eq!(draft(&app), "/steer more");
+    }
+
+    #[test]
+    fn a_command_cannot_be_queued_behind_a_running_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(&root);
+        running_turn(&mut app);
+        type_text(&mut app, "/pin 3");
+        press(&mut app, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.status, "wait for the active turn to finish");
+        assert_eq!(draft(&app), "/pin 3");
+    }
+
+    #[test]
+    fn esc_leaves_one_layer_at_a_time() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(&root);
+        running_turn(&mut app);
+        app.transcript.push(TranscriptEntry::Tool {
+            id: "e1".into(),
+            code: String::new(),
+            operations: Vec::new(),
+            output: String::new(),
+            failed: false,
+            duration_ms: None,
+        });
+        press(&mut app, ctrl('e'));
+        app.selected_tool = Some(0);
+        let esc = key(KeyCode::Esc, KeyModifiers::NONE);
+
+        press(&mut app, esc);
+        assert!(app.selected_tool.is_none());
+        assert!(app.editor.is_expanded());
+        press(&mut app, esc);
+        assert!(!app.editor.is_expanded());
+        assert_ne!(app.status, "cancelling t1");
+        press(&mut app, esc);
+        assert_eq!(app.status, "cancelling t1");
+    }
+
+    #[test]
+    fn ctrl_c_on_an_idle_empty_draft_does_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(&root);
+        let status = app.status.clone();
+        press(&mut app, ctrl('c'));
+        assert!(app.transcript.is_empty());
+        assert_eq!(app.status, status);
     }
 
     #[test]
