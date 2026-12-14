@@ -24,7 +24,7 @@ curl -fsSL https://bun.sh/install | bash
 export PATH="$HOME/.bun/bin:$PATH"
 ```
 
-SQLite 由 `rusqlite` 的 `bundled` 特性始终静态编入二进制，不需要系统 `libsqlite3`。Linux 目标依赖在 `Cargo.toml` 中启用了 `openssl` 的 `vendored` 特性，直接通过 Cargo 编入静态 OpenSSL：
+SQLite 由 `rusqlite` 的 `bundled` 特性始终静态编入二进制，不需要系统 `libsqlite3`。HTTPS 使用 `rustls`，不链接 OpenSSL：
 
 ```bash
 cargo build --release --locked

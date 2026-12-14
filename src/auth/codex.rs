@@ -1,0 +1,301 @@
+use super::{Result, StoredCredential, account_id};
+use oauth2::{
+    AuthUrl, AuthorizationCode, ClientId, CsrfToken, PkceCodeChallenge, PkceCodeVerifier,
+    RedirectUrl, Scope, TokenResponse, TokenUrl, basic::BasicClient,
+    reqwest::Client as OAuthHttpClient,
+};
+use std::{
+    io::{Read as _, Write as _},
+    net::{Ipv4Addr, TcpListener, TcpStream},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use url::form_urlencoded;
+
+const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+const AUTH_URL: &str = "https://auth.openai.com/oauth/authorize";
+const TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
+const SCOPES: &[&str] = &["openid", "profile", "email", "offline_access"];
+const CALLBACK_PORT: u16 = 1455;
+const CALLBACK_PATH: &str = "/auth/callback";
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(120);
+const EXTRA_AUTH_PARAMS: &[(&str, &str)] = &[
+    ("id_token_add_organizations", "true"),
+    ("codex_cli_simplified_flow", "true"),
+    ("originator", "praxis"),
+];
+
+pub(super) async fn login(http: &OAuthHttpClient) -> Result<StoredCredential> {
+    let listener = bind_callback()?;
+    let port = listener.local_addr()?.port();
+    let redirect_uri = format!("http://localhost:{port}{CALLBACK_PATH}");
+    let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
+    let client = BasicClient::new(ClientId::new(CLIENT_ID.to_owned()))
+        .set_auth_uri(AuthUrl::new(AUTH_URL.to_owned())?)
+        .set_token_uri(TokenUrl::new(TOKEN_URL.to_owned())?)
+        .set_redirect_uri(RedirectUrl::new(redirect_uri.clone())?);
+    let mut request = client
+        .authorize_url(CsrfToken::new_random)
+        .set_pkce_challenge(challenge);
+    for scope in SCOPES {
+        request = request.add_scope(Scope::new((*scope).to_owned()));
+    }
+    for (name, value) in EXTRA_AUTH_PARAMS {
+        request = request.add_extra_param(*name, *value);
+    }
+    let (url, csrf) = request.url();
+    println!("Open this URL to log in:\n\n  {url}\n");
+    let _ = webbrowser::open(url.as_str());
+
+    let (code, state) = tokio::time::timeout(
+        LOGIN_TIMEOUT,
+        tokio::task::spawn_blocking(move || wait_for_callback(listener)),
+    )
+    .await
+    .map_err(|_| "Callback error: timed out waiting for browser callback (120s)".to_owned())?
+    .map_err(|error| format!("IO error: {error}"))??;
+    if state != csrf.secret().as_str() {
+        return Err("State mismatch (possible CSRF): received unexpected state value".into());
+    }
+    exchange_code(http, TOKEN_URL, &redirect_uri, &code, verifier).await
+}
+
+pub(super) async fn refresh(
+    http: &OAuthHttpClient,
+    refresh_token: &str,
+) -> Result<StoredCredential> {
+    refresh_at(http, TOKEN_URL, refresh_token).await
+}
+
+async fn exchange_code(
+    http: &OAuthHttpClient,
+    token_url: &str,
+    redirect_uri: &str,
+    code: &str,
+    verifier: PkceCodeVerifier,
+) -> Result<StoredCredential> {
+    let client = BasicClient::new(ClientId::new(CLIENT_ID.to_owned()))
+        .set_token_uri(TokenUrl::new(token_url.to_owned())?)
+        .set_redirect_uri(RedirectUrl::new(redirect_uri.to_owned())?);
+    let token = client
+        .exchange_code(AuthorizationCode::new(code.to_owned()))
+        .set_pkce_verifier(verifier)
+        .request_async(http)
+        .await?;
+    credential(&token, None)
+}
+
+async fn refresh_at(
+    http: &OAuthHttpClient,
+    token_url: &str,
+    refresh_token: &str,
+) -> Result<StoredCredential> {
+    let client = BasicClient::new(ClientId::new(CLIENT_ID.to_owned()))
+        .set_token_uri(TokenUrl::new(token_url.to_owned())?);
+    let token = client
+        .exchange_refresh_token(&oauth2::RefreshToken::new(refresh_token.to_owned()))
+        .request_async(http)
+        .await?;
+    credential(&token, Some(refresh_token))
+}
+
+fn credential(
+    token: &impl TokenResponse,
+    previous_refresh: Option<&str>,
+) -> Result<StoredCredential> {
+    let access = token.access_token().secret().clone();
+    let refresh = token
+        .refresh_token()
+        .map(|refresh| refresh.secret().clone())
+        .or_else(|| previous_refresh.map(str::to_owned))
+        .unwrap_or_default();
+    let expires_in = token
+        .expires_in()
+        .ok_or("Codex token response has no expiry")?
+        .as_secs();
+    let issued_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    Ok(StoredCredential {
+        kind: "oauth".to_owned(),
+        access: access.clone(),
+        refresh,
+        expires: issued_at.saturating_add(expires_in).saturating_mul(1000),
+        account_id: Some(account_id(&access)?),
+    })
+}
+
+fn bind_callback() -> Result<TcpListener> {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, CALLBACK_PORT)).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AddrInUse {
+            format!(
+                "Callback error: port {CALLBACK_PORT} is already in use; close other instances and retry"
+            )
+        } else {
+            format!("IO error: {error}")
+        }
+        .into()
+    })
+}
+
+fn wait_for_callback(listener: TcpListener) -> std::result::Result<(String, String), String> {
+    loop {
+        let (mut stream, _) = listener
+            .accept()
+            .map_err(|error| format!("IO error: {error}"))?;
+        let request = read_headers(&mut stream).map_err(|error| error.to_string())?;
+        if !is_callback(&request) {
+            let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+            continue;
+        }
+        let html = "<html><body>Login successful. You can close this tab.</body></html>";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+            html.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        return parse_callback(&request).map_err(|error| error.to_string());
+    }
+}
+
+fn read_headers(stream: &mut TcpStream) -> Result<String> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 512];
+    loop {
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        if buf.len() + read >= 16384 {
+            return Err("Callback error: request too large".into());
+        }
+        buf.extend_from_slice(&chunk[..read]);
+        if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+            break;
+        }
+    }
+    String::from_utf8(buf).map_err(|_| "Callback error: request is not valid UTF-8".into())
+}
+
+fn is_callback(request: &str) -> bool {
+    let path = request_target(request);
+    path.starts_with(CALLBACK_PATH) && path.contains("code=")
+}
+
+fn parse_callback(request: &str) -> Result<(String, String)> {
+    let path = request_target(request);
+    if path.is_empty() {
+        return Err("Callback error: malformed HTTP request".into());
+    }
+    let query = path.split_once('?').map(|(_, query)| query).unwrap_or("");
+    let mut code = None;
+    let mut state = None;
+    for (key, value) in form_urlencoded::parse(query.as_bytes()) {
+        match key.as_ref() {
+            "code" => code = Some(value.into_owned()),
+            "state" => state = Some(value.into_owned()),
+            _ => {}
+        }
+    }
+    Ok((
+        code.ok_or("Callback error: missing code param")?,
+        state.ok_or("Callback error: missing state param")?,
+    ))
+}
+
+fn request_target(request: &str) -> &str {
+    request
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use httpmock::prelude::*;
+
+    fn access_token() -> String {
+        let payload = URL_SAFE_NO_PAD
+            .encode(r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acct-test"}}"#);
+        format!("e30.{payload}.test")
+    }
+
+    #[test]
+    fn token_exchange_and_refresh_use_the_codex_form() {
+        let server = MockServer::start();
+        let access = access_token();
+        let exchange = server.mock(|when, then| {
+            when.method(POST)
+                .path("/token")
+                .header("accept", "application/json")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(concat!(
+                    "grant_type=authorization_code",
+                    "&code=AUTHCODE",
+                    "&code_verifier=VERIFIER",
+                    "&client_id=app_EMoamEEZ73f0CkXaXp7hrann",
+                    "&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback",
+                ));
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(format!(
+                    r#"{{"access_token":"{access}","refresh_token":"refresh-1","expires_in":3600,"token_type":"Bearer"}}"#
+                ));
+        });
+        let refresh = server.mock(|when, then| {
+            when.method(POST)
+                .path("/refresh")
+                .header("accept", "application/json")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(concat!(
+                    "grant_type=refresh_token",
+                    "&refresh_token=refresh-1",
+                    "&client_id=app_EMoamEEZ73f0CkXaXp7hrann",
+                ));
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(format!(
+                    r#"{{"access_token":"{access}","expires_in":1800,"token_type":"Bearer"}}"#
+                ));
+        });
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let http = OAuthHttpClient::builder().build().unwrap();
+            let stored = exchange_code(
+                &http,
+                &format!("{}/token", server.base_url()),
+                "http://localhost:1455/auth/callback",
+                "AUTHCODE",
+                PkceCodeVerifier::new("VERIFIER".into()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(stored.access, access);
+            assert_eq!(stored.refresh, "refresh-1");
+            assert_eq!(stored.account_id.as_deref(), Some("acct-test"));
+            assert_eq!(stored.kind, "oauth");
+
+            let refreshed = refresh_at(
+                &http,
+                &format!("{}/refresh", server.base_url()),
+                "refresh-1",
+            )
+            .await
+            .unwrap();
+            assert_eq!(refreshed.access, access);
+            assert_eq!(refreshed.refresh, "refresh-1");
+            assert!(refreshed.expires < stored.expires);
+        });
+        exchange.assert();
+        refresh.assert();
+    }
+}

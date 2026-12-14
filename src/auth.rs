@@ -1,8 +1,8 @@
+mod codex;
 mod minimax;
 mod zcode;
 use crate::Result;
 use jsonwebtoken::dangerous::insecure_decode_claims;
-use motosan_ai_oauth::{OAuthConfig, Token};
 use oauth2::{
     ClientId, DeviceAuthorizationUrl, RefreshToken, Scope, StandardDeviceAuthorizationResponse,
     TokenResponse, TokenUrl,
@@ -34,11 +34,6 @@ const KIMI_TOKEN_URL: &str = "https://auth.kimi.com/api/oauth/token";
 const GITHUB_COPILOT_USER_AGENT: &str = "GitHubCopilotChat/0.35.0";
 const PRAXIS_USER_AGENT: &str = concat!("praxis/", env!("CARGO_PKG_VERSION"));
 const REFRESH_MARGIN_MS: u64 = 5 * 60 * 1000;
-const EXTRA_AUTH_PARAMS: &[(&str, &str)] = &[
-    ("id_token_add_organizations", "true"),
-    ("codex_cli_simplified_flow", "true"),
-    ("originator", "praxis"),
-];
 const COPILOT_HEADERS: &[(&str, &str)] = &[
     ("user-agent", GITHUB_COPILOT_USER_AGENT),
     ("editor-version", "vscode/1.107.0"),
@@ -177,7 +172,7 @@ impl AuthStore {
                 minimax::login(&account_http()?, id).await?
             }
             "zcode" => zcode::login(&account_http()?).await?,
-            OPENAI_CODEX => stored_credential(motosan_ai_oauth::login(&oauth_config()).await?)?,
+            OPENAI_CODEX => codex::login(&oauth_http(OPENAI_CODEX)?).await?,
             GITHUB_COPILOT => {
                 let http = oauth_http(GITHUB_COPILOT)?;
                 let token = device_token(
@@ -321,9 +316,7 @@ impl AuthStore {
             "minimax-code" | "minimax-code-global" => {
                 minimax::refresh(&account_http()?, provider, &current.refresh).await
             }
-            OPENAI_CODEX => stored_credential(
-                motosan_ai_oauth::refresh(&oauth_config(), &current.refresh).await?,
-            ),
+            OPENAI_CODEX => codex::refresh(&oauth_http(OPENAI_CODEX)?, &current.refresh).await,
             GITHUB_COPILOT => {
                 let http = oauth_http(GITHUB_COPILOT)?;
                 exchange_copilot_token(
@@ -512,7 +505,7 @@ async fn exchange_copilot_token(
         request = request.header(*name, *value);
     }
     let response = request.send().await?.error_for_status()?;
-    let value: Value = response.json().await?;
+    let value: Value = serde_json::from_str(&response.text().await?)?;
     let access = value["token"]
         .as_str()
         .filter(|token| !token.is_empty())
@@ -575,25 +568,6 @@ fn login_report(info: &AuthProvider, credential: &StoredCredential) -> String {
     }
 }
 
-fn oauth_config() -> OAuthConfig {
-    let mut config = motosan_ai_oauth::providers::codex::codex();
-    config.redirect_uri_host = "localhost";
-    config.extra_auth_params = EXTRA_AUTH_PARAMS;
-    config
-}
-
-fn stored_credential(token: Token) -> Result<StoredCredential> {
-    let account_id = account_id(&token.access_token)?;
-    let expires = (token.issued_at + token.expires_in) * 1000;
-    Ok(StoredCredential {
-        kind: "oauth".to_owned(),
-        access: token.access_token,
-        refresh: token.refresh_token,
-        expires,
-        account_id: Some(account_id),
-    })
-}
-
 #[derive(Deserialize)]
 struct Claims {
     #[serde(rename = "https://api.openai.com/auth")]
@@ -643,21 +617,17 @@ fn write_private_json(path: &Path, data: &Map<String, Value>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use httpmock::prelude::*;
 
     #[test]
     fn stores_private_pi_credential() {
-        let payload = URL_SAFE_NO_PAD
-            .encode(r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acct-test"}}"#);
-        let token = Token {
-            access_token: format!("e30.{payload}.test"),
-            refresh_token: "refresh-test".to_owned(),
-            id_token: None,
-            expires_in: 3600,
-            issued_at: now_ms() / 1000,
+        let credential = StoredCredential {
+            kind: "oauth".to_owned(),
+            access: "access-test".to_owned(),
+            refresh: "refresh-test".to_owned(),
+            expires: now_ms() + 3_600_000,
+            account_id: Some("acct-test".to_owned()),
         };
-        let credential = stored_credential(token).unwrap();
         let root = tempfile::tempdir().unwrap();
         let store = AuthStore::new(root.path().join("config.toml"));
         store.write_oauth(OPENAI_CODEX, &credential).unwrap();
