@@ -3,13 +3,10 @@ name = "praxis"
 version = "0.1.0"
 edition = "2024"
 
-[features]
-bundled-sqlite = ["rusqlite/bundled"]
-
 [dependencies]
 serde_json = "1"
 indexmap = { version = "2.15.0", features = ["serde"] }
-rusqlite = { version = "0.44", features = ["fallible_uint"] }
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 toml = "1.2"
 serde = { version = "1.0.230", features = ["derive"] }
 libc = "0.2.191"
@@ -42,8 +39,10 @@ rpassword = "7"
 rand = "0.10"
 webbrowser = { version = "1.2.8", default-features = false }
 clap = { version = "4.6", features = ["derive"] }
+agent-client-protocol = { version = "5.9.0", features = ["stdio"] }
 
 [dev-dependencies]
+agent-client-protocol = { version = "5.9.0", features = ["process"] }
 base64 = "0.23"
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 httpmock = { version = "0.9", default-features = false }

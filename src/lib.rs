@@ -1,3 +1,4 @@
+pub mod acp;
 mod agent;
 pub mod auth;
 mod cancel;

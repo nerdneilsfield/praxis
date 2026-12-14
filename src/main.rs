@@ -109,6 +109,8 @@ enum Action {
     Run { prompt: String },
     /// Open the interactive terminal
     Tui,
+    /// Serve the Agent Client Protocol on stdio for an editor
+    Acp,
     /// Continue a conversation (defaults to the latest in this workspace)
     Resume { id: Option<String> },
     /// List, observe or change a conversation
@@ -283,6 +285,7 @@ fn cli() -> Result<()> {
             };
             return praxis::tui::run(config, Some(id));
         }
+        Some(A::Acp) => return praxis::acp::run(opts),
         Some(A::Session(action)) => return session_action(opts, action),
         Some(A::Run { prompt }) => return execute(opts, session, Command::Message(prompt)),
         Some(A::Model { name }) => return execute(opts, session, Command::Model(name)),

@@ -1,0 +1,372 @@
+//! `praxis acp` driven through a real ACP client over stdio, against a
+//! scripted model gateway.
+
+use agent_client_protocol::{
+    AcpAgent, Client,
+    schema::ProtocolVersion,
+    v1::schema::{
+        CancelNotification, ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest,
+        SessionId, SessionNotification, SessionUpdate, StopReason, ToolCallStatus, ToolKind,
+    },
+};
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    path::PathBuf,
+    process::Command,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Updates = Arc<Mutex<Vec<SessionUpdate>>>;
+
+struct Fixture {
+    root: PathBuf,
+    state: PathBuf,
+    workspace: PathBuf,
+    base_url: String,
+    stop: Arc<AtomicBool>,
+}
+
+impl Fixture {
+    /// A gateway that answers the model requests with `script`, in order.
+    fn start(name: &str, script: Vec<Value>) -> Result<Self> {
+        let root = PathBuf::from(format!("/tmp/prx-acp-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (home, workspace, state) = (root.join("home"), root.join("work"), root.join("state"));
+        for dir in [&home, &workspace, &state] {
+            fs::create_dir_all(dir)?;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let base_url = format!("http://{}", listener.local_addr()?);
+        listener.set_nonblocking(true)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (stopped, script) = (Arc::clone(&stop), Mutex::new(VecDeque::from(script)));
+        thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = serve(&mut stream, script.lock().unwrap().pop_front());
+            }
+        });
+        Ok(Self {
+            root,
+            state,
+            workspace,
+            base_url,
+            stop,
+        })
+    }
+
+    fn env(&self) -> [(&'static str, String); 2] {
+        [
+            ("HOME", self.root.join("home").display().to_string()),
+            ("PRAXIS_API_KEY", "acp-test-key".into()),
+        ]
+    }
+
+    fn args(&self, rest: &[&str]) -> Vec<String> {
+        let mut args = vec![
+            "--state-dir".into(),
+            self.state.display().to_string(),
+            "--workspace".into(),
+            self.workspace.display().to_string(),
+            "--model".into(),
+            "acp-test".into(),
+            "--base-url".into(),
+            self.base_url.clone(),
+        ];
+        args.extend(rest.iter().map(|arg| (*arg).to_owned()));
+        args
+    }
+
+    fn agent(&self) -> AcpAgent {
+        let env = self.env().map(|(name, value)| format!("{name}={value}"));
+        let bin = env!("CARGO_BIN_EXE_praxis").to_owned();
+        AcpAgent::from_args(env.into_iter().chain([bin]).chain(self.args(&["acp"]))).unwrap()
+    }
+
+    fn cli(&self, rest: &[&str]) -> String {
+        let output = Command::new(env!("CARGO_BIN_EXE_praxis"))
+            .args(self.args(rest))
+            .envs(self.env())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{rest:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = Command::new(env!("CARGO_BIN_EXE_praxis"))
+            .args(["--state-dir"])
+            .arg(&self.state)
+            .args(["daemon", "stop"])
+            .envs(self.env())
+            .output();
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Read one model request and answer it as a streamed response.
+fn serve(stream: &mut std::net::TcpStream, output: Option<Value>) -> Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse()?;
+        }
+    }
+    reader.read_exact(&mut vec![0; length])?;
+    let output = output.ok_or("the script has no more responses")?;
+    let text: String = output
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["type"] == "message")
+        .filter_map(|item| item["content"][0]["text"].as_str())
+        .collect();
+    let mut body = String::new();
+    if !text.is_empty() {
+        body += &event(
+            json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": text}),
+        );
+    }
+    body += &event(json!({"type": "response.completed", "response": {
+        "id": "r", "model": "acp-test", "status": "completed", "output": output}}));
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )?;
+    Ok(())
+}
+
+fn event(data: Value) -> String {
+    format!(
+        "event: {}\r\ndata: {data}\r\n\r\n",
+        data["type"].as_str().unwrap()
+    )
+}
+
+fn shell(command: &str) -> Value {
+    json!([{"type": "function_call", "name": "shell", "call_id": "c1",
+        "arguments": json!({"command": command}).to_string()}])
+}
+
+fn answer(text: &str) -> Value {
+    json!([{"type": "message", "role": "assistant",
+        "content": [{"type": "output_text", "text": text}]}])
+}
+
+fn status(update: &SessionUpdate) -> Option<ToolCallStatus> {
+    match update {
+        SessionUpdate::ToolCall(call) => Some(call.status),
+        SessionUpdate::ToolCallUpdate(update) => update.fields.status,
+        _ => None,
+    }
+}
+
+fn message_text(updates: &[SessionUpdate]) -> String {
+    updates
+        .iter()
+        .filter_map(|update| match update {
+            SessionUpdate::AgentMessageChunk(chunk) => match &chunk.content {
+                ContentBlock::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// Initialize, open a session, run `body`, with every update recorded.
+fn drive<F>(fixture: &Fixture, body: F) -> Result<Updates>
+where
+    F: AsyncFnOnce(
+        agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Agent>,
+        SessionId,
+        Updates,
+    ) -> agent_client_protocol::Result<()>,
+{
+    let updates = Updates::default();
+    let sink = Arc::clone(&updates);
+    let seen = Arc::clone(&updates);
+    let workspace = fixture.workspace.clone();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            Client
+                .v1()
+                .on_receive_notification(
+                    async move |notification: SessionNotification, _cx| {
+                        sink.lock().unwrap().push(notification.update);
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_notification!(),
+                )
+                .connect_with(fixture.agent(), async move |cx| {
+                    let init = cx
+                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                        .block_task()
+                        .await?;
+                    assert!(init.agent_capabilities.load_session);
+                    assert!(!init.agent_capabilities.prompt_capabilities.image);
+                    let created = cx
+                        .send_request(NewSessionRequest::new(workspace))
+                        .block_task()
+                        .await?;
+                    body(cx, created.session_id, seen).await
+                }),
+        )
+        .await
+    })??;
+    Ok(updates)
+}
+
+#[test]
+fn prompt_streams_tool_calls_and_text() -> Result<()> {
+    let fixture = Fixture::start("prompt", vec![shell("echo hi"), answer("all done")])?;
+    let updates = drive(&fixture, async |cx, session, _| {
+        let reply = cx
+            .send_request(PromptRequest::new(session, vec!["say hi".into()]))
+            .block_task()
+            .await?;
+        assert_eq!(reply.stop_reason, StopReason::EndTurn);
+        Ok(())
+    })?;
+    let updates = updates.lock().unwrap();
+    let call = updates
+        .iter()
+        .find_map(|update| match update {
+            SessionUpdate::ToolCall(call) => Some(call),
+            _ => None,
+        })
+        .expect("tool_call");
+    assert_eq!(
+        (call.kind, call.title.as_str()),
+        (ToolKind::Execute, "echo hi")
+    );
+    assert_eq!(
+        updates.iter().filter_map(status).collect::<Vec<_>>(),
+        [ToolCallStatus::InProgress, ToolCallStatus::Completed]
+    );
+    assert_eq!(message_text(&updates), "all done");
+    Ok(())
+}
+
+#[test]
+fn cancel_ends_the_turn_as_cancelled() -> Result<()> {
+    let fixture = Fixture::start("cancel", vec![shell("sleep 30")])?;
+    drive(&fixture, async |cx, session, updates| {
+        let reply = cx.send_request(PromptRequest::new(session.clone(), vec!["wait".into()]));
+        while !updates
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|update| status(update) == Some(ToolCallStatus::InProgress))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        cx.send_notification(CancelNotification::new(session))?;
+        assert_eq!(reply.block_task().await?.stop_reason, StopReason::Cancelled);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn session_outlives_the_editor_and_can_be_loaded() -> Result<()> {
+    let fixture = Fixture::start("persist", vec![shell("echo kept"), answer("finished")])?;
+    let id = Arc::new(Mutex::new(String::new()));
+    let seen_id = Arc::clone(&id);
+    drive(&fixture, async move |cx, session, _| {
+        *seen_id.lock().unwrap() = session.0.to_string();
+        cx.send_request(PromptRequest::new(session, vec!["go".into()]))
+            .block_task()
+            .await?;
+        Ok(())
+    })?;
+    let id = id.lock().unwrap().clone();
+    assert!(fixture.cli(&["session", "list"]).contains(&id));
+    assert!(
+        fixture
+            .cli(&["session", "attach", &id])
+            .contains("turn_finished")
+    );
+
+    // A new editor connection replays the history through session/load.
+    let replay = {
+        let workspace = fixture.workspace.clone();
+        let updates = Updates::default();
+        let sink = Arc::clone(&updates);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                Client
+                    .v1()
+                    .on_receive_notification(
+                        async move |notification: SessionNotification, _cx| {
+                            sink.lock().unwrap().push(notification.update);
+                            Ok(())
+                        },
+                        agent_client_protocol::on_receive_notification!(),
+                    )
+                    .connect_with(fixture.agent(), async move |cx| {
+                        cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                            .block_task()
+                            .await?;
+                        cx.send_request(
+                            agent_client_protocol::v1::schema::LoadSessionRequest::new(
+                                SessionId::new(id),
+                                workspace,
+                            ),
+                        )
+                        .block_task()
+                        .await?;
+                        Ok(())
+                    }),
+            )
+            .await
+        })??;
+        updates
+    };
+    let replay = replay.lock().unwrap();
+    assert!(matches!(
+        replay.first(),
+        Some(SessionUpdate::UserMessageChunk(_))
+    ));
+    assert_eq!(
+        replay.iter().filter_map(status).collect::<Vec<_>>(),
+        [ToolCallStatus::InProgress, ToolCallStatus::Completed]
+    );
+    assert_eq!(message_text(&replay), "finished");
+    Ok(())
+}
