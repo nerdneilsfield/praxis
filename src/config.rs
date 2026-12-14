@@ -18,7 +18,15 @@ pub const REASONING_EFFORTS: &[&str] =
     &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 const BUILTIN_MODELS: &str = include_str!("builtin-models.json");
 mod catalog;
-pub(crate) use catalog::refresh_background as refresh_models_background;
+pub(crate) use catalog::{
+    refresh as refresh_models, refresh_background as refresh_models_background,
+};
+
+pub(crate) fn subscription_model(name: &str) -> bool {
+    name.split_once('/').is_some_and(|(provider, _)| {
+        provider == "cline-pass" || auth::builtin_provider(provider).is_some()
+    })
+}
 
 #[derive(Clone, Default)]
 pub struct Options {
@@ -320,7 +328,9 @@ struct ProviderEntry {
 struct ModelEntry {
     id: String,
     name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     api: Option<ModelApi>,
     context_window: Option<usize>,
     max_tokens: Option<usize>,
@@ -810,8 +820,11 @@ impl ModelCatalog {
     }
 
     fn merge_json(&mut self, path: &Path, text: &str, mode: MergeMode) -> Result<usize> {
-        let file: ModelsFile =
+        let mut file: ModelsFile =
             serde_json::from_str(text).map_err(|error| format!("{}: {error}", path.display()))?;
+        if mode == MergeMode::Builtin {
+            catalog::add_accounts(&mut file);
+        }
         self.merge_file(path, file, mode)
     }
 
@@ -830,6 +843,11 @@ impl ModelCatalog {
             let provider_api_key = provider.api_key;
             let provider_api_key_env = provider.api_key_env;
             let provider_headers = provider.headers;
+            let existing_provider = self
+                .providers
+                .get(&provider_id)
+                .cloned()
+                .unwrap_or_default();
             let mut key_envs = BTreeSet::new();
             if let Some(api_key) = &provider_api_key {
                 collect_env_references(api_key, &mut key_envs);
@@ -841,11 +859,6 @@ impl ModelCatalog {
                 .clone()
                 .or_else(|| key_envs.first().cloned())
                 .unwrap_or_default();
-            let mut env_references = key_envs;
-            for value in provider_headers.values() {
-                collect_env_references(value, &mut env_references);
-            }
-            let env_references = env_references.into_iter().collect::<Vec<_>>();
             for entry in provider.models {
                 let id = entry.id.trim();
                 if id.is_empty() {
@@ -870,8 +883,8 @@ impl ModelCatalog {
                     }
                 }
                 let existing = self.models.get(&key).cloned();
-                let api = entry
-                    .api
+                let file_api = (mode != MergeMode::Remote).then_some(entry.api).flatten();
+                let mut api = file_api
                     .or(provider_api)
                     .or_else(|| existing.as_ref().map(|model| model.api))
                     .ok_or_else(|| {
@@ -880,9 +893,19 @@ impl ModelCatalog {
                             path.display()
                         )
                     })?;
-                let base_url = entry
-                    .base_url
-                    .clone()
+                if provider_id == "openai-codex" {
+                    api = ModelApi::OpenaiCodexResponses;
+                } else if api == ModelApi::OpenaiCodexResponses {
+                    return Err(format!(
+                        "{}: providers.{provider_id}.models.{id}.api is only valid for openai-codex",
+                        path.display()
+                    )
+                    .into());
+                }
+                let file_base_url = (mode != MergeMode::Remote)
+                    .then_some(entry.base_url.clone())
+                    .flatten();
+                let base_url = file_base_url
                     .or_else(|| provider_base_url.clone())
                     .or_else(|| existing.as_ref().and_then(|model| model.base_url.clone()))
                     .ok_or_else(|| {
@@ -896,14 +919,22 @@ impl ModelCatalog {
                         .as_ref()
                         .map_or(DEFAULT_CONTEXT_WINDOW, |model| model.context_window)
                 });
-                let reserve_output_tokens = entry.max_tokens.unwrap_or_else(|| {
-                    existing
-                        .as_ref()
-                        .map_or(DEFAULT_RESERVE_OUTPUT_TOKENS, |model| {
-                            model.reserve_output_tokens
-                        })
-                });
+                let fallback_reserve = existing
+                    .as_ref()
+                    .map_or(DEFAULT_RESERVE_OUTPUT_TOKENS, |model| {
+                        model.reserve_output_tokens
+                    });
+                let requested_reserve = entry.max_tokens.unwrap_or(fallback_reserve);
+                let reserve_output_tokens =
+                    if mode == MergeMode::Remote && requested_reserve >= context_window {
+                        fallback_reserve.min(context_window / 2)
+                    } else {
+                        requested_reserve
+                    };
                 if context_window == 0 || reserve_output_tokens >= context_window {
+                    if mode == MergeMode::Remote {
+                        continue;
+                    }
                     return Err(format!(
                         "{}: providers.{provider_id}.models.{id}.contextWindow must be positive \
                          and greater than maxTokens",
@@ -911,7 +942,7 @@ impl ModelCatalog {
                     )
                     .into());
                 }
-                let pricing = prices(ModelPrices {
+                let requested_pricing = ModelPrices {
                     input: entry
                         .cost
                         .input
@@ -925,16 +956,48 @@ impl ModelCatalog {
                         .cost
                         .output
                         .or_else(|| existing.as_ref().and_then(|model| model.pricing.output)),
-                })
-                .map_err(|error| {
-                    format!(
-                        "{}: providers.{provider_id}.models.{id}.cost: {error}",
-                        path.display()
-                    )
-                })?;
-                let provider_auth_changed = provider_api_key.is_some()
-                    || provider_api_key_env.is_some()
-                    || !provider_headers.is_empty();
+                };
+                let pricing = match prices(requested_pricing) {
+                    Ok(pricing) => pricing,
+                    Err(_) if mode == MergeMode::Remote => {
+                        existing.as_ref().map_or_default(|model| model.pricing)
+                    }
+                    Err(error) => {
+                        return Err(format!(
+                            "{}: providers.{provider_id}.models.{id}.cost: {error}",
+                            path.display()
+                        )
+                        .into());
+                    }
+                };
+                let provider_auth_changed =
+                    provider_api_key.is_some() || provider_api_key_env.is_some();
+                let api_key_env = if provider_auth_changed {
+                    api_key_env.clone()
+                } else {
+                    existing
+                        .as_ref()
+                        .map_or_else(|| api_key_env.clone(), |model| model.api_key_env.clone())
+                };
+                let headers = if provider_headers.is_empty() {
+                    &existing_provider.headers
+                } else {
+                    &provider_headers
+                };
+                let mut env_references = BTreeSet::new();
+                if !api_key_env.is_empty() {
+                    env_references.insert(api_key_env.clone());
+                }
+                if let Some(api_key) = provider_api_key
+                    .as_ref()
+                    .or(existing_provider.api_key.as_ref())
+                {
+                    collect_env_references(api_key, &mut env_references);
+                }
+                for value in headers.values() {
+                    collect_env_references(value, &mut env_references);
+                }
+                let env_references = env_references.into_iter().collect::<Vec<_>>();
                 if mode == MergeMode::Remote {
                     self.remote_models.insert(key.clone());
                 } else if mode == MergeMode::User {
@@ -953,21 +1016,9 @@ impl ModelCatalog {
                         }),
                         api,
                         base_url: Some(base_url),
-                        api_key_env: if provider_auth_changed {
-                            api_key_env.clone()
-                        } else {
-                            existing
-                                .as_ref()
-                                .map_or(api_key_env.clone(), |model| model.api_key_env.clone())
-                        },
+                        api_key_env,
                         api_key_env_explicit: false,
-                        env_references: if provider_auth_changed {
-                            env_references.clone()
-                        } else {
-                            existing.as_ref().map_or(env_references.clone(), |model| {
-                                model.env_references.clone()
-                            })
-                        },
+                        env_references,
                         context_window,
                         reserve_output_tokens,
                         pricing,
@@ -975,7 +1026,10 @@ impl ModelCatalog {
                 );
                 model_count += 1;
             }
-            let existing = self.providers.remove(&provider_id).unwrap_or_default();
+            let existing = self
+                .providers
+                .remove(&provider_id)
+                .unwrap_or(existing_provider);
             self.providers.insert(
                 provider_id,
                 CatalogProvider {
@@ -992,6 +1046,10 @@ impl ModelCatalog {
             );
         }
         Ok(model_count)
+    }
+
+    fn contains(&self, query: &str) -> bool {
+        self.models.contains_key(query) || self.models.values().any(|spec| spec.id == query)
     }
 
     pub fn resolve(&self, query: &str) -> Result<(String, ModelSpec)> {
@@ -1035,7 +1093,7 @@ impl ModelCatalog {
     }
 
     pub fn runtime(&self, model: &SessionModel) -> Result<RuntimeModel> {
-        if model.provider.is_none() {
+        let Some(provider_id) = model.provider.as_deref() else {
             let api_key = if model.api_key_env.is_empty() {
                 None
             } else {
@@ -1060,17 +1118,12 @@ impl ModelCatalog {
                 headers: BTreeMap::new(),
                 oauth: None,
             });
-        }
+        };
         let spec = self
             .models
             .get(&model.key)
             .ok_or_else(|| format!("unknown model {:?}; use /models to list models", model.key))?;
-        let provider = model
-            .provider
-            .as_ref()
-            .and_then(|provider| self.providers.get(provider))
-            .ok_or_else(|| format!("unknown model provider {:?}", model.provider))?;
-        let provider_id = model.provider.as_deref().unwrap_or_default();
+        let provider = &self.providers[provider_id];
         let oauth = auth::oauth_provider(provider_id)
             .map(|_| {
                 self.config_path
@@ -1126,9 +1179,6 @@ impl ModelCatalog {
                     .map_err(|error| format!("could not resolve header {name:?}: {error}").into())
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
-        if spec.api == ModelApi::OpenaiCodexResponses && provider_id != "openai-codex" {
-            return Err("openai-codex credentials require the openai-codex provider".into());
-        }
         Ok(RuntimeModel {
             id: spec.id.clone(),
             api: spec.api,
@@ -1375,13 +1425,19 @@ impl Config {
                 &s
             },
         );
+        if let Some(name) = model.as_deref()
+            && subscription_model(name)
+            && !model_catalog.contains(name)
+            && catalog::refresh(&state_dir, true)?
+        {
+            model_catalog = ModelCatalog::load(&models_path, &state_dir)?.0;
+        }
         if let Some(base_url) = base_override.as_ref() {
             for spec in model_catalog.models.values_mut() {
-                if spec.api != ModelApi::OpenaiCodexResponses
-                    && spec
-                        .provider
-                        .as_deref()
-                        .is_none_or(|provider| auth::oauth_provider(provider).is_none())
+                if spec
+                    .provider
+                    .as_deref()
+                    .is_none_or(|provider| auth::oauth_provider(provider).is_none())
                 {
                     spec.base_url = Some(base_url.clone());
                 }
@@ -1406,9 +1462,7 @@ impl Config {
         let catalog_selected = model
             .as_deref()
             .filter(|query| {
-                user_has_models
-                    || model_catalog.models.contains_key(*query)
-                    || model_catalog.models.values().any(|spec| spec.id == **query)
+                user_has_models || subscription_model(query) || model_catalog.contains(query)
             })
             .map(|query| model_catalog.resolve(query))
             .transpose()?;
@@ -1516,7 +1570,16 @@ impl Config {
         }
         let context_window = selected.context_window;
         let reserve_output_tokens = selected.reserve_output_tokens;
-        if context_window == 0 || reserve_output_tokens >= context_window {
+        if selected.provider.is_none()
+            && model
+                .as_deref()
+                .is_some_and(|model| model.trim().is_empty())
+        {
+            return Err(format!("{global}: model.name must not be empty").into());
+        }
+        if selected.provider.is_none()
+            && (context_window == 0 || reserve_output_tokens >= context_window)
+        {
             return Err(format!(
                 "{global}: model.context_window must be positive and greater than model.reserve_output_tokens"
             )
@@ -2115,7 +2178,7 @@ mod tests {
             ),
             (
                 "openai-codex/gpt-6.2-sol",
-                "https://chatgpt.com/backend-api",
+                "https://chatgpt.com/backend-api/codex",
             ),
         ] {
             let selected = Config::load(Options {

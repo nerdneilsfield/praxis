@@ -197,7 +197,7 @@ fn run(mut link: Link, request: Value, registry: Registry, state: PathBuf) -> Re
         link.send(&json!({"type": "result", "text": report}))?;
         return link.send(&json!({"type": "idle"}));
     }
-    let selection = match command.selection(&config) {
+    let selection = match command.selection() {
         Ok(selection) => selection,
         Err(error) => return link.error(&error.to_string()),
     };

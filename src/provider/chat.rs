@@ -46,11 +46,6 @@ impl Chat {
             ModelApi::OpenaiCodexResponses => AdapterKind::OpenAIResp,
         };
         let (model, mut url) = runtime_model_url(&config)?;
-        if config.api == ModelApi::OpenaiCodexResponses && config.oauth.is_none() {
-            return Err(
-                "openai-codex requires ChatGPT login; run `praxis login openai-codex`".into(),
-            );
-        }
         let api_key = take_auth_headers(&mut config.headers)
             .or(config.api_key)
             .unwrap_or_default();
@@ -143,7 +138,16 @@ async fn exchange(
     let mut headers = headers.clone();
     if let Some((auth, provider)) = oauth {
         let credentials = auth.credentials(provider).await?;
-        target.auth = AuthData::from_single(credentials.access_token);
+        if matches!(provider.as_str(), "minimax-code" | "minimax-code-global") {
+            headers.insert(
+                "authorization".into(),
+                format!("Bearer {}", credentials.access_token),
+            );
+            headers.insert("x-mavis-agent-id".into(), "main".into());
+            target.auth = AuthData::from_single("praxis");
+        } else {
+            target.auth = AuthData::from_single(credentials.access_token);
+        }
         if let Some(account_id) = credentials.account_id {
             codex_headers(&mut headers, account_id);
         }

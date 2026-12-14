@@ -1,3 +1,5 @@
+mod minimax;
+mod zcode;
 use crate::Result;
 use jsonwebtoken::dangerous::insecure_decode_claims;
 use motosan_ai_oauth::{OAuthConfig, Token};
@@ -75,7 +77,12 @@ pub struct AuthProvider {
 
 pub fn auth_method(provider: &str) -> AuthMethod {
     match provider {
-        OPENAI_CODEX | GITHUB_COPILOT | KIMI_CODING => AuthMethod::OAuth,
+        OPENAI_CODEX
+        | GITHUB_COPILOT
+        | KIMI_CODING
+        | "minimax-code"
+        | "minimax-code-global"
+        | "zcode" => AuthMethod::OAuth,
         _ => AuthMethod::ApiKey,
     }
 }
@@ -142,6 +149,9 @@ impl AuthStore {
                 info.label
             )
         })?;
+        if provider == "zcode" {
+            return zcode::credentials(&account_http()?, &current).await;
+        }
         if current.expires <= now_ms() + REFRESH_MARGIN_MS {
             current = self.refresh(provider, &current).await.map_err(|error| {
                 format!(
@@ -163,6 +173,10 @@ impl AuthStore {
             AuthMethod::OAuth => {}
         }
         let credential = match provider.id.as_str() {
+            id @ ("minimax-code" | "minimax-code-global") => {
+                minimax::login(&account_http()?, id).await?
+            }
+            "zcode" => zcode::login(&account_http()?).await?,
             OPENAI_CODEX => stored_credential(motosan_ai_oauth::login(&oauth_config()).await?)?,
             GITHUB_COPILOT => {
                 let http = oauth_http(GITHUB_COPILOT)?;
@@ -235,28 +249,15 @@ impl AuthStore {
     }
 
     pub fn status(&self, provider: &str) -> Result<Status> {
-        let Some(value) = self.read_map()?.remove(provider) else {
-            return Ok(Status::LoggedOut);
-        };
-        match value["type"].as_str() {
-            Some("oauth") => {
-                let credential = oauth_credential(provider, value)?;
-                Ok(Status::LoggedIn {
-                    account_id: credential.account_id,
-                })
-            }
-            Some("api_key") if value["key"].as_str().is_some_and(|key| !key.is_empty()) => {
-                Ok(Status::LoggedIn { account_id: None })
-            }
-            _ => Err(format!("invalid {provider} credential in auth.json").into()),
-        }
+        credential_status(provider, self.read_map()?.remove(provider))
     }
 
     pub fn status_report(&self, providers: &[AuthProvider]) -> Result<String> {
+        let mut data = self.read_map()?;
         providers
             .iter()
             .map(|info| {
-                Ok(match self.status(&info.id)? {
+                Ok(match credential_status(&info.id, data.remove(&info.id))? {
                     Status::LoggedOut => format!("{}: logged out", info.label),
                     Status::LoggedIn {
                         account_id: Some(account_id),
@@ -268,13 +269,6 @@ impl AuthStore {
             })
             .collect::<Result<Vec<_>>>()
             .map(|lines| lines.join("\n"))
-    }
-
-    pub fn status_label(&self, provider: &str) -> Result<&'static str> {
-        Ok(match self.status(provider)? {
-            Status::LoggedOut => "logged out",
-            Status::LoggedIn { .. } => "logged in",
-        })
     }
 
     pub fn api_key(&self, provider: &str) -> Result<Option<String>> {
@@ -332,6 +326,9 @@ impl AuthStore {
         let info = oauth_provider(provider)
             .ok_or_else(|| format!("unknown OAuth provider {provider:?}"))?;
         match provider {
+            "minimax-code" | "minimax-code-global" => {
+                minimax::refresh(&account_http()?, provider, &current.refresh).await
+            }
             OPENAI_CODEX => stored_credential(
                 motosan_ai_oauth::refresh(&oauth_config(), &current.refresh).await?,
             ),
@@ -354,9 +351,27 @@ impl AuthStore {
     }
 }
 
+fn credential_status(provider: &str, value: Option<Value>) -> Result<Status> {
+    let Some(value) = value else {
+        return Ok(Status::LoggedOut);
+    };
+    match value["type"].as_str() {
+        Some("oauth") => {
+            let credential = oauth_credential(provider, value)?;
+            Ok(Status::LoggedIn {
+                account_id: credential.account_id,
+            })
+        }
+        Some("api_key") if value["key"].as_str().is_some_and(|key| !key.is_empty()) => {
+            Ok(Status::LoggedIn { account_id: None })
+        }
+        _ => Err(format!("invalid {provider} credential in auth.json").into()),
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AuthCommand {
-    Login(Option<String>),
+    Login(String),
     Logout(String),
     Status,
 }
@@ -364,7 +379,7 @@ pub enum AuthCommand {
 impl AuthCommand {
     pub fn parse(args: &[&str]) -> Result<Self> {
         match args {
-            ["login", provider] => Ok(Self::Login(Some((*provider).to_owned()))),
+            ["login", provider] => Ok(Self::Login((*provider).to_owned())),
             ["logout", provider] => Ok(Self::Logout((*provider).to_owned())),
             ["auth", "status"] => Ok(Self::Status),
             _ => Err("expected login <provider>, logout <provider> or auth status".into()),
@@ -373,9 +388,6 @@ impl AuthCommand {
 
     pub fn from_slash(input: &str) -> Option<Result<Self>> {
         let input = input.strip_prefix('/')?.trim();
-        if input == "login" {
-            return Some(Ok(Self::Login(None)));
-        }
         let args = input.split_whitespace().collect::<Vec<_>>();
         match args.first().copied() {
             Some("login" | "logout" | "auth") => Some(Self::parse(&args)),
@@ -386,17 +398,16 @@ impl AuthCommand {
     pub async fn execute(self, store: &AuthStore, providers: &[AuthProvider]) -> Result<String> {
         match self {
             Self::Login(provider) => {
-                let provider = provider.ok_or("login requires a provider")?;
                 let provider = providers
                     .iter()
-                    .find(|candidate| candidate.id == provider)
+                    .find(|candidate| candidate.id == provider.as_str())
                     .ok_or_else(|| format!("unknown login provider {provider:?}"))?;
                 store.login(provider).await
             }
             Self::Logout(provider) => {
                 let label = providers
                     .iter()
-                    .find(|candidate| candidate.id == provider)
+                    .find(|candidate| candidate.id == provider.as_str())
                     .ok_or_else(|| format!("unknown login provider {provider:?}"))?
                     .label
                     .clone();
@@ -413,12 +424,18 @@ fn oauth_credential(provider: &str, value: Value) -> Result<StoredCredential> {
         serde_json::from_value(value).map_err(|error| format!("invalid auth.json: {error}"))?;
     if credential.kind != "oauth"
         || credential.access.is_empty()
-        || credential.refresh.is_empty()
+        || (provider != "zcode" && credential.refresh.is_empty())
         || (provider == OPENAI_CODEX && credential.account_id.as_deref().is_none_or(str::is_empty))
     {
         return Err(format!("invalid {provider} credential in auth.json").into());
     }
     Ok(credential)
+}
+
+fn account_http() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?)
 }
 
 fn oauth_http(provider: &str) -> Result<OAuthHttpClient> {

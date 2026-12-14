@@ -4,8 +4,7 @@ use crate::{
     check, checkpoint,
     checkpoint::PromptItem,
     config::{
-        Config, Mcp as McpConfig, ModelCatalog, ModelSpec, REASONING_EFFORTS, SessionConfig,
-        reasoning_effort,
+        Config, Mcp as McpConfig, ModelCatalog, REASONING_EFFORTS, SessionConfig, reasoning_effort,
     },
     context, context_budget,
     context_budget::ContextStats,
@@ -78,7 +77,7 @@ struct Execute {
 }
 
 pub enum Selection {
-    Model { name: String, spec: Box<ModelSpec> },
+    Model { name: String },
     Effort(&'static str),
 }
 
@@ -133,15 +132,9 @@ impl Command {
         )
     }
 
-    pub fn selection(&self, config: &Config) -> Result<Option<Selection>> {
+    pub fn selection(&self) -> Result<Option<Selection>> {
         match self {
-            Self::Model(Some(name)) => {
-                let spec = config.model_spec(name)?;
-                Ok(Some(Selection::Model {
-                    name: name.clone(),
-                    spec: Box::new(spec),
-                }))
-            }
+            Self::Model(Some(name)) => Ok(Some(Selection::Model { name: name.clone() })),
             Self::Effort(Some(effort)) => {
                 let effort = reasoning_effort(effort).ok_or_else(|| {
                     format!(
@@ -279,8 +272,8 @@ impl Session {
 
     pub fn select(&mut self, selection: Selection) -> Result<String> {
         match selection {
-            Selection::Model { name, spec } => {
-                let spec = *spec;
+            Selection::Model { name } => {
+                let spec = self.catalog.resolve(&name)?.1;
                 self.fixed.model.name = Some(name.clone());
                 self.fixed.model.key = spec.key;
                 self.fixed.model.id = spec.id;
@@ -306,15 +299,18 @@ impl Session {
 
     pub fn model(&self) -> Result<Chat> {
         let mut config = self.catalog.runtime(&self.fixed.model)?;
-        if self.fixed.model.provider.as_deref() == Some("opencode-go")
+        let session_header = match self.fixed.model.provider.as_deref() {
+            Some("opencode-go") => Some("x-opencode-session"),
+            Some("minimax-code" | "minimax-code-global") => Some("x-mavis-session-id"),
+            _ => None,
+        };
+        if let Some(header) = session_header
             && !config
                 .headers
                 .keys()
-                .any(|name| name.eq_ignore_ascii_case("x-opencode-session"))
+                .any(|key| key.eq_ignore_ascii_case(header))
         {
-            config
-                .headers
-                .insert("x-opencode-session".into(), self.id().into());
+            config.headers.insert(header.into(), self.id().into());
         }
         Chat::new(config, self.fixed.model.effort.clone())
     }
@@ -486,7 +482,7 @@ impl Session {
     pub fn context_stats(&self) -> Result<ContextStats> {
         let snapshot = self.history.snapshot()?;
         let items = self.restore()?;
-        let budget = self.context_budget()?;
+        let budget = self.context_budget();
         let events = self.history.events(0, i64::MAX)?;
         Ok(ContextStats {
             context_window: self.fixed.model.context_window,
@@ -508,7 +504,7 @@ impl Session {
     pub fn compact(&mut self, model: &mut impl Provider) -> Result<ContextStats> {
         let snapshot = self.history.snapshot()?;
         let tools = snapshot.tools();
-        let budget = self.context_budget()?;
+        let budget = self.context_budget();
         let items = self.restore()?;
         let units = checkpoint::turn_units(&items);
         if units.len() <= 1 {
@@ -577,15 +573,9 @@ impl Session {
         self.context_stats()
     }
 
-    fn context_budget(&self) -> Result<usize> {
+    fn context_budget(&self) -> usize {
         let model = &self.fixed.model;
-        if model.context_window == 0 || model.reserve_output_tokens >= model.context_window {
-            return Err(
-                "model.context_window must be positive and greater than model.reserve_output_tokens"
-                    .into(),
-            );
-        }
-        Ok(model.context_window - model.reserve_output_tokens)
+        model.context_window - model.reserve_output_tokens
     }
 
     pub fn turn(&mut self, model: &mut impl Provider, prompt: &str) -> Result<String> {
@@ -719,7 +709,7 @@ impl Session {
                 input,
                 &instructions,
                 &tools,
-                self.context_budget()?,
+                self.context_budget(),
                 self.history.turn_id(),
             )?;
             let response = model.respond(json!({
@@ -903,7 +893,7 @@ impl Session {
             &input,
             &instructions,
             &tools,
-            self.context_budget()?,
+            self.context_budget(),
             self.history.turn_id(),
         )?;
         let response = model.respond(json!({
@@ -1009,7 +999,7 @@ impl Session {
     /// Close the records of executions that started and never finished. Such
     /// an execution is never run again.
     fn mark_unknown(&mut self) -> Result<()> {
-        let events = self.history.events(0, i64::MAX)?;
+        let events = self.history.execution_events()?;
         for (execution_id, call_id, turn) in unfinished_executions(&events) {
             self.history.event_in(
                 &turn,
@@ -1028,12 +1018,9 @@ impl Session {
     /// Rebuild the request input from the finished turns of this session. An
     /// unfinished turn stays in the history and is not sent again.
     fn restore(&self) -> Result<Vec<PromptItem>> {
-        let events = self.history.events(0, i64::MAX)?;
-        let boundary = events
-            .iter()
-            .rev()
-            .find(|event| event.kind == "context_compact");
+        let boundary = self.history.latest_context_compact()?;
         let replay_from = boundary
+            .as_ref()
             .map(|event| {
                 event.payload["tail_start_seq"]
                     .as_i64()
@@ -1041,13 +1028,8 @@ impl Session {
             })
             .transpose()?
             .unwrap_or(0);
-        let finished: Vec<String> = events
-            .iter()
-            .filter(|event| event.kind == "turn_finished")
-            .map(|event| event.turn.clone())
-            .collect();
         let mut input = Vec::new();
-        if let Some(event) = boundary {
+        if let Some(event) = &boundary {
             let summary = event.payload["summary"]
                 .as_str()
                 .ok_or("context_compact has no summary")?;
@@ -1062,13 +1044,7 @@ impl Session {
                     .ok_or("context_compact has no to_seq")?,
             ));
         }
-        for event in events {
-            if event.kind == "context_compact"
-                || event.seq < replay_from
-                || !finished.contains(&event.turn)
-            {
-                continue;
-            }
+        for event in self.history.restore_events(replay_from)? {
             match event.kind.as_str() {
                 "user_message" => {
                     input.push(PromptItem::event(event.payload, event.seq, event.turn))

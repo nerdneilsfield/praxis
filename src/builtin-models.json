@@ -2,7 +2,7 @@
   "providers": {
     "openai-codex": {
       "name": "OpenAI Codex",
-      "baseUrl": "https://chatgpt.com/backend-api",
+      "baseUrl": "https://chatgpt.com/backend-api/codex",
       "defaultModel": "gpt-6.2-sol",
       "api": "openai-codex-responses",
       "models": [

@@ -165,22 +165,10 @@ fn cli() -> Result<()> {
                 }
                 prepare_trust(&opts)?;
                 let mut config = Config::load(opts.clone())?;
-                let requested = opts.model.clone().or_else(|| match &command {
-                    Command::Model(Some(name)) => Some(name.clone()),
-                    _ => None,
-                });
-                let unknown = requested.as_deref().is_some_and(|name| {
-                    name.split_once('/').is_some_and(|(provider, _)| {
-                        praxis::auth::builtin_provider(provider).is_some()
-                            && config.model_spec(name).is_err()
-                    })
-                });
-                if matches!(&command, Command::Models | Command::Model(None)) || unknown {
-                    let _ = config.refresh_models(unknown);
+                if matches!(&command, Command::Models | Command::Model(_))
+                    && config.refresh_models(matches!(&command, Command::Model(Some(_))))?
+                {
                     config = Config::load(opts.clone())?;
-                    if unknown {
-                        config.model_spec(requested.as_deref().unwrap_or_default())?;
-                    }
                 }
                 if session.is_none()
                     && let Some(report) = command_report(&command, &config, None)
@@ -193,7 +181,7 @@ fn cli() -> Result<()> {
                 if let Some(mut conn) = client::connect(&config.state_dir)? {
                     return client::run(&mut conn, &config, session.as_deref(), &prompt);
                 }
-                let selection = command.selection(&config)?;
+                let selection = command.selection()?;
                 let mut open = match &session {
                     Some(id) => Session::resume(&config, id)?,
                     None => {
@@ -346,9 +334,10 @@ fn cli() -> Result<()> {
                 if args.next().as_deref() != Some("--models") || args.next().is_some() {
                     return Err("expected update --models".into());
                 }
-                if Config::load(opts)?.refresh_models(true)? {
-                    println!("model catalog updated");
+                if !Config::load(opts)?.refresh_models(true)? {
+                    return Err("could not refresh any model catalog".into());
                 }
+                println!("model catalog updated");
                 return Ok(());
             }
             "config" => {

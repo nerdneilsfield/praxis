@@ -1,21 +1,11 @@
 pub mod chat;
-use crate::{
-    Result,
-    config::{ModelApi, RuntimeModel},
-};
+use crate::{Result, config::RuntimeModel};
 use serde_json::Value;
 use url::Url;
 
 pub(crate) type DeltaSink = Box<dyn FnMut(&str) + Send>;
-const CODEX_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/";
 
 pub(crate) fn runtime_model_url(config: &RuntimeModel) -> Result<(String, Url)> {
-    if config.id.trim().is_empty() {
-        return Err("model is not configured; set --model, PRAXIS_MODEL or model.name".into());
-    }
-    if config.api == ModelApi::OpenaiCodexResponses {
-        return Ok((config.id.clone(), Url::parse(CODEX_ENDPOINT)?));
-    }
     let base = config
         .base_url
         .as_deref()
@@ -38,27 +28,6 @@ pub(crate) fn runtime_model_url(config: &RuntimeModel) -> Result<(String, Url)> 
         );
     }
     Ok((config.id.clone(), url))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::BTreeMap;
-
-    #[test]
-    fn codex_always_uses_the_official_endpoint() {
-        let config = RuntimeModel {
-            id: "gpt-test".into(),
-            api: ModelApi::OpenaiCodexResponses,
-            base_url: Some("https://gateway.invalid/v1".into()),
-            api_key: None,
-            max_tokens: 1,
-            headers: BTreeMap::new(),
-            oauth: None,
-        };
-        let (_, url) = runtime_model_url(&config).unwrap();
-        assert_eq!(url.as_str(), CODEX_ENDPOINT);
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

@@ -8,6 +8,7 @@ use crate::{
     config::{Config, Options},
     history::{self, Event},
 };
+mod editor;
 use crossterm::{
     event::{
         self, DisableBracketedPaste, EnableBracketedPaste, Event as TerminalEvent, KeyCode,
@@ -15,9 +16,10 @@ use crossterm::{
     },
     execute,
 };
+use editor::PromptEditor;
 use ratatui::{
     Frame,
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Clear, Paragraph, Wrap},
@@ -119,7 +121,7 @@ struct App {
     session: Option<String>,
     model: Option<String>,
     effort: Option<String>,
-    textarea: TextArea<'static>,
+    editor: PromptEditor,
     transcript: Vec<TranscriptEntry>,
     live: String,
     status: String,
@@ -129,6 +131,7 @@ struct App {
     session_picker: Option<usize>,
     auth_picker: Option<usize>,
     auth_providers: Vec<AuthProvider>,
+    auth_statuses: Vec<String>,
     input_history: Vec<String>,
     history_index: Option<usize>,
     history_draft: String,
@@ -136,7 +139,9 @@ struct App {
     running: bool,
     error_pending: bool,
     cancelled_pending: bool,
-    tools_expanded: bool,
+    expanded_tools: HashSet<usize>,
+    selected_tool: Option<usize>,
+    scroll_tool: Option<usize>,
     pending_confirmation: Option<Confirmation>,
     pending_user: Option<String>,
     last_turn_text: Option<String>,
@@ -159,7 +164,7 @@ impl App {
             session: session.clone(),
             model,
             effort,
-            textarea: text_area(),
+            editor: PromptEditor::new(text_area()),
             transcript: Vec::new(),
             live: String::new(),
             status: if session.is_some() {
@@ -173,6 +178,7 @@ impl App {
             session_picker: None,
             auth_picker: None,
             auth_providers: Vec::new(),
+            auth_statuses: Vec::new(),
             input_history: Vec::new(),
             history_index: None,
             history_draft: String::new(),
@@ -180,7 +186,9 @@ impl App {
             running: false,
             error_pending: false,
             cancelled_pending: false,
-            tools_expanded: false,
+            expanded_tools: HashSet::new(),
+            selected_tool: None,
+            scroll_tool: None,
             pending_confirmation: None,
             pending_user: None,
             last_turn_text: None,
@@ -219,6 +227,9 @@ impl App {
 
     fn load_history(&mut self, id: &str) -> i64 {
         self.transcript.clear();
+        self.expanded_tools.clear();
+        self.selected_tool = None;
+        self.scroll_tool = None;
         self.live.clear();
         self.last_turn_text = None;
         if let Ok(config) = history::stored_config(&self.config.state_dir, id) {
@@ -261,8 +272,13 @@ impl App {
     }
 
     fn open_auth_picker(&mut self) {
-        match self.load_config().map(|config| config.auth_providers()) {
-            Ok(providers) => {
+        match self.load_config() {
+            Ok(config) => {
+                let providers = config.auth_providers();
+                self.auth_statuses = AuthStore::new(&config.config_path)
+                    .status_report(&providers)
+                    .map(|report| report.lines().map(str::to_owned).collect())
+                    .unwrap_or_default();
                 self.auth_providers = providers;
                 self.auth_picker = Some(0);
                 self.status = "select a provider to log in".into();
@@ -473,7 +489,7 @@ impl App {
                     && self.session_picker.is_none()
                     && self.auth_picker.is_none()
                 {
-                    self.textarea.insert_str(normalize_paste(text));
+                    self.editor.textarea_mut().insert_str(normalize_paste(text));
                     self.history_index = None;
                     true
                 } else {
@@ -521,21 +537,16 @@ impl App {
         if key.code == KeyCode::Char('c') && ctrl {
             if self.running {
                 self.cancel();
-            } else if self.textarea.is_empty() {
+            } else if self.editor.textarea().is_empty() {
                 self.system("input already empty");
             } else {
-                self.textarea.clear();
+                self.editor.textarea_mut().clear();
                 self.history_index = None;
             }
             return;
         }
         if key.code == KeyCode::Char('o') && ctrl {
-            self.tools_expanded = !self.tools_expanded;
-            self.status = if self.tools_expanded {
-                "tool results expanded".into()
-            } else {
-                "tool results collapsed".into()
-            };
+            self.toggle_selected_tool();
             return;
         }
         if key.code == KeyCode::Char('p') && ctrl {
@@ -546,8 +557,25 @@ impl App {
             self.undo_queued();
             return;
         }
-        if key.code == KeyCode::Esc && self.running {
+        if key.code == KeyCode::Esc && (self.selected_tool.is_some() || self.running) {
+            if self.selected_tool.take().is_some() {
+                self.scroll_tool = None;
+                self.status = self.idle_status.clone();
+                return;
+            }
             self.cancel();
+            return;
+        }
+        if key.code == KeyCode::Up && self.selected_tool.is_some() {
+            self.move_tool_selection(true);
+            return;
+        }
+        if key.code == KeyCode::Down && self.selected_tool.is_some() {
+            self.move_tool_selection(false);
+            return;
+        }
+        if self.editor.handle_key(key) {
+            self.selected_tool = None;
             return;
         }
         if key.code == KeyCode::Enter && !alt && !shift && !ctrl {
@@ -557,7 +585,7 @@ impl App {
         if (key.code == KeyCode::Enter && (alt || shift))
             || (key.code == KeyCode::Char('j') && ctrl)
         {
-            self.textarea.insert_newline();
+            self.editor.textarea_mut().insert_newline();
             self.history_index = None;
             return;
         }
@@ -573,17 +601,18 @@ impl App {
             self.scroll_back = 0;
             return;
         }
-        if key.code == KeyCode::Up && (alt || self.textarea.cursor().0 == 0) {
+        if key.code == KeyCode::Up && (alt || self.editor.textarea().cursor().0 == 0) {
             self.previous_history();
             return;
         }
         if key.code == KeyCode::Down
-            && (alt || self.textarea.cursor().0 + 1 == self.textarea.lines().len())
+            && (alt
+                || self.editor.textarea().cursor().0 + 1 == self.editor.textarea().lines().len())
         {
             self.next_history();
             return;
         }
-        if self.textarea.input(key) {
+        if self.editor.textarea_mut().input(key) {
             self.history_index = None;
         }
     }
@@ -673,7 +702,7 @@ impl App {
             KeyCode::Enter => {
                 if let Some(provider) = self.auth_providers.get(selected) {
                     self.status = format!("login · {}", provider.label);
-                    self.auth_request = Some(AuthCommand::Login(Some(provider.id.clone())));
+                    self.auth_request = Some(AuthCommand::Login(provider.id.clone()));
                     self.auth_picker = None;
                 }
             }
@@ -686,14 +715,24 @@ impl App {
     }
 
     fn submit(&mut self) {
-        let prompt = self.textarea.lines().join("\n");
+        let prompt = self.editor.textarea().lines().join("\n");
         if prompt.trim().is_empty() {
             self.status = "input is empty".into();
             return;
         }
         let prompt = prompt.trim().to_owned();
+        if prompt == "/login" {
+            self.editor.textarea_mut().clear();
+            self.history_index = None;
+            if self.running {
+                self.status = "wait for the active turn before changing auth".into();
+                return;
+            }
+            self.open_auth_picker();
+            return;
+        }
         if let Some(command) = AuthCommand::from_slash(&prompt) {
-            self.textarea.clear();
+            self.editor.textarea_mut().clear();
             self.history_index = None;
             if self.running {
                 self.status = "wait for the active turn before changing auth".into();
@@ -708,23 +747,13 @@ impl App {
                     return;
                 }
             };
-            if let AuthCommand::Login(None) = &command {
-                self.open_auth_picker();
-                return;
-            }
             self.auth_request = Some(command);
             self.status = format!("auth · {prompt}");
             return;
         }
-        self.textarea.clear();
+        self.editor.textarea_mut().clear();
         self.history_index = None;
         self.record_input(&prompt);
-        if matches!(
-            crate::Command::parse(&prompt),
-            crate::Command::Models | crate::Command::Model(_)
-        ) {
-            crate::config::refresh_models_background(self.config.state_dir.clone());
-        }
         if self.running {
             self.queue.push_back(prompt);
             self.status = format!("queued · {} waiting", self.queue.len());
@@ -832,7 +861,7 @@ impl App {
         let Some(prompt) = self.queue.pop_back() else {
             return;
         };
-        let draft = self.textarea.lines().join("\n");
+        let draft = self.editor.textarea().lines().join("\n");
         let text = if draft.trim().is_empty() {
             prompt
         } else {
@@ -850,7 +879,7 @@ impl App {
         let index = match self.history_index {
             Some(index) => index.saturating_sub(1),
             None => {
-                self.history_draft = self.textarea.lines().join("\n");
+                self.history_draft = self.editor.textarea().lines().join("\n");
                 self.input_history.len() - 1
             }
         };
@@ -873,11 +902,11 @@ impl App {
     }
 
     fn set_input(&mut self, text: String) {
-        self.textarea = TextArea::from(text.split('\n'));
-        configure_textarea(&mut self.textarea);
-        self.textarea
-            .move_cursor(ratatui_textarea::CursorMove::Bottom);
-        self.textarea.move_cursor(ratatui_textarea::CursorMove::End);
+        let textarea = self.editor.textarea_mut();
+        *textarea = TextArea::from(text.split('\n'));
+        configure_textarea(textarea);
+        textarea.move_cursor(ratatui_textarea::CursorMove::Bottom);
+        textarea.move_cursor(ratatui_textarea::CursorMove::End);
     }
 
     fn record_input(&mut self, prompt: &str) {
@@ -987,14 +1016,82 @@ impl App {
         }
     }
 
+    fn toggle_selected_tool(&mut self) {
+        let tools = self.tool_entry_indices();
+        let Some(last) = tools.last().copied() else {
+            self.status = "no tool results in transcript".into();
+            return;
+        };
+        let selected = self.selected_tool.unwrap_or(last);
+        let expanded = if self.expanded_tools.remove(&selected) {
+            false
+        } else {
+            self.expanded_tools.insert(selected);
+            true
+        };
+        let position = tools
+            .iter()
+            .position(|candidate| *candidate == selected)
+            .unwrap_or_default()
+            .saturating_add(1);
+        self.selected_tool = Some(selected);
+        self.scroll_tool = Some(selected);
+        self.status = format!(
+            "tool {position}/{} {} · ↑/↓ choose · Ctrl+O toggle · Esc close",
+            tools.len(),
+            if expanded { "expanded" } else { "collapsed" }
+        );
+    }
+
+    fn move_tool_selection(&mut self, up: bool) {
+        let tools = self.tool_entry_indices();
+        let current = self
+            .selected_tool
+            .and_then(|selected| tools.iter().position(|candidate| *candidate == selected))
+            .unwrap_or_else(|| tools.len().saturating_sub(1));
+        let next = if up {
+            current.saturating_sub(1)
+        } else {
+            current.saturating_add(1).min(tools.len().saturating_sub(1))
+        };
+        let selected = tools[next];
+        self.selected_tool = Some(selected);
+        self.scroll_tool = Some(selected);
+        self.status = format!(
+            "tool {}/{} {} · ↑/↓ choose · Ctrl+O toggle · Esc close",
+            next.saturating_add(1),
+            tools.len(),
+            if self.expanded_tools.contains(&selected) {
+                "expanded"
+            } else {
+                "collapsed"
+            }
+        );
+    }
+
+    fn tool_entry_indices(&self) -> Vec<usize> {
+        self.transcript
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                matches!(entry, TranscriptEntry::Tool { .. }).then_some(index)
+            })
+            .collect()
+    }
+
     fn draw(&mut self, frame: &mut Frame) {
-        let input_height = (self.textarea.lines().len() as u16 + 2).clamp(3, 10);
+        let area = frame.area();
         let queue_height = if self.queue.is_empty() {
             0
         } else {
             (self.queue.len() as u16 + 2).clamp(3, 6)
         };
-        let mut constraints = vec![Constraint::Min(5)];
+        let editor_capacity = Rect {
+            height: area.height.saturating_sub(2 + queue_height),
+            ..area
+        };
+        let input_height = self.editor.height(editor_capacity);
+        let mut constraints = vec![Constraint::Length(1), Constraint::Min(5)];
         if queue_height > 0 {
             constraints.push(Constraint::Length(queue_height));
         }
@@ -1003,10 +1100,12 @@ impl App {
         let areas = Layout::default()
             .direction(Direction::Vertical)
             .constraints(constraints)
-            .split(frame.area());
+            .split(area);
 
-        self.draw_transcript(frame, areas[0]);
-        let mut index = 1;
+        self.draw_header(frame, areas[0]);
+        let transcript_area = areas[1];
+        self.draw_transcript(frame, transcript_area);
+        let mut index = 2;
         if queue_height > 0 {
             let queued = self
                 .queue
@@ -1028,59 +1127,226 @@ impl App {
             );
             index += 1;
         }
-        let turn = self.active_turn.as_deref().unwrap_or("idle");
-        let session = self.session.as_deref().unwrap_or("new");
-        let status = format!(
-            "{} │ session {} │ {} │ Ctrl+O tools · Ctrl+P sessions · Ctrl+Z queue · Ctrl+Q quit",
-            self.status, session, turn,
-        );
-        frame.render_widget(
-            Paragraph::new(status).style(Style::default().fg(if self.error_pending {
-                Color::Red
-            } else {
-                Color::DarkGray
-            })),
-            areas[index],
-        );
+        self.draw_status_bar(frame, areas[index]);
         index += 1;
-        frame.render_widget(&self.textarea, areas[index]);
-        self.draw_session_picker(frame, areas[0]);
-        self.draw_auth_picker(frame, areas[0]);
-        self.draw_confirmation(frame, areas[0]);
+        self.editor.render(frame, areas[index]);
+        self.draw_session_picker(frame, transcript_area);
+        self.draw_auth_picker(frame, transcript_area);
+        self.draw_confirmation(frame, transcript_area);
     }
 
-    fn draw_transcript(&mut self, frame: &mut Frame, area: Rect) {
-        let content_width = area.width.saturating_sub(2).max(1);
-        let mut lines = self.transcript_lines(content_width);
-        if !self.live.is_empty() {
-            lines.extend(Self::assistant_lines(&self.live, content_width));
+    fn draw_header(&self, frame: &mut Frame, area: Rect) {
+        let workspace = self
+            .config
+            .workspace
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let state = if self.error_pending {
+            Span::styled("● ERROR", Style::default().fg(Color::LightRed))
+        } else if self.running {
+            Span::styled(
+                "● WORKING",
+                Style::default()
+                    .fg(Color::LightYellow)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled("● READY", Style::default().fg(Color::LightGreen))
+        };
+        let mut spans = vec![
+            Span::styled(
+                " Praxis ",
+                Style::default()
+                    .fg(Color::Rgb(125, 207, 224))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("│ ", Style::default().fg(Color::DarkGray)),
+            Span::styled(workspace.into_owned(), Style::default().fg(Color::Gray)),
+            Span::raw("  "),
+            state,
+        ];
+        if area.width >= 72 {
+            spans.extend([
+                Span::styled("  │ ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    self.model.as_deref().unwrap_or("model unset"),
+                    Style::default().fg(Color::Gray),
+                ),
+                Span::styled(
+                    format!("/{}", self.effort.as_deref().unwrap_or("default")),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]);
         }
-        let block = Block::bordered().title(format!(
-            "Praxis · {} · {}/{}",
-            self.config
-                .workspace
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy(),
-            self.model.as_deref().unwrap_or("unset"),
-            self.effort.as_deref().unwrap_or("default"),
-        ));
-        let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
-        let total = paragraph.line_count(area.width.saturating_sub(2).max(1));
-        let paragraph = paragraph.block(block);
-        let visible = area.height.saturating_sub(2).max(1) as usize;
-        let max_scroll = total.saturating_sub(visible);
-        self.scroll_back = self.scroll_back.min(max_scroll);
-        let offset = max_scroll.saturating_sub(self.scroll_back);
         frame.render_widget(
-            paragraph.scroll((u16::try_from(offset).unwrap_or(u16::MAX), 0)),
+            Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Rgb(18, 21, 28))),
             area,
         );
     }
 
-    fn transcript_lines(&mut self, width: u16) -> Vec<Line<'static>> {
+    fn draw_status_bar(&self, frame: &mut Frame, area: Rect) {
+        let detail = if area.width < 80 {
+            if self.running {
+                "Esc cancel · Ctrl+Q quit"
+            } else {
+                "Ctrl+E size · Ctrl+P sessions · Ctrl+Q quit"
+            }
+        } else if self.running {
+            "Ctrl+O tools · Ctrl+P sessions · Esc cancel · Ctrl+Q quit"
+        } else {
+            "Ctrl+E size · Ctrl+O tools · Ctrl+P sessions · Ctrl+Z queue · Ctrl+Q quit"
+        };
+        let color = if self.error_pending {
+            Color::LightRed
+        } else if self.running {
+            Color::LightYellow
+        } else {
+            Color::Gray
+        };
+        let mut spans = vec![Span::styled(&self.status, Style::default().fg(color))];
+        if area.width >= 56 {
+            spans.push(Span::styled(
+                format!(
+                    "  │ {} │ {}",
+                    self.session.as_deref().unwrap_or("new"),
+                    self.active_turn.as_deref().unwrap_or("idle")
+                ),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        spans.push(Span::styled(
+            format!("  {detail}"),
+            Style::default().fg(Color::DarkGray),
+        ));
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Rgb(18, 21, 28))),
+            area,
+        );
+    }
+
+    fn draw_transcript(&mut self, frame: &mut Frame, area: Rect) {
+        let content_width = area.width.saturating_sub(2).max(1);
+        let (mut lines, selected_lines) = self.transcript_lines(content_width);
+        if !self.live.is_empty() {
+            lines.extend(Self::assistant_lines(&self.live, content_width));
+        }
+        let block = Block::bordered()
+            .border_style(Style::default().fg(Color::Rgb(55, 62, 76)))
+            .title(Span::styled(
+                " Conversation ",
+                Style::default()
+                    .fg(Color::Rgb(125, 207, 224))
+                    .add_modifier(Modifier::BOLD),
+            ));
+        if lines.is_empty() {
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+            self.draw_empty_state(frame, inner);
+            return;
+        }
+        let selected_rows = selected_lines.and_then(|(index, start, end)| {
+            (self.scroll_tool == Some(index)).then(|| {
+                let width = usize::from(content_width);
+                let selected_top = lines[..start]
+                    .iter()
+                    .map(|line| line.width().div_ceil(width).max(1))
+                    .sum::<usize>();
+                let selected_bottom = selected_top.saturating_add(
+                    lines[start..end]
+                        .iter()
+                        .map(|line| line.width().div_ceil(width).max(1))
+                        .sum::<usize>(),
+                );
+                (selected_top, selected_bottom)
+            })
+        });
+        let total = Paragraph::new(lines.as_slice())
+            .wrap(Wrap { trim: false })
+            .line_count(area.width.saturating_sub(2).max(1));
+        let visible = area.height.saturating_sub(2).max(1) as usize;
+        let max_scroll = total.saturating_sub(visible);
+        self.scroll_back = self.scroll_back.min(max_scroll);
+        if let Some((selected_top, selected_bottom)) = selected_rows {
+            let viewport_top = max_scroll.saturating_sub(self.scroll_back);
+            if selected_top < viewport_top {
+                self.scroll_back = max_scroll.saturating_sub(selected_top);
+            } else if selected_bottom > viewport_top.saturating_add(visible) {
+                let target_top = selected_bottom.saturating_sub(visible);
+                self.scroll_back = max_scroll.saturating_sub(target_top);
+            }
+            self.scroll_tool = None;
+        }
+        let offset = max_scroll.saturating_sub(self.scroll_back);
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .block(block)
+                .scroll((u16::try_from(offset).unwrap_or(u16::MAX), 0)),
+            area,
+        );
+    }
+
+    fn draw_empty_state(&self, frame: &mut Frame, area: Rect) {
+        let workspace = self
+            .config
+            .workspace
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let lines = if area.width >= 56 {
+            vec![
+                Line::styled(
+                    "Ready when you are.",
+                    Style::default()
+                        .fg(Color::Rgb(210, 216, 226))
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Line::styled(
+                    format!("Workspace · {workspace}"),
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Line::default(),
+                Line::styled(
+                    "Ask Praxis to inspect, change, or explain the project.",
+                    Style::default().fg(Color::Gray),
+                ),
+                Line::styled(
+                    "Ctrl+P opens sessions · Ctrl+E expands the prompt",
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]
+        } else {
+            vec![
+                Line::styled(
+                    "Ready.",
+                    Style::default()
+                        .fg(Color::Rgb(210, 216, 226))
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Line::styled("Type a prompt below.", Style::default().fg(Color::DarkGray)),
+            ]
+        };
+        let height = u16::try_from(lines.len())
+            .unwrap_or(u16::MAX)
+            .min(area.height);
+        let content = Rect {
+            y: area.y + area.height.saturating_sub(height) / 2,
+            height,
+            ..area
+        };
+        frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), content);
+    }
+
+    fn transcript_lines(
+        &mut self,
+        width: u16,
+    ) -> (Vec<Line<'static>>, Option<(usize, usize, usize)>) {
         let mut lines = Vec::new();
-        for entry in &mut self.transcript {
+        let mut selected_lines = None;
+        let selected_tool = self.selected_tool;
+        let expanded_tools = &self.expanded_tools;
+        for (index, entry) in self.transcript.iter_mut().enumerate() {
             match entry {
                 TranscriptEntry::Message { label, text, color } => {
                     lines.extend(Self::message_lines(label, text, *color));
@@ -1102,17 +1368,22 @@ impl App {
                     failed,
                     duration_ms,
                 } => {
+                    let start = lines.len();
                     lines.extend(Self::tool_lines(
                         id,
                         output,
                         *failed,
                         *duration_ms,
-                        self.tools_expanded,
+                        expanded_tools.contains(&index),
+                        selected_tool == Some(index),
                     ));
+                    if selected_tool == Some(index) {
+                        selected_lines = Some((index, start, lines.len()));
+                    }
                 }
             }
         }
-        lines
+        (lines, selected_lines)
     }
 
     fn assistant_lines(text: &str, width: u16) -> Vec<Line<'static>> {
@@ -1144,12 +1415,20 @@ impl App {
         failed: bool,
         duration_ms: Option<u64>,
         expanded: bool,
+        selected: bool,
     ) -> Vec<Line<'static>> {
         let color = if failed { Color::Red } else { Color::Yellow };
         let marker = if expanded { "▾" } else { "▸" };
         let output_lines = output_text.lines().collect::<Vec<_>>();
         let line_count = output_lines.len().max(1);
-        let style = Style::default().fg(color).add_modifier(Modifier::BOLD);
+        let style = Style::default()
+            .fg(color)
+            .bg(if selected {
+                Color::DarkGray
+            } else {
+                Color::Reset
+            })
+            .add_modifier(Modifier::BOLD);
         let mut lines = vec![Line::from(vec![
             Span::styled(format!("tool │ {marker} {id}"), style),
             Span::raw(format!(
@@ -1232,15 +1511,15 @@ impl App {
             width,
             height,
         );
-        let store = AuthStore::new(&self.config.config_path);
         let lines = self
             .auth_providers
             .iter()
             .enumerate()
             .map(|(index, provider)| {
-                let status = store
-                    .status_label(&provider.id)
-                    .unwrap_or("credential error");
+                let status = self
+                    .auth_statuses
+                    .get(index)
+                    .map_or("credential error", String::as_str);
                 let style = if index == selected {
                     Style::default()
                         .fg(Color::Black)
@@ -1332,13 +1611,24 @@ fn text_area() -> TextArea<'static> {
 fn configure_textarea(textarea: &mut TextArea<'static>) {
     textarea.set_block(
         Block::bordered()
-            .title("Prompt")
-            .title_bottom("Enter send · Alt/Shift+Enter newline · ↑ history · PgUp scroll"),
+            .border_style(Style::default().fg(Color::Rgb(55, 62, 76)))
+            .title(Span::styled(
+                " Prompt ",
+                Style::default()
+                    .fg(Color::Rgb(125, 207, 224))
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .title_bottom("Enter send · Shift/Alt+Enter newline · Ctrl+E size · Esc compact"),
     );
-    textarea.set_placeholder_text("Ask Praxis to inspect, change, or explain the workspace");
+    textarea.set_placeholder_text("Ask Praxis to inspect, change, or explain this workspace");
     textarea.set_placeholder_style(Style::default().fg(Color::DarkGray));
     textarea.set_wrap_mode(WrapMode::WordOrGlyph);
     textarea.set_cursor_line_style(Style::default());
+    textarea.set_cursor_style(
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Rgb(125, 207, 224)),
+    );
 }
 
 fn markdown_lines(text: &str, width: u16) -> Vec<Line<'static>> {
@@ -1429,6 +1719,18 @@ fn run_worker(
     prompt: String,
     tx: Sender<WorkerMessage>,
 ) -> Result<()> {
+    match crate::Command::parse(&prompt) {
+        crate::Command::Models | crate::Command::Model(None) => {
+            let _ = crate::config::refresh_models(&config.state_dir, false);
+        }
+        crate::Command::Model(Some(name)) => {
+            let _ = crate::config::refresh_models(
+                &config.state_dir,
+                crate::config::subscription_model(&name),
+            );
+        }
+        _ => {}
+    }
     ensure_daemon(&config)?;
     let mut connection =
         client::connect(&config.state_dir)?.ok_or("daemon did not accept connections")?;
@@ -1596,14 +1898,10 @@ mod tests {
     #[test]
     fn auth_commands_are_handled_locally() {
         assert_eq!(
-            AuthCommand::from_slash("/login").unwrap().unwrap(),
-            AuthCommand::Login(None)
-        );
-        assert_eq!(
             AuthCommand::from_slash("/login github-copilot")
                 .unwrap()
                 .unwrap(),
-            AuthCommand::Login(Some("github-copilot".into()))
+            AuthCommand::Login("github-copilot".into())
         );
         assert_eq!(
             AuthCommand::from_slash("/logout kimi-coding")

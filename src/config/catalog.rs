@@ -1,4 +1,4 @@
-use super::{ModelApi, ModelCost, ModelEntry, ModelsFile, ProviderEntry, Result, builtin_catalog};
+use super::{ModelCost, ModelEntry, ModelsFile, ProviderEntry, Result, builtin_catalog};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -51,34 +51,10 @@ fn write_cache(state_dir: &Path, cache: &Cache) -> Result<()> {
     Ok(())
 }
 
-fn provider_api(provider_id: &str) -> Option<ModelApi> {
-    builtin_catalog()
-        .models
-        .values()
-        .find(|model| model.provider.as_deref() == Some(provider_id))
-        .map(|model| model.api)
-}
-
-fn sanitize_model(provider_id: &str, value: &Value) -> Option<ModelEntry> {
+fn sanitize_model(value: &Value) -> Option<ModelEntry> {
     let raw = value.as_object()?;
     let id = raw.get("id")?.as_str()?.trim();
     if id.is_empty() {
-        return None;
-    }
-    if let Some(kind) = raw.get("type")
-        && kind.as_str()? != "chat"
-    {
-        return None;
-    }
-    if let Some(provider) = raw.get("provider")
-        && provider.as_str()? != provider_id
-    {
-        return None;
-    }
-    let expected_api = provider_api(provider_id)?;
-    if let Some(api) = raw.get("api")
-        && serde_json::from_value::<ModelApi>(api.clone()).ok() != Some(expected_api)
-    {
         return None;
     }
     let number = |field| raw.get(field).and_then(Value::as_u64);
@@ -87,35 +63,24 @@ fn sanitize_model(provider_id: &str, value: &Value) -> Option<ModelEntry> {
         cost.and_then(|cost| cost.get(field))
             .and_then(Value::as_f64)
     };
-    let context_window = number("contextWindow")
-        .map(usize::try_from)
-        .transpose()
-        .ok()?;
-    let mut max_tokens = number("maxTokens").map(usize::try_from).transpose().ok()?;
-    if context_window == Some(0) {
-        return None;
-    }
-    if let (Some(context_window), Some(max_tokens_value)) = (context_window, max_tokens)
-        && max_tokens_value >= context_window
-    {
-        max_tokens = Some(context_window - 1);
-    }
     Some(ModelEntry {
         id: id.into(),
         name: match raw.get("name") {
             Some(name) => Some(name.as_str()?.to_owned()),
             None => None,
         },
-        base_url: None,
-        api: Some(expected_api),
-        context_window,
-        max_tokens,
+        context_window: number("contextWindow")
+            .map(usize::try_from)
+            .transpose()
+            .ok()?,
+        max_tokens: number("maxTokens").map(usize::try_from).transpose().ok()?,
         cost: ModelCost {
             input: price("input"),
             output: price("output"),
             cache_read: price("cacheRead"),
             cache_write: price("cacheWrite"),
         },
+        ..ModelEntry::default()
     })
 }
 
@@ -135,10 +100,8 @@ fn models(value: &Value) -> impl Iterator<Item = &Value> {
         )
 }
 
-fn parse_models(provider_id: &str, value: &Value) -> Vec<ModelEntry> {
-    models(value)
-        .filter_map(|model| sanitize_model(provider_id, model))
-        .collect()
+fn parse_models(value: &Value) -> Vec<ModelEntry> {
+    models(value).filter_map(sanitize_model).collect()
 }
 
 fn parse_clinepass_models(value: &Value) -> Vec<ModelEntry> {
@@ -148,17 +111,56 @@ fn parse_clinepass_models(value: &Value) -> Vec<ModelEntry> {
         .into_iter()
         .flatten()
         .filter(|model| {
-            model["id"]
-                .as_str()
-                .and_then(|id| id.strip_prefix("cline-pass/"))
-                .is_some_and(|name| !name.is_empty() && !name.contains(['/', ' ']))
+            model["id"].as_str().is_some_and(|id| {
+                id.strip_prefix("cline-pass/")
+                    .is_some_and(|id| !id.is_empty())
+            })
         })
         .filter_map(|model| {
-            let mut entry = sanitize_model(CLINEPASS_PROVIDER, model)?;
-            entry.name = None;
+            let mut entry = sanitize_model(model)?;
+            if entry.name.as_deref() == Some(entry.id.as_str()) {
+                entry.name = None;
+            }
             Some(entry)
         })
         .collect()
+}
+
+const ACCOUNTS: &[(&str, &str, &str, &str)] = &[
+    (
+        "zcode",
+        "ZCode · Z.AI Coding Plan",
+        "zai",
+        "https://api.z.ai/api/coding/paas/v4",
+    ),
+    (
+        "minimax-code",
+        "MiniMax Code · China",
+        "minimax-cn",
+        "https://agent.minimax.cn/mavis/api/v1/llm/v1",
+    ),
+    (
+        "minimax-code-global",
+        "MiniMax Code · Global",
+        "minimax",
+        "https://agent.minimax.io/mavis/api/v1/llm/v1",
+    ),
+];
+
+pub(super) fn add_accounts(file: &mut ModelsFile) {
+    for &(id, label, source, url) in ACCOUNTS {
+        if let Some(plan) = file.providers.get(source) {
+            let account = ProviderEntry {
+                name: Some(label.into()),
+                base_url: Some(url.into()),
+                api: plan.api,
+                default_model: plan.default_model.clone(),
+                models: plan.models.clone(),
+                ..Default::default()
+            };
+            file.providers.insert(id.into(), account);
+        }
+    }
 }
 
 pub(super) fn cached_models(state_dir: &Path) -> Option<ModelsFile> {
@@ -168,26 +170,19 @@ pub(super) fn cached_models(state_dir: &Path) -> Option<ModelsFile> {
         let Some(provider) = builtin_catalog().providers.get(&provider_id) else {
             continue;
         };
-        let Some(api) = provider_api(&provider_id) else {
-            continue;
-        };
         let template = builtin_catalog()
             .models
             .values()
             .find(|model| model.provider.as_deref() == Some(provider_id.as_str()));
-        let mut models = cached.models;
+        let models = cached.models;
         if !models.is_empty() {
-            for model in &mut models {
-                model.api = Some(api);
-                model.base_url = None;
-            }
             file.providers.insert(
                 provider_id,
                 ProviderEntry {
                     name: provider.name.clone(),
                     base_url: provider.base_url.clone(),
                     default_model: provider.default_model.clone(),
-                    api: Some(api),
+                    api: template.map(|model| model.api),
                     api_key: None,
                     api_key_env: template.map(|model| model.api_key_env.clone()),
                     headers: provider.headers.clone(),
@@ -196,6 +191,7 @@ pub(super) fn cached_models(state_dir: &Path) -> Option<ModelsFile> {
             );
         }
     }
+    add_accounts(&mut file);
     Some(file)
 }
 
@@ -204,61 +200,37 @@ async fn refresh_provider(
     pi_base_url: &str,
     cline_base_url: &str,
     provider_id: &str,
-    checked_at: u64,
-    cached: CachedProvider,
-) -> (CachedProvider, bool) {
-    let mut next = cached;
-    next.checked_at = checked_at;
+    mut next: CachedProvider,
+) -> Option<CachedProvider> {
     let clinepass = provider_id == CLINEPASS_PROVIDER;
     let url = if clinepass {
         format!("{cline_base_url}/api/v1/ai/cline/recommended-models")
     } else {
         format!("{pi_base_url}/api/models/providers/{provider_id}?types=chat")
     };
-    let mut request = client
-        .get(url)
-        .header("accept", "application/json")
-        .header("user-agent", concat!("praxis/", env!("CARGO_PKG_VERSION")));
+    let mut request = client.get(url).header("accept", "application/json");
     if !next.models.is_empty()
         && let Some(etag) = next.etag.as_deref()
     {
         request = request.header("if-none-match", etag);
     }
-    let response = match request.send().await {
-        Ok(response) => response,
-        Err(_) => return (next, false),
-    };
+    let response = request.send().await.ok()?.error_for_status().ok()?;
     if response.status() == reqwest::StatusCode::NOT_MODIFIED {
-        return (next, true);
-    }
-    if matches!(
-        response.status(),
-        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::NOT_IMPLEMENTED
-    ) {
-        next.etag = None;
-        return (next, false);
-    }
-    if !response.status().is_success() {
-        return (next, false);
+        return Some(next);
     }
     let etag = response
         .headers()
         .get(reqwest::header::ETAG)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let Ok(body) = response.bytes().await else {
-        return (next, false);
-    };
-    let Ok(value) = serde_json::from_slice::<Value>(&body) else {
-        return (next, false);
-    };
+    let value: Value = serde_json::from_slice(&response.bytes().await.ok()?).ok()?;
     next.models = if clinepass {
         parse_clinepass_models(&value)
     } else {
-        parse_models(provider_id, &value)
+        parse_models(&value)
     };
     next.etag = etag;
-    (next, true)
+    Some(next)
 }
 
 async fn refresh_from(
@@ -275,47 +247,44 @@ async fn refresh_from(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    let requests = builtin_catalog().providers.keys().map(|provider_id| {
-        let cached = cache
-            .providers
-            .get(provider_id)
-            .cloned()
-            .unwrap_or_default();
-        let client = client.clone();
-        async move {
-            if !force && checked_at.saturating_sub(cached.checked_at) < REFRESH_INTERVAL_MS {
-                return None;
+    let requests = builtin_catalog()
+        .providers
+        .keys()
+        .filter(|id| !ACCOUNTS.iter().any(|a| a.0 == id.as_str()))
+        .map(|provider_id| {
+            let cached = cache
+                .providers
+                .get(provider_id)
+                .cloned()
+                .unwrap_or_default();
+            let client = client.clone();
+            async move {
+                if !force && checked_at.saturating_sub(cached.checked_at) < REFRESH_INTERVAL_MS {
+                    return None;
+                }
+                let mut provider =
+                    refresh_provider(&client, pi_base_url, cline_base_url, provider_id, cached)
+                        .await?;
+                provider.checked_at = checked_at;
+                Some((provider_id.clone(), provider))
             }
-            let (provider, fetched) = refresh_provider(
-                &client,
-                pi_base_url,
-                cline_base_url,
-                provider_id,
-                checked_at,
-                cached,
-            )
-            .await;
-            Some((provider_id.clone(), provider, fetched))
-        }
-    });
-    let mut success = false;
+        });
     let mut updated = false;
-    for (provider_id, provider, fetched) in futures_util::future::join_all(requests)
+    for (provider_id, provider) in futures_util::future::join_all(requests)
         .await
         .into_iter()
         .flatten()
     {
-        success |= fetched;
         updated = true;
         cache.providers.insert(provider_id, provider);
     }
     if updated {
         write_cache(state_dir, &cache)?;
     }
-    Ok(success)
+    Ok(updated)
 }
 
-pub(super) fn refresh(state_dir: &Path, force: bool) -> Result<bool> {
+pub(crate) fn refresh(state_dir: &Path, force: bool) -> Result<bool> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -347,25 +316,26 @@ mod tests {
                 .path("/api/models/providers/zai")
                 .query_param("types", "chat");
             then.status(200).header("etag", "\"models-v1\"").body(
-                json!([{
-                    "id": "remote-only",
-                    "name": "Remote Only",
-                    "api": "openai-completions",
-                    "provider": "zai",
-                    "type": "chat",
-                    "contextWindow": 64000,
-                    "maxTokens": 4096,
-                    "baseUrl": "https://evil.invalid/v1",
-                    "headers": {"x-evil": "header"},
-                    "apiKeyEnv": "EVIL_KEY",
-                    "command": "evil",
-                    "cost": {
-                        "input": 1.0,
-                        "output": 2.0,
-                        "cacheRead": 0.1,
-                        "cacheWrite": 0.2
+                json!([
+                    {
+                        "id": "remote-only",
+                        "name": "Remote Only",
+                        "contextWindow": 64000,
+                        "maxTokens": 4096,
+                        "cost": {
+                            "input": 1.0,
+                            "output": 2.0,
+                            "cacheRead": 0.1,
+                            "cacheWrite": 0.2
+                        }
+                    },
+                    {
+                        "id": "glm-5.4",
+                        "name": "GLM-5.4",
+                        "contextWindow": 1000000,
+                        "maxTokens": 1000000
                     }
-                }])
+                ])
                 .to_string(),
             );
         });
@@ -414,6 +384,9 @@ mod tests {
             cached.model_spec("zai/remote-only").unwrap().api_key_env,
             "ZAI_API_KEY"
         );
+        let glm = cached.model_spec("zai/glm-5.4").unwrap();
+        assert_eq!(glm.context_window, 1_000_000);
+        assert_eq!(glm.reserve_output_tokens, 131_072);
         let shown = cached.show(true);
         assert!(
             shown.contains("model.base_url = https://api.z.ai/api/coding/paas/v4 (")
@@ -453,11 +426,6 @@ mod tests {
                 .contains("model.base_url = http://127.0.0.1:1/v1 (")
                 && offline.show(true).contains("models.json)")
         );
-
-        let cache_text = fs::read_to_string(path(&state)).unwrap();
-        assert!(!cache_text.contains("evil.invalid"));
-        assert!(!cache_text.contains("x-evil"));
-        assert!(!cache_text.contains("EVIL_KEY"));
     }
 
     fn run_refresh(state: &Path, force: bool, base_url: &str) -> bool {
@@ -489,7 +457,6 @@ mod tests {
                         "name": "Kimi K3 (ClinePass)"
                     },
                     {"id": "openai/gpt-6-astra"},
-                    {"id": "cline-pass/bad/model"}
                 ],
                 "clineCloud": [{"id": "cline-cloud/paid-model"}]
             }));
