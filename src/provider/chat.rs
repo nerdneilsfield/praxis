@@ -27,6 +27,7 @@ pub struct Chat {
     client: Client,
     target: ServiceTarget,
     effort: Option<String>,
+    max_tokens: usize,
     headers: BTreeMap<String, String>,
     cancellation: Cancellation,
     delta: Option<DeltaSink>,
@@ -44,19 +45,21 @@ impl Chat {
             }
         };
         let (model, mut url) = runtime_model_url(&config)?;
+        let auth = AuthData::from_single(config.api_key.as_deref().unwrap_or("unused"));
         url.set_path(&format!("{}/", url.path().trim_end_matches('/')));
         let target = ServiceTarget {
             endpoint: Endpoint::from_owned(url.to_string()),
-            auth: config
-                .api_key
-                .map(AuthData::from_single)
-                .unwrap_or(AuthData::None),
+            auth,
             model: ModelIden::new(kind, model),
         };
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
         Ok(Self {
-            client: Client::new()?,
+            client: Client::builder().with_reqwest(http).build()?,
             target,
             effort,
+            max_tokens: config.max_tokens,
             headers: config.headers,
             cancellation: Cancellation::new(),
             delta: None,
@@ -82,7 +85,8 @@ impl Provider for Chat {
             .with_capture_content(true)
             .with_capture_tool_calls(true)
             .with_capture_reasoning_content(true)
-            .with_capture_usage(true);
+            .with_capture_usage(true)
+            .with_max_tokens(u32::try_from(self.max_tokens)?);
         if let Some(effort) = self.effort.as_deref() {
             options = options.with_reasoning_effort(reasoning_effort(effort)?);
         }
@@ -101,6 +105,7 @@ impl Provider for Chat {
             client,
             target,
             effort: _,
+            max_tokens: _,
             headers: _,
             cancellation,
             delta,
@@ -198,6 +203,7 @@ fn request_from(request: Value) -> Result<(ChatRequest, Option<ToolChoice>)> {
             let mut parts = Vec::new();
             let mut reasoning = Vec::new();
             let mut signatures = Vec::new();
+            let mut custom = Vec::new();
             while index < input.len()
                 && input[index]["role"] != "user"
                 && input[index]["type"] != "function_call_output"
@@ -219,6 +225,13 @@ fn request_from(request: Value) -> Result<(ChatRequest, Option<ToolChoice>)> {
                         .ok_or("function_call has no arguments")?;
                     let arguments = serde_json::from_str(arguments)
                         .map_err(|_| "function_call arguments are not valid JSON")?;
+                    custom.extend(
+                        item["custom_content"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(|part| ContentPart::from_custom(part.clone(), None)),
+                    );
                     parts.push(ContentPart::ToolCall(ToolCall {
                         call_id: item["call_id"]
                             .as_str()
@@ -256,6 +269,7 @@ fn request_from(request: Value) -> Result<(ChatRequest, Option<ToolChoice>)> {
                 }
                 index += 1;
             }
+            parts.extend(custom);
             parts.extend(reasoning);
             parts.extend(signatures);
             if !parts.is_empty() {
@@ -302,7 +316,7 @@ fn tool_from(tool: &Value) -> Option<Tool> {
     if let Some(parameters) = tool.get("parameters") {
         mapped = mapped.with_schema(parameters.clone());
     }
-    Some(mapped)
+    Some(mapped.with_strict(true))
 }
 
 fn reasoning_effort(effort: &str) -> Result<ReasoningEffort> {
@@ -321,6 +335,7 @@ fn output(end: StreamEnd, first_token_ms: Option<u64>) -> Result<ProviderRespons
     let mut text = String::new();
     let mut reasoning = Vec::new();
     let mut signatures = Vec::new();
+    let mut custom = Vec::new();
     let mut calls = Vec::new();
     for part in content {
         match part {
@@ -328,6 +343,9 @@ fn output(end: StreamEnd, first_token_ms: Option<u64>) -> Result<ProviderRespons
             ContentPart::ReasoningContent(chunk) => reasoning.push(chunk),
             ContentPart::ThoughtSignature(signature) => signatures.push(signature),
             ContentPart::ToolCall(call) => calls.push(call),
+            ContentPart::Custom(part) if part.typ() == Some("redacted_thinking") => {
+                custom.push(part.data().clone());
+            }
             ContentPart::Binary(_) | ContentPart::ToolResponse(_) | ContentPart::Custom(_) => {}
         }
     }
@@ -361,6 +379,9 @@ fn output(end: StreamEnd, first_token_ms: Option<u64>) -> Result<ProviderRespons
             }
             if !signatures.is_empty() {
                 item["thought_signatures"] = signatures.clone().into();
+            }
+            if !custom.is_empty() {
+                item["custom_content"] = custom.clone().into();
             }
         }
         output.push(item);

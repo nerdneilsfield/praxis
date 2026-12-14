@@ -119,6 +119,7 @@ fn tools() -> Vec<Value> {
     vec![json!({
         "type": "function",
         "name": "execute",
+        "description": "Run JavaScript with the Praxis host API to inspect and modify the workspace.",
         "parameters": {
             "type": "object",
             "properties": {"code": {"type": "string"}},

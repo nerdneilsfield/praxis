@@ -44,7 +44,7 @@ impl Registry {
         &self,
         history: &History,
         options: &Execution,
-        key_env: &str,
+        env_references: &[String],
         args: &[Value],
     ) -> Result<Value> {
         let Some(script) = args.first().and_then(Value::as_str) else {
@@ -59,7 +59,7 @@ impl Registry {
         let stdout = File::create(&log)?;
         let stderr = stdout.try_clone()?;
         let mut command = Command::new(&options.shell);
-        options.filter_env(&mut command, key_env);
+        options.filter_env(&mut command, env_references);
         let mut child = command
             .process_group(0)
             .arg("-c")

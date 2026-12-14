@@ -76,7 +76,7 @@ pub(crate) fn summary_item(
     PromptItem {
         value: json!({
             "type": "message",
-            "role": "assistant",
+            "role": "user",
             "content": [{
                 "type": "output_text",
                 "text": format!("{SUMMARY_PREFIX}\n\n{summary}")
@@ -116,7 +116,7 @@ pub(crate) fn history_hint(from_seq: i64, to_seq: i64, initial_goal: Option<&str
     PromptItem::event(
         json!({
             "type": "message",
-            "role": "assistant",
+            "role": "user",
             "content": [{
                 "type": "output_text",
                 "text": format!(

@@ -90,7 +90,7 @@ pub fn run(
         "op": "run",
         "workspace": config.workspace.display().to_string(),
         "model": config.model,
-        "base_url": config.base_url,
+        "base_url": config.base_url_override,
         "session": session,
         "prompt": prompt,
     });

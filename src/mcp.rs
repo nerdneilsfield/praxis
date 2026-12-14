@@ -32,7 +32,7 @@ pub(crate) struct Mcp {
     config: McpConfig,
     workspace: std::path::PathBuf,
     execution: Execution,
-    key_env: String,
+    env_references: Vec<String>,
     runtime: Runtime,
     servers: BTreeMap<String, RunningService<RoleClient, ()>>,
 }
@@ -42,13 +42,13 @@ impl Mcp {
         config: McpConfig,
         workspace: &Path,
         execution: &Execution,
-        key_env: &str,
+        env_references: &[String],
     ) -> Result<Self> {
         Ok(Self {
             config,
             workspace: workspace.to_path_buf(),
             execution: execution.clone(),
-            key_env: key_env.to_owned(),
+            env_references: env_references.to_vec(),
             runtime: tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?,
@@ -71,9 +71,9 @@ impl Mcp {
         &self.config
     }
 
-    pub(crate) fn set_key_env(&mut self, key_env: &str) {
-        if self.key_env != key_env {
-            self.key_env = key_env.to_owned();
+    pub(crate) fn set_env_references(&mut self, env_references: &[String]) {
+        if self.env_references != env_references {
+            self.env_references = env_references.to_vec();
             self.servers.clear();
         }
     }
@@ -155,7 +155,7 @@ impl Mcp {
             .env_clear();
         for (name, value) in std::env::vars_os() {
             let name = name.to_string_lossy();
-            if !self.execution.excludes_env(&name, &self.key_env) {
+            if !self.execution.excludes_env(&name, &self.env_references) {
                 command.env(name.as_ref(), value);
             }
         }

@@ -2,7 +2,53 @@ use praxis::{
     Session,
     config::{Config, Options},
 };
-use std::{env, fs, process::Command};
+use std::{
+    env, fs,
+    os::unix::net::UnixStream,
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+struct Daemon(Child);
+
+impl Daemon {
+    fn start(root: &std::path::Path, config: &std::path::Path, state: &std::path::Path) -> Self {
+        let child = Command::new(env!("CARGO_BIN_EXE_praxis"))
+            .env_clear()
+            .env("HOME", root)
+            .env("PATH", env::var_os("PATH").unwrap())
+            .arg("--workspace")
+            .arg(root)
+            .arg("--config")
+            .arg(config)
+            .arg("--state-dir")
+            .arg(state)
+            .args(["daemon", "start"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let socket = state.join("daemon.sock");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while UnixStream::connect(&socket).is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "daemon did not listen on {}",
+                socket.display()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        Self(child)
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
 
 #[test]
 fn config_sources_and_project_boundary() {
@@ -116,7 +162,15 @@ fn model_catalog_switch_and_effort_persist() {
     fs::create_dir_all(&root).unwrap();
     let config_path = root.join("config.toml");
     let models_path = root.join("models.json");
-    let state = root.join("state");
+    let state = std::path::PathBuf::from("/tmp").join(format!(
+        "praxis-state-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let override_url = "http://127.0.0.1:2/v1";
     fs::write(&config_path, "[model]\nname='real-alpha'\neffort='low'\n").unwrap();
     fs::write(
         &models_path,
@@ -151,6 +205,7 @@ fn model_catalog_switch_and_effort_persist() {
         workspace: Some(root.clone()),
         config: Some(config_path.clone()),
         state_dir: Some(state.clone()),
+        base_url: Some(override_url.into()),
         ..Default::default()
     };
     let config = Config::load(options()).unwrap();
@@ -167,6 +222,7 @@ fn model_catalog_switch_and_effort_persist() {
             .arg(&config_path)
             .arg("--state-dir")
             .arg(&state)
+            .env("PRAXIS_BASE_URL", override_url)
             .args(args)
             .output()
             .unwrap();
@@ -177,6 +233,7 @@ fn model_catalog_switch_and_effort_persist() {
         );
         String::from_utf8(output.stdout).unwrap()
     };
+    let _daemon = Daemon::start(&root, &config_path, &state);
     let empty_usage = cli(&["--session", &id, "usage"]);
     assert!(empty_usage.contains("first token unknown"), "{empty_usage}");
     let shown = cli(&["config", "show", "--sources"]);
@@ -225,6 +282,10 @@ fn model_catalog_switch_and_effort_persist() {
     );
     assert_eq!(resumed.fixed().model.key, "primary/real-beta");
     assert_eq!(resumed.fixed().model.id, "real-beta");
+    assert_eq!(
+        resumed.fixed().model.base_url.as_deref(),
+        Some(override_url)
+    );
     assert_eq!(resumed.fixed().model.effort.as_deref(), Some("high"));
     assert_eq!(resumed.fixed().model.pricing.output, Some(12.0));
 

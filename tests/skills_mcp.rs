@@ -74,6 +74,7 @@ fn listed_project_skill_is_read_on_demand() -> Result<()> {
     fs::create_dir_all(workspace.join(".agents/skills/review"))?;
     fs::create_dir_all(root.join("skills/review"))?;
     fs::create_dir_all(root.join("skills/global-only"))?;
+    fs::create_dir_all(root.join("skills/disabled"))?;
     fs::create_dir_all(root.join("linked-source/linked-skill"))?;
     fs::write(
         root.join("skills/review/SKILL.md"),
@@ -82,6 +83,10 @@ fn listed_project_skill_is_read_on_demand() -> Result<()> {
     fs::write(
         root.join("skills/global-only/SKILL.md"),
         "---\nname: global-only\ndescription: Global only\n---\nGlobal only body.\n",
+    )?;
+    fs::write(
+        root.join("skills/disabled/SKILL.md"),
+        "---\nname: disabled\ndescription: Explicit only\ndisable-model-invocation: true\n---\nDisabled body.\n",
     )?;
     fs::write(
         root.join("linked-source/linked-skill/SKILL.md"),
@@ -114,8 +119,12 @@ fn listed_project_skill_is_read_on_demand() -> Result<()> {
                  const review = listed.find((skill) => skill.name === 'review');\
                  const global = listed.find((skill) => skill.name === 'global-only');\
                  const linked = listed.find((skill) => skill.name === 'linked-skill');\
+                 const disabled = listed.find((skill) => skill.name === 'disabled');\
+                 let disabledRead = '';\
+                 try { await praxis.skills.read('disabled'); }\
+                 catch (error) { disabledRead = String(error); }\
                  const skill = await praxis.skills.read(review.name);\
-                 return {listed, review, global, linked, skill};",
+                 return {listed, review, global, linked, disabled, disabledRead, skill};",
             ),
             final_text("ok"),
         ]
@@ -127,6 +136,13 @@ fn listed_project_skill_is_read_on_demand() -> Result<()> {
     assert_eq!(output["review"]["scope"], "project", "{output}");
     assert_eq!(output["global"]["scope"], "global", "{output}");
     assert_eq!(output["linked"]["scope"], "global", "{output}");
+    assert!(output["disabled"].is_null(), "{output}");
+    assert!(
+        output["disabledRead"]
+            .as_str()
+            .is_some_and(|error| error.contains("unknown skill")),
+        "{output}"
+    );
     assert!(
         output["skill"]["text"]
             .as_str()

@@ -68,7 +68,7 @@ pub(crate) fn run(
     history: &History,
     check: &Check,
     options: &Execution,
-    key_env: &str,
+    env_references: &[String],
 ) -> Result<Run> {
     history.cancellation().check()?;
     let id: String = history
@@ -80,7 +80,7 @@ pub(crate) fn run(
     let file = File::create(&log)?;
     let errors = file.try_clone()?;
     let mut command = Command::new(&check.command[0]);
-    options.filter_env(&mut command, key_env);
+    options.filter_env(&mut command, env_references);
     command
         .args(&check.command[1..])
         .process_group(0)

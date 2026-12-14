@@ -40,11 +40,3 @@ pub fn text(output: &Value) -> String {
         .filter_map(|part| part["text"].as_str())
         .collect()
 }
-
-pub fn output_text_message(text: &str) -> Value {
-    json!({
-        "type": "message",
-        "role": "assistant",
-        "content": [{"type": "output_text", "text": text}]
-    })
-}

@@ -60,6 +60,7 @@ impl Skills {
         let skill = self
             .find()
             .remove(name)
+            .filter(|skill| skill.model_invocation)
             .ok_or_else(|| format!("unknown skill {name:?}"))?;
         let text = fs::read_to_string(&skill.path)?;
         Ok(json!({

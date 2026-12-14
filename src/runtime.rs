@@ -21,7 +21,7 @@ mod workspace;
 struct Worker<'a> {
     history: &'a History,
     options: &'a Execution,
-    key_env: &'a str,
+    env_references: &'a [String],
     group: i32,
     cancellation: &'a crate::cancel::Cancellation,
     mcp: &'a mut Mcp,
@@ -50,9 +50,9 @@ pub(crate) fn call_error<T>(message: impl Into<String>) -> Result<T> {
     Err(Box::new(CallError(message.into())))
 }
 
-fn command(program: &str, options: &Execution, key_env: &str) -> Command {
+fn command(program: &str, options: &Execution, env_references: &[String]) -> Command {
     let mut cmd = Command::new(program);
-    options.filter_env(&mut cmd, key_env);
+    options.filter_env(&mut cmd, env_references);
     cmd
 }
 
@@ -61,7 +61,7 @@ fn pre_execute(
     cancellation: &crate::cancel::Cancellation,
     code: &str,
     options: &Execution,
-    key_env: &str,
+    env_references: &[String],
     deadline: Instant,
 ) -> Result<()> {
     let Some((program, args)) = options.pre_execute.split_first() else {
@@ -69,7 +69,7 @@ fn pre_execute(
     };
     cancellation.check()?;
     let mut command = Command::new(program);
-    options.filter_env(&mut command, key_env);
+    options.filter_env(&mut command, env_references);
     let mut child = command
         .args(args)
         .process_group(0)
@@ -136,7 +136,7 @@ pub(crate) fn execute(
     history: &History,
     code: &str,
     options: &Execution,
-    key_env: &str,
+    env_references: &[String],
     mcp: &mut Mcp,
     skills: &Skills,
     delegation: Option<&Delegation>,
@@ -148,20 +148,20 @@ pub(crate) fn execute(
         .cancellation()
         .follow_with_deadline(requested_deadline);
     cancellation.check()?;
-    mcp.set_key_env(key_env);
+    mcp.set_env_references(env_references);
     pre_execute(
         &history.workspace,
         &cancellation,
         code,
         options,
-        key_env,
+        env_references,
         deadline,
     )?;
     let timeout = deadline.saturating_duration_since(Instant::now());
     if timeout.is_zero() {
         return Err(format!("execute timeout after {} ms", options.timeout_ms).into());
     }
-    let mut child = command(&options.bun, options, key_env)
+    let mut child = command(&options.bun, options, env_references)
         .args(["--no-env-file", "-e", include_str!("../runtime/worker.mjs")])
         .process_group(0)
         .current_dir(&history.workspace)
@@ -193,7 +193,7 @@ pub(crate) fn execute(
     let mut worker = Worker {
         history,
         options,
-        key_env,
+        env_references,
         group,
         cancellation: &cancellation,
         mcp,
@@ -409,12 +409,12 @@ fn dispatch(worker: &mut Worker, call: &Value) -> Result<Value> {
         "search.files" => workspace::search_files(worker, args),
         "git.status" => workspace::git_status(worker),
         "git.diff" => workspace::git_diff(worker, args),
-        "process.start" => {
-            worker
-                .history
-                .processes()
-                .start(worker.history, worker.options, worker.key_env, args)
-        }
+        "process.start" => worker.history.processes().start(
+            worker.history,
+            worker.options,
+            worker.env_references,
+            args,
+        ),
         "process.read" => worker.history.processes().read(worker.history, args),
         "process.stop" => worker.history.processes().stop(worker.history, args),
         other => call_error(format!("unsupported method {other}")),
@@ -477,7 +477,7 @@ fn shell(worker: &Worker, args: &[Value]) -> Result<Value> {
     fs::create_dir_all(path.parent().ok_or("artifact path without parent")?)?;
     let file = File::create(&path)?;
     let errors = file.try_clone()?;
-    let mut child = command(&worker.options.shell, worker.options, worker.key_env)
+    let mut child = command(&worker.options.shell, worker.options, worker.env_references)
         .process_group(worker.group)
         .arg("-c")
         .arg(script)
@@ -575,7 +575,7 @@ mod tests {
             &cancellation,
             "return 1",
             &options,
-            "",
+            &[],
             std::time::Instant::now() + Duration::from_millis(options.timeout_ms),
         )
         .unwrap_err();
@@ -589,7 +589,7 @@ mod tests {
             &cancellation,
             "return 1",
             &options,
-            "",
+            &[],
             std::time::Instant::now() + Duration::from_millis(options.timeout_ms),
         )
         .unwrap_err();
@@ -625,7 +625,7 @@ mod tests {
             &cancellation,
             "return 1",
             &options,
-            "",
+            &[],
             std::time::Instant::now() + Duration::from_millis(options.timeout_ms),
         )
         .unwrap_err();

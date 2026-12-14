@@ -125,6 +125,7 @@ fn small_budget_trims_then_compacts_complete_turns() -> Result<()> {
         .find(|request| last_user(request) == Some("current request"))
         .ok_or("current request missing")?;
     let input = values(current);
+    assert_eq!(input[0]["role"], "user");
     let hinted = input
         .iter()
         .filter_map(|item| item["content"][0]["text"].as_str())
@@ -222,6 +223,7 @@ fn long_secondary_compaction_keeps_initial_recent_and_source() -> Result<()> {
     resumed.turn(&mut model, "after reopen")?;
     let restored = model.requests.last().unwrap();
     assert!(restored.to_string().contains("second handoff"));
+    assert_eq!(values(restored)[0]["role"], "user");
     assert_eq!(last_user(restored), Some("after reopen"));
     Ok(())
 }

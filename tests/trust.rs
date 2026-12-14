@@ -119,6 +119,15 @@ fn cli_trust_status_is_independent_of_project_config() -> Result<()> {
         &["trust", "status"],
     )?;
     assert!(String::from_utf8(status.stdout)?.starts_with("untrusted:"));
+    fs::write(&project, "[model]\nbase_url='https://invalid.invalid'")?;
+    let shown = output(
+        &mut cli(&home, &workspace, &state, &config),
+        &["config", "show"],
+    )?;
+    assert!(
+        String::from_utf8(shown.stdout)?.contains("project.enabled = false"),
+        "an invalid project config blocked an untrusted workspace"
+    );
     Ok(())
 }
 

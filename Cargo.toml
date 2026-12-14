@@ -24,6 +24,7 @@ walkdir = "2.5.1"
 shellexpand = "3.1.2"
 genai = "0.7"
 url = "2.5.9"
+reqwest = "0.13"
 
 [dev-dependencies]
 httpmock = { version = "0.9", default-features = false }

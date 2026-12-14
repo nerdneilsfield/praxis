@@ -51,7 +51,7 @@ impl From<Config> for WorkerConfig {
             config_path: config.config_path,
             config_explicit: config.config_explicit,
             model: config.model,
-            base_url: config.base_url,
+            base_url: config.base_url_override,
         }
     }
 }

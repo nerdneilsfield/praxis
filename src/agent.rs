@@ -202,7 +202,7 @@ impl Session {
             mcp_config.clone(),
             &history.workspace,
             &fixed.execution,
-            &fixed.model.api_key_env,
+            &fixed.model.env_references,
         )?;
         Ok(Self {
             history,
@@ -279,6 +279,8 @@ impl Session {
                 self.fixed.model.api = spec.api;
                 self.fixed.model.base_url = spec.base_url;
                 self.fixed.model.api_key_env = spec.api_key_env;
+                self.fixed.model.api_key_env_explicit = spec.api_key_env_explicit;
+                self.fixed.model.env_references = spec.env_references;
                 self.fixed.model.context_window = spec.context_window;
                 self.fixed.model.reserve_output_tokens = spec.reserve_output_tokens;
                 self.fixed.model.pricing = spec.pricing;
@@ -419,7 +421,7 @@ impl Session {
             mcp_config.clone(),
             &self.history.workspace,
             &self.fixed.execution,
-            &self.fixed.model.api_key_env,
+            &self.fixed.model.env_references,
         )?;
         let next = context::assemble(config)?;
         let changed = self.history.snapshot()? != next;
@@ -614,7 +616,7 @@ impl Session {
                     &self.history,
                     settings,
                     &self.fixed.execution,
-                    &self.fixed.model.api_key_env,
+                    &self.fixed.model.env_references,
                 )?;
                 self.history.event("project_check", &run.event(1))?;
                 report.push_str(&run.line());
@@ -637,7 +639,7 @@ impl Session {
                         &self.history,
                         settings,
                         &self.fixed.execution,
-                        &self.fixed.model.api_key_env,
+                        &self.fixed.model.env_references,
                     )?;
                     self.history.event("project_check", &run.event(2))?;
                     report.push('\n');
@@ -752,7 +754,7 @@ impl Session {
                     &self.history,
                     code,
                     &self.fixed.execution,
-                    &self.fixed.model.api_key_env,
+                    &self.fixed.model.env_references,
                     &mut self.mcp,
                     &self.skills,
                     delegation.as_ref(),

@@ -1,7 +1,7 @@
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env, fs, io,
     path::{Component, Path, PathBuf},
     process::Command,
@@ -45,17 +45,17 @@ impl Default for Execution {
 }
 
 impl Execution {
-    pub(crate) fn filter_env(&self, command: &mut Command, key_env: &str) {
+    pub(crate) fn filter_env(&self, command: &mut Command, env_references: &[String]) {
         for (name, _) in env::vars_os() {
             let name = name.to_string_lossy();
-            if self.excludes_env(&name, key_env) {
+            if self.excludes_env(&name, env_references) {
                 command.env_remove(name.as_ref());
             }
         }
     }
 
-    pub(crate) fn excludes_env(&self, name: &str, key_env: &str) -> bool {
-        name == key_env
+    pub(crate) fn excludes_env(&self, name: &str, env_references: &[String]) -> bool {
+        env_references.iter().any(|key| key == name)
             || self
                 .env_exclude
                 .iter()
@@ -108,6 +108,8 @@ pub struct SessionModel {
     pub api: ModelApi,
     pub base_url: Option<String>,
     pub api_key_env: String,
+    pub api_key_env_explicit: bool,
+    pub env_references: Vec<String>,
     pub context_window: usize,
     pub reserve_output_tokens: usize,
     pub effort: Option<String>,
@@ -123,6 +125,8 @@ impl Default for SessionModel {
             api: ModelApi::OpenaiResponses,
             base_url: None,
             api_key_env: "PRAXIS_API_KEY".into(),
+            api_key_env_explicit: false,
+            env_references: Vec::new(),
             context_window: DEFAULT_CONTEXT_WINDOW,
             reserve_output_tokens: DEFAULT_RESERVE_OUTPUT_TOKENS,
             effort: None,
@@ -172,6 +176,8 @@ pub struct ModelSpec {
     pub api: ModelApi,
     pub base_url: Option<String>,
     pub api_key_env: String,
+    pub api_key_env_explicit: bool,
+    pub env_references: Vec<String>,
     pub context_window: usize,
     pub reserve_output_tokens: usize,
     pub pricing: ModelPrices,
@@ -194,6 +200,7 @@ pub struct RuntimeModel {
     pub api: ModelApi,
     pub base_url: Option<String>,
     pub api_key: Option<String>,
+    pub max_tokens: usize,
     pub headers: BTreeMap<String, String>,
 }
 
@@ -447,7 +454,10 @@ pub struct Config {
     pub model_provider: Option<String>,
     pub api: ModelApi,
     pub base_url: Option<String>,
+    pub(crate) base_url_override: Option<String>,
     pub api_key_env: String,
+    pub api_key_env_explicit: bool,
+    pub env_references: Vec<String>,
     pub context_window: usize,
     pub reserve_output_tokens: usize,
     pub effort: Option<String>,
@@ -600,12 +610,16 @@ impl ModelCatalog {
             if provider_id.trim().is_empty() {
                 return Err(format!("{}: provider id must not be empty", path.display()).into());
             }
-            let api_key_env = provider
-                .api_key
-                .as_deref()
-                .and_then(first_env_reference)
-                .unwrap_or_default()
-                .to_owned();
+            let mut api_key_envs = BTreeSet::new();
+            if let Some(api_key) = &provider.api_key {
+                collect_env_references(api_key, &mut api_key_envs);
+            }
+            let api_key_env = api_key_envs.first().cloned().unwrap_or_default();
+            let mut env_references = api_key_envs;
+            for value in provider.headers.values() {
+                collect_env_references(value, &mut env_references);
+            }
+            let env_references = env_references.into_iter().collect::<Vec<_>>();
             for entry in provider.models {
                 let id = entry.id.trim();
                 if id.is_empty() {
@@ -667,6 +681,8 @@ impl ModelCatalog {
                         api,
                         base_url: Some(base_url),
                         api_key_env: api_key_env.clone(),
+                        api_key_env_explicit: false,
+                        env_references: env_references.clone(),
                         context_window,
                         reserve_output_tokens,
                         pricing,
@@ -717,23 +733,24 @@ impl ModelCatalog {
             let api_key = if model.api_key_env.is_empty() {
                 None
             } else {
-                Some(
-                    env::var(&model.api_key_env)
-                        .ok()
-                        .filter(|value| !value.is_empty())
-                        .ok_or_else(|| {
-                            format!(
-                                "environment variable {} is not set or empty",
-                                model.api_key_env
-                            )
-                        })?,
-                )
+                let api_key = env::var(&model.api_key_env)
+                    .ok()
+                    .filter(|value| !value.is_empty());
+                if api_key.is_none() && model.api_key_env_explicit {
+                    return Err(format!(
+                        "environment variable {} is not set or empty",
+                        model.api_key_env
+                    )
+                    .into());
+                }
+                api_key
             };
             return Ok(RuntimeModel {
                 id: model.id.clone(),
                 api: model.api,
                 base_url: model.base_url.clone(),
                 api_key,
+                max_tokens: model.reserve_output_tokens,
                 headers: BTreeMap::new(),
             });
         }
@@ -766,6 +783,7 @@ impl ModelCatalog {
             api: spec.api,
             base_url: spec.base_url.clone(),
             api_key,
+            max_tokens: spec.reserve_output_tokens,
             headers,
         })
     }
@@ -815,29 +833,16 @@ fn resolve_config_value(value: &str) -> Result<String> {
             .map(|value| value.trim().to_owned())
             .map_err(|_| "model config command returned invalid UTF-8".into());
     }
-    shellexpand::env(value)
+    shellexpand::env_with_context(value, |name| env::var(name).map(Some))
         .map(|value| value.into_owned())
         .map_err(|error| format!("model config environment error: {error}").into())
 }
 
-fn first_env_reference(value: &str) -> Option<&str> {
-    let mut rest = value;
-    loop {
-        let index = rest.find('$')?;
-        rest = &rest[index + 1..];
-        if rest.starts_with('$') {
-            rest = &rest[1..];
-            continue;
-        }
-        if let Some(braced) = rest.strip_prefix('{') {
-            let end = braced.find('}')?;
-            return Some(&braced[..end]);
-        }
-        let end = rest
-            .find(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
-            .unwrap_or(rest.len());
-        return (end > 0).then_some(&rest[..end]);
-    }
+fn collect_env_references(value: &str, references: &mut BTreeSet<String>) {
+    shellexpand::env_with_context_no_errors(value, |name| {
+        references.insert(name.to_owned());
+        Some("")
+    });
 }
 
 impl ModelPrices {
@@ -969,15 +974,26 @@ impl Config {
         );
         let models_path = path.with_file_name("models.json");
         let models_origin = models_path.display().to_string();
-        let model_catalog = ModelCatalog::load(&models_path)?;
         let (base_override, base_source) =
             resolve(opts.base_url, "PRAXIS_BASE_URL", None::<String>, &global);
+        let mut model_catalog = ModelCatalog::load(&models_path)?;
+        if let Some(base_url) = &base_override {
+            for spec in model_catalog.models.values_mut() {
+                spec.base_url = Some(base_url.clone());
+            }
+        }
         let default_base_url = g.model.base_url.clone();
         let default_api_key_env = g
             .model
             .api_key_env
             .clone()
             .unwrap_or_else(|| "PRAXIS_API_KEY".into());
+        let api_key_env_explicit = g.model.api_key_env.is_some();
+        let default_env_references = if default_api_key_env.is_empty() {
+            Vec::new()
+        } else {
+            vec![default_api_key_env.clone()]
+        };
         let default_context_window = g.model.context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW);
         let default_reserve_output_tokens = g
             .model
@@ -1000,14 +1016,13 @@ impl Config {
                 api: ModelApi::OpenaiResponses,
                 base_url: base_override.clone().or_else(|| default_base_url.clone()),
                 api_key_env: default_api_key_env.clone(),
+                api_key_env_explicit,
+                env_references: default_env_references,
                 context_window: default_context_window,
                 reserve_output_tokens: default_reserve_output_tokens,
                 pricing: ModelPrices::default(),
             },
-            |(_, mut spec)| {
-                spec.base_url = base_override.clone().or_else(|| spec.base_url.clone());
-                spec
-            },
+            |(_, spec)| spec,
         );
         let model_origin = |key: &str| {
             if selected.provider.is_some() {
@@ -1038,6 +1053,8 @@ impl Config {
             source,
         );
         let api_key_env = selected.api_key_env.clone();
+        let api_key_env_explicit = selected.api_key_env_explicit;
+        let env_references = selected.env_references.clone();
         if api_key_env.contains(['=', '\0']) {
             return Err(format!("{global}: invalid model.api_key_env").into());
         }
@@ -1126,7 +1143,11 @@ impl Config {
         }
         let project = project_config(&workspace);
         let local = project.display().to_string();
-        let p: Project = decode(&read(&project, true)?, &project)?;
+        let p: Project = match read(&project, true).and_then(|table| decode(&table, &project)) {
+            Ok(project) => project,
+            Err(_) if !project_enabled => Project::default(),
+            Err(error) => return Err(error),
+        };
         if let Some(dir) = &p.memory.dir {
             add("project.memory.dir", dir.display().to_string(), &local);
         }
@@ -1250,7 +1271,10 @@ impl Config {
             model_provider: selected.provider,
             api: selected.api,
             base_url,
+            base_url_override: base_override,
             api_key_env,
+            api_key_env_explicit,
+            env_references,
             context_window,
             reserve_output_tokens,
             effort,
@@ -1273,6 +1297,8 @@ impl Config {
                 api: self.api,
                 base_url: self.base_url.clone(),
                 api_key_env: self.api_key_env.clone(),
+                api_key_env_explicit: self.api_key_env_explicit,
+                env_references: self.env_references.clone(),
                 context_window: self.context_window,
                 reserve_output_tokens: self.reserve_output_tokens,
                 effort: self.effort.clone(),

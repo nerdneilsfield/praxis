@@ -89,6 +89,14 @@ fn completed(output: Value) -> String {
     )
 }
 
+fn output_text_message(text: &str) -> Value {
+    json!({
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": text}]
+    })
+}
+
 fn text_stream(text: &str) -> String {
     let mut stream = String::new();
     stream.push_str(&common::event(
@@ -109,9 +117,9 @@ fn text_stream(text: &str) -> String {
     stream.push_str(&common::event(json!({
         "type": "response.output_item.done",
         "output_index": 0,
-        "item": common::output_text_message(text)
+        "item": output_text_message(text)
     })));
-    stream.push_str(&completed(json!([common::output_text_message(text)])));
+    stream.push_str(&completed(json!([output_text_message(text)])));
     stream
 }
 
