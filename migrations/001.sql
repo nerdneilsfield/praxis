@@ -10,8 +10,9 @@ CREATE TABLE events(
   kind TEXT NOT NULL, payload TEXT NOT NULL,
   PRIMARY KEY(session_id, seq));
 CREATE TABLE artifacts(
-  id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
-  path TEXT NOT NULL, size INTEGER NOT NULL);
+  id TEXT NOT NULL, session_id TEXT NOT NULL,
+  path TEXT NOT NULL, size INTEGER NOT NULL,
+  PRIMARY KEY(session_id,id));
 CREATE TABLE workspace_turns(
   session_id TEXT NOT NULL,
   turn_id TEXT NOT NULL,

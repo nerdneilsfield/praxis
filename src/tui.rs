@@ -8,6 +8,7 @@ use crate::{
     config::{Config, Options},
     history::{self, Event},
 };
+mod commands;
 mod editor;
 mod theme;
 use crossterm::{
@@ -66,7 +67,6 @@ enum WorkerMessage {
     Accepted {
         session: String,
         turn: Option<String>,
-        stats: Option<String>,
         model: Option<String>,
         effort: Option<String>,
     },
@@ -82,6 +82,7 @@ enum WorkerMessage {
     Event(Event),
     Delta(String),
     Confirmation {
+        kind: ConfirmationKind,
         path: String,
         diff: String,
         reply: Sender<bool>,
@@ -110,11 +111,37 @@ enum TranscriptEntry {
     },
 }
 
+#[derive(Clone, Copy)]
+enum ConfirmationKind {
+    Write,
+    Revert,
+}
+
 struct Confirmation {
+    kind: ConfirmationKind,
     path: String,
     diff: String,
     reply: Sender<bool>,
     scroll: usize,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PickerKind {
+    Sessions,
+    Auth,
+    Models,
+}
+
+struct PickerState {
+    kind: PickerKind,
+    selected: usize,
+    query: String,
+}
+
+struct ModelOption {
+    key: String,
+    logged_in: bool,
+    current: bool,
 }
 
 struct App {
@@ -129,10 +156,11 @@ struct App {
     idle_status: String,
     queue: VecDeque<String>,
     sessions: Vec<String>,
-    session_picker: Option<usize>,
-    auth_picker: Option<usize>,
+    command_index: usize,
+    picker: Option<PickerState>,
     auth_providers: Vec<AuthProvider>,
     auth_statuses: Vec<AuthStatus>,
+    models: Vec<ModelOption>,
     input_history: Vec<String>,
     history_index: Option<usize>,
     history_draft: String,
@@ -176,10 +204,11 @@ impl App {
             idle_status: "ready".into(),
             queue: VecDeque::new(),
             sessions: Vec::new(),
-            session_picker: None,
-            auth_picker: None,
+            command_index: 0,
+            picker: None,
             auth_providers: Vec::new(),
             auth_statuses: Vec::new(),
+            models: Vec::new(),
             input_history: Vec::new(),
             history_index: None,
             history_draft: String::new(),
@@ -220,7 +249,7 @@ impl App {
         match client::connect(&self.config.state_dir) {
             Ok(Some(_)) => self.start_attach(id, after),
             Ok(None) => {
-                self.status = "offline".into();
+                self.status = "ready".into();
             }
             Err(error) => self.status = format!("offline · {error}"),
         }
@@ -234,7 +263,7 @@ impl App {
         self.live.clear();
         self.last_turn_text = None;
         if let Ok(config) = history::stored_config(&self.config.state_dir, id) {
-            self.model = config.model.name;
+            self.model = config.model.name.or_else(|| self.load_config().ok()?.model);
             self.effort = config.model.effort;
         }
         match history::read(&self.config.state_dir, id, 0) {
@@ -265,7 +294,11 @@ impl App {
                     .as_ref()
                     .and_then(|id| self.sessions.iter().position(|candidate| candidate == id))
                     .unwrap_or(0);
-                self.session_picker = Some(selected);
+                self.picker = Some(PickerState {
+                    kind: PickerKind::Sessions,
+                    selected,
+                    query: String::new(),
+                });
                 self.status = format!("{} sessions in this workspace", self.sessions.len());
             }
             Err(error) => self.status = format!("sessions unavailable · {error}"),
@@ -281,7 +314,11 @@ impl App {
             Ok((providers, statuses)) => {
                 self.auth_statuses = statuses;
                 self.auth_providers = providers;
-                self.auth_picker = Some(0);
+                self.picker = Some(PickerState {
+                    kind: PickerKind::Auth,
+                    selected: 0,
+                    query: String::new(),
+                });
                 self.status = "select a provider to log in".into();
             }
             Err(error) => {
@@ -289,6 +326,51 @@ impl App {
                 self.status = format!("auth providers unavailable · {error}");
             }
         }
+    }
+
+    fn open_model_picker(&mut self) -> Result<()> {
+        if self.running {
+            return Err("wait for the active turn to finish".into());
+        }
+        let config = self.load_config()?;
+        let providers = config.auth_providers();
+        let statuses = AuthStore::new(&config.config_path).statuses(&providers)?;
+        let logged_in = providers
+            .iter()
+            .zip(&statuses)
+            .filter(|(_, status)| matches!(status, AuthStatus::LoggedIn { .. }))
+            .map(|(provider, _)| provider.id.clone())
+            .collect::<HashSet<_>>();
+        let current = self
+            .model
+            .as_deref()
+            .and_then(|name| config.model_spec(name).ok())
+            .map(|m| m.key)
+            .unwrap_or_else(|| config.model_key.clone());
+        let mut models = config
+            .model_keys()
+            .map(|key| {
+                let provider = key.split_once('/').map_or(key, |(provider, _)| provider);
+                ModelOption {
+                    key: key.to_owned(),
+                    logged_in: logged_in.contains(provider),
+                    current: key == current,
+                }
+            })
+            .collect::<Vec<_>>();
+        if models.is_empty() {
+            return Err("no models configured".into());
+        }
+        models.sort_by_key(|model| !model.logged_in);
+        let selected = models.iter().position(|model| model.current).unwrap_or(0);
+        self.models = models;
+        self.picker = Some(PickerState {
+            kind: PickerKind::Models,
+            selected,
+            query: String::new(),
+        });
+        self.status = "select a model · type to filter".into();
+        Ok(())
     }
 
     fn switch_session(&mut self, id: String) {
@@ -303,7 +385,7 @@ impl App {
         self.cancelled_pending = false;
         self.pending_user = None;
         self.scroll_back = 0;
-        self.session_picker = None;
+        self.picker = None;
         self.idle_status = "ready".into();
         self.status = format!("switching to {id}");
         let after = self.load_history(&id);
@@ -365,7 +447,6 @@ impl App {
             WorkerMessage::Accepted {
                 session,
                 turn,
-                stats,
                 model,
                 effort,
             } => {
@@ -379,9 +460,6 @@ impl App {
                     Some(turn) => format!("turn {turn} running"),
                     None => "turn running".into(),
                 };
-                if let Some(stats) = stats.filter(|stats| !stats.is_empty()) {
-                    self.system(stats);
-                }
             }
             WorkerMessage::Attached {
                 turn,
@@ -390,7 +468,9 @@ impl App {
             } => {
                 self.running = turn.is_some();
                 self.active_turn = turn;
-                self.model = model;
+                if model.is_some() {
+                    self.model = model;
+                }
                 self.effort = effort;
                 self.idle_status = "ready · attached".into();
                 self.status = if self.running {
@@ -409,21 +489,31 @@ impl App {
             WorkerMessage::Delta(delta) => {
                 self.live.push_str(&delta);
             }
-            WorkerMessage::Confirmation { path, diff, reply } => {
+            WorkerMessage::Confirmation {
+                kind,
+                path,
+                diff,
+                reply,
+            } => {
                 self.pending_confirmation = Some(Confirmation {
+                    kind,
                     path,
                     diff,
                     reply,
                     scroll: 0,
                 });
-                self.status = "diff confirmation required".into();
+                self.status = match kind {
+                    ConfirmationKind::Write => "diff confirmation required",
+                    ConfirmationKind::Revert => "revert confirmation required",
+                }
+                .into();
             }
             WorkerMessage::Result(text) => {
                 self.live.clear();
                 let duplicate = self.last_turn_text.as_deref() == Some(text.as_str());
                 if !text.is_empty() && !duplicate {
                     if self.plain_result {
-                        self.message("praxis", &text, theme::ACCENT);
+                        self.message("·", &text, theme::MUTED);
                     } else {
                         self.assistant(text.clone());
                     }
@@ -441,22 +531,19 @@ impl App {
                 self.cancelled_pending = cancelled;
                 self.status = if cancelled {
                     "turn cancelled".into()
+                } else if restored > 0 {
+                    format!("failed · {restored} queued in ↑")
                 } else {
-                    format!("error · {error}")
+                    "failed".into()
                 };
-                if restored > 0 {
-                    self.status
-                        .push_str(&format!(" · {restored} queued input kept in ↑ history"));
-                    self.system("queued input kept in ↑ history");
-                }
                 if !cancelled {
-                    self.system(error);
+                    self.message("×", &error, theme::ERROR);
                 }
                 self.plain_result = false;
             }
             WorkerMessage::Notice(notice) => {
-                self.status = notice.clone();
-                self.system(notice);
+                self.status = "notice".into();
+                self.message("!", &notice, theme::WARN);
             }
             WorkerMessage::Idle => {
                 self.running = false;
@@ -469,7 +556,6 @@ impl App {
                 if !self.error_pending && !self.cancelled_pending {
                     self.status = self.idle_status.clone();
                 }
-                self.error_pending = false;
                 self.cancelled_pending = false;
                 if let Some(prompt) = self.queue.pop_front() {
                     self.start_prompt(prompt);
@@ -485,10 +571,7 @@ impl App {
                 true
             }
             TerminalEvent::Paste(text) => {
-                if self.pending_confirmation.is_none()
-                    && self.session_picker.is_none()
-                    && self.auth_picker.is_none()
-                {
+                if self.pending_confirmation.is_none() && self.picker.is_none() {
                     self.editor.textarea_mut().insert_str(normalize_paste(text));
                     self.history_index = None;
                     self.leave_tools();
@@ -521,6 +604,41 @@ impl App {
         }
     }
 
+    fn command_matches(&self) -> Vec<(&'static str, &'static str)> {
+        match self.editor.textarea().lines() {
+            [input] if input.starts_with('/') => commands::matches(input),
+            _ => Vec::new(),
+        }
+    }
+
+    fn command_key(&mut self, key: KeyEvent) -> bool {
+        let items = self.command_matches();
+        if items.is_empty() || !key.modifiers.is_empty() {
+            return false;
+        }
+        let index = self.command_index.min(items.len() - 1);
+        match key.code {
+            KeyCode::Up => self.command_index = index.checked_sub(1).unwrap_or(items.len() - 1),
+            KeyCode::Down => self.command_index = (index + 1) % items.len(),
+            KeyCode::Esc => {
+                self.editor.textarea_mut().clear();
+            }
+            KeyCode::Tab | KeyCode::Enter => {
+                let name = items[index].0;
+                self.set_input(name.to_owned());
+                self.command_index = 0;
+                if key.code == KeyCode::Enter {
+                    self.submit();
+                }
+            }
+            _ => {
+                self.command_index = 0;
+                return false;
+            }
+        }
+        true
+    }
+
     fn handle_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -534,12 +652,11 @@ impl App {
             self.handle_confirmation_key(key);
             return;
         }
-        if self.auth_picker.is_some() {
-            self.handle_auth_picker_key(key);
+        if self.picker.is_some() {
+            self.handle_picker_key(key);
             return;
         }
-        if self.session_picker.is_some() {
-            self.handle_session_picker_key(key);
+        if self.command_key(key) {
             return;
         }
         if key.code == KeyCode::Char('c') && ctrl {
@@ -659,9 +776,15 @@ impl App {
         let result = confirmation.reply.send(accepted);
         if result.is_ok() {
             self.status = if accepted {
-                format!("accepted {}", confirmation.path)
+                match confirmation.kind {
+                    ConfirmationKind::Write => format!("accepted {}", confirmation.path),
+                    ConfirmationKind::Revert => "accepted revert".into(),
+                }
             } else {
-                format!("rejected {}", confirmation.path)
+                match confirmation.kind {
+                    ConfirmationKind::Write => format!("rejected {}", confirmation.path),
+                    ConfirmationKind::Revert => "rejected revert".into(),
+                }
             };
         } else {
             self.status = "confirmation connection closed".into();
@@ -679,56 +802,105 @@ impl App {
         }
     }
 
-    fn handle_session_picker_key(&mut self, key: KeyEvent) {
-        let Some(selected) = self.session_picker else {
+    fn handle_picker_key(&mut self, key: KeyEvent) {
+        let Some(picker) = &mut self.picker else {
             return;
         };
-        match key.code {
-            KeyCode::Up => {
-                self.session_picker = Some(selected.saturating_sub(1));
-            }
+        let models = || {
+            self.models
+                .iter()
+                .filter(|model| model_filter_matches(&model.key, &picker.query))
+        };
+        let code = match (picker.kind, key.code) {
+            (PickerKind::Auth | PickerKind::Sessions, KeyCode::Char('j')) => KeyCode::Down,
+            (PickerKind::Auth | PickerKind::Sessions, KeyCode::Char('k')) => KeyCode::Up,
+            (_, code) => code,
+        };
+        match code {
+            KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
             KeyCode::Down => {
-                self.session_picker =
-                    Some((selected + 1).min(self.sessions.len().saturating_sub(1)));
+                let count = match picker.kind {
+                    PickerKind::Sessions => self.sessions.len(),
+                    PickerKind::Auth => self.auth_providers.len(),
+                    PickerKind::Models => models().count(),
+                };
+                picker.selected = (picker.selected + 1).min(count.saturating_sub(1));
             }
-            KeyCode::Enter => {
-                if let Some(id) = self.sessions.get(selected).cloned() {
-                    self.switch_session(id);
+            KeyCode::Enter => match picker.kind {
+                PickerKind::Sessions => {
+                    let session = self.sessions[picker.selected].clone();
+                    self.switch_session(session);
                 }
-            }
+                PickerKind::Auth => {
+                    let provider = &self.auth_providers[picker.selected];
+                    self.auth_request = Some(AuthCommand::Login(provider.id.clone()));
+                    self.picker = None;
+                }
+                PickerKind::Models => {
+                    if let Some(model) = models().nth(picker.selected) {
+                        let prompt = format!("/model {}", model.key);
+                        self.picker = None;
+                        self.start_prompt(prompt);
+                    }
+                }
+            },
             KeyCode::Esc => {
-                self.session_picker = None;
+                self.picker = None;
                 self.status = self.idle_status.clone();
+            }
+            KeyCode::Backspace if picker.kind == PickerKind::Models => {
+                picker.query.pop();
+                picker.selected = 0;
+            }
+            KeyCode::Char(ch)
+                if picker.kind == PickerKind::Models
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                picker.query.push(ch.to_ascii_lowercase());
+                picker.selected = 0;
             }
             _ => {}
         }
     }
 
-    fn handle_auth_picker_key(&mut self, key: KeyEvent) {
-        let Some(selected) = self.auth_picker else {
-            return;
-        };
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.auth_picker = Some(selected.saturating_sub(1));
+    fn local_command(&mut self, prompt: &str) -> Result<bool> {
+        match prompt {
+            "/quit" | "/exit" => self.quit = true,
+            "/model" | "/models" => self.open_model_picker()?,
+            "/help" => self.set_input("/".into()),
+            "/sessions" => self.open_session_picker(),
+            "/copy" => {
+                let reply = self
+                    .transcript
+                    .iter()
+                    .rev()
+                    .find_map(|entry| match entry {
+                        TranscriptEntry::Assistant { text, .. } => Some(text),
+                        _ => None,
+                    })
+                    .ok_or("no assistant reply to copy")?;
+                copy_text(reply)?;
+                self.status = "copied last reply".into();
             }
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.auth_picker =
-                    Some((selected + 1).min(self.auth_providers.len().saturating_sub(1)));
-            }
-            KeyCode::Enter => {
-                if let Some(provider) = self.auth_providers.get(selected) {
-                    self.status = format!("login · {}", provider.label);
-                    self.auth_request = Some(AuthCommand::Login(provider.id.clone()));
-                    self.auth_picker = None;
+            "/new" => *self = Self::new(self.load_config()?, None),
+            "/fork" | "/revert" => {
+                if self.running {
+                    return Err("wait for the active turn to finish".into());
+                }
+                let id = self.session.as_deref().ok_or("no active session")?;
+                if prompt == "/fork" {
+                    let fork = crate::Session::resume(&self.load_config()?, id)?.fork()?;
+                    self.switch_session(fork.clone());
+                    self.status = format!("forked · {fork}");
+                } else {
+                    self.start_prompt(prompt.to_owned());
                 }
             }
-            KeyCode::Esc => {
-                self.auth_picker = None;
-                self.status = self.idle_status.clone();
-            }
-            _ => {}
+            _ => return Ok(false),
         }
+        Ok(true)
     }
 
     fn submit(&mut self) {
@@ -740,9 +912,22 @@ impl App {
         }
         self.editor.reset_size();
         let prompt = prompt.trim().to_owned();
+        if !prompt.starts_with('/') && self.model.is_none() {
+            self.open_auth_picker();
+            return;
+        }
+        self.editor.textarea_mut().clear();
+        self.history_index = None;
+        self.command_index = 0;
+        match self.local_command(&prompt) {
+            Ok(true) => return,
+            Err(error) => {
+                self.status = error.to_string();
+                return;
+            }
+            Ok(false) => {}
+        }
         if prompt == "/login" {
-            self.editor.textarea_mut().clear();
-            self.history_index = None;
             if self.running {
                 self.status = "wait for the active turn before changing auth".into();
                 return;
@@ -751,8 +936,6 @@ impl App {
             return;
         }
         if let Some(command) = AuthCommand::from_slash(&prompt) {
-            self.editor.textarea_mut().clear();
-            self.history_index = None;
             if self.running {
                 self.status = "wait for the active turn before changing auth".into();
                 return;
@@ -770,8 +953,6 @@ impl App {
             self.status = format!("auth · {prompt}");
             return;
         }
-        self.editor.textarea_mut().clear();
-        self.history_index = None;
         self.record_input(&prompt);
         if self.running {
             self.queue.push_back(prompt);
@@ -782,14 +963,17 @@ impl App {
     }
 
     fn start_prompt(&mut self, prompt: String) {
-        self.message("you", &prompt, theme::VIOLET);
-        self.plain_result = !matches!(crate::Command::parse(&prompt), crate::Command::Message(_));
+        self.plain_result = prompt == "/revert"
+            || !matches!(crate::Command::parse(&prompt), crate::Command::Message(_));
+        if !self.plain_result {
+            self.message("›", &prompt, theme::VIOLET);
+        }
         self.pending_user = Some(prompt.clone());
         self.running = true;
         self.error_pending = false;
         self.active_turn = None;
         self.idle_status = "ready".into();
-        self.status = "starting daemon".into();
+        self.status = "working".into();
         self.scroll_back = 0;
 
         let (tx, rx) = mpsc::channel();
@@ -810,39 +994,59 @@ impl App {
         terminal: &mut ratatui::DefaultTerminal,
         command: AuthCommand,
     ) -> Result<()> {
-        let _ = execute!(io::stdout(), DisableBracketedPaste);
-        let _ = ratatui::try_restore();
         let config = self.load_config()?;
         let store = AuthStore::new(&config.config_path);
-        let outcome = tokio::runtime::Builder::new_multi_thread()
+        let providers = config.auth_providers();
+        let login = match &command {
+            AuthCommand::Login(id) => providers.iter().find(|p| &p.id == id),
+            _ => None,
+        };
+        let show_report = matches!(command, AuthCommand::Status);
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .build()?
-            .block_on(command.execute(&store, &config.auth_providers()));
-        *terminal = ratatui::try_init()?;
-        execute!(io::stdout(), EnableBracketedPaste)?;
+            .build()?;
+        if login.is_some() {
+            execute!(io::stdout(), DisableBracketedPaste)?;
+            ratatui::try_restore()?;
+        }
+        let outcome = runtime.block_on(command.execute(&store, &providers));
+        if login.is_some() {
+            *terminal = ratatui::try_init()?;
+            execute!(io::stdout(), EnableBracketedPaste)?;
+        }
+        self.dirty = true;
+        self.error_pending = false;
         match outcome {
-            Ok(report) => {
+            Ok(report) if show_report => {
                 self.system(report);
-                self.reload_model()?;
                 self.status = self.idle_status.clone();
+            }
+            Ok(report) => {
+                if let Some(provider) = login {
+                    if self.model.is_none()
+                        && let Some(model) = &provider.default_model
+                    {
+                        let key = format!("{}/{model}", provider.id);
+                        self.config.model = Some(key.clone());
+                        if let Some(id) = self.session.as_deref() {
+                            crate::Session::resume(&self.load_config()?, id)?;
+                        }
+                        self.model = Some(key);
+                    }
+                    self.status = format!("{} connected", provider.label);
+                } else {
+                    if self.session.is_none() {
+                        self.config.model = config.model_explicit.then_some(config.model).flatten();
+                        self.model = self.load_config()?.model;
+                    }
+                    self.status = report;
+                }
             }
             Err(error) => {
                 self.error_pending = true;
-                self.status = format!("auth error · {error}");
-                self.system(error.to_string());
+                self.status = error.to_string();
             }
         }
-        self.dirty = true;
-        Ok(())
-    }
-
-    fn reload_model(&mut self) -> Result<()> {
-        if self.session.is_some() {
-            return Ok(());
-        }
-        let config = self.load_config()?;
-        self.model = config.model.clone();
-        self.effort = config.effort.clone();
         Ok(())
     }
 
@@ -946,7 +1150,7 @@ impl App {
                     self.pending_user = None;
                 }
                 if !matched && !text.is_empty() && !Self::is_refine_request(text) {
-                    self.message("you", text, theme::VIOLET);
+                    self.message("›", text, theme::VIOLET);
                 }
                 if !Self::is_refine_request(text) {
                     self.record_input(text);
@@ -1010,7 +1214,7 @@ impl App {
         let style = Style::default().fg(color).add_modifier(Modifier::BOLD);
         let mut lines = text.lines();
         let mut output = vec![Line::from(vec![
-            Span::styled(format!("│ {label}  "), style),
+            Span::styled(format!("{label} "), style),
             Span::raw(lines.next().unwrap_or_default().to_owned()),
         ])];
         output.extend(lines.map(|line| Line::raw(line.to_owned())));
@@ -1019,7 +1223,7 @@ impl App {
     }
 
     fn system(&mut self, text: impl AsRef<str>) {
-        self.message("system", text.as_ref(), theme::MUTED);
+        self.message("·", text.as_ref(), theme::MUTED);
     }
 
     fn scroll_transcript(&mut self, amount: usize, up: bool) {
@@ -1164,6 +1368,18 @@ impl App {
             false,
         );
         frame.render_widget(self.editor.textarea(), prompt_area);
+        let items = self.command_matches();
+        if !items.is_empty() {
+            commands::draw(
+                frame,
+                Rect {
+                    height: prompt_area.y - area.y,
+                    ..area
+                },
+                &items,
+                self.command_index.min(items.len() - 1),
+            );
+        }
         self.draw_picker(frame, area);
         self.draw_confirmation(frame, area);
     }
@@ -1216,14 +1432,7 @@ impl App {
         };
         let mut line = Line::from(vec![
             Span::styled(" ● ", color),
-            Span::styled(
-                self.status.as_str(),
-                if self.error_pending {
-                    color
-                } else {
-                    theme::TEXT
-                },
-            ),
+            Span::styled(self.status.as_str(), Style::default().fg(color)),
         ]);
         let mut hints = Line::default();
         for (key, action) in [
@@ -1447,42 +1656,82 @@ impl App {
     }
 
     fn draw_picker(&self, frame: &mut Frame, area: Rect) {
-        let (title, selected, rows): (_, _, Vec<Line<'_>>) = if let Some(index) = self.auth_picker {
-            let rows = self
-                .auth_providers
-                .iter()
-                .zip(&self.auth_statuses)
-                .map(|(provider, status)| {
-                    let dot = match status {
-                        AuthStatus::LoggedIn { .. } => Span::styled("● ", theme::OK),
-                        AuthStatus::LoggedOut => Span::styled("○ ", theme::MUTED),
-                    };
-                    Line::from(vec![
-                        dot,
-                        Span::styled(format!("{:<7}", provider.method.label()), theme::ACCENT),
-                        Span::raw(provider.label.as_str()),
-                    ])
-                })
-                .collect();
-            ("Login", index, rows)
-        } else if let Some(index) = self.session_picker {
-            (
-                "Sessions",
-                index,
-                self.sessions
-                    .iter()
-                    .map(|id| Line::raw(id.as_str()))
-                    .collect(),
-            )
-        } else {
+        let Some(picker) = &self.picker else {
             return;
         };
+        let (title, rows): (_, Vec<Line<'static>>) = match picker.kind {
+            PickerKind::Auth => (
+                "Login",
+                self.auth_providers
+                    .iter()
+                    .zip(&self.auth_statuses)
+                    .map(|(provider, status)| {
+                        let dot = match status {
+                            AuthStatus::LoggedIn { .. } => Span::styled("● ", theme::OK),
+                            AuthStatus::LoggedOut => Span::styled("○ ", theme::MUTED),
+                        };
+                        Line::from(vec![
+                            dot,
+                            Span::styled(format!("{:<7}", provider.method.label()), theme::ACCENT),
+                            Span::raw(provider.label.clone()),
+                        ])
+                    })
+                    .collect(),
+            ),
+            PickerKind::Sessions => (
+                "Sessions",
+                self.sessions
+                    .iter()
+                    .map(|id| Line::raw(id.clone()))
+                    .collect(),
+            ),
+            PickerKind::Models => (
+                "Models",
+                self.models
+                    .iter()
+                    .filter(|model| model_filter_matches(&model.key, &picker.query))
+                    .map(|model| {
+                        let mut row = Line::from(vec![
+                            Span::styled(
+                                if model.logged_in { "● " } else { "○ " },
+                                if model.logged_in {
+                                    theme::OK
+                                } else {
+                                    theme::MUTED
+                                },
+                            ),
+                            Span::raw(model.key.clone()),
+                        ]);
+                        if model.current {
+                            row.push_span(Span::styled("  current", theme::VIOLET));
+                        }
+                        row
+                    })
+                    .collect(),
+            ),
+        };
+        let selected = picker.selected;
         let popup = area.centered(
             Constraint::Max(68),
             Constraint::Max((rows.len() + 2).min(16) as u16),
         );
-        let title = format!(" {title}  {}/{} ", selected + 1, rows.len());
-        let hint = if popup.width < 42 {
+        let title = if picker.kind == PickerKind::Models && !picker.query.is_empty() {
+            format!(
+                " {title} /{}  {}/{} ",
+                picker.query,
+                if rows.is_empty() { 0 } else { selected + 1 },
+                rows.len()
+            )
+        } else {
+            format!(
+                " {title}  {}/{} ",
+                if rows.is_empty() { 0 } else { selected + 1 },
+                rows.len()
+            )
+        };
+        let hint = if picker.kind == PickerKind::Models && popup.width >= 55 {
+            " type filter · ↑↓ select · Enter confirm · Esc close "
+        } else if popup.width < 42 {
             " ↑↓ · Enter · Esc "
         } else {
             " ↑↓ select · Enter confirm · Esc close "
@@ -1523,16 +1772,20 @@ impl App {
             width,
             height,
         );
-        let path = if popup.width >= 56 {
-            confirmation.path.as_str()
-        } else {
-            confirmation
-                .path
-                .rsplit('/')
-                .next()
-                .unwrap_or(confirmation.path.as_str())
+        let title = match confirmation.kind {
+            ConfirmationKind::Write if popup.width >= 56 => {
+                format!(" Confirm write · {} ", confirmation.path)
+            }
+            ConfirmationKind::Write => format!(
+                " Confirm write · {} ",
+                confirmation
+                    .path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(confirmation.path.as_str())
+            ),
+            ConfirmationKind::Revert => " Revert ".into(),
         };
-        let title = format!(" Confirm write · {path} ");
         let help = if popup.width < 40 {
             Line::from(vec![
                 Span::styled(" y accept ", Style::default().fg(theme::OK)),
@@ -1591,6 +1844,24 @@ impl Drop for TerminalGuard {
 }
 
 /// Run the interactive terminal front end.
+pub fn copy_text(text: &str) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("SSH_CONNECTION").is_none() {
+        use std::io::Write;
+        let mut child = Command::new("pbcopy").stdin(Stdio::piped()).spawn()?;
+        child.stdin.take().unwrap().write_all(text.as_bytes())?;
+        if !child.wait()?.success() {
+            return Err("pbcopy failed".into());
+        }
+        return Ok(());
+    }
+    execute!(
+        io::stdout(),
+        crossterm::clipboard::CopyToClipboard::to_clipboard_from(text)
+    )?;
+    Ok(())
+}
+
 pub fn run(config: Config, session: Option<String>) -> Result<()> {
     crate::config::refresh_models_background(config.state_dir.clone());
     let mut app = App::new(config, session);
@@ -1685,6 +1956,10 @@ fn normalize_paste(text: String) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
+fn model_filter_matches(key: &str, query: &str) -> bool {
+    query.is_empty() || key.to_ascii_lowercase().contains(query)
+}
+
 fn ensure_daemon(config: &WorkerConfig) -> Result<()> {
     if client::connect(&config.state_dir)?.is_some() {
         return Ok(());
@@ -1756,14 +2031,23 @@ fn run_worker(
     ensure_daemon(&config)?;
     let mut connection =
         client::connect(&config.state_dir)?.ok_or("daemon did not accept connections")?;
-    let mut request = json!({
-        "op": "run",
-        "workspace": config.workspace.display().to_string(),
-        "model": config.model,
-        "base_url": config.base_url,
-        "session": session,
-        "prompt": prompt,
-    });
+    let reverting = prompt == "/revert";
+    let mut request = if reverting {
+        json!({
+            "op": "undo",
+            "workspace": config.workspace.display().to_string(),
+            "session_id": session.as_deref().ok_or("/revert requires a session")?,
+        })
+    } else {
+        json!({
+            "op": "run",
+            "workspace": config.workspace.display().to_string(),
+            "model": config.model,
+            "base_url": config.base_url,
+            "session": session,
+            "prompt": prompt,
+        })
+    };
     if config.config_explicit {
         request["config"] = json!(config.config_path.display().to_string());
     }
@@ -1775,12 +2059,15 @@ fn run_worker(
                 let _ = tx.send(WorkerMessage::Accepted {
                     session: frame["session_id"].as_str().unwrap_or_default().to_owned(),
                     turn: frame["turn_id"].as_str().map(str::to_owned),
-                    stats: frame["stats"].as_str().map(str::to_owned),
                     model: frame["model"].as_str().map(str::to_owned),
                     effort: frame["effort"].as_str().map(str::to_owned),
                 });
             }
             Some("idle") => return Ok(()),
+            Some("result") if reverting => {
+                dispatch_frame(&mut connection, &frame, &tx, &mut seen, 0, false)?;
+                return Ok(());
+            }
             _ if dispatch_frame(&mut connection, &frame, &tx, &mut seen, 0, false)? => {
                 return Ok(());
             }
@@ -1848,12 +2135,26 @@ fn dispatch_frame(
                 let _ = tx.send(WorkerMessage::Delta(delta.to_owned()));
             }
         }
-        Some("confirm") => {
+        Some("confirm" | "undo_confirm") => {
+            let (kind, path, diff) = if frame["type"] == "confirm" {
+                (
+                    ConfirmationKind::Write,
+                    frame["path"].as_str().unwrap_or_default().to_owned(),
+                    frame["diff"].as_str().unwrap_or_default().to_owned(),
+                )
+            } else {
+                (
+                    ConfirmationKind::Revert,
+                    String::new(),
+                    frame["preview"].as_str().unwrap_or_default().to_owned(),
+                )
+            };
             let (reply, answer) = mpsc::channel();
             let accepted = tx
                 .send(WorkerMessage::Confirmation {
-                    path: frame["path"].as_str().unwrap_or_default().to_owned(),
-                    diff: frame["diff"].as_str().unwrap_or_default().to_owned(),
+                    kind,
+                    path,
+                    diff,
                     reply,
                 })
                 .ok()

@@ -1409,10 +1409,8 @@ impl Config {
             resolve(opts.base_url, "PRAXIS_BASE_URL", None::<String>, &global);
         let default_base_url = g.model.base_url.clone();
         let (mut model_catalog, user_has_models) = ModelCatalog::load(&models_path, &state_dir)?;
-        let needs_auth_default = model.is_none()
-            && !user_has_models
-            && base_override.is_none()
-            && default_base_url.is_none();
+        let needs_auth_default =
+            model.is_none() && base_override.is_none() && default_base_url.is_none();
         let model = if needs_auth_default {
             AuthStore::new(&path).default_model()?.or(model)
         } else {
@@ -1842,6 +1840,10 @@ impl Config {
             );
         }
         self.model_catalog.report(current)
+    }
+
+    pub fn model_keys(&self) -> impl Iterator<Item = &str> {
+        self.model_catalog.models.keys().map(String::as_str)
     }
 
     pub fn model_spec(&self, name: &str) -> Result<ModelSpec> {

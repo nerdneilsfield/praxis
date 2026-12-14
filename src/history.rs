@@ -284,6 +284,27 @@ impl History {
         Ok(ids)
     }
 
+    pub(crate) fn fork(&self) -> Result<String> {
+        let tx = self.db.unchecked_transaction()?;
+        let session: String = tx.query_row("SELECT hex(randomblob(16))", [], |r| r.get(0))?;
+        tx.execute(
+            "INSERT INTO sessions(id,workspace,config,snapshot_id,parent_session) \
+             SELECT ?1,workspace,config,snapshot_id,NULL FROM sessions WHERE id=?2",
+            params![session, self.session],
+        )?;
+        tx.execute(
+            "INSERT INTO events(session_id,seq,turn_id,kind,payload) \
+             SELECT ?1,seq,turn_id,kind,payload FROM events WHERE session_id=?2",
+            params![session, self.session],
+        )?;
+        tx.execute(
+            "INSERT INTO artifacts(id,session_id,path,size) SELECT id,?1,path,size FROM artifacts WHERE session_id=?2",
+            params![session, self.session],
+        )?;
+        tx.commit()?;
+        Ok(session)
+    }
+
     /// Hand every event of this session to `sink` as it is written.
     pub fn observe(&mut self, sink: Sink) {
         self.sink = Some(sink);

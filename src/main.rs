@@ -23,6 +23,7 @@ const USAGE: &str = "Usage: praxis [OPTIONS] config show [--sources]
        praxis [OPTIONS] --session ID context
        praxis [OPTIONS] --session ID compact
        praxis [OPTIONS] --session ID undo
+       praxis [OPTIONS] --session ID /copy | /fork | /revert
        praxis [OPTIONS] /models
        praxis [OPTIONS] --session ID /usage
        praxis [OPTIONS] --session ID usage
@@ -142,7 +143,8 @@ fn cli() -> Result<()> {
             "--base-url" => opts.base_url = Some(value()?),
             "--model" => opts.model = Some(value()?),
             "--session" => session = Some(value()?),
-            "-h" | "--help" => {
+            "/quit" | "/exit" => return Ok(()),
+            "-h" | "--help" | "/help" => {
                 writeln!(
                     io::stdout(),
                     "praxis {}\n\n{USAGE}",
@@ -150,12 +152,27 @@ fn cli() -> Result<()> {
                 )?;
                 return Ok(());
             }
-            _ if matches!(arg.as_str(), "run" | "context" | "compact" | "usage")
-                || arg.starts_with('/') =>
+            "sessions" | "/sessions" => {
+                if args.next().is_some() {
+                    return Err("sessions takes no arguments".into());
+                }
+                let config = Config::load(opts)?;
+                for id in Session::list(&config)? {
+                    println!("{id}");
+                }
+                return Ok(());
+            }
+            _ if matches!(
+                arg.as_str(),
+                "run" | "context" | "compact" | "usage" | "undo" | "revert" | "fork" | "copy"
+            ) || arg.starts_with('/') =>
             {
                 let prompt = match arg.as_str() {
+                    "undo" => "/revert".to_owned(),
                     "run" => args.next().ok_or("expected run <PROMPT>")?,
-                    "context" | "compact" | "usage" => format!("/{arg}"),
+                    "context" | "compact" | "usage" | "copy" | "fork" | "revert" => {
+                        format!("/{arg}")
+                    }
                     _ => {
                         let mut prompt = arg;
                         if matches!(prompt.as_str(), "/model" | "/effort")
@@ -169,6 +186,24 @@ fn cli() -> Result<()> {
                 };
                 if args.next().is_some() {
                     return Err("unexpected argument after command".into());
+                }
+                if matches!(prompt.as_str(), "/fork" | "/copy" | "/revert") {
+                    let id = session
+                        .as_deref()
+                        .ok_or_else(|| format!("{prompt} requires --session ID"))?;
+                    let config = Config::load(opts)?;
+                    if prompt == "/revert"
+                        && let Some(mut conn) = client::connect(&config.state_dir)?
+                    {
+                        return client::undo(&mut conn, &config, id);
+                    }
+                    let mut open = Session::resume(&config, id)?;
+                    match prompt.as_str() {
+                        "/fork" => println!("{}", open.fork()?),
+                        "/copy" => praxis::tui::copy_text(&open.last_reply()?)?,
+                        _ => println!("{}", open.undo(&mut UndoTerminal)?),
+                    }
+                    return Ok(());
                 }
                 let command = Command::parse(&prompt);
                 if command.requires_session() && session.is_none() {
@@ -273,19 +308,6 @@ fn cli() -> Result<()> {
                 let words = words.iter().map(String::as_str).collect::<Vec<_>>();
                 return auth_action(opts, &words);
             }
-            "undo" => {
-                if args.next().is_some() {
-                    return Err("undo takes no arguments".into());
-                }
-                let id = session.as_deref().ok_or("undo requires --session ID")?;
-                let config = Config::load(opts)?;
-                if let Some(mut conn) = client::connect(&config.state_dir)? {
-                    return client::undo(&mut conn, &config, id);
-                }
-                let mut open = Session::resume(&config, id)?;
-                println!("{}", open.undo(&mut UndoTerminal)?);
-                return Ok(());
-            }
             "attach" => {
                 let id = args.next().ok_or("expected attach SESSION_ID")?;
                 let after = match args.next().as_deref() {
@@ -325,16 +347,6 @@ fn cli() -> Result<()> {
                 }
                 prepare_trust(&opts)?;
                 return praxis::tui::run(Config::load(opts)?, session);
-            }
-            "sessions" => {
-                if args.next().is_some() {
-                    return Err("sessions takes no arguments".into());
-                }
-                let config = Config::load(opts)?;
-                for id in Session::list(&config)? {
-                    println!("{id}");
-                }
-                return Ok(());
             }
             "update" => {
                 if args.next().as_deref() != Some("--models") || args.next().is_some() {

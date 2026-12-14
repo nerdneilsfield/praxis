@@ -175,16 +175,20 @@ pub(crate) fn memory_dir(snapshot: &Snapshot, scope: &str) -> Result<PathBuf> {
         })
 }
 
-/// Line and estimated token counts of both memory entries, with a hint when
-/// an entry passes a configured threshold. Nothing is truncated.
+/// Line and estimated token counts of non-empty memory entries, with a hint
+/// when an entry passes a configured threshold. Nothing is truncated.
 pub(crate) fn report(snapshot: &Snapshot, warn_lines: usize, warn_tokens: usize) -> String {
     let mut lines = Vec::new();
-    for doc in snapshot.documents.iter().filter(|d| d.kind == "memory") {
+    for doc in snapshot
+        .documents
+        .iter()
+        .filter(|d| d.kind == "memory" && !d.text.trim().is_empty())
+    {
         let count = doc.text.lines().count();
         let tokens = estimate_tokens(&doc.text);
         lines.push(format!(
-            "{} memory {}: {count} lines, ~{tokens} tokens (estimated)",
-            doc.scope, doc.path
+            "{} memory · {count} lines · ~{tokens} tokens (estimated)",
+            doc.scope
         ));
         if let Some(hint) = warning(doc, warn_lines, warn_tokens) {
             lines.push(hint);

@@ -246,6 +246,14 @@ impl Session {
             .into());
         }
         let mut fixed: SessionConfig = serde_json::from_str(&history.stored_config()?)?;
+        if fixed.model.name.is_none() && config.model.is_some() {
+            let effort = fixed.model.effort.take();
+            fixed.model = config.session().model;
+            if effort.is_some() {
+                fixed.model.effort = effort;
+            }
+            history.update_config(&fixed)?;
+        }
         fixed.mcp_env_references = config.mcp_env_references.clone();
         let skills = Skills::from_config(config);
         Self::from_history(
@@ -410,6 +418,20 @@ impl Session {
     /// Hand every event of this session to `sink` as it is written.
     pub(crate) fn observe(&mut self, sink: Sink) {
         self.history.observe(sink);
+    }
+
+    pub fn fork(&self) -> Result<String> {
+        self.history.fork()
+    }
+
+    pub fn last_reply(&self) -> Result<String> {
+        self.history.db.query_row(
+            "SELECT json_extract(payload,'$.text') FROM events WHERE session_id=?1 AND kind='turn_finished' ORDER BY seq DESC LIMIT 1",
+            [self.id()], |row| row.get(0)
+        ).map_err(|err| match err {
+            rusqlite::Error::QueryReturnedNoRows => "no assistant reply to copy".into(),
+            _ => err.into(),
+        })
     }
 
     /// Show and apply the newest complete file-changing ordinary turn.

@@ -1,0 +1,60 @@
+use ratatui::{
+    Frame,
+    layout::Rect,
+    style::Style,
+    text::{Line, Span},
+    widgets::{Clear, List, ListItem},
+};
+
+use super::theme;
+
+const COMMANDS: &[(&str, &str)] = &[
+    ("/help", "show commands"),
+    ("/quit", "exit Praxis"),
+    ("/exit", "exit Praxis"),
+    ("/copy", "copy latest reply"),
+    ("/revert", "revert last change"),
+    ("/fork", "fork this session"),
+    ("/new", "start new session"),
+    ("/sessions", "browse sessions"),
+    ("/login", "sign in"),
+    ("/logout", "sign out · provider"),
+    ("/auth status", "show auth status"),
+    ("/model", "choose model"),
+    ("/models", "list models"),
+    ("/effort", "set effort"),
+    ("/usage", "show usage"),
+    ("/context", "show context"),
+    ("/compact", "compact context"),
+    ("/reload", "reload configuration"),
+    ("/refine", "refine session"),
+];
+
+pub(super) fn matches(input: &str) -> Vec<(&'static str, &'static str)> {
+    COMMANDS
+        .iter()
+        .copied()
+        .filter(|(command, _)| command.starts_with(input))
+        .collect()
+}
+
+pub(super) fn draw(frame: &mut Frame, area: Rect, items: &[(&str, &str)], selected: usize) {
+    let height = (items.len() as u16).min(8).min(area.height);
+    let rows = items.iter().map(|(command, description)| {
+        ListItem::new(Line::from(vec![
+            Span::styled(format!("{command:<14}"), theme::ACCENT),
+            Span::styled(*description, theme::MUTED),
+        ]))
+    });
+    let rect = Rect::new(area.x, area.bottom() - height, area.width, height);
+    frame.render_widget(Clear, rect);
+    let list = List::new(rows)
+        .style(Style::default().bg(theme::PANEL))
+        .highlight_symbol(" › ")
+        .highlight_style(Style::default().bg(theme::SELECT));
+    frame.render_stateful_widget(
+        list,
+        rect,
+        &mut ratatui::widgets::ListState::default().with_selected(Some(selected)),
+    );
+}
