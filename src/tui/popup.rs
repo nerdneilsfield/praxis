@@ -5,6 +5,8 @@
 use super::theme;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::text::{Line, Span};
+use serde_json::Value;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum ConfirmKind {
@@ -12,10 +14,67 @@ pub enum ConfirmKind {
     Revert,
 }
 
-pub struct Confirm {
+/// A question the daemon waits for an answer to. Any terminal that shows the
+/// session may answer it with `decide`, and the first answer counts.
+#[derive(Clone)]
+pub struct Question {
+    pub id: String,
     pub kind: ConfirmKind,
     pub path: String,
     pub diff: String,
+    /// When the daemon stops waiting. `None` when it waits for an answer.
+    pub deadline: Option<Instant>,
+    /// What the daemon answers at the deadline.
+    pub accept_at_deadline: bool,
+}
+
+impl Question {
+    /// The question of a `decision_opened` payload.
+    pub fn opened(payload: &Value) -> Self {
+        let (kind, path) = if payload["kind"] == "undo" {
+            (ConfirmKind::Revert, String::new())
+        } else {
+            let path = payload["paths"][0]
+                .as_str()
+                .or(payload["summary"].as_str())
+                .unwrap_or_default();
+            (ConfirmKind::Write, path.to_owned())
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        Self {
+            id: payload["decision_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            kind,
+            path,
+            diff: payload["diff"].as_str().unwrap_or_default().to_owned(),
+            deadline: payload["expires_at"]
+                .as_u64()
+                .map(|at| Instant::now() + Duration::from_millis(at.saturating_sub(now))),
+            accept_at_deadline: payload["on_timeout"] == "accept",
+        }
+    }
+
+    pub fn title(&self) -> String {
+        match self.kind {
+            ConfirmKind::Write => format!("确认写入 · {}", self.path),
+            ConfirmKind::Revert => "确认撤销".into(),
+        }
+    }
+
+    /// The time the daemon has left, while it has any.
+    pub fn remaining(&self) -> Option<Duration> {
+        self.deadline
+            .map(|at| at.saturating_duration_since(Instant::now()))
+    }
+}
+
+pub struct Confirm {
+    pub question: Question,
     pub scroll: usize,
 }
 
@@ -114,15 +173,6 @@ impl Picker {
     }
 }
 
-impl Confirm {
-    pub fn title(&self) -> String {
-        match self.kind {
-            ConfirmKind::Write => format!("确认写入 · {}", self.path),
-            ConfirmKind::Revert => "确认撤销".into(),
-        }
-    }
-}
-
 impl Pager {
     pub fn new(title: &str, source: PagerSource) -> Self {
         Self {
@@ -200,6 +250,8 @@ pub struct SessionInfo {
     pub title: String,
     pub workspace: String,
     pub busy: bool,
+    /// The session waits for somebody to answer a question.
+    pub waiting: bool,
     pub failed: bool,
     pub pending: usize,
     pub children: usize,
@@ -214,6 +266,9 @@ pub fn session_row(info: &SessionInfo) -> PickerRow {
     ];
     if info.busy {
         spans.push(Span::styled("  运行中", theme::fg(theme::WARN)));
+    }
+    if info.waiting {
+        spans.push(Span::styled("  等待决定", theme::fg(theme::WARN)));
     }
     if info.failed {
         spans.push(Span::styled("  失败", theme::fg(theme::ERROR)));

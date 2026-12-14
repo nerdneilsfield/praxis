@@ -3,8 +3,9 @@ use super::{
     turns::{local_model, reply},
 };
 use httpmock::{Mock, MockServer};
+use serde_json::json;
 use std::{
-    thread,
+    fs, thread,
     time::{Duration, Instant},
 };
 
@@ -262,4 +263,108 @@ fn pin_and_unpin_use_the_seq_shown_on_the_message() {
     ui.send("/pin x\r");
     ui.wait("用法: /pin <seq>");
     assert!(ui.screen().contains("/pin x"));
+}
+
+/// Everything here is done by other connections; the terminal only watches.
+#[test]
+fn an_idle_terminal_sees_what_other_connections_do() {
+    let server = MockServer::start();
+    let hello = reply(
+        &server,
+        "hello",
+        &["from another terminal"],
+        "REPLY-HELLO",
+        Duration::ZERO,
+    );
+    let slow = reply(
+        &server,
+        "from another terminal",
+        &["message-three"],
+        "NEVER",
+        Duration::from_secs(30),
+    );
+    let third = reply(&server, "message-three", &[], "REPLY-THREE", Duration::ZERO);
+    let mut ui = Ui::new(100, 30);
+    local_model(&ui, &server);
+    // The daemon admits one user of one channel to this workspace.
+    fs::write(
+        ui.root().join("config.toml"),
+        format!(
+            "[model]\nname='tui-local'\n[[remote]]\nchannel = \"feishu\"\nuser = \"ou_1\"\nallow = [\"message\"]\nworkspaces = [\"{}\"]\n",
+            ui.workspace().canonicalize().unwrap().display()
+        ),
+    )
+    .unwrap();
+    ui.start();
+
+    ui.enter("hello");
+    ui.wait("REPLY-HELLO");
+    ui.wait_idle();
+    let session = ui.session();
+
+    // A turn that starts elsewhere is followed from here.
+    let accepted = ui.request(json!({
+        "op": "turn",
+        "session_id": session,
+        "model": "tui-local",
+        "base_url": server.base_url(),
+        "turn": {"message": "from another terminal"},
+    }));
+    assert_eq!(accepted["type"], "accepted", "{accepted}");
+    ui.wait("› from another terminal");
+    ui.wait_busy();
+    wait_called(&slow);
+
+    // A message queued from a phone shows where it came from.
+    let queued = ui.request(json!({
+        "op": "queue",
+        "session_id": session,
+        "text": "message-two",
+        "origin": {"channel": "feishu", "user": "ou_1"},
+    }));
+    assert_eq!(queued["type"], "queued", "{queued}");
+    let screen = ui.wait("待交付 · 1");
+    assert!(
+        screen.contains("· feishu") && screen.contains("message-two"),
+        "{screen}"
+    );
+
+    ui.request(json!({"op": "cancel", "session_id": session}));
+    let screen = ui.wait("● 已取消");
+    assert!(screen.contains("已暂停"), "{screen}");
+
+    // A message queued elsewhere into the idle session starts a turn, which
+    // is followed to its end.
+    ui.request(json!({
+        "op": "queue",
+        "session_id": session,
+        "text": "message-three",
+        "origin": {"channel": "feishu", "user": "ou_1"},
+    }));
+    ui.wait("REPLY-THREE");
+    let screen = ui.wait_idle();
+    let seq = ui
+        .events(&session, "user_message")
+        .into_iter()
+        .find(|(_, payload)| payload["content"] == "message-three")
+        .unwrap()
+        .0;
+    assert!(
+        screen.contains(&format!("› message-three  #{seq}  · feishu")),
+        "{screen}"
+    );
+
+    // A message another connection gives up leaves the pending area while
+    // this terminal is idle.
+    let dismissed = ui.request(json!({
+        "op": "dismiss",
+        "session_id": session,
+        "seq": queued["seq"],
+    }));
+    assert_eq!(dismissed["type"], "dismissed", "{dismissed}");
+    let screen = ui.wait_for(|screen| !screen.contains("待交付"), "no pending message");
+    assert!(screen.contains("● 空闲"), "{screen}");
+    hello.assert();
+    slow.assert_calls(1);
+    third.assert();
 }

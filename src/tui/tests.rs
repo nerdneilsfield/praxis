@@ -242,13 +242,14 @@ fn esc_in_a_popup_does_not_cancel_the_turn() {
     assert!(effects.is_empty() && app.popups.is_empty());
 
     // A confirmation is rejected by Esc, and that is all it does.
-    app.confirm(
-        super::popup::ConfirmKind::Revert,
-        String::new(),
-        "- a".into(),
-    );
+    app.ask(super::popup::Question::opened(&json!({
+        "decision_id": "d1", "kind": "undo", "diff": "- a",
+    })));
     let effects = app.key(key(KeyCode::Esc));
-    assert!(matches!(effects.as_slice(), [Effect::Answer(false)]));
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Answer { decision, accepted: false }] if decision == "d1"
+    ));
     assert!(app.popups.is_empty());
 
     // With nothing open, the same key cancels the turn.

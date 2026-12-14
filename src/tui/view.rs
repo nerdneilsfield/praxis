@@ -17,6 +17,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Paragraph, Widget, Wrap},
 };
+use std::time::Duration;
 
 const MAX_LIVE: u16 = 12;
 const MAX_POPUP: u16 = 14;
@@ -152,6 +153,12 @@ fn status_line(app: &App, width: u16) -> Line<'static> {
             theme::fg(theme::VIOLET),
         ));
     }
+    if let Some((_, title)) = app.waiting() {
+        head.push(Span::styled(
+            format!(" · {title} 等待决定 · Ctrl+P"),
+            theme::fg(theme::WARN),
+        ));
+    }
     let model = match (&app.model, &app.effort) {
         (Some(model), Some(effort)) => format!("{model} · {effort}"),
         (Some(model), None) => model.clone(),
@@ -231,21 +238,47 @@ fn pending_lines(app: &App, width: u16, room: usize) -> Vec<Line<'static>> {
     )];
     let skipped = app.inbox.len() - shown;
     for item in &app.inbox[skipped..] {
-        let first = item.text.lines().next().unwrap_or_default();
-        let origin = item
-            .origin
-            .as_ref()
-            .map_or(String::new(), |o| format!("[{o}] "));
-        let text = format!(
-            "#{:<5}{:<12}{origin}{first}",
+        let mut spans = vec![Span::raw(format!(
+            "#{:<5}{:<12}",
             item.seq,
             app.inbox_state(item)
-        );
-        lines.push(Line::raw(
-            text.chars().take(usize::from(width)).collect::<String>(),
+        ))];
+        if let Some(origin) = &item.origin {
+            spans.push(Span::styled(format!("· {origin}  "), theme::muted()));
+        }
+        spans.push(Span::raw(
+            item.text.lines().next().unwrap_or_default().to_owned(),
         ));
+        lines.push(cut(Line::from(spans), width));
     }
     lines
+}
+
+/// The line with its characters past `width` dropped.
+fn cut(mut line: Line<'static>, width: u16) -> Line<'static> {
+    let mut room = usize::from(width);
+    for span in &mut line.spans {
+        let length = span.content.chars().count();
+        if length > room {
+            span.content = span.content.chars().take(room).collect::<String>().into();
+            room = 0;
+        } else {
+            room -= length;
+        }
+    }
+    line
+}
+
+/// A duration as it fits on the line of a confirmation.
+fn countdown(left: Duration) -> String {
+    let seconds = left.as_secs();
+    if seconds >= 3600 {
+        format!("{}h{:02}m", seconds / 3600, seconds % 3600 / 60)
+    } else if seconds >= 60 {
+        format!("{}m{:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{seconds}s")
+    }
 }
 
 /// The rows of the popup that is drawn inside the bottom area, or the command
@@ -255,10 +288,10 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
     match app.popups.last() {
         Some(Popup::Confirm(confirm)) => {
             let body = room.saturating_sub(2).max(1);
-            let lines: Vec<&str> = confirm.diff.lines().collect();
+            let lines: Vec<&str> = confirm.question.diff.lines().collect();
             let start = confirm.scroll.min(lines.len().saturating_sub(body));
             let mut out = vec![Line::styled(
-                confirm.title(),
+                confirm.question.title(),
                 theme::fg(theme::WARN).add_modifier(Modifier::BOLD),
             )];
             out.extend(
@@ -268,8 +301,8 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
                     .take(body)
                     .map(|line| Line::styled((*line).to_owned(), theme::diff_color(line))),
             );
-            let revert = confirm.kind == ConfirmKind::Revert;
-            out.push(Line::from(vec![
+            let revert = confirm.question.kind == ConfirmKind::Revert;
+            let mut line = vec![
                 Span::styled("y 接受", theme::fg(theme::OK)),
                 Span::styled(
                     format!(
@@ -282,8 +315,24 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
                     ),
                     theme::muted(),
                 ),
-                Span::styled(" · PgUp/PgDn 滚动", theme::muted()),
-            ]));
+            ];
+            // The daemon answers the question itself when the time is up.
+            if let Some(left) = confirm.question.remaining() {
+                line.push(Span::styled(
+                    format!(
+                        " · 剩余 {} · 到期后{}",
+                        countdown(left),
+                        if confirm.question.accept_at_deadline {
+                            "接受"
+                        } else {
+                            "拒绝"
+                        }
+                    ),
+                    theme::fg(theme::WARN),
+                ));
+            }
+            line.push(Span::styled(" · PgUp/PgDn 滚动", theme::muted()));
+            out.push(Line::from(line));
             out
         }
         Some(Popup::Picker(picker)) if picker.kind != PickerKind::Sessions => {

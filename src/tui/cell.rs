@@ -19,6 +19,8 @@ pub enum Cell {
     User {
         text: String,
         seq: Option<i64>,
+        /// The channel the message came from, when not from a terminal.
+        origin: Option<String>,
     },
     /// Markdown of the model. A long answer is several cells.
     Assistant(String),
@@ -188,7 +190,7 @@ impl Running {
 impl Cell {
     pub fn lines(&self, width: u16) -> Vec<Line<'static>> {
         match self {
-            Self::User { text, seq } => {
+            Self::User { text, seq, origin } => {
                 let mut lines: Vec<Line<'static>> = text
                     .lines()
                     .enumerate()
@@ -209,6 +211,9 @@ impl Cell {
                 }
                 if let (Some(seq), Some(last)) = (seq, lines.last_mut()) {
                     last.push_span(Span::styled(format!("  #{seq}"), theme::muted()));
+                    if let Some(origin) = origin {
+                        last.push_span(Span::styled(format!("  · {origin}"), theme::muted()));
+                    }
                 }
                 lines.push(Line::default());
                 lines

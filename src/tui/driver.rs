@@ -4,7 +4,7 @@
 
 use super::{
     commands::Query,
-    popup::{self, ConfirmKind, PickerKind, Popup, SessionInfo},
+    popup::{self, PickerKind, Popup, SessionInfo},
     state::{App, Effect, Reply, WorkerConfig},
     term::Term,
     theme, view,
@@ -36,7 +36,7 @@ use std::{
     collections::HashSet,
     io::{self, BufWriter, Stdout, Write},
     path::Path,
-    sync::mpsc,
+    thread,
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -44,10 +44,24 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 const FRAME: Duration = Duration::from_millis(16);
 const TICK: Duration = Duration::from_millis(100);
 const RESIZE: Duration = Duration::from_millis(75);
+const SECOND: Duration = Duration::from_secs(1);
+/// How long the watch of the workspace waits before it tries the daemon again.
+const RETRY: Duration = Duration::from_millis(500);
 
 enum Msg {
     Frame(u64, Value),
-    Confirm(u64, ConfirmKind, String, String, mpsc::Sender<bool>),
+    /// A lifecycle event of a session of the workspace. `backlog` is history
+    /// from before the terminal started; the rest happened while it runs.
+    Watched {
+        session: String,
+        title: Option<String>,
+        backlog: bool,
+        event: history::Event,
+    },
+    /// The subscription caught up: what follows happens now.
+    CaughtUp,
+    /// The daemon no longer knows this question.
+    Moot(String),
     Ended(u64, Option<String>),
     Reply(Reply, std::result::Result<Value, String>),
     Ready(std::result::Result<(), String>),
@@ -63,7 +77,6 @@ struct Driver {
     rx: UnboundedReceiver<Msg>,
     /// Frames of workers from before the last one are dropped.
     generation: u64,
-    answer: Option<mpsc::Sender<bool>>,
     login: Option<AuthCommand>,
     dirty: bool,
     last_draw: Instant,
@@ -106,6 +119,8 @@ pub fn run(config: Config, session: Option<String>, first_message: Option<String
         hook(info);
     }));
     let (tx, rx) = unbounded_channel();
+    let (watching, watched) = (tx.clone(), app.cfg.clone());
+    thread::spawn(move || watch(watching, watched));
     let mut driver = Driver {
         app,
         term: Term::new(
@@ -117,7 +132,6 @@ pub fn run(config: Config, session: Option<String>, first_message: Option<String
         tx,
         rx,
         generation: 0,
-        answer: None,
         login: None,
         dirty: true,
         last_draw: Instant::now() - FRAME,
@@ -201,6 +215,9 @@ impl Driver {
             if self.app.busy {
                 wake = wake.min(TICK);
             }
+            if self.app.counting_down() {
+                wake = wake.min(SECOND);
+            }
             if let Some(at) = self.resize {
                 wake = wake.min(at.saturating_duration_since(now));
             }
@@ -218,6 +235,9 @@ impl Driver {
             }
             if self.app.busy && self.last_draw.elapsed() >= TICK {
                 self.app.tick();
+                self.dirty = true;
+            }
+            if self.app.counting_down() && self.last_draw.elapsed() >= SECOND {
                 self.dirty = true;
             }
             if self.resize.is_some_and(|at| at <= Instant::now()) {
@@ -283,15 +303,37 @@ impl Driver {
         self.dirty = true;
         let effects = match msg {
             Msg::Frame(generation, frame) if generation == self.generation => {
-                if frame["kind"] == "decision_resolved" && self.answer.take().is_some() {
-                    self.app.close_confirm();
-                }
                 self.app.frame(&frame);
                 Vec::new()
             }
-            Msg::Confirm(generation, kind, path, diff, reply) if generation == self.generation => {
-                self.answer = Some(reply);
-                self.app.confirm(kind, path, diff);
+            Msg::Watched {
+                session,
+                title,
+                backlog,
+                event,
+            } => {
+                if backlog {
+                    self.app.backlog(&session, event);
+                    Vec::new()
+                } else {
+                    let effects = self.app.watch(&session, title, event);
+                    self.refresh_sessions();
+                    effects
+                }
+            }
+            Msg::CaughtUp => {
+                // A session that waited for a decision before the terminal
+                // started has no title from the events alone.
+                for id in self.app.unnamed() {
+                    let title = history::brief(&self.app.cfg.state_dir, &id)
+                        .map(|brief| brief.title)
+                        .unwrap_or_default();
+                    self.app.name(&id, title);
+                }
+                Vec::new()
+            }
+            Msg::Moot(decision) => {
+                self.app.moot(&decision);
                 Vec::new()
             }
             Msg::Ended(generation, error) if generation == self.generation => {
@@ -414,10 +456,23 @@ impl Driver {
                     }
                 });
             }
-            Effect::Answer(accepted) => {
-                if let Some(answer) = self.answer.take() {
-                    let _ = answer.send(accepted);
-                }
+            Effect::Answer { decision, accepted } => {
+                let Some(session) = self.app.session.clone() else {
+                    return;
+                };
+                std::thread::spawn(move || {
+                    match client::decide(&cfg.state_dir, &session, &decision, accepted) {
+                        Ok(true) => {}
+                        // Nothing will end the question, such as after the
+                        // daemon stopped while it waited.
+                        Ok(false) => {
+                            let _ = tx.send(Msg::Moot(decision));
+                        }
+                        Err(error) => {
+                            let _ = tx.send(Msg::Hint(format!("回答失败: {error}")));
+                        }
+                    }
+                });
             }
             Effect::Attach { session, after } => {
                 self.generation += 1;
@@ -431,17 +486,33 @@ impl Driver {
                 Ok(text) => self.app.notice(text),
                 Err(error) => self.app.hint = Some(error.to_string()),
             },
-            Effect::Sessions => match sessions(&cfg, self.app.session.as_deref()) {
-                Ok((rows, selected)) if rows.is_empty() => {
-                    let _ = selected;
-                    self.app.hint = Some("此工作区没有会话".into());
+            Effect::Sessions => {
+                // A session that waits for a decision is offered first.
+                let waiting = self.app.waiting().map(|(id, _)| id.to_owned());
+                let open = matches!(
+                    self.app.popups.last(),
+                    Some(Popup::Picker(picker)) if picker.kind == PickerKind::Sessions
+                );
+                match sessions(
+                    &cfg,
+                    self.app.session.as_deref(),
+                    waiting.as_deref(),
+                    &self.app.waiting_sessions(),
+                ) {
+                    Ok((rows, selected)) => {
+                        if open {
+                            self.app.sessions_changed(rows);
+                        } else if rows.is_empty() {
+                            let _ = selected;
+                            self.app.hint = Some("此工作区没有会话".into());
+                        } else {
+                            self.app
+                                .show_picker(PickerKind::Sessions, "会话", rows, selected);
+                        }
+                    }
+                    Err(error) => self.app.hint = Some(format!("会话不可用 · {error}")),
                 }
-                Ok((rows, selected)) => {
-                    self.app
-                        .show_picker(PickerKind::Sessions, "会话", rows, selected);
-                }
-                Err(error) => self.app.hint = Some(format!("会话不可用 · {error}")),
-            },
+            }
             Effect::Models => match self.models() {
                 Ok(()) => {}
                 Err(error) => self.app.hint = Some(error.to_string()),
@@ -501,10 +572,20 @@ impl Driver {
         });
     }
 
+    /// The session picker shows the workspace as it is now, so it is read
+    /// again whenever something happens in the workspace.
+    fn refresh_sessions(&mut self) {
+        if matches!(
+            self.app.popups.last(),
+            Some(Popup::Picker(picker)) if picker.kind == PickerKind::Sessions
+        ) {
+            self.effect(Effect::Sessions);
+        }
+    }
+
     /// Show a session, or an empty one.
     fn open(&mut self, session: Option<String>) {
         self.generation += 1;
-        self.answer = None;
         let (selection, events) = match &session {
             Some(id) => {
                 let state = &self.app.cfg.state_dir;
@@ -712,8 +793,14 @@ fn control(
     Ok((op, report, created))
 }
 
-/// The sessions of this workspace, newest first, and the one to select.
-fn sessions(cfg: &WorkerConfig, current: Option<&str>) -> Result<(Vec<popup::PickerRow>, usize)> {
+/// The sessions of this workspace, newest first, and the one to select:
+/// `prefer` when it is among them, else the shown session.
+fn sessions(
+    cfg: &WorkerConfig,
+    current: Option<&str>,
+    prefer: Option<&str>,
+    waiting: &[String],
+) -> Result<(Vec<popup::PickerRow>, usize)> {
     let busy: HashSet<String> = client::status(&cfg.state_dir)
         .ok()
         .flatten()
@@ -744,14 +831,16 @@ fn sessions(cfg: &WorkerConfig, current: Option<&str>) -> Result<(Vec<popup::Pic
                     name.to_string_lossy().into_owned()
                 }),
             busy: busy.contains(&summary.id),
+            waiting: waiting.contains(&summary.id),
             failed: brief.failed,
             pending: summary.pending,
             children: brief.children,
         }));
     }
-    let selected = summaries
-        .iter()
-        .position(|summary| Some(summary.id.as_str()) == current)
+    let selected = |id: &str| summaries.iter().position(|summary| summary.id == id);
+    let selected = prefer
+        .and_then(selected)
+        .or_else(|| current.and_then(selected))
         .unwrap_or(0);
     Ok((rows, selected))
 }
@@ -809,12 +898,7 @@ fn work(
                 {
                     session = Some(id.to_owned());
                 }
-                let following = Following {
-                    state: &cfg.state_dir,
-                    session: session.as_deref().unwrap_or_default(),
-                    live: true,
-                };
-                if forward(&following, frame, generation, tx)? {
+                if forward(frame, generation, tx)? {
                     return Ok(());
                 }
             }
@@ -836,21 +920,14 @@ fn attach(
     };
     connection.send(&json!({"op": "attach", "session_id": session, "after": after}))?;
     let mut busy = false;
-    let mut live = false;
     while let Some(frame) = connection.next_frame()? {
         match frame["type"].as_str() {
             Some("subscribed") => busy = frame["busy"] == true,
             Some("caught_up") if !busy => return Ok(()),
-            Some("caught_up") => live = true,
             Some("idle") => return Ok(()),
             _ => {}
         }
-        let following = Following {
-            state: &cfg.state_dir,
-            session,
-            live,
-        };
-        if forward(&following, frame, generation, tx)? {
+        if forward(frame, generation, tx)? {
             return Ok(());
         }
     }
@@ -861,60 +938,84 @@ fn attach(
     }
 }
 
-/// The session a worker follows.
-struct Following<'a> {
-    state: &'a Path,
-    session: &'a str,
-    /// Questions from the backfill were put to whoever watched then; only
-    /// questions asked while this terminal watches are put to the user.
-    live: bool,
-}
-
-/// Pass a frame on. A question to the user is asked, and answered with
-/// `decide` without holding up the frames that follow. Returns whether the
-/// request is over.
-fn forward(
-    following: &Following,
-    frame: Value,
-    generation: u64,
-    tx: &UnboundedSender<Msg>,
-) -> Result<bool> {
+/// Pass a frame on. Returns whether the request is over. A question to the
+/// user arrives as the `decision_opened` event it is; the state shows it and
+/// the answer goes back with `decide` when the user gives it.
+fn forward(frame: Value, generation: u64, tx: &UnboundedSender<Msg>) -> Result<bool> {
     match frame["type"].as_str() {
-        Some("event") if frame["kind"] == "decision_opened" && following.live => {
-            let payload = &frame["payload"];
-            let (kind, path) = if payload["kind"] == "undo" {
-                (ConfirmKind::Revert, String::new())
-            } else {
-                let path = payload["paths"][0]
-                    .as_str()
-                    .or(payload["summary"].as_str())
-                    .unwrap_or_default();
-                (ConfirmKind::Write, path.to_owned())
-            };
-            let diff = payload["diff"].as_str().unwrap_or_default().to_owned();
-            let decision = payload["decision_id"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned();
-            let (reply, answer) = mpsc::channel();
-            let _ = tx.send(Msg::Confirm(generation, kind, path, diff, reply));
-            let state = following.state.to_owned();
-            let session = following.session.to_owned();
-            let hint = tx.clone();
-            std::thread::spawn(move || {
-                if let Ok(accepted) = answer.recv()
-                    && let Err(error) = client::decide(&state, &session, &decision, accepted)
-                {
-                    let _ = hint.send(Msg::Hint(format!("回答失败: {error}")));
-                }
-            });
-            let _ = tx.send(Msg::Frame(generation, frame));
-        }
-        Some("error") => return Err(client::refusal(&frame)),
-        Some("idle") => return Ok(true),
+        Some("error") => Err(client::refusal(&frame)),
+        Some("idle") => Ok(true),
         _ => {
             let _ = tx.send(Msg::Frame(generation, frame));
+            Ok(false)
         }
     }
-    Ok(false)
+}
+
+/// Follow the lifecycle of every session of the workspace for as long as the
+/// terminal runs. A connection that ends is replaced from the last cursor.
+fn watch(tx: UnboundedSender<Msg>, cfg: WorkerConfig) {
+    let mut cursor = 0;
+    loop {
+        let _ = watched(&cfg, cursor, &tx, &mut cursor);
+        thread::sleep(RETRY);
+    }
+}
+
+/// Read one watch connection to its end. `cursor` moves with every event, so
+/// the next connection resumes after the last one. Only the first connection
+/// reads history; what a later one catches up on happened while the terminal
+/// ran and is treated like anything else that happens now.
+fn watched(
+    cfg: &WorkerConfig,
+    after: i64,
+    tx: &UnboundedSender<Msg>,
+    cursor: &mut i64,
+) -> Result<()> {
+    let mut connection = client::connect(&cfg.state_dir)?.ok_or("the daemon is not running")?;
+    connection.send(&json!({
+        "op": "watch",
+        "workspace": cfg.workspace.display().to_string(),
+        "after": after,
+    }))?;
+    let mut backlog = after == 0;
+    while let Some(frame) = connection.next_frame()? {
+        match frame["type"].as_str() {
+            Some("watching") => {}
+            Some("caught_up") => {
+                backlog = false;
+                let _ = tx.send(Msg::CaughtUp);
+            }
+            Some("event") => {
+                let (Some(session), Some(event)) =
+                    (frame["session_id"].as_str(), client::event(&frame))
+                else {
+                    continue;
+                };
+                *cursor = (*cursor).max(frame["cursor"].as_i64().unwrap_or_default());
+                // Of the history only the questions matter: which sessions
+                // still wait for an answer.
+                if backlog && !event.kind.starts_with("decision_") {
+                    continue;
+                }
+                // The title is needed for a session the terminal does not show.
+                let title = (!backlog && event.kind == "decision_opened")
+                    .then(|| {
+                        history::brief(&cfg.state_dir, session)
+                            .map(|brief| brief.title)
+                            .ok()
+                    })
+                    .flatten();
+                let _ = tx.send(Msg::Watched {
+                    session: session.to_owned(),
+                    title,
+                    backlog,
+                    event,
+                });
+            }
+            Some("error") => return Err(client::refusal(&frame)),
+            _ => {}
+        }
+    }
+    Ok(())
 }

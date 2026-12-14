@@ -7,7 +7,9 @@ use super::{
     commands::{self, Command, Query},
     editor::Editor,
     markdown,
-    popup::{Confirm, ConfirmKind, Pager, PagerSource, Picker, PickerKind, PickerRow, Popup},
+    popup::{
+        Confirm, ConfirmKind, Pager, PagerSource, Picker, PickerKind, PickerRow, Popup, Question,
+    },
 };
 use crate::{ControlOp, TurnOp, auth::AuthCommand, client, history::Event};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
@@ -102,7 +104,10 @@ pub enum Effect {
         session: String,
         turn: String,
     },
-    Answer(bool),
+    Answer {
+        decision: String,
+        accepted: bool,
+    },
     Attach {
         session: String,
         after: i64,
@@ -151,6 +156,14 @@ pub struct App {
     /// Ctrl+O: the code of the running execution is shown.
     pub detail: bool,
     pub inbox: Vec<InboxItem>,
+    /// The questions of the session that nobody has answered yet, oldest first.
+    pub questions: Vec<Question>,
+    /// The sessions of the workspace that wait for a decision, with their
+    /// titles when known.
+    waiting: Vec<(String, Option<String>)>,
+    /// While `true` the events are history: a question they open is not put
+    /// to the user until the whole history is read.
+    replay: bool,
     pub ended_turns: HashSet<String>,
     pub busy: bool,
     pub turn_id: Option<String>,
@@ -175,6 +188,9 @@ pub struct App {
     failed_event_seen: bool,
     /// The result of the running operation is a report, not an answer.
     plain_result: bool,
+    /// The running turn refines or distills: the model's output is a proposal
+    /// and the turn ends with a report of its own.
+    plain_turn: bool,
     initial: Option<String>,
     /// Effects of a submit that failed, such as asking the daemon again.
     side: Vec<Effect>,
@@ -203,6 +219,9 @@ impl App {
             running: None,
             detail: false,
             inbox: Vec::new(),
+            questions: Vec::new(),
+            waiting: Vec::new(),
+            replay: false,
             ended_turns: HashSet::new(),
             busy: false,
             turn_id: None,
@@ -224,6 +243,7 @@ impl App {
             last_assistant_turn: None,
             failed_event_seen: false,
             plain_result: false,
+            plain_turn: false,
             initial,
             side: Vec::new(),
         }
@@ -253,6 +273,8 @@ impl App {
         let draft = self.editor.text();
         let (cfg, initial) = (self.cfg.clone(), None);
         let link = std::mem::replace(&mut self.link, Link::Connecting);
+        // What is known of the other sessions does not depend on the shown one.
+        let waiting = std::mem::take(&mut self.waiting);
         let (model, effort) = match &session {
             Some(_) => selection,
             None => (self.cfg.model.clone().or(self.model.take()), None),
@@ -262,9 +284,16 @@ impl App {
         self.editor = sent;
         self.editor.set(&draft);
         self.link = link;
+        self.waiting = waiting;
         self.reflow = true;
+        self.replay = true;
         for event in events {
             self.apply(event);
+        }
+        self.replay = false;
+        // A question that is still open is put to the user again.
+        if let Some(question) = self.questions.last().cloned() {
+            self.ask(question);
         }
         match session {
             Some(session) => vec![Effect::Attach {
@@ -318,9 +347,10 @@ impl App {
         self.last_answer = Some(text.to_owned());
     }
 
-    pub fn apply(&mut self, event: Event) {
+    /// Apply one event of the shown session. Returns whether it was new.
+    pub fn apply(&mut self, event: Event) -> bool {
         if !self.seen.insert(event.seq) {
-            return;
+            return false;
         }
         self.last_seq = self.last_seq.max(event.seq);
         self.track_inbox(&event);
@@ -329,7 +359,7 @@ impl App {
             "user_message" => {
                 let text = payload["content"].as_str().unwrap_or_default();
                 if text.is_empty() || is_refine_request(text) {
-                    return;
+                    return true;
                 }
                 if self.title.is_none() {
                     self.title = text
@@ -341,6 +371,7 @@ impl App {
                 self.push(Cell::User {
                     text: text.to_owned(),
                     seq: Some(event.seq),
+                    origin: origin(payload),
                 });
             }
             "model_output" => {
@@ -409,25 +440,40 @@ impl App {
                 }
                 self.context_tokens = input;
             }
+            "turn_started" => self.plain_turn = payload["kind"] != "message",
             "turn_finished" => {
                 self.flush_stream();
                 let text = payload["text"].as_str().unwrap_or_default();
-                let shown = self.last_assistant_turn.as_deref() == Some(event.turn.as_str());
+                // What the model said in this turn is on screen already,
+                // unless the turn ends with a report of its own.
+                let shown = !self.plain_turn
+                    && self.last_assistant_turn.as_deref() == Some(event.turn.as_str());
                 if !text.is_empty() && !shown {
-                    self.push(Cell::Assistant(text.to_owned()));
-                    self.last_answer = Some(text.to_owned());
+                    if self.plain_turn {
+                        // The `result` frame of the terminal that ran the turn
+                        // repeats the report, and a terminal that follows the
+                        // turn gets it from here.
+                        self.notice(text);
+                        self.plain_result = false;
+                    } else {
+                        self.push(Cell::Assistant(text.to_owned()));
+                        self.last_answer = Some(text.to_owned());
+                    }
                 }
+                self.plain_turn = false;
                 self.end = None;
             }
             "turn_cancelled" => {
                 self.flush_stream();
                 self.running = None;
+                self.plain_turn = false;
                 self.notice("回合已取消");
                 self.end = Some(End::Cancelled);
             }
             "turn_failed" => {
                 self.flush_stream();
                 self.running = None;
+                self.plain_turn = false;
                 let reason = payload["reason"].as_str().unwrap_or("turn failed");
                 let text = if reason == "output_limit" {
                     "模型输出达到上限".to_owned()
@@ -443,8 +489,152 @@ impl App {
                 let error = payload["error"].as_str().unwrap_or_default();
                 self.notice(format!("工作区快照不可用 · {error}"));
             }
+            "decision_opened" => {
+                let question = Question::opened(payload);
+                self.questions.push(question.clone());
+                if !self.replay {
+                    self.ask(question);
+                }
+            }
+            "decision_resolved" => self.resolved(payload),
             _ => {}
         }
+        true
+    }
+
+    /// Put a question to the user.
+    pub fn ask(&mut self, question: Question) {
+        self.popups.push(Popup::Confirm(Confirm {
+            question,
+            scroll: 0,
+        }));
+    }
+
+    /// The question has an answer, from this terminal or from another.
+    fn resolved(&mut self, payload: &Value) {
+        let id = payload["decision_id"].as_str().unwrap_or_default();
+        self.questions.retain(|question| question.id != id);
+        let before = self.popups.len();
+        self.popups
+            .retain(|popup| !matches!(popup, Popup::Confirm(confirm) if confirm.question.id == id));
+        if self.popups.len() != before {
+            let accepted = payload["accepted"] == true;
+            self.hint = Some(match (payload["origin"]["channel"].as_str(), accepted) {
+                // The daemon answers by itself when nobody does in time.
+                (Some("timeout"), true) => "超时，已自动接受".to_owned(),
+                (Some("timeout"), false) => "超时，已自动拒绝".to_owned(),
+                (_, true) => "已由别处接受".to_owned(),
+                (_, false) => "已由别处拒绝".to_owned(),
+            });
+        }
+    }
+
+    /// The daemon no longer knows the question, so nothing will resolve it.
+    pub fn moot(&mut self, decision: &str) {
+        self.questions.retain(|question| question.id != decision);
+        if let Some(session) = &self.session {
+            self.waiting.retain(|(id, _)| id != session);
+        }
+    }
+
+    // ---- the other sessions of the workspace ------------------------------
+
+    /// A lifecycle event of the workspace as it happens. What happens to the
+    /// shown session is applied like a frame; another session is only
+    /// remembered while it waits for a decision.
+    pub fn watch(&mut self, session: &str, title: Option<String>, event: Event) -> Vec<Effect> {
+        self.heard(session, title, &event);
+        if self.session.as_deref() != Some(session) {
+            return Vec::new();
+        }
+        let started = event.kind == "turn_started";
+        let turn = event.turn.clone();
+        let fresh = self.apply(event);
+        // A turn that started elsewhere is followed from here.
+        if fresh && started && !self.busy {
+            self.begin(Some(turn));
+            return vec![Effect::Attach {
+                session: session.to_owned(),
+                after: self.last_seq,
+            }];
+        }
+        Vec::new()
+    }
+
+    /// The lifecycle of the workspace from before the subscription caught up.
+    /// It is only remembered: the shown session has its own history.
+    pub fn backlog(&mut self, session: &str, event: Event) {
+        self.heard(session, None, &event);
+    }
+
+    fn heard(&mut self, session: &str, title: Option<String>, event: &Event) {
+        match event.kind.as_str() {
+            "decision_opened" => match self.waiting.iter_mut().find(|(id, _)| id == session) {
+                Some((_, known)) => *known = title.or(known.take()),
+                None => self.waiting.push((session.to_owned(), title)),
+            },
+            "decision_resolved" => self.waiting.retain(|(id, _)| id != session),
+            _ => {}
+        }
+    }
+
+    /// The sessions that wait for a decision.
+    pub fn waiting_sessions(&self) -> Vec<String> {
+        self.waiting.iter().map(|(id, _)| id.clone()).collect()
+    }
+
+    /// The sessions that wait for a decision and whose title is not known yet.
+    pub fn unnamed(&self) -> Vec<String> {
+        self.waiting
+            .iter()
+            .filter(|(_, title)| title.is_none())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    pub fn name(&mut self, session: &str, title: String) {
+        if let Some((_, known)) = self.waiting.iter_mut().find(|(id, _)| id == session) {
+            *known = Some(title);
+        }
+    }
+
+    /// The first session other than the shown one that waits for a decision:
+    /// its id and what to call it.
+    pub fn waiting(&self) -> Option<(&str, String)> {
+        self.waiting
+            .iter()
+            .filter(|(id, _)| Some(id.as_str()) != self.session.as_deref())
+            .map(|(id, title)| {
+                let title = title
+                    .as_deref()
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or(id);
+                (id.as_str(), title.chars().take(24).collect())
+            })
+            .next()
+    }
+
+    /// The session picker is open and its rows were read again. The filter
+    /// and the selected session stay.
+    pub fn sessions_changed(&mut self, rows: Vec<PickerRow>) {
+        let Some(Popup::Picker(picker)) = self.popups.last_mut() else {
+            return;
+        };
+        if picker.kind != PickerKind::Sessions {
+            return;
+        }
+        let current = picker.current().map(|row| row.id.clone());
+        picker.rows = rows;
+        let count = picker.visible().len();
+        let selected = current.and_then(|id| picker.visible().iter().position(|row| row.id == id));
+        picker.selected = selected
+            .unwrap_or(picker.selected)
+            .min(count.saturating_sub(1));
+    }
+
+    /// A confirmation shows the time the daemon has left.
+    pub fn counting_down(&self) -> bool {
+        matches!(self.popups.last(), Some(Popup::Confirm(confirm)) if confirm.question.deadline.is_some())
     }
 
     /// Keep the pending messages in step with the daemon's inbox events.
@@ -464,7 +654,7 @@ impl App {
                     seq: event.seq,
                     kind,
                     text: payload["text"].as_str().unwrap_or_default().to_owned(),
-                    origin: payload["source"].as_str().map(str::to_owned),
+                    origin: origin(payload),
                     turn: payload["target_turn"].as_str().map(str::to_owned),
                     delivered: false,
                     paused: false,
@@ -611,7 +801,8 @@ impl App {
         }
     }
 
-    /// The worker that followed the daemon is done.
+    /// The worker that followed the daemon is done. A question the session
+    /// still waits for stays on screen: it ends with its `decision_resolved`.
     pub fn ended(&mut self, error: Option<String>) {
         self.flush_stream();
         self.running = None;
@@ -620,27 +811,10 @@ impl App {
         self.turn_started = None;
         self.plain_result = false;
         self.hint = None;
-        self.popups
-            .retain(|popup| !matches!(popup, Popup::Confirm(_)));
         if let Some(error) = error {
             self.error(error);
             self.end = Some(End::Failed);
         }
-    }
-
-    pub fn confirm(&mut self, kind: ConfirmKind, path: String, diff: String) {
-        self.popups.push(Popup::Confirm(Confirm {
-            kind,
-            path,
-            diff,
-            scroll: 0,
-        }));
-    }
-
-    /// Another client answered the question this terminal was asking.
-    pub fn close_confirm(&mut self) {
-        self.popups
-            .retain(|popup| !matches!(popup, Popup::Confirm(_)));
     }
 
     pub fn reply(&mut self, reply: Reply, result: Result<Value, String>) -> Vec<Effect> {
@@ -939,7 +1113,7 @@ impl App {
         };
         match popup {
             Popup::Confirm(confirm) => {
-                let write = confirm.kind == ConfirmKind::Write;
+                let write = confirm.question.kind == ConfirmKind::Write;
                 let answer = match key.code {
                     KeyCode::Char('y' | 'Y') => Some(true),
                     KeyCode::Char('n' | 'N') | KeyCode::Esc => Some(false),
@@ -965,7 +1139,8 @@ impl App {
                 let Some(accepted) = answer else {
                     return Vec::new();
                 };
-                let path = confirm.path.clone();
+                let decision = confirm.question.id.clone();
+                let path = confirm.question.path.clone();
                 self.popups.pop();
                 self.hint = Some(match (accepted, write) {
                     (true, true) => format!("已接受 {path}"),
@@ -973,7 +1148,7 @@ impl App {
                     (true, false) => "已接受撤销".into(),
                     (false, false) => "已拒绝撤销".into(),
                 });
-                let mut effects = vec![Effect::Answer(accepted)];
+                let mut effects = vec![Effect::Answer { decision, accepted }];
                 if ctrl && write {
                     effects.extend(self.cancel());
                 }
@@ -1235,6 +1410,11 @@ impl App {
     pub fn tick(&mut self) {
         self.frame = self.frame.wrapping_add(1);
     }
+}
+
+/// The channel a message came from, when it did not come from a terminal.
+fn origin(payload: &Value) -> Option<String> {
+    payload["origin"]["channel"].as_str().map(str::to_owned)
 }
 
 fn is_refine_request(text: &str) -> bool {

@@ -1,6 +1,7 @@
 //! End-to-end tests drive the shipped CLI through a real pseudo-terminal.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+use serde_json::json;
 use std::{
     env, fs,
     io::{Read, Write},
@@ -14,6 +15,8 @@ use std::{
 
 #[path = "tui/conversation.rs"]
 mod conversation;
+#[path = "tui/decisions.rs"]
+mod decisions;
 #[path = "tui/inbox.rs"]
 mod inbox;
 #[path = "tui/keys.rs"]
@@ -24,6 +27,8 @@ mod layout;
 mod models;
 #[path = "tui/turns.rs"]
 mod turns;
+#[path = "tui/watch.rs"]
+mod watch;
 
 const BIN: &str = env!("CARGO_BIN_EXE_praxis");
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -163,10 +168,20 @@ impl Ui {
         ]
     }
     fn start(&mut self) {
+        self.launch_daemon();
+        self.open(None);
+        self.wait_idle();
+    }
+    /// The daemon the terminals talk to, reading the configuration they read.
+    fn launch_daemon(&mut self) {
         let daemon = Command::new(BIN)
             .env_clear()
             .envs(self.environment())
             .current_dir(&self.workspace)
+            // The daemon reads the same configuration as the terminal, so
+            // what the user set for decisions applies.
+            .arg("--config")
+            .arg(self.root().join("config.toml"))
             .arg("--state-dir")
             .arg(&self.state)
             .args(["daemon", "run"])
@@ -180,8 +195,26 @@ impl Ui {
             assert!(Instant::now() < deadline, "daemon did not listen");
             thread::sleep(Duration::from_millis(10));
         }
-        self.open(None);
-        self.wait_idle();
+    }
+    /// Stop the daemon and start it again, as `praxis daemon restart` does.
+    fn restart_daemon(&mut self) {
+        let stopped = Command::new(BIN)
+            .env_clear()
+            .envs(self.environment())
+            .arg("--state-dir")
+            .arg(&self.state)
+            .args(["daemon", "stop"])
+            .output()
+            .unwrap();
+        assert!(
+            stopped.status.success(),
+            "{}",
+            String::from_utf8_lossy(&stopped.stderr)
+        );
+        if let Some(mut daemon) = self.daemon.take() {
+            let _ = daemon.wait();
+        }
+        self.launch_daemon();
     }
     fn open(&mut self, session: Option<&str>) {
         let pair = native_pty_system().openpty(self.size).unwrap();
@@ -310,6 +343,15 @@ impl Ui {
                 |row| row.get(0),
             )
             .unwrap()
+    }
+    /// Send one operation on a connection of the test's own and return the
+    /// first frame the daemon answers.
+    fn request(&self, mut request: serde_json::Value) -> serde_json::Value {
+        request["workspace"] = json!(self.workspace().display().to_string());
+        request["config"] = json!(self.root().join("config.toml").display().to_string());
+        let mut connection = praxis::client::connect(self.state()).unwrap().unwrap();
+        connection.send(&request).unwrap();
+        connection.next_frame().unwrap().unwrap()
     }
     /// `(seq, payload)` of the events of one kind that the daemon has written.
     fn events(&self, session: &str, kind: &str) -> Vec<(i64, serde_json::Value)> {
