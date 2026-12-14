@@ -606,7 +606,7 @@ impl App {
 
     fn command_matches(&self) -> Vec<(&'static str, &'static str)> {
         match self.editor.textarea().lines() {
-            [input] if input.starts_with('/') => commands::matches(input),
+            [input] if !self.editor.is_full() && input.starts_with('/') => commands::matches(input),
             _ => Vec::new(),
         }
     }
@@ -1035,7 +1035,11 @@ impl App {
                                 model: Some(key.clone()),
                                 ..self.options()
                             })?;
-                            crate::Session::resume(&selected, id)?;
+                            if let Err(error) = crate::Session::resume(&selected, id) {
+                                self.error_pending = true;
+                                self.status = format!("Signed in · {error}");
+                                return Ok(());
+                            }
                         }
                         self.model = Some(key);
                     }
