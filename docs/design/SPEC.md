@@ -106,6 +106,7 @@ Praxis 是一个面向编程智能体的通用运行环境。它让模型能把�
 | [ACP](acp.md) | 编辑器怎样经 Agent Client Protocol 接入同一批会话 |
 | [Python 库](python.md) | 模型的程序怎样直接调用运行时能力 |
 | [Agents](agents.md) | 模型怎样派生、等待和控制子智能体 |
+| [Orchestration](orchestration.md) | 怎样像 orca 一样用 worktree、提问、组、标签页和看板协调多个会话 |
 | [Bridge](bridge.md) | 飞书等远程渠道怎样接入 Daemon，谁能做什么 |
 
 各篇用“当前”描述已有行为，用“演进”描述设计方向。具体交付顺序见[实施计划](../plans/2026-12-14-agent-efficiency.md)。[Starter Kit](starter-kit/Praxis-v0.3.md) 保留最初的问题、原型与设计背景。
