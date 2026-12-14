@@ -65,10 +65,10 @@ fn queued_messages_belong_to_the_daemon_and_ctrl_z_takes_one_back() {
     ui.start();
 
     ui.enter("message-one");
-    ui.wait("running");
+    ui.wait_busy();
     ui.enter("message-two");
     ui.enter("message-three");
-    let screen = ui.wait("Pending · 2");
+    let screen = ui.wait("待交付 · 2");
     let session = ui.session();
     let queued = ui.wait_events(&session, "inbox_queued", 2);
     assert_eq!(queued[1].1["text"], "message-three");
@@ -76,12 +76,12 @@ fn queued_messages_belong_to_the_daemon_and_ctrl_z_takes_one_back() {
         assert!(screen.contains(&format!("#{seq}")), "{screen}");
     }
     ui.send("\x1a");
-    ui.wait("taken back into the draft");
+    ui.wait("已取回草稿");
     let dismissed = ui.wait_events(&session, "inbox_dismissed", 1);
     assert_eq!(dismissed[0].1["source_seq"], queued[1].0);
 
     ui.wait("REPLY-TWO");
-    let screen = ui.wait("● ready");
+    let screen = ui.wait_idle();
     let at = |needle: &str| {
         screen
             .find(needle)
@@ -121,17 +121,16 @@ fn a_terminal_that_returns_mid_turn_shows_each_message_once() {
     ui.start();
 
     ui.enter("message-one");
-    ui.wait("running");
+    ui.wait_busy();
     ui.send("\x11");
     ui.wait_exit();
     let session = ui.session();
 
     ui.resume(&session);
-    ui.wait("following an active turn");
     ui.wait("REPLY-ONE");
-    let screen = ui.wait("● ready");
+    let screen = ui.wait_idle();
     assert_eq!(screen.matches("REPLY-ONE").count(), 1, "{screen}");
-    assert_eq!(screen.matches("message-one").count(), 1, "{screen}");
+    assert_eq!(screen.matches("› message-one").count(), 1, "{screen}");
     slow.assert_calls(1);
 }
 

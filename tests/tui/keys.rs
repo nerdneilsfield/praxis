@@ -4,15 +4,14 @@ use super::Ui;
 fn narrow_and_normal_prompts_fit_their_terminals() {
     let mut narrow = Ui::new(30, 24);
     narrow.start();
-    let screen = narrow.wait("What should we change?");
-    assert!(screen.contains("Prompt"));
+    narrow.wait("输入消息");
+    assert!(!narrow.screen().contains("/ 查看命令"));
     narrow.send("\x11");
     narrow.wait_exit();
 
     let mut normal = Ui::new(90, 24);
     normal.start();
-    let screen = normal.wait("Ask a question or describe a change…");
-    assert!(screen.contains("Praxis"));
+    normal.wait("输入消息，/ 查看命令");
     normal.send("\x11");
     normal.wait_exit();
 }
@@ -26,11 +25,11 @@ fn cjk_paste_survives_half_full_and_escape_cycle() {
     assert!(screen.contains("你好，世界"));
 
     ui.send("\x05");
-    ui.wait("Prompt · half");
+    ui.wait("Esc 收起");
     ui.send("\x05");
-    ui.wait("Prompt · full");
+    ui.wait("Esc 收起");
     ui.send("\x1b");
-    let screen = ui.wait("Alt+Enter newline");
+    let screen = ui.wait("Shift+Enter 换行");
     assert!(screen.contains("你好，世界"));
     assert!(screen.contains("第二行"));
 
@@ -39,19 +38,25 @@ fn cjk_paste_survives_half_full_and_escape_cycle() {
 }
 
 #[test]
-fn command_menu_navigation_and_tab_open_help() {
+fn command_menu_navigation_and_tab_run_help() {
     let mut ui = Ui::new(90, 24);
     ui.start();
     ui.send("/");
-    ui.wait("show commands");
+    ui.wait("检查本机环境");
 
     ui.send("\x1b[B");
     ui.send("\x1b[A");
     ui.send("\t\r");
-    ui.send("x");
-    let screen = ui.wait("/x");
-    assert!(!screen.contains("/help"));
-    assert!(!screen.contains("show commands"));
+    ui.wait("/redirect");
+    ui.send("/ef");
+    let screen = ui.wait_for(
+        |screen| screen.matches("查看或设置思考强度").count() == 2,
+        "the menu next to the help",
+    );
+    assert!(
+        !screen.contains("取消并按新方向开始 · <text>\n/"),
+        "{screen}"
+    );
 
     ui.send("\x11");
     ui.wait_exit();
@@ -62,7 +67,7 @@ fn sessions_reports_an_empty_isolated_workspace() {
     let mut ui = Ui::new(90, 24);
     ui.start();
     ui.enter("/sessions");
-    ui.wait("no sessions in this workspace");
+    ui.wait("此工作区没有会话");
     ui.send("\x11");
     ui.wait_exit();
 }

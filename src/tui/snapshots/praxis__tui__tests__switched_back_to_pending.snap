@@ -1,0 +1,12 @@
+---
+source: src/tui/tests.rs
+expression: "text.join(\"\\n\")"
+---
+› first  #1
+
+待交付 · 1   Ctrl+Z 取回最近一条排队消息 · /requeue <seq>
+#2    排队          from another terminal
+● 空闲 · 1 待交付 · first · local/model
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ 输入消息，/ 查看命令                                                         │
+╰─────────────────────────────────────────────── Enter 发送 · Shift+Enter 换行 ╯

@@ -33,21 +33,21 @@ fn cancel_keeps_pending_messages_with_the_daemon_and_ctrl_z_takes_one_back() {
     ui.start();
 
     ui.enter("message-one");
-    ui.wait("running");
+    ui.wait_busy();
     wait_called(&slow);
     ui.enter("message-two");
-    ui.wait("Pending · 1");
+    ui.wait("待交付 · 1");
     ui.send("\x1b");
-    ui.wait("turn cancelled · 1 pending");
-    let screen = ui.wait("paused");
+    ui.wait("已取消 · 1 待交付");
+    let screen = ui.wait("已暂停");
     assert!(screen.contains("message-two"), "{screen}");
     let session = ui.session();
     let queued = ui.wait_events(&session, "inbox_queued", 1);
 
     ui.send("\x1a");
-    ui.wait("taken back into the draft");
+    ui.wait("已取回草稿");
     let screen = ui.screen();
-    assert!(!screen.contains("paused"), "{screen}");
+    assert!(!screen.contains("已暂停"), "{screen}");
     assert!(screen.contains("message-two"), "the draft has it\n{screen}");
     let dismissed = ui.wait_events(&session, "inbox_dismissed", 1);
     assert_eq!(dismissed[0].1["source_seq"], queued[0].0);
@@ -71,11 +71,11 @@ fn requeue_starts_a_paused_message_again() {
     ui.start();
 
     ui.enter("message-one");
-    ui.wait("running");
+    ui.wait_busy();
     wait_called(&slow);
     ui.enter("message-two");
     ui.send("\x1b");
-    ui.wait("paused");
+    ui.wait("已暂停");
     let session = ui.session();
     let (old, _) = ui.wait_events(&session, "inbox_queued", 1)[0].clone();
 
@@ -86,8 +86,8 @@ fn requeue_starts_a_paused_message_again() {
     let dismissed = ui.wait_events(&session, "inbox_dismissed", 1);
     assert_eq!(dismissed[0].1["source_seq"], old);
     next.assert_calls(1);
-    ui.wait("● ready");
-    assert!(!ui.screen().contains("Pending"));
+    ui.wait_idle();
+    assert!(!ui.screen().contains("待交付"));
 }
 
 #[test]
@@ -112,11 +112,11 @@ fn steer_shows_pending_then_delivered() {
     ui.start();
 
     ui.enter("message-one");
-    ui.wait("running");
+    ui.wait_busy();
     wait_called(&first);
     ui.enter("/steer steer-text");
-    ui.wait("steer pending");
-    ui.wait("steer delivered");
+    ui.wait("补充 待交付");
+    ui.wait("补充 已进入");
     ui.wait("REPLY-STEER");
     let session = ui.session();
     let steers = ui.events(&session, "inbox_steered");
@@ -129,8 +129,8 @@ fn steer_shows_pending_then_delivered() {
         .filter(|(_, payload)| payload["source_seq"] == steers[0].0)
         .count();
     assert_eq!(delivered, 1);
-    ui.wait("● ready");
-    assert!(!ui.screen().contains("steer delivered"));
+    ui.wait_idle();
+    assert!(!ui.screen().contains("补充 已进入"));
     first.assert();
     steered.assert();
 }
@@ -151,13 +151,13 @@ fn redirect_cancels_the_turn_and_follows_the_new_direction() {
     ui.start();
 
     ui.enter("message-one");
-    ui.wait("running");
+    ui.wait_busy();
     wait_called(&slow);
     ui.enter("/redirect message-two");
     ui.wait("REPLY-TWO");
     let session = ui.session();
     assert_eq!(ui.events(&session, "inbox_redirected").len(), 1);
-    let screen = ui.wait("● ready");
+    let screen = ui.wait_idle();
     assert!(screen.contains("› message-two"), "{screen}");
     slow.assert_calls(1);
     next.assert_calls(1);
@@ -171,7 +171,7 @@ fn a_returning_terminal_sees_the_pending_messages_again() {
         "message-one",
         &["message-two"],
         "REPLY-ONE",
-        Duration::from_secs(4),
+        Duration::from_secs(6),
     );
     reply(&server, "message-two", &[], "REPLY-TWO", Duration::ZERO);
     let mut ui = Ui::new(90, 30);
@@ -179,19 +179,20 @@ fn a_returning_terminal_sees_the_pending_messages_again() {
     ui.start();
 
     ui.enter("message-one");
-    ui.wait("running");
+    ui.wait_busy();
     wait_called(&slow);
     ui.enter("message-two");
-    ui.wait("Pending · 1");
+    ui.wait("待交付 · 1");
     let session = ui.session();
     let (seq, _) = ui.wait_events(&session, "inbox_queued", 1)[0].clone();
     ui.send("\x11");
     ui.wait_exit();
 
-    ui.resume(&session);
-    let screen = ui.wait("following an active turn");
+    ui.terminal.take();
+    ui.open(Some(&session));
+    let screen = ui.wait("待交付 · 1");
     assert!(screen.contains(&format!("#{seq}")), "{screen}");
-    assert!(screen.contains("queued"), "{screen}");
+    assert!(screen.contains("排队"), "{screen}");
     let screen = ui.wait("REPLY-TWO");
     assert_eq!(screen.matches("REPLY-ONE").count(), 1, "{screen}");
 }
@@ -212,21 +213,22 @@ fn switching_back_to_a_session_shows_its_pending_count() {
     ui.start();
 
     ui.enter("message-one");
-    ui.wait("running");
+    ui.wait_busy();
     wait_called(&slow);
     ui.enter("message-two");
-    ui.wait("Pending · 1");
+    ui.wait("待交付 · 1");
     ui.send("\x1b");
-    ui.wait("● turn cancelled");
+    ui.wait("● 已取消");
     ui.enter("/new");
-    let screen = ui.wait("Connect an account");
-    assert!(!screen.contains("message-two"), "{screen}");
+    let screen = ui.wait_for(|screen| !screen.contains("message-two"), "an empty session");
+    assert!(screen.contains("● 空闲"), "{screen}");
 
     ui.send("\x10");
-    ui.wait("Sessions");
+    ui.wait("会话");
     ui.send("\r");
-    let screen = ui.wait("1 pending");
-    assert!(screen.contains("paused"), "{screen}");
+    ui.wait("已暂停");
+    let screen = ui.wait("1 待交付");
+    assert!(!screen.contains("会话 ·"), "{screen}");
     next.assert_calls(0);
 }
 
@@ -242,24 +244,22 @@ fn pin_and_unpin_use_the_seq_shown_on_the_message() {
     ui.wait("REPLY-ONE");
     let session = ui.session();
     let (seq, _) = ui.events(&session, "user_message")[0].clone();
-    let screen = ui.wait("● ready");
+    let screen = ui.wait_idle();
     assert!(screen.contains(&format!("message-one  #{seq}")), "{screen}");
 
     ui.enter(&format!("/pin {seq}"));
     let pinned = ui.wait_events(&session, "message_pinned", 1);
     assert_eq!(pinned[0].1["source_seq"], seq);
     ui.wait(&format!("pinned seq {seq}"));
-    ui.wait("● ready");
+    ui.wait_idle();
     ui.enter(&format!("/unpin {seq}"));
     ui.wait_events(&session, "message_unpinned", 1);
-    // A command is refused while the previous one is still running.
-    std::thread::sleep(Duration::from_millis(200));
-    ui.wait("● ready");
+    ui.wait_idle();
 
     ui.enter("/pin 9999");
     ui.wait("not a user message");
 
     ui.send("/pin x\r");
-    ui.wait("usage: /pin <seq>");
+    ui.wait("用法: /pin <seq>");
     assert!(ui.screen().contains("/pin x"));
 }

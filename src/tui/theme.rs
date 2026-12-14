@@ -1,25 +1,41 @@
-use ratatui::style::Color;
+//! Colors for text drawn over the terminal's own background. Nothing here
+//! fills a background except code blocks, so the conversation looks right on
+//! light and dark terminals alike.
 
-pub const BG: Color = Color::Rgb(16, 20, 30);
-pub const PANEL: Color = Color::Rgb(25, 31, 45);
-pub const RAISED: Color = Color::Rgb(35, 43, 61);
-pub const EDGE: Color = Color::Rgb(76, 92, 119);
-pub const TEXT: Color = Color::Rgb(228, 234, 245);
-pub const MUTED: Color = Color::Rgb(158, 173, 198);
-pub const ACCENT: Color = Color::Rgb(105, 229, 202);
-pub const VIOLET: Color = Color::Rgb(192, 172, 255);
-pub const OK: Color = Color::Rgb(151, 221, 151);
-pub const WARN: Color = Color::Rgb(255, 199, 119);
-pub const ERROR: Color = Color::Rgb(255, 136, 151);
-pub const SELECT: Color = Color::Rgb(31, 72, 77);
-pub const INK: Color = BG;
-pub const SKY: Color = Color::Rgb(143, 205, 236);
+use ratatui::style::{Color, Modifier, Style};
 
-pub fn output_color(line: &str) -> Color {
+pub const ACCENT: Color = Color::Rgb(60, 190, 170);
+pub const VIOLET: Color = Color::Rgb(160, 140, 230);
+pub const OK: Color = Color::Rgb(90, 180, 90);
+pub const WARN: Color = Color::Rgb(220, 160, 60);
+pub const ERROR: Color = Color::Rgb(230, 90, 110);
+pub const CODE_BG: Color = Color::Rgb(40, 44, 56);
+
+pub fn muted() -> Style {
+    Style::default().add_modifier(Modifier::DIM)
+}
+
+pub fn accent() -> Style {
+    Style::default().fg(ACCENT)
+}
+
+pub fn bold() -> Style {
+    Style::default().add_modifier(Modifier::BOLD)
+}
+
+pub fn fg(color: Color) -> Style {
+    Style::default().fg(color)
+}
+
+pub fn selected() -> Style {
+    Style::default().add_modifier(Modifier::REVERSED)
+}
+
+pub fn diff_color(line: &str) -> Style {
     match line.as_bytes().first() {
-        Some(b'+') => OK,
-        Some(b'-') => ERROR,
-        Some(b'@') => VIOLET,
-        _ => TEXT,
+        Some(b'+') => fg(OK),
+        Some(b'-') => fg(ERROR),
+        Some(b'@') => fg(VIOLET),
+        _ => Style::default(),
     }
 }

@@ -167,7 +167,7 @@ fn conversation_tools_copy_revert_fork_and_resume() {
 
     ui.enter("write one file with the real tool");
     ui.wait(reply);
-    ui.wait("● ready");
+    ui.wait_idle();
     tool.assert();
     finished.assert();
     assert_eq!(
@@ -175,49 +175,49 @@ fn conversation_tools_copy_revert_fork_and_resume() {
         "written by shell\n"
     );
 
-    fs::write(ui.workspace().join("tracked.txt"), "after tracked change\n").unwrap();
+    // The scrollback is the conversation: the message, a summary of each
+    // execution and the answer, with nothing of the markdown left in it.
     let screen = ui.screen();
-    let row = screen
-        .lines()
-        .position(|line| line.contains("▸ Shell  printf"))
-        .unwrap()
-        + 1;
-    ui.send(&format!("\x1b[<0;6;{row}M\x1b[<0;6;{row}m"));
-    let details = ui.wait("▾ Shell  printf");
     assert!(
-        details.contains("Command")
-            && details.contains("Result")
-            && details.contains("created-by-tui.txt")
-            && details.contains("written"),
-        "{details}"
+        screen.contains("› write one file with the real tool"),
+        "{screen}"
     );
-    ui.send("\u{0f}");
-    assert!(ui.wait("collapsed").contains("▸ Shell  printf"));
+    assert!(
+        screen.contains("Shell  printf 'written by shell"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("Shell  praxis host process start"),
+        "{screen}"
+    );
+    assert!(screen.contains("taskId"), "{screen}");
 
-    let screen = ui.wait("▸ Shell  praxis host process start");
-    let row = screen
-        .lines()
-        .position(|l| l.contains("▸ Shell  praxis host process start"))
-        .unwrap()
-        + 1;
-    ui.send(&format!("\x1b[<0;7;{row}M\x1b[<0;7;{row}m"));
-    let detail = ui.wait("Task ID");
+    // Ctrl+T shows every execution in full on the alternate screen.
+    ui.send("\x14");
+    let full = ui.wait("完整记录");
     assert!(
-        detail.contains("Command")
-            && detail.contains("Result")
-            && detail.contains("printf background")
-            && detail.contains("▸ Shell  printf"),
-        "{detail}"
+        full.contains("结果")
+            && full.contains("printf background")
+            && full.contains("created-by-tui.txt"),
+        "{full}"
     );
-    ui.send(&format!("\x1b[<0;7;{row}M\x1b[<0;7;{row}m"));
-    ui.wait("▸ Shell  praxis host process start");
+    ui.send("\x1b");
+    ui.wait_idle();
+
     ui.enter("/copy");
-    ui.wait("copied last reply");
+    ui.wait("已复制最近一条答复");
     assert!(ui.clipboard().contains(reply), "{}", ui.clipboard());
 
+    // The difference includes the file the tool created.
+    fs::write(ui.workspace().join("tracked.txt"), "after tracked change\n").unwrap();
     ui.enter("/diff");
     let screen = ui.wait("+after tracked change");
-    assert!(screen.contains("tracked.txt"), "{screen}");
+    assert!(
+        screen.contains("tracked.txt") && screen.contains("created-by-tui.txt"),
+        "{screen}"
+    );
+    ui.send("q");
+    ui.wait_idle();
 
     ui.enter("/skills");
     ui.wait("fixture-skill");
@@ -227,64 +227,45 @@ fn conversation_tools_copy_revert_fork_and_resume() {
     ui.wait("model tui-local");
     ui.enter("/trust");
     ui.wait("trusted");
-    ui.send(&"\x1b[<64;6;5M".repeat(12));
-    // The tool row is on screen before the wheel events are processed, so wait
-    // until the transcript has reached its top, where the layout stops moving.
-    let screen = loop {
-        let screen = ui.wait("▸ Shell  printf");
-        if screen
-            .lines()
-            .nth(1)
-            .is_some_and(|line| line.contains("› write one file"))
-        {
-            break screen;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    };
-    let row = screen
-        .lines()
-        .position(|line| line.contains("▸ Shell  printf"))
-        .unwrap()
-        + 1;
-    ui.send(&format!("\x1b[<0;6;{row}M\x1b[<0;6;{row}m"));
-    ui.wait("▾ Shell  printf");
-    ui.send("\x1b[1;5F");
 
     ui.enter("/revert");
     ui.wait("delete created-by-tui.txt");
     ui.send("n");
     ui.wait("undo cancelled; no files were changed");
-    ui.wait("● ready");
+    ui.wait_idle();
     assert!(ui.workspace().join("created-by-tui.txt").exists());
 
     ui.enter("/revert");
     ui.wait("delete created-by-tui.txt");
     ui.send("y");
     ui.wait("undid t");
-    ui.wait("● ready");
+    ui.wait_idle();
     assert!(!ui.workspace().join("created-by-tui.txt").exists());
 
     let original = ui.session();
     assert!(!original.is_empty());
     ui.enter("/fork");
-    ui.wait("ready · attached");
+    ui.wait("已分叉");
     let fork = ui.session();
     assert_ne!(fork, original);
     ui.wait(reply);
 
+    // The picker shows the first line of the first message and a short id.
     ui.enter("/sessions");
-    let screen = ui.wait("Sessions");
-    assert!(screen.contains(&original), "{screen}");
-    assert!(screen.contains(&fork), "{screen}");
+    let screen = ui.wait("会话");
+    assert!(
+        screen.contains(&original[..8]) && screen.contains(&fork[..8]),
+        "{screen}"
+    );
+    assert!(screen.contains("write one file"), "{screen}");
+    assert!(!screen.contains(&original), "ids are shortened\n{screen}");
     ui.send("\x1b");
-    ui.wait("● ready");
+    ui.wait_idle();
 
     ui.enter("/resume");
-    let screen = ui.wait("Sessions");
-    assert!(screen.contains(&original), "{screen}");
-    assert!(screen.contains(&fork), "{screen}");
-    ui.send("\x1b[A\r");
-    ui.wait("ready · attached");
+    ui.wait("会话");
+    ui.send("\x1b[B\r");
+    ui.wait_idle();
     ui.enter("/status");
     ui.wait(&original);
     ui.wait(reply);

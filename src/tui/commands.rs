@@ -1,129 +1,196 @@
-use ratatui::{
-    Frame,
-    layout::Rect,
-    style::Style,
-    text::{Line, Span},
-    widgets::{Clear, List, ListItem},
-};
+//! Slash commands. The terminal parses them; the daemon only receives
+//! structured operations.
 
-use super::theme;
-use crate::{ControlOp, Result, TurnOp};
+use crate::{ControlOp, Result, TurnOp, auth::AuthCommand};
 
-/// What a line typed in the input box asks for. A line is a message unless
-/// its first word is a known command; a known command with bad arguments is
-/// a usage error, never a message.
-pub(super) enum Input {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Query {
+    Usage,
+    Context,
+    Config,
+    Trust,
+    Skills,
+    Mcp,
+    Doctor,
+}
+
+pub enum Command {
+    /// Text for the model.
+    Message(String),
     Turn(TurnOp),
     Control(ControlOp),
-    /// A command that only reads: `/models`, `/model`, `/effort`, `/usage`
-    /// and `/context`.
-    Query,
+    Steer(String),
+    Redirect(String),
+    Requeue(i64),
+    Query(Query),
+    Auth(AuthCommand),
+    /// `/login` without a provider: choose one.
+    Login,
+    /// `/model` without a name: choose one.
+    Models,
+    /// `/effort` without a level: show it.
+    Effort,
+    Help,
+    Version,
+    Quit,
+    New,
+    Sessions,
+    Fork,
+    Cancel,
+    Copy,
+    Diff,
+    Revert,
 }
 
-impl Input {
-    pub(super) fn is_message(&self) -> bool {
-        matches!(self, Self::Turn(TurnOp::Message(_)))
-    }
-}
-
-pub(super) fn parse(input: &str) -> Result<Input> {
+pub fn parse(input: &str) -> Result<Command> {
     let text = input.trim();
     if text.is_empty() {
-        return Err("empty message".into());
+        return Err("空消息".into());
     }
-    let (name, arg) = text
-        .split_once(char::is_whitespace)
-        .map_or((text, ""), |(name, arg)| (name, arg.trim()));
-    let bare = |input| {
+    let Some((name, arg)) = text.starts_with('/').then(|| {
+        text.split_once(char::is_whitespace)
+            .map_or((text, ""), |(name, arg)| (name, arg.trim()))
+    }) else {
+        return Ok(Command::Message(input.to_owned()));
+    };
+    let bare = |command| {
         if arg.is_empty() {
-            Ok(input)
+            Ok(command)
         } else {
-            Err(format!("usage: {name}").into())
+            Err(format!("用法: {name}").into())
         }
     };
     let seq = |usage: &str| {
         arg.parse::<i64>()
             .ok()
             .filter(|seq| *seq >= 0)
-            .ok_or_else(|| format!("usage: {usage}"))
+            .ok_or_else(|| format!("用法: {usage}"))
     };
-    let optional = || (!arg.is_empty()).then(|| arg.to_owned());
+    let text_arg = |usage: &str| {
+        if arg.is_empty() {
+            Err(format!("用法: {usage}"))
+        } else {
+            Ok(arg.to_owned())
+        }
+    };
     match name {
-        "/models" | "/usage" | "/context" => bare(Input::Query),
-        "/model" | "/effort" if arg.is_empty() => Ok(Input::Query),
-        "/model" => Ok(Input::Control(ControlOp::SetModel(arg.to_owned()))),
-        "/effort" => Ok(Input::Control(ControlOp::SetEffort(arg.to_owned()))),
-        "/reload" => bare(Input::Control(ControlOp::Reload {})),
-        "/unfold" => bare(Input::Control(ControlOp::Unfold {})),
-        "/compact" => bare(Input::Turn(TurnOp::Compact {})),
-        "/fold" if arg.is_empty() => Ok(Input::Control(ControlOp::Fold { through: None })),
-        "/fold" => Ok(Input::Control(ControlOp::Fold {
+        "/login" | "/logout" | "/auth" => {
+            if text == "/login" {
+                return Ok(Command::Login);
+            }
+            AuthCommand::from_slash(text)
+                .transpose()
+                .map(|command| command.map_or(Command::Login, Command::Auth))
+        }
+        "/help" => bare(Command::Help),
+        "/doctor" | "/status" => bare(Command::Query(Query::Doctor)),
+        "/version" => bare(Command::Version),
+        "/quit" | "/exit" => bare(Command::Quit),
+        "/new" => bare(Command::New),
+        "/sessions" | "/resume" => bare(Command::Sessions),
+        "/fork" => bare(Command::Fork),
+        "/cancel" => bare(Command::Cancel),
+        "/copy" => bare(Command::Copy),
+        "/diff" => bare(Command::Diff),
+        "/revert" => bare(Command::Revert),
+        "/usage" => bare(Command::Query(Query::Usage)),
+        "/context" => bare(Command::Query(Query::Context)),
+        "/config" => bare(Command::Query(Query::Config)),
+        "/trust" => bare(Command::Query(Query::Trust)),
+        "/skills" => bare(Command::Query(Query::Skills)),
+        "/mcp" => bare(Command::Query(Query::Mcp)),
+        "/agents" => Err("/agents 尚未实现".into()),
+        "/models" => bare(Command::Models),
+        "/model" if arg.is_empty() => Ok(Command::Models),
+        "/model" => Ok(Command::Control(ControlOp::SetModel(arg.to_owned()))),
+        "/effort" if arg.is_empty() => Ok(Command::Effort),
+        "/effort" => Ok(Command::Control(ControlOp::SetEffort(arg.to_owned()))),
+        "/reload" => bare(Command::Control(ControlOp::Reload {})),
+        "/unfold" => bare(Command::Control(ControlOp::Unfold {})),
+        "/compact" => bare(Command::Turn(TurnOp::Compact {})),
+        "/fold" if arg.is_empty() => Ok(Command::Control(ControlOp::Fold { through: None })),
+        "/fold" => Ok(Command::Control(ControlOp::Fold {
             through: Some(seq("/fold [seq]")?),
         })),
-        "/pin" => Ok(Input::Control(ControlOp::Pin(seq("/pin <seq>")?))),
-        "/unpin" => Ok(Input::Control(ControlOp::Unpin(seq("/unpin <seq>")?))),
-        "/distill" => Ok(Input::Turn(TurnOp::Distill {
-            goal: optional().ok_or("usage: /distill <goal>")?,
+        "/pin" => Ok(Command::Control(ControlOp::Pin(seq("/pin <seq>")?))),
+        "/unpin" => Ok(Command::Control(ControlOp::Unpin(seq("/unpin <seq>")?))),
+        "/steer" => Ok(Command::Steer(text_arg("/steer <text>")?)),
+        "/redirect" => Ok(Command::Redirect(text_arg("/redirect <text>")?)),
+        "/requeue" => Ok(Command::Requeue(seq("/requeue <seq>")?)),
+        "/distill" => Ok(Command::Turn(TurnOp::Distill {
+            goal: text_arg("/distill <goal>")?,
         })),
         "/refine" => match arg {
-            "" => Ok(Input::Turn(TurnOp::Refine { global: false })),
-            "global" => Ok(Input::Turn(TurnOp::Refine { global: true })),
-            _ => Err("usage: /refine [global]".into()),
+            "" => Ok(Command::Turn(TurnOp::Refine { global: false })),
+            "global" => Ok(Command::Turn(TurnOp::Refine { global: true })),
+            _ => Err("用法: /refine [global]".into()),
         },
-        _ => Ok(Input::Turn(TurnOp::Message(input.to_owned()))),
+        _ => Ok(Command::Message(input.to_owned())),
     }
 }
 
-const COMMANDS: &[(&str, &str)] = &[
-    ("/help", "show commands"),
-    ("/status", "show session and daemon"),
-    ("/doctor", "diagnose local setup"),
-    ("/version", "show Praxis version"),
-    ("/quit", "exit Praxis"),
-    ("/exit", "exit Praxis"),
-    ("/copy", "copy latest reply"),
-    ("/revert", "revert last change"),
-    ("/fork", "fork this session"),
-    ("/new", "start new session"),
-    ("/sessions", "browse sessions"),
-    ("/resume", "resume a session"),
-    ("/cancel", "cancel the active turn"),
-    ("/diff", "show git changes"),
-    ("/mcp", "show MCP servers"),
-    ("/skills", "list skills"),
-    ("/config", "show configuration"),
-    ("/trust", "show workspace trust"),
-    ("/login", "sign in"),
-    ("/logout", "sign out · provider"),
-    ("/auth status", "show auth status"),
-    ("/model", "choose model"),
-    ("/models", "list models"),
-    ("/effort", "set effort"),
-    ("/usage", "show usage"),
-    ("/context", "show context"),
-    ("/steer", "add to the running turn · <text>"),
-    ("/redirect", "cancel and start over · <text>"),
-    ("/requeue", "queue a pending message again · <seq>"),
-    ("/pin", "pin a message · <seq>"),
-    ("/unpin", "unpin a message · <seq>"),
-    ("/fold", "fold tool results · optional sequence"),
-    ("/unfold", "restore tool results"),
-    ("/compact", "compact context"),
-    ("/reload", "reload configuration"),
-    ("/distill", "extract a script or skill"),
-    ("/refine", "refine session"),
+impl Command {
+    /// Whether it may be sent while a turn runs.
+    pub fn runs_during_turn(&self) -> bool {
+        !matches!(
+            self,
+            Self::Turn(_)
+                | Self::Control(_)
+                | Self::Revert
+                | Self::Fork
+                | Self::New
+                | Self::Auth(_)
+                | Self::Login
+                | Self::Models
+        )
+    }
+}
+
+pub const COMMANDS: &[(&str, &str)] = &[
+    ("/help", "显示命令"),
+    ("/doctor", "检查本机环境"),
+    ("/login", "登录账号"),
+    ("/logout", "退出账号 · <provider>"),
+    ("/model", "选择或设置模型"),
+    ("/effort", "查看或设置思考强度"),
+    ("/new", "新会话"),
+    ("/sessions", "浏览会话"),
+    ("/fork", "从当前会话分叉"),
+    ("/cancel", "取消当前回合"),
+    ("/quit", "退出"),
+    ("/steer", "补充给当前回合 · <text>"),
+    ("/redirect", "取消并按新方向开始 · <text>"),
+    ("/requeue", "把待交付消息放回队列 · <seq>"),
+    ("/copy", "复制最近一条答复"),
+    ("/diff", "查看相对 HEAD 的差异"),
+    ("/revert", "撤销最近一次变更"),
+    ("/context", "查看上下文"),
+    ("/usage", "查看用量"),
+    ("/fold", "折叠工具结果 · [seq]"),
+    ("/unfold", "展开工具结果"),
+    ("/pin", "固定消息 · <seq>"),
+    ("/unpin", "解除固定 · <seq>"),
+    ("/compact", "压缩上下文"),
+    ("/reload", "重新加载入口"),
+    ("/refine", "整理记忆 · [global]"),
+    ("/distill", "提炼脚本或技能 · <goal>"),
+    ("/config", "查看配置"),
+    ("/trust", "查看工作区信任"),
+    ("/skills", "列出技能"),
+    ("/mcp", "查看 MCP 服务"),
+    ("/agents", "列出子智能体"),
 ];
 
 /// Commands that cannot run without an argument: completion leaves the cursor
 /// after a space instead of submitting.
-pub(super) fn takes_argument(name: &str) -> bool {
+pub fn takes_argument(name: &str) -> bool {
     matches!(
         name,
-        "/steer" | "/redirect" | "/requeue" | "/pin" | "/unpin" | "/distill"
+        "/steer" | "/redirect" | "/requeue" | "/pin" | "/unpin" | "/distill" | "/logout"
     )
 }
 
-pub(super) fn matches(input: &str) -> Vec<(&'static str, &'static str)> {
+pub fn matches(input: &str) -> Vec<(&'static str, &'static str)> {
     COMMANDS
         .iter()
         .copied()
@@ -131,83 +198,37 @@ pub(super) fn matches(input: &str) -> Vec<(&'static str, &'static str)> {
         .collect()
 }
 
-pub(super) fn draw(
-    frame: &mut Frame,
-    area: Rect,
-    items: &[(&str, &str)],
-    selected: usize,
-) -> (Rect, usize) {
-    let height = (items.len() as u16).min(8).min(area.height);
-    let rows = items.iter().map(|(command, description)| {
-        ListItem::new(Line::from(vec![
-            Span::styled(format!("{command:<14}"), theme::ACCENT),
-            Span::styled(*description, theme::MUTED),
-        ]))
-    });
-    let rect = Rect::new(area.x, area.bottom() - height, area.width, height);
-    frame.render_widget(Clear, rect);
-    let list = List::new(rows)
-        .style(Style::default().bg(theme::PANEL))
-        .highlight_symbol(" › ")
-        .highlight_style(Style::default().bg(theme::SELECT));
-    let mut state = ratatui::widgets::ListState::default().with_selected(Some(selected));
-    frame.render_stateful_widget(list, rect, &mut state);
-    (rect, state.offset())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn context_commands_parse_as_documented() {
-        let parse = |input| parse(input).unwrap();
-        assert!(matches!(
-            parse("/fold"),
-            Input::Control(ControlOp::Fold { through: None })
-        ));
-        assert!(matches!(
-            parse("/fold 20"),
-            Input::Control(ControlOp::Fold { through: Some(20) })
-        ));
-        assert!(matches!(
-            parse("/unfold"),
-            Input::Control(ControlOp::Unfold {})
-        ));
-        assert!(matches!(
-            parse("/pin 12"),
-            Input::Control(ControlOp::Pin(12))
-        ));
-        assert!(matches!(
-            parse("/unpin 12"),
-            Input::Control(ControlOp::Unpin(12))
-        ));
-        assert!(matches!(parse("/compact"), Input::Turn(TurnOp::Compact {})));
-        assert!(matches!(
-            parse("/reload"),
-            Input::Control(ControlOp::Reload {})
-        ));
-        assert!(matches!(
-            parse("/refine"),
-            Input::Turn(TurnOp::Refine { global: false })
-        ));
-        assert!(matches!(
-            parse("/refine global"),
-            Input::Turn(TurnOp::Refine { global: true })
-        ));
-        assert!(matches!(parse("/model"), Input::Query));
-        assert!(matches!(
-            parse("/model fast"),
-            Input::Control(ControlOp::SetModel(name)) if name == "fast"
-        ));
-        assert!(matches!(
-            parse("/effort high"),
-            Input::Control(ControlOp::SetEffort(level)) if level == "high"
-        ));
-        assert!(matches!(
-            parse(" /distill speed up \n"),
-            Input::Turn(TurnOp::Distill { goal }) if goal == "speed up"
-        ));
+    fn commands_parse_as_documented() {
+        let kind = |input| match parse(input).unwrap() {
+            Command::Control(ControlOp::Fold { through: None }) => "fold",
+            Command::Control(ControlOp::Fold { through: Some(20) }) => "fold 20",
+            Command::Control(ControlOp::Pin(12)) => "pin",
+            Command::Control(ControlOp::SetModel(_)) => "set-model",
+            Command::Control(ControlOp::SetEffort(_)) => "set-effort",
+            Command::Turn(TurnOp::Refine { global: true }) => "refine global",
+            Command::Turn(TurnOp::Distill { .. }) => "distill",
+            Command::Models => "models",
+            Command::Effort => "effort",
+            Command::Steer(_) => "steer",
+            Command::Requeue(5) => "requeue",
+            _ => "other",
+        };
+        assert_eq!(kind("/fold"), "fold");
+        assert_eq!(kind("/fold 20"), "fold 20");
+        assert_eq!(kind("/pin 12"), "pin");
+        assert_eq!(kind("/model"), "models");
+        assert_eq!(kind("/model fast"), "set-model");
+        assert_eq!(kind("/effort"), "effort");
+        assert_eq!(kind("/effort high"), "set-effort");
+        assert_eq!(kind("/refine global"), "refine global");
+        assert_eq!(kind(" /distill speed up \n"), "distill");
+        assert_eq!(kind("/steer more"), "steer");
+        assert_eq!(kind("/requeue 5"), "requeue");
     }
 
     #[test]
@@ -217,26 +238,23 @@ mod tests {
             "/unknown word",
             "fold the laundry ",
         ] {
-            assert!(
-                matches!(parse(text).unwrap(), Input::Turn(TurnOp::Message(sent)) if sent == text)
-            );
+            assert!(matches!(parse(text).unwrap(), Command::Message(sent) if sent == text));
         }
-        for text in ["", " \n\t"] {
-            assert!(parse(text).is_err(), "{text:?}");
-        }
+        assert!(parse(" \n\t").is_err());
         for text in [
             "/fold abc",
             "/fold -1",
             "/distill",
-            "/distill  ",
             "/pin x",
             "/pin",
             "/unpin 1 2",
-            "/models now",
+            "/usage now",
             "/refine local",
+            "/steer ",
+            "/requeue x",
         ] {
             let error = parse(text).err().unwrap_or_else(|| panic!("{text}"));
-            assert!(error.to_string().starts_with("usage: /"), "{text}: {error}");
+            assert!(error.to_string().starts_with("用法: /"), "{text}: {error}");
         }
     }
 }

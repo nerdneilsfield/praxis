@@ -1,94 +1,280 @@
+//! The input box: a text area with the history of what was sent, paste
+//! placeholders and three sizes.
+
+use super::theme;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::{layout::Rect, text::Span};
-use ratatui_textarea::{TextArea, WrapMode};
+use ratatui::{
+    buffer::Buffer,
+    layout::Rect,
+    style::{Modifier, Style},
+    text::Span,
+    widgets::{Block, BorderType, Widget},
+};
+use ratatui_textarea::{CursorMove, TextArea, WrapMode};
 
 const AUTO_MAX_HEIGHT: u16 = 10;
+const PASTE_LINES: usize = 10;
+const PASTE_CHARS: usize = 1000;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-enum PromptSize {
+enum Size {
     #[default]
     Auto,
     Half,
     Full,
 }
 
-impl PromptSize {
-    fn next(self) -> Self {
-        match self {
-            Self::Auto => Self::Half,
-            Self::Half => Self::Full,
-            Self::Full => Self::Auto,
-        }
-    }
+pub struct Editor {
+    area: TextArea<'static>,
+    size: Size,
+    /// The original text behind each `[粘贴 #n · L 行]` placeholder.
+    pastes: Vec<String>,
+    sent: Vec<String>,
+    browsing: Option<usize>,
+    draft: String,
 }
 
-pub(crate) struct PromptEditor {
-    textarea: TextArea<'static>,
-    size: PromptSize,
-}
-
-impl PromptEditor {
-    pub(crate) fn new(mut textarea: TextArea<'static>) -> Self {
-        textarea.set_wrap_mode(WrapMode::WordOrGlyph);
+impl Editor {
+    pub fn new() -> Self {
+        let mut area = TextArea::default();
+        area.set_wrap_mode(WrapMode::WordOrGlyph);
+        area.set_cursor_line_style(Style::default());
+        area.set_cursor_style(Style::default().add_modifier(Modifier::REVERSED));
+        area.set_placeholder_style(theme::muted());
         Self {
-            textarea,
-            size: PromptSize::Auto,
+            area,
+            size: Size::Auto,
+            pastes: Vec::new(),
+            sent: Vec::new(),
+            browsing: None,
+            draft: String::new(),
         }
     }
 
-    pub(crate) fn textarea(&self) -> &TextArea<'static> {
-        &self.textarea
+    pub fn text(&self) -> String {
+        self.area.lines().join("\n")
     }
 
-    pub(crate) fn textarea_mut(&mut self) -> &mut TextArea<'static> {
-        &mut self.textarea
+    /// Whether there is nothing but whitespace in the box.
+    pub fn is_blank(&self) -> bool {
+        self.area.lines().iter().all(|line| line.trim().is_empty())
     }
 
-    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> bool {
-        if key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('e' | 'E'))
-        {
-            self.size = self.size.next();
-            return true;
+    /// The single line of the box, if it has just one.
+    pub fn single_line(&self) -> Option<&str> {
+        match self.area.lines() {
+            [line] => Some(line),
+            _ => None,
         }
-        if key.code == KeyCode::Esc && self.size != PromptSize::Auto {
-            self.size = PromptSize::Auto;
-            return true;
-        }
-        false
     }
 
-    pub(crate) fn height(&self, area: Rect) -> u16 {
-        let height = match self.size {
-            PromptSize::Auto => self
-                .content_rows(area.width)
-                .saturating_add(2)
-                .clamp(3, AUTO_MAX_HEIGHT),
-            PromptSize::Half => area.height.div_ceil(2).max(3),
-            PromptSize::Full => area.height,
+    pub fn set(&mut self, text: &str) {
+        self.area = TextArea::from(text.split('\n'));
+        self.area.set_wrap_mode(WrapMode::WordOrGlyph);
+        self.area.set_cursor_line_style(Style::default());
+        self.area
+            .set_cursor_style(Style::default().add_modifier(Modifier::REVERSED));
+        self.area.set_placeholder_style(theme::muted());
+        self.area.move_cursor(CursorMove::Bottom);
+        self.area.move_cursor(CursorMove::End);
+        self.browsing = None;
+    }
+
+    pub fn clear(&mut self) {
+        self.set("");
+        self.pastes.clear();
+    }
+
+    pub fn insert(&mut self, text: &str) {
+        self.area.insert_str(text);
+        self.browsing = None;
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let lines = text.lines().count();
+        if lines > PASTE_LINES || text.chars().count() > PASTE_CHARS {
+            self.pastes.push(text);
+            let label = format!("[粘贴 #{} · {lines} 行]", self.pastes.len());
+            self.insert(&label);
+        } else {
+            self.insert(&text);
+        }
+    }
+
+    /// The text to send, with the placeholders replaced by what was pasted.
+    /// It is kept for the Up key and the box is emptied.
+    pub fn take(&mut self) -> String {
+        let mut text = self.text();
+        for (index, paste) in self.pastes.iter().enumerate() {
+            let lines = paste.lines().count();
+            text = text.replace(&format!("[粘贴 #{} · {lines} 行]", index + 1), paste);
+        }
+        if self.sent.last() != Some(&text) {
+            self.sent.push(text.clone());
+        }
+        self.clear();
+        self.size = Size::Auto;
+        text
+    }
+
+    /// Put text back in front of what is being typed.
+    pub fn prepend(&mut self, text: &str) {
+        let draft = self.text();
+        if draft.trim().is_empty() {
+            self.set(text);
+        } else {
+            self.set(&format!("{text}\n\n{draft}"));
+        }
+    }
+
+    /// Remember a message that was sent from somewhere else.
+    pub fn remember(&mut self, text: &str) {
+        if self.sent.last().is_none_or(|last| last != text) {
+            self.sent.push(text.to_owned());
+        }
+    }
+
+    /// The cursor position as (row, column) in characters.
+    pub fn cursor(&self) -> (usize, usize) {
+        let cursor = self.area.cursor();
+        (cursor.0, cursor.1)
+    }
+
+    pub fn lines(&self) -> &[String] {
+        self.area.lines()
+    }
+
+    pub fn is_expanded(&self) -> bool {
+        self.size != Size::Auto
+    }
+
+    /// Leave the expanded size. Whether it was expanded is the result.
+    pub fn shrink(&mut self) -> bool {
+        std::mem::replace(&mut self.size, Size::Auto) != Size::Auto
+    }
+
+    /// Handle a key that edits text. Keys that do something else, such as
+    /// Enter and Esc, are for the caller.
+    pub fn key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        match key.code {
+            KeyCode::Char('e') if ctrl => {
+                self.size = match self.size {
+                    Size::Auto => Size::Half,
+                    Size::Half => Size::Full,
+                    Size::Full => Size::Auto,
+                };
+            }
+            KeyCode::Char('u') if ctrl => {
+                self.area.delete_line_by_head();
+            }
+            KeyCode::Char('k') if ctrl => {
+                self.area.delete_line_by_end();
+            }
+            KeyCode::Char('w') if ctrl => {
+                self.area.delete_word();
+            }
+            // Ctrl+_ is the byte 0x1f, which crossterm reports as Ctrl+7.
+            KeyCode::Char('_' | '7') if ctrl => {
+                self.area.undo();
+            }
+            KeyCode::Char('j') if ctrl => self.area.insert_newline(),
+            KeyCode::Enter if alt || shift => self.area.insert_newline(),
+            KeyCode::Enter => return false,
+            KeyCode::Up if self.browse_first_row() => self.older(),
+            KeyCode::Down if self.browsing.is_some() && self.on_last_row() => self.newer(),
+            KeyCode::Char(_) if ctrl => return false,
+            KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab => return false,
+            _ => {
+                if !self.area.input(key) {
+                    return false;
+                }
+            }
+        }
+        if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            self.browsing = None;
+        }
+        true
+    }
+
+    fn browse_first_row(&self) -> bool {
+        !self.sent.is_empty() && (self.is_blank() || self.area.cursor().0 == 0)
+    }
+
+    fn on_last_row(&self) -> bool {
+        self.area.cursor().0 + 1 == self.area.lines().len()
+    }
+
+    fn older(&mut self) {
+        let index = match self.browsing {
+            Some(index) => index.saturating_sub(1),
+            None => {
+                self.draft = self.text();
+                self.sent.len() - 1
+            }
         };
-        height.min(area.height)
+        let text = self.sent[index].clone();
+        self.set(&text);
+        self.browsing = Some(index);
     }
 
-    pub(crate) fn is_expanded(&self) -> bool {
-        self.size != PromptSize::Auto
+    fn newer(&mut self) {
+        let Some(index) = self.browsing else { return };
+        if index + 1 < self.sent.len() {
+            let text = self.sent[index + 1].clone();
+            self.set(&text);
+            self.browsing = Some(index + 1);
+        } else {
+            let draft = std::mem::take(&mut self.draft);
+            self.set(&draft);
+        }
     }
 
-    pub(crate) fn is_full(&self) -> bool {
-        self.size == PromptSize::Full
-    }
-
-    pub(crate) fn reset_size(&mut self) {
-        self.size = PromptSize::Auto;
+    /// Rows the box takes in a terminal of `screen` rows and `width` columns.
+    pub fn height(&self, width: u16, screen: u16) -> u16 {
+        let room = screen.saturating_sub(4).max(3);
+        match self.size {
+            Size::Auto => self
+                .content_rows(width)
+                .saturating_add(2)
+                .clamp(3, AUTO_MAX_HEIGHT.min(room)),
+            Size::Half => (screen / 2).clamp(3, room),
+            Size::Full => room,
+        }
     }
 
     fn content_rows(&self, width: u16) -> u16 {
         let width = usize::from(width.saturating_sub(2).max(1));
-        self.textarea
+        self.area
             .lines()
             .iter()
             .map(|line| wrapped_rows(line, width))
             .sum()
+    }
+
+    pub fn render(&mut self, area: Rect, buffer: &mut Buffer, placeholder: &str) {
+        let hint = match (self.size, area.width) {
+            (Size::Auto, 40..) => " Enter 发送 · Shift+Enter 换行 ",
+            (Size::Auto, _) => " Enter 发送 ",
+            (_, 30..) => " Esc 收起 · Enter 发送 ",
+            _ => " Esc 收起 ",
+        };
+        let border = if self.is_expanded() {
+            theme::accent()
+        } else {
+            theme::muted()
+        };
+        self.area.set_block(
+            Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(border)
+                .title_bottom(ratatui::text::Line::styled(hint, theme::muted()).right_aligned()),
+        );
+        self.area.set_placeholder_text(placeholder);
+        (&self.area).render(area, buffer);
     }
 }
 
@@ -108,29 +294,12 @@ fn wrapped_rows(line: &str, width: usize) -> u16 {
 
 #[cfg(test)]
 mod tests {
-    use super::PromptEditor;
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use ratatui::layout::Rect;
-    use ratatui_textarea::{CursorMove, TextArea};
+    use super::*;
 
     #[test]
-    fn cjk_rows_and_size_cycle() {
-        let mut textarea = TextArea::default();
-        textarea.insert_str("你好世界");
-        textarea.insert_newline();
-        textarea.insert_str("中间");
-        textarea.move_cursor(CursorMove::Top);
-        let mut editor = PromptEditor::new(textarea);
-        let area = Rect::new(0, 0, 6, 24);
-
-        assert_eq!(editor.height(area), 5);
-
-        let ctrl_e = KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL);
-        assert!(editor.handle_key(ctrl_e));
-        assert_eq!(editor.height(area), 12);
-        assert!(editor.handle_key(ctrl_e));
-        assert_eq!(editor.height(area), 24);
-        assert!(editor.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
-        assert_eq!(editor.height(area), 5);
+    fn cjk_rows_count_by_display_width() {
+        let mut editor = Editor::new();
+        editor.insert("你好世界");
+        assert_eq!(editor.height(6, 24), 4);
     }
 }

@@ -1,0 +1,509 @@
+//! Drawing. The bottom area is planned from the state, then painted; the
+//! full-screen views are painted by `fullscreen`.
+
+use super::{
+    cell::{self, Cell},
+    markdown,
+    popup::{ConfirmKind, Pager, PagerSource, Picker, PickerKind, Popup},
+    state::{App, End, Link},
+    term::Term,
+    theme,
+};
+use ratatui::{
+    Frame,
+    buffer::Buffer,
+    layout::{Rect, Size},
+    style::Modifier,
+    text::{Line, Span},
+    widgets::{Paragraph, Widget, Wrap},
+};
+
+const MAX_LIVE: u16 = 12;
+const MAX_POPUP: u16 = 14;
+const MAX_PENDING: usize = 5;
+
+pub struct Plan {
+    pub height: u16,
+    live: Vec<Line<'static>>,
+    live_height: u16,
+    pending: Vec<Line<'static>>,
+    popup: Vec<Line<'static>>,
+    status: Line<'static>,
+    input_height: u16,
+}
+
+pub fn plan(app: &App, size: Size) -> Plan {
+    let width = size.width.max(1);
+    let limit = size.height.saturating_sub(1).max(3);
+    let input_height = app.editor.height(width, size.height);
+    let mut room = limit.saturating_sub(input_height + 1);
+
+    let popup = inline_popup(app, width, room);
+    room = room.saturating_sub(popup.len() as u16);
+    let pending = pending_lines(app, width, usize::from(room));
+    room = room.saturating_sub(pending.len() as u16);
+
+    let mut live = Vec::new();
+    if app.streaming() {
+        live.extend(markdown::render(app.tail().trim_end(), width));
+    }
+    if let Some(running) = &app.running {
+        live.extend(running.lines(width, app.detail, app.frame));
+    }
+    let live_height = live
+        .iter()
+        .map(|line| cell::height(line, width))
+        .sum::<u16>()
+        .min(MAX_LIVE.min(room));
+    let height = live_height + pending.len() as u16 + popup.len() as u16 + 1 + input_height;
+    Plan {
+        height,
+        live,
+        live_height,
+        pending,
+        popup,
+        status: status_line(app, width),
+        input_height,
+    }
+}
+
+/// Write the records that are not in the scrollback yet and paint the bottom
+/// area. `reflow` has been dealt with by the caller.
+pub fn paint<W: std::io::Write>(app: &mut App, term: &mut Term<W>) -> std::io::Result<()> {
+    let width = term.size().width;
+    while app.printed < app.cells.len() {
+        let lines = app.cells[app.printed].lines(width);
+        for chunk in lines.chunks(256) {
+            term.insert(&cell::rows(chunk, width))?;
+        }
+        app.printed += 1;
+    }
+    let plan = plan(app, term.size());
+    term.draw(plan.height, |buffer| {
+        render(app, &plan, buffer.area, buffer)
+    })
+}
+
+pub fn render(app: &mut App, plan: &Plan, area: Rect, buffer: &mut Buffer) {
+    let mut y = area.y;
+    if plan.live_height > 0 {
+        let rect = Rect::new(area.x, y, area.width, plan.live_height);
+        let total: u16 = plan.live.iter().map(|l| cell::height(l, area.width)).sum();
+        Paragraph::new(plan.live.clone())
+            .wrap(Wrap { trim: false })
+            .scroll((total.saturating_sub(plan.live_height), 0))
+            .render(rect, buffer);
+        y += plan.live_height;
+    }
+    for lines in [&plan.pending, &plan.popup] {
+        for line in lines {
+            line.render(Rect::new(area.x, y, area.width, 1), buffer);
+            y += 1;
+        }
+    }
+    (&plan.status).render(Rect::new(area.x, y, area.width, 1), buffer);
+    y += 1;
+    let placeholder = if area.width >= 42 {
+        "输入消息，/ 查看命令"
+    } else {
+        "输入消息"
+    };
+    app.editor.render(
+        Rect::new(area.x, y, area.width, plan.input_height),
+        buffer,
+        placeholder,
+    );
+}
+
+fn status_line(app: &App, width: u16) -> Line<'static> {
+    let seconds = app.turn_started.map_or(0, |at| at.elapsed().as_secs());
+    let (mark, state, color) = if app.busy {
+        let spinner = ["⠋", "⠙", "⠸", "⠴"][app.frame % 4];
+        let action = match &app.running {
+            Some(running) => format!(
+                "执行 {} · {seconds}s",
+                cell::language_name(running.language)
+            ),
+            None if app.turn_id.is_none() => format!("提交中 · {seconds}s"),
+            None if app.streaming() => format!("生成 · {seconds}s"),
+            None => format!("等待模型 · {seconds}s"),
+        };
+        (spinner, action, theme::WARN)
+    } else {
+        match (&app.link, app.end) {
+            (Link::Connecting, _) => ("●", "连接中".to_owned(), theme::WARN),
+            (Link::Offline(error), _) => ("●", format!("离线 · {error}"), theme::ERROR),
+            (_, Some(End::Cancelled)) => ("●", "已取消".to_owned(), theme::WARN),
+            (_, Some(End::Failed)) => ("●", "失败".to_owned(), theme::ERROR),
+            _ => ("●", "空闲".to_owned(), theme::OK),
+        }
+    };
+    let mut head = vec![
+        Span::styled(format!("{mark} "), theme::fg(color)),
+        Span::styled(state, theme::fg(color)),
+    ];
+    if let Some(hint) = &app.hint {
+        head.push(Span::styled(format!(" · {hint}"), theme::fg(theme::WARN)));
+    }
+    let pending = app.pending_count();
+    if pending > 0 {
+        head.push(Span::styled(
+            format!(" · {pending} 待交付"),
+            theme::fg(theme::VIOLET),
+        ));
+    }
+    let model = match (&app.model, &app.effort) {
+        (Some(model), Some(effort)) => format!("{model} · {effort}"),
+        (Some(model), None) => model.clone(),
+        _ => "未选择模型".to_owned(),
+    };
+    let mut tail = vec![
+        (app.title.clone(), 1),
+        (Some(model), 0),
+        (
+            (app.usage.input + app.usage.output > 0).then(|| {
+                format!(
+                    "↑{} ↓{}",
+                    compact(app.usage.input),
+                    compact(app.usage.output)
+                )
+            }),
+            2,
+        ),
+        (app.usage.cost.map(|cost| format!("${cost:.3}")), 3),
+        (
+            (app.context_tokens > 0 && app.cfg.context_window > 0).then(|| {
+                format!(
+                    "ctx {}%",
+                    app.context_tokens * 100 / app.cfg.context_window as u64
+                )
+            }),
+            0,
+        ),
+    ];
+    let used = Line::from(head.clone()).width();
+    let fits = |tail: &[(Option<String>, u8)]| {
+        used + tail
+            .iter()
+            .filter_map(|(text, _)| text.as_ref().map(|text| text.chars().count() + 3))
+            .sum::<usize>()
+            <= usize::from(width)
+    };
+    // A narrow screen drops the cost, then the tokens, then the title.
+    for drop in [3, 2, 1] {
+        if fits(&tail) {
+            break;
+        }
+        for (text, rank) in &mut tail {
+            if *rank == drop {
+                *text = None;
+            }
+        }
+    }
+    for (text, _) in tail.into_iter().filter(|(text, _)| text.is_some()) {
+        head.push(Span::styled(
+            format!(" · {}", text.unwrap_or_default()),
+            theme::muted(),
+        ));
+    }
+    Line::from(head)
+}
+
+fn compact(tokens: u64) -> String {
+    if tokens >= 1000 {
+        format!("{:.1}k", tokens as f64 / 1000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
+fn pending_lines(app: &App, width: u16, room: usize) -> Vec<Line<'static>> {
+    if app.inbox.is_empty() || room < 3 {
+        return Vec::new();
+    }
+    let shown = app.inbox.len().min(MAX_PENDING).min(room - 1);
+    let mut lines = vec![Line::styled(
+        format!(
+            "待交付 · {}   Ctrl+Z 取回最近一条排队消息 · /requeue <seq>",
+            app.inbox.len()
+        ),
+        theme::muted(),
+    )];
+    let skipped = app.inbox.len() - shown;
+    for item in &app.inbox[skipped..] {
+        let first = item.text.lines().next().unwrap_or_default();
+        let origin = item
+            .origin
+            .as_ref()
+            .map_or(String::new(), |o| format!("[{o}] "));
+        let text = format!(
+            "#{:<5}{:<12}{origin}{first}",
+            item.seq,
+            app.inbox_state(item)
+        );
+        lines.push(Line::raw(
+            text.chars().take(usize::from(width)).collect::<String>(),
+        ));
+    }
+    lines
+}
+
+/// The rows of the popup that is drawn inside the bottom area, or the command
+/// menu.
+fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
+    let room = usize::from(room.min(MAX_POPUP));
+    match app.popups.last() {
+        Some(Popup::Confirm(confirm)) => {
+            let body = room.saturating_sub(2).max(1);
+            let lines: Vec<&str> = confirm.diff.lines().collect();
+            let start = confirm.scroll.min(lines.len().saturating_sub(body));
+            let mut out = vec![Line::styled(
+                confirm.title(),
+                theme::fg(theme::WARN).add_modifier(Modifier::BOLD),
+            )];
+            out.extend(
+                lines
+                    .iter()
+                    .skip(start)
+                    .take(body)
+                    .map(|line| Line::styled((*line).to_owned(), theme::diff_color(line))),
+            );
+            let revert = confirm.kind == ConfirmKind::Revert;
+            out.push(Line::from(vec![
+                Span::styled("y 接受", theme::fg(theme::OK)),
+                Span::styled(
+                    format!(
+                        " · n/Esc 拒绝{}",
+                        if revert {
+                            ""
+                        } else {
+                            " · Ctrl+C 拒绝并取消"
+                        }
+                    ),
+                    theme::muted(),
+                ),
+                Span::styled(" · PgUp/PgDn 滚动", theme::muted()),
+            ]));
+            out
+        }
+        Some(Popup::Picker(picker)) if picker.kind != PickerKind::Sessions => {
+            picker_lines(picker, room, width)
+        }
+        Some(_) => Vec::new(),
+        None => {
+            let (items, selected) = app.menu_items();
+            if items.is_empty() {
+                return Vec::new();
+            }
+            let count = items.len().min(8).min(room);
+            let start = selected.saturating_sub(count - 1);
+            items
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(count)
+                .map(|(index, (name, text))| {
+                    let line = Line::from(vec![
+                        Span::styled(format!("{name:<14}"), theme::accent()),
+                        Span::styled((*text).to_owned(), theme::muted()),
+                    ]);
+                    if index == selected {
+                        line.style(theme::selected())
+                    } else {
+                        line
+                    }
+                })
+                .collect()
+        }
+    }
+}
+
+fn picker_lines(picker: &Picker, room: usize, _width: u16) -> Vec<Line<'static>> {
+    let rows = picker.visible();
+    let count = rows.len().min(room.saturating_sub(2).max(1));
+    let selected = picker.selected.min(rows.len().saturating_sub(1));
+    let start = selected.saturating_sub(count.saturating_sub(1));
+    let mut lines = vec![Line::from(vec![
+        Span::styled(picker.title.clone(), theme::fg(theme::VIOLET)),
+        Span::styled(
+            format!(
+                "  {}/{}",
+                if rows.is_empty() { 0 } else { selected + 1 },
+                rows.len()
+            ),
+            theme::muted(),
+        ),
+        Span::styled(
+            if picker.filter.is_empty() {
+                "  输入以过滤".to_owned()
+            } else {
+                format!("  /{}", picker.filter)
+            },
+            theme::muted(),
+        ),
+    ])];
+    for (index, row) in rows.iter().enumerate().skip(start).take(count) {
+        let mut spans = vec![Span::raw(if index == selected { "› " } else { "  " })];
+        spans.extend(row.line.spans.clone());
+        let line = Line::from(spans);
+        lines.push(if index == selected {
+            line.style(theme::selected())
+        } else {
+            line
+        });
+    }
+    lines.push(Line::styled(
+        "↑↓ 选择 · Enter 确认 · Esc 关闭",
+        theme::muted(),
+    ));
+    lines
+}
+
+// ---- full screen ------------------------------------------------------------
+
+pub fn fullscreen(app: &mut App, frame: &mut Frame) {
+    let area = frame.area();
+    let body = Rect::new(
+        area.x,
+        area.y + 1,
+        area.width,
+        area.height.saturating_sub(2),
+    );
+    let buffer = frame.buffer_mut();
+    let lines = match app.popups.last() {
+        Some(Popup::Pager(pager)) => match &pager.source {
+            PagerSource::Transcript => Some(transcript(app, area.width)),
+            PagerSource::Lines(lines) => Some(lines.clone()),
+        },
+        _ => None,
+    };
+    match app.popups.last_mut() {
+        Some(Popup::Pager(pager)) => {
+            let lines = lines.unwrap_or_default();
+            let total = draw_pager(pager, &lines, body, buffer);
+            header(buffer, area, &format!("{} · {total} 行", pager.title));
+            footer(
+                buffer,
+                area,
+                "q/Esc 关闭 · ↑↓/PgUp/PgDn 滚动 · ←→ 横向 · g/G 首尾",
+            );
+        }
+        Some(Popup::Picker(picker)) => {
+            let rows = picker.visible();
+            let selected = picker.selected.min(rows.len().saturating_sub(1));
+            let start = selected.saturating_sub(usize::from(body.height).saturating_sub(1));
+            let lines: Vec<Line> = rows
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(usize::from(body.height))
+                .map(|(index, row)| {
+                    let mut spans = vec![Span::raw(if index == selected { "› " } else { "  " })];
+                    spans.extend(row.line.spans.clone());
+                    let line = Line::from(spans);
+                    if index == selected {
+                        line.style(theme::selected())
+                    } else {
+                        line
+                    }
+                })
+                .collect();
+            Paragraph::new(lines).render(body, buffer);
+            header(
+                buffer,
+                area,
+                &format!(
+                    "{} · {} 个 · 过滤 {}",
+                    picker.title,
+                    rows.len(),
+                    if picker.filter.is_empty() {
+                        "—"
+                    } else {
+                        &picker.filter
+                    }
+                ),
+            );
+            footer(buffer, area, "输入过滤 · ↑↓ 选择 · Enter 打开 · Esc 关闭");
+        }
+        _ => {}
+    }
+}
+
+fn header(buffer: &mut Buffer, area: Rect, text: &str) {
+    Line::styled(text.to_owned(), theme::bold())
+        .render(Rect::new(area.x, area.y, area.width, 1), buffer);
+}
+
+fn footer(buffer: &mut Buffer, area: Rect, text: &str) {
+    Line::styled(text.to_owned(), theme::muted())
+        .render(Rect::new(area.x, area.bottom() - 1, area.width, 1), buffer);
+}
+
+/// Everything of the conversation, in full.
+fn transcript(app: &App, width: u16) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = app
+        .cells
+        .iter()
+        .flat_map(|cell: &Cell| cell.full_lines(width))
+        .collect();
+    if app.streaming() {
+        lines.extend(markdown::render(app.tail().trim_end(), width));
+    }
+    if let Some(running) = &app.running {
+        lines.extend(running.lines(width, true, app.frame));
+    }
+    lines
+}
+
+/// Draw the lines that start at `pager.scroll`. Prose wraps; code lines do
+/// not, and `pager.left` moves them sideways. Returns the number of rows.
+fn draw_pager(
+    pager: &mut Pager,
+    lines: &[Line<'static>],
+    body: Rect,
+    buffer: &mut Buffer,
+) -> usize {
+    let heights: Vec<u16> = lines
+        .iter()
+        .map(|line| {
+            if markdown::is_code(line) {
+                1
+            } else {
+                cell::height(line, body.width)
+            }
+        })
+        .collect();
+    let total: usize = heights.iter().map(|h| usize::from(*h)).sum();
+    let max = total.saturating_sub(usize::from(body.height));
+    pager.scroll = pager.scroll.min(max);
+    let mut row = 0usize;
+    let mut y = 0u16;
+    for (line, rows) in lines.iter().zip(&heights) {
+        let rows = *rows;
+        if row + usize::from(rows) <= pager.scroll {
+            row += usize::from(rows);
+            continue;
+        }
+        let tmp_area = Rect::new(0, 0, body.width, rows);
+        let mut tmp = Buffer::empty(tmp_area);
+        let paragraph = Paragraph::new(line.clone());
+        if markdown::is_code(line) {
+            paragraph.scroll((0, pager.left)).render(tmp_area, &mut tmp);
+        } else {
+            paragraph
+                .wrap(Wrap { trim: false })
+                .render(tmp_area, &mut tmp);
+        }
+        for source in pager.scroll.saturating_sub(row)..usize::from(rows) {
+            if y >= body.height {
+                return total;
+            }
+            for x in 0..body.width {
+                buffer[(body.x + x, body.y + y)] = tmp[(x, source as u16)].clone();
+            }
+            y += 1;
+        }
+        row += usize::from(rows);
+    }
+    total
+}

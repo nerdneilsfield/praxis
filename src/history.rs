@@ -300,6 +300,54 @@ pub fn summaries(workspace: Option<&Path>, state: &Path) -> Result<Vec<Summary>>
         .collect()
 }
 
+/// What the session picker shows of a session besides its id.
+pub(crate) struct Brief {
+    pub title: String,
+    pub failed: bool,
+    pub children: usize,
+}
+
+pub(crate) fn brief(state: &Path, session: &str) -> Result<Brief> {
+    let db = connect(&state.canonicalize()?)?;
+    let first = db
+        .query_row(
+            "SELECT json_extract(payload,'$.content') FROM events
+             WHERE session_id=?1 AND kind='user_message'
+               AND json_extract(payload,'$.content') NOT LIKE 'Refine the % memory of this session.%'
+             ORDER BY seq LIMIT 1",
+            [session],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let last: Option<String> = db
+        .query_row(
+            "SELECT kind FROM events WHERE session_id=?1
+               AND kind IN ('turn_finished','turn_cancelled','turn_failed')
+             ORDER BY seq DESC LIMIT 1",
+            [session],
+            |row| row.get(0),
+        )
+        .ok();
+    let children: i64 = db.query_row(
+        "SELECT COUNT(*) FROM sessions WHERE parent_session=?1",
+        [session],
+        |row| row.get(0),
+    )?;
+    Ok(Brief {
+        title: first
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(60)
+            .collect(),
+        failed: last.as_deref() == Some("turn_failed"),
+        children: usize::try_from(children).unwrap_or_default(),
+    })
+}
+
 /// Whether another process holds the write lock of this session.
 pub fn held(state: &Path, session: &str) -> Result<bool> {
     Ok(try_lock(state, session)?.is_none())

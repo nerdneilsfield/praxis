@@ -58,7 +58,21 @@ fn config_report(config: &Config) -> String {
 fn diff(config: &Config) -> Result<String> {
     let output = git(config, &["diff", "HEAD"])?;
     if output.status.success() {
-        let diff = String::from_utf8(output.stdout)?;
+        let mut diff = String::from_utf8(output.stdout)?;
+        let untracked = git(
+            config,
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+        )?;
+        for path in untracked
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|p| !p.is_empty())
+        {
+            let path = String::from_utf8_lossy(path);
+            // `--no-index` exits with 1 when the files differ.
+            let added = git(config, &["diff", "--no-index", "--", "/dev/null", &path])?;
+            diff.push_str(&String::from_utf8_lossy(&added.stdout));
+        }
         return Ok(if diff.trim().is_empty() {
             "no changes".into()
         } else {

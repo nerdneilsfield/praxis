@@ -1,0 +1,301 @@
+//! The state is driven directly; a vt100 terminal shows what would be on the
+//! screen and in the scrollback.
+
+use super::{
+    cell::Cell,
+    popup::{PickerKind, PickerRow},
+    state::{App, Effect, Link, WorkerConfig},
+    term::Term,
+    view,
+};
+use crate::history::Event;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::{layout::Size, text::Line};
+use serde_json::{Value, json};
+use std::{cell::RefCell, io, num::NonZeroU16, rc::Rc};
+
+#[derive(Clone, Default)]
+struct Sink(Rc<RefCell<Vec<u8>>>);
+
+impl io::Write for Sink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct Screen {
+    term: Term<Sink>,
+    sink: Sink,
+    parser: vt100::Parser,
+}
+
+impl Screen {
+    fn new(cols: u16, rows: u16) -> Self {
+        let sink = Sink::default();
+        Self {
+            term: Term::new(sink.clone(), Size::new(cols, rows), 0),
+            sink,
+            parser: vt100::Parser::new(
+                NonZeroU16::new(rows).unwrap(),
+                NonZeroU16::new(cols).unwrap(),
+                1000,
+            ),
+        }
+    }
+
+    fn paint(&mut self, app: &mut App) {
+        view::paint(app, &mut self.term).unwrap();
+        let bytes = std::mem::take(&mut *self.sink.0.borrow_mut());
+        self.parser.process(&bytes);
+    }
+
+    /// The scrollback followed by the screen, one string per row.
+    fn text(&mut self) -> Vec<String> {
+        let screen = self.parser.screen_mut();
+        screen.set_scrollback(usize::MAX);
+        let oldest = screen.scrollback();
+        let width: u16 = screen.size().1.into();
+        let mut rows = Vec::new();
+        for offset in (1..=oldest).rev() {
+            screen.set_scrollback(offset);
+            rows.extend(screen.rows(0, width).next());
+        }
+        screen.set_scrollback(0);
+        rows.extend(screen.rows(0, width));
+        rows.into_iter()
+            .map(|row| row.trim_end().to_owned())
+            .collect()
+    }
+
+    fn joined(&mut self) -> String {
+        self.text().join("\n")
+    }
+}
+
+fn app() -> App {
+    let cfg = WorkerConfig {
+        workspace: "/tmp/work".into(),
+        state_dir: "/tmp/state".into(),
+        config_path: "/tmp/config.toml".into(),
+        config_explicit: false,
+        model: None,
+        base_url: None,
+        effort: None,
+        context_window: 100_000,
+    };
+    let mut app = App::new(
+        cfg,
+        Some("s1".into()),
+        Some("local/model".into()),
+        None,
+        None,
+    );
+    app.link = Link::Ready;
+    app
+}
+
+fn event(seq: i64, turn: &str, kind: &str, payload: Value) -> Event {
+    serde_json::from_value(json!({"seq": seq, "turn_id": turn, "kind": kind, "payload": payload}))
+        .unwrap()
+}
+
+fn delta(app: &mut App, text: &str) {
+    app.frame(&json!({"type": "response.output_text.delta", "delta": text}));
+}
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn assistant_cells(app: &App) -> Vec<&str> {
+    app.cells
+        .iter()
+        .filter_map(|cell| match cell {
+            Cell::Assistant(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_streaming_code_block_is_not_cut() {
+    let mut app = app();
+    let mut screen = Screen::new(60, 24);
+    screen.paint(&mut app);
+
+    delta(&mut app, "Here is the code:\n\n```rust\nfn main() {\n");
+    screen.paint(&mut app);
+    // The paragraph is closed. The code block is still being written, so it
+    // stays in the bottom area and nothing of it is in the scrollback.
+    assert_eq!(assistant_cells(&app), ["Here is the code:\n\n"]);
+    assert!(app.tail().contains("fn main"));
+
+    delta(&mut app, "    println!(\"hi\");\n}\n```\n\nDone.\n");
+    screen.paint(&mut app);
+    let cells = assistant_cells(&app);
+    assert_eq!(cells.len(), 2);
+    assert!(
+        cells[1].starts_with("```rust")
+            && cells[1].contains("println")
+            && cells[1].contains("}\n```")
+    );
+
+    app.apply(event(
+        4,
+        "t1",
+        "model_output",
+        json!([{"type": "message", "role": "assistant", "content": [{
+            "type": "output_text",
+            "text": "Here is the code:\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n\nDone.\n"
+        }]}]),
+    ));
+    screen.paint(&mut app);
+    let text = screen.text();
+    let at = |needle: &str| text.iter().position(|row| row.contains(needle)).unwrap();
+    assert!(
+        at("Here is the code:") < at("fn main")
+            && at("fn main") < at("println")
+            && at("println") < at("Done.")
+    );
+    assert_eq!(at("println") - at("fn main"), 1, "{text:#?}");
+    assert!(!text.iter().any(|row| row.contains("```")), "{text:#?}");
+    insta::assert_snapshot!("streamed_answer", text.join("\n"));
+}
+
+#[test]
+fn a_running_execution_is_visible_and_its_summary_names_the_output() {
+    let mut app = app();
+    let mut screen = Screen::new(70, 24);
+    app.apply(event(
+        1,
+        "t1",
+        "model_output",
+        json!([
+            {"type": "message", "role": "assistant",
+             "content": [{"type": "output_text", "text": "Let me look."}]},
+            {"type": "function_call", "name": "python", "call_id": "c1",
+             "arguments": json!({"code": "print('start')\nprint('rows')"}).to_string()},
+        ]),
+    ));
+    app.apply(event(
+        2,
+        "t1",
+        "execution_started",
+        json!({"execution_id": "e1", "call_id": "c1"}),
+    ));
+    app.busy = true;
+    screen.paint(&mut app);
+    let text = screen.joined();
+    // The narration between tool calls is kept, and the program is on screen
+    // while it runs.
+    assert!(text.contains("Let me look."), "{text}");
+    assert!(
+        text.contains("Python") && text.contains("print('start')"),
+        "{text}"
+    );
+    assert!(text.contains("执行 Python"), "{text}");
+
+    let output = (1..=30).map(|n| format!("row {n}\n")).collect::<String>();
+    app.apply(event(
+        3,
+        "t1",
+        "execution_finished",
+        json!({
+            "execution_id": "e1", "call_id": "c1", "duration_ms": 1200,
+            "output": json!({"exitCode": 0, "outputId": "out-7", "output": output, "truncated": true}).to_string(),
+        }),
+    ));
+    screen.paint(&mut app);
+    let text = screen.text();
+    let summary = text.iter().position(|row| row.contains("exit 0")).unwrap();
+    assert!(text[summary].contains("Python"), "{text:#?}");
+    assert!(
+        text.iter()
+            .any(|row| row.contains("outputId out-7") && row.contains("30 行")),
+        "{text:#?}"
+    );
+    assert!(text.iter().any(|row| row.contains("row 30")));
+    assert!(
+        !text.iter().any(|row| row.contains("执行 Python")),
+        "no longer running"
+    );
+    insta::assert_snapshot!("execution_summary", text.join("\n"));
+}
+
+#[test]
+fn esc_in_a_popup_does_not_cancel_the_turn() {
+    let mut app = app();
+    app.busy = true;
+    app.turn_id = Some("t1".into());
+    let row = PickerRow {
+        id: "local/model".into(),
+        search: "local/model".into(),
+        line: Line::raw("local/model"),
+    };
+    app.show_picker(PickerKind::Models, "模型", vec![row], 0);
+
+    let effects = app.key(key(KeyCode::Esc));
+    assert!(effects.is_empty() && app.popups.is_empty());
+
+    // A confirmation is rejected by Esc, and that is all it does.
+    app.confirm(
+        super::popup::ConfirmKind::Revert,
+        String::new(),
+        "- a".into(),
+    );
+    let effects = app.key(key(KeyCode::Esc));
+    assert!(matches!(effects.as_slice(), [Effect::Answer(false)]));
+    assert!(app.popups.is_empty());
+
+    // With nothing open, the same key cancels the turn.
+    let effects = app.key(key(KeyCode::Esc));
+    assert!(matches!(effects.as_slice(), [Effect::Cancel { turn, .. }] if turn == "t1"));
+}
+
+#[test]
+fn pending_messages_are_rebuilt_from_the_history_when_a_session_is_shown() {
+    let mut app = app();
+    let events = vec![
+        event(
+            1,
+            "t1",
+            "user_message",
+            json!({"role": "user", "content": "first"}),
+        ),
+        event(
+            2,
+            "inbox",
+            "inbox_queued",
+            json!({"text": "from another terminal"}),
+        ),
+        event(3, "inbox", "inbox_queued", json!({"text": "dropped"})),
+        event(4, "inbox", "inbox_dismissed", json!({"source_seq": 3})),
+    ];
+    let effects = app.open(
+        Some("s2".into()),
+        (Some("local/model".into()), None),
+        events,
+    );
+    assert!(
+        matches!(effects.as_slice(), [Effect::Attach { session, after: 4 }] if session == "s2")
+    );
+    assert_eq!(app.pending_count(), 1);
+
+    let mut screen = Screen::new(80, 20);
+    app.link = Link::Ready;
+    screen.paint(&mut app);
+    let text = screen.text();
+    assert!(text.iter().any(|row| row.contains("› first")), "{text:#?}");
+    assert!(
+        text.iter().any(|row| row.contains("#2")
+            && row.contains("排队")
+            && row.contains("from another terminal")),
+        "{text:#?}"
+    );
+    assert!(text.iter().any(|row| row.contains("1 待交付")), "{text:#?}");
+    insta::assert_snapshot!("switched_back_to_pending", text.join("\n"));
+}

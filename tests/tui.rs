@@ -18,6 +18,8 @@ mod conversation;
 mod inbox;
 #[path = "tui/keys.rs"]
 mod keys;
+#[path = "tui/layout.rs"]
+mod layout;
 #[path = "tui/models.rs"]
 mod models;
 #[path = "tui/turns.rs"]
@@ -37,9 +39,64 @@ impl vt100::Callbacks for Clipboard {
 
 struct Terminal {
     child: Box<dyn portable_pty::Child + Send + Sync>,
+    master: Box<dyn portable_pty::MasterPty + Send>,
     input: Box<dyn Write + Send>,
     output: Receiver<Vec<u8>>,
     parser: vt100::Parser<Clipboard>,
+    /// The last bytes written, in which a question to the terminal may be split.
+    queries: Vec<u8>,
+}
+
+impl Terminal {
+    /// Feed what the program wrote to the screen, and answer the questions it
+    /// asks the terminal: where the cursor is, and what the terminal is.
+    fn feed(&mut self, buf: &[u8]) {
+        self.parser.process(buf);
+        self.queries.extend_from_slice(buf);
+        let mut asked = |query: &[u8]| {
+            let found = self.queries.windows(query.len()).position(|w| w == query);
+            if let Some(at) = found {
+                self.queries.drain(..at + query.len());
+            }
+            found.is_some()
+        };
+        let position = asked(b"\x1b[6n");
+        let attributes = asked(b"\x1b[c");
+        if position {
+            let (row, column) = self.parser.screen().cursor_position();
+            write!(self.input, "\x1b[{};{}R", row + 1, column + 1).unwrap();
+        }
+        if attributes {
+            self.input.write_all(b"\x1b[?62;c").unwrap();
+        }
+        self.input.flush().unwrap();
+        let keep = self.queries.len().saturating_sub(8);
+        self.queries.drain(..keep);
+    }
+
+    /// The scrollback followed by the screen, one string per row.
+    fn text(&mut self) -> String {
+        for buf in self.output.try_iter().collect::<Vec<_>>() {
+            self.feed(&buf);
+        }
+        let screen = self.parser.screen_mut();
+        let width: u16 = screen.size().1.into();
+        let mut rows = Vec::new();
+        if !screen.alternate_screen() {
+            screen.set_scrollback(usize::MAX);
+            let oldest = screen.scrollback();
+            for offset in (1..=oldest).rev() {
+                screen.set_scrollback(offset);
+                rows.extend(screen.rows(0, width).next());
+            }
+            screen.set_scrollback(0);
+        }
+        rows.extend(screen.rows(0, width));
+        rows.iter()
+            .map(|row| row.trim_end())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 }
 
 impl Drop for Terminal {
@@ -124,6 +181,7 @@ impl Ui {
             thread::sleep(Duration::from_millis(10));
         }
         self.open(None);
+        self.wait_idle();
     }
     fn open(&mut self, session: Option<&str>) {
         let pair = native_pty_system().openpty(self.size).unwrap();
@@ -157,20 +215,23 @@ impl Ui {
         });
         self.terminal = Some(Terminal {
             child,
+            master: pair.master,
             input,
             output,
+            queries: Vec::new(),
             parser: vt100::Parser::new_with_callbacks(
                 std::num::NonZeroU16::new(self.size.rows).unwrap(),
                 std::num::NonZeroU16::new(self.size.cols).unwrap(),
-                0,
+                5000,
                 Clipboard::default(),
             ),
         });
-        self.wait("Prompt");
+        self.wait("输入消息");
     }
     fn resume(&mut self, id: &str) {
         self.terminal.take();
         self.open(Some(id));
+        self.wait_idle();
     }
     fn send(&mut self, text: &str) {
         let input = &mut self.terminal.as_mut().unwrap().input;
@@ -180,27 +241,61 @@ impl Ui {
     fn enter(&mut self, text: &str) {
         self.send(&format!("{text}\r"));
     }
+    /// The scrollback followed by the screen.
     fn screen(&mut self) -> String {
-        let t = self.terminal.as_mut().unwrap();
-        for buf in t.output.try_iter() {
-            t.parser.process(&buf);
-        }
-        t.parser.screen().contents()
+        self.terminal.as_mut().unwrap().text()
+    }
+    /// The last rows, where the bottom area is.
+    fn bottom(&mut self) -> String {
+        let screen = self.screen();
+        let rows: Vec<&str> = screen.lines().collect();
+        rows[rows.len().saturating_sub(self.size.rows as usize)..].join("\n")
     }
     fn wait(&mut self, needle: &str) -> String {
+        self.wait_for(|screen| screen.contains(needle), needle)
+    }
+    /// Wait for the status line to say the session is idle.
+    fn wait_idle(&mut self) -> String {
+        self.wait_for(|screen| screen.contains("● 空闲"), "● 空闲")
+    }
+    fn wait_for(&mut self, found: impl Fn(&str) -> bool, what: &str) -> String {
         let deadline = Instant::now() + TIMEOUT;
         loop {
             let screen = self.screen();
-            if screen.contains(needle) {
+            if found(&screen) {
                 return screen;
             }
             let t = self.terminal.as_mut().unwrap();
             let buf = t
                 .output
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .unwrap_or_else(|_| panic!("expected {needle:?}\n{screen}"));
-            t.parser.process(&buf);
+                .unwrap_or_else(|_| panic!("expected {what:?}\n{screen}"));
+            t.feed(&buf);
         }
+    }
+    /// Wait until the model is working: the status line says what it waits for.
+    fn wait_busy(&mut self) {
+        self.wait_for(
+            |screen| {
+                ["等待模型", "生成 ·", "执行 "]
+                    .iter()
+                    .any(|s| screen.contains(s))
+            },
+            "a busy status",
+        );
+    }
+    fn resize(&mut self, cols: u16, rows: u16) {
+        self.size = PtySize {
+            rows,
+            cols,
+            ..Default::default()
+        };
+        let t = self.terminal.as_mut().unwrap();
+        t.master.resize(self.size).unwrap();
+        t.parser.screen_mut().set_size(
+            std::num::NonZeroU16::new(rows).unwrap(),
+            std::num::NonZeroU16::new(cols).unwrap(),
+        );
     }
     fn clipboard(&mut self) -> String {
         self.screen();

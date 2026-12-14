@@ -57,39 +57,34 @@ fn minimax_cn_login_picker_resume_and_cancel() {
     assert_eq!(auth["minimax-cn"]["key"], "fake-minimax-cn-key");
 
     ui.enter("/models");
-    ui.wait("Models");
+    ui.wait("模型");
     ui.send("flash");
-    let screen = ui.wait("/flash");
-    let row = screen
-        .lines()
-        .position(|line| line.contains("M3.1-Flash"))
-        .unwrap()
-        + 1;
-    ui.send(&format!("\x1b[<0;26;{row}M\x1b[<0;26;{row}m"));
+    ui.wait("/flash");
+    ui.send("\r");
     ui.wait("model minimax-cn/MiniMax-M3.1-Flash");
     let flash_session = ui.session();
     assert_eq!(selected_model(&ui), "minimax-cn/MiniMax-M3.1-Flash");
 
     ui.resume(&flash_session);
-    ui.wait("ready · attached");
+    ui.wait_idle();
     ui.wait("minimax-cn/MiniMax-M3.1-Flash");
     reply.assert_calls(0);
     ui.enter("identify the active model");
     ui.wait("FLASH-REPLY");
-    ui.wait("● ready");
+    ui.wait_idle();
     reply.assert();
 
     ui.enter("/model");
-    ui.wait("select a model · type to filter");
+    ui.wait("输入以过滤");
     ui.send("\u{1b}[B");
-    ui.enter("");
+    ui.send("\r");
     ui.wait("model minimax-cn/MiniMax-M4");
     assert_eq!(selected_model(&ui), "minimax-cn/MiniMax-M4");
 
     ui.enter("/model");
-    ui.wait("select a model · type to filter");
+    ui.wait("输入以过滤");
     ui.send("\u{1b}");
-    ui.wait("● ready");
+    ui.wait_idle();
     assert_eq!(selected_model(&ui), "minimax-cn/MiniMax-M4");
 
     let screen = ui.screen();

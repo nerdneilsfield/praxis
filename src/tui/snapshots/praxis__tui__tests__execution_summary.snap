@@ -1,0 +1,16 @@
+---
+source: src/tui/tests.rs
+expression: "text.join(\"\\n\")"
+---
+Let me look.
+
+✓ Python  print('start')  exit 0 · 1.2s
+  │ row 27
+  │ row 28
+  │ row 29
+  │ row 30
+  └ 30 行 · 已截断 · outputId out-7
+⠋ 提交中 · 0s · local/model
+╭────────────────────────────────────────────────────────────────────╮
+│ 输入消息，/ 查看命令                                               │
+╰───────────────────────────────────── Enter 发送 · Shift+Enter 换行 ╯
