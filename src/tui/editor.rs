@@ -1,5 +1,5 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::{Frame, buffer::Buffer, layout::Rect, text::Span, widgets::Widget};
+use ratatui::{layout::Rect, text::Span};
 use ratatui_textarea::{TextArea, WrapMode};
 
 const AUTO_MAX_HEIGHT: u16 = 10;
@@ -70,6 +70,14 @@ impl PromptEditor {
         height.min(area.height)
     }
 
+    pub(crate) fn is_expanded(&self) -> bool {
+        self.size != PromptSize::Auto
+    }
+
+    pub(crate) fn is_full(&self) -> bool {
+        self.size == PromptSize::Full
+    }
+
     fn content_rows(&self, width: u16) -> u16 {
         let width = usize::from(width.saturating_sub(2).max(1));
         self.textarea
@@ -77,18 +85,6 @@ impl PromptEditor {
             .iter()
             .map(|line| wrapped_rows(line, width))
             .sum()
-    }
-}
-
-impl Widget for &PromptEditor {
-    fn render(self, area: Rect, buffer: &mut Buffer) {
-        Widget::render(&self.textarea, area, buffer);
-    }
-}
-
-impl PromptEditor {
-    pub(crate) fn render(&self, frame: &mut Frame, area: Rect) {
-        frame.render_widget(self, area);
     }
 }
 

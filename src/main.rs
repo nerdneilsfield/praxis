@@ -112,6 +112,13 @@ fn auth_action(opts: Options, args: &[&str]) -> Result<()> {
 fn main() -> ExitCode {
     match cli() {
         Ok(()) => ExitCode::SUCCESS,
+        Err(err)
+            if err
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) =>
+        {
+            ExitCode::SUCCESS
+        }
         Err(err) => {
             eprintln!("praxis: {err}");
             ExitCode::FAILURE
@@ -136,7 +143,11 @@ fn cli() -> Result<()> {
             "--model" => opts.model = Some(value()?),
             "--session" => session = Some(value()?),
             "-h" | "--help" => {
-                println!("praxis {}\n\n{USAGE}", env!("CARGO_PKG_VERSION"));
+                writeln!(
+                    io::stdout(),
+                    "praxis {}\n\n{USAGE}",
+                    env!("CARGO_PKG_VERSION")
+                )?;
                 return Ok(());
             }
             _ if matches!(arg.as_str(), "run" | "context" | "compact" | "usage")
@@ -168,7 +179,7 @@ fn cli() -> Result<()> {
                 if session.is_none()
                     && let Some(report) = command_report(&command, &config, None)
                 {
-                    println!("{report}");
+                    writeln!(io::stdout(), "{report}")?;
                     return Ok(());
                 }
                 // A service that exists takes the command. Once the command
@@ -194,7 +205,7 @@ fn cli() -> Result<()> {
                     return Ok(());
                 }
                 if let Some(report) = command_report(&command, &config, Some(&open)) {
-                    println!("{report}");
+                    writeln!(io::stdout(), "{report}")?;
                     return Ok(());
                 }
                 match command {
@@ -344,7 +355,7 @@ fn cli() -> Result<()> {
                     Some("--sources") if args.next().is_none() => true,
                     _ => return Err("expected config show [--sources]".into()),
                 };
-                println!("{}", Config::load(opts)?.show(sources));
+                writeln!(io::stdout(), "{}", Config::load(opts)?.show(sources))?;
                 return Ok(());
             }
             _ => return Err(format!("unknown argument '{arg}'").into()),
@@ -354,6 +365,10 @@ fn cli() -> Result<()> {
         prepare_trust(&opts)?;
         return praxis::tui::run(Config::load(opts)?, session);
     }
-    println!("praxis {}\n\n{USAGE}", env!("CARGO_PKG_VERSION"));
+    writeln!(
+        io::stdout(),
+        "praxis {}\n\n{USAGE}",
+        env!("CARGO_PKG_VERSION")
+    )?;
     Ok(())
 }
