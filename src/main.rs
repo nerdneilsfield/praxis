@@ -34,7 +34,7 @@ fn prepare_trust(opts: &Options) -> Result<ProjectTrust> {
     if trust.status == TrustStatus::Unset && io::stdin().is_terminal() && io::stderr().is_terminal()
     {
         eprint!(
-            "Trust project {}? Project instructions and checks may run code. [y/N]: ",
+            "Trust project {}? Load project instructions, memory and skills. [y/N]: ",
             trust.root.display()
         );
         io::stderr().flush()?;
@@ -199,6 +199,17 @@ enum SessionAction {
     },
     /// Stop the specified turn
     Cancel { id: String, turn: String },
+    /// Queue a message for the next turn, or list pending messages
+    Queue {
+        id: String,
+        text: Option<String>,
+        #[arg(long, conflicts_with = "text")]
+        drop: Option<i64>,
+    },
+    /// Send a follow-up constraint to the active turn
+    Steer { id: String, text: String },
+    /// Cancel the active turn and start a new direction
+    Redirect { id: String, text: String },
     /// Branch from a conversation
     Fork { id: String },
     /// Copy the last answer
@@ -211,8 +222,14 @@ enum SessionAction {
     Usage { id: String },
     /// Compress earlier turns
     Compact { id: String },
+    /// Fold tool outputs through an event sequence number
+    Fold { id: String, through: Option<i64> },
+    /// Restore folded outputs
+    Unfold { id: String },
     /// Reload instructions and memory
     Reload { id: String },
+    /// Extract a reusable script or skill
+    Distill { id: String, goal: String },
     /// Propose memory edits for review
     Refine {
         id: String,
@@ -222,6 +239,9 @@ enum SessionAction {
 }
 
 fn cli() -> Result<()> {
+    if std::env::var_os(praxis::host::ENDPOINT).is_some() {
+        return praxis::host::run();
+    }
     let Cli {
         opts,
         session,
@@ -338,14 +358,53 @@ fn session_action(opts: Options, action: SessionAction) -> Result<()> {
                 &turn,
             );
         }
+        Queue { id, text, drop } => {
+            let cfg = Config::load(opts)?;
+            if let Some(text) = text {
+                return client::queue(&cfg, &id, &text);
+            }
+            if let Some(seq) = drop {
+                return client::dismiss(&cfg, &id, seq);
+            }
+            let pending = Session::pending_messages(&cfg, &id)?;
+            if pending.is_empty() {
+                println!("no pending messages");
+            } else {
+                for entry in pending {
+                    if let Some(turn) = entry.target_turn {
+                        println!(
+                            "seq {} · {} ({turn}) · {}",
+                            entry.seq, entry.kind, entry.text
+                        );
+                    } else {
+                        println!("seq {} · {} · {}", entry.seq, entry.kind, entry.text);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        Steer { id, text } => {
+            return client::steer(
+                &praxis::config::resolve_state_dir(opts.state_dir.as_deref())?,
+                &id,
+                &text,
+            );
+        }
+        Redirect { id, text } => {
+            return client::redirect(
+                &praxis::config::resolve_state_dir(opts.state_dir.as_deref())?,
+                &id,
+                &text,
+            );
+        }
         Fork { id } => {
             let cfg = Config::load(opts)?;
-            println!("{}", Session::resume(&cfg, &id)?.fork()?);
+            println!("{}", Session::query(&cfg, &id, &Command::Fork)?);
             return Ok(());
         }
         Copy { id } => {
             let cfg = Config::load(opts)?;
-            return praxis::tui::copy_text(&Session::resume(&cfg, &id)?.last_reply()?);
+            return praxis::tui::copy_text(&Session::query(&cfg, &id, &Command::Copy)?);
         }
         Revert { id } => {
             let cfg = Config::load(opts)?;
@@ -357,8 +416,11 @@ fn session_action(opts: Options, action: SessionAction) -> Result<()> {
         }
         Context { id } => (id, Command::Context),
         Usage { id } => (id, Command::Usage),
+        Fold { id, through } => (id, Command::Fold(through)),
+        Unfold { id } => (id, Command::Fold(Some(0))),
         Compact { id } => (id, Command::Compact),
         Reload { id } => (id, Command::Reload),
+        Distill { id, goal } => (id, Command::Distill(goal)),
         Refine { id, global } => (id, Command::Refine { global }),
     };
     execute(opts, Some(id), command)
@@ -375,6 +437,12 @@ fn execute(opts: Options, session: Option<String>, command: Command) -> Result<(
         writeln!(io::stdout(), "{report}")?;
         return Ok(());
     }
+    if let Some(id) = session.as_deref()
+        && command.reads_session()
+    {
+        println!("{}", Session::query(&config, id, &command)?);
+        return Ok(());
+    }
     // A service that exists takes the command. Once the command
     // is handed over it is never run a second time here.
     if let Some(mut conn) = daemon::for_work(&config.state_dir, false)? {
@@ -386,7 +454,7 @@ fn execute(opts: Options, session: Option<String>, command: Command) -> Result<(
         None => {
             let created = Session::create(&config)?;
             eprintln!("session {}", created.id());
-            let stats = created.report(&config)?;
+            let stats = created.report()?;
             if !stats.is_empty() {
                 eprintln!("{stats}");
             }

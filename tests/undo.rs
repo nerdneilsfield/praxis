@@ -31,9 +31,9 @@ impl Provider for Fixture {
 fn call(code: &str) -> Value {
     json!({"output": [{
         "type": "function_call",
-        "name": "execute",
+        "name": "shell",
         "call_id": "undo-call",
-        "arguments": json!({"code": code}).to_string()
+        "arguments": json!({"command": code}).to_string()
     }]})
 }
 
@@ -120,14 +120,20 @@ fn undo_works_in_a_non_git_workspace() -> Result<()> {
     let mut model = Fixture {
         replies: VecDeque::from([
             call(
-                "await praxis.fs.write('tracked.txt','agent\\n',{expected:'base\\n'});\
-                 return 'done';",
+                "printf 'agent\\n' > tracked.txt; \
+                 echo done",
             ),
             reply("done"),
         ]),
     };
     let mut session = Session::create(&config)?;
     session.turn(&mut model, "change a file")?;
+    for _ in 0..16 {
+        model
+            .replies
+            .extend([call("cat tracked.txt"), reply("read")]);
+        session.turn(&mut model, "read")?;
+    }
 
     let result = session.undo(&mut Script::new(&[true]))?;
     assert!(result.contains("undid t1"), "{result}");
@@ -165,16 +171,16 @@ fn undo_restores_dirty_added_deleted_and_permissions_without_ignored_files() -> 
     let mut model = Fixture {
         replies: VecDeque::from([
             call(
-                "await praxis.fs.write('modified.txt','agent\\n',{expected:'dirty\\n'});\
-                 await praxis.fs.write('added.txt','new\\n');\
-                 await praxis.shell(\"rm deleted.txt; chmod 600 modified.txt; \
+                "printf 'agent\\n' > modified.txt; \
+                 printf 'new\\n' > added.txt; \
+                 rm deleted.txt; chmod 600 modified.txt; \
                  rm shrink.txt; printf 'small now\\n' > large.txt; \
                  rm indexed; mkdir indexed; printf 'inside\\n' > indexed/file.txt; \
-                 printf 'changed\\n' > ignored.txt; printf 'changed\\n' > hard.txt\");\
-                 await praxis.fs.write('shrink.txt','x'.repeat(1048577));\
-                 await praxis.fs.write('.gitignore','ignored.txt\\n',{expected:'ignored.txt\\nflip.txt\\n'});\
-                 await praxis.fs.write('flip.txt','now visible\\n',{expected:'hidden\\n'});\
-                 return 'done';",
+                 printf 'changed\\n' > ignored.txt; printf 'changed\\n' > hard.txt; \
+                 head -c 1048577 /dev/zero > shrink.txt;\
+                 printf 'ignored.txt\\n' > .gitignore; \
+                 printf 'now visible\\n' > flip.txt; \
+                 echo done",
             ),
             reply("done"),
         ]),
@@ -305,14 +311,14 @@ fn ignored_directories_are_collapsed_and_prefix_protected() -> Result<()> {
     let mut model = Fixture {
         replies: VecDeque::from([
             call(
-                "await praxis.fs.write('tracked.txt','first\\n',{expected:'base\\n'});\
-                 return 'first';",
+                "printf 'first\\n' > tracked.txt; \
+                 echo first",
             ),
             reply("first"),
             call(
-                "await praxis.fs.write('.gitignore','',{expected:'target/\\n'});\
-                 await praxis.fs.write('tracked.txt','second\\n',{expected:'base\\n'});\
-                 return 'second';",
+                "printf '' > .gitignore; \
+                 printf 'second\\n' > tracked.txt; \
+                 echo second",
             ),
             reply("second"),
         ]),
@@ -368,8 +374,8 @@ fn undo_preflights_conflicts_and_rechecks_after_confirmation() -> Result<()> {
     let mut model = Fixture {
         replies: VecDeque::from([
             call(
-                "await praxis.fs.write('protected.txt','agent\\n',{expected:'base\\n'});\
-                 return 'done';",
+                "printf 'agent\\n' > protected.txt; \
+                 echo done",
             ),
             reply("done"),
         ]),
@@ -425,11 +431,11 @@ fn snapshot_limits_do_not_fail_the_ordinary_turn() -> Result<()> {
     let config = config(&workspace, &root)?;
     let mut model = Fixture {
         replies: VecDeque::from([
-            call("return 'ok';"),
+            call("echo ok"),
             reply("ok"),
             call(
-                "await praxis.fs.write('tracked.txt','agent\\n',{expected:'base\\n'});\
-                 return 'retried';",
+                "printf 'agent\\n' > tracked.txt; \
+                 echo retried",
             ),
             reply("retried"),
         ]),
@@ -475,7 +481,7 @@ fn an_aborted_turn_reenables_snapshots_for_the_next_turn() -> Result<()> {
     }
     let config = config(&workspace, &root)?;
     let mut model = Fixture {
-        replies: VecDeque::from([call("return 'partial';")]),
+        replies: VecDeque::from([call("echo partial")]),
     };
     let mut session = Session::create(&config)?;
     let id = session.id().to_owned();
@@ -491,8 +497,8 @@ fn an_aborted_turn_reenables_snapshots_for_the_next_turn() -> Result<()> {
     fs::write(workspace.join("tracked.txt"), "base\n")?;
     model.replies.extend([
         call(
-            "await praxis.fs.write('tracked.txt','agent\\n',{expected:'base\\n'});\
-             return 'retried';",
+            "printf 'agent\\n' > tracked.txt; \
+             echo retried",
         ),
         reply("retried"),
     ]);
@@ -553,13 +559,13 @@ fn daemon_undo_keeps_the_session_usable() -> Result<()> {
     let mut model = Fixture {
         replies: VecDeque::from([
             call(
-                "await praxis.fs.write('a.txt','a1\\n',{expected:'a0\\n'});\
-                 return 'one';",
+                "printf 'a1\\n' > a.txt; \
+                 echo one",
             ),
             reply("one"),
             call(
-                "await praxis.fs.write('b.txt','b1\\n',{expected:'b0\\n'});\
-                 return 'two';",
+                "printf 'b1\\n' > b.txt; \
+                 echo two",
             ),
             reply("two"),
         ]),

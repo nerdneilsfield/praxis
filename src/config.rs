@@ -46,23 +46,18 @@ pub struct Options {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Execution {
-    pub bun: String,
     pub shell: String,
     pub timeout_ms: Option<u64>,
     pub result_bytes: usize,
-    pub pre_execute: Vec<String>,
     pub env_exclude: Vec<String>,
 }
 impl Default for Execution {
     fn default() -> Self {
         Self {
-            bun: "bun".into(),
             shell: "/bin/bash".into(),
             timeout_ms: None,
             result_bytes: 16384,
-            pre_execute: Vec::new(),
             env_exclude: Vec::new(),
         }
     }
@@ -123,6 +118,13 @@ pub struct SessionConfig {
     pub execution: Execution,
     #[serde(default)]
     pub mcp_env_references: Vec<String>,
+}
+impl SessionConfig {
+    pub(crate) fn env_references(&self) -> Vec<String> {
+        let mut references = self.model.env_references.clone();
+        references.extend(self.mcp_env_references.iter().cloned());
+        references
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -245,7 +247,6 @@ struct Global {
     model: Model,
     #[serde(deserialize_with = "execution_with_defaults")]
     execution: Execution,
-    memory: Memory,
     workspaces: BTreeMap<PathBuf, Workspace>,
 }
 
@@ -296,7 +297,14 @@ where
 {
     let mut execution =
         toml::Table::try_from(Execution::default()).map_err(serde::de::Error::custom)?;
-    execution.extend(toml::Table::deserialize(deserializer)?);
+    for (key, value) in toml::Table::deserialize(deserializer)? {
+        if key != "timeout_ms" && !execution.contains_key(&key) {
+            return Err(serde::de::Error::custom(format!(
+                "unknown execution option {key}"
+            )));
+        }
+        execution.insert(key, value);
+    }
     Execution::deserialize(toml::Value::Table(execution)).map_err(serde::de::Error::custom)
 }
 
@@ -355,12 +363,6 @@ struct ModelCost {
     cache_write: Option<f64>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct Memory {
-    warn_lines: Option<usize>,
-    warn_tokens: Option<usize>,
-}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Workspace {
@@ -370,21 +372,12 @@ struct Workspace {
 #[serde(default, deny_unknown_fields)]
 struct Project {
     memory: ProjectMemory,
-    check: Option<CheckFile>,
 }
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ProjectMemory {
     dir: Option<PathBuf>,
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CheckFile {
-    command: Vec<String>,
-    on: Option<String>,
-    repair_rounds: Option<u8>,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TrustStatus {
     Trusted,
@@ -462,48 +455,6 @@ impl ProjectTrust {
     }
 }
 
-/// The project check of a workspace after validation.
-pub struct Check {
-    pub command: Vec<String>,
-    pub on: Option<String>,
-    pub repair_rounds: u8,
-}
-
-fn check_of(file: CheckFile, local: &str) -> Result<Check> {
-    if file.command.is_empty() || file.command[0].is_empty() {
-        return Err(format!("{local}: invalid check.command").into());
-    }
-    if file
-        .on
-        .as_deref()
-        .is_some_and(|on| on != "workspace_changed")
-    {
-        return Err(format!("{local}: invalid check.on").into());
-    }
-    let repair_rounds = file.repair_rounds.unwrap_or(0);
-    if repair_rounds > 1 {
-        return Err(format!("{local}: invalid check.repair_rounds").into());
-    }
-    Ok(Check {
-        command: file.command,
-        on: file.on,
-        repair_rounds,
-    })
-}
-
-/// The check a workspace configures right now. It is read again at the start
-/// of every turn, so an edit of the project file takes effect on the next
-/// turn without restarting the session.
-pub fn project_check(workspace: &Path, trusted: bool) -> Result<Option<Check>> {
-    if !trusted {
-        return Ok(None);
-    }
-    let project = project_config(workspace);
-    let p: Project = decode(&read(&project, true)?, &project)?;
-    let local = project.display().to_string();
-    p.check.map(|file| check_of(file, &local)).transpose()
-}
-
 pub struct Config {
     pub workspace: PathBuf,
     pub state_dir: PathBuf,
@@ -513,8 +464,6 @@ pub struct Config {
     /// so a client must not pass it on as one.
     pub config_explicit: bool,
     pub memory_dir: PathBuf,
-    pub warn_lines: usize,
-    pub warn_tokens: usize,
     pub model: Option<String>,
     pub(crate) model_explicit: bool,
     pub model_key: String,
@@ -1310,12 +1259,17 @@ impl ModelPrices {
     pub fn cost(
         &self,
         input_tokens: u64,
-        cached_input_tokens: u64,
+        cached_input_tokens: Option<u64>,
         written: u64,
         output_tokens: u64,
     ) -> Option<f64> {
         let input = self.input?;
         let output = self.output?;
+        let cached_input_tokens = match cached_input_tokens {
+            Some(n) => n,
+            None if self.cached_input.is_none() || self.cached_input == self.input => 0,
+            None => return None,
+        };
         let cached_input = if cached_input_tokens == 0 {
             0.0
         } else {
@@ -1655,12 +1609,10 @@ impl Config {
         let execution = g.execution;
         if execution.timeout_ms == Some(0)
             || execution.result_bytes == 0
-            || execution.bun.is_empty()
             || execution.shell.is_empty()
-            || execution.pre_execute.first().is_some_and(String::is_empty)
         {
             return Err(format!(
-                "{global}: execution requires bun, shell, a non-empty pre_execute program, and positive timeout_ms and result_bytes"
+                "{global}: execution requires shell and positive timeout_ms and result_bytes"
             )
             .into());
         }
@@ -1674,18 +1626,6 @@ impl Config {
                 origin("execution", key),
             )
         }
-        let warn_lines = g.memory.warn_lines.unwrap_or(100);
-        let warn_tokens = g.memory.warn_tokens.unwrap_or(1500);
-        for (key, n) in [("warn_lines", warn_lines), ("warn_tokens", warn_tokens)] {
-            if n == 0 {
-                return Err(format!("{global}: memory.{key} must be positive").into());
-            }
-            add(
-                &format!("memory.{key}"),
-                n.to_string(),
-                origin("memory", key),
-            )
-        }
         let project = project_config(&workspace);
         let local = project.display().to_string();
         let p: Project = match read(&project, true).and_then(|table| decode(&table, &project)) {
@@ -1695,23 +1635,6 @@ impl Config {
         };
         if let Some(dir) = &p.memory.dir {
             add("project.memory.dir", dir.display().to_string(), &local);
-        }
-        if let Some(check) = &p.check {
-            add(
-                "project.check.command",
-                serde_json::to_string(&check.command)?,
-                &local,
-            );
-            add(
-                "project.check.on",
-                check.on.as_deref().unwrap_or("workspace_changed").into(),
-                &local,
-            );
-            add(
-                "project.check.repair_rounds",
-                check.repair_rounds.unwrap_or(0).to_string(),
-                &local,
-            );
         }
         if g.workspaces.keys().any(|p| !p.is_absolute()) {
             return Err(format!("{global}: workspaces keys must be absolute").into());
@@ -1739,47 +1662,6 @@ impl Config {
             return Err(format!("{source}: invalid memory.dir").into());
         }
         add("memory.dir", dir.display().to_string(), source);
-        let rounds_set = p
-            .check
-            .as_ref()
-            .is_some_and(|file| file.repair_rounds.is_some());
-        let check = if project_enabled {
-            p.check.map(|file| check_of(file, &local)).transpose()?
-        } else {
-            None
-        };
-        add(
-            "check.enabled",
-            check.is_some().to_string(),
-            if check.is_some() {
-                &local
-            } else if project_enabled {
-                "default"
-            } else {
-                "disabled"
-            },
-        );
-        if let Some(check) = &check {
-            add(
-                "check.command",
-                serde_json::to_string(&check.command)?,
-                &local,
-            );
-            add(
-                "check.on",
-                "workspace_changed".into(),
-                if check.on.is_some() {
-                    &local
-                } else {
-                    "default"
-                },
-            );
-            add(
-                "check.repair_rounds",
-                check.repair_rounds.to_string(),
-                if rounds_set { &local } else { "default" },
-            );
-        }
         for (key, model) in &model_catalog.models {
             let source = catalog_source(key);
             add(
@@ -1809,8 +1691,6 @@ impl Config {
             config_path: path,
             config_explicit: !optional,
             memory_dir: dir,
-            warn_lines,
-            warn_tokens,
             model,
             model_explicit,
             model_key: selected.key,
@@ -1955,8 +1835,8 @@ mod tests {
             cache_write: None,
             output: Some(4.0),
         };
-        assert_eq!(prices.cost(1_000_000, 0, 0, 100_000), Some(1.4));
-        assert_eq!(prices.cost(1_000_000, 1, 0, 0), None);
+        assert_eq!(prices.cost(1_000_000, None, 0, 100_000), Some(1.4));
+        assert_eq!(prices.cost(1_000_000, Some(1), 0, 0), None);
     }
 
     #[test]

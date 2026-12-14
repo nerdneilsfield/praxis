@@ -1,14 +1,14 @@
 use crate::{
     Provider, Result,
     cancel::Cancellation,
-    check, checkpoint,
+    checkpoint,
     checkpoint::PromptItem,
     config::{
         Config, Mcp as McpConfig, ModelCatalog, REASONING_EFFORTS, SessionConfig, reasoning_effort,
     },
     context, context_budget,
     context_budget::ContextStats,
-    history::{History, Sink, UNKNOWN, output_text, unfinished_executions},
+    history::{History, InboxEntry, Sink, UNKNOWN, output_text, unfinished_executions},
     mcp::Mcp,
     provider::{ProviderResponse, chat::Chat},
     refine::{self, Approver, Outcome},
@@ -17,7 +17,22 @@ use crate::{
     undo,
 };
 use serde_json::{Value, json};
-use std::{path::Path, time::Instant};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+
+#[derive(Clone, Debug)]
+pub(crate) struct InboxMessage {
+    pub seq: i64,
+    pub text: String,
+}
+
+pub(crate) trait Inbox: Send {
+    fn drain_steers(&mut self) -> Vec<InboxMessage>;
+    fn close_or_drain(&mut self) -> Vec<InboxMessage>;
+}
 
 /// The final text of a response, taken from its assistant messages.
 fn final_text(items: &[Value]) -> String {
@@ -56,8 +71,18 @@ fn format_latency(ms: u64) -> String {
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Execute {
-    code: String,
+pub(crate) struct Execute {
+    #[serde(alias = "code")]
+    pub command: String,
+    #[serde(default)]
+    pub reset: bool,
+    #[serde(skip)]
+    pub python: bool,
+    pub timeout_ms: Option<u64>,
+    #[serde(skip)]
+    pub context: Value,
+    #[serde(skip)]
+    pub operations: Vec<Value>,
 }
 
 pub enum Selection {
@@ -77,6 +102,10 @@ pub enum Command {
     Model(Option<String>),
     Effort(Option<String>),
     Usage,
+    Copy,
+    Fork,
+    Fold(Option<i64>),
+    Distill(String),
     Reload,
     Context,
     Compact,
@@ -93,6 +122,16 @@ impl Command {
             "/usage" => Self::Usage,
             "/reload" => Self::Reload,
             "/context" => Self::Context,
+            s if let Some(goal) = s.strip_prefix("/distill ") => Self::Distill(goal.into()),
+            "/fold" => Self::Fold(None),
+            "/unfold" => Self::Fold(Some(0)),
+            other
+                if let Some(seq) = other
+                    .strip_prefix("/fold ")
+                    .and_then(|s| s.trim().parse().ok()) =>
+            {
+                Self::Fold(Some(seq))
+            }
             "/compact" => Self::Compact,
             "/refine" => Self::Refine { global: false },
             "/refine global" => Self::Refine { global: true },
@@ -114,10 +153,22 @@ impl Command {
         }
     }
 
+    pub fn reads_session(&self) -> bool {
+        matches!(self, Self::Usage | Self::Context | Self::Copy | Self::Fork)
+    }
+
     pub fn requires_session(&self) -> bool {
         matches!(
             self,
-            Self::Usage | Self::Reload | Self::Context | Self::Compact | Self::Refine { .. }
+            Self::Usage
+                | Self::Copy
+                | Self::Fork
+                | Self::Distill(_)
+                | Self::Fold(_)
+                | Self::Reload
+                | Self::Context
+                | Self::Compact
+                | Self::Refine { .. }
         )
     }
 
@@ -163,6 +214,7 @@ pub fn command_report(
 
 /// One conversation in one workspace, opened by a single writer at a time.
 pub struct Session {
+    pub(crate) kernels: std::sync::Arc<std::sync::Mutex<runtime::Kernels>>,
     history: History,
     fixed: SessionConfig,
     catalog: ModelCatalog,
@@ -171,6 +223,7 @@ pub struct Session {
     undo: undo::Workspace,
     mcp: Mcp,
     skills: Skills,
+    inbox: Option<Box<dyn Inbox>>,
 }
 
 impl Session {
@@ -183,8 +236,7 @@ impl Session {
         skills: Skills,
     ) -> Result<Self> {
         let cancellation = history.cancellation().clone();
-        let mut env_references = fixed.model.env_references.clone();
-        env_references.extend(fixed.mcp_env_references.iter().cloned());
+        let env_references = fixed.env_references();
         let mcp = Mcp::new(
             mcp_config.clone(),
             &history.workspace,
@@ -200,6 +252,8 @@ impl Session {
             undo: undo::Workspace::default(),
             mcp,
             skills,
+            kernels: Default::default(),
+            inbox: None,
         })
     }
 
@@ -222,7 +276,38 @@ impl Session {
     /// Reopen a session of this workspace with its last snapshot and its
     /// fixed model, credential variable and execution options.
     pub fn resume(config: &Config, id: &str) -> Result<Self> {
-        let history = History::resume(&config.workspace, &config.state_dir, id)?;
+        Self::open(config, id, true)
+    }
+
+    pub fn query(config: &Config, id: &str, command: &Command) -> Result<String> {
+        let view = Self::open(config, id, false)?;
+        match command {
+            Command::Context => view.context_report(),
+            Command::Usage => view.usage_report(),
+            Command::Copy => view.last_reply(),
+            Command::Fork => view.fork(),
+            _ => Err("expected a session query".into()),
+        }
+    }
+
+    pub fn pending_messages(config: &Config, id: &str) -> Result<Vec<InboxEntry>> {
+        crate::history::require_workspace(&config.workspace, &config.state_dir, id)?;
+        crate::history::pending_inbox(&config.state_dir, id)
+    }
+
+    pub fn dismiss_pending(config: &Config, id: &str, seq: i64) -> Result<()> {
+        let mut session = Self::resume(config, id)?;
+        let pending = crate::history::pending_inbox(&config.state_dir, id)?;
+        if !pending.iter().any(|entry| entry.seq == seq) {
+            return Err(format!("session {id} has no pending message seq {seq}").into());
+        }
+        session
+            .history
+            .event_in("inbox", "inbox_dismissed", &json!({"source_seq": seq}))
+    }
+
+    fn open(config: &Config, id: &str, writer: bool) -> Result<Self> {
+        let history = History::open(&config.workspace, &config.state_dir, id, writer)?;
         let snapshot = history.snapshot()?;
         if !config.project_trusted && snapshot.project_trusted {
             return Err(format!(
@@ -232,7 +317,7 @@ impl Session {
             .into());
         }
         let mut fixed: SessionConfig = serde_json::from_str(&history.stored_config()?)?;
-        if fixed.model.name.is_none() && config.model.is_some() {
+        if writer && fixed.model.name.is_none() && config.model.is_some() {
             let effort = fixed.model.effort.take();
             fixed.model = config.session().model;
             if effort.is_some() {
@@ -264,12 +349,6 @@ impl Session {
         &self.fixed
     }
 
-    fn env_references(&self) -> Vec<String> {
-        let mut references = self.fixed.model.env_references.clone();
-        references.extend(self.fixed.mcp_env_references.iter().cloned());
-        references
-    }
-
     pub fn execute(
         &mut self,
         config: &Config,
@@ -286,6 +365,10 @@ impl Session {
         }
         match command {
             Command::Usage => self.usage_report(),
+            Command::Copy => self.last_reply(),
+            Command::Fork => self.fork(),
+            Command::Distill(goal) => self.distill(&mut make_model(self)?, &goal, approver),
+            Command::Fold(seq) => self.fold(seq),
             Command::Reload => self.reload(config),
             Command::Context => self.context_report(),
             Command::Compact => self.compact_report(&mut make_model(self)?),
@@ -322,6 +405,12 @@ impl Session {
                 Ok(format!("effort {effort}"))
             }
         }
+    }
+
+    pub(crate) fn run_child(&mut self, prompt: &str) -> Result<String> {
+        let mut model = self.model()?;
+        model.set_cancellation(self.cancellation.clone());
+        self.run_turn(&mut model, prompt, None, false)
     }
 
     pub fn model(&self) -> Result<Chat> {
@@ -451,6 +540,14 @@ impl Session {
         self.history.observe(sink);
     }
 
+    pub(crate) fn set_event_lock(&mut self, lock: Arc<Mutex<()>>) {
+        self.history.set_event_lock(lock);
+    }
+
+    pub(crate) fn set_inbox(&mut self, inbox: Option<Box<dyn Inbox>>) {
+        self.inbox = inbox;
+    }
+
     pub fn fork(&self) -> Result<String> {
         self.history.fork()
     }
@@ -465,14 +562,76 @@ impl Session {
         })
     }
 
-    /// Show and apply the newest complete file-changing ordinary turn.
+    /// Restore the latest recorded workspace changes.
     pub fn undo(&mut self, approver: &mut impl undo::Approver) -> Result<String> {
         undo::undo(&mut self.history, approver)
     }
 
-    /// A one-line estimate of the current input budget and compacted source.
+    fn folded_through(&self) -> Result<i64> {
+        Ok(self.history.db.query_row(
+            "SELECT COALESCE((SELECT json_extract(payload,'$.through') FROM events
+             WHERE session_id=?1 AND kind IN ('context_fold','context_compact') ORDER BY seq DESC LIMIT 1),0)",
+            [self.id()],
+            |row| row.get(0),
+        )?)
+    }
+
+    fn set_fold(&mut self, through: i64) -> Result<()> {
+        let through = through.clamp(0, self.history.last_seq());
+        self.history
+            .event_in("context-fold", "context_fold", &json!({"through":through}))
+    }
+
+    pub fn fold(&mut self, through: Option<i64>) -> Result<String> {
+        self.set_fold(through.unwrap_or(self.history.last_seq()))?;
+        self.context_report()
+    }
+
+    fn view<'a>(&self, items: &'a [PromptItem]) -> Result<std::borrow::Cow<'a, [PromptItem]>> {
+        Ok(context_budget::project(items, self.folded_through()?))
+    }
+
+    fn meter(&self, estimate: usize) -> Result<String> {
+        let (cost, input, cached): (Option<f64>, Option<u64>, Option<u64>) = self.history.db.query_row(
+            "SELECT CASE WHEN count(*)=count(json_extract(payload,'$.cost_usd')) THEN sum(json_extract(payload,'$.cost_usd')) END,
+            sum(json_extract(payload,'$.input_tokens')),
+            CASE WHEN count(*)=count(json_extract(payload,'$.cached_input_tokens')) THEN sum(json_extract(payload,'$.cached_input_tokens')) END
+            FROM events WHERE (session_id=?1 OR session_id IN (SELECT id FROM sessions WHERE parent_session=?1)) AND kind='model_usage'",
+            [self.id()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let mut line = format!(
+            "[Praxis meter · context ~{estimate}/{} tokens · seq {}",
+            self.context_budget(),
+            self.history.last_seq()
+        );
+        if let Some(cost) = cost {
+            line.push_str(&format!(" · {}", format_cost(cost)));
+        }
+        if let (Some(n), Some(c)) = (input, cached) {
+            line.push_str(&format!(" · cache {}", hit_rate(c, n)));
+        }
+        if let Some(ms) = self.fixed.execution.timeout_ms {
+            line.push_str(&format!(" · execute {ms} ms"));
+        }
+        let folded = self.folded_through()?;
+        if folded > 0 {
+            line.push_str(&format!(" · folded through {folded}"));
+        }
+        line.push_str(&format!(
+            " · live interpreters: {}]",
+            self.kernels.lock().unwrap().active()
+        ));
+        Ok(line)
+    }
+
     pub fn context_report(&self) -> Result<String> {
-        self.context_stats().map(|stats| stats.report(false))
+        let mut report = self.context_stats()?.report(false);
+        let seq = self.folded_through()?;
+        if seq > 0 {
+            report.push_str(&format!(" · folded through seq {seq}"));
+        }
+        Ok(report)
     }
 
     /// Compact old complete turns and report the resulting estimate.
@@ -516,10 +675,10 @@ impl Session {
         );
         if !config.project_trusted {
             report.push_str(
-                "\nproject files disabled: project instructions, memory, skills and checks require trust",
+                "\nproject files disabled: project instructions, memory and skills require trust",
             );
         }
-        let stats = self.report(config)?;
+        let stats = self.report()?;
         if !stats.is_empty() {
             report.push('\n');
             report.push_str(&stats);
@@ -529,18 +688,15 @@ impl Session {
 
     /// Line and estimated token counts of the memory entries in the snapshot
     /// this session currently uses.
-    pub fn report(&self, config: &Config) -> Result<String> {
+    pub fn report(&self) -> Result<String> {
         let snapshot = self.history.snapshot()?;
-        Ok(context::report(
-            &snapshot,
-            config.warn_lines,
-            config.warn_tokens,
-        ))
+        Ok(context::report(&snapshot))
     }
 
     pub fn context_stats(&self) -> Result<ContextStats> {
         let snapshot = self.history.snapshot()?;
-        let items = self.restore()?;
+        let history = self.restore()?;
+        let items = self.view(&history)?;
         let budget = self.context_budget();
         Ok(ContextStats {
             context_window: self.fixed.model.context_window,
@@ -562,14 +718,15 @@ impl Session {
         let snapshot = self.history.snapshot()?;
         let tools = snapshot.tools();
         let budget = self.context_budget();
-        let items = self.restore()?;
+        let history = self.restore()?;
+        let items = self.view(&history)?;
         let units = checkpoint::turn_units(&items);
         if units.len() <= 1 {
             return self.context_stats();
         }
         let instructions = snapshot.instructions();
         let turn = &units[units.len() - 1].turn;
-        let input = context_budget::compaction_input(&items, &instructions, &tools, budget)?;
+        let input = context_budget::compaction_input(&items);
         let response = model.respond(json!({
             "input": input,
             "instructions": instructions,
@@ -631,18 +788,28 @@ impl Session {
     }
 
     pub fn turn(&mut self, model: &mut impl Provider, prompt: &str) -> Result<String> {
-        self.run_turn(model, prompt, true)
+        self.run_turn(model, prompt, None, true)
+    }
+
+    pub(crate) fn turn_from(
+        &mut self,
+        model: &mut impl Provider,
+        prompt: &str,
+        source_seq: Option<i64>,
+    ) -> Result<String> {
+        self.run_turn(model, prompt, source_seq, true)
     }
 
     fn run_turn(
         &mut self,
         model: &mut impl Provider,
         prompt: &str,
+        source_seq: Option<i64>,
         allow_delegation: bool,
     ) -> Result<String> {
         self.prepare_turn();
         self.history.begin_turn()?;
-        let result = self.turn_inner(model, prompt, allow_delegation);
+        let result = self.turn_inner(model, prompt, source_seq, allow_delegation);
         self.finish_turn(result)
     }
 
@@ -650,84 +817,50 @@ impl Session {
         &mut self,
         model: &mut impl Provider,
         prompt: &str,
+        source_seq: Option<i64>,
         allow_delegation: bool,
     ) -> Result<String> {
         self.mark_unknown()?;
         self.cancellation.check()?;
         let mut input = self.restore()?;
         self.cancellation.check()?;
-        let user = json!({"role": "user", "content": prompt});
+        let mut user = json!({"role": "user", "content": prompt});
+        if let Some(seq) = source_seq {
+            user["source_seq"] = json!(seq);
+        }
         self.history.event("user_message", &user)?;
         input.push(PromptItem::event(
             user,
-            self.history.last_seq(),
+            self.history.written_seq(),
             self.history.turn_id().to_owned(),
         ));
         let snapshot = self.history.snapshot()?;
-        let env_references = self.env_references();
-        // The closing check compares the workspace as it was before the model
-        // was asked with the workspace as it is after the executions of this
-        // turn. A project without a check is never scanned.
-        let project = crate::config::project_check(&self.history.workspace, self.project_trusted)?;
-        let before = project
-            .as_ref()
-            .map(|_| check::changes(&self.history.workspace, &self.history.state));
-        let text = self.converse(model, &mut input, &snapshot, allow_delegation)?;
+        let out = self.converse(model, &mut input, &snapshot, allow_delegation)?;
         self.cancellation.check()?;
-        let mut report = String::new();
-        if let Some(settings) = &project {
-            let after = check::changes(&self.history.workspace, &self.history.state);
-            if before != Some(after) {
-                let run = check::run(
-                    &self.history,
-                    settings,
-                    &self.fixed.execution,
-                    &env_references,
-                )?;
-                self.history.event("project_check", &run.event(1))?;
-                report.push_str(&run.line());
-                if !run.ok() && settings.repair_rounds == 1 {
-                    // One repair round: the failure goes back to the model of
-                    // this session, with its tools, in the turn that is open.
-                    let feedback = json!({"role": "user", "content": run.feedback()});
-                    self.history.event("user_message", &feedback)?;
-                    input.push(PromptItem::event(
-                        feedback,
-                        self.history.last_seq(),
-                        self.history.turn_id().to_owned(),
-                    ));
-                    self.cancellation.check()?;
-                    let repair = self.converse(model, &mut input, &snapshot, allow_delegation)?;
-                    self.cancellation.check()?;
-                    report.push('\n');
-                    report.push_str(&repair);
-                    let run = check::run(
-                        &self.history,
-                        settings,
-                        &self.fixed.execution,
-                        &env_references,
-                    )?;
-                    self.history.event("project_check", &run.event(2))?;
-                    report.push('\n');
-                    report.push_str(&run.line());
-                }
-            }
-        }
-        // The record of the turn carries the text the caller is given, so a
-        // reconnecting terminal shows what this turn returned.
-        let mut out = text;
-        if !report.is_empty() {
-            out.push('\n');
-            out.push_str(&report);
-        }
-        if let Err(error) = self.undo.finish(&mut self.history) {
-            self.history.event(
-                "workspace_snapshot_unavailable",
-                &json!({"error": error.to_string()}),
-            )?;
-        }
+        self.save_changes()?;
         self.history.finish_turn(&json!({"text": out}))?;
         Ok(out)
+    }
+
+    fn append_steers(
+        &mut self,
+        input: &mut Vec<PromptItem>,
+        steers: Vec<InboxMessage>,
+    ) -> Result<()> {
+        for message in steers {
+            let user = json!({
+                "role": "user",
+                "content": message.text,
+                "source_seq": message.seq,
+            });
+            self.history.event("user_message", &user)?;
+            input.push(PromptItem::event(
+                user,
+                self.history.written_seq(),
+                self.history.turn_id().to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     /// One round of the conversation: ask the model, run the programs it
@@ -747,15 +880,12 @@ impl Session {
             self.cancellation.check()?;
             let instructions = snapshot.instructions();
             let tools = snapshot.tools();
-            let request_input = context_budget::fit(
-                input,
-                &instructions,
-                &tools,
-                self.context_budget(),
-                self.history.turn_id(),
-            )?;
+            let view = self.view(input)?;
+            let meter = self.meter(context_budget::estimate(&instructions, &tools, &view))?;
+            let request_input = context_budget::values(&view);
             let response = model.respond(json!({
                 "input": request_input,
+                "meter":meter,
                 "instructions": instructions,
                 "tools": tools,
                 "tool_choice": "auto",
@@ -765,28 +895,26 @@ impl Session {
             self.record_response_usage(&response, "turn", None)?;
             self.cancellation.check()?;
             let items = response.output;
-            self.history.event("model_output", &json!(items))?;
-            input.extend(items.iter().cloned().map(|value| {
-                PromptItem::event(
-                    value,
-                    self.history.last_seq(),
-                    self.history.turn_id().to_owned(),
-                )
-            }));
             let mut calls = Vec::new();
             for call in items.iter().filter(|i| i["type"] == "function_call") {
-                if call["name"] != "execute" {
+                if call["name"] != "shell" && call["name"] != "python" {
                     return Err("unknown function".into());
                 }
                 let call_id = call["call_id"]
                     .as_str()
                     .filter(|id| !id.is_empty())
                     .ok_or("missing call_id")?;
-                let args: Execute =
+                let mut args: Execute =
                     serde_json::from_str(call["arguments"].as_str().ok_or("missing arguments")?)?;
-                calls.push((call_id, args.code));
+                args.python = call["name"] == "python";
+                calls.push((call_id, args));
             }
-            for (call_id, code) in &calls {
+            self.history.event("model_output", &json!(items))?;
+            let model_seq = self.history.written_seq();
+            input.extend(items.iter().cloned().map(|value| {
+                PromptItem::event(value, model_seq, self.history.turn_id().to_owned())
+            }));
+            for (call_id, program) in &mut calls {
                 self.cancellation.check()?;
                 if let Err(error) = self.undo.begin(&mut self.history) {
                     self.history.event(
@@ -798,22 +926,28 @@ impl Session {
                     "execution_id": self.history.next_execution(),
                     "call_id": call_id
                 });
+                program.context = json!({"meter":meter,"seq":self.history.last_seq()});
+                program.operations.push(json!({"method":if program.python {"python"}else{"shell"},"target":program.command.lines().next().unwrap_or_default()}));
                 self.history.event("execution_started", &event)?;
                 let started = Instant::now();
-                let env_references = self.env_references();
-                let result = runtime::execute(
-                    &self.history,
-                    code,
-                    &self.fixed.execution,
-                    &env_references,
+                let result = self.kernels.lock().unwrap().execute(
+                    &mut self.history,
+                    program,
+                    &self.fixed,
                     &mut self.mcp,
                     &self.skills,
                     delegation.as_ref(),
                 );
+                event["operations"] = Value::Array(std::mem::take(&mut program.operations));
                 event["duration_ms"] =
                     json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
                 match &result {
-                    Ok(value) => event["output"] = Value::String(value.to_string()),
+                    Ok(value) => {
+                        if let Some(error) = value.get("error") {
+                            event["error"] = error.clone();
+                        }
+                        event["output"] = Value::String(value.to_string());
+                    }
                     Err(error) => event["error"] = Value::String(error.to_string()),
                 }
                 self.history.event("execution_finished", &event)?;
@@ -825,17 +959,28 @@ impl Session {
                 });
                 input.push(PromptItem::event(
                     output,
-                    self.history.last_seq(),
+                    self.history.written_seq(),
                     self.history.turn_id().to_owned(),
                 ));
             }
             if !calls.is_empty() {
                 self.cancellation.check()?;
+                if let Some(inbox) = &mut self.inbox {
+                    let steers = inbox.drain_steers();
+                    self.append_steers(input, steers)?;
+                }
                 continue;
             }
             let text = final_text(&items);
             if text.is_empty() {
                 return Err("response has no final text or tool calls".into());
+            }
+            if let Some(inbox) = &mut self.inbox {
+                let steers = inbox.close_or_drain();
+                if !steers.is_empty() {
+                    self.append_steers(input, steers)?;
+                    continue;
+                }
             }
             return Ok(text);
         }
@@ -864,7 +1009,11 @@ impl Session {
         }
         self.prepare_turn();
         self.history.begin_turn()?;
+        let before = self.history.last_seq();
         let result = self.refine_inner(config, model, global, approver);
+        if self.history.last_seq() == before && !self.cancellation.is_cancelled() {
+            return result;
+        }
         self.finish_turn(result)
     }
 
@@ -888,12 +1037,7 @@ impl Session {
             Some(config.workspace.clone())
         }
         .unwrap_or_default();
-        let hint = snapshot
-            .documents
-            .iter()
-            .find(|doc| doc.scope == scope && doc.kind == "memory")
-            .and_then(|doc| context::warning(doc, config.warn_lines, config.warn_tokens));
-        let request = refine::instruction(&root, scope, &dir, hint)?;
+        let request = refine::instruction(&root, scope, &dir)?;
         let mut input = self.restore()?;
         self.cancellation.check()?;
         let user = json!({"role": "user", "content": request});
@@ -905,13 +1049,7 @@ impl Session {
         ));
         let instructions = snapshot.instructions();
         let tools = snapshot.tools();
-        let request_input = context_budget::fit(
-            &input,
-            &instructions,
-            &tools,
-            self.context_budget(),
-            self.history.turn_id(),
-        )?;
+        let request_input = context_budget::values(&self.view(&input)?);
         let response = model.respond(json!({
             "input": request_input,
             "instructions": instructions,
@@ -961,6 +1099,36 @@ impl Session {
         Ok(report)
     }
 
+    fn distill(
+        &mut self,
+        model: &mut impl Provider,
+        goal: &str,
+        approver: &mut impl Approver,
+    ) -> Result<String> {
+        self.prepare_turn();
+        self.history.begin_turn()?;
+        let result = (|| {
+            let snapshot = self.history.snapshot()?;
+            let request = json!({"role":"user","content":refine::distill_instruction(goal)});
+            self.history.event("user_message", &request)?;
+            let mut input = context_budget::values(&self.view(&self.restore()?)?);
+            input.push(request);
+            let response=model.respond(json!({"input":input,"instructions":snapshot.instructions(),"tools":snapshot.tools(),"tool_choice":"none","store":false,"stream":true}))?;
+            self.record_response_usage(&response, "distill", None)?;
+            self.history
+                .event("model_output", &json!(response.output))?;
+            let report = refine::apply_distill(
+                &self.history.workspace,
+                &final_text(&response.output),
+                approver,
+                &self.cancellation,
+            )?;
+            self.history.finish_turn(&json!({"text":report}))?;
+            Ok(report)
+        })();
+        self.finish_turn(result)
+    }
+
     fn prepare_turn(&mut self) {
         if self.cancellation.is_completed() {
             self.set_cancellation(Cancellation::new());
@@ -977,7 +1145,7 @@ impl Session {
         let cost = usage.and_then(|u| {
             self.fixed.model.pricing.cost(
                 u.input_tokens,
-                u.cached_input_tokens?,
+                u.cached_input_tokens,
                 u.cache_creation_tokens.unwrap_or(0),
                 u.output_tokens,
             )
@@ -998,25 +1166,33 @@ impl Session {
         }
     }
 
-    fn finish_turn(&mut self, result: Result<String>) -> Result<String> {
-        if self.cancellation.is_cancelled() {
-            let _ = self.undo.abort(&mut self.history);
-            let recorded = self
-                .history
-                .event("turn_cancelled", &json!({"reason": "cancelled"}));
-            self.cancellation.close();
-            let cleaned = self.history.processes().cleanup();
-            return match (result, recorded, cleaned) {
-                (_, _, Err(error)) => Err(error),
-                (Err(error), _, _) => Err(error),
-                (_, Err(error), _) => Err(error),
-                (Ok(_), Ok(()), Ok(())) => Err("turn cancelled".into()),
-            };
+    fn save_changes(&mut self) -> Result<()> {
+        if let Err(error) = self.undo.finish(&mut self.history) {
+            self.history.event(
+                "workspace_snapshot_unavailable",
+                &json!({"error":error.to_string()}),
+            )?;
         }
-        if result.is_err() {
-            let _ = self.undo.abort(&mut self.history);
+        Ok(())
+    }
+
+    fn finish_turn(&mut self, result: Result<String>) -> Result<String> {
+        let cancelled = self.cancellation.is_cancelled();
+        if cancelled || result.is_err() {
             self.cancellation.close();
-            self.history.processes().cleanup()?;
+            let cleanup = self.history.processes().cleanup();
+            self.save_changes()?;
+            if cancelled {
+                self.history
+                    .event("turn_cancelled", &json!({"reason":"cancelled"}))?;
+            } else if let Err(error) = &result {
+                self.history
+                    .event("turn_failed", &json!({"reason":error.to_string()}))?;
+            }
+            cleanup?;
+            if cancelled {
+                return Err("turn cancelled".into());
+            }
         }
         result
     }
@@ -1040,8 +1216,7 @@ impl Session {
         Ok(())
     }
 
-    /// Rebuild the request input from the finished turns of this session. An
-    /// unfinished turn stays in the history and is not sent again.
+    /// Recover settled turns, pairing interrupted calls without replaying them.
     fn restore(&self) -> Result<Vec<PromptItem>> {
         let boundary = self.history.latest_context_compact()?;
         let replay_from = boundary
@@ -1069,12 +1244,29 @@ impl Session {
                     .ok_or("context_compact has no to_seq")?,
             ));
         }
-        for event in self.history.restore_events(replay_from)? {
+        let events = self.history.restore_events(replay_from)?;
+        let mut pending = Vec::<(Value, i64, String)>::new();
+        for event in events {
+            if pending
+                .first()
+                .is_some_and(|(_, _, turn)| turn != &event.turn)
+            {
+                Self::interrupt(&mut input, &mut pending);
+            }
             match event.kind.as_str() {
                 "user_message" => {
                     input.push(PromptItem::event(event.payload, event.seq, event.turn))
                 }
                 "model_output" => {
+                    for item in event
+                        .payload
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|v| v["type"] == "function_call")
+                    {
+                        pending.push((item["call_id"].clone(), event.seq, event.turn.clone()));
+                    }
                     input.extend(
                         event
                             .payload
@@ -1085,19 +1277,29 @@ impl Session {
                             .map(|value| PromptItem::event(value, event.seq, event.turn.clone())),
                     );
                 }
-                "execution_finished" => input.push(PromptItem::event(
-                    json!({
-                        "type": "function_call_output",
-                        "call_id": event.payload["call_id"],
-                        "output": output_text(&event.payload)
-                    }),
-                    event.seq,
-                    event.turn,
-                )),
+                "execution_finished" => {
+                    pending.retain(|(id, _, _)| *id != event.payload["call_id"]);
+                    input.push(PromptItem::event(
+                        json!({
+                            "type": "function_call_output",
+                            "call_id": event.payload["call_id"],
+                            "output": output_text(&event.payload)
+                        }),
+                        event.seq,
+                        event.turn,
+                    ));
+                }
                 _ => {}
             }
         }
+        Self::interrupt(&mut input, &mut pending);
         Ok(input)
+    }
+
+    fn interrupt(input: &mut Vec<PromptItem>, pending: &mut Vec<(Value, i64, String)>) {
+        for (id, seq, turn) in pending.drain(..) {
+            input.push(PromptItem::event(json!({"type":"function_call_output","call_id":id,"output":"interrupted: result unknown"}),seq,turn));
+        }
     }
 }
 
@@ -1128,7 +1330,12 @@ impl Delegation {
         })
     }
 
-    pub(crate) fn run(&self, prompt: &str, cancellation: &Cancellation) -> Result<String> {
+    pub(crate) fn child(
+        &self,
+        model: Option<String>,
+        effort: Option<String>,
+        cancellation: &Cancellation,
+    ) -> Result<Session> {
         cancellation.check()?;
         let history = History::create(
             &self.workspace,
@@ -1147,9 +1354,19 @@ impl Delegation {
         )?;
         let cancellation = cancellation.follow();
         session.set_cancellation(cancellation.clone());
-        let mut model = session.model()?;
-        model.set_cancellation(cancellation);
-        session.run_turn(&mut model, prompt, false)
+        if let Some(name) = model {
+            let (_, spec) = self.catalog.resolve(&name)?;
+            session.select(Selection::Model {
+                name,
+                spec: Box::new(spec),
+            })?;
+        }
+        if let Some(level) = effort {
+            session.select(Selection::Effort(
+                reasoning_effort(&level).ok_or("unknown reasoning effort")?,
+            ))?;
+        }
+        Ok(session)
     }
 }
 

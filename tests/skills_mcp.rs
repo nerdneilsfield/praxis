@@ -38,11 +38,12 @@ fn root(name: &str) -> std::path::PathBuf {
 }
 
 fn execute(call_id: &str, code: &str) -> Value {
+    let code = code.replace("praxis ", &format!("'{}' ", env!("CARGO_BIN_EXE_praxis")));
     json!({"output": [{
         "type": "function_call",
-        "name": "execute",
+        "name": "shell",
         "call_id": call_id,
-        "arguments": json!({"code": code}).to_string()
+        "arguments": json!({"command": code}).to_string()
     }]})
 }
 
@@ -62,7 +63,40 @@ fn call_output(request: &Value, call_id: &str) -> Value {
         .find(|item| item["type"] == "function_call_output" && item["call_id"] == call_id)
         .and_then(|item| item["output"].as_str())
         .unwrap();
-    serde_json::from_str(output).unwrap()
+    let value: Value = serde_json::from_str(output).unwrap();
+    let Some(stdout) = value["output"].as_str() else {
+        return value;
+    };
+    let lines: Vec<Value> = stdout
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap_or_else(|_| json!(s)))
+        .collect();
+    match call_id {
+        "skills" => {
+            let mut result = json!({"disabledRead":lines[1],"skill":lines[2]});
+            for skill in lines[0].as_array().unwrap() {
+                result[skill["name"].as_str().unwrap()] = skill.clone()
+            }
+            result
+        }
+        "mcp" => Value::Object(
+            [
+                "servers",
+                "tools",
+                "first",
+                "ordinary",
+                "afterError",
+                "crash",
+                "recoveredTools",
+                "second",
+            ]
+            .into_iter()
+            .map(String::from)
+            .zip(lines)
+            .collect(),
+        ),
+        _ => lines[0].clone(),
+    }
 }
 
 #[test]
@@ -115,16 +149,7 @@ fn listed_project_skill_is_read_on_demand() -> Result<()> {
         replies: vec![
             execute(
                 "skills",
-                "const listed = await praxis.skills.list();\
-                 const review = listed.find((skill) => skill.name === 'review');\
-                 const global = listed.find((skill) => skill.name === 'global-only');\
-                 const linked = listed.find((skill) => skill.name === 'linked-skill');\
-                 const disabled = listed.find((skill) => skill.name === 'disabled');\
-                 let disabledRead = '';\
-                 try { await praxis.skills.read('disabled'); }\
-                 catch (error) { disabledRead = String(error); }\
-                 const skill = await praxis.skills.read(review.name);\
-                 return {listed, review, global, linked, disabled, disabledRead, skill};",
+                "praxis skills list; praxis skills read disabled; praxis skills read review",
             ),
             final_text("ok"),
         ]
@@ -134,8 +159,8 @@ fn listed_project_skill_is_read_on_demand() -> Result<()> {
     run_configured(&mut model, &config, "use the review skill")?;
     let output = call_output(&model.requests[1], "skills");
     assert_eq!(output["review"]["scope"], "project", "{output}");
-    assert_eq!(output["global"]["scope"], "global", "{output}");
-    assert_eq!(output["linked"]["scope"], "global", "{output}");
+    assert_eq!(output["global-only"]["scope"], "global", "{output}");
+    assert_eq!(output["linked-skill"]["scope"], "global", "{output}");
     assert!(output["disabled"].is_null(), "{output}");
     assert!(
         output["disabledRead"]
@@ -181,11 +206,7 @@ fn stdio_mcp_reloads_and_reconnects_without_replaying() -> Result<()> {
     assert!(!stored.contains("\"mcp\""), "{stored}");
 
     let mut before = Fixture {
-        replies: vec![
-            execute("before", "return await praxis.mcp.servers();"),
-            final_text("before"),
-        ]
-        .into_iter(),
+        replies: vec![execute("before", "praxis mcp list"), final_text("before")].into_iter(),
         requests: vec![],
     };
     session.turn(&mut before, "list MCP servers")?;
@@ -216,19 +237,7 @@ fn stdio_mcp_reloads_and_reconnects_without_replaying() -> Result<()> {
         replies: vec![
             execute(
                 "mcp",
-                "const servers = await praxis.mcp.servers();\
-                 const tools = await praxis.mcp.tools('echo');\
-                 const first = await praxis.mcp.call('echo', 'echo', {text: 'hello'});\
-                 let ordinary = '';\
-                 try { await praxis.mcp.call('echo', 'error', {}); }\
-                 catch (error) { ordinary = String(error); }\
-                 const afterError = await praxis.mcp.call('echo', 'echo', {text: 'still connected'});\
-                 let crash = '';\
-                 try { await praxis.mcp.call('echo', 'crash', {}); }\
-                 catch (error) { crash = String(error); }\
-                 const recoveredTools = await praxis.mcp.tools('echo');\
-                 const second = await praxis.mcp.call('echo', 'echo', {text: 'recovered'});\
-                 return {servers, tools, first, ordinary, afterError, crash, recoveredTools, second};",
+                "praxis mcp list; praxis mcp tools echo; praxis mcp call echo echo '{\"text\":\"hello\"}'; praxis mcp call echo error; praxis mcp call echo echo '{\"text\":\"still connected\"}'; praxis mcp call echo crash; praxis mcp tools echo; praxis mcp call echo echo '{\"text\":\"recovered\"}' ",
             ),
             final_text("ok"),
         ]
@@ -298,17 +307,18 @@ fn execute_timeout_cancels_stdio_mcp_request() -> Result<()> {
         ..Default::default()
     })?;
     let mut model = Fixture {
-        replies: vec![execute(
-            "wait",
-            "return await praxis.mcp.call('echo', 'wait', {});",
-        )]
+        replies: vec![
+            execute("wait", "praxis mcp call echo wait"),
+            final_text("continued"),
+        ]
         .into_iter(),
         requests: vec![],
     };
-    let error = run_configured(&mut model, &config, "wait forever")
-        .err()
-        .ok_or("MCP wait unexpectedly completed")?;
-    assert!(error.to_string().contains("execute timeout"), "{error}");
+    assert_eq!(
+        run_configured(&mut model, &config, "wait forever")?,
+        "continued"
+    );
+    assert_eq!(call_output(&model.requests[1], "wait")["timedOut"], true);
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     while !cancel_log.exists() {
         assert!(

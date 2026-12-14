@@ -1,555 +1,396 @@
 use crate::{
     Result,
-    agent::Delegation,
+    agent::{Delegation, Execute},
     cancel::ProcessGroup,
     config::Execution,
     history::{History, text_of},
+    host::{self, Action, Request},
     mcp::Mcp,
     skills::Skills,
 };
 use serde_json::{Value, json};
 use std::{
+    env,
     fs::File,
-    io::{BufRead, BufReader, BufWriter, Write},
-    os::unix::process::{CommandExt, ExitStatusExt},
-    process::{Child, ChildStdin, Command, ExitStatus, Stdio},
-    time::Instant,
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    os::unix::{
+        net::UnixListener,
+        process::{CommandExt, ExitStatusExt},
+    },
+    process::{Command, ExitStatus, Stdio},
+    sync::Mutex,
+    thread,
+    time::{Duration, Instant},
 };
-use std::{sync::mpsc, thread, time::Duration};
-
-mod workspace;
-
-struct Worker<'a> {
-    history: &'a History,
-    options: &'a Execution,
-    env_references: &'a [String],
-    group: i32,
-    cancellation: &'a crate::cancel::Cancellation,
-    mcp: &'a mut Mcp,
-    skills: &'a Skills,
-    deadline: Option<Instant>,
-    delegation: Option<&'a Delegation>,
-}
-
-enum ExecutionResult {
-    Returned(Value),
-    Threw(Value),
-}
-
-#[derive(Debug)]
-struct CallError(String);
-
-impl std::fmt::Display for CallError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for CallError {}
 
 pub(crate) fn call_error<T>(message: impl Into<String>) -> Result<T> {
-    Err(Box::new(CallError(message.into())))
+    Err(message.into().into())
 }
 
 pub(crate) fn exit_code(status: ExitStatus) -> i32 {
     status
         .code()
-        .or_else(|| status.signal().map(|signal| 128 + signal))
+        .or_else(|| status.signal().map(|s| 128 + s))
         .unwrap_or(-1)
 }
 
-fn command(program: &str, options: &Execution, env_references: &[String]) -> Command {
-    let mut cmd = Command::new(program);
-    options.filter_env(&mut cmd, env_references);
-    cmd
+#[derive(Default)]
+pub(crate) struct Kernels {
+    bash: Option<Kernel>,
+    python: Option<Kernel>,
+    excluded: Vec<String>,
+    shell: String,
+    patterns: Vec<String>,
 }
 
-fn pre_execute(
-    workspace: &std::path::Path,
-    cancellation: &crate::cancel::Cancellation,
-    code: &str,
-    options: &Execution,
-    env_references: &[String],
-    deadline: Option<Instant>,
-) -> Result<()> {
-    let Some((program, args)) = options.pre_execute.split_first() else {
-        return Ok(());
-    };
-    cancellation.check()?;
-    let mut command = Command::new(program);
-    options.filter_env(&mut command, env_references);
-    let mut child = command
-        .args(args)
-        .process_group(0)
-        .current_dir(workspace)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let group = child.id() as i32;
-    let registration = match ProcessGroup::new(cancellation, group) {
-        Ok(registration) => registration,
-        Err(error) => {
-            drop(child.stdin.take());
-            child.wait()?;
-            return Err(error);
-        }
-    };
-    let mut stdin = child.stdin.take().ok_or("pre_execute stdin unavailable")?;
-    let code = code.as_bytes().to_vec();
-    let writer = thread::spawn(move || stdin.write_all(&code));
-    let outcome = loop {
-        if cancellation.is_cancelled() {
-            break None;
-        }
-        match registration.observe_exit(&child) {
-            Ok(Some(_)) => break Some(true),
-            Ok(None) => {}
-            Err(error) => {
-                registration.stop(&mut child)?;
-                let _ = writer.join();
-                return Err(error.into());
-            }
-        }
-        if deadline.is_some_and(|end| Instant::now() >= end) {
-            break Some(false);
-        }
-        thread::sleep(Duration::from_millis(5));
-    };
-    let status = registration.stop(&mut child);
-    let _ = writer.join();
-    if outcome.is_none() {
-        return Err("turn cancelled".into());
-    }
-    if outcome == Some(false) {
-        return Err(format!(
-            "execute timeout after {} ms in pre_execute hook",
-            options.timeout_ms.unwrap()
-        )
-        .into());
-    }
-    cancellation.check()?;
-    let status = status?;
-    if status.success() {
-        return Ok(());
-    }
-    Err(format!(
-        "pre_execute hook rejected execution with exit code {}",
-        exit_code(status)
-    )
-    .into())
+struct Kernel {
+    child: std::process::Child,
+    group: Option<ProcessGroup>,
 }
 
-pub(crate) fn execute(
-    history: &History,
-    code: &str,
-    options: &Execution,
-    env_references: &[String],
-    mcp: &mut Mcp,
-    skills: &Skills,
-    delegation: Option<&Delegation>,
-) -> Result<Value> {
-    let requested_deadline = options
-        .timeout_ms
-        .map(|ms| {
-            Instant::now()
-                .checked_add(Duration::from_millis(ms))
-                .ok_or("execute timeout is too large")
+impl Drop for Kernel {
+    fn drop(&mut self) {
+        if let Some(group) = self.group.take() {
+            let _ = group.stop(&mut self.child);
+        }
+    }
+}
+
+const BASH: &str = r#"
+exec 3<&0 </dev/null
+while IFS=' ' read -r _prx_dir PRAXIS_CALL_TOKEN <&3; do
+    export PRAXIS_HOST="$_prx_dir/host" PRAXIS_CALL_TOKEN
+    . "$_prx_dir/input" 3<&- >|"$_prx_dir/log" 2>&1
+    _prx_rc=$?
+    unset PRAXIS_HOST PRAXIS_CALL_TOKEN
+    builtin printf '%s\n%s\n' "$_prx_rc" "$PWD" >"$_prx_dir/status"
+done
+"#;
+
+const PYTHON: &str = r#"
+import os, sys, traceback, ast, asyncio, inspect
+control = os.fdopen(os.dup(0))
+os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
+null = os.dup(1)
+ns = {"__name__": "__main__"}
+loop = asyncio.new_event_loop()
+asyncio.set_event_loop(loop)
+for line in control:
+    root, token = line.split()
+    os.environ.update(PRAXIS_HOST=root+"/host", PRAXIS_CALL_TOKEN=token)
+    with open(root+"/log", "wb") as log:
+        os.dup2(log.fileno(), 1)
+        os.dup2(log.fileno(), 2)
+    status = 0
+    try:
+        with open(root+"/input") as f:
+            code = compile(f.read(), "<praxis>", "exec", ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+        result = eval(code, ns)
+        if inspect.isawaitable(result):
+            loop.run_until_complete(result)
+    except SystemExit as exc:
+        status = exc.code if isinstance(exc.code, int) else int(exc.code is not None)
+        if isinstance(exc.code, str):
+            print(exc.code, file=sys.stderr)
+    except BaseException:
+        traceback.print_exc()
+        status = 1
+    finally:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.dup2(null, 1)
+        os.dup2(null, 2)
+        os.environ.pop("PRAXIS_HOST", None)
+        os.environ.pop("PRAXIS_CALL_TOKEN", None)
+    with open(root+"/status","w") as f:
+        print(status, os.getcwd(), sep=chr(10), file=f)
+"#;
+
+impl Kernel {
+    fn start(
+        python: bool,
+        history: &History,
+        options: &Execution,
+        env_references: &[String],
+    ) -> Result<Self> {
+        let exe = env::current_exe()?;
+        let mut paths = vec![exe.parent().unwrap().to_owned()];
+        paths.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
+        let mut command = if python {
+            let mut cmd = Command::new("python3");
+            cmd.args(["-u", "-c", PYTHON]);
+            cmd
+        } else {
+            let mut cmd = Command::new(&options.shell);
+            cmd.args(["-c", BASH]);
+            cmd
+        };
+        options.filter_env(&mut command, env_references);
+        let child = command
+            .process_group(0)
+            .env("PATH", env::join_paths(paths)?)
+            .current_dir(&history.workspace)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let group = ProcessGroup::new(&crate::cancel::Cancellation::new(), child.id() as i32)?;
+        Ok(Self {
+            child,
+            group: Some(group),
         })
-        .transpose()?;
-    let (cancellation, deadline) = history
-        .cancellation()
-        .follow_with_deadline(requested_deadline);
-    cancellation.check()?;
-    mcp.set_env_references(env_references);
-    pre_execute(
-        &history.workspace,
-        &cancellation,
-        code,
-        options,
-        env_references,
-        deadline,
-    )?;
-    if deadline.is_some_and(|end| Instant::now() >= end) {
-        return Err(format!("execute timeout after {} ms", options.timeout_ms.unwrap()).into());
     }
-    let mut child = command(&options.bun, options, env_references)
-        .args(["--no-env-file", "-e", include_str!("../runtime/worker.mjs")])
-        .process_group(0)
-        .current_dir(&history.workspace)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let group = child.id() as i32;
-    let registration = match ProcessGroup::new(&cancellation, group) {
-        Ok(registration) => registration,
-        Err(error) => {
-            child.wait()?;
-            return Err(error);
+}
+impl Kernels {
+    pub(crate) fn active(&self) -> &'static str {
+        match (self.bash.is_some(), self.python.is_some()) {
+            (true, true) => "bash, python",
+            (true, false) => "bash",
+            (false, true) => "python",
+            (false, false) => "none",
         }
-    };
-    let watcher = deadline.map(|end| {
-        let (stop, rx) = mpsc::channel();
-        let timer = cancellation.clone();
-        let handle = thread::spawn(move || {
-            if rx
-                .recv_timeout(end.saturating_duration_since(Instant::now()))
-                .is_err()
+    }
+    pub(crate) fn execute(
+        &mut self,
+        history: &mut History,
+        program: &mut Execute,
+        config: &crate::config::SessionConfig,
+        mcp: &mut Mcp,
+        skills: &Skills,
+        delegation: Option<&Delegation>,
+    ) -> Result<Value> {
+        let options = &config.execution;
+        let env_references = &config.env_references()[..];
+        let started = Instant::now();
+        let deadline = options
+            .timeout_ms
+            .into_iter()
+            .chain(program.timeout_ms)
+            .min()
+            .and_then(|ms| started.checked_add(Duration::from_millis(ms)));
+        let (cancel, deadline) = history.cancellation().follow_with_deadline(deadline);
+        history.cancellation().check()?;
+        let dir = tempfile::Builder::new().prefix("prx-").tempdir_in("/tmp")?;
+        let socket = dir.path().join("host");
+        let listener = UnixListener::bind(&socket)?;
+        listener.set_nonblocking(true)?;
+        let token = format!("{:032x}", rand::random::<u128>());
+        let (output_id, path, ()) = history.archive("log", |_| Ok(()))?;
+        std::fs::write(dir.path().join("input"), &program.command)?;
+        std::os::unix::fs::symlink(path.canonicalize()?, dir.path().join("log"))?;
+        if self.excluded != env_references
+            || self.shell != options.shell
+            || self.patterns != options.env_exclude
+        {
+            *self = Self {
+                excluded: env_references.to_vec(),
+                shell: options.shell.clone(),
+                patterns: options.env_exclude.clone(),
+                ..Default::default()
+            };
+        }
+        let slot = if program.python {
+            &mut self.python
+        } else {
+            &mut self.bash
+        };
+        let mut kernel = match slot.take() {
+            Some(kernel)
+                if !program.reset
+                    && kernel
+                        .group
+                        .as_ref()
+                        .unwrap()
+                        .observe_exit(&kernel.child)?
+                        .is_none() =>
             {
-                timer.cancel();
-                // The process group belongs to the parent turn, not this timer.
-                // The leader is reaped only after the watcher joins.
-                unsafe {
-                    libc::killpg(group, libc::SIGKILL);
-                }
+                kernel
             }
-        });
-        (stop, handle)
-    });
-    let mut worker = Worker {
-        history,
-        options,
-        env_references,
-        group,
-        cancellation: &cancellation,
-        mcp,
-        skills,
-        deadline,
-        delegation,
-    };
-    let outcome = converse(&mut worker, code, &mut child);
-    let expired = deadline.is_some_and(|end| Instant::now() >= end);
-    if let Some((stop, handle)) = watcher {
-        let _ = stop.send(());
-        handle.join().unwrap();
-    }
-    if outcome.is_err() {
-        registration.kill();
-    }
-    registration.wait(&mut child)?;
-    if expired {
-        return Err(format!("execute timeout after {} ms", options.timeout_ms.unwrap()).into());
-    }
-    cancellation.check()?;
-    let (value, threw) = match outcome? {
-        ExecutionResult::Returned(value) => (value, false),
-        ExecutionResult::Threw(error) => (error, true),
-    };
-    bounded(history, value, options.result_bytes, threw, &cancellation)
-}
-
-fn bounded(
-    history: &History,
-    value: Value,
-    limit: usize,
-    javascript_error: bool,
-    cancellation: &crate::cancel::Cancellation,
-) -> Result<Value> {
-    let full = value.to_string();
-    if full.len() <= limit {
-        return Ok(value);
-    }
-    cancellation.check()?;
-    let id = store(history, &full)?;
-    let mut summary = json!({"outputId":id,"preview":"","truncated":true});
-    if javascript_error {
-        summary["error"] = Value::String("javascript".into());
-    }
-    let mut remaining = limit.saturating_sub(summary.to_string().len());
-    let mut preview = String::new();
-    for ch in full.chars() {
-        // The serialized JSON has already escaped control characters.
-        let cost = ch.len_utf8() + usize::from(matches!(ch, '"' | '\\'));
-        if cost > remaining {
-            break;
-        }
-        remaining -= cost;
-        preview.push(ch);
-    }
-    summary["preview"] = Value::String(preview);
-    Ok(summary)
-}
-
-fn store(history: &History, full: &str) -> Result<String> {
-    let (id, _, ()) = history.archive("json", |mut file| {
-        file.write_all(full.as_bytes())?;
-        Ok(())
-    })?;
-    Ok(id)
-}
-
-fn converse(worker: &mut Worker, code: &str, child: &mut Child) -> Result<ExecutionResult> {
-    let mut input = BufWriter::new(child.stdin.take().ok_or("worker stdin unavailable")?);
-    let mut output = BufReader::new(child.stdout.take().ok_or("worker stdout unavailable")?);
-    send(&mut input, &json!({"type": "run", "code": code}))?;
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if output.read_line(&mut line)? == 0 {
-            return Err("worker exited before done".into());
-        }
-        let message: Value = serde_json::from_str(&line)?;
-        match message["type"].as_str() {
-            Some("call") => {
-                let id = message["id"].clone();
-                match dispatch(worker, &message) {
-                    Ok(value) => {
-                        send(
-                            &mut input,
-                            &json!({"type": "result", "id": id, "value": value}),
-                        )?;
+            _ => Kernel::start(program.python, history, options, env_references)?,
+        };
+        writeln!(
+            kernel.child.stdin.as_mut().unwrap(),
+            "{} {}",
+            dir.path().display(),
+            token
+        )?;
+        let status_path = dir.path().join("status");
+        mcp.set_env_references(env_references);
+        let servers = mcp.servers();
+        let mcp = Mutex::new(mcp);
+        let (status, timed_out, reset, cwd) = thread::scope(|scope| -> Result<_> {
+            loop {
+                if cancel.is_cancelled() {
+                    cancel.cancel();
+                    kernel.group.take().unwrap().stop(&mut kernel.child)?;
+                    break Ok((130, true, true, None));
+                }
+                if let Ok(text) = std::fs::read_to_string(&status_path)
+                    && let Some((code, cwd)) =
+                        text.strip_suffix('\n').and_then(|v| v.split_once('\n'))
+                    && let Ok(code) = code.parse::<i32>()
+                {
+                    break Ok((code, false, false, Some(cwd.to_owned())));
+                }
+                if let Some(code) = kernel.group.as_ref().unwrap().observe_exit(&kernel.child)? {
+                    break Ok((code as i32, false, true, None));
+                }
+                let (stream, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(3));
+                        continue;
                     }
-                    Err(error) => {
-                        send(
-                            &mut input,
-                            &json!({"type": "result", "id": id, "error": error.to_string()}),
-                        )?;
-                        if error.downcast_ref::<CallError>().is_none() {
-                            return Err(error);
+                    Err(e) => return Err(e.into()),
+                };
+                stream.set_nonblocking(false)?;
+                let Ok((key, req)) = serde_json::from_reader::<_, (String, Request)>(&stream)
+                else {
+                    continue;
+                };
+                if key != token {
+                    continue;
+                }
+                let cancellation = cancel.clone();
+                match req.action {
+                    Action::Delegate {
+                        prompt,
+                        model,
+                        effort,
+                    } => {
+                        let Some(parent) = delegation else {
+                            host::respond(stream, Err("nested delegation is not allowed".into()));
+                            continue;
+                        };
+                        let child = parent.child(model, effort, &cancellation);
+                        match child {
+                            Ok(mut session) => {
+                                let id = session.id().to_owned();
+                                history
+                                    .event("delegation_started", &json!({"childSessionId":id}))?;
+                                program
+                                    .operations
+                                    .push(json!({"method":"agent.delegate","target":id}));
+                                scope.spawn(move || {
+                                    let result = session
+                                        .run_child(&prompt)
+                                        .map(|answer| json!({"childSessionId":id,"answer":answer}));
+                                    host::respond(stream, result);
+                                });
+                            }
+                            Err(e) => host::respond(stream, Err(e)),
                         }
                     }
+                    Action::Mcp(host::Mcp::List) => host::respond(stream, Ok(servers.clone())),
+                    Action::Mcp(action) => {
+                        let mcp = &mcp;
+                        scope.spawn(move || {
+                            let mut client = mcp.lock().unwrap();
+                            let result = match action {
+                                host::Mcp::Tools { server } => {
+                                    client.tools(&server, &cancellation, deadline)
+                                }
+                                host::Mcp::Call { server, tool, args } => serde_json::from_str(
+                                    &args,
+                                )
+                                .map_err(Into::into)
+                                .and_then(|args| {
+                                    client.call(&server, &tool, &args, &cancellation, deadline)
+                                }),
+                                host::Mcp::List => unreachable!(),
+                            };
+                            host::respond(stream, result);
+                        });
+                    }
+                    Action::Output(host::Output::Lines {
+                        id,
+                        offset,
+                        contains,
+                        limit,
+                    }) => {
+                        let path = history.artifact(&id).map_err(|e| e.to_string());
+                        scope.spawn(move || {
+                            host::respond(
+                                stream,
+                                path.map_err(Into::into).and_then(|path| {
+                                    output_lines(File::open(path)?, offset, contains, limit)
+                                }),
+                            )
+                        });
+                    }
+                    action => {
+                        let result = (|| -> Result<Value> {
+                            Ok(match action{
+                        Action::History(host::History::Read{after,limit})=>Value::Array(history.events(after,limit)?.into_iter().map(|e|json!({"seq":e.seq,"kind":e.kind,"text":text_of(&e.kind,&e.payload)})).collect()),
+                        Action::Skills{action:Some(host::Skill::Read{name})}=>skills.read(&name)?,
+                        Action::Skills{..}=>skills.list(),
+                        Action::Process(host::Process::Start{command})=>history.processes().start(history,options,env_references,&[json!(command)])?,
+                        Action::Process(host::Process::Read{id,offset,limit})=>history.processes().read(history,&[json!(id),json!({"offset":offset,"limit":limit})])?,
+                        Action::Process(host::Process::Stop{id})=>history.processes().stop(history,&[json!(id)])?,
+                        Action::Session(host::Session::Context)=>program.context.clone(),
+                        Action::Session(op)=>{
+                            let through=match op {host::Session::Fold{through}=>through.unwrap_or(history.last_seq()).clamp(0,history.last_seq()),_=>0};
+                            history.event("context_fold",&json!({"through":through}))?;
+                            json!({"through":through})
+                        }
+                        _=>unreachable!(),
+                    })
+                        })();
+                        host::respond(stream, result);
+                    }
                 }
             }
-            Some("done") => {
-                return Ok(ExecutionResult::Returned(
-                    message.get("value").cloned().unwrap_or(Value::Null),
-                ));
-            }
-            Some("throw") => {
-                let error = message
-                    .get("error")
-                    .and_then(Value::as_object)
-                    .ok_or("worker throw without error details")?;
-                let name = error
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .ok_or("worker throw without error name")?;
-                let message = error
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .ok_or("worker throw without error message")?;
-                return Ok(ExecutionResult::Threw(json!({
-                    "error": {
-                        "type": "javascript",
-                        "name": name,
-                        "message": message
-                    }
-                })));
-            }
-            Some("error") => {
-                let reason = message["message"].as_str().unwrap_or("unknown error");
-                return Err(format!("worker error: {reason}").into());
-            }
-            other => return Err(format!("unexpected worker message type {other:?}").into()),
+        })?;
+        if !reset {
+            *slot = Some(kernel);
         }
+        let file = File::open(path)?;
+        let size = file.metadata()?.len();
+        history.update_artifact_size(&output_id, size)?;
+        if history.cancellation().is_cancelled() {
+            return Ok(json!({"error":"turn cancelled","stateReset":reset,"outputId":output_id}));
+        }
+        if timed_out {
+            return Ok(
+                json!({"timedOut":true,"stateReset":reset,"elapsedMs":started.elapsed().as_millis(),"outputId":output_id}),
+            );
+        }
+        let mut bytes = Vec::new();
+        file.take(options.result_bytes as u64)
+            .read_to_end(&mut bytes)?;
+        Ok(
+            json!({"exitCode":status,"cwd":cwd,"stateReset":reset,"outputId":output_id,"output":String::from_utf8_lossy(&bytes),"truncated":size>bytes.len() as u64}),
+        )
     }
 }
-
-fn send(input: &mut BufWriter<ChildStdin>, message: &Value) -> Result<()> {
-    serde_json::to_writer(&mut *input, message)?;
-    input.write_all(b"\n")?;
-    input.flush()?;
-    Ok(())
-}
-
-fn dispatch(worker: &mut Worker, call: &Value) -> Result<Value> {
-    worker.cancellation.check()?;
-    let Some(method) = call["method"].as_str() else {
-        return call_error("call without method");
-    };
-    let Some(args) = call["args"].as_array() else {
-        return call_error("call without args");
-    };
-    match method {
-        "shell" => shell(worker, args),
-        "output.lines" => output_lines(worker.history, worker.cancellation, args),
-        "history.read" => history_read(worker.history, worker.cancellation, args),
-        "agent.delegate" => {
-            let Some(prompt) = args.first().and_then(Value::as_str) else {
-                return call_error("agent.delegate requires a prompt");
-            };
-            let Some(delegation) = worker.delegation else {
-                return call_error("nested delegation is not allowed");
-            };
-            call_result(
-                worker,
-                delegation
-                    .run(prompt, worker.cancellation)
-                    .map(Value::String),
-            )
-        }
-        "skills.list" => Ok(worker.skills.list()),
-        "skills.read" => {
-            let Some(name) = args.first().and_then(Value::as_str) else {
-                return call_error("skills.read requires a skill name");
-            };
-            call_result(worker, worker.skills.read(name))
-        }
-        "mcp.servers" => Ok(worker.mcp.servers()),
-        "mcp.tools" => {
-            let Some(server) = args.first().and_then(Value::as_str) else {
-                return call_error("mcp.tools requires a server name");
-            };
-            let cancellation = worker.cancellation.clone();
-            let result = worker.mcp.tools(server, &cancellation, worker.deadline);
-            call_result(worker, result)
-        }
-        "mcp.call" => {
-            let Some(server) = args.first().and_then(Value::as_str) else {
-                return call_error("mcp.call requires a server name");
-            };
-            let Some(tool) = args.get(1).and_then(Value::as_str) else {
-                return call_error("mcp.call requires a tool name");
-            };
-            let arguments = args.get(2).unwrap_or(&Value::Null);
-            let cancellation = worker.cancellation.clone();
-            let result = worker
-                .mcp
-                .call(server, tool, arguments, &cancellation, worker.deadline);
-            call_result(worker, result)
-        }
-        "fs.read" => workspace::read(worker, args),
-        "fs.write" => workspace::write(worker, args),
-        "fs.patch" => workspace::patch(worker, args),
-        "search.text" => workspace::search_text(worker, args),
-        "search.files" => workspace::search_files(worker, args),
-        "git.status" => workspace::git_status(worker),
-        "git.diff" => workspace::git_diff(worker, args),
-        "process.start" => worker.history.processes().start(
-            worker.history,
-            worker.options,
-            worker.env_references,
-            args,
-        ),
-        "process.read" => worker.history.processes().read(worker.history, args),
-        "process.stop" => worker.history.processes().stop(worker.history, args),
-        other => call_error(format!("unsupported method {other}")),
-    }
-}
-
-fn call_result(worker: &Worker, result: Result<Value>) -> Result<Value> {
-    match result {
-        Ok(value) => Ok(value),
-        Err(error) => {
-            worker.cancellation.check()?;
-            if error
-                .downcast_ref::<crate::mcp::Timeout>()
-                .is_some_and(|timeout| timeout.execute)
-            {
-                return Err(format!(
-                    "execute timeout after {} ms",
-                    worker.options.timeout_ms.unwrap()
-                )
-                .into());
-            }
-            call_error(error.to_string())
-        }
-    }
-}
-
-fn history_read(
-    history: &History,
-    cancellation: &crate::cancel::Cancellation,
-    args: &[Value],
-) -> Result<Value> {
-    cancellation.check()?;
-    let Some(after) = args.first().and_then(Value::as_i64).filter(|n| *n >= 0) else {
-        return call_error("history.read requires a non-negative integer after");
-    };
-    let Some(limit) = args.get(1).and_then(Value::as_i64).filter(|n| *n >= 0) else {
-        return call_error("history.read requires a non-negative integer limit");
-    };
-    Ok(Value::Array(
-        history
-            .events(after, limit)?
-            .into_iter()
-            .map(|event| {
-                json!({
-                    "seq": event.seq,
-                    "kind": event.kind,
-                    "text": text_of(&event.kind, &event.payload)
-                })
-            })
-            .collect(),
-    ))
-}
-
-fn shell(worker: &Worker, args: &[Value]) -> Result<Value> {
-    let history = worker.history;
-    worker.cancellation.check()?;
-    let Some(script) = args.first().and_then(Value::as_str) else {
-        return call_error("shell requires a command string");
-    };
-    let (id, _, status) = history.archive("log", |file| {
-        let errors = file.try_clone()?;
-        let mut child = command(&worker.options.shell, worker.options, worker.env_references)
-            .process_group(worker.group)
-            .arg("-c")
-            .arg(script)
-            .current_dir(&history.workspace)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(file))
-            .stderr(Stdio::from(errors))
-            .spawn()?;
-        Ok(child.wait()?)
-    })?;
-    Ok(json!({"exitCode": exit_code(status), "outputId": id}))
-}
-
 fn output_lines(
-    history: &History,
-    cancellation: &crate::cancel::Cancellation,
-    args: &[Value],
+    mut file: File,
+    offset: u64,
+    contains: Option<String>,
+    limit: Option<usize>,
 ) -> Result<Value> {
-    cancellation.check()?;
-    let Some(id) = args.first().and_then(Value::as_str) else {
-        return call_error("output.lines requires an output id");
-    };
-    let Some(opts) = args.get(1) else {
-        return call_error("output.lines requires options");
-    };
-    let Some(limit) = opts["limit"].as_u64() else {
-        return call_error("output.lines requires a non-negative integer limit");
-    };
-    let contains = opts.get("contains").and_then(Value::as_str);
-    let path = match history.artifact(id) {
-        Ok(path) => path,
-        Err(error)
-            if error
-                .downcast_ref::<rusqlite::Error>()
-                .is_some_and(|error| matches!(error, rusqlite::Error::QueryReturnedNoRows)) =>
-        {
-            return call_error(format!("unknown output id {id}"));
-        }
-        Err(error) => return Err(error),
-    };
-    let file = File::open(path)?;
-    let mut selected = Vec::new();
-    let mut lines = BufReader::new(file).split(b'\n');
-    while (selected.len() as u64) < limit {
-        let Some(bytes) = lines.next().transpose()? else {
+    file.seek(SeekFrom::Start(offset))?;
+    let mut reader = BufReader::new(file);
+    let mut lines = Vec::new();
+    let mut bytes = Vec::new();
+    while limit.is_none_or(|n| lines.len() < n) {
+        bytes.clear();
+        if reader.read_until(b'\n', &mut bytes)? == 0 {
             break;
-        };
+        }
         let line = String::from_utf8_lossy(&bytes);
-        let line = line.strip_suffix('\r').unwrap_or(&line);
-        if contains.is_none_or(|needle| line.contains(needle)) {
-            selected.push(Value::from(line));
+        if contains.as_ref().is_none_or(|s| line.contains(s)) {
+            lines.push(line.trim_end_matches(['\n', '\r']).to_owned());
         }
     }
-    Ok(Value::Array(selected))
+    Ok(
+        json!({"lines":lines,"nextOffset":reader.stream_position()?,"eof":reader.fill_buf()?.is_empty()}),
+    )
 }
-
 #[cfg(test)]
 mod tests {
-    use super::{exit_code, pre_execute};
-    use crate::{cancel::Cancellation, config::Execution};
-    use std::{
-        env, fs,
-        os::unix::process::ExitStatusExt,
-        path::PathBuf,
-        process::{Command, ExitStatus},
-        time::Duration,
-    };
+    use super::exit_code;
+    use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
 
     #[test]
     fn exit_code_maps_exit_and_signal() {
@@ -558,115 +399,5 @@ mod tests {
             exit_code(ExitStatus::from_raw(libc::SIGTERM)),
             128 + libc::SIGTERM
         );
-    }
-
-    fn temp_dir(name: &str) -> PathBuf {
-        let root = env::temp_dir().join(format!(
-            "praxis-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&root).unwrap();
-        root
-    }
-
-    #[test]
-    fn pre_execute_rejects_nonzero_and_timeout() {
-        let root = temp_dir("pre-execute-reject");
-        let cancellation = Cancellation::new();
-        let mut options = Execution {
-            pre_execute: vec![
-                "/bin/sh".into(),
-                "-c".into(),
-                "printf rejected >&2; exit 7".into(),
-            ],
-            timeout_ms: Some(1000),
-            ..Execution::default()
-        };
-        let error = pre_execute(
-            &root,
-            &cancellation,
-            "return 1",
-            &options,
-            &[],
-            options
-                .timeout_ms
-                .map(|ms| std::time::Instant::now() + Duration::from_millis(ms)),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("exit code 7"), "{error}");
-        assert!(error.to_string().contains("rejected"), "{error}");
-
-        options.pre_execute = vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()];
-        options.timeout_ms = Some(25);
-        let error = pre_execute(
-            &root,
-            &cancellation,
-            "return 1",
-            &options,
-            &[],
-            options
-                .timeout_ms
-                .map(|ms| std::time::Instant::now() + Duration::from_millis(ms)),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("timeout"), "{error}");
-    }
-
-    #[test]
-    fn pre_execute_cancellation_kills_its_process_group() {
-        let root = temp_dir("pre-execute-cancel");
-        let pid_file = root.join("pid");
-        let options = Execution {
-            pre_execute: vec![
-                "/bin/sh".into(),
-                "-c".into(),
-                format!("echo $$ > '{}'; sleep 30", pid_file.display()),
-            ],
-            timeout_ms: Some(5000),
-            ..Execution::default()
-        };
-        let cancellation = Cancellation::new();
-        let cancelling = cancellation.clone();
-        let waiting_for = pid_file.clone();
-        let waiter = std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            while !waiting_for.exists() {
-                assert!(std::time::Instant::now() < deadline, "hook did not start");
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            assert!(cancelling.cancel());
-        });
-        let error = pre_execute(
-            &root,
-            &cancellation,
-            "return 1",
-            &options,
-            &[],
-            options
-                .timeout_ms
-                .map(|ms| std::time::Instant::now() + Duration::from_millis(ms)),
-        )
-        .unwrap_err();
-        waiter.join().unwrap();
-        assert!(error.to_string().contains("turn cancelled"), "{error}");
-
-        let pid = fs::read_to_string(&pid_file).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while Command::new("kill")
-            .args(["-0", pid.trim()])
-            .status()
-            .unwrap()
-            .success()
-        {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "hook process {pid} is still alive"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
     }
 }

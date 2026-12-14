@@ -65,16 +65,14 @@ fn run_chat(
     )
     .unwrap();
 
-    let code = "const r=await praxis.shell('printf chat-tool');\
-                return (await praxis.output.lines(r.outputId,{limit:1}))[0]";
-    let arguments = json!({"code": code}).to_string();
+    let arguments = json!({"command": "printf chat-tool"}).to_string();
     let first_body = if api == "openai-completions" {
         openai(&[
             json!({"choices":[{"index":0,"delta":{"tool_calls":[{
                 "index":0,
                 "id":"call_chat",
                 "type":"function",
-                "function":{"name":"execute","arguments":arguments}
+                "function":{"name":"shell","arguments":arguments}
             }]}}]}),
             json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
             json!({"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":10}}),
@@ -91,7 +89,7 @@ fn run_chat(
             (
                 "content_block_start",
                 json!({"type":"content_block_start","index":0,"content_block":{
-                    "type":"tool_use","id":"call_chat","name":"execute","input":{}
+                    "type":"tool_use","id":"call_chat","name":"shell","input":{}
                 }}),
             ),
             (

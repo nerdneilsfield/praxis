@@ -68,8 +68,7 @@ fn cli_trust_status_is_independent_of_project_config() -> Result<()> {
     )?;
     let project = workspace.join(".praxis/project.toml");
     fs::create_dir_all(project.parent().unwrap())?;
-    let project_text = "[memory]\ndir='project-memory'\n\
-                        [check]\ncommand=['/bin/sh','-c','touch check-ran']\n";
+    let project_text = "[memory]\ndir='project-memory'\n";
     fs::write(&project, project_text)?;
 
     let status = output(
@@ -86,7 +85,6 @@ fn cli_trust_status_is_independent_of_project_config() -> Result<()> {
         "project.trust = unset",
         "project.enabled = false",
         "project.memory.dir = project-memory",
-        "check.enabled = false",
     ] {
         assert!(shown.contains(expected), "{shown}");
     }
@@ -105,9 +103,7 @@ fn cli_trust_status_is_independent_of_project_config() -> Result<()> {
     )?;
     let shown = String::from_utf8(shown.stdout)?;
     assert!(
-        shown.contains("project.trust = trusted")
-            && shown.contains("project.enabled = true")
-            && shown.contains("check.enabled = true"),
+        shown.contains("project.trust = trusted") && shown.contains("project.enabled = true"),
         "{shown}"
     );
     assert!(state.join("projects.toml").exists());
@@ -201,10 +197,6 @@ fn non_tty_run_skips_project_inputs_but_keeps_shell() -> Result<()> {
         workspace.join(".praxis/memories/MEMORY.md"),
         "PROJECT_ONLY_MEMORY",
     )?;
-    fs::write(
-        workspace.join(".praxis/project.toml"),
-        "[check]\ncommand=['/bin/sh','-c','touch check-ran']\n",
-    )?;
 
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let base_url = format!("http://{}/v1", listener.local_addr()?);
@@ -226,10 +218,10 @@ fn non_tty_run_skips_project_inputs_but_keeps_shell() -> Result<()> {
             &mut first,
             json!([{
                 "type": "function_call",
-                "name": "execute",
+                "name": "shell",
                 "call_id": "shell",
                 "arguments": json!({
-                    "code": "await praxis.shell('printf ran > shell-ran')"
+                    "command": "printf ran > shell-ran"
                 }).to_string()
             }]),
         )
@@ -266,7 +258,6 @@ fn non_tty_run_skips_project_inputs_but_keeps_shell() -> Result<()> {
     assert_eq!(String::from_utf8(run.stdout)?.trim(), "done");
     assert!(String::from_utf8(run.stderr)?.contains("not a sandbox"));
     assert_eq!(fs::read_to_string(workspace.join("shell-ran"))?, "ran");
-    assert!(!workspace.join("check-ran").exists());
     assert!(!state.join("projects.toml").exists());
     gateway.join().unwrap();
     Ok(())

@@ -34,11 +34,12 @@ impl Provider for Fixture {
 }
 
 fn call(id: &str, code: &str) -> Value {
+    let code = code.replace("praxis ", &format!("'{}' ", env!("CARGO_BIN_EXE_praxis")));
     json!({"output": [{
         "type": "function_call",
-        "name": "execute",
+        "name": "shell",
         "call_id": id,
-        "arguments": json!({"code": code}).to_string()
+        "arguments": json!({"command": code}).to_string()
     }]})
 }
 
@@ -95,59 +96,47 @@ fn last_user(input: &Value) -> Option<&str> {
 }
 
 #[test]
-fn small_budget_trims_then_compacts_complete_turns() -> Result<()> {
-    let root = root("budget");
-    let default = config(&root, None)?;
-    let baseline = Session::create(&default)?.context_stats()?.estimated_tokens;
-    let config = config(&root, Some(baseline + 500))?;
+fn fold_and_unfold_keep_raw_outputs_and_session_state() -> Result<()> {
+    let root = root("fold");
+    let config = config(&root, Some(1000))?;
     let mut model = Fixture {
         replies: VecDeque::from([
-            call("c1", "return {outputId:'keep-1', blob:'1'.repeat(8000)}"),
-            reply(&format!("one {}", "a".repeat(900))),
-            call("c2", "return {outputId:'keep-2', blob:'2'.repeat(8000)}"),
-            reply(&format!("two {}", "b".repeat(900))),
-            call("c3", "return {outputId:'keep-3', blob:'3'.repeat(1200)}"),
-            reply(&format!("three {}", "c".repeat(900))),
-            reply("four"),
+            call("big", "printf '%08000d' 0"),
+            reply("done"),
+            reply("folded"),
+            reply("expanded"),
         ]),
         compactions: VecDeque::new(),
         requests: vec![],
     };
     let mut session = Session::create(&config)?;
-    session.turn(&mut model, "first task")?;
-    session.turn(&mut model, "second task")?;
-    session.turn(&mut model, "third task")?;
-    session.turn(&mut model, "current request")?;
-
-    let current = model
-        .requests
-        .iter()
-        .find(|request| last_user(request) == Some("current request"))
-        .ok_or("current request missing")?;
-    let input = values(current);
-    assert_eq!(input[0]["role"], "user");
-    let hinted = input
-        .iter()
-        .filter_map(|item| item["content"][0]["text"].as_str())
-        .find(|text| text.starts_with("Earlier complete turns were omitted"))
-        .ok_or("history range hint missing")?;
-    assert!(hinted.contains("first task"), "{hinted}");
-    assert!(!current.to_string().contains("用户要求摘录"));
-    assert_eq!(last_user(current), Some("current request"));
-
-    let mut calls = input
-        .iter()
-        .filter(|item| item["type"] == "function_call")
-        .filter_map(|item| item["call_id"].as_str())
-        .collect::<Vec<_>>();
-    let mut outputs = input
-        .iter()
-        .filter(|item| item["type"] == "function_call_output")
-        .filter_map(|item| item["call_id"].as_str())
-        .collect::<Vec<_>>();
-    calls.sort_unstable();
-    outputs.sort_unstable();
-    assert_eq!(calls, outputs);
+    session.turn(&mut model, "first")?;
+    let original = model.requests[1]["input"][2]["output"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(original.len() > 8000);
+    assert!(
+        model.requests[1]["meter"]
+            .as_str()
+            .unwrap()
+            .contains("context ~")
+    );
+    let id = session.id().to_owned();
+    session.fold(None)?;
+    drop(session);
+    let mut session = Session::resume(&config, &id)?;
+    session.turn(&mut model, "inspect")?;
+    let folded: Value =
+        serde_json::from_str(model.requests[2]["input"][2]["output"].as_str().unwrap())?;
+    assert_eq!(
+        folded["outputId"],
+        serde_json::from_str::<Value>(&original)?["outputId"]
+    );
+    assert!(folded["seq"].is_number());
+    session.fold(Some(0))?;
+    session.turn(&mut model, "continue")?;
+    assert_eq!(model.requests[3]["input"][2]["output"], original);
     Ok(())
 }
 
@@ -242,50 +231,33 @@ fn long_secondary_compaction_keeps_initial_recent_and_source() -> Result<()> {
 }
 
 #[test]
-fn repeated_tool_trimming_keeps_ids_from_original_output() -> Result<()> {
-    let root = root("tool-originals");
-    let default = config(&root, None)?;
-    let baseline = Session::create(&default)?.context_stats()?.estimated_tokens;
-    let config = config(&root, Some(baseline + 800))?;
+fn model_can_fold_previous_outputs_and_set_one_call_timeout() -> Result<()> {
+    let root = root("model-fold");
+    let config = config(&root, None)?;
+    let mut wait = call("wait", "");
+    wait["output"][0]["arguments"]=json!({"timeout_ms":2500,"command":concat!(env!("CARGO_BIN_EXE_praxis")," session fold >/dev/null; echo partial; sleep 20")}).to_string().into();
     let mut model = Fixture {
-        replies: VecDeque::from([
-            call(
-                "big-1",
-                "return {head:'a'.repeat(5200), middle:{outputId:'middle-original-id'}, tail:'z'.repeat(5200)}",
-            ),
-            reply("first done"),
-            call(
-                "big-2",
-                "return {head:'b'.repeat(5200), middle:{outputId:'second-original-id'}, tail:'y'.repeat(5200)}",
-            ),
-            reply("second done"),
-        ]),
+        replies: VecDeque::from([call("one", "echo earlier"), wait, reply("continued")]),
         compactions: VecDeque::new(),
         requests: vec![],
     };
     let mut session = Session::create(&config)?;
-    session.turn(&mut model, "first task")?;
-    session.turn(&mut model, "second task")?;
-
-    let input = values(model.requests.last().unwrap());
-    for (call_id, output_id) in [
-        ("big-1", "middle-original-id"),
-        ("big-2", "second-original-id"),
-    ] {
-        let output = input
-            .iter()
-            .find(|item| item["type"] == "function_call_output" && item["call_id"] == call_id)
-            .and_then(|item| item["output"].as_str())
-            .ok_or("trimmed tool output missing")?;
-        assert!(output.contains(output_id), "{output}");
-        assert_eq!(
-            output
-                .matches("chars omitted from historical tool output")
-                .count(),
-            1,
-            "{output}"
-        );
-    }
+    assert_eq!(session.turn(&mut model, "start")?, "continued");
+    let input = values(&model.requests[2]);
+    let folded: Value = serde_json::from_str(input[2]["output"].as_str().unwrap())?;
+    let timeout: Value = serde_json::from_str(input[4]["output"].as_str().unwrap())?;
+    assert_eq!(timeout["timedOut"], true);
+    assert_eq!(folded["folded"], true);
+    let db = Connection::open(root.join("state/history.db"))?;
+    let path: String = db.query_row(
+        "SELECT path FROM artifacts WHERE id=?1",
+        [timeout["outputId"].as_str().unwrap()],
+        |r| r.get(0),
+    )?;
+    assert_eq!(
+        fs::read_to_string(root.join("state").join(path))?,
+        "partial\n"
+    );
     Ok(())
 }
 

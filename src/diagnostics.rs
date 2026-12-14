@@ -25,12 +25,12 @@ pub fn report(config: &Config, session: Option<&str>, doctor: bool) -> Result<St
         return Ok(lines.join("\n"));
     }
     let model_ok = model_configured(config, &model);
-    let bun_ok = available(&config.execution.bun);
+    let shell_ok = available(&config.execution.shell);
     let git_ok = available("git");
     let rg_ok = available("rg");
     lines.extend([
         format!("model config: {}", check(model_ok)),
-        format!("bun: {}", check(bun_ok)),
+        format!("shell: {}", check(shell_ok)),
         format!("git: {}", check(git_ok)),
         format!("rg: {}", check(rg_ok)),
     ]);
@@ -38,8 +38,8 @@ pub fn report(config: &Config, session: Option<&str>, doctor: bool) -> Result<St
     if !model_ok {
         suggestions.push("select an available model or set model.name");
     }
-    if !bun_ok {
-        suggestions.push("install Bun or set [execution].bun");
+    if !shell_ok {
+        suggestions.push("set [execution].shell to an available shell");
     }
     if !git_ok {
         suggestions.push("install Git");

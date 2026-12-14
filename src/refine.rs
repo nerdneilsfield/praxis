@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::{
     fs,
     io::ErrorKind,
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Component, Path, PathBuf},
 };
 
@@ -170,9 +170,25 @@ pub(crate) fn apply(
     approver: &mut impl Approver,
     cancellation: &Cancellation,
 ) -> Result<Outcome> {
+    apply_one(
+        || target(root, dir, &patch.path),
+        patch,
+        approver,
+        cancellation,
+        false,
+    )
+}
+
+fn apply_one(
+    resolve: impl Fn() -> Result<PathBuf>,
+    patch: &Patch,
+    approver: &mut impl Approver,
+    cancellation: &Cancellation,
+    executable_shebang: bool,
+) -> Result<Outcome> {
     loop {
         cancellation.check()?;
-        let path = target(root, dir, &patch.path)?;
+        let path = resolve()?;
         let shown = read(&path)?;
         if shown == patch.content {
             return Ok(Outcome::Unchanged);
@@ -181,17 +197,24 @@ pub(crate) fn apply(
             return Ok(Outcome::Rejected);
         }
         cancellation.check()?;
-        let path = target(root, dir, &patch.path)?;
+        let path = resolve()?;
         if read(&path)? != shown {
             continue;
         }
         let written = cancellation.while_running(|| {
-            fs::create_dir_all(dir)?;
-            let path = target(root, dir, &patch.path)?;
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let path = resolve()?;
             if read(&path)? != shown {
                 return Ok(false);
             }
             fs::write(&path, &patch.content)?;
+            if executable_shebang && patch.content.starts_with("#!") {
+                let mut perms = fs::metadata(&path)?.permissions();
+                perms.set_mode(perms.mode() | 0o111);
+                fs::set_permissions(&path, perms)?;
+            }
             Ok(true)
         })?;
         if !written {
@@ -255,12 +278,7 @@ fn visible(line: &str) -> String {
 /// entry file counts as empty. The entry is checked right before it is read,
 /// so a link below the memory directory is refused instead of read into the
 /// request.
-pub(crate) fn instruction(
-    root: &Path,
-    scope: &str,
-    dir: &Path,
-    hint: Option<String>,
-) -> Result<String> {
+pub(crate) fn instruction(root: &Path, scope: &str, dir: &Path) -> Result<String> {
     let entry = target(root, dir, "MEMORY.md")?;
     let mut out = format!(
         "Refine the {scope} memory of this session. Tools are disabled for this turn.\n\
@@ -272,8 +290,236 @@ pub(crate) fn instruction(
         dir.display()
     );
     out.push_str(&format!("\n# MEMORY.md\n{}\n", read(&entry)?));
-    if let Some(hint) = hint {
-        out.push_str(&format!("\n{hint}\n"));
-    }
     Ok(out)
+}
+
+/// Resolve one proposed workspace-relative file path for distill. Allows
+/// ordinary scripts and nested files such as `.agents/skills/<name>/SKILL.md`,
+/// while refusing traversal, `.git`, `AGENTS.md`, links and non-regular files.
+fn distill_target(root: &Path, relative: &str) -> Result<PathBuf> {
+    if relative.is_empty() || relative.chars().any(char::is_control) {
+        return Err(format!("distill refused '{relative}': invalid path").into());
+    }
+    let mut parts = Path::new(relative).components().peekable();
+    if parts.peek().is_none() {
+        return Err(format!("distill refused '{relative}': invalid path").into());
+    }
+    let mut last = None;
+    for part in parts {
+        let Component::Normal(name) = part else {
+            return Err(
+                format!("distill refused '{relative}': must be a relative workspace path").into(),
+            );
+        };
+        if name == ".git" {
+            return Err(format!("distill refused '{relative}': .git is protected").into());
+        }
+        last = Some(name);
+    }
+    if last
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("AGENTS.md"))
+    {
+        return Err(format!("distill refused '{relative}': AGENTS.md is protected").into());
+    }
+    let path = root.join(relative);
+    if let Some(parent) = path.parent() {
+        guard(root, parent)?;
+    }
+    plain(&path)?;
+    Ok(path)
+}
+
+/// Built-in distill prompt: asks the model to package reusable work from this
+/// session into standalone workspace scripts and/or project Skills using the
+/// existing `files` JSON format.
+pub(crate) fn distill_instruction(goal: &str) -> String {
+    let goal = goal.trim();
+    let goal_line = if goal.is_empty() {
+        "Distill reusable work from this session into a standalone workspace script or Skill.\n"
+            .to_owned()
+    } else {
+        format!("Distill reusable work from this session for this goal: {goal}\n")
+    };
+    format!(
+        "{goal_line}\
+         Tools are disabled for this turn.\n\
+         Reply with one JSON object and no other text:\n\
+         {{\"files\":[{{\"path\":\"scripts/example.py\",\"content\":\"<the full file text>\"}}]}}\n\
+         Prefer an ordinary standalone script in the workspace (with a shebang when executable, \
+         clear inputs, outputs, usage and an example) that runs without Praxis or session history. \
+         When a reusable workflow or invocation guide helps future sessions, also propose a project \
+         Skill at .agents/skills/<name>/SKILL.md with YAML frontmatter (name and description), \
+         inputs, outputs, invocation and example.\n\
+         Every path must be relative to the workspace root. Absolute paths, '..', '.git' and \
+         AGENTS.md are refused. The host shows every diff to the user and writes only accepted files.\n"
+    )
+}
+
+/// Validate, preview and write a distill `files` JSON proposal under `root`.
+/// Every path is validated before any diff is shown; missing parent directories
+/// are created only after acceptance, and files starting with `#!` are marked
+/// executable.
+pub(crate) fn apply_distill(
+    root: &Path,
+    text: &str,
+    approver: &mut impl Approver,
+    cancellation: &Cancellation,
+) -> Result<String> {
+    cancellation.check()?;
+    let patches = parse(text)?;
+    for patch in &patches {
+        distill_target(root, &patch.path)?;
+    }
+    let mut applied = Vec::new();
+    let mut rejected = Vec::new();
+    for patch in &patches {
+        let outcome = apply_one(
+            || distill_target(root, &patch.path),
+            patch,
+            approver,
+            cancellation,
+            true,
+        )?;
+        cancellation.check()?;
+        match outcome {
+            Outcome::Applied => applied.push(patch.path.clone()),
+            Outcome::Rejected => rejected.push(patch.path.clone()),
+            Outcome::Unchanged => {}
+        }
+    }
+    let mut report = format!("distill in {}", root.display());
+    for name in &applied {
+        report.push_str(&format!("\napplied {name}"));
+    }
+    for name in &rejected {
+        report.push_str(&format!("\nrejected {name}"));
+    }
+    if report.lines().count() == 1 {
+        report.push_str("\nnothing to write");
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    struct FixedApprover {
+        accept: bool,
+        seen: Vec<(String, String)>,
+    }
+
+    impl Approver for FixedApprover {
+        fn confirm(&mut self, path: &str, diff: &str) -> Result<bool> {
+            self.seen.push((path.to_owned(), diff.to_owned()));
+            Ok(self.accept)
+        }
+    }
+
+    #[test]
+    fn distill_instruction_includes_goal_and_json_contract() {
+        let prompt = distill_instruction("export stereo calibration check");
+        assert!(prompt.contains("export stereo calibration check"));
+        assert!(prompt.contains("\"files\""));
+        assert!(prompt.contains(".agents/skills/<name>/SKILL.md"));
+    }
+
+    #[test]
+    fn apply_distill_writes_script_and_skill_and_respects_rejection() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let proposal = serde_json::json!({
+            "files": [
+                {
+                    "path": "scripts/cal_check.sh",
+                    "content": "#!/bin/sh\necho ok\n"
+                },
+                {
+                    "path": ".agents/skills/cal-check/SKILL.md",
+                    "content": "---\nname: cal-check\ndescription: Run calibration check\n---\n\nRun `./scripts/cal_check.sh`.\n"
+                }
+            ]
+        })
+        .to_string();
+
+        let mut reject = FixedApprover {
+            accept: false,
+            seen: Vec::new(),
+        };
+        let cancel = Cancellation::new();
+        let report = apply_distill(root.path(), &proposal, &mut reject, &cancel)?;
+        assert!(report.contains("rejected scripts/cal_check.sh"), "{report}");
+        assert!(
+            report.contains("rejected .agents/skills/cal-check/SKILL.md"),
+            "{report}"
+        );
+        assert!(!root.path().join("scripts").exists());
+        assert!(!root.path().join(".agents").exists());
+        assert_eq!(reject.seen.len(), 2);
+
+        let mut accept = FixedApprover {
+            accept: true,
+            seen: Vec::new(),
+        };
+        let report = apply_distill(root.path(), &proposal, &mut accept, &cancel)?;
+        assert!(report.contains("applied scripts/cal_check.sh"), "{report}");
+        assert!(
+            report.contains("applied .agents/skills/cal-check/SKILL.md"),
+            "{report}"
+        );
+        let script = root.path().join("scripts/cal_check.sh");
+        assert_eq!(fs::read_to_string(&script)?, "#!/bin/sh\necho ok\n");
+        assert_ne!(fs::metadata(&script)?.permissions().mode() & 0o111, 0);
+        let skill = root.path().join(".agents/skills/cal-check/SKILL.md");
+        assert!(fs::read_to_string(&skill)?.contains("name: cal-check"));
+        assert_eq!(fs::metadata(&skill)?.permissions().mode() & 0o111, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn apply_distill_refuses_unsafe_paths_and_cancelled_turns() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        symlink(outside.path(), root.path().join("linked"))?;
+
+        for bad in [
+            "../escape.sh",
+            "/tmp/abs.sh",
+            ".git/hooks/pre-commit",
+            "AGENTS.md",
+            "sub/agents.md",
+            "linked/out.sh",
+        ] {
+            let proposal = serde_json::json!({
+                "files": [{"path": bad, "content": "x"}]
+            })
+            .to_string();
+            let mut approver = FixedApprover {
+                accept: true,
+                seen: Vec::new(),
+            };
+            let err = apply_distill(root.path(), &proposal, &mut approver, &Cancellation::new())
+                .unwrap_err();
+            assert!(
+                approver.seen.is_empty(),
+                "path {bad} should be refused before confirmation ({err})"
+            );
+        }
+
+        let cancel = Cancellation::new();
+        assert!(cancel.cancel());
+        let proposal = serde_json::json!({
+            "files": [{"path": "scripts/ok.sh", "content": "#!/bin/sh\n"}]
+        })
+        .to_string();
+        let mut approver = FixedApprover {
+            accept: true,
+            seen: Vec::new(),
+        };
+        let err = apply_distill(root.path(), &proposal, &mut approver, &cancel).unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        assert!(!root.path().join("scripts/ok.sh").exists());
+        Ok(())
+    }
 }

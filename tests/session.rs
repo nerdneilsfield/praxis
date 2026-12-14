@@ -29,11 +29,12 @@ impl Provider for Fixture {
 }
 
 fn call(id: &str, code: &str) -> Value {
+    let code = code.replace("praxis ", &format!("'{}' ", env!("CARGO_BIN_EXE_praxis")));
     json!({"output": [{
         "type": "function_call",
-        "name": "execute",
+        "name": "shell",
         "call_id": id,
-        "arguments": json!({"code": code}).to_string()
+        "arguments": json!({"command": code}).to_string()
     }]})
 }
 
@@ -115,8 +116,7 @@ fn a1_restore_reload_history_scope_and_no_replay() -> Result<()> {
     fs::create_dir_all(global.join("memories"))?;
     fs::write(
         global.join("config.toml"),
-        "[model]\nname='local'\nbase_url='http://127.0.0.1:1/v1'\napi_key_env=''\n\
-         [memory]\nwarn_lines=2\nwarn_tokens=4\n",
+        "[model]\nname='local'\nbase_url='http://127.0.0.1:1/v1'\napi_key_env=''\n",
     )?;
     fs::write(global.join("AGENTS.md"), "global agents v1")?;
     fs::write(global.join("memories/MEMORY.md"), "global memory v1")?;
@@ -137,11 +137,7 @@ fn a1_restore_reload_history_scope_and_no_replay() -> Result<()> {
     // A new session takes the entry files as they are now.
     let mut model = Fixture {
         replies: VecDeque::from([
-            call(
-                "c1",
-                "const r = await praxis.shell('printf ran >> runs.txt; cat runs.txt');\
-                 return await praxis.output.lines(r.outputId, {limit: 1})",
-            ),
+            call("c1", "printf ran >> runs.txt; cat runs.txt"),
             reply("done"),
         ]),
         requests: vec![],
@@ -158,7 +154,7 @@ fn a1_restore_reload_history_scope_and_no_replay() -> Result<()> {
     ] {
         assert!(sent.contains(expected), "{sent}");
     }
-    assert_eq!(model.requests[0]["tools"][0]["name"], "execute");
+    assert_eq!(model.requests[0]["tools"][0]["name"], "shell");
     drop(first);
 
     // Reopening after the documents changed keeps the recorded snapshot.
@@ -183,7 +179,7 @@ fn a1_restore_reload_history_scope_and_no_replay() -> Result<()> {
     assert_eq!(input[2]["type"], "function_call_output");
     assert_eq!(input[2]["call_id"], "c1");
     let restored: Value = serde_json::from_str(input[2]["output"].as_str().unwrap())?;
-    assert_eq!(restored, json!(["ran"]));
+    assert_eq!(restored["output"], "ran");
     assert_eq!(input[3]["content"][0]["text"], "done");
     assert_eq!(input[4]["content"], "beta");
     assert_eq!(fs::read_to_string(workspace.join("runs.txt"))?, "ran");
@@ -195,7 +191,6 @@ fn a1_restore_reload_history_scope_and_no_replay() -> Result<()> {
         report.contains("project memory") && report.contains("estimated"),
         "{report}"
     );
-    assert!(report.contains("warning"), "{report}");
     let db = Connection::open(state.join("history.db"))?;
     let snapshots = db.query_row(
         "SELECT COUNT(*) FROM snapshots WHERE session_id=?1",
@@ -229,8 +224,7 @@ fn a1_restore_reload_history_scope_and_no_replay() -> Result<()> {
         replies: VecDeque::from([
             call(
                 "c1",
-                "return {all: await praxis.history.read(0, 100),\
-                 tail: await praxis.history.read(2, 1)}",
+                "praxis history read --limit 100; praxis history read --after 2 --limit 1",
             ),
             reply("read"),
         ]),
@@ -242,7 +236,13 @@ fn a1_restore_reload_history_scope_and_no_replay() -> Result<()> {
             .as_str()
             .expect("tool result"),
     )?;
-    let all = read["all"].as_array().expect("all events");
+    let parts: Vec<Value> = read["output"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<serde_json::Result<_>>()?;
+    let all = parts[0].as_array().expect("all events");
     let seqs: Vec<i64> = all.iter().map(|e| e["seq"].as_i64().unwrap()).collect();
     assert_eq!(seqs, vec![1, 2, 3, 4]);
     let texts: Vec<&str> = all.iter().map(|e| e["text"].as_str().unwrap()).collect();
@@ -253,7 +253,7 @@ fn a1_restore_reload_history_scope_and_no_replay() -> Result<()> {
             .any(|t| t.contains("alpha") || t.contains("beta") || t.contains("gamma")),
         "{texts:?}"
     );
-    let tail = read["tail"].as_array().expect("tail events");
+    let tail = parts[1].as_array().expect("tail events");
     assert_eq!(tail.len(), 1);
     assert_eq!(tail[0]["seq"], 3);
     drop(third);
@@ -268,19 +268,19 @@ fn a1_restore_reload_history_scope_and_no_replay() -> Result<()> {
         [&crashed_id],
         |r| r.get(0),
     )?;
-    let code = "await praxis.shell('printf crashed >> runs.txt')";
+    let code = "printf crashed >> runs.txt";
     let items = json!([
         {
             "type": "function_call",
-            "name": "execute",
+            "name": "shell",
             "call_id": "u1",
-            "arguments": json!({"code": code}).to_string()
+            "arguments": json!({"command": code}).to_string()
         },
         {
             "type": "function_call",
-            "name": "execute",
+            "name": "shell",
             "call_id": "u2",
-            "arguments": json!({"code": code}).to_string()
+            "arguments": json!({"command": code}).to_string()
         }
     ]);
     for (offset, kind, payload) in [
@@ -307,10 +307,13 @@ fn a1_restore_reload_history_scope_and_no_replay() -> Result<()> {
         requests: vec![],
     };
     assert_eq!(resumed.turn(&mut model, "eta")?, "recovered");
-    // The unfinished turn stays in the history and is not sent again.
     let input = model.requests[0]["input"].as_array().unwrap();
-    assert_eq!(input.len(), 1);
-    assert_eq!(input[0]["content"], "eta");
+    assert_eq!(input[0]["content"], "zeta");
+    assert_eq!(input[3]["call_id"], "u1");
+    assert!(input[3]["output"].as_str().unwrap().contains("unknown"));
+    assert_eq!(input[4]["call_id"], "u2");
+    assert!(input[4]["output"].as_str().unwrap().contains("interrupted"));
+    assert_eq!(input[5]["content"], "eta");
     assert_eq!(fs::read_to_string(workspace.join("runs.txt"))?, "ran");
     let marked: String = db.query_row(
         "SELECT payload FROM events WHERE session_id=?1 AND kind='execution_finished'",
@@ -345,7 +348,7 @@ fn a1_restore_reload_history_scope_and_no_replay() -> Result<()> {
     let cli = |workspace: &Path, args: &[&str]| -> Result<Output> {
         Ok(Command::new(env!("CARGO_BIN_EXE_praxis"))
             .env_clear()
-            .env("HOME", &root)
+            .env("HOME", std::env::var_os("HOME").unwrap())
             .arg("--workspace")
             .arg(workspace)
             .arg("--config")
@@ -417,8 +420,7 @@ fn a2_refine_confirmation_scope_and_no_tools() -> Result<()> {
     fs::create_dir_all(global.join("memories"))?;
     fs::write(
         global.join("config.toml"),
-        "[model]\nname='local'\nbase_url='http://127.0.0.1:1/v1'\napi_key_env=''\n\
-         [memory]\nwarn_lines=2\nwarn_tokens=4\n",
+        "[model]\nname='local'\nbase_url='http://127.0.0.1:1/v1'\napi_key_env=''\n",
     )?;
     fs::write(global.join("AGENTS.md"), "global agents v1")?;
     fs::write(global.join("memories/MEMORY.md"), "global memory v1")?;
@@ -452,7 +454,7 @@ fn a2_refine_confirmation_scope_and_no_tools() -> Result<()> {
     // Tools stay declared and are forbidden by tool_choice, and the request
     // carries the current text of the entry file.
     assert_eq!(model.requests[0]["tool_choice"], "none");
-    assert_eq!(model.requests[0]["tools"][0]["name"], "execute");
+    assert_eq!(model.requests[0]["tools"][0]["name"], "shell");
     let asked = model.requests[0]["input"]
         .as_array()
         .and_then(|input| input.last())
@@ -536,10 +538,7 @@ fn a2_refine_confirmation_scope_and_no_tools() -> Result<()> {
     assert!(!memories.join("notes.txt").exists());
 
     // A tool call that arrives anyway is refused and never executed.
-    let mut model = once(call(
-        "c1",
-        "await praxis.shell('printf refine >> runs.txt')",
-    ));
+    let mut model = once(call("c1", "printf refine >> runs.txt"));
     let mut script = Script::new(&[true]);
     let outcome = session.refine(&config, &mut model, false, &mut script);
     assert!(outcome.is_err());
@@ -679,268 +678,6 @@ fn a2_refine_confirmation_scope_and_no_tools() -> Result<()> {
     Ok(())
 }
 
-/// A model that changes the project while it answers its first request.
-struct Touching {
-    inner: Fixture,
-    file: Option<PathBuf>,
-}
-
-impl Provider for Touching {
-    fn respond(&mut self, request: Value) -> Result<ProviderResponse> {
-        if let Some(file) = self.file.take() {
-            fs::write(file, "changed while the model was answering\n")?;
-        }
-        self.inner.respond(request)
-    }
-}
-
-fn touching(replies: Vec<Value>, file: Option<PathBuf>) -> Touching {
-    Touching {
-        inner: Fixture {
-            replies: VecDeque::from(replies),
-            requests: vec![],
-        },
-        file,
-    }
-}
-
-#[test]
-fn a3_project_check_runs_once_and_repairs_once() -> Result<()> {
-    let root = env::temp_dir().join(format!(
-        "praxis-check-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos()
-    ));
-    let workspace = root.join("work");
-    let global = root.join("config");
-    // The state directory sits inside the project, so the logs and the
-    // database of the session must not count as project changes.
-    let state = workspace.join(".state");
-    let counter = root.join("runs.txt");
-    let script = root.join("fail.sh");
-    fs::create_dir_all(workspace.join(".praxis/memories"))?;
-    fs::create_dir_all(global.join("memories"))?;
-    fs::write(&script, "#!/bin/sh\necho ran >> \"$1\"\nexit 1\n")?;
-    fs::write(
-        global.join("config.toml"),
-        "[model]\nname='local'\nbase_url='http://127.0.0.1:1/v1'\napi_key_env=''\n",
-    )?;
-    fs::write(global.join("AGENTS.md"), "global agents")?;
-    fs::write(global.join("memories/MEMORY.md"), "global memory")?;
-    fs::write(workspace.join("AGENTS.md"), "project agents")?;
-    fs::write(
-        workspace.join(".praxis/memories/MEMORY.md"),
-        "project memory",
-    )?;
-
-    // A repository with a file that is already dirty, a deleted file and an
-    // untracked one.
-    let git = |args: &[&str]| -> Result<()> {
-        let out = Command::new("git")
-            .args([
-                "-c",
-                "user.email=test@example.invalid",
-                "-c",
-                "user.name=test",
-                "-c",
-                "commit.gpgsign=false",
-            ])
-            .args(args)
-            .current_dir(&workspace)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .output()?;
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        Ok(())
-    };
-    fs::write(workspace.join("tracked.txt"), "one\n")?;
-    fs::write(workspace.join("gone.txt"), "bye\n")?;
-    git(&["init", "-q"])?;
-    git(&["add", "tracked.txt", "gone.txt"])?;
-    git(&["commit", "-q", "-m", "init"])?;
-    let tracked = workspace.join("tracked.txt");
-    fs::write(&tracked, "two\n")?;
-    fs::remove_file(workspace.join("gone.txt"))?;
-    fs::write(workspace.join("untracked.txt"), "new\n")?;
-
-    // A check that always fails and keeps its own count outside the project.
-    let project = workspace.join(".praxis/project.toml");
-    let check = |rounds: u8| {
-        format!(
-            "[check]\ncommand=['/bin/sh',{:?},{:?}]\nrepair_rounds={rounds}\n",
-            script.display().to_string(),
-            counter.display().to_string()
-        )
-    };
-    fs::write(&project, check(0))?;
-    set_project_trust(&state, &workspace, true)?;
-    let config = Config::load(Options {
-        workspace: Some(workspace.clone()),
-        config: Some(global.join("config.toml")),
-        state_dir: Some(state.clone()),
-        ..Default::default()
-    })?;
-    let runs = || -> Result<usize> {
-        Ok(fs::read_to_string(&counter)
-            .unwrap_or_default()
-            .lines()
-            .count())
-    };
-    let mut session = Session::create(&config)?;
-    let id = session.id().to_owned();
-
-    // A turn that changes nothing never runs the check, not even the first one.
-    let mut model = touching(vec![reply("one")], None);
-    assert_eq!(session.turn(&mut model, "alpha")?, "one");
-    assert_eq!(model.inner.requests.len(), 1);
-    assert_eq!(runs()?, 0);
-
-    // The file that was already dirty changes while the model answers: the
-    // closing check runs once.
-    let mut model = touching(vec![reply("two")], Some(tracked.clone()));
-    let out = session.turn(&mut model, "beta")?;
-    assert_eq!(model.inner.requests.len(), 1);
-    assert!(
-        out.starts_with("two") && out.contains("check failed: exit code 1"),
-        "{out}"
-    );
-    let log = out.split("log ").nth(1).expect("log path").trim();
-    assert!(Path::new(log).exists(), "{log}");
-    assert_eq!(runs()?, 1);
-
-    // An edit between two turns belongs to no turn, so nothing runs.
-    fs::write(&tracked, "changed between turns\n")?;
-    let mut model = touching(vec![reply("three")], None);
-    assert_eq!(session.turn(&mut model, "gamma")?, "three");
-    assert_eq!(runs()?, 1);
-
-    // The repair round is read from the project file at the start of the turn.
-    // The failure goes back to the model of this session once, with its tools,
-    // and the check runs once more.
-    fs::write(&project, check(1))?;
-    let mut model = touching(
-        vec![reply("four"), reply("repaired")],
-        Some(tracked.clone()),
-    );
-    let out = session.turn(&mut model, "delta")?;
-    assert_eq!(model.inner.requests.len(), 2);
-    assert_eq!(runs()?, 3);
-    assert_eq!(out.matches("check failed: exit code 1").count(), 2, "{out}");
-    let asked = model.inner.requests[1]["input"].as_array().expect("input");
-    assert!(
-        asked
-            .last()
-            .and_then(|last| last["content"].as_str())
-            .is_some_and(
-                |text| text.contains("project check failed") && text.contains("exit code 1")
-            ),
-        "{asked:?}"
-    );
-
-    // Both runs stay in the turn of the prompt, and the turn ends once.
-    let db = Connection::open(state.join("history.db"))?;
-    let turn: String = db.query_row(
-        "SELECT turn_id FROM events WHERE session_id=?1 ORDER BY seq DESC LIMIT 1",
-        [&id],
-        |r| r.get(0),
-    )?;
-    let kinds: Vec<String> = {
-        let mut stmt =
-            db.prepare("SELECT kind FROM events WHERE session_id=?1 AND turn_id=?2 ORDER BY seq")?;
-        stmt.query_map(params![id, turn], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    assert_eq!(
-        kinds.iter().filter(|kind| *kind == "project_check").count(),
-        2,
-        "{kinds:?}"
-    );
-    assert_eq!(
-        kinds.iter().filter(|kind| *kind == "turn_finished").count(),
-        1,
-        "{kinds:?}"
-    );
-    let finished: i64 = db.query_row(
-        "SELECT COUNT(*) FROM events WHERE session_id=?1 AND kind='turn_finished'",
-        [&id],
-        |r| r.get(0),
-    )?;
-    assert_eq!(finished, 4);
-    // The record of the turn carries the text the turn returned.
-    let recorded: String = db.query_row(
-        "SELECT payload FROM events WHERE session_id=?1 AND kind='turn_finished' \
-         ORDER BY seq DESC LIMIT 1",
-        [&id],
-        |r| r.get(0),
-    )?;
-    let recorded: Value = serde_json::from_str(&recorded)?;
-    assert_eq!(recorded["text"], out);
-
-    // The repair round is replayed with the conversation, the records of the
-    // checks are not, and a turn without a change still runs nothing.
-    drop(session);
-    let mut resumed = Session::resume(&config, &id)?;
-    let mut model = touching(vec![reply("resumed")], None);
-    assert_eq!(resumed.turn(&mut model, "zeta")?, "resumed");
-    let input = model.inner.requests[0]["input"].as_array().expect("input");
-    assert!(
-        input.iter().any(|item| item["content"]
-            .as_str()
-            .is_some_and(|text| text.contains("project check failed"))),
-        "{input:?}"
-    );
-    assert!(
-        input
-            .iter()
-            .any(|item| item["content"][0]["text"].as_str() == Some("repaired")),
-        "{input:?}"
-    );
-    assert!(
-        !input.iter().any(|item| item.get("round").is_some()),
-        "{input:?}"
-    );
-    assert_eq!(runs()?, 3);
-
-    // A directory that is not a repository is compared the same way. A link
-    // is recorded by its own target and never followed, and a FIFO is never
-    // opened, so the walk cannot block.
-    let plain = root.join("plain");
-    let outside = root.join("outside.txt");
-    fs::create_dir_all(plain.join(".praxis/memories"))?;
-    fs::write(plain.join(".praxis/project.toml"), check(0))?;
-    fs::write(plain.join("notes.md"), "notes\n")?;
-    fs::write(&outside, "outside\n")?;
-    std::os::unix::fs::symlink(&outside, plain.join("link.md"))?;
-    assert!(
-        Command::new("mkfifo")
-            .arg(plain.join("pipe"))
-            .status()?
-            .success()
-    );
-    set_project_trust(&plain.join(".state"), &plain, true)?;
-    let plain_config = Config::load(Options {
-        workspace: Some(plain.clone()),
-        config: Some(global.join("config.toml")),
-        state_dir: Some(plain.join(".state")),
-        ..Default::default()
-    })?;
-    let mut session = Session::create(&plain_config)?;
-    let mut model = touching(vec![reply("behind the link")], Some(outside));
-    assert_eq!(session.turn(&mut model, "alpha")?, "behind the link");
-    assert_eq!(runs()?, 3);
-    let mut model = touching(vec![reply("in the tree")], Some(plain.join("notes.md")));
-    let out = session.turn(&mut model, "beta")?;
-    assert!(out.contains("check failed: exit code 1"), "{out}");
-    assert_eq!(runs()?, 4);
-    Ok(())
-}
-
 #[test]
 fn a4_linked_entry_is_refused_before_it_is_read() -> Result<()> {
     let root = env::temp_dir().join(format!(
@@ -959,8 +696,7 @@ fn a4_linked_entry_is_refused_before_it_is_read() -> Result<()> {
     fs::create_dir_all(global.join("memories"))?;
     fs::write(
         global.join("config.toml"),
-        "[model]\nname='local'\nbase_url='http://127.0.0.1:1/v1'\napi_key_env=''\n\
-         [memory]\nwarn_lines=2\nwarn_tokens=4\n",
+        "[model]\nname='local'\nbase_url='http://127.0.0.1:1/v1'\napi_key_env=''\n",
     )?;
     fs::write(global.join("AGENTS.md"), "global agents v1")?;
     fs::write(global.join("memories/MEMORY.md"), "global memory v1")?;

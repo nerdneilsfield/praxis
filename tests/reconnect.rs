@@ -328,6 +328,7 @@ fn serve_stream(
         .rev()
         .find(|item| item["role"] == "user")
         .and_then(|item| item["content"].as_str())
+        .map(without_meter)
         .unwrap_or_default();
     match prompt {
         "wait for headers" => {
@@ -871,12 +872,12 @@ impl TestConnection {
     }
 }
 
-fn function_call(code: &str) -> Value {
+fn function_call(command: &str) -> Value {
     json!([{
         "type": "function_call",
-        "name": "execute",
+        "name": "shell",
         "call_id": "c1",
-        "arguments": json!({"code": code}).to_string()
+        "arguments": json!({"command": command}).to_string()
     }])
 }
 
@@ -886,6 +887,19 @@ fn final_answer(text: &str) -> Value {
         "role": "assistant",
         "content": [{"type": "output_text", "text": text}]
     }])
+}
+
+fn without_meter(value: &str) -> &str {
+    value.split("\n\n[Praxis meter").next().unwrap()
+}
+
+fn assert_meter_status(request: &Value) {
+    let last = request["input"].as_array().unwrap().last().unwrap();
+    let content = last["content"]
+        .as_str()
+        .or_else(|| last["output"].as_str())
+        .unwrap();
+    assert!(content.contains("\n\n[Praxis meter"), "{content}");
 }
 
 #[test]
@@ -916,10 +930,19 @@ fn run_without_daemon_stays_in_process() -> Result<()> {
 
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["model"], "reconnect-test");
-    assert_eq!(request["input"][0]["content"], "/models");
-    gateway.respond(function_call("await praxis.shell('echo run >> marker')"))?;
+    assert_eq!(
+        without_meter(request["input"][0]["content"].as_str().unwrap()),
+        "/models"
+    );
+    assert_meter_status(&request);
+    gateway.respond(function_call("echo run >> marker"))?;
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["input"].as_array().map(Vec::len), Some(3));
+    assert_eq!(
+        without_meter(request["input"][0]["content"].as_str().unwrap()),
+        "/models"
+    );
+    assert_meter_status(&request);
     gateway.respond(final_answer("done"))?;
 
     let output = run_with_timeout(child, Duration::from_secs(10))?;
@@ -971,7 +994,11 @@ fn reconnect_attach_twice_runs_once() -> Result<()> {
     let (session, _) = session_and_turn(run)?;
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["model"], "reconnect-test");
-    assert_eq!(request["input"][0]["content"], "/models");
+    assert_eq!(
+        without_meter(request["input"][0]["content"].as_str().unwrap()),
+        "/models"
+    );
+    assert_meter_status(&request);
     let control = |action: &str| {
         command(&home)
             .arg("--state-dir")
@@ -984,10 +1011,15 @@ fn reconnect_attach_twice_runs_once() -> Result<()> {
     let refused = control("restart")?;
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains(&session));
-    gateway.respond(function_call("await praxis.shell('echo run >> marker')"))?;
+    gateway.respond(function_call("echo run >> marker"))?;
 
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["input"].as_array().map(Vec::len), Some(3));
+    assert_eq!(
+        without_meter(request["input"][0]["content"].as_str().unwrap()),
+        "/models"
+    );
+    assert_meter_status(&request);
 
     let first = attach(&home, &workspace, &state, &session, 0)?;
     let lines = first_attach_events(first, &gateway, final_answer("done"), 5)?;
@@ -1032,6 +1064,87 @@ fn reconnect_attach_twice_runs_once() -> Result<()> {
 }
 
 #[test]
+fn persistent_interpreters_across_daemon_turns() -> Result<()> {
+    let root = TempDir::new()?;
+    let home = root.path.join("home");
+    let workspace = root.path.join("work");
+    let state = root.path.join("state");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir_all(&state)?;
+
+    let mut gateway = Gateway::start()?;
+    let mut daemon = Daemon::start(&home, &workspace, &state)?;
+
+    let run = run_client(&home, &workspace, &state, &gateway.base_url())?;
+    let (session, turn) = session_and_turn(run)?;
+    let timeout = Duration::from_secs(10);
+    gateway.request(timeout)?;
+    for (args, expected) in [
+        (
+            json!({"command":"mkdir nested; cd nested; value=40; add() { echo $((value+2)); }"}),
+            "",
+        ),
+        (
+            json!({"code":"import os, asyncio, subprocess\nn=41\nprint(os.path.basename(os.getcwd()))"}),
+            "work",
+        ),
+    ] {
+        let mut call = function_call("");
+        call[0]["name"] = json!(if args.get("code").is_some() {
+            "python"
+        } else {
+            "shell"
+        });
+        call[0]["arguments"] = json!(args.to_string());
+        gateway.respond(call)?;
+        let request = gateway.request(timeout)?;
+        let result: Value = serde_json::from_str(without_meter(
+            request["input"].as_array().unwrap().last().unwrap()["output"]
+                .as_str()
+                .unwrap(),
+        ))?;
+        assert_eq!(result["output"].as_str().unwrap().trim(), expected);
+    }
+    gateway.respond(final_answer("saved"))?;
+    wait_for_event(&state, &session, &turn, "turn_finished")?;
+    let next = run_client_prompt_session(
+        &home,
+        &workspace,
+        &state,
+        &gateway.base_url(),
+        Some(&session),
+        "reuse",
+    )?;
+    gateway.request(timeout)?;
+    gateway.respond(function_call(
+        "add; basename \"$PWD\"; praxis session context >/dev/null",
+    ))?;
+    let request = gateway.request(timeout)?;
+    let result: Value = serde_json::from_str(without_meter(
+        request["input"].as_array().unwrap().last().unwrap()["output"]
+            .as_str()
+            .unwrap(),
+    ))?;
+    assert_eq!(result["output"], "42\nnested\n");
+    assert_eq!(result["exitCode"], 0);
+    let mut call = function_call("");
+    call[0]["name"] = json!("python");
+    call[0]["arguments"]=json!({"code":"await asyncio.sleep(0)\nprint(n+1)\nsubprocess.check_output(['praxis','session','context'])"}).to_string().into();
+    gateway.respond(call)?;
+    let request = gateway.request(timeout)?;
+    let result: Value = serde_json::from_str(without_meter(
+        request["input"].as_array().unwrap().last().unwrap()["output"]
+            .as_str()
+            .unwrap(),
+    ))?;
+    assert_eq!(result["output"], "42\n");
+    gateway.respond(final_answer("ok"))?;
+    assert!(run_with_timeout(next, timeout)?.status.success());
+    daemon.stop()
+}
+
+#[test]
 fn context_is_local_and_compact_uses_a_model_handoff() -> Result<()> {
     let root = TempDir::new()?;
     let home = root.path.join("home");
@@ -1048,11 +1161,10 @@ fn context_is_local_and_compact_uses_a_model_handoff() -> Result<()> {
     let (session, _) = session_and_turn(run)?;
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["model"], "reconnect-test");
-    gateway.respond(function_call(
-        "await praxis.shell('printf 0123456789 > data.txt')",
-    ))?;
+    gateway.respond(function_call("printf 0123456789 > data.txt"))?;
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["input"].as_array().map(Vec::len), Some(3));
+    assert_meter_status(&request);
     gateway.respond(final_answer("done"))?;
 
     let second = run_client_prompt_session(
@@ -1065,6 +1177,7 @@ fn context_is_local_and_compact_uses_a_model_handoff() -> Result<()> {
     )?;
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["tool_choice"], "auto");
+    assert_meter_status(&request);
     gateway.respond(final_answer("second done"))?;
     let output = run_with_timeout(second, Duration::from_secs(10))?;
     assert!(
@@ -1108,11 +1221,56 @@ fn context_is_local_and_compact_uses_a_model_handoff() -> Result<()> {
     )?;
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["tool_choice"], "none");
-    assert_eq!(request["tools"][0]["name"], "execute");
+    let mut listener = TestConnection::connect(&praxis::daemon::socket_path(&state))?;
+    listener
+        .send(json!({"op":"attach","session_id":session,"after":last_seq(&state,&session)?}))?;
+    let frame = listener.read()?;
+    assert_eq!(frame["busy"], true);
+    assert!(frame["turn_id"].is_string());
+    for action in ["context", "usage", "fork"] {
+        let query = session_command(
+            &home,
+            &workspace,
+            &state,
+            &gateway.base_url(),
+            &session,
+            action,
+        )?;
+        let output = run_with_timeout(query, Duration::from_secs(10))?;
+        assert!(
+            output.status.success(),
+            "{action}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert_eq!(request["tools"][0]["name"], "shell");
     assert!(
         request
             .to_string()
             .contains("previous summary, new conversation")
+    );
+    let stopped = cancel_turn(
+        &home,
+        &workspace,
+        &state,
+        &session,
+        frame["turn_id"].as_str().unwrap(),
+    )?;
+    assert!(stopped.status.success());
+    let cancelled = run_with_timeout(compact, Duration::from_secs(3))?;
+    assert!(!cancelled.status.success());
+    gateway.respond(final_answer("discarded"))?;
+    let compact = session_command(
+        &home,
+        &workspace,
+        &state,
+        &gateway.base_url(),
+        &session,
+        "compact",
+    )?;
+    assert_eq!(
+        gateway.request(Duration::from_secs(10))?["tool_choice"],
+        "none"
     );
     gateway.respond(final_answer(
         "GOAL finish the compact test\nDECISIONS use one model handoff\nNEXT verify",
@@ -1206,9 +1364,7 @@ fn restart_marks_execution_unknown() -> Result<()> {
     let (session, _) = session_and_turn(run)?;
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["model"], "reconnect-test");
-    gateway.respond(function_call(
-        "await praxis.shell('echo run >> marker; sleep 2')",
-    ))?;
+    gateway.respond(function_call("echo run >> marker; sleep 2"))?;
 
     let deadline = Instant::now() + Duration::from_secs(10);
     while !workspace.join("marker").exists() {
@@ -1308,19 +1464,22 @@ fn agent_delegate_has_independent_context_and_follows_parent_cancel() -> Result<
     let (session, first_turn) = session_and_turn(first)?;
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["model"], "reconnect-test");
-    gateway.respond(function_call(
-        "return await praxis.agent.delegate('inspect from a child');",
-    ))?;
+    gateway.respond(function_call("praxis delegate 'inspect from a child'"))?;
 
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["model"], "reconnect-test");
     assert_eq!(request["input"].as_array().map(Vec::len), Some(1));
-    assert_eq!(request["input"][0]["content"], "inspect from a child");
+    assert_eq!(
+        without_meter(request["input"][0]["content"].as_str().unwrap()),
+        "inspect from a child"
+    );
+    assert_meter_status(&request);
     gateway.respond(function_call(
-        "let nested;\
-         try { await praxis.agent.delegate('too deep'); nested = 'allowed'; }\
-         catch (error) { nested = String(error); }\
-         return {cwd: process.cwd(), nested, mcp: await praxis.mcp.servers()};",
+        "cwd=$(pwd)\n\
+         nested_err=$(praxis delegate 'too deep' 2>&1)\n\
+         nested_rc=$?\n\
+         mcp=$(praxis mcp list) || exit $?\n\
+         printf 'CWD=%s\\nNESTED_RC=%s\\nNESTED_ERR=%s\\nMCP=%s\\n' \"$cwd\" \"$nested_rc\" \"$nested_err\" \"$mcp\"",
     ))?;
 
     let request = gateway.request(Duration::from_secs(10))?;
@@ -1331,16 +1490,26 @@ fn agent_delegate_has_independent_context_and_follows_parent_cancel() -> Result<
         .find(|item| item["type"] == "function_call_output")
         .and_then(|item| item["output"].as_str())
         .ok_or("child request has no execution output")?;
-    let child_output: Value = serde_json::from_str(child_output)?;
-    assert_eq!(
-        child_output["cwd"],
-        workspace.canonicalize()?.to_str().unwrap()
-    );
-    assert_eq!(
-        child_output["nested"],
-        "Error: nested delegation is not allowed"
-    );
-    assert_eq!(child_output["mcp"], json!(["echo"]));
+    let child_output: Value = serde_json::from_str(without_meter(child_output))?;
+    assert_eq!(child_output["exitCode"], 0, "{child_output}");
+    let text = child_output["output"]
+        .as_str()
+        .ok_or("child shell result has no output")?;
+    let expected_cwd = format!("CWD={}\n", workspace.canonicalize()?.to_str().unwrap());
+    assert!(text.contains(&expected_cwd), "{text}");
+    assert!(text.contains("NESTED_RC="), "{text}");
+    assert!(!text.contains("NESTED_RC=0\n"), "{text}");
+    let nested_err = text
+        .split_once("NESTED_ERR=")
+        .and_then(|(_, rest)| rest.split_once("\nMCP="))
+        .map(|(err, _)| err)
+        .unwrap_or_default();
+    assert!(!nested_err.trim().is_empty(), "{text}");
+    let mcp_section = text
+        .split_once("\nMCP=")
+        .map(|(_, after)| after)
+        .unwrap_or_default();
+    assert!(mcp_section.contains("echo"), "{text}");
     gateway.respond(final_answer("child result"))?;
 
     let request = gateway.request(Duration::from_secs(10))?;
@@ -1351,7 +1520,22 @@ fn agent_delegate_has_independent_context_and_follows_parent_cancel() -> Result<
         .find(|item| item["type"] == "function_call_output")
         .and_then(|item| item["output"].as_str())
         .ok_or("parent request has no execution output")?;
-    assert!(parent_output.contains("child result"), "{parent_output}");
+    let parent_shell: Value = serde_json::from_str(without_meter(parent_output))?;
+    assert_eq!(parent_shell["exitCode"], 0, "{parent_shell}");
+    let delegated: Value = serde_json::from_str(
+        parent_shell["output"]
+            .as_str()
+            .ok_or("parent shell result has no output")?
+            .trim(),
+    )?;
+    assert_eq!(delegated["answer"], "child result", "{delegated}");
+    assert!(
+        delegated["childSessionId"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()),
+        "{delegated}"
+    );
+    assert_meter_status(&request);
     gateway.respond(final_answer("parent result"))?;
     wait_for_event(&state, &session, &first_turn, "turn_finished")?;
 
@@ -1366,11 +1550,13 @@ fn agent_delegate_has_independent_context_and_follows_parent_cancel() -> Result<
     let (_, second_turn) = session_and_turn(second)?;
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["model"], "reconnect-test");
-    gateway.respond(function_call(
-        "return await praxis.agent.delegate('wait in the child');",
-    ))?;
+    gateway.respond(function_call("praxis delegate 'wait in the child'"))?;
     let request = gateway.request(Duration::from_secs(10))?;
-    assert_eq!(request["input"][0]["content"], "wait in the child");
+    assert_eq!(
+        without_meter(request["input"][0]["content"].as_str().unwrap()),
+        "wait in the child"
+    );
+    assert_meter_status(&request);
 
     let cancelled = cancel_turn(&home, &workspace, &state, &session, &second_turn)?;
     assert!(
@@ -1418,14 +1604,39 @@ fn agent_delegate_inherits_the_execute_deadline_without_listing_the_child() -> R
     let _request = gateway.request(Duration::from_secs(10))?;
     let started = Instant::now();
     gateway.respond(function_call(
-        "await new Promise(resolve => setTimeout(resolve, 400));\
-         return await praxis.agent.delegate('sleep in the child');",
+        "sleep 0.4; praxis delegate 'sleep in the child'",
     ))?;
     let child_request = gateway.request(Duration::from_secs(10))?;
-    assert_eq!(child_request["input"][0]["content"], "sleep in the child");
-    gateway.respond(function_call(
-        "return await praxis.shell('echo $$ > child.pid; exec sleep 5');",
-    ))?;
+    assert_eq!(
+        without_meter(child_request["input"][0]["content"].as_str().unwrap()),
+        "sleep in the child"
+    );
+    assert_meter_status(&child_request);
+    gateway.respond(function_call("echo $$ > child.pid; exec sleep 5"))?;
+
+    let parent_request = gateway.request(Duration::from_secs(10))?;
+    assert!(
+        started.elapsed() < Duration::from_millis(900),
+        "the parent waited {:?}",
+        started.elapsed()
+    );
+    let timeout = parent_request["input"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|item| item["type"] == "function_call_output")
+        .and_then(|item| item["output"].as_str())
+        .ok_or("timed-out request has no execution output")?;
+    let timeout: Value = serde_json::from_str(without_meter(timeout))?;
+    assert_eq!(timeout["timedOut"], true);
+    assert!(timeout["elapsedMs"].is_u64());
+    assert!(
+        timeout["outputId"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
+    assert_meter_status(&parent_request);
+    gateway.respond(final_answer("deadline handled"))?;
 
     let attached = attach(&home, &workspace, &state, &session, 0)?;
     let output = run_with_timeout(attached, Duration::from_secs(3))?;
@@ -1434,20 +1645,24 @@ fn agent_delegate_inherits_the_execute_deadline_without_listing_the_child() -> R
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(
-        started.elapsed() < Duration::from_millis(900),
-        "the parent waited {:?}",
-        started.elapsed()
-    );
     let parent_events = session_events(&state, &session)?;
-    let timed_out = parent_events
+    let finished = parent_events
         .iter()
         .find(|event| event["kind"] == "execution_finished")
-        .and_then(|event| event["payload"]["error"].as_str())
-        .ok_or("the parent execution has no timeout error")?;
+        .ok_or("the parent execution did not finish")?;
     assert!(
-        timed_out.contains("execute timeout after 600 ms"),
-        "{timed_out}"
+        finished["payload"].get("error").is_none(),
+        "{}",
+        finished["payload"]
+    );
+    let recorded = finished["payload"]["output"]
+        .as_str()
+        .ok_or("the parent execution has no timeout output")?;
+    assert_eq!(serde_json::from_str::<Value>(recorded)?, timeout);
+    assert!(
+        parent_events
+            .iter()
+            .any(|event| event["kind"] == "turn_finished")
     );
 
     let child_session: String = Connection::open(state.join("history.db"))?.query_row(
@@ -1499,11 +1714,6 @@ fn a2_cancel_matching_turn_stops_process_groups_and_allows_resume() -> Result<()
     fs::create_dir_all(&home)?;
     fs::create_dir_all(workspace.join(".praxis/memories"))?;
     fs::create_dir_all(&state)?;
-    fs::write(
-        workspace.join(".praxis/project.toml"),
-        "[check]\ncommand=['/bin/sh','-c','echo $$ > check.pid; sleep 30']\n\
-         on='workspace_changed'\nrepair_rounds=0\n",
-    )?;
     let trusted = command(&home)
         .arg("--workspace")
         .arg(&workspace)
@@ -1531,8 +1741,8 @@ fn a2_cancel_matching_turn_stops_process_groups_and_allows_resume() -> Result<()
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["model"], "reconnect-test");
     gateway.respond(function_call(
-        "await praxis.process.start('echo $$ > process-parent.pid; sleep 30 & echo $! > process-child.pid; wait');\
-         await praxis.shell('echo $$ > shell.pid; sleep 30 & echo $! > child.pid; wait')",
+        "praxis process start 'echo $$ > process-parent.pid; sleep 30 & echo $! > process-child.pid; wait' >/dev/null || exit $?\n\
+         echo $$ > shell.pid; sleep 30 & echo $! > child.pid; wait",
     ))?;
     let shell_pid = wait_for_pid(&workspace.join("shell.pid"), Duration::from_secs(10))?;
     let child_pid = wait_for_pid(&workspace.join("child.pid"), Duration::from_secs(10))?;
@@ -1597,31 +1807,39 @@ fn a2_cancel_matching_turn_stops_process_groups_and_allows_resume() -> Result<()
         &state,
         &gateway.base_url(),
         Some(&session),
-        "run a check",
+        "run a command",
     )?;
     let (next_session, second_turn) = session_and_turn(second)?;
     assert_eq!(next_session, session);
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["model"], "reconnect-test");
+    assert_meter_status(&request);
 
     let stale = cancel_turn(&home, &workspace, &state, &session, &first_turn)?;
     assert!(!stale.status.success());
-    gateway.respond(function_call("await praxis.shell('echo changed > marker')"))?;
-    let request = gateway.request(Duration::from_secs(10))?;
-    assert_eq!(request["input"].as_array().map(Vec::len), Some(3));
-    gateway.respond(final_answer("before check"))?;
-    let check_pid = wait_for_pid(&workspace.join("check.pid"), Duration::from_secs(10))?;
-    assert!(process_exists(check_pid));
 
+    gateway.respond(function_call("echo $$ > second.pid; sleep 30"))?;
+    let shell_pid = wait_for_pid(&workspace.join("second.pid"), Duration::from_secs(10))?;
     let cancelled = cancel_turn(&home, &workspace, &state, &session, &second_turn)?;
     assert!(
         cancelled.status.success(),
         "{}",
         String::from_utf8_lossy(&cancelled.stderr)
     );
-    wait_for_exit(check_pid, Duration::from_secs(5))?;
+    wait_for_exit(shell_pid, Duration::from_secs(5))?;
     wait_for_event(&state, &session, &second_turn, "turn_cancelled")?;
 
+    let mut undo = TestConnection::connect(&praxis::daemon::socket_path(&state))?;
+    undo.send(
+        json!({"op":"undo","workspace":workspace.display().to_string(),"session_id":session}),
+    )?;
+    let preview = undo.read()?;
+    assert_eq!(preview["type"], "undo_confirm", "{preview}");
+    assert!(preview["preview"].as_str().unwrap().contains("second.pid"));
+    undo.send(json!({"type":"answer","accepted":true}))?;
+    let result = undo.read()?;
+    assert_eq!(result["type"], "result", "{result}");
+    assert!(!workspace.join("second.pid").exists(), "{result}");
     let third = run_client_prompt_session(
         &home,
         &workspace,
@@ -1632,6 +1850,25 @@ fn a2_cancel_matching_turn_stops_process_groups_and_allows_resume() -> Result<()
     )?;
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["model"], "reconnect-test");
+    let restored = request["input"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|item| item["role"] == "user" && item["content"].as_str() == Some("run a command"))
+        .ok_or("continued request lost the cancelled user prompt")?;
+    assert_eq!(restored["content"], "run a command");
+    let cancelled_output = request["input"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|item| item["type"] == "function_call_output")
+        .and_then(|item| item["output"].as_str())
+        .ok_or("continued request lost the cancelled tool result")?;
+    assert!(
+        cancelled_output.contains("turn cancelled"),
+        "{cancelled_output}"
+    );
+    assert_meter_status(&request);
     gateway.respond(final_answer("continued"))?;
     let output = run_with_timeout(third, Duration::from_secs(10))?;
     assert!(
@@ -1888,6 +2125,532 @@ fn a2_http_cancel_and_online_delta_allow_the_session_to_continue() -> Result<()>
         |row| row.get(0),
     )?;
     assert_eq!(leaked, 0);
+
+    daemon.stop()?;
+    Ok(())
+}
+
+fn parse_seq(stdout: &str) -> Result<i64> {
+    stdout
+        .split_whitespace()
+        .skip_while(|part| *part != "seq")
+        .nth(1)
+        .ok_or_else(|| format!("missing seq in {stdout:?}"))?
+        .parse()
+        .map_err(Into::into)
+}
+
+#[test]
+fn m25_steer_mid_tool_and_before_finish_plus_queue_next_turn() -> Result<()> {
+    let root = TempDir::new()?;
+    let home = root.path.join("home");
+    let workspace = root.path.join("work");
+    let state = root.path.join("state");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir_all(&state)?;
+
+    let mut gateway = Gateway::start()?;
+    let mut daemon = Daemon::start(&home, &workspace, &state)?;
+
+    let first = run_client_prompt(
+        &home,
+        &workspace,
+        &state,
+        &gateway.base_url(),
+        "start build",
+    )?;
+    let (session, first_turn) = session_and_turn(first)?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(
+        without_meter(request["input"][0]["content"].as_str().unwrap()),
+        "start build"
+    );
+    gateway.respond(function_call(
+        "echo built >> build.log; echo $$ > build.pid; while [ ! -f release.flag ]; do sleep 0.02; done",
+    ))?;
+    let _ = wait_for_pid(&workspace.join("build.pid"), Duration::from_secs(10))?;
+
+    // Two steers arrive while the shell command is still running; both terminals disconnect right after ack.
+    let steer1 = command(&home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--state-dir")
+        .arg(&state)
+        .args(["session", "steer", &session, "keep ABI"])
+        .output()?;
+    assert!(
+        steer1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&steer1.stderr)
+    );
+    let steer1_out = String::from_utf8_lossy(&steer1.stdout);
+    assert!(steer1_out.contains(&first_turn), "{steer1_out}");
+    let seq1 = parse_seq(&steer1_out)?;
+
+    let steer2 = command(&home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--state-dir")
+        .arg(&state)
+        .args(["session", "steer", &session, "keep symbols"])
+        .output()?;
+    assert!(
+        steer2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&steer2.stderr)
+    );
+    let seq2 = parse_seq(&String::from_utf8_lossy(&steer2.stdout))?;
+    assert!(seq2 > seq1);
+
+    // Queue a next-turn task while t1 is running.
+    let queued = command(&home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--model")
+        .arg("reconnect-test")
+        .arg("--base-url")
+        .arg(gateway.base_url())
+        .args(["session", "queue", &session, "build ARM package"])
+        .output()?;
+    assert!(
+        queued.status.success(),
+        "{}",
+        String::from_utf8_lossy(&queued.stderr)
+    );
+    let q_seq = parse_seq(&String::from_utf8_lossy(&queued.stdout))?;
+
+    // Release the shell command so t1 proceeds to the next model request.
+    fs::write(workspace.join("release.flag"), "go\n")?;
+
+    let second_req = gateway.request(Duration::from_secs(10))?;
+    let input = second_req["input"].as_array().unwrap();
+    let user_texts: Vec<&str> = input
+        .iter()
+        .filter(|item| item["role"] == "user")
+        .filter_map(|item| item["content"].as_str())
+        .map(without_meter)
+        .collect();
+    assert_eq!(user_texts, vec!["start build", "keep ABI", "keep symbols"]);
+    assert_meter_status(&second_req);
+
+    // Send a 3rd steer right before the model replies with final text (no tool calls).
+    let steer3 = command(&home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--state-dir")
+        .arg(&state)
+        .args(["session", "steer", &session, "also check exports"])
+        .output()?;
+    assert!(
+        steer3.status.success(),
+        "{}",
+        String::from_utf8_lossy(&steer3.stderr)
+    );
+    let seq3 = parse_seq(&String::from_utf8_lossy(&steer3.stdout))?;
+
+    // Model returns text without tools -> Core must keep it as intermediate reply and continue t1!
+    gateway.respond(final_answer("intermediate answer"))?;
+
+    let third_req = gateway.request(Duration::from_secs(10))?;
+    let third_json = third_req.to_string();
+    assert!(third_json.contains("intermediate answer"), "{third_json}");
+    let last_user = third_req["input"]
+        .as_array()
+        .unwrap()
+        .last()
+        .and_then(|item| item["content"].as_str())
+        .map(without_meter)
+        .unwrap_or_default();
+    assert_eq!(last_user, "also check exports");
+
+    // Finish t1 normally -> queued "build ARM package" must start automatically as t2.
+    gateway.respond(final_answer("final t1 answer"))?;
+
+    let queued_req = gateway.request(Duration::from_secs(10))?;
+    let last_user = queued_req["input"]
+        .as_array()
+        .unwrap()
+        .last()
+        .and_then(|item| item["content"].as_str())
+        .map(without_meter)
+        .unwrap_or_default();
+    assert_eq!(last_user, "build ARM package");
+    gateway.respond(final_answer("arm done"))?;
+
+    wait_for_event(&state, &session, "t2", "turn_finished")?;
+
+    // Original build ran once; all steers & queue delivered once with matching source_seq.
+    assert_eq!(
+        fs::read_to_string(workspace.join("build.log"))?
+            .matches("built")
+            .count(),
+        1
+    );
+    let events = session_events(&state, &session)?;
+    let source_seqs: Vec<i64> = events
+        .iter()
+        .filter(|e| e["kind"] == "user_message")
+        .filter_map(|e| e["payload"]["source_seq"].as_i64())
+        .collect();
+    assert_eq!(source_seqs, vec![seq1, seq2, seq3, q_seq]);
+
+    // Terminal B reconnects after seq1 and reads delivery records without re-running anything.
+    let reattached = attach(&home, &workspace, &state, &session, seq1)?;
+    let output = run_with_timeout(reattached, Duration::from_secs(10))?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reattached_text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        reattached_text.contains(&format!("\"source_seq\":{seq1}")),
+        "{reattached_text}"
+    );
+    assert!(
+        reattached_text.contains(&format!("\"source_seq\":{q_seq}")),
+        "{reattached_text}"
+    );
+
+    // No pending messages remain.
+    let pending = command(&home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--state-dir")
+        .arg(&state)
+        .args(["session", "queue", &session])
+        .output()?;
+    assert!(pending.status.success());
+    assert!(
+        String::from_utf8_lossy(&pending.stdout).contains("no pending messages"),
+        "{}",
+        String::from_utf8_lossy(&pending.stdout)
+    );
+
+    daemon.stop()?;
+    Ok(())
+}
+
+#[test]
+fn m25_redirect_cancels_pauses_old_queue_and_can_read_prior_artifacts() -> Result<()> {
+    let root = TempDir::new()?;
+    let home = root.path.join("home");
+    let workspace = root.path.join("work");
+    let state = root.path.join("state");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir_all(&state)?;
+
+    let mut gateway = Gateway::start()?;
+    let mut daemon = Daemon::start(&home, &workspace, &state)?;
+
+    let first = run_client_prompt(
+        &home,
+        &workspace,
+        &state,
+        &gateway.base_url(),
+        "initial task",
+    )?;
+    let (session, first_turn) = session_and_turn(first)?;
+    let _req1 = gateway.request(Duration::from_secs(10))?;
+    // First tool produces a real artifact that the redirected turn will read later.
+    gateway.respond(function_call("printf PRIOR-ARTIFACT-DATA"))?;
+
+    let req2 = gateway.request(Duration::from_secs(10))?;
+    let first_output = req2["input"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|item| item["type"] == "function_call_output")
+        .and_then(|item| item["output"].as_str())
+        .ok_or("missing first tool output")?;
+    let first_shell: Value = serde_json::from_str(without_meter(first_output))?;
+    let artifact_id = first_shell["outputId"]
+        .as_str()
+        .ok_or("missing outputId")?
+        .to_owned();
+
+    // Second tool blocks until redirect cancels it.
+    gateway.respond(function_call("echo $$ > slow.pid; sleep 30"))?;
+    let slow_pid = wait_for_pid(&workspace.join("slow.pid"), Duration::from_secs(10))?;
+
+    // Queue an old job and steer before redirect; both must be paused & retained.
+    let queued = command(&home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--model")
+        .arg("reconnect-test")
+        .arg("--base-url")
+        .arg(gateway.base_url())
+        .args(["session", "queue", &session, "old queued job"])
+        .output()?;
+    assert!(queued.status.success());
+    let q_seq = parse_seq(&String::from_utf8_lossy(&queued.stdout))?;
+
+    let steered = command(&home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--state-dir")
+        .arg(&state)
+        .args(["session", "steer", &session, "undelivered steer"])
+        .output()?;
+    assert!(steered.status.success());
+    let s_seq = parse_seq(&String::from_utf8_lossy(&steered.stdout))?;
+
+    // Attach before redirect: must follow across t1 cancellation and t2 completion until idle.
+    let follower = attach(&home, &workspace, &state, &session, 0)?;
+
+    let redirected = command(&home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--state-dir")
+        .arg(&state)
+        .args(["session", "redirect", &session, "check duplicate packaging"])
+        .output()?;
+    assert!(
+        redirected.status.success(),
+        "{}",
+        String::from_utf8_lossy(&redirected.stderr)
+    );
+    let redirect_out = String::from_utf8_lossy(&redirected.stdout);
+    assert!(redirect_out.contains(&first_turn), "{redirect_out}");
+    let r_seq = parse_seq(&redirect_out)?;
+
+    wait_for_exit(slow_pid, Duration::from_secs(5))?;
+    wait_for_event(&state, &session, &first_turn, "turn_cancelled")?;
+
+    // Redirected turn starts as t2 and can read t1's artifact via praxis output lines.
+    let t2_req = gateway.request(Duration::from_secs(10))?;
+    let last_user = t2_req["input"]
+        .as_array()
+        .unwrap()
+        .last()
+        .and_then(|item| item["content"].as_str())
+        .map(without_meter)
+        .unwrap_or_default();
+    assert_eq!(last_user, "check duplicate packaging");
+    gateway.respond(function_call(&format!("praxis output lines {artifact_id}")))?;
+
+    let t2_after_read = gateway.request(Duration::from_secs(10))?;
+    assert!(
+        t2_after_read.to_string().contains("PRIOR-ARTIFACT-DATA"),
+        "{t2_after_read}"
+    );
+    gateway.respond(final_answer("redirect done"))?;
+
+    let attached_out = run_with_timeout(follower, Duration::from_secs(10))?;
+    assert!(
+        attached_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&attached_out.stderr)
+    );
+    let attached_text = String::from_utf8_lossy(&attached_out.stdout);
+    assert!(attached_text.contains("\"kind\":\"turn_cancelled\""));
+    assert!(attached_text.contains("\"kind\":\"turn_finished\""));
+    assert!(attached_text.contains(&format!("\"source_seq\":{r_seq}")));
+
+    // Old queue must stay paused and NOT auto-run after t2 finishes.
+    thread::sleep(Duration::from_millis(150));
+    assert!(matches!(
+        gateway.requests.try_recv(),
+        Err(TryRecvError::Empty)
+    ));
+
+    // Both old queue and undelivered steer are retrievable via `session queue <ID>`.
+    let list_pending = || {
+        command(&home)
+            .arg("--workspace")
+            .arg(&workspace)
+            .arg("--state-dir")
+            .arg(&state)
+            .args(["session", "queue", &session])
+            .output()
+    };
+    let listed = list_pending()?;
+    assert!(listed.status.success());
+    let listed_text = String::from_utf8_lossy(&listed.stdout);
+    assert!(
+        listed_text.contains(&format!("seq {q_seq} · queue · old queued job")),
+        "{listed_text}"
+    );
+    assert!(
+        listed_text.contains(&format!(
+            "seq {s_seq} · steer ({first_turn}) · undelivered steer"
+        )),
+        "{listed_text}"
+    );
+    assert!(!listed_text.contains("check duplicate packaging"));
+
+    // Survives daemon restart without auto-executing.
+    daemon.stop()?;
+    drop(daemon);
+    let mut daemon = Daemon::start(&home, &workspace, &state)?;
+    thread::sleep(Duration::from_millis(150));
+    assert!(matches!(
+        gateway.requests.try_recv(),
+        Err(TryRecvError::Empty)
+    ));
+    let listed = list_pending()?;
+    let listed_text = String::from_utf8_lossy(&listed.stdout);
+    assert!(listed_text.contains("old queued job"), "{listed_text}");
+    assert!(listed_text.contains("undelivered steer"), "{listed_text}");
+
+    // Dropping one retained item removes only that item.
+    let dropped = command(&home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--state-dir")
+        .arg(&state)
+        .args(["session", "queue", &session, "--drop", &s_seq.to_string()])
+        .output()?;
+    assert!(
+        dropped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dropped.stderr)
+    );
+    let listed = list_pending()?;
+    let listed_text = String::from_utf8_lossy(&listed.stdout);
+    assert!(listed_text.contains("old queued job"), "{listed_text}");
+    assert!(!listed_text.contains("undelivered steer"), "{listed_text}");
+
+    daemon.stop()?;
+    Ok(())
+}
+
+#[test]
+fn m25_cancel_retains_undelivered_queue_and_steer_without_autorun() -> Result<()> {
+    let root = TempDir::new()?;
+    let home = root.path.join("home");
+    let workspace = root.path.join("work");
+    let state = root.path.join("state");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir_all(&state)?;
+
+    let mut gateway = Gateway::start()?;
+    let mut daemon = Daemon::start(&home, &workspace, &state)?;
+
+    let first = run_client_prompt(
+        &home,
+        &workspace,
+        &state,
+        &gateway.base_url(),
+        "long running task",
+    )?;
+    let (session, first_turn) = session_and_turn(first)?;
+    let _req = gateway.request(Duration::from_secs(10))?;
+    gateway.respond(function_call("echo $$ > cancel.pid; sleep 30"))?;
+    let pid = wait_for_pid(&workspace.join("cancel.pid"), Duration::from_secs(10))?;
+
+    let queued = command(&home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--model")
+        .arg("reconnect-test")
+        .arg("--base-url")
+        .arg(gateway.base_url())
+        .args(["session", "queue", &session, "after build"])
+        .output()?;
+    assert!(queued.status.success());
+    let q_seq = parse_seq(&String::from_utf8_lossy(&queued.stdout))?;
+
+    let steered = command(&home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--state-dir")
+        .arg(&state)
+        .args(["session", "steer", &session, "keep ABI"])
+        .output()?;
+    assert!(steered.status.success());
+    let s_seq = parse_seq(&String::from_utf8_lossy(&steered.stdout))?;
+
+    let cancelled = cancel_turn(&home, &workspace, &state, &session, &first_turn)?;
+    assert!(cancelled.status.success());
+    wait_for_exit(pid, Duration::from_secs(5))?;
+    wait_for_event(&state, &session, &first_turn, "turn_cancelled")?;
+
+    // Cancelled turn must NOT auto-run queued messages.
+    thread::sleep(Duration::from_millis(150));
+    assert!(matches!(
+        gateway.requests.try_recv(),
+        Err(TryRecvError::Empty)
+    ));
+
+    // Both undelivered messages are preserved.
+    let listed = command(&home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--state-dir")
+        .arg(&state)
+        .args(["session", "queue", &session])
+        .output()?;
+    assert!(listed.status.success());
+    let listed_text = String::from_utf8_lossy(&listed.stdout);
+    assert!(
+        listed_text.contains(&format!("seq {q_seq} · queue · after build")),
+        "{listed_text}"
+    );
+    assert!(
+        listed_text.contains(&format!("seq {s_seq} · steer ({first_turn}) · keep ABI")),
+        "{listed_text}"
+    );
+
+    // Steer and redirect are refused when no turn is active.
+    let idle_steer = command(&home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--state-dir")
+        .arg(&state)
+        .args(["session", "steer", &session, "too late"])
+        .output()?;
+    assert!(!idle_steer.status.success());
+    let idle_redirect = command(&home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--state-dir")
+        .arg(&state)
+        .args(["session", "redirect", &session, "too late"])
+        .output()?;
+    assert!(!idle_redirect.status.success());
+
+    // Queueing on an idle session starts a new turn immediately.
+    let rescheduled = command(&home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--model")
+        .arg("reconnect-test")
+        .arg("--base-url")
+        .arg(gateway.base_url())
+        .args(["session", "queue", &session, "rescheduled task"])
+        .output()?;
+    assert!(
+        rescheduled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rescheduled.stderr)
+    );
+    let rescheduled_out = String::from_utf8_lossy(&rescheduled.stdout);
+    assert!(rescheduled_out.contains("turn t2"), "{rescheduled_out}");
+
+    let t2_req = gateway.request(Duration::from_secs(10))?;
+    let last_user = t2_req["input"]
+        .as_array()
+        .unwrap()
+        .last()
+        .and_then(|item| item["content"].as_str())
+        .map(without_meter)
+        .unwrap_or_default();
+    assert_eq!(last_user, "rescheduled task");
+    gateway.respond(final_answer("rescheduled done"))?;
+    wait_for_event(&state, &session, "t2", "turn_finished")?;
 
     daemon.stop()?;
     Ok(())

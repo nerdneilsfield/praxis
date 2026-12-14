@@ -58,7 +58,7 @@ fn request(listener: &TcpListener) -> (TcpStream, Value) {
     assert_eq!(body["reasoning"]["effort"], "high");
     assert_eq!(body["stream"], true);
     assert_eq!(body["store"], false);
-    assert_eq!(body["tools"][0]["name"], "execute");
+    assert_eq!(body["tools"][0]["name"], "shell");
     (stream, body)
 }
 
@@ -203,15 +203,37 @@ fn tool_continuation_and_interrupted_stream() {
     drop(created);
     let server = thread::spawn(move || {
         let (stream, body) = request(&listener);
-        assert_eq!(body["input"][0]["content"], "test");
-        let call = json!({"type":"function_call","name":"execute","call_id":"x","arguments":json!({"code":"const r=await praxis.shell('printf 雪');return [process.env.TEST_GATEWAY_KEY, ...await praxis.output.lines(r.outputId,{limit:1})]"}).to_string()});
+        assert!(
+            body["input"][0]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("test\n\n[Praxis meter")
+        );
+        let call = json!({
+            "type": "function_call",
+            "name": "shell",
+            "call_id": "x",
+            "arguments": json!({"command": "printf '%s|雪' \"${TEST_GATEWAY_KEY:-}\""}).to_string()
+        });
         chunked(stream, &tool_stream(&call));
         let (stream, body) = request(&listener);
         assert_eq!(body["input"][1], call);
-        assert_eq!(
-            body["input"][2],
-            json!({"type":"function_call_output","call_id":"x","output":"[null,\"雪\"]"})
+        let result = &body["input"][2];
+        assert_eq!(result["type"], "function_call_output");
+        assert_eq!(result["call_id"], "x");
+        let output = result["output"].as_str().unwrap();
+        let (payload, meter) = output
+            .split_once("\n\n[Praxis meter")
+            .expect("tool output should end with meter");
+        assert!(!meter.is_empty(), "{output}");
+        let parsed: Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(parsed["exitCode"], 0, "{parsed}");
+        assert_eq!(parsed["output"], "|雪", "{parsed}");
+        assert!(
+            parsed["outputId"].as_str().is_some_and(|id| !id.is_empty()),
+            "{parsed}"
         );
+        assert_eq!(parsed["truncated"], false, "{parsed}");
         chunked(stream, &text_stream("雪"));
         let (stream, _) = request(&listener);
         let partial = common::event(
@@ -223,7 +245,7 @@ fn tool_continuation_and_interrupted_stream() {
         );
         let (stream, _) = request(&listener);
         let invalid =
-            json!({"type":"function_call","name":"execute","call_id":"bad","arguments":"{"});
+            json!({"type":"function_call","name":"shell","call_id":"bad","arguments":"{"});
         chunked(stream, &completed(json!([call, invalid])));
         let (stream, _) = request(&listener);
         let data = json!({
@@ -232,10 +254,10 @@ fn tool_continuation_and_interrupted_stream() {
                 "status": "completed",
                 "output": [{
                     "type": "function_call",
-                    "name": "execute",
+                    "name": "shell",
                     "call_id": "unterminated",
                     "arguments": json!({
-                        "code": "await praxis.shell('echo run > unterminated.marker')"
+                        "command": "echo run > unterminated.marker"
                     }).to_string()
                 }]
             }

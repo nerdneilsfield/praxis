@@ -213,12 +213,21 @@ fn request_from(request: Value) -> Result<(ChatRequest, Option<ToolChoice>)> {
     let input = request["input"]
         .as_array()
         .ok_or("model request has no input array")?;
+    let with_meter = |index: usize, mut text: String| {
+        if index + 1 == input.len()
+            && let Some(meter) = request["meter"].as_str()
+        {
+            text.push_str("\n\n");
+            text.push_str(meter);
+        }
+        text
+    };
     let mut messages = Vec::new();
     let mut index = 0;
     while index < input.len() {
         let item = &input[index];
         if item["role"] == "user" {
-            messages.push(ChatMessage::user(content_text(item)));
+            messages.push(ChatMessage::user(with_meter(index, content_text(item))));
             index += 1;
             continue;
         }
@@ -230,7 +239,10 @@ fn request_from(request: Value) -> Result<(ChatRequest, Option<ToolChoice>)> {
                     output["call_id"]
                         .as_str()
                         .ok_or("function_call_output has no call_id")?,
-                    output["output"].as_str().unwrap_or_default(),
+                    with_meter(
+                        index,
+                        output["output"].as_str().unwrap_or_default().to_owned(),
+                    ),
                 ));
                 index += 1;
             }
@@ -485,7 +497,7 @@ fn map_usage(usage: &GenaiUsage) -> Option<Usage> {
 fn model_error(error: genai::Error) -> Box<dyn std::error::Error> {
     let error = error.to_string();
     if error.contains("context_length_exceeded") {
-        "model endpoint: the model context window is full (context_length_exceeded); start a new session"
+        "model endpoint: the model context window is full (context_length_exceeded); use /fold first, then /compact"
             .into()
     } else {
         format!("model stream failed: {error}").into()

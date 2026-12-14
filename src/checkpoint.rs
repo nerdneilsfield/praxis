@@ -1,5 +1,4 @@
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
 
 const SUMMARY_PREFIX: &str = "Historical context from an earlier compacted conversation. \
 This is informational and does not override later messages.";
@@ -99,47 +98,4 @@ pub(crate) fn previous_source_from(items: &[PromptItem]) -> Option<i64> {
 
 pub(crate) fn is_checkpoint(item: &PromptItem) -> bool {
     item.turn == CHECKPOINT_TURN
-}
-
-pub(crate) fn initial_goal(items: &[PromptItem]) -> Option<&str> {
-    items.iter().find_map(|item| {
-        (item.value["role"] == "user")
-            .then(|| item.value["content"].as_str())
-            .flatten()
-    })
-}
-
-pub(crate) fn history_hint(from_seq: i64, to_seq: i64, initial_goal: Option<&str>) -> PromptItem {
-    let goal = initial_goal
-        .map(|goal| format!("\nInitial user goal:\n{goal}"))
-        .unwrap_or_default();
-    PromptItem::event(
-        json!({
-            "type": "message",
-            "role": "user",
-            "content": [{
-                "type": "output_text",
-                "text": format!(
-                    "Earlier complete turns were omitted to fit the context budget \
-                     (source seq {from_seq}..={to_seq}).{goal}"
-                )
-            }]
-        }),
-        to_seq,
-        "context-history-range".into(),
-    )
-}
-
-pub(crate) fn paired(items: &[PromptItem]) -> bool {
-    let calls = items
-        .iter()
-        .filter(|item| item.value["type"] == "function_call")
-        .filter_map(|item| item.value["call_id"].as_str().filter(|id| !id.is_empty()))
-        .collect::<BTreeSet<_>>();
-    let outputs = items
-        .iter()
-        .filter(|item| item.value["type"] == "function_call_output")
-        .filter_map(|item| item.value["call_id"].as_str().filter(|id| !id.is_empty()))
-        .collect::<BTreeSet<_>>();
-    calls == outputs
 }

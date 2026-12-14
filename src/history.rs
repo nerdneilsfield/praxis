@@ -2,11 +2,12 @@ use crate::{
     Result, cancel::Cancellation, config::SessionConfig, context::Snapshot,
     process::Registry as ProcessRegistry,
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 pub(crate) const UNKNOWN: &str =
@@ -21,6 +22,14 @@ pub(crate) struct Event {
     pub payload: Value,
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct InboxEntry {
+    pub seq: i64,
+    pub kind: String,
+    pub text: String,
+    pub target_turn: Option<String>,
+}
+
 /// Called with every event right after it is written, in sequence order.
 pub(crate) type Sink = Box<dyn FnMut(&Event) + Send>;
 
@@ -33,9 +42,10 @@ pub(crate) struct History {
     turn: String,
     executions: i64,
     sink: Option<Sink>,
+    event_lock: Option<Arc<Mutex<()>>>,
     cancellation: Cancellation,
     processes: ProcessRegistry,
-    _lock: File,
+    _lock: Option<File>,
 }
 
 fn connect(state: &Path) -> Result<Connection> {
@@ -111,6 +121,88 @@ pub fn exists(state: &Path, session: &str) -> Result<bool> {
         [session],
         |r| r.get::<_, i64>(0),
     )? > 0)
+}
+
+fn append_db(
+    db: &mut Connection,
+    session: &str,
+    turn: &str,
+    kind: &str,
+    payload: &Value,
+) -> Result<Event> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let seq: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(seq),0)+1 FROM events WHERE session_id=?1",
+        [session],
+        |r| r.get(0),
+    )?;
+    tx.execute(
+        "INSERT INTO events(session_id,seq,turn_id,kind,payload) VALUES (?1,?2,?3,?4,?5)",
+        params![session, seq, turn, kind, payload.to_string()],
+    )?;
+    tx.commit()?;
+    Ok(Event {
+        seq,
+        turn: turn.to_owned(),
+        kind: kind.to_owned(),
+        payload: payload.clone(),
+    })
+}
+
+pub(crate) fn append(
+    state: &Path,
+    session: &str,
+    turn: &str,
+    kind: &str,
+    payload: &Value,
+) -> Result<Event> {
+    let mut db = connect(&state.canonicalize()?)?;
+    append_db(&mut db, session, turn, kind, payload)
+}
+
+/// Undelivered and undismissed queue/steer/redirect messages of a session, in
+/// arrival order. Reads via SQLite WAL without waiting for the session writer.
+pub fn pending_inbox(state: &Path, session: &str) -> Result<Vec<InboxEntry>> {
+    if !state.join("history.db").exists() {
+        return Ok(Vec::new());
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let events = query_events(
+        &db,
+        "SELECT seq,turn_id,kind,payload FROM events
+         WHERE session_id=?1
+           AND kind IN ('inbox_queued','inbox_steered','inbox_redirected')
+           AND seq NOT IN (
+             SELECT CAST(json_extract(payload,'$.source_seq') AS INTEGER)
+             FROM events
+             WHERE session_id=?1
+               AND kind IN ('user_message','inbox_dismissed')
+               AND json_extract(payload,'$.source_seq') IS NOT NULL
+           )
+         ORDER BY seq",
+        params![session],
+    )?;
+    Ok(events
+        .into_iter()
+        .map(|event| {
+            let kind = match event.kind.as_str() {
+                "inbox_queued" => "queue",
+                "inbox_steered" => "steer",
+                "inbox_redirected" => "redirect",
+                other => other,
+            }
+            .to_owned();
+            InboxEntry {
+                seq: event.seq,
+                kind,
+                text: event.payload["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                target_turn: event.payload["target_turn"].as_str().map(str::to_owned),
+            }
+        })
+        .collect())
 }
 
 /// Events of one session above `after`, read through a connection of its own
@@ -238,14 +330,15 @@ impl History {
             turn: String::new(),
             executions: 0,
             sink: None,
+            event_lock: None,
             cancellation: Cancellation::new(),
             processes: ProcessRegistry::new(),
-            _lock: lock,
+            _lock: Some(lock),
         })
     }
 
     /// Reopen a session of this workspace. Other workspaces are refused.
-    pub fn resume(workspace: &Path, state: &Path, id: &str) -> Result<Self> {
+    pub fn open(workspace: &Path, state: &Path, id: &str, writer: bool) -> Result<Self> {
         if !state.join("history.db").exists() {
             return Err(format!("unknown session {id}").into());
         }
@@ -253,7 +346,7 @@ impl History {
         let workspace = workspace.canonicalize()?;
         let db = connect(&state)?;
         check_workspace(&db, &workspace, id)?;
-        let lock = lock(&state, id)?;
+        let lock = writer.then(|| lock(&state, id)).transpose()?;
         let seq = db.query_row(
             "SELECT COALESCE(MAX(seq),0) FROM events WHERE session_id=?1",
             [id],
@@ -273,6 +366,7 @@ impl History {
             turn: String::new(),
             executions,
             sink: None,
+            event_lock: None,
             cancellation: Cancellation::new(),
             processes: ProcessRegistry::new(),
             _lock: lock,
@@ -307,7 +401,9 @@ impl History {
         )?;
         tx.execute(
             "INSERT INTO events(session_id,seq,turn_id,kind,payload) \
-             SELECT ?1,seq,turn_id,kind,payload FROM events WHERE session_id=?2",
+             SELECT ?1,seq,turn_id,kind,payload FROM events WHERE session_id=?2
+             AND (kind IN ('context_fold','context_compact') OR turn_id IN
+                 (SELECT turn_id FROM events WHERE session_id=?2 AND (kind IN ('turn_finished','turn_cancelled','turn_failed') OR (kind='execution_finished' AND json_extract(payload,'$.unknown')=1))))",
             params![session, self.session],
         )?;
         tx.execute(
@@ -321,6 +417,10 @@ impl History {
     /// Hand every event of this session to `sink` as it is written.
     pub fn observe(&mut self, sink: Sink) {
         self.sink = Some(sink);
+    }
+
+    pub(crate) fn set_event_lock(&mut self, lock: Arc<Mutex<()>>) {
+        self.event_lock = Some(lock);
     }
 
     pub(crate) fn cancellation(&self) -> &Cancellation {
@@ -399,7 +499,7 @@ impl History {
     /// the turn, so a caller can announce it before the turn starts.
     pub fn peek_turn(&self) -> Result<String> {
         let turns: i64 = self.db.query_row(
-            "SELECT COUNT(DISTINCT turn_id) FROM events WHERE session_id=?1",
+            "SELECT COUNT(DISTINCT turn_id) FROM events WHERE session_id=?1 AND turn_id NOT IN ('context-fold','inbox')",
             [&self.session],
             |r| r.get(0),
         )?;
@@ -412,18 +512,11 @@ impl History {
     }
 
     pub fn event_in(&mut self, turn: &str, kind: &str, payload: &Value) -> Result<()> {
-        self.db.execute(
-            "INSERT INTO events(session_id,seq,turn_id,kind,payload) VALUES (?1,?2,?3,?4,?5)",
-            params![self.session, self.seq + 1, turn, kind, payload.to_string()],
-        )?;
-        self.seq += 1;
+        let _guard = self.event_lock.as_ref().map(|lock| lock.lock().unwrap());
+        let event = append_db(&mut self.db, &self.session, turn, kind, payload)?;
+        self.seq = event.seq;
         if let Some(sink) = &mut self.sink {
-            sink(&Event {
-                seq: self.seq,
-                turn: turn.to_owned(),
-                kind: kind.to_owned(),
-                payload: payload.clone(),
-            });
+            sink(&event);
         }
         Ok(())
     }
@@ -453,7 +546,7 @@ impl History {
                 CASE WHEN kind='execution_finished'
                      THEN json_object('duration_ms', json_extract(payload,'$.duration_ms'))
                      ELSE payload END
-             FROM events WHERE session_id=?1 AND kind IN ('model_usage','execution_finished')
+             FROM events WHERE (session_id=?1 OR session_id IN (SELECT id FROM sessions WHERE parent_session=?1)) AND kind IN ('model_usage','execution_finished')
              ORDER BY seq",
             params![&self.session],
         )
@@ -484,14 +577,24 @@ impl History {
             &self.db,
             "SELECT seq,turn_id,kind,payload FROM events AS e WHERE e.session_id=?1 \
              AND e.seq>=?2 AND e.kind IN ('user_message','model_output','execution_finished') \
-             AND e.turn_id IN (SELECT turn_id FROM events WHERE session_id=?1 AND kind='turn_finished') \
+             AND e.turn_id IN (SELECT turn_id FROM events WHERE session_id=?1 AND (kind IN ('turn_finished','turn_cancelled','turn_failed') OR (kind='execution_finished' AND json_extract(payload,'$.unknown')=1))) \
              ORDER BY e.seq",
             params![&self.session, after],
         )
     }
 
-    pub(crate) fn last_seq(&self) -> i64 {
+    pub(crate) fn written_seq(&self) -> i64 {
         self.seq
+    }
+
+    pub(crate) fn last_seq(&self) -> i64 {
+        self.db
+            .query_row(
+                "SELECT COALESCE(MAX(seq),0) FROM events WHERE session_id=?1",
+                [&self.session],
+                |r| r.get(0),
+            )
+            .unwrap_or(self.seq)
     }
 
     pub fn register(&self, id: &str, path: &str, size: u64) -> Result<()> {
@@ -536,6 +639,9 @@ pub(crate) fn output_text(payload: &Value) -> String {
 pub(crate) fn text_of(kind: &str, payload: &Value) -> String {
     match kind {
         "user_message" => payload["content"].as_str().unwrap_or_default().to_owned(),
+        "inbox_queued" | "inbox_steered" | "inbox_redirected" => {
+            payload["text"].as_str().unwrap_or_default().to_owned()
+        }
         "turn_finished" => payload["text"].as_str().unwrap_or_default().to_owned(),
         "execution_finished" => output_text(payload),
         "context_compact" => payload["summary"].as_str().unwrap_or_default().to_owned(),

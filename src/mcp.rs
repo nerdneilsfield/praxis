@@ -21,12 +21,20 @@ use std::{
     collections::BTreeMap,
     path::Path,
     process::Command,
+    sync::LazyLock,
     time::{Duration, Instant},
 };
 use tokio::runtime::Runtime;
 
 const CANCEL_POLL: Duration = Duration::from_millis(25);
 const CANCEL_TIMEOUT: Duration = Duration::from_millis(100);
+static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .thread_name("praxis-mcp")
+        .enable_all()
+        .build()
+        .expect("failed to build shared MCP runtime")
+});
 
 pub(crate) fn report(config: &McpConfig) -> String {
     if config.servers.is_empty() {
@@ -76,7 +84,6 @@ pub(crate) struct Mcp {
     workspace: std::path::PathBuf,
     execution: Execution,
     env_references: Vec<String>,
-    runtime: Runtime,
     servers: BTreeMap<String, RunningService<RoleClient, ()>>,
 }
 
@@ -92,9 +99,6 @@ impl Mcp {
             workspace: workspace.to_path_buf(),
             execution: execution.clone(),
             env_references: env_references.to_vec(),
-            runtime: tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?,
             servers: BTreeMap::new(),
         })
     }
@@ -199,7 +203,7 @@ impl Mcp {
             ),
             (Some(McpTransport::Stdio), _) | (None, None)
         );
-        let result = self.runtime.block_on(request(
+        let result = RUNTIME.block_on(request(
             self.servers[server].peer(),
             wire_request,
             cancellation,
@@ -258,8 +262,7 @@ impl Mcp {
         let workspace = self.workspace.clone();
         let execution = self.execution.clone();
         let env_references = self.env_references.clone();
-        let runtime = &self.runtime;
-        let client = runtime.block_on(cancellable(
+        let client = RUNTIME.block_on(cancellable(
             cancellation,
             deadline,
             server_timeout,

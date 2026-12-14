@@ -94,12 +94,6 @@ impl Workspace {
         result
     }
 
-    pub(crate) fn abort(&mut self, _history: &mut History) -> Result<()> {
-        self.baseline = None;
-        self.disabled = false;
-        Ok(())
-    }
-
     fn complete(&self, history: &mut History, before: Scan) -> Result<()> {
         let turn = history.turn_id().to_owned();
         let after = scan(&history.workspace, &history.state)?;
@@ -119,6 +113,9 @@ impl Workspace {
                 })
             })
             .collect();
+        if changes.is_empty() {
+            return Ok(());
+        }
         let bytes: usize = changes
             .iter()
             .map(|change| {
@@ -180,7 +177,7 @@ impl Workspace {
 }
 
 /// Show and, after approval and a fresh conflict check, apply the newest
-/// complete ordinary turn that recorded workspace changes.
+/// turn that recorded workspace changes.
 pub(crate) fn undo(history: &mut History, approver: &mut impl Approver) -> Result<String> {
     let prepared = prepare(history)?;
     let blocked = conflicts(history, &prepared.changes)?;
@@ -221,15 +218,12 @@ fn prepare(history: &History) -> Result<Prepared> {
              WHERE t.session_id=?1 AND t.status='complete' \
                AND EXISTS(SELECT 1 FROM workspace_files f \
                           WHERE f.session_id=t.session_id AND f.turn_id=t.turn_id) \
-               AND EXISTS(SELECT 1 FROM events e \
-                          WHERE e.session_id=t.session_id AND e.turn_id=t.turn_id \
-                            AND e.kind='turn_finished') \
              ORDER BY t.rowid DESC LIMIT 1",
             [&history.session],
             |row| row.get(0),
         )
         .optional()?
-        .ok_or("no completed ordinary turn with recorded workspace changes")?;
+        .ok_or("no recorded workspace changes")?;
     let before = load_side(history, &turn, "before")?;
     let after = load_side(history, &turn, "after")?;
     let mut paths = BTreeSet::new();

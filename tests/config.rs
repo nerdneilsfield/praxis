@@ -87,14 +87,14 @@ fn config_sources_and_project_boundary() {
         String::from_utf8_lossy(&trusted.stderr)
     );
     let defaults = show(&mut cli());
-    assert!(defaults.contains("execution.bun"));
+    assert!(defaults.contains("execution.shell"));
+    assert!(!defaults.contains("execution.bun"));
     assert!(!root.join(".config").exists());
     fs::write(
         &global,
         "[model]\nname='file-model'\nbase_url='https://file.invalid'\napi_key_env='TEST_KEY'",
     )
     .unwrap();
-    fs::write(&project, "[check]\ncommand=['false']").unwrap();
     let mut cmd = cli();
     cmd.env("PRAXIS_CONFIG", &global)
         .env("PRAXIS_MODEL", "env-model")
@@ -107,7 +107,6 @@ fn config_sources_and_project_boundary() {
         "https://env.invalid",
         "PRAXIS_BASE_URL",
         "TEST_KEY",
-        "false",
     ] {
         assert!(shown.contains(value), "{shown}");
     }
@@ -125,15 +124,6 @@ fn config_sources_and_project_boundary() {
     fs::write(&project, "[memory]\ndir='project-notes'").unwrap();
     let mapped = show(cli().arg("--config").arg(&global));
     assert!(mapped.contains("global-notes"), "{mapped}");
-    fs::write(&project, "[check]\ncommand=['false']\nrepair_rounds=2").unwrap();
-    assert!(
-        !cli()
-            .args(["config", "show"])
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
     for key in ["model", "execution", "unknown"] {
         fs::write(
             &project,

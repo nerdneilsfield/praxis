@@ -4,7 +4,6 @@ use std::{
     mem::MaybeUninit,
     process::{Child, ExitStatus},
     sync::{Arc, Condvar, Mutex, MutexGuard},
-    thread,
     time::{Duration, Instant},
 };
 
@@ -194,13 +193,6 @@ impl Cancellation {
         Ok(())
     }
 
-    fn kill(&self, group: i32) {
-        let state = self.state();
-        if state.groups.contains(&group) {
-            kill_group(group);
-        }
-    }
-
     fn unregister(&self, group: i32) {
         let mut state = self.state();
         state.groups.retain(|registered| *registered != group);
@@ -241,23 +233,7 @@ impl ProcessGroup {
         })
     }
 
-    pub(crate) fn wait(&self, child: &mut Child) -> io::Result<ExitStatus> {
-        loop {
-            if self.observe_exit(child)?.is_some() {
-                self.cancellation.unregister(self.group);
-                kill_group(self.group);
-                return child.wait();
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    pub(crate) fn kill(&self) {
-        self.cancellation.kill(self.group);
-    }
-
-    /// Observe a leader that has exited without reaping it. Until `stop` or
-    /// `wait` runs, the unreaped leader keeps its process-group id reserved.
+    /// Observe a leader that has exited without reaping it. Until stop runs, the unreaped leader keeps its process-group id reserved.
     pub(crate) fn observe_exit(&self, child: &Child) -> io::Result<Option<i64>> {
         let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
         let result = unsafe {

@@ -275,6 +275,83 @@ pub fn cancel_turn(state: &Path, session: &str, turn: &str) -> Result<()> {
     Ok(())
 }
 
+/// Queue a follow-up message for the next turn of a session.
+pub fn queue(config: &Config, session: &str, text: &str) -> Result<()> {
+    let mut conn =
+        connect(&config.state_dir)?.ok_or("no daemon is listening on this state directory")?;
+    let mut request = json!({
+        "op": "queue",
+        "session_id": session,
+        "text": text,
+        "workspace": config.workspace.display().to_string(),
+        "model": config.model,
+        "base_url": config.base_url_override,
+    });
+    if config.config_explicit {
+        request["config"] = json!(config.config_path.display().to_string());
+    }
+    conn.send(&request)?;
+    let frame = conn.expect("queued")?;
+    let seq = frame["seq"].as_i64().unwrap_or_default();
+    if let Some(turn) = frame["turn_id"].as_str() {
+        println!("queued session {session} turn {turn} seq {seq}");
+    } else {
+        println!("queued session {session} seq {seq}");
+    }
+    Ok(())
+}
+
+/// Send a follow-up constraint to the active turn of a session.
+pub fn steer(state: &Path, session: &str, text: &str) -> Result<()> {
+    let mut conn = connect(state)?.ok_or("no daemon is listening on this state directory")?;
+    conn.send(&json!({
+        "op": "steer",
+        "session_id": session,
+        "text": text,
+    }))?;
+    let frame = conn.expect("steered")?;
+    let turn = frame["turn_id"].as_str().unwrap_or_default();
+    let seq = frame["seq"].as_i64().unwrap_or_default();
+    if frame["retained"] == true {
+        println!("steered session {session} turn {turn} seq {seq} retained");
+    } else {
+        println!("steered session {session} turn {turn} seq {seq}");
+    }
+    Ok(())
+}
+
+/// Cancel the active turn and start a new direction once it settles.
+pub fn redirect(state: &Path, session: &str, text: &str) -> Result<()> {
+    let mut conn = connect(state)?.ok_or("no daemon is listening on this state directory")?;
+    conn.send(&json!({
+        "op": "redirect",
+        "session_id": session,
+        "text": text,
+    }))?;
+    let frame = conn.expect("redirected")?;
+    let turn = frame["turn_id"].as_str().unwrap_or_default();
+    let seq = frame["seq"].as_i64().unwrap_or_default();
+    println!("redirected session {session} turn {turn} seq {seq}");
+    Ok(())
+}
+
+/// Dismiss one pending or retained message by event sequence number.
+pub fn dismiss(config: &Config, session: &str, seq: i64) -> Result<()> {
+    if let Some(mut conn) = connect(&config.state_dir)? {
+        conn.send(&json!({
+            "op": "dismiss",
+            "session_id": session,
+            "seq": seq,
+            "workspace": config.workspace.display().to_string(),
+        }))?;
+        conn.expect("dismissed")?;
+    } else {
+        crate::Session::dismiss_pending(config, session, seq)?;
+    }
+    println!("dropped session {session} seq {seq}");
+    Ok(())
+}
+
 /// Undo the newest complete file-changing ordinary turn through the daemon so
 /// the same session lock and active-turn registry are used as for `run`.
 pub fn undo(conn: &mut Connection, config: &Config, session: &str) -> Result<()> {
