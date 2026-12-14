@@ -1,4 +1,4 @@
-use super::{CallError, Worker, call_error, command};
+use super::{CallError, Worker, call_error, command, exit_code};
 use crate::Result;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -652,7 +652,7 @@ fn capture(worker: &Worker, program: &str, args: &[String], limit: usize) -> Res
     Ok(Capture {
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
-        code: status.code().unwrap_or(-1),
+        code: exit_code(status),
         truncated: stdout_truncated || stderr_truncated,
     })
 }

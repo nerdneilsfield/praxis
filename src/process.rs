@@ -1,12 +1,13 @@
 use crate::{
     Result, cancel::ProcessGroup, config::Execution, history::History, runtime::call_error,
+    runtime::exit_code,
 };
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
-    os::unix::process::{CommandExt, ExitStatusExt},
+    os::unix::process::CommandExt,
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::Mutex,
@@ -193,11 +194,7 @@ impl Task {
             return Ok(());
         };
         let status = group.stop(&mut child)?;
-        self.exit_code = Some(
-            observed
-                .or_else(|| status.code().map(i64::from))
-                .unwrap_or_else(|| status.signal().map_or(-1, |signal| 128 + i64::from(signal))),
-        );
+        self.exit_code = Some(observed.unwrap_or_else(|| i64::from(exit_code(status))));
         Ok(())
     }
 }

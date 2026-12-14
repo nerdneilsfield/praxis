@@ -11,10 +11,11 @@ use serde_json::{Value, json};
 use std::{
     fs::{self, File},
     io::{BufRead, BufReader, BufWriter, Write},
-    process::{Child, ChildStdin, Command, Stdio},
+    os::unix::process::{CommandExt, ExitStatusExt},
+    process::{Child, ChildStdin, Command, ExitStatus, Stdio},
     time::Instant,
 };
-use std::{os::unix::process::CommandExt, sync::mpsc, thread, time::Duration};
+use std::{sync::mpsc, thread, time::Duration};
 
 mod workspace;
 
@@ -48,6 +49,13 @@ impl std::error::Error for CallError {}
 
 pub(crate) fn call_error<T>(message: impl Into<String>) -> Result<T> {
     Err(Box::new(CallError(message.into())))
+}
+
+pub(crate) fn exit_code(status: ExitStatus) -> i32 {
+    status
+        .code()
+        .or_else(|| status.signal().map(|signal| 128 + signal))
+        .unwrap_or(-1)
 }
 
 fn command(program: &str, options: &Execution, env_references: &[String]) -> Command {
@@ -127,7 +135,7 @@ fn pre_execute(
     }
     Err(format!(
         "pre_execute hook rejected execution with exit code {}",
-        status.code().unwrap_or(-1)
+        exit_code(status)
     )
     .into())
 }
@@ -495,7 +503,7 @@ fn shell(worker: &Worker, args: &[Value]) -> Result<Value> {
     worker
         .cancellation
         .while_running(|| history.register(&id, &relative, size))?;
-    Ok(json!({"exitCode": status.code().unwrap_or(-1), "outputId": id}))
+    Ok(json!({"exitCode": exit_code(status), "outputId": id}))
 }
 
 fn output_lines(
@@ -543,9 +551,24 @@ fn output_lines(
 
 #[cfg(test)]
 mod tests {
-    use super::pre_execute;
+    use super::{exit_code, pre_execute};
     use crate::{cancel::Cancellation, config::Execution};
-    use std::{env, fs, path::PathBuf, process::Command, time::Duration};
+    use std::{
+        env, fs,
+        os::unix::process::ExitStatusExt,
+        path::PathBuf,
+        process::{Command, ExitStatus},
+        time::Duration,
+    };
+
+    #[test]
+    fn exit_code_maps_exit_and_signal() {
+        assert_eq!(exit_code(ExitStatus::from_raw(7 << 8)), 7);
+        assert_eq!(
+            exit_code(ExitStatus::from_raw(libc::SIGTERM)),
+            128 + libc::SIGTERM
+        );
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let root = env::temp_dir().join(format!(
