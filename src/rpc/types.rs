@@ -596,3 +596,211 @@ pub struct AuthProviderStatus {
 pub struct AuthStatusResult {
     pub providers: Vec<AuthProviderStatus>,
 }
+
+/// Parameters for `session/resolve`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionResolveParams {
+    pub reference: String,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `session/resolve`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionResolveResult {
+    pub session_id: String,
+}
+
+/// Parameters for `session/name`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionNameParams {
+    pub session_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `session/name`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionNameResult {
+    pub name: String,
+}
+
+/// Parameters for `session/watches`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionWatchesParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// One watch entry returned by `session/watches`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionWatchInfo {
+    pub id: String,
+    pub target: String,
+    pub on_kinds: String,
+    pub wake: bool,
+    pub once: bool,
+}
+
+/// Result for `session/watches`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionWatchesResult {
+    pub watches: Vec<SessionWatchInfo>,
+}
+
+/// Parameters for `session/unwatch`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionUnwatchParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub watch: Option<String>,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Empty acknowledgment result.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct EmptyResult {}
+
+/// Parameters for `agent/spawn`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AgentSpawnParams {
+    pub session_id: String,
+    pub turn_id: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub detach: Option<bool>,
+    #[serde(default)]
+    pub notify: Option<bool>,
+}
+
+/// Result for `agent/spawn`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AgentSpawnResult {
+    pub session_id: String,
+}
+
+/// Caller-scoped parameters for `agent/list` and `session/peers`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AgentCallerParams {
+    pub session_id: String,
+}
+
+/// Result for `agent/list`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AgentListResult {
+    pub agents: Vec<Value>,
+}
+
+/// Caller-and-target parameters for agent/session host requests.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AgentTargetParams {
+    pub session_id: String,
+    pub target: String,
+}
+
+/// Result for `agent/status`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AgentStatusResult {
+    pub agent: Value,
+}
+
+/// Parameters for `agent/send` and `session/send`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AgentSendParams {
+    pub session_id: String,
+    pub target: String,
+    pub text: String,
+    pub how: String,
+    #[serde(default)]
+    pub notify: Option<bool>,
+}
+
+/// Result for `agent/send` and `session/send`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AgentSendResult {
+    pub seq: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duplicate: Option<bool>,
+}
+
+/// Parameters for `agent/wait`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AgentWaitParams {
+    pub session_id: String,
+    pub session_ids: Vec<String>,
+    #[serde(default)]
+    pub any: Option<bool>,
+    #[serde(default)]
+    pub timeout: Option<u64>,
+}
+
+/// Notification payload sent under `agent/wait/notification`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentWaitNotification {
+    Event {
+        event: Value,
+    },
+    Done {
+        finished: Vec<Value>,
+        timed_out: bool,
+    },
+}
+
+/// Parameters for `agent/events` and `session/events`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PeerEventsParams {
+    pub session_id: String,
+    pub target: String,
+    #[serde(default)]
+    pub after: Option<i64>,
+}
+
+/// Result for `session/peers`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionPeersResult {
+    pub sessions: Vec<Value>,
+}
+
+/// Result for `session/peerStatus`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionPeerStatusResult {
+    pub session: Value,
+}
+
+/// Parameters for `session/peerControl`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionPeerControlParams {
+    pub session_id: String,
+    pub target: String,
+    pub control: ControlOp,
+}
+
+/// Parameters for `session/watch`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionWatchParams {
+    pub session_id: String,
+    pub target: String,
+    pub on: Vec<String>,
+    #[serde(default)]
+    pub wake: Option<bool>,
+    #[serde(default)]
+    pub once: Option<bool>,
+}
+
+/// Result for `session/watch`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionWatchResult {
+    pub watch_id: String,
+}

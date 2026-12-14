@@ -9,12 +9,13 @@ use super::{
     },
 };
 use crate::Result;
+pub use jsonrpsee::core::client::Error as RpcClientError;
 use jsonrpsee::{
     async_client::{Client, ClientBuilder},
     core::{
         client::{
-            ClientT, Error as RpcClientError, ReceivedMessage, Subscription, SubscriptionClientT,
-            TransportReceiverT, TransportSenderT,
+            ClientT, ReceivedMessage, Subscription, SubscriptionClientT, TransportReceiverT,
+            TransportSenderT,
         },
         params::ObjectParams,
         traits::ToRpcParams,
@@ -195,6 +196,17 @@ impl RpcClient {
         params: P,
     ) -> std::result::Result<R, RpcClientError> {
         self.inner.request(method, NamedParams(params)).await
+    }
+
+    pub async fn subscribe<P: Serialize + Send, N: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: P,
+        unsubscribe: &str,
+    ) -> std::result::Result<Subscription<N>, RpcClientError> {
+        self.inner
+            .subscribe(method, NamedParams(params), unsubscribe)
+            .await
     }
 
     pub async fn daemon_status(&self) -> std::result::Result<DaemonStatusResult, RpcClientError> {

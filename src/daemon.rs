@@ -30,11 +30,11 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, Sender},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::mpsc::{self, UnboundedReceiver as Receiver, UnboundedSender as Sender};
 
 /// What a connection is sent, in the order the session produced it.
 #[derive(Clone)]
@@ -895,10 +895,11 @@ impl OpError {
         }
     }
 
-    fn classify(error: impl std::fmt::Display) -> Self {
+    pub(crate) fn classify(error: impl std::fmt::Display) -> Self {
         use crate::rpc::types::RpcErrorCode;
         let message = error.to_string();
         let code = if message.contains("unknown session")
+            || message.contains("unknown watch")
             || message.contains("no pending message")
             || message.contains("no assistant reply")
         {
@@ -1078,7 +1079,7 @@ pub(crate) fn start_turn_op(
     let (subscription, rx) = {
         let mut guard = session_slot.entry.lock().unwrap();
         let (sub, rx) = if subscribe {
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = mpsc::unbounded_channel();
             (
                 Some(Subscription::push(
                     &session_slot.entry,
@@ -1768,7 +1769,7 @@ fn undo(mut link: Link, request: Value, svc: Service) -> Result<()> {
         Ok(acquired) => acquired,
         Err(error) => return link.error(&error.message),
     };
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::unbounded_channel();
     let subscription = {
         let mut guard = session_slot.entry.lock().unwrap();
         Subscription::push(&session_slot.entry, &mut guard, tx.clone(), false)
@@ -1870,7 +1871,7 @@ fn watch(mut link: Link, request: Value, svc: Service) -> Result<()> {
         Ok(workspaces) => workspaces,
         Err(error) => return link.error(&error.to_string()),
     };
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::unbounded_channel();
     let watching = Watching::push(&svc.watchers, tx, workspaces.clone());
     let outcome = (|| {
         link.send(&json!({"type": "watching"}))?;
@@ -1976,7 +1977,7 @@ fn attach(mut link: Link, request: Value, svc: Service) -> Result<()> {
         Ok(session_slot) => session_slot,
         Err(error) => return link.error(&error.to_string()),
     };
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::unbounded_channel();
     let (subscription, active, busy) = {
         let mut guard = session_slot.entry.lock().unwrap();
         let subscription = Subscription::push(&session_slot.entry, &mut guard, tx, false);
@@ -2054,12 +2055,26 @@ fn reap_owned(svc: &Service, parent: &str, turn: &str) {
     }
 }
 
-fn require_child(svc: &Service, caller: &str, target: &str) -> Result<()> {
-    match history::identity(&svc.state, target)? {
-        None => Err(format!("unknown session {target}").into()),
+pub(crate) fn require_child_op(
+    svc: &Service,
+    caller: &str,
+    target: &str,
+) -> std::result::Result<(), OpError> {
+    match history::identity(&svc.state, target).map_err(OpError::classify)? {
+        None => Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::NotFound,
+            format!("unknown session {target}"),
+        )),
         Some((Some(parent), _)) if parent == caller => Ok(()),
-        Some(_) => Err(format!("session {target} is not a child of this session").into()),
+        Some(_) => Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Denied,
+            format!("session {target} is not a child of this session"),
+        )),
     }
+}
+
+fn require_child(svc: &Service, caller: &str, target: &str) -> Result<()> {
+    require_child_op(svc, caller, target).map_err(|e| e.message.into())
 }
 
 fn caller_of(request: &Value) -> Result<&str> {
@@ -2068,94 +2083,111 @@ fn caller_of(request: &Value) -> Result<&str> {
         .ok_or_else(|| "agent request without a session id".into())
 }
 
-fn agent_spawn(mut link: Link, request: Value, svc: Service) -> Result<()> {
-    let caller = match caller_of(&request) {
-        Ok(caller) => caller,
-        Err(error) => return link.error(&error.to_string()),
-    };
-    let Some(prompt) = request["prompt"]
-        .as_str()
-        .filter(|text| !text.trim().is_empty())
-    else {
-        return link.error("agent.spawn needs a prompt");
-    };
-    let Some(parent_turn) = request["turn_id"].as_str().filter(|id| !id.is_empty()) else {
-        return link.error("agent.spawn without a turn id");
-    };
-    let detach = request["detach"].as_bool().unwrap_or(false);
-    let name = request["name"].as_str().filter(|name| !name.is_empty());
-    let model = request["model"]
-        .as_str()
-        .filter(|model| !model.is_empty())
-        .map(str::to_owned);
-    let effort = request["effort"]
-        .as_str()
-        .filter(|effort| !effort.is_empty())
-        .map(str::to_owned);
-    match history::identity(&svc.state, caller) {
-        Ok(Some((Some(_), _))) => return link.error("nested delegation is not allowed"),
-        Ok(Some((None, _))) => {}
-        Ok(None) => return link.error(&format!("unknown session {caller}")),
-        Err(error) => return link.error(&error.to_string()),
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn agent_spawn_op(
+    svc: &Service,
+    caller: &str,
+    parent_turn: &str,
+    prompt: &str,
+    name: Option<&str>,
+    model: Option<String>,
+    effort: Option<String>,
+    detach: bool,
+    notify: bool,
+) -> std::result::Result<String, OpError> {
+    if prompt.trim().is_empty() {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            "agent.spawn needs a prompt",
+        ));
+    }
+    if parent_turn.is_empty() {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            "agent.spawn without a turn id",
+        ));
+    }
+    let name = name.filter(|name| !name.is_empty());
+    let model = model.filter(|model| !model.is_empty());
+    let effort = effort.filter(|effort| !effort.is_empty());
+    match history::identity(&svc.state, caller).map_err(OpError::classify)? {
+        Some((Some(_), _)) => {
+            return Err(OpError::new(
+                crate::rpc::types::RpcErrorCode::Denied,
+                "nested delegation is not allowed",
+            ));
+        }
+        Some((None, _)) => {}
+        None => {
+            return Err(OpError::new(
+                crate::rpc::types::RpcErrorCode::NotFound,
+                format!("unknown session {caller}"),
+            ));
+        }
     }
     if let Some(name) = name
-        && let Err(error) = history::name_taken(&svc.state, name).and_then(|taken| {
-            if taken {
-                Err(format!("name {name} is already in use").into())
-            } else {
-                Ok(())
-            }
-        })
+        && history::name_taken(&svc.state, name).map_err(OpError::classify)?
     {
-        return link.error(&error.to_string());
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            format!("name {name} is already in use"),
+        ));
     }
-    let workspace = match history::workspace(&svc.state, caller) {
-        Ok(Some(workspace)) => workspace,
-        Ok(None) => return link.error(&format!("unknown session {caller}")),
-        Err(error) => return link.error(&error.to_string()),
-    };
-    let config = match Config::load_for(
+    let workspace = history::workspace(&svc.state, caller)
+        .map_err(OpError::classify)?
+        .ok_or_else(|| {
+            OpError::new(
+                crate::rpc::types::RpcErrorCode::NotFound,
+                format!("unknown session {caller}"),
+            )
+        })?;
+    let config = Config::load_for(
         Options {
             workspace: Some(PathBuf::from(workspace)),
             state_dir: Some(svc.state.clone()),
             ..Default::default()
         },
         Some(CatalogUse::Turn),
-    ) {
-        Ok(config) => config,
-        Err(error) => return link.error(&error.to_string()),
-    };
+    )
+    .map_err(OpError::classify)?;
     let lifecycle = svc.lifecycle.lock().unwrap();
     if svc.stopping.load(Ordering::Relaxed) {
-        return link.error("daemon is stopping");
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Failed,
+            "daemon is stopping",
+        ));
     }
     let max = svc.settings.agents.max_running;
-    if running_children(&svc) >= max {
-        return link.error(&format!("max_running {max} reached"));
+    if running_children(svc) >= max {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Limit,
+            format!("max_running {max} reached"),
+        ));
     }
-    let mut session = match crate::agent::open_spawned(&config, caller, name, model, effort) {
-        Ok(session) => session,
-        Err(error) => return link.error(&error.to_string()),
-    };
+    let mut session = crate::agent::open_spawned(&config, caller, name, model, effort)
+        .map_err(OpError::classify)?;
     let id = session.id().to_owned();
-    let parent_depth = sender_depth(&svc, caller);
+    let parent_depth = sender_depth(svc, caller);
     let wake_limit = svc.settings.agents.max_wake_depth;
     if parent_depth >= wake_limit {
         let _ = session.discard();
-        return link.error(&format!("max_wake_depth {wake_limit} reached"));
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Limit,
+            format!("max_wake_depth {wake_limit} reached"),
+        ));
     }
     let turn = match session.next_turn() {
         Ok(turn) => Turn::new(turn, true, parent_depth + 1),
         Err(error) => {
             let _ = session.discard();
-            return link.error(&error.to_string());
+            return Err(OpError::classify(error));
         }
     };
     let session_slot = match slot(&svc.registry, &svc.state, &id) {
         Ok(slot) => slot,
         Err(error) => {
             let _ = session.discard();
-            return link.error(&error.to_string());
+            return Err(OpError::classify(error));
         }
     };
     session.set_event_lock(Arc::clone(&session_slot.event_lock));
@@ -2180,7 +2212,7 @@ fn agent_spawn(mut link: Link, request: Value, svc: Service) -> Result<()> {
                 drop(guard);
                 drop(_events);
                 let _ = session.discard();
-                return link.error(&error.to_string());
+                return Err(OpError::classify(error));
             }
         }
     }
@@ -2198,7 +2230,7 @@ fn agent_spawn(mut link: Link, request: Value, svc: Service) -> Result<()> {
     });
     drop(lifecycle);
     let child_turn = turn.id.clone();
-    if request["notify"].as_bool().unwrap_or(true) {
+    if notify {
         let _ = history::insert_notify(
             &svc.state,
             caller,
@@ -2217,8 +2249,62 @@ fn agent_spawn(mut link: Link, request: Value, svc: Service) -> Result<()> {
         from_name: None,
         turn,
     };
-    thread::spawn(move || drive(session, config, session_slot, work, svc));
-    link.send(&json!({"type": "spawned", "session_id": id}))
+    let svc_clone = svc.clone();
+    thread::spawn(move || drive(session, config, session_slot, work, svc_clone));
+    Ok(id)
+}
+
+fn agent_spawn(mut link: Link, request: Value, svc: Service) -> Result<()> {
+    let caller = match caller_of(&request) {
+        Ok(caller) => caller,
+        Err(error) => return link.error(&error.to_string()),
+    };
+    let Some(prompt) = request["prompt"].as_str() else {
+        return link.error("agent.spawn needs a prompt");
+    };
+    let Some(parent_turn) = request["turn_id"].as_str() else {
+        return link.error("agent.spawn without a turn id");
+    };
+    let detach = request["detach"].as_bool().unwrap_or(false);
+    let name = request["name"].as_str();
+    let model = request["model"].as_str().map(str::to_owned);
+    let effort = request["effort"].as_str().map(str::to_owned);
+    let notify = request["notify"].as_bool().unwrap_or(true);
+    match agent_spawn_op(
+        &svc,
+        caller,
+        parent_turn,
+        prompt,
+        name,
+        model,
+        effort,
+        detach,
+        notify,
+    ) {
+        Ok(id) => link.send(&json!({"type": "spawned", "session_id": id})),
+        Err(error) => link.error(&error.message),
+    }
+}
+
+pub(crate) fn agent_list_op(
+    svc: &Service,
+    caller: &str,
+) -> std::result::Result<Vec<Value>, OpError> {
+    let rows = history::children_of(&svc.state, caller).map_err(OpError::classify)?;
+    let mut agents = Vec::new();
+    for (id, name) in rows {
+        agents.push(
+            history::describe_agent(
+                &svc.state,
+                &id,
+                name.as_deref(),
+                child_running(svc, &id),
+                None,
+            )
+            .map_err(OpError::classify)?,
+        );
+    }
+    Ok(agents)
 }
 
 fn agent_list(mut link: Link, request: Value, svc: Service) -> Result<()> {
@@ -2226,24 +2312,30 @@ fn agent_list(mut link: Link, request: Value, svc: Service) -> Result<()> {
         Ok(caller) => caller,
         Err(error) => return link.error(&error.to_string()),
     };
-    let rows = match history::children_of(&svc.state, caller) {
-        Ok(rows) => rows,
-        Err(error) => return link.error(&error.to_string()),
-    };
-    let mut agents = Vec::new();
-    for (id, name) in rows {
-        match history::describe_agent(
-            &svc.state,
-            &id,
-            name.as_deref(),
-            child_running(&svc, &id),
-            None,
-        ) {
-            Ok(row) => agents.push(row),
-            Err(error) => return link.error(&error.to_string()),
-        }
+    match agent_list_op(&svc, caller) {
+        Ok(agents) => link.send(&json!({"type": "listed", "agents": agents})),
+        Err(error) => link.error(&error.message),
     }
-    link.send(&json!({"type": "listed", "agents": agents}))
+}
+
+pub(crate) fn agent_status_op(
+    svc: &Service,
+    caller: &str,
+    target: &str,
+) -> std::result::Result<Value, OpError> {
+    require_child_op(svc, caller, target)?;
+    let name = history::identity(&svc.state, target)
+        .ok()
+        .flatten()
+        .and_then(|(_, name)| name);
+    history::describe_agent(
+        &svc.state,
+        target,
+        name.as_deref(),
+        child_running(svc, target),
+        None,
+    )
+    .map_err(OpError::classify)
 }
 
 fn agent_status(mut link: Link, request: Value, svc: Service) -> Result<()> {
@@ -2254,24 +2346,10 @@ fn agent_status(mut link: Link, request: Value, svc: Service) -> Result<()> {
     let Some(target) = request["target"].as_str() else {
         return link.error("agent.status needs a session id");
     };
-    if let Err(error) = require_child(&svc, caller, target) {
-        return link.error(&error.to_string());
+    match agent_status_op(&svc, caller, target) {
+        Ok(agent) => link.send(&json!({"type": "agent_status", "agent": agent})),
+        Err(error) => link.error(&error.message),
     }
-    let name = history::identity(&svc.state, target)
-        .ok()
-        .flatten()
-        .and_then(|(_, name)| name);
-    let agent = match history::describe_agent(
-        &svc.state,
-        target,
-        name.as_deref(),
-        child_running(&svc, target),
-        None,
-    ) {
-        Ok(agent) => agent,
-        Err(error) => return link.error(&error.to_string()),
-    };
-    link.send(&json!({"type": "agent_status", "agent": agent}))
 }
 
 fn agent_wait(mut link: Link, request: Value, svc: Service) -> Result<()> {
@@ -2362,7 +2440,7 @@ fn agent_events(mut link: Link, request: Value, svc: Service) -> Result<()> {
         Ok(slot) => slot,
         Err(error) => return link.error(&error.to_string()),
     };
-    let (tx, rx) = mpsc::channel();
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let subscription = {
         let mut guard = slot.entry.lock().unwrap();
         Subscription::push(&slot.entry, &mut guard, tx, false)
@@ -2387,6 +2465,59 @@ fn agent_events(mut link: Link, request: Value, svc: Service) -> Result<()> {
     outcome
 }
 
+pub(crate) fn agent_send_op(
+    svc: &Service,
+    caller: &str,
+    target: &str,
+    text: &str,
+    how: &str,
+    notify: bool,
+) -> std::result::Result<Posted, OpError> {
+    if text.trim().is_empty() {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            "agent.send needs text",
+        ));
+    }
+    if !matches!(how, "queue" | "steer" | "redirect") {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            "how must be queue, steer or redirect",
+        ));
+    }
+    let dest = if target == "parent" {
+        match history::identity(&svc.state, caller).map_err(OpError::classify)? {
+            Some((Some(parent), _)) => parent,
+            _ => {
+                return Err(OpError::new(
+                    crate::rpc::types::RpcErrorCode::Invalid,
+                    "this session has no owner",
+                ));
+            }
+        }
+    } else {
+        require_child_op(svc, caller, target)?;
+        target.to_owned()
+    };
+    let turn = sender_turn(svc, caller);
+    post_message(
+        svc,
+        &dest,
+        AgentSend {
+            text,
+            how,
+            from: caller,
+            from_name: session_name(svc, caller),
+            sender_depth: sender_depth(svc, caller),
+            sender_turn: &turn,
+            callback: false,
+            retain_when_idle: how == "steer",
+            notify,
+        },
+    )
+    .map_err(OpError::classify)
+}
+
 fn agent_send(mut link: Link, request: Value, svc: Service) -> Result<()> {
     let caller = match caller_of(&request) {
         Ok(caller) => caller,
@@ -2395,48 +2526,40 @@ fn agent_send(mut link: Link, request: Value, svc: Service) -> Result<()> {
     let Some(target) = request["target"].as_str() else {
         return link.error("agent.send needs a session id");
     };
-    let Some(text) = request["text"]
-        .as_str()
-        .filter(|text| !text.trim().is_empty())
-    else {
+    let Some(text) = request["text"].as_str() else {
         return link.error("agent.send needs text");
     };
     let Some(how) = request["how"].as_str() else {
         return link.error("how must be queue, steer or redirect");
     };
-    if !matches!(how, "queue" | "steer" | "redirect") {
-        return link.error("how must be queue, steer or redirect");
-    }
-    let dest = if target == "parent" {
-        match history::identity(&svc.state, caller) {
-            Ok(Some((Some(parent), _))) => parent,
-            Ok(_) => return link.error("this session has no owner"),
-            Err(error) => return link.error(&error.to_string()),
-        }
-    } else {
-        if let Err(error) = require_child(&svc, caller, target) {
-            return link.error(&error.to_string());
-        }
-        target.to_owned()
-    };
-    let turn = sender_turn(&svc, caller);
-    match post_message(
-        &svc,
-        &dest,
-        AgentSend {
-            text,
-            how,
-            from: caller,
-            from_name: session_name(&svc, caller),
-            sender_depth: sender_depth(&svc, caller),
-            sender_turn: &turn,
-            callback: false,
-            retain_when_idle: how == "steer",
-            notify: request["notify"].as_bool().unwrap_or(true),
-        },
-    ) {
+    let notify = request["notify"].as_bool().unwrap_or(true);
+    match agent_send_op(&svc, caller, target, text, how, notify) {
         Ok(posted) => link.send(&sent_frame(posted)),
-        Err(error) => link.error(&error.to_string()),
+        Err(error) => link.error(&error.message),
+    }
+}
+
+pub(crate) fn agent_cancel_op(
+    svc: &Service,
+    caller: &str,
+    target: &str,
+) -> std::result::Result<(), OpError> {
+    require_child_op(svc, caller, target)?;
+    let active = svc
+        .registry
+        .lock()
+        .unwrap()
+        .get(target)
+        .and_then(|slot| slot.entry.lock().unwrap().active.clone());
+    match active {
+        Some(turn) if turn.cancellation.cancel() => {
+            turn.accepting_steer.store(false, Ordering::Release);
+            Ok(())
+        }
+        _ => Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            format!("session {target} has no active turn"),
+        )),
     }
 }
 
@@ -2448,21 +2571,9 @@ fn agent_cancel(mut link: Link, request: Value, svc: Service) -> Result<()> {
     let Some(target) = request["target"].as_str() else {
         return link.error("agent.cancel needs a session id");
     };
-    if let Err(error) = require_child(&svc, caller, target) {
-        return link.error(&error.to_string());
-    }
-    let active = svc
-        .registry
-        .lock()
-        .unwrap()
-        .get(target)
-        .and_then(|slot| slot.entry.lock().unwrap().active.clone());
-    match active {
-        Some(turn) if turn.cancellation.cancel() => {
-            turn.accepting_steer.store(false, Ordering::Release);
-            link.send(&json!({"type": "agent_done"}))
-        }
-        _ => link.error(&format!("session {target} has no active turn")),
+    match agent_cancel_op(&svc, caller, target) {
+        Ok(()) => link.send(&json!({"type": "agent_done"})),
+        Err(error) => link.error(&error.message),
     }
 }
 
@@ -2483,9 +2594,9 @@ struct AgentSend<'a> {
     notify: bool,
 }
 
-struct Posted {
-    seq: i64,
-    duplicate: bool,
+pub(crate) struct Posted {
+    pub(crate) seq: i64,
+    pub(crate) duplicate: bool,
     retained: bool,
     /// Turn this send is bound to, when it already has one.
     turn_id: Option<String>,
@@ -3035,20 +3146,36 @@ fn flush_held(svc: &Service, slot: &SessionSlot, guard: &mut Entry) -> Option<Ca
     None
 }
 
+pub(crate) fn caller_target_op(
+    svc: &Service,
+    caller: &str,
+    raw: &str,
+) -> std::result::Result<String, OpError> {
+    if raw.is_empty() {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            "session request needs a session id",
+        ));
+    }
+    if raw == "parent" {
+        match history::identity(&svc.state, caller).map_err(OpError::classify)? {
+            Some((Some(parent), _)) => Ok(parent),
+            _ => Err(OpError::new(
+                crate::rpc::types::RpcErrorCode::Invalid,
+                "this session has no owner",
+            )),
+        }
+    } else {
+        history::resolve_session(&svc.state, raw).map_err(OpError::classify)
+    }
+}
+
 fn caller_target(svc: &Service, request: &Value) -> Result<(String, String)> {
     let caller = caller_of(request)?.to_owned();
     let raw = request["target"]
         .as_str()
-        .filter(|target| !target.is_empty())
         .ok_or("session request needs a session id")?;
-    let target = if raw == "parent" {
-        match history::identity(&svc.state, &caller)? {
-            Some((Some(parent), _)) => parent,
-            _ => return Err("this session has no owner".into()),
-        }
-    } else {
-        history::resolve_session(&svc.state, raw)?
-    };
+    let target = caller_target_op(svc, &caller, raw).map_err(|e| e.message)?;
     Ok((caller, target))
 }
 
@@ -3056,26 +3183,18 @@ fn session_running(svc: &Service, id: &str) -> bool {
     child_running(svc, id)
 }
 
-fn session_list(mut link: Link, request: Value, svc: Service) -> Result<()> {
-    if let Err(error) = caller_of(&request) {
-        return link.error(&error.to_string());
-    }
-    let rows = match history::session_rows(&svc.state) {
-        Ok(rows) => rows,
-        Err(error) => return link.error(&error.to_string()),
-    };
+pub(crate) fn session_peers_op(svc: &Service) -> std::result::Result<Vec<Value>, OpError> {
+    let rows = history::session_rows(&svc.state).map_err(OpError::classify)?;
     let mut sessions = Vec::new();
     for row in rows {
-        let described = match history::describe_agent(
+        let described = history::describe_agent(
             &svc.state,
             &row.id,
             row.name.as_deref(),
-            session_running(&svc, &row.id),
+            session_running(svc, &row.id),
             None,
-        ) {
-            Ok(described) => described,
-            Err(error) => return link.error(&error.to_string()),
-        };
+        )
+        .map_err(OpError::classify)?;
         sessions.push(json!({
             "session_id": row.id,
             "name": row.name,
@@ -3083,29 +3202,48 @@ fn session_list(mut link: Link, request: Value, svc: Service) -> Result<()> {
             "status": described["status"],
         }));
     }
-    link.send(&json!({"type": "sessions", "sessions": sessions}))
+    Ok(sessions)
 }
 
-fn session_status(mut link: Link, request: Value, svc: Service) -> Result<()> {
-    let (_caller, target) = match caller_target(&svc, &request) {
-        Ok(pair) => pair,
-        Err(error) => return link.error(&error.to_string()),
-    };
+fn session_list(mut link: Link, request: Value, svc: Service) -> Result<()> {
+    if let Err(error) = caller_of(&request) {
+        return link.error(&error.to_string());
+    }
+    match session_peers_op(&svc) {
+        Ok(sessions) => link.send(&json!({"type": "sessions", "sessions": sessions})),
+        Err(error) => link.error(&error.message),
+    }
+}
+
+pub(crate) fn session_peer_status_op(
+    svc: &Service,
+    caller: &str,
+    raw_target: &str,
+) -> std::result::Result<Value, OpError> {
+    let target = caller_target_op(svc, caller, raw_target)?;
     let name = history::identity(&svc.state, &target)
         .ok()
         .flatten()
         .and_then(|(_, name)| name);
-    let session = match history::describe_agent(
+    history::describe_agent(
         &svc.state,
         &target,
         name.as_deref(),
-        session_running(&svc, &target),
+        session_running(svc, &target),
         None,
-    ) {
-        Ok(session) => session,
+    )
+    .map_err(OpError::classify)
+}
+
+fn session_status(mut link: Link, request: Value, svc: Service) -> Result<()> {
+    let (caller, target) = match caller_target(&svc, &request) {
+        Ok(pair) => pair,
         Err(error) => return link.error(&error.to_string()),
     };
-    link.send(&json!({"type": "session_status", "session": session}))
+    match session_peer_status_op(&svc, &caller, &target) {
+        Ok(session) => link.send(&json!({"type": "session_status", "session": session})),
+        Err(error) => link.error(&error.message),
+    }
 }
 
 fn session_events(mut link: Link, request: Value, svc: Service) -> Result<()> {
@@ -3122,7 +3260,7 @@ fn session_events(mut link: Link, request: Value, svc: Service) -> Result<()> {
         Ok(slot) => slot,
         Err(error) => return link.error(&error.to_string()),
     };
-    let (tx, rx) = mpsc::channel();
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let subscription = {
         let mut guard = slot.entry.lock().unwrap();
         Subscription::push(&slot.entry, &mut guard, tx, false)
@@ -3147,46 +3285,70 @@ fn session_events(mut link: Link, request: Value, svc: Service) -> Result<()> {
     outcome
 }
 
+pub(crate) fn session_send_op(
+    svc: &Service,
+    caller: &str,
+    raw_target: &str,
+    text: &str,
+    how: &str,
+    notify: bool,
+) -> std::result::Result<Posted, OpError> {
+    if text.trim().is_empty() {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            "session.send needs text",
+        ));
+    }
+    if !matches!(how, "queue" | "steer" | "redirect") {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            "how must be queue, steer or redirect",
+        ));
+    }
+    let target = caller_target_op(svc, caller, raw_target)?;
+    let turn = sender_turn(svc, caller);
+    post_message(
+        svc,
+        &target,
+        AgentSend {
+            text,
+            how,
+            from: caller,
+            from_name: session_name(svc, caller),
+            sender_depth: sender_depth(svc, caller),
+            sender_turn: &turn,
+            callback: false,
+            retain_when_idle: how == "steer",
+            notify,
+        },
+    )
+    .map_err(OpError::classify)
+}
+
 fn session_send(mut link: Link, request: Value, svc: Service) -> Result<()> {
     let (caller, target) = match caller_target(&svc, &request) {
         Ok(pair) => pair,
         Err(error) => return link.error(&error.to_string()),
     };
-    let Some(text) = request["text"]
-        .as_str()
-        .filter(|text| !text.trim().is_empty())
-    else {
+    let Some(text) = request["text"].as_str() else {
         return link.error("session.send needs text");
     };
     let Some(how) = request["how"].as_str() else {
         return link.error("how must be queue, steer or redirect");
     };
-    let turn = sender_turn(&svc, &caller);
-    match post_message(
-        &svc,
-        &target,
-        AgentSend {
-            text,
-            how,
-            from: &caller,
-            from_name: session_name(&svc, &caller),
-            sender_depth: sender_depth(&svc, &caller),
-            sender_turn: &turn,
-            callback: false,
-            retain_when_idle: how == "steer",
-            notify: request["notify"].as_bool().unwrap_or(true),
-        },
-    ) {
+    let notify = request["notify"].as_bool().unwrap_or(true);
+    match session_send_op(&svc, &caller, &target, text, how, notify) {
         Ok(posted) => link.send(&sent_frame(posted)),
-        Err(error) => link.error(&error.to_string()),
+        Err(error) => link.error(&error.message),
     }
 }
 
-fn session_cancel(mut link: Link, request: Value, svc: Service) -> Result<()> {
-    let (_caller, target) = match caller_target(&svc, &request) {
-        Ok(pair) => pair,
-        Err(error) => return link.error(&error.to_string()),
-    };
+pub(crate) fn session_peer_cancel_op(
+    svc: &Service,
+    caller: &str,
+    raw_target: &str,
+) -> std::result::Result<(), OpError> {
+    let target = caller_target_op(svc, caller, raw_target)?;
     let active = svc
         .registry
         .lock()
@@ -3196,9 +3358,23 @@ fn session_cancel(mut link: Link, request: Value, svc: Service) -> Result<()> {
     match active {
         Some(turn) if turn.cancellation.cancel() => {
             turn.accepting_steer.store(false, Ordering::Release);
-            link.send(&json!({"type": "agent_done"}))
+            Ok(())
         }
-        _ => link.error(&format!("session {target} has no active turn")),
+        _ => Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            format!("session {target} has no active turn"),
+        )),
+    }
+}
+
+fn session_cancel(mut link: Link, request: Value, svc: Service) -> Result<()> {
+    let (caller, target) = match caller_target(&svc, &request) {
+        Ok(pair) => pair,
+        Err(error) => return link.error(&error.to_string()),
+    };
+    match session_peer_cancel_op(&svc, &caller, &target) {
+        Ok(()) => link.send(&json!({"type": "agent_done"})),
+        Err(error) => link.error(&error.message),
     }
 }
 
@@ -3232,38 +3408,37 @@ fn control_op(request: &Value) -> Result<ControlOp> {
     }
 }
 
-fn session_control(mut link: Link, request: Value, svc: Service) -> Result<()> {
-    let (_caller, target) = match caller_target(&svc, &request) {
-        Ok(pair) => pair,
-        Err(error) => return link.error(&error.to_string()),
-    };
-    let op = match control_op(&request) {
-        Ok(op) => op,
-        Err(error) => return link.error(&error.to_string()),
-    };
-    let slot = match slot(&svc.registry, &svc.state, &target) {
-        Ok(slot) => slot,
-        Err(error) => return link.error(&error.to_string()),
-    };
-    let config = match Config::load_for(
+pub(crate) fn session_peer_control_op(
+    svc: &Service,
+    caller: &str,
+    raw_target: &str,
+    op: ControlOp,
+) -> std::result::Result<String, OpError> {
+    let target = caller_target_op(svc, caller, raw_target)?;
+    let slot = slot(&svc.registry, &svc.state, &target).map_err(OpError::classify)?;
+    let config = Config::load_for(
         Options {
             workspace: Some(PathBuf::from(&slot.workspace)),
             state_dir: Some(svc.state.clone()),
             ..Default::default()
         },
         Some(CatalogUse::Turn),
-    ) {
-        Ok(config) => config,
-        Err(error) => return link.error(&error.to_string()),
-    };
+    )
+    .map_err(OpError::classify)?;
     let lifecycle = svc.lifecycle.lock().unwrap();
     if svc.stopping.load(Ordering::Relaxed) {
-        return link.error("daemon is stopping");
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Failed,
+            "daemon is stopping",
+        ));
     }
     {
         let mut guard = slot.entry.lock().unwrap();
         if guard.working || guard.undoing {
-            return link.error(&format!("session {target} has a turn or undo in progress"));
+            return Err(OpError::new(
+                crate::rpc::types::RpcErrorCode::Busy,
+                format!("session {target} has a turn or undo in progress"),
+            ));
         }
         guard.undoing = true;
     }
@@ -3278,27 +3453,60 @@ fn session_control(mut link: Link, request: Value, svc: Service) -> Result<()> {
         session.run_control(&config, op)
     })();
     drop(flag);
-    match result {
+    result.map_err(OpError::classify)
+}
+
+fn session_control(mut link: Link, request: Value, svc: Service) -> Result<()> {
+    let (caller, target) = match caller_target(&svc, &request) {
+        Ok(pair) => pair,
+        Err(error) => return link.error(&error.to_string()),
+    };
+    let op = match control_op(&request) {
+        Ok(op) => op,
+        Err(error) => return link.error(&error.to_string()),
+    };
+    match session_peer_control_op(&svc, &caller, &target, op) {
         Ok(report) => link.send(&json!({"type": "controlled", "report": report})),
-        Err(error) => link.error(&error.to_string()),
+        Err(error) => link.error(&error.message),
     }
+}
+
+pub(crate) fn session_watch_op(
+    svc: &Service,
+    caller: &str,
+    raw_target: &str,
+    on: &[String],
+    wake: bool,
+    once: bool,
+) -> std::result::Result<String, OpError> {
+    if on.is_empty()
+        || !on.iter().all(|kind| {
+            matches!(
+                kind.as_str(),
+                "turn_finished" | "turn_failed" | "decision_opened"
+            )
+        })
+    {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            "watch on must be turn_finished, turn_failed or decision_opened",
+        ));
+    }
+    let target = caller_target_op(svc, caller, raw_target)?;
+    let depth = sender_depth(svc, caller);
+    history::replace_watch(&svc.state, caller, &target, on, wake, once, depth)
+        .map_err(OpError::classify)
 }
 
 fn watch_kinds(request: &Value) -> Result<Vec<String>> {
     let Some(kinds) = request["on"].as_array() else {
         return Err("watch on must be turn_finished, turn_failed or decision_opened".into());
     };
-    if kinds.is_empty() {
-        return Err("watch on must be turn_finished, turn_failed or decision_opened".into());
-    }
     let mut on = Vec::new();
     for kind in kinds {
         let Some(kind) = kind.as_str() else {
             return Err("watch on must be turn_finished, turn_failed or decision_opened".into());
         };
-        if !matches!(kind, "turn_finished" | "turn_failed" | "decision_opened") {
-            return Err("watch on must be turn_finished, turn_failed or decision_opened".into());
-        }
         on.push(kind.to_owned());
     }
     Ok(on)
@@ -3315,11 +3523,19 @@ fn session_watch(mut link: Link, request: Value, svc: Service) -> Result<()> {
     };
     let wake = request["wake"].as_bool().unwrap_or(false);
     let once = request["once"].as_bool().unwrap_or(false);
-    let depth = sender_depth(&svc, &caller);
-    match history::replace_watch(&svc.state, &caller, &target, &on, wake, once, depth) {
+    match session_watch_op(&svc, &caller, &target, &on, wake, once) {
         Ok(id) => link.send(&json!({"type": "watched", "watch_id": id})),
-        Err(error) => link.error(&error.to_string()),
+        Err(error) => link.error(&error.message),
     }
+}
+
+pub(crate) fn session_unwatch_target_op(
+    svc: &Service,
+    caller: &str,
+    raw_target: &str,
+) -> std::result::Result<(), OpError> {
+    let target = caller_target_op(svc, caller, raw_target)?;
+    history::clear_watch(&svc.state, caller, &target).map_err(OpError::classify)
 }
 
 fn session_unwatch(mut link: Link, request: Value, svc: Service) -> Result<()> {
@@ -3327,10 +3543,10 @@ fn session_unwatch(mut link: Link, request: Value, svc: Service) -> Result<()> {
         Ok(pair) => pair,
         Err(error) => return link.error(&error.to_string()),
     };
-    if let Err(error) = history::clear_watch(&svc.state, &caller, &target) {
-        return link.error(&error.to_string());
+    match session_unwatch_target_op(&svc, &caller, &target) {
+        Ok(()) => link.send(&json!({"type": "unwatched"})),
+        Err(error) => link.error(&error.message),
     }
-    link.send(&json!({"type": "unwatched"}))
 }
 
 fn model(session: &Session, observer: Shared, turn_id: &str) -> Result<Chat> {
@@ -3720,8 +3936,8 @@ fn finish_run_subscribers(entry: &mut Entry, result: &str, idle: &str) {
 
 /// Write what the session produced until its turn ends. A connection that
 /// goes away ends this loop and nothing else.
-fn follow(mut link: Link, rx: Receiver<Frame>) -> Result<()> {
-    for frame in rx {
+fn follow(mut link: Link, mut rx: Receiver<Frame>) -> Result<()> {
+    while let Some(frame) = rx.blocking_recv() {
         match frame {
             Frame::Line(line) => link.line(&line)?,
             Frame::End(line) => return link.line(&line),

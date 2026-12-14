@@ -3,18 +3,24 @@
 use super::{
     rpc_error,
     types::{
-        AuthProviderStatus, AuthStatusParams, AuthStatusResult, ConfigShowParams,
-        ControlApplyParams, ControlApplyResult, DaemonStopResult, DecisionAnswerParams,
-        DecisionAnswerResult, DoctorRunParams, InboxDismissParams, InboxDismissResult,
-        InboxQueueParams, InboxQueueResult, InboxRedirectParams, InboxRedirectResult,
-        InboxSteerParams, InboxSteerResult, ModelsListParams, Origin, RpcErrorCode,
-        SessionCreateParams, SessionCreateResult, SessionEvent, SessionForkResult,
-        SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionPendingResult,
-        SessionReplyResult, SessionRevertResult, SessionRunState, SessionSummary,
-        SessionsListParams, SessionsListResult, TrustStatusKind, TurnCancelParams,
-        TurnCancelResult, TurnStartParams, TurnStartResult, WorkspaceCompleteParams,
-        WorkspaceCompleteResult, WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult,
-        WorkspaceDiffStatus, WorkspaceTrustParams, WorkspaceTrustResult,
+        AgentCallerParams, AgentListResult, AgentSendParams, AgentSendResult, AgentSpawnParams,
+        AgentSpawnResult, AgentStatusResult, AgentTargetParams, AuthProviderStatus,
+        AuthStatusParams, AuthStatusResult, ConfigShowParams, ControlApplyParams,
+        ControlApplyResult, DaemonStopResult, DecisionAnswerParams, DecisionAnswerResult,
+        DoctorRunParams, EmptyResult, InboxDismissParams, InboxDismissResult, InboxQueueParams,
+        InboxQueueResult, InboxRedirectParams, InboxRedirectResult, InboxSteerParams,
+        InboxSteerResult, ModelsListParams, Origin, RpcErrorCode, SessionCreateParams,
+        SessionCreateResult, SessionEvent, SessionForkResult, SessionHistoryParams,
+        SessionHistoryResult, SessionIdParams, SessionNameParams, SessionNameResult,
+        SessionPeerControlParams, SessionPeerStatusResult, SessionPeersResult,
+        SessionPendingResult, SessionReplyResult, SessionResolveParams, SessionResolveResult,
+        SessionRevertResult, SessionRunState, SessionSummary, SessionUnwatchParams,
+        SessionWatchInfo, SessionWatchParams, SessionWatchResult, SessionWatchesParams,
+        SessionWatchesResult, SessionsListParams, SessionsListResult, TrustStatusKind,
+        TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
+        WorkspaceCompleteParams, WorkspaceCompleteResult, WorkspaceConfigParams,
+        WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceDiffStatus, WorkspaceTrustParams,
+        WorkspaceTrustResult,
     },
 };
 use crate::{
@@ -907,4 +913,208 @@ pub(super) fn auth_status(
         })
         .collect();
     Ok(AuthStatusResult { providers })
+}
+
+pub(super) fn session_resolve(
+    svc: &Service,
+    params: SessionResolveParams,
+) -> std::result::Result<SessionResolveResult, ErrorObjectOwned> {
+    let id = history::resolve_session(&svc.state, &params.reference)
+        .map_err(|e| rpc_error(RpcErrorCode::NotFound, e.to_string()))?;
+    if params.origin.is_some() {
+        let ws = session_workspace(svc, &id, None)?;
+        check_origin(svc, params.origin.as_ref(), Permission::Read, Some(&ws))?;
+    }
+    Ok(SessionResolveResult { session_id: id })
+}
+
+pub(super) fn session_name(
+    svc: &Service,
+    params: SessionNameParams,
+) -> std::result::Result<SessionNameResult, ErrorObjectOwned> {
+    let ws = session_workspace(svc, &params.session_id, None)?;
+    check_origin(svc, params.origin.as_ref(), Permission::Control, Some(&ws))?;
+    history::rename_session(&svc.state, &params.session_id, &params.name)
+        .map_err(|e| map_op_err(OpError::classify(e)))?;
+    Ok(SessionNameResult { name: params.name })
+}
+
+pub(super) fn session_watches(
+    svc: &Service,
+    params: SessionWatchesParams,
+) -> std::result::Result<SessionWatchesResult, ErrorObjectOwned> {
+    let ws = session_workspace(svc, &params.session_id, None)?;
+    check_origin(svc, params.origin.as_ref(), Permission::Read, Some(&ws))?;
+    let watches = history::list_watches(&svc.state, &params.session_id)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
+        .into_iter()
+        .map(|row| SessionWatchInfo {
+            id: row.id,
+            target: row.target,
+            on_kinds: row.on_kinds,
+            wake: row.wake,
+            once: row.once,
+        })
+        .collect();
+    Ok(SessionWatchesResult { watches })
+}
+
+pub(super) fn session_unwatch(
+    svc: &Service,
+    params: SessionUnwatchParams,
+) -> std::result::Result<EmptyResult, ErrorObjectOwned> {
+    if params.origin.is_some() {
+        let ws = session_workspace(svc, &params.session_id, None)?;
+        check_origin(svc, params.origin.as_ref(), Permission::Control, Some(&ws))?;
+    }
+    match (params.watch.as_deref(), params.target.as_deref()) {
+        (Some(watch), _) => history::delete_watch(&svc.state, &params.session_id, watch)
+            .map_err(|e| map_op_err(OpError::classify(e)))?,
+        (None, Some(target)) => {
+            daemon::session_unwatch_target_op(svc, &params.session_id, target)
+                .map_err(map_op_err)?;
+        }
+        (None, None) => {
+            return Err(ErrorObjectOwned::owned(
+                ErrorCode::InvalidParams.code(),
+                "session/unwatch needs watch or target",
+                None::<()>,
+            ));
+        }
+    }
+    Ok(EmptyResult {})
+}
+
+pub(super) fn agent_spawn(
+    svc: &Service,
+    params: AgentSpawnParams,
+) -> std::result::Result<AgentSpawnResult, ErrorObjectOwned> {
+    let session_id = daemon::agent_spawn_op(
+        svc,
+        &params.session_id,
+        &params.turn_id,
+        &params.prompt,
+        params.name.as_deref(),
+        params.model,
+        params.effort,
+        params.detach.unwrap_or(false),
+        params.notify.unwrap_or(true),
+    )
+    .map_err(map_op_err)?;
+    Ok(AgentSpawnResult { session_id })
+}
+
+pub(super) fn agent_list(
+    svc: &Service,
+    params: AgentCallerParams,
+) -> std::result::Result<AgentListResult, ErrorObjectOwned> {
+    let agents = daemon::agent_list_op(svc, &params.session_id).map_err(map_op_err)?;
+    Ok(AgentListResult { agents })
+}
+
+pub(super) fn agent_status(
+    svc: &Service,
+    params: AgentTargetParams,
+) -> std::result::Result<AgentStatusResult, ErrorObjectOwned> {
+    let agent =
+        daemon::agent_status_op(svc, &params.session_id, &params.target).map_err(map_op_err)?;
+    Ok(AgentStatusResult { agent })
+}
+
+fn to_send_result(posted: daemon::Posted) -> AgentSendResult {
+    AgentSendResult {
+        seq: posted.seq,
+        duplicate: posted.duplicate.then_some(true),
+    }
+}
+
+pub(super) fn agent_send(
+    svc: &Service,
+    params: AgentSendParams,
+) -> std::result::Result<AgentSendResult, ErrorObjectOwned> {
+    let posted = daemon::agent_send_op(
+        svc,
+        &params.session_id,
+        &params.target,
+        &params.text,
+        &params.how,
+        params.notify.unwrap_or(true),
+    )
+    .map_err(map_op_err)?;
+    Ok(to_send_result(posted))
+}
+
+pub(super) fn agent_cancel(
+    svc: &Service,
+    params: AgentTargetParams,
+) -> std::result::Result<EmptyResult, ErrorObjectOwned> {
+    daemon::agent_cancel_op(svc, &params.session_id, &params.target).map_err(map_op_err)?;
+    Ok(EmptyResult {})
+}
+
+pub(super) fn session_peers(
+    svc: &Service,
+    _params: AgentCallerParams,
+) -> std::result::Result<SessionPeersResult, ErrorObjectOwned> {
+    let sessions = daemon::session_peers_op(svc).map_err(map_op_err)?;
+    Ok(SessionPeersResult { sessions })
+}
+
+pub(super) fn session_peer_status(
+    svc: &Service,
+    params: AgentTargetParams,
+) -> std::result::Result<SessionPeerStatusResult, ErrorObjectOwned> {
+    let session = daemon::session_peer_status_op(svc, &params.session_id, &params.target)
+        .map_err(map_op_err)?;
+    Ok(SessionPeerStatusResult { session })
+}
+
+pub(super) fn session_send(
+    svc: &Service,
+    params: AgentSendParams,
+) -> std::result::Result<AgentSendResult, ErrorObjectOwned> {
+    let posted = daemon::session_send_op(
+        svc,
+        &params.session_id,
+        &params.target,
+        &params.text,
+        &params.how,
+        params.notify.unwrap_or(true),
+    )
+    .map_err(map_op_err)?;
+    Ok(to_send_result(posted))
+}
+
+pub(super) fn session_peer_cancel(
+    svc: &Service,
+    params: AgentTargetParams,
+) -> std::result::Result<EmptyResult, ErrorObjectOwned> {
+    daemon::session_peer_cancel_op(svc, &params.session_id, &params.target).map_err(map_op_err)?;
+    Ok(EmptyResult {})
+}
+
+pub(super) fn session_peer_control(
+    svc: &Service,
+    params: SessionPeerControlParams,
+) -> std::result::Result<ControlApplyResult, ErrorObjectOwned> {
+    let report =
+        daemon::session_peer_control_op(svc, &params.session_id, &params.target, params.control)
+            .map_err(map_op_err)?;
+    Ok(ControlApplyResult { report })
+}
+
+pub(super) fn session_watch(
+    svc: &Service,
+    params: SessionWatchParams,
+) -> std::result::Result<SessionWatchResult, ErrorObjectOwned> {
+    let watch_id = daemon::session_watch_op(
+        svc,
+        &params.session_id,
+        &params.target,
+        &params.on,
+        params.wake.unwrap_or(false),
+        params.once.unwrap_or(false),
+    )
+    .map_err(map_op_err)?;
+    Ok(SessionWatchResult { watch_id })
 }

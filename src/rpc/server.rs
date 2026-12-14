@@ -3,9 +3,9 @@
 use super::{
     PROTOCOL_VERSION, build_id, handlers, rpc_error,
     types::{
-        ActiveSessionInfo, ClientInfo, DaemonStatusResult, EventsWatchParams, InitializeParams,
-        InitializeResult, RpcErrorCode, SessionNotification, SessionSubscribeParams,
-        WatchNotification,
+        ActiveSessionInfo, AgentWaitNotification, AgentWaitParams, ClientInfo, DaemonStatusResult,
+        EventsWatchParams, InitializeParams, InitializeResult, Origin, PeerEventsParams,
+        RpcErrorCode, SessionNotification, SessionSubscribeParams, WatchNotification,
     },
 };
 use crate::{Result, config::Permission, daemon, history};
@@ -15,18 +15,21 @@ use jsonrpsee::{
         id_providers::RandomIntegerIdProvider,
         server::{
             BoundedSubscriptions, ConnectionId, Extensions, MethodCallback, MethodResponse,
-            MethodSink, Methods, SubscriptionMessage, SubscriptionSink, SubscriptionState,
+            MethodSink, Methods, PendingSubscriptionSink, SubscriptionMessage, SubscriptionSink,
+            SubscriptionState,
         },
     },
     types::{ErrorObjectOwned, Id, Params, Request, error::ErrorCode},
 };
 use serde_json::{Value, value::RawValue};
 use std::{
+    collections::HashSet,
     path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
@@ -37,7 +40,6 @@ use tokio::{
 static NEXT_CONN_ID: AtomicUsize = AtomicUsize::new(1);
 const MAX_SUBSCRIPTIONS_PER_CONN: u32 = 64;
 const SINK_CHANNEL_CAP: usize = 1024;
-const LIVE_CHANNEL_CAP: usize = 256;
 
 /// Shared daemon state handed to all JSON-RPC method and subscription handlers.
 #[derive(Clone)]
@@ -111,13 +113,17 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                     if !busy && subscribers == 0 {
                         return None;
                     }
+                    let (parent, name) = history::identity(&ctx.svc.state, id)
+                        .ok()
+                        .flatten()
+                        .unwrap_or((None, None));
                     Some(ActiveSessionInfo {
                         session_id: id.clone(),
                         busy,
                         turn_id: entry.active.as_ref().map(|turn| turn.id.clone()),
                         subscribers,
-                        parent: None,
-                        name: None,
+                        parent,
+                        name,
                     })
                 })
                 .collect();
@@ -169,6 +175,34 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
     register_blocking_default(&mut module, "doctor/run", handlers::doctor_run);
     register_blocking_default(&mut module, "auth/status", handlers::auth_status);
 
+    register_blocking(&mut module, "session/resolve", handlers::session_resolve);
+    register_blocking(&mut module, "session/name", handlers::session_name);
+    register_blocking(&mut module, "session/watches", handlers::session_watches);
+    register_blocking(&mut module, "session/unwatch", handlers::session_unwatch);
+    register_blocking(&mut module, "agent/spawn", handlers::agent_spawn);
+    register_blocking(&mut module, "agent/list", handlers::agent_list);
+    register_blocking(&mut module, "agent/status", handlers::agent_status);
+    register_blocking(&mut module, "agent/send", handlers::agent_send);
+    register_blocking(&mut module, "agent/cancel", handlers::agent_cancel);
+    register_blocking(&mut module, "session/peers", handlers::session_peers);
+    register_blocking(
+        &mut module,
+        "session/peerStatus",
+        handlers::session_peer_status,
+    );
+    register_blocking(&mut module, "session/send", handlers::session_send);
+    register_blocking(
+        &mut module,
+        "session/peerCancel",
+        handlers::session_peer_cancel,
+    );
+    register_blocking(
+        &mut module,
+        "session/peerControl",
+        handlers::session_peer_control,
+    );
+    register_blocking(&mut module, "session/watch", handlers::session_watch);
+
     module
         .register_subscription(
             "session/subscribe",
@@ -192,99 +226,217 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                         .await;
                     return;
                 }
+                let after = params.after;
                 let setup = tokio::task::spawn_blocking({
                     let ctx = ctx.clone();
-                    let params = params.clone();
-                    move || prepare_subscribe(&ctx.svc, &params)
+                    move || {
+                        prepare_subscribe(
+                            &ctx.svc,
+                            &params.session_id,
+                            after,
+                            params.origin.as_ref(),
+                        )
+                    }
                 })
                 .await;
-
-                let (subscription, std_rx, events, drained, busy, turn_id, model, effort) =
-                    match setup {
-                        Ok(Ok(data)) => data,
-                        Ok(Err(err)) => {
-                            pending.reject(err).await;
-                            return;
-                        }
-                        Err(err) => {
-                            pending
-                                .reject(rpc_error(
-                                    RpcErrorCode::Failed,
-                                    format!("task failed: {err}"),
-                                ))
-                                .await;
-                            return;
-                        }
-                    };
-
-                let Ok(sink) = pending.accept().await else {
-                    return;
-                };
-
-                for event in events {
-                    let notif = SessionNotification::Event {
-                        seq: event.seq,
-                        cursor: event.cursor,
-                        turn_id: event.turn,
-                        kind: event.kind,
-                        payload: event.payload,
-                    };
-                    if send_notif(&sink, &notif).await.is_err() {
-                        return;
-                    }
-                }
-                for frame in drained {
-                    if let Some(notif) = frame_to_notification(&frame)
-                        && send_notif(&sink, &notif).await.is_err()
-                    {
-                        return;
-                    }
-                }
-                if send_notif(
-                    &sink,
-                    &SessionNotification::State {
-                        caught_up: true,
-                        busy,
-                        turn_id,
-                        model,
-                        effort,
-                    },
-                )
-                .await
-                .is_err()
-                {
-                    return;
-                }
-
-                let (live_tx, mut live_rx) = mpsc::channel::<daemon::Frame>(LIVE_CHANNEL_CAP);
-                tokio::task::spawn_blocking(move || {
-                    while let Ok(frame) = std_rx.recv() {
-                        if live_tx.blocking_send(frame).is_err() {
-                            break;
-                        }
-                    }
-                });
-
-                loop {
-                    tokio::select! {
-                        _ = sink.closed() => break,
-                        maybe = live_rx.recv() => match maybe {
-                            Some(frame) => {
-                                if let Some(notif) = frame_to_notification(&frame)
-                                    && send_notif(&sink, &notif).await.is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            None => break,
-                        }
-                    }
-                }
-                drop(live_rx);
-                drop(subscription);
+                accept_session_subscription(pending, setup, after).await;
             },
         )
         .expect("register session/subscribe");
+
+    module
+        .register_subscription(
+            "agent/events",
+            "agent/events/notification",
+            "agent/events/unwatch",
+            |params, pending, ctx, _| async move {
+                let params: PeerEventsParams = match params.parse() {
+                    Ok(params) => params,
+                    Err(err) => {
+                        pending.reject(err).await;
+                        return;
+                    }
+                };
+                let after = params.after.unwrap_or(0);
+                if after < 0 {
+                    pending
+                        .reject(ErrorObjectOwned::owned(
+                            ErrorCode::InvalidParams.code(),
+                            "after must be non-negative",
+                            None::<()>,
+                        ))
+                        .await;
+                    return;
+                }
+                let setup = tokio::task::spawn_blocking({
+                    let ctx = ctx.clone();
+                    move || {
+                        daemon::require_child_op(&ctx.svc, &params.session_id, &params.target)
+                            .map_err(|e| rpc_error(e.code, e.message))?;
+                        prepare_subscribe(&ctx.svc, &params.target, after, None)
+                    }
+                })
+                .await;
+                accept_session_subscription(pending, setup, after).await;
+            },
+        )
+        .expect("register agent/events");
+
+    module
+        .register_subscription(
+            "session/events",
+            "session/events/notification",
+            "session/events/unwatch",
+            |params, pending, ctx, _| async move {
+                let params: PeerEventsParams = match params.parse() {
+                    Ok(params) => params,
+                    Err(err) => {
+                        pending.reject(err).await;
+                        return;
+                    }
+                };
+                let after = params.after.unwrap_or(0);
+                if after < 0 {
+                    pending
+                        .reject(ErrorObjectOwned::owned(
+                            ErrorCode::InvalidParams.code(),
+                            "after must be non-negative",
+                            None::<()>,
+                        ))
+                        .await;
+                    return;
+                }
+                let setup = tokio::task::spawn_blocking({
+                    let ctx = ctx.clone();
+                    move || {
+                        let target =
+                            daemon::caller_target_op(&ctx.svc, &params.session_id, &params.target)
+                                .map_err(|e| rpc_error(e.code, e.message))?;
+                        prepare_subscribe(&ctx.svc, &target, after, None)
+                    }
+                })
+                .await;
+                accept_session_subscription(pending, setup, after).await;
+            },
+        )
+        .expect("register session/events");
+
+    module
+        .register_subscription(
+            "agent/wait",
+            "agent/wait/notification",
+            "agent/wait/unwait",
+            |params, pending, ctx, _| async move {
+                let params: AgentWaitParams = match params.parse() {
+                    Ok(params) => params,
+                    Err(err) => {
+                        pending.reject(err).await;
+                        return;
+                    }
+                };
+                if params.session_ids.is_empty() {
+                    pending
+                        .reject(rpc_error(
+                            RpcErrorCode::Invalid,
+                            "agent.wait needs a session id",
+                        ))
+                        .await;
+                    return;
+                }
+                let check = tokio::task::spawn_blocking({
+                    let svc = ctx.svc.clone();
+                    let caller = params.session_id.clone();
+                    let ids = params.session_ids.clone();
+                    move || {
+                        for id in &ids {
+                            daemon::require_child_op(&svc, &caller, id)
+                                .map_err(|e| rpc_error(e.code, e.message))?;
+                        }
+                        Ok::<_, ErrorObjectOwned>(())
+                    }
+                })
+                .await;
+                match check {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        pending.reject(err).await;
+                        return;
+                    }
+                    Err(err) => {
+                        pending
+                            .reject(rpc_error(
+                                RpcErrorCode::Failed,
+                                format!("task failed: {err}"),
+                            ))
+                            .await;
+                        return;
+                    }
+                }
+                let Ok(sink) = pending.accept().await else {
+                    return;
+                };
+                let any = params.any.unwrap_or(false);
+                let deadline = params
+                    .timeout
+                    .map(|ms| Instant::now() + Duration::from_millis(ms));
+                let mut reported = HashSet::new();
+                loop {
+                    let svc = ctx.svc.clone();
+                    let ids = params.session_ids.clone();
+                    let poll = tokio::task::spawn_blocking(move || {
+                        let mut finished = Vec::new();
+                        let mut newly_finished = Vec::new();
+                        for id in &ids {
+                            if let history::TurnWatch::Finished(event) =
+                                history::turn_watch(&svc.state, id)
+                                    .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
+                            {
+                                newly_finished.push((id.clone(), daemon::event_frame(&event)));
+                                finished.push(history::end_row(id, &event));
+                            }
+                        }
+                        Ok::<_, ErrorObjectOwned>((newly_finished, finished))
+                    })
+                    .await;
+
+                    let (newly_finished, finished) = match poll {
+                        Ok(Ok(data)) => data,
+                        _ => break,
+                    };
+                    for (id, event) in newly_finished {
+                        if reported.insert(id)
+                            && send_notif(&sink, &AgentWaitNotification::Event { event })
+                                .await
+                                .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    let ready = if any {
+                        !finished.is_empty()
+                    } else {
+                        finished.len() == params.session_ids.len()
+                    };
+                    let timed_out = deadline.is_some_and(|d| Instant::now() >= d);
+                    if ready || timed_out {
+                        let _ = send_notif(
+                            &sink,
+                            &AgentWaitNotification::Done {
+                                finished,
+                                timed_out: timed_out && !ready,
+                            },
+                        )
+                        .await;
+                        return;
+                    }
+                    tokio::select! {
+                        _ = sink.closed() => return,
+                        _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                    }
+                }
+            },
+        )
+        .expect("register agent/wait");
 
     module
         .register_subscription(
@@ -316,7 +468,7 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                 })
                 .await;
 
-                let (watching, std_rx, events, drained) = match setup {
+                let (watching, mut rx, events, drained) = match setup {
                     Ok(Ok(data)) => data,
                     Ok(Err(err)) => {
                         pending.reject(err).await;
@@ -372,19 +524,10 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                     return;
                 }
 
-                let (live_tx, mut live_rx) = mpsc::channel::<daemon::Frame>(LIVE_CHANNEL_CAP);
-                tokio::task::spawn_blocking(move || {
-                    while let Ok(frame) = std_rx.recv() {
-                        if live_tx.blocking_send(frame).is_err() {
-                            break;
-                        }
-                    }
-                });
-
                 loop {
                     tokio::select! {
                         _ = sink.closed() => break,
-                        maybe = live_rx.recv() => match maybe {
+                        maybe = rx.recv() => match maybe {
                             Some(frame) => {
                                 if let Some(notif) = frame_to_watch_notification(&frame)
                                     && send_notif(&sink, &notif).await.is_err()
@@ -396,7 +539,7 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                         }
                     }
                 }
-                drop(live_rx);
+                drop(rx);
                 drop(watching);
             },
         )
@@ -450,6 +593,107 @@ fn register_blocking_default<P, R>(
         .unwrap_or_else(|err| panic!("register {name}: {err}"));
 }
 
+type SubscribeSetup = (
+    daemon::Subscription,
+    mpsc::UnboundedReceiver<daemon::Frame>,
+    Vec<history::Event>,
+    Vec<daemon::Frame>,
+    bool,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+async fn accept_session_subscription(
+    pending: PendingSubscriptionSink,
+    setup: std::result::Result<
+        std::result::Result<SubscribeSetup, ErrorObjectOwned>,
+        tokio::task::JoinError,
+    >,
+    after: i64,
+) {
+    let (subscription, mut rx, events, drained, busy, turn_id, model, effort) = match setup {
+        Ok(Ok(data)) => data,
+        Ok(Err(err)) => {
+            pending.reject(err).await;
+            return;
+        }
+        Err(err) => {
+            pending
+                .reject(rpc_error(
+                    RpcErrorCode::Failed,
+                    format!("task failed: {err}"),
+                ))
+                .await;
+            return;
+        }
+    };
+
+    let Ok(sink) = pending.accept().await else {
+        return;
+    };
+
+    let mut max_seq = after;
+    for event in events {
+        max_seq = max_seq.max(event.seq);
+        let notif = SessionNotification::Event {
+            seq: event.seq,
+            cursor: event.cursor,
+            turn_id: event.turn,
+            kind: event.kind,
+            payload: event.payload,
+        };
+        if send_notif(&sink, &notif).await.is_err() {
+            return;
+        }
+    }
+    for frame in drained {
+        if let Some(notif) = frame_to_notification(&frame) {
+            if let SessionNotification::Event { seq, .. } = &notif
+                && *seq <= max_seq
+            {
+                continue;
+            }
+            if send_notif(&sink, &notif).await.is_err() {
+                return;
+            }
+        }
+    }
+    if send_notif(
+        &sink,
+        &SessionNotification::State {
+            caught_up: true,
+            busy,
+            turn_id,
+            model,
+            effort,
+        },
+    )
+    .await
+    .is_err()
+    {
+        return;
+    }
+
+    loop {
+        tokio::select! {
+            _ = sink.closed() => break,
+            maybe = rx.recv() => match maybe {
+                Some(frame) => {
+                    if let Some(notif) = frame_to_notification(&frame)
+                        && send_notif(&sink, &notif).await.is_err()
+                    {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+    }
+    drop(rx);
+    drop(subscription);
+}
+
 #[allow(clippy::type_complexity)]
 fn prepare_watch(
     svc: &daemon::Service,
@@ -458,7 +702,7 @@ fn prepare_watch(
 ) -> std::result::Result<
     (
         daemon::Watching,
-        std::sync::mpsc::Receiver<daemon::Frame>,
+        mpsc::UnboundedReceiver<daemon::Frame>,
         Vec<history::Watched>,
         Vec<daemon::Frame>,
     ),
@@ -512,40 +756,33 @@ fn prepare_watch(
         Vec::new()
     };
 
-    let (std_tx, std_rx) = std::sync::mpsc::channel::<daemon::Frame>();
-    let watching = daemon::Watching::push(&svc.watchers, std_tx, workspaces.clone());
+    let (tx, mut rx) = mpsc::unbounded_channel::<daemon::Frame>();
+    let watching = daemon::Watching::push(&svc.watchers, tx, workspaces.clone());
 
     let events: Vec<_> = history::lifecycle(&svc.state, after)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
         .into_iter()
         .filter(|watched| workspaces.is_empty() || workspaces.contains(&watched.workspace))
         .collect();
-    let drained: Vec<_> = {
+    let drained = {
         let _guard = svc.watchers.lock().unwrap();
-        std_rx.try_iter().collect()
+        let mut drained = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            drained.push(frame);
+        }
+        drained
     };
 
-    Ok((watching, std_rx, events, drained))
+    Ok((watching, rx, events, drained))
 }
 
-#[allow(clippy::type_complexity)]
 fn prepare_subscribe(
     svc: &daemon::Service,
-    params: &SessionSubscribeParams,
-) -> std::result::Result<
-    (
-        daemon::Subscription,
-        std::sync::mpsc::Receiver<daemon::Frame>,
-        Vec<history::Event>,
-        Vec<daemon::Frame>,
-        bool,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    ),
-    ErrorObjectOwned,
-> {
-    if let Some(origin) = &params.origin {
+    session_id: &str,
+    after: i64,
+    origin: Option<&Origin>,
+) -> std::result::Result<SubscribeSetup, ErrorObjectOwned> {
+    if let Some(origin) = origin {
         let origin_val = serde_json::json!({"channel": origin.channel, "user": origin.user});
         let remote = daemon::remote(&svc.settings, &origin_val)
             .map_err(|e| rpc_error(RpcErrorCode::Denied, e.to_string()))?;
@@ -555,12 +792,12 @@ fn prepare_subscribe(
                 format!("remote {}/{} may not read", remote.channel, remote.user),
             ));
         }
-        let ws = history::workspace(&svc.state, &params.session_id)
+        let ws = history::workspace(&svc.state, session_id)
             .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
             .ok_or_else(|| {
                 rpc_error(
                     RpcErrorCode::NotFound,
-                    format!("unknown session {}", params.session_id),
+                    format!("unknown session {session_id}"),
                 )
             })?;
         let canon = Path::new(&ws)
@@ -578,7 +815,7 @@ fn prepare_subscribe(
         }
     }
 
-    let slot = daemon::slot(&svc.registry, &svc.state, &params.session_id).map_err(|e| {
+    let slot = daemon::slot(&svc.registry, &svc.state, session_id).map_err(|e| {
         let msg = e.to_string();
         if msg.contains("unknown session") {
             rpc_error(RpcErrorCode::NotFound, msg)
@@ -587,28 +824,31 @@ fn prepare_subscribe(
         }
     })?;
 
-    let (std_tx, std_rx) = std::sync::mpsc::channel::<daemon::Frame>();
+    let (tx, mut rx) = mpsc::unbounded_channel::<daemon::Frame>();
     let subscription = {
         let mut guard = slot.entry.lock().unwrap();
-        daemon::Subscription::push(&slot.entry, &mut guard, std_tx, false)
+        daemon::Subscription::push(&slot.entry, &mut guard, tx, false)
     };
 
-    let config = history::stored_config(&svc.state, &params.session_id)
+    let config = history::stored_config(&svc.state, session_id)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
-    let events = history::read(&svc.state, &params.session_id, params.after)
+    let events = history::read(&svc.state, session_id, after)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
 
     let (busy, turn_id, drained) = {
         let guard = slot.entry.lock().unwrap();
         let busy = guard.working || guard.undoing;
         let turn_id = guard.active.as_ref().map(|t| t.id.clone());
-        let drained: Vec<_> = std_rx.try_iter().collect();
+        let mut drained = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            drained.push(frame);
+        }
         (busy, turn_id, drained)
     };
 
     Ok((
         subscription,
-        std_rx,
+        rx,
         events,
         drained,
         busy,

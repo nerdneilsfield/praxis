@@ -219,6 +219,120 @@ pub fn document() -> Value {
         .to_value();
     add("auth/status", p, r);
 
+    let p = generator
+        .subschema_for::<types::SessionResolveParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::SessionResolveResult>()
+        .to_value();
+    add("session/resolve", p, r);
+
+    let p = generator
+        .subschema_for::<types::SessionNameParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::SessionNameResult>()
+        .to_value();
+    add("session/name", p, r);
+
+    let p = generator
+        .subschema_for::<types::SessionWatchesParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::SessionWatchesResult>()
+        .to_value();
+    add("session/watches", p, r);
+
+    let p = generator
+        .subschema_for::<types::SessionUnwatchParams>()
+        .to_value();
+    let r = generator.subschema_for::<types::EmptyResult>().to_value();
+    add("session/unwatch", p, r);
+
+    let p = generator
+        .subschema_for::<types::AgentSpawnParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::AgentSpawnResult>()
+        .to_value();
+    add("agent/spawn", p, r);
+
+    let p = generator
+        .subschema_for::<types::AgentCallerParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::AgentListResult>()
+        .to_value();
+    add("agent/list", p, r);
+
+    let p = generator
+        .subschema_for::<types::AgentTargetParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::AgentStatusResult>()
+        .to_value();
+    add("agent/status", p, r);
+
+    let p = generator
+        .subschema_for::<types::AgentSendParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::AgentSendResult>()
+        .to_value();
+    add("agent/send", p, r);
+
+    let p = generator
+        .subschema_for::<types::AgentTargetParams>()
+        .to_value();
+    let r = generator.subschema_for::<types::EmptyResult>().to_value();
+    add("agent/cancel", p, r);
+
+    let p = generator
+        .subschema_for::<types::AgentCallerParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::SessionPeersResult>()
+        .to_value();
+    add("session/peers", p, r);
+
+    let p = generator
+        .subschema_for::<types::AgentTargetParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::SessionPeerStatusResult>()
+        .to_value();
+    add("session/peerStatus", p, r);
+
+    let p = generator
+        .subschema_for::<types::AgentSendParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::AgentSendResult>()
+        .to_value();
+    add("session/send", p, r);
+
+    let p = generator
+        .subschema_for::<types::AgentTargetParams>()
+        .to_value();
+    let r = generator.subschema_for::<types::EmptyResult>().to_value();
+    add("session/peerCancel", p, r);
+
+    let p = generator
+        .subschema_for::<types::SessionPeerControlParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::ControlApplyResult>()
+        .to_value();
+    add("session/peerControl", p, r);
+
+    let p = generator
+        .subschema_for::<types::SessionWatchParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::SessionWatchResult>()
+        .to_value();
+    add("session/watch", p, r);
+
     let subscriptions = json!({
         "session/subscribe": {
             "unsubscribe": "session/unsubscribe",
@@ -231,6 +345,24 @@ pub fn document() -> Value {
             "notification_method": "events/notification",
             "params": generator.subschema_for::<types::EventsWatchParams>().to_value(),
             "notification": generator.subschema_for::<types::WatchNotification>().to_value(),
+        },
+        "agent/wait": {
+            "unsubscribe": "agent/wait/unwait",
+            "notification_method": "agent/wait/notification",
+            "params": generator.subschema_for::<types::AgentWaitParams>().to_value(),
+            "notification": generator.subschema_for::<types::AgentWaitNotification>().to_value(),
+        },
+        "agent/events": {
+            "unsubscribe": "agent/events/unwatch",
+            "notification_method": "agent/events/notification",
+            "params": generator.subschema_for::<types::PeerEventsParams>().to_value(),
+            "notification": generator.subschema_for::<types::SessionNotification>().to_value(),
+        },
+        "session/events": {
+            "unsubscribe": "session/events/unwatch",
+            "notification_method": "session/events/notification",
+            "params": generator.subschema_for::<types::PeerEventsParams>().to_value(),
+            "notification": generator.subschema_for::<types::SessionNotification>().to_value(),
         }
     });
 

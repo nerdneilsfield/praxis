@@ -1,14 +1,25 @@
 use crate::{
-    Result,
+    ControlOp, Result,
     agent::{Delegation, Execute, LocalAgents},
     cancel::ProcessGroup,
-    client,
     config::Execution,
+    daemon,
     history::{self, History, TurnWatch, text_of},
     host::{self, Request},
     mcp::Mcp,
+    rpc::{
+        client::{RpcClient, RpcClientError},
+        types::{
+            AgentCallerParams, AgentListResult, AgentSendParams, AgentSendResult, AgentSpawnParams,
+            AgentSpawnResult, AgentStatusResult, AgentTargetParams, AgentWaitNotification,
+            AgentWaitParams, ControlApplyResult, EmptyResult, PeerEventsParams,
+            SessionNotification, SessionPeerControlParams, SessionPeerStatusResult,
+            SessionPeersResult, SessionUnwatchParams, SessionWatchParams, SessionWatchResult,
+        },
+    },
     skills::Skills,
 };
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
@@ -473,26 +484,22 @@ fn serve_agent(
             notify,
         } => {
             if hosted {
-                let frame = daemon_call(
+                let result = daemon_call::<_, AgentSpawnResult>(
                     &history.state,
-                    agent_request(
-                        history,
-                        "agent.spawn",
-                        json!({
-                            "prompt": prompt,
-                            "name": name,
-                            "model": model,
-                            "effort": effort,
-                            "detach": detach,
-                            "notify": notify,
-                        }),
-                    ),
-                    "spawned",
-                );
-                host::respond(
-                    stream,
-                    frame.map(|frame| json!({"session_id": frame["session_id"]})),
-                );
+                    "agent/spawn",
+                    AgentSpawnParams {
+                        session_id: history.session.clone(),
+                        turn_id: history.turn_id().to_owned(),
+                        prompt,
+                        name,
+                        model,
+                        effort,
+                        detach: Some(detach),
+                        notify: Some(notify),
+                    },
+                )
+                .map(|res| json!({"session_id": res.session_id}));
+                host::respond(stream, result);
             } else if let Some(parent) = delegation {
                 let cancel = cancellation.clone();
                 let result = agents.spawn(
@@ -508,12 +515,14 @@ fn serve_agent(
         }
         Request::AgentList => {
             let result = if hosted {
-                daemon_call(
+                daemon_call::<_, AgentListResult>(
                     &history.state,
-                    agent_request(history, "agent.list", json!({})),
-                    "listed",
+                    "agent/list",
+                    AgentCallerParams {
+                        session_id: history.session.clone(),
+                    },
                 )
-                .map(|frame| frame["agents"].clone())
+                .map(|res| json!(res.agents))
             } else {
                 agents.list(&history.state, &history.session)
             };
@@ -521,12 +530,15 @@ fn serve_agent(
         }
         Request::AgentStatus { session_id } => {
             let result = if hosted {
-                daemon_call(
+                daemon_call::<_, AgentStatusResult>(
                     &history.state,
-                    agent_request(history, "agent.status", json!({"target": session_id})),
-                    "agent_status",
+                    "agent/status",
+                    AgentTargetParams {
+                        session_id: history.session.clone(),
+                        target: session_id,
+                    },
                 )
-                .map(|frame| frame["agent"].clone())
+                .map(|res| res.agent)
             } else {
                 agents.status(&history.state, &session_id)
             };
@@ -541,16 +553,18 @@ fn serve_agent(
             if !hosted && session_id == "parent" {
                 host::respond(stream, retain_for_owner(history, &text, &how));
             } else if hosted {
-                let result = daemon_call(
+                let result = daemon_call::<_, AgentSendResult>(
                     &history.state,
-                    agent_request(
-                        history,
-                        "agent.send",
-                        json!({"target": session_id, "text": text, "how": how, "notify": notify}),
-                    ),
-                    "sent",
+                    "agent/send",
+                    AgentSendParams {
+                        session_id: history.session.clone(),
+                        target: session_id,
+                        text,
+                        how,
+                        notify: Some(notify),
+                    },
                 )
-                .map(|frame| sent_result(&frame));
+                .map(sent_result);
                 host::respond(stream, result);
             } else {
                 let result =
@@ -560,10 +574,13 @@ fn serve_agent(
         }
         Request::AgentCancel { session_id } => {
             let result = if hosted {
-                daemon_call(
+                daemon_call::<_, EmptyResult>(
                     &history.state,
-                    agent_request(history, "agent.cancel", json!({"target": session_id})),
-                    "agent_done",
+                    "agent/cancel",
+                    AgentTargetParams {
+                        session_id: history.session.clone(),
+                        target: session_id,
+                    },
                 )
                 .map(|_| json!({}))
             } else {
@@ -586,9 +603,8 @@ fn serve_agent(
             if hosted {
                 let state = history.state.clone();
                 let caller = history.session.clone();
-                let turn = history.turn_id().to_owned();
                 thread::spawn(move || {
-                    stream_daemon_wait(&state, &caller, &turn, &session_ids, any, timeout, stream);
+                    stream_daemon_wait(&state, &caller, &session_ids, any, timeout, stream);
                 });
             } else {
                 let state = history.state.clone();
@@ -602,13 +618,12 @@ fn serve_agent(
             if hosted {
                 let state = history.state.clone();
                 let caller = history.session.clone();
-                let turn = history.turn_id().to_owned();
                 thread::spawn(move || {
                     stream_daemon_events(
                         &state,
                         &caller,
-                        &turn,
-                        "agent.events",
+                        "agent/events",
+                        "agent/events/unwatch",
                         &session_id,
                         after,
                         stream,
@@ -643,21 +658,26 @@ fn serve_session(
     }
     match req {
         Request::SessionList => {
-            let result = daemon_call(
+            let result = daemon_call::<_, SessionPeersResult>(
                 &history.state,
-                agent_request(history, "session.list", json!({})),
-                "sessions",
+                "session/peers",
+                AgentCallerParams {
+                    session_id: history.session.clone(),
+                },
             )
-            .map(|frame| frame["sessions"].clone());
+            .map(|res| json!(res.sessions));
             host::respond(stream, result);
         }
         Request::SessionStatus { session } => {
-            let result = daemon_call(
+            let result = daemon_call::<_, SessionPeerStatusResult>(
                 &history.state,
-                agent_request(history, "session.status", json!({"target": session})),
-                "session_status",
+                "session/peerStatus",
+                AgentTargetParams {
+                    session_id: history.session.clone(),
+                    target: session,
+                },
             )
-            .map(|frame| frame["session"].clone());
+            .map(|res| res.session);
             host::respond(stream, result);
         }
         Request::SessionSend {
@@ -666,23 +686,28 @@ fn serve_session(
             how,
             notify,
         } => {
-            let result = daemon_call(
+            let result = daemon_call::<_, AgentSendResult>(
                 &history.state,
-                agent_request(
-                    history,
-                    "session.send",
-                    json!({"target": session, "text": text, "how": how, "notify": notify}),
-                ),
-                "sent",
+                "session/send",
+                AgentSendParams {
+                    session_id: history.session.clone(),
+                    target: session,
+                    text,
+                    how,
+                    notify: Some(notify),
+                },
             )
-            .map(|frame| sent_result(&frame));
+            .map(sent_result);
             host::respond(stream, result);
         }
         Request::SessionCancel { session } => {
-            let result = daemon_call(
+            let result = daemon_call::<_, EmptyResult>(
                 &history.state,
-                agent_request(history, "session.cancel", json!({"target": session})),
-                "agent_done",
+                "session/peerCancel",
+                AgentTargetParams {
+                    session_id: history.session.clone(),
+                    target: session,
+                },
             )
             .map(|_| json!({}));
             host::respond(stream, result);
@@ -695,23 +720,18 @@ fn serve_session(
             through,
             seq,
         } => {
-            let result = daemon_call(
-                &history.state,
-                agent_request(
-                    history,
-                    "session.control",
-                    json!({
-                        "target": session,
-                        "control": control,
-                        "name": name,
-                        "effort": effort,
-                        "through": through,
-                        "seq": seq,
-                    }),
-                ),
-                "controlled",
-            )
-            .map(|frame| json!({"report": frame["report"]}));
+            let result = parse_peer_control(&control, name, effort, through, seq).and_then(|op| {
+                daemon_call::<_, ControlApplyResult>(
+                    &history.state,
+                    "session/peerControl",
+                    SessionPeerControlParams {
+                        session_id: history.session.clone(),
+                        target: session,
+                        control: op,
+                    },
+                )
+                .map(|res| json!({"report": res.report}))
+            });
             host::respond(stream, result);
         }
         Request::SessionWatch {
@@ -720,23 +740,30 @@ fn serve_session(
             wake,
             once,
         } => {
-            let result = daemon_call(
+            let result = daemon_call::<_, SessionWatchResult>(
                 &history.state,
-                agent_request(
-                    history,
-                    "session.watch",
-                    json!({"target": session, "on": on, "wake": wake, "once": once}),
-                ),
-                "watched",
+                "session/watch",
+                SessionWatchParams {
+                    session_id: history.session.clone(),
+                    target: session,
+                    on,
+                    wake: Some(wake),
+                    once: Some(once),
+                },
             )
-            .map(|frame| json!({"watch_id": frame["watch_id"]}));
+            .map(|res| json!({"watch_id": res.watch_id}));
             host::respond(stream, result);
         }
         Request::SessionUnwatch { session } => {
-            let result = daemon_call(
+            let result = daemon_call::<_, EmptyResult>(
                 &history.state,
-                agent_request(history, "session.unwatch", json!({"target": session})),
-                "unwatched",
+                "session/unwatch",
+                SessionUnwatchParams {
+                    session_id: history.session.clone(),
+                    watch: None,
+                    target: Some(session),
+                    origin: None,
+                },
             )
             .map(|_| json!({}));
             host::respond(stream, result);
@@ -744,13 +771,12 @@ fn serve_session(
         Request::SessionEvents { session, after } => {
             let state = history.state.clone();
             let caller = history.session.clone();
-            let turn = history.turn_id().to_owned();
             thread::spawn(move || {
                 stream_daemon_events(
                     &state,
                     &caller,
-                    &turn,
-                    "session.events",
+                    "session/events",
+                    "session/events/unwatch",
                     &session,
                     after,
                     stream,
@@ -811,19 +837,37 @@ fn serve_local_session(
     Ok(())
 }
 
-fn sent_result(frame: &Value) -> Value {
-    let mut result = json!({"seq": frame["seq"]});
-    if frame["duplicate"].as_bool() == Some(true) {
+fn sent_result(res: AgentSendResult) -> Value {
+    let mut result = json!({"seq": res.seq});
+    if res.duplicate == Some(true) {
         result["duplicate"] = json!(true);
     }
     result
 }
 
-fn agent_request(history: &History, op: &str, mut body: Value) -> Value {
-    body["op"] = json!(op);
-    body["session_id"] = json!(history.session);
-    body["turn_id"] = json!(history.turn_id());
-    body
+fn parse_peer_control(
+    control: &str,
+    name: Option<String>,
+    effort: Option<String>,
+    through: Option<i64>,
+    seq: Option<i64>,
+) -> Result<ControlOp> {
+    match control {
+        "set_model" => Ok(ControlOp::SetModel(
+            name.filter(|s| !s.is_empty())
+                .ok_or("set_model needs a name")?,
+        )),
+        "set_effort" => Ok(ControlOp::SetEffort(
+            effort
+                .filter(|s| !s.is_empty())
+                .ok_or("set_effort needs an effort")?,
+        )),
+        "fold" => Ok(ControlOp::Fold { through }),
+        "unfold" => Ok(ControlOp::Unfold {}),
+        "pin" => Ok(ControlOp::Pin(seq.ok_or("pin needs a seq")?)),
+        "unpin" => Ok(ControlOp::Unpin(seq.ok_or("unpin needs a seq")?)),
+        _ => Err("control must be set_model, set_effort, fold, unfold, pin or unpin".into()),
+    }
 }
 
 /// Foreground has no daemon to start the owner's next turn. Steer and queue
@@ -859,103 +903,119 @@ fn retain_for_owner(history: &History, text: &str, how: &str) -> Result<Value> {
     Ok(json!({"seq": event.seq}))
 }
 
-fn daemon_call(state: &Path, request: Value, kind: &str) -> Result<Value> {
-    let mut conn =
-        client::connect(state)?.ok_or("no daemon is listening on this state directory")?;
-    conn.send(&request)?;
-    loop {
-        let Some(frame) = conn.next_frame()? else {
-            return Err("the daemon closed the connection".into());
+fn rpc_failure(err: RpcClientError) -> Box<dyn std::error::Error> {
+    if let RpcClientError::Call(obj) = &err {
+        let code = obj
+            .data()
+            .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
+            .and_then(|val| val["code"].as_str().map(str::to_owned));
+        let static_code = match code.as_deref() {
+            Some("not_found") => Some("not_found"),
+            Some("busy") => Some("busy"),
+            Some("already_resolved") => Some("already_resolved"),
+            Some("denied") => Some("denied"),
+            Some("limit") => Some("limit"),
+            Some("invalid") => Some("invalid"),
+            Some("failed") => Some("failed"),
+            _ => None,
         };
-        match frame["type"].as_str() {
-            Some("error") => {
-                return Err(frame["message"]
-                    .as_str()
-                    .unwrap_or("the daemon refused the request")
-                    .to_owned()
-                    .into());
-            }
-            Some(found) if found == kind => return Ok(frame),
-            _ => {}
+        if let Some(code) = static_code {
+            return host::failure(code, obj.message());
         }
+        return obj.message().to_owned().into();
     }
+    err.to_string().into()
+}
+
+async fn connect_host_rpc(state: &Path) -> Result<RpcClient> {
+    let sock = daemon::socket_path(state);
+    RpcClient::connect_unix(&sock, "praxis-host", env!("CARGO_PKG_VERSION"), None)
+        .await
+        .map_err(|_| "no daemon is listening on this state directory".into())
+}
+
+fn daemon_call<P, R>(state: &Path, method: &str, params: P) -> Result<R>
+where
+    P: Serialize + Send,
+    R: DeserializeOwned,
+{
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        let client = connect_host_rpc(state).await?;
+        client.request(method, params).await.map_err(rpc_failure)
+    })
 }
 
 fn stream_daemon_wait(
     state: &Path,
     caller: &str,
-    turn: &str,
     ids: &[String],
     any: bool,
     timeout: Option<u64>,
     stream: UnixStream,
 ) {
-    let request = json!({
-        "op": "agent.wait",
-        "session_id": caller,
-        "turn_id": turn,
-        "session_ids": ids,
-        "any": any,
-        "timeout": timeout,
-    });
-    let mut conn = match client::connect(state) {
-        Ok(Some(conn)) => conn,
-        Ok(None) => {
-            host::respond(
-                stream,
-                Err("no daemon is listening on this state directory".into()),
-            );
-            return;
-        }
-        Err(error) => {
-            host::respond(stream, Err(error));
-            return;
-        }
-    };
-    if let Err(error) = conn.send(&request) {
-        host::respond(stream, Err(error));
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
         return;
-    }
-    loop {
-        let frame = match conn.next_frame() {
-            Ok(Some(frame)) => frame,
-            Ok(None) => return,
+    };
+    rt.block_on(async {
+        let client = match connect_host_rpc(state).await {
+            Ok(client) => client,
             Err(error) => {
                 host::respond(stream, Err(error));
                 return;
             }
         };
-        match frame["type"].as_str() {
-            Some("error") => {
-                host::respond(
-                    stream,
-                    Err(frame["message"]
-                        .as_str()
-                        .unwrap_or("the daemon refused the request")
-                        .to_owned()
-                        .into()),
-                );
+        let mut sub = match client
+            .subscribe::<_, AgentWaitNotification>(
+                "agent/wait",
+                AgentWaitParams {
+                    session_id: caller.to_owned(),
+                    session_ids: ids.to_vec(),
+                    any: Some(any),
+                    timeout,
+                },
+                "agent/wait/unwait",
+            )
+            .await
+        {
+            Ok(sub) => sub,
+            Err(error) => {
+                host::respond(stream, Err(rpc_failure(error)));
                 return;
             }
-            Some("event") => {
-                let mut out = match stream.try_clone() {
-                    Ok(out) => out,
-                    Err(_) => return,
-                };
-                if writeln!(out, "{}", json!({"event": frame})).is_err() {
+        };
+        while let Some(item) = sub.next().await {
+            match item {
+                Ok(AgentWaitNotification::Event { event }) => {
+                    let Ok(mut out) = stream.try_clone() else {
+                        return;
+                    };
+                    if writeln!(out, "{}", json!({"event": event})).is_err() {
+                        return;
+                    }
+                }
+                Ok(AgentWaitNotification::Done {
+                    finished,
+                    timed_out,
+                }) => {
+                    host::respond(
+                        stream,
+                        Ok(json!({"finished": finished, "timed_out": timed_out})),
+                    );
+                    return;
+                }
+                Err(error) => {
+                    host::respond(stream, Err(error.into()));
                     return;
                 }
             }
-            Some("wait") => {
-                host::respond(
-                    stream,
-                    Ok(json!({"finished": frame["finished"], "timed_out": frame["timed_out"]})),
-                );
-                return;
-            }
-            _ => {}
         }
-    }
+    });
 }
 
 fn stream_local_wait(
@@ -1018,64 +1078,74 @@ fn stream_local_wait(
 fn stream_daemon_events(
     state: &Path,
     caller: &str,
-    turn: &str,
-    op: &str,
+    method: &str,
+    unsub: &str,
     target: &str,
     after: i64,
-    mut stream: UnixStream,
+    stream: UnixStream,
 ) {
-    let request = json!({
-        "op": op,
-        "session_id": caller,
-        "turn_id": turn,
-        "target": target,
-        "after": after,
-    });
-    let mut conn = match client::connect(state) {
-        Ok(Some(conn)) => conn,
-        Ok(None) => {
-            host::respond(
-                stream,
-                Err("no daemon is listening on this state directory".into()),
-            );
-            return;
-        }
-        Err(error) => {
-            host::respond(stream, Err(error));
-            return;
-        }
-    };
-    if let Err(error) = conn.send(&request) {
-        host::respond(stream, Err(error));
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
         return;
-    }
-    loop {
-        let frame = match conn.next_frame() {
-            Ok(Some(frame)) => frame,
-            Ok(None) => return,
+    };
+    rt.block_on(async {
+        let client = match connect_host_rpc(state).await {
+            Ok(client) => client,
             Err(error) => {
                 host::respond(stream, Err(error));
                 return;
             }
         };
-        match frame["type"].as_str() {
-            Some("error") => {
-                host::respond(
-                    stream,
-                    Err(frame["message"]
-                        .as_str()
-                        .unwrap_or("the daemon refused the request")
-                        .to_owned()
-                        .into()),
-                );
+        let mut sub = match client
+            .subscribe::<_, SessionNotification>(
+                method,
+                PeerEventsParams {
+                    session_id: caller.to_owned(),
+                    target: target.to_owned(),
+                    after: Some(after),
+                },
+                unsub,
+            )
+            .await
+        {
+            Ok(sub) => sub,
+            Err(error) => {
+                host::respond(stream, Err(rpc_failure(error)));
                 return;
             }
-            Some("event") if writeln!(stream, "{}", json!({"event": frame})).is_err() => {
-                return;
+        };
+        let mut out = stream;
+        while let Some(item) = sub.next().await {
+            match item {
+                Ok(SessionNotification::Event {
+                    seq,
+                    cursor,
+                    turn_id,
+                    kind,
+                    payload,
+                }) => {
+                    let frame = json!({
+                        "type": "event",
+                        "seq": seq,
+                        "cursor": cursor,
+                        "turn_id": turn_id,
+                        "kind": kind,
+                        "payload": payload,
+                    });
+                    if writeln!(out, "{}", json!({"event": frame})).is_err() {
+                        return;
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    host::respond(out, Err(error.into()));
+                    return;
+                }
             }
-            _ => {}
         }
-    }
+    });
 }
 
 fn stream_local_events(
