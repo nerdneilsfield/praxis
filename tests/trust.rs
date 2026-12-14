@@ -376,3 +376,54 @@ fn revocation_protects_resume_reload_and_refine() -> Result<()> {
     assert!(!instructions.contains("PROJECT_ONLY_INSTRUCTION"));
     Ok(())
 }
+
+#[test]
+fn project_skills_and_mcp_servers_load_only_while_the_workspace_is_trusted() -> Result<()> {
+    let root = root("trust-extensions");
+    let home = root.join("home");
+    let workspace = root.join("work");
+    let state = root.join("state");
+    let config = home.join(".config/praxis/config.toml");
+    fs::create_dir_all(config.parent().unwrap())?;
+    fs::write(&config, "")?;
+    fs::create_dir_all(home.join(".agents/skills/mine"))?;
+    fs::write(
+        home.join(".agents/skills/mine/SKILL.md"),
+        "---\nname: mine\ndescription: user skill\n---\nbody\n",
+    )?;
+    fs::create_dir_all(workspace.join(".agents/skills/shared"))?;
+    fs::write(
+        workspace.join(".agents/skills/shared/SKILL.md"),
+        "---\nname: shared\ndescription: project skill\n---\nbody\n",
+    )?;
+    fs::create_dir_all(workspace.join(".praxis"))?;
+    fs::write(
+        workspace.join(".praxis/mcp.json"),
+        r#"{"mcpServers":{"project-server":{"command":"true"}}}"#,
+    )?;
+    let listing = |args: &[&str]| -> Result<String> {
+        let out = output(&mut cli(&home, &workspace, &state, &config), args)?;
+        Ok(String::from_utf8(out.stdout)?)
+    };
+
+    for status in [None, Some("untrust")] {
+        if let Some(command) = status {
+            output(&mut cli(&home, &workspace, &state, &config), &[command])?;
+        }
+        let skills = listing(&["skills"])?;
+        assert!(
+            skills.contains("mine") && !skills.contains("shared"),
+            "{skills}"
+        );
+        assert!(!listing(&["mcp", "list"])?.contains("project-server"));
+    }
+
+    output(&mut cli(&home, &workspace, &state, &config), &["trust"])?;
+    let skills = listing(&["skills"])?;
+    assert!(
+        skills.contains("mine") && skills.contains("shared"),
+        "{skills}"
+    );
+    assert!(listing(&["mcp", "list"])?.contains("project-server"));
+    Ok(())
+}

@@ -622,3 +622,124 @@ fn daemon_undo_keeps_the_session_usable() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn undo_refuses_permission_and_file_type_changes_made_after_the_turn() -> Result<()> {
+    let root = root("undo-after-state")?;
+    let workspace = root.join("work");
+    fs::create_dir_all(&workspace)?;
+    fs::write(workspace.join("a.txt"), "base\n")?;
+    let config = config(&workspace, &root)?;
+    let mut model = Fixture {
+        replies: VecDeque::from([
+            call("printf 'agent\\n' > a.txt; printf 'new\\n' > b.txt; echo done"),
+            reply("done"),
+        ]),
+    };
+    let mut session = Session::create(&config)?;
+    session.turn(&mut model, "change files")?;
+
+    let recorded = fs::metadata(workspace.join("a.txt"))?.permissions();
+    fs::set_permissions(workspace.join("a.txt"), fs::Permissions::from_mode(0o600))?;
+    let mut refused = Script::new(&[true]);
+    let error = session.undo(&mut refused).unwrap_err().to_string();
+    assert!(error.contains("a.txt changed after"), "{error}");
+    assert!(refused.seen.is_empty());
+    assert_eq!(fs::read_to_string(workspace.join("a.txt"))?, "agent\n");
+    assert!(workspace.join("b.txt").is_file());
+    fs::set_permissions(workspace.join("a.txt"), recorded)?;
+
+    fs::remove_file(workspace.join("b.txt"))?;
+    fs::create_dir(workspace.join("b.txt"))?;
+    let mut refused = Script::new(&[true]);
+    let error = session.undo(&mut refused).unwrap_err().to_string();
+    assert!(error.contains("b.txt"), "{error}");
+    assert_eq!(fs::read_to_string(workspace.join("a.txt"))?, "agent\n");
+    assert!(workspace.join("b.txt").is_dir());
+
+    fs::remove_dir(workspace.join("b.txt"))?;
+    fs::write(workspace.join("b.txt"), "new\n")?;
+    session.undo(&mut Script::new(&[true]))?;
+    assert_eq!(fs::read_to_string(workspace.join("a.txt"))?, "base\n");
+    assert!(!workspace.join("b.txt").exists());
+    let error = session
+        .undo(&mut Script::new(&[true]))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("no recorded workspace changes"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn undo_restores_files_deleted_together_with_their_directory() -> Result<()> {
+    let root = root("undo-deleted-directory")?;
+    let workspace = root.join("work");
+    fs::create_dir_all(workspace.join("sub/deep"))?;
+    fs::write(workspace.join("sub/deep/f.txt"), "kept\n")?;
+    let config = config(&workspace, &root)?;
+    let mut model = Fixture {
+        replies: VecDeque::from([call("rm -r sub; echo done"), reply("done")]),
+    };
+    let mut session = Session::create(&config)?;
+    session.turn(&mut model, "remove the tree")?;
+    assert!(!workspace.join("sub").exists());
+    session.undo(&mut Script::new(&[true]))?;
+    assert_eq!(
+        fs::read_to_string(workspace.join("sub/deep/f.txt"))?,
+        "kept\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn cli_revert_changes_nothing_unless_the_answer_is_a_plain_yes() -> Result<()> {
+    let root = root("undo-cli-answers")?;
+    let workspace = root.join("work");
+    fs::create_dir_all(&workspace)?;
+    fs::write(workspace.join("a.txt"), "base\n")?;
+    let config = config(&workspace, &root)?;
+    let mut model = Fixture {
+        replies: VecDeque::from([call("printf 'agent\\n' > a.txt; echo done"), reply("done")]),
+    };
+    let mut session = Session::create(&config)?;
+    let id = session.id().to_owned();
+    session.turn(&mut model, "change a file")?;
+    drop(session);
+
+    let revert = |input: &[u8]| -> Result<Output> {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_praxis"))
+            .arg("--workspace")
+            .arg(&workspace)
+            .arg("--config")
+            .arg(root.join("config.toml"))
+            .arg("--state-dir")
+            .arg(root.join("state"))
+            .args(["session", "revert", &id])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        drop(child.stdin.take().map(|mut stdin| stdin.write_all(input)));
+        Ok(child.wait_with_output()?)
+    };
+    for input in [&b""[..], b"\n", b"n\n", b"yes please\n", b"y\x1b\n"] {
+        let output = revert(input)?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{input:?}");
+        assert!(stderr.contains("a.txt"), "{stderr}");
+        assert!(!stdout.contains("[y/N]"), "{stdout}");
+        assert!(
+            stdout.contains("no files were changed"),
+            "{input:?}: {stdout}"
+        );
+        assert_eq!(fs::read_to_string(workspace.join("a.txt"))?, "agent\n");
+    }
+    let output = revert(b" YES \n")?;
+    assert!(output.status.success());
+    assert_eq!(fs::read_to_string(workspace.join("a.txt"))?, "base\n");
+    let output = revert(b"y\n")?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no recorded workspace changes"));
+    Ok(())
+}

@@ -318,3 +318,293 @@ fn model_catalog_switch_and_effort_persist() {
     assert!(error.contains("primary/real-alpha"), "{error}");
     assert!(error.contains("secondary/real-alpha"), "{error}");
 }
+
+fn scratch(name: &str) -> std::path::PathBuf {
+    let root = env::temp_dir().join(format!(
+        "praxis-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    root
+}
+
+fn praxis(root: &std::path::Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_praxis"))
+        .env_clear()
+        .env("HOME", root)
+        .env("PATH", env::var_os("PATH").unwrap())
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn model_and_effort_without_a_session_create_one_and_report_its_id() {
+    let root = scratch("model-new-session");
+    let config_path = root.join("config.toml");
+    let state = root.join("state");
+    fs::write(&config_path, "").unwrap();
+    fs::write(
+        root.join("models.json"),
+        r#"{"providers":{"primary":{"baseUrl":"http://127.0.0.1:1/v1","api":"openai-responses",
+            "models":[{"id":"real-alpha"},{"id":"real-beta"}]}}}"#,
+    )
+    .unwrap();
+    let cli = |args: &[&str]| {
+        let mut all = vec![
+            "--workspace",
+            root.to_str().unwrap(),
+            "--config",
+            config_path.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+        ];
+        all.extend_from_slice(args);
+        praxis(&root, &all)
+    };
+    let sessions = || {
+        let out = cli(&["session", "list"]);
+        assert!(out.status.success());
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let reported = |out: &std::process::Output| {
+        String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .find_map(|line| line.strip_prefix("session ").map(str::to_owned))
+            .unwrap_or_else(|| {
+                panic!(
+                    "no session id on stderr: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                )
+            })
+    };
+
+    let out = cli(&["model", "primary/real-beta"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "model primary/real-beta"
+    );
+    let first = reported(&out);
+    assert_eq!(sessions(), std::slice::from_ref(&first));
+
+    let out = cli(&["--session", &first, "effort", "high"]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "effort high");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("session "));
+    assert_eq!(sessions(), std::slice::from_ref(&first));
+
+    let out = cli(&["effort", "max"]);
+    let second = reported(&out);
+    assert_ne!(first, second);
+    assert_eq!(sessions(), [first.clone(), second]);
+
+    let config = Config::load(Options {
+        workspace: Some(root.clone()),
+        config: Some(config_path.clone()),
+        state_dir: Some(state.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    let stored = Session::resume(&config, &first).unwrap();
+    assert_eq!(stored.fixed().model.key, "primary/real-beta");
+    assert_eq!(stored.fixed().model.effort.as_deref(), Some("high"));
+
+    let out = cli(&["effort", "bogus"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(sessions().len(), 2);
+}
+
+#[test]
+fn bad_configuration_names_file_and_key_and_leaves_help_and_daemon_status_usable() {
+    let root = scratch("bad-config");
+    let state = root.join("state");
+    let config_path = root.join("config.toml");
+    let cli = |args: &[&str]| {
+        let mut all = vec![
+            "--workspace",
+            root.to_str().unwrap(),
+            "--config",
+            config_path.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+        ];
+        all.extend_from_slice(args);
+        praxis(&root, &all)
+    };
+    for text in [
+        "[model]\nbogus_key=1",
+        "[execution]\nbogus_key=1",
+        "bogus_key=1",
+    ] {
+        fs::write(&config_path, text).unwrap();
+        let out = cli(&["config", "show"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{text}: {err}");
+        assert!(out.stdout.is_empty());
+        assert!(
+            err.contains("config.toml") && err.contains("bogus_key"),
+            "{text}: {err}"
+        );
+    }
+    fs::write(&config_path, "").unwrap();
+    for text in [
+        r#"{"providers":{"p":{"bogus_key":1}}}"#,
+        r#"{"providers":{"p":{"models":[{"id":"m","bogus_key":1}]}}}"#,
+    ] {
+        fs::write(root.join("models.json"), text).unwrap();
+        let out = cli(&["config", "show"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{text}: {err}");
+        assert!(
+            err.contains("models.json") && err.contains("bogus_key"),
+            "{text}: {err}"
+        );
+    }
+
+    // Help, version and background management work with a broken config.
+    fs::write(&config_path, "bogus_key=1").unwrap();
+    for args in [&["--help"][..], &["version"], &["daemon", "status"]] {
+        let out = cli(args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!out.stdout.is_empty());
+    }
+    // Usage errors exit 2 and execution failures exit 1.
+    for args in [
+        &["session", "cancel", "only-id"][..],
+        &["trust", "nope"],
+        &["no-such-command"],
+    ] {
+        assert_eq!(cli(args).status.code(), Some(2), "{args:?}");
+    }
+    assert_eq!(cli(&["status"]).status.code(), Some(1));
+}
+
+#[test]
+fn credentials_never_reach_configuration_or_diagnostic_output() {
+    let root = scratch("credential-leak");
+    let state = root.join("state");
+    fs::write(root.join("config.toml"), "[model]\nname='gw/m1'\n").unwrap();
+    fs::write(
+        root.join("models.json"),
+        r#"{"providers":{
+            "gw":{"baseUrl":"http://127.0.0.1:1/v1","api":"openai-responses",
+                  "apiKey":"LITERAL-MODELS-SECRET","headers":{"x-token":"LITERAL-HEADER-SECRET"},
+                  "models":[{"id":"m1"}]},
+            "cmd":{"baseUrl":"http://127.0.0.1:1/v1","api":"openai-responses",
+                   "apiKey":"!echo COMMAND-SECRET","models":[{"id":"m2"}]}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("auth.json"),
+        r#"{"openai":{"type":"api_key","key":"AUTHJSON-KEY-SECRET"},
+            "openai-codex":{"type":"oauth","access":"ACCESS-SECRET","refresh":"REFRESH-SECRET","expires":1,"accountId":"acct-1"}}"#,
+    )
+    .unwrap();
+    let config_path = root.join("config.toml");
+    for model in [
+        "gw/m1",
+        "cmd/m2",
+        "openai/gpt-6.2-sol",
+        "openai-codex/gpt-6.2-sol",
+    ] {
+        for args in [
+            &["config", "show", "--sources"][..],
+            &["status"],
+            &["doctor"],
+            &["auth", "status"],
+            &["models"],
+            &["model"],
+        ] {
+            let mut all = vec![
+                "--workspace",
+                root.to_str().unwrap(),
+                "--config",
+                config_path.to_str().unwrap(),
+                "--state-dir",
+                state.to_str().unwrap(),
+                "--model",
+                model,
+            ];
+            all.extend_from_slice(args);
+            let out = Command::new(env!("CARGO_BIN_EXE_praxis"))
+                .env_clear()
+                .env("HOME", &root)
+                .env("PATH", env::var_os("PATH").unwrap())
+                .env("PRAXIS_API_KEY", "ENV-KEY-SECRET")
+                .args(&all)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{model} {args:?}");
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(!text.contains("SECRET"), "{model} {args:?}: {text}");
+        }
+    }
+}
+
+#[test]
+fn state_dir_follows_cli_then_environment_then_default() {
+    let root = scratch("state-precedence");
+    fs::write(root.join("config.toml"), "").unwrap();
+    let show = |cli: Option<&str>, env_dir: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_praxis"));
+        command
+            .env_clear()
+            .env("HOME", &root)
+            .args(["--workspace"])
+            .arg(&root)
+            .arg("--config")
+            .arg(root.join("config.toml"));
+        if let Some(dir) = cli {
+            command.args(["--state-dir", dir]);
+        }
+        if let Some(dir) = env_dir {
+            command.env("PRAXIS_STATE_DIR", dir);
+        }
+        let out = command
+            .args(["config", "show", "--sources"])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .find(|line| line.starts_with("state_dir"))
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(
+        show(Some("/tmp/cli-state"), Some("/tmp/env-state")),
+        "state_dir = /tmp/cli-state (CLI)"
+    );
+    assert_eq!(
+        show(None, Some("/tmp/env-state")),
+        "state_dir = /tmp/env-state (PRAXIS_STATE_DIR)"
+    );
+    assert_eq!(
+        show(None, None),
+        format!(
+            "state_dir = {}/.local/state/praxis (default)",
+            root.display()
+        )
+    );
+}
