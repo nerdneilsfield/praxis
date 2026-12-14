@@ -3,9 +3,10 @@
 //! the state asks for.
 
 use super::{
+    app::{App, Effects, Selection},
     commands::Query,
     popup::{self, PickerKind, Popup, SessionInfo},
-    state::{App, Effect, Reply, WorkerConfig},
+    state::{Effect, Reply, WorkerConfig},
     term::Term,
     theme, view,
 };
@@ -32,6 +33,7 @@ use crossterm::{
 use futures_util::StreamExt;
 use ratatui::{backend::CrosstermBackend, layout::Size, text::Line};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     io::{self, BufWriter, Stdout, Write},
@@ -49,7 +51,8 @@ const SECOND: Duration = Duration::from_secs(1);
 const RETRY: Duration = Duration::from_millis(500);
 
 enum Msg {
-    Frame(u64, Value),
+    /// A frame of the worker `generation` of the tab.
+    Frame(u64, u64, Value),
     /// A lifecycle event of a session of the workspace. `backlog` is history
     /// from before the terminal started; the rest happened while it runs.
     Watched {
@@ -62,10 +65,13 @@ enum Msg {
     CaughtUp,
     /// The daemon no longer knows this question.
     Moot(String),
-    Ended(u64, Option<String>),
-    Reply(Reply, std::result::Result<Value, String>),
+    Ended(u64, u64, Option<String>),
+    Reply(u64, Reply, std::result::Result<Value, String>),
     Ready(std::result::Result<(), String>),
-    Control(std::result::Result<(ControlOp, String, Option<String>), String>),
+    Control(
+        u64,
+        std::result::Result<(ControlOp, String, Option<String>), String>,
+    ),
     Hint(String),
 }
 
@@ -75,7 +81,7 @@ struct Driver {
     alt: Option<ratatui::Terminal<CrosstermBackend<Stdout>>>,
     tx: UnboundedSender<Msg>,
     rx: UnboundedReceiver<Msg>,
-    /// Frames of workers from before the last one are dropped.
+    /// The number of the last worker started; each tab keeps its own.
     generation: u64,
     login: Option<AuthCommand>,
     dirty: bool,
@@ -104,13 +110,7 @@ pub fn run(config: Config, session: Option<String>, first_message: Option<String
         effort: config.effort.clone(),
         context_window: config.context_window,
     };
-    let app = App::new(
-        cfg,
-        None,
-        config.model.clone(),
-        config.effort.clone(),
-        first_message,
-    );
+    let app = App::new(cfg, config.model.clone(), config.effort.clone());
     let (width, height, top, kitty) = setup()?;
     let _guard = Guard { kitty };
     let hook = std::panic::take_hook();
@@ -139,9 +139,9 @@ pub fn run(config: Config, session: Option<String>, first_message: Option<String
         deferred_reflow: false,
         kitty,
     };
-    driver.open(session);
+    driver.restore(session, first_message);
     driver.app.reflow = false;
-    driver.effects(vec![Effect::Connect]);
+    driver.effects(vec![(driver.app.id, Effect::Connect)]);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -212,7 +212,7 @@ impl Driver {
             if self.dirty {
                 wake = wake.min((self.last_draw + FRAME).saturating_duration_since(now));
             }
-            if self.app.busy {
+            if self.app.animated() {
                 wake = wake.min(TICK);
             }
             if self.app.counting_down() {
@@ -233,7 +233,7 @@ impl Driver {
             while let Ok(msg) = self.rx.try_recv() {
                 self.message(msg);
             }
-            if self.app.busy && self.last_draw.elapsed() >= TICK {
+            if self.app.animated() && self.last_draw.elapsed() >= TICK {
                 self.app.tick();
                 self.dirty = true;
             }
@@ -248,6 +248,9 @@ impl Driver {
                 drop(events);
                 self.run_login(command)?;
                 events = EventStream::new();
+            }
+            if self.app.tabs_changed {
+                self.save_tabs();
             }
             if self.app.quit {
                 break;
@@ -264,11 +267,15 @@ impl Driver {
         let effects = match event {
             Event::Key(key) => self.app.key(key),
             Event::Paste(text) => {
-                self.app.paste(&text);
+                if self.app.board.is_none() {
+                    self.app.paste(&text);
+                }
                 Vec::new()
             }
             Event::Mouse(mouse) => {
-                self.app.mouse(mouse);
+                if self.app.board.is_none() {
+                    self.app.mouse(mouse);
+                }
                 Vec::new()
             }
             Event::Resize(..) => {
@@ -302,8 +309,8 @@ impl Driver {
     fn message(&mut self, msg: Msg) {
         self.dirty = true;
         let effects = match msg {
-            Msg::Frame(generation, frame) if generation == self.generation => {
-                self.app.frame(&frame);
+            Msg::Frame(tab, generation, frame) => {
+                self.app.incoming(tab, generation, &frame);
                 Vec::new()
             }
             Msg::Watched {
@@ -318,6 +325,9 @@ impl Driver {
                 } else {
                     let effects = self.app.watch(&session, title, event);
                     self.refresh_sessions();
+                    if self.app.board.is_some() {
+                        self.effect(self.app.id, Effect::Refresh);
+                    }
                     effects
                 }
             }
@@ -336,29 +346,36 @@ impl Driver {
                 self.app.moot(&decision);
                 Vec::new()
             }
-            Msg::Ended(generation, error) if generation == self.generation => {
-                self.app.ended(error);
+            Msg::Ended(tab, generation, error) => {
+                self.app.ended(tab, generation, error);
                 Vec::new()
             }
-            Msg::Reply(reply, result) => self.app.reply(reply, result),
+            Msg::Reply(tab, reply, result) => self.app.reply(tab, reply, result),
             Msg::Ready(result) => self.app.ready(result),
-            Msg::Control(Ok((op, report, created))) => {
+            Msg::Control(tab, Ok((op, report, created))) => {
                 if let Some(id) = created {
-                    self.app.session = Some(id);
+                    self.app.created(tab, id);
                 }
-                match op {
-                    ControlOp::SetModel(model) => self.app.model = Some(model),
-                    ControlOp::SetEffort(effort) => self.app.effort = Some(effort),
-                    _ => {}
+                if let Some(tab) = self.app.find(tab) {
+                    match op {
+                        ControlOp::SetModel(model) => tab.model = Some(model),
+                        ControlOp::SetEffort(effort) => tab.effort = Some(effort),
+                        _ => {}
+                    }
+                    tab.notice(report);
                 }
-                self.app.notice(report);
                 Vec::new()
             }
-            Msg::Control(Err(error)) | Msg::Hint(error) => {
+            Msg::Control(tab, Err(error)) => {
+                if let Some(tab) = self.app.find(tab) {
+                    tab.hint = Some(error);
+                }
+                Vec::new()
+            }
+            Msg::Hint(error) => {
                 self.app.hint = Some(error);
                 Vec::new()
             }
-            _ => Vec::new(),
         };
         self.effects(effects);
     }
@@ -390,7 +407,8 @@ impl Driver {
     /// Full-screen views use the alternate screen and the mouse wheel; they
     /// give both back when they close.
     fn sync_alt(&mut self) -> Result<()> {
-        let want = self.app.popups.last().is_some_and(Popup::fullscreen);
+        let want =
+            self.app.board.is_some() || self.app.popups.last().is_some_and(Popup::fullscreen);
         if want && self.alt.is_none() {
             self.term.writer().flush()?;
             execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
@@ -405,13 +423,13 @@ impl Driver {
 
     // ---- effects ----------------------------------------------------------
 
-    fn effects(&mut self, effects: Vec<Effect>) {
-        for effect in effects {
-            self.effect(effect);
+    fn effects(&mut self, effects: Effects) {
+        for (tab, effect) in effects {
+            self.effect(tab, effect);
         }
     }
 
-    fn effect(&mut self, effect: Effect) {
+    fn effect(&mut self, tab: u64, effect: Effect) {
         let cfg = self.app.cfg.clone();
         let tx = self.tx.clone();
         match effect {
@@ -429,24 +447,24 @@ impl Driver {
                 request["session_id"] = json!(session);
                 request["model"] = json!(model.or(cfg.model.clone()));
                 request["effort"] = json!(cfg.effort);
-                self.work(request, session);
+                self.work(tab, request, session);
             }
             Effect::Undo(session) => {
                 let mut request = base_request(&cfg, "undo");
                 request["session_id"] = json!(session);
-                self.work(request, None);
+                self.work(tab, request, None);
             }
             Effect::Send(request, reply) => {
                 std::thread::spawn(move || {
                     let result = daemon_request(&cfg.state_dir, &request, reply.expect())
                         .map_err(|error| error.to_string());
-                    let _ = tx.send(Msg::Reply(reply, result));
+                    let _ = tx.send(Msg::Reply(tab, reply, result));
                 });
             }
             Effect::Control { op, session } => {
                 std::thread::spawn(move || {
                     let result = control(&cfg, session, op).map_err(|error| error.to_string());
-                    let _ = tx.send(Msg::Control(result));
+                    let _ = tx.send(Msg::Control(tab, result));
                 });
             }
             Effect::Cancel { session, turn } => {
@@ -456,10 +474,11 @@ impl Driver {
                     }
                 });
             }
-            Effect::Answer { decision, accepted } => {
-                let Some(session) = self.app.session.clone() else {
-                    return;
-                };
+            Effect::Answer {
+                session,
+                decision,
+                accepted,
+            } => {
                 std::thread::spawn(move || {
                     match client::decide(&cfg.state_dir, &session, &decision, accepted) {
                         Ok(true) => {}
@@ -475,11 +494,14 @@ impl Driver {
                 });
             }
             Effect::Attach { session, after } => {
-                self.generation += 1;
-                let generation = self.generation;
+                let generation = self.follow(tab);
                 std::thread::spawn(move || {
-                    let result = attach(&cfg, &session, after, generation, &tx);
-                    let _ = tx.send(Msg::Ended(generation, result.err().map(|e| e.to_string())));
+                    let result = attach(&cfg, &session, after, generation, tab, &tx);
+                    let _ = tx.send(Msg::Ended(
+                        tab,
+                        generation,
+                        result.err().map(|e| e.to_string()),
+                    ));
                 });
             }
             Effect::Query(query) => match self.query(query) {
@@ -544,6 +566,34 @@ impl Driver {
                 }
             }
             Effect::Open(session) => self.open(session),
+            Effect::Peek(session) => {
+                let (selection, events, _) = self.read(&session);
+                let effects = self.app.peek(session, selection, events);
+                self.effects(effects);
+            }
+            Effect::Refresh => {
+                let busy = client::status(&cfg.state_dir)
+                    .ok()
+                    .flatten()
+                    .map(|status| {
+                        status
+                            .sessions
+                            .into_iter()
+                            .filter(|session| session.busy)
+                            .map(|session| (session.session_id, session.turn_id))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                match history::board(&cfg.workspace, &cfg.state_dir) {
+                    Ok(rows) => {
+                        let effects = self.app.board_data(rows, busy);
+                        self.effects(effects);
+                    }
+                    Err(error) => self.app.hint = Some(format!("看板不可用 · {error}")),
+                }
+            }
+            // The app handles these itself.
+            Effect::Close | Effect::Board => {}
             Effect::Diff => match self
                 .load_config()
                 .and_then(|config| crate::inspect::report(&config, "diff"))
@@ -561,14 +611,26 @@ impl Driver {
         }
     }
 
-    /// Start a worker that carries one request to the end of its turn.
-    fn work(&mut self, request: Value, session: Option<String>) {
+    /// A new worker follows the tab; the frames of the one before are dropped.
+    fn follow(&mut self, tab: u64) -> u64 {
         self.generation += 1;
-        let generation = self.generation;
+        if let Some(tab) = self.app.find(tab) {
+            tab.generation = self.generation;
+        }
+        self.generation
+    }
+
+    /// Start a worker that carries one request to the end of its turn.
+    fn work(&mut self, tab: u64, request: Value, session: Option<String>) {
+        let generation = self.follow(tab);
         let (cfg, tx) = (self.app.cfg.clone(), self.tx.clone());
         std::thread::spawn(move || {
-            let result = work(&cfg, request, session, generation, &tx);
-            let _ = tx.send(Msg::Ended(generation, result.err().map(|e| e.to_string())));
+            let result = work(&cfg, request, session, generation, tab, &tx);
+            let _ = tx.send(Msg::Ended(
+                tab,
+                generation,
+                result.err().map(|e| e.to_string()),
+            ));
         });
     }
 
@@ -579,37 +641,80 @@ impl Driver {
             self.app.popups.last(),
             Some(Popup::Picker(picker)) if picker.kind == PickerKind::Sessions
         ) {
-            self.effect(Effect::Sessions);
+            self.effect(self.app.id, Effect::Sessions);
         }
     }
 
-    /// Show a session, or an empty one.
+    /// What the history holds of a session: the model and effort it was
+    /// given, its events, and why they could not be read.
+    fn read(&self, id: &str) -> (Selection, Vec<history::Event>, Option<String>) {
+        let state = &self.app.cfg.state_dir;
+        let selection = history::stored_config(state, id)
+            .map(|stored| {
+                let model = stored
+                    .model
+                    .name
+                    .or_else(|| self.load_config().ok().and_then(|config| config.model));
+                (model, stored.model.effort)
+            })
+            .unwrap_or_default();
+        match history::read(state, id, 0) {
+            Ok(events) => (selection, events, None),
+            Err(error) => (selection, Vec::new(), Some(format!("历史不可用 · {error}"))),
+        }
+    }
+
+    /// Show a session in its tab, in a new one when it has none, or an empty
+    /// new session.
     fn open(&mut self, session: Option<String>) {
-        self.generation += 1;
-        let (selection, events) = match &session {
-            Some(id) => {
-                let state = &self.app.cfg.state_dir;
-                let selection = history::stored_config(state, id)
-                    .map(|stored| {
-                        let model = stored
-                            .model
-                            .name
-                            .or_else(|| self.load_config().ok().and_then(|config| config.model));
-                        (model, stored.model.effort)
-                    })
-                    .unwrap_or_default();
-                match history::read(state, id, 0) {
-                    Ok(events) => (selection, events),
-                    Err(error) => {
-                        self.app.error(format!("历史不可用 · {error}"));
-                        (selection, Vec::new())
-                    }
-                }
-            }
-            None => (Default::default(), Vec::new()),
+        let Some(id) = session else {
+            self.app.new_tab(None);
+            return;
         };
-        let effects = self.app.open(session, selection, events);
+        if let Some(index) = self.app.tab_of(&id) {
+            self.app.switch(index);
+            return;
+        }
+        let (selection, events, error) = self.read(&id);
+        let effects = self.app.open_tab(id, selection, events);
+        if let Some(error) = error {
+            self.app.error(error);
+        }
         self.effects(effects);
+    }
+
+    /// The tabs of the last run in this workspace, then the session the
+    /// command line names and the first message.
+    fn restore(&mut self, session: Option<String>, first_message: Option<String>) {
+        let saved = load_tabs(&self.app.cfg);
+        for id in saved.sessions {
+            if history::workspace(&self.app.cfg.state_dir, &id).is_ok_and(|found| found.is_some()) {
+                self.open(Some(id));
+            }
+        }
+        if let Some(index) = saved.active.and_then(|id| self.app.tab_of(&id)) {
+            self.app.switch(index);
+        }
+        if session.is_some() {
+            self.open(session);
+        }
+        if first_message.is_some() {
+            self.app.new_tab(first_message);
+        }
+    }
+
+    fn save_tabs(&mut self) {
+        self.app.tabs_changed = false;
+        let (sessions, active) = self.app.open_sessions();
+        let path = tabs_path(&self.app.cfg);
+        let saved = SavedTabs { sessions, active };
+        let written = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&path, serde_json::to_vec(&saved)?.as_slice()));
+        if let Err(error) = written {
+            self.app.hint = Some(format!("标签页未保存 · {error}"));
+        }
     }
 
     fn load_config(&self) -> Result<Config> {
@@ -870,6 +975,7 @@ fn work(
     request: Value,
     session: Option<String>,
     generation: u64,
+    tab: u64,
     tx: &UnboundedSender<Msg>,
 ) -> Result<()> {
     let mut connection =
@@ -883,12 +989,12 @@ fn work(
         match frame["type"].as_str() {
             Some("idle") => {
                 return match session {
-                    Some(session) if !undoing => attach(cfg, &session, cursor, generation, tx),
+                    Some(session) if !undoing => attach(cfg, &session, cursor, generation, tab, tx),
                     _ => Ok(()),
                 };
             }
             Some("result") if undoing => {
-                let _ = tx.send(Msg::Frame(generation, frame));
+                let _ = tx.send(Msg::Frame(tab, generation, frame));
                 return Ok(());
             }
             _ => {
@@ -898,7 +1004,7 @@ fn work(
                 {
                     session = Some(id.to_owned());
                 }
-                if forward(frame, generation, tx)? {
+                if forward(frame, generation, tab, tx)? {
                     return Ok(());
                 }
             }
@@ -913,6 +1019,7 @@ fn attach(
     session: &str,
     after: i64,
     generation: u64,
+    tab: u64,
     tx: &UnboundedSender<Msg>,
 ) -> Result<()> {
     let Some(mut connection) = client::connect(&cfg.state_dir)? else {
@@ -927,7 +1034,7 @@ fn attach(
             Some("idle") => return Ok(()),
             _ => {}
         }
-        if forward(frame, generation, tx)? {
+        if forward(frame, generation, tab, tx)? {
             return Ok(());
         }
     }
@@ -941,12 +1048,12 @@ fn attach(
 /// Pass a frame on. Returns whether the request is over. A question to the
 /// user arrives as the `decision_opened` event it is; the state shows it and
 /// the answer goes back with `decide` when the user gives it.
-fn forward(frame: Value, generation: u64, tx: &UnboundedSender<Msg>) -> Result<bool> {
+fn forward(frame: Value, generation: u64, tab: u64, tx: &UnboundedSender<Msg>) -> Result<bool> {
     match frame["type"].as_str() {
         Some("error") => Err(client::refusal(&frame)),
         Some("idle") => Ok(true),
         _ => {
-            let _ = tx.send(Msg::Frame(generation, frame));
+            let _ = tx.send(Msg::Frame(tab, generation, frame));
             Ok(false)
         }
     }
@@ -1018,4 +1125,28 @@ fn watched(
         }
     }
     Ok(())
+}
+
+/// The tabs of a workspace that are open when the terminal ends.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct SavedTabs {
+    sessions: Vec<String>,
+    active: Option<String>,
+}
+
+fn tabs_path(cfg: &WorkerConfig) -> std::path::PathBuf {
+    let hash = format!(
+        "{:x}",
+        Sha256::digest(cfg.workspace.to_string_lossy().as_bytes())
+    );
+    cfg.state_dir
+        .join("tui-tabs")
+        .join(format!("{}.json", &hash[..16]))
+}
+
+fn load_tabs(cfg: &WorkerConfig) -> SavedTabs {
+    std::fs::read(tabs_path(cfg))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
 }

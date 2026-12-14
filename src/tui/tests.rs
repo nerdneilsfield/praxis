@@ -2,9 +2,10 @@
 //! screen and in the scrollback.
 
 use super::{
+    app::App,
     cell::Cell,
     popup::{PickerKind, PickerRow},
-    state::{App, Effect, Link, WorkerConfig},
+    state::{Effect, Link, WorkerConfig},
     term::Term,
     view,
 };
@@ -87,13 +88,8 @@ fn app() -> App {
         effort: None,
         context_window: 100_000,
     };
-    let mut app = App::new(
-        cfg,
-        Some("s1".into()),
-        Some("local/model".into()),
-        None,
-        None,
-    );
+    let mut app = App::new(cfg, Some("local/model".into()), None);
+    app.session = Some("s1".into());
     app.link = Link::Ready;
     app
 }
@@ -248,13 +244,13 @@ fn esc_in_a_popup_does_not_cancel_the_turn() {
     let effects = app.key(key(KeyCode::Esc));
     assert!(matches!(
         effects.as_slice(),
-        [Effect::Answer { decision, accepted: false }] if decision == "d1"
+        [(_, Effect::Answer { decision, accepted: false, .. })] if decision == "d1"
     ));
     assert!(app.popups.is_empty());
 
     // With nothing open, the same key cancels the turn.
     let effects = app.key(key(KeyCode::Esc));
-    assert!(matches!(effects.as_slice(), [Effect::Cancel { turn, .. }] if turn == "t1"));
+    assert!(matches!(effects.as_slice(), [(_, Effect::Cancel { turn, .. })] if turn == "t1"));
 }
 
 #[test]
@@ -276,13 +272,9 @@ fn pending_messages_are_rebuilt_from_the_history_when_a_session_is_shown() {
         event(3, "inbox", "inbox_queued", json!({"text": "dropped"})),
         event(4, "inbox", "inbox_dismissed", json!({"source_seq": 3})),
     ];
-    let effects = app.open(
-        Some("s2".into()),
-        (Some("local/model".into()), None),
-        events,
-    );
+    let effects = app.open_tab("s2".into(), (Some("local/model".into()), None), events);
     assert!(
-        matches!(effects.as_slice(), [Effect::Attach { session, after: 4 }] if session == "s2")
+        matches!(effects.as_slice(), [(_, Effect::Attach { session, after: 4 })] if session == "s2")
     );
     assert_eq!(app.pending_count(), 1);
 
@@ -299,4 +291,169 @@ fn pending_messages_are_rebuilt_from_the_history_when_a_session_is_shown() {
     );
     assert!(text.iter().any(|row| row.contains("1 待交付")), "{text:#?}");
     insta::assert_snapshot!("switched_back_to_pending", text.join("\n"));
+}
+
+fn alt(ch: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(ch), KeyModifiers::ALT)
+}
+
+/// What the driver does before it paints: after a switch the screen and the
+/// scrollback are erased and the records written again.
+fn show(screen: &mut Screen, app: &mut App) {
+    if app.reflow {
+        app.reflow = false;
+        let size = screen.term.size();
+        screen.term.clear_all(size).unwrap();
+        app.printed = 0;
+    }
+    screen.paint(app);
+}
+
+fn history(text: &str, reply: &str) -> Vec<Event> {
+    vec![
+        event(
+            1,
+            "t1",
+            "user_message",
+            json!({"role": "user", "content": text}),
+        ),
+        event(
+            2,
+            "t1",
+            "model_output",
+            json!([{"type": "message", "role": "assistant",
+                    "content": [{"type": "output_text", "text": reply}]}]),
+        ),
+        event(3, "t1", "turn_finished", json!({"text": reply})),
+    ]
+}
+
+#[test]
+fn tabs_keep_their_own_draft_and_pending_messages() {
+    let mut app = app();
+    app.editor.set("draft one");
+    app.apply(event(
+        1,
+        "inbox",
+        "inbox_queued",
+        json!({"text": "queued one"}),
+    ));
+    app.open_tab("s2".into(), (Some("local/model".into()), None), Vec::new());
+    assert_eq!((app.tabs().len(), app.active()), (2, 1));
+    assert!(app.editor.is_blank() && app.pending_count() == 0);
+    app.editor.set("draft two");
+    app.apply(event(
+        1,
+        "inbox",
+        "inbox_queued",
+        json!({"text": "queued two"}),
+    ));
+
+    app.key(alt('1'));
+    assert_eq!(app.editor.text(), "draft one");
+    assert_eq!(app.inbox.len(), 1);
+    assert_eq!(app.inbox[0].text, "queued one");
+    app.key(alt('2'));
+    assert_eq!(app.editor.text(), "draft two");
+    assert_eq!(app.inbox[0].text, "queued two");
+
+    // Alt+W closes the shown tab and nothing of the other one.
+    app.key(alt('w'));
+    assert_eq!((app.tabs().len(), app.session.as_deref()), (1, Some("s1")));
+    assert_eq!(app.editor.text(), "draft one");
+}
+
+#[test]
+fn switching_tabs_writes_only_the_records_of_the_target_session() {
+    let mut app = app();
+    let mut screen = Screen::new(80, 20);
+    for event in history("alpha question", "alpha answer") {
+        app.apply(event);
+    }
+    app.open_tab(
+        "s2".into(),
+        (Some("local/model".into()), None),
+        history("beta question", "beta answer"),
+    );
+    show(&mut screen, &mut app);
+    let text = screen.joined();
+    assert!(
+        text.contains("beta answer") && !text.contains("alpha answer"),
+        "{text}"
+    );
+    assert!(
+        text.contains("1 alpha question") && text.contains("2 beta question"),
+        "{text}"
+    );
+
+    app.key(alt('1'));
+    show(&mut screen, &mut app);
+    let text = screen.joined();
+    assert!(
+        text.contains("alpha answer") && !text.contains("beta answer"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("› beta") && !text.contains("beta answer"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_board_lists_children_under_their_parent_and_enter_opens_a_tab() {
+    use crate::history::BoardSession;
+    let session = |id: &str, parent: Option<&str>, title: &str| BoardSession {
+        id: id.into(),
+        parent: parent.map(str::to_owned),
+        title: title.into(),
+        failed: false,
+        pending: 0,
+    };
+    let mut app = app();
+    app.key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+    assert!(app.board.is_some());
+    let effects = app.board_data(
+        vec![
+            session("c1", Some("p1"), "child task"),
+            session("p1", None, "parent task"),
+            session("o1", None, "other task"),
+        ],
+        vec![("p1".into(), Some("t9".into()))],
+    );
+    // Nothing follows the selected session yet.
+    assert!(matches!(effects.as_slice(), [(_, Effect::Peek(id))] if id == "p1"));
+
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 12)).unwrap();
+    terminal
+        .draw(|frame| view::fullscreen(&mut app, frame))
+        .unwrap();
+    let rows: Vec<String> = terminal
+        .backend()
+        .buffer()
+        .content()
+        .chunks(100)
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+        .collect();
+    let at = |needle: &str| rows.iter().position(|row| row.contains(needle)).unwrap();
+    assert_eq!(at("child task"), at("parent task") + 1, "{rows:#?}");
+    assert!(rows[at("child task")].contains("  child task"), "{rows:#?}");
+    assert!(
+        rows[at("parent task")].replace(' ', "").contains("运行中"),
+        "{rows:#?}"
+    );
+
+    // The parent is selected: down is its child. Enter has no tab for it yet.
+    app.key(key(KeyCode::Down));
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(matches!(effects.as_slice(), [(_, Effect::Open(Some(id)))] if id == "c1"));
+    app.open_tab("c1".into(), (None, None), history("child work", "done"));
+    assert!(app.board.is_none());
+    assert_eq!(app.session.as_deref(), Some("c1"));
+
+    // A session that has a tab is switched to.
+    app.key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+    app.board_data(vec![session("s1", None, "first")], Vec::new());
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(effects.is_empty());
+    assert_eq!(app.session.as_deref(), Some("s1"));
 }

@@ -34,6 +34,8 @@ pub enum Command {
     Version,
     Quit,
     New,
+    Close,
+    Board,
     Sessions,
     Fork,
     Cancel,
@@ -87,6 +89,8 @@ pub fn parse(input: &str) -> Result<Command> {
         "/version" => bare(Command::Version),
         "/quit" | "/exit" => bare(Command::Quit),
         "/new" => bare(Command::New),
+        "/close" => bare(Command::Close),
+        "/board" => bare(Command::Board),
         "/sessions" | "/resume" => bare(Command::Sessions),
         "/fork" => bare(Command::Fork),
         "/cancel" => bare(Command::Cancel),
@@ -138,7 +142,6 @@ impl Command {
                 | Self::Control(_)
                 | Self::Revert
                 | Self::Fork
-                | Self::New
                 | Self::Auth(_)
                 | Self::Login
                 | Self::Models
@@ -153,7 +156,9 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/logout", "退出账号 · <provider>"),
     ("/model", "选择或设置模型"),
     ("/effort", "查看或设置思考强度"),
-    ("/new", "新会话"),
+    ("/new", "在新标签页开始空会话"),
+    ("/close", "关闭当前标签页 · Alt+W"),
+    ("/board", "打开看板 · Ctrl+G"),
     ("/sessions", "浏览会话"),
     ("/fork", "从当前会话分叉"),
     ("/cancel", "取消当前回合"),

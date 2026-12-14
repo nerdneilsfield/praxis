@@ -25,6 +25,8 @@ mod keys;
 mod layout;
 #[path = "tui/models.rs"]
 mod models;
+#[path = "tui/tabs.rs"]
+mod tabs;
 #[path = "tui/turns.rs"]
 mod turns;
 #[path = "tui/watch.rs"]

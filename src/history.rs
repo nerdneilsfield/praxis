@@ -450,6 +450,51 @@ pub fn summaries(workspace: Option<&Path>, state: &Path) -> Result<Vec<Summary>>
         .collect()
 }
 
+/// A session as the TUI board lists it.
+pub(crate) struct BoardSession {
+    pub id: String,
+    pub parent: Option<String>,
+    pub title: String,
+    pub failed: bool,
+    pub pending: usize,
+}
+
+/// Every session of one workspace, children included, most recently active
+/// first.
+pub(crate) fn board(workspace: &Path, state: &Path) -> Result<Vec<BoardSession>> {
+    if !state.join("history.db").exists() {
+        return Ok(Vec::new());
+    }
+    let state = state.canonicalize()?;
+    let workspace = workspace
+        .canonicalize()?
+        .to_str()
+        .ok_or("non UTF-8 workspace")?
+        .to_owned();
+    let db = connect(&state)?;
+    let mut stmt = db.prepare(
+        "SELECT id, parent_session FROM sessions WHERE workspace=?1
+         ORDER BY COALESCE((SELECT MAX(rowid) FROM events WHERE session_id=sessions.id),0) DESC, rowid DESC",
+    )?;
+    let rows = stmt
+        .query_map([workspace], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(|(id, parent)| {
+            let brief = brief(&state, &id)?;
+            Ok(BoardSession {
+                pending: pending_inbox(&state, &id)?.len(),
+                id,
+                parent,
+                title: brief.title,
+                failed: brief.failed,
+            })
+        })
+        .collect()
+}
+
 /// What the session picker shows of a session besides its id.
 pub(crate) struct Brief {
     pub title: String,

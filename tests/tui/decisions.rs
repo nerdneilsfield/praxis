@@ -63,7 +63,10 @@ fn a_session_that_waits_for_a_decision_is_offered_and_asks_when_opened() {
 
     // A terminal that starts now learns from the workspace's history that
     // the session waits, and offers it first.
+    // It is a terminal with no tabs of its own; one that restores the tab of
+    // the session would show the question at once.
     ui.terminal.take();
+    fs::remove_dir_all(ui.state().join("tui-tabs")).unwrap();
     ui.open(None);
     ui.wait("hello 等待决定 · Ctrl+P");
     ui.send("\x10");

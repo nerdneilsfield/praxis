@@ -50,7 +50,7 @@ fn the_scrollback_is_written_again_at_the_new_width() {
         "the answer wrapped at 40 columns",
     );
     assert_eq!(screen.matches("word39").count(), 1, "{screen}");
-    assert_eq!(screen.matches("wide-question").count(), 1, "{screen}");
+    assert_eq!(screen.matches("› wide-question").count(), 1, "{screen}");
 
     // A change of height alone leaves the scrollback as it is.
     ui.resize(40, 20);

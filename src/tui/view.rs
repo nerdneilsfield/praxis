@@ -2,10 +2,11 @@
 //! full-screen views are painted by `fullscreen`.
 
 use super::{
+    app::App,
     cell::{self, Cell},
     markdown,
     popup::{ConfirmKind, Pager, PagerSource, Picker, PickerKind, Popup},
-    state::{App, End, Link},
+    state::{End, Link, Tab},
     term::Term,
     theme,
 };
@@ -25,6 +26,7 @@ const MAX_PENDING: usize = 5;
 
 pub struct Plan {
     pub height: u16,
+    tabs: Line<'static>,
     live: Vec<Line<'static>>,
     live_height: u16,
     pending: Vec<Line<'static>>,
@@ -37,7 +39,7 @@ pub fn plan(app: &App, size: Size) -> Plan {
     let width = size.width.max(1);
     let limit = size.height.saturating_sub(1).max(3);
     let input_height = app.editor.height(width, size.height);
-    let mut room = limit.saturating_sub(input_height + 1);
+    let mut room = limit.saturating_sub(input_height + 2);
 
     let popup = inline_popup(app, width, room);
     room = room.saturating_sub(popup.len() as u16);
@@ -56,9 +58,10 @@ pub fn plan(app: &App, size: Size) -> Plan {
         .map(|line| cell::height(line, width))
         .sum::<u16>()
         .min(MAX_LIVE.min(room));
-    let height = live_height + pending.len() as u16 + popup.len() as u16 + 1 + input_height;
+    let height = 1 + live_height + pending.len() as u16 + popup.len() as u16 + 1 + input_height;
     Plan {
         height,
+        tabs: tab_bar(app, width),
         live,
         live_height,
         pending,
@@ -87,6 +90,8 @@ pub fn paint<W: std::io::Write>(app: &mut App, term: &mut Term<W>) -> std::io::R
 
 pub fn render(app: &mut App, plan: &Plan, area: Rect, buffer: &mut Buffer) {
     let mut y = area.y;
+    (&plan.tabs).render(Rect::new(area.x, y, area.width, 1), buffer);
+    y += 1;
     if plan.live_height > 0 {
         let rect = Rect::new(area.x, y, area.width, plan.live_height);
         let total: u16 = plan.live.iter().map(|l| cell::height(l, area.width)).sum();
@@ -114,6 +119,52 @@ pub fn render(app: &mut App, plan: &Plan, area: Rect, buffer: &mut Buffer) {
         buffer,
         placeholder,
     );
+}
+
+/// One row of tab names, each with its mark. A narrow screen shortens the names.
+fn tab_bar(app: &App, width: u16) -> Line<'static> {
+    let tabs = app.tabs();
+    let names: Vec<String> = tabs
+        .iter()
+        .map(|tab| tab.title.clone().unwrap_or_else(|| "新会话".to_owned()))
+        .collect();
+    let marks: Vec<Option<&str>> = tabs.iter().map(App::mark).collect();
+    let fixed: usize = (0..tabs.len())
+        .map(|index| (index + 1).to_string().len() + 1 + marks[index].map_or(0, |_| 2))
+        .sum::<usize>()
+        + 2 * (tabs.len() - 1);
+    let wanted: usize = names.iter().map(|name| name.chars().count()).sum();
+    let room = if fixed + wanted <= usize::from(width) {
+        usize::MAX
+    } else {
+        (usize::from(width).saturating_sub(fixed) / tabs.len()).max(2)
+    };
+    let mut spans = Vec::new();
+    for (index, name) in names.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::raw("  "));
+        }
+        let name = if name.chars().count() > room {
+            format!("{}…", name.chars().take(room - 1).collect::<String>())
+        } else {
+            name.clone()
+        };
+        let style = if index == app.active() {
+            theme::selected()
+        } else {
+            theme::muted()
+        };
+        spans.push(Span::styled(format!("{} {name}", index + 1), style));
+        if let Some(mark) = marks[index] {
+            let color = match mark {
+                "✓" => theme::OK,
+                "!" => theme::ERROR,
+                _ => theme::WARN,
+            };
+            spans.push(Span::styled(format!(" {mark}"), theme::fg(color)));
+        }
+    }
+    cut(Line::from(spans), width)
 }
 
 fn status_line(app: &App, width: u16) -> Line<'static> {
@@ -412,6 +463,10 @@ fn picker_lines(picker: &Picker, room: usize, _width: u16) -> Vec<Line<'static>>
 
 pub fn fullscreen(app: &mut App, frame: &mut Frame) {
     let area = frame.area();
+    if app.board.is_some() {
+        board(app, area, frame.buffer_mut());
+        return;
+    }
     let body = Rect::new(
         area.x,
         area.y + 1,
@@ -555,4 +610,264 @@ fn draw_pager(
         row += usize::from(rows);
     }
     total
+}
+
+// ---- the board --------------------------------------------------------------
+
+fn board(app: &App, area: Rect, buffer: &mut Buffer) {
+    let Some(board) = &app.board else {
+        return;
+    };
+    let body = Rect::new(
+        area.x,
+        area.y + 1,
+        area.width,
+        area.height.saturating_sub(2),
+    );
+    let left_width = (area.width * 2 / 5).clamp(20.min(area.width / 2), 48);
+    let left = Rect::new(body.x, body.y, left_width, body.height);
+    let right = Rect::new(
+        body.x + left_width + 1,
+        body.y,
+        body.width.saturating_sub(left_width + 1),
+        body.height,
+    );
+    header(
+        buffer,
+        area,
+        &format!(
+            "看板 · {} 个会话{}",
+            board.rows.len(),
+            if board.grid {
+                format!(" · 分格 {}/{}", board.marked.len(), super::board::GRID)
+            } else {
+                String::new()
+            }
+        ),
+    );
+
+    // The sessions.
+    let start = board
+        .selected
+        .saturating_sub(usize::from(left.height).saturating_sub(1));
+    let lines: Vec<Line> = board
+        .rows
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(usize::from(left.height))
+        .map(|(index, row)| {
+            let line = cut(board_row(app, board, row), left.width);
+            if index == board.selected {
+                line.style(theme::selected())
+            } else {
+                line
+            }
+        })
+        .collect();
+    Paragraph::new(lines).render(left, buffer);
+    for y in body.y..body.bottom() {
+        Line::styled("│", theme::muted()).render(Rect::new(left.right(), y, 1, 1), buffer);
+    }
+
+    // Their progress.
+    if board.answering {
+        let question = board
+            .current()
+            .and_then(|session| app.showing(session))
+            .and_then(|tab| tab.questions.last());
+        let mut lines = Vec::new();
+        if let Some(question) = question {
+            lines.push(Line::styled(
+                question.title(),
+                theme::fg(theme::WARN).add_modifier(Modifier::BOLD),
+            ));
+            lines.extend(
+                question
+                    .diff
+                    .lines()
+                    .map(|line| Line::styled(line.to_owned(), theme::diff_color(line))),
+            );
+        }
+        Paragraph::new(lines).render(right, buffer);
+    } else {
+        let shown = board.shown();
+        let panes: Vec<Rect> = match shown.len() {
+            0 | 1 => vec![right],
+            2 => split(right, 2, 1),
+            _ => split(right, 2, 2),
+        };
+        for (session, pane) in shown.iter().zip(panes) {
+            progress(app, board, session, pane, buffer);
+        }
+    }
+
+    // The line at the bottom.
+    let foot = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+    let line = match (&board.input, board.answering) {
+        (Some((tell, editor)), _) => Line::from(vec![
+            Span::styled(
+                match tell {
+                    super::board::Tell::Message => "消息 (queue) › ",
+                    super::board::Tell::Steer => "补充 (steer) › ",
+                },
+                theme::accent(),
+            ),
+            Span::raw(editor.text().replace('\n', " ")),
+            Span::styled("▏", theme::muted()),
+            Span::styled("  Enter 发送 · Esc 取消", theme::muted()),
+        ]),
+        (None, true) => Line::styled("y 接受 · n 拒绝 · Esc 返回", theme::muted()),
+        (None, false) => {
+            let mut spans = vec![Span::styled(
+                "↑↓ 选择 · Enter 打开 · m 消息 · s 补充 · x 取消 · a 回答 · Tab 分格 · 空格 勾选 · Esc 返回",
+                theme::muted(),
+            )];
+            if let Some(hint) = &board.hint {
+                spans.insert(
+                    0,
+                    Span::styled(format!("{hint} · "), theme::fg(theme::WARN)),
+                );
+            }
+            Line::from(spans)
+        }
+    };
+    cut(line, area.width).render(foot, buffer);
+}
+
+/// `columns` by `rows` equal cells of `area`, with a column of space between.
+fn split(area: Rect, columns: u16, rows: u16) -> Vec<Rect> {
+    let width = area.width.saturating_sub(columns - 1) / columns;
+    let height = area.height / rows;
+    let mut cells = Vec::new();
+    for row in 0..rows {
+        for column in 0..columns {
+            cells.push(Rect::new(
+                area.x + column * (width + 1),
+                area.y + row * height,
+                width,
+                height,
+            ));
+        }
+    }
+    cells
+}
+
+/// One line of the list: the name, the state, what it is doing, the counts.
+fn board_row(
+    app: &App,
+    board: &super::board::Board,
+    row: &super::board::BoardRow,
+) -> Line<'static> {
+    let session = &row.session;
+    let mut spans = Vec::new();
+    if board.grid {
+        spans.push(Span::raw(if board.marked.contains(&session.id) {
+            "☑ "
+        } else {
+            "☐ "
+        }));
+    }
+    spans.push(Span::raw("  ".repeat(row.depth)));
+    let title = if session.title.is_empty() {
+        "（空会话）"
+    } else {
+        &session.title
+    };
+    spans.push(Span::raw(title.chars().take(18).collect::<String>()));
+    let (state, color) = row_state(app, row);
+    spans.push(Span::styled(format!("  {state}"), theme::fg(color)));
+    if session.pending > 0 {
+        spans.push(Span::styled(
+            format!("  {} 待交付", session.pending),
+            theme::fg(theme::VIOLET),
+        ));
+    }
+    let children = board
+        .rows
+        .iter()
+        .filter(|other| other.session.parent.as_deref() == Some(session.id.as_str()))
+        .count();
+    if children > 0 {
+        spans.push(Span::styled(format!("  ▸{children}"), theme::muted()));
+    }
+    Line::from(spans)
+}
+
+/// The state of a session and, while it works, what it is doing.
+fn row_state(app: &App, row: &super::board::BoardRow) -> (String, ratatui::style::Color) {
+    let id = row.session.id.as_str();
+    if app.is_waiting(id) {
+        return ("等待决定".into(), theme::WARN);
+    }
+    if let Some(live) = app.live(id) {
+        let seconds = live.since.elapsed().as_secs();
+        let action = match app.showing(id) {
+            Some(tab) if tab.running.is_some() => format!(
+                "执行 {}",
+                cell::language_name(tab.running.as_ref().map_or("", |running| running.language))
+            ),
+            Some(tab) if tab.streaming() => "生成".to_owned(),
+            Some(_) => "等待模型".to_owned(),
+            None => "运行中".to_owned(),
+        };
+        return (format!("{action} · {seconds}s"), theme::WARN);
+    }
+    if row.session.failed {
+        return ("失败".into(), theme::ERROR);
+    }
+    ("空闲".into(), theme::OK)
+}
+
+/// The latest records of a session, as wide as the pane.
+fn progress(
+    app: &App,
+    board: &super::board::Board,
+    session: &str,
+    pane: Rect,
+    buffer: &mut Buffer,
+) {
+    let title = board
+        .rows
+        .iter()
+        .find(|row| row.session.id == session)
+        .map_or("", |row| row.session.title.as_str());
+    let head = Line::from(vec![
+        Span::styled(title.chars().take(40).collect::<String>(), theme::bold()),
+        Span::styled(
+            format!("  {}", &session[..session.len().min(8)]),
+            theme::muted(),
+        ),
+    ]);
+    cut(head, pane.width).render(Rect::new(pane.x, pane.y, pane.width, 1), buffer);
+    let rest = Rect::new(
+        pane.x,
+        pane.y + 1,
+        pane.width,
+        pane.height.saturating_sub(1),
+    );
+    let lines = match app.showing(session) {
+        Some(tab) => records(tab, rest.width, app.frame),
+        None => vec![Line::styled("读取中…", theme::muted())],
+    };
+    let total: u16 = lines.iter().map(|l| cell::height(l, rest.width)).sum();
+    Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .scroll((total.saturating_sub(rest.height), 0))
+        .render(rest, buffer);
+}
+
+fn records(tab: &Tab, width: u16, frame: usize) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = tab
+        .cells
+        .iter()
+        .flat_map(|cell| cell.lines(width))
+        .collect();
+    if tab.streaming() {
+        lines.extend(markdown::render(tab.tail().trim_end(), width));
+    }
+    if let Some(running) = &tab.running {
+        lines.extend(running.lines(width, false, frame));
+    }
+    lines
 }

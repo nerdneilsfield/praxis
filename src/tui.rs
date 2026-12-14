@@ -4,7 +4,9 @@
 //! bottom area is redrawn, so the terminal's selection, copy and scrolling
 //! keep working. See `docs/design/tui.md`.
 //!
-//! - `state`: records, pending messages, input and popups; no IO.
+//! - `app`: the tabs, the sessions around them and the board; no IO.
+//! - `state`: one tab: records, pending messages, input and popups; no IO.
+//! - `board`: the rows and selection of the board.
 //! - `view`, `cell`, `markdown`, `popup`: what the state looks like.
 //! - `term`: the bottom area and the scrollback above it.
 //! - `driver`: the event loop, the daemon connections and the effects.
@@ -13,6 +15,8 @@ use crate::Result;
 use crossterm::execute;
 use std::io;
 
+mod app;
+mod board;
 mod cell;
 mod commands;
 mod driver;

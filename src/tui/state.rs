@@ -69,10 +69,20 @@ pub struct InboxItem {
 
 /// What a quick request to the daemon was for.
 pub enum Reply {
-    Queued { text: String, replaces: Option<i64> },
+    Queued {
+        text: String,
+        replaces: Option<i64>,
+    },
     Steered,
     Redirected,
-    Dismissed { seq: i64, text: String },
+    Dismissed {
+        seq: i64,
+        text: String,
+    },
+    /// A message the board sent to a session; the board shows the outcome.
+    Told {
+        expect: &'static str,
+    },
 }
 
 impl Reply {
@@ -82,6 +92,7 @@ impl Reply {
             Self::Steered => "steered",
             Self::Redirected => "redirected",
             Self::Dismissed { .. } => "dismissed",
+            Self::Told { expect } => expect,
         }
     }
 }
@@ -105,6 +116,7 @@ pub enum Effect {
         turn: String,
     },
     Answer {
+        session: String,
         decision: String,
         accepted: bool,
     },
@@ -119,8 +131,16 @@ pub enum Effect {
     Login(AuthCommand),
     Copy(String),
     Fork(String),
-    /// Show another session, or an empty new one.
+    /// Show a session in a tab of its own, or an empty new session.
     Open(Option<String>),
+    /// Close the shown tab.
+    Close,
+    /// Open the board.
+    Board,
+    /// Follow a session the board shows, without a tab.
+    Peek(String),
+    /// Read the board's rows again.
+    Refresh,
     Diff,
     Quit,
 }
@@ -139,13 +159,27 @@ struct Stream {
     committed: usize,
 }
 
-pub struct App {
+/// How a background tab ended its last turn, until somebody looks at it.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum Unseen {
+    Done,
+    Failed,
+}
+
+/// Everything that belongs to one open session: what the user is typing, the
+/// records, the messages the daemon holds, the popups and the connection that
+/// follows it. The terminal keeps a list of them.
+pub struct Tab {
+    /// Names the tab in messages from the driver; never reused.
+    pub id: u64,
+    /// The worker that follows the session now. Frames of earlier ones are dropped.
+    pub generation: u64,
+    pub unseen: Option<Unseen>,
     pub cfg: WorkerConfig,
     pub session: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub title: Option<String>,
-    pub link: Link,
     pub editor: Editor,
     pub popups: Vec<Popup>,
     /// The records of the conversation; the first `printed` are in the scrollback.
@@ -158,9 +192,6 @@ pub struct App {
     pub inbox: Vec<InboxItem>,
     /// The questions of the session that nobody has answered yet, oldest first.
     pub questions: Vec<Question>,
-    /// The sessions of the workspace that wait for a decision, with their
-    /// titles when known.
-    waiting: Vec<(String, Option<String>)>,
     /// While `true` the events are history: a question they open is not put
     /// to the user until the whole history is read.
     replay: bool,
@@ -176,10 +207,6 @@ pub struct App {
     pub menu_index: usize,
     menu_off: bool,
     quit_armed: Option<Instant>,
-    pub quit: bool,
-    pub frame: usize,
-    /// The screen and the scrollback have to be written again.
-    pub reflow: bool,
     seen: HashSet<i64>,
     pub last_seq: i64,
     calls: HashMap<String, (&'static str, String)>,
@@ -191,13 +218,14 @@ pub struct App {
     /// The running turn refines or distills: the model's output is a proposal
     /// and the turn ends with a report of its own.
     plain_turn: bool,
-    initial: Option<String>,
+    pub initial: Option<String>,
     /// Effects of a submit that failed, such as asking the daemon again.
     side: Vec<Effect>,
 }
 
-impl App {
+impl Tab {
     pub fn new(
+        id: u64,
         cfg: WorkerConfig,
         session: Option<String>,
         model: Option<String>,
@@ -205,12 +233,14 @@ impl App {
         initial: Option<String>,
     ) -> Self {
         Self {
+            id,
+            generation: 0,
+            unseen: None,
             cfg,
             session,
             model,
             effort,
             title: None,
-            link: Link::Connecting,
             editor: Editor::new(),
             popups: Vec::new(),
             cells: Vec::new(),
@@ -220,7 +250,6 @@ impl App {
             detail: false,
             inbox: Vec::new(),
             questions: Vec::new(),
-            waiting: Vec::new(),
             replay: false,
             ended_turns: HashSet::new(),
             busy: false,
@@ -233,9 +262,6 @@ impl App {
             menu_index: 0,
             menu_off: false,
             quit_armed: None,
-            quit: false,
-            frame: 0,
-            reflow: false,
             seen: HashSet::new(),
             last_seq: 0,
             calls: HashMap::new(),
@@ -263,41 +289,21 @@ impl App {
         self.push(Cell::Error(text.into()));
     }
 
-    /// Show a session, or an empty one, from what the driver read for it.
-    pub fn open(
-        &mut self,
-        session: Option<String>,
-        selection: (Option<String>, Option<String>),
-        events: Vec<Event>,
-    ) -> Vec<Effect> {
-        let draft = self.editor.text();
-        let (cfg, initial) = (self.cfg.clone(), None);
-        let link = std::mem::replace(&mut self.link, Link::Connecting);
-        // What is known of the other sessions does not depend on the shown one.
-        let waiting = std::mem::take(&mut self.waiting);
-        let (model, effort) = match &session {
-            Some(_) => selection,
-            None => (self.cfg.model.clone().or(self.model.take()), None),
-        };
-        let sent = std::mem::replace(&mut self.editor, Editor::new());
-        *self = Self::new(cfg, session.clone(), model, effort, initial);
-        self.editor = sent;
-        self.editor.set(&draft);
-        self.link = link;
-        self.waiting = waiting;
-        self.reflow = true;
+    /// Fill the tab with the history of its session. A question that is still
+    /// open is put to the user again. Returns what follows the session.
+    pub fn load(&mut self, events: Vec<Event>) -> Vec<Effect> {
         self.replay = true;
         for event in events {
             self.apply(event);
         }
         self.replay = false;
-        // A question that is still open is put to the user again.
+        self.unseen = None;
         if let Some(question) = self.questions.last().cloned() {
             self.ask(question);
         }
-        match session {
+        match &self.session {
             Some(session) => vec![Effect::Attach {
-                session,
+                session: session.clone(),
                 after: self.last_seq,
             }],
             None => Vec::new(),
@@ -442,6 +448,7 @@ impl App {
             }
             "turn_started" => self.plain_turn = payload["kind"] != "message",
             "turn_finished" => {
+                self.unseen = Some(Unseen::Done);
                 self.flush_stream();
                 let text = payload["text"].as_str().unwrap_or_default();
                 // What the model said in this turn is on screen already,
@@ -471,6 +478,7 @@ impl App {
                 self.end = Some(End::Cancelled);
             }
             "turn_failed" => {
+                self.unseen = Some(Unseen::Failed);
                 self.flush_stream();
                 self.running = None;
                 self.plain_turn = false;
@@ -532,104 +540,25 @@ impl App {
     /// The daemon no longer knows the question, so nothing will resolve it.
     pub fn moot(&mut self, decision: &str) {
         self.questions.retain(|question| question.id != decision);
-        if let Some(session) = &self.session {
-            self.waiting.retain(|(id, _)| id != session);
-        }
     }
 
-    // ---- the other sessions of the workspace ------------------------------
-
-    /// A lifecycle event of the workspace as it happens. What happens to the
-    /// shown session is applied like a frame; another session is only
-    /// remembered while it waits for a decision.
-    pub fn watch(&mut self, session: &str, title: Option<String>, event: Event) -> Vec<Effect> {
-        self.heard(session, title, &event);
-        if self.session.as_deref() != Some(session) {
-            return Vec::new();
-        }
+    /// A lifecycle event of this tab's session as it happens. A turn that
+    /// started elsewhere is followed from here.
+    pub fn watch(&mut self, event: Event) -> Vec<Effect> {
         let started = event.kind == "turn_started";
         let turn = event.turn.clone();
         let fresh = self.apply(event);
-        // A turn that started elsewhere is followed from here.
-        if fresh && started && !self.busy {
-            self.begin(Some(turn));
-            return vec![Effect::Attach {
-                session: session.to_owned(),
-                after: self.last_seq,
-            }];
+        match &self.session {
+            Some(session) if fresh && started && !self.busy => {
+                let session = session.clone();
+                self.begin(Some(turn));
+                vec![Effect::Attach {
+                    session,
+                    after: self.last_seq,
+                }]
+            }
+            _ => Vec::new(),
         }
-        Vec::new()
-    }
-
-    /// The lifecycle of the workspace from before the subscription caught up.
-    /// It is only remembered: the shown session has its own history.
-    pub fn backlog(&mut self, session: &str, event: Event) {
-        self.heard(session, None, &event);
-    }
-
-    fn heard(&mut self, session: &str, title: Option<String>, event: &Event) {
-        match event.kind.as_str() {
-            "decision_opened" => match self.waiting.iter_mut().find(|(id, _)| id == session) {
-                Some((_, known)) => *known = title.or(known.take()),
-                None => self.waiting.push((session.to_owned(), title)),
-            },
-            "decision_resolved" => self.waiting.retain(|(id, _)| id != session),
-            _ => {}
-        }
-    }
-
-    /// The sessions that wait for a decision.
-    pub fn waiting_sessions(&self) -> Vec<String> {
-        self.waiting.iter().map(|(id, _)| id.clone()).collect()
-    }
-
-    /// The sessions that wait for a decision and whose title is not known yet.
-    pub fn unnamed(&self) -> Vec<String> {
-        self.waiting
-            .iter()
-            .filter(|(_, title)| title.is_none())
-            .map(|(id, _)| id.clone())
-            .collect()
-    }
-
-    pub fn name(&mut self, session: &str, title: String) {
-        if let Some((_, known)) = self.waiting.iter_mut().find(|(id, _)| id == session) {
-            *known = Some(title);
-        }
-    }
-
-    /// The first session other than the shown one that waits for a decision:
-    /// its id and what to call it.
-    pub fn waiting(&self) -> Option<(&str, String)> {
-        self.waiting
-            .iter()
-            .filter(|(id, _)| Some(id.as_str()) != self.session.as_deref())
-            .map(|(id, title)| {
-                let title = title
-                    .as_deref()
-                    .filter(|title| !title.is_empty())
-                    .unwrap_or(id);
-                (id.as_str(), title.chars().take(24).collect())
-            })
-            .next()
-    }
-
-    /// The session picker is open and its rows were read again. The filter
-    /// and the selected session stay.
-    pub fn sessions_changed(&mut self, rows: Vec<PickerRow>) {
-        let Some(Popup::Picker(picker)) = self.popups.last_mut() else {
-            return;
-        };
-        if picker.kind != PickerKind::Sessions {
-            return;
-        }
-        let current = picker.current().map(|row| row.id.clone());
-        picker.rows = rows;
-        let count = picker.visible().len();
-        let selected = current.and_then(|id| picker.visible().iter().position(|row| row.id == id));
-        picker.selected = selected
-            .unwrap_or(picker.selected)
-            .min(count.saturating_sub(1));
     }
 
     /// A confirmation shows the time the daemon has left.
@@ -718,23 +647,14 @@ impl App {
 
     // ---- daemon -----------------------------------------------------------
 
-    pub fn ready(&mut self, result: Result<(), String>) -> Vec<Effect> {
-        match result {
-            Ok(()) => {
-                self.link = Link::Ready;
-                self.hint = None;
-                match self.initial.take() {
-                    Some(message) => {
-                        self.editor.insert(&message);
-                        self.submit()
-                    }
-                    None => Vec::new(),
-                }
+    /// The first message of the terminal, once the daemon is there.
+    pub fn send_initial(&mut self, link: &mut Link) -> Vec<Effect> {
+        match self.initial.take() {
+            Some(message) => {
+                self.editor.insert(&message);
+                self.submit(link)
             }
-            Err(error) => {
-                self.link = Link::Offline(error);
-                Vec::new()
-            }
+            None => Vec::new(),
         }
     }
 
@@ -773,6 +693,7 @@ impl App {
             Some("failed") => {
                 let message = frame["message"].as_str().unwrap_or("turn failed");
                 if message != "turn cancelled" && !self.failed_event_seen {
+                    self.unseen = Some(Unseen::Failed);
                     self.error(message);
                     self.end = Some(End::Failed);
                 }
@@ -812,6 +733,7 @@ impl App {
         self.plain_result = false;
         self.hint = None;
         if let Some(error) = error {
+            self.unseen = Some(Unseen::Failed);
             self.error(error);
             self.end = Some(End::Failed);
         }
@@ -859,6 +781,7 @@ impl App {
                 });
             }
             Reply::Redirected => self.hint = Some(format!("正在改向 · #{seq}")),
+            Reply::Told { .. } => {}
             Reply::Dismissed { seq, text } => {
                 self.inbox.retain(|item| item.seq != seq);
                 self.editor.prepend(&text);
@@ -906,7 +829,7 @@ impl App {
         (items, index)
     }
 
-    pub fn key(&mut self, key: KeyEvent) -> Vec<Effect> {
+    pub fn key(&mut self, key: KeyEvent, link: &mut Link) -> Vec<Effect> {
         if key.kind == KeyEventKind::Release {
             return Vec::new();
         }
@@ -918,7 +841,7 @@ impl App {
         if !self.popups.is_empty() {
             return self.popup_key(key);
         }
-        if let Some(effects) = self.menu_key(key) {
+        if let Some(effects) = self.menu_key(key, link) {
             return effects;
         }
         match key.code {
@@ -931,9 +854,10 @@ impl App {
                 )));
             }
             KeyCode::Char('p') if ctrl => return vec![Effect::Sessions],
+            KeyCode::Char('g') if ctrl => return vec![Effect::Board],
             KeyCode::Char('z') if ctrl => return self.take_back(),
             KeyCode::Esc => return self.escape(),
-            KeyCode::Enter if key.modifiers.is_empty() => return self.submit(),
+            KeyCode::Enter if key.modifiers.is_empty() => return self.submit(link),
             KeyCode::Tab => self.complete_path(),
             _ => {
                 if self.editor.key(key) {
@@ -987,7 +911,7 @@ impl App {
         Vec::new()
     }
 
-    fn menu_key(&mut self, key: KeyEvent) -> Option<Vec<Effect>> {
+    fn menu_key(&mut self, key: KeyEvent, link: &mut Link) -> Option<Vec<Effect>> {
         let (items, index) = self.menu_items();
         if items.is_empty() || !key.modifiers.is_empty() {
             return None;
@@ -1006,7 +930,7 @@ impl App {
                 } else {
                     self.editor.set(name);
                     if key.code == KeyCode::Enter {
-                        return Some(self.submit());
+                        return Some(self.submit(link));
                     }
                 }
             }
@@ -1148,7 +1072,12 @@ impl App {
                     (true, false) => "已接受撤销".into(),
                     (false, false) => "已拒绝撤销".into(),
                 });
-                let mut effects = vec![Effect::Answer { decision, accepted }];
+                let session = self.session.clone().unwrap_or_default();
+                let mut effects = vec![Effect::Answer {
+                    session,
+                    decision,
+                    accepted,
+                }];
                 if ctrl && write {
                     effects.extend(self.cancel());
                 }
@@ -1223,12 +1152,12 @@ impl App {
 
     // ---- submitting -------------------------------------------------------
 
-    pub fn submit(&mut self) -> Vec<Effect> {
+    pub fn submit(&mut self, link: &mut Link) -> Vec<Effect> {
         let text = self.editor.text();
         if text.trim().is_empty() {
             return Vec::new();
         }
-        let mut effects = match self.run(&text) {
+        let mut effects = match self.run(&text, link) {
             Ok(effects) => {
                 self.editor.take();
                 self.menu_index = 0;
@@ -1243,7 +1172,7 @@ impl App {
         effects
     }
 
-    fn run(&mut self, text: &str) -> Result<Vec<Effect>, String> {
+    fn run(&mut self, text: &str, link: &mut Link) -> Result<Vec<Effect>, String> {
         let command = commands::parse(text).map_err(|error| error.to_string())?;
         if self.busy && !command.runs_during_turn() {
             return Err("等待当前回合结束".into());
@@ -1258,9 +1187,9 @@ impl App {
                 | Command::Requeue(_)
                 | Command::Revert
         );
-        if needs_daemon && !matches!(self.link, Link::Ready) {
-            if matches!(self.link, Link::Offline(_)) {
-                self.link = Link::Connecting;
+        if needs_daemon && !matches!(link, Link::Ready) {
+            if matches!(link, Link::Offline(_)) {
+                *link = Link::Connecting;
                 self.side.push(Effect::Connect);
             }
             return Err("连接中 · 草稿已保留".into());
@@ -1322,6 +1251,8 @@ impl App {
             }
             Command::Quit => vec![Effect::Quit],
             Command::New => vec![Effect::Open(None)],
+            Command::Close => vec![Effect::Close],
+            Command::Board => vec![Effect::Board],
             Command::Sessions => vec![Effect::Sessions],
             Command::Fork => vec![Effect::Fork(self.session.clone().ok_or("没有活动会话")?)],
             Command::Cancel => {
@@ -1375,20 +1306,7 @@ impl App {
 
     fn queue(&mut self, text: String, replaces: Option<i64>) -> Result<Vec<Effect>, String> {
         let session = self.session.clone().ok_or("等待会话编号")?;
-        let mut request = json!({
-            "op": "queue",
-            "session_id": session,
-            "text": text,
-            "workspace": self.cfg.workspace.display().to_string(),
-            "model": self.cfg.model,
-            "base_url": self.cfg.base_url,
-        });
-        if self.cfg.config_explicit {
-            request["config"] = json!(self.cfg.config_path.display().to_string());
-        }
-        if let Some(replaces) = replaces {
-            request["replaces"] = json!(replaces);
-        }
+        let request = queue_request(&self.cfg, &session, &text, replaces);
         Ok(vec![Effect::Send(
             request,
             Reply::Queued { text, replaces },
@@ -1406,10 +1324,30 @@ impl App {
         let request = json!({"op": op, "session_id": session, "text": text, "turn_id": turn});
         Ok(vec![Effect::Send(request, reply)])
     }
+}
 
-    pub fn tick(&mut self) {
-        self.frame = self.frame.wrapping_add(1);
+/// The `queue` request that hands `text` to a session.
+pub fn queue_request(
+    cfg: &WorkerConfig,
+    session: &str,
+    text: &str,
+    replaces: Option<i64>,
+) -> Value {
+    let mut request = json!({
+        "op": "queue",
+        "session_id": session,
+        "text": text,
+        "workspace": cfg.workspace.display().to_string(),
+        "model": cfg.model,
+        "base_url": cfg.base_url,
+    });
+    if cfg.config_explicit {
+        request["config"] = json!(cfg.config_path.display().to_string());
     }
+    if let Some(replaces) = replaces {
+        request["replaces"] = json!(replaces);
+    }
+    request
 }
 
 /// The channel a message came from, when it did not come from a terminal.
