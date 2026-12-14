@@ -13,6 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "tui/board.rs"]
+mod board;
 #[path = "tui/conversation.rs"]
 mod conversation;
 #[path = "tui/decisions.rs"]
