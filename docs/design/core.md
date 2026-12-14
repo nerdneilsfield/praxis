@@ -20,11 +20,17 @@ print(build.returncode, len(crates))
 
 用户追问哪些依赖与网络有关。下一次调用直接执行 `print(sorted(c for c in crates if "http" in c))`。原始输出仍在 `build.stdout` 里，进入对话的只有两次打印的结果。
 
-### 用户输入如何解析
+### Core 接收的操作
 
-只有去掉首尾空白后以 `/` 开头、且第一个词是已知命令名的输入才是斜杠命令。其余输入都是消息，原样交给模型，首行缩进和末尾换行都保留。全是空白的消息被拒绝。
+Core 不解析文本命令。斜杠命令是 [TUI](tui.md) 输入框的语法，CLI 用子命令表达同样的意图，两者都翻译成下面的结构化操作。
 
-已知命令名后的参数不合法时，返回用法错误，不发给模型。例如 `/fold abc`、`/distill`（没有目标）、`/pin x`。未知的 `/word` 仍然是普通消息。`praxis run <PROMPT>` 不解析斜杠命令，`praxis run '/models'` 把这七个字符作为消息交给模型。
+| 类别 | 操作 | 由谁执行 |
+| --- | --- | --- |
+| 回合 | 用户消息、压缩、记忆整理、提炼 | 会话写入者，产生 turn_id |
+| 控制 | 设置模型、设置推理强度、折叠、展开、固定、解除固定、重新加载入口 | 会话写入者，不产生回合 |
+| 查询 | 会话列表、用量、上下文、最近答复、待交付消息、模型目录 | 调用方直接读已提交记录 |
+
+用户消息的文本原样交给模型，首行缩进和末尾换行都保留。全是空白的消息被拒绝。
 
 ### 四种不同的结束方式
 
@@ -60,24 +66,24 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 
 ### 哪些能力仍然需要宿主
 
-命令可以自行读写工作区。只有 Praxis 持有的会话状态、长期运行的进程、外部连接和模型调用需要回到 Rust。把下面的能力做成同一个 `praxis` 可执行文件的子命令。脚本从标准输入接收数据，用标准输出串联下一步。
+命令可以自行读写工作区。只有 Praxis 持有的会话状态、长期运行的进程、外部连接和模型调用需要回到 Rust。把下面的能力做成 `praxis host` 命名空间下的子命令。脚本从标准输入接收数据，用标准输出串联下一步。
 
 | 接口 | 返回什么 | 谁持有状态 |
 | --- | --- | --- |
-| `praxis output lines <outputId> [--offset N] [--contains TEXT] [--limit N]` | 匹配行、下一字节位置、是否读到当前末尾 | 产物存储 |
-| `praxis history read --after N` | 带 seq 的事件和结果引用 | 会话历史 |
-| `praxis process start/read/stop` | 任务、输出引用、读取位置、退出状态 | 父回合 |
-| `praxis skills list/read`、`praxis mcp list/tools/call` | 名称、按需取得的说明或调用结果 | 已加载的目录和服务连接 |
-| `praxis delegate [--model ID] [--effort LEVEL] <PROMPT>` | 子会话编号和答复 | 父回合持有取消权，子会话保存自己的记录 |
-| `praxis session context/fold/unfold` | 上下文占用与工作视图 | 会话写入者 |
+| `praxis host output lines <outputId> [--offset N] [--contains TEXT] [--limit N]` | 匹配行、下一字节位置、是否读到当前末尾 | 产物存储 |
+| `praxis host history read --after N` | 带 seq 的事件和结果引用 | 会话历史 |
+| `praxis host process start/read/stop` | 任务、输出引用、读取位置、退出状态 | 父回合 |
+| `praxis host skills list/read`、`praxis host mcp list/tools/call` | 名称、按需取得的说明或调用结果 | 已加载的目录和服务连接 |
+| `praxis host delegate [--model ID] [--effort LEVEL] <PROMPT>` | 子会话编号和答复 | 父回合持有取消权，子会话保存自己的记录 |
+| `praxis host session context/fold/unfold` | 上下文占用与工作视图 | 会话写入者 |
 
-已经存在的 CLI 命令与宿主能力共用实现，具体可用命令见 [CLI](cli.md)。模型启动的程序继承会话和回合的引用。外部终端显式指定会话。
+`PRAXIS_HOST` 只提供回连地址，不改变命令解析，回合内运行 `praxis exec` 与在终端中含义相同，见 [CLI](cli.md#宿主命令)。模型启动的程序继承会话和回合的引用。外部终端显式指定会话。
 
 `output lines` 遇到日志末尾没有换行的一段时，若写入方仍在写，这一段不返回，`nextOffset` 停在它之前，`eof` 表示读到当前末尾。写入方结束后，这一段作为最后一行返回。本次执行的日志在执行返回前算在写，`process start` 的日志在其首进程退出前算在写，其余产物均已写完。
 
 宿主回连按连接独立处理。一个已连接但尚未发完请求的连接，不阻塞其他连接、取消和期限检查。客户端关闭写端表示请求发完。
 
-**调用回到当前宿主。** 例如 shell 执行 `praxis delegate`，子命令向父回合的本地连接发送请求。宿主在等待程序返回期间继续接收调用。若子命令再次打开父会话写锁，它就会与等待它退出的父进程互相阻塞。回连与 Daemon 的 `daemon.sock` 是两套协议。每次 Bash 或 Python 执行，宿主在 `/tmp/prx-*` 下新建一个 Unix socket，并通过环境变量 `PRAXIS_HOST` 和 `PRAXIS_CALL_TOKEN` 把地址和本次调用的凭据交给解释器。请求是一行 JSON 二元组 `[token, Request]`，`Request` 与 `praxis` 子命令对应。响应是一行 `{"result": ...}` 或 `{"error": "..."}`，凭据不符时宿主直接关闭连接。直接运行和 Daemon 托管使用同一套处理函数，连接在本次执行结束后释放。两种模式下都由宿主在独立进程组启动后台任务，发起命令退出后任务仍由回合持有。具体归属见 [Daemon](daemon.md)。读取已提交事件可以直接走 SQLite WAL。
+**调用回到当前宿主。** 例如 shell 执行 `praxis host delegate`，子命令向父回合的本地连接发送请求。宿主在等待程序返回期间继续接收调用。若子命令再次打开父会话写锁，它就会与等待它退出的父进程互相阻塞。回连与 Daemon 的 `daemon.sock` 是两套协议。每次 Bash 或 Python 执行，宿主在 `/tmp/prx-*` 下新建一个 Unix socket，并通过环境变量 `PRAXIS_HOST` 和 `PRAXIS_CALL_TOKEN` 把地址和本次调用的凭据交给解释器。请求是一行 JSON 二元组 `[token, Request]`，`Request` 与 `praxis host` 的子命令对应。响应是一行 `{"result": ...}` 或 `{"error": "..."}`，凭据不符时宿主直接关闭连接。直接运行和 Daemon 托管使用同一套处理函数，连接在本次执行结束后释放。两种模式下都由宿主在独立进程组启动后台任务，发起命令退出后任务仍由回合持有。具体归属见 [Daemon](daemon.md)。读取已提交事件可以直接走 SQLite WAL。
 
 ### 并发与结果归属
 
@@ -114,7 +120,7 @@ Core 通过会话收件箱读取补充消息。工具调用和结果全部配对
 
 **事件和产物**保存当时发生的事情。模型的假设可能被推翻，原测量仍然可用。用户恢复会话时可以看到原文和调用结果。
 
-**工作上下文**是下一次请求需要的材料。系统提示、工具声明和已有指令形成稳定前缀。会话消息按序追加，大输出可通过引用取回。用户通过 `/fold [seq]`、模型通过 `praxis session fold --through SEQ` 将指定序号及之前的工具结果换成引用。用 `/unfold` 或 `praxis session unfold` 展开。显式压缩沿用原系统提示和工具声明，把交接请求附到历史末尾，保留最近完整回合。压缩结果不会改写原始历史。
+**工作上下文**是下一次请求需要的材料。系统提示、工具声明和已有指令形成稳定前缀。会话消息按序追加，大输出可通过引用取回。用户通过 TUI 的 `/fold [seq]` 或 `praxis session <ID> fold`、模型通过 `praxis host session fold --through SEQ` 将指定序号及之前的工具结果换成引用。展开用 `/unfold`、`praxis session <ID> unfold` 或 `praxis host session unfold`。显式压缩沿用原系统提示和工具声明，把交接请求附到历史末尾，保留最近完整回合。压缩结果不会改写原始历史。
 
 **长期知识**由用户控制。新会话固定当时的指令和记忆。重新连接沿用原快照，重新加载才采纳磁盘变化。整理记忆时，模型提出差异，用户选择是否应用。整理不修改行为规范。
 
@@ -124,7 +130,7 @@ Core 通过会话收件箱读取补充消息。工具调用和结果全部配对
 
 显式压缩使用当时可见的工作视图。交接摘要保留已折叠部分的来源范围。新检查点生效后，最近保留的完整回合按原文恢复，之前的折叠位置随旧窗口结束。例：折叠到 20，压缩覆盖 1–10，保留 11–20。新视图中 1–10 由摘要表示，11–20 恢复原始结果。后续展开只作用于新窗口，早期原文仍可按 seq 查询。
 
-用户用 `/pin <seq>` 固定一条自己的消息，用 `/unpin <seq>` 解除。`seq` 必须是本会话某条 `user_message` 的序号，否则报错。两个命令不开回合，不调用模型，各写一条会话级事件，事件引用原消息的 `source_seq`。工作视图按这些事件的先后得出当前固定的集合。
+用户在 TUI 中用 `/pin <seq>`、在 CLI 中用 `praxis session <ID> pin SEQ` 固定一条自己的消息，用对应的 unpin 解除。`seq` 必须是本会话某条 `user_message` 的序号，否则报错。两个命令不开回合，不调用模型，各写一条会话级事件，事件引用原消息的 `source_seq`。工作视图按这些事件的先后得出当前固定的集合。
 
 固定的原话还在保留区时只展示一次，位置不变。来源落到压缩摘要覆盖的范围时，在摘要之后补一条用户消息，带出处 seq 和原文。解除固定只改变之后的工作视图，已发出的请求和原始历史不变。`session context` 的报告逐条列出当前固定的消息及 seq。模型无需从聊天中猜出哪些话构成永久规则。
 
