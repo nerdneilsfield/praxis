@@ -174,24 +174,43 @@ fn drop_old_turns(
     let summaries = items
         .iter()
         .filter(|item| checkpoint::is_checkpoint(item))
-        .cloned()
         .collect::<Vec<_>>();
     let units = checkpoint::turn_units(items);
     let current = units.iter().position(|unit| unit.turn == current_turn)?;
     let goal = checkpoint::initial_goal(items);
     let (from_seq, _) = units[0].seq_range();
+    let fixed_tokens =
+        context::estimate_tokens(instructions) + context::estimate_tokens(&tools.to_string()) + 16;
+    let item_tokens = |item: &PromptItem| context::estimate_tokens(&item.value.to_string()).max(8);
+    let summary_tokens = summaries
+        .iter()
+        .map(|item| item_tokens(item))
+        .sum::<usize>();
+    let unit_tokens = units
+        .iter()
+        .map(|unit| unit.items.iter().map(item_tokens).sum::<usize>())
+        .collect::<Vec<_>>();
+    let mut tail_tokens = unit_tokens.iter().sum::<usize>();
 
     for cutoff in 1..=current {
+        tail_tokens -= unit_tokens[cutoff - 1];
         let (_, to_seq) = units[cutoff - 1].seq_range();
-        let mut candidate = summaries.clone();
-        candidate.push(checkpoint::history_hint(from_seq, to_seq, goal));
-        candidate.extend(
-            units[cutoff..]
+        let hint = checkpoint::history_hint(from_seq, to_seq, goal);
+        let hint_tokens = item_tokens(&hint);
+        if fixed_tokens + summary_tokens + hint_tokens + tail_tokens <= budget {
+            let mut candidate = summaries
                 .iter()
-                .flat_map(|unit| unit.items.iter().cloned()),
-        );
-        if estimate(instructions, tools, &candidate) <= budget && checkpoint::paired(&candidate) {
-            return Some(candidate);
+                .map(|item| (*item).clone())
+                .collect::<Vec<_>>();
+            candidate.push(hint);
+            candidate.extend(
+                units[cutoff..]
+                    .iter()
+                    .flat_map(|unit| unit.items.iter().cloned()),
+            );
+            if checkpoint::paired(&candidate) {
+                return Some(candidate);
+            }
         }
     }
     None

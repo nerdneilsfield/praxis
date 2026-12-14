@@ -66,12 +66,10 @@ fn lock(state: &Path, session: &str) -> Result<File> {
         .ok_or_else(|| format!("session {session} is already open in another process").into())
 }
 
-fn query(db: &Connection, session: &str, after: i64, limit: i64) -> Result<Vec<Event>> {
-    let mut stmt = db.prepare(
-        "SELECT seq,turn_id,kind,payload FROM events WHERE session_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
-    )?;
+fn query_events(db: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<Vec<Event>> {
+    let mut stmt = db.prepare(sql)?;
     let rows = stmt
-        .query_map(params![session, after, limit], |r| {
+        .query_map(params, |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
@@ -90,6 +88,14 @@ fn query(db: &Connection, session: &str, after: i64, limit: i64) -> Result<Vec<E
             })
         })
         .collect()
+}
+
+fn query(db: &Connection, session: &str, after: i64, limit: i64) -> Result<Vec<Event>> {
+    query_events(
+        db,
+        "SELECT seq,turn_id,kind,payload FROM events WHERE session_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
+        params![session, after, limit],
+    )
 }
 
 /// Whether this state directory holds a session of that id.
@@ -402,6 +408,37 @@ impl History {
     /// Ordered events of this session with a sequence number above `after`.
     pub fn events(&self, after: i64, limit: i64) -> Result<Vec<Event>> {
         query(&self.db, &self.session, after, limit)
+    }
+
+    pub(crate) fn execution_events(&self) -> Result<Vec<Event>> {
+        query_events(
+            &self.db,
+            "SELECT seq,turn_id,kind,payload FROM events WHERE session_id=?1 \
+             AND kind IN ('execution_started','execution_finished') ORDER BY seq",
+            params![&self.session],
+        )
+    }
+
+    pub(crate) fn latest_context_compact(&self) -> Result<Option<Event>> {
+        Ok(query_events(
+            &self.db,
+            "SELECT seq,turn_id,kind,payload FROM events WHERE session_id=?1 \
+             AND kind='context_compact' ORDER BY seq DESC LIMIT 1",
+            params![&self.session],
+        )?
+        .into_iter()
+        .next())
+    }
+
+    pub(crate) fn restore_events(&self, after: i64) -> Result<Vec<Event>> {
+        query_events(
+            &self.db,
+            "SELECT seq,turn_id,kind,payload FROM events AS e WHERE e.session_id=?1 \
+             AND e.seq>=?2 AND e.kind IN ('user_message','model_output','execution_finished') \
+             AND e.turn_id IN (SELECT turn_id FROM events WHERE session_id=?1 AND kind='turn_finished') \
+             ORDER BY e.seq",
+            params![&self.session, after],
+        )
     }
 
     pub(crate) fn last_seq(&self) -> i64 {
