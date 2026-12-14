@@ -85,7 +85,7 @@ context.unpin(seq: int) -> None
 | --- | --- | --- |
 | `not_found` | `NotFound` | 输出、会话、技能或 MCP 服务不存在 |
 | `invalid` | `ValueError` | 参数不合法，例如 seq 超出范围 |
-| `denied` | `Denied` | 操作不在当前会话的权限内，例如控制别人派生的会话 |
+| `denied` | `Denied` | 操作不在当前会话的权限内，例如嵌套派生，或用 `agent.*` 操作别人的子会话 |
 | `busy` | `Busy` | 目标会话正在执行不能并行的操作 |
 | `limit` | `LimitExceeded` | 超出用户设定的并发上限 |
 | `failed` | `AgentFailed` | 子智能体的回合失败，`message` 是失败原因 |
@@ -108,7 +108,7 @@ context.unpin(seq: int) -> None
 
 `praxis.parent` 在每次访问时读取环境变量 `PRAXIS_PARENT`。运行时启动 Python 解释器时，若当前会话有所有者，就把所有者的会话 ID 写入该变量；顶层会话会去掉这个变量，`parent` 为 `None`。这个 `Agent` 的 `id` 是所有者的会话 ID，发给宿主的 `session_id` 固定为 `parent`。
 
-`session(...)` 留到会话之间的授权做完再实现。
+`praxis.session(ref)` 返回 `Session`。`Agent` 是它的子类，只多 `wait`。`status`、`send`、`cancel`、`events`、`watch`、`unwatch` 和 `control` 走 `session.*`。`sessions()` 对应 `session.list`。引用的解析和回调由 Daemon 完成，见 [Agents](agents.md#会话之间)。
 
 ## 系统提示
 

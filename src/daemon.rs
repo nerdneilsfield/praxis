@@ -52,15 +52,18 @@ pub(crate) struct Turn {
     cancellation: Cancellation,
     steerable: bool,
     accepting_steer: AtomicBool,
+    /// 0 for a user turn. A turn started by another session is one deeper.
+    depth: u32,
 }
 
 impl Turn {
-    fn new(id: String, steerable: bool) -> Arc<Self> {
+    fn new(id: String, steerable: bool, depth: u32) -> Arc<Self> {
         Arc::new(Self {
             id,
             cancellation: Cancellation::new(),
             steerable,
             accepting_steer: AtomicBool::new(steerable),
+            depth,
         })
     }
 }
@@ -146,8 +149,6 @@ pub(crate) struct SessionSlot {
     workspace: String,
     /// The owning session, when this one was spawned.
     parent: Option<String>,
-    /// The session's name, when it has one.
-    name: Option<String>,
     /// Always acquired before `entry` when persisting an event and broadcasting it.
     event_lock: Arc<Mutex<()>>,
 }
@@ -758,6 +759,14 @@ fn handle(
         Some("agent.events") => agent_events(link, request, svc),
         Some("agent.send") => agent_send(link, request, svc),
         Some("agent.cancel") => agent_cancel(link, request, svc),
+        Some("session.list") => session_list(link, request, svc),
+        Some("session.status") => session_status(link, request, svc),
+        Some("session.events") => session_events(link, request, svc),
+        Some("session.send") => session_send(link, request, svc),
+        Some("session.cancel") => session_cancel(link, request, svc),
+        Some("session.control") => session_control(link, request, svc),
+        Some("session.watch") => session_watch(link, request, svc),
+        Some("session.unwatch") => session_unwatch(link, request, svc),
         other => link.error(&format!("unknown op {other:?}")),
     }
 }
@@ -858,13 +867,13 @@ fn status(mut link: Link, request: Value, svc: Service) -> Result<()> {
         "pid": std::process::id(),
         "version": env!("CARGO_PKG_VERSION"),
         "build_match": request["build"] == build_id()?,
-        "sessions": active_sessions(&svc.registry),
+        "sessions": active_sessions(&svc),
     }))
 }
 
 fn stop(mut link: Link, svc: Service) -> Result<()> {
     let lifecycle = svc.lifecycle.lock().unwrap();
-    let busy: Vec<_> = active_sessions(&svc.registry)
+    let busy: Vec<_> = active_sessions(&svc)
         .into_iter()
         .filter(|session| session["busy"] == true)
         .map(|session| format!("{} {}", session["session_id"], session["turn_id"]))
@@ -880,8 +889,8 @@ fn stop(mut link: Link, svc: Service) -> Result<()> {
 }
 
 /// The sessions that have work or a subscriber right now.
-fn active_sessions(registry: &Registry) -> Vec<Value> {
-    registry
+fn active_sessions(svc: &Service) -> Vec<Value> {
+    svc.registry
         .lock()
         .unwrap()
         .iter()
@@ -891,13 +900,17 @@ fn active_sessions(registry: &Registry) -> Vec<Value> {
             if !busy && entry.subscribers.is_empty() {
                 return None;
             }
+            let name = history::identity(&svc.state, id)
+                .ok()
+                .flatten()
+                .and_then(|(_, name)| name);
             Some(json!({
                 "session_id": id,
                 "busy": busy,
                 "turn_id": entry.active.as_ref().map(|turn| turn.id.as_str()),
                 "subscribers": entry.subscribers.len(),
                 "parent": slot.parent,
-                "name": slot.name,
+                "name": name,
             }))
         })
         .collect()
@@ -971,9 +984,10 @@ fn turn(mut link: Link, request: Value, svc: Service, claim: Option<Claim>) -> R
         TurnOp::Compact {} => Ok(Turn::new(
             format!("compact-{:x}", rand::random::<u64>()),
             false,
+            0,
         )),
-        TurnOp::Message(_) => session.next_turn().map(|id| Turn::new(id, true)),
-        _ => session.next_turn().map(|id| Turn::new(id, false)),
+        TurnOp::Message(_) => session.next_turn().map(|id| Turn::new(id, true, 0)),
+        _ => session.next_turn().map(|id| Turn::new(id, false, 0)),
     };
     let turn = match turn {
         Ok(turn) => turn,
@@ -1139,6 +1153,7 @@ fn queue(mut link: Link, request: Value, svc: Service, claim: Option<Claim>) -> 
             text: text.to_owned(),
             origin,
             from: request["from"].as_str().map(str::to_owned),
+            depth: 0,
         });
         drop(guard);
         drop(_event_guard);
@@ -1175,7 +1190,7 @@ fn queue(mut link: Link, request: Value, svc: Service, claim: Option<Claim>) -> 
         Ok(next_id) => next_id,
         Err(error) => return link.error(&error.to_string()),
     };
-    let turn = Turn::new(next_id.clone(), true);
+    let turn = Turn::new(next_id.clone(), true, 0);
     guard.active = Some(Arc::clone(&turn));
     guard.working = true;
     session.set_event_lock(Arc::clone(&session_slot.event_lock));
@@ -1287,6 +1302,7 @@ fn steer(mut link: Link, request: Value, svc: Service, claim: Option<Claim>) -> 
             text: text.to_owned(),
             origin,
             from: request["from"].as_str().map(str::to_owned),
+            depth: 0,
         });
         false
     } else {
@@ -1371,6 +1387,7 @@ fn redirect(mut link: Link, request: Value, svc: Service, claim: Option<Claim>) 
             text: text.to_owned(),
             origin: origin.clone(),
             from: request["from"].as_str().map(str::to_owned),
+            depth: 0,
         });
         // The later redirect overrides the earlier one, which is never delivered.
         if let Some(overridden) = overridden
@@ -1819,8 +1836,14 @@ fn agent_spawn(mut link: Link, request: Value, svc: Service) -> Result<()> {
         Err(error) => return link.error(&error.to_string()),
     };
     let id = session.id().to_owned();
+    let parent_depth = sender_depth(&svc, caller);
+    let wake_limit = svc.settings.agents.max_wake_depth;
+    if parent_depth >= wake_limit {
+        let _ = session.discard();
+        return link.error(&format!("max_wake_depth {wake_limit} reached"));
+    }
     let turn = match session.next_turn() {
-        Ok(turn) => Turn::new(turn, true),
+        Ok(turn) => Turn::new(turn, true, parent_depth + 1),
         Err(error) => {
             let _ = session.discard();
             return link.error(&error.to_string());
@@ -2070,11 +2093,8 @@ fn agent_send(mut link: Link, request: Value, svc: Service) -> Result<()> {
         return link.error("how must be queue, steer or redirect");
     }
     let (dest, retain_when_idle) = if target == "parent" {
-        if how != "steer" {
-            return link.error("a child may only steer its owner");
-        }
         match history::identity(&svc.state, caller) {
-            Ok(Some((Some(parent), _))) => (parent, true),
+            Ok(Some((Some(parent), _))) => (parent, how == "steer"),
             Ok(_) => return link.error("this session has no owner"),
             Err(error) => return link.error(&error.to_string()),
         }
@@ -2084,7 +2104,15 @@ fn agent_send(mut link: Link, request: Value, svc: Service) -> Result<()> {
         }
         (target.to_owned(), false)
     };
-    match post_message(&svc, &dest, text, how, caller, retain_when_idle) {
+    match post_message(
+        &svc,
+        &dest,
+        text,
+        how,
+        caller,
+        retain_when_idle,
+        Some(sender_depth(&svc, caller)),
+    ) {
         Ok(seq) => link.send(&json!({"type": "sent", "seq": seq})),
         Err(error) => link.error(&error.to_string()),
     }
@@ -2117,6 +2145,8 @@ fn agent_cancel(mut link: Link, request: Value, svc: Service) -> Result<()> {
 }
 
 /// Deliver one message from a session to a session this daemon can reach.
+/// `sender_depth` is the depth of the turn that sent it. `None` is a user,
+/// who always starts a turn at depth 0.
 fn post_message(
     svc: &Service,
     id: &str,
@@ -2124,16 +2154,69 @@ fn post_message(
     how: &str,
     from: &str,
     retain_when_idle: bool,
+    sender_depth: Option<u32>,
 ) -> Result<i64> {
     match how {
-        "queue" => post_queue(svc, id, text, from),
+        "queue" => post_queue(svc, id, text, from, sender_depth),
         "steer" => post_steer(svc, id, text, from, retain_when_idle),
-        "redirect" => post_redirect(svc, id, text, from),
+        "redirect" => post_redirect(svc, id, text, from, sender_depth),
         _ => Err("how must be queue, steer or redirect".into()),
     }
 }
 
-fn post_queue(svc: &Service, id: &str, text: &str, from: &str) -> Result<i64> {
+/// Depth of the sender's active turn, or of its latest recorded turn.
+fn sender_depth(svc: &Service, id: &str) -> u32 {
+    let active = svc.registry.lock().unwrap().get(id).and_then(|slot| {
+        slot.entry
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .map(|turn| turn.depth)
+    });
+    active.unwrap_or_else(|| history::turn_depth(&svc.state, id).unwrap_or(0))
+}
+
+fn wake_blocked(svc: &Service, sender_depth: Option<u32>) -> bool {
+    sender_depth.is_some_and(|depth| depth >= svc.settings.agents.max_wake_depth)
+}
+
+fn next_depth(sender_depth: Option<u32>) -> u32 {
+    sender_depth
+        .map(|depth| depth.saturating_add(1))
+        .unwrap_or(0)
+}
+
+/// Keep a message for the user without starting or queueing a turn.
+fn retain_inbox(
+    svc: &Service,
+    slot: &SessionSlot,
+    guard: &mut Entry,
+    kind: &str,
+    text: &str,
+    from: &str,
+) -> Result<i64> {
+    let request = json!({"from": from});
+    let event = append_inbox(
+        svc,
+        slot,
+        guard,
+        "inbox",
+        kind,
+        with_from(json!({"text": text, "target_turn": "inbox"}), &request),
+        None,
+        None,
+    )?;
+    Ok(event.seq)
+}
+
+fn post_queue(
+    svc: &Service,
+    id: &str,
+    text: &str,
+    from: &str,
+    sender_depth: Option<u32>,
+) -> Result<i64> {
     let slot = slot(&svc.registry, &svc.state, id)?;
     let lifecycle = svc.lifecycle.lock().unwrap();
     if svc.stopping.load(Ordering::Relaxed) {
@@ -2145,6 +2228,11 @@ fn post_queue(svc: &Service, id: &str, text: &str, from: &str) -> Result<i64> {
         return Err(format!("session {id} has an undo in progress").into());
     }
     let request = json!({"from": from});
+    let blocked = wake_blocked(svc, sender_depth);
+    let depth = next_depth(sender_depth);
+    if blocked {
+        return retain_inbox(svc, &slot, &mut guard, "inbox_queued", text, from);
+    }
     if guard.working {
         let event = append_inbox(
             svc,
@@ -2161,6 +2249,7 @@ fn post_queue(svc: &Service, id: &str, text: &str, from: &str) -> Result<i64> {
             text: text.to_owned(),
             origin: None,
             from: Some(from.to_owned()),
+            depth,
         });
         return Ok(event.seq);
     }
@@ -2186,7 +2275,7 @@ fn post_queue(svc: &Service, id: &str, text: &str, from: &str) -> Result<i64> {
     )?;
     guard.delivering.insert(event.seq);
     let next_id = session.next_turn()?;
-    let turn = Turn::new(next_id, true);
+    let turn = Turn::new(next_id, true, depth);
     guard.active = Some(Arc::clone(&turn));
     guard.working = true;
     session.set_event_lock(Arc::clone(&slot.event_lock));
@@ -2254,16 +2343,26 @@ fn post_steer(
             text: text.to_owned(),
             origin: None,
             from: Some(from.to_owned()),
+            depth: 0,
         });
     }
     Ok(event.seq)
 }
 
-fn post_redirect(svc: &Service, id: &str, text: &str, from: &str) -> Result<i64> {
+fn post_redirect(
+    svc: &Service,
+    id: &str,
+    text: &str,
+    from: &str,
+    sender_depth: Option<u32>,
+) -> Result<i64> {
     let slot = slot(&svc.registry, &svc.state, id)?;
     let (seq, cancellation) = {
         let _events = slot.event_lock.lock().unwrap();
         let mut guard = slot.entry.lock().unwrap();
+        if wake_blocked(svc, sender_depth) {
+            return retain_inbox(svc, &slot, &mut guard, "inbox_redirected", text, from);
+        }
         let Some(active) = guard.active.clone() else {
             return Err(no_active_turn(&svc.state, id, &guard).into());
         };
@@ -2286,6 +2385,7 @@ fn post_redirect(svc: &Service, id: &str, text: &str, from: &str) -> Result<i64>
             text: text.to_owned(),
             origin: None,
             from: Some(from.to_owned()),
+            depth: next_depth(sender_depth),
         });
         if let Some(overridden) = overridden {
             abandon(svc, &slot, &mut guard, overridden.seq, None)?;
@@ -2294,6 +2394,314 @@ fn post_redirect(svc: &Service, id: &str, text: &str, from: &str) -> Result<i64>
     };
     cancellation.cancel();
     Ok(seq)
+}
+
+fn fire_watches(svc: &Service, target: &str, kind: &str, body: &str, depth: u32) {
+    let watches = match history::watches_on(&svc.state, target, kind) {
+        Ok(watches) => watches,
+        Err(_) => return,
+    };
+    for watch in watches {
+        let delivered = if watch.wake {
+            post_queue(svc, &watch.holder, body, target, Some(depth))
+        } else {
+            post_steer(svc, &watch.holder, body, target, true)
+        };
+        if delivered.is_ok() && watch.once {
+            let _ = history::delete_watch(&svc.state, &watch.holder, &watch.id);
+        }
+    }
+}
+
+fn caller_target(svc: &Service, request: &Value) -> Result<(String, String)> {
+    let caller = caller_of(request)?.to_owned();
+    let raw = request["target"]
+        .as_str()
+        .filter(|target| !target.is_empty())
+        .ok_or("session request needs a session id")?;
+    let target = if raw == "parent" {
+        match history::identity(&svc.state, &caller)? {
+            Some((Some(parent), _)) => parent,
+            _ => return Err("this session has no owner".into()),
+        }
+    } else {
+        history::resolve_session(&svc.state, raw)?
+    };
+    Ok((caller, target))
+}
+
+fn session_running(svc: &Service, id: &str) -> bool {
+    child_running(svc, id)
+}
+
+fn session_list(mut link: Link, request: Value, svc: Service) -> Result<()> {
+    if let Err(error) = caller_of(&request) {
+        return link.error(&error.to_string());
+    }
+    let rows = match history::session_rows(&svc.state) {
+        Ok(rows) => rows,
+        Err(error) => return link.error(&error.to_string()),
+    };
+    let mut sessions = Vec::new();
+    for row in rows {
+        let described = match history::describe_agent(
+            &svc.state,
+            &row.id,
+            row.name.as_deref(),
+            session_running(&svc, &row.id),
+            None,
+        ) {
+            Ok(described) => described,
+            Err(error) => return link.error(&error.to_string()),
+        };
+        sessions.push(json!({
+            "session_id": row.id,
+            "name": row.name,
+            "parent": row.parent,
+            "status": described["status"],
+        }));
+    }
+    link.send(&json!({"type": "sessions", "sessions": sessions}))
+}
+
+fn session_status(mut link: Link, request: Value, svc: Service) -> Result<()> {
+    let (_caller, target) = match caller_target(&svc, &request) {
+        Ok(pair) => pair,
+        Err(error) => return link.error(&error.to_string()),
+    };
+    let name = history::identity(&svc.state, &target)
+        .ok()
+        .flatten()
+        .and_then(|(_, name)| name);
+    let session = match history::describe_agent(
+        &svc.state,
+        &target,
+        name.as_deref(),
+        session_running(&svc, &target),
+        None,
+    ) {
+        Ok(session) => session,
+        Err(error) => return link.error(&error.to_string()),
+    };
+    link.send(&json!({"type": "session_status", "session": session}))
+}
+
+fn session_events(mut link: Link, request: Value, svc: Service) -> Result<()> {
+    let (_caller, target) = match caller_target(&svc, &request) {
+        Ok(pair) => pair,
+        Err(error) => return link.error(&error.to_string()),
+    };
+    let after = match request["after"].as_i64() {
+        Some(after) if after >= 0 => after,
+        None if request["after"].is_null() => 0,
+        _ => return link.error("session.events needs a non-negative after"),
+    };
+    let slot = match slot(&svc.registry, &svc.state, &target) {
+        Ok(slot) => slot,
+        Err(error) => return link.error(&error.to_string()),
+    };
+    let (tx, rx) = mpsc::channel();
+    let subscription = {
+        let mut guard = slot.entry.lock().unwrap();
+        Subscription::push(&slot.entry, &mut guard, tx, false)
+    };
+    let outcome = (|| {
+        for event in history::read(&svc.state, &target, after)? {
+            link.send(&event_frame(&event))?;
+        }
+        loop {
+            while let Ok(frame) = rx.try_recv() {
+                let line = match frame {
+                    Frame::Line(line) | Frame::End(line) => line,
+                };
+                link.line(&line)?;
+            }
+            if link.peer_gone()? {
+                return Ok(());
+            }
+        }
+    })();
+    drop(subscription);
+    outcome
+}
+
+fn session_send(mut link: Link, request: Value, svc: Service) -> Result<()> {
+    let (caller, target) = match caller_target(&svc, &request) {
+        Ok(pair) => pair,
+        Err(error) => return link.error(&error.to_string()),
+    };
+    let Some(text) = request["text"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
+    else {
+        return link.error("session.send needs text");
+    };
+    let Some(how) = request["how"].as_str() else {
+        return link.error("how must be queue, steer or redirect");
+    };
+    let retain = how == "steer";
+    match post_message(
+        &svc,
+        &target,
+        text,
+        how,
+        &caller,
+        retain,
+        Some(sender_depth(&svc, &caller)),
+    ) {
+        Ok(seq) => link.send(&json!({"type": "sent", "seq": seq})),
+        Err(error) => link.error(&error.to_string()),
+    }
+}
+
+fn session_cancel(mut link: Link, request: Value, svc: Service) -> Result<()> {
+    let (_caller, target) = match caller_target(&svc, &request) {
+        Ok(pair) => pair,
+        Err(error) => return link.error(&error.to_string()),
+    };
+    let active = svc
+        .registry
+        .lock()
+        .unwrap()
+        .get(&target)
+        .and_then(|slot| slot.entry.lock().unwrap().active.clone());
+    match active {
+        Some(turn) if turn.cancellation.cancel() => {
+            turn.accepting_steer.store(false, Ordering::Release);
+            link.send(&json!({"type": "agent_done"}))
+        }
+        _ => link.error(&format!("session {target} has no active turn")),
+    }
+}
+
+fn control_op(request: &Value) -> Result<ControlOp> {
+    match request["control"].as_str() {
+        Some("set_model") => Ok(ControlOp::SetModel(
+            request["name"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .ok_or("set_model needs a name")?
+                .to_owned(),
+        )),
+        Some("set_effort") => Ok(ControlOp::SetEffort(
+            request["effort"]
+                .as_str()
+                .filter(|effort| !effort.is_empty())
+                .ok_or("set_effort needs an effort")?
+                .to_owned(),
+        )),
+        Some("fold") => Ok(ControlOp::Fold {
+            through: request["through"].as_i64(),
+        }),
+        Some("unfold") => Ok(ControlOp::Unfold {}),
+        Some("pin") => Ok(ControlOp::Pin(
+            request["seq"].as_i64().ok_or("pin needs a seq")?,
+        )),
+        Some("unpin") => Ok(ControlOp::Unpin(
+            request["seq"].as_i64().ok_or("unpin needs a seq")?,
+        )),
+        _ => Err("control must be set_model, set_effort, fold, unfold, pin or unpin".into()),
+    }
+}
+
+fn session_control(mut link: Link, request: Value, svc: Service) -> Result<()> {
+    let (_caller, target) = match caller_target(&svc, &request) {
+        Ok(pair) => pair,
+        Err(error) => return link.error(&error.to_string()),
+    };
+    let op = match control_op(&request) {
+        Ok(op) => op,
+        Err(error) => return link.error(&error.to_string()),
+    };
+    let slot = match slot(&svc.registry, &svc.state, &target) {
+        Ok(slot) => slot,
+        Err(error) => return link.error(&error.to_string()),
+    };
+    let config = match Config::load_for(
+        Options {
+            workspace: Some(PathBuf::from(&slot.workspace)),
+            state_dir: Some(svc.state.clone()),
+            ..Default::default()
+        },
+        Some(CatalogUse::Turn),
+    ) {
+        Ok(config) => config,
+        Err(error) => return link.error(&error.to_string()),
+    };
+    let lifecycle = svc.lifecycle.lock().unwrap();
+    if svc.stopping.load(Ordering::Relaxed) {
+        return link.error("daemon is stopping");
+    }
+    {
+        let mut guard = slot.entry.lock().unwrap();
+        if guard.working || guard.undoing {
+            return link.error(&format!("session {target} has a turn or undo in progress"));
+        }
+        guard.undoing = true;
+    }
+    drop(lifecycle);
+    let flag = UndoFlag {
+        entry: Arc::clone(&slot.entry),
+    };
+    let result = (|| {
+        let mut session = Session::resume(&config, &target)?;
+        session.set_event_lock(Arc::clone(&slot.event_lock));
+        observe(&mut session, &slot, &svc.watchers);
+        session.run_control(&config, op)
+    })();
+    drop(flag);
+    match result {
+        Ok(report) => link.send(&json!({"type": "controlled", "report": report})),
+        Err(error) => link.error(&error.to_string()),
+    }
+}
+
+fn watch_kinds(request: &Value) -> Result<Vec<String>> {
+    let Some(kinds) = request["on"].as_array() else {
+        return Err("watch on must be turn_finished, turn_failed or decision_opened".into());
+    };
+    if kinds.is_empty() {
+        return Err("watch on must be turn_finished, turn_failed or decision_opened".into());
+    }
+    let mut on = Vec::new();
+    for kind in kinds {
+        let Some(kind) = kind.as_str() else {
+            return Err("watch on must be turn_finished, turn_failed or decision_opened".into());
+        };
+        if !matches!(kind, "turn_finished" | "turn_failed" | "decision_opened") {
+            return Err("watch on must be turn_finished, turn_failed or decision_opened".into());
+        }
+        on.push(kind.to_owned());
+    }
+    Ok(on)
+}
+
+fn session_watch(mut link: Link, request: Value, svc: Service) -> Result<()> {
+    let (caller, target) = match caller_target(&svc, &request) {
+        Ok(pair) => pair,
+        Err(error) => return link.error(&error.to_string()),
+    };
+    let on = match watch_kinds(&request) {
+        Ok(on) => on,
+        Err(error) => return link.error(&error.to_string()),
+    };
+    let wake = request["wake"].as_bool().unwrap_or(false);
+    let once = request["once"].as_bool().unwrap_or(false);
+    match history::replace_watch(&svc.state, &caller, &target, &on, wake, once) {
+        Ok(id) => link.send(&json!({"type": "watched", "watch_id": id})),
+        Err(error) => link.error(&error.to_string()),
+    }
+}
+
+fn session_unwatch(mut link: Link, request: Value, svc: Service) -> Result<()> {
+    let (caller, target) = match caller_target(&svc, &request) {
+        Ok(pair) => pair,
+        Err(error) => return link.error(&error.to_string()),
+    };
+    if let Err(error) = history::clear_watch(&svc.state, &caller, &target) {
+        return link.error(&error.to_string());
+    }
+    link.send(&json!({"type": "unwatched"}))
 }
 
 fn model(session: &Session, observer: Shared) -> Result<Chat> {
@@ -2348,7 +2756,7 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
             }) as Box<dyn Inbox>
         }));
         let outcome = active
-            .turn_started(&turn.id, op.kind(), origin.as_ref())
+            .turn_started(&turn.id, op.kind(), origin.as_ref(), turn.depth)
             .and_then(|()| match op {
                 TurnOp::Message(text) => {
                     model(active, Arc::clone(&slot.entry)).and_then(|mut chat| {
@@ -2381,8 +2789,20 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
             let _ = active.fail_turn(&turn.id, &error.to_string());
         }
         let parent_id = active.id().to_owned();
+        let depth = turn.depth;
+        let watch = match &outcome {
+            Ok(text) => Some(("turn_finished", format!("turn_finished\n{text}"))),
+            Err(error) if !turn.cancellation.is_cancelled() => {
+                Some(("turn_failed", format!("turn_failed\n{error}")))
+            }
+            _ => None,
+        };
         reap_owned(&svc, &parent_id, &turn.id);
-        match close(&slot.entry, &turn, outcome, &mut session) {
+        let next = close(&slot.entry, &turn, outcome, &mut session);
+        if let Some((kind, body)) = watch {
+            fire_watches(&svc, &slot.id, kind, &body, depth);
+        }
+        match next {
             Some(next) => work = next,
             None => return,
         }
@@ -2425,6 +2845,22 @@ impl Decider<'_> {
         self.write("decision_opened", &opened, |guard| {
             guard.decisions.insert(id.clone(), Arc::clone(&answer));
         })?;
+        let depth = self
+            .slot
+            .entry
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .map(|turn| turn.depth)
+            .unwrap_or(0);
+        fire_watches(
+            self.svc,
+            &self.slot.id,
+            "decision_opened",
+            &format!("decision_opened\n{summary}"),
+            depth,
+        );
         let (accepted, origin) = loop {
             let expired = deadline.is_some_and(|deadline| Instant::now() >= deadline);
             // The answer stays in place: a later `decide` must find it there.
@@ -2453,6 +2889,9 @@ impl Decider<'_> {
     fn write(&self, kind: &str, payload: &Value, decisions: impl FnOnce(&mut Entry)) -> Result<()> {
         let _events = self.slot.event_lock.lock().unwrap();
         let mut guard = self.slot.entry.lock().unwrap();
+        // Register the answer before the event is visible, so a client that
+        // sees decision_opened can decide immediately.
+        decisions(&mut guard);
         let event = history::publish(
             &self.svc.state,
             &self.slot.id,
@@ -2468,7 +2907,6 @@ impl Decider<'_> {
                 )
             },
         )?;
-        decisions(&mut guard);
         send_all(&mut guard, Frame::Line(event_line(&event)));
         Ok(())
     }
@@ -2572,7 +3010,7 @@ fn close(
         && let Ok(next_id) = session.as_ref().unwrap().next_turn()
     {
         finish_run_subscribers(&mut guard, &result, &idle);
-        let next_turn = Turn::new(next_id, true);
+        let next_turn = Turn::new(next_id, true, message.depth);
         guard.active = Some(Arc::clone(&next_turn));
         return Some(Work {
             op: TurnOp::Message(message.text),
@@ -2625,7 +3063,7 @@ pub(crate) fn slot(registry: &Registry, state: &Path, id: &str) -> Result<Sessio
     }
     let workspace =
         history::workspace(state, id)?.ok_or_else(|| format!("unknown session {id}"))?;
-    let (parent, name) = history::identity(state, id)?.unwrap_or((None, None));
+    let parent = history::identity(state, id)?.and_then(|(parent, _)| parent);
     Ok(guard
         .entry(id.to_owned())
         .or_insert_with(|| SessionSlot {
@@ -2633,7 +3071,6 @@ pub(crate) fn slot(registry: &Registry, state: &Path, id: &str) -> Result<Sessio
             id: id.to_owned(),
             workspace,
             parent,
-            name,
             ..Default::default()
         })
         .clone())
@@ -2819,6 +3256,7 @@ mod tests {
             text: format!("m{seq}"),
             origin: None,
             from: None,
+            depth: 0,
         }
     }
 

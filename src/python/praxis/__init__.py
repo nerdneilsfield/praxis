@@ -4,10 +4,12 @@
 连接宿主。不要在导入时缓存这两个变量。句柄只保存 id，可以留给后面的代码块；
 调用本身必须发生在同一次执行里。
 
-子智能体通过 agent.spawn、agent.wait、agent.list、agent.status、agent.send、
-agent.cancel 和 agent.events 调用宿主。delegate 在库内是 spawn 后立即 wait。
-praxis.parent 每次读取环境变量 PRAXIS_PARENT：有所有者时运行时写入其会话 ID，
-顶层会话不设置。该句柄发给宿主的 session_id 固定为 parent。
+子智能体通过 agent.spawn、agent.wait 和 agent.list 调用宿主。delegate 在库内是
+spawn 后立即 wait。Session 上的 status、send、cancel、events、watch、unwatch
+和 control 走 session.*。Agent 是 Session 的子类，只多一个 wait。
+praxis.session(ref) 按引用取得任意会话。praxis.parent 每次读取环境变量
+PRAXIS_PARENT：有所有者时运行时写入其会话 ID，顶层会话不设置。该句柄的 id
+是所有者的会话 ID，发给宿主的 session 固定为 parent。
 """
 
 import asyncio
@@ -394,8 +396,8 @@ class Status:
     usage: dict | None = None
 
 
-class Agent:
-    """一个子会话的句柄。只保存 id，下一个代码块里仍可调用。"""
+class Session:
+    """一个会话的句柄。只保存 id，下一个代码块里仍可调用。"""
 
     def __init__(self, id, name=None, *, wire_id=None):
         self.id = id
@@ -404,32 +406,27 @@ class Agent:
 
     async def status(self):
         """返回 Status，并把 name 更新为宿主当前记录的名字。"""
-        row = await _call("agent.status", session_id=self._wire_id)
+        row = await _call("session.status", session=self._wire_id)
         self.name = row.get("name")
         return _take(Status, row)
 
-    async def wait(self, *, timeout=None):
-        """等待本次回合结束并返回答复文本。失败或取消时抛出对应异常。"""
-        finished = await _wait_result([self._wire_id], timeout=timeout)
-        if not finished:
-            raise PraxisError("宿主没有返回响应")
-        return _finished_text(finished[0])
-
     async def send(self, text, *, how="queue"):
         """向该会话发消息。how 是 queue、steer 或 redirect，返回 seq。"""
-        result = await _call("agent.send", session_id=self._wire_id, text=text, how=how)
+        result = await _call(
+            "session.send", session=self._wire_id, text=text, how=how
+        )
         return result["seq"]
 
     async def cancel(self):
         """取消该会话的活动回合。"""
-        await _call("agent.cancel", session_id=self._wire_id)
+        await _call("session.cancel", session=self._wire_id)
 
     async def events(self, *, after=0):
         """逐条产出 seq 大于 after 的事件，直到连接断开。"""
         reader, writer, token = await _open()
         try:
             await _request(
-                writer, token, "agent.events", session_id=self._wire_id, after=after
+                writer, token, "session.events", session=self._wire_id, after=after
             )
             while True:
                 line = await reader.readline()
@@ -442,6 +439,48 @@ class Agent:
         finally:
             writer.close()
             await writer.wait_closed()
+
+    async def watch(self, *, on, wake=False, once=False):
+        """在该会话上设置回调，返回 watch id。同一对会话的新回调替换旧回调。"""
+        result = await _call(
+            "session.watch",
+            session=self._wire_id,
+            on=list(on),
+            wake=wake,
+            once=once,
+        )
+        return result["watch_id"]
+
+    async def unwatch(self):
+        """删除本会话在该会话上的回调。没有回调时也成功。"""
+        await _call("session.unwatch", session=self._wire_id)
+
+    async def control(self, op, *, name=None, effort=None, through=None, seq=None):
+        """执行 set_model、set_effort、fold、unfold、pin 或 unpin。"""
+        return await _call(
+            "session.control",
+            session=self._wire_id,
+            control=op,
+            name=name,
+            effort=effort,
+            through=through,
+            seq=seq,
+        )
+
+class Agent(Session):
+    """一个子会话。比 Session 多一个 wait。"""
+
+    async def wait(self, *, timeout=None):
+        """等待本次回合结束并返回答复文本。失败或取消时抛出对应异常。"""
+        finished = await _wait_result([self._wire_id], timeout=timeout)
+        if not finished:
+            raise PraxisError("宿主没有返回响应")
+        return _finished_text(finished[0])
+
+
+def session(ref):
+    """按完整 ID、名字或至少 6 位的 ID 前缀取得会话。解析发生在调用时。"""
+    return Session(ref)
 
 
 def __getattr__(name):
@@ -487,6 +526,14 @@ async def agents():
     """当前会话派生的子智能体。"""
     rows = await _call("agent.list")
     return [Agent(row["session_id"], name=row.get("name")) for row in rows]
+
+
+async def sessions():
+    """Daemon 里的全部会话。"""
+    rows = await _call("session.list")
+    return [
+        Session(row["session_id"], name=row.get("name")) for row in rows
+    ]
 
 
 async def delegate(prompt, *, model=None, effort=None):

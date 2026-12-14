@@ -177,7 +177,7 @@ Responses、Chat Completions 和 Anthropic Messages 共用会话语义。适配�
 | `inbox_redirected` | 接收一个新方向 | `text`、`target_turn`。来自远程渠道时带 `origin`；来自另一个会话时带 `from` |
 | `inbox_dismissed` | 放弃一条待交付消息 | `source_seq`，指向被放弃消息的 seq |
 | `decision_opened` | 会话等待人来决定 | `decision_id`、`kind`（`write` 或 `undo`）、`summary`、`paths`、`diff`；设定了超时时有 `expires_at` 和 `on_timeout` |
-| `decision_resolved` | 待决定事项有了回答 | `decision_id`、`accepted`，回答者的 `origin`。超时回答时为 `{"channel": "timeout"}` |
+| `decision_resolved` | 待决定事项有了回答 | `decision_id`、`accepted`，回答者的 `origin`。超时回答时 `origin` 为 `{"channel": "timeout"}` |
 
 ### 标识
 

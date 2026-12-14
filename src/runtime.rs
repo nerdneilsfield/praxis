@@ -300,6 +300,16 @@ impl Kernels {
                                 agents,
                             )?;
                         }
+                        Request::SessionList
+                        | Request::SessionStatus { .. }
+                        | Request::SessionEvents { .. }
+                        | Request::SessionSend { .. }
+                        | Request::SessionCancel { .. }
+                        | Request::SessionControl { .. }
+                        | Request::SessionWatch { .. }
+                        | Request::SessionUnwatch { .. } => {
+                            serve_session(stream, req, history, hosted, agents)?;
+                        }
                         Request::McpServers => host::respond(stream, Ok(servers.clone())),
                         Request::McpTools { server } => {
                             scope.spawn(move || {
@@ -400,6 +410,14 @@ impl Kernels {
                                     | Request::AgentEvents { .. }
                                     | Request::AgentSend { .. }
                                     | Request::AgentCancel { .. }
+                                    | Request::SessionList
+                                    | Request::SessionStatus { .. }
+                                    | Request::SessionEvents { .. }
+                                    | Request::SessionSend { .. }
+                                    | Request::SessionCancel { .. }
+                                    | Request::SessionControl { .. }
+                                    | Request::SessionWatch { .. }
+                                    | Request::SessionUnwatch { .. }
                                     | Request::McpServers
                                     | Request::McpTools { .. }
                                     | Request::McpCall { .. }
@@ -583,7 +601,15 @@ fn serve_agent(
                 let caller = history.session.clone();
                 let turn = history.turn_id().to_owned();
                 thread::spawn(move || {
-                    stream_daemon_events(&state, &caller, &turn, &session_id, after, stream);
+                    stream_daemon_events(
+                        &state,
+                        &caller,
+                        &turn,
+                        "agent.events",
+                        &session_id,
+                        after,
+                        stream,
+                    );
                 });
             } else {
                 let state = history.state.clone();
@@ -601,6 +627,178 @@ fn serve_agent(
     Ok(())
 }
 
+/// Run one `session.*` request. Events stream on their own thread.
+fn serve_session(
+    stream: UnixStream,
+    req: Request,
+    history: &History,
+    hosted: bool,
+    agents: &Arc<LocalAgents>,
+) -> Result<()> {
+    if !hosted {
+        return serve_local_session(stream, req, history, agents);
+    }
+    match req {
+        Request::SessionList => {
+            let result = daemon_call(
+                &history.state,
+                agent_request(history, "session.list", json!({})),
+                "sessions",
+            )
+            .map(|frame| frame["sessions"].clone());
+            host::respond(stream, result);
+        }
+        Request::SessionStatus { session } => {
+            let result = daemon_call(
+                &history.state,
+                agent_request(history, "session.status", json!({"target": session})),
+                "session_status",
+            )
+            .map(|frame| frame["session"].clone());
+            host::respond(stream, result);
+        }
+        Request::SessionSend { session, text, how } => {
+            let result = daemon_call(
+                &history.state,
+                agent_request(
+                    history,
+                    "session.send",
+                    json!({"target": session, "text": text, "how": how}),
+                ),
+                "sent",
+            )
+            .map(|frame| json!({"seq": frame["seq"]}));
+            host::respond(stream, result);
+        }
+        Request::SessionCancel { session } => {
+            let result = daemon_call(
+                &history.state,
+                agent_request(history, "session.cancel", json!({"target": session})),
+                "agent_done",
+            )
+            .map(|_| json!({}));
+            host::respond(stream, result);
+        }
+        Request::SessionControl {
+            session,
+            control,
+            name,
+            effort,
+            through,
+            seq,
+        } => {
+            let result = daemon_call(
+                &history.state,
+                agent_request(
+                    history,
+                    "session.control",
+                    json!({
+                        "target": session,
+                        "control": control,
+                        "name": name,
+                        "effort": effort,
+                        "through": through,
+                        "seq": seq,
+                    }),
+                ),
+                "controlled",
+            )
+            .map(|frame| json!({"report": frame["report"]}));
+            host::respond(stream, result);
+        }
+        Request::SessionWatch {
+            session,
+            on,
+            wake,
+            once,
+        } => {
+            let result = daemon_call(
+                &history.state,
+                agent_request(
+                    history,
+                    "session.watch",
+                    json!({"target": session, "on": on, "wake": wake, "once": once}),
+                ),
+                "watched",
+            )
+            .map(|frame| json!({"watch_id": frame["watch_id"]}));
+            host::respond(stream, result);
+        }
+        Request::SessionUnwatch { session } => {
+            let result = daemon_call(
+                &history.state,
+                agent_request(history, "session.unwatch", json!({"target": session})),
+                "unwatched",
+            )
+            .map(|_| json!({}));
+            host::respond(stream, result);
+        }
+        Request::SessionEvents { session, after } => {
+            let state = history.state.clone();
+            let caller = history.session.clone();
+            let turn = history.turn_id().to_owned();
+            thread::spawn(move || {
+                stream_daemon_events(
+                    &state,
+                    &caller,
+                    &turn,
+                    "session.events",
+                    &session,
+                    after,
+                    stream,
+                );
+            });
+        }
+        _ => host::respond(
+            stream,
+            Err(host::failure("invalid", "not a session request")),
+        ),
+    }
+    Ok(())
+}
+
+fn serve_local_session(
+    stream: UnixStream,
+    req: Request,
+    history: &History,
+    agents: &Arc<LocalAgents>,
+) -> Result<()> {
+    match req {
+        Request::SessionSend { session, text, how } if session == "parent" => {
+            host::respond(stream, retain_for_owner(history, &text, &how));
+        }
+        Request::SessionList => {
+            host::respond(stream, agents.list(&history.state, &history.session))
+        }
+        Request::SessionStatus { session } => {
+            host::respond(stream, agents.status(&history.state, &session));
+        }
+        Request::SessionSend { session, text, how } => host::respond(
+            stream,
+            agents.send(&history.state, &session, &text, &how, &history.session),
+        ),
+        Request::SessionCancel { session } => host::respond(stream, agents.cancel(&session)),
+        Request::SessionEvents { session, after } => {
+            let state = history.state.clone();
+            let agents = Arc::clone(agents);
+            thread::spawn(move || {
+                stream_local_events(&agents, &state, &session, after, stream);
+            });
+        }
+        Request::SessionWatch { .. }
+        | Request::SessionUnwatch { .. }
+        | Request::SessionControl { .. } => host::respond(
+            stream,
+            Err(host::failure("invalid", "not available without a daemon")),
+        ),
+        _ => host::respond(
+            stream,
+            Err(host::failure("invalid", "not a session request")),
+        ),
+    }
+    Ok(())
+}
+
 fn agent_request(history: &History, op: &str, mut body: Value) -> Value {
     body["op"] = json!(op);
     body["session_id"] = json!(history.session);
@@ -608,14 +806,25 @@ fn agent_request(history: &History, op: &str, mut body: Value) -> Value {
     body
 }
 
-/// Foreground has no live inbox. A child's steer is retained for the owner.
+/// Foreground has no daemon to start the owner's next turn. Steer and queue
+/// stay in the inbox; redirect would have to cancel the turn that is running.
 fn retain_for_owner(history: &History, text: &str, how: &str) -> Result<Value> {
-    if how != "steer" {
-        return Err(host::failure("denied", "a child may only steer its owner"));
-    }
     if text.trim().is_empty() {
         return Err(host::failure("invalid", "agent.send needs text"));
     }
+    let kind = match how {
+        "steer" => "inbox_steered",
+        "queue" => "inbox_queued",
+        "redirect" => {
+            return Err(host::failure("invalid", "not available without a daemon"));
+        }
+        _ => {
+            return Err(host::failure(
+                "invalid",
+                "how must be queue, steer or redirect",
+            ));
+        }
+    };
     let parent = history::identity(&history.state, &history.session)?
         .and_then(|(parent, _)| parent)
         .ok_or("this session has no owner")?;
@@ -623,7 +832,7 @@ fn retain_for_owner(history: &History, text: &str, how: &str) -> Result<Value> {
         &history.state,
         &parent,
         "inbox",
-        "inbox_steered",
+        kind,
         &json!({"text": text, "target_turn": "inbox", "from": history.session}),
         |_| {},
     )?;
@@ -790,12 +999,13 @@ fn stream_daemon_events(
     state: &Path,
     caller: &str,
     turn: &str,
+    op: &str,
     target: &str,
     after: i64,
     mut stream: UnixStream,
 ) {
     let request = json!({
-        "op": "agent.events",
+        "op": op,
         "session_id": caller,
         "turn_id": turn,
         "target": target,

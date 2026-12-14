@@ -4,7 +4,7 @@
 
 今天的委派是同步的：`praxis host delegate` 在执行内部起一个线程运行子会话，等它结束才返回答复。父程序不能同时做别的事，不能中途补充要求或单独取消某个子会话；子会话也不在 Daemon 里，用户无法从终端看到它在做什么。
 
-本设计让模型用程序管理多个子智能体，也让用户分别打开的几个会话互相通信和控制，同时不引入固定的团队结构。运行时只提供几件事：派生、等待、发消息、控制、回调，以及用户对模型的授权。谁做协调者、何时并发、怎样汇总，由模型写在 Python 里，见“委派也是函数”。没有频道、计划板、角色或调度器。
+本设计让模型用程序管理多个子智能体，也让用户分别打开的几个会话互相通信和控制，同时不引入固定的团队结构。运行时只提供几件事：派生、等待、发消息、控制、回调。谁做协调者、何时并发、怎样汇总，由模型写在 Python 里，见“委派也是函数”。没有频道、计划板、角色或调度器。
 
 ## 智能体就是会话
 
@@ -44,21 +44,25 @@ Python 的 `timeout` 以秒为单位，库四舍五入成毫秒再发给宿主�
 
 ## 消息
 
-智能体之间的消息复用收件箱，不另建邮箱。
+智能体之间的消息复用收件箱，不另建邮箱。任何会话都可以对任何会话使用 `queue`、`steer` 和 `redirect`，包括子智能体对所有者、兄弟之间和两个顶层会话之间。语义与用户在终端里使用时相同。
 
-- 所有者可以对子智能体使用 `queue`、`steer` 和 `redirect`，语义与用户在终端里使用时相同。子智能体空闲时，`queue` 开始一个新回合。
-- 子智能体只能给自己的所有者发消息，且只能用 `steer`。所有者有活动回合时，消息在下一次模型请求前交付；所有者空闲时，消息进入 `retained` 状态，显示在用户的待交付区，由用户决定是否 `/requeue`。子智能体发出的消息不会让所有者开始新回合。`--foreground` 没有活动收件箱，这条 `steer` 写成 `inbox_steered`（`turn_id` 为 `inbox`，带 `from`），留在待交付区，不插入正在运行的父回合。
-- 父子之外的通信，包括兄弟之间和两个顶层会话之间，按[会话之间](#会话之间)的授权规则进行。
+- `queue`：对方有活动回合时排到该回合之后；对方空闲时开始新回合。
+- `steer`：对方有活动回合时在下一次模型请求前交付；对方空闲时进入 `retained`，不开始新回合。
+- `redirect`：取消对方的活动回合并改向。对方没有活动回合时失败。
 
-前两条相当于所有者对子智能体拥有全部授权，子智能体对所有者只有不唤醒的 `message` 授权。
+唤醒深度达到上限时，`queue` 和 `redirect` 改为 `retained`，见[防止循环](#防止循环)。
 
-收件箱事件增加 `from` 字段，记录发送方的会话 ID；用户发出的消息没有该字段。消息交付为 `user_message` 时保留 `from`，模型据此知道这句话来自哪个子智能体。
+`--foreground` 没有 Daemon。子智能体给所有者的 `steer` 和 `queue` 写成收件箱事件（`turn_id` 为 `inbox`，带 `from`），留在待交付区，不插入正在运行的父回合，也不开始新回合。`redirect` 返回 `invalid`。
+
+收件箱事件增加 `from` 字段，记录发送方的会话 ID；用户发出的消息没有该字段。消息交付为 `user_message` 时保留 `from`，模型据此知道这句话来自哪个会话。
 
 ## 权限
 
 调用方身份由宿主连接的 `PRAXIS_CALL_TOKEN` 确定。模型传入的会话 ID 只用来指定目标，不能用来冒充调用方。
 
-一个会话只能控制自己派生的子智能体，以及给自己的所有者发 `steer`。对其他会话的任何操作返回 `denied`。子智能体在父会话的工作区里运行，继承父会话的信任状态、模型凭据和执行设置。
+会话都属于用户。任何会话的模型都可以对其他会话执行 `session.send`、`session.control` 和 `session.cancel`。`revert` 不向模型开放，撤销文件只能由用户执行。`agent.*` 除了发给所有者的 `agent.send` 之外，仍只作用于调用方自己派生的子会话；对别人的子会话返回 `denied`。子智能体不能再派生。
+
+子智能体在父会话的工作区里运行，继承父会话的信任状态、模型凭据和执行设置。
 
 用户在配置中设定同时运行的子智能体上限 `[agents] max_running`，默认 4。超出时 `spawn` 返回 `limit`，已经运行的子智能体不受影响。这个上限按整个 Daemon 统计：所有正在运行的子会话都占一个名额，包括已经脱离、自己的回合还没结束的。`--foreground` 没有 Daemon，上限只计当前进程里正在运行的子会话。子会话的用量照旧计入父会话的合计。费用上限不在本设计范围内。
 
@@ -80,7 +84,7 @@ Python 的 `timeout` 以秒为单位，库四舍五入成毫秒再发给宿主�
 | `agent.send` | `session_id`、`text`、`how` | `{seq}` |
 | `agent.cancel` | `session_id` | `{}` |
 
-子智能体用 `session_id = "parent"` 指向所有者，只允许 `agent.send` 且 `how = "steer"`。
+子智能体用 `session_id = "parent"` 指向所有者。`agent.send` 的 `how` 可以是 `queue`、`steer` 或 `redirect`。
 
 ## Daemon 的变化
 
@@ -88,7 +92,7 @@ Python 的 `timeout` 以秒为单位，库四舍五入成毫秒再发给宿主�
 
 - 受理派生，检查并发上限，开始子会话的回合；
 - 记录归属：父回合结束时取消未脱离的子智能体回合；
-- 按调用方身份检查权限；
+- 按调用方身份记录消息的 `from`；
 - 让 `wait` 和 `events` 基于已提交的事件返回。
 
 `status.sessions` 的每项增加 `parent` 和 `name`。`praxis sessions` 默认只列出当前工作区的顶层会话。`--all` 列出每个工作区，并把子会话用两个空格缩进在其父会话下面。`praxis session <ID> ...` 可以直接作用于子会话。
@@ -97,27 +101,11 @@ Python 的 `timeout` 以秒为单位，库四舍五入成毫秒再发给宿主�
 
 ## 会话之间
 
-用户在终端 A 和终端 B 各开一个会话，两边的模型可以互相发消息，A 可以控制 B，也可以在 B 上设置回调，例如“B 的回合结束时通知我”。这与父子派生是同一套机制，区别只在授权从哪里来。
+用户在终端 A 和终端 B 各开一个会话，两边的模型可以互相发消息、互相控制，也可以在对方会话上设置回调，例如“B 的回合结束时通知我”。这与父子派生是同一套机制。
 
 ### 寻址
 
 会话可以有名字，用 `/name` 或 `praxis session <ID> name <NAME>` 设置，名字在 Daemon 内全局唯一，重名时拒绝。引用会话时按完整 ID、名字、至少 6 位的 ID 前缀的顺序解析；前缀匹配到多个会话时报错，不猜测。子智能体的名字也在这个全局空间里，`spawn` 时重名同样拒绝。
-
-### 授权
-
-用户本人在任何终端、CLI 或已授权的远程渠道上，可以对任何会话执行任何操作，这与今天一致。限制只针对模型：会话 A 的模型要作用于会话 B，需要用户授予“A 对 B”的授权，分三级，高一级包含低一级：
-
-| 级别 | 允许 A 对 B 做的事 |
-| --- | --- |
-| `message` | `steer`。B 有活动回合时进入该回合；B 空闲时进入 `retained`，不开始新回合 |
-| `wake` | 另加 `queue`。B 空闲时开始新回合 |
-| `control` | 另加 `redirect`、`cancel`，以及 `set_model`、`set_effort`、`fold`、`unfold`、`pin`、`unpin` |
-
-读取 B 的状态、事件和设置回调不需要授权，它们不改变 B。`revert` 不在任何级别里，撤销文件只能由用户执行。
-
-授权属于用户，保存在 Daemon 的状态库里，不在会话历史中，A 和 B 都不能修改自己的授权。用户用 `/grant <会话> <级别>`、`/revoke <会话>` 或 CLI 的对应命令授予和收回。
-
-模型缺少授权时，调用返回 `denied`，也可以用 `request_grant` 申请。申请作为一个待决定事项（`kind = "grant"`）出现在用户的 TUI 和远程渠道里，选项是“仅此一次”“一直允许”“拒绝”，复用 [Bridge](bridge.md#待决定事项) 中的待决定事项机制，包括按种类配置的超时默认回答。
 
 ### 回调
 
@@ -127,7 +115,7 @@ A 在 B 上设置回调，由 Daemon 持有：
 await praxis.session("builder").watch(on=["turn_finished", "turn_failed"], wake=True, once=True)
 ```
 
-`on` 取 `turn_finished`、`turn_failed`、`decision_opened`。触发时，Daemon 向 A 的收件箱投递一条消息，`from` 为 B，正文是 B 的事件摘要，`turn_finished` 带答复全文。`wake=False` 时消息以 `steer` 投递，A 空闲时进入 `retained`；`wake=True` 时以 `queue` 投递，A 空闲时开始新回合。回调唤醒的是设置者自己，因此不需要授权。
+`on` 取 `turn_finished`、`turn_failed`、`decision_opened`。触发时，Daemon 向 A 的收件箱投递一条消息，`from` 为 B，正文是 B 的事件摘要，`turn_finished` 带答复全文。`wake=False` 时消息以 `steer` 投递，A 空闲时进入 `retained`；`wake=True` 时以 `queue` 投递，A 空闲时开始新回合。回调唤醒的是设置者自己，同样受唤醒深度限制。
 
 回调保存在状态库的 `watches` 表中，Daemon 重启后恢复。`once=True` 时触发一次后删除；否则一直有效，直到 A 用 `unwatch` 删除，或用户在 TUI 里删除。同一对 A、B 的新回调替换旧回调。A 或 B 被删除时，回调随之删除。
 
@@ -135,21 +123,20 @@ await praxis.session("builder").watch(on=["turn_finished", "turn_failed"], wake=
 
 ### 防止循环
 
-授权 `wake` 之后，A 唤醒 B、B 的回调又唤醒 A，会无限循环并持续花费。Daemon 为每个回合记录起因：用户发起的回合深度为 0；由其他会话的消息或回调开始的回合，深度为来源回合的深度加 1。深度达到上限（`[agents] max_wake_depth`，默认 3）的回合发出的消息不能再唤醒任何会话，只能以 `retained` 投递，等用户处理。任何一条链在用户介入前最多唤醒 3 次。
+A 唤醒 B、B 的回调又唤醒 A，会无限循环并持续花费。Daemon 为每个回合记录起因：用户发起的回合深度为 0；由其他会话的消息或回调开始的回合，深度为来源回合的深度加 1。深度达到上限（`[agents] max_wake_depth`，默认 3）的回合发出的消息不能再唤醒任何会话，只能以 `retained` 投递，等用户处理。任何一条链在用户介入前最多唤醒 3 次。这是防止互相唤醒的唯一限制。
 
 深度由 Daemon 记录，不由模型声明。TUI 在被唤醒的回合开头标出“由 builder 唤醒”，在状态行显示本会话上的回调数量。
 
 ### 宿主请求与命令
 
-| 宿主请求 | 参数 | 所需授权 |
-| --- | --- | --- |
-| `session.list` | 无 | 无 |
-| `session.status`、`session.events` | `session` | 无 |
-| `session.send` | `session`、`text`、`how` | `how` 对应的级别 |
-| `session.control` | `session`、`control` | `control` |
-| `session.cancel` | `session` | `control` |
-| `session.watch`、`session.unwatch` | `session`、`on`、`wake`、`once` | 无 |
-| `session.request_grant` | `session`、`level`、`reason` | 无，结果由用户决定 |
+| 宿主请求 | 参数 |
+| --- | --- |
+| `session.list` | 无 |
+| `session.status`、`session.events` | `session` |
+| `session.send` | `session`、`text`、`how` |
+| `session.control` | `session`、`control` |
+| `session.cancel` | `session` |
+| `session.watch`、`session.unwatch` | `session`、`on`、`wake`、`once` |
 
 Python 库提供 `praxis.session(ref)` 句柄，方法与 `Agent` 相同：`send`、`status`、`events`、`watch`、`unwatch`、`cancel`、`control`。`Agent` 是 `Session` 的子类，只多一个 `wait`。
 
@@ -158,10 +145,27 @@ Python 库提供 `praxis.session(ref)` 句柄，方法与 `Agent` 相同：`send
 | TUI | CLI |
 | --- | --- |
 | `/name <名字>` | `praxis session <ID> name <NAME>` |
-| `/grant <会话> <级别>`、`/revoke <会话>`、`/grants` | `praxis session <ID> grant <会话> <级别>`、`revoke <会话>`、`grants` |
 | `/watches` | `praxis session <ID> watches`、`unwatch <WATCH_ID>` |
 
 用户自己要给另一个会话发消息时，直接用已有的 `praxis session <ID> queue|steer|redirect`，或在 TUI 里切到那个会话。
+
+### 已定的做法
+
+规范没有写死的部分按下面实现。
+
+`session.control` 的 `control` 取 `set_model`、`set_effort`、`fold`、`unfold`、`pin`、`unpin`。`set_model` 带 `name`，`set_effort` 带 `effort`，`fold` 可带 `through`，`pin` 和 `unpin` 带 `seq`。`redirect` 仍是 `session.send` 的 `how`，不在 `control` 里。`revert` 不在 `control` 里。
+
+宿主的 `session.unwatch` 按目标会话删除调用方的那一条。CLI 的 `unwatch <WATCH_ID>` 按编号删除，且必须属于命令里的那个会话。没有这条回调时，宿主的 `unwatch` 仍然成功。
+
+`session.list` 的每项是 `{session_id, name, parent, status}`。`sessions()` 对应 `session.list`。
+
+深度记在回合上，并写入 `turn_started` 的 `depth`。用户发起的回合是 0。其他会话发来的 `queue` 或 `redirect` 若会开始新回合，新回合的深度是来源回合加 1。来源回合的深度已经达到 `max_wake_depth` 时，这条消息改记为 `retained`（`target_turn` 为 `inbox`），不进入对方的待执行队列，也不开始回合。`spawn` 在这个深度上同样拒绝，错误是 `max_wake_depth N reached`。用户之后用 `queue` 重新投递时，新回合深度回到 0。
+
+回调在目标会话的锁放开之后投递。投递失败则保留回调，也不让目标回合失败。`once` 只在投递成功后删除。`turn_finished` 的正文是 `turn_finished` 加换行再加答复全文；`turn_failed` 和 `decision_opened` 同样先写种类，再写原因或摘要。
+
+`praxis session <ID> name` 在 `PRAXIS_HOST` 已设置时拒绝，错误是 `a turn cannot change session names`。这个命令直接写状态库。`watches` 和 `unwatch` 在回合内仍可用。没有 Daemon 时，`session.list`、`status`、`send`、`cancel`、`events` 只覆盖本进程里的子会话；给 `parent` 的 `steer` 和 `queue` 记入收件箱，`redirect`、`watch`、`unwatch`、`control` 返回 `invalid`。
+
+TUI 的 `/name`、`/watches` 和状态行上的“由 builder 唤醒”不在这一次实现里。
 
 ## 不做的事
 

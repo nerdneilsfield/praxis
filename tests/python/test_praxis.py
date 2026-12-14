@@ -195,7 +195,7 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
                         }
                     ]
                 }
-            if op == "agent.status":
+            if op == "session.status":
                 return {
                     "result": {
                         "session_id": "c1",
@@ -226,7 +226,7 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(seq, 4)
             self.assertEqual(
                 host.requests[0][1],
-                {"op": "agent.send", "session_id": "parent", "text": "hello", "how": "steer"},
+                {"op": "session.send", "session": "parent", "text": "hello", "how": "steer"},
             )
         finally:
             os.environ.pop("PRAXIS_PARENT", None)
@@ -239,7 +239,7 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
                 return {"result": {"session_id": "c1"}}
             if op == "agent.wait":
                 return "hold"
-            if op == "agent.cancel":
+            if op == "session.cancel":
                 return {"result": {}}
             raise AssertionError(op)
 
@@ -256,7 +256,7 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(asyncio.CancelledError):
                     await task
                 self.assertIn(
-                    "agent.cancel", [item[1]["op"] for item in host.requests]
+                    "session.cancel", [item[1]["op"] for item in host.requests]
                 )
             finally:
                 host.release.set()
@@ -310,6 +310,26 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
             proc = praxis.Process("t1", "t1")
             with self.assertRaises(TimeoutError):
                 await proc.wait(timeout=0)
+
+    async def test_session_send_and_list(self):
+        def reply(request):
+            op = request[1]["op"]
+            if op == "session.send":
+                return {"result": {"seq": 8}}
+            if op == "session.list":
+                return {"result": [{"session_id": "b1", "name": "builder", "parent": None, "status": "idle"}]}
+            raise AssertionError(op)
+
+        async with FakeHost(reply) as host:
+            other = praxis.session("builder")
+            seq = await other.send("ping", how="steer")
+            listed = await praxis.sessions()
+        self.assertEqual(seq, 8)
+        self.assertEqual(listed[0].id, "b1")
+        self.assertEqual(host.requests[0][1]["session"], "builder")
+        self.assertEqual(host.requests[1][1]["op"], "session.list")
+        self.assertIsInstance(listed[0], praxis.Session)
+        self.assertIsInstance(praxis.Agent("c1"), praxis.Session)
 
     async def test_pin_request(self):
         async with FakeHost({"result": {"seq": 3}}) as host:

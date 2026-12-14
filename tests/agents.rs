@@ -489,6 +489,117 @@ fn watch_frames(reader: &mut BufReader<UnixStream>, timeout: Duration) -> Result
     Ok(frames)
 }
 
+fn top_ids(state: &Path) -> Result<Vec<String>> {
+    if !state.join("history.db").exists() {
+        return Ok(Vec::new());
+    }
+    let db = db(state)?;
+    let mut stmt =
+        db.prepare("SELECT id FROM sessions WHERE parent_session IS NULL ORDER BY rowid")?;
+    let rows = stmt.query_map([], |row| row.get(0))?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
+fn cli(layout: &Layout, args: &[&str]) -> Result<std::process::Output> {
+    let output = command(&layout.home)
+        .arg("--workspace")
+        .arg(&layout.workspace)
+        .arg("--state-dir")
+        .arg(&layout.state)
+        .args(args)
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "praxis {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(output)
+}
+
+fn resume(layout: &Layout, base_url: &str, session: &str, prompt: &str) -> Result<Proc> {
+    let mut cmd = command(&layout.home);
+    cmd.arg("--workspace")
+        .arg(&layout.workspace)
+        .arg("--state-dir")
+        .arg(&layout.state)
+        .args([
+            "exec",
+            "--session",
+            session,
+            "--model",
+            "reconnect-test",
+            "--base-url",
+        ])
+        .arg(base_url)
+        .arg(prompt)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    Ok(Proc(cmd.spawn()?))
+}
+
+/// Wait until the client has exited. Dropping it earlier kills the turn.
+fn finish(mut proc: Proc) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if proc.0.try_wait()?.is_some() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err("exec did not exit".into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Run one prompt to the end and return the session it created.
+fn settle(layout: &Layout, gateway: &mut Gateway, prompt: &str) -> Result<String> {
+    let before: HashSet<String> = top_ids(&layout.state)?.into_iter().collect();
+    let proc = exec(layout, &gateway.base_url(), false, prompt)?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(user_text(&request), prompt, "{request}");
+    gateway.respond(final_answer("settled"))?;
+    finish(proc)?;
+    let created: Vec<String> = top_ids(&layout.state)?
+        .into_iter()
+        .filter(|id| !before.contains(id))
+        .collect();
+    if created.len() != 1 {
+        return Err(format!("expected one new session, got {created:?}").into());
+    }
+    Ok(created[0].clone())
+}
+
+fn has_user(request: &Value, text: &str) -> bool {
+    request["input"].as_array().is_some_and(|items| {
+        items.iter().any(|item| {
+            item["role"] == "user"
+                && item["content"]
+                    .as_str()
+                    .is_some_and(|content| without_meter(content) == text)
+        })
+    })
+}
+
+fn has_tool(request: &Value) -> bool {
+    request["input"].as_array().is_some_and(|items| {
+        items
+            .iter()
+            .any(|item| item["type"] == "function_call_output")
+    })
+}
+
+fn expect_quiet(gateway: &mut Gateway) -> Result<()> {
+    match gateway.requests.recv_timeout(Duration::from_millis(400)) {
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(()),
+        Ok(request) => Err(format!("unexpected model call: {}", user_text(&request)).into()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// The gateway serves one HTTP call at a time. Answer the child before reading
 /// the parent's next call.
 fn child_then_parent(
@@ -836,6 +947,154 @@ fn python_spawn_is_cancelled_when_the_parent_turn_ends() -> Result<()> {
         .0;
     let payload = wait_payload(&layout.state, &child_id, "turn_cancelled")?;
     assert_eq!(payload["reason"], "所有者回合已结束", "{payload}");
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn a_session_is_addressed_by_name_or_prefix() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let target = settle(&layout, &mut gateway, "idle builder")?;
+    let sender = settle(&layout, &mut gateway, "idle messenger")?;
+    let named = cli(&layout, &["session", &target, "name", "builder"])?;
+    assert!(String::from_utf8(named.stdout)?.contains("name builder"));
+    let prefix = &target[..6];
+    let proc = resume(&layout, &gateway.base_url(), &sender, "leave a note")?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&request, "leave a note"), "{request}");
+    gateway.respond(python(&format!(
+        "named = await praxis.session('builder').send('note for later', how='steer')\n\
+         prefixed = await praxis.session({prefix:?}).send('by prefix', how='steer')\n\
+         print('SEQ', named, prefixed)\n"
+    )))?;
+    let followed = gateway.request(Duration::from_secs(10))?;
+    let output = tool_blob(&followed);
+    assert!(output.contains("SEQ"), "{output}");
+    let steered = payloads(&layout.state, &target, "inbox_steered")?;
+    assert_eq!(steered.len(), 2, "{steered:?}");
+    assert_eq!(steered[0]["text"], "note for later");
+    assert_eq!(steered[1]["text"], "by prefix");
+    assert_eq!(steered[0]["target_turn"], "inbox");
+    assert_eq!(steered[0]["from"], sender);
+    assert_eq!(payloads(&layout.state, &target, "turn_started")?.len(), 1);
+    gateway.respond(final_answer("done"))?;
+    finish(proc)?;
+    expect_quiet(&mut gateway)?;
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn a_watch_is_delivered_after_the_daemon_restarts() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let holder = settle(&layout, &mut gateway, "idle holder")?;
+    let target = settle(&layout, &mut gateway, "idle watched")?;
+    let proc = resume(&layout, &gateway.base_url(), &holder, "watch them")?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&request, "watch them"), "{request}");
+    gateway.respond(python(&format!(
+        "watch_id = await praxis.session({target:?}).watch(on=['turn_finished'], wake=False)\n\
+         print('WATCH', watch_id)\n"
+    )))?;
+    let followed = gateway.request(Duration::from_secs(10))?;
+    let output = tool_blob(&followed);
+    assert!(output.contains("WATCH"), "{output}");
+    gateway.respond(final_answer("holding"))?;
+    finish(proc)?;
+    drop(daemon);
+
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let listed = cli(&layout, &["session", &holder, "watches"])?;
+    let listed = String::from_utf8(listed.stdout)?;
+    assert!(listed.contains(&target), "{listed}");
+    assert!(listed.contains("turn_finished"), "{listed}");
+    assert!(listed.contains("wake=false"), "{listed}");
+
+    let proc = resume(&layout, &gateway.base_url(), &target, "finish now")?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&request, "finish now"), "{request}");
+    gateway.respond(final_answer("watched answer"))?;
+    finish(proc)?;
+    let steered = wait_payload(&layout.state, &holder, "inbox_steered")?;
+    assert_eq!(
+        steered["text"], "turn_finished\nwatched answer",
+        "{steered}"
+    );
+    assert_eq!(steered["target_turn"], "inbox");
+    assert_eq!(steered["from"], target);
+    // settle and the watch itself. The delivery did not start another turn.
+    assert_eq!(payloads(&layout.state, &holder, "turn_started")?.len(), 2);
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn wake_depth_stops_another_wake() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::configured(
+        &layout.home,
+        &layout.workspace,
+        &layout.state,
+        "[agents]\nmax_wake_depth = 1\n",
+    )?;
+    let first = settle(&layout, &mut gateway, "idle first")?;
+    let second = settle(&layout, &mut gateway, "idle second")?;
+    let starter = settle(&layout, &mut gateway, "idle starter")?;
+    let proc = resume(&layout, &gateway.base_url(), &starter, "start the chain")?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&request, "start the chain"), "{request}");
+    gateway.respond(python(&format!(
+        "print('ASEQ', await praxis.session({first:?}).send('from B', how='queue'))\n"
+    )))?;
+
+    let mut saw_first = false;
+    let mut saw_starter = false;
+    let mut saw_blocked = false;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline && !(saw_first && saw_starter && saw_blocked) {
+        let request = gateway.request(Duration::from_secs(10))?;
+        if has_user(&request, "from A") && !has_tool(&request) {
+            return Err("the second session was woken".into());
+        }
+        if has_user(&request, "from B") && !has_tool(&request) {
+            let started = payloads(&layout.state, &first, "turn_started")?;
+            assert_eq!(started.len(), 2, "{started:?}");
+            assert_eq!(started[1]["depth"], 1, "{started:?}");
+            saw_first = true;
+            gateway.respond(python(&format!(
+                "print('CSEQ', await praxis.session({second:?}).send('from A', how='queue'))\n"
+            )))?;
+            continue;
+        }
+        let blob = tool_blob(&request);
+        if blob.contains("ASEQ") {
+            saw_starter = true;
+            gateway.respond(final_answer("starter done"))?;
+            continue;
+        }
+        if blob.contains("CSEQ") {
+            let queued = payloads(&layout.state, &second, "inbox_queued")?;
+            assert_eq!(queued.len(), 1, "{queued:?}");
+            assert_eq!(queued[0]["text"], "from A");
+            assert_eq!(queued[0]["target_turn"], "inbox");
+            assert_eq!(queued[0]["from"], first);
+            assert_eq!(payloads(&layout.state, &second, "turn_started")?.len(), 1);
+            saw_blocked = true;
+            gateway.respond(final_answer("first done"))?;
+            continue;
+        }
+        return Err(format!("unexpected model call: {request}").into());
+    }
+    assert!(
+        saw_first && saw_starter && saw_blocked,
+        "first={saw_first} starter={saw_starter} blocked={saw_blocked}"
+    );
+    finish(proc)?;
     drop(daemon);
     Ok(())
 }

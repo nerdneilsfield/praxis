@@ -269,16 +269,24 @@ struct Global {
 pub struct Agents {
     #[serde(default = "default_max_running")]
     pub max_running: u32,
+    /// How many session-to-session wakes may follow a user turn.
+    #[serde(default = "default_max_wake_depth")]
+    pub max_wake_depth: u32,
 }
 
 fn default_max_running() -> u32 {
     4
 }
 
+fn default_max_wake_depth() -> u32 {
+    3
+}
+
 impl Default for Agents {
     fn default() -> Self {
         Self {
             max_running: default_max_running(),
+            max_wake_depth: default_max_wake_depth(),
         }
     }
 }

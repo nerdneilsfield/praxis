@@ -78,7 +78,7 @@ workspaces = ["~/src/praxis"]
 
 今天，写入确认（`confirm`）和撤销预览（`undo_confirm`）只发给发起请求的那条连接，发起者断开就按拒绝处理。远程渠道往往不是发起者，于是无法回答。
 
-改为：需要人决定时，会话写入事件 `decision_opened`，字段为 `decision_id`、`kind`（`write`、`undo` 或 `grant`，见 [Agents](agents.md#授权)）、`summary`、`paths` 和 `diff`。所有订阅该会话的连接和所有 `watch` 都会收到它。任何有权限的客户端用 `decide` 回答：
+改为：需要人决定时，会话写入事件 `decision_opened`，字段为 `decision_id`、`kind`（`write` 或 `undo`）、`summary`、`paths` 和 `diff`。所有订阅该会话的连接和所有 `watch` 都会收到它。任何有权限的客户端用 `decide` 回答：
 
 | op | 必填字段 | 可选字段 | 返回的帧 |
 | --- | --- | --- | --- |

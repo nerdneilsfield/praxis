@@ -394,6 +394,19 @@ enum SessionOp {
         #[arg(long)]
         yes: bool,
     },
+    /// Set this session's name. The name is unique across the daemon
+    Name { name: String },
+    /// List the watches this session set
+    Watches,
+    /// Delete one watch of this session
+    Unwatch { watch: String },
+}
+
+fn user_mutation() -> Result<()> {
+    if std::env::var_os("PRAXIS_HOST").is_some() {
+        return Err("a turn cannot change session names".into());
+    }
+    Ok(())
 }
 
 fn options(global: &Global, start: Option<&Start>) -> Options {
@@ -692,6 +705,8 @@ fn session_command(global: &Global, id: &str, op: SessionOp) -> Result<ExitCode>
     let opts = options(global, None);
     let config = Config::load(opts.clone())?;
     let state = &config.state_dir;
+    let resolved = praxis::resolve_session(state, id)?;
+    let id = resolved.as_str();
     let turn = |op: TurnOp| -> Result<ExitCode> {
         turn_command(&config, id, op, &mut Confirmer::new(false))
     };
@@ -830,6 +845,28 @@ fn session_command(global: &Global, id: &str, op: SessionOp) -> Result<ExitCode>
             let mut confirm = Confirmer::new(yes);
             client::undo(&config, id, &mut confirm)?;
             confirm.finish()?;
+        }
+        Name { name } => {
+            user_mutation()?;
+            praxis::rename_session(state, id, &name)?;
+            out(format!("name {name}"))?;
+        }
+        Watches => {
+            let rows = praxis::list_watches(state, id)?;
+            if rows.is_empty() {
+                out("no watches")?;
+            } else {
+                for row in rows {
+                    out(format!(
+                        "{}\t{}\t{}\twake={}\tonce={}",
+                        row.id, row.target, row.on_kinds, row.wake, row.once
+                    ))?;
+                }
+            }
+        }
+        Unwatch { watch } => {
+            praxis::delete_watch(state, id, &watch)?;
+            out("unwatched")?;
         }
     }
     Ok(ExitCode::SUCCESS)

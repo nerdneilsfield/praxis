@@ -88,13 +88,19 @@ fn connect(state: &Path) -> Result<Connection> {
             db.execute_batch(include_str!("../migrations/001.sql"))?;
             db.execute_batch(include_str!("../migrations/002.sql"))?;
             db.execute_batch(include_str!("../migrations/003.sql"))?;
+            db.execute_batch(include_str!("../migrations/004.sql"))?;
         }
         3 => {
             db.execute_batch(include_str!("../migrations/002.sql"))?;
             db.execute_batch(include_str!("../migrations/003.sql"))?;
+            db.execute_batch(include_str!("../migrations/004.sql"))?;
         }
-        4 => db.execute_batch(include_str!("../migrations/003.sql"))?,
-        5 => (),
+        4 => {
+            db.execute_batch(include_str!("../migrations/003.sql"))?;
+            db.execute_batch(include_str!("../migrations/004.sql"))?;
+        }
+        5 => db.execute_batch(include_str!("../migrations/004.sql"))?,
+        6 => (),
         v => return Err(format!("unsupported history schema {v}").into()),
     }
     Ok(db)
@@ -577,6 +583,236 @@ pub fn name_taken(state: &Path, name: &str) -> Result<bool> {
     )?)
 }
 
+fn open_state(state: &Path) -> Result<Connection> {
+    if !state.join("history.db").exists() {
+        return Err("unknown session".into());
+    }
+    connect(&state.canonicalize()?)
+}
+
+/// Full id, then name, then a unique id prefix of at least six characters.
+pub fn resolve_session(state: &Path, reference: &str) -> Result<String> {
+    let db = open_state(state)?;
+    let exact: Option<String> = db
+        .query_row("SELECT id FROM sessions WHERE id=?1", [reference], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    if let Some(id) = exact {
+        return Ok(id);
+    }
+    let named: Option<String> = db
+        .query_row(
+            "SELECT id FROM sessions WHERE name=?1",
+            [reference],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(id) = named {
+        return Ok(id);
+    }
+    if reference.chars().count() < 6 {
+        return Err(format!("unknown session {reference}").into());
+    }
+    let pattern = format!(
+        "{}%",
+        reference
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
+    );
+    let mut stmt = db.prepare("SELECT id FROM sessions WHERE id LIKE ?1 ESCAPE '\\'")?;
+    let ids: Vec<String> = stmt
+        .query_map([pattern], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    match ids.as_slice() {
+        [id] => Ok(id.clone()),
+        [] => Err(format!("unknown session {reference}").into()),
+        _ => Err(format!("ambiguous session {reference}").into()),
+    }
+}
+
+/// Set a session's name without taking its writer lock.
+pub fn rename_session(state: &Path, id: &str, name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err("name cannot be empty".into());
+    }
+    let db = open_state(state)?;
+    match db.execute("UPDATE sessions SET name=?2 WHERE id=?1", params![id, name]) {
+        Ok(0) => Err(format!("unknown session {id}").into()),
+        Ok(_) => Ok(()),
+        Err(error)
+            if error
+                .to_string()
+                .contains("UNIQUE constraint failed: sessions.name") =>
+        {
+            Err(format!("name {name} is already in use").into())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// One session row used when listing every session.
+pub(crate) struct SessionRow {
+    pub id: String,
+    pub name: Option<String>,
+    pub parent: Option<String>,
+}
+
+/// Every session, in creation order.
+pub(crate) fn session_rows(state: &Path) -> Result<Vec<SessionRow>> {
+    if !state.join("history.db").exists() {
+        return Ok(Vec::new());
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let mut stmt = db.prepare("SELECT id, name, parent_session FROM sessions ORDER BY rowid")?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(SessionRow {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                parent: row.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Depth recorded on the latest `turn_started`. A session with none is 0.
+pub(crate) fn turn_depth(state: &Path, session: &str) -> Result<u32> {
+    if !state.join("history.db").exists() {
+        return Ok(0);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let depth: Option<Option<i64>> = db
+        .query_row(
+            "SELECT json_extract(payload,'$.depth') FROM events
+             WHERE session_id=?1 AND kind='turn_started' ORDER BY seq DESC LIMIT 1",
+            [session],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(depth.flatten().unwrap_or(0).max(0) as u32)
+}
+
+/// Replace the watch this holder has on target. The new id is returned.
+pub(crate) fn replace_watch(
+    state: &Path,
+    holder: &str,
+    target: &str,
+    on: &[String],
+    wake: bool,
+    once: bool,
+) -> Result<String> {
+    let mut db = open_state(state)?;
+    let id: String = db.query_row("SELECT hex(randomblob(16))", [], |row| row.get(0))?;
+    let kinds = serde_json::to_string(on)?;
+    let tx = db.transaction()?;
+    tx.execute(
+        "DELETE FROM watches WHERE holder=?1 AND target=?2",
+        params![holder, target],
+    )?;
+    tx.execute(
+        "INSERT INTO watches(id, holder, target, on_kinds, wake, once) VALUES (?1,?2,?3,?4,?5,?6)",
+        params![id, holder, target, kinds, i64::from(wake), i64::from(once)],
+    )?;
+    tx.commit()?;
+    Ok(id)
+}
+
+/// Delete the watch this holder has on target. Missing is success.
+pub(crate) fn clear_watch(state: &Path, holder: &str, target: &str) -> Result<()> {
+    let db = open_state(state)?;
+    db.execute(
+        "DELETE FROM watches WHERE holder=?1 AND target=?2",
+        params![holder, target],
+    )?;
+    Ok(())
+}
+
+/// Delete one watch of this holder.
+pub fn delete_watch(state: &Path, holder: &str, watch: &str) -> Result<()> {
+    let db = open_state(state)?;
+    let removed = db.execute(
+        "DELETE FROM watches WHERE id=?1 AND holder=?2",
+        params![watch, holder],
+    )?;
+    if removed == 0 {
+        return Err(format!("unknown watch {watch}").into());
+    }
+    Ok(())
+}
+
+/// One watch a session set on another.
+pub struct WatchRow {
+    pub id: String,
+    pub target: String,
+    pub on_kinds: String,
+    pub wake: bool,
+    pub once: bool,
+}
+
+/// Watches this holder set, in creation order.
+pub fn list_watches(state: &Path, holder: &str) -> Result<Vec<WatchRow>> {
+    let db = open_state(state)?;
+    let mut stmt = db.prepare(
+        "SELECT id, target, on_kinds, wake, once FROM watches WHERE holder=?1 ORDER BY rowid",
+    )?;
+    let rows = stmt
+        .query_map([holder], |row| {
+            Ok(WatchRow {
+                id: row.get(0)?,
+                target: row.get(1)?,
+                on_kinds: row.get(2)?,
+                wake: row.get::<_, i64>(3)? != 0,
+                once: row.get::<_, i64>(4)? != 0,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub(crate) struct Watch {
+    pub id: String,
+    pub holder: String,
+    pub wake: bool,
+    pub once: bool,
+}
+
+/// Watches on target whose `on` includes this kind.
+pub(crate) fn watches_on(state: &Path, target: &str, kind: &str) -> Result<Vec<Watch>> {
+    if !state.join("history.db").exists() {
+        return Ok(Vec::new());
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let mut stmt =
+        db.prepare("SELECT id, holder, on_kinds, wake, once FROM watches WHERE target=?1")?;
+    let rows = stmt
+        .query_map([target], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut watches = Vec::new();
+    for (id, holder, kinds, wake, once) in rows {
+        let on: Vec<String> = serde_json::from_str(&kinds).unwrap_or_default();
+        if on.iter().any(|item| item == kind) {
+            watches.push(Watch {
+                id,
+                holder,
+                wake: wake != 0,
+                once: once != 0,
+            });
+        }
+    }
+    Ok(watches)
+}
+
 /// The body of the session's current snapshot.
 pub fn snapshot_body(state: &Path, session: &str) -> Result<Value> {
     let db = connect(&state.canonicalize()?)?;
@@ -1033,6 +1269,10 @@ impl History {
 
     /// Remove a session that was created and then not started.
     pub fn discard(self) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM watches WHERE holder=?1 OR target=?1",
+            [&self.session],
+        )?;
         self.db
             .execute("DELETE FROM snapshots WHERE session_id=?1", [&self.session])?;
         self.db

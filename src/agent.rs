@@ -36,6 +36,8 @@ pub(crate) struct InboxMessage {
     pub origin: Option<Value>,
     /// The session that sent the message, when it was not the user.
     pub from: Option<String>,
+    /// Depth of the turn this message starts. User messages are 0.
+    pub depth: u32,
 }
 
 pub(crate) trait Inbox: Send {
@@ -493,8 +495,9 @@ impl Session {
         turn: &str,
         kind: &str,
         origin: Option<&Value>,
+        depth: u32,
     ) -> Result<()> {
-        let mut payload = json!({"kind": kind});
+        let mut payload = json!({"kind": kind, "depth": depth});
         if let Some(origin) = origin {
             payload["origin"] = origin.clone();
         }
@@ -1764,6 +1767,7 @@ impl LocalAgents {
             text: text.to_owned(),
             origin: None,
             from: Some(from.to_owned()),
+            depth: 0,
         };
         let mut inbox = run.inbox.lock().unwrap();
         match how {
@@ -2041,6 +2045,7 @@ mod tests {
             text: text.into(),
             origin: None,
             from: None,
+            depth: 0,
         }
     }
 

@@ -86,6 +86,48 @@ pub(crate) enum Request {
     },
     #[serde(rename = "agent.cancel")]
     AgentCancel { session_id: String },
+    #[serde(rename = "session.list")]
+    SessionList,
+    #[serde(rename = "session.status")]
+    SessionStatus { session: String },
+    #[serde(rename = "session.events")]
+    SessionEvents {
+        session: String,
+        #[serde(default)]
+        after: i64,
+    },
+    #[serde(rename = "session.send")]
+    SessionSend {
+        session: String,
+        text: String,
+        how: String,
+    },
+    #[serde(rename = "session.cancel")]
+    SessionCancel { session: String },
+    #[serde(rename = "session.control")]
+    SessionControl {
+        session: String,
+        control: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        effort: Option<String>,
+        #[serde(default)]
+        through: Option<i64>,
+        #[serde(default)]
+        seq: Option<i64>,
+    },
+    #[serde(rename = "session.watch")]
+    SessionWatch {
+        session: String,
+        on: Vec<String>,
+        #[serde(default)]
+        wake: bool,
+        #[serde(default)]
+        once: bool,
+    },
+    #[serde(rename = "session.unwatch")]
+    SessionUnwatch { session: String },
     #[serde(rename = "process.start")]
     ProcessStart { command: String },
     #[serde(rename = "process.read")]
@@ -302,9 +344,16 @@ pub(crate) fn code_of(message: &str) -> &'static str {
         || message.contains("arguments must be an object")
     {
         "invalid"
-    } else if message.contains("max_running") {
+    } else if message.contains("max_running") || message.contains("max_wake_depth") {
         "limit"
     } else if message.contains("already in use")
+        || message.contains("ambiguous session")
+        || message.contains("not available without a daemon")
+        || message.contains("watch on must be")
+        || message.contains("control must be")
+        || message.contains("needs a name")
+        || message.contains("needs an effort")
+        || message.contains("needs a seq")
         || message.contains("detach is not available")
         || message.contains("needs a prompt")
         || message.contains("needs text")
@@ -317,7 +366,7 @@ pub(crate) fn code_of(message: &str) -> &'static str {
         "invalid"
     } else if message.contains("not allowed")
         || message.contains("not a child")
-        || message.contains("only steer")
+        || message.contains("a turn cannot change")
     {
         "denied"
     } else if message.starts_with("unknown session") {
@@ -578,8 +627,9 @@ mod tests {
             code_of("session abc is not a child of this session"),
             "denied"
         );
-        assert_eq!(code_of("a child may only steer its owner"), "denied");
         assert_eq!(code_of("unknown session abc"), "not_found");
+        assert_eq!(code_of("ambiguous session abcdef"), "invalid");
+        assert_eq!(code_of("max_wake_depth 3 reached"), "limit");
         assert_eq!(code_of("Transport closed"), "failed");
     }
 }
