@@ -750,7 +750,7 @@ fn prepare_watch(
                 ),
             ));
         }
-        vec![canon_str]
+        Some(vec![canon_str])
     } else if let Some((remote, admitted)) = remote_admitted {
         if admitted.is_empty() {
             return Err(rpc_error(
@@ -761,9 +761,9 @@ fn prepare_watch(
                 ),
             ));
         }
-        admitted
+        Some(admitted)
     } else {
-        Vec::new()
+        None
     };
 
     let (tx, mut rx) = mpsc::unbounded_channel::<daemon::Frame>();
@@ -772,7 +772,11 @@ fn prepare_watch(
     let events: Vec<_> = history::lifecycle(&svc.state, after)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
         .into_iter()
-        .filter(|watched| workspaces.is_empty() || workspaces.contains(&watched.workspace))
+        .filter(|watched| {
+            workspaces
+                .as_ref()
+                .is_none_or(|list| list.contains(&watched.workspace))
+        })
         .collect();
     let drained = {
         let _guard = svc.watchers.lock().unwrap();

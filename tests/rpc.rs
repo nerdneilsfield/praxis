@@ -8,7 +8,7 @@ use praxis::{
         PROTOCOL_VERSION, build_id,
         client::RpcClient,
         types::{
-            DecisionAnswerParams, DecisionAnswerResult, InboxQueueParams, InboxQueueResult,
+            DecisionAnswerParams, DecisionAnswerResult, InboxQueueParams, InboxQueueResult, Origin,
             SessionCreateParams, SessionCreateResult, SessionHistoryParams, SessionHistoryResult,
             SessionIdParams, SessionNotification, SessionRunState, SessionsListParams,
             TrustStatusKind, TurnStartParams, TurnStartResult, WatchNotification,
@@ -1290,5 +1290,239 @@ async fn exec_remote_runs_turn_via_fake_ssh_proxy() -> Result<()> {
         ])
         .output()?;
     assert_eq!(bad.status.code(), Some(2));
+    Ok(())
+}
+
+#[tokio::test]
+async fn watch_empty_admitted_denied_and_workspace_filter_persists_across_other_workspaces()
+-> Result<()> {
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let ws_a = root.path.join("ws-a");
+    let ws_b = root.path.join("ws-b");
+    let state = root.path.join("state");
+    for dir in [&ws_a, &ws_b, &state] {
+        fs::create_dir_all(dir)?;
+    }
+    praxis::config::set_project_trust(&state, &ws_a, true)?;
+    praxis::config::set_project_trust(&state, &ws_b, true)?;
+
+    let config_path = root.path.join("config.toml");
+    fs::write(
+        &config_path,
+        "[[remote]]\nchannel = \"feishu\"\nuser = \"u_empty\"\nallow = [\"read\", \"message\"]\n",
+    )?;
+    let _guard = spawn_daemon(&state, &config_path)?;
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-test",
+        env!("CARGO_PKG_VERSION"),
+        Some(build_id().to_owned()),
+    )
+    .await?;
+
+    // 1. Remote origin with empty admitted workspaces must be denied on `events/watch`.
+    let denied = client
+        .subscribe::<_, WatchNotification>(
+            "events/watch",
+            json!({
+                "origin": Origin {
+                    channel: "feishu".into(),
+                    user: "u_empty".into(),
+                }
+            }),
+            "events/unwatch",
+        )
+        .await;
+    assert!(denied.is_err(), "empty admitted workspaces must be denied");
+
+    // 2. A local `events/watch` scoped to `ws-a` must NOT be dropped by `ws-b` events.
+    let ws_a_str = ws_a.display().to_string();
+    let ws_b_str = ws_b.display().to_string();
+    let cfg_str = config_path.display().to_string();
+    let mut watch_a = client
+        .subscribe_watch(Some(0), Some(ws_a_str.clone()))
+        .await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let notif = tokio::time::timeout_at(deadline, watch_a.next())
+            .await?
+            .ok_or("watch_a closed early")??;
+        if matches!(notif, WatchNotification::State { caught_up: true }) {
+            break;
+        }
+    }
+
+    // Run a turn in `ws-b` and wait for it to finish.
+    let turn_b: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: ws_b_str,
+                turn: TurnOp::Message("turn in b".into()),
+                session_id: None,
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str.clone()),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    gateway.next_request().await?;
+    gateway.respond(final_answer("REPLY-B"))?;
+    loop {
+        let hist: SessionHistoryResult = client
+            .request(
+                "session/history",
+                SessionHistoryParams {
+                    session_id: turn_b.session_id.clone(),
+                    after: 0,
+                    limit: Some(50),
+                    origin: None,
+                },
+            )
+            .await?;
+        if hist
+            .events
+            .iter()
+            .any(|e| e.kind == "turn_finished" && e.turn_id == turn_b.turn_id)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Now run a turn in `ws-a`: `watch_a` must still be alive and receive `ws-a` only.
+    let turn_a: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: ws_a_str,
+                turn: TurnOp::Message("turn in a".into()),
+                session_id: None,
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    gateway.next_request().await?;
+    gateway.respond(final_answer("REPLY-A"))?;
+
+    let mut saw_a_finished = false;
+    while !saw_a_finished {
+        let notif = tokio::time::timeout_at(deadline, watch_a.next())
+            .await?
+            .ok_or("watch_a dropped after ws-b event")??;
+        if let WatchNotification::Event {
+            session_id,
+            turn_id,
+            kind,
+            ..
+        } = notif
+        {
+            assert_ne!(
+                session_id, turn_b.session_id,
+                "ws-a watch received ws-b event"
+            );
+            if session_id == turn_a.session_id
+                && turn_id == turn_a.turn_id
+                && kind == "turn_finished"
+            {
+                saw_a_finished = true;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn bridge_child_exits_when_daemon_is_killed_with_sigkill() -> Result<()> {
+    struct PidCleanup {
+        bridge_pid: Option<i32>,
+        daemon_pid: i32,
+    }
+    impl Drop for PidCleanup {
+        fn drop(&mut self) {
+            unsafe {
+                if let Some(pid) = self.bridge_pid {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                libc::kill(self.daemon_pid, libc::SIGKILL);
+            }
+        }
+    }
+
+    let root = TempDir::new()?;
+    let state = root.path.join("state");
+    fs::create_dir_all(&state)?;
+    let pid_file = root.path.join("bridge.pid");
+    let term_file = root.path.join("bridge.term");
+    let config_path = root.path.join("config.toml");
+    let py_script = "import os,signal,sys; open(sys.argv[1],'w').write(str(os.getpid())); signal.signal(signal.SIGTERM, lambda *_: (open(sys.argv[2],'w').write('TERM'), sys.exit(0))); signal.pause()";
+    fs::write(
+        &config_path,
+        format!(
+            "[[bridge]]\nname = \"probe\"\ncommand = \"python3\"\nargs = [\"-c\", {:?}, {:?}, {:?}]\n",
+            py_script,
+            pid_file.display().to_string(),
+            term_file.display().to_string(),
+        ),
+    )?;
+
+    let _guard = spawn_daemon(&state, &config_path)?;
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-test",
+        env!("CARGO_PKG_VERSION"),
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let daemon_pid = client.daemon_status().await?.pid as i32;
+    drop(client);
+    let mut cleanup = PidCleanup {
+        bridge_pid: None,
+        daemon_pid,
+    };
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let bridge_pid: i32 = loop {
+        if let Ok(text) = fs::read_to_string(&pid_file)
+            && let Ok(pid) = text.trim().parse::<i32>()
+        {
+            break pid;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "bridge did not write pid file"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    cleanup.bridge_pid = Some(bridge_pid);
+
+    // Simulate abrupt daemon crash (`SIGKILL`): bridge must still exit via PDEATHSIG.
+    unsafe {
+        libc::kill(daemon_pid, libc::SIGKILL);
+    }
+    loop {
+        if fs::read_to_string(&term_file).is_ok_and(|s| s == "TERM") {
+            let alive = unsafe { libc::kill(bridge_pid, 0) == 0 };
+            if !alive {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "bridge survived daemon SIGKILL (term_file={:?})",
+            fs::read_to_string(&term_file)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    cleanup.bridge_pid = None;
     Ok(())
 }

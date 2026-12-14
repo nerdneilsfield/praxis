@@ -94,6 +94,8 @@ TUI、CLI、ACP、飞书 bridge 以及经 SSH 连接的远程终端，都通过�
 
 开始回合和跟随回合是两个调用：客户端先 `session/subscribe`（新会话在 `turn/start` 返回后再订阅，`after` 取 0），再 `turn/start`。如果新会话的回合在订阅建立前已经结束，客户端可从 `after: 0` 的补读拿到全部持久化事件（因此客户端需检查补读中目标 `turn_id` 的终结事件，而不只看 `state.busy`）。回合的结果就是订阅里的 `turn_finished`、`turn_failed` 或 `turn_cancelled` 事件（`compact` 回合包括无可压缩内容的情况结束时也写入 `turn_finished`，`payload.text` 为压缩报告）。`session/revert` 不产生回合事件，其结果直接由请求的 `{text}` 返回，期间通过 `session/subscribe` 接收 `decision_opened` 并用 `decision/answer` 回答。
 
+`exec --foreground` 运行的回合在客户端进程内直接写历史，不经过 Daemon 的写入与广播路径；已连接的 `events/watch` 不会实时收到该回合的事件，只有在客户端重连并从已有游标 `after` 补读时才能读到已提交的 `turn_finished` 等事件。
+
 ## 错误
 
 使用 JSON-RPC 的标准错误码表示协议错误（`-32700` 解析失败、`-32600` 请求不合法或尚未 `initialize`、`-32601` 方法不存在、`-32602` 参数不合法）。Praxis 的业务错误使用 `-32000`，`data.code` 给出原因：

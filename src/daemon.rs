@@ -182,15 +182,19 @@ pub(crate) struct Service {
 pub(crate) struct Watcher {
     id: u64,
     tx: Sender<Frame>,
-    /// Empty for every workspace.
-    workspaces: Vec<String>,
+    /// `None` watches every workspace; `Some(list)` watches only listed canonical paths.
+    workspaces: Option<Vec<String>>,
 }
 
 /// A watcher that leaves nothing behind when its connection goes away.
 pub(crate) struct Watching(Watchers, u64);
 
 impl Watching {
-    pub(crate) fn push(watchers: &Watchers, tx: Sender<Frame>, workspaces: Vec<String>) -> Self {
+    pub(crate) fn push(
+        watchers: &Watchers,
+        tx: Sender<Frame>,
+        workspaces: Option<Vec<String>>,
+    ) -> Self {
         let id = NEXT_SUBSCRIBER.fetch_add(1, Ordering::Relaxed);
         watchers
             .lock()
@@ -529,12 +533,24 @@ fn supervise(
         .filter_map(|bridge| {
             let child = fs::File::create(state.join(format!("bridge-{}.log", bridge.name)))
                 .and_then(|log| {
-                    ProcessCommand::new(&bridge.command)
+                    let mut command = ProcessCommand::new(&bridge.command);
+                    command
                         .args(&bridge.args)
                         .stdin(Stdio::null())
                         .stdout(Stdio::from(log.try_clone()?))
-                        .stderr(Stdio::from(log))
-                        .spawn()
+                        .stderr(Stdio::from(log));
+                    // `serve()` runs `supervise` on the daemon's long-lived main thread,
+                    // so `PR_SET_PDEATHSIG` tracks the daemon's lifetime across SIGKILL.
+                    unsafe {
+                        command.pre_exec(|| {
+                            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
+                                Err(io::Error::last_os_error())
+                            } else {
+                                Ok(())
+                            }
+                        });
+                    }
+                    command.spawn()
                 });
             match child {
                 Ok(child) => Some((bridge.name.clone(), child)),
@@ -2887,12 +2903,11 @@ fn notify_watchers(id: &str, workspace: &str, watchers: &Mutex<Vec<Watcher>>, ev
     }
     let line = watch_line(id, workspace, event);
     watchers.lock().unwrap().retain(|watcher| {
-        (watcher.workspaces.is_empty()
-            || watcher
-                .workspaces
-                .iter()
-                .any(|watched| watched == workspace))
-            && watcher.tx.send(Frame::Line(line.clone())).is_ok()
+        let matched = match &watcher.workspaces {
+            None => true,
+            Some(list) => list.iter().any(|watched| watched == workspace),
+        };
+        !matched || watcher.tx.send(Frame::Line(line.clone())).is_ok()
     });
 }
 
@@ -2971,5 +2986,31 @@ mod tests {
             "{error}"
         );
         assert!(registry.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn watch_scope_keeps_empty_set_empty_and_retains_across_unmatched_workspaces() {
+        let watchers: Watchers = Arc::new(Mutex::new(Vec::new()));
+        let (tx_empty, mut rx_empty) = tokio::sync::mpsc::unbounded_channel();
+        let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel();
+        let _w_empty = Watching::push(&watchers, tx_empty, Some(Vec::new()));
+        let _w_a = Watching::push(&watchers, tx_a, Some(vec!["ws-a".to_owned()]));
+
+        let event = |seq, kind: &str| crate::history::Event {
+            seq,
+            cursor: seq,
+            turn: "t1".to_owned(),
+            kind: kind.to_owned(),
+            payload: json!({}),
+        };
+
+        notify_watchers("s-b", "ws-b", &watchers, &event(1, "turn_started"));
+        assert!(rx_empty.try_recv().is_err());
+        assert!(rx_a.try_recv().is_err());
+        assert_eq!(watchers.lock().unwrap().len(), 2);
+
+        notify_watchers("s-a", "ws-a", &watchers, &event(2, "turn_finished"));
+        assert!(rx_empty.try_recv().is_err());
+        assert!(rx_a.try_recv().is_ok());
     }
 }
