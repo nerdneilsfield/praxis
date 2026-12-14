@@ -1,0 +1,598 @@
+//! JSON-RPC 2.0 request, response, notification, and error types.
+
+use crate::{ControlOp, InboxEntry, TurnOp};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Origin of a request from an external bridge or timeout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Origin {
+    pub channel: String,
+    pub user: String,
+}
+
+/// Application error codes carried in JSON-RPC `-32000` error `data.code`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RpcErrorCode {
+    NotFound,
+    Busy,
+    AlreadyResolved,
+    Denied,
+    Limit,
+    Invalid,
+    Failed,
+}
+
+/// Structured error `data` payload for `-32000` business errors.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RpcErrorData {
+    pub code: RpcErrorCode,
+}
+
+/// Identifying information sent by the client in `initialize`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ClientInfo {
+    pub name: String,
+    pub version: String,
+}
+
+/// Parameters for `initialize`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct InitializeParams {
+    pub client: ClientInfo,
+    #[serde(default)]
+    pub build: Option<String>,
+}
+
+/// Result for `initialize`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct InitializeResult {
+    pub protocol: u32,
+    pub version: String,
+    pub build: String,
+    pub build_match: bool,
+    pub pid: u32,
+}
+
+/// An active or subscribed session entry reported by `daemon/status`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ActiveSessionInfo {
+    pub session_id: String,
+    pub busy: bool,
+    pub turn_id: Option<String>,
+    pub subscribers: usize,
+    pub parent: Option<String>,
+    pub name: Option<String>,
+}
+
+/// Result for `daemon/status`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DaemonStatusResult {
+    pub pid: u32,
+    pub version: String,
+    pub build: String,
+    pub build_match: bool,
+    pub sessions: Vec<ActiveSessionInfo>,
+}
+
+/// Empty result object for `daemon/stop`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct DaemonStopResult {}
+
+/// Parameters for `sessions/list`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct SessionsListParams {
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub all: Option<bool>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Execution state of a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionRunState {
+    Running,
+    Idle,
+}
+
+/// Summary row for a session in `sessions/list`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionSummary {
+    pub session_id: String,
+    pub workspace: String,
+    pub last_seq: i64,
+    pub state: SessionRunState,
+    pub turn_id: Option<String>,
+    pub pending: usize,
+    pub parent: Option<String>,
+    pub name: Option<String>,
+    pub group: Option<String>,
+    pub title: String,
+    pub failed: bool,
+    pub children: usize,
+    pub waiting: bool,
+}
+
+/// Result for `sessions/list`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionsListResult {
+    pub sessions: Vec<SessionSummary>,
+}
+
+/// Parameters for `session/subscribe`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionSubscribeParams {
+    pub session_id: String,
+    pub after: i64,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Notification payload sent under `session/notification`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SessionNotification {
+    Event {
+        seq: i64,
+        cursor: i64,
+        turn_id: String,
+        kind: String,
+        payload: Value,
+    },
+    Delta {
+        turn_id: Option<String>,
+        delta: String,
+    },
+    State {
+        caught_up: bool,
+        busy: bool,
+        turn_id: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
+    },
+}
+
+/// Parameters for `events/watch`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct EventsWatchParams {
+    #[serde(default)]
+    pub after: Option<i64>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Notification payload sent under `events/notification`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WatchNotification {
+    Event {
+        session_id: String,
+        workspace: String,
+        seq: i64,
+        cursor: i64,
+        turn_id: String,
+        kind: String,
+        payload: Value,
+    },
+    State {
+        caught_up: bool,
+    },
+}
+
+/// Parameters for `turn/start`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct TurnStartParams {
+    pub workspace: String,
+    pub turn: TurnOp,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub config: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+    #[serde(default)]
+    pub client_msg_id: Option<String>,
+}
+
+/// Result for `turn/start`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct TurnStartResult {
+    pub session_id: String,
+    pub turn_id: String,
+    pub created: bool,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duplicate: Option<bool>,
+}
+
+/// Parameters for `turn/cancel`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct TurnCancelParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub turn_id: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `turn/cancel`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct TurnCancelResult {
+    pub turn_id: String,
+}
+
+/// Parameters for `inbox/queue`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct InboxQueueParams {
+    pub session_id: String,
+    pub text: String,
+    #[serde(default)]
+    pub replaces: Option<i64>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub config: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+    #[serde(default)]
+    pub client_msg_id: Option<String>,
+}
+
+/// Result for `inbox/queue`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct InboxQueueResult {
+    pub seq: i64,
+    pub turn_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duplicate: Option<bool>,
+}
+
+/// Parameters for `inbox/steer`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct InboxSteerParams {
+    pub session_id: String,
+    pub text: String,
+    #[serde(default)]
+    pub turn_id: Option<String>,
+    #[serde(default)]
+    pub replaces: Option<i64>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+    #[serde(default)]
+    pub client_msg_id: Option<String>,
+}
+
+/// Result for `inbox/steer`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct InboxSteerResult {
+    pub seq: i64,
+    pub turn_id: String,
+    pub retained: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duplicate: Option<bool>,
+}
+
+/// Parameters for `inbox/redirect`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct InboxRedirectParams {
+    pub session_id: String,
+    pub text: String,
+    #[serde(default)]
+    pub turn_id: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+    #[serde(default)]
+    pub client_msg_id: Option<String>,
+}
+
+/// Result for `inbox/redirect`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct InboxRedirectResult {
+    pub seq: i64,
+    pub turn_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duplicate: Option<bool>,
+}
+
+/// Parameters for `inbox/dismiss`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct InboxDismissParams {
+    pub session_id: String,
+    pub seq: i64,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `inbox/dismiss`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct InboxDismissResult {
+    pub seq: i64,
+}
+
+/// Parameters for `control/apply`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ControlApplyParams {
+    pub session_id: String,
+    pub control: ControlOp,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub config: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `control/apply`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ControlApplyResult {
+    pub report: String,
+}
+
+/// Parameters for `decision/answer`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DecisionAnswerParams {
+    pub session_id: String,
+    pub decision_id: String,
+    pub accepted: bool,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `decision/answer`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DecisionAnswerResult {
+    pub resolved: bool,
+}
+
+/// Parameters for `session/create`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionCreateParams {
+    pub workspace: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub config: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `session/create`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionCreateResult {
+    pub session_id: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+/// Parameters for session-scoped queries and actions.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionIdParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub config: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `session/revert`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionRevertResult {
+    pub text: String,
+}
+
+/// Result for `session/fork`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionForkResult {
+    pub session_id: String,
+}
+
+/// Result for `session/reply`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionReplyResult {
+    pub session_id: String,
+    pub text: String,
+}
+
+/// Result for `session/pending`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionPendingResult {
+    pub session_id: String,
+    pub pending: Vec<InboxEntry>,
+}
+
+/// Parameters for `session/history`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionHistoryParams {
+    pub session_id: String,
+    pub after: i64,
+    #[serde(default)]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// One committed event returned by `session/history`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionEvent {
+    pub seq: i64,
+    pub cursor: i64,
+    pub turn_id: String,
+    pub kind: String,
+    pub payload: Value,
+}
+
+/// Result for `session/history`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionHistoryResult {
+    pub events: Vec<SessionEvent>,
+}
+
+/// Parameters for `models/list`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ModelsListParams {
+    #[serde(default)]
+    pub refresh: Option<bool>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub config: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Project trust state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustStatusKind {
+    Trusted,
+    Untrusted,
+    Unset,
+}
+
+/// Parameters for `workspace/trust`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceTrustParams {
+    pub workspace: String,
+    #[serde(default)]
+    pub set: Option<bool>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `workspace/trust`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceTrustResult {
+    pub trust: TrustStatusKind,
+}
+
+/// Parameters for `workspace/diff`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceDiffParams {
+    pub workspace: String,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Status of `workspace/diff`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceDiffStatus {
+    Changes,
+    Clean,
+    EmptyRepository,
+}
+
+/// Result for `workspace/diff`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceDiffResult {
+    pub diff: String,
+    pub status: WorkspaceDiffStatus,
+}
+
+/// Parameters for `workspace/complete`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceCompleteParams {
+    pub workspace: String,
+    pub prefix: String,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `workspace/complete`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceCompleteResult {
+    pub entries: Vec<String>,
+}
+
+/// Parameters for `config/show`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ConfigShowParams {
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub config: Option<String>,
+    #[serde(default)]
+    pub sources: Option<bool>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Parameters for `skills/list` and `mcp/list`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceConfigParams {
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub config: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Parameters for `doctor/run`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct DoctorRunParams {
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub config: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Parameters for `auth/status`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct AuthStatusParams {
+    #[serde(default)]
+    pub config: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// One provider entry returned by `auth/status`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AuthProviderStatus {
+    pub id: String,
+    pub label: String,
+    pub logged_in: bool,
+    pub account_id: Option<String>,
+}
+
+/// Result for `auth/status`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AuthStatusResult {
+    pub providers: Vec<AuthProviderStatus>,
+}

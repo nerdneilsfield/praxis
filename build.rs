@@ -1,0 +1,49 @@
+use std::{fs, path::Path, process::Command, time::UNIX_EPOCH};
+
+fn main() {
+    println!("cargo:rerun-if-changed=src");
+    println!("cargo:rerun-if-changed=Cargo.toml");
+    if let Some(head) = git(&["rev-parse", "--git-path", "HEAD"]) {
+        println!("cargo:rerun-if-changed={head}");
+    }
+
+    let version = env!("CARGO_PKG_VERSION");
+    let commit = git(&["rev-parse", "--short=12", "HEAD"]).unwrap_or_else(|| "unknown".into());
+    let dirty =
+        git(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|out| !out.is_empty());
+
+    let build_id = if dirty {
+        let stamp = newest_mtime(Path::new("src")).unwrap_or(0);
+        format!("{version}+{commit}-dirty-{stamp}")
+    } else {
+        format!("{version}+{commit}")
+    };
+    println!("cargo:rustc-env=PRAXIS_BUILD_ID={build_id}");
+}
+
+fn git(args: &[&str]) -> Option<String> {
+    let output = Command::new("git").args(args).output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn newest_mtime(dir: &Path) -> Option<u128> {
+    let mut latest = 0u128;
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        let meta = entry.metadata().ok()?;
+        let mtime = if meta.is_dir() {
+            newest_mtime(&path).unwrap_or(0)
+        } else {
+            meta.modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos())
+        };
+        latest = latest.max(mtime);
+    }
+    Some(latest)
+}

@@ -1,0 +1,248 @@
+//! JSON Schema export for `praxis daemon schema`.
+
+use super::{PROTOCOL_VERSION, types};
+use schemars::SchemaGenerator;
+use serde_json::{Map, Value, json};
+
+/// Build the complete JSON Schema document describing all RPC methods,
+/// subscriptions, notifications, and error payloads.
+pub fn document() -> Value {
+    let mut generator = SchemaGenerator::default();
+
+    let mut methods = Map::new();
+    let mut add = |name: &str, params: Value, result: Value| {
+        methods.insert(
+            name.to_owned(),
+            json!({ "params": params, "result": result }),
+        );
+    };
+
+    let p = generator
+        .subschema_for::<types::InitializeParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::InitializeResult>()
+        .to_value();
+    add("initialize", p, r);
+
+    let r = generator
+        .subschema_for::<types::DaemonStatusResult>()
+        .to_value();
+    add("daemon/status", Value::Null, r);
+
+    let r = generator
+        .subschema_for::<types::DaemonStopResult>()
+        .to_value();
+    add("daemon/stop", Value::Null, r);
+
+    let p = generator
+        .subschema_for::<types::TurnStartParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::TurnStartResult>()
+        .to_value();
+    add("turn/start", p, r);
+
+    let p = generator
+        .subschema_for::<types::TurnCancelParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::TurnCancelResult>()
+        .to_value();
+    add("turn/cancel", p, r);
+
+    let p = generator
+        .subschema_for::<types::InboxQueueParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::InboxQueueResult>()
+        .to_value();
+    add("inbox/queue", p, r);
+
+    let p = generator
+        .subschema_for::<types::InboxSteerParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::InboxSteerResult>()
+        .to_value();
+    add("inbox/steer", p, r);
+
+    let p = generator
+        .subschema_for::<types::InboxRedirectParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::InboxRedirectResult>()
+        .to_value();
+    add("inbox/redirect", p, r);
+
+    let p = generator
+        .subschema_for::<types::InboxDismissParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::InboxDismissResult>()
+        .to_value();
+    add("inbox/dismiss", p, r);
+
+    let p = generator
+        .subschema_for::<types::ControlApplyParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::ControlApplyResult>()
+        .to_value();
+    add("control/apply", p, r);
+
+    let p = generator
+        .subschema_for::<types::DecisionAnswerParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::DecisionAnswerResult>()
+        .to_value();
+    add("decision/answer", p, r);
+
+    let p = generator
+        .subschema_for::<types::SessionCreateParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::SessionCreateResult>()
+        .to_value();
+    add("session/create", p, r);
+
+    let p = generator
+        .subschema_for::<types::SessionIdParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::SessionRevertResult>()
+        .to_value();
+    add("session/revert", p, r);
+
+    let p = generator
+        .subschema_for::<types::SessionIdParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::SessionForkResult>()
+        .to_value();
+    add("session/fork", p, r);
+
+    let p = generator
+        .subschema_for::<types::SessionsListParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::SessionsListResult>()
+        .to_value();
+    add("sessions/list", p, r);
+
+    for query in ["session/show", "session/usage", "session/context"] {
+        let p = generator
+            .subschema_for::<types::SessionIdParams>()
+            .to_value();
+        add(query, p, json!({ "type": "object" }));
+    }
+
+    let p = generator
+        .subschema_for::<types::SessionIdParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::SessionReplyResult>()
+        .to_value();
+    add("session/reply", p, r);
+
+    let p = generator
+        .subschema_for::<types::SessionIdParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::SessionPendingResult>()
+        .to_value();
+    add("session/pending", p, r);
+
+    let p = generator
+        .subschema_for::<types::SessionHistoryParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::SessionHistoryResult>()
+        .to_value();
+    add("session/history", p, r);
+
+    let p = generator
+        .subschema_for::<types::ModelsListParams>()
+        .to_value();
+    add("models/list", p, json!({ "type": "object" }));
+
+    let p = generator
+        .subschema_for::<types::WorkspaceTrustParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::WorkspaceTrustResult>()
+        .to_value();
+    add("workspace/trust", p, r);
+
+    let p = generator
+        .subschema_for::<types::WorkspaceDiffParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::WorkspaceDiffResult>()
+        .to_value();
+    add("workspace/diff", p, r);
+
+    let p = generator
+        .subschema_for::<types::WorkspaceCompleteParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::WorkspaceCompleteResult>()
+        .to_value();
+    add("workspace/complete", p, r);
+
+    let p = generator
+        .subschema_for::<types::ConfigShowParams>()
+        .to_value();
+    add("config/show", p, json!({ "type": "object" }));
+
+    let p = generator
+        .subschema_for::<types::WorkspaceConfigParams>()
+        .to_value();
+    add("skills/list", p, json!({ "type": "object" }));
+
+    let p = generator
+        .subschema_for::<types::WorkspaceConfigParams>()
+        .to_value();
+    add("mcp/list", p, json!({ "type": "object" }));
+
+    let p = generator
+        .subschema_for::<types::DoctorRunParams>()
+        .to_value();
+    add("doctor/run", p, json!({ "type": "object" }));
+
+    let p = generator
+        .subschema_for::<types::AuthStatusParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::AuthStatusResult>()
+        .to_value();
+    add("auth/status", p, r);
+
+    let subscriptions = json!({
+        "session/subscribe": {
+            "unsubscribe": "session/unsubscribe",
+            "notification_method": "session/notification",
+            "params": generator.subschema_for::<types::SessionSubscribeParams>().to_value(),
+            "notification": generator.subschema_for::<types::SessionNotification>().to_value(),
+        },
+        "events/watch": {
+            "unsubscribe": "events/unwatch",
+            "notification_method": "events/notification",
+            "params": generator.subschema_for::<types::EventsWatchParams>().to_value(),
+            "notification": generator.subschema_for::<types::WatchNotification>().to_value(),
+        }
+    });
+
+    let error_data = generator.subschema_for::<types::RpcErrorData>().to_value();
+    let defs = generator.take_definitions(true);
+
+    json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "protocol": PROTOCOL_VERSION,
+        "methods": methods,
+        "subscriptions": subscriptions,
+        "error": { "code": -32000, "data": error_data },
+        "$defs": defs,
+    })
+}

@@ -30,7 +30,7 @@ pub(crate) struct Event {
     pub payload: Value,
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct InboxEntry {
     pub seq: i64,
     pub kind: String,

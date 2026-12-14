@@ -88,7 +88,7 @@ pub(crate) struct Execute {
 }
 
 /// An operation that opens a turn. The writer gives it a turn id.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnOp {
     Message(String),
@@ -118,7 +118,7 @@ impl TurnOp {
 }
 
 /// An operation the session writer runs without opening a turn.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlOp {
     SetModel(String),

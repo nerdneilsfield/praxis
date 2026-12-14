@@ -279,6 +279,10 @@ enum DaemonAction {
     Status,
     /// Serve in the foreground
     Run,
+    /// Bridge stdio and the local daemon socket
+    Proxy,
+    /// Print the JSON-RPC schema
+    Schema,
 }
 
 #[derive(Subcommand)]
@@ -500,6 +504,13 @@ fn cli() -> Result<ExitCode> {
                 out(config.show(sources))?;
             }
         }
+        Action::Daemon(DaemonAction::Schema) => {
+            out_json(&praxis::rpc::schema::document())?;
+        }
+        Action::Daemon(DaemonAction::Proxy) => {
+            let state = praxis::config::resolve_state_dir(opts.state_dir.as_deref())?;
+            praxis::rpc::proxy::run(&state, global.config.as_deref())?;
+        }
         Action::Daemon(op) => {
             let state = praxis::config::resolve_state_dir(opts.state_dir.as_deref())?;
             let op = match op {
@@ -511,6 +522,7 @@ fn cli() -> Result<ExitCode> {
                 DaemonAction::Stop => "stop",
                 DaemonAction::Restart => "restart",
                 DaemonAction::Status => "status",
+                DaemonAction::Proxy | DaemonAction::Schema => unreachable!(),
             };
             out(daemon::manage(&state, op, global.config.as_deref())?)?;
         }

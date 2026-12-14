@@ -78,12 +78,12 @@ struct Subscriber {
 type Answer = Arc<Mutex<Option<(bool, Option<Value>)>>>;
 
 #[derive(Default)]
-struct Entry {
+pub(crate) struct Entry {
     subscribers: Vec<Subscriber>,
-    active: Option<Arc<Turn>>,
-    working: bool,
-    undoing: bool,
-    decisions: HashMap<String, Answer>,
+    pub(crate) active: Option<Arc<Turn>>,
+    pub(crate) working: bool,
+    pub(crate) undoing: bool,
+    pub(crate) decisions: HashMap<String, Answer>,
     queue: VecDeque<InboxMessage>,
     steers: VecDeque<InboxMessage>,
     redirect: Option<InboxMessage>,
@@ -93,6 +93,10 @@ struct Entry {
 }
 
 impl Entry {
+    pub(crate) fn subscriber_count(&self) -> usize {
+        self.subscribers.len()
+    }
+
     fn take_queued(&mut self) -> Option<InboxMessage> {
         let message = self.queue.pop_front()?;
         self.delivering.insert(message.seq);
@@ -134,9 +138,9 @@ impl Entry {
 }
 
 #[derive(Clone, Default)]
-struct SessionSlot {
+pub(crate) struct SessionSlot {
     kernels: Arc<Mutex<crate::runtime::Kernels>>,
-    entry: Shared,
+    pub(crate) entry: Shared,
     /// The session of the slot and its workspace, as history records them.
     id: String,
     workspace: String,
@@ -150,10 +154,10 @@ type Watchers = Arc<Mutex<Vec<Watcher>>>;
 
 /// What every connection and every writer thread of one daemon shares.
 #[derive(Clone)]
-struct Service {
-    state: PathBuf,
-    settings: Arc<Settings>,
-    registry: Registry,
+pub(crate) struct Service {
+    pub(crate) state: PathBuf,
+    pub(crate) settings: Arc<Settings>,
+    pub(crate) registry: Registry,
     watchers: Watchers,
     lifecycle: Arc<Mutex<()>>,
     stopping: Arc<AtomicBool>,
@@ -198,13 +202,18 @@ const UNDO: &str = "undo";
 
 /// A connection that receives the events of a session. Dropping it removes
 /// the subscriber, so a connection that goes away leaves nothing behind.
-struct Subscription {
+pub(crate) struct Subscription {
     entry: Shared,
     id: u64,
 }
 
 impl Subscription {
-    fn push(entry: &Shared, guard: &mut Entry, tx: Sender<Frame>, single_turn: bool) -> Self {
+    pub(crate) fn push(
+        entry: &Shared,
+        guard: &mut Entry,
+        tx: Sender<Frame>,
+        single_turn: bool,
+    ) -> Self {
         let id = NEXT_SUBSCRIBER.fetch_add(1, Ordering::Relaxed);
         guard.subscribers.push(Subscriber {
             id,
@@ -519,8 +528,12 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
         signals.forever().next();
         halt(&signalled);
     });
+    let rpc_rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let rpc_ctx = crate::rpc::server::RpcContext::new(svc.clone());
     let bridges = supervise(&svc.settings.bridge, &svc.state, Arc::clone(&svc.stopping));
-    let outcome = listen(&listener, &svc);
+    let outcome = listen(&listener, &svc, &rpc_ctx, rpc_rt.handle());
     let _ = fs::remove_file(path);
     drop(listener);
     halt(&svc);
@@ -531,15 +544,22 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
 }
 
 /// Accept connections until the service is asked to stop.
-fn listen(listener: &UnixListener, svc: &Service) -> Result<()> {
+fn listen(
+    listener: &UnixListener,
+    svc: &Service,
+    rpc_ctx: &crate::rpc::server::RpcContext,
+    rpc_rt: &tokio::runtime::Handle,
+) -> Result<()> {
     for stream in listener.incoming() {
         let stream = stream?;
         if svc.stopping.load(Ordering::Acquire) {
             break;
         }
         let svc = svc.clone();
+        let rpc_ctx = rpc_ctx.clone();
+        let rpc_rt = rpc_rt.clone();
         thread::spawn(move || {
-            if let Err(error) = handle(stream, svc) {
+            if let Err(error) = handle(stream, svc, rpc_ctx, rpc_rt) {
                 eprintln!("praxis: {error}");
             }
         });
@@ -643,11 +663,31 @@ fn clear(path: &Path) -> Result<()> {
 /// Serve one connection: one request and the frames it asks for. A request
 /// that names an origin is admitted only as far as `[[remote]]` allows, and a
 /// request that carries a `client_msg_id` is run once for that id.
-fn handle(stream: UnixStream, svc: Service) -> Result<()> {
-    let mut link = Link::new(stream)?;
-    let Some(request) = link.next()? else {
+fn handle(
+    stream: UnixStream,
+    svc: Service,
+    rpc_ctx: crate::rpc::server::RpcContext,
+    rpc_rt: tokio::runtime::Handle,
+) -> Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut first = String::new();
+    if reader.read_line(&mut first)? == 0 {
         return Ok(());
-    };
+    }
+    if serde_json::from_str::<Value>(&first).is_ok_and(|value| value.get("jsonrpc").is_some()) {
+        let leftover = reader.buffer().to_vec();
+        drop(reader);
+        rpc_rt.spawn(async move {
+            if let Err(error) =
+                crate::rpc::server::serve_unix(first, leftover, stream, rpc_ctx).await
+            {
+                eprintln!("praxis: rpc: {error}");
+            }
+        });
+        return Ok(());
+    }
+    let mut link = Link { writer: stream };
+    let request: Value = serde_json::from_str(&first)?;
     let op = request["op"].as_str();
     if let Err(error) = admit(&svc, &request, op) {
         return link.error(&error.to_string());
@@ -705,7 +745,7 @@ fn permission(op: &str, request: &Value) -> Option<Permission> {
 }
 
 /// The `[[remote]]` entry of a request's origin, when there is one.
-fn remote<'a>(settings: &'a Settings, origin: &Value) -> Result<&'a Remote> {
+pub(crate) fn remote<'a>(settings: &'a Settings, origin: &Value) -> Result<&'a Remote> {
     let origin: Origin =
         serde_json::from_value(origin.clone()).map_err(|_| "origin needs a channel and a user")?;
     settings
@@ -723,7 +763,7 @@ fn remote<'a>(settings: &'a Settings, origin: &Value) -> Result<&'a Remote> {
 
 /// The workspaces of a remote that exist and are trusted, named as history
 /// names them.
-fn admitted(svc: &Service, remote: &Remote) -> Vec<String> {
+pub(crate) fn admitted(svc: &Service, remote: &Remote) -> Vec<String> {
     remote
         .workspaces
         .iter()
@@ -1923,7 +1963,7 @@ fn follow(mut link: Link, rx: Receiver<Frame>) -> Result<()> {
 
 /// The slot of a session that exists in history. An id from a request that
 /// names no session never gets a registry entry.
-fn slot(registry: &Registry, state: &Path, id: &str) -> Result<SessionSlot> {
+pub(crate) fn slot(registry: &Registry, state: &Path, id: &str) -> Result<SessionSlot> {
     let mut guard = registry.lock().unwrap();
     if let Some(slot) = guard.get(id) {
         return Ok(slot.clone());
@@ -2062,18 +2102,10 @@ fn event_line(event: &Event) -> String {
 }
 
 struct Link {
-    reader: BufReader<UnixStream>,
     writer: UnixStream,
 }
 
 impl Link {
-    fn new(stream: UnixStream) -> Result<Self> {
-        Ok(Self {
-            reader: BufReader::new(stream.try_clone()?),
-            writer: stream,
-        })
-    }
-
     fn line(&mut self, line: &str) -> Result<()> {
         self.writer.write_all(line.as_bytes())?;
         self.writer.write_all(b"\n")?;
@@ -2083,14 +2115,6 @@ impl Link {
 
     fn send(&mut self, value: &Value) -> Result<()> {
         self.line(&value.to_string())
-    }
-
-    fn next(&mut self) -> Result<Option<Value>> {
-        let mut line = String::new();
-        if self.reader.read_line(&mut line)? == 0 {
-            return Ok(None);
-        }
-        Ok(Some(serde_json::from_str(&line)?))
     }
 
     fn error(&mut self, message: &str) -> Result<()> {
