@@ -26,8 +26,12 @@ fn run_chat(
     marker: &str,
     final_text: &str,
 ) {
+    let test = std::thread::current()
+        .name()
+        .unwrap_or("unnamed")
+        .to_owned();
     let root = env::temp_dir().join(format!(
-        "praxis-chat-{}-{}",
+        "praxis-chat-{test}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

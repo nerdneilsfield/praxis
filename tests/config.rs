@@ -213,7 +213,10 @@ fn model_catalog_switch_and_effort_persist() {
         ..Default::default()
     })
     .unwrap();
-    assert_eq!(without_override.base_url.as_deref(), Some(model_url));
+    assert_eq!(
+        without_override.base_url.as_deref(),
+        Some("http://127.0.0.1:1/v1")
+    );
     let options = || Options {
         workspace: Some(root.clone()),
         config: Some(config_path.clone()),

@@ -781,7 +781,7 @@ impl ModelCatalog {
         Ok(RuntimeModel {
             id: spec.id.clone(),
             api: spec.api,
-            base_url: spec.base_url.clone(),
+            base_url: model.base_url.clone(),
             api_key,
             max_tokens: spec.reserve_output_tokens,
             headers,
@@ -978,7 +978,7 @@ impl Config {
             resolve(opts.base_url, "PRAXIS_BASE_URL", None::<String>, &global);
         let default_base_url = g.model.base_url.clone();
         let mut model_catalog = ModelCatalog::load(&models_path)?;
-        if let Some(base_url) = base_override.as_ref().or(default_base_url.as_ref()) {
+        if let Some(base_url) = base_override.as_ref() {
             for spec in model_catalog.models.values_mut() {
                 spec.base_url = Some(base_url.clone());
             }
