@@ -979,7 +979,10 @@ impl App {
         let (tx, rx) = mpsc::channel();
         self.sender = Some(tx.clone());
         self.receiver = Some(rx);
-        let config = self.config.clone();
+        let mut config = self.config.clone();
+        if self.session.is_none() {
+            config.model = self.model.clone();
+        }
         let session = self.session.clone();
         thread::spawn(move || {
             if let Err(error) = run_worker(config, session, prompt, tx.clone()) {
@@ -1027,16 +1030,18 @@ impl App {
                         && let Some(model) = &provider.default_model
                     {
                         let key = format!("{}/{model}", provider.id);
-                        self.config.model = Some(key.clone());
                         if let Some(id) = self.session.as_deref() {
-                            crate::Session::resume(&self.load_config()?, id)?;
+                            let selected = Config::load(Options {
+                                model: Some(key.clone()),
+                                ..self.options()
+                            })?;
+                            crate::Session::resume(&selected, id)?;
                         }
                         self.model = Some(key);
                     }
                     self.status = format!("{} connected", provider.label);
                 } else {
                     if self.session.is_none() {
-                        self.config.model = config.model_explicit.then_some(config.model).flatten();
                         self.model = self.load_config()?.model;
                     }
                     self.status = report;
@@ -1051,7 +1056,11 @@ impl App {
     }
 
     fn load_config(&self) -> Result<Config> {
-        Config::load(Options {
+        Config::load(self.options())
+    }
+
+    fn options(&self) -> Options {
+        Options {
             workspace: Some(self.config.workspace.clone()),
             config: self
                 .config
@@ -1060,7 +1069,7 @@ impl App {
             state_dir: Some(self.config.state_dir.clone()),
             model: self.config.model.clone(),
             base_url: self.config.base_url.clone(),
-        })
+        }
     }
 
     fn cancel(&mut self) {
