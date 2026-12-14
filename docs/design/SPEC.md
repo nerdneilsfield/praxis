@@ -103,6 +103,7 @@ Praxis 是一个面向编程智能体的通用运行环境。它让模型能把�
 | [CLI](cli.md) | 脚本怎样明确表达操作、取得结果和继续工作 |
 | [TUI](tui.md) | 人如何了解进度、改变方向和分配注意力 |
 | [Daemon](daemon.md) | 谁持有任务，怎样跨终端交付指令和恢复进度 |
+| [RPC](rpc.md) | 客户端怎样经 JSON-RPC 在本机或经 SSH 使用 Daemon |
 | [ACP](acp.md) | 编辑器怎样经 Agent Client Protocol 接入同一批会话 |
 | [Python 库](python.md) | 模型的程序怎样直接调用运行时能力 |
 | [Agents](agents.md) | 模型怎样派生、等待和控制子智能体 |
