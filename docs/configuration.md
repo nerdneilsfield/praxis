@@ -22,6 +22,8 @@
 
 自定义 provider 用 `praxis auth login --custom [ID] [--base-url URL] [--api FORMAT]` 接入，TUI 里在 `/login` 菜单选 `custom provider`。没给的参数会在终端提示输入，API 格式是 `openai-responses`、`openai-completions` 或 `anthropic-messages`。key 按 API key 账户的格式存进 `auth.json`；`baseUrl`、`api` 和从 `GET <baseUrl>/models` 拉到的模型写进 `models.json`。`praxis models --refresh` 会重新拉取自定义 provider 的模型列表，已有条目里手写的名称、窗口和单价保留不变。
 
+同一 provider 支持保存多个账户。`praxis auth login <provider> --account <NAME>`（可与 `--custom` 同用）把凭据写入 `auth.json` 的 `<provider>@<NAME>` 键，不传 `--account` 时保持写入 `<provider>` 键。每个 provider 全局只能有一个启用账户，选择结果存在 `auth.json` 同级目录的 `active-accounts.json`（未设置时默认使用裸 `<provider>` 键），所有 API key 读取、OAuth 刷新写回、自定义模型刷新与诊断均通过当前启用账户解析。
+
 ### OAuth 账户
 
 下列 6 个账户通过 OAuth 授权，运行时固定绑定内置官方接口地址，不受 `--base-url` 或 `PRAXIS_BASE_URL` 覆盖：
@@ -166,7 +168,7 @@ workspaces = ["~/src/repo"]
 
 目录中的模型统一以 `<provider>/<id>` 注册；通过 `[model].name`、`--model`、`PRAXIS_MODEL` 或 `/model` 选择时可传入 `<provider>/<id>`，当某个 `id` 在目录中唯一时可直接传 `<id>`。每个 provider 支持配置 `name`、`baseUrl`、`defaultModel`、`api`、`apiKey`、`apiKeyEnv` 与 `headers`，单个模型条目可覆盖 `baseUrl` 与 `api`，并配置 `name`、`contextWindow`（默认 `128000`）、`maxTokens`（默认 `16384`）与 `cost`；`api` 可取 `"openai-responses"`、`"openai-completions"`、`"anthropic-messages"` 或 `"openai-codex-responses"`。
 
-`apiKey` 与 `headers` 字段值支持 `$VAR` / `${VAR}` 与 `~` 展开，也支持以 `!` 开头通过 `/bin/sh -c <cmd>` 取值（如 `"!pass show api/openai"`，取标准输出并去除首尾空白）。`models.json` 引用到的环境变量名会自动加入子进程环境变量过滤清单，防止模型执行的命令或本地 MCP 服务意外读取用户密钥，展开后的凭据与请求头值也不会写入 `history.db`。`cost` 下的 `input`、`cacheRead`、`cacheWrite` 与 `output` 单位均为美元 / 百万 token。
+`apiKey` 与 `headers` 字段值支持 `$VAR` / `${VAR}` 与 `~` 展开，也支持以 `!` 开头通过 `/bin/sh -c <cmd>` 取值（如 `"!pass show api/openai"`，取标准输出并去除首尾空白）；`headers` 值中的 `{session_id}` 会在构建请求时替换为当前 Praxis 会话 ID（内置 `opencode-go` 与 `minimax-code` / `minimax-code-global` 亦通过该配置发送会话头，用户 `models.json` 为同一 provider 配置 `headers` 时会覆盖内置请求头）。`models.json` 引用到的环境变量名会自动加入子进程环境变量过滤清单，防止模型执行的命令或本地 MCP 服务意外读取用户密钥，展开后的凭据与请求头值也不会写入 `history.db`。`cost` 下的 `input`、`cacheRead`、`cacheWrite` 与 `output` 单位均为美元 / 百万 token。
 
 ## 项目配置 `.praxis/project.toml`
 
