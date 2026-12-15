@@ -1943,13 +1943,16 @@ async fn fetch_board(
 }
 
 /// Follow the lifecycle of every session of the workspace for as long as the
-/// terminal runs. A connection that ends is replaced from the last cursor.
+/// terminal runs. A connection that ends is replaced from the last cursor;
+/// until then the status line says why the daemon is not there.
 async fn watch_loop(tx: UnboundedSender<Msg>, target: RpcTarget, workspace: String) {
     let mut cursor = 0i64;
     loop {
-        if let Err(err) = watched_once(&target, &workspace, &tx, &mut cursor).await {
-            let _ = err;
-        }
+        let error = match watched_once(&target, &workspace, &tx, &mut cursor).await {
+            Ok(()) => "daemon disconnected".to_owned(),
+            Err(error) => error,
+        };
+        let _ = tx.send(Msg::Ready(Err(error)));
         tokio::time::sleep(RETRY).await;
     }
 }
