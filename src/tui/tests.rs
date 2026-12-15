@@ -86,7 +86,7 @@ fn app() -> App {
     let cfg = WorkerConfig {
         workspace: "/tmp/work".into(),
         state_dir: "/tmp/state".into(),
-        tabs_dir: "/tmp/state/tui-tabs".into(),
+        tabs_dir: Some("/tmp/state/tui-tabs".into()),
         config_path: "/tmp/config.toml".into(),
         config_explicit: false,
         model: None,

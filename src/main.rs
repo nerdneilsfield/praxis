@@ -198,6 +198,18 @@ struct Start {
     base_url: Option<String>,
 }
 
+impl Start {
+    fn merge(self, other: Self) -> Self {
+        Self {
+            session: self.session.or(other.session),
+            last: self.last || other.last,
+            model: self.model.or(other.model),
+            effort: self.effort.or(other.effort),
+            base_url: self.base_url.or(other.base_url),
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Action {
     /// Send a message, wait for the turn and print the answer
@@ -269,6 +281,12 @@ enum Action {
         start: Start,
         #[arg(required = true)]
         topic: Vec<String>,
+    },
+    /// Open an inline quick-chat session in the terminal scrollback
+    Chat {
+        #[command(flatten)]
+        start: Start,
+        question: Vec<String>,
     },
     /// Manage scheduled prompts delivered to sessions
     #[command(subcommand)]
@@ -764,21 +782,25 @@ fn cli() -> Result<ExitCode> {
         prompt,
         action,
     } = Cli::parse();
-    // `grill` is the TUI with the grill message as its first message. Its
-    // start options may come before or after the word `grill`.
-    let (start, prompt, action) = match action {
+    // `grill` and `chat` both open the TUI with their own start options merged
+    // over the root command's.
+    let (start, prompt, inline, action) = match action {
         Some(Action::Grill { start: own, topic }) => (
-            Start {
-                session: own.session.or(start.session),
-                last: own.last || start.last,
-                model: own.model.or(start.model),
-                effort: own.effort.or(start.effort),
-                base_url: own.base_url.or(start.base_url),
-            },
+            own.merge(start),
             Some(praxis::grill_prompt(&topic.join(" "))),
+            false,
             None,
         ),
-        action => (start, prompt, action),
+        Some(Action::Chat {
+            start: own,
+            question,
+        }) => (
+            own.merge(start),
+            (!question.is_empty()).then(|| question.join(" ")),
+            true,
+            None,
+        ),
+        action => (start, prompt, false, action),
     };
     let target = resolve_target(&global)?;
     let Some(action) = action else {
@@ -791,7 +813,7 @@ fn cli() -> Result<ExitCode> {
             let config = Config::load(opts)?;
             let worker_cfg = WorkerConfig {
                 workspace: config.workspace.clone(),
-                tabs_dir: config.state_dir.join("tui-tabs"),
+                tabs_dir: (!inline).then(|| config.state_dir.join("tui-tabs")),
                 state_dir: config.state_dir.clone(),
                 config_path: config.config_path.clone(),
                 config_explicit: config.config_explicit,
@@ -800,7 +822,8 @@ fn cli() -> Result<ExitCode> {
                 effort: config.effort.clone(),
                 context_window: config.context_window,
                 remote: None,
-                fullscreen: praxis::config::Tui::load(global.config.as_deref())?.fullscreen,
+                fullscreen: !inline
+                    && praxis::config::Tui::load(global.config.as_deref())?.fullscreen,
             };
             run_tui(target, worker_cfg, None, None, prompt)?;
             return Ok(ExitCode::SUCCESS);
@@ -869,7 +892,7 @@ fn cli() -> Result<ExitCode> {
         let worker_cfg = WorkerConfig {
             workspace: PathBuf::from(resolved_ws),
             state_dir: PathBuf::from(resolved_state),
-            tabs_dir,
+            tabs_dir: (!inline).then_some(tabs_dir),
             config_path: PathBuf::from(resolved_cfg),
             config_explicit: cfg_arg.is_some(),
             model,
@@ -878,10 +901,11 @@ fn cli() -> Result<ExitCode> {
             context_window,
             remote: target.remote_host().map(str::to_owned),
             // A remote `--config` names a file over there; this one is local.
-            fullscreen: praxis::config::Tui::load(
-                global.config.as_deref().filter(|_| !target.is_remote()),
-            )?
-            .fullscreen,
+            fullscreen: !inline
+                && praxis::config::Tui::load(
+                    global.config.as_deref().filter(|_| !target.is_remote()),
+                )?
+                .fullscreen,
         };
         run_tui(target, worker_cfg, Some(client), session, prompt)?;
         return Ok(ExitCode::SUCCESS);
@@ -1199,7 +1223,7 @@ fn cli() -> Result<ExitCode> {
         }
         Action::Acp => praxis::acp::run(target, opts)?,
         Action::Host(action) => praxis::host::run(action)?,
-        Action::Grill { .. } => unreachable!(),
+        Action::Grill { .. } | Action::Chat { .. } => unreachable!(),
         Action::Schedule(op) => schedule_command(&global, &target, op)?,
     }
     Ok(ExitCode::SUCCESS)

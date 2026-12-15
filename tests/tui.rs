@@ -57,12 +57,15 @@ struct Terminal {
     parser: vt100::Parser<Clipboard>,
     /// The last bytes written, in which a question to the terminal may be split.
     queries: Vec<u8>,
+    /// All bytes written by the child to the PTY.
+    raw: Vec<u8>,
 }
 
 impl Terminal {
     /// Feed what the program wrote to the screen, and answer the questions it
     /// asks the terminal: where the cursor is, and what the terminal is.
     fn feed(&mut self, buf: &[u8]) {
+        self.raw.extend_from_slice(buf);
         self.parser.process(buf);
         self.queries.extend_from_slice(buf);
         let mut asked = |query: &[u8]| {
@@ -229,6 +232,10 @@ impl Ui {
         self.launch_daemon();
     }
     fn open(&mut self, session: Option<&str>) {
+        let args: Vec<&str> = session.map_or_else(Vec::new, |id| vec!["--session", id]);
+        self.open_args(&args);
+    }
+    fn open_args(&mut self, args: &[&str]) {
         let pair = native_pty_system().openpty(self.size).unwrap();
         let mut cmd = CommandBuilder::new(BIN);
         cmd.env_clear();
@@ -243,9 +250,7 @@ impl Ui {
         cmd.arg(self.root().join("config.toml"));
         cmd.arg("--state-dir");
         cmd.arg(&self.state);
-        if let Some(id) = session {
-            cmd.args(["--session", id]);
-        }
+        cmd.args(args);
         let child = pair.slave.spawn_command(cmd).unwrap();
         let mut reader = pair.master.try_clone_reader().unwrap();
         let input = pair.master.take_writer().unwrap();
@@ -264,6 +269,7 @@ impl Ui {
             input,
             output,
             queries: Vec::new(),
+            raw: Vec::new(),
             parser: vt100::Parser::new_with_callbacks(
                 std::num::NonZeroU16::new(self.size.rows).unwrap(),
                 std::num::NonZeroU16::new(self.size.cols).unwrap(),
@@ -272,6 +278,10 @@ impl Ui {
             ),
         });
         self.wait("输入消息");
+    }
+    fn raw_output(&mut self) -> &[u8] {
+        let _ = self.screen();
+        &self.terminal.as_ref().unwrap().raw
     }
     fn resume(&mut self, id: &str) {
         self.terminal.take();

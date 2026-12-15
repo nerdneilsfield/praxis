@@ -1391,15 +1391,22 @@ impl Driver {
             if first_message.is_some() {
                 self.app.initial = first_message;
             }
-        } else if first_message.is_some() {
-            self.app.new_tab(first_message);
+        } else if let Some(msg) = first_message {
+            if self.app.tabs().len() == 1 && self.app.session.is_none() && self.app.cells.is_empty()
+            {
+                self.app.initial = Some(msg);
+            } else {
+                self.app.new_tab(Some(msg));
+            }
         }
     }
 
     fn save_tabs(&mut self) {
         self.app.tabs_changed = false;
+        let Some(path) = tabs_path(&self.app.cfg) else {
+            return;
+        };
         let (sessions, active) = self.app.open_sessions();
-        let path = tabs_path(&self.app.cfg);
         let saved = SavedTabs { sessions, active };
         let written = path
             .parent()
@@ -2361,19 +2368,20 @@ struct SavedTabs {
     active: Option<String>,
 }
 
-fn tabs_path(cfg: &WorkerConfig) -> PathBuf {
+fn tabs_path(cfg: &WorkerConfig) -> Option<PathBuf> {
+    let dir = cfg.tabs_dir.as_ref()?;
     let root = config::project_root(&cfg.workspace).unwrap_or_else(|_| cfg.workspace.clone());
     let key = match &cfg.remote {
         Some(host) => format!("remote@{host}\0{}", root.to_string_lossy()),
         None => root.to_string_lossy().into_owned(),
     };
     let hash = format!("{:x}", Sha256::digest(key.as_bytes()));
-    cfg.tabs_dir.join(format!("{}.json", &hash[..16]))
+    Some(dir.join(format!("{}.json", &hash[..16])))
 }
 
 fn load_tabs(cfg: &WorkerConfig) -> SavedTabs {
-    std::fs::read(tabs_path(cfg))
-        .ok()
+    tabs_path(cfg)
+        .and_then(|path| std::fs::read(path).ok())
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
 }

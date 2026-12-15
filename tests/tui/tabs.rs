@@ -78,3 +78,50 @@ fn the_tabs_come_back_when_the_terminal_starts_again() {
     let screen = ui.wait("REPLY-FIRST");
     assert!(!screen.contains("REPLY-SECOND"), "{screen}");
 }
+
+#[test]
+fn chat_runs_inline_without_restoring_tabs_and_takes_follow_up() {
+    let server = MockServer::start();
+    reply(
+        &server,
+        "saved-tab",
+        &["你好", "追问"],
+        "REPLY-SAVED",
+        Duration::ZERO,
+    );
+    reply(&server, "你好", &["追问"], "REPLY-HELLO", Duration::ZERO);
+    reply(&server, "追问", &[], "REPLY-FOLLOWUP", Duration::ZERO);
+    let mut ui = Ui::new(100, 30);
+    local_model(&ui, &server);
+    ui.start();
+
+    ui.enter("saved-tab");
+    ui.wait("REPLY-SAVED");
+    ui.wait_idle();
+    ui.send("\x11");
+    ui.wait_exit();
+
+    // Even with fullscreen = true, `praxis chat` runs inline in a single new tab.
+    std::fs::write(
+        ui.root().join("config.toml"),
+        "[tui]\nfullscreen = true\n[model]\nname='tui-local'\n",
+    )
+    .unwrap();
+    ui.open_args(&["chat", "你好"]);
+    let screen = ui.wait("REPLY-HELLO");
+    ui.wait_idle();
+    assert!(!screen.contains("saved-tab"), "{screen}");
+    assert!(!screen.contains("REPLY-SAVED"), "{screen}");
+    assert!(
+        !ui.raw_output()
+            .windows(b"\x1b[?1049h".len())
+            .any(|w| w == b"\x1b[?1049h"),
+        "chat must not enter alternate screen"
+    );
+
+    ui.enter("追问");
+    ui.wait("REPLY-FOLLOWUP");
+    ui.wait_idle();
+    ui.send("\x04");
+    ui.wait_exit();
+}

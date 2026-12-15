@@ -32,7 +32,7 @@ use std::{
 pub struct WorkerConfig {
     pub workspace: PathBuf,
     pub state_dir: PathBuf,
-    pub tabs_dir: PathBuf,
+    pub tabs_dir: Option<PathBuf>,
     pub config_path: PathBuf,
     pub config_explicit: bool,
     pub model: Option<String>,
