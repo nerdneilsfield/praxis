@@ -1375,27 +1375,29 @@ pub(crate) fn take_notifies(state: &Path, target: &str, turn_id: &str) -> Result
     if !state.join("history.db").exists() {
         return Ok(Vec::new());
     }
-    let db = connect(&state.canonicalize()?)?;
-    let mut stmt =
-        db.prepare("SELECT id, holder, depth FROM notifies WHERE target=?1 AND turn_id=?2")?;
-    let rows = stmt
-        .query_map(params![target, turn_id], |row| {
+    let mut db = connect(&state.canonicalize()?)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let rows = {
+        let mut stmt =
+            tx.prepare("SELECT id, holder, depth FROM notifies WHERE target=?1 AND turn_id=?2")?;
+        let rows = stmt.query_map(params![target, turn_id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, i64>(2)?,
             ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(stmt);
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
     let mut notifies = Vec::new();
     for (id, holder, depth) in rows {
-        db.execute("DELETE FROM notifies WHERE id=?1", [&id])?;
+        tx.execute("DELETE FROM notifies WHERE id=?1", [&id])?;
         notifies.push(Notify {
             holder,
             depth: depth.max(0) as u32,
         });
     }
+    tx.commit()?;
     Ok(notifies)
 }
 
@@ -1478,10 +1480,21 @@ pub(crate) enum TurnWatch {
 
 /// Whether the latest turn of a session has ended. A session with no turn yet is pending.
 pub(crate) fn turn_watch(state: &Path, session: &str) -> Result<TurnWatch> {
-    let started = latest_turn(state, session)?;
+    let started_seq = if state.join("history.db").exists() {
+        let db = connect(&state.canonicalize()?)?;
+        db.query_row(
+            "SELECT seq FROM events WHERE session_id=?1 AND kind='turn_started' ORDER BY seq DESC LIMIT 1",
+            [session],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
     let outcome = turn_outcome(state, session)?;
-    match (started, outcome) {
-        (Some(started), Some(event)) if event.turn == started => Ok(TurnWatch::Finished(event)),
+    match (started_seq, outcome) {
+        (Some(seq), Some(event)) if event.seq >= seq => Ok(TurnWatch::Finished(event)),
+        (None, Some(event)) => Ok(TurnWatch::Finished(event)),
         _ => Ok(TurnWatch::Pending),
     }
 }
@@ -2391,5 +2404,60 @@ mod tests {
         assert_eq!(events[0].payload["unknown"], true);
         assert_eq!(events[0].payload["output"], UNKNOWN);
         assert!(recover(&state).unwrap().is_empty());
+    }
+
+    #[test]
+    fn take_notifies_consumes_rows_once() {
+        let fx = fixture();
+        let id = fx.history.session.clone();
+        for n in 0..8 {
+            insert_notify(&fx.state, &format!("asker-{n}"), 0, &id, None, Some("t1")).unwrap();
+        }
+        let consumed: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let got = take_notifies(&fx.state, &id, "t1").unwrap();
+                    consumed.fetch_add(got.len(), std::sync::atomic::Ordering::Relaxed);
+                });
+            }
+        });
+        assert_eq!(consumed.load(std::sync::atomic::Ordering::Relaxed), 8);
+        assert!(take_notifies(&fx.state, &id, "t1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn turn_watch_reports_failure_before_turn_started() {
+        let mut fx = fixture();
+        let id = fx.history.session.clone();
+        fx.history
+            .event_in("t1", "turn_started", &json!({}))
+            .unwrap();
+        fx.history
+            .event_in("t1", "turn_finished", &json!({"text": "ok"}))
+            .unwrap();
+        assert!(
+            matches!(turn_watch(&fx.state, &id).unwrap(), TurnWatch::Finished(ev) if ev.turn == "t1")
+        );
+
+        fx.history
+            .event_in("t2", "turn_failed", &json!({"reason": "early boom"}))
+            .unwrap();
+        assert!(
+            matches!(turn_watch(&fx.state, &id).unwrap(), TurnWatch::Finished(ev) if ev.turn == "t2" && ev.kind == "turn_failed")
+        );
+    }
+
+    #[test]
+    fn peek_turn_ignores_question_asked() {
+        let mut fx = fixture();
+        fx.history
+            .event_in(
+                "t1",
+                "question_asked",
+                &json!({"question_id": "q1", "from": "other", "text": "?"}),
+            )
+            .unwrap();
+        assert_eq!(fx.history.peek_turn().unwrap(), "t1");
     }
 }

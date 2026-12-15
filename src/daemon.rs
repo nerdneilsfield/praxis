@@ -151,7 +151,7 @@ pub(crate) struct SessionSlot {
     /// The owning session, when this one was spawned.
     parent: Option<String>,
     /// Always acquired before `entry` when persisting an event and broadcasting it.
-    event_lock: Arc<Mutex<()>>,
+    pub(crate) event_lock: Arc<Mutex<()>>,
 }
 
 /// A child turn this daemon started, and the parent turn that owns it.
@@ -423,7 +423,7 @@ pub(crate) fn spawn_background(state: &Path, config: Option<&Path>) -> Result<Ch
 }
 
 pub(crate) fn wait_until_stopped(state: &Path) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(12);
     while socket_path(state).exists() {
         if Instant::now() >= deadline {
             return Err("daemon did not stop".into());
@@ -435,6 +435,7 @@ pub(crate) fn wait_until_stopped(state: &Path) -> Result<()> {
 
 /// Listen on the socket of this state directory until the process ends.
 pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
     fs::create_dir_all(state)?;
     let state = state.canonicalize()?;
     let settings = Arc::new(Settings::load(config)?);
@@ -448,6 +449,9 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
     history::release_unanswered(&state)?;
     let listener = UnixListener::bind(&path)?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    let bound_id = fs::symlink_metadata(&path)
+        .ok()
+        .map(|meta| (meta.dev(), meta.ino()));
     eprintln!("praxis: listening on {}", path.display());
     let svc = Service {
         state,
@@ -477,13 +481,66 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
     let rpc_ctx = crate::rpc::server::RpcContext::new(svc.clone());
     let bridges = supervise(&svc.settings.bridge, &svc.state, Arc::clone(&svc.stopping));
     let outcome = listen(&listener, &svc, &rpc_ctx, rpc_rt.handle());
-    let _ = fs::remove_file(path);
     drop(listener);
     halt(&svc);
+    shutdown_sessions(&svc);
     if let Some(bridges) = bridges {
         let _ = bridges.join();
     }
+    remove_owned_socket(&path, bound_id);
+    rpc_rt.shutdown_timeout(Duration::from_millis(500));
     outcome
+}
+
+fn shutdown_sessions(svc: &Service) {
+    let slots: Vec<SessionSlot> = {
+        let mut cancels = Vec::new();
+        let slots: Vec<SessionSlot> = svc.registry.lock().unwrap().values().cloned().collect();
+        for slot in &slots {
+            let mut guard = slot.entry.lock().unwrap();
+            guard.user_paused = true;
+            guard.redirect = None;
+            guard.queue.clear();
+            guard.held.clear();
+            if let Some(turn) = &guard.active {
+                cancels.push(turn.cancellation.clone());
+            }
+        }
+        for cancel in cancels {
+            cancel.cancel();
+        }
+        slots
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let busy = slots.iter().any(|slot| {
+            let guard = slot.entry.lock().unwrap();
+            guard.working || guard.undoing
+        });
+        if !busy {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    for slot in &slots {
+        let busy = {
+            let guard = slot.entry.lock().unwrap();
+            guard.working || guard.undoing
+        };
+        if !busy {
+            slot.kernels.lock().unwrap().clear();
+        }
+    }
+}
+
+fn remove_owned_socket(path: &Path, bound_id: Option<(u64, u64)>) {
+    use std::os::unix::fs::MetadataExt;
+    if let Some(expected) = bound_id
+        && let Ok(meta) = fs::symlink_metadata(path)
+        && (meta.dev(), meta.ino()) == expected
+    {
+        let _ = fs::remove_file(path);
+    }
 }
 
 /// Accept connections until the service is asked to stop.
@@ -539,15 +596,7 @@ fn supervise(
                         .stderr(Stdio::from(log));
                     // `serve()` runs `supervise` on the daemon's long-lived main thread,
                     // so `PR_SET_PDEATHSIG` tracks the daemon's lifetime across SIGKILL.
-                    unsafe {
-                        command.pre_exec(|| {
-                            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
-                                Err(io::Error::last_os_error())
-                            } else {
-                                Ok(())
-                            }
-                        });
-                    }
+                    crate::cancel::set_pdeathsig(&mut command);
                     command.spawn()
                 });
             match child {
@@ -690,6 +739,12 @@ impl OpError {
             || message.contains("cannot be empty")
             || message.contains("empty message")
             || message.contains("needs a session")
+            || message.contains("ambiguous session")
+            || message.contains("unknown model")
+            || message.contains("unknown reasoning effort")
+            || message.contains("unknown effort")
+            || message.contains("already in use")
+            || message.contains("is not a user message")
         {
             RpcErrorCode::Invalid
         } else {
@@ -873,13 +928,60 @@ pub(crate) fn run_control_op(
     result.map_err(OpError::classify)
 }
 
+/// Queue a follow-up prompt for the next turn of a session. If the session is
+/// already running, append to its queue; otherwise load its config outside the
+/// global lock and start the turn.
+#[allow(clippy::too_many_arguments)]
+fn finish_queued_op(
+    svc: &Service,
+    session_slot: &SessionSlot,
+    mut guard: std::sync::MutexGuard<'_, Entry>,
+    event_guard: std::sync::MutexGuard<'_, ()>,
+    lifecycle: std::sync::MutexGuard<'_, ()>,
+    id: &str,
+    text: &str,
+    replaced: Option<i64>,
+    origin: Option<Value>,
+    claim: Option<Claim>,
+    make_claim: impl FnOnce(i64, Option<&str>) -> Value,
+) -> std::result::Result<(i64, Option<String>), OpError> {
+    let event = append_inbox(
+        svc,
+        session_slot,
+        &mut guard,
+        "inbox",
+        "inbox_queued",
+        json!({"text": text}),
+        replaced,
+        origin.as_ref(),
+    )
+    .map_err(OpError::classify)?;
+    guard.queue.push_back(InboxMessage {
+        seq: event.seq,
+        text: text.to_owned(),
+        origin,
+        from: None,
+        from_name: None,
+        depth: 0,
+        how: "queue".into(),
+    });
+    guard.user_paused = false;
+    let _ = history::set_unattended(&svc.state, id, 0);
+    drop(guard);
+    drop(event_guard);
+    drop(lifecycle);
+    let claim_val = make_claim(event.seq, None);
+    answered(claim, &claim_val).map_err(OpError::classify)?;
+    Ok((event.seq, None))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn queue_op(
     svc: &Service,
     id: &str,
     text: &str,
     replaced: Option<i64>,
-    options: Options,
+    mut options: Options,
     origin: Option<Value>,
     claim: Option<Claim>,
     make_claim: impl FnOnce(i64, Option<&str>) -> Value,
@@ -904,6 +1006,45 @@ pub(crate) fn queue_op(
     })?;
     history::require_workspace(workspace, &svc.state, id).map_err(OpError::classify)?;
     let session_slot = slot(&svc.registry, &svc.state, id).map_err(OpError::classify)?;
+    {
+        let lifecycle = svc.lifecycle.lock().unwrap();
+        if svc.stopping.load(Ordering::Relaxed) {
+            return Err(OpError::new(
+                crate::rpc::types::RpcErrorCode::Failed,
+                "daemon is stopping",
+            ));
+        }
+        let _event_guard = session_slot.event_lock.lock().unwrap();
+        let guard = session_slot.entry.lock().unwrap();
+        if guard.undoing {
+            return Err(OpError::new(
+                crate::rpc::types::RpcErrorCode::Busy,
+                format!("session {id} has an undo in progress"),
+            ));
+        }
+        if guard.working {
+            return finish_queued_op(
+                svc,
+                &session_slot,
+                guard,
+                _event_guard,
+                lifecycle,
+                id,
+                text,
+                replaced,
+                origin,
+                claim,
+                make_claim,
+            );
+        }
+        ensure_not_foreground(&svc.state, id, &guard).map_err(OpError::classify)?;
+    }
+    if options.config.is_none() {
+        options.config = history::stored_config(&svc.state, id)
+            .map_err(OpError::classify)?
+            .config_path;
+    }
+    let config = Config::load_for(options, Some(CatalogUse::Turn)).map_err(OpError::classify)?;
     let lifecycle = svc.lifecycle.lock().unwrap();
     if svc.stopping.load(Ordering::Relaxed) {
         return Err(OpError::new(
@@ -920,37 +1061,21 @@ pub(crate) fn queue_op(
         ));
     }
     if guard.working {
-        let event = append_inbox(
+        return finish_queued_op(
             svc,
             &session_slot,
-            &mut guard,
-            "inbox",
-            "inbox_queued",
-            json!({"text": text}),
+            guard,
+            _event_guard,
+            lifecycle,
+            id,
+            text,
             replaced,
-            origin.as_ref(),
-        )
-        .map_err(OpError::classify)?;
-        guard.queue.push_back(InboxMessage {
-            seq: event.seq,
-            text: text.to_owned(),
             origin,
-            from: None,
-            from_name: None,
-            depth: 0,
-            how: "queue".into(),
-        });
-        guard.user_paused = false;
-        let _ = history::set_unattended(&svc.state, id, 0);
-        drop(guard);
-        drop(_event_guard);
-        drop(lifecycle);
-        let claim_val = make_claim(event.seq, None);
-        answered(claim, &claim_val).map_err(OpError::classify)?;
-        return Ok((event.seq, None));
+            claim,
+            make_claim,
+        );
     }
     ensure_not_foreground(&svc.state, id, &guard).map_err(OpError::classify)?;
-    let config = Config::load_for(options, Some(CatalogUse::Turn)).map_err(OpError::classify)?;
     let mut session = Session::resume(&config, id).map_err(OpError::classify)?;
     let event = append_inbox(
         svc,
@@ -1152,7 +1277,7 @@ pub(crate) fn redirect_op(
         send_all(&mut guard, Frame::Line(event_line(&event)));
         // Pause existing queued items and undelivered steers: they remain
         // persisted in SQLite as undelivered and will not auto-run.
-        guard.queue.clear();
+        clear_queue_questions(svc, &session_slot, &mut guard, "session was redirected");
         guard.steers.clear();
         active.accepting_steer.store(false, Ordering::Release);
         guard.user_paused = false;
@@ -1414,6 +1539,7 @@ pub(crate) fn worktree_remove_op(
     force: bool,
 ) -> std::result::Result<(), OpError> {
     use crate::rpc::types::RpcErrorCode;
+    let (session_slot, _flag) = acquire_undo(svc, session)?;
     let record = history::worktree_record(&svc.state, session)
         .map_err(OpError::classify)?
         .ok_or_else(|| {
@@ -1425,21 +1551,6 @@ pub(crate) fn worktree_remove_op(
             "session has no worktree",
         ));
     };
-    let running = svc
-        .registry
-        .lock()
-        .unwrap()
-        .get(session)
-        .map(|slot| Arc::clone(&slot.entry));
-    if let Some(entry) = running {
-        let entry = entry.lock().unwrap();
-        if entry.working || entry.undoing {
-            return Err(OpError::new(
-                RpcErrorCode::Busy,
-                format!("session {session} has a turn or undo in progress"),
-            ));
-        }
-    }
     let parent = record
         .parent
         .ok_or_else(|| OpError::new(RpcErrorCode::Invalid, "worktree session has no parent"))?;
@@ -1466,6 +1577,7 @@ pub(crate) fn worktree_remove_op(
             ));
         }
     }
+    session_slot.kernels.lock().unwrap().clear();
     crate::worktree::remove(parent_path, &dest, force)
         .map_err(|error| OpError::new(RpcErrorCode::Failed, error.to_string()))?;
     history::clear_worktree(&svc.state, &record.workspace, &parent_ws)
@@ -1860,6 +1972,7 @@ fn user_deliver(
                         format!("unknown session {target}"),
                     )
                 })?;
+            let stored = history::stored_config(&svc.state, target).map_err(OpError::classify)?;
             let (seq, _) = queue_op(
                 svc,
                 target,
@@ -1868,6 +1981,7 @@ fn user_deliver(
                 Options {
                     workspace: Some(PathBuf::from(workspace)),
                     state_dir: Some(svc.state.clone()),
+                    config: stored.config_path,
                     ..Default::default()
                 },
                 None,
@@ -1962,11 +2076,9 @@ pub(crate) fn group_cancel_op(
     let members = require_group(svc, caller, name)?;
     let mut cancelled = Vec::new();
     for member in members {
-        if member.id == caller || !child_running(svc, &member.id) {
-            continue;
+        if member.id != caller && cancel_running_turn(svc, &member.id) {
+            cancelled.push(member.id);
         }
-        cancel_turn_op(svc, &member.id, None)?;
-        cancelled.push(member.id);
     }
     Ok(cancelled)
 }
@@ -2066,12 +2178,7 @@ pub(crate) fn agent_send_op(
     .map_err(OpError::classify)
 }
 
-pub(crate) fn agent_cancel_op(
-    svc: &Service,
-    caller: &str,
-    target: &str,
-) -> std::result::Result<(), OpError> {
-    require_child_op(svc, caller, target)?;
+fn cancel_running_turn(svc: &Service, target: &str) -> bool {
     let active = svc
         .registry
         .lock()
@@ -2081,12 +2188,25 @@ pub(crate) fn agent_cancel_op(
     match active {
         Some(turn) if turn.cancellation.cancel() => {
             turn.accepting_steer.store(false, Ordering::Release);
-            Ok(())
+            true
         }
-        _ => Err(OpError::new(
+        _ => false,
+    }
+}
+
+pub(crate) fn agent_cancel_op(
+    svc: &Service,
+    caller: &str,
+    target: &str,
+) -> std::result::Result<(), OpError> {
+    require_child_op(svc, caller, target)?;
+    if cancel_running_turn(svc, target) {
+        Ok(())
+    } else {
+        Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Invalid,
             format!("session {target} has no active turn"),
-        )),
+        ))
     }
 }
 
@@ -2115,8 +2235,6 @@ pub(crate) struct Posted {
     retained: bool,
     /// Turn this send is bound to, when it already has one.
     turn_id: Option<String>,
-    /// The notify row was inserted before the writer thread started.
-    armed: bool,
     /// Fire the notify immediately with this body. A steer that meets an open decision.
     poke: Option<String>,
 }
@@ -2234,7 +2352,6 @@ fn retain_send(
         duplicate: false,
         retained: true,
         turn_id: None,
-        armed: false,
         poke: None,
     })
 }
@@ -2313,7 +2430,6 @@ fn post_message(svc: &Service, id: &str, send: AgentSend<'_>) -> Result<Posted> 
             duplicate: true,
             retained: false,
             turn_id: None,
-            armed: false,
             poke: None,
         });
     }
@@ -2323,16 +2439,6 @@ fn post_message(svc: &Service, id: &str, send: AgentSend<'_>) -> Result<Posted> 
         "redirect" => post_redirect(svc, id, &send)?,
         _ => unreachable!(),
     };
-    if send.notify && !posted.duplicate && !posted.retained && !posted.armed {
-        history::insert_notify(
-            &svc.state,
-            send.from,
-            send.sender_depth,
-            id,
-            Some(posted.seq),
-            posted.turn_id.as_deref(),
-        )?;
-    }
     if let Some(body) = posted.poke.take()
         && let Some(turn) = posted.turn_id.as_deref()
     {
@@ -2341,9 +2447,103 @@ fn post_message(svc: &Service, id: &str, send: AgentSend<'_>) -> Result<Posted> 
     Ok(posted)
 }
 
+fn arm_notify(svc: &Service, id: &str, send: &AgentSend<'_>, seq: i64, turn_id: Option<&str>) {
+    if send.notify {
+        let _ = history::insert_notify(
+            &svc.state,
+            send.from,
+            send.sender_depth,
+            id,
+            Some(seq),
+            turn_id,
+        );
+    }
+}
+
+fn publish_question_asked(
+    svc: &Service,
+    slot: &SessionSlot,
+    guard: &mut Entry,
+    send: &AgentSend<'_>,
+    turn: &str,
+) {
+    if let Some(qid) = send.question_id {
+        publish_on_locked(
+            svc,
+            slot,
+            guard,
+            turn,
+            "question_asked",
+            &json!({
+                "question_id": qid,
+                "from": send.from,
+                "text": send.text,
+            }),
+        );
+    }
+}
+
+fn queue_busy_send(
+    svc: &Service,
+    slot: &SessionSlot,
+    guard: &mut Entry,
+    id: &str,
+    send: &AgentSend<'_>,
+    depth: u32,
+) -> Result<Posted> {
+    let event = append_inbox(
+        svc,
+        slot,
+        guard,
+        "inbox",
+        "inbox_queued",
+        send_payload(send, depth, None),
+        None,
+        None,
+    )?;
+    guard.queue.push_back(inbox_message(event.seq, send, depth));
+    publish_question_asked(svc, slot, guard, send, "inbox");
+    arm_notify(svc, id, send, event.seq, None);
+    Ok(Posted {
+        seq: event.seq,
+        duplicate: false,
+        retained: false,
+        turn_id: None,
+        poke: None,
+    })
+}
+
 fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
     let depth = message_depth(send);
     let slot = slot(&svc.registry, &svc.state, id)?;
+    {
+        let _lifecycle = svc.lifecycle.lock().unwrap();
+        if svc.stopping.load(Ordering::Relaxed) {
+            return Err("daemon is stopping".into());
+        }
+        let _events = slot.event_lock.lock().unwrap();
+        let mut guard = slot.entry.lock().unwrap();
+        if guard.undoing {
+            return Err(format!("session {id} has an undo in progress").into());
+        }
+        if guard.user_paused || depth_blocked(svc, send) {
+            return retain_send(svc, &slot, &mut guard, send, depth);
+        }
+        if guard.working {
+            return queue_busy_send(svc, &slot, &mut guard, id, send, depth);
+        }
+        ensure_not_foreground(&svc.state, id, &guard)?;
+    }
+    let stored = history::stored_config(&svc.state, id)?;
+    let config = Config::load_for(
+        Options {
+            workspace: Some(PathBuf::from(&slot.workspace)),
+            state_dir: Some(svc.state.clone()),
+            config: stored.config_path,
+            ..Default::default()
+        },
+        Some(CatalogUse::Turn),
+    )?;
     let lifecycle = svc.lifecycle.lock().unwrap();
     if svc.stopping.load(Ordering::Relaxed) {
         return Err("daemon is stopping".into());
@@ -2357,39 +2557,14 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
         return retain_send(svc, &slot, &mut guard, send, depth);
     }
     if guard.working {
-        let event = append_inbox(
-            svc,
-            &slot,
-            &mut guard,
-            "inbox",
-            "inbox_queued",
-            send_payload(send, depth, None),
-            None,
-            None,
-        )?;
-        guard.queue.push_back(inbox_message(event.seq, send, depth));
-        return Ok(Posted {
-            seq: event.seq,
-            duplicate: false,
-            retained: false,
-            turn_id: None,
-            armed: false,
-            poke: None,
-        });
+        return queue_busy_send(svc, &slot, &mut guard, id, send, depth);
     }
     ensure_not_foreground(&svc.state, id, &guard)?;
-    let config = Config::load_for(
-        Options {
-            workspace: Some(PathBuf::from(&slot.workspace)),
-            state_dir: Some(svc.state.clone()),
-            ..Default::default()
-        },
-        Some(CatalogUse::Turn),
-    )?;
     let mut session = Session::resume(&config, id)?;
     if !admit_unattended(svc, &slot, &mut guard)? {
         return retain_send(svc, &slot, &mut guard, send, depth);
     }
+    let next_id = session.next_turn()?;
     let event = append_inbox(
         svc,
         &slot,
@@ -2401,9 +2576,10 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
         None,
     )?;
     guard.delivering.insert(event.seq);
-    let next_id = session.next_turn()?;
     let turn = Turn::new(next_id, true, depth);
     let turn_id = turn.id.clone();
+    publish_question_asked(svc, &slot, &mut guard, send, &turn_id);
+    arm_notify(svc, id, send, event.seq, Some(&turn_id));
     guard.active = Some(Arc::clone(&turn));
     guard.working = true;
     session.set_event_lock(Arc::clone(&slot.event_lock));
@@ -2411,16 +2587,6 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
     drop(_events);
     observe(&mut session, &slot, &svc.watchers);
     drop(lifecycle);
-    let armed = send.notify
-        && history::insert_notify(
-            &svc.state,
-            send.from,
-            send.sender_depth,
-            id,
-            Some(event.seq),
-            Some(&turn_id),
-        )
-        .is_ok();
     let work = Work {
         op: TurnOp::Message(send.text.to_owned()),
         source_seq: Some(event.seq),
@@ -2436,7 +2602,6 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
         duplicate: false,
         retained: false,
         turn_id: Some(turn_id),
-        armed,
         poke: None,
     })
 }
@@ -2446,6 +2611,7 @@ fn post_steer(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
     let slot = slot(&svc.registry, &svc.state, id)?;
     let _events = slot.event_lock.lock().unwrap();
     let mut guard = slot.entry.lock().unwrap();
+    ensure_not_foreground(&svc.state, id, &guard)?;
     if guard.user_paused || depth_blocked(svc, send) {
         return retain_send(svc, &slot, &mut guard, send, depth);
     }
@@ -2482,16 +2648,15 @@ fn post_steer(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
             duplicate: false,
             retained: true,
             turn_id: None,
-            armed: false,
             poke: None,
         });
     }
+    arm_notify(svc, id, send, event.seq, Some(&target_turn));
     Ok(Posted {
         seq: event.seq,
         duplicate: false,
         retained: false,
         turn_id: Some(target_turn),
-        armed: false,
         poke: summary.map(|text| format!("decision_opened\n{text}")),
     })
 }
@@ -2521,6 +2686,7 @@ fn post_redirect(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted
             None,
         )?;
         let message = inbox_message(event.seq, send, depth);
+        arm_notify(svc, id, send, event.seq, None);
         if guard.decision_summary.is_some() {
             guard.held.push_back(message);
             return Ok(Posted {
@@ -2528,11 +2694,10 @@ fn post_redirect(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted
                 duplicate: false,
                 retained: false,
                 turn_id: None,
-                armed: false,
                 poke: None,
             });
         }
-        guard.queue.clear();
+        clear_queue_questions(svc, &slot, &mut guard, "session was redirected");
         guard.steers.clear();
         active.accepting_steer.store(false, Ordering::Release);
         if let Some(overridden) = guard.set_redirect(message) {
@@ -2544,7 +2709,6 @@ fn post_redirect(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted
                 duplicate: false,
                 retained: false,
                 turn_id: None,
-                armed: false,
                 poke: None,
             },
             active.cancellation.clone(),
@@ -2636,6 +2800,7 @@ fn retain_foreign(svc: &Service, slot: &SessionSlot, guard: &mut Entry) {
     }
     for seq in seqs {
         let _ = history::mark_retained(&svc.state, &slot.id, seq);
+        resolve_dropped_question(svc, slot, guard, seq, "session was cancelled");
     }
 }
 
@@ -2657,7 +2822,15 @@ fn flush_held(svc: &Service, slot: &SessionSlot, guard: &mut Entry) -> Option<Ca
         }
     }
     if let Some(message) = redirect {
-        guard.queue.clear();
+        if guard
+            .redirect
+            .as_ref()
+            .is_some_and(|current| current.seq > message.seq)
+        {
+            let _ = abandon(svc, slot, guard, message.seq, None);
+            return None;
+        }
+        clear_queue_questions(svc, slot, guard, "session was redirected");
         guard.steers.clear();
         let cancel = guard.active.as_ref().map(|active| {
             active.accepting_steer.store(false, Ordering::Release);
@@ -2668,12 +2841,17 @@ fn flush_held(svc: &Service, slot: &SessionSlot, guard: &mut Entry) -> Option<Ca
         }
         return cancel;
     }
+    if guard.redirect.is_some() {
+        return None;
+    }
     let accepting = guard
         .active
         .as_ref()
         .is_some_and(|active| active.accepting_steer.load(Ordering::Acquire));
     if accepting {
         guard.steers.extend(steers);
+    } else if !guard.user_paused {
+        guard.queue.extend(steers);
     }
     None
 }
@@ -2803,6 +2981,12 @@ pub(crate) fn session_ask_op(
         ));
     }
     let target = caller_target_op(svc, caller, raw_target)?;
+    if target == caller {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            "a session cannot ask itself",
+        ));
+    }
     let id = history::new_id();
     let depth = sender_depth(svc, caller);
     history::insert_question(&svc.state, &id, caller, depth, &target, text)
@@ -2859,18 +3043,6 @@ pub(crate) fn session_ask_op(
             format!("session {target} is paused"),
         ));
     }
-    let turn = posted.turn_id.as_deref().unwrap_or("inbox");
-    publish_on(
-        svc,
-        &target,
-        turn,
-        "question_asked",
-        &json!({
-            "question_id": id,
-            "from": caller,
-            "text": text,
-        }),
-    );
     Ok(id)
 }
 
@@ -2954,18 +3126,89 @@ fn queue_answer(svc: &Service, asker: &str, depth: u32, target: &str, text: &str
     );
 }
 
+fn publish_on_locked(
+    svc: &Service,
+    slot: &SessionSlot,
+    guard: &mut Entry,
+    turn: &str,
+    kind: &str,
+    payload: &Value,
+) {
+    if let Ok(event) = history::publish(&svc.state, &slot.id, turn, kind, payload, |event| {
+        notify_watchers(
+            &slot.id,
+            &slot.workspace,
+            &slot.project,
+            &svc.watchers,
+            event,
+        );
+    }) {
+        send_all(guard, Frame::Line(event_line(&event)));
+    }
+}
+
 fn publish_on(svc: &Service, session: &str, turn: &str, kind: &str, payload: &Value) {
-    let workspace = history::workspace(&svc.state, session)
+    let Ok(slot) = slot(&svc.registry, &svc.state, session) else {
+        return;
+    };
+    let _events = slot.event_lock.lock().unwrap();
+    let mut guard = slot.entry.lock().unwrap();
+    publish_on_locked(svc, &slot, &mut guard, turn, kind, payload);
+}
+
+fn clear_queue_questions(svc: &Service, slot: &SessionSlot, guard: &mut Entry, reason: &str) {
+    while let Some(dropped) = guard.queue.pop_front() {
+        resolve_dropped_question(svc, slot, guard, dropped.seq, reason);
+    }
+}
+
+fn resolve_dropped_question(
+    svc: &Service,
+    slot: &SessionSlot,
+    guard: &mut Entry,
+    seq: i64,
+    reason: &str,
+) {
+    let Ok(Some(question_id)) = history::event_question(&svc.state, &slot.id, seq) else {
+        return;
+    };
+    if history::resolve_question(&svc.state, &question_id, reason)
         .ok()
         .flatten()
-        .unwrap_or_default();
-    let project = history::project(&svc.state, session)
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| workspace.clone());
-    let _ = history::publish(&svc.state, session, turn, kind, payload, |event| {
-        notify_watchers(session, &workspace, &project, &svc.watchers, event);
-    });
+        .is_some()
+    {
+        publish_on_locked(
+            svc,
+            slot,
+            guard,
+            "inbox",
+            "question_answered",
+            &json!({"question_id": question_id, "text": reason}),
+        );
+    }
+}
+
+pub(crate) fn turn_watch(svc: &Service, id: &str) -> Result<history::TurnWatch> {
+    let slot = svc.registry.lock().unwrap().get(id).cloned();
+    if let Some(slot) = slot {
+        let guard = slot.entry.lock().unwrap();
+        if guard.undoing {
+            return Ok(history::TurnWatch::Pending);
+        }
+        if guard.working {
+            let active_turn = guard.active.as_ref().map(|t| t.id.clone());
+            drop(guard);
+            if let Some(active_turn) = active_turn {
+                if let Some(event) = history::turn_outcome(&svc.state, id)?
+                    && event.turn == active_turn
+                {
+                    return Ok(history::TurnWatch::Finished(event));
+                }
+                return Ok(history::TurnWatch::Pending);
+            }
+        }
+    }
+    history::turn_watch(&svc.state, id)
 }
 
 /// A turn that ends without `reply` answers the questions it was showing.
@@ -3004,21 +3247,13 @@ pub(crate) fn session_peer_cancel_op(
     raw_target: &str,
 ) -> std::result::Result<(), OpError> {
     let target = caller_target_op(svc, caller, raw_target)?;
-    let active = svc
-        .registry
-        .lock()
-        .unwrap()
-        .get(&target)
-        .and_then(|slot| slot.entry.lock().unwrap().active.clone());
-    match active {
-        Some(turn) if turn.cancellation.cancel() => {
-            turn.accepting_steer.store(false, Ordering::Release);
-            Ok(())
-        }
-        _ => Err(OpError::new(
+    if cancel_running_turn(svc, &target) {
+        Ok(())
+    } else {
+        Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Invalid,
             format!("session {target} has no active turn"),
-        )),
+        ))
     }
 }
 
@@ -3146,9 +3381,38 @@ fn observe(session: &mut Session, slot: &SessionSlot, watchers: &Watchers) {
     }));
 }
 
+struct DriveGuard {
+    slot: SessionSlot,
+    armed: bool,
+}
+
+impl Drop for DriveGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut guard) = self.slot.entry.lock() {
+            guard.active = None;
+            guard.working = false;
+            guard.delivering.clear();
+            guard.queue.clear();
+            guard.steers.clear();
+            guard.held.clear();
+            guard.redirect = None;
+            guard.decisions.clear();
+            guard.decision_summary = None;
+            send_all(&mut guard, Frame::Line(idle_state_line()));
+        }
+    }
+}
+
 /// Run the turns of a session one after another while it has work: the one
 /// that was submitted, then the queued or redirected ones.
 fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work, svc: Service) {
+    let mut exit_guard = DriveGuard {
+        slot: slot.clone(),
+        armed: true,
+    };
     session.set_hosted();
     session.kernels = slot.kernels.clone();
     let allow_delegation = slot.parent.is_none();
@@ -3171,6 +3435,19 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
                 turn: Arc::clone(&turn),
             }) as Box<dyn Inbox>
         }));
+        let question_id = if matches!(op, TurnOp::Message(_)) {
+            let question_id = source_seq.and_then(|seq| {
+                history::event_question(&svc.state, active.id(), seq)
+                    .ok()
+                    .flatten()
+            });
+            if let Some(id) = &question_id {
+                let _ = history::bind_question(&svc.state, id, &turn.id);
+            }
+            question_id
+        } else {
+            None
+        };
         let outcome = history::unattended_wakes(&svc.state, active.id())
             .and_then(|unattended| {
                 active.turn_started(
@@ -3184,14 +3461,6 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
             })
             .and_then(|()| match op {
                 TurnOp::Message(text) => {
-                    let question_id = source_seq.and_then(|seq| {
-                        history::event_question(&svc.state, active.id(), seq)
-                            .ok()
-                            .flatten()
-                    });
-                    if let Some(id) = &question_id {
-                        let _ = history::bind_question(&svc.state, id, &turn.id);
-                    }
                     let source = from.as_ref().map(|id| AgentSource {
                         id: id.as_str(),
                         name: from_name.as_deref(),
@@ -3268,7 +3537,10 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
         }
         match next {
             Some(next) => work = next,
-            None => return,
+            None => {
+                exit_guard.armed = false;
+                return;
+            }
         }
     }
 }
@@ -3438,6 +3710,18 @@ fn now_millis() -> u64 {
         .as_millis() as u64
 }
 
+fn idle_state_line() -> String {
+    json!({
+        "type": "state",
+        "caught_up": true,
+        "busy": false,
+        "turn_id": Value::Null,
+        "model": Value::Null,
+        "effort": Value::Null,
+    })
+    .to_string()
+}
+
 /// End one turn. If a redirect is pending, or the turn finished normally and a
 /// queued message is waiting, keep the session writer open and return the next
 /// work item; otherwise drop the session lock and tell every subscriber idle.
@@ -3463,7 +3747,7 @@ fn close(
     // sessions' messages to retained; do not start what is left in memory.
     guard.steers.clear();
     if guard.user_paused {
-        guard.queue.clear();
+        clear_queue_questions(svc, slot, &mut guard, "session was paused");
         guard.held.clear();
     }
 
@@ -3473,7 +3757,12 @@ fn close(
         } else if !guard.user_paused && outcome.is_ok() && !cancelled {
             guard.take_queued()
         } else {
-            guard.queue.clear();
+            clear_queue_questions(
+                svc,
+                slot,
+                &mut guard,
+                "target turn ended before queued question started",
+            );
             None
         };
         let Some(message) = message else {
@@ -3488,6 +3777,13 @@ fn close(
             Ok(false) => {
                 guard.delivering.remove(&message.seq);
                 let _ = history::mark_retained(&svc.state, &slot.id, message.seq);
+                resolve_dropped_question(
+                    svc,
+                    slot,
+                    &mut guard,
+                    message.seq,
+                    "unattended wake limit reached",
+                );
                 if message.how == "redirect" {
                     break None;
                 }
@@ -3515,6 +3811,7 @@ fn close(
     guard.active = None;
     guard.working = false;
     guard.delivering.clear();
+    send_all(&mut guard, Frame::Line(idle_state_line()));
     session.take();
     None
 }
@@ -3602,6 +3899,7 @@ fn abandon(
     )?;
     send_all(guard, Frame::Line(event_line(&event)));
     guard.forget(seq);
+    resolve_dropped_question(svc, slot, guard, seq, "question was dismissed");
     Ok(())
 }
 
@@ -3743,5 +4041,104 @@ mod tests {
         notify_watchers("s-a", "ws-a", "ws-a", &watchers, &event(2, "turn_finished"));
         assert!(rx_empty.try_recv().is_err());
         assert!(rx_a.try_recv().is_ok());
+    }
+
+    #[test]
+    fn op_error_classify_recognizes_invalid_messages() {
+        use crate::rpc::types::RpcErrorCode;
+        for msg in [
+            "ambiguous session abcd",
+            "unknown model gpt-x",
+            "unknown reasoning effort",
+            "name worker is already in use",
+            "seq 3 is not a user message of this session",
+        ] {
+            assert_eq!(OpError::classify(msg).code, RpcErrorCode::Invalid, "{msg}");
+        }
+    }
+
+    #[test]
+    fn flush_held_keeps_newer_redirect_and_queues_non_steerable_steers() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let workspace = root.path().join("work");
+        fs::create_dir_all(&workspace).unwrap();
+        let h = crate::history::History::create(
+            &workspace,
+            &state,
+            &crate::config::SessionConfig::default(),
+            &json!({}),
+            None,
+        )
+        .unwrap();
+        let sid = h.session.clone();
+        drop(h);
+
+        let svc = Service {
+            state: state.clone(),
+            settings: Arc::new(Settings::default()),
+            registry: Arc::new(Mutex::new(HashMap::new())),
+            watchers: Arc::new(Mutex::new(Vec::new())),
+            lifecycle: Arc::new(Mutex::new(())),
+            stopping: Arc::new(AtomicBool::new(false)),
+            spawned: Arc::new(Mutex::new(Vec::new())),
+        };
+        let slot = slot(&svc.registry, &svc.state, &sid).unwrap();
+        let e1 = crate::history::publish(
+            &svc.state,
+            &sid,
+            "t1",
+            "inbox_redirected",
+            &json!({"text": "old-held", "target_turn": "t1"}),
+            |_| {},
+        )
+        .unwrap();
+        let e2 = crate::history::publish(
+            &svc.state,
+            &sid,
+            "t1",
+            "inbox_redirected",
+            &json!({"text": "newer-user", "target_turn": "t1"}),
+            |_| {},
+        )
+        .unwrap();
+
+        let _ev = slot.event_lock.lock().unwrap();
+        let mut guard = slot.entry.lock().unwrap();
+        guard.active = Some(Turn::new("t1".into(), false, 0));
+        guard.set_redirect(InboxMessage {
+            seq: e2.seq,
+            text: "newer-user".into(),
+            origin: None,
+            from: None,
+            from_name: None,
+            depth: 0,
+            how: "redirect".into(),
+        });
+        guard.held.push_back(InboxMessage {
+            seq: e1.seq,
+            text: "old-held".into(),
+            origin: None,
+            from: None,
+            from_name: None,
+            depth: 0,
+            how: "redirect".into(),
+        });
+        assert!(flush_held(&svc, &slot, &mut guard).is_none());
+        assert_eq!(guard.redirect.as_ref().unwrap().seq, e2.seq);
+
+        guard.redirect = None;
+        guard.held.push_back(InboxMessage {
+            seq: 99,
+            text: "steered".into(),
+            origin: None,
+            from: Some("other".into()),
+            from_name: None,
+            depth: 1,
+            how: "steer".into(),
+        });
+        assert!(flush_held(&svc, &slot, &mut guard).is_none());
+        assert_eq!(guard.queue.len(), 1);
+        assert_eq!(guard.queue[0].seq, 99);
     }
 }

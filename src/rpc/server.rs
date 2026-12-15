@@ -103,39 +103,54 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
     }
 
     module
-        .register_method("daemon/status", |params, ctx, ext| {
+        .register_async_method("daemon/status", |params, ctx, ext| async move {
             let parsed: OriginOnly = parse_default(params)?;
             handlers::reject_remote(parsed.origin.as_ref(), "daemon/status")?;
             let build_match = ext
                 .get::<Arc<ConnectionState>>()
                 .is_none_or(|conn| conn.build_match.load(Ordering::Acquire));
-            let sessions = ctx
-                .svc
-                .registry
-                .lock()
-                .unwrap()
-                .iter()
-                .filter_map(|(id, slot)| {
-                    let entry = slot.entry.lock().unwrap();
-                    let busy = entry.working || entry.undoing;
-                    let subscribers = entry.subscriber_count();
-                    if !busy && subscribers == 0 {
-                        return None;
-                    }
-                    let (parent, name) = history::identity(&ctx.svc.state, id)
-                        .ok()
-                        .flatten()
-                        .unwrap_or((None, None));
-                    Some(ActiveSessionInfo {
-                        session_id: id.clone(),
-                        busy,
-                        turn_id: entry.active.as_ref().map(|turn| turn.id.clone()),
-                        subscribers,
-                        parent,
-                        name,
+            let svc = ctx.svc.clone();
+            let sessions = tokio::task::spawn_blocking(move || {
+                let active: Vec<(String, bool, Option<String>, usize)> = svc
+                    .registry
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|(id, slot)| {
+                        let entry = slot.entry.lock().unwrap();
+                        let busy = entry.working || entry.undoing;
+                        let subscribers = entry.subscriber_count();
+                        if !busy && subscribers == 0 {
+                            return None;
+                        }
+                        Some((
+                            id.clone(),
+                            busy,
+                            entry.active.as_ref().map(|turn| turn.id.clone()),
+                            subscribers,
+                        ))
                     })
-                })
-                .collect();
+                    .collect();
+                active
+                    .into_iter()
+                    .map(|(session_id, busy, turn_id, subscribers)| {
+                        let (parent, name) = history::identity(&svc.state, &session_id)
+                            .ok()
+                            .flatten()
+                            .unwrap_or((None, None));
+                        ActiveSessionInfo {
+                            session_id,
+                            busy,
+                            turn_id,
+                            subscribers,
+                            parent,
+                            name,
+                        }
+                    })
+                    .collect()
+            })
+            .await
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, format!("task failed: {e}")))?;
             Ok::<_, ErrorObjectOwned>(DaemonStatusResult {
                 pid: std::process::id(),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -415,7 +430,7 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                         let mut newly_finished = Vec::new();
                         for id in &ids {
                             if let history::TurnWatch::Finished(event) =
-                                history::turn_watch(&svc.state, id)
+                                daemon::turn_watch(&svc, id)
                                     .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
                             {
                                 newly_finished.push((id.clone(), daemon::event_frame(&event)));
@@ -1081,26 +1096,22 @@ fn prepare_subscribe(
         }
     })?;
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<daemon::Frame>();
-    let subscription = {
-        let mut guard = slot.entry.lock().unwrap();
-        daemon::Subscription::push(&slot.entry, &mut guard, tx)
-    };
-
     let config = history::stored_config(&svc.state, session_id)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
-    let events = history::read(&svc.state, session_id, after)
-        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
-
-    let (busy, turn_id, drained) = {
-        let guard = slot.entry.lock().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel::<daemon::Frame>();
+    let (subscription, events, busy, turn_id, drained) = {
+        let _event_guard = slot.event_lock.lock().unwrap();
+        let mut guard = slot.entry.lock().unwrap();
+        let subscription = daemon::Subscription::push(&slot.entry, &mut guard, tx);
+        let events = history::read(&svc.state, session_id, after)
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
         let busy = guard.working || guard.undoing;
         let turn_id = guard.active.as_ref().map(|t| t.id.clone());
         let mut drained = Vec::new();
         while let Ok(frame) = rx.try_recv() {
             drained.push(frame);
         }
-        (busy, turn_id, drained)
+        (subscription, events, busy, turn_id, drained)
     };
 
     Ok((
@@ -1157,6 +1168,13 @@ fn frame_to_notification(frame: &daemon::Frame) -> Option<SessionNotification> {
             turn_id: value["turn_id"].as_str().map(str::to_owned),
             delta: value["delta"].as_str()?.to_owned(),
         }),
+        "state" => Some(SessionNotification::State {
+            caught_up: value["caught_up"].as_bool()?,
+            busy: value["busy"].as_bool()?,
+            turn_id: value["turn_id"].as_str().map(str::to_owned),
+            model: value["model"].as_str().map(str::to_owned),
+            effort: value["effort"].as_str().map(str::to_owned),
+        }),
         _ => None,
     }
 }
@@ -1202,6 +1220,9 @@ where
             if svc_stop.stopping.load(Ordering::Acquire) {
                 daemon::wake_accept(&svc_stop);
             }
+        }
+        if svc_stop.stopping.load(Ordering::Acquire) {
+            daemon::wake_accept(&svc_stop);
         }
     });
 

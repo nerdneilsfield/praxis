@@ -2994,3 +2994,100 @@ fn foreground_delegate_writes_turn_started_and_finishes() -> Result<()> {
     assert_eq!(stdout.trim(), "parent done");
     Ok(())
 }
+
+fn session_ask_resolves_when_queued_question_is_redirected_or_group_cancelled() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let asker = settle(&layout, &mut gateway, "idle asker")?;
+    let target = settle(&layout, &mut gateway, "idle target")?;
+
+    let _busy = resume(&layout, &gateway.base_url(), &target, "long running turn")?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&request, "long running turn"), "{request}");
+    gateway.respond(python_sleep(30))?;
+
+    let mut asked = open_ask(
+        &layout.state,
+        &asker,
+        &target,
+        "queued question before redirect",
+        10_000,
+    )?;
+    rpc_request(
+        &layout.state,
+        "inbox/redirect",
+        json!({
+            "session_id": target,
+            "workspace": layout.workspace.canonicalize()?,
+            "text": "new direction",
+        }),
+    )?;
+    match ask_done(&mut asked)? {
+        SessionAskNotification::Done { text, timed_out } => {
+            assert!(!timed_out, "{text}");
+            assert!(text.contains("redirected"), "{text}");
+        }
+    }
+    let redirected = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&redirected, "new direction"), "{redirected}");
+    gateway.respond(final_answer("redirected done"))?;
+    wait_idle(&layout.state, &target)?;
+
+    // `group/cancel` leaves remaining members unpaused and skips already-finished ones.
+    let idle_member = settle(&layout, &mut gateway, "idle group member")?;
+    let active_member = settle(&layout, &mut gateway, "active group member")?;
+    rpc_request(
+        &layout.state,
+        "group/get",
+        json!({"name": "g", "session_id": asker}),
+    )?;
+    for m in [&idle_member, &active_member] {
+        rpc_request(
+            &layout.state,
+            "group/add",
+            json!({"name": "g", "session_id": asker, "session": m}),
+        )?;
+    }
+    let _active_turn = resume(&layout, &gateway.base_url(), &active_member, "cancel me")?;
+    gateway.request(Duration::from_secs(10))?;
+    let cancelled = rpc_request(
+        &layout.state,
+        "group/cancel",
+        json!({"name": "g", "session_id": asker}),
+    )?;
+    assert_eq!(
+        cancelled["cancelled"],
+        json!([active_member]),
+        "{cancelled}"
+    );
+    gateway.respond(final_answer("late"))?;
+    wait_idle(&layout.state, &active_member)?;
+
+    // Sending again after `group/cancel` starts a turn instead of retaining as user_paused.
+    let sent = rpc_request(
+        &layout.state,
+        "group/send",
+        json!({
+            "name": "g",
+            "session_id": asker,
+            "to": "@all",
+            "text": "after group cancel",
+            "how": "queue",
+            "notify": false,
+        }),
+    )?;
+    let retained_count = sent
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["retained"] == true)
+        .count();
+    assert_eq!(retained_count, 0, "{sent}");
+    for _ in 0..2 {
+        gateway.request(Duration::from_secs(10))?;
+        gateway.respond(final_answer("ok"))?;
+    }
+    drop(daemon);
+    Ok(())
+}
