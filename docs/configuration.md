@@ -2,7 +2,7 @@
 
 ## 文件位置与优先级
 
-全局配置默认为 `$HOME/.config/praxis/config.toml`。当通过 `--config` 或 `PRAXIS_CONFIG` 指定其他路径时，同目录下的 `models.json`、`mcp.json`、`auth.json`、`AGENTS.md`、`memories/MEMORY.md` 与 `skills/` 同步切换到该目录。远端同步的模型目录缓存 `catalog.cache` 保存在状态目录（默认 `$HOME/.local/state/praxis`）。
+全局配置默认为 `$HOME/.config/praxis/config.toml`。当通过 `--config` 或 `PRAXIS_CONFIG` 指定其他路径时，同目录下的 `models.json`、`mcp.json`、`auth.json`、`active-accounts.json`、`AGENTS.md`、`memories/MEMORY.md` 与 `skills/` 同步切换到该目录。远端同步的模型目录缓存 `catalog.cache` 保存在状态目录（默认 `$HOME/.local/state/praxis`）。
 
 配置值按以下优先级由高到低生效：
 
@@ -18,11 +18,11 @@
 
 > 警示：`auth.json` 存储 OAuth 刷新令牌与明文 API key，Unix 下文件权限设为 `0600`。将其随仓库提交或放到共享目录会泄露账户凭据；始终把 `auth.json` 保留在本机私有配置目录中。
 
-使用 `praxis auth login <provider>`（或在 TUI 输入 `/login`）保存凭据，使用 `praxis auth logout <provider>` 删除凭据，使用 `praxis auth status` 查看状态。在未显式指定 `--model`、`PRAXIS_MODEL`、`[model].name`，且未指定 `--base-url` 或 `[model].base_url` 时，Praxis 按内置顺序选择首个已登录账户的默认模型（该回退逻辑不检查 `models.json`）。
+使用 `praxis auth login [<provider>]`（或在 TUI 执行 `/login`）保存凭据，使用 `praxis auth logout <provider> [--account <name>]` 删除凭据，使用 `praxis auth status` 查看状态。在未显式指定 `--model`、`PRAXIS_MODEL`、`[model].name`，且未指定 `--base-url` 或 `[model].base_url` 时，Praxis 按内置顺序选择首个已登录启用账户的默认模型（该回退逻辑不检查 `models.json`）。
 
-自定义 provider 用 `praxis auth login --custom [ID] [--base-url URL] [--api FORMAT]` 接入，TUI 里在 `/login` 菜单选 `custom provider`。没给的参数会在终端提示输入，API 格式是 `openai-responses`、`openai-completions` 或 `anthropic-messages`。key 按 API key 账户的格式存进 `auth.json`；`baseUrl`、`api` 和从 `GET <baseUrl>/models` 拉到的模型写进 `models.json`。`praxis models --refresh` 会重新拉取自定义 provider 的模型列表，已有条目里手写的名称、窗口和单价保留不变。
+同一 provider 支持保存多个账户。传入 `--account <NAME>`（非空且不含 `@` 与空白字符）会把凭据写入 `auth.json` 的 `<provider>@<NAME>` 键，省略时写入 `<provider>` 键。为保持 `auth.json` 与 Pi 凭据格式兼容，全局启用账户选择单独保存在同目录的 `active-accounts.json`（Unix 下同样设为 `0600`，未指定时默认使用 `<provider>` 键）。`praxis auth login` 完成后自动激活该账户，`praxis auth use <provider> [--account <NAME>]` 用于切换启用账户，OAuth 令牌刷新也会写回当时读取的账户条目。
 
-同一 provider 支持保存多个账户。`praxis auth login <provider> --account <NAME>`（可与 `--custom` 同用）把凭据写入 `auth.json` 的 `<provider>@<NAME>` 键，不传 `--account` 时保持写入 `<provider>` 键。每个 provider 全局只能有一个启用账户，选择结果存在 `auth.json` 同级目录的 `active-accounts.json`（未设置时默认使用裸 `<provider>` 键），所有 API key 读取、OAuth 刷新写回、自定义模型刷新与诊断均通过当前启用账户解析。
+自定义 provider 可运行 `praxis auth login --custom [ID] [--base-url URL] [--api FORMAT]` 接入（可与 `--account` 同用），或在 TUI 的 `/login` 选择框中选择 `custom provider`。未提供的参数会在终端交互提示输入；`--api` 支持 `openai-responses`、`openai-completions` 与 `anthropic-messages`。密钥按 API key 账户写入 `auth.json` 并激活，`baseUrl`、`api` 与从 `GET <baseUrl>/models`（读取 `data[].id` 与 `display_name`）同步到的模型列表写入 `models.json`。运行 `praxis models --refresh` 会重新同步自定义 provider 的模型列表，并保留已有条目中手动填写的名称、上下文窗口、输出上限与价格字段。
 
 ### OAuth 账户
 
@@ -41,7 +41,7 @@
 
 ### API key 账户与内置订阅
 
-其余内置 provider 及 `models.json` 中的自定义 provider 采用 API key 鉴权，凭据读取优先级为：1. `auth.json` 中由 `praxis auth login <provider>` 录入的密钥；2. `api_key_env` 指定的环境变量（未覆盖时使用下表默认环境变量）；3. `models.json` 中对应 provider 声明的 `apiKey`。
+其余内置 provider 及 `models.json` 中的自定义 provider 采用 API key 鉴权，凭据读取优先级为：1. `auth.json` 中当前启用账户（`<provider>` 或 `<provider>@<NAME>`）的密钥；2. `api_key_env` 指定的环境变量（未覆盖时使用下表默认环境变量）；3. `models.json` 中对应 provider 声明的 `apiKey`。
 
 | 账户标识 | 显示名称 | 协议 | 默认模型 | 默认环境变量 |
 | --- | --- | --- | --- | --- |
@@ -69,7 +69,7 @@
 
 | 刷新类型 | 触发条件与行为 |
 | --- | --- |
-| 手动强制刷新 | 运行 `praxis models --refresh`，立即向远端同步并更新 `catalog.cache` |
+| 手动强制刷新 | 运行 `praxis models --refresh`，同步远端内置目录至 `catalog.cache` 并刷新自定义 provider 模型列表 |
 | 启动后台检查 | 进入 TUI 时在后台按 4 小时有效期检查并刷新，不阻塞界面渲染 |
 | 按需刷新 | 运行 `praxis models`、无参数 `/model`，或选用了尚未出现在本地目录中的订阅模型标识（如 `cline-pass/...`）时请求远端；非订阅与直连模式不联网查询 |
 
@@ -168,7 +168,11 @@ workspaces = ["~/src/repo"]
 
 目录中的模型统一以 `<provider>/<id>` 注册；通过 `[model].name`、`--model`、`PRAXIS_MODEL` 或 `/model` 选择时可传入 `<provider>/<id>`，当某个 `id` 在目录中唯一时可直接传 `<id>`。每个 provider 支持配置 `name`、`baseUrl`、`defaultModel`、`api`、`apiKey`、`apiKeyEnv` 与 `headers`，单个模型条目可覆盖 `baseUrl` 与 `api`，并配置 `name`、`contextWindow`（默认 `128000`）、`maxTokens`（默认 `16384`）与 `cost`；`api` 可取 `"openai-responses"`、`"openai-completions"`、`"anthropic-messages"` 或 `"openai-codex-responses"`。
 
-`apiKey` 与 `headers` 字段值支持 `$VAR` / `${VAR}` 与 `~` 展开，也支持以 `!` 开头通过 `/bin/sh -c <cmd>` 取值（如 `"!pass show api/openai"`，取标准输出并去除首尾空白）；`headers` 值还支持 `{session_id}`（Praxis 会话 ID）与 `{turn_id}`（当前回合 ID）模板变量，在构建请求时替换为对应 ID（内置 `opencode-go` 通过该配置发送 `x-opencode-session`、`x-opencode-request` 与 `x-opencode-client`，`minimax-code` / `minimax-code-global` 发送 `x-mavis-session-id`；用户 `models.json` 为同一 provider 配置 `headers` 时会覆盖内置请求头）。`models.json` 引用到的环境变量名会自动加入子进程环境变量过滤清单，防止模型执行的命令或本地 MCP 服务意外读取用户密钥，展开后的凭据与请求头值也不会写入 `history.db`。`cost` 下的 `input`、`cacheRead`、`cacheWrite` 与 `output` 单位均为美元 / 百万 token。
+`apiKey` 与 `headers` 字段值支持 `$VAR` / `${VAR}` 与 `~` 展开，也支持以 `!` 开头通过 `/bin/sh -c <cmd>` 取值（如 `"!pass show api/openai"`，取标准输出并去除首尾空白）。`models.json` 引用到的环境变量名会自动加入子进程环境变量过滤清单，防止模型执行的命令或本地 MCP 服务读取用户密钥，展开后的凭据与请求头值也不会写入 `history.db`。`cost` 下的 `input`、`cacheRead`、`cacheWrite` 与 `output` 单位均为美元 / 百万 token。
+
+`headers` 值还支持 `{session_id}`（创建模型客户端时替换为当前会话 ID）与 `{turn_id}`（每次模型请求替换为当前回合 ID）模板变量。各 provider 的会话请求头统一由目录配置声明而不在客户端代码中硬编码分支，自定义网关也可复用同一机制；例如内置 `opencode-go` 声明了 `x-opencode-session`、`x-opencode-request` 与 `x-opencode-client: "praxis"`，`minimax-code` 与 `minimax-code-global` 声明了 `x-mavis-session-id`。
+
+> 注意：在用户 `models.json` 中为内置 provider 配置非空 `headers` 映射会整体替换而非合并其内置请求头；覆盖 `opencode-go`、`minimax-code` 等内置 provider 的请求头时，必须将需要保留的 `{session_id}`、`{turn_id}` 等请求头一并写入。
 
 ## 项目配置 `.praxis/project.toml`
 
