@@ -604,7 +604,9 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                     let svc = ctx.svc.clone();
                     let caller = params.session_id.clone();
                     let name = params.name.clone();
+                    let origin = params.origin.clone();
                     move || {
+                        handlers::prepare_group_wait(&svc, origin.as_ref(), &name)?;
                         daemon::group_wait_view(&svc, &caller, &name)
                             .map_err(|e| rpc_error(e.code, e.message))
                     }

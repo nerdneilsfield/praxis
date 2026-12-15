@@ -1,7 +1,7 @@
 mod common;
 
 use praxis::rpc::{
-    client::{RpcClient, rpc_error_code},
+    client::{RpcClient, rpc_error_code, rpc_error_message},
     types::{GroupSendParams, SessionNotification, SessionQuestionReplyParams, WatchNotification},
 };
 use rusqlite::Connection;
@@ -1903,6 +1903,142 @@ fn a_worktree_child_reopens_under_the_main_checkout_project() -> Result<()> {
         }),
         "{frames:?}"
     );
+    drop(daemon);
+    Ok(())
+}
+
+fn rpc_failure(state: &Path, method: &str, params: Value) -> Result<String> {
+    let sock = praxis::daemon::socket_path(state);
+    rpc_rt()?.block_on(async move {
+        let client =
+            RpcClient::connect_unix(&sock, "agents-test", env!("CARGO_PKG_VERSION"), None).await?;
+        match client.request::<_, Value>(method, params).await {
+            Ok(value) => Err(format!("{method} succeeded: {value}").into()),
+            Err(error) => Ok(format!(
+                "{} {}",
+                rpc_error_code(&error).unwrap_or_default(),
+                rpc_error_message(&error)
+            )),
+        }
+    })
+}
+
+#[test]
+fn a_remote_group_call_follows_member_projects() -> Result<()> {
+    let layout = Layout::new()?;
+    let ws_b = layout.root.path.join("ws-b");
+    fs::create_dir_all(&ws_b)?;
+    let main = layout.workspace.canonicalize()?;
+    let other = ws_b.canonicalize()?;
+    let main_s = main.to_str().ok_or("non UTF-8 workspace")?.to_owned();
+    let other_s = other.to_str().ok_or("non UTF-8 workspace")?.to_owned();
+    praxis::config::set_project_trust(&layout.state, &main, true)?;
+    praxis::config::set_project_trust(&layout.state, &other, true)?;
+    let mut gateway = Gateway::start()?;
+    let config = format!(
+        "[model]\nname = \"reconnect-test\"\nbase_url = \"{}\"\n\
+         [[remote]]\nchannel = \"feishu\"\nuser = \"ou_a\"\n\
+         allow = [\"read\", \"message\", \"control\"]\nworkspaces = [\"{main_s}\"]\n",
+        gateway.base_url()
+    );
+    let daemon = Daemon::configured(&layout.home, &layout.workspace, &layout.state, &config)?;
+    let hidden: Value = rpc_request(
+        &layout.state,
+        "session/create",
+        json!({"workspace": other_s}),
+    )?;
+    let hidden_id = hidden["session_id"]
+        .as_str()
+        .ok_or("no session")?
+        .to_owned();
+    rpc_request(
+        &layout.state,
+        "group/get",
+        json!({"name": "secret", "session_id": hidden_id}),
+    )?;
+    rpc_request(
+        &layout.state,
+        "group/add",
+        json!({"name": "secret", "session": hidden_id, "session_id": ""}),
+    )?;
+    let origin = json!({"channel": "feishu", "user": "ou_a"});
+    let listed = rpc_request(&layout.state, "group/list", json!({"origin": origin}))?;
+    assert!(
+        listed["groups"]
+            .as_array()
+            .is_some_and(|groups| !groups.iter().any(|group| group["name"] == "secret")),
+        "{listed}"
+    );
+    let members = rpc_failure(
+        &layout.state,
+        "group/members",
+        json!({"name": "secret", "session_id": "", "origin": origin}),
+    )?;
+    assert!(members.contains("denied"), "{members}");
+
+    let stranger = rpc_rt()?.block_on({
+        let state = layout.state.clone();
+        async move {
+            let client = RpcClient::connect_unix(
+                &praxis::daemon::socket_path(&state),
+                "agents-test",
+                env!("CARGO_PKG_VERSION"),
+                None,
+            )
+            .await?;
+            match client
+                .subscribe::<_, Value>(
+                    "group/wait",
+                    json!({"name": "secret", "timeout": 200, "origin": {"channel": "feishu", "user": "stranger"}}),
+                    "group/wait/unwait",
+                )
+                .await
+            {
+                Ok(_) => Err::<String, Box<dyn std::error::Error>>(
+                    "group/wait accepted an unknown remote".into(),
+                ),
+                Err(error) => Ok(rpc_error_message(&error)),
+            }
+        }
+    })?;
+    assert!(
+        stranger.contains("not a configured remote") || stranger.contains("denied"),
+        "{stranger}"
+    );
+
+    let visible: Value = rpc_request(
+        &layout.state,
+        "session/create",
+        json!({"workspace": main_s}),
+    )?;
+    let visible_id = visible["session_id"]
+        .as_str()
+        .ok_or("no session")?
+        .to_owned();
+    rpc_request(
+        &layout.state,
+        "group/get",
+        json!({"name": "open", "session_id": visible_id}),
+    )?;
+    rpc_request(
+        &layout.state,
+        "group/add",
+        json!({"name": "open", "session": visible_id, "session_id": ""}),
+    )?;
+    let sent = rpc_failure(
+        &layout.state,
+        "group/send",
+        json!({
+            "name": "open",
+            "to": "@all",
+            "text": "from a remote",
+            "how": "queue",
+            "session_id": "",
+            "origin": origin
+        }),
+    )?;
+    assert!(sent.contains("calling session"), "{sent}");
+    expect_quiet(&mut gateway)?;
     drop(daemon);
     Ok(())
 }

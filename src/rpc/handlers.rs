@@ -11,10 +11,10 @@ use super::{
         GroupListParams, GroupListResult, GroupMembersResult, GroupNameParams, GroupSendParams,
         GroupSendResult, GroupSent, InboxDismissParams, InboxDismissResult, InboxQueueParams,
         InboxQueueResult, InboxRedirectParams, InboxRedirectResult, InboxSteerParams,
-        InboxSteerResult, ModelsListParams, Origin, RpcErrorCode, SessionCreateParams,
-        SessionCreateResult, SessionEvent, SessionForkResult, SessionHistoryParams,
-        SessionHistoryResult, SessionIdParams, SessionNameParams, SessionNameResult,
-        SessionPeerControlParams, SessionPeerStatusResult, SessionPeersResult,
+        InboxSteerResult, ModelsListParams, Origin, RpcErrorCode, RpcErrorData,
+        SessionCreateParams, SessionCreateResult, SessionEvent, SessionForkResult,
+        SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionNameParams,
+        SessionNameResult, SessionPeerControlParams, SessionPeerStatusResult, SessionPeersResult,
         SessionPendingResult, SessionQuestionReplyParams, SessionReplyResult, SessionResolveParams,
         SessionResolveResult, SessionRevertResult, SessionRunState, SessionSummary,
         SessionUnwatchParams, SessionWatchInfo, SessionWatchParams, SessionWatchResult,
@@ -1071,20 +1071,60 @@ fn group_permission(
     )
 }
 
+fn error_code(err: &ErrorObjectOwned) -> Option<RpcErrorCode> {
+    err.data()
+        .and_then(|raw| serde_json::from_str::<RpcErrorData>(raw.get()).ok())
+        .map(|data| data.code)
+}
+
+/// A remote may use a group only when every member's project is admitted.
+/// A group with no members has nothing to hide.
+fn group_members_admitted(
+    svc: &Service,
+    origin: Option<&Origin>,
+    needed: Permission,
+    name: &str,
+) -> std::result::Result<(), ErrorObjectOwned> {
+    let Some(origin) = origin else {
+        return Ok(());
+    };
+    let members = history::group_members(&svc.state, name)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    for member in members {
+        let ws = session_workspace(svc, &member.id, None)?;
+        check_origin(svc, Some(origin), needed, Some(&ws))?;
+    }
+    Ok(())
+}
+
+fn group_visible(
+    svc: &Service,
+    origin: Option<&Origin>,
+    name: &str,
+) -> std::result::Result<bool, ErrorObjectOwned> {
+    match group_members_admitted(svc, origin, Permission::Read, name) {
+        Ok(()) => Ok(true),
+        Err(err) if error_code(&err) == Some(RpcErrorCode::Denied) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 pub(super) fn group_list(
     svc: &Service,
     params: GroupListParams,
 ) -> std::result::Result<GroupListResult, ErrorObjectOwned> {
     group_permission(svc, params.origin.as_ref(), false)?;
-    let groups = daemon::group_list_op(svc)
-        .map_err(map_op_err)?
-        .into_iter()
-        .map(|group| super::types::GroupInfo {
+    let mut groups = Vec::new();
+    for group in daemon::group_list_op(svc).map_err(map_op_err)? {
+        if !group_visible(svc, params.origin.as_ref(), &group.name)? {
+            continue;
+        }
+        groups.push(super::types::GroupInfo {
             name: group.name,
             creator: group.creator,
             members: group.members as usize,
-        })
-        .collect();
+        });
+    }
     Ok(GroupListResult { groups })
 }
 
@@ -1093,6 +1133,17 @@ pub(super) fn group_get(
     params: GroupNameParams,
 ) -> std::result::Result<GroupGetResult, ErrorObjectOwned> {
     group_permission(svc, params.origin.as_ref(), true)?;
+    if history::group_creator(&svc.state, &params.name)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
+        .is_some()
+    {
+        group_members_admitted(
+            svc,
+            params.origin.as_ref(),
+            Permission::Control,
+            &params.name,
+        )?;
+    }
     let (name, creator) =
         daemon::group_get_op(svc, &params.session_id, &params.name).map_err(map_op_err)?;
     Ok(GroupGetResult { name, creator })
@@ -1103,6 +1154,16 @@ pub(super) fn group_add(
     params: GroupAddParams,
 ) -> std::result::Result<EmptyResult, ErrorObjectOwned> {
     group_permission(svc, params.origin.as_ref(), true)?;
+    group_members_admitted(
+        svc,
+        params.origin.as_ref(),
+        Permission::Control,
+        &params.name,
+    )?;
+    if let Some(origin) = params.origin.as_ref() {
+        let ws = session_workspace(svc, &params.session, None)?;
+        check_origin(svc, Some(origin), Permission::Control, Some(&ws))?;
+    }
     daemon::group_add_op(svc, &params.session_id, &params.name, &params.session)
         .map_err(map_op_err)?;
     Ok(EmptyResult {})
@@ -1113,6 +1174,7 @@ pub(super) fn group_members(
     params: GroupNameParams,
 ) -> std::result::Result<GroupMembersResult, ErrorObjectOwned> {
     group_permission(svc, params.origin.as_ref(), false)?;
+    group_members_admitted(svc, params.origin.as_ref(), Permission::Read, &params.name)?;
     let members =
         daemon::group_members_op(svc, &params.session_id, &params.name).map_err(map_op_err)?;
     Ok(GroupMembersResult { members })
@@ -1123,6 +1185,18 @@ pub(super) fn group_send(
     params: GroupSendParams,
 ) -> std::result::Result<GroupSendResult, ErrorObjectOwned> {
     group_permission(svc, params.origin.as_ref(), true)?;
+    group_members_admitted(
+        svc,
+        params.origin.as_ref(),
+        Permission::Control,
+        &params.name,
+    )?;
+    if params.origin.is_some() && params.session_id.is_empty() {
+        return Err(rpc_error(
+            RpcErrorCode::Denied,
+            "remote group/send needs a calling session",
+        ));
+    }
     let sent = daemon::group_send_op(
         svc,
         &params.session_id,
@@ -1143,11 +1217,26 @@ pub(super) fn group_send(
     Ok(GroupSendResult { sent })
 }
 
+pub(super) fn prepare_group_wait(
+    svc: &Service,
+    origin: Option<&Origin>,
+    name: &str,
+) -> std::result::Result<(), ErrorObjectOwned> {
+    group_permission(svc, origin, false)?;
+    group_members_admitted(svc, origin, Permission::Read, name)
+}
+
 pub(super) fn group_cancel(
     svc: &Service,
     params: GroupNameParams,
 ) -> std::result::Result<GroupCancelResult, ErrorObjectOwned> {
     group_permission(svc, params.origin.as_ref(), true)?;
+    group_members_admitted(
+        svc,
+        params.origin.as_ref(),
+        Permission::Control,
+        &params.name,
+    )?;
     let cancelled =
         daemon::group_cancel_op(svc, &params.session_id, &params.name).map_err(map_op_err)?;
     Ok(GroupCancelResult { cancelled })
