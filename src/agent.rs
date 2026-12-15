@@ -18,7 +18,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -272,6 +272,34 @@ pub struct Session {
     /// this empty and forwards `agent.*` to the daemon instead.
     local: std::sync::Arc<LocalAgents>,
     hosted: bool,
+}
+
+enum PlannedCall {
+    Execute {
+        call_id: String,
+        program: Execute,
+    },
+    Reject {
+        call_id: String,
+        name: String,
+        error: String,
+        serializable: bool,
+    },
+}
+
+fn call_arguments_serializable(item: &Value) -> bool {
+    item["arguments"]
+        .as_str()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .is_some_and(|value| value.is_object())
+}
+
+fn note_item(text: impl Into<String>, seq: i64, turn_id: &str) -> PromptItem {
+    PromptItem::event(
+        json!({"role": "user", "content": text.into()}),
+        seq,
+        turn_id.to_owned(),
+    )
 }
 
 impl Session {
@@ -1142,99 +1170,190 @@ impl Session {
             self.record_response_usage(&response, "turn", None)?;
             self.cancellation.check()?;
             let items = response.output;
-            if response.output_limit {
-                let text: Vec<&Value> = items
-                    .iter()
-                    .filter(|i| i["type"] != "function_call")
-                    .collect();
-                if !text.is_empty() {
-                    self.history.event("model_output", &json!(text))?;
-                }
-                return Err("output_limit".into());
-            }
-            let mut calls = Vec::new();
+            let output_limit = response.output_limit;
+            let mut planned = Vec::new();
             for call in items.iter().filter(|i| i["type"] == "function_call") {
-                if call["name"] != "shell" && call["name"] != "python" {
-                    return Err("unknown function".into());
-                }
                 let call_id = call["call_id"]
                     .as_str()
                     .filter(|id| !id.is_empty())
-                    .ok_or("missing call_id")?;
-                let mut args: Execute =
-                    serde_json::from_str(call["arguments"].as_str().ok_or("missing arguments")?)?;
-                args.python = call["name"] == "python";
-                calls.push((call_id, args));
+                    .ok_or("missing call_id")?
+                    .to_owned();
+                let name = call["name"].as_str().unwrap_or_default();
+                let serializable = call_arguments_serializable(call);
+                if name != "shell" && name != "python" {
+                    planned.push(PlannedCall::Reject {
+                        call_id,
+                        name: name.to_owned(),
+                        error: format!(
+                            "unknown function `{name}`; available functions: shell, python"
+                        ),
+                        serializable,
+                    });
+                    continue;
+                }
+                let Some(raw_args) = call["arguments"].as_str() else {
+                    planned.push(PlannedCall::Reject {
+                        call_id,
+                        name: name.to_owned(),
+                        error: "missing arguments".into(),
+                        serializable: false,
+                    });
+                    continue;
+                };
+                match serde_json::from_str::<Execute>(raw_args) {
+                    Ok(mut args) => {
+                        args.python = name == "python";
+                        planned.push(PlannedCall::Execute {
+                            call_id,
+                            program: args,
+                        });
+                    }
+                    Err(error) => {
+                        planned.push(PlannedCall::Reject {
+                            call_id,
+                            name: name.to_owned(),
+                            error: format!("invalid arguments for `{name}`: {error}"),
+                            serializable,
+                        });
+                    }
+                }
             }
             self.history.event("model_output", &json!(items))?;
             let model_seq = self.history.written_seq();
-            input.extend(items.iter().cloned().map(|value| {
-                PromptItem::event(value, model_seq, self.history.turn_id().to_owned())
-            }));
-            for (call_id, program) in &mut calls {
+            input.extend(
+                items
+                    .iter()
+                    .filter(|item| {
+                        item["type"] != "function_call" || call_arguments_serializable(item)
+                    })
+                    .cloned()
+                    .map(|value| {
+                        PromptItem::event(value, model_seq, self.history.turn_id().to_owned())
+                    }),
+            );
+            let mut deferred_notes = Vec::new();
+            let had_calls = !planned.is_empty();
+            for call in &mut planned {
                 self.cancellation.check()?;
-                if let Err(error) = self.undo.begin(&mut self.history) {
-                    self.history.event(
-                        "workspace_snapshot_unavailable",
-                        &json!({"error": error.to_string()}),
-                    )?;
-                }
-                let mut event = json!({
-                    "execution_id": self.history.next_execution(),
-                    "call_id": call_id
-                });
-                program.context = json!({"meter":meter,"seq":self.history.last_seq()});
-                program.operations.push(json!({"method":if program.python {"python"}else{"shell"},"target":program.command.lines().next().unwrap_or_default()}));
-                self.history.event("execution_started", &event)?;
-                let started = Instant::now();
-                let hosted = self.hosted;
-                let agents = Arc::clone(&self.local);
-                let result = self.kernels.lock().unwrap().execute(
-                    &mut self.history,
-                    program,
-                    &self.fixed,
-                    &mut self.mcp,
-                    &self.skills,
-                    delegation.as_ref(),
-                    hosted,
-                    &agents,
-                );
-                event["operations"] = Value::Array(std::mem::take(&mut program.operations));
-                event["duration_ms"] =
-                    json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
-                match &result {
-                    Ok(value) => {
-                        if let Some(error) = value.get("error") {
-                            event["error"] = error.clone();
+                match call {
+                    PlannedCall::Execute { call_id, program } => {
+                        if let Err(error) = self.undo.begin(&mut self.history) {
+                            self.history.event(
+                                "workspace_snapshot_unavailable",
+                                &json!({"error": error.to_string()}),
+                            )?;
                         }
-                        event["output"] = Value::String(value.to_string());
+                        let mut event = json!({
+                            "execution_id": self.history.next_execution(),
+                            "call_id": call_id
+                        });
+                        program.context = json!({"meter":meter,"seq":self.history.last_seq()});
+                        program.operations.push(json!({"method":if program.python {"python"}else{"shell"},"target":program.command.lines().next().unwrap_or_default()}));
+                        self.history.event("execution_started", &event)?;
+                        let started = Instant::now();
+                        let hosted = self.hosted;
+                        let agents = Arc::clone(&self.local);
+                        let result = self.kernels.lock().unwrap().execute(
+                            &mut self.history,
+                            program,
+                            &self.fixed,
+                            &mut self.mcp,
+                            &self.skills,
+                            delegation.as_ref(),
+                            hosted,
+                            &agents,
+                        );
+                        event["operations"] = Value::Array(std::mem::take(&mut program.operations));
+                        event["duration_ms"] =
+                            json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+                        match &result {
+                            Ok(value) => {
+                                if let Some(error) = value.get("error") {
+                                    event["error"] = error.clone();
+                                }
+                                event["output"] = Value::String(value.to_string());
+                            }
+                            Err(error) => event["error"] = Value::String(error.to_string()),
+                        }
+                        self.history.event("execution_finished", &event)?;
+                        result?;
+                        let output = json!({
+                            "type": "function_call_output",
+                            "call_id": call_id,
+                            "output": event["output"]
+                        });
+                        input.push(PromptItem::event(
+                            output,
+                            self.history.written_seq(),
+                            self.history.turn_id().to_owned(),
+                        ));
                     }
-                    Err(error) => event["error"] = Value::String(error.to_string()),
+                    PlannedCall::Reject {
+                        call_id,
+                        name,
+                        error,
+                        serializable,
+                    } => {
+                        let output_str = json!({"error": error.as_str()}).to_string();
+                        let event = json!({
+                            "call_id": call_id,
+                            "error": error,
+                            "output": output_str,
+                        });
+                        self.history.event("execution_finished", &event)?;
+                        let seq = self.history.written_seq();
+                        if *serializable {
+                            input.push(PromptItem::event(
+                                json!({
+                                    "type": "function_call_output",
+                                    "call_id": call_id,
+                                    "output": event["output"]
+                                }),
+                                seq,
+                                self.history.turn_id().to_owned(),
+                            ));
+                        } else {
+                            deferred_notes.push(format!(
+                                "Tool call `{name}` (call_id `{call_id}`) failed before execution: {error}. Retry with valid JSON arguments."
+                            ));
+                        }
+                    }
                 }
-                self.history.event("execution_finished", &event)?;
-                result?;
-                let output = json!({
-                    "type": "function_call_output",
-                    "call_id": call_id,
-                    "output": event["output"]
-                });
-                input.push(PromptItem::event(
-                    output,
+            }
+            for note in deferred_notes {
+                input.push(note_item(
+                    note,
                     self.history.written_seq(),
-                    self.history.turn_id().to_owned(),
+                    self.history.turn_id(),
                 ));
             }
-            if !calls.is_empty() {
+            if had_calls || output_limit {
                 self.cancellation.check()?;
                 if let Some(inbox) = &mut self.inbox {
                     let steers = inbox.drain_steers();
                     self.append_steers(input, steers)?;
                 }
+                if output_limit {
+                    input.push(note_item(
+                        "Your previous output reached the token limit and was truncated. Continue from where you left off.",
+                        self.history.written_seq(),
+                        self.history.turn_id(),
+                    ));
+                }
                 continue;
             }
             let text = final_text(&items);
             if text.is_empty() {
-                return Err("response has no final text or tool calls".into());
+                if let Some(inbox) = &mut self.inbox {
+                    let steers = inbox.drain_steers();
+                    self.append_steers(input, steers)?;
+                }
+                input.push(note_item(
+                    "Your previous response contained neither text nor tool calls. Respond with text or call a tool.",
+                    self.history.written_seq(),
+                    self.history.turn_id(),
+                ));
+                continue;
             }
             if let Some(inbox) = &mut self.inbox {
                 let steers = inbox.close_or_drain();
@@ -1526,6 +1645,7 @@ impl Session {
         }
         let events = self.history.restore_events(replay_from)?;
         let mut pending = Vec::<(Value, i64, String)>::new();
+        let mut skipped_calls: HashSet<String> = HashSet::new();
         for event in events {
             if pending
                 .first()
@@ -1538,36 +1658,54 @@ impl Session {
                     input.push(PromptItem::event(event.payload, event.seq, event.turn))
                 }
                 "model_output" => {
-                    for item in event
-                        .payload
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|v| v["type"] == "function_call")
-                    {
-                        pending.push((item["call_id"].clone(), event.seq, event.turn.clone()));
+                    for item in event.payload.as_array().into_iter().flatten() {
+                        if item["type"] == "function_call" {
+                            if call_arguments_serializable(item) {
+                                pending.push((
+                                    item["call_id"].clone(),
+                                    event.seq,
+                                    event.turn.clone(),
+                                ));
+                                input.push(PromptItem::event(
+                                    item.clone(),
+                                    event.seq,
+                                    event.turn.clone(),
+                                ));
+                            } else if let Some(call_id) = item["call_id"].as_str() {
+                                skipped_calls.insert(call_id.to_owned());
+                            }
+                        } else {
+                            input.push(PromptItem::event(
+                                item.clone(),
+                                event.seq,
+                                event.turn.clone(),
+                            ));
+                        }
                     }
-                    input.extend(
-                        event
-                            .payload
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .cloned()
-                            .map(|value| PromptItem::event(value, event.seq, event.turn.clone())),
-                    );
                 }
                 "execution_finished" => {
-                    pending.retain(|(id, _, _)| *id != event.payload["call_id"]);
-                    input.push(PromptItem::event(
-                        json!({
-                            "type": "function_call_output",
-                            "call_id": event.payload["call_id"],
-                            "output": output_text(&event.payload)
-                        }),
-                        event.seq,
-                        event.turn,
-                    ));
+                    let call_id = event.payload["call_id"].as_str().unwrap_or_default();
+                    if skipped_calls.remove(call_id) {
+                        input.push(note_item(
+                            format!(
+                                "Previous tool call `{call_id}` failed before execution: {}",
+                                output_text(&event.payload)
+                            ),
+                            event.seq,
+                            &event.turn,
+                        ));
+                    } else {
+                        pending.retain(|(id, _, _)| *id != event.payload["call_id"]);
+                        input.push(PromptItem::event(
+                            json!({
+                                "type": "function_call_output",
+                                "call_id": event.payload["call_id"],
+                                "output": output_text(&event.payload)
+                            }),
+                            event.seq,
+                            event.turn,
+                        ));
+                    }
                 }
                 _ => {}
             }

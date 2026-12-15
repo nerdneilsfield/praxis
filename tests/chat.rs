@@ -526,7 +526,7 @@ fn parallel_calls_run_in_order_and_return_together() {
 }
 
 #[test]
-fn a_response_with_cut_off_call_arguments_runs_nothing() {
+fn a_response_with_cut_off_call_arguments_recovers() {
     for api in APIS {
         let cut = json!({"command": "echo run > marker.txt"}).to_string();
         let cut = &cut[..cut.len() - 3];
@@ -550,13 +550,13 @@ fn a_response_with_cut_off_call_arguments_runs_nothing() {
                 "length",
             )
         };
-        let g = scripted::gateway(api, vec![body]);
+        let g = scripted::gateway(api, vec![body, text_reply(api, "recovered")]);
         let mut session = scripted::session(&g);
         let mut model = session.model().unwrap();
-        assert!(session.turn(&mut model, "go").is_err());
+        assert_eq!(session.turn(&mut model, "go").unwrap(), "recovered");
         assert!(
-            !g.root.join("marker.txt").exists(),
-            "{api} ran a call of a cut-off response"
+            g.root.join("marker.txt").exists(),
+            "{api} skipped complete call_ok"
         );
         let db = rusqlite::Connection::open(g.root.join("history.db")).unwrap();
         let count = |kind: &str| -> i64 {
@@ -565,7 +565,14 @@ fn a_response_with_cut_off_call_arguments_runs_nothing() {
             })
             .unwrap()
         };
-        assert_eq!((count("execution_started"), count("turn_failed")), (0, 1));
+        assert_eq!(
+            (
+                count("execution_started"),
+                count("turn_failed"),
+                count("turn_finished")
+            ),
+            (1, 0, 1)
+        );
     }
 }
 
@@ -652,25 +659,23 @@ fn total_input_includes_cache_reads_and_missing_statistics_stay_unknown() {
 }
 
 #[test]
-fn incomplete_or_failed_responses_run_nothing() {
+fn failed_responses_run_nothing() {
     let call = json!({"type":"function_call","name":"shell","call_id":"c",
         "arguments":json!({"command":"echo run > marker.txt"}).to_string()});
     let item_done =
         common::event(json!({"type":"response.output_item.done","output_index":0,"item":call}));
-    for (kind, status) in [
-        ("response.incomplete", "incomplete"),
-        ("response.failed", "failed"),
-    ] {
-        let end = common::event(json!({"type":kind,"response":{
-            "id":"resp-test","model":"local-chat",
-            "status":status,"output":[call],
-            "incomplete_details":{"reason":"max_output_tokens"}}}));
-        let g = scripted::gateway("openai-responses", vec![format!("{item_done}{end}")]);
-        let mut session = scripted::session(&g);
-        let mut model = session.model().unwrap();
-        assert!(session.turn(&mut model, "go").is_err(), "{kind}");
-        assert!(!g.root.join("marker.txt").exists(), "{kind} ran its call");
-    }
+    let end = common::event(json!({"type":"response.failed","response":{
+        "id":"resp-test","model":"local-chat",
+        "status":"failed","output":[call],
+        "incomplete_details":{"reason":"max_output_tokens"}}}));
+    let g = scripted::gateway("openai-responses", vec![format!("{item_done}{end}")]);
+    let mut session = scripted::session(&g);
+    let mut model = session.model().unwrap();
+    assert!(session.turn(&mut model, "go").is_err());
+    assert!(
+        !g.root.join("marker.txt").exists(),
+        "failed response ran its call"
+    );
 }
 
 fn events_of(root: &std::path::Path, kind: &str) -> Vec<Value> {
@@ -744,29 +749,56 @@ fn limited_body(api: &str, with_call: bool) -> String {
     }
 }
 
+fn text_reply(api: &str, text: &str) -> String {
+    match api {
+        "anthropic-messages" => scripted::anthropic_text(text),
+        "openai-completions" => scripted::completions_text(text),
+        _ => format!(
+            "{}{}",
+            common::text_delta(text),
+            common::completed(
+                "local-chat",
+                &json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}]),
+                None,
+            )
+        ),
+    }
+}
+
 #[test]
-fn an_output_limit_runs_no_call_keeps_the_text_and_fails_the_turn() {
+fn an_output_limit_keeps_output_and_continues() {
     for api in [
         "anthropic-messages",
         "openai-completions",
         "openai-responses",
     ] {
         for with_call in [true, false] {
-            let g = scripted::gateway(api, vec![limited_body(api, with_call)]);
+            let g = scripted::gateway(
+                api,
+                vec![limited_body(api, with_call), text_reply(api, "continued")],
+            );
             let mut session = scripted::session(&g);
             let mut model = session.model().unwrap();
-            assert!(session.turn(&mut model, "go").is_err(), "{api}");
+            let reply = session.turn(&mut model, "go").unwrap();
+            assert_eq!(reply, "continued");
             let case = format!("{api} with_call={with_call}");
-            assert!(!g.root.join("marker.txt").exists(), "{case} ran its call");
-            let failed = events_of(&g.root, "turn_failed");
-            assert_eq!(failed.len(), 1, "{case}");
-            assert_eq!(failed[0]["reason"], "output_limit", "{case}");
-            assert!(events_of(&g.root, "turn_finished").is_empty(), "{case}");
-            assert!(events_of(&g.root, "execution_started").is_empty(), "{case}");
+            assert_eq!(g.root.join("marker.txt").exists(), with_call, "{case}");
+            assert!(events_of(&g.root, "turn_failed").is_empty(), "{case}");
+            let finished = events_of(&g.root, "turn_finished");
+            assert_eq!(finished.len(), 1, "{case}");
+            assert_eq!(finished[0]["text"], "continued", "{case}");
             let output = events_of(&g.root, "model_output");
-            assert_eq!(output.len(), 1, "{case}");
+            assert_eq!(output.len(), 2, "{case}");
             assert!(output[0].to_string().contains("partial"), "{case}");
-            assert!(!output[0].to_string().contains("function_call"), "{case}");
+            assert_eq!(
+                output[0].to_string().contains("function_call"),
+                with_call,
+                "{case}"
+            );
+            let bodies = g.bodies.lock().unwrap();
+            assert_eq!(bodies.len(), 2, "{case}");
+            let second = bodies[1].to_string();
+            assert!(second.contains("truncated"), "{case}: {second}");
         }
     }
 }

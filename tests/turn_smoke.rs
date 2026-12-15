@@ -536,3 +536,38 @@ fn output_lines_hold_back_an_unfinished_tail_until_its_writer_ends() {
         json!({"lines":["twothree"],"nextOffset":13,"eof":true})
     );
 }
+
+#[test]
+fn unknown_function_returns_feedback_and_turn_recovers() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut model = Fixture {
+        requests: vec![],
+        replies: vec![
+            json!({"output": [{
+                "type": "function_call",
+                "name": "bash",
+                "call_id": "bad-call-1",
+                "arguments": "{\"command\":\"echo hi\"}"
+            }]}),
+            final_text("recovered after unknown function"),
+        ]
+        .into_iter(),
+    };
+    let reply = run_turn(&mut model, root.path(), &root.path().join("state"), "go")?;
+    assert_eq!(reply, "recovered after unknown function");
+    assert_eq!(model.requests.len(), 2);
+    let feedback = model.requests[1]["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call_output" && item["call_id"] == "bad-call-1")
+        .expect("missing function_call_output feedback in second request");
+    assert!(
+        feedback["output"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unknown function"),
+        "{feedback}"
+    );
+    Ok(())
+}

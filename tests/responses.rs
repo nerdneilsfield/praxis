@@ -247,6 +247,13 @@ fn tool_continuation_and_interrupted_stream() {
         let invalid =
             json!({"type":"function_call","name":"shell","call_id":"bad","arguments":"{"});
         chunked(stream, &completed(json!([call, invalid])));
+        let (stream, body) = request(&listener);
+        let input_text = body["input"].to_string();
+        assert!(
+            input_text.contains("EOF while parsing an object"),
+            "missing parse error feedback in retry input: {input_text}"
+        );
+        chunked(stream, &text_stream("recovered"));
         let (stream, _) = request(&listener);
         let data = json!({
             "type": "response.completed",
@@ -296,11 +303,14 @@ fn tool_continuation_and_interrupted_stream() {
     assert!(!failed_stderr.contains("local-secret"));
     assert!(!failed_stderr.contains("header-secret"));
     let malformed = run();
-    assert!(!malformed.status.success());
     assert!(
-        String::from_utf8_lossy(&malformed.stderr).contains("EOF while parsing an object"),
+        malformed.status.success(),
         "{}",
         String::from_utf8_lossy(&malformed.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(malformed.stdout).unwrap().trim(),
+        "recovered"
     );
     let unterminated = run();
     assert!(!unterminated.status.success());
@@ -323,9 +333,9 @@ fn tool_continuation_and_interrupted_stream() {
         )
         .unwrap();
     assert_eq!(secrets, 0);
-    assert_eq!(count("execution_started"), 1);
-    assert_eq!(count("turn_finished"), 1);
-    assert_eq!(count("model_usage"), 3);
+    assert_eq!(count("execution_started"), 2);
+    assert_eq!(count("turn_finished"), 2);
+    assert_eq!(count("model_usage"), 4);
     let duration: Option<i64> = db
         .query_row(
             "SELECT json_extract(payload, '$.duration_ms') FROM events \
@@ -355,13 +365,13 @@ fn tool_continuation_and_interrupted_stream() {
     );
     let usage = String::from_utf8(usage.stdout).unwrap();
     for expected in [
-        "usage · 3 requests",
-        "input 3000",
-        "cached 2400 (80%)",
-        "uncached 600",
-        "cost $0.007020",
+        "usage · 4 requests",
+        "input 4000",
+        "cached 3200 (80%)",
+        "uncached 800",
+        "cost $0.009360",
         "first token ",
-        "tools 1 calls",
+        "tools 2 calls",
         "request t",
         "purpose turn",
         "model real-local",
