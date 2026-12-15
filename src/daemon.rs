@@ -683,6 +683,7 @@ impl OpError {
             RpcErrorCode::Denied
         } else if message.contains("foreground")
             || message.contains("belongs to another workspace")
+            || message.contains("worktree was removed")
             || message.contains("no active turn")
             || message.contains("no matching active turn")
             || message.contains("does not accept steer")
@@ -770,6 +771,12 @@ pub(crate) fn start_turn_op(
             return Err(OpError::new(
                 crate::rpc::types::RpcErrorCode::Busy,
                 format!("session {id} has a turn or undo in progress"),
+            ));
+        }
+        if history::worktree_removed(&svc.state, id).map_err(OpError::classify)? {
+            return Err(OpError::new(
+                crate::rpc::types::RpcErrorCode::Invalid,
+                format!("session {id} worktree was removed"),
             ));
         }
     }
@@ -881,6 +888,12 @@ pub(crate) fn queue_op(
         return Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Invalid,
             "queue message cannot be empty",
+        ));
+    }
+    if history::worktree_removed(&svc.state, id).map_err(OpError::classify)? {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            format!("session {id} worktree was removed"),
         ));
     }
     let workspace = options.workspace.as_deref().ok_or_else(|| {
@@ -1412,6 +1425,21 @@ pub(crate) fn worktree_remove_op(
             "session has no worktree",
         ));
     };
+    let running = svc
+        .registry
+        .lock()
+        .unwrap()
+        .get(session)
+        .map(|slot| Arc::clone(&slot.entry));
+    if let Some(entry) = running {
+        let entry = entry.lock().unwrap();
+        if entry.working || entry.undoing {
+            return Err(OpError::new(
+                RpcErrorCode::Busy,
+                format!("session {session} has a turn or undo in progress"),
+            ));
+        }
+    }
     let parent = record
         .parent
         .ok_or_else(|| OpError::new(RpcErrorCode::Invalid, "worktree session has no parent"))?;
@@ -1440,7 +1468,10 @@ pub(crate) fn worktree_remove_op(
     }
     crate::worktree::remove(parent_path, &dest, force)
         .map_err(|error| OpError::new(RpcErrorCode::Failed, error.to_string()))?;
-    history::clear_worktree(&svc.state, session).map_err(OpError::classify)?;
+    history::clear_worktree(&svc.state, session, &parent_ws).map_err(OpError::classify)?;
+    if let Some(slot) = svc.registry.lock().unwrap().get_mut(session) {
+        slot.workspace = parent_ws;
+    }
     Ok(())
 }
 
@@ -2253,6 +2284,9 @@ fn over_unattended(svc: &Service, slot: &SessionSlot, guard: &mut Entry) -> Resu
 
 /// Deliver one message from a session to a session this daemon can reach.
 fn post_message(svc: &Service, id: &str, send: AgentSend<'_>) -> Result<Posted> {
+    if history::worktree_removed(&svc.state, id)? {
+        return Err(format!("session {id} worktree was removed").into());
+    }
     if !matches!(send.how, "queue" | "steer" | "redirect") {
         return Err("how must be queue, steer or redirect".into());
     }

@@ -688,12 +688,31 @@ pub(crate) fn worktree_record(state: &Path, session: &str) -> Result<Option<Work
         .optional()?)
 }
 
-/// Forget the worktree columns after the directory is removed. The git branch stays.
-pub(crate) fn clear_worktree(state: &Path, session: &str) -> Result<()> {
+/// The worktree directory was removed and the session now points at its parent.
+pub(crate) fn worktree_removed(state: &Path, session: &str) -> Result<bool> {
+    if !state.join("history.db").exists() {
+        return Ok(false);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let marked: Option<i64> = db
+        .query_row(
+            "SELECT COALESCE(worktree_branch IS NULL AND worktree_base = 'removed', 0)
+             FROM sessions WHERE id=?1",
+            [session],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(marked == Some(1))
+}
+
+/// Point the session at `workspace` after its worktree directory is removed.
+/// The git branch stays.
+pub(crate) fn clear_worktree(state: &Path, session: &str, workspace: &str) -> Result<()> {
     let db = open_state(state)?;
     db.execute(
-        "UPDATE sessions SET worktree_branch=NULL, worktree_base=NULL WHERE id=?1",
-        [session],
+        "UPDATE sessions SET workspace=?2, worktree_branch=NULL, worktree_base='removed'
+         WHERE id=?1",
+        params![session, workspace],
     )?;
     Ok(())
 }

@@ -1770,6 +1770,84 @@ fn a_worker_worktree_is_created_and_removed_without_deleting_the_branch() -> Res
     Ok(())
 }
 
+#[test]
+fn a_worktree_remove_refuses_a_running_turn_and_keeps_queries_usable() -> Result<()> {
+    let layout = Layout::new()?;
+    git_init(&layout.workspace)?;
+    let workspace = layout
+        .workspace
+        .canonicalize()?
+        .to_str()
+        .ok_or("non UTF-8 workspace")?
+        .to_owned();
+    let mut gateway = Gateway::start()?;
+    let base_url = gateway.base_url();
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let parent = exec(&layout, &base_url, false, "spawn a worktree")?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(function_call(
+        "raw=$(praxis host agent spawn --worktree --name wt-running 'child work')\n\
+         id=$(printf '%s\\n' \"$raw\" | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"session_id\"])')\n\
+         praxis host agent wait \"$id\"\n",
+    ))?;
+    gateway.request(Duration::from_secs(10))?;
+    let (child_id, _, _) = children(&layout.state)?
+        .into_iter()
+        .next()
+        .ok_or("no child")?;
+    let tree = layout
+        .state
+        .canonicalize()?
+        .join("worktrees")
+        .join(&child_id);
+    let busy = rpc_failure(
+        &layout.state,
+        "session/worktreeRemove",
+        json!({"session_id": child_id, "force": true}),
+    )?;
+    assert!(busy.contains("busy"), "{busy}");
+    assert!(tree.is_dir(), "running worktree was deleted");
+    gateway.respond(final_answer("child done"))?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(final_answer("parent done"))?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(final_answer("noted"))?;
+    let parent_id = parent_id(&layout.state)?;
+    wait_idle(&layout.state, &parent_id)?;
+    wait_idle(&layout.state, &child_id)?;
+    rpc_request(
+        &layout.state,
+        "session/worktreeRemove",
+        json!({"session_id": child_id, "force": true}),
+    )?;
+    assert!(!tree.exists(), "removed worktree directory still exists");
+    let shown = rpc_request(
+        &layout.state,
+        "session/show",
+        json!({"session_id": child_id}),
+    )?;
+    assert_eq!(shown["session_id"], child_id);
+    assert_eq!(shown["workspace"], workspace);
+    let again = rpc_failure(
+        &layout.state,
+        "turn/start",
+        json!({
+            "workspace": workspace,
+            "session_id": child_id,
+            "model": "reconnect-test",
+            "base_url": base_url,
+            "turn": {"message": "again"},
+        }),
+    )?;
+    assert!(
+        again.contains("invalid") && again.contains("worktree was removed"),
+        "{again}"
+    );
+    finish(parent)?;
+    drop(daemon);
+    Ok(())
+}
+
 fn watch_origin(state: &Path, origin: &Value) -> Result<Vec<Value>> {
     let rt = rpc_rt()?;
     let sock = praxis::daemon::socket_path(state);
