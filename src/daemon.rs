@@ -3029,13 +3029,19 @@ pub(crate) fn session_peer_control_op(
 ) -> std::result::Result<String, OpError> {
     let target = caller_target_op(svc, caller, raw_target)?;
     let slot = slot(&svc.registry, &svc.state, &target).map_err(OpError::classify)?;
+    let stored = history::stored_config(&svc.state, &target).map_err(OpError::classify)?;
+    let wanted = match &op {
+        ControlOp::SetModel(name) => CatalogUse::Model(name),
+        _ => CatalogUse::Turn,
+    };
     let config = Config::load_for(
         Options {
             workspace: Some(PathBuf::from(&slot.workspace)),
             state_dir: Some(svc.state.clone()),
+            config: stored.config_path,
             ..Default::default()
         },
-        Some(CatalogUse::Turn),
+        Some(wanted),
     )
     .map_err(OpError::classify)?;
     let lifecycle = svc.lifecycle.lock().unwrap();

@@ -2731,6 +2731,64 @@ fn a_group_send_reaches_running_and_idle_members_but_not_the_sender() -> Result<
 }
 
 #[test]
+fn peer_control_reads_the_target_session_config_file() -> Result<()> {
+    let layout = Layout::new()?;
+    let workspace = layout
+        .workspace
+        .canonicalize()?
+        .to_str()
+        .ok_or("non UTF-8 workspace")?
+        .to_owned();
+    let home_config = "[model]\nname = \"reconnect-test\"\nbase_url = \"http://127.0.0.1:9\"\n";
+    let daemon = Daemon::configured(&layout.home, &layout.workspace, &layout.state, home_config)?;
+    let target_dir = layout.root.path.join("target-config");
+    fs::create_dir_all(&target_dir)?;
+    let target_config = target_dir.join("config.toml");
+    fs::write(&target_config, home_config)?;
+    fs::write(
+        target_dir.join("models.json"),
+        json!({"providers": {"local": {
+            "baseUrl": "http://127.0.0.1:9",
+            "api": "openai-responses",
+            "apiKeyEnv": "PRAXIS_API_KEY",
+            "models": [{"id": "target-only", "name": "Target Only"}]
+        }}})
+        .to_string(),
+    )?;
+    let create = |config: Option<&Path>| {
+        let mut params = json!({
+            "workspace": workspace,
+            "model": "reconnect-test",
+            "base_url": "http://127.0.0.1:9",
+        });
+        if let Some(config) = config {
+            params["config"] = json!(config);
+        }
+        rpc_request(&layout.state, "session/create", params)
+    };
+    let target = create(Some(&target_config))?["session_id"]
+        .as_str()
+        .ok_or("no target")?
+        .to_owned();
+    let caller = create(None)?["session_id"]
+        .as_str()
+        .ok_or("no caller")?
+        .to_owned();
+    let changed = rpc_request(
+        &layout.state,
+        "session/peerControl",
+        json!({
+            "session_id": caller,
+            "target": target,
+            "control": {"set_model": "local/target-only"},
+        }),
+    )?;
+    assert!(changed.to_string().contains("target-only"), "{changed}");
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
 fn a_spawned_child_loads_the_parent_config_file() -> Result<()> {
     let layout = Layout::new()?;
     let workspace = layout
