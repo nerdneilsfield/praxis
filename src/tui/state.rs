@@ -17,6 +17,7 @@ use crate::{
     auth::AuthCommand,
     history::Event,
     rpc::types::QuestionAnswer,
+    schedule::ScheduleKind,
     todo::{TodoInput, TodoItem},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
@@ -156,6 +157,17 @@ pub enum Effect {
     },
     /// `/watches`
     Watches(String),
+    /// `/schedule`
+    Schedules(String),
+    /// `/schedule <spec> <prompt>`
+    ScheduleAdd {
+        session: String,
+        kind: ScheduleKind,
+        spec: String,
+        prompt: String,
+    },
+    /// `d` in `/schedule` picker
+    ScheduleRemove(String),
     Sessions,
     Models,
     Providers,
@@ -1282,6 +1294,43 @@ impl Tab {
                 };
                 vec![Effect::Form(form.kind, values)]
             }
+            Popup::Picker(picker) if picker.kind == PickerKind::Schedules => match key.code {
+                KeyCode::Esc | KeyCode::Char('q')
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    self.popups.pop();
+                    Vec::new()
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    picker.step(false);
+                    Vec::new()
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    picker.step(true);
+                    Vec::new()
+                }
+                KeyCode::Char('d')
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    let Some(id) = picker.current().map(|row| row.id.clone()) else {
+                        return Vec::new();
+                    };
+                    picker.rows.retain(|row| row.id != id);
+                    picker.selected = picker.selected.min(picker.rows.len().saturating_sub(1));
+                    if picker.rows.is_empty() {
+                        self.popups.pop();
+                        self.hint = Some("已删除定时任务（当前无定时任务）".into());
+                    } else {
+                        self.hint = Some("已删除定时任务".into());
+                    }
+                    vec![Effect::ScheduleRemove(id)]
+                }
+                _ => Vec::new(),
+            },
             Popup::Picker(picker) => match key.code {
                 KeyCode::Esc => {
                     self.popups.pop();
@@ -1343,6 +1392,7 @@ impl Tab {
                 };
                 vec![Effect::Login(command)]
             }
+            PickerKind::Schedules => Vec::new(),
         }
     }
 
@@ -1450,6 +1500,19 @@ impl Tab {
             Command::Todo => {
                 self.popups.push(Popup::Todo(TodoEdit::new(&self.todo)));
                 Vec::new()
+            }
+            Command::Schedules => {
+                let session = self.session.clone().ok_or("没有活动会话")?;
+                vec![Effect::Schedules(session)]
+            }
+            Command::ScheduleAdd { kind, spec, prompt } => {
+                let session = self.session.clone().ok_or("没有活动会话")?;
+                vec![Effect::ScheduleAdd {
+                    session,
+                    kind,
+                    spec,
+                    prompt,
+                }]
             }
             Command::Auth(command) => vec![Effect::Login(command)],
             Command::Login => vec![Effect::Providers],

@@ -18,6 +18,7 @@ mod provider;
 pub mod refine;
 pub mod rpc;
 mod runtime;
+pub mod schedule;
 mod skills;
 pub mod todo;
 pub mod tui;

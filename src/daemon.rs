@@ -497,8 +497,12 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
         .build()?;
     let rpc_ctx = crate::rpc::server::RpcContext::new(svc.clone());
     let bridges = supervise(&svc.settings.bridge, &svc.state, Arc::clone(&svc.stopping));
+    let (sched_stop_tx, sched_stop_rx) = std::sync::mpsc::channel::<()>();
+    let scheduler = start_scheduler(svc.clone(), sched_stop_rx);
     let outcome = listen(&listener, &svc, &rpc_ctx, rpc_rt.handle());
     halt(&svc);
+    drop(sched_stop_tx);
+    let _ = scheduler.join();
     shutdown_sessions(&svc);
     if let Some(bridges) = bridges {
         let _ = bridges.join();
@@ -2049,6 +2053,7 @@ fn user_deliver(
     target: &str,
     text: &str,
     how: &str,
+    origin: Option<Value>,
 ) -> std::result::Result<(i64, bool), OpError> {
     match how {
         "queue" => {
@@ -2072,20 +2077,20 @@ fn user_deliver(
                     config: stored.config_path,
                     ..Default::default()
                 },
-                None,
+                origin,
                 None,
                 |_, _| Value::Null,
             )?;
             Ok((seq, false))
         }
         "steer" => {
-            let (_, seq, _) = steer_op(svc, target, text, None, None, None, None, |_, _, _| {
+            let (_, seq, _) = steer_op(svc, target, text, None, None, origin, None, |_, _, _| {
                 Value::Null
             })?;
             Ok((seq, false))
         }
         "redirect" => {
-            let (_, seq) = redirect_op(svc, target, text, None, None, None, |_, _| Value::Null)?;
+            let (_, seq) = redirect_op(svc, target, text, None, origin, None, |_, _| Value::Null)?;
             Ok((seq, false))
         }
         _ => Err(OpError::new(
@@ -2123,7 +2128,7 @@ pub(crate) fn group_send_op(
     let mut sent = Vec::new();
     for target in targets {
         let (seq, duplicate) = if caller.is_empty() {
-            user_deliver(svc, &target, text, how)?
+            user_deliver(svc, &target, text, how, None)?
         } else {
             let posted = session_send_op(svc, caller, &target, text, how, notify, origin.as_ref())?;
             (posted.seq, posted.duplicate)
@@ -2953,6 +2958,123 @@ fn flush_held(svc: &Service, slot: &SessionSlot, guard: &mut Entry) -> Option<Ca
         guard.queue.extend(steers);
     }
     None
+}
+
+pub(crate) fn schedule_add_op(
+    svc: &Service,
+    caller: &str,
+    session_ref: &str,
+    prompt: &str,
+    kind: crate::schedule::ScheduleKind,
+    spec: &str,
+) -> std::result::Result<history::ScheduleRow, OpError> {
+    use crate::rpc::types::RpcErrorCode;
+    if prompt.trim().is_empty() {
+        return Err(OpError::new(
+            RpcErrorCode::Invalid,
+            "schedule needs a prompt",
+        ));
+    }
+    let target = caller_target_op(svc, caller, session_ref)?;
+    if history::worktree_removed(&svc.state, &target).map_err(OpError::classify)? {
+        return Err(OpError::new(
+            RpcErrorCode::Invalid,
+            format!("session {target} worktree was removed"),
+        ));
+    }
+    let now = crate::schedule::now_millis();
+    let (spec, next_at) = crate::schedule::first_run(kind, spec, now)
+        .map_err(|e| OpError::new(RpcErrorCode::Invalid, e.to_string()))?;
+    let created_by = (!caller.is_empty()).then_some(caller);
+    history::insert_schedule(
+        &svc.state, &target, prompt, kind, &spec, next_at, created_by, now,
+    )
+    .map_err(OpError::classify)
+}
+
+pub(crate) fn schedule_list_op(
+    svc: &Service,
+    caller: &str,
+    session_ref: Option<&str>,
+) -> std::result::Result<Vec<history::ScheduleRow>, OpError> {
+    let target = match session_ref.filter(|s| !s.is_empty()) {
+        Some(raw) => Some(caller_target_op(svc, caller, raw)?),
+        None => None,
+    };
+    let caller_filter = (!caller.is_empty()).then_some(caller);
+    history::list_schedules(&svc.state, target.as_deref(), caller_filter).map_err(OpError::classify)
+}
+
+pub(crate) fn schedule_remove_op(
+    svc: &Service,
+    caller: &str,
+    id: &str,
+) -> std::result::Result<(), OpError> {
+    use crate::rpc::types::RpcErrorCode;
+    let Some(row) = history::get_schedule(&svc.state, id).map_err(OpError::classify)? else {
+        return Err(OpError::new(
+            RpcErrorCode::NotFound,
+            format!("unknown schedule {id}"),
+        ));
+    };
+    if !caller.is_empty() && row.session_id != caller && row.created_by.as_deref() != Some(caller) {
+        return Err(OpError::new(
+            RpcErrorCode::Denied,
+            format!("schedule {id} belongs to another session"),
+        ));
+    }
+    history::delete_schedule(&svc.state, id).map_err(OpError::classify)?;
+    Ok(())
+}
+
+fn start_scheduler(svc: Service, stop_rx: std::sync::mpsc::Receiver<()>) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        loop {
+            if svc.stopping.load(Ordering::Acquire) {
+                break;
+            }
+            let now = crate::schedule::now_millis();
+            if let Ok(due) = history::due_schedules(&svc.state, now) {
+                for job in due {
+                    if svc.stopping.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let origin = json!({"channel": format!("schedule:{}", job.id)});
+                    match user_deliver(&svc, &job.session_id, &job.prompt, "queue", Some(origin)) {
+                        Ok(_) => {}
+                        Err(err) if err.code == crate::rpc::types::RpcErrorCode::Busy => continue,
+                        Err(_) if svc.stopping.load(Ordering::Acquire) => return,
+                        Err(err) => {
+                            eprintln!(
+                                "praxis: schedule {} delivery failed: {}",
+                                job.id, err.message
+                            );
+                        }
+                    }
+                    match job.kind {
+                        crate::schedule::ScheduleKind::At => {
+                            let _ = history::delete_due_schedule(&svc.state, &job.id, job.next_at);
+                        }
+                        kind => {
+                            let after = crate::schedule::now_millis().max(now);
+                            if let Ok(next_at) = crate::schedule::next_run(kind, &job.spec, after) {
+                                let _ = history::advance_schedule(
+                                    &svc.state,
+                                    &job.id,
+                                    job.next_at,
+                                    next_at,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            match stop_rx.recv_timeout(Duration::from_secs(1)) {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    })
 }
 
 pub(crate) fn caller_target_op(

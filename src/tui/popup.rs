@@ -351,6 +351,7 @@ pub enum PickerKind {
     Sessions,
     Models,
     Auth,
+    Schedules,
 }
 
 pub struct PickerRow {
@@ -722,5 +723,26 @@ pub fn session_row(info: &SessionInfo) -> PickerRow {
         id: info.id.clone(),
         search: format!("{} {}", info.title, info.workspace),
         line: Line::from(spans),
+    }
+}
+
+pub fn schedule_row(id: &str, kind: &str, spec: &str, next_at: &str, prompt: &str) -> PickerRow {
+    let short_id: String = id.chars().take(8).collect();
+    let preview: String = prompt.replace('\n', " ");
+    let spec_label = match kind {
+        "at" => spec.to_owned(),
+        _ => format!("{kind}:{spec}"),
+    };
+    let line = Line::from(vec![
+        Span::styled(short_id, theme::muted()),
+        Span::raw("  "),
+        Span::styled(spec_label.clone(), theme::accent()),
+        Span::styled(format!("  {next_at}  "), theme::muted()),
+        Span::raw(preview.clone()),
+    ]);
+    PickerRow {
+        id: id.to_owned(),
+        search: format!("{spec_label} {preview}"),
+        line,
     }
 }

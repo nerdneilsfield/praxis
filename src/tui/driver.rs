@@ -23,16 +23,18 @@ use crate::{
             ControlApplyResult, DecisionAnswerParams, DecisionAnswerResult, DoctorRunParams,
             InboxDismissParams, InboxDismissResult, InboxQueueParams, InboxQueueResult,
             InboxRedirectParams, InboxRedirectResult, InboxSteerParams, InboxSteerResult,
-            ModelsListParams, SessionCreateParams, SessionCreateResult, SessionForkResult,
-            SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionNameParams,
-            SessionNameResult, SessionNotification, SessionRevertResult, SessionRunState,
-            SessionWatchesParams, SessionWatchesResult, SessionsListParams, SessionsListResult,
-            TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
-            WatchNotification, WorkspaceCompleteParams, WorkspaceCompleteResult,
+            ModelsListParams, ScheduleAddParams, ScheduleInfo, ScheduleListParams,
+            ScheduleListResult, ScheduleRemoveParams, SessionCreateParams, SessionCreateResult,
+            SessionForkResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
+            SessionNameParams, SessionNameResult, SessionNotification, SessionRevertResult,
+            SessionRunState, SessionWatchesParams, SessionWatchesResult, SessionsListParams,
+            SessionsListResult, TurnCancelParams, TurnCancelResult, TurnStartParams,
+            TurnStartResult, WatchNotification, WorkspaceCompleteParams, WorkspaceCompleteResult,
             WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceTrustParams,
             WorkspaceTrustResult,
         },
     },
+    schedule::format_local,
 };
 use crossterm::{
     cursor::{Hide, Show},
@@ -114,6 +116,7 @@ enum Msg {
         u64,
         std::result::Result<(Vec<popup::PickerRow>, usize), String>,
     ),
+    SchedulesDone(u64, std::result::Result<Vec<popup::PickerRow>, String>),
     ProvidersDone(std::result::Result<Vec<popup::PickerRow>, String>),
     ForkDone(std::result::Result<String, String>),
     PeekDone(String, Selection, Vec<history::Event>),
@@ -694,6 +697,18 @@ impl Driver {
                 }
                 Vec::new()
             }
+            Msg::SchedulesDone(tab, result) => {
+                if let Some(tab) = self.app.find(tab) {
+                    match result {
+                        Ok(rows) if rows.is_empty() => tab.notice("无定时任务"),
+                        Ok(rows) => {
+                            tab.show_picker(PickerKind::Schedules, "定时任务", rows, 0);
+                        }
+                        Err(error) => tab.hint = Some(error),
+                    }
+                }
+                Vec::new()
+            }
             Msg::ProvidersDone(result) => {
                 match result {
                     Ok(rows) => self.app.show_picker(PickerKind::Auth, "登录", rows, 0),
@@ -1099,6 +1114,97 @@ impl Driver {
                 tokio::spawn(async move {
                     let result = run_query(&target, client, &cfg, session, query).await;
                     let _ = tx.send(Msg::QueryDone(tab, result));
+                });
+            }
+            Effect::Schedules(session) => {
+                tokio::spawn(async move {
+                    let result = async {
+                        let client = rpc_connect(&target, client).await?;
+                        let listed: ScheduleListResult = client
+                            .request(
+                                "schedule/list",
+                                ScheduleListParams {
+                                    session_id: Some(session),
+                                    caller: None,
+                                    origin: None,
+                                },
+                            )
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())?;
+                        Ok::<_, String>(
+                            listed
+                                .schedules
+                                .into_iter()
+                                .map(|row| {
+                                    popup::schedule_row(
+                                        &row.id,
+                                        row.kind.as_str(),
+                                        &row.spec,
+                                        &format_local(row.next_at),
+                                        &row.prompt,
+                                    )
+                                })
+                                .collect(),
+                        )
+                    }
+                    .await;
+                    let _ = tx.send(Msg::SchedulesDone(tab, result));
+                });
+            }
+            Effect::ScheduleAdd {
+                session,
+                kind,
+                spec,
+                prompt,
+            } => {
+                tokio::spawn(async move {
+                    let result = async {
+                        let client = rpc_connect(&target, client).await?;
+                        let added: ScheduleInfo = client
+                            .request(
+                                "schedule/add",
+                                ScheduleAddParams {
+                                    session_id: session,
+                                    prompt,
+                                    kind,
+                                    spec,
+                                    caller: None,
+                                    origin: None,
+                                },
+                            )
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())?;
+                        let short: String = added.id.chars().take(8).collect();
+                        Ok::<_, String>(format!(
+                            "已添加定时任务 {short} · 下次触发 {}",
+                            format_local(added.next_at)
+                        ))
+                    }
+                    .await;
+                    let _ = tx.send(Msg::QueryDone(tab, result));
+                });
+            }
+            Effect::ScheduleRemove(id) => {
+                tokio::spawn(async move {
+                    let res = async {
+                        let client = rpc_connect(&target, client).await?;
+                        let _: crate::rpc::types::EmptyResult = client
+                            .request(
+                                "schedule/remove",
+                                ScheduleRemoveParams {
+                                    id,
+                                    caller: None,
+                                    origin: None,
+                                },
+                            )
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())?;
+                        Ok::<_, String>(())
+                    }
+                    .await;
+                    if let Err(error) = res {
+                        let _ = tx.send(Msg::Hint(format!("删除失败: {error}")));
+                    }
                 });
             }
             Effect::Sessions => {

@@ -789,6 +789,13 @@ fn picker_lines(picker: &Picker, room: usize, _width: u16) -> Vec<Line<'static>>
     let count = rows.len().min(room.saturating_sub(2).max(1));
     let selected = picker.selected.min(rows.len().saturating_sub(1));
     let start = selected.saturating_sub(count.saturating_sub(1));
+    let header_hint = if picker.kind == PickerKind::Schedules {
+        String::new()
+    } else if picker.filter.is_empty() {
+        "  输入以过滤".to_owned()
+    } else {
+        format!("  /{}", picker.filter)
+    };
     let mut lines = vec![Line::from(vec![
         Span::styled(picker.title.clone(), theme::fg(theme::VIOLET)),
         Span::styled(
@@ -799,14 +806,7 @@ fn picker_lines(picker: &Picker, room: usize, _width: u16) -> Vec<Line<'static>>
             ),
             theme::muted(),
         ),
-        Span::styled(
-            if picker.filter.is_empty() {
-                "  输入以过滤".to_owned()
-            } else {
-                format!("  /{}", picker.filter)
-            },
-            theme::muted(),
-        ),
+        Span::styled(header_hint, theme::muted()),
     ])];
     for (index, row) in rows.iter().enumerate().skip(start).take(count) {
         let mut spans = vec![Span::raw(if index == selected { "› " } else { "  " })];
@@ -818,10 +818,12 @@ fn picker_lines(picker: &Picker, room: usize, _width: u16) -> Vec<Line<'static>>
             line
         });
     }
-    lines.push(Line::styled(
-        "↑↓ 选择 · Enter 确认 · Esc 关闭",
-        theme::muted(),
-    ));
+    let hint = if picker.kind == PickerKind::Schedules {
+        "↑↓ 选择 · d 删除 · Esc 关闭"
+    } else {
+        "↑↓ 选择 · Enter 确认 · Esc 关闭"
+    };
+    lines.push(Line::styled(hint, theme::muted()));
     lines
 }
 

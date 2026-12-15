@@ -1,4 +1,4 @@
-use clap::{Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
+use clap::{ArgGroup, Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
 use praxis::{
     ControlOp, Result, Session, TurnOp,
     auth::{AuthCommand, AuthStore},
@@ -15,14 +15,17 @@ use praxis::{
             GroupMembersResult, GroupNameParams, GroupSendParams, GroupSendResult,
             InboxDismissParams, InboxDismissResult, InboxQueueParams, InboxQueueResult,
             InboxRedirectParams, InboxRedirectResult, InboxSteerParams, InboxSteerResult,
-            ModelsListParams, SessionForkResult, SessionHistoryParams, SessionHistoryResult,
-            SessionIdParams, SessionNameParams, SessionNameResult, SessionPendingResult,
-            SessionReplyResult, SessionResolveParams, SessionResolveResult, SessionUnwatchParams,
-            SessionWatchesParams, SessionWatchesResult, SessionWorktreeRemoveParams,
-            SessionsListParams, SessionsListResult, TrustStatusKind, TurnCancelParams,
-            TurnCancelResult, WorkspaceConfigParams, WorkspaceTrustParams, WorkspaceTrustResult,
+            ModelsListParams, ScheduleAddParams, ScheduleInfo, ScheduleListParams,
+            ScheduleListResult, ScheduleRemoveParams, SessionForkResult, SessionHistoryParams,
+            SessionHistoryResult, SessionIdParams, SessionNameParams, SessionNameResult,
+            SessionPendingResult, SessionReplyResult, SessionResolveParams, SessionResolveResult,
+            SessionUnwatchParams, SessionWatchesParams, SessionWatchesResult,
+            SessionWorktreeRemoveParams, SessionsListParams, SessionsListResult, TrustStatusKind,
+            TurnCancelParams, TurnCancelResult, WorkspaceConfigParams, WorkspaceTrustParams,
+            WorkspaceTrustResult,
         },
     },
+    schedule::{ScheduleKind, format_local},
     todo::{TodoInput, TodoItem},
     tui::{WorkerConfig, run as run_tui},
 };
@@ -267,6 +270,9 @@ enum Action {
         #[arg(required = true)]
         topic: Vec<String>,
     },
+    /// Manage scheduled prompts delivered to sessions
+    #[command(subcommand)]
+    Schedule(ScheduleAction),
 }
 
 #[derive(Args)]
@@ -548,6 +554,38 @@ enum WorktreeOp {
         #[arg(long)]
         force: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum ScheduleAction {
+    /// Schedule a prompt with `--at`, `--every`, or `--cron`
+    #[command(group(ArgGroup::new("when").required(true)))]
+    Add {
+        /// Run once after a duration (e.g. `10m`) or at an RFC3339 timestamp
+        #[arg(long, value_name = "SPEC", group = "when")]
+        at: Option<String>,
+        /// Repeat at a fixed interval (e.g. `30m`)
+        #[arg(long, value_name = "DURATION", group = "when")]
+        every: Option<String>,
+        /// Repeat on a cron expression (e.g. `"0 9 * * 1-5"`)
+        #[arg(long, value_name = "EXPR", group = "when")]
+        cron: Option<String>,
+        /// Target session id, prefix, or name (defaults to the latest session of this workspace)
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Prompt to deliver when due; `-` reads it from stdin
+        prompt: String,
+    },
+    /// List scheduled tasks
+    List {
+        /// Only show schedules for this session
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a scheduled task
+    Rm { id: String },
 }
 
 fn user_mutation() -> Result<()> {
@@ -1162,6 +1200,7 @@ fn cli() -> Result<ExitCode> {
         Action::Acp => praxis::acp::run(target, opts)?,
         Action::Host(action) => praxis::host::run(action)?,
         Action::Grill { .. } => unreachable!(),
+        Action::Schedule(op) => schedule_command(&global, &target, op)?,
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -1922,4 +1961,126 @@ fn session_command(
         }
         Ok(ExitCode::SUCCESS)
     })
+}
+
+fn schedule_command(global: &Global, target: &RpcTarget, op: ScheduleAction) -> Result<()> {
+    match op {
+        ScheduleAction::Add {
+            at,
+            every,
+            cron,
+            session,
+            prompt,
+        } => {
+            let text = if prompt == "-" {
+                let mut text = String::new();
+                io::stdin().read_to_string(&mut text)?;
+                text
+            } else {
+                prompt
+            };
+            let (kind, spec) = match (at, every, cron) {
+                (Some(s), None, None) => (ScheduleKind::At, s),
+                (None, Some(s), None) => (ScheduleKind::Every, s),
+                (None, None, Some(s)) => (ScheduleKind::Cron, s),
+                _ => unreachable!("clap enforces one of --at, --every, or --cron"),
+            };
+            let ws = if session.is_none() {
+                workspace_arg(global, target, true)?
+            } else {
+                None
+            };
+            let info: ScheduleInfo = runtime()?.block_on(async {
+                let client = connect_required_rpc(target, true).await?;
+                let session_id = match session {
+                    Some(id) => id,
+                    None => {
+                        let listed: SessionsListResult = client
+                            .sessions_list(SessionsListParams {
+                                workspace: ws,
+                                all: Some(false),
+                                config: None,
+                                origin: None,
+                            })
+                            .await
+                            .map_err(rpc_error)?;
+                        listed
+                            .sessions
+                            .into_iter()
+                            .last()
+                            .map(|s| s.session_id)
+                            .ok_or("no sessions in this workspace; pass --session <id>")?
+                    }
+                };
+                client
+                    .request(
+                        "schedule/add",
+                        ScheduleAddParams {
+                            session_id,
+                            prompt: text,
+                            kind,
+                            spec,
+                            caller: None,
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)
+            })?;
+            out(info.id)?;
+        }
+        ScheduleAction::List { session, json } => {
+            let res: ScheduleListResult = runtime()?.block_on(async {
+                let client = connect_required_rpc(target, true).await?;
+                client
+                    .request(
+                        "schedule/list",
+                        ScheduleListParams {
+                            session_id: session,
+                            caller: None,
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)
+            })?;
+            if json {
+                out_json(&serde_json::to_value(&res)?)?;
+            } else if res.schedules.is_empty() {
+                out("no schedules")?;
+            } else {
+                for row in res.schedules {
+                    let preview = row.prompt.replace('\n', " ");
+                    out(format!(
+                        "{}\t{}\t{}\t{}\t{}\t{}",
+                        row.id,
+                        row.session_id,
+                        row.kind.as_str(),
+                        row.spec,
+                        format_local(row.next_at),
+                        preview
+                    ))?;
+                }
+            }
+        }
+        ScheduleAction::Rm { id } => {
+            runtime()?.block_on(async {
+                let client = connect_required_rpc(target, true).await?;
+                let _: EmptyResult = client
+                    .request(
+                        "schedule/remove",
+                        ScheduleRemoveParams {
+                            id: id.clone(),
+                            caller: None,
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)?;
+                Ok::<_, Box<dyn std::error::Error>>(())
+            })?;
+            out(format!("removed schedule {id}"))?;
+        }
+    }
+    Ok(())
 }

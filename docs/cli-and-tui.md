@@ -108,9 +108,10 @@ turn continues in background · praxis --session <id>
 | `praxis trust status\|allow\|deny` | 查询、授权或撤销当前项目的信任状态 |
 | `praxis config show [--sources] [--json]` | 打印合并后的配置（不含密钥）及来源标注 |
 | `praxis daemon start\|stop\|restart\|status\|run\|proxy\|schema` | 启动、停止、重启、查看 Daemon，运行前台服务、启动 stdio 代理或输出 JSON Schema |
+| `praxis schedule add\|list\|rm` | 新增（`--at` / `--every` / `--cron`，可选 `--session`）、列出（可选 `--session` / `--json`）或删除定时任务 |
 | `praxis doctor [--json]` | 检查工作区、配置、项目信任、Daemon 与依赖工具，存在 `FAIL` 时退出码为 `1` |
 | `praxis acp` | 通过 stdio 启动 Agent Client Protocol 服务端 |
-| `praxis host <COMMAND>` | 在运行中的模型代码内访问宿主（`output`、`history`、`process`、`skills`、`mcp`、`agent`、`session`）；在回合外调用会报错 |
+| `praxis host <COMMAND>` | 在运行中的模型代码内访问宿主（`output`、`history`、`process`、`skills`、`mcp`、`agent`、`session`、`schedule`）；在回合外调用会报错 |
 
 ### 退出码
 
@@ -177,7 +178,7 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 
 | 弹窗或视图 | 触发入口 | 操作按键与行为 |
 | --- | --- | --- |
-| 选择框 | `/login`、`/model`、`Ctrl+P` | `↑` / `↓` 移动，`Enter` 选中，`Esc` 关闭，输入字符按关键字即时过滤列表；`/login` 列出已保存账户（选中即激活）、未认证 provider、`add named account` 与 `custom provider` 入口；`Ctrl+P` 列出当前 `project` 顶层会话与等待决定的子会话，并标注运行状态、待决定事项、失败状态、待交付消息数及子会话折叠计数（`▸ N 个子会话`） |
+| 选择框 | `/login`、`/model`、`/schedule`、`Ctrl+P` | `↑` / `↓` 移动，`Enter` 选中，`Esc` 关闭，输入字符按关键字即时过滤列表；`/login` 列出已保存账户（选中即激活）、未认证 provider、`add named account` 与 `custom provider` 入口；`/schedule` 列出当前会话的定时任务并按 `d` 删除；`Ctrl+P` 列出当前 `project` 顶层会话与等待决定的子会话，并标注运行状态、待决定事项、失败状态、待交付消息数及子会话折叠计数（`▸ N 个子会话`） |
 | 登录表单 | `/login` 选中 API key provider、`add named account` 或 `custom provider` | 在 TUI 内逐项填写 provider、账户名、base URL、API 格式与 API key，key 以圆点遮盖；`Tab` / `↑` / `↓` 切换字段，`Enter` 进入下一项，在最后一项按 `Enter` 提交，`Esc` 取消。OAuth 登录不离开 TUI：授权链接与验证码显示在对话中，后台等待浏览器完成，等待期间按 `Esc` 取消。登录成功后，没有模型的标签页改用该 provider 的默认模型；provider 没有默认模型时打开模型选择框 |
 | 分页器 | `Ctrl+T`、`/diff` | `q` / `Esc` 关闭；`↑` / `k`、`↓` / `j` 逐行滚动；`PageUp`、`PageDown` / `Space` 翻页；`Home` / `g`、`End` / `G` 跳到首尾；`←` / `h`、`→` / `l` 横向滚动长代码行 |
 | 确认框 | 写入与撤销审批 | `y` / `Y` 同意，`n` / `N` 或 `Esc` 拒绝，`↑` / `↓` 与 `PageUp` / `PageDown` 滚动预览内容。在写入确认时按 `Ctrl+C` 会拒绝并同时取消回合；在撤销确认时按 `Ctrl+C` 仅拒绝 |
@@ -187,13 +188,13 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 
 ### 斜杠命令
 
-斜杠命令只在 TUI 输入框内解析。会话有活动回合运行时，除 `/steer`、`/redirect`、`/requeue`、`/cancel`、`/copy`、`/diff`、`/help`、`/doctor`、`/version`、`/new`、`/close`、`/board`、`/sessions`、`/name`、`/watches`、`/todo`、`/quit` 与只读查询外，其余变更回合或会话状态的命令（包括模型切换、上下文调整、`/goal`、`/compact`、`/refine`、`/distill`、`!sh`、`!py`、`/revert`、`/fork`、`/login`、`/logout`、`/auth`、`/models`）会在空闲后才可执行。
+斜杠命令只在 TUI 输入框内解析。会话有活动回合运行时，除 `/steer`、`/redirect`、`/requeue`、`/cancel`、`/copy`、`/diff`、`/help`、`/doctor`、`/version`、`/new`、`/close`、`/board`、`/sessions`、`/name`、`/watches`、`/todo`、`/schedule`、`/quit` 与只读查询外，其余变更回合或会话状态的命令（包括模型切换、上下文调整、`/goal`、`/compact`、`/refine`、`/distill`、`!sh`、`!py`、`/revert`、`/fork`、`/login`、`/logout`、`/auth`、`/models`）会在空闲后才可执行。
 
 | 类别 | 命令 |
 | --- | --- |
 | 帮助与诊断 | `/help`、`/doctor`（别名 `/status`）、`/version`、`/quit`（别名 `/exit`） |
 | 账户与模型 | `/login`（可选 `<provider> [--account <name>]` 或 `custom [<provider>] [--account <name>]`）、`/logout <provider> [--account <name>]`、`/auth use <provider> [--account <name>]`、`/auth status`、`/models`、`/model [<name>]`、`/effort [<level>]` |
-| 多会话与标签页 | `/new`、`/close`、`/board`、`/sessions`（别名 `/resume`）、`/name <名字>`、`/watches`、`/fork` |
+| 多会话与标签页 | `/new`、`/close`、`/board`、`/sessions`（别名 `/resume`）、`/name <名字>`、`/watches`、`/schedule [<spec> <prompt>]`（`<spec>` 支持 `10m`、`every:30m`、`"cron:0 9 * * 1-5"`）、`/fork` |
 | 回合与收件箱控制 | `/cancel`、`/steer <text>`、`/redirect <text>`、`/requeue <seq>` |
 | 结果与撤销 | `/copy`（本机 macOS 用 `pbcopy`，其余环境经 OSC 52 复制最后答复）、`/diff`（相对 `HEAD` 含未跟踪文件）、`/revert` |
 | 上下文与记忆 | `/context`、`/usage`、`/fold [<seq>]`、`/unfold`、`/pin <seq>`、`/unpin <seq>`、`/compact`、`/reload`、`/refine [global]`、`/distill <goal>` |

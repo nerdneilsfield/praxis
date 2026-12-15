@@ -35,6 +35,7 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以加 `--foreground` 在前台�
 | `inbox/dismiss` | 按 `seq` 放弃一条待交付消息；已在交付中的消息返回 `already_resolved` |
 | `session/revert` | 写入 `decision_opened`，等待授权客户端 `decision/answer` 或超时配置，校验并还原工作区文件后返回 `{text}` |
 | `session/worktreeRemove` | 会话有活动回合或撤销时拒绝并返回 `busy`；删除 worktree 目录后保留分支并将 `workspace` 指回父工作区，历史继续只读可查，再次发起回合或投递消息返回 `invalid` |
+| `schedule/add`、`schedule/list`、`schedule/remove` | 将定时任务持久化在状态库 `schedules` 表；后台线程每秒检查一次 `next_at`，到期时沿用 `inbox/queue` 路径投递并标注 `origin: {"channel": "schedule:<id>"}`。`at` 任务触发后删除，`every` 与 `cron` 重新计算下一次触发时间；Daemon 停止期间错过的触发只补一次 |
 | `daemon/status`、`daemon/stop` | 查询进程、版本、构建匹配与活动会话；`daemon/stop` 在有活动工作时返回 `busy` |
 
 除 `praxis exec --foreground`、本机 `daemon status` 与无 Daemon 运行时的本机 `doctor` 外，只读查询也经 Daemon 在 `spawn_blocking` 中通过 SQLite WAL 只读连接（带 `busy_timeout`）直接执行，不等待会话写锁，使本机与经 SSH 远程访问得到一致视图且互不阻塞。协议与业务错误约定见 [RPC](rpc.md#错误)。

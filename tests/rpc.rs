@@ -9,10 +9,10 @@ use praxis::{
         client::RpcClient,
         types::{
             DecisionAnswerParams, DecisionAnswerResult, InboxQueueParams, InboxQueueResult, Origin,
-            SessionCreateParams, SessionCreateResult, SessionHistoryParams, SessionHistoryResult,
-            SessionIdParams, SessionNotification, SessionRunState, SessionsListParams,
-            TrustStatusKind, TurnStartParams, TurnStartResult, WatchNotification,
-            WorkspaceTrustParams, WorkspaceTrustResult,
+            ScheduleListParams, ScheduleListResult, SessionCreateParams, SessionCreateResult,
+            SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionNotification,
+            SessionRunState, SessionsListParams, TrustStatusKind, TurnStartParams, TurnStartResult,
+            WatchNotification, WorkspaceTrustParams, WorkspaceTrustResult,
         },
     },
 };
@@ -1817,5 +1817,225 @@ async fn user_programs_share_the_interpreter_and_reach_the_model() -> Result<()>
     assert!(output["output"].as_str().unwrap_or_default().contains("82"));
     gateway.respond(final_answer("done"))?;
     wait_turn_finished(&mut sub, &turn.turn_id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn schedule_at_delivers_prompt_and_supports_cli_python_and_foreground_denied() -> Result<()> {
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-schedule-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+
+    let created: SessionCreateResult = client
+        .request(
+            "session/create",
+            SessionCreateParams {
+                workspace: workspace.display().to_string(),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(config_path.display().to_string()),
+                origin: None,
+            },
+        )
+        .await?;
+    let session = created.session_id;
+    let mut sub = client.subscribe_session(&session, 0).await?;
+
+    let run_cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_praxis"))
+            .arg("--workspace")
+            .arg(&workspace)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--config")
+            .arg(&config_path)
+            .arg("schedule")
+            .args(args)
+            .output()
+    };
+
+    // CLI add -> list -> rm.
+    let add_out = run_cli(&["add", "--every", "30m", "--session", &session, "cli ping"])?;
+    assert!(
+        add_out.status.success(),
+        "cli add failed: {}",
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+    let cli_id = String::from_utf8_lossy(&add_out.stdout).trim().to_owned();
+    assert!(!cli_id.is_empty());
+
+    let list_out = run_cli(&["list", "--session", &session, "--json"])?;
+    assert!(list_out.status.success());
+    let list_json: Value = serde_json::from_slice(&list_out.stdout)?;
+    assert_eq!(list_json["schedules"].as_array().unwrap().len(), 1);
+    assert_eq!(list_json["schedules"][0]["id"], cli_id);
+    assert_eq!(list_json["schedules"][0]["kind"], "every");
+    assert_eq!(list_json["schedules"][0]["spec"], "30m");
+
+    let rm_out = run_cli(&["rm", &cli_id])?;
+    assert!(rm_out.status.success());
+    let list_out = run_cli(&["list", "--session", &session, "--json"])?;
+    let list_json: Value = serde_json::from_slice(&list_out.stdout)?;
+    assert!(list_json["schedules"].as_array().unwrap().is_empty());
+
+    // Python schedule.add/list/remove and an `at=2s` scheduled turn delivery.
+    let py_code = concat!(
+        "temp = await praxis.schedule.add('temp', every='10m')\n",
+        "rows = await praxis.schedule.list()\n",
+        "assert any(r.id == temp for r in rows), rows\n",
+        "await praxis.schedule.remove(temp)\n",
+        "rows = await praxis.schedule.list()\n",
+        "assert all(r.id != temp for r in rows), rows\n",
+        "sched_id = await praxis.schedule.add('hello from schedule', at='2s')\n",
+        "print(sched_id)\n",
+    );
+    let exec_turn: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: workspace.display().to_string(),
+                turn: TurnOp::Execute {
+                    python: true,
+                    command: py_code.into(),
+                },
+                session_id: Some(session.clone()),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(config_path.display().to_string()),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    wait_turn_finished(&mut sub, &exec_turn.turn_id).await?;
+
+    let listed_before: ScheduleListResult = client
+        .request(
+            "schedule/list",
+            ScheduleListParams {
+                session_id: Some(session.clone()),
+                caller: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert_eq!(listed_before.schedules.len(), 1);
+    let at_id = listed_before.schedules[0].id.clone();
+
+    let request = gateway.next_request().await?;
+    let input = request["input"].as_array().ok_or("request missing input")?;
+    assert!(
+        input.iter().any(|item| {
+            item["content"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("hello from schedule"))
+        }),
+        "{request}"
+    );
+    gateway.respond(final_answer("scheduled run complete"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut scheduled_finished = false;
+    while Instant::now() < deadline {
+        let hist: SessionHistoryResult = client
+            .request(
+                "session/history",
+                SessionHistoryParams {
+                    session_id: session.clone(),
+                    after: 0,
+                    limit: None,
+                    origin: None,
+                },
+            )
+            .await?;
+        let has_origin = hist.events.iter().any(|ev| {
+            ev.kind == "user_message"
+                && ev.payload["content"] == "hello from schedule"
+                && ev.payload["origin"]["channel"] == format!("schedule:{at_id}")
+        });
+        let has_done = hist
+            .events
+            .iter()
+            .any(|ev| ev.kind == "turn_finished" && ev.payload["text"] == "scheduled run complete");
+        if has_origin && has_done {
+            scheduled_finished = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(scheduled_finished, "scheduled turn did not complete");
+
+    let listed_after: ScheduleListResult = client
+        .request(
+            "schedule/list",
+            ScheduleListParams {
+                session_id: Some(session.clone()),
+                caller: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert!(
+        listed_after.schedules.is_empty(),
+        "one-shot `at` schedule should be removed after firing: {:?}",
+        listed_after.schedules
+    );
+
+    // `exec --foreground` must deny `praxis.schedule.*`.
+    let fg_code = concat!(
+        "try:\n",
+        "    await praxis.schedule.add('nope', at='2s')\n",
+        "except praxis.Denied as exc:\n",
+        "    print('FG_DENIED:' + str(exc))\n",
+    );
+    let home = root.path.join("home");
+    let fg_child = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_praxis"))
+            .env("HOME", &home)
+            .env("PRAXIS_API_KEY", "rpc-test-key")
+            .arg("--workspace")
+            .arg(&workspace)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--config")
+            .arg(&config_path)
+            .args(["exec", "--foreground", "test fg schedule"])
+            .output()
+    });
+    let _fg_req1 = gateway.next_request().await?;
+    gateway.respond(json!([{
+        "type": "function_call",
+        "name": "python",
+        "call_id": "fg-py",
+        "arguments": json!({"code": fg_code}).to_string()
+    }]))?;
+    let fg_req2 = gateway.next_request().await?;
+    let fg_out = fg_req2["input"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .find(|item| item["type"] == "function_call_output")
+        })
+        .and_then(|item| item["output"].as_str())
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        fg_out.contains("FG_DENIED:") && fg_out.contains("daemon"),
+        "{fg_out}"
+    );
+    gateway.respond(final_answer("done"))?;
+    let fg_status = fg_child.await??;
+    assert!(fg_status.status.success());
+
     Ok(())
 }

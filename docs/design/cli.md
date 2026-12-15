@@ -31,6 +31,7 @@ praxis mcp [--json]
 praxis trust status | allow | deny
 praxis config show [--sources] [--json]
 praxis daemon start | stop | restart | status | run | proxy | schema
+praxis schedule add (--at SPEC | --every DURATION | --cron EXPR) [--session ID] <PROMPT> | list [--session ID] [--json] | rm <ID>
 praxis doctor [--json]
 praxis acp
 praxis host <宿主操作>                       只供回合内的程序使用

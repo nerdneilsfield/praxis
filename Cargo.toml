@@ -46,6 +46,8 @@ agent-client-protocol = { version = "5.9.0", features = ["stdio"] }
 signal-hook = "0.3"
 humantime = "2.4"
 uuid = { version = "1.29.3", features = ["v4"] }
+croner = "5"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [dev-dependencies]
 agent-client-protocol = { version = "5.9.0", features = ["process"] }

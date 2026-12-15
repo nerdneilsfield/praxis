@@ -242,6 +242,61 @@ class Todo:
     status: str
 
 
+@dataclass
+class Schedule:
+    """一条定时任务。next_at 和 created_at 是 Unix 毫秒时间戳。"""
+
+    id: str
+    session_id: str
+    prompt: str
+    kind: str
+    spec: str
+    next_at: int
+    created_by: str | None = None
+    created_at: int = 0
+
+
+def _schedule_spec(value):
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("schedule duration cannot be bool")
+    if isinstance(value, int):
+        return f"{value}s"
+    if isinstance(value, float):
+        return f"{int(round(value * 1000))}ms"
+    return value
+
+
+class schedule:
+    """Daemon 定时任务。"""
+
+    @staticmethod
+    async def add(prompt, *, at=None, every=None, cron=None, session=None):
+        """新增定时任务，返回任务 id。at/every/cron 恰传一个；session 省略时为自己。"""
+        ref = session._wire_id if isinstance(session, Session) else session
+        result = await _call(
+            "schedule.add",
+            prompt=prompt,
+            at=_schedule_spec(at),
+            every=_schedule_spec(every),
+            cron=cron,
+            session=ref,
+        )
+        return result["id"]
+
+    @staticmethod
+    async def list():
+        """列出与当前会话相关的定时任务。"""
+        rows = await _call("schedule.list")
+        return [_take(Schedule, row) for row in rows]
+
+    @staticmethod
+    async def remove(id):
+        """删除定时任务。"""
+        await _call("schedule.remove", id=id)
+
+
 class history:
     """已提交的会话事件。"""
 

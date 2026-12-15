@@ -12,17 +12,19 @@ use super::{
         GroupSendParams, GroupSendResult, GroupSent, InboxDismissParams, InboxDismissResult,
         InboxQueueParams, InboxQueueResult, InboxRedirectParams, InboxRedirectResult,
         InboxSteerParams, InboxSteerResult, ModelsListParams, Origin, RpcErrorCode, RpcErrorData,
-        SessionCreateParams, SessionCreateResult, SessionEvent, SessionForkResult,
-        SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionNameParams,
-        SessionNameResult, SessionPeerControlParams, SessionPeerStatusResult, SessionPeersResult,
-        SessionPendingResult, SessionQuestionReplyParams, SessionReplyResult, SessionResolveParams,
-        SessionResolveResult, SessionRevertResult, SessionRunState, SessionSummary,
-        SessionUnwatchParams, SessionWatchInfo, SessionWatchParams, SessionWatchResult,
-        SessionWatchesParams, SessionWatchesResult, SessionWorktreeRemoveParams,
-        SessionsListParams, SessionsListResult, TrustStatusKind, TurnCancelParams,
-        TurnCancelResult, TurnStartParams, TurnStartResult, WorkspaceCompleteParams,
-        WorkspaceCompleteResult, WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult,
-        WorkspaceDiffStatus, WorkspaceTrustParams, WorkspaceTrustResult,
+        ScheduleAddParams, ScheduleInfo, ScheduleListParams, ScheduleListResult,
+        ScheduleRemoveParams, SessionCreateParams, SessionCreateResult, SessionEvent,
+        SessionForkResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
+        SessionNameParams, SessionNameResult, SessionPeerControlParams, SessionPeerStatusResult,
+        SessionPeersResult, SessionPendingResult, SessionQuestionReplyParams, SessionReplyResult,
+        SessionResolveParams, SessionResolveResult, SessionRevertResult, SessionRunState,
+        SessionSummary, SessionUnwatchParams, SessionWatchInfo, SessionWatchParams,
+        SessionWatchResult, SessionWatchesParams, SessionWatchesResult,
+        SessionWorktreeRemoveParams, SessionsListParams, SessionsListResult, TrustStatusKind,
+        TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
+        WorkspaceCompleteParams, WorkspaceCompleteResult, WorkspaceConfigParams,
+        WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceDiffStatus, WorkspaceTrustParams,
+        WorkspaceTrustResult,
     },
 };
 use crate::{
@@ -1502,4 +1504,111 @@ pub(super) fn session_watch(
     )
     .map_err(map_op_err)?;
     Ok(SessionWatchResult { watch_id })
+}
+
+fn reject_remote_caller(
+    origin: Option<&Origin>,
+    caller: Option<&str>,
+) -> std::result::Result<(), ErrorObjectOwned> {
+    if origin.is_some() && caller.is_some() {
+        return Err(rpc_error(
+            RpcErrorCode::Denied,
+            "a remote call cannot specify caller",
+        ));
+    }
+    Ok(())
+}
+
+fn schedule_info(row: history::ScheduleRow) -> ScheduleInfo {
+    ScheduleInfo {
+        id: row.id,
+        session_id: row.session_id,
+        prompt: row.prompt,
+        kind: row.kind,
+        spec: row.spec,
+        next_at: row.next_at,
+        created_by: row.created_by,
+        created_at: row.created_at,
+    }
+}
+
+pub(super) fn schedule_add(
+    svc: &Service,
+    params: ScheduleAddParams,
+) -> std::result::Result<ScheduleInfo, ErrorObjectOwned> {
+    reject_remote_caller(params.origin.as_ref(), params.caller.as_deref())?;
+    check_origin(svc, params.origin.as_ref(), Permission::Control, None)?;
+    let caller = params.caller.as_deref().unwrap_or("");
+    let target = daemon::caller_target_op(svc, caller, &params.session_id).map_err(map_op_err)?;
+    if params.origin.is_some() {
+        let ws = session_workspace(svc, &target, None)?;
+        check_origin(svc, params.origin.as_ref(), Permission::Control, Some(&ws))?;
+    }
+    let row = daemon::schedule_add_op(
+        svc,
+        caller,
+        &target,
+        &params.prompt,
+        params.kind,
+        &params.spec,
+    )
+    .map_err(map_op_err)?;
+    Ok(schedule_info(row))
+}
+
+pub(super) fn schedule_list(
+    svc: &Service,
+    params: ScheduleListParams,
+) -> std::result::Result<ScheduleListResult, ErrorObjectOwned> {
+    reject_remote_caller(params.origin.as_ref(), params.caller.as_deref())?;
+    check_origin(svc, params.origin.as_ref(), Permission::Read, None)?;
+    let caller = params.caller.as_deref().unwrap_or("");
+    let session_filter = params
+        .session_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|raw| daemon::caller_target_op(svc, caller, raw))
+        .transpose()
+        .map_err(map_op_err)?;
+    if let (Some(origin), Some(target)) = (params.origin.as_ref(), session_filter.as_deref()) {
+        let ws = session_workspace(svc, target, None)?;
+        check_origin(svc, Some(origin), Permission::Read, Some(&ws))?;
+    }
+    let mut rows =
+        daemon::schedule_list_op(svc, caller, session_filter.as_deref()).map_err(map_op_err)?;
+    if let Some(origin) = params.origin.as_ref()
+        && session_filter.is_none()
+    {
+        let origin_val = json!({"channel": origin.channel, "user": origin.user});
+        let remote = daemon::remote(&svc.settings, &origin_val)
+            .map_err(|e| rpc_error(RpcErrorCode::Denied, e.to_string()))?;
+        let admitted = daemon::admitted(svc, remote);
+        rows.retain(|row| {
+            history::project(&svc.state, &row.session_id)
+                .ok()
+                .flatten()
+                .is_some_and(|proj| admitted.iter().any(|allowed| allowed == &proj))
+        });
+    }
+    Ok(ScheduleListResult {
+        schedules: rows.into_iter().map(schedule_info).collect(),
+    })
+}
+
+pub(super) fn schedule_remove(
+    svc: &Service,
+    params: ScheduleRemoveParams,
+) -> std::result::Result<EmptyResult, ErrorObjectOwned> {
+    reject_remote_caller(params.origin.as_ref(), params.caller.as_deref())?;
+    check_origin(svc, params.origin.as_ref(), Permission::Control, None)?;
+    if let Some(origin) = params.origin.as_ref()
+        && let Some(row) = history::get_schedule(&svc.state, &params.id)
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
+    {
+        let ws = session_workspace(svc, &row.session_id, None)?;
+        check_origin(svc, Some(origin), Permission::Control, Some(&ws))?;
+    }
+    daemon::schedule_remove_op(svc, params.caller.as_deref().unwrap_or(""), &params.id)
+        .map_err(map_op_err)?;
+    Ok(EmptyResult {})
 }

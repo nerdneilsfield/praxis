@@ -14,12 +14,15 @@ use crate::{
             AgentSpawnResult, AgentStatusResult, AgentTargetParams, AgentWaitNotification,
             AgentWaitParams, ControlApplyResult, EmptyResult, GroupAddParams, GroupCancelResult,
             GroupGetResult, GroupMembersResult, GroupNameParams, GroupSendParams, GroupSendResult,
-            GroupWaitNotification, GroupWaitParams, PeerEventsParams, SessionAskNotification,
-            SessionAskParams, SessionNotification, SessionPeerControlParams,
-            SessionPeerStatusResult, SessionPeersResult, SessionQuestionReplyParams,
-            SessionUnwatchParams, SessionWatchParams, SessionWatchResult,
+            GroupWaitNotification, GroupWaitParams, PeerEventsParams, ScheduleAddParams,
+            ScheduleInfo, ScheduleListParams, ScheduleListResult, ScheduleRemoveParams,
+            SessionAskNotification, SessionAskParams, SessionNotification,
+            SessionPeerControlParams, SessionPeerStatusResult, SessionPeersResult,
+            SessionQuestionReplyParams, SessionUnwatchParams, SessionWatchParams,
+            SessionWatchResult,
         },
     },
+    schedule::ScheduleKind,
     skills::Skills,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -506,6 +509,11 @@ impl Kernels {
                             ),
                         },
                         Request::McpServers => host::respond(stream, Ok(servers.clone())),
+                        Request::ScheduleAdd { .. }
+                        | Request::ScheduleList
+                        | Request::ScheduleRemove { .. } => {
+                            serve_schedule(stream, req, history, hosted)?;
+                        }
                         Request::McpTools { server } => {
                             scope.spawn(move || {
                                 let result = mcp
@@ -709,7 +717,10 @@ impl Kernels {
                                     | Request::McpTools { .. }
                                     | Request::McpCall { .. }
                                     | Request::OutputLines { .. }
-                                    | Request::UserAsk { .. } => unreachable!(),
+                                    | Request::UserAsk { .. }
+                                    | Request::ScheduleAdd { .. }
+                                    | Request::ScheduleList
+                                    | Request::ScheduleRemove { .. } => unreachable!(),
                                 })
                             })();
                             host::respond(stream, result);
@@ -930,6 +941,78 @@ fn serve_agent(
             Err(host::failure("invalid", "not an agent request")),
         ),
     }
+    Ok(())
+}
+
+fn serve_schedule(stream: UnixStream, req: Request, history: &History, hosted: bool) -> Result<()> {
+    if !hosted {
+        host::respond(
+            stream,
+            Err(host::failure("denied", "schedule requires a daemon")),
+        );
+        return Ok(());
+    }
+    let result = match req {
+        Request::ScheduleAdd {
+            prompt,
+            at,
+            every,
+            cron,
+            session,
+        } => {
+            let specs = [
+                at.map(|spec| (ScheduleKind::At, spec)),
+                every.map(|spec| (ScheduleKind::Every, spec)),
+                cron.map(|spec| (ScheduleKind::Cron, spec)),
+            ];
+            let mut chosen = specs.into_iter().flatten();
+            let parsed = match (chosen.next(), chosen.next()) {
+                (Some((kind, spec)), None) => Ok((kind, spec)),
+                _ => Err(host::failure(
+                    "invalid",
+                    "schedule.add requires exactly one of at, every, or cron",
+                )),
+            };
+            parsed.and_then(|(kind, spec)| {
+                let target = session.unwrap_or_else(|| history.session.clone());
+                daemon_call::<_, ScheduleInfo>(
+                    &history.state,
+                    "schedule/add",
+                    ScheduleAddParams {
+                        session_id: target,
+                        prompt,
+                        kind,
+                        spec,
+                        caller: Some(history.session.clone()),
+                        origin: None,
+                    },
+                )
+                .and_then(|info| Ok(serde_json::to_value(info)?))
+            })
+        }
+        Request::ScheduleList => daemon_call::<_, ScheduleListResult>(
+            &history.state,
+            "schedule/list",
+            ScheduleListParams {
+                session_id: None,
+                caller: Some(history.session.clone()),
+                origin: None,
+            },
+        )
+        .and_then(|res| Ok(serde_json::to_value(res.schedules)?)),
+        Request::ScheduleRemove { id } => daemon_call::<_, EmptyResult>(
+            &history.state,
+            "schedule/remove",
+            ScheduleRemoveParams {
+                id,
+                caller: Some(history.session.clone()),
+                origin: None,
+            },
+        )
+        .map(|_| json!({})),
+        _ => Err(host::failure("invalid", "not a schedule request")),
+    };
+    host::respond(stream, result);
     Ok(())
 }
 

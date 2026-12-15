@@ -1,6 +1,6 @@
 //! JSON-RPC 2.0 request, response, notification, and error types.
 
-use crate::{ControlOp, TurnOp, history::InboxEntry};
+use crate::{ControlOp, TurnOp, history::InboxEntry, schedule::ScheduleKind};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1021,4 +1021,63 @@ pub struct SessionWatchParams {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionWatchResult {
     pub watch_id: String,
+}
+
+/// Parameters for `schedule/add`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ScheduleAddParams {
+    /// Target session id, name, prefix, or `"parent"`.
+    pub session_id: String,
+    pub prompt: String,
+    pub kind: ScheduleKind,
+    pub spec: String,
+    /// Calling session id when invoked from a running turn (`None` for CLI/TUI).
+    #[serde(default)]
+    pub caller: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// One scheduled task returned by `schedule/add` and `schedule/list`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ScheduleInfo {
+    pub id: String,
+    pub session_id: String,
+    pub prompt: String,
+    pub kind: ScheduleKind,
+    pub spec: String,
+    /// Next trigger time in Unix epoch milliseconds.
+    pub next_at: i64,
+    pub created_by: Option<String>,
+    /// Creation time in Unix epoch milliseconds.
+    pub created_at: i64,
+}
+
+/// Parameters for `schedule/list`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ScheduleListParams {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Calling session id when invoked from a running turn.
+    #[serde(default)]
+    pub caller: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `schedule/list`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ScheduleListResult {
+    pub schedules: Vec<ScheduleInfo>,
+}
+
+/// Parameters for `schedule/remove`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ScheduleRemoveParams {
+    pub id: String,
+    /// Calling session id when invoked from a running turn.
+    #[serde(default)]
+    pub caller: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
 }

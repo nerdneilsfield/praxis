@@ -134,7 +134,7 @@ fn backfill_projects(db: &Connection) -> Result<()> {
 }
 
 /// Schema steps in order: the first creates version 3, each later one adds one.
-const MIGRATIONS: [&str; 8] = [
+const MIGRATIONS: [&str; 9] = [
     include_str!("../migrations/001.sql"),
     include_str!("../migrations/002.sql"),
     include_str!("../migrations/003.sql"),
@@ -143,12 +143,13 @@ const MIGRATIONS: [&str; 8] = [
     include_str!("../migrations/006.sql"),
     include_str!("../migrations/007.sql"),
     include_str!("../migrations/008.sql"),
+    include_str!("../migrations/009.sql"),
 ];
 
 fn connect(state: &Path) -> Result<Connection> {
     let mut db = Connection::open(state.join("history.db"))?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
-    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 10 {
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 11 {
         let _guard = MIGRATE.lock().unwrap_or_else(|e| e.into_inner());
         // WAL cannot be turned on inside a transaction.
         db.execute_batch("PRAGMA journal_mode=WAL")?;
@@ -158,8 +159,8 @@ fn connect(state: &Path) -> Result<Connection> {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let step = match tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
                 0 => 0,
-                v @ 3..=9 => v - 2,
-                10 => break,
+                v @ 3..=10 => v - 2,
+                11 => break,
                 v => return Err(format!("unsupported history schema {v}").into()),
             };
             tx.execute_batch(MIGRATIONS[step as usize])?;
@@ -1422,6 +1423,186 @@ pub(crate) fn take_notifies(state: &Path, target: &str, turn_id: &str) -> Result
     Ok(notifies)
 }
 
+/// One scheduled prompt stored in `schedules`.
+pub(crate) struct ScheduleRow {
+    pub id: String,
+    pub session_id: String,
+    pub prompt: String,
+    pub kind: crate::schedule::ScheduleKind,
+    pub spec: String,
+    pub next_at: i64,
+    pub created_by: Option<String>,
+    pub created_at: i64,
+}
+
+fn schedule_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRow> {
+    let kind_str: String = row.get(3)?;
+    let kind = kind_str.parse().map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(
+            3,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{e}"),
+            )),
+        )
+    })?;
+    Ok(ScheduleRow {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        prompt: row.get(2)?,
+        kind,
+        spec: row.get(4)?,
+        next_at: row.get(5)?,
+        created_by: row.get(6)?,
+        created_at: row.get(7)?,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insert_schedule(
+    state: &Path,
+    session_id: &str,
+    prompt: &str,
+    kind: crate::schedule::ScheduleKind,
+    spec: &str,
+    next_at: i64,
+    created_by: Option<&str>,
+    created_at: i64,
+) -> Result<ScheduleRow> {
+    let db = open_state(state)?;
+    let id = new_id();
+    db.execute(
+        "INSERT INTO schedules(id, session_id, prompt, kind, spec, next_at, created_by, created_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![
+            id,
+            session_id,
+            prompt,
+            kind.as_str(),
+            spec,
+            next_at,
+            created_by,
+            created_at
+        ],
+    )?;
+    Ok(ScheduleRow {
+        id,
+        session_id: session_id.to_owned(),
+        prompt: prompt.to_owned(),
+        kind,
+        spec: spec.to_owned(),
+        next_at,
+        created_by: created_by.map(str::to_owned),
+        created_at,
+    })
+}
+
+pub(crate) fn get_schedule(state: &Path, id: &str) -> Result<Option<ScheduleRow>> {
+    if !state.join("history.db").exists() {
+        return Ok(None);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    Ok(db
+        .query_row(
+            "SELECT id, session_id, prompt, kind, spec, next_at, created_by, created_at
+             FROM schedules WHERE id=?1",
+            [id],
+            schedule_row,
+        )
+        .optional()?)
+}
+
+pub(crate) fn list_schedules(
+    state: &Path,
+    session_id: Option<&str>,
+    caller: Option<&str>,
+) -> Result<Vec<ScheduleRow>> {
+    if !state.join("history.db").exists() {
+        return Ok(Vec::new());
+    }
+    let db = connect(&state.canonicalize()?)?;
+    match (session_id, caller) {
+        (Some(sid), _) => {
+            let mut stmt = db.prepare(
+                "SELECT id, session_id, prompt, kind, spec, next_at, created_by, created_at
+                 FROM schedules WHERE session_id=?1 ORDER BY next_at, created_at, id",
+            )?;
+            let rows = stmt
+                .query_map([sid], schedule_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        }
+        (None, Some(caller)) => {
+            let mut stmt = db.prepare(
+                "SELECT id, session_id, prompt, kind, spec, next_at, created_by, created_at
+                 FROM schedules WHERE session_id=?1 OR created_by=?1 ORDER BY next_at, created_at, id",
+            )?;
+            let rows = stmt
+                .query_map([caller], schedule_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        }
+        (None, None) => {
+            let mut stmt = db.prepare(
+                "SELECT id, session_id, prompt, kind, spec, next_at, created_by, created_at
+                 FROM schedules ORDER BY next_at, created_at, id",
+            )?;
+            let rows = stmt
+                .query_map([], schedule_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        }
+    }
+}
+
+pub(crate) fn delete_schedule(state: &Path, id: &str) -> Result<bool> {
+    if !state.join("history.db").exists() {
+        return Ok(false);
+    }
+    let db = open_state(state)?;
+    let deleted = db.execute("DELETE FROM schedules WHERE id=?1", [id])?;
+    Ok(deleted > 0)
+}
+
+pub(crate) fn due_schedules(state: &Path, now_ms: i64) -> Result<Vec<ScheduleRow>> {
+    if !state.join("history.db").exists() {
+        return Ok(Vec::new());
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let mut stmt = db.prepare(
+        "SELECT id, session_id, prompt, kind, spec, next_at, created_by, created_at
+         FROM schedules WHERE next_at <= ?1 ORDER BY next_at, rowid",
+    )?;
+    let rows = stmt
+        .query_map([now_ms], schedule_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub(crate) fn advance_schedule(
+    state: &Path,
+    id: &str,
+    expected_next_at: i64,
+    next_at: i64,
+) -> Result<()> {
+    let db = open_state(state)?;
+    db.execute(
+        "UPDATE schedules SET next_at=?3 WHERE id=?1 AND next_at=?2",
+        params![id, expected_next_at, next_at],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn delete_due_schedule(state: &Path, id: &str, expected_next_at: i64) -> Result<()> {
+    let db = open_state(state)?;
+    db.execute(
+        "DELETE FROM schedules WHERE id=?1 AND next_at=?2",
+        params![id, expected_next_at],
+    )?;
+    Ok(())
+}
+
 /// The body of the session's current snapshot.
 pub fn snapshot_body(state: &Path, session: &str) -> Result<Value> {
     let db = connect(&state.canonicalize()?)?;
@@ -1931,6 +2112,8 @@ impl History {
             "DELETE FROM notifies WHERE holder=?1 OR target=?1",
             [&self.session],
         )?;
+        self.db
+            .execute("DELETE FROM schedules WHERE session_id=?1", [&self.session])?;
         self.db
             .execute("DELETE FROM snapshots WHERE session_id=?1", [&self.session])?;
         self.db

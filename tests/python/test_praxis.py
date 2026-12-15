@@ -381,6 +381,51 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
             host.requests[0][1], {"op": "user.ask", "questions": [question]}
         )
 
+    async def test_schedule_add_list_remove(self):
+        row = {
+            "id": "sched-1",
+            "session_id": "s1",
+            "prompt": "ping",
+            "kind": "every",
+            "spec": "30m",
+            "next_at": 1700000000000,
+            "created_by": "s1",
+            "created_at": 1699998200000,
+        }
+
+        def reply(request):
+            op = request[1]["op"]
+            if op == "schedule.add":
+                return {"result": row}
+            if op == "schedule.list":
+                return {"result": [row]}
+            if op == "schedule.remove":
+                return {"result": {}}
+            raise AssertionError(op)
+
+        async with FakeHost(reply) as host:
+            sched_id = await praxis.schedule.add("ping", every="30m")
+            await praxis.schedule.add("once", at=2, session=praxis.session("worker"))
+            listed = await praxis.schedule.list()
+            await praxis.schedule.remove(sched_id)
+
+        self.assertEqual(sched_id, "sched-1")
+        self.assertEqual(
+            host.requests[0][1],
+            {"op": "schedule.add", "prompt": "ping", "every": "30m"},
+        )
+        self.assertEqual(
+            host.requests[1][1],
+            {"op": "schedule.add", "prompt": "once", "at": "2s", "session": "worker"},
+        )
+        self.assertEqual(host.requests[2][1], {"op": "schedule.list"})
+        self.assertEqual(
+            host.requests[3][1], {"op": "schedule.remove", "id": "sched-1"}
+        )
+        self.assertIsInstance(listed[0], praxis.Schedule)
+        self.assertEqual(listed[0].id, "sched-1")
+        self.assertEqual(listed[0].kind, "every")
+
 
 if __name__ == "__main__":
     unittest.main()

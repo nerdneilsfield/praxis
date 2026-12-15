@@ -4,7 +4,7 @@
 use super::{
     app::App,
     cell::Cell,
-    popup::{PickerKind, PickerRow},
+    popup::{self, PickerKind, PickerRow},
     state::{Effect, Link, WorkerConfig},
     term::Term,
     view,
@@ -488,6 +488,51 @@ fn the_status_line_names_the_waker_and_the_board_groups_sessions() {
         effects.as_slice(),
         [(_, Effect::Watches(session))] if session == "s1"
     ));
+    app.editor.set("/schedule");
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(matches!(
+        effects.as_slice(),
+        [(_, Effect::Schedules(session))] if session == "s1"
+    ));
+    app.editor.set("/schedule 10m check build");
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(matches!(
+        effects.as_slice(),
+        [(_, Effect::ScheduleAdd { session, kind: crate::schedule::ScheduleKind::At, spec, prompt })]
+            if session == "s1" && spec == "10m" && prompt == "check build"
+    ));
+    app.editor.set("/schedule every:30m ping");
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(matches!(
+        effects.as_slice(),
+        [(_, Effect::ScheduleAdd { session, kind: crate::schedule::ScheduleKind::Every, spec, prompt })]
+            if session == "s1" && spec == "30m" && prompt == "ping"
+    ));
+    app.editor.set("/schedule \"cron:0 9 * * 1-5\" standup");
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(matches!(
+        effects.as_slice(),
+        [(_, Effect::ScheduleAdd { session, kind: crate::schedule::ScheduleKind::Cron, spec, prompt })]
+            if session == "s1" && spec == "0 9 * * 1-5" && prompt == "standup"
+    ));
+    app.show_picker(
+        PickerKind::Schedules,
+        "定时任务",
+        vec![popup::schedule_row(
+            "sched-1",
+            "every",
+            "30m",
+            "2026-12-15 17:30:00",
+            "ping",
+        )],
+        0,
+    );
+    let effects = app.key(key(KeyCode::Char('d')));
+    assert!(matches!(
+        effects.as_slice(),
+        [(_, Effect::ScheduleRemove(id))] if id == "sched-1"
+    ));
+    assert!(app.popups.is_empty());
 
     app.apply(event(
         1,

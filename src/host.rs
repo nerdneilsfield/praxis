@@ -1,7 +1,7 @@
 //! `praxis host`: the operations a program inside a turn can ask of its host.
 //! The endpoint of the executing turn comes from `PRAXIS_HOST`.
 use crate::Result;
-use clap::Subcommand;
+use clap::{ArgGroup, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -228,6 +228,22 @@ pub(crate) enum Request {
         #[serde(default)]
         text: Option<String>,
     },
+    #[serde(rename = "schedule.add")]
+    ScheduleAdd {
+        prompt: String,
+        #[serde(default)]
+        at: Option<String>,
+        #[serde(default)]
+        every: Option<String>,
+        #[serde(default)]
+        cron: Option<String>,
+        #[serde(default)]
+        session: Option<String>,
+    },
+    #[serde(rename = "schedule.list")]
+    ScheduleList,
+    #[serde(rename = "schedule.remove")]
+    ScheduleRemove { id: String },
 }
 
 #[derive(Subcommand)]
@@ -255,6 +271,9 @@ pub enum Action {
     /// Show, fold, or pin the context of this session
     #[command(subcommand)]
     Session(Session),
+    /// Schedule prompts for this or another session
+    #[command(subcommand)]
+    Schedule(Schedule),
 }
 #[derive(Subcommand)]
 pub enum Output {
@@ -379,6 +398,25 @@ pub enum Session {
         seq: i64,
     },
 }
+#[derive(Subcommand)]
+pub enum Schedule {
+    #[command(group(ArgGroup::new("when").required(true)))]
+    Add {
+        #[arg(long, group = "when")]
+        at: Option<String>,
+        #[arg(long, group = "when")]
+        every: Option<String>,
+        #[arg(long, group = "when")]
+        cron: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+        prompt: String,
+    },
+    List,
+    Rm {
+        id: String,
+    },
+}
 
 pub const ENDPOINT: &str = "PRAXIS_HOST";
 pub const TOKEN: &str = "PRAXIS_CALL_TOKEN";
@@ -447,6 +485,8 @@ pub(crate) fn code_of(message: &str) -> &'static str {
     } else if message.contains("not allowed")
         || message.contains("not a child")
         || message.contains("a turn cannot change")
+        || message.contains("requires a daemon")
+        || message.contains("belongs to another session")
     {
         "denied"
     } else if message.starts_with("unknown session") {
@@ -558,6 +598,21 @@ fn to_request(action: Action) -> Result<Request> {
         Action::Session(Session::Unfold) => Request::SessionUnfold,
         Action::Session(Session::Pin { seq }) => Request::SessionPin { seq },
         Action::Session(Session::Unpin { seq }) => Request::SessionUnpin { seq },
+        Action::Schedule(Schedule::Add {
+            at,
+            every,
+            cron,
+            session,
+            prompt,
+        }) => Request::ScheduleAdd {
+            prompt,
+            at,
+            every,
+            cron,
+            session,
+        },
+        Action::Schedule(Schedule::List) => Request::ScheduleList,
+        Action::Schedule(Schedule::Rm { id }) => Request::ScheduleRemove { id },
     })
 }
 

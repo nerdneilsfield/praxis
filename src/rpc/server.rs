@@ -244,6 +244,9 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
         handlers::session_peer_control,
     );
     register_blocking(&mut module, "session/watch", handlers::session_watch);
+    register_blocking(&mut module, "schedule/add", handlers::schedule_add);
+    register_blocking_default(&mut module, "schedule/list", handlers::schedule_list);
+    register_blocking(&mut module, "schedule/remove", handlers::schedule_remove);
 
     module
         .register_subscription(

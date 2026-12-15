@@ -2,7 +2,7 @@
 //! structured operations.
 
 use super::theme;
-use crate::{ControlOp, Result, TurnOp, auth::AuthCommand};
+use crate::{ControlOp, Result, TurnOp, auth::AuthCommand, schedule::ScheduleKind};
 use ratatui::text::{Line, Span};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -51,6 +51,14 @@ pub enum Command {
     Watches,
     /// `/todo`: edit this session's todo list.
     Todo,
+    /// `/schedule`
+    Schedules,
+    /// `/schedule <spec> <prompt>`
+    ScheduleAdd {
+        kind: ScheduleKind,
+        spec: String,
+        prompt: String,
+    },
 }
 
 const GOAL_USAGE: &str = "用法: /goal [--check <COMMAND>] [<text>|clear]";
@@ -159,6 +167,13 @@ pub fn parse(input: &str) -> Result<Command> {
         "/name" => Ok(Command::Name(text_arg("/name <名字>")?)),
         "/watches" => bare(Command::Watches),
         "/todo" => bare(Command::Todo),
+        "/schedule" if arg.is_empty() => Ok(Command::Schedules),
+        "/schedule" => crate::schedule::parse_tui_add(arg)
+            .map(|(kind, spec, prompt)| Command::ScheduleAdd { kind, spec, prompt })
+            .map_err(|err| {
+                format!("用法: /schedule [10m | every:30m | \"cron:0 9 * * 1-5\"] <prompt> · {err}")
+                    .into()
+            }),
         "/fork" => bare(Command::Fork),
         "/cancel" => bare(Command::Cancel),
         "/copy" => bare(Command::Copy),
@@ -247,6 +262,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/name", "设置会话名字 · <名字>"),
     ("/watches", "列出本会话的回调"),
     ("/todo", "编辑本会话的 Todo 列表"),
+    ("/schedule", "列出或新增本会话定时任务 · [<spec> <prompt>]"),
     ("/fork", "从当前会话分叉"),
     ("/cancel", "取消当前回合"),
     ("/quit", "退出"),

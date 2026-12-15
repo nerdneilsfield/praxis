@@ -51,6 +51,9 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `session/watches` | `session_id` | `{watches: [{id, target, on_kinds, wake, once}]}` |
 | `session/watch` | `session_id`、`target`、`on`、`wake?`、`once?` | `{watch_id}`，供宿主跨会话登记回调 |
 | `session/unwatch` | `session_id`、`watch?`、`target?` | `{}` |
+| `schedule/add` | `session_id`、`prompt`、`kind`（`at` \| `every` \| `cron`）、`spec`、`caller?` | `{id, session_id, prompt, kind, spec, next_at, created_by, created_at}` |
+| `schedule/list` | `session_id?`、`caller?` | `{schedules: [...]}` |
+| `schedule/remove` | `id`、`caller?` | `{}` |
 | `session/worktreeRemove` | `session_id`、`force?` | `{}`。有活动回合或撤销时返回 `busy`；有未提交改动或未合并提交时须 `force=true` 否则返回 `invalid`；删除后保留分支、会话保持只读可查，新回合或投递消息报 `invalid` |
 | `session/peers` | `session_id` | `{sessions: [...]}` |
 | `session/peerStatus` | `session_id`、`target` | `{session}` |

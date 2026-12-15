@@ -41,9 +41,9 @@ workspaces = ["~/src/praxis"]
 
 | 权限级别 | 允许调用的方法范围 |
 | --- | --- |
-| `read` | 会话与工作区只读查询、`sessions/list`、`session/subscribe`、`events/watch`、`session/watches`、`session/resolve`、`group/list`、`group/members`、`group/wait` |
+| `read` | 会话与工作区只读查询、`sessions/list`、`session/subscribe`、`events/watch`、`session/watches`、`session/resolve`、`schedule/list`、`group/list`、`group/members`、`group/wait` |
 | `message` | `turn/start`（仅消息回合）、`turn/cancel`、`inbox/queue`、`inbox/steer`、`inbox/redirect`、`inbox/dismiss` |
-| `control` | `control/apply`、`turn/start`（`Compact`/`Refine`/`Distill`/`Execute`）、`session/name`、`session/unwatch`、`session/worktreeRemove`、`group/get`、`group/add`、`group/send`、`group/cancel` |
+| `control` | `control/apply`、`turn/start`（`Compact`/`Refine`/`Distill`/`Execute`）、`session/name`、`session/unwatch`、`session/worktreeRemove`、`schedule/add`、`schedule/remove`、`group/get`、`group/add`、`group/send`、`group/cancel` |
 | `decide` | `decision/answer`（回答写入确认、撤销预览或结构化提问） |
 
 允许策略以 `project` 与项目信任同时作为硬边界。配置 `workspaces` 中的路径支持 `~` 与环境变量展开并规范化为 `project`（git 仓库主检出：git common dir 设了 `core.worktree` 时按它解析，否则取公共目录上级；非 git 目录为其自身）。只有当该 `project` 既出现在来源的 `workspaces` 中、又已在 `projects.toml` 处于受信任状态时，请求才会被放行。主检出与其下属 git worktree 共用同一个 `project` 与授权范围。远程组操作必须携带非空 `session_id`，调用方会话所属 `project` 须通过来源权限检查；对已存在组还要求组内**所有成员**所属 `project` 都通过检查。`group/list` 只返回全员可见的组（空组无成员隔离问题，可见；成员工作区已删除的组不列出）。

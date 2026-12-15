@@ -391,6 +391,26 @@ pub fn document() -> Value {
         .to_value();
     add("session/watch", p, r);
 
+    let p = generator
+        .subschema_for::<types::ScheduleAddParams>()
+        .to_value();
+    let r = generator.subschema_for::<types::ScheduleInfo>().to_value();
+    add("schedule/add", p, r);
+
+    let p = generator
+        .subschema_for::<types::ScheduleListParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::ScheduleListResult>()
+        .to_value();
+    add("schedule/list", p, r);
+
+    let p = generator
+        .subschema_for::<types::ScheduleRemoveParams>()
+        .to_value();
+    let r = generator.subschema_for::<types::EmptyResult>().to_value();
+    add("schedule/remove", p, r);
+
     let subscriptions = json!({
         "session/subscribe": {
             "unsubscribe": "session/unsubscribe",
