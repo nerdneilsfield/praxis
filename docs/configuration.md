@@ -101,7 +101,7 @@
 
 `[execution]` 仅存于全局配置。`[decisions]`、`[[remote]]`、`[[bridge]]` 与 `[agents]` 也仅从启动 Daemon 时传入的用户配置文件读取（项目配置文件无权修改），前三项修改后需执行 `praxis daemon restart` 生效。
 
-> **Warning:** 将 `[decisions.write].on_timeout` 或 `[decisions.undo].on_timeout` 设为 `"accept"` 后，无人及时应答时 Daemon 会自动批准文件写入或撤销；在 `[[remote]]` 中授予 `"message"` 或 `"decide"` 权限允许远程用户向已授权且受信任的工作区提交任务或审批写入。配置前请核对允许列表与工作区信任状态，并按需限制 `workspaces` 与 `allow` 权限范围。
+> **Warning:** 将 `[decisions.write].on_timeout` 或 `[decisions.undo].on_timeout` 设为 `"accept"` 后，无人及时应答时 Daemon 会自动批准文件写入或撤销；在 `[[remote]]` 中授予 `"message"` 或 `"decide"` 权限允许远程用户向已授权且所属项目受信任的工作区提交任务或审批写入。配置前请核对允许列表与项目信任状态，并按需限制 `workspaces` 与 `allow` 权限范围。
 
 示例配置：
 
@@ -169,7 +169,7 @@ workspaces = ["~/src/repo"]
 
 ## 项目配置 `.praxis/project.toml`
 
-项目配置文件位于受信任工作区的 `.praxis/project.toml`，用于指定项目记忆目录：
+项目配置文件位于受信任项目工作区的 `.praxis/project.toml`，用于指定项目记忆目录：
 
 ```toml
 [memory]

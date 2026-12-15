@@ -32,7 +32,7 @@ Praxis 在创建会话时固定以下入口文件内容作为上下文快照：
 
 1. 全局 `$HOME/.agents/skills/`
 2. 全局配置目录下的 `skills/`
-3. 受信任工作区根目录下的 `.agents/skills/`
+3. 受信任项目工作区根目录下的 `.agents/skills/`
 
 ```markdown
 ---
