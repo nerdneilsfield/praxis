@@ -401,7 +401,7 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
                 return Vec::new();
             }
             let count = items.len().min(8).min(room);
-            let start = selected.saturating_sub(count - 1);
+            let start = (selected + 1).saturating_sub(count);
             items
                 .iter()
                 .enumerate()
@@ -889,14 +889,24 @@ fn progress(
         pane.width,
         pane.height.saturating_sub(1),
     );
-    let lines = match app.showing(session) {
+    let mut lines = match app.showing(session) {
         Some(tab) => records(tab, rest.width, app.frame),
         None => vec![Line::styled("读取中…", theme::muted())],
     };
-    let total: u16 = lines.iter().map(|l| cell::height(l, rest.width)).sum();
+    // Only the last rows are kept, so the scroll fits in a u16.
+    let mut total = 0;
+    let first = lines
+        .iter()
+        .rposition(|l| {
+            total += usize::from(cell::height(l, rest.width));
+            total >= usize::from(rest.height)
+        })
+        .unwrap_or(0);
+    let lines = lines.split_off(first);
+    let scroll = total.saturating_sub(rest.height.into());
     Paragraph::new(lines)
         .wrap(Wrap { trim: false })
-        .scroll((total.saturating_sub(rest.height), 0))
+        .scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0))
         .render(rest, buffer);
 }
 

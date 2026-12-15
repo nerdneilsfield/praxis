@@ -614,3 +614,11 @@ fn a_watched_turn_start_does_not_skip_the_events_before_it() {
     );
     assert_eq!(app.last_seq, 0);
 }
+
+#[test]
+fn the_command_menu_fits_a_short_terminal() {
+    let mut app = app();
+    let mut screen = Screen::new(60, 5);
+    app.key(key(KeyCode::Char('/')));
+    screen.paint(&mut app);
+}
