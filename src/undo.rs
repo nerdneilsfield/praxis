@@ -326,9 +326,18 @@ fn load_side(history: &History, turn: &str, side: &str) -> Result<BTreeMap<Strin
 }
 
 fn conflicts(history: &History, changes: &[Change]) -> Result<Vec<String>> {
+    let current: Vec<_> = changes
+        .iter()
+        .map(|change| inspect(&history.workspace, Path::new(&change.path)))
+        .collect();
+    // git refuses a path beyond a symbolic link; such a path is a conflict.
     let ignored = ignored_paths(
         &history.workspace,
-        changes.iter().map(|change| change.path.as_str()),
+        changes
+            .iter()
+            .zip(&current)
+            .filter(|(_, current)| current.is_ok())
+            .map(|(change, _)| change.path.as_str()),
     )?;
     let state = history
         .state
@@ -336,7 +345,7 @@ fn conflicts(history: &History, changes: &[Change]) -> Result<Vec<String>> {
         .ok()
         .map(Path::to_path_buf);
     let mut conflicts = Vec::new();
-    for change in changes {
+    for (change, current) in changes.iter().zip(current) {
         validate_relative(&change.path)?;
         if state
             .as_ref()
@@ -348,7 +357,7 @@ fn conflicts(history: &History, changes: &[Change]) -> Result<Vec<String>> {
             conflicts.push(format!("{} is now ignored", change.path));
             continue;
         }
-        match inspect(&history.workspace, Path::new(&change.path)) {
+        match current {
             Ok(current) if current == change.after => {}
             Ok(_) => conflicts.push(format!(
                 "{} changed after {}",
@@ -364,55 +373,63 @@ fn conflicts(history: &History, changes: &[Change]) -> Result<Vec<String>> {
 
 fn apply(root: &Path, changes: &[Change]) -> Result<()> {
     let mut staged = Vec::new();
-    let mut counter = 0u64;
-    for change in changes {
-        let Some(before) = &change.before else {
-            continue;
-        };
-        let target = root.join(&change.path);
-        let parent = target
-            .parent()
-            .ok_or_else(|| format!("{} has no parent", change.path))?;
-        ensure_parents(root, parent)?;
-        let mut name;
-        let temporary = loop {
-            name = format!(
-                ".praxis-undo-{}-{}-{}",
-                std::process::id(),
-                counter,
-                Path::new(&change.path)
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("file")
-            );
-            counter += 1;
-            let path = parent.join(name);
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)
-            {
-                Ok(mut file) => {
-                    file.write_all(&before.data)?;
-                    file.set_permissions(fs::Permissions::from_mode(before.mode))?;
-                    break path;
+    let mut stage = || -> Result<()> {
+        let mut counter = 0u64;
+        for change in changes {
+            let Some(before) = &change.before else {
+                continue;
+            };
+            let target = root.join(&change.path);
+            let parent = target
+                .parent()
+                .ok_or_else(|| format!("{} has no parent", change.path))?;
+            ensure_parents(root, parent)?;
+            loop {
+                let name = format!(
+                    ".praxis-undo-{}-{}-{}",
+                    std::process::id(),
+                    counter,
+                    Path::new(&change.path)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("file")
+                );
+                counter += 1;
+                let path = parent.join(name);
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&path)
+                {
+                    Ok(mut file) => {
+                        staged.push((path, target));
+                        file.write_all(&before.data)?;
+                        file.set_permissions(fs::Permissions::from_mode(before.mode))?;
+                        break;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => return Err(error.into()),
                 }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error.into()),
             }
-        };
-        staged.push((temporary, target));
-    }
-
-    if let Err(error) = recheck_current(root, changes) {
+        }
+        recheck_current(root, changes)
+    };
+    if let Err(error) = stage() {
         for (temporary, _) in &staged {
             let _ = fs::remove_file(temporary);
         }
         return Err(error);
     }
-    for (temporary, target) in staged {
-        fs::rename(temporary, target)?;
+    let mut staged = staged.into_iter();
+    while let Some((temporary, target)) = staged.next() {
+        if let Err(error) = fs::rename(&temporary, target) {
+            let _ = fs::remove_file(temporary);
+            for (temporary, _) in staged {
+                let _ = fs::remove_file(temporary);
+            }
+            return Err(error.into());
+        }
     }
     for change in changes.iter().filter(|change| change.before.is_none()) {
         let target = root.join(&change.path);
@@ -661,7 +678,17 @@ fn read_candidate(root: &Path, relative: &Path) -> Result<Option<Version>> {
     {
         return Ok(None);
     }
-    read_version(&current)
+    // A file the user cannot read is left out like any other unsupported file.
+    match read_version(&current) {
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|error| error.kind() == io::ErrorKind::PermissionDenied) =>
+        {
+            Ok(None)
+        }
+        result => result,
+    }
 }
 
 fn parent_is_safe(root: &Path, relative: &Path) -> Result<bool> {
@@ -948,5 +975,18 @@ mod tests {
         let ignored = super::ignored_paths(root.path(), paths.iter().map(String::as_str)).unwrap();
         assert_eq!(ignored.len(), paths.len());
         assert!(ignored.contains(Path::new(&paths[0])));
+    }
+
+    #[test]
+    fn an_unreadable_file_is_left_out_of_the_snapshot() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("kept"), "a").unwrap();
+        let locked = root.path().join("locked");
+        fs::write(&locked, "b").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let scan = super::scan(root.path(), &root.path().join("state")).unwrap();
+        assert!(scan.included.contains_key("kept"));
+        assert!(scan.excluded.contains("locked"));
     }
 }
