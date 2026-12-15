@@ -198,7 +198,11 @@ fn conversation_tools_copy_revert_fork_and_resume() {
 
     // Ctrl+T shows every execution in full on the alternate screen.
     ui.send("\x14");
-    let full = ui.wait("完整记录");
+    // The pager can reach the pty in pieces; wait for the whole page.
+    let full = ui.wait_for(
+        |screen| screen.contains("完整记录") && screen.contains("printf background"),
+        "the full record",
+    );
     assert!(
         full.contains("结果")
             && full.contains("printf background")
