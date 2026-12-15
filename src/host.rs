@@ -216,6 +216,18 @@ pub(crate) enum Request {
     GoalSet { text: String },
     #[serde(rename = "goal.done")]
     GoalDone { summary: String },
+    #[serde(rename = "todo.get")]
+    TodoGet,
+    #[serde(rename = "todo.set")]
+    TodoSet { items: Vec<crate::todo::TodoInput> },
+    #[serde(rename = "todo.update")]
+    TodoUpdate {
+        id: u32,
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        text: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -396,10 +408,12 @@ pub(crate) fn code_of(message: &str) -> &'static str {
     if message.starts_with("unknown skill ")
         || message.starts_with("unknown process task ")
         || message.starts_with("unknown MCP server ")
+        || message.starts_with("unknown todo id ")
         || message == "Query returned no rows"
     {
         "not_found"
-    } else if message.contains("is not a user message of this session")
+    } else if message.starts_with("invalid todo ")
+        || message.contains("is not a user message of this session")
         || message == "process.read limit must be positive"
         || message == "process.start requires a command string"
         || message.starts_with("process task id must be")

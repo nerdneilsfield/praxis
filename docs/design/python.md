@@ -118,7 +118,13 @@ context.unpin(seq: int) -> None
 goal.get() -> dict | None
 goal.set(text: str) -> dict
 goal.done(summary: str) -> dict
+# Todo
+todo.get() -> list[Todo]
+todo.set(items) -> list[Todo]
+todo.update(id, *, status=None, text=None) -> Todo
 ```
+
+`Todo` 的字段是 `id`、`text`、`status`。`todo.set` 替换整个列表，`items` 的每项可以是字符串，或 `{id?, text, status?}` 字典；缺少 `id` 时在会话内递增分配，缺少 `status` 时为 `pending`。`status` 取 `pending | in_progress | done`。每次修改写入一条替换完整列表的 `todo_updated` 事件。`todo.update` 返回修改后的 `Todo`。
 
 返回值是 `dataclass`，字段名与宿主 JSON 一致（如 `nextOffset`、`taskId`、`exitCode`、`meter`、`seq`）。`skills.read` 返回正文文本，`context.fold` 返回折叠到的 `seq`，`context.unfold` 返回 `None`。
 
@@ -147,7 +153,7 @@ goal.done(summary: str) -> dict
 
 | code | 异常 | 典型场景 |
 | --- | --- | --- |
-| `not_found` | `NotFound` | 会话、产物 `outputId`、问题 ID、技能或 MCP 服务不存在 |
+| `not_found` | `NotFound` | 会话、产物 `outputId`、问题 ID、技能、MCP 服务或 Todo 项不存在 |
 | `invalid` | `ValueError` | 参数不合法，例如 `seq` 超出范围或在非 Git 仓库使用 `worktree=True` |
 | `denied` | `Denied` | 操作不在当前会话权限内，例如嵌套派生或跨权限操作他人的子会话 |
 | `busy` | `Busy` | 目标会话正在执行不能并行的互斥操作 |
@@ -161,7 +167,7 @@ goal.done(summary: str) -> dict
 
 ## 系统提示
 
-系统提示列出当前实际加载的模块概览——包括 `praxis` 异步库（支持顶层 `await`）、`history`/`output`/`process`/`skills`/`mcp`/`context`/`goal`、子会话操作（`spawn`、`wait`、`agents`、`delegate`、`parent`）、跨会话协作（`sessions()`、`session(ref)` 及其方法、`reply`）、组操作（`group(name)`）和向用户提问（`ask_user`，抛出 `Declined`），并附上 `await praxis.history.read(limit=20)` 与并发 `spawn` 再 `wait` 的简短示例，不把完整函数签名、docstring 或参数 schema 固定在系统前缀里，以免模型每次推理都为此付费。完整参数与文档由 `help(praxis)` 提供，MCP 工具结构由 `mcp.tools(server)` 按需取得。
+系统提示列出当前实际加载的模块概览——包括 `praxis` 异步库（支持顶层 `await`）、`history`/`output`/`process`/`skills`/`mcp`/`context`/`goal`/`todo`、子会话操作（`spawn`、`wait`、`agents`、`delegate`、`parent`）、跨会话协作（`sessions()`、`session(ref)` 及其方法、`reply`）、组操作（`group(name)`）和向用户提问（`ask_user`，抛出 `Declined`），并附上 `await praxis.history.read(limit=20)` 与并发 `spawn` 再 `wait` 的简短示例，不把完整函数签名、docstring 或参数 schema 固定在系统前缀里，以免模型每次推理都为此付费。完整参数与文档由 `help(praxis)` 提供，MCP 工具结构由 `mcp.tools(server)` 按需取得。
 
 ## 权限
 

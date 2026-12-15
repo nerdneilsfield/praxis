@@ -4,6 +4,7 @@
 
 use super::theme;
 use crate::rpc::types::QuestionAnswer;
+use crate::todo::TodoItem;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
@@ -457,12 +458,92 @@ impl Form {
     }
 }
 
+/// Editing the session's todo list with `/todo`.
+pub struct TodoEdit {
+    pub items: Vec<TodoItem>,
+    pub selected: usize,
+    /// The text being typed: `None` index adds a new item.
+    pub editing: Option<(Option<usize>, String)>,
+}
+
+impl TodoEdit {
+    pub fn new(items: &[TodoItem]) -> Self {
+        Self {
+            items: items.to_vec(),
+            selected: 0,
+            editing: None,
+        }
+    }
+
+    pub fn cycle_status(&mut self) {
+        let Some(item) = self.items.get_mut(self.selected) else {
+            return;
+        };
+        item.status = match item.status.as_str() {
+            "pending" => "in_progress",
+            "in_progress" => "done",
+            _ => "pending",
+        }
+        .to_owned();
+    }
+
+    pub fn move_item(&mut self, up: bool) {
+        let last = self.items.len().saturating_sub(1);
+        let to = if up {
+            self.selected.saturating_sub(1)
+        } else {
+            (self.selected + 1).min(last)
+        };
+        if to != self.selected {
+            self.items.swap(self.selected, to);
+            self.selected = to;
+        }
+    }
+
+    pub fn remove_selected(&mut self) {
+        if self.selected < self.items.len() {
+            self.items.remove(self.selected);
+            self.selected = self.selected.min(self.items.len().saturating_sub(1));
+        }
+    }
+
+    /// Commit the single-line text field. Returns whether the list changed.
+    pub fn commit_text(&mut self) -> bool {
+        let Some((index, text)) = self.editing.take() else {
+            return false;
+        };
+        if text.trim().is_empty() {
+            return false;
+        }
+        match index {
+            Some(index) => match self.items.get_mut(index) {
+                Some(item) => {
+                    item.text = text;
+                    true
+                }
+                None => false,
+            },
+            None => {
+                let id = self.items.iter().map(|item| item.id).max().unwrap_or(0) + 1;
+                self.items.push(TodoItem {
+                    id,
+                    text,
+                    status: "pending".to_owned(),
+                });
+                self.selected = self.items.len() - 1;
+                true
+            }
+        }
+    }
+}
+
 pub enum Popup {
     Confirm(Confirm),
     Ask(Ask),
     Picker(Picker),
     Pager(Pager),
     Form(Form),
+    Todo(TodoEdit),
 }
 
 impl Popup {
@@ -471,7 +552,7 @@ impl Popup {
         match self {
             Self::Pager(_) => true,
             Self::Picker(picker) => picker.kind == PickerKind::Sessions,
-            Self::Confirm(_) | Self::Ask(_) | Self::Form(_) => false,
+            Self::Confirm(_) | Self::Ask(_) | Self::Form(_) | Self::Todo(_) => false,
         }
     }
 }

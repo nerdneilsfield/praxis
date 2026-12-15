@@ -19,6 +19,7 @@ pub mod refine;
 pub mod rpc;
 mod runtime;
 mod skills;
+pub mod todo;
 pub mod tui;
 mod undo;
 mod worktree;

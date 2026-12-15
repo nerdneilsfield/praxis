@@ -30,6 +30,8 @@ mod layout;
 mod models;
 #[path = "tui/tabs.rs"]
 mod tabs;
+#[path = "tui/todo.rs"]
+mod todo;
 #[path = "tui/turns.rs"]
 mod turns;
 #[path = "tui/watch.rs"]

@@ -926,17 +926,29 @@ pub(crate) fn run_control_op(
             "daemon is stopping",
         ));
     }
-    {
+    let working_todo = {
         let mut guard = session_slot.entry.lock().unwrap();
-        if guard.working || guard.undoing {
+        let todo = matches!(&op, ControlOp::SetTodo(_));
+        if guard.undoing || (guard.working && !todo) {
             return Err(OpError::new(
                 crate::rpc::types::RpcErrorCode::Busy,
                 format!("session {id} has a turn or undo in progress"),
             ));
         }
-        guard.undoing = true;
-    }
+        if guard.working {
+            true
+        } else {
+            guard.undoing = true;
+            false
+        }
+    };
     drop(lifecycle);
+    if working_todo {
+        let ControlOp::SetTodo(inputs) = op else {
+            unreachable!()
+        };
+        return queue_user_todo(svc, &session_slot, inputs).map_err(OpError::classify);
+    }
     let flag = UndoFlag {
         entry: Arc::clone(&session_slot.entry),
     };
@@ -948,6 +960,55 @@ pub(crate) fn run_control_op(
     })();
     drop(flag);
     result.map_err(OpError::classify)
+}
+
+/// Queue the user's todo replacement for the active turn. The turn writes
+/// `todo_updated` and appends the note before its next model request.
+fn queue_user_todo(
+    svc: &Service,
+    slot: &SessionSlot,
+    inputs: Vec<crate::todo::TodoInput>,
+) -> Result<String> {
+    let _events = slot.event_lock.lock().unwrap();
+    let mut guard = slot.entry.lock().unwrap();
+    let history = history::History::open(Path::new(&slot.workspace), &svc.state, &slot.id, false)?;
+    let items = crate::todo::normalize(inputs, history.next_todo_id()?)?;
+    let report = crate::todo::report(&items);
+    let accepting = guard
+        .active
+        .as_ref()
+        .is_some_and(|active| active.accepting_steer.load(Ordering::Acquire));
+    if accepting {
+        guard.steers.push_back(InboxMessage {
+            seq: 0,
+            text: String::new(),
+            origin: None,
+            from: None,
+            from_name: None,
+            depth: 0,
+            how: "todo".into(),
+            todo: Some(items),
+        });
+    } else {
+        let event = history::publish(
+            &svc.state,
+            &slot.id,
+            "todo",
+            "todo_updated",
+            &crate::todo::payload(&items),
+            |event| {
+                notify_watchers(
+                    &slot.id,
+                    &slot.workspace,
+                    &slot.project,
+                    &svc.watchers,
+                    event,
+                )
+            },
+        )?;
+        send_all(&mut guard, Frame::Line(event_line(&event)));
+    }
+    Ok(report)
 }
 
 /// Queue a follow-up prompt for the next turn of a session. If the session is
@@ -986,6 +1047,7 @@ fn finish_queued_op(
         from_name: None,
         depth: 0,
         how: "queue".into(),
+        todo: None,
     });
     guard.user_paused = false;
     let _ = history::set_unattended(&svc.state, id, 0);
@@ -1231,6 +1293,7 @@ pub(crate) fn steer_op(
             from_name: None,
             depth: 0,
             how: "steer".into(),
+            todo: None,
         });
         false
     } else {
@@ -1312,6 +1375,7 @@ pub(crate) fn redirect_op(
             from_name: None,
             depth: 0,
             how: "redirect".into(),
+            todo: None,
         });
         // The later redirect overrides the earlier one, which is never delivered.
         if let Some(overridden) = overridden {
@@ -2341,6 +2405,7 @@ fn inbox_message(seq: i64, send: &AgentSend<'_>, depth: u32) -> InboxMessage {
         from_name: send.from_name.clone(),
         depth,
         how: send.how.to_owned(),
+        todo: None,
     }
 }
 
@@ -4078,6 +4143,7 @@ mod tests {
             from_name: None,
             depth: 0,
             how: "queue".into(),
+            todo: None,
         }
     }
 
@@ -4216,6 +4282,7 @@ mod tests {
             from_name: None,
             depth: 0,
             how: "redirect".into(),
+            todo: None,
         });
         guard.held.push_back(InboxMessage {
             seq: e1.seq,
@@ -4225,6 +4292,7 @@ mod tests {
             from_name: None,
             depth: 0,
             how: "redirect".into(),
+            todo: None,
         });
         assert!(flush_held(&svc, &slot, &mut guard).is_none());
         assert_eq!(guard.redirect.as_ref().unwrap().seq, e2.seq);
@@ -4238,6 +4306,7 @@ mod tests {
             from_name: None,
             depth: 1,
             how: "steer".into(),
+            todo: None,
         });
         assert!(flush_held(&svc, &slot, &mut guard).is_none());
         assert_eq!(guard.queue.len(), 1);

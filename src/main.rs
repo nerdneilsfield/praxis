@@ -15,14 +15,15 @@ use praxis::{
             GroupMembersResult, GroupNameParams, GroupSendParams, GroupSendResult,
             InboxDismissParams, InboxDismissResult, InboxQueueParams, InboxQueueResult,
             InboxRedirectParams, InboxRedirectResult, InboxSteerParams, InboxSteerResult,
-            ModelsListParams, SessionForkResult, SessionIdParams, SessionNameParams,
-            SessionNameResult, SessionPendingResult, SessionReplyResult, SessionResolveParams,
-            SessionResolveResult, SessionUnwatchParams, SessionWatchesParams, SessionWatchesResult,
-            SessionWorktreeRemoveParams, SessionsListParams, SessionsListResult, TrustStatusKind,
-            TurnCancelParams, TurnCancelResult, WorkspaceConfigParams, WorkspaceTrustParams,
-            WorkspaceTrustResult,
+            ModelsListParams, SessionForkResult, SessionHistoryParams, SessionHistoryResult,
+            SessionIdParams, SessionNameParams, SessionNameResult, SessionPendingResult,
+            SessionReplyResult, SessionResolveParams, SessionResolveResult, SessionUnwatchParams,
+            SessionWatchesParams, SessionWatchesResult, SessionWorktreeRemoveParams,
+            SessionsListParams, SessionsListResult, TrustStatusKind, TurnCancelParams,
+            TurnCancelResult, WorkspaceConfigParams, WorkspaceTrustParams, WorkspaceTrustResult,
         },
     },
+    todo::{TodoInput, TodoItem},
     tui::{WorkerConfig, run as run_tui},
 };
 use serde_json::{Value, json};
@@ -514,6 +515,30 @@ enum SessionOp {
     /// Remove the git worktree of a spawned session. The branch is kept
     #[command(subcommand)]
     Worktree(WorktreeOp),
+    /// Show or replace the session's todo list
+    Todo {
+        #[command(subcommand)]
+        action: TodoAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum TodoAction {
+    /// Show the todo list
+    Show {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Replace the list; every argument becomes a pending item
+    Set { items: Vec<String> },
+    /// Change one item's status or text
+    Update {
+        id: u32,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        text: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1800,6 +1825,68 @@ fn session_command(
                             "{}\t{}\t{}\twake={}\tonce={}",
                             row.id, row.target, row.on_kinds, row.wake, row.once
                         ))?;
+                    }
+                }
+            }
+            Todo { action } => {
+                let result: SessionHistoryResult = client
+                    .request(
+                        "session/history",
+                        SessionHistoryParams {
+                            session_id: id.to_owned(),
+                            after: 0,
+                            limit: None,
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)?;
+                let mut items: Vec<TodoItem> = result
+                    .events
+                    .into_iter()
+                    .rev()
+                    .find(|event| event.kind == "todo_updated")
+                    .map(|event| serde_json::from_value(event.payload["items"].clone()))
+                    .transpose()?
+                    .unwrap_or_default();
+                match action {
+                    TodoAction::Show { json } => {
+                        if json {
+                            out_json(&json!({"session_id": id, "items": items}))?;
+                        } else if items.is_empty() {
+                            out("no todo items")?;
+                        } else {
+                            for item in &items {
+                                out(format!("{}. [{}] {}", item.id, item.status, item.text))?;
+                            }
+                        }
+                    }
+                    TodoAction::Set { items: texts } => {
+                        let inputs = texts.into_iter().map(TodoInput::Text).collect();
+                        apply_control(ControlOp::SetTodo(inputs)).await?;
+                    }
+                    TodoAction::Update {
+                        id: item_id,
+                        status,
+                        text,
+                    } => {
+                        let item = items
+                            .iter_mut()
+                            .find(|item| item.id == item_id)
+                            .ok_or_else(|| format!("unknown todo id {item_id}"))?;
+                        if let Some(status) = status {
+                            item.status = status;
+                        }
+                        if let Some(text) = text {
+                            item.text = text;
+                        }
+                        let inputs = items
+                            .iter()
+                            .map(|item| {
+                                TodoInput::item(item.id, item.text.clone(), item.status.clone())
+                            })
+                            .collect();
+                        apply_control(ControlOp::SetTodo(inputs)).await?;
                     }
                 }
             }

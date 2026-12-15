@@ -49,6 +49,8 @@ pub enum Command {
     Name(String),
     /// `/watches`
     Watches,
+    /// `/todo`: edit this session's todo list.
+    Todo,
 }
 
 const GOAL_USAGE: &str = "用法: /goal [--check <COMMAND>] [<text>|clear]";
@@ -156,6 +158,7 @@ pub fn parse(input: &str) -> Result<Command> {
         "/sessions" | "/resume" => bare(Command::Sessions),
         "/name" => Ok(Command::Name(text_arg("/name <名字>")?)),
         "/watches" => bare(Command::Watches),
+        "/todo" => bare(Command::Todo),
         "/fork" => bare(Command::Fork),
         "/cancel" => bare(Command::Cancel),
         "/copy" => bare(Command::Copy),
@@ -243,6 +246,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/sessions", "浏览会话"),
     ("/name", "设置会话名字 · <名字>"),
     ("/watches", "列出本会话的回调"),
+    ("/todo", "编辑本会话的 Todo 列表"),
     ("/fork", "从当前会话分叉"),
     ("/cancel", "取消当前回合"),
     ("/quit", "退出"),

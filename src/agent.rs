@@ -14,6 +14,7 @@ use crate::{
     refine::{self, Approver, Outcome},
     runtime,
     skills::Skills,
+    todo::{self, TodoInput, TodoItem},
     undo,
 };
 use serde_json::{Value, json};
@@ -42,6 +43,8 @@ pub(crate) struct InboxMessage {
     pub depth: u32,
     /// `queue`, `steer` or `redirect`.
     pub how: String,
+    /// A todo edit carried in the steer queue.
+    pub todo: Option<Vec<TodoItem>>,
 }
 
 /// Who an agent message is from, filled by the daemon from the caller token.
@@ -149,6 +152,7 @@ pub enum ControlOp {
     Pin(i64),
     Unpin(i64),
     Reload {},
+    SetTodo(Vec<TodoInput>),
 }
 
 #[derive(serde::Serialize)]
@@ -216,6 +220,8 @@ pub struct Session {
     hosted: bool,
     /// How `user.ask` reaches the user. Only the daemon can ask.
     ask: Option<runtime::Ask>,
+    /// The seq of the newest user todo edit already shown to the model.
+    todo_noted: i64,
 }
 
 enum PlannedCall {
@@ -279,6 +285,9 @@ impl Session {
             &fixed.execution,
             &env_references,
         )?;
+        let latest_user_todo = history.latest_user_todo()?.map(|(seq, _)| seq).unwrap_or(0);
+        let latest_output = history.latest_model_output_seq()?;
+        let todo_noted = latest_user_todo.min(latest_output);
         Ok(Self {
             history,
             fixed,
@@ -293,6 +302,7 @@ impl Session {
             local: std::sync::Arc::new(LocalAgents::new(max_running)),
             hosted: false,
             ask: None,
+            todo_noted,
         })
     }
 
@@ -430,6 +440,10 @@ impl Session {
             ControlOp::Pin(seq) => self.pin(seq, true),
             ControlOp::Unpin(seq) => self.pin(seq, false),
             ControlOp::Reload {} => self.reload(config),
+            ControlOp::SetTodo(inputs) => {
+                let items = self.history.set_todo("todo", inputs)?;
+                Ok(todo::report(&items))
+            }
         }
     }
 
@@ -1129,12 +1143,36 @@ impl Session {
         Ok(out)
     }
 
+    /// Tell the model about todo edits the user made since its last request,
+    /// as a note at the end of the input instead of changing the prefix.
+    fn append_todo_note(&mut self, input: &mut Vec<PromptItem>) -> Result<()> {
+        let Some((seq, items)) = self.history.latest_user_todo()? else {
+            return Ok(());
+        };
+        if seq <= self.todo_noted {
+            return Ok(());
+        }
+        input.push(note_item(todo::note(&items), seq, "todo"));
+        self.todo_noted = seq;
+        Ok(())
+    }
+
     fn append_steers(
         &mut self,
         input: &mut Vec<PromptItem>,
         steers: Vec<InboxMessage>,
     ) -> Result<()> {
         for message in steers {
+            if let Some(items) = message.todo {
+                let turn = self.history.turn_id().to_owned();
+                self.history.write_todo(&turn, &items)?;
+                input.push(note_item(
+                    todo::note(&items),
+                    self.history.written_seq(),
+                    &turn,
+                ));
+                continue;
+            }
             let mut user = json!({
                 "role": "user",
                 "content": message.text,
@@ -1175,6 +1213,7 @@ impl Session {
             .transpose()?;
         loop {
             self.cancellation.check()?;
+            self.append_todo_note(input)?;
             let instructions = snapshot.instructions();
             let tools = snapshot.tools();
             let view = self.view(input)?;
@@ -2119,6 +2158,7 @@ impl LocalAgents {
             from_name: None,
             depth: 0,
             how: how.to_owned(),
+            todo: None,
         };
         let mut inbox = run.inbox.lock().unwrap();
         match how {
@@ -2430,6 +2470,7 @@ mod tests {
             from_name: None,
             depth: 0,
             how: "steer".into(),
+            todo: None,
         }
     }
 

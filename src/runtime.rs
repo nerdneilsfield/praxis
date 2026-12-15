@@ -673,6 +673,15 @@ impl Kernels {
                                             }
                                         }
                                     }
+                                    Request::TodoGet => json!(history.todo_items()?),
+                                    Request::TodoSet { items } => {
+                                        let turn = history.turn_id().to_owned();
+                                        json!(history.set_todo(&turn, items)?)
+                                    }
+                                    Request::TodoUpdate { id, status, text } => {
+                                        let turn = history.turn_id().to_owned();
+                                        json!(history.update_todo(&turn, id, status, text)?)
+                                    }
                                     Request::AgentSpawn { .. }
                                     | Request::AgentList
                                     | Request::AgentStatus { .. }

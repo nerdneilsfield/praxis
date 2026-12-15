@@ -1,6 +1,10 @@
 use crate::{
-    Result, cancel::Cancellation, config::SessionConfig, context::Snapshot,
+    Result,
+    cancel::Cancellation,
+    config::SessionConfig,
+    context::Snapshot,
     process::Registry as ProcessRegistry,
+    todo::{self, TodoInput, TodoItem},
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
@@ -1772,7 +1776,7 @@ impl History {
         tx.execute(
             "INSERT INTO events(session_id,seq,turn_id,kind,payload) \
              SELECT ?1,seq,turn_id,kind,payload FROM events WHERE session_id=?2
-             AND (kind IN ('context_fold','context_compact','goal_set','goal_done','goal_cleared') OR turn_id IN
+             AND (kind IN ('context_fold','context_compact','goal_set','goal_done','goal_cleared','todo_updated') OR turn_id IN
                  (SELECT turn_id FROM events WHERE session_id=?2 AND (kind IN ('turn_finished','turn_cancelled','turn_failed') OR (kind='execution_finished' AND json_extract(payload,'$.unknown')=1))))
              AND kind NOT IN ('inbox_queued','inbox_steered','inbox_redirected','inbox_dismissed')",
             params![session, self.session],
@@ -2009,6 +2013,98 @@ impl History {
         self.event_in("context-pin", kind, &json!({"source_seq": seq}))
     }
 
+    /// The latest todo list of the session, or an empty list before any update.
+    pub fn todo_items(&self) -> Result<Vec<TodoItem>> {
+        let payload: Option<String> = self
+            .db
+            .query_row(
+                "SELECT payload FROM events WHERE session_id=?1 AND kind='todo_updated'
+                 ORDER BY seq DESC LIMIT 1",
+                [&self.session],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match payload {
+            Some(payload) => todo::parse_items(&serde_json::from_str(&payload)?),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// The next id that was never used by a todo of this session.
+    pub(crate) fn next_todo_id(&self) -> Result<u32> {
+        let max: Option<i64> = self.db.query_row(
+            "SELECT MAX(CAST(json_extract(j.value,'$.id') AS INTEGER))
+             FROM events e, json_each(e.payload,'$.items') j
+             WHERE e.session_id=?1 AND e.kind='todo_updated'",
+            [&self.session],
+            |row| row.get(0),
+        )?;
+        Ok(max.unwrap_or(0).max(0) as u32 + 1)
+    }
+
+    pub fn write_todo(&mut self, turn: &str, items: &[TodoItem]) -> Result<()> {
+        self.event_in(turn, "todo_updated", &todo::payload(items))
+    }
+
+    /// Replace the whole todo list with normalized caller items.
+    pub fn set_todo(&mut self, turn: &str, inputs: Vec<TodoInput>) -> Result<Vec<TodoItem>> {
+        let next = self.next_todo_id()?;
+        let items = todo::normalize(inputs, next)?;
+        self.write_todo(turn, &items)?;
+        Ok(items)
+    }
+
+    /// Change the status or text of one todo item.
+    pub fn update_todo(
+        &mut self,
+        turn: &str,
+        id: u32,
+        status: Option<String>,
+        text: Option<String>,
+    ) -> Result<TodoItem> {
+        let mut items = self.todo_items()?;
+        let item = items
+            .iter_mut()
+            .find(|item| item.id == id)
+            .ok_or_else(|| format!("unknown todo id {id}"))?;
+        if let Some(status) = status {
+            todo::validate_status(&status)?;
+            item.status = status;
+        }
+        if let Some(text) = text {
+            if text.trim().is_empty() {
+                return Err("invalid todo item: text cannot be empty".into());
+            }
+            item.text = text;
+        }
+        let updated = item.clone();
+        self.write_todo(turn, &items)?;
+        Ok(updated)
+    }
+
+    /// The latest todo update written by the user (not by the model), with its seq.
+    pub(crate) fn latest_user_todo(&self) -> Result<Option<(i64, Vec<TodoItem>)>> {
+        let row = self
+            .db
+            .query_row(
+                "SELECT seq, payload FROM events WHERE session_id=?1 AND kind='todo_updated'
+                 AND turn_id='todo' ORDER BY seq DESC LIMIT 1",
+                [&self.session],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        row.map(|(seq, payload)| Ok((seq, todo::parse_items(&serde_json::from_str(&payload)?)?)))
+            .transpose()
+    }
+
+    pub(crate) fn latest_model_output_seq(&self) -> Result<i64> {
+        Ok(self.db.query_row(
+            "SELECT COALESCE(MAX(seq),0) FROM events WHERE session_id=?1 AND kind='model_output'",
+            [&self.session],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Ordered events of this session with a sequence number above `after`.
     pub fn events(&self, after: i64, limit: i64) -> Result<Vec<Event>> {
         query(&self.db, &self.session, after, limit)
@@ -2158,6 +2254,14 @@ pub(crate) fn text_of(kind: &str, payload: &Value) -> String {
         "goal_cleared" => "goal cleared".into(),
         "execution_finished" => output_text(payload),
         "context_compact" => payload["summary"].as_str().unwrap_or_default().to_owned(),
+        "todo_updated" => match todo::parse_items(payload) {
+            Ok(items) => items
+                .iter()
+                .map(|item| format!("{}. [{}] {}", item.id, item.status, item.text))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Err(_) => payload.to_string(),
+        },
         "model_output" => {
             let mut text = String::new();
             for item in payload.as_array().into_iter().flatten() {

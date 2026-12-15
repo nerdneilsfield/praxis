@@ -636,12 +636,15 @@ impl Driver {
                     self.ensure_subscribed(tab, &id, after);
                 }
                 if let Some(tab) = self.app.find(tab) {
+                    let quiet = matches!(&op, ControlOp::SetTodo(_));
                     match op {
                         ControlOp::SetModel(model) => tab.model = Some(model),
                         ControlOp::SetEffort(effort) => tab.effort = Some(effort),
                         _ => {}
                     }
-                    tab.notice(report);
+                    if !quiet {
+                        tab.notice(report);
+                    }
                 }
                 Vec::new()
             }

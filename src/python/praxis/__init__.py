@@ -233,6 +233,15 @@ class Usage:
     seq: int
 
 
+@dataclass
+class Todo:
+    """Todo 列表的一项。status 是 pending、in_progress 或 done。"""
+
+    id: int
+    text: str
+    status: str
+
+
 class history:
     """已提交的会话事件。"""
 
@@ -413,6 +422,38 @@ class context:
     async def unpin(seq):
         """解除固定。"""
         await _call("session.unpin", seq=seq)
+
+
+class todo:
+    """当前会话的 Todo 列表。"""
+
+    @staticmethod
+    async def get():
+        """返回 Todo 列表。"""
+        rows = await _call("todo.get")
+        return [_take(Todo, row) for row in rows]
+
+    @staticmethod
+    async def set(items):
+        """替换整个列表。items 的每项是字符串或 {id?, text, status?} 字典。"""
+        if isinstance(items, (str, dict)):
+            items = [items]
+        normalized = []
+        for item in items:
+            if isinstance(item, str):
+                normalized.append(item)
+            elif isinstance(item, dict):
+                normalized.append({k: v for k, v in item.items() if v is not None})
+            else:
+                raise ValueError("todo items must be strings or objects")
+        rows = await _call("todo.set", items=normalized)
+        return [_take(Todo, row) for row in rows]
+
+    @staticmethod
+    async def update(id, *, status=None, text=None):
+        """修改一项的状态或文本，返回修改后的 Todo。"""
+        row = await _call("todo.update", id=id, status=status, text=text)
+        return _take(Todo, row)
 
 
 @dataclass

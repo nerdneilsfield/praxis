@@ -3227,3 +3227,89 @@ fn session_ask_resolves_when_queued_question_is_redirected_or_group_cancelled() 
     drop(daemon);
     Ok(())
 }
+
+#[test]
+fn model_and_user_todo_updates_reach_the_next_request() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let proc = exec(&layout, &gateway.base_url(), false, "track todo")?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(python(
+        "items = await praxis.todo.set(['read code', 'write tests'])\n\
+         item = await praxis.todo.update(1, status='in_progress')\n\
+         print([(t.id, t.status) for t in await praxis.todo.get()])",
+    ))?;
+
+    let second = gateway.request(Duration::from_secs(10))?;
+    let output = tool_blob(&second);
+    assert!(
+        output.contains("[(1, 'in_progress'), (2, 'pending')]"),
+        "{output}"
+    );
+
+    // The turn is waiting for the model while the user edits the list.
+    let session = parent_id(&layout.state)?;
+    let applied = rpc_request(
+        &layout.state,
+        "control/apply",
+        json!({
+            "session_id": session,
+            "control": {"set_todo": [{"id": 10, "text": "ship it", "status": "pending"}]},
+            "workspace": layout.workspace,
+        }),
+    )?;
+    assert_eq!(applied["report"], "todo 0/1", "{applied}");
+
+    gateway.respond(python("print('after')"))?;
+    let third = gateway.request(Duration::from_secs(10))?;
+    let tail = third["input"]
+        .as_array()
+        .and_then(|items| items.last())
+        .and_then(|item| item["content"].as_str())
+        .unwrap_or_default();
+    assert!(tail.contains("The user updated the todo list"), "{tail}");
+    assert!(tail.contains("10. [pending] ship it"), "{tail}");
+    gateway.respond(final_answer("done"))?;
+    finish(proc)?;
+
+    let updates = payloads(&layout.state, &session, "todo_updated")?;
+    assert_eq!(updates.len(), 3, "{updates:?}");
+    assert_eq!(updates[1]["items"][0]["status"], "in_progress");
+    assert_eq!(updates[2]["items"][0]["text"], "ship it");
+    assert_eq!(updates[2]["items"][0]["id"], 10);
+
+    // An idle control write replaces the list and reaches the next turn's request.
+    let applied = rpc_request(
+        &layout.state,
+        "control/apply",
+        json!({
+            "session_id": session,
+            "control": {"set_todo": ["idle change"]},
+            "workspace": layout.workspace,
+        }),
+    )?;
+    assert_eq!(applied["report"], "todo 0/1", "{applied}");
+    let proc = resume(&layout, &gateway.base_url(), &session, "next turn")?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    let tail = request["input"]
+        .as_array()
+        .and_then(|items| items.last())
+        .and_then(|item| item["content"].as_str())
+        .unwrap_or_default();
+    assert!(tail.contains("The user updated the todo list"), "{tail}");
+    assert!(tail.contains("[pending] idle change"), "{tail}");
+    gateway.respond(final_answer("ok"))?;
+    finish(proc)?;
+
+    let forked = rpc_request(
+        &layout.state,
+        "session/fork",
+        json!({"session_id": session, "workspace": layout.workspace}),
+    )?;
+    let fork_id = forked["session_id"].as_str().ok_or("fork has no id")?;
+    let copied = payloads(&layout.state, fork_id, "todo_updated")?;
+    assert_eq!(copied.last().unwrap()["items"][0]["text"], "idle change");
+    drop(daemon);
+    Ok(())
+}

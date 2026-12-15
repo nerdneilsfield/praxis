@@ -32,7 +32,7 @@ Core 不解析文本命令。斜杠命令属于 [TUI](tui.md) 输入框的语法
 | 类别 | 操作 | 由谁执行 |
 | --- | --- | --- |
 | 回合 (`TurnOp`) | `Message`、`Compact`、`Refine`、`Distill`、`Execute`（用户直接运行的程序，不调用模型） | 会话写入者，持锁执行并产生 `turn_id` |
-| 控制 (`ControlOp`) | `SetModel`、`SetEffort`、`SetGoal`、`ClearGoal`、`Fold`、`Unfold`、`Pin`、`Unpin`、`Reload` | 会话写入者，持锁修改状态或写事件，不产生 `turn_id` |
+| 控制 (`ControlOp`) | `SetModel`、`SetEffort`、`SetGoal`、`ClearGoal`、`Fold`、`Unfold`、`Pin`、`Unpin`、`Reload`、`SetTodo` | 会话写入者，持锁修改状态或写事件，不产生 `turn_id` |
 | 查询 | `show`、`context`、`usage`、`reply`、`pending` | 通过 SQLite WAL 只读连接直接返回，不等待写入者 |
 | 分叉 (`fork`) | 复制已提交事件流创建新会话 | 独立写入新会话记录，排除未结束回合与收件箱待办 |
 
@@ -82,7 +82,7 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 | `agent spawn \| list \| status \| wait \| events \| send \| cancel` | 派生、等待、流式观测、投递与取消当前回合派生的子会话 | Daemon 子会话 |
 | `session context \| fold \| unfold \| pin \| unpin` | 上下文占用估算与工作视图调整结果 | 会话写入者 |
 
-内部请求枚举还包含用于跨会话协作与组编排的 `session.list`、`session.status`、`session.events`、`session.send`、`session.ask`、`session.reply`、`session.control`、`session.cancel`、`session.watch`、`session.unwatch` 与 `group.get`、`group.add`、`group.members`、`group.send`、`group.wait`、`group.cancel`，语义见 [Agents](agents.md)、[Orchestration](orchestration.md) 与 [Python 库](python.md)。`user.ask {questions}` 向用户提结构化问题：Daemon 托管时打开 `kind="question"` 的待决定事项，在独立线程上等待回答，不阻塞同一执行的其他宿主请求；本地 foreground 回合返回 `denied`。
+内部请求枚举还包含用于跨会话协作与组编排的 `session.list`、`session.status`、`session.events`、`session.send`、`session.ask`、`session.reply`、`session.control`、`session.cancel`、`session.watch`、`session.unwatch` 与 `group.get`、`group.add`、`group.members`、`group.send`、`group.wait`、`group.cancel`，以及 Todo 的 `todo.get`、`todo.set`、`todo.update`，语义见 [Agents](agents.md)、[Orchestration](orchestration.md) 与 [Python 库](python.md)。`user.ask {questions}` 向用户提结构化问题：Daemon 托管时打开 `kind="question"` 的待决定事项，在独立线程上等待回答，不阻塞同一执行的其他宿主请求；本地 foreground 回合返回 `denied`。
 
 `PRAXIS_HOST` 只提供回连地址，不改变 CLI 命令解析，回合内运行 `praxis exec` 与在终端中含义相同，见 [CLI 宿主命令](cli.md#宿主命令)。模型启动的程序继承会话和回合引用，外部终端仍显式指定会话。
 
@@ -167,7 +167,7 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 
 ### 会话事件种类
 
-会话历史库持久化 28 种事件。`inbox_queued`、`inbox_dismissed`、`group_changed`、`unattended_limit` 以及未绑定具体回合的 `question_answered` 使用固定 `turn_id = "inbox"`；折叠与展开使用 `context-fold`；固定与解除固定使用 `context-pin`；用户在回合外设置或清除目标使用 `goal`；撤销待决与结算使用 `undo`。其中 18 种生命周期事件同时通过 `events/watch` 向看板和远程 Bridge 广播。
+会话历史库持久化 29 种事件。`inbox_queued`、`inbox_dismissed`、`group_changed`、`unattended_limit` 以及未绑定具体回合的 `question_answered` 使用固定 `turn_id = "inbox"`；折叠与展开使用 `context-fold`；固定与解除固定使用 `context-pin`；用户在回合外设置或清除目标使用 `goal`；撤销待决与结算使用 `undo`；空闲时用户直接修改的 Todo 使用 `todo`。其中 18 种生命周期事件同时通过 `events/watch` 向看板和远程 Bridge 广播。用户修改 Todo 时，会话空闲则直接写 `todo_updated`；回合进行中则作为 steer 同路径的待办条目进入收件箱，由运行中的回合在下一次模型请求前写入 `todo_updated` 并在输入末尾追加当前完整列表的 note；用户改动之后的下一次模型请求末尾也会追加同样的 note，不改写历史前缀。
 
 | kind | 所属分类 | 关键 payload 字段 |
 | --- | --- | --- |
@@ -198,6 +198,7 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 | `message_pinned` | 工作视图 | `source_seq` |
 | `message_unpinned` | 工作视图 | `source_seq` |
 | `context_compact` | 检查点 | `from_seq`、`to_seq`、`summary`、`tail_start_seq` |
+| `todo_updated` | 工作视图 | `items`（每项 `id`、`text`、`status`，`status` 为 `pending`、`in_progress` 或 `done`；每次替换整个列表） |
 | `workspace_snapshot_unavailable` | 撤销异常 | `error` |
 
 ### 标识约定

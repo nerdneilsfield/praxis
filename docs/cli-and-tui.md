@@ -90,6 +90,7 @@ turn continues in background · praxis --session <id>
 | `name <NAME>` | 为会话设置 Daemon 内唯一的名称（不可在回合内 `praxis host` 环境执行） |
 | `watches` / `unwatch <WATCH>` | 列出或删除该会话登记的跨会话回调 |
 | `worktree remove [--force]` | 删除子会话的 Git worktree 目录并保留分支（忙碌时拒绝；移除后该会话及从它分叉的会话保留只读历史，不再受理新回合） |
+| `todo show [--json]` / `todo set [<TEXT>...]` / `todo update <ID> [--status <STATUS>] [--text <TEXT>]` | 查看或替换该会话的 Todo 列表；`set` 把每个参数作为 `pending` 项，`update` 修改指定项的 `status` 或文本 |
 
 > 警示：当子会话的 worktree 目录仍有未提交改动或相对父工作区 `HEAD` 有未合并提交时，`praxis session <ID> worktree remove` 默认拒绝移除。传入 `--force` 会直接删除该目录内尚未提交或未合并的文件改动且无法恢复，运行前先提交或合并需要的分支修改。
 
@@ -145,7 +146,7 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 
 全屏模式捕获鼠标后，多数终端仍可按住 `Shift` 拖动做终端原生选择（个别终端用其他修饰键，以终端文档为准）；只需复制最后一条答复时用 `/copy`。两种模式下，`Ctrl+T` 完整记录、`/diff`、`Ctrl+P` 会话选择器与 `Ctrl+G` 看板都以全屏视图打开；inline 模式在打开期间临时切入备用屏幕并捕获鼠标滚轮，关闭后归还。
 
-对话记录以卡片显示：用户消息、答复与程序执行各带一条彩色竖条和角色标签（`你`、`助手`、`Shell` / `Python`），执行卡片的标题行附带退出码与耗时徽标。输入框上方依次是状态行和信息栏：状态行显示连接与运行状态、待交付数、会话标题与本回合 Token；信息栏显示工作区目录名与 git 分支、模型与推理强度、上下文用量条（最近一次请求的输入 Token / 上下文窗口）以及会话累计费用。分支在启动和每个回合结束时读取，用量与费用随 `model_usage` 事件更新，不逐帧查询。输入框下方的提示行随状态变化（空闲、回合运行中、补全菜单或弹窗打开），行首的 `F1 帮助` 在两种模式下都可按 `F1` 打开，全屏模式下也可点击；帮助列出全部按键、鼠标操作与斜杠命令。
+对话记录以卡片显示：用户消息、答复与程序执行各带一条彩色竖条和角色标签（`你`、`助手`、`Shell` / `Python`），执行卡片的标题行附带退出码与耗时徽标。输入框上方依次是状态行和信息栏：状态行显示连接与运行状态、待交付数、会话标题与本回合 Token；信息栏显示工作区目录名与 git 分支、模型与推理强度、上下文用量条（最近一次请求的输入 Token / 上下文窗口）、`todo 完成数/总数`（存在 Todo 时）以及会话累计费用。全屏模式在消息区右侧显示 Todo 面板（标题与完整列表），终端宽度不足时隐藏面板，只保留信息栏。分支在启动和每个回合结束时读取，用量与费用随 `model_usage` 事件更新，不逐帧查询。输入框下方的提示行随状态变化（空闲、回合运行中、补全菜单或弹窗打开），行首的 `F1 帮助` 在两种模式下都可按 `F1` 打开，全屏模式下也可点击；帮助列出全部按键、鼠标操作与斜杠命令。
 
 ### 全局、标签页与输入框按键
 
@@ -182,10 +183,11 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 | 确认框 | 写入与撤销审批 | `y` / `Y` 同意，`n` / `N` 或 `Esc` 拒绝，`↑` / `↓` 与 `PageUp` / `PageDown` 滚动预览内容。在写入确认时按 `Ctrl+C` 会拒绝并同时取消回合；在撤销确认时按 `Ctrl+C` 仅拒绝 |
 | 提问框 | 模型调用 `praxis.ask_user` | 每页一题，`←` / `→` 或 `Tab` / `Shift+Tab` 换题，`↑` / `↓` 移动。单选题 `Enter` 选中并跳到下一道未答的题；多选题 `Space` 勾选、`Enter` 确认本题。最后一项“其他”按 `Enter`（多选题也可按 `Space`）进入单行输入，`Enter` 确定，`Esc` 放弃这次输入并恢复原来的选择。题干和选项说明完整换行显示，放不下时 `PageUp` / `PageDown` 或滚轮滚动，`↑` / `↓` 会把光标所在选项滚进视野。全部答完后提交；同时有几个提问时逐个弹出；`Esc` 或 `Ctrl+C` 拒绝回答。全屏模式下可以点击选项，效果同单选的 `Enter`、多选的 `Space`。看板上的 `a` 只能拒绝提问，回答要到会话的标签页里 |
 | 看板 | `Ctrl+G` / `/board` | `↑` / `k`、`↓` / `j` 选择会话，`Tab` 切换分格模式，`Space` 勾选或取消关注（分格最多同时展示 4 个会话进度），`Enter` 在标签页中打开，`m` 发送 `queue` 消息，`s` 发送 `steer` 补充，`x` 取消活动回合，`a` 应答当前待决定事项，`Esc` 退出看板 |
+| Todo 编辑框 | `/todo` | `↑` / `↓` 选择，`a` 新增，`e` 或 `Enter` 编辑文本，`d` 删除，`Space` 在 `pending` → `in_progress` → `done` 间切换，`Shift+↑` / `Shift+↓` 移动条目；添加或编辑文本时 `Enter` 保存、`Esc` 取消；空闲时直接发 `control/apply`，回合进行中走收件箱待办条目，由运行中的回合在下次模型请求前写入并通知模型 |
 
 ### 斜杠命令
 
-斜杠命令只在 TUI 输入框内解析。会话有活动回合运行时，除 `/steer`、`/redirect`、`/requeue`、`/cancel`、`/copy`、`/diff`、`/help`、`/doctor`、`/version`、`/new`、`/close`、`/board`、`/sessions`、`/name`、`/watches`、`/quit` 与只读查询外，其余变更回合或会话状态的命令（包括模型切换、上下文调整、`/goal`、`/compact`、`/refine`、`/distill`、`!sh`、`!py`、`/revert`、`/fork`、`/login`、`/logout`、`/auth`、`/models`）会在空闲后才可执行。
+斜杠命令只在 TUI 输入框内解析。会话有活动回合运行时，除 `/steer`、`/redirect`、`/requeue`、`/cancel`、`/copy`、`/diff`、`/help`、`/doctor`、`/version`、`/new`、`/close`、`/board`、`/sessions`、`/name`、`/watches`、`/todo`、`/quit` 与只读查询外，其余变更回合或会话状态的命令（包括模型切换、上下文调整、`/goal`、`/compact`、`/refine`、`/distill`、`!sh`、`!py`、`/revert`、`/fork`、`/login`、`/logout`、`/auth`、`/models`）会在空闲后才可执行。
 
 | 类别 | 命令 |
 | --- | --- |
@@ -197,5 +199,6 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 | 上下文与记忆 | `/context`、`/usage`、`/fold [<seq>]`、`/unfold`、`/pin <seq>`、`/unpin <seq>`、`/compact`、`/reload`、`/refine [global]`、`/distill <goal>` |
 | 拷问 | `/grill <主题>`：发送一条普通消息，内容是内置模板，要求模型先调研代码，再用 `praxis.ask_user` 每轮问 1–4 个会实质改变结果的问题（第一个选项是推荐项并说明理由），问到没有未决问题为止，最后输出共识摘要并单独列出未定条目 |
 | 目标 | `/goal`（查看）、`/goal [--check "<COMMAND>"] <text>`（设置）、`/goal clear`（清除） |
+| Todo | `/todo` |
 | 环境只读查询 | `/config`、`/trust`、`/skills`、`/mcp` |
 | 直接运行程序 | `!sh <command>`、`!py <code>`：前缀之后（可跨多行）的全部内容作为一个回合在会话的 Bash 或 Python 解释器中运行，不调用模型；与模型的 `shell`、`python` 调用共用同一解释器状态，可用 `/cancel` 取消，模型在下一回合看到运行的程序与结果 |

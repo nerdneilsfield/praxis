@@ -22,6 +22,8 @@ use ratatui::{
 use std::time::Duration;
 
 const MAX_LIVE: u16 = 12;
+const TODO_PANEL_MIN: u16 = 96;
+const TODO_PANEL_WIDTH: u16 = 30;
 const MAX_POPUP: u16 = 14;
 const MAX_PENDING: usize = 5;
 
@@ -364,6 +366,10 @@ fn info_bar(app: &App, width: u16) -> Line<'static> {
         60..85 => theme::WARN,
         _ => theme::ERROR,
     };
+    let todo = (!app.todo.is_empty()).then(|| {
+        let done = app.todo.iter().filter(|item| item.status == "done").count();
+        format!("todo {done}/{}", app.todo.len())
+    });
     let mut parts = vec![
         (
             app.branch.as_ref().map(|branch| format!("⎇ {branch}")),
@@ -372,6 +378,7 @@ fn info_bar(app: &App, width: u16) -> Line<'static> {
         ),
         (Some(model), Style::default(), 0),
         (context, theme::fg(context_color), 1),
+        (todo, theme::fg(theme::VIOLET), 1),
         (
             app.spent.map(|cost| format!("${cost:.3}")),
             theme::muted(),
@@ -402,6 +409,10 @@ fn hint_line(app: &App, width: u16) -> Line<'static> {
             "↑↓ 移动 · Space 勾选 · Enter 确认本题 · ←→ 换题 · PgUp/PgDn 滚动 · Esc 拒绝回答"
         }
         Some(Popup::Ask(_)) => "↑↓ 移动 · Enter 选择 · ←→ 换题 · PgUp/PgDn 滚动 · Esc 拒绝回答",
+        Some(Popup::Todo(todo)) if todo.editing.is_some() => "输入文本 · Enter 保存 · Esc 取消",
+        Some(Popup::Todo(_)) => {
+            "a 新增 · e/Enter 编辑 · d 删除 · Space 切换状态 · Shift+↑↓ 移动 · Esc 关闭"
+        }
         Some(_) => "↑↓ 选择 · Enter 确认 · Esc 关闭",
         None if !items.is_empty() => "↑↓ 选择 · Tab 补全 · Enter 执行 · Esc 关闭菜单",
         None if app.editor.is_expanded() => "Enter 发送 · Ctrl+E 切换高度 · Esc 收起",
@@ -539,6 +550,60 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
         }
         Some(Popup::Picker(picker)) if picker.kind != PickerKind::Sessions => {
             picker_lines(picker, room, width)
+        }
+        Some(Popup::Todo(todo)) => {
+            let done = todo
+                .items
+                .iter()
+                .filter(|item| item.status == "done")
+                .count();
+            let mut lines = vec![Line::styled(
+                format!("Todo · {done}/{}", todo.items.len()),
+                theme::fg(theme::VIOLET).add_modifier(Modifier::BOLD),
+            )];
+            let reserved = if todo.editing.is_some() { 3 } else { 2 };
+            let body = room.saturating_sub(reserved).max(1);
+            let total = todo.items.len();
+            let selected = todo.selected.min(total.saturating_sub(1));
+            let start = selected.saturating_sub(body.saturating_sub(1));
+            for (index, item) in todo.items.iter().enumerate().skip(start).take(body) {
+                let line = cut(
+                    Line::from(vec![
+                        Span::raw(if index == selected { "› " } else { "  " }),
+                        Span::styled(todo_icon(&item.status), todo_color(&item.status)),
+                        Span::styled(format!("{} ", item.id), theme::muted()),
+                        Span::raw(item.text.clone()),
+                    ]),
+                    width,
+                );
+                lines.push(if index == selected {
+                    line.style(theme::selected())
+                } else {
+                    line
+                });
+            }
+            if total == 0 && todo.editing.is_none() {
+                lines.push(Line::styled("  （空）按 a 新增", theme::muted()));
+            }
+            if let Some((index, text)) = &todo.editing {
+                let label = match index {
+                    Some(index) => match todo.items.get(*index) {
+                        Some(item) => format!("编辑 #{}: ", item.id),
+                        None => "编辑: ".to_owned(),
+                    },
+                    None => "新增: ".to_owned(),
+                };
+                lines.push(Line::styled(format!("{label}{text}▏"), theme::selected()));
+            }
+            lines.push(Line::styled(
+                if todo.editing.is_some() {
+                    "Enter 保存 · Esc 取消"
+                } else {
+                    "a 新增 · e/Enter 编辑 · d 删除 · Space 状态 · Shift+↑↓ 移动 · Esc 关闭"
+                },
+                theme::muted(),
+            ));
+            lines
         }
         Some(Popup::Form(form)) => {
             let mut lines = vec![Line::styled(form.title.clone(), theme::fg(theme::VIOLET))];
@@ -838,6 +903,46 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
     }
 }
 
+fn todo_icon(status: &str) -> &'static str {
+    match status {
+        "done" => "☑ ",
+        "in_progress" => "◐ ",
+        _ => "☐ ",
+    }
+}
+
+fn todo_color(status: &str) -> ratatui::style::Style {
+    match status {
+        "done" => theme::fg(theme::OK),
+        "in_progress" => theme::fg(theme::WARN),
+        _ => theme::muted(),
+    }
+}
+
+/// The todo list beside the timeline in the full-screen layout.
+fn todo_panel(app: &App, area: Rect, buffer: &mut Buffer) {
+    let done = app.todo.iter().filter(|item| item.status == "done").count();
+    let mut lines = vec![Line::from(vec![
+        Span::styled("Todo", theme::bold()),
+        Span::styled(format!(" · {done}/{}", app.todo.len()), theme::muted()),
+    ])];
+    lines.push(Line::styled(
+        "─".repeat(usize::from(area.width)),
+        theme::muted(),
+    ));
+    for item in &app.todo {
+        lines.push(cut(
+            Line::from(vec![
+                Span::styled(todo_icon(&item.status), todo_color(&item.status)),
+                Span::styled(format!("{} ", item.id), theme::muted()),
+                Span::raw(item.text.clone()),
+            ]),
+            area.width,
+        ));
+    }
+    Paragraph::new(lines).render(area, buffer);
+}
+
 /// The full-screen layout: the tab bar, the conversation as a timeline that
 /// scrolls, and below it what the inline mode has at the bottom.
 fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
@@ -850,11 +955,28 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
         .enumerate()
         .map(|(index, &(x, width))| (Rect::new(area.x + x, area.y, width, 1), index))
         .collect();
-    let body = Rect::new(
-        area.x,
-        area.y + 1,
-        area.width,
-        area.height.saturating_sub(1 + below),
+    let height = area.height.saturating_sub(1 + below);
+    let show_todo = !app.todo.is_empty() && area.width >= TODO_PANEL_MIN;
+    let todo_area = show_todo.then(|| {
+        let width = TODO_PANEL_WIDTH;
+        (
+            Rect::new(
+                area.x + area.width.saturating_sub(width + 1),
+                area.y + 1,
+                width,
+                height,
+            ),
+            Rect::new(
+                area.x,
+                area.y + 1,
+                area.width.saturating_sub(width + 1),
+                height,
+            ),
+        )
+    });
+    let body = todo_area.map_or(
+        Rect::new(area.x, area.y + 1, area.width, height),
+        |(_, left)| left,
     );
     let lines = records(app, body.width, app.detail, app.frame);
     draw_pager(&mut app.timeline, &lines, body, buffer);
@@ -868,6 +990,13 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
                 buffer[(x, y)].set_style(Style::new().add_modifier(Modifier::REVERSED));
             }
         }
+    }
+    if let Some((panel, _)) = todo_area {
+        let divider = panel.x.saturating_sub(1);
+        for y in panel.y..panel.bottom() {
+            Line::styled("│", theme::muted()).render(Rect::new(divider, y, 1, 1), buffer);
+        }
+        todo_panel(app, panel, buffer);
     }
     bottom(app, &plan, area, body.bottom(), buffer);
 }

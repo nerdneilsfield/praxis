@@ -9,10 +9,16 @@ use super::{
     markdown,
     popup::{
         Answered, Ask, Confirm, ConfirmKind, FormKind, Pager, PagerSource, Picker, PickerKind,
-        PickerRow, Popup, Question,
+        PickerRow, Popup, Question, TodoEdit,
     },
 };
-use crate::{ControlOp, TurnOp, auth::AuthCommand, history::Event, rpc::types::QuestionAnswer};
+use crate::{
+    ControlOp, TurnOp,
+    auth::AuthCommand,
+    history::Event,
+    rpc::types::QuestionAnswer,
+    todo::{TodoInput, TodoItem},
+};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 use serde_json::Value;
 use std::{
@@ -218,6 +224,8 @@ pub struct Tab {
     pub inbox: Vec<InboxItem>,
     /// The questions of the session that nobody has answered yet, oldest first.
     pub questions: Vec<Question>,
+    /// The session's todo list from `todo_updated` events.
+    pub todo: Vec<TodoItem>,
     /// While `true` the events are history: a question they open is not put
     /// to the user until the whole history is read.
     replay: bool,
@@ -279,6 +287,7 @@ impl Tab {
             detail: false,
             inbox: Vec::new(),
             questions: Vec::new(),
+            todo: Vec::new(),
             replay: false,
             ended_turns: HashSet::new(),
             busy: false,
@@ -556,6 +565,9 @@ impl Tab {
             "workspace_snapshot_unavailable" => {
                 let error = payload["error"].as_str().unwrap_or_default();
                 self.notice(format!("工作区快照不可用 · {error}"));
+            }
+            "todo_updated" => {
+                self.todo = serde_json::from_value(payload["items"].clone()).unwrap_or_default();
             }
             "decision_opened" => {
                 let question = Question::opened(payload);
@@ -855,6 +867,11 @@ impl Tab {
             None => self.editor.paste(text),
             Some(Popup::Form(form)) => form.paste(text),
             Some(Popup::Ask(ask)) => ask.paste(text),
+            Some(Popup::Todo(todo)) => {
+                if let Some((_, field)) = &mut todo.editing {
+                    field.push_str(text.trim());
+                }
+            }
             Some(_) => {}
         }
     }
@@ -873,7 +890,7 @@ impl Tab {
                 confirm.scroll = confirm.scroll.saturating_add_signed(rows);
             }
             Some(Popup::Ask(ask)) => ask.scroll(rows),
-            Some(Popup::Form(_)) | None => {}
+            Some(Popup::Form(_)) | Some(Popup::Todo(_)) | None => {}
         }
     }
 
@@ -1169,6 +1186,89 @@ impl Tab {
                 }
                 Vec::new()
             }
+            Popup::Todo(todo) => {
+                if todo.editing.is_some() {
+                    let mut changed = false;
+                    match key.code {
+                        KeyCode::Esc => {
+                            todo.editing = None;
+                        }
+                        KeyCode::Backspace => {
+                            if let Some((_, text)) = &mut todo.editing {
+                                text.pop();
+                            }
+                        }
+                        KeyCode::Enter => {
+                            changed = todo.commit_text();
+                        }
+                        KeyCode::Char(ch)
+                            if !key
+                                .modifiers
+                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                        {
+                            if let Some((_, text)) = &mut todo.editing {
+                                text.push(ch);
+                            }
+                        }
+                        _ => {}
+                    }
+                    if changed {
+                        let items = todo_inputs(&todo.items);
+                        return vec![Effect::Control {
+                            op: ControlOp::SetTodo(items),
+                            session: self.session.clone(),
+                        }];
+                    }
+                    return Vec::new();
+                }
+                let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+                let mut changed = false;
+                match key.code {
+                    KeyCode::Esc => {
+                        self.popups.pop();
+                        return Vec::new();
+                    }
+                    KeyCode::Up if shift => {
+                        todo.move_item(true);
+                        changed = true;
+                    }
+                    KeyCode::Down if shift => {
+                        todo.move_item(false);
+                        changed = true;
+                    }
+                    KeyCode::Up => {
+                        todo.selected = todo.selected.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        todo.selected = (todo.selected + 1).min(todo.items.len().saturating_sub(1));
+                    }
+                    KeyCode::Char(' ') => {
+                        todo.cycle_status();
+                        changed = true;
+                    }
+                    KeyCode::Char('a') => {
+                        todo.editing = Some((None, String::new()));
+                    }
+                    KeyCode::Char('e') | KeyCode::Enter => {
+                        if let Some(item) = todo.items.get(todo.selected) {
+                            todo.editing = Some((Some(todo.selected), item.text.clone()));
+                        }
+                    }
+                    KeyCode::Char('d') => {
+                        todo.remove_selected();
+                        changed = true;
+                    }
+                    _ => {}
+                }
+                if changed {
+                    let items = todo_inputs(&todo.items);
+                    return vec![Effect::Control {
+                        op: ControlOp::SetTodo(items),
+                        session: self.session.clone(),
+                    }];
+                }
+                Vec::new()
+            }
             Popup::Form(form) => {
                 if key.code == KeyCode::Esc {
                     self.popups.pop();
@@ -1303,6 +1403,7 @@ impl Tab {
                 | Command::Redirect(_)
                 | Command::Requeue(_)
                 | Command::Revert
+                | Command::Todo
         );
         if needs_daemon && !matches!(link, Link::Ready) {
             if matches!(link, Link::Offline(_)) {
@@ -1345,6 +1446,10 @@ impl Tab {
             Command::Watches => {
                 let session = self.session.clone().ok_or("没有活动会话")?;
                 vec![Effect::Watches(session)]
+            }
+            Command::Todo => {
+                self.popups.push(Popup::Todo(TodoEdit::new(&self.todo)));
+                Vec::new()
             }
             Command::Auth(command) => vec![Effect::Login(command)],
             Command::Login => vec![Effect::Providers],
@@ -1464,6 +1569,13 @@ impl Tab {
         };
         Ok(vec![Effect::Send(action, reply)])
     }
+}
+
+fn todo_inputs(items: &[TodoItem]) -> Vec<TodoInput> {
+    items
+        .iter()
+        .map(|item| TodoInput::item(item.id, item.text.clone(), item.status.clone()))
+        .collect()
 }
 
 /// The channel a message came from, when it did not come from a terminal.

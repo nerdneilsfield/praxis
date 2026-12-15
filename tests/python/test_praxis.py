@@ -338,6 +338,33 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(listed[0], praxis.Session)
         self.assertIsInstance(praxis.Agent("c1"), praxis.Session)
 
+    async def test_todo_requests_and_returns(self):
+        def reply(request):
+            op = request[1]["op"]
+            if op == "todo.get":
+                return {"result": [{"id": 1, "text": "a", "status": "pending"}]}
+            if op == "todo.set":
+                return {"result": [{"id": 1, "text": "a", "status": "pending"}]}
+            if op == "todo.update":
+                return {"result": {"id": 1, "text": "a", "status": "done"}}
+            raise AssertionError(op)
+
+        async with FakeHost(reply) as host:
+            current = await praxis.todo.get()
+            replaced = await praxis.todo.set(["a", {"text": "b", "status": "in_progress"}])
+            updated = await praxis.todo.update(1, status="done")
+        self.assertEqual(current[0].text, "a")
+        self.assertEqual(replaced[0].id, 1)
+        self.assertEqual(
+            host.requests[1][1],
+            {"op": "todo.set", "items": ["a", {"text": "b", "status": "in_progress"}]},
+        )
+        self.assertEqual(
+            host.requests[2][1],
+            {"op": "todo.update", "id": 1, "status": "done"},
+        )
+        self.assertEqual(updated.status, "done")
+
     async def test_pin_request(self):
         async with FakeHost({"result": {"seq": 3}}) as host:
             await praxis.context.pin(3)
