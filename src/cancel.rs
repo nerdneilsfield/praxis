@@ -323,9 +323,23 @@ impl Drop for ProcessGroup {
     }
 }
 
-fn kill_group(group: i32) {
+pub(crate) fn kill_group(group: i32) {
     unsafe {
         libc::killpg(group, libc::SIGKILL);
+    }
+}
+
+/// Ask Linux to send `SIGTERM` to the child if the spawning OS thread exits.
+pub(crate) fn set_pdeathsig(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        command.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
     }
 }
 

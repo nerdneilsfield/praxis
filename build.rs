@@ -3,9 +3,12 @@ use std::{fs, path::Path, process::Command, time::UNIX_EPOCH};
 fn main() {
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=Cargo.toml");
-    if let Some(head) = git(&["rev-parse", "--git-path", "HEAD"]) {
-        println!("cargo:rerun-if-changed={head}");
+    watch_git_path("HEAD");
+    if let Some(branch_ref) = git(&["symbolic-ref", "-q", "HEAD"]) {
+        watch_git_path(&branch_ref);
     }
+    watch_git_path("packed-refs");
+    watch_git_path("index");
 
     let version = env!("CARGO_PKG_VERSION");
     let commit = git(&["rev-parse", "--short=12", "HEAD"]).unwrap_or_else(|| "unknown".into());
@@ -19,6 +22,14 @@ fn main() {
         format!("{version}+{commit}")
     };
     println!("cargo:rustc-env=PRAXIS_BUILD_ID={build_id}");
+}
+
+fn watch_git_path(name: &str) {
+    if let Some(path) = git(&["rev-parse", "--git-path", name])
+        && Path::new(&path).exists()
+    {
+        println!("cargo:rerun-if-changed={path}");
+    }
 }
 
 fn git(args: &[&str]) -> Option<String> {

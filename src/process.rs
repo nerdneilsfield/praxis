@@ -1,5 +1,9 @@
 use crate::{
-    Result, cancel::ProcessGroup, config::Execution, history::History, runtime::call_error,
+    Result,
+    cancel::{ProcessGroup, kill_group, set_pdeathsig},
+    config::Execution,
+    history::History,
+    runtime::call_error,
     runtime::exit_code,
 };
 use serde_json::{Value, json};
@@ -55,8 +59,9 @@ impl Registry {
             let stderr = stdout.try_clone()?;
             let mut command = Command::new(&options.shell);
             options.filter_env(&mut command, env_references);
+            command.process_group(0);
+            set_pdeathsig(&mut command);
             let mut child = command
-                .process_group(0)
                 .arg("-c")
                 .arg(script)
                 .current_dir(&history.workspace)
@@ -67,7 +72,8 @@ impl Registry {
             let group = match ProcessGroup::new(history.cancellation(), child.id() as i32) {
                 Ok(group) => group,
                 Err(error) => {
-                    child.wait()?;
+                    kill_group(child.id() as i32);
+                    let _ = child.wait();
                     return Err(error);
                 }
             };

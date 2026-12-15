@@ -1,7 +1,7 @@
 use crate::{
     ControlOp, Result,
     agent::{Delegation, Execute, LocalAgents},
-    cancel::ProcessGroup,
+    cancel::{Cancellation, ProcessGroup, set_pdeathsig},
     config::Execution,
     daemon,
     history::{self, History, TurnWatch, text_of},
@@ -30,12 +30,13 @@ use std::{
     fs::File,
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::unix::{
+        io::AsRawFd,
         net::{UnixListener, UnixStream},
         process::{CommandExt, ExitStatusExt},
     },
     path::Path,
-    process::{Command, ExitStatus, Stdio},
-    sync::Arc,
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{Arc, OnceLock, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -134,9 +135,41 @@ fn install_praxis(history: &History) -> Result<std::path::PathBuf> {
         .state
         .join(format!("{:x}", Sha256::digest(SOURCE.as_bytes())));
     let file = dir.join("praxis").join("__init__.py");
-    std::fs::create_dir_all(file.parent().unwrap())?;
-    std::fs::write(file, SOURCE)?;
+    if !file.is_file() {
+        let parent = file.parent().unwrap();
+        std::fs::create_dir_all(parent)?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        temp.write_all(SOURCE.as_bytes())?;
+        if let Err(err) = temp.persist_noclobber(&file)
+            && err.error.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(err.error.into());
+        }
+    }
     Ok(dir)
+}
+
+/// Spawn persistent kernels on a process-lifetime thread so `PR_SET_PDEATHSIG`
+/// tracks daemon termination instead of per-turn `drive` threads returning.
+fn spawn_daemon_child(command: Command) -> io::Result<Child> {
+    type SpawnReq = (Command, mpsc::Sender<io::Result<Child>>);
+    static SPAWNER: OnceLock<mpsc::Sender<SpawnReq>> = OnceLock::new();
+    let tx = SPAWNER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<SpawnReq>();
+        thread::spawn(move || {
+            while let Ok((mut cmd, reply)) = rx.recv() {
+                set_pdeathsig(&mut cmd);
+                let _ = reply.send(cmd.spawn());
+            }
+        });
+        tx
+    });
+    let (reply_tx, reply_rx) = mpsc::channel();
+    tx.send((command, reply_tx))
+        .map_err(|_| io::Error::other("kernel spawner exited"))?;
+    reply_rx
+        .recv()
+        .map_err(|_| io::Error::other("kernel spawner closed"))?
 }
 
 impl Kernel {
@@ -170,14 +203,14 @@ impl Kernel {
                 }
             }
         }
-        let child = command
+        command
             .process_group(0)
             .env("PATH", env::join_paths(paths)?)
             .current_dir(&history.workspace)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
+            .stderr(Stdio::null());
+        let child = spawn_daemon_child(command)?;
         let group = ProcessGroup::new(&crate::cancel::Cancellation::new(), child.id() as i32)?;
         Ok(Self {
             child,
@@ -186,6 +219,11 @@ impl Kernel {
     }
 }
 impl Kernels {
+    pub(crate) fn clear(&mut self) {
+        self.bash = None;
+        self.python = None;
+    }
+
     pub(crate) fn active(&self) -> &'static str {
         match (self.bash.is_some(), self.python.is_some()) {
             (true, true) => "bash, python",
@@ -626,14 +664,16 @@ fn serve_agent(
             if hosted {
                 let state = history.state.clone();
                 let caller = history.session.clone();
+                let cancel = history.cancellation().clone();
                 thread::spawn(move || {
-                    stream_daemon_wait(&state, &caller, &session_ids, any, timeout, stream);
+                    stream_daemon_wait(&state, &caller, &session_ids, any, timeout, cancel, stream);
                 });
             } else {
                 let state = history.state.clone();
                 let agents = Arc::clone(agents);
+                let cancel = history.cancellation().clone();
                 thread::spawn(move || {
-                    stream_local_wait(&agents, &state, &session_ids, any, timeout, stream);
+                    stream_local_wait(&agents, &state, &session_ids, any, timeout, cancel, stream);
                 });
             }
         }
@@ -641,6 +681,7 @@ fn serve_agent(
             if hosted {
                 let state = history.state.clone();
                 let caller = history.session.clone();
+                let cancel = history.cancellation().clone();
                 thread::spawn(move || {
                     stream_daemon_events(
                         &state,
@@ -649,14 +690,16 @@ fn serve_agent(
                         "agent/events/unwatch",
                         &session_id,
                         after,
+                        cancel,
                         stream,
                     );
                 });
             } else {
                 let state = history.state.clone();
                 let agents = Arc::clone(agents);
+                let cancel = history.cancellation().clone();
                 thread::spawn(move || {
-                    stream_local_events(&agents, &state, &session_id, after, stream);
+                    stream_local_events(&agents, &state, &session_id, after, cancel, stream);
                 });
             }
         }
@@ -794,6 +837,7 @@ fn serve_session(
         Request::SessionEvents { session, after } => {
             let state = history.state.clone();
             let caller = history.session.clone();
+            let cancel = history.cancellation().clone();
             thread::spawn(move || {
                 stream_daemon_events(
                     &state,
@@ -802,6 +846,7 @@ fn serve_session(
                     "session/events/unwatch",
                     &session,
                     after,
+                    cancel,
                     stream,
                 );
             });
@@ -813,8 +858,9 @@ fn serve_session(
         } => {
             let state = history.state.clone();
             let caller = history.session.clone();
+            let cancel = history.cancellation().clone();
             thread::spawn(move || {
-                stream_daemon_ask(&state, &caller, &session, &text, timeout, stream);
+                stream_daemon_ask(&state, &caller, &session, &text, timeout, cancel, stream);
             });
         }
         Request::SessionReply { question_id, text } => {
@@ -906,8 +952,9 @@ fn serve_session(
         Request::GroupWait { name, any, timeout } => {
             let state = history.state.clone();
             let caller = history.session.clone();
+            let cancel = history.cancellation().clone();
             thread::spawn(move || {
-                stream_daemon_group_wait(&state, &caller, &name, any, timeout, stream);
+                stream_daemon_group_wait(&state, &caller, &name, any, timeout, cancel, stream);
             });
         }
         Request::GroupCancel { name } => {
@@ -959,8 +1006,9 @@ fn serve_local_session(
         Request::SessionEvents { session, after } => {
             let state = history.state.clone();
             let agents = Arc::clone(agents);
+            let cancel = history.cancellation().clone();
             thread::spawn(move || {
-                stream_local_events(&agents, &state, &session, after, stream);
+                stream_local_events(&agents, &state, &session, after, cancel, stream);
             });
         }
         Request::SessionAsk { .. }
@@ -1099,12 +1147,39 @@ where
     })
 }
 
+fn peer_closed(stream: &UnixStream) -> bool {
+    let mut pfd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    rc > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+}
+
+async fn next_sub_item<T: DeserializeOwned>(
+    sub: &mut jsonrpsee::core::client::Subscription<T>,
+    cancel: &Cancellation,
+    stream: &UnixStream,
+) -> Option<std::result::Result<T, serde_json::Error>> {
+    loop {
+        if cancel.is_cancelled() || peer_closed(stream) {
+            return None;
+        }
+        tokio::select! {
+            item = sub.next() => return item,
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+}
+
 fn stream_daemon_wait(
     state: &Path,
     caller: &str,
     ids: &[String],
     any: bool,
     timeout: Option<u64>,
+    cancel: Cancellation,
     stream: UnixStream,
 ) {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -1140,7 +1215,7 @@ fn stream_daemon_wait(
                 return;
             }
         };
-        while let Some(item) = sub.next().await {
+        while let Some(item) = next_sub_item(&mut sub, &cancel, &stream).await {
             match item {
                 Ok(AgentWaitNotification::Event { event }) => {
                     let Ok(mut out) = stream.try_clone() else {
@@ -1175,6 +1250,7 @@ fn stream_daemon_ask(
     session: &str,
     text: &str,
     timeout: Option<u64>,
+    cancel: Cancellation,
     stream: UnixStream,
 ) {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -1210,11 +1286,12 @@ fn stream_daemon_ask(
                 return;
             }
         };
-        match sub.next().await {
+        match next_sub_item(&mut sub, &cancel, &stream).await {
             Some(Ok(SessionAskNotification::Done { text, timed_out })) => {
                 host::respond(stream, Ok(json!({"text": text, "timed_out": timed_out})));
             }
             Some(Err(error)) => host::respond(stream, Err(error.into())),
+            None if cancel.is_cancelled() || peer_closed(&stream) => {}
             None => host::respond(
                 stream,
                 Err(host::failure(
@@ -1232,6 +1309,7 @@ fn stream_daemon_group_wait(
     name: &str,
     any: bool,
     timeout: Option<u64>,
+    cancel: Cancellation,
     stream: UnixStream,
 ) {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -1268,7 +1346,7 @@ fn stream_daemon_group_wait(
                 return;
             }
         };
-        match sub.next().await {
+        match next_sub_item(&mut sub, &cancel, &stream).await {
             Some(Ok(GroupWaitNotification::Done {
                 sessions,
                 timed_out,
@@ -1279,6 +1357,7 @@ fn stream_daemon_group_wait(
                 );
             }
             Some(Err(error)) => host::respond(stream, Err(error.into())),
+            None if cancel.is_cancelled() || peer_closed(&stream) => {}
             None => host::respond(
                 stream,
                 Err(host::failure("failed", "group.wait ended without a result")),
@@ -1293,6 +1372,7 @@ fn stream_local_wait(
     ids: &[String],
     any: bool,
     timeout: Option<u64>,
+    cancel: Cancellation,
     mut stream: UnixStream,
 ) {
     for id in ids {
@@ -1304,6 +1384,9 @@ fn stream_local_wait(
     let deadline = timeout.map(|ms| Instant::now() + Duration::from_millis(ms));
     let mut reported = HashSet::new();
     loop {
+        if cancel.is_cancelled() || peer_closed(&stream) {
+            return;
+        }
         let mut finished = Vec::new();
         for id in ids {
             let watched = match history::turn_watch(state, id) {
@@ -1344,6 +1427,7 @@ fn stream_local_wait(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_daemon_events(
     state: &Path,
     caller: &str,
@@ -1351,7 +1435,8 @@ fn stream_daemon_events(
     unsub: &str,
     target: &str,
     after: i64,
-    stream: UnixStream,
+    cancel: Cancellation,
+    mut stream: UnixStream,
 ) {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1385,8 +1470,7 @@ fn stream_daemon_events(
                 return;
             }
         };
-        let mut out = stream;
-        while let Some(item) = sub.next().await {
+        while let Some(item) = next_sub_item(&mut sub, &cancel, &stream).await {
             match item {
                 Ok(SessionNotification::Event {
                     seq,
@@ -1403,13 +1487,13 @@ fn stream_daemon_events(
                         "kind": kind,
                         "payload": payload,
                     });
-                    if writeln!(out, "{}", json!({"event": frame})).is_err() {
+                    if writeln!(stream, "{}", json!({"event": frame})).is_err() {
                         return;
                     }
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    host::respond(out, Err(error.into()));
+                    host::respond(stream, Err(error.into()));
                     return;
                 }
             }
@@ -1422,6 +1506,7 @@ fn stream_local_events(
     state: &Path,
     id: &str,
     mut after: i64,
+    cancel: Cancellation,
     mut stream: UnixStream,
 ) {
     if let Err(error) = agents.status(state, id) {
@@ -1429,6 +1514,9 @@ fn stream_local_events(
         return;
     }
     loop {
+        if cancel.is_cancelled() || peer_closed(&stream) {
+            return;
+        }
         let events = match history::read(state, id, after) {
             Ok(events) => events,
             Err(error) => {
