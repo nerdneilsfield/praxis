@@ -575,11 +575,14 @@ impl Tab {
     }
 
     /// A lifecycle event of this tab's session as it happens. A turn that
-    /// started elsewhere is followed from here.
+    /// started elsewhere is followed from here. The events before it come
+    /// from the subscription, so it does not move `last_seq` past them.
     pub fn watch(&mut self, event: Event) -> Vec<Effect> {
         let started = event.kind == "turn_started";
         let turn = event.turn.clone();
+        let last_seq = self.last_seq;
         let fresh = self.apply(event);
+        self.last_seq = last_seq;
         match &self.session {
             Some(session) if fresh && started && !self.busy => {
                 let session = session.clone();

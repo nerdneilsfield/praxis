@@ -482,9 +482,11 @@ impl Driver {
                         effects = tab.load(events).into_iter().map(|e| (id, e)).collect();
                     }
                     tab.select_model(model, effort);
+                    // A turn this terminal started and the daemon has not
+                    // acknowledged yet is not over.
                     if busy {
                         tab.begin(turn_id);
-                    } else if tab.busy {
+                    } else if tab.busy && tab.turn_id.is_some() {
                         tab.ended(None);
                     }
                     if is_active {
@@ -525,7 +527,7 @@ impl Driver {
                 let is_active = self.app.id == id;
                 if let Some(tab) = self.app.find(id)
                     && tab.session.as_deref() == Some(&session)
-                    && turn_id.is_none_or(|t| Some(t) == tab.turn_id)
+                    && turn_id.is_none_or(|t| tab.turn_id.as_ref().is_none_or(|own| *own == t))
                 {
                     tab.delta(&delta);
                     if is_active {

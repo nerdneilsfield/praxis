@@ -604,3 +604,13 @@ fn a_large_paste_is_sent_in_full_and_kept_when_the_send_fails() {
     );
     assert!(app.editor.is_blank());
 }
+
+#[test]
+fn a_watched_turn_start_does_not_skip_the_events_before_it() {
+    let mut app = app();
+    let effects = app.watch("s1", None, event(7, "t1", "turn_started", json!({})));
+    assert!(
+        matches!(effects.as_slice(), [(_, Effect::Attach { session, after: 0 })] if session == "s1")
+    );
+    assert_eq!(app.last_seq, 0);
+}
