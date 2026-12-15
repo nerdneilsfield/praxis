@@ -282,6 +282,36 @@ struct Global {
     remote: Vec<Remote>,
     bridge: Vec<Bridge>,
     agents: Agents,
+    tui: Tui,
+}
+
+/// How the terminal front end draws itself, set by the user.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Tui {
+    /// Take the alternate screen and the mouse for the whole session instead
+    /// of writing the conversation into the terminal's scrollback.
+    pub fullscreen: bool,
+}
+
+impl Default for Tui {
+    fn default() -> Self {
+        Self { fullscreen: true }
+    }
+}
+
+impl Tui {
+    /// Read the `[tui]` section of the user configuration on this machine.
+    pub fn load(config: Option<&Path>) -> Result<Self> {
+        let options = Options {
+            config: config.map(Path::to_path_buf),
+            ..Default::default()
+        };
+        let path = Config::path(&options)?;
+        let (named, _) = resolve(options.config, "PRAXIS_CONFIG", None, "");
+        let global: Global = decode(&read(&path, named.is_none())?, &path)?;
+        Ok(global.tui)
+    }
 }
 
 /// How many child agents may run at once, set by the user.
