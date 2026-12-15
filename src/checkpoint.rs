@@ -53,7 +53,7 @@ pub(crate) fn turn_units(items: &[PromptItem]) -> Vec<PromptUnit> {
     let mut units: Vec<PromptUnit> = Vec::new();
     for item in items
         .iter()
-        .filter(|item| !item.turn.starts_with("context-"))
+        .filter(|item| !item.turn.starts_with("context-") && !item.turn.starts_with("compact-"))
     {
         match units.last_mut() {
             Some(unit) if unit.turn == item.turn => unit.items.push(item.clone()),
@@ -98,4 +98,26 @@ pub(crate) fn previous_source_from(items: &[PromptItem]) -> Option<i64> {
 
 pub(crate) fn is_checkpoint(item: &PromptItem) -> bool {
     item.turn == CHECKPOINT_TURN
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn turn_units_ignores_compact_turns() {
+        let items = vec![
+            PromptItem::event(json!({"role": "user", "content": "a"}), 1, "t1".into()),
+            PromptItem::event(json!({"role": "user", "content": "b"}), 2, "t2".into()),
+            PromptItem::event(
+                json!({"role": "user", "content": "turn failed"}),
+                3,
+                "compact-123".into(),
+            ),
+        ];
+        let units = turn_units(&items);
+        let turns: Vec<&str> = units.iter().map(|u| u.turn.as_str()).collect();
+        assert_eq!(turns, ["t1", "t2"]);
+    }
 }

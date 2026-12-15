@@ -287,11 +287,12 @@ enum PlannedCall {
     },
 }
 
-fn call_arguments_serializable(item: &Value) -> bool {
-    item["arguments"]
-        .as_str()
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .is_some_and(|value| value.is_object())
+fn call_serializable(item: &Value) -> bool {
+    item["call_id"].as_str().is_some_and(|id| !id.is_empty())
+        && item["arguments"]
+            .as_str()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .is_some_and(|value| value.is_object())
 }
 
 fn note_item(text: impl Into<String>, seq: i64, turn_id: &str) -> PromptItem {
@@ -1196,13 +1197,18 @@ impl Session {
             let output_limit = response.output_limit;
             let mut planned = Vec::new();
             for call in items.iter().filter(|i| i["type"] == "function_call") {
-                let call_id = call["call_id"]
-                    .as_str()
-                    .filter(|id| !id.is_empty())
-                    .ok_or("missing call_id")?
-                    .to_owned();
+                let call_id = call["call_id"].as_str().unwrap_or_default().to_owned();
                 let name = call["name"].as_str().unwrap_or_default();
-                let serializable = call_arguments_serializable(call);
+                let serializable = call_serializable(call);
+                if call_id.is_empty() {
+                    planned.push(PlannedCall::Reject {
+                        call_id,
+                        name: name.to_owned(),
+                        error: "missing or empty call_id".into(),
+                        serializable: false,
+                    });
+                    continue;
+                }
                 if name != "shell" && name != "python" {
                     planned.push(PlannedCall::Reject {
                         call_id,
@@ -1246,9 +1252,7 @@ impl Session {
             input.extend(
                 items
                     .iter()
-                    .filter(|item| {
-                        item["type"] != "function_call" || call_arguments_serializable(item)
-                    })
+                    .filter(|item| item["type"] != "function_call" || call_serializable(item))
                     .cloned()
                     .map(|value| {
                         PromptItem::event(value, model_seq, self.history.turn_id().to_owned())
@@ -1335,6 +1339,10 @@ impl Session {
                                 seq,
                                 self.history.turn_id().to_owned(),
                             ));
+                        } else if call_id.is_empty() {
+                            deferred_notes.push(format!(
+                                "Tool call `{name}` failed before execution: {error}."
+                            ));
                         } else {
                             deferred_notes.push(format!(
                                 "Tool call `{name}` (call_id `{call_id}`) failed before execution: {error}. Retry with valid JSON arguments."
@@ -1366,7 +1374,7 @@ impl Session {
                 continue;
             }
             let text = final_text(&items);
-            if text.is_empty() {
+            if text.trim().is_empty() {
                 if let Some(inbox) = &mut self.inbox {
                     let steers = inbox.drain_steers();
                     self.append_steers(input, steers)?;
@@ -1669,21 +1677,34 @@ impl Session {
         let events = self.history.restore_events(replay_from)?;
         let mut pending = Vec::<(Value, i64, String)>::new();
         let mut skipped_calls: HashSet<String> = HashSet::new();
+        let mut skipped_empty = 0usize;
+        let mut deferred_notes: Vec<PromptItem> = Vec::new();
+        let flush = |input: &mut Vec<PromptItem>,
+                     pending: &mut Vec<(Value, i64, String)>,
+                     deferred: &mut Vec<PromptItem>| {
+            Self::interrupt(input, pending);
+            input.extend(deferred.drain(..));
+        };
         for event in events {
             if pending
                 .first()
                 .is_some_and(|(_, _, turn)| turn != &event.turn)
+                || deferred_notes
+                    .first()
+                    .is_some_and(|item| item.turn != event.turn)
             {
-                Self::interrupt(&mut input, &mut pending);
+                flush(&mut input, &mut pending, &mut deferred_notes);
             }
             match event.kind.as_str() {
                 "user_message" => {
-                    input.push(PromptItem::event(event.payload, event.seq, event.turn))
+                    flush(&mut input, &mut pending, &mut deferred_notes);
+                    input.push(PromptItem::event(event.payload, event.seq, event.turn));
                 }
                 "model_output" => {
+                    flush(&mut input, &mut pending, &mut deferred_notes);
                     for item in event.payload.as_array().into_iter().flatten() {
                         if item["type"] == "function_call" {
-                            if call_arguments_serializable(item) {
+                            if call_serializable(item) {
                                 pending.push((
                                     item["call_id"].clone(),
                                     event.seq,
@@ -1694,8 +1715,12 @@ impl Session {
                                     event.seq,
                                     event.turn.clone(),
                                 ));
-                            } else if let Some(call_id) = item["call_id"].as_str() {
+                            } else if let Some(call_id) =
+                                item["call_id"].as_str().filter(|id| !id.is_empty())
+                            {
                                 skipped_calls.insert(call_id.to_owned());
+                            } else {
+                                skipped_empty += 1;
                             }
                         } else {
                             input.push(PromptItem::event(
@@ -1708,10 +1733,20 @@ impl Session {
                 }
                 "execution_finished" => {
                     let call_id = event.payload["call_id"].as_str().unwrap_or_default();
-                    if skipped_calls.remove(call_id) {
-                        input.push(note_item(
+                    if (!call_id.is_empty() && skipped_calls.remove(call_id))
+                        || (call_id.is_empty() && skipped_empty > 0)
+                    {
+                        if call_id.is_empty() {
+                            skipped_empty -= 1;
+                        }
+                        let label = if call_id.is_empty() {
+                            "Previous tool call".to_owned()
+                        } else {
+                            format!("Previous tool call `{call_id}`")
+                        };
+                        deferred_notes.push(note_item(
                             format!(
-                                "Previous tool call `{call_id}` failed before execution: {}",
+                                "{label} failed before execution: {}",
                                 output_text(&event.payload)
                             ),
                             event.seq,
@@ -1729,9 +1764,12 @@ impl Session {
                             event.turn,
                         ));
                     }
+                    if pending.is_empty() {
+                        input.extend(deferred_notes.drain(..));
+                    }
                 }
                 "turn_cancelled" => {
-                    Self::interrupt(&mut input, &mut pending);
+                    flush(&mut input, &mut pending, &mut deferred_notes);
                     let reason = event.payload["reason"]
                         .as_str()
                         .filter(|s| !s.is_empty())
@@ -1743,7 +1781,7 @@ impl Session {
                     ));
                 }
                 "turn_failed" => {
-                    Self::interrupt(&mut input, &mut pending);
+                    flush(&mut input, &mut pending, &mut deferred_notes);
                     let reason = event.payload["reason"]
                         .as_str()
                         .filter(|s| !s.is_empty())
@@ -1757,7 +1795,7 @@ impl Session {
                 _ => {}
             }
         }
-        Self::interrupt(&mut input, &mut pending);
+        flush(&mut input, &mut pending, &mut deferred_notes);
         Ok(input)
     }
 
@@ -2478,5 +2516,54 @@ mod tests {
         assert!(session.turn(&mut model, "second").is_err());
 
         assert_eq!(session.turn(&mut model, "third").unwrap(), "seen both");
+    }
+
+    #[test]
+    fn restore_defers_skipped_call_notes_after_pending_outputs() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = session(root.path());
+        let mut model = script([
+            vec![
+                json!({
+                    "type": "function_call",
+                    "name": "shell",
+                    "call_id": "c1",
+                    "arguments": "{bad"
+                }),
+                call("c2", "echo ok"),
+            ],
+            vec![text("done")],
+        ]);
+        assert_eq!(session.turn(&mut model, "go").unwrap(), "done");
+
+        let mut next = script([vec![text("after")]]);
+        assert_eq!(session.turn(&mut next, "next").unwrap(), "after");
+        let got = shape(&next.requests[0]);
+        assert_eq!(got.len(), 6, "{got:?}");
+        assert_eq!(&got[..3], ["user go", "call c2", "output c2"]);
+        assert!(got[3].starts_with("user Previous tool call `c1`"), "{got:?}");
+        assert_eq!(&got[4..], ["assistant", "user next"]);
+    }
+
+    #[test]
+    fn missing_call_id_is_fed_back_without_failing_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = session(root.path());
+        let mut model = script([
+            vec![json!({
+                "type": "function_call",
+                "name": "shell",
+                "arguments": "{\"command\":\"echo hi\"}"
+            })],
+            vec![text("recovered")],
+        ]);
+        assert_eq!(session.turn(&mut model, "go").unwrap(), "recovered");
+        let second = model.requests[1]["input"].as_array().unwrap();
+        assert!(second.iter().any(|item| {
+            item["role"] == "user"
+                && item["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("missing or empty call_id"))
+        }));
     }
 }

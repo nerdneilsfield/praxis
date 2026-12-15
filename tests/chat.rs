@@ -941,3 +941,26 @@ fn custom_provider_session_id_header_is_expanded_per_session() {
     session.turn(&mut model, "hi").unwrap();
     mock.assert();
 }
+
+#[test]
+fn empty_model_stream_feeds_back_and_records_usage() {
+    let empty_stream = openai(&[
+        json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+        json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":0}}),
+    ]);
+    let g = scripted::gateway(
+        "openai-completions",
+        vec![empty_stream, text_reply("openai-completions", "ok")],
+    );
+    let mut session = scripted::session(&g);
+    let mut model = session.model().unwrap();
+    assert_eq!(session.turn(&mut model, "hi").unwrap(), "ok");
+    let bodies = g.bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 2);
+    assert!(
+        bodies[1]
+            .to_string()
+            .contains("contained neither text nor tool calls")
+    );
+    assert_eq!(events_of(&g.root, "model_usage").len(), 2);
+}

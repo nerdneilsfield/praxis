@@ -566,9 +566,6 @@ fn output(
         }
         output.push(item);
     }
-    if output.is_empty() && !output_limit {
-        return Err("model stream completed without text or tool calls".into());
-    }
     Ok(ProviderResponse {
         output,
         usage,
