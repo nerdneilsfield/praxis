@@ -1789,6 +1789,22 @@ async fn run_query(
                 .map_err(|e| rpc_error(e).to_string())?;
             Ok(rpc_format::context_report(&val))
         }
+        Query::Goal => {
+            let id = session.ok_or("没有活动会话")?;
+            let shown: Value = client
+                .request(
+                    "session/show",
+                    SessionIdParams {
+                        session_id: id,
+                        workspace: Some(ws),
+                        config: cfg_file,
+                        origin: None,
+                    },
+                )
+                .await
+                .map_err(|e| rpc_error(e).to_string())?;
+            Ok(rpc_format::goal_report(&shown["goal"]))
+        }
         Query::Config => {
             let val: Value = client
                 .request(

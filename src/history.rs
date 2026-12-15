@@ -30,6 +30,15 @@ pub(crate) struct Event {
     pub payload: Value,
 }
 
+/// The latest goal state of a session, rebuilt from its events.
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct GoalState {
+    pub text: String,
+    pub check: Option<String>,
+    pub done: bool,
+    pub summary: Option<String>,
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct InboxEntry {
     pub seq: i64,
@@ -56,6 +65,9 @@ pub(crate) const LIFECYCLE: &[&str] = &[
     "agent_spawned",
     "group_changed",
     "unattended_limit",
+    "goal_set",
+    "goal_done",
+    "goal_cleared",
 ];
 
 /// An event of the lifecycle, with the session it belongs to.
@@ -1760,7 +1772,7 @@ impl History {
         tx.execute(
             "INSERT INTO events(session_id,seq,turn_id,kind,payload) \
              SELECT ?1,seq,turn_id,kind,payload FROM events WHERE session_id=?2
-             AND (kind IN ('context_fold','context_compact') OR turn_id IN
+             AND (kind IN ('context_fold','context_compact','goal_set','goal_done','goal_cleared') OR turn_id IN
                  (SELECT turn_id FROM events WHERE session_id=?2 AND (kind IN ('turn_finished','turn_cancelled','turn_failed') OR (kind='execution_finished' AND json_extract(payload,'$.unknown')=1))))
              AND kind NOT IN ('inbox_queued','inbox_steered','inbox_redirected','inbox_dismissed')",
             params![session, self.session],
@@ -1939,7 +1951,7 @@ impl History {
     /// to no turn.
     pub fn peek_turn(&self) -> Result<String> {
         let turns: i64 = self.db.query_row(
-            "SELECT COUNT(DISTINCT turn_id) FROM events WHERE session_id=?1 AND turn_id NOT IN ('context-fold','context-pin','inbox','undo') AND turn_id NOT LIKE 'compact-%' AND kind NOT IN ('inbox_steered','inbox_redirected','turn_started','group_changed','question_asked')",
+            "SELECT COUNT(DISTINCT turn_id) FROM events WHERE session_id=?1 AND turn_id NOT IN ('context-fold','context-pin','inbox','undo','goal') AND turn_id NOT LIKE 'compact-%' AND kind NOT IN ('inbox_steered','inbox_redirected','turn_started','group_changed','question_asked')",
             [&self.session],
             |r| r.get(0),
         )?;
@@ -2000,6 +2012,41 @@ impl History {
     /// Ordered events of this session with a sequence number above `after`.
     pub fn events(&self, after: i64, limit: i64) -> Result<Vec<Event>> {
         query(&self.db, &self.session, after, limit)
+    }
+
+    /// The latest goal set, completed or cleared in this session.
+    pub(crate) fn goal_state(&self) -> Result<Option<GoalState>> {
+        let events = query_events(
+            &self.db,
+            "SELECT rowid,seq,turn_id,kind,payload FROM events WHERE session_id=?1 \
+             AND kind IN ('goal_set','goal_done','goal_cleared') ORDER BY seq",
+            params![&self.session],
+        )?;
+        let mut state = None;
+        for event in events {
+            match event.kind.as_str() {
+                "goal_set" => {
+                    state = Some(GoalState {
+                        text: event.payload["text"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                        check: event.payload["check"].as_str().map(str::to_owned),
+                        done: false,
+                        summary: None,
+                    });
+                }
+                "goal_done" => {
+                    if let Some(goal) = &mut state {
+                        goal.done = true;
+                        goal.summary = event.payload["summary"].as_str().map(str::to_owned);
+                    }
+                }
+                "goal_cleared" => state = None,
+                _ => {}
+            }
+        }
+        Ok(state)
     }
 
     pub(crate) fn usage_events(&self) -> Result<Vec<Event>> {
@@ -2106,6 +2153,9 @@ pub(crate) fn text_of(kind: &str, payload: &Value) -> String {
             payload["text"].as_str().unwrap_or_default().to_owned()
         }
         "turn_finished" => payload["text"].as_str().unwrap_or_default().to_owned(),
+        "goal_set" => payload["text"].as_str().unwrap_or_default().to_owned(),
+        "goal_done" => payload["summary"].as_str().unwrap_or_default().to_owned(),
+        "goal_cleared" => "goal cleared".into(),
         "execution_finished" => output_text(payload),
         "context_compact" => payload["summary"].as_str().unwrap_or_default().to_owned(),
         "model_output" => {

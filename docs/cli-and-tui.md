@@ -81,6 +81,7 @@ turn continues in background · praxis --session <id>
 | `pin <SEQ>` / `unpin <SEQ>` | 固定或取消固定本会话某条 `user_message` 原文 |
 | `reload` | 重新加载指令文件、记忆、项目信任、技能与 `mcp.json` |
 | `model [--json] [NAME]` / `effort [--json] [LEVEL]` | 查询或切换该会话的模型与推理强度 |
+| `goal [--json] [--check <COMMAND>] [<TEXT>\|clear]` | 查看、设置或清除会话目标；`--check` 指定 `goal.done` 的检查命令，省略文本时查看当前目标，`clear` 清除 |
 | `compact` | 压缩较早的对话回合 |
 | `refine [--global] [--yes]` | 整理项目或全局记忆并展示 diff，确认后写入 |
 | `distill [--yes] <GOAL>` | 提取可复用的脚本或技能并展示 diff，确认后写入 |
@@ -184,7 +185,7 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 
 ### 斜杠命令
 
-斜杠命令只在 TUI 输入框内解析。会话有活动回合运行时，除 `/steer`、`/redirect`、`/requeue`、`/cancel`、`/copy`、`/diff`、`/help`、`/doctor`、`/version`、`/new`、`/close`、`/board`、`/sessions`、`/name`、`/watches`、`/quit` 与只读查询外，其余变更回合或会话状态的命令（包括模型切换、上下文调整、`/compact`、`/refine`、`/distill`、`!sh`、`!py`、`/revert`、`/fork`、`/login`、`/logout`、`/auth`、`/models`）会在空闲后才可执行。
+斜杠命令只在 TUI 输入框内解析。会话有活动回合运行时，除 `/steer`、`/redirect`、`/requeue`、`/cancel`、`/copy`、`/diff`、`/help`、`/doctor`、`/version`、`/new`、`/close`、`/board`、`/sessions`、`/name`、`/watches`、`/quit` 与只读查询外，其余变更回合或会话状态的命令（包括模型切换、上下文调整、`/goal`、`/compact`、`/refine`、`/distill`、`!sh`、`!py`、`/revert`、`/fork`、`/login`、`/logout`、`/auth`、`/models`）会在空闲后才可执行。
 
 | 类别 | 命令 |
 | --- | --- |
@@ -195,5 +196,6 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 | 结果与撤销 | `/copy`（本机 macOS 用 `pbcopy`，其余环境经 OSC 52 复制最后答复）、`/diff`（相对 `HEAD` 含未跟踪文件）、`/revert` |
 | 上下文与记忆 | `/context`、`/usage`、`/fold [<seq>]`、`/unfold`、`/pin <seq>`、`/unpin <seq>`、`/compact`、`/reload`、`/refine [global]`、`/distill <goal>` |
 | 拷问 | `/grill <主题>`：发送一条普通消息，内容是内置模板，要求模型先调研代码，再用 `praxis.ask_user` 每轮问 1–4 个会实质改变结果的问题（第一个选项是推荐项并说明理由），问到没有未决问题为止，最后输出共识摘要并单独列出未定条目 |
+| 目标 | `/goal`（查看）、`/goal [--check "<COMMAND>"] <text>`（设置）、`/goal clear`（清除） |
 | 环境只读查询 | `/config`、`/trust`、`/skills`、`/mcp` |
 | 直接运行程序 | `!sh <command>`、`!py <code>`：前缀之后（可跨多行）的全部内容作为一个回合在会话的 Bash 或 Python 解释器中运行，不调用模型；与模型的 `shell`、`python` 调用共用同一解释器状态，可用 `/cancel` 取消，模型在下一回合看到运行的程序与结果 |

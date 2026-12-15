@@ -363,6 +363,29 @@ class skills:
         return (await _call("skills.read", name=name))["text"]
 
 
+class goal:
+    """当前会话的目标。"""
+
+    @staticmethod
+    async def get():
+        """返回当前目标字典 {text, check, done, summary}，没有目标时为 None。"""
+        return await _call("goal.get")
+
+    @staticmethod
+    async def set(text):
+        """设置目标原文并返回目标字典。检查命令只能由用户配置。"""
+        return await _call("goal.set", text=text)
+
+    @staticmethod
+    async def done(summary):
+        """运行检查命令，通过时写入 goal_done 并返回 {"done": True}。
+
+        未通过时返回 {"done": False, "exitCode": ..., "output": ...}。
+        没有检查命令时直接完成。
+        """
+        return await _call("goal.done", summary=summary)
+
+
 class context:
     """当前会话的工作视图。"""
 

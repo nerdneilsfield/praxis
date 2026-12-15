@@ -155,6 +155,23 @@ pub fn session_show_report(shown: &Value) -> String {
     )
 }
 
+pub fn goal_report(goal: &Value) -> String {
+    if goal.is_null() {
+        return "no goal".into();
+    }
+    let mut report = format!("goal {}", goal["text"].as_str().unwrap_or_default());
+    if let Some(check) = goal["check"].as_str() {
+        report.push_str(&format!("\ncheck {check}"));
+    }
+    if goal["done"].as_bool().unwrap_or(false) {
+        report.push_str(&format!(
+            "\ndone {}",
+            goal["summary"].as_str().unwrap_or_default()
+        ));
+    }
+    report
+}
+
 fn context_stats_line(stats: &Value) -> String {
     format!(
         "context ~{} / {} input tokens (window {} minus output reserve {}); source compacted through seq {}",

@@ -113,6 +113,11 @@ context.fold(through: int | None = None) -> int
 context.unfold() -> None
 context.pin(seq: int) -> None
 context.unpin(seq: int) -> None
+
+# 目标
+goal.get() -> dict | None
+goal.set(text: str) -> dict
+goal.done(summary: str) -> dict
 ```
 
 返回值是 `dataclass`，字段名与宿主 JSON 一致（如 `nextOffset`、`taskId`、`exitCode`、`meter`、`seq`）。`skills.read` 返回正文文本，`context.fold` 返回折叠到的 `seq`，`context.unfold` 返回 `None`。
@@ -126,6 +131,7 @@ context.unpin(seq: int) -> None
 `wait`、`Agent.wait`、`Session.ask`、`Group.wait` 的 `timeout` 以秒计，传给宿主时四舍五入成毫秒。宿主返回 `timed_out: true` 时抛出内置 `TimeoutError`，但不取消仍在运行的子会话。`finished` 中状态为 `failed` 或 `cancelled` 时，分别抛出 `AgentFailed` 和 `Cancelled`，消息是 `reason`。`wait` 返回已经结束的 `Agent` 列表，顺序与宿主返回的 `finished` 一致。
 
 `ask_user` 向用户提结构化问题，对应宿主请求 `user.ask {questions}`，只在 Daemon 托管的回合里可用；`exec --foreground` 下返回 `denied`。`questions` 是列表，每项为 `{"question": str, "header": str?, "options": [{"label": str, "description": str?}], "multi": bool = False}`，只传一个 dict 时库把它包成列表，空列表返回 `invalid`。Daemon 为这次提问打开 `kind="question"` 的待决定事项，`decision_opened` 带上 `questions`；用户在 TUI 里逐题作答，界面总会多给一项“其他（自由输入）”。返回值与问题一一对应，每项为 `{"choices": [选中的 label], "text": str | None}`，`text` 是“其他”里输入的内容。用户拒绝、提问超时或回合取消时抛出 `Declined`；程序放弃等待（例如被 `asyncio.timeout` 取消或进程退出），或发出请求的这次执行已经结束（例如 `create_task` 之后没有等待）时，宿主按拒绝结案。等待期间同一程序的其他宿主请求照常处理。
+`praxis.goal.set(text)` 写入会话事件 `goal_set`，不接受检查命令参数，模型无法修改检查命令；检查命令只能来自用户的 `/goal --check "…" <text>`、CLI 的 `praxis session <ID> goal --check "…" <text>` 或配置 `[goal].check`。`goal.get()` 返回 `{"text", "check", "done", "summary"}`，没有目标时为 `None`；`check` 是生效的检查命令。`goal.done(summary)` 在会话的 shell 和 workspace 下运行检查命令，没有检查命令时直接写入 `goal_done`；检查命令在本次 `goal.done` 执行的期限内运行，受 `[execution].timeout_ms` 约束，最多 10 分钟。通过时写入 `goal_done` 并返回 `{"done": true}`；未通过时返回 `{"done": false, "exitCode": ..., "output": ...}`。有未完成目标时，回合开始会在输入末尾追加目标原文的 note。
 
 `praxis.parent` 每次访问读取环境变量 `PRAXIS_PARENT`。有父会话时环境变量设为父会话 ID，向其调用的 `session_id` 对应固定目标 `"parent"`；顶层会话清除该变量，`parent` 为 `None`。`spawn` 与 `send` 的 `notify` 默认真，`group` 省略时子会话加入调用方当前所在组；`worktree=True` 时 Daemon 为子会话分配独立 Git worktree（省略或假时不发送该字段）。
 
@@ -155,7 +161,7 @@ context.unpin(seq: int) -> None
 
 ## 系统提示
 
-系统提示列出当前实际加载的模块概览——包括 `praxis` 异步库（支持顶层 `await`）、`history`/`output`/`process`/`skills`/`mcp`/`context`、子会话操作（`spawn`、`wait`、`agents`、`delegate`、`parent`）、跨会话协作（`sessions()`、`session(ref)` 及其方法、`reply`）、组操作（`group(name)`）和向用户提问（`ask_user`，抛出 `Declined`），并附上 `await praxis.history.read(limit=20)` 与并发 `spawn` 再 `wait` 的简短示例，不把完整函数签名、docstring 或参数 schema 固定在系统前缀里，以免模型每次推理都为此付费。完整参数与文档由 `help(praxis)` 提供，MCP 工具结构由 `mcp.tools(server)` 按需取得。
+系统提示列出当前实际加载的模块概览——包括 `praxis` 异步库（支持顶层 `await`）、`history`/`output`/`process`/`skills`/`mcp`/`context`/`goal`、子会话操作（`spawn`、`wait`、`agents`、`delegate`、`parent`）、跨会话协作（`sessions()`、`session(ref)` 及其方法、`reply`）、组操作（`group(name)`）和向用户提问（`ask_user`，抛出 `Declined`），并附上 `await praxis.history.read(limit=20)` 与并发 `spawn` 再 `wait` 的简短示例，不把完整函数签名、docstring 或参数 schema 固定在系统前缀里，以免模型每次推理都为此付费。完整参数与文档由 `help(praxis)` 提供，MCP 工具结构由 `mcp.tools(server)` 按需取得。
 
 ## 权限
 

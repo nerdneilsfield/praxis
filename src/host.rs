@@ -210,6 +210,12 @@ pub(crate) enum Request {
     /// Put structured questions to the user and wait for the answers.
     #[serde(rename = "user.ask")]
     UserAsk { questions: Value },
+    #[serde(rename = "goal.get")]
+    GoalGet,
+    #[serde(rename = "goal.set")]
+    GoalSet { text: String },
+    #[serde(rename = "goal.done")]
+    GoalDone { summary: String },
 }
 
 #[derive(Subcommand)]

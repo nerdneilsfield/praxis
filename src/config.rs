@@ -63,6 +63,14 @@ impl Default for Execution {
     }
 }
 
+/// Defaults for the session goal.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Goal {
+    /// Command run by `goal.done` when the goal did not name its own check.
+    pub check: Option<String>,
+}
+
 impl Execution {
     pub(crate) fn filter_env(&self, command: &mut Command, env_references: &[String]) {
         for (name, _) in env::vars_os() {
@@ -117,6 +125,8 @@ fn env_name_matches(pattern: &str, name: &str) -> bool {
 pub struct SessionConfig {
     pub model: SessionModel,
     pub execution: Execution,
+    #[serde(default)]
+    pub goal: Goal,
     #[serde(default)]
     pub mcp_env_references: Vec<String>,
     /// Absent when the session used the default config path.
@@ -277,6 +287,7 @@ struct Global {
     model: Model,
     #[serde(deserialize_with = "execution_with_defaults")]
     execution: Execution,
+    goal: Goal,
     workspaces: BTreeMap<PathBuf, Workspace>,
     decisions: Decisions,
     remote: Vec<Remote>,
@@ -740,6 +751,7 @@ pub struct Config {
     pub pricing: ModelPrices,
     pub model_catalog: ModelCatalog,
     pub execution: Execution,
+    pub goal: Goal,
     pub mcp: Mcp,
     pub mcp_env_references: Vec<String>,
     pub project_root: PathBuf,
@@ -2102,6 +2114,12 @@ impl Config {
                 origin("execution", key),
             )
         }
+        let goal = g.goal;
+        add(
+            "goal.check",
+            goal.check.clone().unwrap_or_default(),
+            origin("goal", "check"),
+        );
         let project = project_config(&workspace);
         let local = project.display().to_string();
         let p: Project = match read(&project, true).and_then(|table| decode(&table, &project)) {
@@ -2182,6 +2200,7 @@ impl Config {
             pricing,
             model_catalog,
             execution,
+            goal,
             mcp,
             mcp_env_references,
             project_root: trust.root,
@@ -2208,6 +2227,7 @@ impl Config {
                 pricing: self.pricing,
             },
             execution: self.execution.clone(),
+            goal: self.goal.clone(),
             mcp_env_references: self.mcp_env_references.clone(),
             config_path: self.config_explicit.then(|| self.config_path.clone()),
         }

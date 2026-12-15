@@ -507,3 +507,57 @@ fn multiple_accounts_switch_which_key_is_sent() {
     assert!(auth.get("local@work").is_none(), "{auth}");
     assert_eq!(auth["local"]["key"], "sk-default-key");
 }
+
+#[test]
+fn session_goal_commands_set_show_and_clear() {
+    let fixture = Fixture::new("goal");
+    fixture.reply("hi");
+    let output = fixture.exec(&["hello"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let session = stderr(&output)
+        .lines()
+        .find_map(|line| line.strip_prefix("session "))
+        .expect("exec printed no session id")
+        .trim()
+        .to_owned();
+
+    let set = fixture
+        .command()
+        .args([
+            "session",
+            &session,
+            "goal",
+            "--check",
+            "echo check ok",
+            "ship it",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(set.status.code(), Some(0), "{}", stderr(&set));
+    assert!(String::from_utf8_lossy(&set.stdout).contains("goal ship it"));
+
+    let shown = fixture
+        .command()
+        .args(["session", &session, "goal", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(shown.status.code(), Some(0), "{}", stderr(&shown));
+    let value: Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(value["goal"]["text"], "ship it");
+    assert_eq!(value["goal"]["check"], "echo check ok");
+    assert_eq!(value["goal"]["done"], false);
+
+    let cleared = fixture
+        .command()
+        .args(["session", &session, "goal", "clear"])
+        .output()
+        .unwrap();
+    assert_eq!(cleared.status.code(), Some(0), "{}", stderr(&cleared));
+    let shown = fixture
+        .command()
+        .args(["session", &session, "goal"])
+        .output()
+        .unwrap();
+    assert_eq!(shown.status.code(), Some(0), "{}", stderr(&shown));
+    assert_eq!(String::from_utf8_lossy(&shown.stdout).trim(), "no goal");
+}

@@ -61,6 +61,90 @@ pub(crate) fn exit_code(status: ExitStatus) -> i32 {
         .unwrap_or(-1)
 }
 
+const GOAL_CHECK_TIMEOUT: Duration = Duration::from_secs(600);
+
+struct GoalCheck {
+    exit_code: i32,
+    output: String,
+}
+
+/// Run the goal's check command with the session shell in the workspace.
+/// It has its own ten-minute limit and follows turn cancellation.
+fn run_goal_check(
+    history: &History,
+    config: &crate::config::SessionConfig,
+    command: &str,
+    cancel: &Cancellation,
+) -> Result<GoalCheck> {
+    let mut file = tempfile::tempfile()?;
+    let stdout = file.try_clone()?;
+    let stderr = file.try_clone()?;
+    let env_references = config.env_references();
+    let mut process = Command::new(&config.execution.shell);
+    config.execution.filter_env(&mut process, &env_references);
+    process
+        .arg("-c")
+        .arg(command)
+        .current_dir(&history.workspace)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr))
+        .process_group(0);
+    set_pdeathsig(&mut process);
+    let mut child = process
+        .spawn()
+        .map_err(|error| host::failure("failed", format!("goal check failed to start: {error}")))?;
+    let group = match ProcessGroup::new(cancel, child.id() as i32) {
+        Ok(group) => group,
+        Err(error) => {
+            crate::cancel::kill_group(child.id() as i32);
+            let _ = child.wait();
+            return Err(error);
+        }
+    };
+    let deadline = Instant::now() + GOAL_CHECK_TIMEOUT;
+    let mut timed_out = false;
+    let mut cancelled = false;
+    let mut observed = None;
+    loop {
+        if cancel.is_cancelled() {
+            cancelled = true;
+            break;
+        }
+        if let Some(code) = group.observe_exit(&child)? {
+            observed = Some(code as i32);
+            break;
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let status = group.stop(&mut child)?;
+    if cancelled {
+        return Err("turn cancelled".into());
+    }
+    let exit_code = if timed_out {
+        124
+    } else {
+        observed.unwrap_or_else(|| exit_code(status))
+    };
+    file.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(config.execution.result_bytes as u64)
+        .read_to_end(&mut bytes)?;
+    let mut output = String::from_utf8_lossy(&bytes).into_owned();
+    if timed_out {
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push('\n');
+        }
+        output.push_str("goal check timed out after 600 seconds\n");
+    }
+    Ok(GoalCheck { exit_code, output })
+}
+
 #[derive(Default)]
 pub(crate) struct Kernels {
     bash: Option<Kernel>,
@@ -513,6 +597,81 @@ impl Kernels {
                                     Request::SessionUnpin { seq } => {
                                         history.pin_user_message(seq, false)?;
                                         json!({"seq":seq})
+                                    }
+                                    Request::GoalGet => {
+                                        let mut goal = history.goal_state()?;
+                                        if let Some(goal) = &mut goal
+                                            && goal.check.is_none()
+                                        {
+                                            goal.check = config.goal.check.clone();
+                                        }
+                                        serde_json::to_value(goal)?
+                                    }
+                                    Request::GoalSet { text } => {
+                                        if text.trim().is_empty() {
+                                            return Err(host::failure(
+                                                "invalid",
+                                                "goal.set needs text",
+                                            ));
+                                        }
+                                        // The model may update the text but never drop a
+                                        // check command the user configured.
+                                        let check =
+                                            history.goal_state()?.and_then(|goal| goal.check);
+                                        let mut payload = json!({"text": text});
+                                        if let Some(check) = check {
+                                            payload["check"] = json!(check);
+                                        }
+                                        history.event("goal_set", &payload)?;
+                                        let mut goal = history.goal_state()?;
+                                        if let Some(goal) = &mut goal
+                                            && goal.check.is_none()
+                                        {
+                                            goal.check = config.goal.check.clone();
+                                        }
+                                        serde_json::to_value(goal)?
+                                    }
+                                    Request::GoalDone { summary } => {
+                                        let goal = history
+                                            .goal_state()?
+                                            .filter(|goal| !goal.done)
+                                            .ok_or_else(|| {
+                                                host::failure("invalid", "no active goal")
+                                            })?;
+                                        let check = goal
+                                            .check
+                                            .or_else(|| config.goal.check.clone())
+                                            .filter(|command| !command.trim().is_empty());
+                                        match check {
+                                            None => {
+                                                history.event(
+                                                    "goal_done",
+                                                    &json!({"summary": summary}),
+                                                )?;
+                                                json!({"done": true})
+                                            }
+                                            Some(command) => {
+                                                let check = run_goal_check(
+                                                    history,
+                                                    config,
+                                                    &command,
+                                                    &cancellation,
+                                                )?;
+                                                if check.exit_code == 0 {
+                                                    history.event(
+                                                        "goal_done",
+                                                        &json!({"summary": summary}),
+                                                    )?;
+                                                    json!({"done": true})
+                                                } else {
+                                                    json!({
+                                                        "done": false,
+                                                        "exitCode": check.exit_code,
+                                                        "output": check.output,
+                                                    })
+                                                }
+                                            }
+                                        }
                                     }
                                     Request::AgentSpawn { .. }
                                     | Request::AgentList

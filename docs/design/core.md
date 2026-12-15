@@ -32,7 +32,7 @@ Core 不解析文本命令。斜杠命令属于 [TUI](tui.md) 输入框的语法
 | 类别 | 操作 | 由谁执行 |
 | --- | --- | --- |
 | 回合 (`TurnOp`) | `Message`、`Compact`、`Refine`、`Distill`、`Execute`（用户直接运行的程序，不调用模型） | 会话写入者，持锁执行并产生 `turn_id` |
-| 控制 (`ControlOp`) | `SetModel`、`SetEffort`、`Fold`、`Unfold`、`Pin`、`Unpin`、`Reload` | 会话写入者，持锁修改状态或写事件，不产生 `turn_id` |
+| 控制 (`ControlOp`) | `SetModel`、`SetEffort`、`SetGoal`、`ClearGoal`、`Fold`、`Unfold`、`Pin`、`Unpin`、`Reload` | 会话写入者，持锁修改状态或写事件，不产生 `turn_id` |
 | 查询 | `show`、`context`、`usage`、`reply`、`pending` | 通过 SQLite WAL 只读连接直接返回，不等待写入者 |
 | 分叉 (`fork`) | 复制已提交事件流创建新会话 | 独立写入新会话记录，排除未结束回合与收件箱待办 |
 
@@ -167,7 +167,7 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 
 ### 会话事件种类
 
-会话历史库持久化 25 种事件。`inbox_queued`、`inbox_dismissed`、`group_changed`、`unattended_limit` 以及未绑定具体回合的 `question_answered` 使用固定 `turn_id = "inbox"`；折叠与展开使用 `context-fold`；固定与解除固定使用 `context-pin`；撤销待决与结算使用 `undo`。其中 15 种生命周期事件同时通过 `events/watch` 向看板和远程 Bridge 广播。
+会话历史库持久化 28 种事件。`inbox_queued`、`inbox_dismissed`、`group_changed`、`unattended_limit` 以及未绑定具体回合的 `question_answered` 使用固定 `turn_id = "inbox"`；折叠与展开使用 `context-fold`；固定与解除固定使用 `context-pin`；用户在回合外设置或清除目标使用 `goal`；撤销待决与结算使用 `undo`。其中 18 种生命周期事件同时通过 `events/watch` 向看板和远程 Bridge 广播。
 
 | kind | 所属分类 | 关键 payload 字段 |
 | --- | --- | --- |
@@ -186,6 +186,9 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 | `agent_spawned` | 生命周期 | `childSessionId`、`name`、`detached` |
 | `group_changed` | 生命周期 | `session_id`、`group` |
 | `unattended_limit` | 生命周期 | `text`（`"已达无人值守上限"`） |
+| `goal_set` | 生命周期 | `text`，用户设置时可选 `check`（模型调用不写检查命令） |
+| `goal_done` | 生命周期 | `summary` |
+| `goal_cleared` | 生命周期 | 无 |
 | `user_message` | 对话内容 | `role`、`content`，可选 `source_seq`、`origin`、`from`、`from_name`、`depth`、`kind`、`question_id` |
 | `model_output` | 对话内容 | 模型输出项 JSON 数组 |
 | `model_usage` | 对话计量 | `purpose`、`input_tokens`、`cached_input_tokens`、`cache_creation_tokens`、`output_tokens`、`cost_usd`、`first_token_ms` |
@@ -202,7 +205,7 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 | 标识 | 作用域与语义 |
 | --- | --- |
 | `session_id` | 会话标识（连同快照、产物、回调、通知、问题与待决定事项编号均使用小写连字符 UUID v4） |
-| `turn_id` | 回合标识（顺序号 `t1`、`t2`…，或固定/专用回合 `inbox`、`undo`、`context-fold`、`context-pin`、`compact-...`） |
+| `turn_id` | 回合标识（顺序号 `t1`、`t2`…，或固定/专用回合 `inbox`、`undo`、`context-fold`、`context-pin`、`goal`、`compact-...`） |
 | `seq`、`cursor` | 单会话内已提交事件的递增序号，以及跨全部会话的全局存储顺序号 |
 | `call_id`、`execution_id` | 模型发出的调用标识与宿主生成的执行顺序标识（如 `e1`） |
 | `outputId` | 后续可经 `praxis host output lines` 重新分页读取的产物文件索引 |

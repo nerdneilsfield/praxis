@@ -1,5 +1,5 @@
 use praxis::{
-    Provider, ProviderResponse, Result, Session,
+    ControlOp, Provider, ProviderResponse, Result, Session,
     config::{Config, Options},
 };
 
@@ -406,6 +406,103 @@ fn excluded_and_api_key_variables_reach_no_child_process() {
     assert_eq!(outputs[1]["output"], "['PRX_SMOKE_VISIBLE']\n");
     let read: Value = serde_json::from_str(outputs[2]["output"].as_str().unwrap()).unwrap();
     assert_eq!(read["text"], "1\n");
+}
+
+#[test]
+fn goal_done_runs_check_and_the_next_turn_gets_the_goal_note() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let workspace = root.path().join("work");
+    fs::create_dir_all(&workspace)?;
+    let config_path = root.path().join("config.toml");
+    fs::write(
+        &config_path,
+        "[model]\nname='local'\nbase_url='http://127.0.0.1:1/v1'\napi_key_env=''\n\
+         [goal]\ncheck=\"if [ -f ready ]; then echo passed; else echo not-ready; exit 3; fi\"\n",
+    )?;
+    let config = Config::load(Options {
+        workspace: Some(workspace),
+        config: Some(config_path),
+        state_dir: Some(root.path().join("state")),
+        ..Default::default()
+    })?;
+    let mut session = Session::create(&config)?;
+    let replies = vec![
+        json!({"output":[{"type":"function_call","name":"python","call_id":"set","arguments":json!({
+            "command":"g = await praxis.goal.set('ship the goal')\nprint(g['text'], g['done'])"
+        }).to_string()}]}),
+        final_text("goal set"),
+        json!({"output":[{"type":"function_call","name":"python","call_id":"done","arguments":json!({
+            "command":"first = await praxis.goal.done('first try')\nprint('FIRST', first)\nopen('ready', 'w').write('ok')\nsecond = await praxis.goal.done('finished')\nprint('SECOND', second)"
+        }).to_string()}]}),
+        final_text("goal done"),
+    ];
+    let mut model = Fixture {
+        replies: replies.into_iter(),
+        requests: vec![],
+    };
+    assert_eq!(session.turn(&mut model, "set the goal")?, "goal set");
+    assert_eq!(session.turn(&mut model, "work on it")?, "goal done");
+
+    let input = model.requests[2]["input"].as_array().unwrap();
+    assert_eq!(
+        input.last().unwrap()["content"],
+        "Active goal:\nship the goal",
+        "{input:?}"
+    );
+    let outputs: Vec<Value> = model.requests[3]["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "function_call_output")
+        .filter_map(|item| serde_json::from_str(item["output"].as_str().unwrap()).ok())
+        .collect();
+    let text = outputs.last().unwrap()["output"].as_str().unwrap();
+    assert!(text.contains("FIRST {'done': False"), "{text}");
+    assert!(text.contains("'exitCode': 3"), "{text}");
+    assert!(text.contains("not-ready"), "{text}");
+    assert!(text.contains("SECOND {'done': True}"), "{text}");
+
+    let db = rusqlite::Connection::open(root.path().join("state").join("history.db"))?;
+    let done: (i64, String) = db.query_row(
+        "SELECT COUNT(*), (SELECT json_extract(payload,'$.summary') FROM events
+         WHERE session_id=?1 AND kind='goal_done' ORDER BY seq DESC LIMIT 1)
+         FROM events WHERE session_id=?1 AND kind='goal_done'",
+        [session.id()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(done, (1, "finished".into()));
+    Ok(())
+}
+
+#[test]
+fn fork_copies_the_current_goal() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let workspace = root.path().join("work");
+    fs::create_dir_all(&workspace)?;
+    let config_path = root.path().join("config.toml");
+    fs::write(
+        &config_path,
+        "[model]\nname='local'\nbase_url='http://127.0.0.1:1/v1'\napi_key_env=''\n",
+    )?;
+    let config = Config::load(Options {
+        workspace: Some(workspace),
+        config: Some(config_path),
+        state_dir: Some(root.path().join("state")),
+        ..Default::default()
+    })?;
+    let mut session = Session::create(&config)?;
+    session.run_control(
+        &config,
+        ControlOp::SetGoal {
+            text: "ship it".into(),
+            check: Some("echo check".into()),
+        },
+    )?;
+    let forked = session.fork()?;
+    let shown = Session::read_only(&config, &forked)?.show_json()?;
+    assert_eq!(shown["goal"]["text"], "ship it");
+    assert_eq!(shown["goal"]["check"], "echo check");
+    Ok(())
 }
 
 #[test]

@@ -136,7 +136,15 @@ impl TurnOp {
 pub enum ControlOp {
     SetModel(String),
     SetEffort(String),
-    Fold { through: Option<i64> },
+    SetGoal {
+        text: String,
+        #[serde(default)]
+        check: Option<String>,
+    },
+    ClearGoal {},
+    Fold {
+        through: Option<i64>,
+    },
     Unfold {},
     Pin(i64),
     Unpin(i64),
@@ -415,12 +423,32 @@ impl Session {
                 })?;
                 self.select_effort(effort)
             }
+            ControlOp::SetGoal { text, check } => self.set_goal(text, check),
+            ControlOp::ClearGoal {} => self.clear_goal(),
             ControlOp::Fold { through } => self.fold(through),
             ControlOp::Unfold {} => self.fold(Some(0)),
             ControlOp::Pin(seq) => self.pin(seq, true),
             ControlOp::Unpin(seq) => self.pin(seq, false),
             ControlOp::Reload {} => self.reload(config),
         }
+    }
+
+    fn set_goal(&mut self, text: String, check: Option<String>) -> Result<String> {
+        if text.trim().is_empty() {
+            return Err("goal text cannot be empty".into());
+        }
+        let check = check.filter(|command| !command.trim().is_empty());
+        let mut payload = json!({"text": text});
+        if let Some(check) = &check {
+            payload["check"] = json!(check);
+        }
+        self.history.event_in("goal", "goal_set", &payload)?;
+        Ok(format!("goal {text}"))
+    }
+
+    fn clear_goal(&mut self) -> Result<String> {
+        self.history.event_in("goal", "goal_cleared", &json!({}))?;
+        Ok("goal cleared".into())
     }
 
     fn select_model(&mut self, name: String, spec: crate::config::ModelSpec) -> Result<String> {
@@ -652,6 +680,12 @@ impl Session {
             Err(rusqlite::Error::QueryReturnedNoRows) => None,
             Err(error) => return Err(error.into()),
         };
+        let mut goal = self.history.goal_state()?;
+        if let Some(goal) = &mut goal
+            && goal.check.is_none()
+        {
+            goal.check = self.fixed.goal.check.clone();
+        }
         Ok(json!({
             "session_id": self.id(),
             "workspace": self.history.workspace,
@@ -660,6 +694,7 @@ impl Session {
             "last_seq": self.history.last_seq(),
             "last_turn": last_turn,
             "pending": crate::history::pending_inbox(&self.history.state, self.id())?.len(),
+            "goal": goal,
         }))
     }
 
@@ -1077,6 +1112,13 @@ impl Session {
             self.history.written_seq(),
             self.history.turn_id().to_owned(),
         ));
+        if let Some(goal) = self.history.goal_state()?.filter(|goal| !goal.done) {
+            input.push(note_item(
+                format!("Active goal:\n{}", goal.text),
+                self.history.written_seq(),
+                self.history.turn_id(),
+            ));
+        }
         let snapshot = self.history.snapshot()?;
         let out = self.converse(model, &mut input, &snapshot, allow_delegation)?;
         self.cancellation.check()?;

@@ -470,6 +470,19 @@ enum SessionOp {
         #[arg(long, conflicts_with = "level")]
         json: bool,
     },
+    /// Show, set or clear the goal of the session
+    Goal {
+        /// Goal text; omit to show the current goal, `clear` clears it
+        text: Option<String>,
+        /// Check command used by goal.done when the goal has no check
+        #[arg(long, value_name = "COMMAND", conflicts_with = "clear")]
+        check: Option<String>,
+        /// Clear the current goal
+        #[arg(long, conflicts_with = "text")]
+        clear: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Compress earlier turns
     Compact,
     /// Propose memory edits for review
@@ -1581,6 +1594,39 @@ fn session_command(
             Effort {
                 level: Some(level), ..
             } => apply_control(ControlOp::SetEffort(level)).await?,
+            Goal {
+                text,
+                check,
+                clear,
+                json,
+            } => {
+                let clearing = clear || text.as_deref() == Some("clear");
+                if clearing {
+                    if check.is_some() {
+                        usage_error("praxis session goal --check needs goal text");
+                    }
+                    apply_control(ControlOp::ClearGoal {}).await?;
+                } else if let Some(text) = text {
+                    if text.trim().is_empty() {
+                        usage_error("goal text must not be empty");
+                    }
+                    apply_control(ControlOp::SetGoal { text, check }).await?;
+                } else {
+                    if check.is_some() {
+                        usage_error("praxis session goal --check needs goal text");
+                    }
+                    let shown: Value = client
+                        .request("session/show", id_params())
+                        .await
+                        .map_err(rpc_error)?;
+                    let goal = shown["goal"].clone();
+                    if json {
+                        out_json(&json!({"session_id": id, "goal": goal}))?;
+                    } else {
+                        out(rpc_format::goal_report(&goal))?;
+                    }
+                }
+            }
             Fork => {
                 let res: SessionForkResult = client
                     .request("session/fork", id_params())

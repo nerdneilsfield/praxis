@@ -53,7 +53,7 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 | `/steer`、`/redirect` | `inbox/steer`、`inbox/redirect`（附当前 `turn_id`） |
 | `Ctrl+Z` | `inbox/dismiss` 最近一条待交付排队消息 |
 | `/compact`、`/refine`、`/distill`、`!sh`、`!py` | `turn/start` 对应变体（`!sh`、`!py` 为 `Execute`） |
-| `/model`、`/effort`、`/fold`、`/unfold`、`/pin`、`/unpin`、`/reload` | `control/apply` |
+| `/model`、`/effort`、`/goal`、`/fold`、`/unfold`、`/pin`、`/unpin`、`/reload` | `control/apply` |
 | 取消活动回合 | `turn/cancel` |
 | 打开或切换会话 | `session/subscribe`（先订阅再补读） |
 
@@ -109,6 +109,7 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 | 输出查看与文件撤销 | `/copy`（本机 macOS 用 `pbcopy`，其余走 OSC 52）、`/diff`（相对 `HEAD` 含未跟踪文件）、`/revert` |
 | 上下文管理与提炼 | `/context`、`/usage`、`/fold [seq]`、`/unfold`、`/pin <seq>`、`/unpin <seq>`、`/compact`、`/reload`、`/refine [global]`、`/distill <goal>` |
 | 拷问 | `/grill <主题>` |
+| 目标 | `/goal`、`/goal [--check "<COMMAND>"] <text>`、`/goal clear` |
 | 只读环境状态 | `/config`、`/trust`、`/skills`、`/mcp` |
 
 ## 代码分层与测试

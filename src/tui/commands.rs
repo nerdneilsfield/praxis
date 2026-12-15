@@ -9,6 +9,7 @@ use ratatui::text::{Line, Span};
 pub enum Query {
     Usage,
     Context,
+    Goal,
     Config,
     Trust,
     Skills,
@@ -48,6 +49,61 @@ pub enum Command {
     Name(String),
     /// `/watches`
     Watches,
+}
+
+const GOAL_USAGE: &str = "用法: /goal [--check <COMMAND>] [<text>|clear]";
+
+fn goal_command(arg: &str) -> Result<Command> {
+    if arg.is_empty() {
+        return Ok(Command::Query(Query::Goal));
+    }
+    if arg == "clear" {
+        return Ok(Command::Control(ControlOp::ClearGoal {}));
+    }
+    if let Some(rest) = arg.strip_prefix("--check")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        let rest = rest.trim_start();
+        if rest.is_empty() {
+            return Err(GOAL_USAGE.into());
+        }
+        let (check, rest) = split_word(rest).ok_or(GOAL_USAGE)?;
+        let text = rest.trim();
+        if check.is_empty() || text.is_empty() {
+            return Err(GOAL_USAGE.into());
+        }
+        return Ok(Command::Control(ControlOp::SetGoal {
+            text: text.to_owned(),
+            check: Some(check),
+        }));
+    }
+    Ok(Command::Control(ControlOp::SetGoal {
+        text: arg.to_owned(),
+        check: None,
+    }))
+}
+
+fn split_word(input: &str) -> Option<(String, &str)> {
+    let first = input.chars().next()?;
+    if first != '"' && first != '\'' {
+        let end = input.find(char::is_whitespace).unwrap_or(input.len());
+        return Some((input[..end].to_owned(), &input[end..]));
+    }
+    let mut word = String::new();
+    let mut escaped = false;
+    for (index, ch) in input[1..].char_indices() {
+        if escaped {
+            word.push(ch);
+            escaped = false;
+        } else if first == '"' && ch == '\\' {
+            escaped = true;
+        } else if ch == first {
+            return Some((word, &input[1 + index + ch.len_utf8()..]));
+        } else {
+            word.push(ch);
+        }
+    }
+    None
 }
 
 pub fn parse(input: &str) -> Result<Command> {
@@ -107,6 +163,7 @@ pub fn parse(input: &str) -> Result<Command> {
         "/revert" => bare(Command::Revert),
         "/usage" => bare(Command::Query(Query::Usage)),
         "/context" => bare(Command::Query(Query::Context)),
+        "/goal" => goal_command(arg),
         "/config" => bare(Command::Query(Query::Config)),
         "/trust" => bare(Command::Query(Query::Trust)),
         "/skills" => bare(Command::Query(Query::Skills)),
@@ -202,6 +259,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/pin", "固定消息 · <seq>"),
     ("/unpin", "解除固定 · <seq>"),
     ("/compact", "压缩上下文"),
+    ("/goal", "查看或设置目标 · [--check <CMD>] [<text>|clear]"),
     ("/reload", "重新加载入口"),
     ("/refine", "整理记忆 · [global]"),
     ("/distill", "提炼脚本或技能 · <goal>"),
@@ -310,6 +368,9 @@ mod tests {
             Command::Control(ControlOp::Pin(12)) => "pin",
             Command::Control(ControlOp::SetModel(_)) => "set-model",
             Command::Control(ControlOp::SetEffort(_)) => "set-effort",
+            Command::Control(ControlOp::SetGoal { .. }) => "set-goal",
+            Command::Control(ControlOp::ClearGoal {}) => "clear-goal",
+            Command::Query(Query::Goal) => "goal",
             Command::Turn(TurnOp::Refine { global: true }) => "refine global",
             Command::Turn(TurnOp::Distill { .. }) => "distill",
             Command::Turn(TurnOp::Execute { python: true, .. }) => "py",
@@ -329,6 +390,17 @@ mod tests {
         assert_eq!(kind("/effort high"), "set-effort");
         assert_eq!(kind("/refine global"), "refine global");
         assert_eq!(kind(" /distill speed up \n"), "distill");
+        assert_eq!(kind("/goal"), "goal");
+        assert_eq!(kind("/goal ship it"), "set-goal");
+        assert_eq!(kind("/goal clear"), "clear-goal");
+        assert_eq!(kind("/goal --check 'cargo test' ship it"), "set-goal");
+        assert!(
+            matches!(parse("/goal --check \"cargo test\" ship it").unwrap(),
+                Command::Control(ControlOp::SetGoal { text, check })
+                    if text == "ship it" && check.as_deref() == Some("cargo test"))
+        );
+        assert!(parse("/goal --check").is_err());
+        assert!(parse("/goal --check \"cargo test\"").is_err());
         assert_eq!(kind("/steer more"), "steer");
         assert_eq!(kind("/requeue 5"), "requeue");
         assert_eq!(kind("!sh ls -a"), "sh");
