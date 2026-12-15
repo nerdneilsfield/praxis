@@ -1,3 +1,5 @@
+mod common;
+
 use httpmock::prelude::*;
 use serde_json::{Value, json};
 use std::{
@@ -66,7 +68,7 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = self.command().args(["daemon", "stop"]).output();
+        common::stop_daemons(self.root.path());
     }
 }
 
@@ -403,7 +405,7 @@ fn custom_provider_login_writes_auth_and_models_and_refresh_resyncs() {
 
 #[test]
 fn multiple_accounts_switch_which_key_is_sent() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = common::Scratch::new("praxis-cli-accounts-");
     let root = dir.path();
     let server = MockServer::start();
     fs::write(root.join("config.toml"), "[model]\nname = \"local/m\"\n").unwrap();
@@ -451,14 +453,6 @@ fn multiple_accounts_switch_which_key_is_sent() {
         &["auth", "login", "local", "--account", "work"],
         "sk-work-key",
     );
-
-    struct StopDaemon<F: Fn() -> Command>(F);
-    impl<F: Fn() -> Command> Drop for StopDaemon<F> {
-        fn drop(&mut self) {
-            let _ = (self.0)().args(["daemon", "stop"]).output();
-        }
-    }
-    let _daemon_guard = StopDaemon(cmd);
 
     let status = cmd().args(["auth", "status"]).output().unwrap();
     assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));

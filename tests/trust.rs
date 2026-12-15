@@ -15,11 +15,8 @@ use std::{
     thread,
 };
 
-fn root(name: &str) -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .prefix(&format!("praxis-{name}-"))
-        .tempdir()
-        .unwrap()
+fn root(name: &str) -> common::Scratch {
+    common::Scratch::new(&format!("praxis-{name}-"))
 }
 
 fn cli(home: &Path, workspace: &Path, state: &Path, config: &Path) -> Command {

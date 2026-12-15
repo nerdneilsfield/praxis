@@ -1,3 +1,5 @@
+mod common;
+
 use praxis::{
     Session,
     config::{Config, Options},
@@ -52,10 +54,7 @@ impl Drop for Daemon {
 
 #[test]
 fn config_sources_and_project_boundary() {
-    let root_dir = tempfile::Builder::new()
-        .prefix("praxis-config-")
-        .tempdir()
-        .unwrap();
+    let root_dir = common::Scratch::new("praxis-config-");
     let root = root_dir.path().to_path_buf();
     fs::create_dir_all(root.join(".praxis")).unwrap();
     let global = root.join("global.toml");
@@ -308,11 +307,8 @@ fn model_catalog_switch_and_effort_persist() {
     assert!(error.contains("secondary/real-alpha"), "{error}");
 }
 
-fn scratch(name: &str) -> (tempfile::TempDir, std::path::PathBuf) {
-    let dir = tempfile::Builder::new()
-        .prefix(&format!("praxis-{name}-"))
-        .tempdir()
-        .unwrap();
+fn scratch(name: &str) -> (common::Scratch, std::path::PathBuf) {
+    let dir = common::Scratch::new(&format!("praxis-{name}-"));
     let path = dir.path().to_path_buf();
     (dir, path)
 }
@@ -588,13 +584,16 @@ fn state_dir_follows_cli_then_environment_then_default() {
             .unwrap()
             .to_owned()
     };
+    let cli_state = root.join("cli-state");
+    let env_state = root.join("env-state");
+    let (cli_state, env_state) = (cli_state.to_str().unwrap(), env_state.to_str().unwrap());
     assert_eq!(
-        show(Some("/tmp/cli-state"), Some("/tmp/env-state")),
-        "state_dir = /tmp/cli-state (CLI)"
+        show(Some(cli_state), Some(env_state)),
+        format!("state_dir = {cli_state} (CLI)")
     );
     assert_eq!(
-        show(None, Some("/tmp/env-state")),
-        "state_dir = /tmp/env-state (PRAXIS_STATE_DIR)"
+        show(None, Some(env_state)),
+        format!("state_dir = {env_state} (PRAXIS_STATE_DIR)")
     );
     assert_eq!(
         show(None, None),

@@ -154,10 +154,7 @@ fn tool_stream(call: &Value) -> String {
 
 #[test]
 fn tool_continuation_and_interrupted_stream() {
-    let dir = tempfile::Builder::new()
-        .prefix("praxis-sse-")
-        .tempdir()
-        .unwrap();
+    let dir = common::Scratch::new("praxis-sse-");
     let root = dir.path().to_path_buf();
     let config = root.join("config.toml");
     fs::write(&config, "[model]\nname='real-local'\neffort='high'\n").unwrap();

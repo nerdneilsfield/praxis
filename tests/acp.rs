@@ -29,7 +29,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Updates = Arc<Mutex<Vec<SessionUpdate>>>;
 
 struct Fixture {
-    root: PathBuf,
+    root: tempfile::TempDir,
     state: PathBuf,
     workspace: PathBuf,
     base_url: String,
@@ -39,9 +39,14 @@ struct Fixture {
 impl Fixture {
     /// A gateway that answers the model requests with `script`, in order.
     fn start(name: &str, script: Vec<Value>) -> Result<Self> {
-        let root = PathBuf::from(format!("/tmp/prx-acp-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let (home, workspace, state) = (root.join("home"), root.join("work"), root.join("state"));
+        let root = tempfile::Builder::new()
+            .prefix(&format!("prx-acp-{name}-"))
+            .tempdir_in("/tmp")?;
+        let (home, workspace, state) = (
+            root.path().join("home"),
+            root.path().join("work"),
+            root.path().join("state"),
+        );
         for dir in [&home, &workspace, &state] {
             fs::create_dir_all(dir)?;
         }
@@ -71,7 +76,7 @@ impl Fixture {
 
     fn env(&self) -> [(&'static str, String); 4] {
         [
-            ("HOME", self.root.join("home").display().to_string()),
+            ("HOME", self.root.path().join("home").display().to_string()),
             ("PRAXIS_API_KEY", "acp-test-key".into()),
             ("PRAXIS_MODEL", "acp-test".into()),
             ("PRAXIS_BASE_URL", self.base_url.clone()),
@@ -115,7 +120,6 @@ impl Drop for Fixture {
             .args(["daemon", "stop"])
             .envs(self.env())
             .output();
-        let _ = fs::remove_dir_all(&self.root);
     }
 }
 

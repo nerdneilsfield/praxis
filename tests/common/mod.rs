@@ -40,3 +40,62 @@ pub fn text(output: &Value) -> String {
         .filter_map(|part| part["text"].as_str())
         .collect()
 }
+
+/// Stop every daemon whose socket lies under `root`. A command that starts the
+/// daemon on its own leaves it running after the test, so the test stops it
+/// before its temporary directory goes. SIGTERM ends it even while a turn is
+/// still running, which `daemon stop` refuses.
+pub fn stop_daemons(root: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry.file_name() == "daemon.sock" {
+            let status = std::process::Command::new(env!("CARGO_BIN_EXE_praxis"))
+                .env_clear()
+                .env("HOME", root)
+                .arg("--state-dir")
+                .arg(root)
+                .args(["daemon", "status"])
+                .output()
+                .unwrap();
+            let status = String::from_utf8_lossy(&status.stdout);
+            let Some(pid) = status
+                .split_whitespace()
+                .find_map(|word| word.strip_prefix("pid="))
+            else {
+                continue;
+            };
+            std::process::Command::new("kill")
+                .arg(pid)
+                .status()
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while path.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        } else if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            stop_daemons(&path);
+        }
+    }
+}
+
+/// A temporary directory that stops the daemons under it before it is removed.
+pub struct Scratch(tempfile::TempDir);
+
+impl Scratch {
+    pub fn new(prefix: &str) -> Self {
+        Self(tempfile::Builder::new().prefix(prefix).tempdir().unwrap())
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        self.0.path()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        stop_daemons(self.0.path());
+    }
+}

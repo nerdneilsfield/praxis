@@ -18,37 +18,33 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 struct TempDir {
     path: PathBuf,
+    _dir: tempfile::TempDir,
 }
 
 impl TempDir {
     fn new() -> Result<Self> {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let path = PathBuf::from(format!(
-            "/tmp/prx-{}-{}-{}",
-            std::process::id(),
-            nanos,
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&path)?;
-        Ok(Self { path })
+        let dir = tempfile::Builder::new().prefix("prx-").tempdir_in("/tmp")?;
+        Ok(Self {
+            path: dir.path().to_path_buf(),
+            _dir: dir,
+        })
     }
 }
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        common::stop_daemons(&self.path);
     }
 }
 
@@ -2988,8 +2984,8 @@ fn a_spawned_child_loads_the_parent_config_file() -> Result<()> {
 
 #[test]
 fn grouped_child_finishes_in_its_started_turn() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let root = dir.path();
+    let dir = TempDir::new()?;
+    let root = dir.path.as_path();
     let home = root.join("home");
     let workspace = root.join("ws");
     let state = root.join("state");
@@ -3075,8 +3071,8 @@ fn grouped_child_finishes_in_its_started_turn() -> Result<()> {
 
 #[test]
 fn foreground_delegate_writes_turn_started_and_finishes() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let root = dir.path();
+    let dir = TempDir::new()?;
+    let root = dir.path.as_path();
     let home = root.join("home");
     let workspace = root.join("ws");
     let state = root.join("state");
