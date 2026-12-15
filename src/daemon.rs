@@ -3064,8 +3064,17 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
                 turn: Arc::clone(&turn),
             }) as Box<dyn Inbox>
         }));
-        let outcome = active
-            .turn_started(&turn.id, op.kind(), origin.as_ref(), turn.depth)
+        let outcome = history::unattended_wakes(&svc.state, active.id())
+            .and_then(|unattended| {
+                active.turn_started(
+                    &turn.id,
+                    op.kind(),
+                    origin.as_ref(),
+                    turn.depth,
+                    from.as_deref().map(|id| (id, from_name.as_deref())),
+                    unattended,
+                )
+            })
             .and_then(|()| match op {
                 TurnOp::Message(text) => {
                     let question_id = source_seq.and_then(|seq| {

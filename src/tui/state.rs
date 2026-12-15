@@ -138,6 +138,13 @@ pub enum Effect {
         after: i64,
     },
     Query(Query),
+    /// `/name`
+    Name {
+        session: String,
+        name: String,
+    },
+    /// `/watches`
+    Watches(String),
     Sessions,
     Models,
     Providers,
@@ -211,6 +218,8 @@ pub struct Tab {
     pub busy: bool,
     pub turn_id: Option<String>,
     pub turn_started: Option<Instant>,
+    /// Who started this turn, when it was another session.
+    pub woke: Option<String>,
     pub usage: Usage,
     pub context_tokens: u64,
     pub end: Option<End>,
@@ -265,6 +274,7 @@ impl Tab {
             busy: false,
             turn_id: None,
             turn_started: None,
+            woke: None,
             usage: Usage::default(),
             context_tokens: 0,
             end: None,
@@ -456,8 +466,18 @@ impl Tab {
                 }
                 self.context_tokens = input;
             }
-            "turn_started" => self.plain_turn = payload["kind"] != "message",
+            "turn_started" => {
+                self.plain_turn = payload["kind"] != "message";
+                self.woke = payload["from"].as_str().map(|id| {
+                    payload["from_name"]
+                        .as_str()
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or(id)
+                        .to_owned()
+                });
+            }
             "turn_finished" => {
+                self.woke = None;
                 self.unseen = Some(Unseen::Done);
                 self.flush_stream();
                 let text = payload["text"].as_str().unwrap_or_default();
@@ -481,6 +501,7 @@ impl Tab {
                 self.end = None;
             }
             "turn_cancelled" => {
+                self.woke = None;
                 self.flush_stream();
                 self.running = None;
                 self.plain_turn = false;
@@ -488,6 +509,7 @@ impl Tab {
                 self.end = Some(End::Cancelled);
             }
             "turn_failed" => {
+                self.woke = None;
                 self.unseen = Some(Unseen::Failed);
                 self.flush_stream();
                 self.running = None;
@@ -703,6 +725,7 @@ impl Tab {
         self.busy = false;
         self.turn_id = None;
         self.turn_started = None;
+        self.woke = None;
         self.plain_result = false;
         self.hint = None;
         if let Some(error) = error {
@@ -1176,6 +1199,14 @@ impl Tab {
                 self.queue(text, Some(seq))?
             }
             Command::Query(query) => vec![Effect::Query(query)],
+            Command::Name(name) => {
+                let session = self.session.clone().ok_or("没有活动会话")?;
+                vec![Effect::Name { session, name }]
+            }
+            Command::Watches => {
+                let session = self.session.clone().ok_or("没有活动会话")?;
+                vec![Effect::Watches(session)]
+            }
             Command::Auth(command) => vec![Effect::Login(command)],
             Command::Login => vec![Effect::Providers],
             Command::Models => vec![Effect::Models],

@@ -561,6 +561,7 @@ impl App {
     /// shows the session applies it; for the others it is only remembered.
     pub fn watch(&mut self, session: &str, title: Option<String>, event: Event) -> Effects {
         self.heard(session, title, &event);
+        self.note_board(session, &event);
         match event.kind.as_str() {
             "turn_started" => {
                 self.live.insert(
@@ -597,6 +598,36 @@ impl App {
     /// It is only remembered: a tab has its own history.
     pub fn backlog(&mut self, session: &str, event: Event) {
         self.heard(session, None, &event);
+    }
+
+    /// Keep the open board in step with lifecycle events.
+    fn note_board(&mut self, session: &str, event: &Event) {
+        let Some(board) = &mut self.board else {
+            return;
+        };
+        let Some(item) = board
+            .rows
+            .iter_mut()
+            .find_map(|row| row.session.as_mut().filter(|item| item.id == session))
+        else {
+            return;
+        };
+        match event.kind.as_str() {
+            "turn_started" => {
+                if let Some(depth) = event.payload["depth"].as_u64() {
+                    item.depth = depth as u32;
+                }
+                if let Some(count) = event.payload["unattended"].as_u64() {
+                    item.unattended = count as u32;
+                }
+                item.limited = false;
+                item.failed = false;
+            }
+            "unattended_limit" => item.limited = true,
+            "turn_failed" => item.failed = true,
+            "turn_finished" | "turn_cancelled" => item.failed = false,
+            _ => {}
+        }
     }
 
     fn heard(&mut self, session: &str, title: Option<String>, event: &Event) {

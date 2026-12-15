@@ -42,6 +42,10 @@ pub enum Command {
     Copy,
     Diff,
     Revert,
+    /// `/name <名字>`
+    Name(String),
+    /// `/watches`
+    Watches,
 }
 
 pub fn parse(input: &str) -> Result<Command> {
@@ -92,6 +96,8 @@ pub fn parse(input: &str) -> Result<Command> {
         "/close" => bare(Command::Close),
         "/board" => bare(Command::Board),
         "/sessions" | "/resume" => bare(Command::Sessions),
+        "/name" => Ok(Command::Name(text_arg("/name <名字>")?)),
+        "/watches" => bare(Command::Watches),
         "/fork" => bare(Command::Fork),
         "/cancel" => bare(Command::Cancel),
         "/copy" => bare(Command::Copy),
@@ -160,6 +166,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/close", "关闭当前标签页 · Alt+W"),
     ("/board", "打开看板 · Ctrl+G"),
     ("/sessions", "浏览会话"),
+    ("/name", "设置会话名字 · <名字>"),
+    ("/watches", "列出本会话的回调"),
     ("/fork", "从当前会话分叉"),
     ("/cancel", "取消当前回合"),
     ("/quit", "退出"),
@@ -191,7 +199,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
 pub fn takes_argument(name: &str) -> bool {
     matches!(
         name,
-        "/steer" | "/redirect" | "/requeue" | "/pin" | "/unpin" | "/distill" | "/logout"
+        "/steer" | "/redirect" | "/requeue" | "/pin" | "/unpin" | "/distill" | "/logout" | "/name"
     )
 }
 

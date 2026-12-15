@@ -409,8 +409,13 @@ fn the_board_lists_children_under_their_parent_and_enter_opens_a_tab() {
         id: id.into(),
         parent: parent.map(str::to_owned),
         title: title.into(),
+        name: None,
+        group: None,
         failed: false,
         pending: 0,
+        depth: 0,
+        unattended: 0,
+        limited: false,
     };
     let mut app = app();
     app.key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
@@ -459,4 +464,123 @@ fn the_board_lists_children_under_their_parent_and_enter_opens_a_tab() {
     let effects = app.key(key(KeyCode::Enter));
     assert!(effects.is_empty());
     assert_eq!(app.session.as_deref(), Some("s1"));
+}
+
+#[test]
+fn the_status_line_names_the_waker_and_the_board_groups_sessions() {
+    use crate::history::BoardSession;
+    let mut app = app();
+    app.editor.set("/name ship");
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(matches!(
+        effects.as_slice(),
+        [(_, Effect::Name { session, name })] if session == "s1" && name == "ship"
+    ));
+    app.editor.set("/watches");
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(matches!(
+        effects.as_slice(),
+        [(_, Effect::Watches(session))] if session == "s1"
+    ));
+
+    app.apply(event(
+        1,
+        "t1",
+        "turn_started",
+        json!({
+            "kind": "message",
+            "depth": 2,
+            "from": "bbbbbbbb",
+            "from_name": "builder",
+            "unattended": 3
+        }),
+    ));
+    app.begin(Some("t1".into()));
+    let mut screen = Screen::new(100, 16);
+    screen.paint(&mut app);
+    let text = screen.joined();
+    assert!(text.contains("由 builder 唤醒"), "{text}");
+
+    app.key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+    let row = |id: &str,
+               parent: Option<&str>,
+               title: &str,
+               group: Option<&str>,
+               depth,
+               unattended,
+               limited| BoardSession {
+        id: id.into(),
+        parent: parent.map(str::to_owned),
+        title: title.into(),
+        name: None,
+        group: group.map(str::to_owned),
+        failed: false,
+        pending: 0,
+        depth,
+        unattended,
+        limited,
+    };
+    app.board_data(
+        vec![
+            row("c1", Some("p1"), "child task", Some("release"), 2, 3, false),
+            row("p1", None, "parent task", Some("release"), 1, 20, true),
+            row("o1", None, "other task", None, 0, 0, false),
+        ],
+        Vec::new(),
+    );
+    app.watch(
+        "o1",
+        None,
+        event(
+            2,
+            "inbox",
+            "unattended_limit",
+            json!({"text": "已达无人值守上限"}),
+        ),
+    );
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 16)).unwrap();
+    terminal
+        .draw(|frame| view::fullscreen(&mut app, frame))
+        .unwrap();
+    let rows: Vec<String> = terminal
+        .backend()
+        .buffer()
+        .content()
+        .chunks(120)
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+        .collect();
+    let left = |row: &str| {
+        let end = row.find('│').unwrap_or(row.len());
+        row[..end].replace(' ', "")
+    };
+    let at = |needle: &str| {
+        let needle = needle.replace(' ', "");
+        rows.iter()
+            .position(|row| left(row).contains(&needle))
+            .unwrap()
+    };
+    assert!(at("release") < at("parent task"), "{rows:#?}");
+    assert_eq!(at("child task"), at("parent task") + 1, "{rows:#?}");
+    assert!(
+        at("未分组") > at("child task") && at("未分组") < at("other task"),
+        "{rows:#?}"
+    );
+    let parent = left(&rows[at("parent task")]);
+    let child = left(&rows[at("child task")]);
+    let other = left(&rows[at("other task")]);
+    assert!(
+        parent.contains("已达无人值守上限")
+            && parent.contains("唤醒1")
+            && parent.contains("无人20"),
+        "{parent}"
+    );
+    assert!(
+        child.contains("唤醒2") && child.contains("无人3"),
+        "{child}"
+    );
+    assert!(other.contains("已达无人值守上限"), "{other}");
+    assert_eq!(app.board.as_ref().unwrap().current(), Some("p1"));
+    app.key(key(KeyCode::Down));
+    app.key(key(KeyCode::Down));
+    assert_eq!(app.board.as_ref().unwrap().current(), Some("o1"));
 }

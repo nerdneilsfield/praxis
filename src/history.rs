@@ -465,6 +465,7 @@ pub struct Summary {
     pub parent: Option<String>,
     pub name: Option<String>,
     pub group: Option<String>,
+    pub unattended: u32,
 }
 
 /// Sessions of one workspace, or of all of them, least recently active first.
@@ -487,7 +488,7 @@ pub fn summaries(workspace: Option<&Path>, state: &Path, children: bool) -> Resu
     let db = connect(&state)?;
     let mut stmt = db.prepare(
         "SELECT id, workspace, COALESCE((SELECT MAX(seq) FROM events WHERE session_id=sessions.id),0),
-                parent_session, name, group_name
+                parent_session, name, group_name, unattended_wakes
          FROM sessions WHERE (?2 OR parent_session IS NULL) AND (?1 IS NULL OR workspace=?1)
          ORDER BY COALESCE((SELECT MAX(rowid) FROM events WHERE session_id=sessions.id),0), rowid",
     )?;
@@ -500,32 +501,45 @@ pub fn summaries(workspace: Option<&Path>, state: &Path, children: bool) -> Resu
                 r.get::<_, Option<String>>(3)?,
                 r.get::<_, Option<String>>(4)?,
                 r.get::<_, Option<String>>(5)?,
+                r.get::<_, i64>(6)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     rows.into_iter()
-        .map(|(id, workspace, last_seq, parent, name, group)| {
-            let pending = pending_inbox(&state, &id)?.len();
-            Ok(Summary {
-                id,
-                workspace,
-                last_seq,
-                pending,
-                parent,
-                name,
-                group,
-            })
-        })
+        .map(
+            |(id, workspace, last_seq, parent, name, group, unattended)| {
+                let pending = pending_inbox(&state, &id)?.len();
+                Ok(Summary {
+                    id,
+                    workspace,
+                    last_seq,
+                    pending,
+                    parent,
+                    name,
+                    group,
+                    unattended: unattended.max(0) as u32,
+                })
+            },
+        )
         .collect()
 }
 
 /// A session as the TUI board lists it.
+#[derive(Clone)]
 pub(crate) struct BoardSession {
     pub id: String,
     pub parent: Option<String>,
     pub title: String,
+    pub name: Option<String>,
+    pub group: Option<String>,
     pub failed: bool,
     pub pending: usize,
+    /// Depth of the latest turn.
+    pub depth: u32,
+    /// Wakes other sessions have started since the user's last message.
+    pub unattended: u32,
+    /// The unattended cap was hit and has not been cleared.
+    pub limited: bool,
 }
 
 /// The owner and name of a session, when the session exists.
@@ -1028,6 +1042,23 @@ pub(crate) fn turn_depth(state: &Path, session: &str) -> Result<u32> {
         )
         .optional()?;
     Ok(depth.flatten().unwrap_or(0).max(0) as u32)
+}
+
+/// Whether an `unattended_limit` event is newer than the latest turn. A later
+/// turn, including one the user started, clears the cap.
+pub(crate) fn unattended_blocked(state: &Path, session: &str) -> Result<bool> {
+    if !state.join("history.db").exists() {
+        return Ok(false);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let (limit, started): (Option<i64>, Option<i64>) = db.query_row(
+        "SELECT
+            (SELECT MAX(seq) FROM events WHERE session_id=?1 AND kind='unattended_limit'),
+            (SELECT MAX(seq) FROM events WHERE session_id=?1 AND kind='turn_started')",
+        [session],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(limit.is_some_and(|limit| started.is_none_or(|started| limit > started)))
 }
 
 /// Replace the watch this holder has on target. The new id is returned.

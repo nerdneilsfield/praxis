@@ -544,6 +544,11 @@ pub(super) fn sessions_list(
         }
         let brief = history::brief(&svc.state, &summary.id)
             .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+        let depth = history::turn_depth(&svc.state, &summary.id)
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+        let limited = summary.unattended >= svc.settings.agents.max_unattended_wakes
+            && history::unattended_blocked(&svc.state, &summary.id)
+                .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
         let (busy, turn_id, waiting) = live_snapshot
             .get(&summary.id)
             .cloned()
@@ -566,6 +571,9 @@ pub(super) fn sessions_list(
             failed: brief.failed,
             children: brief.children,
             waiting,
+            depth,
+            unattended: summary.unattended,
+            limited,
         });
     }
 

@@ -188,13 +188,11 @@ Python 库提供 `praxis.session(ref)` 句柄，方法与 `Agent` 相同：`send
 
 `session.list` 的每项是 `{session_id, name, parent, status}`。`sessions()` 对应 `session.list`。
 
-子会话的开场提示是它自己的任务，不写 `from`，交给模型时也不包信封。回合深度仍记在 `turn_started`。之后别的会话发来的消息照旧带发送方。
+子会话的开场提示是它自己的任务，不写 `from`，交给模型时也不包信封。回合深度仍记在 `turn_started`。另一个会话启动的回合同时记下 `from` 和 `from_name`，TUI 状态行在回合进行时显示「由 X 唤醒」。之后别的会话发来的消息照旧带发送方。
 
 `notify` 记在单独的 `notifies` 表里，按目标回合一次性触发，不占用 `watches`。回调和 `watch` 都在目标会话的锁放开之后投递。投递失败则保留记录，也不让目标回合失败。`watch` 的 `once` 只在投递成功后删除。`turn_finished` 的正文是 `turn_finished` 加换行再加答复全文；`turn_failed` 和 `decision_opened` 同样先写种类，再写原因或摘要。`notify` 用同一份正文。
 
 `praxis session <ID> name` 在 `PRAXIS_HOST` 已设置时拒绝，错误是 `a turn cannot change session names`。这个命令直接写状态库。`watches` 和 `unwatch` 在回合内仍可用。没有 Daemon 时，`session.list`、`status`、`send`、`cancel`、`events` 只覆盖本进程里的子会话；给 `parent` 的 `steer` 和 `queue` 记入收件箱，`redirect`、`watch`、`unwatch`、`control`、`ask`、`reply` 和 `group.*` 返回 `invalid`。唤醒深度、`notify` 和无人值守上限也不执行。提问的投递和深度见 [Orchestration](orchestration.md#提问)。组见 [Orchestration](orchestration.md#组)。
-
-TUI 的 `/name`、`/watches`、状态行上的“由 builder 唤醒”，以及把「已达无人值守上限」画出来，不在这一次实现里。`watch` 已经能看到 `unattended_limit` 事件。
 
 ## 不做的事
 

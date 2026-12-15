@@ -194,6 +194,11 @@ fn status_line(app: &App, width: u16) -> Line<'static> {
         Span::styled(format!("{mark} "), theme::fg(color)),
         Span::styled(state, theme::fg(color)),
     ];
+    if app.busy
+        && let Some(who) = &app.woke
+    {
+        head.push(Span::styled(format!(" · 由 {who} 唤醒"), theme::muted()));
+    }
     if let Some(hint) = &app.hint {
         head.push(Span::styled(format!(" · {hint}"), theme::fg(theme::WARN)));
     }
@@ -637,7 +642,11 @@ fn board(app: &App, area: Rect, buffer: &mut Buffer) {
         area,
         &format!(
             "看板 · {} 个会话{}",
-            board.rows.len(),
+            board
+                .rows
+                .iter()
+                .filter(|row| row.session.is_some())
+                .count(),
             if board.grid {
                 format!(" · 分格 {}/{}", board.marked.len(), super::board::GRID)
             } else {
@@ -759,7 +768,9 @@ fn board_row(
     board: &super::board::Board,
     row: &super::board::BoardRow,
 ) -> Line<'static> {
-    let session = &row.session;
+    let Some(session) = &row.session else {
+        return Line::styled(row.heading.clone().unwrap_or_default(), theme::bold());
+    };
     let mut spans = Vec::new();
     if board.grid {
         spans.push(Span::raw(if board.marked.contains(&session.id) {
@@ -769,14 +780,22 @@ fn board_row(
         }));
     }
     spans.push(Span::raw("  ".repeat(row.depth)));
-    let title = if session.title.is_empty() {
-        "（空会话）"
-    } else {
-        &session.title
-    };
-    spans.push(Span::raw(title.chars().take(18).collect::<String>()));
-    let (state, color) = row_state(app, row);
+    spans.push(Span::raw(
+        session_label(session.name.as_deref(), &session.title)
+            .chars()
+            .take(18)
+            .collect::<String>(),
+    ));
+    let (state, color) = row_state(app, session);
     spans.push(Span::styled(format!("  {state}"), theme::fg(color)));
+    spans.push(Span::styled(
+        format!("  唤醒{}", session.depth),
+        theme::muted(),
+    ));
+    spans.push(Span::styled(
+        format!("  无人{}", session.unattended),
+        theme::muted(),
+    ));
     if session.pending > 0 {
         spans.push(Span::styled(
             format!("  {} 待交付", session.pending),
@@ -786,7 +805,12 @@ fn board_row(
     let children = board
         .rows
         .iter()
-        .filter(|other| other.session.parent.as_deref() == Some(session.id.as_str()))
+        .filter(|other| {
+            other
+                .session
+                .as_ref()
+                .is_some_and(|other| other.parent.as_deref() == Some(session.id.as_str()))
+        })
         .count();
     if children > 0 {
         spans.push(Span::styled(format!("  ▸{children}"), theme::muted()));
@@ -794,9 +818,20 @@ fn board_row(
     Line::from(spans)
 }
 
+fn session_label(name: Option<&str>, title: &str) -> String {
+    if let Some(name) = name.filter(|name| !name.is_empty()) {
+        return name.to_owned();
+    }
+    if title.is_empty() {
+        "（空会话）".to_owned()
+    } else {
+        title.to_owned()
+    }
+}
+
 /// The state of a session and, while it works, what it is doing.
-fn row_state(app: &App, row: &super::board::BoardRow) -> (String, ratatui::style::Color) {
-    let id = row.session.id.as_str();
+fn row_state(app: &App, session: &crate::history::BoardSession) -> (String, ratatui::style::Color) {
+    let id = session.id.as_str();
     if app.is_waiting(id) {
         return ("等待决定".into(), theme::WARN);
     }
@@ -813,7 +848,10 @@ fn row_state(app: &App, row: &super::board::BoardRow) -> (String, ratatui::style
         };
         return (format!("{action} · {seconds}s"), theme::WARN);
     }
-    if row.session.failed {
+    if session.limited {
+        return ("已达无人值守上限".into(), theme::WARN);
+    }
+    if session.failed {
         return ("失败".into(), theme::ERROR);
     }
     ("空闲".into(), theme::OK)
@@ -830,8 +868,13 @@ fn progress(
     let title = board
         .rows
         .iter()
-        .find(|row| row.session.id == session)
-        .map_or("", |row| row.session.title.as_str());
+        .find_map(|row| {
+            row.session
+                .as_ref()
+                .filter(|item| item.id == session)
+                .map(|item| session_label(item.name.as_deref(), &item.title))
+        })
+        .unwrap_or_default();
     let head = Line::from(vec![
         Span::styled(title.chars().take(40).collect::<String>(), theme::bold()),
         Span::styled(

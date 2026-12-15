@@ -24,8 +24,9 @@ use crate::{
             InboxDismissParams, InboxDismissResult, InboxQueueParams, InboxQueueResult,
             InboxRedirectParams, InboxRedirectResult, InboxSteerParams, InboxSteerResult,
             ModelsListParams, SessionCreateParams, SessionCreateResult, SessionForkResult,
-            SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionNotification,
-            SessionRevertResult, SessionRunState, SessionsListParams, SessionsListResult,
+            SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionNameParams,
+            SessionNameResult, SessionNotification, SessionRevertResult, SessionRunState,
+            SessionWatchesParams, SessionWatchesResult, SessionsListParams, SessionsListResult,
             TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
             WatchNotification, WorkspaceCompleteParams, WorkspaceCompleteResult,
             WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceTrustParams,
@@ -953,6 +954,60 @@ impl Driver {
             Effect::Attach { session, after } => {
                 self.ensure_subscribed(tab, &session, after);
             }
+            Effect::Name { session, name } => {
+                tokio::spawn(async move {
+                    let result = async {
+                        let client = rpc_connect(&target, client).await?;
+                        let named: SessionNameResult = client
+                            .request(
+                                "session/name",
+                                SessionNameParams {
+                                    session_id: session,
+                                    name,
+                                    origin: None,
+                                },
+                            )
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())?;
+                        Ok::<_, String>(format!("名字 {}", named.name))
+                    }
+                    .await;
+                    let _ = tx.send(Msg::QueryDone(result));
+                });
+            }
+            Effect::Watches(session) => {
+                tokio::spawn(async move {
+                    let result = async {
+                        let client = rpc_connect(&target, client).await?;
+                        let listed: SessionWatchesResult = client
+                            .request(
+                                "session/watches",
+                                SessionWatchesParams {
+                                    session_id: session,
+                                    origin: None,
+                                },
+                            )
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())?;
+                        if listed.watches.is_empty() {
+                            return Ok("无回调".to_owned());
+                        }
+                        Ok(listed
+                            .watches
+                            .iter()
+                            .map(|row| {
+                                format!(
+                                    "{}\t{}\t{}\twake={}\tonce={}",
+                                    row.id, row.target, row.on_kinds, row.wake, row.once
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n"))
+                    }
+                    .await;
+                    let _ = tx.send(Msg::QueryDone(result));
+                });
+            }
             Effect::Query(query) => {
                 let session = self.app.session.clone();
                 tokio::spawn(async move {
@@ -1787,8 +1842,13 @@ async fn fetch_board(
                 id: s.session_id,
                 parent: s.parent,
                 title: s.title,
+                name: s.name,
+                group: s.group,
                 failed: s.failed,
                 pending: s.pending,
+                depth: s.depth,
+                unattended: s.unattended,
+                limited: s.limited,
             }
         })
         .collect();

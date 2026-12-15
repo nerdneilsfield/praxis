@@ -44,7 +44,7 @@ TUI、CLI、ACP、飞书 bridge 以及经 SSH 连接的远程终端，都通过�
 | `session/create` | `workspace`、`model?`、`effort?`、`base_url?`、`config?` | `{session_id, model, effort}` |
 | `session/revert` | `session_id`、`workspace?`、`config?` | 开启撤销预览的待决定事项，挂起等待回答或超时后返回 `{text}` |
 | `session/fork` | `session_id`、`workspace?`、`config?` | `{session_id}` |
-| `sessions/list` | `workspace?`、`all?`、`config?` | `{sessions: [...]}`，每项含 `session_id`、`workspace`、`last_seq`、`state`、`turn_id`、`pending`、`parent`、`name`、`group`、`title`、`failed`、`children`、`waiting` |
+| `sessions/list` | `workspace?`、`all?`、`config?` | `{sessions: [...]}`，每项含 `session_id`、`workspace`、`last_seq`、`state`、`turn_id`、`pending`、`parent`、`name`、`group`、`title`、`failed`、`children`、`waiting`、`depth`、`unattended`、`limited` |
 | `session/show`、`session/usage`、`session/context`、`session/reply`、`session/pending` | `session_id` | 与 CLI 同名查询的 `--json` 输出相同 |
 | `session/history` | `session_id`、`after`（`>= 0`）、`limit?` | `{events: [...]}`，每项含 `seq`、`cursor`、`turn_id`、`kind`、`payload` |
 | `models/list` | `refresh?`、`workspace?`、`config?` | `{current, models, report}`，除本机报告文本外与 `praxis models --json` 相同 |

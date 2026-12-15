@@ -530,10 +530,18 @@ impl Session {
         kind: &str,
         origin: Option<&Value>,
         depth: u32,
+        from: Option<(&str, Option<&str>)>,
+        unattended: u32,
     ) -> Result<()> {
-        let mut payload = json!({"kind": kind, "depth": depth});
+        let mut payload = json!({"kind": kind, "depth": depth, "unattended": unattended});
         if let Some(origin) = origin {
             payload["origin"] = origin.clone();
+        }
+        if let Some((id, name)) = from {
+            payload["from"] = json!(id);
+            if let Some(name) = name {
+                payload["from_name"] = json!(name);
+            }
         }
         self.history.event_in(turn, "turn_started", &payload)
     }

@@ -118,6 +118,12 @@ pub struct SessionSummary {
     pub failed: bool,
     pub children: usize,
     pub waiting: bool,
+    /// Depth of the latest turn. A session that has not started one is 0.
+    pub depth: u32,
+    /// Wakes other sessions have started since the user's last message.
+    pub unattended: u32,
+    /// The unattended cap was hit and has not been cleared.
+    pub limited: bool,
 }
 
 /// Result for `sessions/list`.
