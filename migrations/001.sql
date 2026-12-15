@@ -1,4 +1,3 @@
-PRAGMA journal_mode=WAL;
 CREATE TABLE sessions(
   id TEXT PRIMARY KEY, workspace TEXT NOT NULL,
   config TEXT NOT NULL, snapshot_id TEXT NOT NULL, parent_session TEXT);

@@ -107,7 +107,8 @@ fn backfill_projects(db: &Connection) -> Result<()> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
     for (id, workspace) in rows {
-        let project = project_key(Path::new(&workspace))?;
+        // A workspace git can no longer resolve is its own project.
+        let project = project_key(Path::new(&workspace)).unwrap_or(workspace);
         db.execute(
             "UPDATE sessions SET project=?2 WHERE id=?1 AND project IS NULL",
             params![id, project],
@@ -116,54 +117,36 @@ fn backfill_projects(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Schema steps in order: the first creates version 3, each later one adds one.
+const MIGRATIONS: [&str; 7] = [
+    include_str!("../migrations/001.sql"),
+    include_str!("../migrations/002.sql"),
+    include_str!("../migrations/003.sql"),
+    include_str!("../migrations/004.sql"),
+    include_str!("../migrations/005.sql"),
+    include_str!("../migrations/006.sql"),
+    include_str!("../migrations/007.sql"),
+];
+
 fn connect(state: &Path) -> Result<Connection> {
-    let db = Connection::open(state.join("history.db"))?;
+    let mut db = Connection::open(state.join("history.db"))?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
     if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 9 {
         let _guard = MIGRATE.lock().unwrap_or_else(|e| e.into_inner());
-        match db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
-            0 => {
-                db.execute_batch(include_str!("../migrations/001.sql"))?;
-                db.execute_batch(include_str!("../migrations/002.sql"))?;
-                db.execute_batch(include_str!("../migrations/003.sql"))?;
-                db.execute_batch(include_str!("../migrations/004.sql"))?;
-                db.execute_batch(include_str!("../migrations/005.sql"))?;
-                db.execute_batch(include_str!("../migrations/006.sql"))?;
-                db.execute_batch(include_str!("../migrations/007.sql"))?;
-            }
-            3 => {
-                db.execute_batch(include_str!("../migrations/002.sql"))?;
-                db.execute_batch(include_str!("../migrations/003.sql"))?;
-                db.execute_batch(include_str!("../migrations/004.sql"))?;
-                db.execute_batch(include_str!("../migrations/005.sql"))?;
-                db.execute_batch(include_str!("../migrations/006.sql"))?;
-                db.execute_batch(include_str!("../migrations/007.sql"))?;
-            }
-            4 => {
-                db.execute_batch(include_str!("../migrations/003.sql"))?;
-                db.execute_batch(include_str!("../migrations/004.sql"))?;
-                db.execute_batch(include_str!("../migrations/005.sql"))?;
-                db.execute_batch(include_str!("../migrations/006.sql"))?;
-                db.execute_batch(include_str!("../migrations/007.sql"))?;
-            }
-            5 => {
-                db.execute_batch(include_str!("../migrations/004.sql"))?;
-                db.execute_batch(include_str!("../migrations/005.sql"))?;
-                db.execute_batch(include_str!("../migrations/006.sql"))?;
-                db.execute_batch(include_str!("../migrations/007.sql"))?;
-            }
-            6 => {
-                db.execute_batch(include_str!("../migrations/005.sql"))?;
-                db.execute_batch(include_str!("../migrations/006.sql"))?;
-                db.execute_batch(include_str!("../migrations/007.sql"))?;
-            }
-            7 => {
-                db.execute_batch(include_str!("../migrations/006.sql"))?;
-                db.execute_batch(include_str!("../migrations/007.sql"))?;
-            }
-            8 => db.execute_batch(include_str!("../migrations/007.sql"))?,
-            9 => (),
-            v => return Err(format!("unsupported history schema {v}").into()),
+        // WAL cannot be turned on inside a transaction.
+        db.execute_batch("PRAGMA journal_mode=WAL")?;
+        // Each step commits with the version it reaches, so a failure leaves
+        // the previous version intact.
+        loop {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let step = match tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
+                0 => 0,
+                v @ 3..=8 => v - 2,
+                9 => break,
+                v => return Err(format!("unsupported history schema {v}").into()),
+            };
+            tx.execute_batch(MIGRATIONS[step as usize])?;
+            tx.commit()?;
         }
     }
     backfill_projects(&db)?;
