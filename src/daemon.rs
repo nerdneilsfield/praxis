@@ -1810,6 +1810,8 @@ fn spawn_group_name(
     match requested.map(str::trim).filter(|name| !name.is_empty()) {
         Some(name) => {
             history::ensure_group(&svc.state, name, caller).map_err(OpError::classify)?;
+            // An existing group admits a spawn only from its creator or a member.
+            require_group(svc, caller, name)?;
             Ok(Some(name.to_owned()))
         }
         None => history::session_group(&svc.state, caller).map_err(OpError::classify),
@@ -2016,6 +2018,7 @@ fn user_deliver(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn group_send_op(
     svc: &Service,
     caller: &str,
@@ -2024,6 +2027,7 @@ pub(crate) fn group_send_op(
     text: &str,
     how: &str,
     notify: bool,
+    origin: Option<Value>,
 ) -> std::result::Result<Vec<GroupDelivery>, OpError> {
     if text.trim().is_empty() {
         return Err(OpError::new(
@@ -2044,7 +2048,7 @@ pub(crate) fn group_send_op(
         let (seq, duplicate) = if caller.is_empty() {
             user_deliver(svc, &target, text, how)?
         } else {
-            let posted = session_send_op(svc, caller, &target, text, how, notify)?;
+            let posted = session_send_op(svc, caller, &target, text, how, notify, origin.as_ref())?;
             (posted.seq, posted.duplicate)
         };
         sent.push(GroupDelivery {
@@ -2182,6 +2186,7 @@ pub(crate) fn agent_send_op(
             retain_when_idle: how == "steer",
             notify,
             question_id: None,
+            origin: None,
         },
     )
     .map_err(OpError::classify)
@@ -2236,6 +2241,8 @@ struct AgentSend<'a> {
     notify: bool,
     /// Set when this send is a question. The inbox event carries the id.
     question_id: Option<&'a str>,
+    /// The remote origin a group send came from.
+    origin: Option<&'a Value>,
 }
 
 pub(crate) struct Posted {
@@ -2306,6 +2313,9 @@ fn send_payload(send: &AgentSend<'_>, depth: u32, target_turn: Option<&str>) -> 
         payload["kind"] = json!("question");
         payload["question_id"] = json!(id);
     }
+    if let Some(origin) = send.origin {
+        payload["origin"] = origin.clone();
+    }
     payload
 }
 
@@ -2313,7 +2323,7 @@ fn inbox_message(seq: i64, send: &AgentSend<'_>, depth: u32) -> InboxMessage {
     InboxMessage {
         seq,
         text: send.text.to_owned(),
-        origin: None,
+        origin: send.origin.cloned(),
         from: Some(send.from.to_owned()),
         from_name: send.from_name.clone(),
         depth,
@@ -2599,7 +2609,7 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
     let work = Work {
         op: TurnOp::Message(send.text.to_owned()),
         source_seq: Some(event.seq),
-        origin: None,
+        origin: send.origin.cloned(),
         from: Some(send.from.to_owned()),
         from_name: send.from_name.clone(),
         turn,
@@ -2749,6 +2759,7 @@ fn fire_watches(svc: &Service, target: &str, kind: &str, body: &str) {
                 retain_when_idle: true,
                 notify: false,
                 question_id: None,
+                origin: None,
             },
         );
         if delivered.is_ok() && watch.once {
@@ -2778,6 +2789,7 @@ fn fire_notifies(svc: &Service, target: &str, turn_id: &str, body: &str) {
                 retain_when_idle: false,
                 notify: false,
                 question_id: None,
+                origin: None,
             },
         );
     }
@@ -2942,6 +2954,7 @@ pub(crate) fn session_send_op(
     text: &str,
     how: &str,
     notify: bool,
+    origin: Option<&Value>,
 ) -> std::result::Result<Posted, OpError> {
     if text.trim().is_empty() {
         return Err(OpError::new(
@@ -2971,6 +2984,7 @@ pub(crate) fn session_send_op(
             retain_when_idle: how == "steer",
             notify,
             question_id: None,
+            origin,
         },
     )
     .map_err(OpError::classify)
@@ -3015,6 +3029,7 @@ pub(crate) fn session_ask_op(
             retain_when_idle: false,
             notify: false,
             question_id: Some(&id),
+            origin: None,
         },
     ) {
         Ok(posted) => posted,
@@ -3131,6 +3146,7 @@ fn queue_answer(svc: &Service, asker: &str, depth: u32, target: &str, text: &str
             retain_when_idle: false,
             notify: false,
             question_id: None,
+            origin: None,
         },
     );
 }

@@ -1177,21 +1177,31 @@ pub(super) fn agent_spawn(
     Ok(AgentSpawnResult { session_id })
 }
 
-fn group_permission(
+/// A remote group call acts as a session: it must name one, and that
+/// session's project must be admitted with the needed permission.
+fn group_caller(
     svc: &Service,
     origin: Option<&Origin>,
+    caller: &str,
     mutate: bool,
 ) -> std::result::Result<(), ErrorObjectOwned> {
-    check_origin(
-        svc,
-        origin,
-        if mutate {
-            Permission::Control
-        } else {
-            Permission::Read
-        },
-        None,
-    )
+    let needed = if mutate {
+        Permission::Control
+    } else {
+        Permission::Read
+    };
+    check_origin(svc, origin, needed, None)?;
+    if origin.is_none() {
+        return Ok(());
+    }
+    if caller.is_empty() {
+        return Err(rpc_error(
+            RpcErrorCode::Denied,
+            "a remote group call needs a calling session",
+        ));
+    }
+    let ws = session_workspace(svc, caller, None)?;
+    check_origin(svc, origin, needed, Some(&ws))
 }
 
 fn error_code(err: &ErrorObjectOwned) -> Option<RpcErrorCode> {
@@ -1236,7 +1246,7 @@ pub(super) fn group_list(
     svc: &Service,
     params: GroupListParams,
 ) -> std::result::Result<GroupListResult, ErrorObjectOwned> {
-    group_permission(svc, params.origin.as_ref(), false)?;
+    check_origin(svc, params.origin.as_ref(), Permission::Read, None)?;
     let mut groups = Vec::new();
     for group in daemon::group_list_op(svc).map_err(map_op_err)? {
         if !group_visible(svc, params.origin.as_ref(), &group.name)? {
@@ -1255,7 +1265,7 @@ pub(super) fn group_get(
     svc: &Service,
     params: GroupNameParams,
 ) -> std::result::Result<GroupGetResult, ErrorObjectOwned> {
-    group_permission(svc, params.origin.as_ref(), true)?;
+    group_caller(svc, params.origin.as_ref(), &params.session_id, true)?;
     if history::group_creator(&svc.state, &params.name)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
         .is_some()
@@ -1276,7 +1286,7 @@ pub(super) fn group_add(
     svc: &Service,
     params: GroupAddParams,
 ) -> std::result::Result<EmptyResult, ErrorObjectOwned> {
-    group_permission(svc, params.origin.as_ref(), true)?;
+    group_caller(svc, params.origin.as_ref(), &params.session_id, true)?;
     group_members_admitted(
         svc,
         params.origin.as_ref(),
@@ -1296,7 +1306,7 @@ pub(super) fn group_members(
     svc: &Service,
     params: GroupNameParams,
 ) -> std::result::Result<GroupMembersResult, ErrorObjectOwned> {
-    group_permission(svc, params.origin.as_ref(), false)?;
+    group_caller(svc, params.origin.as_ref(), &params.session_id, false)?;
     group_members_admitted(svc, params.origin.as_ref(), Permission::Read, &params.name)?;
     let members =
         daemon::group_members_op(svc, &params.session_id, &params.name).map_err(map_op_err)?;
@@ -1307,19 +1317,13 @@ pub(super) fn group_send(
     svc: &Service,
     params: GroupSendParams,
 ) -> std::result::Result<GroupSendResult, ErrorObjectOwned> {
-    group_permission(svc, params.origin.as_ref(), true)?;
+    group_caller(svc, params.origin.as_ref(), &params.session_id, true)?;
     group_members_admitted(
         svc,
         params.origin.as_ref(),
         Permission::Control,
         &params.name,
     )?;
-    if params.origin.is_some() && params.session_id.is_empty() {
-        return Err(rpc_error(
-            RpcErrorCode::Denied,
-            "remote group/send needs a calling session",
-        ));
-    }
     let sent = daemon::group_send_op(
         svc,
         &params.session_id,
@@ -1328,6 +1332,7 @@ pub(super) fn group_send(
         &params.text,
         &params.how,
         params.notify.unwrap_or(true),
+        origin_json(params.origin.as_ref()),
     )
     .map_err(map_op_err)?
     .into_iter()
@@ -1343,9 +1348,10 @@ pub(super) fn group_send(
 pub(super) fn prepare_group_wait(
     svc: &Service,
     origin: Option<&Origin>,
+    caller: &str,
     name: &str,
 ) -> std::result::Result<(), ErrorObjectOwned> {
-    group_permission(svc, origin, false)?;
+    group_caller(svc, origin, caller, false)?;
     group_members_admitted(svc, origin, Permission::Read, name)
 }
 
@@ -1353,7 +1359,7 @@ pub(super) fn group_cancel(
     svc: &Service,
     params: GroupNameParams,
 ) -> std::result::Result<GroupCancelResult, ErrorObjectOwned> {
-    group_permission(svc, params.origin.as_ref(), true)?;
+    group_caller(svc, params.origin.as_ref(), &params.session_id, true)?;
     group_members_admitted(
         svc,
         params.origin.as_ref(),
@@ -1450,6 +1456,7 @@ pub(super) fn session_send(
         &params.text,
         &params.how,
         params.notify.unwrap_or(true),
+        None,
     )
     .map_err(map_op_err)?;
     Ok(to_send_result(posted))

@@ -2233,6 +2233,35 @@ fn a_remote_group_call_follows_member_projects() -> Result<()> {
         }),
     )?;
     assert!(sent.contains("calling session"), "{sent}");
+    for caller in ["", hidden_id.as_str()] {
+        let made = rpc_failure(
+            &layout.state,
+            "group/get",
+            json!({"name": "fresh", "session_id": caller, "origin": origin}),
+        )?;
+        assert!(made.contains("denied"), "{made}");
+    }
+    let members = rpc_request(
+        &layout.state,
+        "group/members",
+        json!({"name": "open", "session_id": visible_id, "origin": origin}),
+    )?;
+    assert_eq!(members["members"].as_array().map(Vec::len), Some(1));
+    let joined = rpc_failure(
+        &layout.state,
+        "agent/spawn",
+        json!({"session_id": visible_id, "turn_id": "t1", "prompt": "join", "group": "secret"}),
+    )?;
+    assert!(joined.contains("denied"), "{joined}");
+
+    fs::remove_dir_all(&ws_b)?;
+    let listed = rpc_request(&layout.state, "group/list", json!({"origin": origin}))?;
+    assert!(
+        listed["groups"]
+            .as_array()
+            .is_some_and(|groups| groups.iter().any(|group| group["name"] == "open")),
+        "{listed}"
+    );
     expect_quiet(&mut gateway)?;
     drop(daemon);
     Ok(())
