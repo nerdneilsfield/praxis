@@ -354,8 +354,12 @@ impl Ui {
         if let Some(obj) = params.as_object_mut() {
             obj.entry("workspace".to_owned())
                 .or_insert_with(|| json!(self.workspace().display().to_string()));
-            obj.entry("config".to_owned())
-                .or_insert_with(|| json!(self.root().join("config.toml").display().to_string()));
+            // A request from an origin runs under the daemon's own config.
+            if !obj.contains_key("origin") {
+                obj.entry("config".to_owned()).or_insert_with(|| {
+                    json!(self.root().join("config.toml").display().to_string())
+                });
+            }
         }
         let sock = praxis::daemon::socket_path(self.state());
         let rt = tokio::runtime::Builder::new_current_thread()

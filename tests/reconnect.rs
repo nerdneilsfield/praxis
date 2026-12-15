@@ -3728,13 +3728,16 @@ fn bridge_a_request_from_an_origin_is_refused_unless_a_remote_allows_it() -> Res
             path.canonicalize()?.to_string_lossy().into_owned(),
         )
     };
-    // `other` is listed but never trusted; `elsewhere` is not listed.
+    // `other` is listed but never trusted; `elsewhere` is not listed. A remote
+    // cannot pass a base_url, so the daemon's config names the gateway.
+    let gateway = Gateway::start()?;
     let config = format!(
-        "[[remote]]\nchannel = \"feishu\"\nuser = \"ou_xxx\"\nallow = [\"read\", \"message\", \"decide\"]\nworkspaces = [\"{}\", \"{}\"]\n",
+        "[model]\nname = \"reconnect-test\"\nbase_url = \"{}\"\n\
+         [[remote]]\nchannel = \"feishu\"\nuser = \"ou_xxx\"\nallow = [\"read\", \"message\", \"decide\"]\nworkspaces = [\"{}\", \"{}\"]\n",
+        gateway.base_url(),
         name(&workspace)?,
         name(&other)?
     );
-    let gateway = Gateway::start()?;
     let mut daemon = Daemon::configured(&home, &workspace, &state, &config)?;
     let socket = praxis::daemon::socket_path(&state);
     let phone = json!({"channel": "feishu", "user": "ou_xxx"});
@@ -3742,7 +3745,6 @@ fn bridge_a_request_from_an_origin_is_refused_unless_a_remote_allows_it() -> Res
         json!({
             "workspace": workspace.display().to_string(),
             "model": "reconnect-test",
-            "base_url": gateway.base_url(),
             "turn": {"message": "from the phone"},
             "origin": origin,
         })

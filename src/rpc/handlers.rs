@@ -49,7 +49,7 @@ fn origin_json(origin: Option<&Origin>) -> Option<Value> {
     origin.map(|o| json!({"channel": o.channel, "user": o.user}))
 }
 
-fn check_origin(
+pub(super) fn check_origin(
     svc: &Service,
     origin: Option<&Origin>,
     needed: Permission,
@@ -70,27 +70,47 @@ fn check_origin(
             ),
         ));
     }
+    // A path that does not resolve is denied like any other unadmitted one,
+    // and the denial names no path: a remote learns nothing outside its
+    // workspaces.
     if let Some(ws) = workspace {
-        let canon = ws
+        let project = ws
             .canonicalize()
-            .map_err(|e| rpc_error(RpcErrorCode::Invalid, format!("{}: {e}", ws.display())))?;
-        let project = config::project_root(&canon)
-            .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
-        let name = project.to_string_lossy();
+            .ok()
+            .and_then(|canon| config::project_root(&canon).ok());
         let admitted = daemon::admitted(svc, remote);
-        if !admitted.iter().any(|allowed| allowed == name.as_ref()) {
+        if !project.is_some_and(|project| {
+            admitted
+                .iter()
+                .any(|allowed| Path::new(allowed) == project.as_path())
+        }) {
             return Err(rpc_error(
                 RpcErrorCode::Denied,
                 format!(
-                    "workspace {} is not admitted for remote {}/{}",
-                    canon.display(),
-                    remote.channel,
-                    remote.user
+                    "workspace is not admitted for remote {}/{}",
+                    remote.channel, remote.user
                 ),
             ));
         }
     }
     Ok(())
+}
+
+/// A query that loads a configuration. From an origin it must name an
+/// admitted workspace; without one the configuration would come from the
+/// daemon's working directory.
+fn check_config_query(
+    svc: &Service,
+    origin: Option<&Origin>,
+    workspace: Option<&Path>,
+) -> std::result::Result<(), ErrorObjectOwned> {
+    if origin.is_some() && workspace.is_none() {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            "a remote request must name a workspace",
+        ));
+    }
+    check_origin(svc, origin, Permission::Read, workspace)
 }
 
 pub(super) fn reject_remote(
@@ -161,22 +181,34 @@ fn decode_cached<T: DeserializeOwned>(value: Value) -> std::result::Result<T, Er
         .map_err(|e| rpc_error(RpcErrorCode::Failed, format!("invalid cached reply: {e}")))
 }
 
+/// The options of a request. A remote origin runs under the daemon's own
+/// configuration: it may not name another config file or base URL.
 fn build_options(
     svc: &Service,
+    origin: Option<&Origin>,
     workspace: Option<PathBuf>,
     config: Option<&str>,
     model: Option<String>,
     effort: Option<String>,
     base_url: Option<String>,
-) -> Options {
-    Options {
+) -> std::result::Result<Options, ErrorObjectOwned> {
+    if origin.is_some() && (config.is_some() || base_url.is_some()) {
+        return Err(rpc_error(
+            RpcErrorCode::Denied,
+            "a remote origin may not override config or base_url",
+        ));
+    }
+    Ok(Options {
         workspace,
-        config: config.map(expand_path),
+        config: match origin {
+            Some(_) => svc.settings.config.clone(),
+            None => config.map(expand_path),
+        },
         state_dir: Some(svc.state.clone()),
         model,
         effort,
         base_url,
-    }
+    })
 }
 
 pub(super) fn daemon_stop(
@@ -205,12 +237,13 @@ pub(super) fn turn_start(
 
     let options = build_options(
         svc,
+        params.origin.as_ref(),
         Some(ws),
         params.config.as_deref(),
         params.model,
         params.effort,
         params.base_url,
-    );
+    )?;
     let to_result = |info: &StartedTurnInfo| TurnStartResult {
         session_id: info.session_id.clone(),
         turn_id: info.turn_id.clone(),
@@ -257,12 +290,13 @@ pub(super) fn inbox_queue(
 
     let options = build_options(
         svc,
+        params.origin.as_ref(),
         Some(ws),
         params.config.as_deref(),
         params.model,
         None,
         params.base_url,
-    );
+    )?;
     let replaces = params.replaces;
     let to_result = |seq: i64, turn_id: Option<&str>| InboxQueueResult {
         seq,
@@ -375,12 +409,13 @@ pub(super) fn control_apply(
     check_origin(svc, params.origin.as_ref(), Permission::Control, Some(&ws))?;
     let options = build_options(
         svc,
+        params.origin.as_ref(),
         Some(ws),
         params.config.as_deref(),
         None,
         None,
         params.base_url,
-    );
+    )?;
     let report = daemon::run_control_op(svc, &params.session_id, params.control, options)
         .map_err(map_op_err)?;
     Ok(ControlApplyResult { report })
@@ -411,12 +446,13 @@ pub(super) fn session_create(
     check_origin(svc, params.origin.as_ref(), Permission::Message, Some(&ws))?;
     let options = build_options(
         svc,
+        params.origin.as_ref(),
         Some(ws),
         params.config.as_deref(),
         params.model,
         params.effort,
         params.base_url,
-    );
+    )?;
     let config = Config::load_for(options, Some(CatalogUse::Turn))
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     let session =
@@ -434,7 +470,15 @@ pub(super) fn session_revert(
 ) -> std::result::Result<SessionRevertResult, ErrorObjectOwned> {
     reject_remote(params.origin.as_ref(), "session/revert")?;
     let ws = session_workspace(svc, &params.session_id, params.workspace.as_deref())?;
-    let options = build_options(svc, Some(ws), params.config.as_deref(), None, None, None);
+    let options = build_options(
+        svc,
+        params.origin.as_ref(),
+        Some(ws),
+        params.config.as_deref(),
+        None,
+        None,
+        None,
+    )?;
     let (slot, flag) = daemon::acquire_undo(svc, &params.session_id).map_err(map_op_err)?;
     let result = daemon::execute_undo(svc, &slot, &params.session_id, options);
     drop(flag);
@@ -448,7 +492,15 @@ pub(super) fn session_fork(
 ) -> std::result::Result<SessionForkResult, ErrorObjectOwned> {
     reject_remote(params.origin.as_ref(), "session/fork")?;
     let ws = session_workspace(svc, &params.session_id, params.workspace.as_deref())?;
-    let options = build_options(svc, Some(ws), params.config.as_deref(), None, None, None);
+    let options = build_options(
+        svc,
+        params.origin.as_ref(),
+        Some(ws),
+        params.config.as_deref(),
+        None,
+        None,
+        None,
+    )?;
     let config =
         Config::load(options).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     let view = Session::read_only(&config, &params.session_id)
@@ -473,32 +525,18 @@ pub(super) fn sessions_list(
                 format!("remote {}/{} may not read", remote.channel, remote.user),
             ));
         }
-        Some((remote, daemon::admitted(svc, remote)))
+        Some(daemon::admitted(svc, remote))
     } else {
         None
     };
 
     let all = params.all.unwrap_or(false);
     let workspace_path = if let Some(ws) = params.workspace.as_deref() {
-        let canon = expand_path(ws)
+        let path = expand_path(ws);
+        check_origin(svc, params.origin.as_ref(), Permission::Read, Some(&path))?;
+        let canon = path
             .canonicalize()
             .map_err(|e| rpc_error(RpcErrorCode::Invalid, format!("workspace {ws}: {e}")))?;
-        if let Some((remote, admitted)) = &admitted_workspaces {
-            let project = config::project_root(&canon)
-                .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
-            let name = project.to_string_lossy();
-            if !admitted.iter().any(|allowed| allowed == name.as_ref()) {
-                return Err(rpc_error(
-                    RpcErrorCode::Denied,
-                    format!(
-                        "workspace {} is not admitted for remote {}/{}",
-                        canon.display(),
-                        remote.channel,
-                        remote.user
-                    ),
-                ));
-            }
-        }
         Some(canon)
     } else if all || admitted_workspaces.is_some() {
         None
@@ -512,12 +550,13 @@ pub(super) fn sessions_list(
     if workspace_path.is_some() || params.config.is_some() {
         let options = build_options(
             svc,
+            params.origin.as_ref(),
             workspace_path.clone(),
             params.config.as_deref(),
             None,
             None,
             None,
-        );
+        )?;
         Config::load(options).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     }
 
@@ -544,7 +583,7 @@ pub(super) fn sessions_list(
 
     let mut sessions = Vec::with_capacity(summaries.len());
     for summary in summaries {
-        if let Some((_, admitted)) = &admitted_workspaces
+        if let Some(admitted) = &admitted_workspaces
             && params.workspace.is_none()
             && !admitted.iter().any(|allowed| allowed == &summary.project)
         {
@@ -595,7 +634,15 @@ fn open_read_only(
 ) -> std::result::Result<Session, ErrorObjectOwned> {
     let ws = session_workspace(svc, &params.session_id, params.workspace.as_deref())?;
     check_origin(svc, params.origin.as_ref(), Permission::Read, Some(&ws))?;
-    let options = build_options(svc, Some(ws), params.config.as_deref(), None, None, None);
+    let options = build_options(
+        svc,
+        params.origin.as_ref(),
+        Some(ws),
+        params.config.as_deref(),
+        None,
+        None,
+        None,
+    )?;
     let config =
         Config::load(options).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     Session::read_only(&config, &params.session_id).map_err(|e| {
@@ -722,8 +769,16 @@ pub(super) fn models_list(
     params: ModelsListParams,
 ) -> std::result::Result<Value, ErrorObjectOwned> {
     let ws = params.workspace.as_deref().map(expand_path);
-    check_origin(svc, params.origin.as_ref(), Permission::Read, ws.as_deref())?;
-    let options = build_options(svc, ws, params.config.as_deref(), None, None, None);
+    check_config_query(svc, params.origin.as_ref(), ws.as_deref())?;
+    let options = build_options(
+        svc,
+        params.origin.as_ref(),
+        ws,
+        params.config.as_deref(),
+        None,
+        None,
+        None,
+    )?;
     if params.refresh.unwrap_or(false)
         && !Config::load(options.clone())
             .and_then(|cfg| cfg.refresh_models(true))
@@ -751,7 +806,15 @@ pub(super) fn workspace_trust(
     params: WorkspaceTrustParams,
 ) -> std::result::Result<WorkspaceTrustResult, ErrorObjectOwned> {
     let ws = expand_path(&params.workspace);
-    let options = build_options(svc, Some(ws.clone()), None, None, None, None);
+    let options = build_options(
+        svc,
+        params.origin.as_ref(),
+        Some(ws.clone()),
+        None,
+        None,
+        None,
+        None,
+    )?;
     if let Some(allow) = params.set {
         reject_remote(params.origin.as_ref(), "workspace/trust")?;
         let trust = ProjectTrust::from_options(&options)
@@ -784,7 +847,15 @@ pub(super) fn workspace_diff(
 ) -> std::result::Result<WorkspaceDiffResult, ErrorObjectOwned> {
     let ws = expand_path(&params.workspace);
     check_origin(svc, params.origin.as_ref(), Permission::Read, Some(&ws))?;
-    let options = build_options(svc, Some(ws), None, None, None, None);
+    let options = build_options(
+        svc,
+        params.origin.as_ref(),
+        Some(ws),
+        None,
+        None,
+        None,
+        None,
+    )?;
     let config =
         Config::load(options).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     let (diff, status_str) = inspect::diff_with_status(&config)
@@ -825,16 +896,16 @@ pub(super) fn workspace_complete(
     } else {
         root.join(if dir.is_empty() { "." } else { dir })
     };
-    if params.origin.is_some() {
-        let resolved = base
+    // A remote gets the same empty answer for a missing directory and for one
+    // outside the workspace, so it cannot probe what exists there.
+    if params.origin.is_some()
+        && !base
             .canonicalize()
-            .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
-        if !resolved.starts_with(&root) {
-            return Err(rpc_error(
-                RpcErrorCode::Denied,
-                "completion path escapes workspace",
-            ));
-        }
+            .is_ok_and(|resolved| resolved.starts_with(&root))
+    {
+        return Ok(WorkspaceCompleteResult {
+            entries: Vec::new(),
+        });
     }
     let Ok(entries) = std::fs::read_dir(&base) else {
         return Ok(WorkspaceCompleteResult {
@@ -859,8 +930,16 @@ pub(super) fn config_show(
     params: ConfigShowParams,
 ) -> std::result::Result<Value, ErrorObjectOwned> {
     let ws = params.workspace.as_deref().map(expand_path);
-    check_origin(svc, params.origin.as_ref(), Permission::Read, ws.as_deref())?;
-    let options = build_options(svc, ws, params.config.as_deref(), None, None, None);
+    check_config_query(svc, params.origin.as_ref(), ws.as_deref())?;
+    let options = build_options(
+        svc,
+        params.origin.as_ref(),
+        ws,
+        params.config.as_deref(),
+        None,
+        None,
+        None,
+    )?;
     let env_override = (params.state_dir_cli.is_some() || params.env.is_some()).then(|| {
         let env = params.env.as_ref();
         crate::config::ConfigEnv {
@@ -871,6 +950,12 @@ pub(super) fn config_show(
             state_dir_cli: params.state_dir_cli,
         }
     });
+    if params.origin.is_some() && env_override.is_some() {
+        return Err(rpc_error(
+            RpcErrorCode::Denied,
+            "a remote origin may not override env or state_dir_cli",
+        ));
+    }
     let config = Config::load_for_env(options, None, env_override.as_ref())
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     Ok(json!({
@@ -884,8 +969,16 @@ pub(super) fn skills_list(
     params: WorkspaceConfigParams,
 ) -> std::result::Result<Value, ErrorObjectOwned> {
     let ws = params.workspace.as_deref().map(expand_path);
-    check_origin(svc, params.origin.as_ref(), Permission::Read, ws.as_deref())?;
-    let options = build_options(svc, ws, params.config.as_deref(), None, None, None);
+    check_config_query(svc, params.origin.as_ref(), ws.as_deref())?;
+    let options = build_options(
+        svc,
+        params.origin.as_ref(),
+        ws,
+        params.config.as_deref(),
+        None,
+        None,
+        None,
+    )?;
     let config =
         Config::load(options).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     Ok(inspect::skills_json(&config))
@@ -896,8 +989,16 @@ pub(super) fn mcp_list(
     params: WorkspaceConfigParams,
 ) -> std::result::Result<Value, ErrorObjectOwned> {
     let ws = params.workspace.as_deref().map(expand_path);
-    check_origin(svc, params.origin.as_ref(), Permission::Read, ws.as_deref())?;
-    let options = build_options(svc, ws, params.config.as_deref(), None, None, None);
+    check_config_query(svc, params.origin.as_ref(), ws.as_deref())?;
+    let options = build_options(
+        svc,
+        params.origin.as_ref(),
+        ws,
+        params.config.as_deref(),
+        None,
+        None,
+        None,
+    )?;
     let config =
         Config::load(options).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     Ok(inspect::mcp_json(&config))
@@ -908,8 +1009,16 @@ pub(super) fn doctor_run(
     params: DoctorRunParams,
 ) -> std::result::Result<Value, ErrorObjectOwned> {
     let ws = params.workspace.as_deref().map(expand_path);
-    check_origin(svc, params.origin.as_ref(), Permission::Read, ws.as_deref())?;
-    let options = build_options(svc, ws, params.config.as_deref(), None, None, None);
+    check_config_query(svc, params.origin.as_ref(), ws.as_deref())?;
+    let options = build_options(
+        svc,
+        params.origin.as_ref(),
+        ws,
+        params.config.as_deref(),
+        None,
+        None,
+        None,
+    )?;
     let report = match params.session_id.as_deref() {
         Some(session) => {
             let config = Config::load(options)
@@ -925,8 +1034,16 @@ pub(super) fn auth_status(
     svc: &Service,
     params: AuthStatusParams,
 ) -> std::result::Result<AuthStatusResult, ErrorObjectOwned> {
-    check_origin(svc, params.origin.as_ref(), Permission::Read, None)?;
-    let options = build_options(svc, None, params.config.as_deref(), None, None, None);
+    reject_remote(params.origin.as_ref(), "auth/status")?;
+    let options = build_options(
+        svc,
+        params.origin.as_ref(),
+        None,
+        params.config.as_deref(),
+        None,
+        None,
+        None,
+    )?;
     let config =
         Config::load(options).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     let providers = config.auth_providers();

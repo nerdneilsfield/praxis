@@ -987,26 +987,14 @@ fn prepare_watch(
 
     let projects = if let Some(ws) = params.workspace.as_deref() {
         let expanded = shellexpand::tilde(ws);
-        let canon = Path::new(expanded.as_ref())
+        let path = Path::new(expanded.as_ref());
+        handlers::check_origin(svc, params.origin.as_ref(), Permission::Read, Some(path))?;
+        let canon = path
             .canonicalize()
             .map_err(|e| rpc_error(RpcErrorCode::Invalid, format!("workspace {ws}: {e}")))?;
         let project = crate::config::project_root(&canon)
             .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
-        let project = project.to_string_lossy().into_owned();
-        if let Some((remote, admitted)) = &remote_admitted
-            && !admitted.iter().any(|allowed| allowed == &project)
-        {
-            return Err(rpc_error(
-                RpcErrorCode::Denied,
-                format!(
-                    "workspace {} is not admitted for remote {}/{}",
-                    canon.display(),
-                    remote.channel,
-                    remote.user
-                ),
-            ));
-        }
-        Some(vec![project])
+        Some(vec![project.to_string_lossy().into_owned()])
     } else if let Some((remote, admitted)) = remote_admitted {
         if admitted.is_empty() {
             return Err(rpc_error(
@@ -1062,14 +1050,6 @@ fn prepare_subscribe(
                 format!("remote {}/{} may not read", remote.channel, remote.user),
             ));
         }
-        let ws = history::workspace(&svc.state, session_id)
-            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
-            .ok_or_else(|| {
-                rpc_error(
-                    RpcErrorCode::NotFound,
-                    format!("unknown session {session_id}"),
-                )
-            })?;
         let project = history::project(&svc.state, session_id)
             .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
             .ok_or_else(|| {
@@ -1082,7 +1062,10 @@ fn prepare_subscribe(
         if !admitted.iter().any(|allowed| allowed == &project) {
             return Err(rpc_error(
                 RpcErrorCode::Denied,
-                format!("workspace {ws} is not admitted"),
+                format!(
+                    "workspace is not admitted for remote {}/{}",
+                    remote.channel, remote.user
+                ),
             ));
         }
     }

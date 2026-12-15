@@ -384,6 +384,9 @@ fn duration<'de, D: serde::Deserializer<'de>>(
 /// it starts, the origins it admits and how it answers unattended decisions.
 #[derive(Clone, Debug, Default)]
 pub struct Daemon {
+    /// The configuration file the daemon was started with, when it was named.
+    /// Requests from a remote origin load this one and no other.
+    pub config: Option<PathBuf>,
     pub remote: Vec<Remote>,
     pub bridge: Vec<Bridge>,
     pub decisions: Decisions,
@@ -422,6 +425,7 @@ impl Daemon {
             }
         }
         Ok(Self {
+            config: config.map(Path::to_path_buf),
             remote,
             bridge: global.bridge,
             decisions: global.decisions,

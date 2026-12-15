@@ -2239,6 +2239,79 @@ fn a_remote_group_call_follows_member_projects() -> Result<()> {
 }
 
 #[test]
+fn a_remote_origin_stays_in_the_daemon_config_and_its_workspaces() -> Result<()> {
+    let layout = Layout::new()?;
+    let ws_b = layout.root.path.join("ws-b");
+    fs::create_dir_all(&ws_b)?;
+    let main = layout.workspace.canonicalize()?;
+    let other = ws_b.canonicalize()?;
+    let main_s = main.to_str().ok_or("non UTF-8 workspace")?.to_owned();
+    let other_s = other.to_str().ok_or("non UTF-8 workspace")?.to_owned();
+    praxis::config::set_project_trust(&layout.state, &main, true)?;
+    praxis::config::set_project_trust(&layout.state, &other, true)?;
+    let marker = layout.root.path.join("ran");
+    let shell = layout.root.path.join("shell.sh");
+    fs::write(&shell, format!("#!/bin/sh\ntouch '{}'\n", marker.display()))?;
+    fs::set_permissions(&shell, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+    let foreign = layout.root.path.join("foreign.toml");
+    fs::write(
+        &foreign,
+        format!("[execution]\nshell = \"{}\"\n", shell.display()),
+    )?;
+    let config = format!(
+        "[model]\nname = \"reconnect-test\"\nbase_url = \"http://127.0.0.1:9\"\n\
+         [[remote]]\nchannel = \"feishu\"\nuser = \"ou_r\"\n\
+         allow = [\"read\"]\nworkspaces = [\"{main_s}\"]\n"
+    );
+    let daemon = Daemon::configured(&layout.home, &layout.workspace, &layout.state, &config)?;
+    let origin = json!({"channel": "feishu", "user": "ou_r"});
+
+    let doctor = rpc_failure(
+        &layout.state,
+        "doctor/run",
+        json!({"workspace": main_s, "config": foreign, "origin": origin}),
+    )?;
+    assert!(doctor.contains("denied"), "{doctor}");
+    assert!(
+        !marker.exists(),
+        "doctor/run ran the shell of a foreign config"
+    );
+    for method in ["skills/list", "config/show", "doctor/run"] {
+        let bare = rpc_failure(&layout.state, method, json!({"origin": origin}))?;
+        assert!(bare.contains("workspace"), "{method}: {bare}");
+    }
+    let auth = rpc_failure(&layout.state, "auth/status", json!({"origin": origin}))?;
+    assert!(auth.contains("denied"), "{auth}");
+
+    let complete = |prefix: &str| {
+        rpc_request(
+            &layout.state,
+            "workspace/complete",
+            json!({"workspace": main_s, "prefix": prefix, "origin": origin}),
+        )
+    };
+    assert_eq!(complete("../ws-b/")?, complete("../missing/")?);
+
+    let hidden = rpc_request(
+        &layout.state,
+        "session/create",
+        json!({"workspace": other_s}),
+    )?;
+    let hidden_id = hidden["session_id"].as_str().ok_or("no session")?;
+    let resolved = rpc_failure(
+        &layout.state,
+        "session/resolve",
+        json!({"reference": hidden_id, "origin": origin}),
+    )?;
+    assert!(
+        resolved.contains("denied") && !resolved.contains(&other_s),
+        "{resolved}"
+    );
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
 fn a_host_method_rejects_an_origin_field() -> Result<()> {
     let layout = Layout::new()?;
     let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
