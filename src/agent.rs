@@ -303,6 +303,19 @@ fn note_item(text: impl Into<String>, seq: i64, turn_id: &str) -> PromptItem {
     )
 }
 
+fn pinned_item(seq: i64, text: &str) -> PromptItem {
+    PromptItem::event(
+        json!({
+            "role": "user",
+            "content": format!(
+                "Pinned user message (seq {seq}), summarized above but still in force:\n{text}"
+            ),
+        }),
+        seq,
+        "context-pin".into(),
+    )
+}
+
 impl Session {
     fn from_history(
         history: History,
@@ -963,18 +976,19 @@ impl Session {
     }
 
     pub fn compact(&mut self, model: &mut impl Provider) -> Result<ContextStats> {
+        self.prepare_turn();
         let snapshot = self.history.snapshot()?;
         let tools = snapshot.tools();
         let budget = self.context_budget();
         let history = self.restore()?;
         let items = self.view(&history)?;
-        let units = checkpoint::turn_units(&items);
-        if units.len() <= 1 {
+        let history_units = checkpoint::turn_units(&history);
+        if history_units.len() <= 1 {
             self.cancellation.check()?;
             return self.context_stats();
         }
         let instructions = snapshot.instructions();
-        let turn = &units[units.len() - 1].turn;
+        let turn = &history_units[history_units.len() - 1].turn;
         let mut input = context_budget::compaction_input(&items);
         // A reply that is not a usable summary goes back to the model with
         // what was wrong, as in a turn.
@@ -1008,14 +1022,23 @@ impl Session {
             input.push(json!({"role": "user", "content": note}));
         };
 
-        let previous_from = checkpoint::previous_source_from(&items);
-        let (first_from, _) = units[0].seq_range();
-        let (_, source_to_seq) = units[units.len() - 2].seq_range();
+        let previous_from = checkpoint::previous_source_from(&history);
+        let (first_from, _) = history_units[0].seq_range();
+        let (_, source_to_seq) = history_units[history_units.len() - 2].seq_range();
         let source_from_seq = previous_from.map_or(first_from, |from| first_from.min(from));
+        let kept_tail = &history_units[history_units.len() - 1];
+        let tail_start_seq = kept_tail.first_seq();
+        let pinned_items: Vec<PromptItem> = self
+            .pinned()?
+            .into_iter()
+            .filter(|(seq, _)| *seq < tail_start_seq)
+            .map(|(seq, text)| pinned_item(seq, &text))
+            .collect();
         let Some(compacted) = context_budget::compacted_summary(
             &items,
             summary,
-            &units[units.len() - 1],
+            &pinned_items,
+            kept_tail,
             source_from_seq,
             source_to_seq,
             &instructions,
@@ -1662,16 +1685,7 @@ impl Session {
                 .into_iter()
                 .filter(|(seq, _)| *seq < replay_from)
             {
-                input.push(PromptItem::event(
-                    json!({
-                        "role": "user",
-                        "content": format!(
-                            "Pinned user message (seq {seq}), summarized above but still in force:\n{text}"
-                        ),
-                    }),
-                    seq,
-                    "context-pin".into(),
-                ));
+                input.push(pinned_item(seq, &text));
             }
         }
         let events = self.history.restore_events(replay_from)?;

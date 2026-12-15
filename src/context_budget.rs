@@ -89,6 +89,7 @@ pub(crate) fn compaction_input(items: &[PromptItem]) -> Vec<Value> {
 pub(crate) fn compacted_summary(
     items: &[PromptItem],
     summary: String,
+    pinned: &[PromptItem],
     tail: &checkpoint::PromptUnit,
     source_from_seq: i64,
     source_to_seq: i64,
@@ -101,6 +102,7 @@ pub(crate) fn compacted_summary(
         source_from_seq,
         source_to_seq,
     )];
+    compacted.extend(pinned.iter().cloned());
     compacted.extend(tail.items.iter().cloned());
     let estimated_before = estimate(instructions, tools, items);
     let estimated_after = estimate(instructions, tools, &compacted);

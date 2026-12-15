@@ -513,3 +513,43 @@ fn pinned_user_message_survives_compaction_once_until_unpinned() -> Result<()> {
     assert_eq!(pins, 2);
     Ok(())
 }
+
+#[test]
+fn compaction_checks_unfolded_tail_and_pinned_messages_against_budget() -> Result<()> {
+    let dir = root("budget-pinned");
+    let root = dir.path();
+    let cfg = config(root, Some(2200))?;
+    let mut model = Fixture {
+        replies: VecDeque::from([
+            reply("r1"),
+            reply("r2"),
+            call("tail", "printf '%04000d' 0"),
+            reply("r3"),
+        ]),
+        compactions: VecDeque::from([reply("SUMMARY"), reply("SUMMARY")]),
+        requests: vec![],
+    };
+    let mut session = Session::create(&cfg)?;
+    let pinned_text = "x".repeat(4000);
+    session.turn(&mut model, &long("first"))?;
+    session.turn(&mut model, &pinned_text)?;
+    let db = Connection::open(root.join("state/history.db"))?;
+    let seq: i64 = db.query_row(
+        "SELECT seq FROM events WHERE kind='user_message' ORDER BY seq DESC LIMIT 1",
+        [],
+        |row| row.get(0),
+    )?;
+    session.pin(seq, true)?;
+    session.turn(&mut model, "tail")?;
+    session.fold(None)?;
+
+    let error = session.compact(&mut model).unwrap_err().to_string();
+    assert!(error.contains("exceeding the 2200-token input budget"), "{error}");
+    let count: i64 = db.query_row(
+        "SELECT COUNT(*) FROM events WHERE session_id=?1 AND kind='context_compact'",
+        [session.id()],
+        |row| row.get(0),
+    )?;
+    assert_eq!(count, 0);
+    Ok(())
+}
