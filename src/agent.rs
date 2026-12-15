@@ -19,7 +19,7 @@ use crate::{
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -476,6 +476,16 @@ impl Session {
 
     pub(crate) fn set_name(&mut self, name: &str) -> Result<()> {
         self.history.set_name(name)
+    }
+
+    /// Delete a session that was created and then not started.
+    /// A worktree this spawn just added is removed with it. The branch stays
+    /// only when the user removes the worktree later.
+    pub(crate) fn abandon(self, parent: &Path, worktree: bool) {
+        if worktree {
+            let _ = crate::worktree::remove(parent, &self.history.workspace, true);
+        }
+        let _ = self.discard();
     }
 
     /// Delete a session that was created and then not started.
@@ -1646,11 +1656,18 @@ impl LocalAgents {
         model: Option<String>,
         effort: Option<String>,
         detach: bool,
+        worktree: bool,
     ) -> Result<Value> {
         if detach {
             return Err(crate::host::failure(
                 "invalid",
                 "detach is not available without a daemon",
+            ));
+        }
+        if worktree {
+            return Err(crate::host::failure(
+                "invalid",
+                "worktree is not available without a daemon",
             ));
         }
         if prompt.trim().is_empty() {
@@ -1920,22 +1937,44 @@ pub(crate) fn open_spawned(
     name: Option<&str>,
     model: Option<String>,
     effort: Option<String>,
+    worktree: bool,
 ) -> Result<Session> {
     let workspace = history::workspace(&config.state_dir, parent)?
         .ok_or_else(|| format!("unknown session {parent}"))?;
+    let parent_workspace = PathBuf::from(&workspace);
+    let base = if worktree {
+        Some(crate::worktree::require_head(&parent_workspace)?)
+    } else {
+        None
+    };
     let fixed = history::stored_config(&config.state_dir, parent)?;
     let body = history::snapshot_body(&config.state_dir, parent)?;
     let trusted = body
         .get("project_trusted")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let history = History::create(
-        Path::new(&workspace),
+    let mut history = History::create(
+        &parent_workspace,
         &config.state_dir,
         &fixed,
         &body,
         Some(parent),
     )?;
+    if let Some(base) = base {
+        let id = history.session.clone();
+        let label = name.filter(|name| !name.is_empty()).unwrap_or(&id[..8]);
+        let branch = format!("praxis/{label}");
+        let dest = config.state_dir.join("worktrees").join(&id);
+        if let Err(error) = crate::worktree::add(&parent_workspace, &dest, &branch) {
+            let _ = history.discard();
+            return Err(error);
+        }
+        if let Err(error) = history.set_worktree(&dest, &branch, &base) {
+            let _ = crate::worktree::remove(&parent_workspace, &dest, true);
+            let _ = history.discard();
+            return Err(error);
+        }
+    }
     let mut session = Session::from_history(
         history,
         fixed,
@@ -1948,29 +1987,29 @@ pub(crate) fn open_spawned(
     if let Some(name) = name
         && let Err(error) = session.set_name(name)
     {
-        session.history.discard()?;
+        session.abandon(&parent_workspace, worktree);
         return Err(error);
     }
     if let Some(model) = model {
         let spec = match config.model_catalog().resolve(&model) {
             Ok((_, spec)) => spec,
             Err(error) => {
-                session.history.discard()?;
+                session.abandon(&parent_workspace, worktree);
                 return Err(error);
             }
         };
         if let Err(error) = session.select_model(model, spec) {
-            session.history.discard()?;
+            session.abandon(&parent_workspace, worktree);
             return Err(error);
         }
     }
     if let Some(level) = effort {
         let Some(effort) = reasoning_effort(&level) else {
-            session.history.discard()?;
+            session.abandon(&parent_workspace, worktree);
             return Err("unknown reasoning effort".into());
         };
         if let Err(error) = session.select_effort(effort) {
-            session.history.discard()?;
+            session.abandon(&parent_workspace, worktree);
             return Err(error);
         }
     }

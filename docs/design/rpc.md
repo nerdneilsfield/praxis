@@ -68,13 +68,14 @@ TUI、CLI、ACP、飞书 bridge 以及经 SSH 连接的远程终端，都通过�
 | `session/send` | `session_id`、`target`、`text`、`how`、`notify?` | `{seq, duplicate?}` |
 | `session/peerCancel` | `session_id`、`target` | `{}` |
 | `session/peerControl` | `session_id`、`target`、`control` | `{report}` |
-| `agent/spawn` | `session_id`、`turn_id`、`prompt`、`name?`、`model?`、`effort?`、`detach?`、`notify?` | `{session_id}` |
+| `agent/spawn` | `session_id`、`turn_id`、`prompt`、`name?`、`model?`、`effort?`、`detach?`、`notify?`、`worktree?` | `{session_id}`。`worktree` 为真时在 `state/worktrees/<子会话 ID>` 建分支 `praxis/<名字或 ID 前 8 位>`；父工作区不是 git 仓库时返回 `invalid` |
+| `session/worktreeRemove` | `session_id`、`force?` | `{}`。删除该会话的 worktree，保留分支。有未提交修改或分支相对父工作区 `HEAD` 有未合并提交时返回 `invalid`，`force` 为真才删除 |
 | `agent/list` | `session_id` | `{agents: [...]}` |
 | `agent/status` | `session_id`、`target` | `{agent}` |
 | `agent/send` | `session_id`、`target`、`text`、`how`、`notify?` | `{seq, duplicate?}` |
 | `agent/cancel` | `session_id`、`target` | `{}` |
 
-子会话与同级会话方法（`agent/*`、`session/peers`、`session/peerStatus`、`session/send`、`session/peerCancel`、`session/peerControl`、`session/watch`）供宿主进程代理回合内的 `praxis host` 调用；`group/*` 与 `session/worktreeRemove` 将随 [Orchestration](orchestration.md) 接入。模型在执行中调用的宿主请求仍通过每次执行一条的宿主 socket 经宿主进程转发给 Daemon，见 [Core](core.md)。
+子会话与同级会话方法（`agent/*`、`session/peers`、`session/peerStatus`、`session/send`、`session/peerCancel`、`session/peerControl`、`session/watch`）供宿主进程代理回合内的 `praxis host` 调用。`session/worktreeRemove` 是用户命令，宿主里的对应开关是 `agent.spawn` 的 `worktree`。`group/*` 将随 [Orchestration](orchestration.md) 接入。模型在执行中调用的宿主请求仍通过每次执行一条的宿主 socket 经宿主进程转发给 Daemon，见 [Core](core.md)。
 
 查询由 Daemon 用只读连接读取 SQLite（带 `busy_timeout`，在 `spawn_blocking` 中执行），不等待会话写入者，所以会话忙时查询也立即返回。客户端不再直接打开状态目录，本机与远程走同一条路径；除本机 `daemon status` 与本机 `doctor` 不自动拉起 Daemon 外，其余需要与 Daemon 通信的命令在 Daemon 未运行时按需启动它（`exec --foreground` 除外，它只在本地进程内运行）。
 

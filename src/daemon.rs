@@ -1372,6 +1372,75 @@ pub(crate) fn require_child_op(
     }
 }
 
+fn classify_spawn(error: impl std::fmt::Display) -> OpError {
+    let message = error.to_string();
+    if message.contains("not a git repository") || message.contains("no commit to start") {
+        OpError::new(crate::rpc::types::RpcErrorCode::Invalid, message)
+    } else {
+        OpError::classify(message)
+    }
+}
+
+fn worktree_notice(svc: &Service, id: &str, workspace: &str) -> String {
+    let Ok(Some((branch, base))) = history::worktree_tip(&svc.state, id) else {
+        return String::new();
+    };
+    let count = match crate::worktree::commits_since(Path::new(workspace), &base) {
+        Ok(count) => count.to_string(),
+        Err(error) => error.to_string(),
+    };
+    format!("\nworktree {branch}\ncommits {count}")
+}
+
+pub(crate) fn worktree_remove_op(
+    svc: &Service,
+    session: &str,
+    force: bool,
+) -> std::result::Result<(), OpError> {
+    use crate::rpc::types::RpcErrorCode;
+    let record = history::worktree_record(&svc.state, session)
+        .map_err(OpError::classify)?
+        .ok_or_else(|| {
+            OpError::new(RpcErrorCode::NotFound, format!("unknown session {session}"))
+        })?;
+    let Some(branch) = record.branch else {
+        return Err(OpError::new(
+            RpcErrorCode::Invalid,
+            "session has no worktree",
+        ));
+    };
+    let parent = record
+        .parent
+        .ok_or_else(|| OpError::new(RpcErrorCode::Invalid, "worktree session has no parent"))?;
+    let parent_ws = history::workspace(&svc.state, &parent)
+        .map_err(OpError::classify)?
+        .ok_or_else(|| OpError::new(RpcErrorCode::NotFound, format!("unknown session {parent}")))?;
+    let dest = PathBuf::from(&record.workspace);
+    let parent_path = Path::new(&parent_ws);
+    if !force {
+        if crate::worktree::dirty(&dest)
+            .map_err(|error| OpError::new(RpcErrorCode::Invalid, error.to_string()))?
+        {
+            return Err(OpError::new(
+                RpcErrorCode::Invalid,
+                "worktree has uncommitted changes",
+            ));
+        }
+        let ahead = crate::worktree::commits_ahead(parent_path, &branch)
+            .map_err(|error| OpError::new(RpcErrorCode::Invalid, error.to_string()))?;
+        if ahead > 0 {
+            return Err(OpError::new(
+                RpcErrorCode::Invalid,
+                "branch has commits not in the parent workspace",
+            ));
+        }
+    }
+    crate::worktree::remove(parent_path, &dest, force)
+        .map_err(|error| OpError::new(RpcErrorCode::Failed, error.to_string()))?;
+    history::clear_worktree(&svc.state, session).map_err(OpError::classify)?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn agent_spawn_op(
     svc: &Service,
@@ -1383,6 +1452,7 @@ pub(crate) fn agent_spawn_op(
     effort: Option<String>,
     detach: bool,
     notify: bool,
+    worktree: bool,
 ) -> std::result::Result<String, OpError> {
     if prompt.trim().is_empty() {
         return Err(OpError::new(
@@ -1430,9 +1500,10 @@ pub(crate) fn agent_spawn_op(
                 format!("unknown session {caller}"),
             )
         })?;
+    let parent_path = PathBuf::from(&workspace);
     let config = Config::load_for(
         Options {
-            workspace: Some(PathBuf::from(workspace)),
+            workspace: Some(parent_path.clone()),
             state_dir: Some(svc.state.clone()),
             ..Default::default()
         },
@@ -1453,13 +1524,16 @@ pub(crate) fn agent_spawn_op(
             format!("max_running {max} reached"),
         ));
     }
-    let mut session = crate::agent::open_spawned(&config, caller, name, model, effort)
-        .map_err(OpError::classify)?;
+    let mut session =
+        match crate::agent::open_spawned(&config, caller, name, model, effort, worktree) {
+            Ok(session) => session,
+            Err(error) => return Err(classify_spawn(error)),
+        };
     let id = session.id().to_owned();
     let parent_depth = sender_depth(svc, caller);
     let wake_limit = svc.settings.agents.max_wake_depth;
     if parent_depth >= wake_limit {
-        let _ = session.discard();
+        session.abandon(&parent_path, worktree);
         return Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Limit,
             format!("max_wake_depth {wake_limit} reached"),
@@ -1468,14 +1542,14 @@ pub(crate) fn agent_spawn_op(
     let turn = match session.next_turn() {
         Ok(turn) => Turn::new(turn, true, parent_depth + 1),
         Err(error) => {
-            let _ = session.discard();
+            session.abandon(&parent_path, worktree);
             return Err(OpError::classify(error));
         }
     };
     let session_slot = match slot(&svc.registry, &svc.state, &id) {
         Ok(slot) => slot,
         Err(error) => {
-            let _ = session.discard();
+            session.abandon(&parent_path, worktree);
             return Err(OpError::classify(error));
         }
     };
@@ -1500,7 +1574,7 @@ pub(crate) fn agent_spawn_op(
             Err(error) => {
                 drop(guard);
                 drop(_events);
-                let _ = session.discard();
+                session.abandon(&parent_path, worktree);
                 return Err(OpError::classify(error));
             }
         }
@@ -2539,10 +2613,20 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
         let parent_id = active.id().to_owned();
         let turn_id = turn.id.clone();
         let watch = match &outcome {
-            Ok(text) => Some(("turn_finished", format!("turn_finished\n{text}"))),
-            Err(error) if !turn.cancellation.is_cancelled() => {
-                Some(("turn_failed", format!("turn_failed\n{error}")))
-            }
+            Ok(text) => Some((
+                "turn_finished",
+                format!(
+                    "turn_finished\n{text}{}",
+                    worktree_notice(&svc, active.id(), &slot.workspace)
+                ),
+            )),
+            Err(error) if !turn.cancellation.is_cancelled() => Some((
+                "turn_failed",
+                format!(
+                    "turn_failed\n{error}{}",
+                    worktree_notice(&svc, active.id(), &slot.workspace)
+                ),
+            )),
             _ => None,
         };
         reap_owned(&svc, &parent_id, &turn.id);

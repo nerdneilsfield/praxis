@@ -87,7 +87,7 @@ static MIGRATE: Mutex<()> = Mutex::new(());
 fn connect(state: &Path) -> Result<Connection> {
     let db = Connection::open(state.join("history.db"))?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
-    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 7 {
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 8 {
         let _guard = MIGRATE.lock().unwrap_or_else(|e| e.into_inner());
         match db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
             0 => {
@@ -96,24 +96,32 @@ fn connect(state: &Path) -> Result<Connection> {
                 db.execute_batch(include_str!("../migrations/003.sql"))?;
                 db.execute_batch(include_str!("../migrations/004.sql"))?;
                 db.execute_batch(include_str!("../migrations/005.sql"))?;
+                db.execute_batch(include_str!("../migrations/006.sql"))?;
             }
             3 => {
                 db.execute_batch(include_str!("../migrations/002.sql"))?;
                 db.execute_batch(include_str!("../migrations/003.sql"))?;
                 db.execute_batch(include_str!("../migrations/004.sql"))?;
                 db.execute_batch(include_str!("../migrations/005.sql"))?;
+                db.execute_batch(include_str!("../migrations/006.sql"))?;
             }
             4 => {
                 db.execute_batch(include_str!("../migrations/003.sql"))?;
                 db.execute_batch(include_str!("../migrations/004.sql"))?;
                 db.execute_batch(include_str!("../migrations/005.sql"))?;
+                db.execute_batch(include_str!("../migrations/006.sql"))?;
             }
             5 => {
                 db.execute_batch(include_str!("../migrations/004.sql"))?;
                 db.execute_batch(include_str!("../migrations/005.sql"))?;
+                db.execute_batch(include_str!("../migrations/006.sql"))?;
             }
-            6 => db.execute_batch(include_str!("../migrations/005.sql"))?,
-            7 => (),
+            6 => {
+                db.execute_batch(include_str!("../migrations/005.sql"))?;
+                db.execute_batch(include_str!("../migrations/006.sql"))?;
+            }
+            7 => db.execute_batch(include_str!("../migrations/006.sql"))?,
+            8 => (),
             v => return Err(format!("unsupported history schema {v}").into()),
         }
     }
@@ -555,6 +563,64 @@ pub(crate) fn latest_turn(state: &Path, session: &str) -> Result<Option<String>>
             |row| row.get(0),
         )
         .optional()?)
+}
+
+/// Branch and the commit it started from, when this session has a worktree.
+pub(crate) fn worktree_tip(state: &Path, session: &str) -> Result<Option<(String, String)>> {
+    if !state.join("history.db").exists() {
+        return Ok(None);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    Ok(db
+        .query_row(
+            "SELECT worktree_branch, worktree_base FROM sessions WHERE id=?1",
+            [session],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                ))
+            },
+        )
+        .optional()?
+        .and_then(|(branch, base)| Some((branch?, base?))))
+}
+
+pub(crate) struct WorktreeRecord {
+    pub workspace: String,
+    pub parent: Option<String>,
+    pub branch: Option<String>,
+}
+
+/// Workspace, owner, and worktree branch of a session.
+pub(crate) fn worktree_record(state: &Path, session: &str) -> Result<Option<WorktreeRecord>> {
+    if !state.join("history.db").exists() {
+        return Ok(None);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    Ok(db
+        .query_row(
+            "SELECT workspace, parent_session, worktree_branch FROM sessions WHERE id=?1",
+            [session],
+            |row| {
+                Ok(WorktreeRecord {
+                    workspace: row.get(0)?,
+                    parent: row.get(1)?,
+                    branch: row.get(2)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Forget the worktree columns after the directory is removed. The git branch stays.
+pub(crate) fn clear_worktree(state: &Path, session: &str) -> Result<()> {
+    let db = open_state(state)?;
+    db.execute(
+        "UPDATE sessions SET worktree_branch=NULL, worktree_base=NULL WHERE id=?1",
+        [session],
+    )?;
+    Ok(())
 }
 
 /// Whether some session already carries this name.
@@ -1397,6 +1463,24 @@ impl History {
             params![self.session, id],
         )?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Point this session at a worktree created for it. The branch stays in git
+    /// after the directory is removed.
+    pub(crate) fn set_worktree(
+        &mut self,
+        workspace: &Path,
+        branch: &str,
+        base: &str,
+    ) -> Result<()> {
+        let workspace = workspace.canonicalize()?;
+        let path = workspace.to_str().ok_or("non UTF-8 workspace")?;
+        self.db.execute(
+            "UPDATE sessions SET workspace=?2, worktree_branch=?3, worktree_base=?4 WHERE id=?1",
+            params![self.session, path, branch, base],
+        )?;
+        self.workspace = workspace;
         Ok(())
     }
 

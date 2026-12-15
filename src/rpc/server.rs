@@ -190,6 +190,11 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
     register_blocking(&mut module, "session/watches", handlers::session_watches);
     register_blocking(&mut module, "session/unwatch", handlers::session_unwatch);
     register_blocking(&mut module, "agent/spawn", handlers::agent_spawn);
+    register_blocking(
+        &mut module,
+        "session/worktreeRemove",
+        handlers::session_worktree_remove,
+    );
     register_blocking(&mut module, "agent/list", handlers::agent_list);
     register_blocking(&mut module, "agent/status", handlers::agent_status);
     register_blocking(&mut module, "agent/send", handlers::agent_send);

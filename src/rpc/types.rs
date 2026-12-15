@@ -701,6 +701,19 @@ pub struct AgentSpawnParams {
     pub detach: Option<bool>,
     #[serde(default)]
     pub notify: Option<bool>,
+    /// Create `state/worktrees/<id>` on branch `praxis/<name>`.
+    #[serde(default)]
+    pub worktree: Option<bool>,
+}
+
+/// Parameters for `session/worktreeRemove`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionWorktreeRemoveParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub force: Option<bool>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
 }
 
 /// Result for `agent/spawn`.

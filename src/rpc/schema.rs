@@ -258,6 +258,12 @@ pub fn document() -> Value {
     add("agent/spawn", p, r);
 
     let p = generator
+        .subschema_for::<types::SessionWorktreeRemoveParams>()
+        .to_value();
+    let r = generator.subschema_for::<types::EmptyResult>().to_value();
+    add("session/worktreeRemove", p, r);
+
+    let p = generator
         .subschema_for::<types::AgentCallerParams>()
         .to_value();
     let r = generator

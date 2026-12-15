@@ -21,6 +21,7 @@ mod runtime;
 mod skills;
 pub mod tui;
 mod undo;
+mod worktree;
 
 pub use agent::{ControlOp, Session, TurnOp, run_configured};
 pub use context_budget::ContextStats;

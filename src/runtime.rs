@@ -482,6 +482,7 @@ fn serve_agent(
             effort,
             detach,
             notify,
+            worktree,
         } => {
             if hosted {
                 let result = daemon_call::<_, AgentSpawnResult>(
@@ -496,6 +497,7 @@ fn serve_agent(
                         effort,
                         detach: Some(detach),
                         notify: Some(notify),
+                        worktree: Some(worktree),
                     },
                 )
                 .map(|res| json!({"session_id": res.session_id}));
@@ -503,7 +505,7 @@ fn serve_agent(
             } else if let Some(parent) = delegation {
                 let cancel = cancellation.clone();
                 let result = agents.spawn(
-                    history, parent, &cancel, &prompt, name, model, effort, detach,
+                    history, parent, &cancel, &prompt, name, model, effort, detach, worktree,
                 );
                 host::respond(stream, result);
             } else {

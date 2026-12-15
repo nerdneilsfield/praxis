@@ -65,6 +65,9 @@ pub(crate) enum Request {
         /// Queue the sender when this child turn ends, fails, or opens a decision.
         #[serde(default = "default_notify")]
         notify: bool,
+        /// Create a git worktree for the child at `state/worktrees/<id>`.
+        #[serde(default)]
+        worktree: bool,
     },
     #[serde(rename = "agent.list")]
     AgentList,
@@ -269,6 +272,9 @@ pub enum Agent {
         /// Keep the child running after this turn ends
         #[arg(long)]
         detach: bool,
+        /// Give the child its own git worktree and branch
+        #[arg(long)]
+        worktree: bool,
     },
     /// List the child sessions of this turn's session
     List,
@@ -453,6 +459,7 @@ fn to_request(action: Action) -> Result<Request> {
             model,
             effort,
             detach,
+            worktree,
         }) => Request::AgentSpawn {
             prompt,
             name,
@@ -460,6 +467,7 @@ fn to_request(action: Action) -> Result<Request> {
             effort,
             detach,
             notify: true,
+            worktree,
         },
         Action::Agent(Agent::List) => Request::AgentList,
         Action::Agent(Agent::Status { session_id }) => Request::AgentStatus { session_id },
@@ -535,6 +543,7 @@ fn composed_delegate(
             effort,
             detach: false,
             notify: false,
+            worktree: false,
         },
     )?)?;
     let session_id = spawned["session_id"]

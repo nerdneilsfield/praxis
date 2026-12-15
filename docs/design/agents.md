@@ -70,13 +70,13 @@ Python 的 `timeout` 以秒为单位，库四舍五入成毫秒再发给宿主�
 
 子智能体与父会话共享工作区。每个会话的撤销只覆盖自己的写入，所以父会话的 `/revert` 不撤销子智能体的修改；用户要撤销子智能体的修改，就在它的会话里执行 `revert`。
 
-两个子智能体同时修改同一文件时，后写的覆盖先写的。需要隔离时，模型可以在程序里自己建 git worktree，再让子智能体在其中工作，这不需要运行时提供新的能力。
+两个子智能体同时修改同一文件时，后写的覆盖先写的。需要隔离时，`spawn(..., worktree=True)` 让 Daemon 给子会话建独立的 git worktree，见 [Orchestration](orchestration.md#worktree)。
 
 ## 宿主请求
 
 | 请求 | 参数 | 结果 |
 | --- | --- | --- |
-| `agent.spawn` | `prompt`、`name`、`model`、`effort`、`detach`、`notify` | `{session_id}` |
+| `agent.spawn` | `prompt`、`name`、`model`、`effort`、`detach`、`notify`、`worktree` | `{session_id}` |
 | `agent.list` | 无 | `[{session_id, name, status, turn_id, usage}]` |
 | `agent.status` | `session_id` | `{session_id, name, status, turn_id, usage}`，与列表中的一项相同 |
 | `agent.wait` | `session_ids`、`any`、`timeout`（毫秒，可省略） | `{finished, timed_out}`。`finished` 是已结束的 `[{session_id, status, text, reason}]` |
@@ -191,4 +191,4 @@ TUI 的 `/name`、`/watches`、状态行上的“由 builder 唤醒”，以及�
 
 ## 不做的事
 
-不提供广播、频道或 `@all` 这类组地址。不提供任务依赖图或协调者角色。不由运行时创建 git worktree。不允许多层派生。不往其他会话的终端模拟按键；会话之间只通过收件箱交换消息。
+不提供广播、频道或 `@all` 这类组地址。不提供任务依赖图或协调者角色。不允许多层派生。不往其他会话的终端模拟按键；会话之间只通过收件箱交换消息。worker 的 git worktree 由 `spawn` 的 `worktree` 创建，见 [Orchestration](orchestration.md#worktree)。

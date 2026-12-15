@@ -16,8 +16,8 @@ use super::{
         SessionPendingResult, SessionReplyResult, SessionResolveParams, SessionResolveResult,
         SessionRevertResult, SessionRunState, SessionSummary, SessionUnwatchParams,
         SessionWatchInfo, SessionWatchParams, SessionWatchResult, SessionWatchesParams,
-        SessionWatchesResult, SessionsListParams, SessionsListResult, TrustStatusKind,
-        TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
+        SessionWatchesResult, SessionWorktreeRemoveParams, SessionsListParams, SessionsListResult,
+        TrustStatusKind, TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
         WorkspaceCompleteParams, WorkspaceCompleteResult, WorkspaceConfigParams,
         WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceDiffStatus, WorkspaceTrustParams,
         WorkspaceTrustResult,
@@ -1003,6 +1003,17 @@ pub(super) fn session_unwatch(
     Ok(EmptyResult {})
 }
 
+pub(super) fn session_worktree_remove(
+    svc: &Service,
+    params: SessionWorktreeRemoveParams,
+) -> std::result::Result<EmptyResult, ErrorObjectOwned> {
+    let ws = session_workspace(svc, &params.session_id, None)?;
+    check_origin(svc, params.origin.as_ref(), Permission::Control, Some(&ws))?;
+    daemon::worktree_remove_op(svc, &params.session_id, params.force.unwrap_or(false))
+        .map_err(map_op_err)?;
+    Ok(EmptyResult {})
+}
+
 pub(super) fn agent_spawn(
     svc: &Service,
     params: AgentSpawnParams,
@@ -1017,6 +1028,7 @@ pub(super) fn agent_spawn(
         params.effort,
         params.detach.unwrap_or(false),
         params.notify.unwrap_or(true),
+        params.worktree.unwrap_or(false),
     )
     .map_err(map_op_err)?;
     Ok(AgentSpawnResult { session_id })

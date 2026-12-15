@@ -108,7 +108,7 @@ context.unpin(seq: int) -> None
 
 `praxis.parent` 在每次访问时读取环境变量 `PRAXIS_PARENT`。运行时启动 Python 解释器时，若当前会话有所有者，就把所有者的会话 ID 写入该变量；顶层会话会去掉这个变量，`parent` 为 `None`。这个 `Agent` 的 `id` 是所有者的会话 ID，发给宿主的 `session_id` 固定为 `parent`。
 
-`praxis.session(ref)` 返回 `Session`。`Agent` 是它的子类，只多 `wait`。`status`、`send`、`cancel`、`events`、`watch`、`unwatch` 和 `control` 走 `session.*`。`sessions()` 对应 `session.list`。`send` 和 `spawn` 的 `notify` 默认真：目标回合结束、失败或打开待决定事项时，用 `queue` 把答复全文送回。引用的解析和回调由 Daemon 完成，见 [Agents](agents.md#会话之间)。
+`praxis.session(ref)` 返回 `Session`。`Agent` 是它的子类，只多 `wait`。`status`、`send`、`cancel`、`events`、`watch`、`unwatch` 和 `control` 走 `session.*`。`sessions()` 对应 `session.list`。`send` 和 `spawn` 的 `notify` 默认真：目标回合结束、失败或打开待决定事项时，用 `queue` 把答复全文送回。`spawn(..., worktree=True)` 让子会话使用独立的 git worktree，省略或为假时不发送该字段。引用的解析和回调由 Daemon 完成，见 [Agents](agents.md#会话之间)。worktree 的路径和移除见 [Orchestration](orchestration.md#worktree)。
 
 ## 系统提示
 

@@ -22,7 +22,7 @@ Praxis 的 Daemon 持有所有会话，TUI 能看到每个会话的事件，模�
 - Daemon 在 `state/worktrees/<子会话 ID>` 执行 `git worktree add`，新建分支 `praxis/<名字或 ID 前 8 位>`，起点是父工作区当前的 `HEAD`。父工作区里未提交的修改不会带过去；需要时，父会话先提交。
 - 子会话以该 worktree 为工作区，继承父会话的信任状态、模型和执行设置。它的撤销记录只覆盖这个 worktree。
 - 子智能体结束时，通知里带上分支名和相对起点的提交数。合并由父会话的模型或用户用 git 完成，例如 `git merge praxis/rev`。Daemon 不自动合并。
-- `praxis session <ID> worktree remove` 删除 worktree。worktree 有未提交的修改，或分支有未合并到父工作区 `HEAD` 的提交时拒绝，加 `--force` 才删除。分支保留。
+- `praxis session <ID> worktree remove` 删除 worktree，对应 RPC `session/worktreeRemove`。worktree 有未提交的修改，或分支有未合并到父工作区 `HEAD` 的提交时拒绝，加 `--force` 才删除。分支保留。
 - 父工作区不是 git 仓库时，`worktree=True` 返回 `invalid`。
 
 ## 提问

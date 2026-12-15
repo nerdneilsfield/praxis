@@ -16,9 +16,9 @@ use praxis::{
             InboxSteerResult, ModelsListParams, SessionForkResult, SessionIdParams,
             SessionNameParams, SessionNameResult, SessionPendingResult, SessionReplyResult,
             SessionResolveParams, SessionResolveResult, SessionUnwatchParams, SessionWatchesParams,
-            SessionWatchesResult, SessionsListParams, SessionsListResult, TrustStatusKind,
-            TurnCancelParams, TurnCancelResult, WorkspaceConfigParams, WorkspaceTrustParams,
-            WorkspaceTrustResult,
+            SessionWatchesResult, SessionWorktreeRemoveParams, SessionsListParams,
+            SessionsListResult, TrustStatusKind, TurnCancelParams, TurnCancelResult,
+            WorkspaceConfigParams, WorkspaceTrustParams, WorkspaceTrustResult,
         },
     },
     tui::{WorkerConfig, run as run_tui},
@@ -435,6 +435,18 @@ enum SessionOp {
     Watches,
     /// Delete one watch of this session
     Unwatch { watch: String },
+    /// Remove the git worktree of a spawned session. The branch is kept
+    #[command(subcommand)]
+    Worktree(WorktreeOp),
+}
+
+#[derive(Subcommand)]
+enum WorktreeOp {
+    /// Delete the worktree directory. Refuses uncommitted or unmerged work
+    Remove {
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 fn user_mutation() -> Result<()> {
@@ -1519,6 +1531,20 @@ fn session_command(
                         ))?;
                     }
                 }
+            }
+            Worktree(WorktreeOp::Remove { force }) => {
+                let _: EmptyResult = client
+                    .request(
+                        "session/worktreeRemove",
+                        SessionWorktreeRemoveParams {
+                            session_id: id.to_owned(),
+                            force: Some(force),
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)?;
+                out(format!("removed worktree of {id}"))?;
             }
             Unwatch { watch } => {
                 let _: EmptyResult = client

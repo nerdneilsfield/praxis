@@ -1625,3 +1625,125 @@ fn the_daemon_stamps_the_sender_envelope() -> Result<()> {
     drop(daemon);
     Ok(())
 }
+
+fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let output = Command::new("git").current_dir(dir).args(args).output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
+fn git_init(workspace: &Path) -> Result<()> {
+    git(workspace, &["init"])?;
+    git(workspace, &["config", "user.email", "praxis@example.com"])?;
+    git(workspace, &["config", "user.name", "praxis"])?;
+    fs::write(workspace.join("README"), "base\n")?;
+    git(workspace, &["add", "README"])?;
+    git(workspace, &["commit", "-m", "base"])?;
+    Ok(())
+}
+
+#[test]
+fn a_worker_worktree_is_created_and_removed_without_deleting_the_branch() -> Result<()> {
+    let bare = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&bare.home, &bare.workspace, &bare.state)?;
+    let _exec = exec(&bare, &gateway.base_url(), false, "no git")?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(function_call(
+        "praxis host agent spawn --worktree --name bare 'nope' || true",
+    ))?;
+    let followed = gateway.request(Duration::from_secs(10))?;
+    let output = tool_blob(&followed);
+    assert!(output.contains("not a git repository"), "{output}");
+    assert!(
+        children(&bare.state)?.is_empty(),
+        "a non-git spawn created a child"
+    );
+    gateway.respond(final_answer("stopped"))?;
+    drop(daemon);
+
+    let layout = Layout::new()?;
+    git_init(&layout.workspace)?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let _exec = exec(&layout, &gateway.base_url(), false, "spawn a worktree")?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(function_call(
+        "raw=$(praxis host agent spawn --worktree --name rev 'edit the tree')\n\
+         id=$(printf '%s\\n' \"$raw\" | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"session_id\"])')\n\
+         praxis host agent wait \"$id\"\n\
+         printf '%s\\n' \"$raw\"",
+    ))?;
+    let followed = child_then_parent(&mut gateway, "edit the tree", final_answer("edited"))?;
+    assert!(
+        tool_blob(&followed).contains("edited") || tool_blob(&followed).contains("finished"),
+        "{}",
+        tool_blob(&followed)
+    );
+    let parent_id = parent_id(&layout.state)?;
+    let (child_id, name, owner) = children(&layout.state)?
+        .into_iter()
+        .next()
+        .ok_or("no child")?;
+    assert_eq!(name.as_deref(), Some("rev"));
+    assert_eq!(owner, parent_id);
+    let db = db(&layout.state)?;
+    let workspace: String = db.query_row(
+        "SELECT workspace FROM sessions WHERE id=?1",
+        [&child_id],
+        |row| row.get(0),
+    )?;
+    let expected = layout
+        .state
+        .canonicalize()?
+        .join("worktrees")
+        .join(&child_id);
+    assert_eq!(PathBuf::from(&workspace), expected);
+    assert_eq!(
+        git(
+            Path::new(&workspace),
+            &["rev-parse", "--abbrev-ref", "HEAD"]
+        )?,
+        "praxis/rev"
+    );
+    let notice = payloads(&layout.state, &parent_id, "inbox_queued")?;
+    assert!(
+        notice.iter().any(|item| {
+            item["text"].as_str().is_some_and(|text| {
+                text.contains("worktree praxis/rev") && text.contains("commits 0")
+            })
+        }),
+        "{notice:?}"
+    );
+
+    fs::write(Path::new(&workspace).join("dirty.txt"), "x\n")?;
+    let refused = command(&layout.home)
+        .arg("--workspace")
+        .arg(&layout.workspace)
+        .arg("--state-dir")
+        .arg(&layout.state)
+        .args(["session", &child_id, "worktree", "remove"])
+        .output()?;
+    assert!(!refused.status.success(), "dirty worktree was removed");
+    let refused_err = String::from_utf8_lossy(&refused.stderr);
+    assert!(refused_err.contains("uncommitted"), "{refused_err}");
+
+    let removed = cli(
+        &layout,
+        &["session", &child_id, "worktree", "remove", "--force"],
+    )?;
+    assert!(String::from_utf8(removed.stdout)?.contains("removed worktree"));
+    assert!(!expected.exists(), "worktree directory still exists");
+    let branches = git(&layout.workspace, &["branch", "--list", "praxis/rev"])?;
+    assert!(branches.contains("praxis/rev"), "{branches}");
+    gateway.respond(final_answer("parent done"))?;
+    drop(daemon);
+    Ok(())
+}

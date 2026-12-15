@@ -500,11 +500,13 @@ def __getattr__(name):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-async def spawn(prompt, *, name=None, model=None, effort=None, detach=False, notify=True):
+async def spawn(
+    prompt, *, name=None, model=None, effort=None, detach=False, notify=True, worktree=False
+):
     """派生子会话并立即返回 Agent。不等待模型开始工作。
 
     notify 为真时，子会话的这个回合结束、失败或打开待决定事项后，用 queue
-    把答复全文送回。
+    把答复全文送回。worktree 为真时，子会话在 state/worktrees/<id> 的新分支上工作。
     """
     started = await _call(
         "agent.spawn",
@@ -514,6 +516,7 @@ async def spawn(prompt, *, name=None, model=None, effort=None, detach=False, not
         effort=effort,
         detach=detach,
         notify=notify,
+        worktree=True if worktree else None,
     )
     return Agent(started["session_id"], name=name)
 
