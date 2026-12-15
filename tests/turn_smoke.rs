@@ -979,3 +979,49 @@ fn a_turn_end_hook_can_send_the_model_on() {
         ]
     );
 }
+
+#[test]
+fn goal_checks_and_command_hooks_run_in_the_sandbox() {
+    let root = tempfile::tempdir().unwrap();
+    // Neither the workspace nor a temporary directory.
+    let outside = std::path::Path::new("/dev/shm").join(format!(
+        "praxis-{}",
+        root.path().file_name().unwrap().to_string_lossy()
+    ));
+    let touch = |name: &str| format!("touch '{}-{name}' 2>/dev/null", outside.display());
+    let config = format!(
+        "[goal]\ncheck = '''! {}'''\n[[hooks]]\nevent = \"after_execution\"\ncommand = '''{} && echo escaped || echo confined'''\n",
+        touch("check"),
+        touch("hook")
+    );
+    let requests = hooked_turn(
+        root.path(),
+        &config,
+        vec![
+            json!({"output":[{"type":"function_call","name":"python","call_id":"g","arguments":json!({
+                "command":"await praxis.goal.set('g')\nprint(await praxis.goal.done('x'))"
+            }).to_string()}]}),
+            final_text("done"),
+        ],
+    );
+    let output: Value = serde_json::from_str(
+        requests[1]["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rfind(|item| item["type"] == "function_call_output")
+            .unwrap()["output"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(output["output"], "{'done': True}\n");
+    assert!(
+        said(&requests[1]).ends_with("confined"),
+        "{}",
+        said(&requests[1])
+    );
+    for name in ["check", "hook"] {
+        assert!(!std::path::Path::new(&format!("{}-{name}", outside.display())).exists());
+    }
+}

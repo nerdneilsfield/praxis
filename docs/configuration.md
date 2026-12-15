@@ -265,4 +265,4 @@ def after_execution(event):
 
 函数返回字符串等同于命令 hook 的标准输出，返回 `{"block": "原因"}` 等同于退出码 2，返回 `None` 无事。`before_execution` 与 `after_execution` 在会话的 Python 解释器中运行，可以直接使用 `praxis`；`turn_end` 在独立的 `python3` 中运行，没有宿主连接。详见 [Python 库](design/python.md#钩子)。
 
-> 警告：hook 以当前用户权限运行，与模型程序一样没有沙箱隔离。配置前确认命令内容与 `hooks/` 目录下文件的来源可信。
+> 警告：hook 与模型程序一样在 `[sandbox]` 设定的 sandbox 里以当前用户权限运行；`mode = "off"` 时没有任何隔离。sandbox 只限制写入和联网，hook 仍能读取所有文件。配置前确认命令内容与 `hooks/` 目录下文件的来源可信。

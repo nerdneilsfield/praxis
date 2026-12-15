@@ -1648,18 +1648,13 @@ impl Session {
         delegation: Option<&Delegation>,
     ) -> Vec<Verdict> {
         let mut verdicts = Vec::new();
-        let references = self.fixed.env_references();
+        let artifacts = self.history.state.join("artifacts");
         for hook in &plan.commands {
             // A cancelled turn starts no hook.
             if self.cancellation.is_cancelled() {
                 break;
             }
-            let process = hooks::command(
-                hook,
-                &self.history.workspace,
-                &self.fixed.execution,
-                &references,
-            );
+            let process = hooks::command(hook, &self.history.workspace, &artifacts, &self.fixed);
             verdicts.extend(hooks::run_command(
                 process,
                 event,
@@ -1723,15 +1718,18 @@ impl Session {
             // There is no host connection at the end of a turn: a plain
             // process, the program on its standard input.
             HookEvent::TurnEnd => {
-                let references = self.fixed.env_references();
-                let process =
-                    hooks::python(&self.history.workspace, &self.fixed.execution, &references);
-                match hooks::run(
-                    process,
-                    program,
-                    self.history.cancellation(),
-                    self.fixed.execution.result_bytes,
-                ) {
+                let artifacts = self.history.state.join("artifacts");
+                let run = hooks::python(&self.history.workspace, &artifacts, &self.fixed).and_then(
+                    |process| {
+                        hooks::run(
+                            process,
+                            program,
+                            self.history.cancellation(),
+                            self.fixed.execution.result_bytes,
+                        )
+                    },
+                );
+                match run {
                     Ok(output) => (
                         output.code.is_none(),
                         format!("{}\n{}", output.stdout, output.stderr),

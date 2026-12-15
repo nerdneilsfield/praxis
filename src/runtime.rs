@@ -71,7 +71,8 @@ struct GoalCheck {
     output: String,
 }
 
-/// Run the goal's check command with the session shell in the workspace.
+/// Run the goal's check command with the session shell in the workspace,
+/// inside the session's sandbox.
 /// It has its own ten-minute limit and follows turn cancellation.
 fn run_goal_check(
     history: &History,
@@ -83,7 +84,12 @@ fn run_goal_check(
     let stdout = file.try_clone()?;
     let stderr = file.try_clone()?;
     let env_references = config.env_references();
-    let mut process = Command::new(&config.execution.shell);
+    let mut process = crate::sandbox::command(
+        &config.sandbox,
+        &history.workspace,
+        &history.state.join("artifacts"),
+        &config.execution.shell,
+    )?;
     config.execution.filter_env(&mut process, &env_references);
     process
         .arg("-c")

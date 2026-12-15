@@ -37,7 +37,8 @@ pub enum Outcome {
 
 /// Answers the questions of `refine`, `distill` and `revert`. On a terminal it
 /// asks. Without one, nothing is accepted unless `--yes` was given, and every
-/// refusal is listed on standard error.
+/// refusal is listed on standard error. Escalations are asked on a terminal
+/// only: `--yes` never lets a program out of the sandbox.
 #[derive(Default)]
 pub struct Confirmer {
     yes: bool,
@@ -57,11 +58,7 @@ impl Confirmer {
             return Ok(true);
         }
         if io::stdin().is_terminal() {
-            eprintln!("{detail}");
-            eprint!("{question} [y/N] ");
-            io::stderr().flush()?;
-            let mut answer = String::new();
-            return Ok(io::stdin().read_line(&mut answer)? != 0 && accept_answer(&answer));
+            return ask(detail, question);
         }
         eprintln!("{detail}");
         eprintln!("refused {what}: standard input is not a terminal; pass --yes to accept");
@@ -78,8 +75,11 @@ impl Confirmer {
     }
 
     fn outside(&mut self, justification: &str, code: &str) -> Result<bool> {
-        self.answer(
-            "escalation",
+        if !io::stdin().is_terminal() {
+            eprintln!("refused escalation: standard input is not a terminal");
+            return Ok(false);
+        }
+        ask(
             &format!("{justification}\n{code}"),
             "run this once outside the sandbox?",
         )
@@ -93,6 +93,15 @@ impl Confirmer {
             Err(format!("not confirmed: {}", self.refused.join(", ")).into())
         }
     }
+}
+
+/// Ask on the terminal and read a yes or a no.
+fn ask(detail: &str, question: &str) -> Result<bool> {
+    eprintln!("{detail}");
+    eprint!("{question} [y/N] ");
+    io::stderr().flush()?;
+    let mut answer = String::new();
+    Ok(io::stdin().read_line(&mut answer)? != 0 && accept_answer(&answer))
 }
 
 impl Approver for Confirmer {

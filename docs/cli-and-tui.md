@@ -52,7 +52,7 @@ turn continues in background · praxis --session <id>
 | `praxis [OPTIONS] [PROMPT]` | 在终端打开 TUI，可附带首条消息；无终端时以退出码 `2` 失败 |
 | `praxis chat [OPTIONS] [<QUESTION>...]` | 以 inline 模式打开快速对话（无视 `[tui].fullscreen`）；无 `--session` / `--last` 时只开一个新会话，不恢复上次 TUI 的标签页；给出问题时作为首条消息发出，否则仅打开输入框，可在下面继续追问，`/quit` 或 `Ctrl+D` 退出后记录留在终端回滚区 |
 | `praxis grill [OPTIONS] <TOPIC>...` | 打开 TUI，并把内置的拷问模板作为首条消息发出，等同于在 TUI 里输入 `/grill <TOPIC>`。接受与 `praxis` 相同的 `--session`、`--last`、`--model`、`--effort`、`--base-url`；指定会话时消息发给该会话，否则开新会话 |
-| `praxis exec [OPTIONS] <PROMPT>` | 非交互执行一轮。`<PROMPT>` 为 `-` 时从标准输入读取原文；`--json` 输出 JSONL 事件流；`--foreground` 在当前进程执行而不经过 Daemon；`--yes` 自动接受所有确认，包括模型请求的越权运行；模型的结构化提问（`praxis.ask_user`）一律拒绝 |
+| `praxis exec [OPTIONS] <PROMPT>` | 非交互执行一轮。`<PROMPT>` 为 `-` 时从标准输入读取原文；`--json` 输出 JSONL 事件流；`--foreground` 在当前进程执行而不经过 Daemon；`--yes` 自动接受写入与撤销确认，不批准越权运行；模型的结构化提问（`praxis.ask_user`）一律拒绝 |
 | `praxis sessions [--all] [--json]` | 列出当前 `project`（Git 仓库主检出及其 worktree 共用）的顶层会话；`--all` 列出全部项目，并将子会话缩进两空格列在其父会话下方 |
 | `praxis groups` | 列出所有会话组及其创建者和成员数量 |
 | `praxis group <NAME> create` | 创建指定名称的组 |

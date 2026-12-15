@@ -12,7 +12,7 @@
 use crate::{
     Result,
     cancel::{Cancellation, ProcessGroup, set_pdeathsig},
-    config::{Config, Execution, Hook, HookEvent},
+    config::{Config, Hook, HookEvent, SessionConfig},
 };
 use serde_json::{Value, json};
 use std::{
@@ -113,13 +113,23 @@ impl Hooks {
     }
 }
 
-/// Prepare a hook process: in the workspace, with the environment of a
-/// program of the model, and in a process group of its own, so that stopping
-/// the hook stops what it started. A sandbox wraps the command here.
-fn prepare(process: &mut Command, workspace: &Path, options: &Execution, env: &[String]) {
+/// Prepare a hook process: in the session's sandbox and workspace, with the
+/// environment of a program of the model, and in a process group of its
+/// own, so that stopping the hook stops what it started. `artifacts` is the
+/// output archive the sandbox keeps writable.
+fn prepare(
+    program: &str,
+    workspace: &Path,
+    artifacts: &Path,
+    config: &SessionConfig,
+) -> Result<Command> {
+    let mut process = crate::sandbox::command(&config.sandbox, workspace, artifacts, program)?;
     process.current_dir(workspace).process_group(0);
-    options.filter_env(process, env);
-    set_pdeathsig(process);
+    config
+        .execution
+        .filter_env(&mut process, &config.env_references());
+    set_pdeathsig(&mut process);
+    Ok(process)
 }
 
 /// A command hook: `[execution].shell -c COMMAND`, with the event to read on
@@ -127,22 +137,24 @@ fn prepare(process: &mut Command, workspace: &Path, options: &Execution, env: &[
 pub(crate) fn command(
     hook: &str,
     workspace: &Path,
-    options: &Execution,
-    env: &[String],
-) -> Command {
-    let mut process = Command::new(&options.shell);
+    artifacts: &Path,
+    config: &SessionConfig,
+) -> Result<Command> {
+    let mut process = prepare(&config.execution.shell, workspace, artifacts, config)?;
     process.args(["-c", hook]);
-    prepare(&mut process, workspace, options, env);
-    process
+    Ok(process)
 }
 
 /// A `python3` that reads its program from standard input, for Python hooks
 /// that run outside an execution.
-pub(crate) fn python(workspace: &Path, options: &Execution, env: &[String]) -> Command {
-    let mut process = Command::new("python3");
+pub(crate) fn python(
+    workspace: &Path,
+    artifacts: &Path,
+    config: &SessionConfig,
+) -> Result<Command> {
+    let mut process = prepare("python3", workspace, artifacts, config)?;
     process.arg("-");
-    prepare(&mut process, workspace, options, env);
-    process
+    Ok(process)
 }
 
 /// What a hook process ended with. `code` is `None` when it was stopped
@@ -260,7 +272,7 @@ impl Output {
 
 /// Run one command hook and return what the session makes of how it ended.
 pub(crate) fn run_command(
-    process: Command,
+    process: Result<Command>,
     event: HookEvent,
     hook: &str,
     payload: &Value,
@@ -273,7 +285,7 @@ pub(crate) fn run_command(
             event.as_str()
         )))
     };
-    match run(process, &payload.to_string(), cancellation, limit) {
+    match process.and_then(|process| run(process, &payload.to_string(), cancellation, limit)) {
         Ok(output) => output.verdict(event, hook),
         Err(error) => failed(error.to_string()),
     }

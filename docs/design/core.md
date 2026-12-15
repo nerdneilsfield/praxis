@@ -98,7 +98,7 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 
 ### Sandbox 与越权
 
-常驻解释器、`praxis host process start` 启动的后台进程和用户的 `!sh`、`!py` 都在 sandbox 里运行，策略来自全局配置的 `[sandbox]`（见 [配置](../configuration.md)）。默认 `workspace-write`：程序可以读任何文件，只能写工作区、`/tmp`、`$TMPDIR` 和 `writable_roots`；不能联网，也不能新建 Unix socket。工作区是 git worktree 时，`git rev-parse --git-common-dir` 指向的目录同样可写，这样子会话能直接 `git commit`。`read-only` 只保留 `/tmp` 和 `$TMPDIR` 可写。两种模式下，会话输出归档目录 `<state_dir>/artifacts` 都可写，因为程序的输出经这里落盘；状态目录的其余部分（会话历史、项目信任）不可写。
+常驻解释器、`praxis host process start` 启动的后台进程、用户的 `!sh`、`!py`、目标检查命令和 hooks（命令 hook 与 Python hook）都在 sandbox 里运行，策略来自全局配置的 `[sandbox]`（见 [配置](../configuration.md)）。默认 `workspace-write`：程序可以读任何文件，只能写工作区、`/tmp`、`$TMPDIR` 和 `writable_roots`；不能联网，也不能新建 Unix socket。工作区是 git worktree 时，`git rev-parse --git-common-dir` 指向的目录同样可写，这样子会话能直接 `git commit`。`read-only` 只保留 `/tmp` 和 `$TMPDIR` 可写。两种模式下，会话输出归档目录 `<state_dir>/artifacts` 都可写，因为程序的输出经这里落盘；状态目录的其余部分（会话历史、项目信任）不可写。
 
 宿主不在自身进程里施加限制，而是经隐藏子命令 `praxis sandbox [--mode M] [--network] [--writable PATH]... -- 程序` 启动解释器：子命令先限制自己，再 `exec` 目标程序，此后程序派生的所有子进程都继承同一限制。Linux 用 Landlock 限制写入（读取不受限），用 seccomp 让 `socket` 对 Unix socket 一律失败、对其他协议族在禁网时失败，并禁止 io_uring；`socketpair` 不受影响，宿主通道依赖它。macOS 调用 `/usr/bin/sandbox-exec`，Seatbelt 规则改编自 OpenAI Codex（Apache-2.0，见 `src/sandbox/*.sbpl`）。内核不支持 Landlock 时，解释器拒绝启动并提示可以把 `mode` 设为 `"off"`，不静默降级。这个子命令也可以直接在终端里用来检查策略，例如 `praxis sandbox -- sh -c 'touch ~/x'` 会失败。
 
@@ -108,7 +108,7 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 
 模型需要越出 sandbox 时（例如联网安装依赖、写工作区外的缓存），在 `shell` 或 `python` 调用里加 `escalate: true` 和一句 `justification`。`approval = "on-request"` 时，宿主打开一个 `kind = "escalate"` 的决定，摘要是理由，正文是完整程序；这个决定不受 `[decisions.*]` 超时规则影响，一直等到用户回答或回合取消。批准后，宿主用与常驻解释器相同的引导脚本起一个一次性进程，在 sandbox 外运行这段程序：Python 仍支持顶层 `await` 和 `praxis` 库，Bash 仍可调用 `praxis host`。这个进程不共享常驻解释器的变量、导入和当前目录，结束后即回收。拒绝时调用结果为 `{"error": "user denied escalation"}`；`approval = "never"` 时直接返回 `{"error": "escalation disabled by approval = never"}`。`mode = "off"` 时没有 sandbox，`escalate` 被忽略，程序照常在常驻解释器里运行。
 
-前台模式（`praxis exec --foreground`）在终端上直接询问；标准输入不是终端时，除非传了 `--yes`，越权一律拒绝，命令最后以“not confirmed”失败。本地派生的子会话和 ACP 之外无人应答的场合同样按拒绝处理。
+`praxis exec`（包括 `--foreground`）在终端上直接询问；标准输入不是终端时越权一律拒绝，模型收到上面的拒绝错误，回合照常继续。`--yes` 只接受写入和撤销确认，从不批准越权。本地派生的子会话等无人应答的场合同样按拒绝处理。
 
 ### 并发与结果归属
 
