@@ -2,7 +2,7 @@
 
 ## 文件位置与优先级
 
-全局配置默认为 `$HOME/.config/praxis/config.toml`。当通过 `--config` 或 `PRAXIS_CONFIG` 指定其他路径时，同目录下的 `models.json`、`mcp.json`、`auth.json`、`active-accounts.json`、`AGENTS.md`、`memories/MEMORY.md` 与 `skills/` 同步切换到该目录。远端同步的模型目录缓存 `catalog.cache` 保存在状态目录（默认 `$HOME/.local/state/praxis`）。
+全局配置默认为 `$HOME/.config/praxis/config.toml`。当通过 `--config` 或 `PRAXIS_CONFIG` 指定其他路径时，同目录下的 `models.json`、`mcp.json`、`auth.json`、`active-accounts.json`、`AGENTS.md`、`memories/MEMORY.md` 与 `skills/` 同步切换到该目录。远端同步的模型目录缓存 `catalog.cache` 与模型元数据缓存 `model-metadata.json` 保存在状态目录（默认 `$HOME/.local/state/praxis`）。
 
 配置值按以下优先级由高到低生效：
 
@@ -10,7 +10,9 @@
 2. 环境变量：`PRAXIS_CONFIG`、`PRAXIS_STATE_DIR`、`PRAXIS_MODEL`、`PRAXIS_BASE_URL`
 3. 配置文件：`models.json` 与 `config.toml`
 4. 状态目录缓存：`catalog.cache`
-5. 内置模型目录与默认值
+5. 内置模型目录
+6. 模型元数据缓存 `model-metadata.json`（只补前几层都没有给出的上下文窗口、输出上限与价格）
+7. 默认值
 
 传递 `--remote <HOST>` 或 `PRAXIS_REMOTE` 时，客户端转而在远端主机上按同一顺序解析远端的配置与状态目录（仅由 `--remote` 和 `PRAXIS_REMOTE` 控制连接目标）。
 
@@ -72,6 +74,17 @@
 | 手动强制刷新 | 运行 `praxis models --refresh`，同步远端内置目录至 `catalog.cache` 并刷新自定义 provider 模型列表 |
 | 启动后台检查 | 进入 TUI 时在后台按 4 小时有效期检查并刷新，不阻塞界面渲染 |
 | 按需刷新 | 运行 `praxis models`、无参数 `/model`，或选用了尚未出现在本地目录中的订阅模型标识（如 `cline-pass/...`）时请求远端；非订阅与直连模式不联网查询 |
+
+### 上下文窗口与价格的默认来源
+
+很多模型条目只有 `id`（例如从自定义 provider 的 `GET /models` 同步来的列表），没有上下文窗口和价格。对这些缺失字段，Praxis 用两份公开数据补齐：[models.dev](https://models.dev/api.json) 与 LiteLLM 的 [`model_prices_and_context_window.json`](https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json)。
+
+- 只补 `models.json`、`catalog.cache` 与内置目录都没有给出的字段：`contextWindow`、`maxTokens` 与 `cost` 中为空的各项。显式配置始终优先。
+- 补上的值与手工填写的值一样用于上下文预算、用量与费用统计以及 `praxis models` 输出。`maxTokens` 取数据中的输出上限，若不小于上下文窗口则不采用；补齐后如果 `maxTokens` 不小于上下文窗口，则改为上下文窗口的一半。
+- 匹配顺序：先找 models.dev 中同一 provider id 下 `id` 完全相同的条目；再按归一化名称匹配；最后按去掉后缀的名称匹配。归一化会转为小写，去掉路由前缀（`openrouter/anthropic/`、`bedrock/…/`、`us.anthropic.` 等），并把版本号中的 `.` 视同 `-`（`claude-sonnet-4.5` 与 `claude-sonnet-4-5` 相同）。去后缀会去掉 `:free`、`:thinking`、`@20250929`、Bedrock 的 `-v1:0`、`-latest`、`-thinking` 与日期（`-20250929`、`-2025-04-14`）。
+- 同一名称有多个候选时，依次取 models.dev 中模型厂商自己的条目、LiteLLM 中不带路由前缀的条目、models.dev 其他条目、LiteLLM 其他条目；每个字段取第一个有值的候选。这样转售商的加价不会盖过厂商原价。
+- 数据只由 daemon 获取：daemon 启动约 1 分钟后检查缓存，之后每小时检查一次，缓存超过 24 小时才重新下载（单次超时 60 s）。某个来源下载失败时保留它的旧数据。加载配置只读缓存文件，从不等待网络；离线时使用旧缓存，没有缓存时不补任何字段。
+- 需要网络访问 `models.dev` 与 `raw.githubusercontent.com`。
 
 ## 全局 `config.toml`
 
@@ -166,7 +179,7 @@ workspaces = ["~/src/repo"]
 }
 ```
 
-目录中的模型统一以 `<provider>/<id>` 注册；通过 `[model].name`、`--model`、`PRAXIS_MODEL` 或 `/model` 选择时可传入 `<provider>/<id>`，当某个 `id` 在目录中唯一时可直接传 `<id>`。每个 provider 支持配置 `name`、`baseUrl`、`defaultModel`、`api`、`apiKey`、`apiKeyEnv` 与 `headers`，单个模型条目可覆盖 `baseUrl` 与 `api`，并配置 `name`、`contextWindow`（默认 `128000`）、`maxTokens`（默认 `16384`）与 `cost`；`api` 可取 `"openai-responses"`、`"openai-completions"`、`"anthropic-messages"` 或 `"openai-codex-responses"`。
+目录中的模型统一以 `<provider>/<id>` 注册；通过 `[model].name`、`--model`、`PRAXIS_MODEL` 或 `/model` 选择时可传入 `<provider>/<id>`，当某个 `id` 在目录中唯一时可直接传 `<id>`。每个 provider 支持配置 `name`、`baseUrl`、`defaultModel`、`api`、`apiKey`、`apiKeyEnv` 与 `headers`，单个模型条目可覆盖 `baseUrl` 与 `api`，并配置 `name`、`contextWindow`、`maxTokens` 与 `cost`；未配置时先按[模型元数据](#上下文窗口与价格的默认来源)补齐，仍无数据时 `contextWindow` 取 `128000`、`maxTokens` 取 `16384`、价格为未知；`api` 可取 `"openai-responses"`、`"openai-completions"`、`"anthropic-messages"` 或 `"openai-codex-responses"`。
 
 `apiKey` 与 `headers` 字段值支持 `$VAR` / `${VAR}` 与 `~` 展开，也支持以 `!` 开头通过 `/bin/sh -c <cmd>` 取值（如 `"!pass show api/openai"`，取标准输出并去除首尾空白）。`models.json` 引用到的环境变量名会自动加入子进程环境变量过滤清单，防止模型执行的命令或本地 MCP 服务读取用户密钥，展开后的凭据与请求头值也不会写入 `history.db`。`cost` 下的 `input`、`cacheRead`、`cacheWrite` 与 `output` 单位均为美元 / 百万 token。
 
