@@ -10,7 +10,7 @@ praxis trust allow
 praxis trust deny
 ```
 
-> **Caution:** 执行 `praxis trust allow` 后，Praxis 会在创建或重载会话时自动加载项目目录下的 `AGENTS.md`、记忆、`.agents/skills/` 与 `.praxis/mcp.json`（含其定义的本地 `stdio` MCP 启动命令）。模型调用的本地命令以当前用户权限运行，项目信任不提供系统沙箱隔离；授权前请核对项目中的上述配置文件。
+> 警示：执行 `praxis trust allow` 后，Praxis 会在创建或重载会话时自动加载项目目录下的 `AGENTS.md`、记忆、`.agents/skills/` 以及 `.praxis/mcp.json` 中配置的本地 `stdio` MCP 启动命令。模型调用的本地命令以当前用户权限运行，项目信任不提供系统沙箱隔离，授权不可信仓库可能导致任意本地命令被执行；授权前先检查上述项目文件。
 
 信任状态按项目根目录保存在状态目录的 `projects.toml` 中；Git 仓库取仓库根目录，非 Git 目录取工作区目录。执行 `praxis trust deny` 撤销项目信任后，之前创建的会话在下一次打开、运行或重载之前需要重新执行 `praxis trust allow` 才能继续以受信任状态访问扩展配置。
 
@@ -21,10 +21,7 @@ Praxis 在创建会话时固定以下入口文件内容作为上下文快照：
 - 全局范围：全局配置目录下的 `AGENTS.md` 与 `memories/MEMORY.md`，默认位于 `$HOME/.config/praxis/`；
 - 项目范围：项目受信任时，读取工作区根目录下的 `AGENTS.md` 与 `<memory_dir>/MEMORY.md`。`<memory_dir>` 默认为 `.praxis/memories`，可通过 `.praxis/project.toml` 或 `[workspaces."<abs_path>"]` 修改。
 
-修改上述文件或切换项目信任后，在会话内执行以下命令更新：
-
-- **重新加载入口快照、信任、技能与 MCP 配置**：TUI 输入 `/reload`，或在命令行运行 `praxis session <ID> reload`。
-- **整理记忆**：整理项目记忆运行 `/refine` 或 `praxis session <ID> refine [--yes]`；整理全局记忆运行 `/refine global` 或 `praxis session <ID> refine --global [--yes]`。模型生成待变更文件后，Praxis 先展示完整 diff，等待终端确认 `y`、`yes` 或命令行传入 `--yes` 后再写入磁盘。记忆整理只调整记忆文件，不修改 `AGENTS.md`。
+修改上述文件或切换项目信任后，可在 TUI 输入 `/reload` 或运行 `praxis session <ID> reload` 重新加载入口快照、项目信任、技能与 MCP 配置。需要整理经验时，运行 `/refine` 或 `praxis session <ID> refine [--yes]` 整理项目记忆，运行 `/refine global` 或 `praxis session <ID> refine --global [--yes]` 整理全局记忆；模型生成待变更文件后，Praxis 先展示完整 diff，等待终端确认 `y`、`yes` 或命令行传入 `--yes` 后再写入磁盘。记忆整理只调整记忆文件，不修改 `AGENTS.md`。
 
 ## 自定义技能
 

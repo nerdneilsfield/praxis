@@ -1,13 +1,6 @@
 # Praxis
 
-Praxis 是一个 Rust 编写的终端代码代理，提供交互式 TUI、单轮 CLI、常驻 Daemon、编辑器 ACP 服务与嵌入式 `praxis` Python 库。Praxis 支持 Linux 与 macOS 的 `x86_64`、`aarch64` 架构，采用 [MIT License](LICENSE)。
-
-## 核心能力
-
-- **跨终端后台会话**：所有会话状态和回滚快照写入 SQLite WAL，运行中的回合由 Daemon 持有，断开终端或经 SSH 连接 `--remote` 后可继续查看进度、取消或中途发送 `steer` / `redirect`。
-- **多会话编排**：TUI 支持多标签页与全屏看板；模型在会话内的 Bash 解释器通过 `praxis host`、在 Python 解释器通过预导入的 `praxis` 库派生子会话、组建协作组或发起跨会话提问。
-- **可控工作区变更**：所有文件读写和命令执行在工作区本地直接生效；`refine` 与 `distill` 在写盘前输出完整 diff，`revert` 输出受影响路径预览，均在终端或远程批准后修改文件。
-- **多种接入入口**：支持交互式 TUI、`praxis exec` 脚本模式、`praxis acp` 编辑器协议，以及由 Daemon 托管启动的外部渠道 Bridge（如飞书）。
+Praxis 是一个 Rust 编写的终端代码代理，支持 Linux 与 macOS 的 `x86_64`、`aarch64` 架构，采用 [MIT License](LICENSE)。它把交互式 TUI、单轮 CLI、常驻 Daemon、编辑器 ACP 服务与内嵌 `praxis` Python 库接到同一套会话历史和执行核心，可在本地多标签页、全屏看板以及经 SSH `--remote` 连接的远程终端间继续对话、派发收件箱指令或派生子会话。在修改工作区文件前，`refine`、`distill` 与 `revert` 会先输出完整 diff 或受影响路径预览，经确认后才会落盘。
 
 ## 安装
 
@@ -31,28 +24,28 @@ praxis --help
 
 ## 快速开始
 
-> **Warning:** Praxis 直接以当前用户权限在工作区中执行 Bash 与 Python 代码，不提供容器或系统沙箱。仅在信任的项目和模型网关中使用，并在全局 `[execution]` 中配置 `env_exclude` 过滤需要隔离的环境变量。
+> 警告：在运行模型生成的 Bash 与 Python 代码时，Praxis 直接以当前用户权限在工作区中执行命令，不提供容器或系统沙箱，误操作或不可信输入可能损坏本地文件或读取进程环境中的敏感数据。仅在信任的项目和模型网关下运行 Praxis，并在全局 `[execution]` 中配置 `env_exclude` 过滤需要隔离的环境变量。
 
 1. **配置模型认证（二选一）**
 
-   - **登录订阅或内置账户**：运行以下命令完成 OAuth 授权或录入 API key，凭据写入 `$HOME/.config/praxis/auth.json`（Unix 权限 `0600`）。支持 OAuth 的账户为 `openai-codex`、`github-copilot`、`kimi-coding`、`zcode`、`minimax-code` 与 `minimax-code-global`。未显式设置默认模型与 `base_url` 时，Praxis 按内置顺序选用首个已登录账户的默认模型。
+   登录订阅或内置账户时，运行以下命令完成 OAuth 授权或录入 API key，凭据保存在 `$HOME/.config/praxis/auth.json`（Unix 权限 `0600`）。支持 OAuth 的账户包括 `openai-codex`、`github-copilot`、`kimi-coding`、`zcode`、`minimax-code` 与 `minimax-code-global`。未显式设置默认模型与 `base_url` 时，Praxis 按内置顺序选用首个已登录账户的默认模型。
 
-     ```bash
-     praxis auth login openai-codex
-     ```
+   ```bash
+   praxis auth login openai-codex
+   ```
 
-   - **接入直连网关**：在 `$HOME/.config/praxis/config.toml` 配置默认模型、OpenAI Responses API `/v1` 根路径与密钥环境变量；无鉴权本地网关将 `api_key_env` 设为空字符串 `""`。
+   接入直连网关时，在 `$HOME/.config/praxis/config.toml` 配置默认模型、OpenAI Responses API `/v1` 根路径与密钥环境变量，并导出对应环境变量；无鉴权本地网关将 `api_key_env` 设为空字符串 `""`。
 
-     ```toml
-     [model]
-     name = "gpt-5.4"
-     base_url = "https://gateway.example/v1"
-     api_key_env = "PRAXIS_API_KEY"
-     ```
+   ```toml
+   [model]
+   name = "gpt-5.4"
+   base_url = "https://gateway.example/v1"
+   api_key_env = "PRAXIS_API_KEY"
+   ```
 
-     ```bash
-     export PRAXIS_API_KEY="<your_api_key>"
-     ```
+   ```bash
+   export PRAXIS_API_KEY="<your_api_key>"
+   ```
 
 2. **核对生效配置**
 

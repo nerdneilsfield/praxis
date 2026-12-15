@@ -75,9 +75,11 @@ cargo bench --bench session_resume
 
 ### 协议与运行时扩展入口
 
-- **Bash 宿主接口**：回合内的 Shell 程序通过 `praxis host --help` 查看并调用宿主能力，如 `praxis host history read --after 12`，详情见 [核心设计](design/core.md)。
-- **Python 库接口**：回合内 Python 解释器自动将内嵌的 [`src/python/praxis/__init__.py`](../src/python/praxis/__init__.py) 注入 `sys.path` 并预导入为 `praxis`，详情见 [Python 库设计](design/python.md)。
-- **Daemon JSON-RPC Schema**：运行 `praxis daemon schema` 输出全部方法、参数与通知类型的完整 JSON Schema（详见 [RPC 规范](design/rpc.md)）。
+| 扩展接口 | 使用入口 | 规范文档 |
+| --- | --- | --- |
+| Bash 宿主接口 | 回合内运行 `praxis host --help`，如 `praxis host history read --after 12` | [核心设计](design/core.md) |
+| 内嵌 Python `praxis` 库 | Python 解释器自动将 [`src/python/praxis/__init__.py`](../src/python/praxis/__init__.py) 注入 `sys.path` 并预导入 | [Python 库设计](design/python.md) |
+| Daemon JSON-RPC Schema | 运行 `praxis daemon schema` 输出全部方法、参数与通知类型的 JSON Schema | [RPC 规范](design/rpc.md) |
 
 ## 交叉编译与打包
 

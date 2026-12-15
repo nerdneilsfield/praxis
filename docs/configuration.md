@@ -16,7 +16,7 @@
 
 ## 账户认证与内置订阅
 
-> **Caution:** `auth.json` 存储 OAuth 刷新令牌与明文 API key（Unix 文件权限设为 `0600`）。将其保留在本机私有配置目录中，避免提交到版本控制仓库或放入多人共享目录，以免泄露账户凭据。
+> 警示：`auth.json` 存储 OAuth 刷新令牌与明文 API key，Unix 下文件权限设为 `0600`。将其随仓库提交或放到共享目录会泄露账户凭据；始终把 `auth.json` 保留在本机私有配置目录中。
 
 使用 `praxis auth login <provider>`（或在 TUI 输入 `/login`）保存凭据，使用 `praxis auth logout <provider>` 删除凭据，使用 `praxis auth status` 查看状态。在未显式指定 `--model`、`PRAXIS_MODEL`、`[model].name`，且未指定 `--base-url` 或 `[model].base_url` 时，Praxis 按内置顺序选择首个已登录账户的默认模型（该回退逻辑不检查 `models.json`）。
 
@@ -61,11 +61,13 @@
 
 远端模型列表缓存在状态目录的 `catalog.cache` 中，请求采用 HTTP `ETag` 与 `4 s` 单次超时，默认缓存有效期为 4 小时。其中 `clinepass` 从 `https://api.cline.bot/api/v1/ai/cline/recommended-models` 仅读取 `clinePass` 列表，其余内置 provider 从 `https://pi.dev` 同步，`zcode`、`minimax-code` 与 `minimax-code-global` 继承对应上游列表变化。
 
-以下时机触发刷新：
+以下三类情况会触发远端目录刷新：
 
-- **手动强制刷新**：运行 `praxis models --refresh`。
-- **启动后台检查**：进入 TUI 时在后台按 4 小时有效期刷新，不阻塞界面渲染。
-- **按需刷新**：运行 `praxis models`、无参数 `/model`，或选用了尚未在本地目录中的订阅模型标识（如 `cline-pass/...`）时触发请求；非订阅或直连模式不请求远端目录。
+| 刷新类型 | 触发条件与行为 |
+| --- | --- |
+| 手动强制刷新 | 运行 `praxis models --refresh`，立即向远端同步并更新 `catalog.cache` |
+| 启动后台检查 | 进入 TUI 时在后台按 4 小时有效期检查并刷新，不阻塞界面渲染 |
+| 按需刷新 | 运行 `praxis models`、无参数 `/model`，或选用了尚未出现在本地目录中的订阅模型标识（如 `cline-pass/...`）时请求远端；非订阅与直连模式不联网查询 |
 
 ## 全局 `config.toml`
 
@@ -101,7 +103,7 @@
 
 `[execution]` 仅存于全局配置。`[decisions]`、`[[remote]]`、`[[bridge]]` 与 `[agents]` 也仅从启动 Daemon 时传入的用户配置文件读取（项目配置文件无权修改），前三项修改后需执行 `praxis daemon restart` 生效。
 
-> **Warning:** 将 `[decisions.write].on_timeout` 或 `[decisions.undo].on_timeout` 设为 `"accept"` 后，无人及时应答时 Daemon 会自动批准文件写入或撤销；在 `[[remote]]` 中授予 `"message"` 或 `"decide"` 权限允许远程用户向已授权且所属项目受信任的工作区提交任务或审批写入。配置前请核对允许列表与项目信任状态，并按需限制 `workspaces` 与 `allow` 权限范围。
+> 警告：将 `[decisions.write].on_timeout` 或 `[decisions.undo].on_timeout` 设为 `"accept"` 后，无人及时应答时 Daemon 会自动批准文件写入或撤销，可能导致未审核的变更落盘；在 `[[remote]]` 中授予 `"message"` 或 `"decide"` 权限允许远程用户向授权且所在项目受信任的工作区提交任务或审批写入。配置前核对 `workspaces` 与所属项目的信任状态，并按最小权限原则设置 `allow`；对无人值守的待决定事项保持默认的 `"deny"`。
 
 示例配置：
 
@@ -160,12 +162,9 @@ workspaces = ["~/src/repo"]
 }
 ```
 
-解析与展开规则如下：
+目录中的模型统一以 `<provider>/<id>` 注册；通过 `[model].name`、`--model`、`PRAXIS_MODEL` 或 `/model` 选择时可传入 `<provider>/<id>`，当某个 `id` 在目录中唯一时可直接传 `<id>`。每个 provider 支持配置 `name`、`baseUrl`、`defaultModel`、`api`、`apiKey`、`apiKeyEnv` 与 `headers`，单个模型条目可覆盖 `baseUrl` 与 `api`，并配置 `name`、`contextWindow`（默认 `128000`）、`maxTokens`（默认 `16384`）与 `cost`；`api` 可取 `"openai-responses"`、`"openai-completions"`、`"anthropic-messages"` 或 `"openai-codex-responses"`。
 
-- **标识解析**：目录内模型以 `<provider>/<id>` 注册；通过 `[model].name`、`--model`、`PRAXIS_MODEL` 或 `/model` 选择时，可使用 `<provider>/<id>`，当某个 `id` 在全目录中唯一时可直接传 `<id>`。
-- **字段继承**：provider 支持 `name`、`baseUrl`、`defaultModel`、`api`、`apiKey`、`apiKeyEnv` 与 `headers`；单个模型项可覆盖 `baseUrl` 与 `api`，并配置 `name`、`contextWindow`（默认 `128000`）、`maxTokens`（默认 `16384`）与 `cost`；`api` 取 `"openai-responses"`、`"openai-completions"`、`"anthropic-messages"` 或 `"openai-codex-responses"`。
-- **动态取值与环境变量隔离**：`apiKey` 与 `headers` 值支持 `$VAR` / `${VAR}` 与 `~` 展开，或以 `!` 开头执行 `/bin/sh -c <cmd>`（如 `"!pass show api/openai"`）并取去除首尾空白的标准输出。`models.json` 引用到的环境变量会自动加入子进程过滤清单，展开后的凭据与请求头值不写入 `history.db`。
-- **费用单位**：`cost` 下的 `input`、`cacheRead`、`cacheWrite` 与 `output` 单位均为美元 / 百万 token。
+`apiKey` 与 `headers` 字段值支持 `$VAR` / `${VAR}` 与 `~` 展开，也支持以 `!` 开头通过 `/bin/sh -c <cmd>` 取值（如 `"!pass show api/openai"`，取标准输出并去除首尾空白）。`models.json` 引用到的环境变量名会自动加入子进程环境变量过滤清单，展开后的凭据与请求头值不写入 `history.db`。`cost` 下的 `input`、`cacheRead`、`cacheWrite` 与 `output` 单位均为美元 / 百万 token。
 
 ## 项目配置 `.praxis/project.toml`
 

@@ -37,8 +37,9 @@ praxis host <子命令>
 
 ### 选项作用域
 
-- **全局选项**（适用于任意命令与子命令）：`--workspace <DIR>`、`--config <FILE>`、`--state-dir <DIR>`、`--remote <HOST>`（或环境变量 `PRAXIS_REMOTE`）、`-h`/`--help`、`-V`/`--version`（没有 `version` 子命令）。
-- **会话启动选项**（仅存在于根命令 `praxis` 与 `praxis exec` 上）：`--session <ID>`（与 `--last` 互斥）、`--last`、`--model <NAME>`、`--effort <LEVEL>`、`--base-url <URL>`。全局选项不与任何子命令参数同名冲突。
+全局选项适用于任意命令与子命令，包括 `--workspace <DIR>`、`--config <FILE>`、`--state-dir <DIR>`、`--remote <HOST>`（或环境变量 `PRAXIS_REMOTE`）、`-h`/`--help` 以及 `-V`/`--version`（没有 `version` 子命令）。全局选项不与任何子命令参数同名冲突。
+
+会话启动选项仅出现在根命令 `praxis` 与 `praxis exec` 上，包括 `--session <ID>`（与 `--last` 互斥）、`--last`、`--model <NAME>`、`--effort <LEVEL>` 与 `--base-url <URL>`。
 
 `--remote <HOST>` 启动 `ssh -T <HOST> praxis daemon proxy` 在标准输入输出上承载 JSON-RPC 协议，不可与 `--foreground` 同时使用，也不加载本机配置文件；在远端模式下需要工作区的命令要求显式指定 `--workspace`。`daemon proxy` 把标准输入输出与本机 `daemon.sock` 双向转发；`daemon schema` 输出全部请求、结果与通知类型的 JSON Schema。
 
@@ -110,10 +111,7 @@ praxis host <子命令>
 
 ### 确认约定
 
-`refine`、`distill` 与 `revert` 在更改磁盘文件之前触发人工确认：
-
-- **交互终端**：在 `stderr` 打印完整 diff 或待修改路径预览并请求输入 `y`/`yes`（或通过已授权 TUI/Bridge 的 `decision/answer` 应答）。
-- **非交互终端**：若标准输入不是终端且未传入 `--yes`，命令直接拒绝更改并在 `stderr` 列出被拒路径，以退出码 `1` 结束。传入 `--yes` 自动批准本次命令中的全部确认。
+`refine`、`distill` 与 `revert` 在更改磁盘文件之前触发人工确认。在交互终端中，命令向 `stderr` 打印完整 diff 或待修改路径预览，等待输入 `y`、`yes`（也可由已授权 TUI 或 Bridge 通过 `decision/answer` 应答）。在非交互终端中，若未传入 `--yes`，命令直接拒绝更改并在 `stderr` 列出被拒路径，以退出码 `1` 结束；传入 `--yes` 则自动批准本次命令中的全部确认。
 
 ## 宿主命令
 

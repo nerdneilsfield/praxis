@@ -50,6 +50,8 @@
 
 ## 当前协议边界
 
-- **客户端 `mcpServers`**：`session/new` 与 `session/load` 传入的客户端 MCP 配置不会被接入，仅向 `stderr` 打印提示，实际工具继续使用 Praxis 自己的 `mcp.json`。
-- **媒体内容与参数切换**：不支持图片和音频内容块，也不暴露 `session/set_model` 与 `session/set_mode`。
-- **加载运行中的会话**：`session/load` 追平已提交历史后即返回就绪，不再继续流式跟踪当前仍在执行的回合，此时可从终端执行 `praxis session <ID> attach` 观察进展。
+| 能力项 | 当前行为 |
+| --- | --- |
+| 客户端 `mcpServers` | `session/new` 与 `session/load` 传入的客户端 MCP 配置不会被接入，仅向 `stderr` 输出提示，实际工具继续由 Praxis 的 `mcp.json` 提供 |
+| 媒体内容与参数切换 | 不支持图片和音频内容块，也不暴露 `session/set_model` 与 `session/set_mode` |
+| 加载运行中的会话 | `session/load` 追平已提交历史后即返回就绪，不再持续流式跟踪当前仍在执行的回合；需要跟踪时可从终端运行 `praxis session <ID> attach` |
