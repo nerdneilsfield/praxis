@@ -584,3 +584,23 @@ fn the_status_line_names_the_waker_and_the_board_groups_sessions() {
     app.key(key(KeyCode::Down));
     assert_eq!(app.board.as_ref().unwrap().current(), Some("o1"));
 }
+
+#[test]
+fn a_large_paste_is_sent_in_full_and_kept_when_the_send_fails() {
+    let mut app = app();
+    let pasted = (1..=20).map(|n| format!("line {n}")).collect::<Vec<_>>();
+    let pasted = pasted.join("\n");
+    app.paste(&pasted);
+    assert!(app.editor.text().contains("[粘贴 #1 · 20 行]"));
+
+    app.link = Link::Connecting;
+    assert!(app.key(key(KeyCode::Enter)).is_empty());
+    assert!(app.editor.text().contains("[粘贴 #1 · 20 行]"));
+
+    app.link = Link::Ready;
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(
+        matches!(effects.as_slice(), [(_, Effect::Turn { op: crate::TurnOp::Message(text), .. })] if *text == pasted)
+    );
+    assert!(app.editor.is_blank());
+}

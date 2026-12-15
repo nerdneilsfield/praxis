@@ -1155,7 +1155,7 @@ impl Tab {
     // ---- submitting -------------------------------------------------------
 
     pub fn submit(&mut self, link: &mut Link) -> Vec<Effect> {
-        let text = self.editor.text();
+        let text = self.editor.expanded();
         if text.trim().is_empty() {
             return Vec::new();
         }

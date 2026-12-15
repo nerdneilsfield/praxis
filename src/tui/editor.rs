@@ -102,14 +102,19 @@ impl Editor {
         }
     }
 
-    /// The text to send, with the placeholders replaced by what was pasted.
-    /// It is kept for the Up key and the box is emptied.
-    pub fn take(&mut self) -> String {
+    /// The text to send: the placeholders replaced by what was pasted.
+    pub fn expanded(&self) -> String {
         let mut text = self.text();
         for (index, paste) in self.pastes.iter().enumerate() {
             let lines = paste.lines().count();
             text = text.replace(&format!("[粘贴 #{} · {lines} 行]", index + 1), paste);
         }
+        text
+    }
+
+    /// The text to send. It is kept for the Up key and the box is emptied.
+    pub fn take(&mut self) -> String {
+        let text = self.expanded();
         if self.sent.last() != Some(&text) {
             self.sent.push(text.clone());
         }
