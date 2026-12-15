@@ -294,6 +294,7 @@ struct Global {
     bridge: Vec<Bridge>,
     agents: Agents,
     tui: Tui,
+    hooks: Vec<Hook>,
 }
 
 /// How the terminal front end draws itself, set by the user.
@@ -381,6 +382,37 @@ pub struct Remote {
     pub allow: Vec<Permission>,
     #[serde(default)]
     pub workspaces: Vec<PathBuf>,
+}
+
+/// Something a hook is run for.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum HookEvent {
+    /// Before a program of the model runs. The hook may stop it.
+    BeforeExecution,
+    /// After a program of the model ran.
+    AfterExecution,
+    /// When the model is about to end the turn. The hook may send it on.
+    TurnEnd,
+}
+
+impl HookEvent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BeforeExecution => "before_execution",
+            Self::AfterExecution => "after_execution",
+            Self::TurnEnd => "turn_end",
+        }
+    }
+}
+
+/// A command the user asks to run when something happens in a session. It
+/// runs in `[execution].shell` with the event as JSON on its standard input.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hook {
+    pub event: HookEvent,
+    pub command: String,
 }
 
 /// A bridge the daemon starts with itself and stops with itself.
@@ -635,6 +667,8 @@ struct Workspace {
 #[serde(default, deny_unknown_fields)]
 struct Project {
     memory: ProjectMemory,
+    /// Hooks of a trusted project. An untrusted one's file is not read.
+    hooks: Vec<Hook>,
 }
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -757,6 +791,9 @@ pub struct Config {
     pub project_root: PathBuf,
     pub project_trusted: bool,
     pub agents: Agents,
+    /// The `[[hooks]]` of the user's configuration, then those of the
+    /// project's when it is trusted.
+    pub hooks: Vec<Hook>,
     fields: Vec<(String, String, String)>,
 }
 
@@ -2130,6 +2167,10 @@ impl Config {
         if let Some(dir) = &p.memory.dir {
             add("project.memory.dir", dir.display().to_string(), &local);
         }
+        let mut hooks = g.hooks;
+        if project_enabled {
+            hooks.extend(p.hooks);
+        }
         if g.workspaces.keys().any(|p| !p.is_absolute()) {
             return Err(format!("{global}: workspaces keys must be absolute").into());
         }
@@ -2206,6 +2247,7 @@ impl Config {
             project_root: trust.root,
             project_trusted: project_enabled,
             agents: g.agents,
+            hooks,
             fields,
         })
     }

@@ -4,11 +4,13 @@ use crate::{
     checkpoint,
     checkpoint::PromptItem,
     config::{
-        Config, Mcp as McpConfig, ModelCatalog, REASONING_EFFORTS, SessionConfig, reasoning_effort,
+        Config, HookEvent, Mcp as McpConfig, ModelCatalog, REASONING_EFFORTS, SessionConfig,
+        reasoning_effort,
     },
     context, context_budget,
     context_budget::ContextStats,
     history::{self, History, InboxEntry, Sink, output_text, unfinished_executions},
+    hooks::{self, Hooks, Plan, Verdict},
     mcp::Mcp,
     provider::{ProviderResponse, chat::Chat},
     refine::{self, Approver, Outcome},
@@ -213,6 +215,9 @@ pub struct Session {
     undo: undo::Workspace,
     mcp: Mcp,
     skills: Skills,
+    hooks: Hooks,
+    /// What the hooks said and the model has not read yet.
+    notes: Vec<(HookEvent, String)>,
     inbox: Option<Box<dyn Inbox>>,
     /// Child agents started in this process. A daemon-hosted session leaves
     /// this empty and forwards `agent.*` to the daemon instead.
@@ -267,6 +272,7 @@ fn pinned_item(seq: i64, text: &str) -> PromptItem {
 }
 
 impl Session {
+    #[allow(clippy::too_many_arguments)]
     fn from_history(
         history: History,
         mut fixed: SessionConfig,
@@ -274,6 +280,7 @@ impl Session {
         project_trusted: bool,
         mcp_config: McpConfig,
         skills: Skills,
+        hooks: Hooks,
         max_running: u32,
     ) -> Result<Self> {
         catalog.add_env_references(&mut fixed.model.env_references);
@@ -297,6 +304,8 @@ impl Session {
             undo: undo::Workspace::default(),
             mcp,
             skills,
+            hooks,
+            notes: Vec::new(),
             kernels: Default::default(),
             inbox: None,
             local: std::sync::Arc::new(LocalAgents::new(max_running)),
@@ -323,6 +332,7 @@ impl Session {
             config.project_trusted,
             config.mcp.clone(),
             skills,
+            Hooks::from_config(config),
             config.agents.max_running,
         )
     }
@@ -383,6 +393,7 @@ impl Session {
             config.project_trusted,
             config.mcp.clone(),
             skills,
+            Hooks::from_config(config),
             config.agents.max_running,
         )
     }
@@ -912,6 +923,7 @@ impl Session {
         self.fixed.mcp_env_references = config.mcp_env_references.clone();
         self.history.update_config(&self.fixed)?;
         self.skills = Skills::from_config(config);
+        self.hooks = Hooks::from_config(config);
         self.mcp = mcp;
         let id = self.history.snapshot_id()?;
         let mut report = format!(
@@ -1315,6 +1327,7 @@ impl Session {
                             self.history.written_seq(),
                             self.history.turn_id().to_owned(),
                         ));
+                        self.flush_notes(input);
                     }
                     PlannedCall::Reject {
                         call_id,
@@ -1387,6 +1400,31 @@ impl Session {
                 ));
                 continue;
             }
+            // The hooks of the turn's end may send the model on with their
+            // reason. Anything else they say is shown to the user.
+            let plan = self.hooks.plan(HookEvent::TurnEnd);
+            if !plan.is_empty() {
+                let payload = self.hook_event(HookEvent::TurnEnd);
+                let mut reasons = Vec::new();
+                for verdict in self.hook_verdicts(HookEvent::TurnEnd, &plan, &payload, None) {
+                    match verdict {
+                        Verdict::Block(reason) => {
+                            self.show_hook_note(HookEvent::TurnEnd, &reason)?;
+                            reasons.push(reason);
+                        }
+                        Verdict::Note(text) => self.show_hook_note(HookEvent::TurnEnd, &text)?,
+                    }
+                }
+                self.cancellation.check()?;
+                if !reasons.is_empty() {
+                    input.push(note_item(
+                        reasons.join("\n"),
+                        self.history.written_seq(),
+                        self.history.turn_id(),
+                    ));
+                    continue;
+                }
+            }
             if let Some(inbox) = &mut self.inbox {
                 let steers = inbox.close_or_drain();
                 if !steers.is_empty() {
@@ -1414,6 +1452,24 @@ impl Session {
                 "workspace_snapshot_unavailable",
                 &json!({"error": error.to_string()}),
             )?;
+        }
+        // A hook may stop the program. The model gets its reason where the
+        // output would be.
+        let plan = self.hooks.plan(HookEvent::BeforeExecution);
+        if !plan.is_empty() {
+            let payload = self.execution_event(HookEvent::BeforeExecution, &event, program);
+            let verdicts =
+                self.hook_verdicts(HookEvent::BeforeExecution, &plan, &payload, delegation);
+            if let Some(Verdict::Block(reason)) = verdicts
+                .into_iter()
+                .find(|verdict| matches!(verdict, Verdict::Block(_)))
+            {
+                let output = json!({"error": reason}).to_string();
+                event["error"] = json!(reason);
+                event["output"] = json!(output);
+                self.history.event("execution_finished", &event)?;
+                return Ok(json!(output));
+            }
         }
         event["execution_id"] = json!(self.history.next_execution());
         program.context = json!({"meter":meter,"seq":self.history.last_seq()});
@@ -1446,8 +1502,199 @@ impl Session {
             Err(error) => event["error"] = Value::String(error.to_string()),
         }
         self.history.event("execution_finished", &event)?;
+        let plan = self.hooks.plan(HookEvent::AfterExecution);
+        if !plan.is_empty() {
+            let mut payload = self.execution_event(HookEvent::AfterExecution, &event, program);
+            let ended = result.as_ref().ok();
+            let field = |name: &str| ended.map_or(Value::Null, |value| value[name].clone());
+            payload["exitCode"] = field("exitCode");
+            payload["output"] = field("output");
+            payload["error"] = event.get("error").cloned().unwrap_or(Value::Null);
+            self.hook_notes(HookEvent::AfterExecution, &plan, &payload, delegation);
+        }
         result?;
         Ok(event["output"].take())
+    }
+
+    // ---- hooks ------------------------------------------------------------
+
+    /// The JSON every hook of one point gets: what happened, and where.
+    fn hook_event(&self, event: HookEvent) -> Value {
+        json!({
+            "event": event.as_str(),
+            "session_id": self.history.session,
+            "turn_id": self.history.turn_id(),
+            "workspace": self.history.workspace,
+        })
+    }
+
+    /// The event of a hook on one execution: the program, and the call of
+    /// the model when it was one.
+    fn execution_event(&self, event: HookEvent, record: &Value, program: &Execute) -> Value {
+        let mut payload = self.hook_event(event);
+        if let Some(call_id) = record["call_id"].as_str() {
+            payload["call_id"] = json!(call_id);
+        }
+        payload["python"] = json!(program.python);
+        payload["code"] = json!(program.command);
+        payload
+    }
+
+    /// Run the hooks of one event and keep what they have to say.
+    fn hook_notes(
+        &mut self,
+        event: HookEvent,
+        plan: &Plan,
+        payload: &Value,
+        delegation: Option<&Delegation>,
+    ) {
+        for verdict in self.hook_verdicts(event, plan, payload, delegation) {
+            if let Verdict::Note(text) = verdict {
+                self.notes.push((event, text));
+            }
+        }
+    }
+
+    /// Show what a hook said. Nothing reads it as a model's input.
+    fn show_hook_note(&mut self, event: HookEvent, text: &str) -> Result<()> {
+        self.history.event(
+            "hook_output",
+            &json!({"event": event.as_str(), "text": text}),
+        )
+    }
+
+    /// Run the command hooks, then the Python hooks that define the event.
+    fn hook_verdicts(
+        &mut self,
+        event: HookEvent,
+        plan: &Plan,
+        payload: &Value,
+        delegation: Option<&Delegation>,
+    ) -> Vec<Verdict> {
+        let mut verdicts = Vec::new();
+        let references = self.fixed.env_references();
+        for hook in &plan.commands {
+            // A cancelled turn starts no hook.
+            if self.cancellation.is_cancelled() {
+                break;
+            }
+            let process = hooks::command(
+                hook,
+                &self.history.workspace,
+                &self.fixed.execution,
+                &references,
+            );
+            verdicts.extend(hooks::run_command(
+                process,
+                event,
+                hook,
+                payload,
+                self.history.cancellation(),
+                self.fixed.execution.result_bytes,
+            ));
+        }
+        if !plan.files.is_empty() {
+            verdicts.extend(self.python_hooks(event, payload, &plan.files, delegation));
+        }
+        // Nothing a hook said while the turn was being cancelled is reported.
+        if self.cancellation.is_cancelled() {
+            return Vec::new();
+        }
+        verdicts
+    }
+
+    /// Run the Python hooks of one event in a `python3` of their own, and
+    /// return how it ended: whether it was stopped, and what it printed.
+    fn run_python_hooks(
+        &mut self,
+        event: HookEvent,
+        program: &str,
+        delegation: Option<&Delegation>,
+    ) -> (bool, String) {
+        match event {
+            // One of the session's interpreters, with the host connection of
+            // a program of the model, so a hook can use `praxis`.
+            HookEvent::BeforeExecution | HookEvent::AfterExecution => {
+                let mut execute = Execute {
+                    command: program.to_owned(),
+                    reset: false,
+                    python: true,
+                    timeout_ms: Some(hooks::TIMEOUT.as_millis() as u64),
+                    context: json!({}),
+                    operations: Vec::new(),
+                };
+                let mut kernels = runtime::Kernels::default();
+                match kernels.execute(
+                    &mut self.history,
+                    &mut execute,
+                    &self.fixed,
+                    &mut self.mcp,
+                    &self.skills,
+                    delegation,
+                    self.hosted,
+                    &self.local,
+                    self.ask.as_ref(),
+                ) {
+                    Ok(output) => (
+                        output["timedOut"] == true,
+                        output["output"].as_str().unwrap_or_default().to_owned(),
+                    ),
+                    Err(error) => (false, error.to_string()),
+                }
+            }
+            // There is no host connection at the end of a turn: a plain
+            // process, the program on its standard input.
+            HookEvent::TurnEnd => {
+                let references = self.fixed.env_references();
+                let process =
+                    hooks::python(&self.history.workspace, &self.fixed.execution, &references);
+                match hooks::run(
+                    process,
+                    program,
+                    self.history.cancellation(),
+                    self.fixed.execution.result_bytes,
+                ) {
+                    Ok(output) => (
+                        output.code.is_none(),
+                        format!("{}\n{}", output.stdout, output.stderr),
+                    ),
+                    Err(error) => (false, error.to_string()),
+                }
+            }
+        }
+    }
+
+    /// Run the Python hooks of one event and return what the session makes
+    /// of how they ended.
+    fn python_hooks(
+        &mut self,
+        event: HookEvent,
+        payload: &Value,
+        files: &[PathBuf],
+        delegation: Option<&Delegation>,
+    ) -> Vec<Verdict> {
+        let run = tempfile::NamedTempFile::new().map(|result| {
+            let program = hooks::python_program(payload, files, result.path());
+            let (stopped, log) = self.run_python_hooks(event, &program, delegation);
+            hooks::python_verdicts(event, &self.history.workspace, stopped, &log, result.path())
+        });
+        run.unwrap_or_else(|error| {
+            vec![Verdict::Note(format!(
+                "The Python hooks ({}) could not run: {error}",
+                event.as_str()
+            ))]
+        })
+    }
+
+    /// Give the model what the hooks said.
+    fn flush_notes(&mut self, input: &mut Vec<PromptItem>) {
+        for (_, text) in self.notes.drain(..) {
+            input.push(note_item(
+                text,
+                self.history.written_seq(),
+                self.history.turn_id(),
+            ));
+        }
     }
 
     /// A turn that runs a program the user typed in the interpreters the
@@ -1478,6 +1725,10 @@ impl Session {
             };
             self.run_program(event, &mut program, &meter, None)?;
             self.cancellation.check()?;
+            let notes = std::mem::take(&mut self.notes);
+            for (event, text) in notes {
+                self.show_hook_note(event, &text)?;
+            }
             let cleanup = self.history.processes().cleanup();
             self.save_changes()?;
             cleanup?;
@@ -1683,6 +1934,10 @@ impl Session {
 
     fn finish_turn(&mut self, result: Result<String>) -> Result<String> {
         self.local.reap();
+        // What no model read dies with the failed turn.
+        if result.is_err() {
+            self.notes.clear();
+        }
         self.cancellation.close();
         let cancelled = self.cancellation.is_cancelled();
         let reason = self.cancellation.reason();
@@ -2222,6 +2477,7 @@ pub(crate) struct Delegation {
     project_trusted: bool,
     mcp_config: McpConfig,
     skills: Skills,
+    hooks: Hooks,
 }
 
 impl Delegation {
@@ -2236,6 +2492,7 @@ impl Delegation {
             project_trusted: session.project_trusted,
             mcp_config: session.mcp.config().clone(),
             skills: session.skills.clone(),
+            hooks: session.hooks.clone(),
         })
     }
 
@@ -2260,6 +2517,7 @@ impl Delegation {
             self.project_trusted,
             self.mcp_config.clone(),
             self.skills.clone(),
+            self.hooks.clone(),
             0,
         )?;
         if let Some(name) = model {
@@ -2335,6 +2593,7 @@ pub(crate) fn open_spawned(
         config.project_trusted,
         config.mcp.clone(),
         Skills::from_config(config),
+        Hooks::from_config(config),
         0,
     )?;
     if let Some(name) = name

@@ -10,6 +10,7 @@ pub mod daemon;
 pub mod diagnostics;
 pub mod exec;
 mod history;
+mod hooks;
 pub mod host;
 pub mod inspect;
 mod mcp;

@@ -150,6 +150,45 @@ web.fetch(url: str, *, raw: bool = False) -> Fetched
 
 `praxis.parent` 每次访问读取环境变量 `PRAXIS_PARENT`。有父会话时环境变量设为父会话 ID，向其调用的 `session_id` 对应固定目标 `"parent"`；顶层会话清除该变量，`parent` 为 `None`。`spawn` 与 `send` 的 `notify` 默认真，`group` 省略时子会话加入调用方当前所在组；`worktree=True` 时 Daemon 为子会话分配独立 Git worktree（省略或假时不发送该字段）。
 
+## 钩子
+
+钩子（hook）让用户在会话的固定位置插入自己的程序。Python hook 是文件里与事件同名的函数，参数是事件字典，见[配置参考](../configuration.md#钩子)：
+
+| 事件 | 时机 | 运行方式 |
+| --- | --- | --- |
+| `before_execution(event)` | 模型提交的程序运行之前 | 新的会话 Python 解释器，可用 `praxis` |
+| `after_execution(event)` | 程序运行之后、结果交给模型之前 | 新的会话 Python 解释器，可用 `praxis` |
+| `turn_end(event)` | 模型给出最终文本、回合即将关闭时 | 独立的 `python3`，没有 `PRAXIS_HOST`，`praxis` 为 `None` |
+
+文件放在全局 `config.toml` 同级的 `hooks/` 目录，或工作区的 `.praxis/hooks/`（仅项目受信任时加载）。宿主为每次事件启动一个新的解释器，按路径顺序加载每个文件、把 `praxis` 放进它的全局命名空间并调用对应函数，函数可以是 `async def`。一个文件抛出异常不影响其他文件，回溯作为该 hook 的输出。
+
+返回值决定会话怎么做：字符串是给模型的 note（`before_execution`、`after_execution` 的 note 紧跟程序输出，`turn_end` 的只展示给用户）；`{"block": "原因"}` 在 `before_execution` 阻止程序运行，在 `turn_end` 让模型带着原因继续当前回合，在 `after_execution` 只作为 note；`None` 无事。超过 60 秒未结束的解释器被停止。
+
+例如在每次程序运行之后格式化改动过的 Rust 文件，并在模型忘记限制并行度时拦住它：
+
+```python
+# .praxis/hooks/lint.py
+import subprocess
+
+def before_execution(event):
+    if "cargo build" in event["code"] or "cargo test" in event["code"]:
+        if "-j" not in event["code"]:
+            return {"block": "this machine has 6 cores: pass -j2"}
+
+def after_execution(event):
+    changed = subprocess.run(
+        ["git", "diff", "--name-only", "--diff-filter=ACM", "HEAD"],
+        capture_output=True, text=True, check=True,
+    ).stdout.split()
+    files = [name for name in changed if name.endswith(".rs")]
+    if not files:
+        return None
+    subprocess.run(["rustfmt", "--edition", "2024", *files], check=False)
+    return f"formatted {len(files)} file(s): {' '.join(files)}"
+```
+
+`event` 的字段：`event`、`session_id`、`turn_id`、`workspace`，执行类事件另有 `python`、`code` 与模型调用时的 `call_id`，`after_execution` 再带 `exitCode`、`output` 与 `error`。
+
 ## 宿主通信协议
 
 协议采用单行 JSON 请求二元组 `[token, Request]` 经临时 Unix socket 发给 `$PRAXIS_HOST`。`Request` 枚举独立于 `clap` 的命令行定义，由单独的 `serde` 类型定义，`praxis host` 子命令负责把命令行参数转换成它，`praxis` 库则直接发送该请求，全部操作语义见 [Core](core.md) 与 [Agents](agents.md)。

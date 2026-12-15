@@ -2431,7 +2431,7 @@ pub(crate) fn text_of(kind: &str, payload: &Value) -> String {
         "inbox_queued" | "inbox_steered" | "inbox_redirected" => {
             payload["text"].as_str().unwrap_or_default().to_owned()
         }
-        "turn_finished" => payload["text"].as_str().unwrap_or_default().to_owned(),
+        "turn_finished" | "hook_output" => payload["text"].as_str().unwrap_or_default().to_owned(),
         "goal_set" => payload["text"].as_str().unwrap_or_default().to_owned(),
         "goal_done" => payload["summary"].as_str().unwrap_or_default().to_owned(),
         "goal_cleared" => "goal cleared".into(),

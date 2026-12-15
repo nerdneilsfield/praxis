@@ -785,3 +785,194 @@ fn web_fetch_converts_html_and_archives_the_whole_page() {
         format!("{}\n", markdown.len())
     );
 }
+
+/// One turn in a session whose configuration, hooks directory and workspace
+/// all live under `root`. Returns what the model was asked.
+fn hooked_turn(root: &std::path::Path, config: &str, replies: Vec<Value>) -> Vec<Value> {
+    let workspace = root.join("work");
+    let state = root.join("state");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    let config_path = root.join("config.toml");
+    fs::write(&config_path, config).unwrap();
+    let config = Config::load(Options {
+        workspace: Some(workspace),
+        config: Some(config_path),
+        state_dir: Some(state),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut model = Fixture {
+        replies: replies.into_iter(),
+        requests: vec![],
+    };
+    let mut session = Session::create(&config).unwrap();
+    session.turn(&mut model, "go").unwrap();
+    model.requests
+}
+
+/// The last item of a request: a tool's output, or the note that follows it.
+fn last_input(request: &Value) -> Value {
+    request["input"].as_array().unwrap().last().unwrap().clone()
+}
+
+fn shell_call(index: usize, command: &str) -> Value {
+    json!({"output":[{
+        "type":"function_call", "name":"shell", "call_id":index.to_string(),
+        "arguments":json!({"command":command}).to_string()
+    }]})
+}
+
+/// What the request ends with, when that is a note to the model.
+fn said(request: &Value) -> String {
+    last_input(request)["content"].as_str().unwrap().to_owned()
+}
+
+/// How many items a request has more than the one before.
+fn added(before: &Value, after: &Value) -> usize {
+    after["input"].as_array().unwrap().len() - before["input"].as_array().unwrap().len()
+}
+
+fn events(root: &std::path::Path, kind: &str) -> Vec<String> {
+    let db = rusqlite::Connection::open(root.join("state/history.db")).unwrap();
+    let mut stmt = db
+        .prepare("SELECT payload FROM events WHERE kind=?1 ORDER BY seq")
+        .unwrap();
+    let rows = stmt
+        .query_map([kind], |row| row.get::<_, String>(0))
+        .unwrap();
+    rows.map(|row| row.unwrap()).collect()
+}
+
+#[test]
+fn a_command_hook_after_an_execution_is_a_note_of_the_next_request() {
+    let root = tempfile::tempdir().unwrap();
+    let hook = "cat > hook-event.json; printf 'the hook ran'";
+    let config = format!("[[hooks]]\nevent = \"after_execution\"\ncommand = \"{hook}\"\n");
+    let requests = hooked_turn(
+        root.path(),
+        &config,
+        vec![shell_call(0, "printf ok > result"), final_text("done")],
+    );
+    assert_eq!(requests.len(), 2);
+    // The hook ran in the workspace, after the program, and read the event.
+    let event: Value = serde_json::from_str(
+        &fs::read_to_string(root.path().join("work/hook-event.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(event["event"], "after_execution");
+    assert_eq!(event["code"], "printf ok > result");
+    assert_eq!(event["python"], false);
+    assert_eq!(event["exitCode"], 0);
+    assert_eq!(event["call_id"], "0");
+    assert!(event["session_id"].is_string() && event["turn_id"].is_string());
+    assert!(event["workspace"].as_str().unwrap().ends_with("/work"));
+    // What it printed is what the model reads next, right after the output.
+    assert_eq!(added(&requests[0], &requests[1]), 3);
+    assert_eq!(
+        last_input(&requests[1]),
+        json!({"role": "user", "content": format!(
+            "Hook `{hook}` (after_execution) says:\nthe hook ran"
+        )})
+    );
+}
+
+#[test]
+fn a_command_hook_before_an_execution_can_stop_the_program() {
+    let root = tempfile::tempdir().unwrap();
+    let config = r#"
+[[hooks]]
+event = "before_execution"
+command = "read -r event; case $event in *forbidden*) echo 'not allowed by the project hook' >&2; exit 2;; esac"
+"#;
+    let requests = hooked_turn(
+        root.path(),
+        config,
+        vec![
+            shell_call(0, "touch forbidden; echo ran"),
+            shell_call(1, "echo fine"),
+            final_text("done"),
+        ],
+    );
+    let output = |request: &Value| -> Value {
+        serde_json::from_str(last_input(request)["output"].as_str().unwrap()).unwrap()
+    };
+    // Exit code 2 with stderr stops the program; the model gets the reason
+    // in place of its output, and nothing of the program ran.
+    assert_eq!(
+        output(&requests[1])["error"],
+        "not allowed by the project hook"
+    );
+    assert!(!root.path().join("work/forbidden").exists());
+    assert_eq!(events(root.path(), "execution_started").len(), 1);
+    // Any other end lets the program run.
+    assert_eq!(output(&requests[2])["output"], "fine\n");
+}
+
+#[test]
+fn a_python_hook_of_a_trusted_project_can_use_praxis() {
+    let root = tempfile::tempdir().unwrap();
+    let hooks = root.path().join("work/.praxis/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    fs::write(
+        hooks.join("after.py"),
+        r#"
+async def after_execution(event):
+    events = await praxis.history.read()
+    asked = sum(e.kind == "user_message" for e in events)
+    return f"python hook: {event['code']!r} exited {event['exitCode']}, user messages read: {asked}"
+"#,
+    )
+    .unwrap();
+    let replies = || vec![shell_call(0, "echo hi"), final_text("done")];
+    let (state, workspace) = (root.path().join("state"), root.path().join("work"));
+
+    // An untrusted project's hooks are not loaded: nothing follows the
+    // output of the program.
+    let requests = hooked_turn(root.path(), "", replies());
+    assert_eq!(last_input(&requests[1])["type"], "function_call_output");
+
+    praxis::config::set_project_trust(&state, &workspace, true).unwrap();
+    let requests = hooked_turn(root.path(), "", replies());
+    assert_eq!(
+        said(&requests[1]),
+        "Hook `.praxis/hooks/after.py` (after_execution) says:\n\
+         python hook: 'echo hi' exited 0, user messages read: 1"
+    );
+}
+
+#[test]
+fn a_turn_end_hook_can_send_the_model_on() {
+    let root = tempfile::tempdir().unwrap();
+    let hook = "if test -f result; then echo 'the result exists'; else echo 'write result first' >&2; exit 2; fi";
+    let config = format!("[[hooks]]\nevent = \"turn_end\"\ncommand = \"{hook}\"\n");
+    let requests = hooked_turn(
+        root.path(),
+        &config,
+        vec![
+            final_text("done too early"),
+            shell_call(0, "printf x > result"),
+            final_text("done"),
+        ],
+    );
+    // The first answer stays where it was. The hook's reason follows it,
+    // and the model goes on.
+    assert_eq!(requests.len(), 3);
+    assert_eq!(added(&requests[0], &requests[1]), 2);
+    assert_eq!(said(&requests[1]), "write result first");
+    let done: Value =
+        serde_json::from_str(last_input(&requests[2])["output"].as_str().unwrap()).unwrap();
+    assert_eq!(done["exitCode"], 0);
+    // Once the hook is satisfied its output is not for the model: it is an
+    // event the user can read.
+    assert_eq!(added(&requests[1], &requests[2]), 2);
+    // What the hook said both times is an event the user can read.
+    let shown = |text: String| json!({"event": "turn_end", "text": text}).to_string();
+    assert_eq!(
+        events(root.path(), "hook_output"),
+        [
+            shown("write result first".into()),
+            shown(format!("Hook `{hook}` (turn_end) says:\nthe result exists"))
+        ]
+    );
+}

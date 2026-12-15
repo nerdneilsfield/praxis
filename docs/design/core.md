@@ -104,6 +104,24 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 
 命令结果带 `exitCode`、`outputId` 和可直接阅读的输出；超出用户配置 `[execution].result_bytes` 上限时，交付截断预览和原文引用。`output lines` 的游标指向已扫描的原始字节，未匹配过滤条件的行也推进游标；读到当前末尾与进程退出分别报告，读取结果本身可以直接交给下游脚本处理。
 
+### 钩子
+
+钩子是用户要求在会话固定位置运行的程序，定义方式见[配置参考](../configuration.md#钩子)。一次事件先运行命令 hook，再运行 Python hook；每个 hook 在工作区启动，环境变量过滤与模型程序相同，各占一个进程组，超过 60 秒被停止，取消回合同时停止正在运行的 hook。
+
+| 写法 | 进程 |
+| --- | --- |
+| 命令 hook（`[[hooks]]`） | `[execution].shell -c COMMAND`，事件 JSON 在标准输入 |
+| Python hook（与事件同名的函数） | `before_execution`、`after_execution` 在一个新的会话 Python 解释器里运行，与模型程序共用同一套宿主连接，可用 `praxis`；`turn_end` 在独立的 `python3` 里运行，没有宿主连接 |
+
+| 时机 | hook 的结论 | 会话的做法 |
+| --- | --- | --- |
+| `before_execution` | 退出码 2，或返回 `{"block": reason}` | 程序不运行。记一条带 `error` 与 `output` 的 `execution_finished`，模型在输出位置读到原因 |
+| `before_execution`、`after_execution` | 其余有输出的结束方式 | 以 note 紧跟这次程序输出进入下一次模型请求 |
+| `turn_end` | 退出码 2，或返回 `{"block": reason}` | 回合不结束：原因作为 note 交给模型，模型继续当前回合 |
+| `turn_end` | 其余有输出的结束方式 | 写成 `hook_output` 事件展示给用户，不进入模型上下文 |
+
+`after_execution` 的退出码 2 与 `{"block": reason}` 不阻止任何事（程序已经运行），只把 stderr 或 reason 作为 note。用户用 `!sh`、`!py` 直接运行程序的回合没有模型读取 note，hook 的输出同样写成 `hook_output` 事件。事件 JSON 的字段见配置参考；hook 需要本轮改动过的文件时自行运行 `git diff --name-only`，撤销快照按回合而非按执行计算，不提供给 hook。
+
 ## 任务进行中改变方向
 
 以“缩短发布耗时”为例，构建已经开始。用户的下一句话有几种完全不同的含义：
@@ -171,7 +189,7 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 
 ### 会话事件种类
 
-会话历史库持久化 29 种事件。`inbox_queued`、`inbox_dismissed`、`group_changed`、`unattended_limit` 以及未绑定具体回合的 `question_answered` 使用固定 `turn_id = "inbox"`；折叠与展开使用 `context-fold`；固定与解除固定使用 `context-pin`；用户在回合外设置或清除目标使用 `goal`；撤销待决与结算使用 `undo`；空闲时用户直接修改的 Todo 使用 `todo`。其中 18 种生命周期事件同时通过 `events/watch` 向看板和远程 Bridge 广播。用户修改 Todo 时，会话空闲则直接写 `todo_updated`；回合进行中则作为 steer 同路径的待办条目进入收件箱，由运行中的回合在下一次模型请求前写入 `todo_updated` 并在输入末尾追加当前完整列表的 note；用户改动之后的下一次模型请求末尾也会追加同样的 note，不改写历史前缀。
+会话历史库持久化 30 种事件。`inbox_queued`、`inbox_dismissed`、`group_changed`、`unattended_limit` 以及未绑定具体回合的 `question_answered` 使用固定 `turn_id = "inbox"`；折叠与展开使用 `context-fold`；固定与解除固定使用 `context-pin`；用户在回合外设置或清除目标使用 `goal`；撤销待决与结算使用 `undo`；空闲时用户直接修改的 Todo 使用 `todo`。其中 18 种生命周期事件同时通过 `events/watch` 向看板和远程 Bridge 广播。用户修改 Todo 时，会话空闲则直接写 `todo_updated`；回合进行中则作为 steer 同路径的待办条目进入收件箱，由运行中的回合在下一次模型请求前写入 `todo_updated` 并在输入末尾追加当前完整列表的 note；用户改动之后的下一次模型请求末尾也会追加同样的 note，不改写历史前缀。
 
 | kind | 所属分类 | 关键 payload 字段 |
 | --- | --- | --- |
@@ -204,6 +222,7 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 | `context_compact` | 检查点 | `from_seq`、`to_seq`、`summary`、`tail_start_seq` |
 | `todo_updated` | 工作视图 | `items`（每项 `id`、`text`、`status`，`status` 为 `pending`、`in_progress` 或 `done`；每次替换整个列表） |
 | `workspace_snapshot_unavailable` | 撤销异常 | `error` |
+| `hook_output` | 钩子 | `event`、`text`；回合结束时 hook 的输出，或没有模型读取的 hook 输出，只展示给用户 |
 
 ### 标识约定
 

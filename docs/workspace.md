@@ -2,7 +2,7 @@
 
 ## 项目信任
 
-项目信任决定 Praxis 是否读取工作区内的 `AGENTS.md`、项目记忆、项目技能、`.praxis/project.toml` 以及 `.praxis/mcp.json`。在项目目录或命令行执行下列子命令查询或变更信任状态：
+项目信任决定 Praxis 是否读取工作区内的 `AGENTS.md`、项目记忆、项目技能、`.praxis/project.toml`、`.praxis/mcp.json` 以及 `.praxis/hooks/` 下的 Python 钩子。在项目目录或命令行执行下列子命令查询或变更信任状态：
 
 ```bash
 praxis trust status
@@ -10,7 +10,7 @@ praxis trust allow
 praxis trust deny
 ```
 
-> 警示：执行 `praxis trust allow` 后，Praxis 会在创建或重载会话时自动加载项目目录下的 `AGENTS.md`、记忆、`.agents/skills/` 以及 `.praxis/mcp.json` 中配置的本地 `stdio` MCP 启动命令。模型调用的本地命令以当前用户权限运行，项目信任不提供系统沙箱隔离，授权不可信仓库可能导致任意本地命令被执行；授权前先检查上述项目文件。
+> 警示：执行 `praxis trust allow` 后，Praxis 会在创建或重载会话时自动加载项目目录下的 `AGENTS.md`、记忆、`.agents/skills/`、`.praxis/hooks/` 下的钩子以及 `.praxis/mcp.json` 中配置的本地 `stdio` MCP 启动命令。模型调用的本地命令以当前用户权限运行，项目信任不提供系统沙箱隔离，授权不可信仓库可能导致任意本地命令被执行；授权前先检查上述项目文件。
 
 信任状态按项目记录在状态目录的 `projects.toml` 中。Git 仓库的项目是主检出：git common dir 设了 `core.worktree`（submodule 就是这样）时按它解析，否则取 `git worktree list` 的第一项。工作区必须位于这个主检出或它列出的某个 worktree 之内，否则工作区自成一个项目，所以一个目录不能靠自己的 `.git` 文件或 `core.worktree` 冒充别的项目。主检出和它的所有 worktree 共用同一条记录；非 Git 目录的项目就是该目录。执行 `praxis trust deny` 撤销项目信任后，之前创建的会话在下一次打开、运行或重载之前需要重新执行 `praxis trust allow` 才能继续以受信任状态访问扩展配置。
 
@@ -76,6 +76,10 @@ MCP 服务器定义在 Pi 兼容的 `mcp.json` 中，顶层字段为 `mcpServers
 ### 环境变量过滤与重载
 
 启动本地 `stdio` MCP 子进程时，Praxis 自动过滤模型目录（内置 provider 与 `models.json` 中所有 provider 和模型）与 `mcp.json` 引用的敏感环境变量以及全局 `[execution].env_exclude` 匹配的变量，防止子进程继承账户或服务密钥。MCP 连接在会话内按需首次建立并复用，断线后于下次调用重连；变更配置或信任状态后运行 `/reload` 或 `praxis session <ID> reload` 使新配置生效。
+
+## 钩子
+
+项目可以带两类钩子定义，都只在项目受信任时加载：`.praxis/project.toml` 里的 `[[hooks]]`，以及 `.praxis/hooks/*.py` 里与事件同名的 Python 函数。运行时机、事件字段与退出码约定见[配置参考](configuration.md#钩子)，Python 写法见 [Python 库](design/python.md#钩子)。
 
 ## 编辑器接入（ACP）
 

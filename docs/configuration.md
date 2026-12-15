@@ -120,8 +120,10 @@
 | `[[bridge]].name` | 必填 | Bridge 标识，非空且不含 `/`；输出日志至 `<state_dir>/bridge-<name>.log` |
 | `[[bridge]].command` | 必填 | Bridge 启动命令 |
 | `[[bridge]].args` | `[]` | 传递给 Bridge 命令的参数数组 |
+| `[[hooks]].event` | 必填 | 钩子触发时机：`before_execution`、`after_execution` 或 `turn_end`，见[钩子](#钩子) |
+| `[[hooks]].command` | 必填 | 钩子命令，经 `[execution].shell -c` 在工作区运行，事件 JSON 写入标准输入 |
 
-`[execution]`、`[goal]` 与 `[tui]` 仅存于全局配置。`[tui]` 由 TUI 进程在本机读取，修改后重新打开 TUI 即生效；使用 `--remote` 时同样读取本机配置。`[decisions]`、`[[remote]]`、`[[bridge]]` 与 `[agents]` 也仅从启动 Daemon 时传入的用户配置文件读取（项目配置文件无权修改，避免随仓库分发的配置绕过环境隔离、写入审批或远程权限边界）；修改这些服务端配置后需执行 `praxis daemon restart` 使常驻服务中的设置生效。
+`[execution]`、`[goal]` 与 `[tui]` 仅存于全局配置。`[[hooks]]` 在全局与项目配置中都可声明，项目文件的条目只在项目受信任时加载，排在全局条目之后运行。`[tui]` 由 TUI 进程在本机读取，修改后重新打开 TUI 即生效；使用 `--remote` 时同样读取本机配置。`[decisions]`、`[[remote]]`、`[[bridge]]` 与 `[agents]` 也仅从启动 Daemon 时传入的用户配置文件读取（项目配置文件无权修改，避免随仓库分发的配置绕过环境隔离、写入审批或远程权限边界）；修改这些服务端配置后需执行 `praxis daemon restart` 使常驻服务中的设置生效。
 
 > 警告：将 `[decisions.write].on_timeout` 或 `[decisions.undo].on_timeout` 设为 `"accept"` 后，无人及时应答时 Daemon 会自动批准文件写入或撤销，可能导致未审核的变更落盘；在 `[[remote]]` 中授予 `"message"` 或 `"decide"` 权限允许远程用户向授权且所在项目受信任的工作区提交任务或审批写入。配置前核对 `workspaces` 与所属项目的信任状态，并按最小权限原则设置 `allow`；对无人值守的待决定事项保持默认的 `"deny"`。
 
@@ -150,6 +152,10 @@ channel = "feishu"
 user = "ou_example_user"
 allow = ["read", "message", "decide"]
 workspaces = ["~/src/repo"]
+
+[[hooks]]
+event = "turn_end"
+command = "if ! git diff --quiet --check; then echo 'whitespace errors: run cargo fmt' >&2; exit 2; fi"
 ```
 
 ## 多模型目录 `models.json`
@@ -200,6 +206,53 @@ workspaces = ["~/src/repo"]
 ```toml
 [memory]
 dir = ".praxis/memories"
+
+[[hooks]]
+event = "after_execution"
+command = "git diff --quiet --name-only --diff-filter=ACM HEAD -- '*.rs' || cargo fmt --check"
 ```
 
-`memory.dir` 必须为工作区内的相对路径且不含 `..`。
+`memory.dir` 必须为工作区内的相对路径且不含 `..`。`[[hooks]]` 的字段与全局配置相同。
+
+## 钩子
+
+钩子让用户在会话的固定位置插入自己的检查或收尾。一次事件先运行全局配置的 `[[hooks]]`，再运行项目配置的 `[[hooks]]`，最后运行 Python hook：
+
+| 事件 | 触发时机 | 能否改变会话走向 |
+| --- | --- | --- |
+| `before_execution` | 模型提交的每个程序运行之前 | 可以阻止程序运行 |
+| `after_execution` | 程序运行之后、结果交给模型之前 | 只能补充说明 |
+| `turn_end` | 模型给出最终文本、回合即将关闭时 | 可以让模型继续当前回合 |
+
+命令 hook 以 `[execution].shell -c <command>` 在工作区运行，环境变量过滤与模型程序相同，事件 JSON 写入标准输入。公共字段为 `event`、`session_id`、`turn_id`、`workspace`；执行类事件另带 `python`（是否 Python 程序）、`code`（程序正文）与模型调用时的 `call_id`，`after_execution` 再带 `exitCode`、`output` 与 `error`（程序没有正常结束时为例外说明，否则为 `null`）。
+
+| 结束方式 | 含义 |
+| --- | --- |
+| 退出码 0 | 标准输出非空时，作为 note 紧跟程序输出交给模型；为空则无事 |
+| 退出码 2 | `before_execution`：程序不运行，stderr 为原因；`turn_end`：回合不结束，stderr 作为 note 让模型继续；`after_execution`：程序已经运行，stderr 作为 note |
+| 其他退出码 | 不影响会话，stderr（为空时取标准输出）作为 note 交给模型 |
+| 超过 60 秒或无法启动 | 被停止，说明作为 note 交给模型 |
+
+用户用 `!sh`、`!py` 直接运行程序（不经过模型）时没有模型读取 note，`before_execution` 与 `after_execution` 的输出改为写成 `hook_output` 事件展示给用户；`turn_end` 的输出只有让模型继续的原因会交给模型，其余同样写成 `hook_output` 事件。
+
+Python hook 是文件中与事件同名的函数，文件放在全局 `config.toml` 同级的 `hooks/` 目录，或工作区的 `.praxis/hooks/`（仅项目受信任时加载）：
+
+```python
+# .praxis/hooks/lint.py
+import subprocess
+
+def after_execution(event):
+    changed = subprocess.run(
+        ["git", "diff", "--name-only", "--diff-filter=ACM", "HEAD"],
+        capture_output=True, text=True, check=True,
+    ).stdout.split()
+    files = [name for name in changed if name.endswith(".rs")]
+    if not files:
+        return None
+    subprocess.run(["rustfmt", "--edition", "2024", *files], check=False)
+    return f"formatted {len(files)} file(s): {' '.join(files)}"
+```
+
+函数返回字符串等同于命令 hook 的标准输出，返回 `{"block": "原因"}` 等同于退出码 2，返回 `None` 无事。`before_execution` 与 `after_execution` 在会话的 Python 解释器中运行，可以直接使用 `praxis`；`turn_end` 在独立的 `python3` 中运行，没有宿主连接。详见 [Python 库](design/python.md#钩子)。
+
+> 警告：hook 以当前用户权限运行，与模型程序一样没有沙箱隔离。配置前确认命令内容与 `hooks/` 目录下文件的来源可信。

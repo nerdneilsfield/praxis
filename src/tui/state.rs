@@ -581,6 +581,11 @@ impl Tab {
             "todo_updated" => {
                 self.todo = serde_json::from_value(payload["items"].clone()).unwrap_or_default();
             }
+            // What a hook said where no model reads it.
+            "hook_output" => {
+                let text = payload["text"].as_str().unwrap_or_default();
+                self.notice(text);
+            }
             "decision_opened" => {
                 let question = Question::opened(payload);
                 self.questions.push(question.clone());
