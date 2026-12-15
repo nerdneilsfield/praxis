@@ -330,6 +330,7 @@ pub(crate) fn kill_group(group: i32) {
 }
 
 /// Ask Linux to send `SIGTERM` to the child if the spawning OS thread exits.
+#[cfg(target_os = "linux")]
 pub(crate) fn set_pdeathsig(command: &mut std::process::Command) {
     use std::os::unix::process::CommandExt;
     unsafe {
@@ -342,6 +343,11 @@ pub(crate) fn set_pdeathsig(command: &mut std::process::Command) {
         });
     }
 }
+
+/// macOS has no parent-death signal, so the child is left to the cleanup
+/// that stops its process group.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn set_pdeathsig(_command: &mut std::process::Command) {}
 
 #[cfg(target_os = "linux")]
 fn siginfo_fields(info: &libc::siginfo_t) -> (libc::pid_t, libc::c_int, libc::c_int) {
