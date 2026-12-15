@@ -11,14 +11,16 @@ use praxis::{
         types::{
             AuthStatusParams, AuthStatusResult, ConfigEnvParams, ConfigShowParams,
             ControlApplyParams, ControlApplyResult, DaemonStatusResult, DoctorRunParams,
-            EmptyResult, InboxDismissParams, InboxDismissResult, InboxQueueParams,
-            InboxQueueResult, InboxRedirectParams, InboxRedirectResult, InboxSteerParams,
-            InboxSteerResult, ModelsListParams, SessionForkResult, SessionIdParams,
-            SessionNameParams, SessionNameResult, SessionPendingResult, SessionReplyResult,
-            SessionResolveParams, SessionResolveResult, SessionUnwatchParams, SessionWatchesParams,
-            SessionWatchesResult, SessionWorktreeRemoveParams, SessionsListParams,
-            SessionsListResult, TrustStatusKind, TurnCancelParams, TurnCancelResult,
-            WorkspaceConfigParams, WorkspaceTrustParams, WorkspaceTrustResult,
+            EmptyResult, GroupCancelResult, GroupGetResult, GroupListParams, GroupListResult,
+            GroupMembersResult, GroupNameParams, GroupSendParams, GroupSendResult,
+            InboxDismissParams, InboxDismissResult, InboxQueueParams, InboxQueueResult,
+            InboxRedirectParams, InboxRedirectResult, InboxSteerParams, InboxSteerResult,
+            ModelsListParams, SessionForkResult, SessionIdParams, SessionNameParams,
+            SessionNameResult, SessionPendingResult, SessionReplyResult, SessionResolveParams,
+            SessionResolveResult, SessionUnwatchParams, SessionWatchesParams, SessionWatchesResult,
+            SessionWorktreeRemoveParams, SessionsListParams, SessionsListResult, TrustStatusKind,
+            TurnCancelParams, TurnCancelResult, WorkspaceConfigParams, WorkspaceTrustParams,
+            WorkspaceTrustResult,
         },
     },
     tui::{WorkerConfig, run as run_tui},
@@ -196,6 +198,14 @@ struct Start {
 enum Action {
     /// Send a message, wait for the turn and print the answer
     Exec(Exec),
+    /// List session groups
+    Groups,
+    /// Create, show, message or cancel one session group
+    Group {
+        name: String,
+        #[command(subcommand)]
+        op: GroupOp,
+    },
     /// List the sessions of this workspace
     Sessions {
         /// Every workspace, with child sessions indented under their owner
@@ -318,6 +328,26 @@ enum DaemonAction {
     Proxy,
     /// Print the JSON-RPC schema
     Schema,
+}
+
+#[derive(Subcommand)]
+enum GroupOp {
+    /// Create the group. The creator is the local user
+    Create,
+    /// List members and whether each one is in a turn
+    Show,
+    /// Send one message to a group address
+    Send {
+        text: String,
+        /// `@all`, `@idle`, `@running` or `@<group>`
+        #[arg(long, default_value = "@all")]
+        to: String,
+        /// `queue`, `steer` or `redirect`
+        #[arg(long, default_value = "queue")]
+        how: String,
+    },
+    /// Cancel the active turn of every member
+    Cancel,
 }
 
 #[derive(Subcommand)]
@@ -732,6 +762,8 @@ fn cli() -> Result<ExitCode> {
         Action::Exec(args) => return exec_command(&global, &target, args),
         Action::Session { id, op } => return session_command(&global, &target, &id, op),
         Action::Sessions { all, json } => sessions(&global, &target, all, json)?,
+        Action::Groups => groups(&global, &target)?,
+        Action::Group { name, op } => return group_command(&global, &target, &name, op),
         Action::Models { refresh, json } => {
             let ws = workspace_arg(&global, &target, false)?;
             let mut res: Value = runtime()?.block_on(async {
@@ -1175,6 +1207,121 @@ fn query(json: bool, value: Value, text: impl FnOnce(&Value) -> String) -> Resul
     } else {
         out(text(&value))
     }
+}
+
+fn groups(_global: &Global, target: &RpcTarget) -> Result<()> {
+    let listed: Result<()> = runtime()?.block_on(async {
+        let client = connect_required_rpc(target, true).await?;
+        let res: GroupListResult = client
+            .request("group/list", GroupListParams { origin: None })
+            .await
+            .map_err(rpc_error)?;
+        if res.groups.is_empty() {
+            out("no groups")?;
+        } else {
+            for group in res.groups {
+                out(format!(
+                    "{}\t{}\t{}",
+                    group.name, group.creator, group.members
+                ))?;
+            }
+        }
+        Ok(())
+    });
+    listed
+}
+
+fn group_command(
+    _global: &Global,
+    target: &RpcTarget,
+    name: &str,
+    op: GroupOp,
+) -> Result<ExitCode> {
+    let rt = runtime()?;
+    let ran: Result<ExitCode> = rt.block_on(async {
+        let client = connect_required_rpc(target, true).await?;
+        match op {
+            GroupOp::Create => {
+                let res: GroupGetResult = client
+                    .request(
+                        "group/get",
+                        GroupNameParams {
+                            name: name.to_owned(),
+                            session_id: String::new(),
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)?;
+                out(format!("group {} creator {}", res.name, res.creator))?;
+            }
+            GroupOp::Show => {
+                let res: GroupMembersResult = client
+                    .request(
+                        "group/members",
+                        GroupNameParams {
+                            name: name.to_owned(),
+                            session_id: String::new(),
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)?;
+                if res.members.is_empty() {
+                    out("no members")?;
+                } else {
+                    for member in res.members {
+                        let id = member["session_id"].as_str().unwrap_or("");
+                        let session_name = member["name"].as_str().unwrap_or("");
+                        let status = member["status"].as_str().unwrap_or("");
+                        out(format!("{id}\t{session_name}\t{status}"))?;
+                    }
+                }
+            }
+            GroupOp::Send { text, to, how } => {
+                let res: GroupSendResult = client
+                    .request(
+                        "group/send",
+                        GroupSendParams {
+                            name: name.to_owned(),
+                            to,
+                            text,
+                            how,
+                            notify: None,
+                            session_id: String::new(),
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)?;
+                for item in res.sent {
+                    out(format!("{}\t{}", item.session_id, item.seq))?;
+                }
+            }
+            GroupOp::Cancel => {
+                let res: GroupCancelResult = client
+                    .request(
+                        "group/cancel",
+                        GroupNameParams {
+                            name: name.to_owned(),
+                            session_id: String::new(),
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)?;
+                if res.cancelled.is_empty() {
+                    out("cancelled 0")?;
+                } else {
+                    for id in res.cancelled {
+                        out(format!("cancelled {id}"))?;
+                    }
+                }
+            }
+        }
+        Ok(ExitCode::SUCCESS)
+    });
+    ran
 }
 
 fn session_command(

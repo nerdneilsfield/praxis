@@ -12,11 +12,12 @@ use crate::{
         types::{
             AgentCallerParams, AgentListResult, AgentSendParams, AgentSendResult, AgentSpawnParams,
             AgentSpawnResult, AgentStatusResult, AgentTargetParams, AgentWaitNotification,
-            AgentWaitParams, ControlApplyResult, EmptyResult, PeerEventsParams,
-            SessionAskNotification, SessionAskParams, SessionNotification,
-            SessionPeerControlParams, SessionPeerStatusResult, SessionPeersResult,
-            SessionQuestionReplyParams, SessionUnwatchParams, SessionWatchParams,
-            SessionWatchResult,
+            AgentWaitParams, ControlApplyResult, EmptyResult, GroupAddParams, GroupCancelResult,
+            GroupGetResult, GroupMembersResult, GroupNameParams, GroupSendParams, GroupSendResult,
+            GroupWaitNotification, GroupWaitParams, PeerEventsParams, SessionAskNotification,
+            SessionAskParams, SessionNotification, SessionPeerControlParams,
+            SessionPeerStatusResult, SessionPeersResult, SessionQuestionReplyParams,
+            SessionUnwatchParams, SessionWatchParams, SessionWatchResult,
         },
     },
     skills::Skills,
@@ -322,7 +323,13 @@ impl Kernels {
                         | Request::SessionWatch { .. }
                         | Request::SessionUnwatch { .. }
                         | Request::SessionAsk { .. }
-                        | Request::SessionReply { .. } => {
+                        | Request::SessionReply { .. }
+                        | Request::GroupGet { .. }
+                        | Request::GroupAdd { .. }
+                        | Request::GroupMembers { .. }
+                        | Request::GroupSend { .. }
+                        | Request::GroupWait { .. }
+                        | Request::GroupCancel { .. } => {
                             serve_session(stream, req, history, hosted, agents)?;
                         }
                         Request::McpServers => host::respond(stream, Ok(servers.clone())),
@@ -435,6 +442,12 @@ impl Kernels {
                                     | Request::SessionUnwatch { .. }
                                     | Request::SessionAsk { .. }
                                     | Request::SessionReply { .. }
+                                    | Request::GroupGet { .. }
+                                    | Request::GroupAdd { .. }
+                                    | Request::GroupMembers { .. }
+                                    | Request::GroupSend { .. }
+                                    | Request::GroupWait { .. }
+                                    | Request::GroupCancel { .. }
                                     | Request::McpServers
                                     | Request::McpTools { .. }
                                     | Request::McpCall { .. }
@@ -489,6 +502,7 @@ fn serve_agent(
             detach,
             notify,
             worktree,
+            group,
         } => {
             if hosted {
                 let result = daemon_call::<_, AgentSpawnResult>(
@@ -504,6 +518,7 @@ fn serve_agent(
                         detach: Some(detach),
                         notify: Some(notify),
                         worktree: Some(worktree),
+                        group,
                     },
                 )
                 .map(|res| json!({"session_id": res.session_id}));
@@ -511,7 +526,7 @@ fn serve_agent(
             } else if let Some(parent) = delegation {
                 let cancel = cancellation.clone();
                 let result = agents.spawn(
-                    history, parent, &cancel, &prompt, name, model, effort, detach, worktree,
+                    history, parent, &cancel, &prompt, name, model, effort, detach, worktree, group,
                 );
                 host::respond(stream, result);
             } else {
@@ -815,6 +830,99 @@ fn serve_session(
             .map(|_| json!({}));
             host::respond(stream, result);
         }
+        Request::GroupGet { name } => {
+            let result = daemon_call::<_, GroupGetResult>(
+                &history.state,
+                "group/get",
+                GroupNameParams {
+                    name,
+                    session_id: history.session.clone(),
+                    origin: None,
+                },
+            )
+            .map(|res| json!({"name": res.name, "creator": res.creator}));
+            host::respond(stream, result);
+        }
+        Request::GroupAdd { name, session } => {
+            let result = daemon_call::<_, EmptyResult>(
+                &history.state,
+                "group/add",
+                GroupAddParams {
+                    name,
+                    session,
+                    session_id: history.session.clone(),
+                    origin: None,
+                },
+            )
+            .map(|_| json!({}));
+            host::respond(stream, result);
+        }
+        Request::GroupMembers { name } => {
+            let result = daemon_call::<_, GroupMembersResult>(
+                &history.state,
+                "group/members",
+                GroupNameParams {
+                    name,
+                    session_id: history.session.clone(),
+                    origin: None,
+                },
+            )
+            .map(|res| json!(res.members));
+            host::respond(stream, result);
+        }
+        Request::GroupSend {
+            name,
+            to,
+            text,
+            how,
+            notify,
+        } => {
+            let result = daemon_call::<_, GroupSendResult>(
+                &history.state,
+                "group/send",
+                GroupSendParams {
+                    name,
+                    to,
+                    text,
+                    how,
+                    notify: Some(notify),
+                    session_id: history.session.clone(),
+                    origin: None,
+                },
+            )
+            .map(|res| {
+                json!({
+                    "sent": res.sent.into_iter().map(|item| {
+                        let mut row = json!({"session_id": item.session_id, "seq": item.seq});
+                        if item.duplicate == Some(true) {
+                            row["duplicate"] = json!(true);
+                        }
+                        row
+                    }).collect::<Vec<_>>()
+                })
+            });
+            host::respond(stream, result);
+        }
+        Request::GroupWait { name, any, timeout } => {
+            let state = history.state.clone();
+            let caller = history.session.clone();
+            thread::spawn(move || {
+                stream_daemon_group_wait(&state, &caller, &name, any, timeout, stream);
+            });
+        }
+        Request::GroupCancel { name } => {
+            let result = daemon_call::<_, GroupCancelResult>(
+                &history.state,
+                "group/cancel",
+                GroupNameParams {
+                    name,
+                    session_id: history.session.clone(),
+                    origin: None,
+                },
+            )
+            .map(|res| json!({"cancelled": res.cancelled}));
+            host::respond(stream, result);
+        }
         _ => host::respond(
             stream,
             Err(host::failure("invalid", "not a session request")),
@@ -855,7 +963,14 @@ fn serve_local_session(
                 stream_local_events(&agents, &state, &session, after, stream);
             });
         }
-        Request::SessionAsk { .. } | Request::SessionReply { .. } => host::respond(
+        Request::SessionAsk { .. }
+        | Request::SessionReply { .. }
+        | Request::GroupGet { .. }
+        | Request::GroupAdd { .. }
+        | Request::GroupMembers { .. }
+        | Request::GroupSend { .. }
+        | Request::GroupWait { .. }
+        | Request::GroupCancel { .. } => host::respond(
             stream,
             Err(host::failure("invalid", "not available without a daemon")),
         ),
@@ -1106,6 +1221,67 @@ fn stream_daemon_ask(
                     "failed",
                     "session.ask ended without an answer",
                 )),
+            ),
+        }
+    });
+}
+
+fn stream_daemon_group_wait(
+    state: &Path,
+    caller: &str,
+    name: &str,
+    any: bool,
+    timeout: Option<u64>,
+    stream: UnixStream,
+) {
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return;
+    };
+    rt.block_on(async {
+        let client = match connect_host_rpc(state).await {
+            Ok(client) => client,
+            Err(error) => {
+                host::respond(stream, Err(error));
+                return;
+            }
+        };
+        let mut sub = match client
+            .subscribe::<_, GroupWaitNotification>(
+                "group/wait",
+                GroupWaitParams {
+                    name: name.to_owned(),
+                    any: Some(any),
+                    timeout,
+                    session_id: caller.to_owned(),
+                    origin: None,
+                },
+                "group/wait/unwait",
+            )
+            .await
+        {
+            Ok(sub) => sub,
+            Err(error) => {
+                host::respond(stream, Err(rpc_failure(error)));
+                return;
+            }
+        };
+        match sub.next().await {
+            Some(Ok(GroupWaitNotification::Done {
+                sessions,
+                timed_out,
+            })) => {
+                host::respond(
+                    stream,
+                    Ok(json!({"sessions": sessions, "timed_out": timed_out})),
+                );
+            }
+            Some(Err(error)) => host::respond(stream, Err(error.into())),
+            None => host::respond(
+                stream,
+                Err(host::failure("failed", "group.wait ended without a result")),
             ),
         }
     });

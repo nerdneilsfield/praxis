@@ -704,6 +704,125 @@ pub struct AgentSpawnParams {
     /// Create `state/worktrees/<id>` on branch `praxis/<name>`.
     #[serde(default)]
     pub worktree: Option<bool>,
+    /// Join this group. Omitted copies the caller's group, if it has one.
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+/// Parameters for `group/list`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct GroupListParams {
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// One group in `group/list`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct GroupInfo {
+    pub name: String,
+    pub creator: String,
+    pub members: usize,
+}
+
+/// Result for `group/list`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct GroupListResult {
+    pub groups: Vec<GroupInfo>,
+}
+
+/// Parameters for `group/get`, `group/members` and `group/cancel`.
+/// `session_id` is the caller. The CLI sends an empty caller.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct GroupNameParams {
+    pub name: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `group/get`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct GroupGetResult {
+    pub name: String,
+    pub creator: String,
+}
+
+/// Parameters for `group/add`. `session` is the session being added.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct GroupAddParams {
+    pub name: String,
+    pub session: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `group/members`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct GroupMembersResult {
+    pub members: Vec<Value>,
+}
+
+/// Parameters for `group/send`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct GroupSendParams {
+    pub name: String,
+    pub to: String,
+    pub text: String,
+    pub how: String,
+    #[serde(default)]
+    pub notify: Option<bool>,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// One delivery from `group/send`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct GroupSent {
+    pub session_id: String,
+    pub seq: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duplicate: Option<bool>,
+}
+
+/// Result for `group/send`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct GroupSendResult {
+    pub sent: Vec<GroupSent>,
+}
+
+/// Parameters for `group/wait`. `timeout` is milliseconds.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct GroupWaitParams {
+    pub name: String,
+    #[serde(default)]
+    pub any: Option<bool>,
+    #[serde(default)]
+    pub timeout: Option<u64>,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Notification payload sent under `group/wait/notification`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum GroupWaitNotification {
+    Done {
+        sessions: Vec<String>,
+        timed_out: bool,
+    },
+}
+
+/// Result for `group/cancel`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct GroupCancelResult {
+    pub cancelled: Vec<String>,
 }
 
 /// Parameters for `session/worktreeRemove`.

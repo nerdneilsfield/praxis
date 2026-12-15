@@ -324,6 +324,52 @@ pub fn document() -> Value {
     add("session/questionReply", p, r);
 
     let p = generator
+        .subschema_for::<types::GroupListParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::GroupListResult>()
+        .to_value();
+    add("group/list", p, r);
+
+    let p = generator
+        .subschema_for::<types::GroupNameParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::GroupGetResult>()
+        .to_value();
+    add("group/get", p, r);
+
+    let p = generator
+        .subschema_for::<types::GroupAddParams>()
+        .to_value();
+    let r = generator.subschema_for::<types::EmptyResult>().to_value();
+    add("group/add", p, r);
+
+    let p = generator
+        .subschema_for::<types::GroupNameParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::GroupMembersResult>()
+        .to_value();
+    add("group/members", p, r);
+
+    let p = generator
+        .subschema_for::<types::GroupSendParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::GroupSendResult>()
+        .to_value();
+    add("group/send", p, r);
+
+    let p = generator
+        .subschema_for::<types::GroupNameParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::GroupCancelResult>()
+        .to_value();
+    add("group/cancel", p, r);
+
+    let p = generator
         .subschema_for::<types::AgentTargetParams>()
         .to_value();
     let r = generator.subschema_for::<types::EmptyResult>().to_value();
@@ -369,6 +415,12 @@ pub fn document() -> Value {
             "notification_method": "session/ask/notification",
             "params": generator.subschema_for::<types::SessionAskParams>().to_value(),
             "notification": generator.subschema_for::<types::SessionAskNotification>().to_value(),
+        },
+        "group/wait": {
+            "unsubscribe": "group/wait/unwait",
+            "notification_method": "group/wait/notification",
+            "params": generator.subschema_for::<types::GroupWaitParams>().to_value(),
+            "notification": generator.subschema_for::<types::GroupWaitNotification>().to_value(),
         },
         "agent/events": {
             "unsubscribe": "agent/events/unwatch",

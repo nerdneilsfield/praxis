@@ -4,9 +4,9 @@ use super::{
     PROTOCOL_VERSION, build_id, handlers, rpc_error,
     types::{
         ActiveSessionInfo, AgentWaitNotification, AgentWaitParams, ClientInfo, DaemonStatusResult,
-        EventsWatchParams, InitializeParams, InitializeResult, Origin, PeerEventsParams,
-        RpcErrorCode, SessionAskNotification, SessionAskParams, SessionNotification,
-        SessionSubscribeParams, WatchNotification,
+        EventsWatchParams, GroupWaitNotification, GroupWaitParams, InitializeParams,
+        InitializeResult, Origin, PeerEventsParams, RpcErrorCode, SessionAskNotification,
+        SessionAskParams, SessionNotification, SessionSubscribeParams, WatchNotification,
     },
 };
 use crate::{Result, config::Permission, daemon, history};
@@ -212,6 +212,12 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
         "session/questionReply",
         handlers::session_question_reply,
     );
+    register_blocking(&mut module, "group/list", handlers::group_list);
+    register_blocking(&mut module, "group/get", handlers::group_get);
+    register_blocking(&mut module, "group/add", handlers::group_add);
+    register_blocking(&mut module, "group/members", handlers::group_members);
+    register_blocking(&mut module, "group/send", handlers::group_send);
+    register_blocking(&mut module, "group/cancel", handlers::group_cancel);
     register_blocking(
         &mut module,
         "session/peerCancel",
@@ -579,6 +585,102 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
             },
         )
         .expect("register session/ask");
+
+    module
+        .register_subscription(
+            "group/wait",
+            "group/wait/notification",
+            "group/wait/unwait",
+            |params, pending, ctx, _| async move {
+                let params: GroupWaitParams = match params.parse() {
+                    Ok(params) => params,
+                    Err(err) => {
+                        pending.reject(err).await;
+                        return;
+                    }
+                };
+                let any = params.any.unwrap_or(false);
+                let opened = tokio::task::spawn_blocking({
+                    let svc = ctx.svc.clone();
+                    let caller = params.session_id.clone();
+                    let name = params.name.clone();
+                    move || {
+                        daemon::group_wait_view(&svc, &caller, &name)
+                            .map_err(|e| rpc_error(e.code, e.message))
+                    }
+                })
+                .await;
+                match opened {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        pending.reject(err).await;
+                        return;
+                    }
+                    Err(err) => {
+                        pending
+                            .reject(rpc_error(
+                                RpcErrorCode::Failed,
+                                format!("task failed: {err}"),
+                            ))
+                            .await;
+                        return;
+                    }
+                };
+                let Ok(sink) = pending.accept().await else {
+                    return;
+                };
+                let deadline = params
+                    .timeout
+                    .map(|ms| Instant::now() + Duration::from_millis(ms));
+                let mut baseline: Option<HashSet<String>> = None;
+                loop {
+                    let svc = ctx.svc.clone();
+                    let caller = params.session_id.clone();
+                    let name = params.name.clone();
+                    let poll = tokio::task::spawn_blocking(move || {
+                        daemon::group_wait_view(&svc, &caller, &name)
+                            .map_err(|e| rpc_error(e.code, e.message))
+                    })
+                    .await;
+                    let (idle, working) = match poll {
+                        Ok(Ok(view)) => (view.idle, view.working),
+                        _ => return,
+                    };
+                    let base = baseline.get_or_insert_with(|| working.iter().cloned().collect());
+                    let stopped = base.iter().any(|id| !working.iter().any(|live| live == id));
+                    let ready = if any {
+                        base.is_empty() || stopped
+                    } else {
+                        working.is_empty()
+                    };
+                    let timed_out = deadline.is_some_and(|d| Instant::now() >= d);
+                    if ready || timed_out {
+                        let sessions = if any && !base.is_empty() {
+                            base.iter()
+                                .filter(|id| !working.iter().any(|live| live == *id))
+                                .cloned()
+                                .collect()
+                        } else {
+                            idle
+                        };
+                        let _ = send_notif(
+                            &sink,
+                            &GroupWaitNotification::Done {
+                                sessions,
+                                timed_out: timed_out && !ready,
+                            },
+                        )
+                        .await;
+                        return;
+                    }
+                    tokio::select! {
+                        _ = sink.closed() => return,
+                        _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                    }
+                }
+            },
+        )
+        .expect("register group/wait");
 
     module
         .register_subscription(

@@ -54,6 +54,7 @@ pub(crate) const LIFECYCLE: &[&str] = &[
     "decision_opened",
     "decision_resolved",
     "agent_spawned",
+    "group_changed",
     "unattended_limit",
 ];
 
@@ -463,6 +464,7 @@ pub struct Summary {
     pub pending: usize,
     pub parent: Option<String>,
     pub name: Option<String>,
+    pub group: Option<String>,
 }
 
 /// Sessions of one workspace, or of all of them, least recently active first.
@@ -485,7 +487,7 @@ pub fn summaries(workspace: Option<&Path>, state: &Path, children: bool) -> Resu
     let db = connect(&state)?;
     let mut stmt = db.prepare(
         "SELECT id, workspace, COALESCE((SELECT MAX(seq) FROM events WHERE session_id=sessions.id),0),
-                parent_session, name
+                parent_session, name, group_name
          FROM sessions WHERE (?2 OR parent_session IS NULL) AND (?1 IS NULL OR workspace=?1)
          ORDER BY COALESCE((SELECT MAX(rowid) FROM events WHERE session_id=sessions.id),0), rowid",
     )?;
@@ -497,11 +499,12 @@ pub fn summaries(workspace: Option<&Path>, state: &Path, children: bool) -> Resu
                 r.get::<_, i64>(2)?,
                 r.get::<_, Option<String>>(3)?,
                 r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     rows.into_iter()
-        .map(|(id, workspace, last_seq, parent, name)| {
+        .map(|(id, workspace, last_seq, parent, name, group)| {
             let pending = pending_inbox(&state, &id)?.len();
             Ok(Summary {
                 id,
@@ -510,6 +513,7 @@ pub fn summaries(workspace: Option<&Path>, state: &Path, children: bool) -> Resu
                 pending,
                 parent,
                 name,
+                group,
             })
         })
         .collect()
@@ -643,6 +647,107 @@ fn open_state(state: &Path) -> Result<Connection> {
         return Err("unknown session".into());
     }
     connect(&state.canonicalize()?)
+}
+
+pub(crate) struct GroupMember {
+    pub id: String,
+    pub name: Option<String>,
+}
+
+pub(crate) struct GroupInfo {
+    pub name: String,
+    pub creator: String,
+    pub members: i64,
+}
+
+/// Create the group when the name is new. An existing creator is left as it is.
+pub(crate) fn ensure_group(state: &Path, name: &str, creator: &str) -> Result<()> {
+    let db = connect(&state.canonicalize()?)?;
+    db.execute(
+        "INSERT INTO groups(name, creator) VALUES (?1, ?2) ON CONFLICT(name) DO NOTHING",
+        params![name, creator],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn group_creator(state: &Path, name: &str) -> Result<Option<String>> {
+    if !state.join("history.db").exists() {
+        return Ok(None);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    Ok(db
+        .query_row("SELECT creator FROM groups WHERE name=?1", [name], |row| {
+            row.get(0)
+        })
+        .optional()?)
+}
+
+pub(crate) fn session_group(state: &Path, session: &str) -> Result<Option<String>> {
+    if !state.join("history.db").exists() {
+        return Ok(None);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    Ok(db
+        .query_row(
+            "SELECT group_name FROM sessions WHERE id=?1",
+            [session],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+/// A session belongs to at most one group. The previous membership is replaced.
+pub(crate) fn set_group(state: &Path, session: &str, name: &str) -> Result<()> {
+    let db = connect(&state.canonicalize()?)?;
+    let updated = db.execute(
+        "UPDATE sessions SET group_name=?2 WHERE id=?1",
+        params![session, name],
+    )?;
+    if updated == 0 {
+        return Err(format!("unknown session {session}").into());
+    }
+    Ok(())
+}
+
+pub(crate) fn group_members(state: &Path, name: &str) -> Result<Vec<GroupMember>> {
+    if !state.join("history.db").exists() {
+        return Ok(Vec::new());
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let mut stmt =
+        db.prepare("SELECT id, name FROM sessions WHERE group_name=?1 ORDER BY rowid")?;
+    let rows = stmt
+        .query_map([name], |row| {
+            Ok(GroupMember {
+                id: row.get(0)?,
+                name: row.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub(crate) fn list_groups(state: &Path) -> Result<Vec<GroupInfo>> {
+    if !state.join("history.db").exists() {
+        return Ok(Vec::new());
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let mut stmt = db.prepare(
+        "SELECT g.name, COALESCE(g.creator, ''),
+                (SELECT COUNT(*) FROM sessions s WHERE s.group_name=g.name)
+         FROM groups g ORDER BY g.name",
+    )?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(GroupInfo {
+                name: row.get(0)?,
+                creator: row.get(1)?,
+                members: row.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 pub(crate) struct QuestionRoute {

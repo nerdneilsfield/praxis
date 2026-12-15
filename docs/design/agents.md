@@ -76,7 +76,7 @@ Python 的 `timeout` 以秒为单位，库四舍五入成毫秒再发给宿主�
 
 | 请求 | 参数 | 结果 |
 | --- | --- | --- |
-| `agent.spawn` | `prompt`、`name`、`model`、`effort`、`detach`、`notify`、`worktree` | `{session_id}` |
+| `agent.spawn` | `prompt`、`name`、`model`、`effort`、`detach`、`notify`、`worktree`、`group` | `{session_id}`。`group` 省略时加入调用方所在的组 |
 | `agent.list` | 无 | `[{session_id, name, status, turn_id, usage}]` |
 | `agent.status` | `session_id` | `{session_id, name, status, turn_id, usage}`，与列表中的一项相同 |
 | `agent.wait` | `session_ids`、`any`、`timeout`（毫秒，可省略） | `{finished, timed_out}`。`finished` 是已结束的 `[{session_id, status, text, reason}]` |
@@ -161,6 +161,11 @@ await praxis.session("builder").watch(on=["turn_finished", "turn_failed"], wake=
 | `session.control` | `session`、`control` |
 | `session.cancel` | `session` |
 | `session.watch`、`session.unwatch` | `session`、`on`、`wake`、`once` |
+| `group.get` | `name` | `{name, creator}`。没有这个组时创建，创建者是调用方 |
+| `group.add`、`group.members` | `name`、`session` | `add` 把已有会话移入该组。`members` 返回成员及状态 |
+| `group.send` | `name`、`to`、`text`、`how`、`notify` | `{sent: [{session_id, seq}]}`。`to` 是 `@all`、`@idle`、`@running` 或 `@<组名>` |
+| `group.wait` | `name`、`any`、`timeout`（毫秒） | `{sessions, timed_out}` |
+| `group.cancel` | `name` | `{cancelled}` |
 
 Python 库提供 `praxis.session(ref)` 句柄，方法与 `Agent` 相同：`send`、`status`、`events`、`watch`、`unwatch`、`cancel`、`control`。`Agent` 是 `Session` 的子类，只多一个 `wait`。
 
@@ -187,10 +192,10 @@ Python 库提供 `praxis.session(ref)` 句柄，方法与 `Agent` 相同：`send
 
 `notify` 记在单独的 `notifies` 表里，按目标回合一次性触发，不占用 `watches`。回调和 `watch` 都在目标会话的锁放开之后投递。投递失败则保留记录，也不让目标回合失败。`watch` 的 `once` 只在投递成功后删除。`turn_finished` 的正文是 `turn_finished` 加换行再加答复全文；`turn_failed` 和 `decision_opened` 同样先写种类，再写原因或摘要。`notify` 用同一份正文。
 
-`praxis session <ID> name` 在 `PRAXIS_HOST` 已设置时拒绝，错误是 `a turn cannot change session names`。这个命令直接写状态库。`watches` 和 `unwatch` 在回合内仍可用。没有 Daemon 时，`session.list`、`status`、`send`、`cancel`、`events` 只覆盖本进程里的子会话；给 `parent` 的 `steer` 和 `queue` 记入收件箱，`redirect`、`watch`、`unwatch`、`control`、`ask`、`reply` 返回 `invalid`。唤醒深度、`notify` 和无人值守上限也不执行。提问的投递和深度见 [Orchestration](orchestration.md#提问)。
+`praxis session <ID> name` 在 `PRAXIS_HOST` 已设置时拒绝，错误是 `a turn cannot change session names`。这个命令直接写状态库。`watches` 和 `unwatch` 在回合内仍可用。没有 Daemon 时，`session.list`、`status`、`send`、`cancel`、`events` 只覆盖本进程里的子会话；给 `parent` 的 `steer` 和 `queue` 记入收件箱，`redirect`、`watch`、`unwatch`、`control`、`ask`、`reply` 和 `group.*` 返回 `invalid`。唤醒深度、`notify` 和无人值守上限也不执行。提问的投递和深度见 [Orchestration](orchestration.md#提问)。组见 [Orchestration](orchestration.md#组)。
 
 TUI 的 `/name`、`/watches`、状态行上的“由 builder 唤醒”，以及把「已达无人值守上限」画出来，不在这一次实现里。`watch` 已经能看到 `unattended_limit` 事件。
 
 ## 不做的事
 
-不提供广播、频道或 `@all` 这类组地址。不提供任务依赖图或协调者角色。不允许多层派生。不往其他会话的终端模拟按键；会话之间只通过收件箱交换消息。worker 的 git worktree 由 `spawn` 的 `worktree` 创建，见 [Orchestration](orchestration.md#worktree)。
+不提供任务依赖图或协调者角色。不允许多层派生。不往其他会话的终端模拟按键；会话之间只通过收件箱交换消息。组地址见 [Orchestration](orchestration.md#组)。worker 的 git worktree 由 `spawn` 的 `worktree` 创建，见 [Orchestration](orchestration.md#worktree)。

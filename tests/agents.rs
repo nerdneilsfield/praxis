@@ -2,7 +2,7 @@ mod common;
 
 use praxis::rpc::{
     client::{RpcClient, rpc_error_code},
-    types::{SessionNotification, SessionQuestionReplyParams, WatchNotification},
+    types::{GroupSendParams, SessionNotification, SessionQuestionReplyParams, WatchNotification},
 };
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -1846,6 +1846,125 @@ fn a_reply_returns_to_ask_and_a_second_reply_is_rejected() -> Result<()> {
         })
         .map_err(|error: String| -> Box<dyn std::error::Error> { error.into() })?;
     assert_eq!(code, "already_resolved");
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn a_group_send_reaches_running_and_idle_members_but_not_the_sender() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let sender = settle(&layout, &mut gateway, "idle sender")?;
+    let runner = settle(&layout, &mut gateway, "idle runner")?;
+    let idle = settle(&layout, &mut gateway, "idle member")?;
+    let outsider = settle(&layout, &mut gateway, "idle outsider")?;
+
+    let runner_proc = resume(&layout, &gateway.base_url(), &runner, "keep running")?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&request, "keep running"), "{request}");
+    gateway.respond(python_sleep(30))?;
+
+    let sender_proc = resume(&layout, &gateway.base_url(), &sender, "use the group")?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&request, "use the group"), "{request}");
+    gateway.respond(python(&format!(
+        "team = await praxis.group('release')\n\
+         await team.add({runner:?})\n\
+         await team.add({idle:?})\n\
+         await team.add({sender:?})\n\
+         running = await team.send('arm64', to='@running', how='queue', notify=False)\n\
+         everyone = await team.send('everyone', to='@all', how='queue', notify=False)\n\
+         alias = await team.send('alias', to='@release', how='queue', notify=False)\n\
+         print('RAN', ','.join(item['session_id'] for item in running))\n\
+         print('ALL', ','.join(item['session_id'] for item in everyone))\n\
+         print('ALIAS', ','.join(item['session_id'] for item in alias))\n"
+    )))?;
+
+    let mut saw_idle = false;
+    let mut saw_sender = false;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline && !(saw_idle && saw_sender) {
+        let request = gateway.request(Duration::from_secs(10))?;
+        if has_user(&request, "everyone") {
+            assert!(
+                !request.to_string().contains("arm64"),
+                "idle member got the @running message: {request}"
+            );
+            saw_idle = true;
+            gateway.respond(final_answer("idle done"))?;
+            continue;
+        }
+        let blob = tool_blob(&request);
+        if blob.contains("RAN ") {
+            assert!(
+                blob.contains(&format!("RAN {runner}")),
+                "running address missed the runner: {blob}"
+            );
+            assert!(
+                blob.contains(&format!("ALL {runner},{idle}")),
+                "@all did not expand to the other members: {blob}"
+            );
+            assert!(
+                blob.contains(&format!("ALIAS {runner},{idle}")),
+                "@<group> did not match @all: {blob}"
+            );
+            assert!(
+                !blob.contains(&sender) && !blob.contains(&outsider),
+                "sender or outsider was addressed: {blob}"
+            );
+            saw_sender = true;
+            gateway.respond(final_answer("sender done"))?;
+            continue;
+        }
+        return Err(format!("unexpected model call: {request}").into());
+    }
+    assert!(
+        saw_idle && saw_sender,
+        "idle={saw_idle} sender={saw_sender}"
+    );
+    finish(sender_proc)?;
+
+    let queued = payloads(&layout.state, &runner, "inbox_queued")?;
+    let texts: Vec<&str> = queued
+        .iter()
+        .filter_map(|payload| payload["text"].as_str())
+        .collect();
+    assert!(texts.contains(&"arm64"), "{texts:?}");
+    assert!(texts.contains(&"everyone"), "{texts:?}");
+    assert!(texts.contains(&"alias"), "{texts:?}");
+
+    let rt = rpc_rt()?;
+    let sock = praxis::daemon::socket_path(&layout.state);
+    let outsider_id = outsider.clone();
+    let code = rt
+        .block_on(async move {
+            let client =
+                RpcClient::connect_unix(&sock, "agents-test", env!("CARGO_PKG_VERSION"), None)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            match client
+                .request::<_, Value>(
+                    "group/send",
+                    GroupSendParams {
+                        name: "release".to_owned(),
+                        to: "@all".to_owned(),
+                        text: "nope".to_owned(),
+                        how: "queue".to_owned(),
+                        notify: Some(false),
+                        session_id: outsider_id,
+                        origin: None,
+                    },
+                )
+                .await
+            {
+                Ok(value) => Err(format!("a non-member was allowed to send: {value}")),
+                Err(error) => Ok(rpc_error_code(&error).unwrap_or_default()),
+            }
+        })
+        .map_err(|error: String| -> Box<dyn std::error::Error> { error.into() })?;
+    assert_eq!(code, "denied");
+    drop(runner_proc);
     drop(daemon);
     Ok(())
 }

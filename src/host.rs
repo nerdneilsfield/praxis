@@ -68,6 +68,9 @@ pub(crate) enum Request {
         /// Create a git worktree for the child at `state/worktrees/<id>`.
         #[serde(default)]
         worktree: bool,
+        /// Join this group. Omitted copies the caller's group, if it has one.
+        #[serde(default)]
+        group: Option<String>,
     },
     #[serde(rename = "agent.list")]
     AgentList,
@@ -127,6 +130,32 @@ pub(crate) enum Request {
     /// Answer a question this session was asked. Maps to `session/questionReply`.
     #[serde(rename = "session.reply")]
     SessionReply { question_id: String, text: String },
+    #[serde(rename = "group.get")]
+    GroupGet { name: String },
+    #[serde(rename = "group.add")]
+    GroupAdd { name: String, session: String },
+    #[serde(rename = "group.members")]
+    GroupMembers { name: String },
+    #[serde(rename = "group.send")]
+    GroupSend {
+        name: String,
+        to: String,
+        text: String,
+        how: String,
+        #[serde(default = "default_notify")]
+        notify: bool,
+    },
+    /// Wait until group members are idle. `timeout` is milliseconds.
+    #[serde(rename = "group.wait")]
+    GroupWait {
+        name: String,
+        #[serde(default)]
+        any: bool,
+        #[serde(default)]
+        timeout: Option<u64>,
+    },
+    #[serde(rename = "group.cancel")]
+    GroupCancel { name: String },
     #[serde(rename = "session.cancel")]
     SessionCancel { session: String },
     #[serde(rename = "session.control")]
@@ -286,6 +315,9 @@ pub enum Agent {
         /// Give the child its own git worktree and branch
         #[arg(long)]
         worktree: bool,
+        /// Put the child in this group
+        #[arg(long)]
+        group: Option<String>,
     },
     /// List the child sessions of this turn's session
     List,
@@ -471,6 +503,7 @@ fn to_request(action: Action) -> Result<Request> {
             effort,
             detach,
             worktree,
+            group,
         }) => Request::AgentSpawn {
             prompt,
             name,
@@ -479,6 +512,7 @@ fn to_request(action: Action) -> Result<Request> {
             detach,
             notify: true,
             worktree,
+            group,
         },
         Action::Agent(Agent::List) => Request::AgentList,
         Action::Agent(Agent::Status { session_id }) => Request::AgentStatus { session_id },
@@ -555,6 +589,7 @@ fn composed_delegate(
             detach: false,
             notify: false,
             worktree: false,
+            group: None,
         },
     )?)?;
     let session_id = spawned["session_id"]

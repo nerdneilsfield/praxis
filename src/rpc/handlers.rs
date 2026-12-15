@@ -7,7 +7,9 @@ use super::{
         AgentSpawnResult, AgentStatusResult, AgentTargetParams, AuthProviderStatus,
         AuthStatusParams, AuthStatusResult, ConfigShowParams, ControlApplyParams,
         ControlApplyResult, DaemonStopResult, DecisionAnswerParams, DecisionAnswerResult,
-        DoctorRunParams, EmptyResult, InboxDismissParams, InboxDismissResult, InboxQueueParams,
+        DoctorRunParams, EmptyResult, GroupAddParams, GroupCancelResult, GroupGetResult,
+        GroupListParams, GroupListResult, GroupMembersResult, GroupNameParams, GroupSendParams,
+        GroupSendResult, GroupSent, InboxDismissParams, InboxDismissResult, InboxQueueParams,
         InboxQueueResult, InboxRedirectParams, InboxRedirectResult, InboxSteerParams,
         InboxSteerResult, ModelsListParams, Origin, RpcErrorCode, SessionCreateParams,
         SessionCreateResult, SessionEvent, SessionForkResult, SessionHistoryParams,
@@ -559,7 +561,7 @@ pub(super) fn sessions_list(
             pending: summary.pending,
             parent: summary.parent,
             name: summary.name,
-            group: None,
+            group: summary.group,
             title: brief.title,
             failed: brief.failed,
             children: brief.children,
@@ -1029,9 +1031,109 @@ pub(super) fn agent_spawn(
         params.detach.unwrap_or(false),
         params.notify.unwrap_or(true),
         params.worktree.unwrap_or(false),
+        params.group.as_deref(),
     )
     .map_err(map_op_err)?;
     Ok(AgentSpawnResult { session_id })
+}
+
+fn group_permission(
+    svc: &Service,
+    origin: Option<&Origin>,
+    mutate: bool,
+) -> std::result::Result<(), ErrorObjectOwned> {
+    check_origin(
+        svc,
+        origin,
+        if mutate {
+            Permission::Control
+        } else {
+            Permission::Read
+        },
+        None,
+    )
+}
+
+pub(super) fn group_list(
+    svc: &Service,
+    params: GroupListParams,
+) -> std::result::Result<GroupListResult, ErrorObjectOwned> {
+    group_permission(svc, params.origin.as_ref(), false)?;
+    let groups = daemon::group_list_op(svc)
+        .map_err(map_op_err)?
+        .into_iter()
+        .map(|group| super::types::GroupInfo {
+            name: group.name,
+            creator: group.creator,
+            members: group.members as usize,
+        })
+        .collect();
+    Ok(GroupListResult { groups })
+}
+
+pub(super) fn group_get(
+    svc: &Service,
+    params: GroupNameParams,
+) -> std::result::Result<GroupGetResult, ErrorObjectOwned> {
+    group_permission(svc, params.origin.as_ref(), true)?;
+    let (name, creator) =
+        daemon::group_get_op(svc, &params.session_id, &params.name).map_err(map_op_err)?;
+    Ok(GroupGetResult { name, creator })
+}
+
+pub(super) fn group_add(
+    svc: &Service,
+    params: GroupAddParams,
+) -> std::result::Result<EmptyResult, ErrorObjectOwned> {
+    group_permission(svc, params.origin.as_ref(), true)?;
+    daemon::group_add_op(svc, &params.session_id, &params.name, &params.session)
+        .map_err(map_op_err)?;
+    Ok(EmptyResult {})
+}
+
+pub(super) fn group_members(
+    svc: &Service,
+    params: GroupNameParams,
+) -> std::result::Result<GroupMembersResult, ErrorObjectOwned> {
+    group_permission(svc, params.origin.as_ref(), false)?;
+    let members =
+        daemon::group_members_op(svc, &params.session_id, &params.name).map_err(map_op_err)?;
+    Ok(GroupMembersResult { members })
+}
+
+pub(super) fn group_send(
+    svc: &Service,
+    params: GroupSendParams,
+) -> std::result::Result<GroupSendResult, ErrorObjectOwned> {
+    group_permission(svc, params.origin.as_ref(), true)?;
+    let sent = daemon::group_send_op(
+        svc,
+        &params.session_id,
+        &params.name,
+        &params.to,
+        &params.text,
+        &params.how,
+        params.notify.unwrap_or(true),
+    )
+    .map_err(map_op_err)?
+    .into_iter()
+    .map(|item| GroupSent {
+        session_id: item.session_id,
+        seq: item.seq,
+        duplicate: item.duplicate.then_some(true),
+    })
+    .collect();
+    Ok(GroupSendResult { sent })
+}
+
+pub(super) fn group_cancel(
+    svc: &Service,
+    params: GroupNameParams,
+) -> std::result::Result<GroupCancelResult, ErrorObjectOwned> {
+    group_permission(svc, params.origin.as_ref(), true)?;
+    let cancelled =
+        daemon::group_cancel_op(svc, &params.session_id, &params.name).map_err(map_op_err)?;
+    Ok(GroupCancelResult { cancelled })
 }
 
 pub(super) fn agent_list(

@@ -52,9 +52,10 @@ answer = await praxis.session("builder").ask("发布包现在用哪种签名方�
 | `@all` | 组内除发送方以外的所有会话 |
 | `@idle` | 组内当前没有活动回合的会话 |
 | `@running` | 组内当前有活动回合的会话 |
+| `@<组名>` | 与 `@all` 相同 |
 
 ```python
-team = praxis.group("release")
+team = await praxis.group("release")
 a = await praxis.spawn("比较两次打包输出", name="cmp", group="release", worktree=True)
 b = await praxis.spawn("核对调试符号", name="sym", group="release")
 await team.send("构建机换成了 arm64", to="@running", how="steer")

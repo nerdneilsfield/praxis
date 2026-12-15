@@ -527,6 +527,83 @@ async def reply(question_id, text):
     await _call("session.reply", question_id=question_id, text=text)
 
 
+class Group:
+    """一个组的句柄。组只是名字和成员表。"""
+
+    def __init__(self, name):
+        self.name = name
+
+    async def add(self, session):
+        """把已有会话加入这个组。会话原来的组会被换掉。"""
+        ref = session._wire_id if isinstance(session, Session) else session
+        await _call("group.add", name=self.name, session=ref)
+
+    async def members(self):
+        """成员及状态。每一项含 session_id、name、status。"""
+        return await _call("group.members", name=self.name)
+
+    async def send(self, text, *, to="@all", how="queue", notify=True):
+        """按组地址展开后逐个发送。返回 [{session_id, seq}]。
+
+        to 是 @all、@idle、@running 或 @<组名>。@<组名> 与 @all 相同。
+        """
+        result = await _call(
+            "group.send",
+            name=self.name,
+            to=to,
+            text=text,
+            how=how,
+            notify=notify,
+        )
+        return result["sent"]
+
+    async def wait(self, *, any=False, timeout=None):
+        """等待成员当前回合结束，返回已经空闲的会话 id。
+
+        any 为真时，任一当时正在运行的成员结束即返回；当时没有人在运行则立即返回。
+        timeout 以秒计。时间到了抛出 TimeoutError。
+        """
+        reader, writer, token = await _open()
+        try:
+            milliseconds = None if timeout is None else int(round(timeout * 1000))
+            await _request(
+                writer,
+                token,
+                "group.wait",
+                name=self.name,
+                any=any,
+                timeout=milliseconds,
+            )
+            result = None
+            while True:
+                line = await reader.readline()
+                if not line:
+                    break
+                reply = json.loads(line)
+                _check(reply)
+                if "result" in reply:
+                    result = reply["result"]
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        if not isinstance(result, dict):
+            raise PraxisError("宿主没有返回响应")
+        if result.get("timed_out"):
+            raise TimeoutError("group.wait timed out")
+        sessions = result.get("sessions")
+        return sessions if isinstance(sessions, list) else []
+
+    async def cancel(self):
+        """取消每个成员的活动回合。"""
+        return await _call("group.cancel", name=self.name)
+
+
+async def group(name):
+    """取得或创建一个组，创建者是当前会话。"""
+    await _call("group.get", name=name)
+    return Group(name)
+
+
 def session(ref):
     """按完整 ID、名字或至少 6 位的 ID 前缀取得会话。解析发生在调用时。"""
     return Session(ref)
@@ -542,12 +619,21 @@ def __getattr__(name):
 
 
 async def spawn(
-    prompt, *, name=None, model=None, effort=None, detach=False, notify=True, worktree=False
+    prompt,
+    *,
+    name=None,
+    model=None,
+    effort=None,
+    detach=False,
+    notify=True,
+    worktree=False,
+    group=None,
 ):
     """派生子会话并立即返回 Agent。不等待模型开始工作。
 
     notify 为真时，子会话的这个回合结束、失败或打开待决定事项后，用 queue
     把答复全文送回。worktree 为真时，子会话在 state/worktrees/<id> 的新分支上工作。
+    group 省略时，子会话加入当前会话所在的组；没有组则不加入。
     """
     started = await _call(
         "agent.spawn",
@@ -558,6 +644,7 @@ async def spawn(
         detach=detach,
         notify=notify,
         worktree=True if worktree else None,
+        group=group or None,
     )
     return Agent(started["session_id"], name=name)
 

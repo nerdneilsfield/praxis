@@ -1453,6 +1453,7 @@ pub(crate) fn agent_spawn_op(
     detach: bool,
     notify: bool,
     worktree: bool,
+    group: Option<&str>,
 ) -> std::result::Result<String, OpError> {
     if prompt.trim().is_empty() {
         return Err(OpError::new(
@@ -1530,6 +1531,13 @@ pub(crate) fn agent_spawn_op(
             Err(error) => return Err(classify_spawn(error)),
         };
     let id = session.id().to_owned();
+    let assigned = match assign_spawn_group(svc, caller, &id, group) {
+        Ok(name) => name,
+        Err(error) => {
+            session.abandon(&parent_path, worktree);
+            return Err(error);
+        }
+    };
     let parent_depth = sender_depth(svc, caller);
     let wake_limit = svc.settings.agents.max_wake_depth;
     if parent_depth >= wake_limit {
@@ -1593,6 +1601,15 @@ pub(crate) fn agent_spawn_op(
     });
     drop(lifecycle);
     let child_turn = turn.id.clone();
+    if let Some(name) = &assigned {
+        publish_on(
+            svc,
+            &id,
+            &child_turn,
+            "group_changed",
+            &json!({"session_id": id, "group": name}),
+        );
+    }
     if notify {
         let _ = history::insert_notify(
             &svc.state,
@@ -1615,6 +1632,291 @@ pub(crate) fn agent_spawn_op(
     let svc_clone = svc.clone();
     thread::spawn(move || drive(session, config, session_slot, work, svc_clone));
     Ok(id)
+}
+
+/// `Some` joins that group. `None` leaves the child ungrouped.
+fn assign_spawn_group(
+    svc: &Service,
+    caller: &str,
+    child: &str,
+    requested: Option<&str>,
+) -> std::result::Result<Option<String>, OpError> {
+    let name = match requested.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => {
+            history::ensure_group(&svc.state, name, caller).map_err(OpError::classify)?;
+            name.to_owned()
+        }
+        None => match history::session_group(&svc.state, caller).map_err(OpError::classify)? {
+            Some(name) => name,
+            None => return Ok(None),
+        },
+    };
+    history::set_group(&svc.state, child, &name).map_err(OpError::classify)?;
+    Ok(Some(name))
+}
+
+pub(crate) struct GroupDelivery {
+    pub session_id: String,
+    pub seq: i64,
+    pub duplicate: bool,
+}
+
+pub(crate) struct GroupWaitView {
+    pub idle: Vec<String>,
+    pub working: Vec<String>,
+}
+
+fn require_group(
+    svc: &Service,
+    caller: &str,
+    name: &str,
+) -> std::result::Result<Vec<history::GroupMember>, OpError> {
+    if name.is_empty() {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            "group needs a name",
+        ));
+    }
+    let Some(creator) = history::group_creator(&svc.state, name).map_err(OpError::classify)? else {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::NotFound,
+            format!("unknown group {name}"),
+        ));
+    };
+    let members = history::group_members(&svc.state, name).map_err(OpError::classify)?;
+    if !caller.is_empty() && caller != creator && !members.iter().any(|member| member.id == caller)
+    {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Denied,
+            "only a member or the creator can use this group",
+        ));
+    }
+    Ok(members)
+}
+
+pub(crate) fn group_get_op(
+    svc: &Service,
+    caller: &str,
+    name: &str,
+) -> std::result::Result<(String, String), OpError> {
+    if name.is_empty() {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            "group needs a name",
+        ));
+    }
+    history::ensure_group(&svc.state, name, caller).map_err(OpError::classify)?;
+    let creator = history::group_creator(&svc.state, name)
+        .map_err(OpError::classify)?
+        .ok_or_else(|| {
+            OpError::new(
+                crate::rpc::types::RpcErrorCode::NotFound,
+                format!("unknown group {name}"),
+            )
+        })?;
+    Ok((name.to_owned(), creator))
+}
+
+pub(crate) fn group_add_op(
+    svc: &Service,
+    caller: &str,
+    name: &str,
+    raw_target: &str,
+) -> std::result::Result<(), OpError> {
+    require_group(svc, caller, name)?;
+    let target = caller_target_op(svc, caller, raw_target)?;
+    history::set_group(&svc.state, &target, name).map_err(OpError::classify)?;
+    publish_on(
+        svc,
+        &target,
+        "inbox",
+        "group_changed",
+        &json!({"session_id": target, "group": name}),
+    );
+    Ok(())
+}
+
+pub(crate) fn group_members_op(
+    svc: &Service,
+    caller: &str,
+    name: &str,
+) -> std::result::Result<Vec<Value>, OpError> {
+    let members = require_group(svc, caller, name)?;
+    let mut rows = Vec::new();
+    for member in members {
+        rows.push(
+            history::describe_agent(
+                &svc.state,
+                &member.id,
+                member.name.as_deref(),
+                child_running(svc, &member.id),
+                None,
+            )
+            .map_err(OpError::classify)?,
+        );
+    }
+    Ok(rows)
+}
+
+pub(crate) fn group_list_op(
+    svc: &Service,
+) -> std::result::Result<Vec<history::GroupInfo>, OpError> {
+    history::list_groups(&svc.state).map_err(OpError::classify)
+}
+
+fn expand_address(
+    svc: &Service,
+    name: &str,
+    to: &str,
+    caller: &str,
+    members: &[history::GroupMember],
+) -> std::result::Result<Vec<String>, OpError> {
+    let running = if to == "@all" || to == format!("@{name}") {
+        None
+    } else if to == "@idle" {
+        Some(false)
+    } else if to == "@running" {
+        Some(true)
+    } else {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            format!("unknown group address {to}"),
+        ));
+    };
+    Ok(members
+        .iter()
+        .filter(|member| {
+            member.id != caller && running.is_none_or(|want| child_running(svc, &member.id) == want)
+        })
+        .map(|member| member.id.clone())
+        .collect())
+}
+
+fn user_deliver(
+    svc: &Service,
+    target: &str,
+    text: &str,
+    how: &str,
+) -> std::result::Result<(i64, bool), OpError> {
+    match how {
+        "queue" => {
+            let workspace = history::workspace(&svc.state, target)
+                .map_err(OpError::classify)?
+                .ok_or_else(|| {
+                    OpError::new(
+                        crate::rpc::types::RpcErrorCode::NotFound,
+                        format!("unknown session {target}"),
+                    )
+                })?;
+            let (seq, _) = queue_op(
+                svc,
+                target,
+                text,
+                None,
+                Options {
+                    workspace: Some(PathBuf::from(workspace)),
+                    state_dir: Some(svc.state.clone()),
+                    ..Default::default()
+                },
+                None,
+                None,
+                |_, _| Value::Null,
+            )?;
+            Ok((seq, false))
+        }
+        "steer" => {
+            let (_, seq, _) = steer_op(svc, target, text, None, None, None, None, |_, _, _| {
+                Value::Null
+            })?;
+            Ok((seq, false))
+        }
+        "redirect" => {
+            let (_, seq) = redirect_op(svc, target, text, None, None, None, |_, _| Value::Null)?;
+            Ok((seq, false))
+        }
+        _ => Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            "how must be queue, steer or redirect",
+        )),
+    }
+}
+
+pub(crate) fn group_send_op(
+    svc: &Service,
+    caller: &str,
+    name: &str,
+    to: &str,
+    text: &str,
+    how: &str,
+    notify: bool,
+) -> std::result::Result<Vec<GroupDelivery>, OpError> {
+    if text.trim().is_empty() {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            "group.send needs text",
+        ));
+    }
+    if !matches!(how, "queue" | "steer" | "redirect") {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            "how must be queue, steer or redirect",
+        ));
+    }
+    let members = require_group(svc, caller, name)?;
+    let targets = expand_address(svc, name, to, caller, &members)?;
+    let mut sent = Vec::new();
+    for target in targets {
+        let (seq, duplicate) = if caller.is_empty() {
+            user_deliver(svc, &target, text, how)?
+        } else {
+            let posted = session_send_op(svc, caller, &target, text, how, notify)?;
+            (posted.seq, posted.duplicate)
+        };
+        sent.push(GroupDelivery {
+            session_id: target,
+            seq,
+            duplicate,
+        });
+    }
+    Ok(sent)
+}
+
+pub(crate) fn group_wait_view(
+    svc: &Service,
+    caller: &str,
+    name: &str,
+) -> std::result::Result<GroupWaitView, OpError> {
+    let members = require_group(svc, caller, name)?;
+    let mut idle = Vec::new();
+    let mut working = Vec::new();
+    for member in members {
+        if member.id == caller {
+            continue;
+        }
+        if child_running(svc, &member.id) {
+            working.push(member.id);
+        } else {
+            idle.push(member.id);
+        }
+    }
+    Ok(GroupWaitView { idle, working })
+}
+
+pub(crate) fn group_cancel_op(
+    svc: &Service,
+    caller: &str,
+    name: &str,
+) -> std::result::Result<Vec<String>, OpError> {
+    let members = require_group(svc, caller, name)?;
+    let mut cancelled = Vec::new();
+    for member in members {
+        if member.id == caller || !child_running(svc, &member.id) {
+            continue;
+        }
+        cancel_turn_op(svc, &member.id, None)?;
+        cancelled.push(member.id);
+    }
+    Ok(cancelled)
 }
 
 pub(crate) fn agent_list_op(

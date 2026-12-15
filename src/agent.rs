@@ -1664,6 +1664,7 @@ impl LocalAgents {
         effort: Option<String>,
         detach: bool,
         worktree: bool,
+        group: Option<String>,
     ) -> Result<Value> {
         if detach {
             return Err(crate::host::failure(
@@ -1675,6 +1676,12 @@ impl LocalAgents {
             return Err(crate::host::failure(
                 "invalid",
                 "worktree is not available without a daemon",
+            ));
+        }
+        if group.as_deref().is_some_and(|name| !name.is_empty()) {
+            return Err(crate::host::failure(
+                "invalid",
+                "group is not available without a daemon",
             ));
         }
         if prompt.trim().is_empty() {

@@ -70,14 +70,20 @@ TUI、CLI、ACP、飞书 bridge 以及经 SSH 连接的远程终端，都通过�
 | `session/questionReply` | `session_id`、`question_id`、`text` | `{}`。调用方必须是被问的会话。第二次回答返回 `already_resolved`。宿主请求 `session.reply` 对应这个方法；`session/reply` 仍是查询最后一条答复 |
 | `session/peerCancel` | `session_id`、`target` | `{}` |
 | `session/peerControl` | `session_id`、`target`、`control` | `{report}` |
-| `agent/spawn` | `session_id`、`turn_id`、`prompt`、`name?`、`model?`、`effort?`、`detach?`、`notify?`、`worktree?` | `{session_id}`。`worktree` 为真时在 `state/worktrees/<子会话 ID>` 建分支 `praxis/<名字或 ID 前 8 位>`；父工作区不是 git 仓库时返回 `invalid` |
+| `agent/spawn` | `session_id`、`turn_id`、`prompt`、`name?`、`model?`、`effort?`、`detach?`、`notify?`、`worktree?`、`group?` | `{session_id}`。`worktree` 为真时在 `state/worktrees/<子会话 ID>` 建分支 `praxis/<名字或 ID 前 8 位>`；父工作区不是 git 仓库时返回 `invalid`。`group` 省略时子会话加入调用方所在的组 |
+| `group/list` | 无 | `{groups: [{name, creator, members}]}` |
+| `group/get` | `name`、`session_id?` | `{name, creator}`。没有这个组时创建。`session_id` 是调用方，CLI 传空字符串，创建者记为空 |
+| `group/add` | `name`、`session`、`session_id?` | `{}`。组必须已存在。把 `session` 移入该组。调用方必须是成员或创建者；CLI 的空调用方可以操作本机的组 |
+| `group/members` | `name`、`session_id?` | `{members: [{session_id, name, status, ...}]}` |
+| `group/send` | `name`、`to`、`text`、`how`、`notify?`、`session_id?` | `{sent: [{session_id, seq, duplicate?}]}`。`to` 是 `@all`、`@idle`、`@running` 或 `@<组名>`（与 `@all` 相同）。展开后每个目标遵守会话之间的节奏。发送方自己除外 |
+| `group/cancel` | `name`、`session_id?` | `{cancelled}`。取消除调用方以外、当前有活动回合的成员 |
 | `session/worktreeRemove` | `session_id`、`force?` | `{}`。删除该会话的 worktree，保留分支。有未提交修改或分支相对父工作区 `HEAD` 有未合并提交时返回 `invalid`，`force` 为真才删除 |
 | `agent/list` | `session_id` | `{agents: [...]}` |
 | `agent/status` | `session_id`、`target` | `{agent}` |
 | `agent/send` | `session_id`、`target`、`text`、`how`、`notify?` | `{seq, duplicate?}` |
 | `agent/cancel` | `session_id`、`target` | `{}` |
 
-子会话与同级会话方法（`agent/*`、`session/peers`、`session/peerStatus`、`session/send`、`session/ask`、`session/questionReply`、`session/peerCancel`、`session/peerControl`、`session/watch`）供宿主进程代理回合内的 `praxis host` 调用。`session/worktreeRemove` 是用户命令，宿主里的对应开关是 `agent.spawn` 的 `worktree`。`group/*` 将随 [Orchestration](orchestration.md) 接入。模型在执行中调用的宿主请求仍通过每次执行一条的宿主 socket 经宿主进程转发给 Daemon，见 [Core](core.md)。
+子会话、同级会话和组方法（`agent/*`、`session/peers`、`session/peerStatus`、`session/send`、`session/ask`、`session/questionReply`、`session/peerCancel`、`session/peerControl`、`session/watch`、`group/get`、`group/add`、`group/members`、`group/send`、`group/wait`、`group/cancel`）供宿主进程代理回合内的调用。`group/list` 与 `praxis groups` 对应。`session/worktreeRemove` 是用户命令，宿主里的对应开关是 `agent.spawn` 的 `worktree`。模型在执行中调用的宿主请求仍通过每次执行一条的宿主 socket 经宿主进程转发给 Daemon，见 [Core](core.md)。组的规则见 [Orchestration](orchestration.md#组)。
 
 查询由 Daemon 用只读连接读取 SQLite（带 `busy_timeout`，在 `spawn_blocking` 中执行），不等待会话写入者，所以会话忙时查询也立即返回。客户端不再直接打开状态目录，本机与远程走同一条路径；除本机 `daemon status` 与本机 `doctor` 不自动拉起 Daemon 外，其余需要与 Daemon 通信的命令在 Daemon 未运行时按需启动它（`exec --foreground` 除外，它只在本地进程内运行）。
 
@@ -92,6 +98,8 @@ TUI、CLI、ACP、飞书 bridge 以及经 SSH 连接的远程终端，都通过�
 | `agent/events` | `agent/events/unwatch` | `session_id`、`target`、`after?` | `agent/events/notification`：与 `session/notification` 相同 |
 | `session/events` | `session/events/unwatch` | `session_id`、`target`、`after?` | `session/events/notification`：与 `session/notification` 相同 |
 | `agent/wait` | `agent/wait/unwait` | `session_id`、`session_ids`、`any?`、`timeout?` | `agent/wait/notification`：`{"type":"event", "event"}`、`{"type":"done", "finished", "timed_out"}` |
+| `session/ask` | `session/ask/unwait` | `session_id`、`target`、`text`、`timeout?` | `session/ask/notification`：`{"type":"done", "text", "timed_out"}` |
+| `group/wait` | `group/wait/unwait` | `name`、`any?`、`timeout?`、`session_id?` | `group/wait/notification`：`{"type":"done", "sessions", "timed_out"}`。`any` 为假时等到除调用方外的成员都没有活动回合；为真时，调用时正在运行的任一成员结束即返回，当时没有人在运行则立即返回。等待不包括调用方自己 |
 
 `session/subscribe` 与旧的 `attach` 一样，先在会话注册实时接收端，再从 `after` 之后补读已提交事件，保证不漏事件；补读与实时之间可能有重复，客户端按 `seq`（或 `events/watch` 的 `cursor`）去重。补读结束后在有序队列的衔接点发一次 `state`（`caught_up: true`），确保 `busy`/`turn_id` 状态与补读末尾及后续实时事件不乱序。同一个订阅内的 `event`、`delta`、`state` 经过同一条 FIFO 通道送出，`delta` 不会乱序到该回合的 `model_output` 或结束事件之后。订阅不会因为回合结束而结束，空闲的会话之后开始的回合也会推送，所以 TUI 的每个标签页只需要一个订阅。
 
