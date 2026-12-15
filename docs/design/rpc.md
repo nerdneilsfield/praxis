@@ -28,7 +28,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 
 ## 方法
 
-方法名按领域分组，参数与结果沿用 [Daemon](daemon.md)、[Bridge](bridge.md)、[Agents](agents.md) 和 [Orchestration](orchestration.md) 中的命名。对话、工作区、配置、事件查询与会话管理方法接受可选的 `origin` 并按 [Bridge 信任模型](bridge.md#信任模型) 校验（其中 `daemon/status`、`daemon/stop`、`session/revert`、`session/fork` 与带 `set` 的 `workspace/trust` 对远程 `origin` 一律返回 `denied`）；`turn/start`、`inbox/queue`、`inbox/steer`、`inbox/redirect` 接受可选的 `client_msg_id`；需要加载配置的方法接受可选的 `config?`。所有由宿主代会话发起的内部方法（`agent/*`、`session/peers`、`session/peerStatus`、`session/send`、`session/ask`、`session/questionReply`、`session/events`、`session/peerCancel`、`session/peerControl`、`session/watch`）均启用未知字段拒绝（`deny_unknown_fields`），传入 `origin` 等多余字段会报 `-32602` 参数错误，不会静默退化为本机调用。会话、快照、产物、回调、通知、问题与待决定事项编号均使用小写连字符 UUID（UUID v4）。
+方法名按领域分组，参数与结果沿用 [Daemon](daemon.md)、[Bridge](bridge.md)、[Agents](agents.md) 和 [Orchestration](orchestration.md) 中的命名。对话、工作区、配置、事件查询与会话管理方法接受可选的 `origin` 并按 [Bridge 信任模型](bridge.md#信任模型) 校验（其中 `daemon/status`、`daemon/stop`、`session/revert`、`session/fork`、`auth/status` 与带 `set` 的 `workspace/trust` 对远程 `origin` 一律返回 `denied`）。带 `origin` 的请求一律使用 Daemon 启动时的配置，传入 `config`、`base_url`、`env` 或 `state_dir_cli` 返回 `denied`；`models/list`、`config/show`、`skills/list`、`mcp/list`、`doctor/run` 带 `origin` 时必须传入已放行的 `workspace`，否则返回 `invalid`。远程请求的拒绝信息不含路径，路径不存在与未放行返回同一个 `denied`；`turn/start`、`inbox/queue`、`inbox/steer`、`inbox/redirect` 接受可选的 `client_msg_id`；需要加载配置的方法接受可选的 `config?`。所有由宿主代会话发起的内部方法（`agent/*`、`session/peers`、`session/peerStatus`、`session/send`、`session/ask`、`session/questionReply`、`session/events`、`session/peerCancel`、`session/peerControl`、`session/watch`）均启用未知字段拒绝（`deny_unknown_fields`），传入 `origin` 等多余字段会报 `-32602` 参数错误，不会静默退化为本机调用。会话、快照、产物、回调、通知、问题与待决定事项编号均使用小写连字符 UUID（UUID v4）。
 
 | 方法 | 参数 | 结果 |
 | --- | --- | --- |
@@ -58,21 +58,21 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `session/questionReply` | `session_id`、`question_id`、`text` | `{}`。调用方须为被提问会话，二次回答返回 `already_resolved` |
 | `session/peerCancel` | `session_id`、`target` | `{}` |
 | `session/peerControl` | `session_id`、`target`、`control` | `{report}` |
-| `agent/spawn` | `session_id`、`turn_id`、`prompt`、`name?`、`model?`、`effort?`、`detach?`、`notify?`、`worktree?`、`group?` | `{session_id}`。`worktree` 为真时在 `state/worktrees/<子会话 ID>` 建分支 `praxis/<名字或 ID 前 8 位>`，非 git 仓库返回 `invalid`；创建前检查上限与深度，中途被拒时连同分支一并清理。`group` 省略时沿用调用方所在组 |
+| `agent/spawn` | `session_id`、`turn_id`、`prompt`、`name?`、`model?`、`effort?`、`detach?`、`notify?`、`worktree?`、`group?` | `{session_id}`。`worktree` 为真时在 `state/worktrees/<子会话 ID>` 建分支 `praxis/<名字或 ID 前 8 位>`，非 git 仓库返回 `invalid`；创建前检查上限与深度，中途被拒时连同分支一并清理。`group` 省略时沿用调用方所在组；`group` 已存在时调用方须是其创建者或成员，否则返回 `denied` |
 | `agent/list` | `session_id` | `{agents: [...]}` |
 | `agent/status` | `session_id`、`target` | `{agent}` |
 | `agent/send` | `session_id`、`target`、`text`、`how`、`notify?` | `{seq, duplicate?}` |
 | `agent/cancel` | `session_id`、`target` | `{}` |
-| `group/list` | 无 | `{groups: [{name, creator, members}]}`；远程请求只列出全部成员 `project` 均已放行的组（空组可见） |
-| `group/get` | `name`、`session_id?` | `{name, creator}`。组不存在时以调用方为创建者新建（CLI 传空字符串）；远程操作已存在组须全部成员 `project` 具备 `control` 权限 |
-| `group/add` | `name`、`session`、`session_id?` | `{}`。组必须已存在；远程调用还须目标会话与组内所有成员所属 `project` 具备 `control` 权限 |
-| `group/members` | `name`、`session_id?` | `{members: [...]}`；远程调用须组内所有成员 `project` 具备 `read` 权限 |
-| `group/send` | `name`、`to`、`text`、`how`、`notify?`、`session_id?` | `{sent: [{session_id, seq, duplicate?}]}`。`to` 取 `@all`、`@idle`、`@running` 或 `@<组名>`，跳过发送方自己；远程调用须非空 `session_id` 且全组成员 `project` 具备 `control` 权限 |
-| `group/cancel` | `name`、`session_id?` | `{cancelled}`。取消除调用方外所有成员的活动回合；远程调用须全组成员 `project` 具备 `control` 权限 |
+| `group/list` | 无 | `{groups: [{name, creator, members}]}`；远程请求只列出全部成员 `project` 均已放行的组（空组可见，成员工作区已删除的组不列出） |
+| `group/get` | `name`、`session_id?` | `{name, creator}`。组不存在时以调用方为创建者新建（CLI 传空字符串）；远程调用须非空 `session_id`、调用方 `project` 具备 `control` 权限，操作已存在组还须全部成员 `project` 具备 `control` 权限 |
+| `group/add` | `name`、`session`、`session_id?` | `{}`。组必须已存在；远程调用还须非空 `session_id`，且调用方、目标会话与组内所有成员所属 `project` 具备 `control` 权限 |
+| `group/members` | `name`、`session_id?` | `{members: [...]}`；远程调用须非空 `session_id`，且调用方与组内所有成员 `project` 具备 `read` 权限 |
+| `group/send` | `name`、`to`、`text`、`how`、`notify?`、`session_id?` | `{sent: [{session_id, seq, duplicate?}]}`。`to` 取 `@all`、`@idle`、`@running` 或 `@<组名>`，跳过发送方自己；远程调用须非空 `session_id`，且调用方与全组成员 `project` 具备 `control` 权限；投递的收件箱事件记录 `origin` |
+| `group/cancel` | `name`、`session_id?` | `{cancelled}`。取消除调用方外所有成员的活动回合；远程调用须非空 `session_id`，且调用方与全组成员 `project` 具备 `control` 权限 |
 | `models/list` | `refresh?`、`workspace?`、`config?` | `{current, models, report}`，与 `praxis models --json` 兼容 |
 | `workspace/trust` | `workspace`、`set?`（`bool`） | `{trust}`（`"trusted"`、`"untrusted"` 或 `"unset"`），传入 `set` 时拒绝远程 `origin` |
 | `workspace/diff` | `workspace` | `{diff, status}`（相对 `HEAD` 含未跟踪文件；`status` 取 `"changes"`、`"clean"`、`"empty_repository"`） |
-| `workspace/complete` | `workspace`、`prefix` | `{entries: [...]}`；带 `origin` 时禁止绝对路径并将补全限制在工作区内 |
+| `workspace/complete` | `workspace`、`prefix` | `{entries: [...]}`；带 `origin` 时禁止绝对路径，目录不存在或解析到工作区外时都返回空列表 |
 | `config/show` | `workspace?`、`config?`、`sources?`、`state_dir_cli?`、`env?` | `{fields, report}`，兼容 `praxis config show --json` |
 | `skills/list` | `workspace?`、`config?` | 与 `praxis skills --json` 相同 |
 | `mcp/list` | `workspace?`、`config?` | 与 `praxis mcp --json` 相同 |
@@ -95,7 +95,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `session/events` | `session/events/unwatch` | `session_id`、`target`、`after?` | `session/events/notification`：格式同 `session/notification` |
 | `agent/wait` | `agent/wait/unwait` | `session_id`、`session_ids`、`any?`、`timeout?` | `agent/wait/notification`：`event`、`done`（`finished`、`timed_out`） |
 | `session/ask` | `session/ask/unwait` | `session_id`、`target`、`text`、`timeout?` | `session/ask/notification`：`done`（`text`、`timed_out`）。不能向自身提问（返回 `invalid`）；问题无法开始新回合而滞留时直接删除孤立问题并返回 `limit` 或 `busy`；目标回合结束，或排队期间被改向、暂停、取消、放弃或触及上限时以原因文本结束等待 |
-| `group/wait` | `group/wait/unwait` | `name`、`any?`、`timeout?`、`session_id?` | `group/wait/notification`：`done`（`sessions`、`timed_out`）。`any` 为假时等到除调用方外全员空闲，为真时等到在场运行者任一结束；等待不包括调用方自身，远程调用须全组成员 `project` 具备 `read` 权限 |
+| `group/wait` | `group/wait/unwait` | `name`、`any?`、`timeout?`、`session_id?` | `group/wait/notification`：`done`（`sessions`、`timed_out`）。`any` 为假时等到除调用方外全员空闲，为真时等到在场运行者任一结束；等待不包括调用方自身，远程调用须非空 `session_id`，且调用方与全组成员 `project` 具备 `read` 权限 |
 
 `session/subscribe` 先在会话注册实时接收端，再在同锁下从 `after` 之后补读已提交事件，确保衔接点不遗漏且增量不乱序。补读完毕后，在同一条 FIFO 通道中发出 `state`（`caught_up: true`），会话在回合完全收尾转为空闲时也会发出 `busy: false` 的 `state`，确保 `busy` 与 `turn_id` 严格对齐补读边界，`delta` 也不会乱序到 `model_output` 或终结事件之后。订阅在回合结束后持续保持，TUI 每个标签页只需维持一条订阅。
 

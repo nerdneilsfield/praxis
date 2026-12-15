@@ -46,9 +46,11 @@ workspaces = ["~/src/praxis"]
 | `control` | `control/apply`、`turn/start`（`Compact`/`Refine`/`Distill`）、`session/name`、`session/unwatch`、`session/worktreeRemove`、`group/get`、`group/add`、`group/send`、`group/cancel` |
 | `decide` | `decision/answer`（回答写入确认或撤销预览） |
 
-允许策略以 `project` 与项目信任同时作为硬边界。配置 `workspaces` 中的路径支持 `~` 与环境变量展开并规范化为 `project`（git 仓库主检出：git common dir 设了 `core.worktree` 时按它解析，否则取公共目录上级；非 git 目录为其自身）。只有当该 `project` 既出现在来源的 `workspaces` 中、又已在 `projects.toml` 处于受信任状态时，请求才会被放行。主检出与其下属 git worktree 共用同一个 `project` 与授权范围。对已存在组执行远程操作时，只有组内**所有成员**所属 `project` 都通过来源权限检查且 `group/send` 携带非空 `session_id` 时才允许操作；`group/list` 只返回全员可见的组（空组无成员隔离问题，可见）。
+允许策略以 `project` 与项目信任同时作为硬边界。配置 `workspaces` 中的路径支持 `~` 与环境变量展开并规范化为 `project`（git 仓库主检出：git common dir 设了 `core.worktree` 时按它解析，否则取公共目录上级；非 git 目录为其自身）。只有当该 `project` 既出现在来源的 `workspaces` 中、又已在 `projects.toml` 处于受信任状态时，请求才会被放行。主检出与其下属 git worktree 共用同一个 `project` 与授权范围。远程组操作必须携带非空 `session_id`，调用方会话所属 `project` 须通过来源权限检查；对已存在组还要求组内**所有成员**所属 `project` 都通过检查。`group/list` 只返回全员可见的组（空组无成员隔离问题，可见；成员工作区已删除的组不列出）。
 
-下列操作对远程 `origin` 一律拒绝返回 `denied`：`daemon/status`、`daemon/stop`、`session/revert`、`session/fork`、`workspace/trust`（带 `set` 变更信任状态时），以及 `workspace/complete` 中传入绝对路径。所有携带 `origin` 的写操作均会在产生的历史事件（`turn_started`、收件箱事件、`user_message`、`decision_resolved`）中持久化 `origin` 字段，确保在任意终端回看都能追溯某句输入或某次审批究竟来自何处。
+带 `origin` 的请求只能使用 Daemon 启动时的配置：传入 `config`、`base_url`、`env` 或 `state_dir_cli` 一律返回 `denied`，否则只读来源就能让 Daemon 加载任意配置并执行其中的 `!cmd` 或 `[execution].shell`。需要加载配置的查询（`models/list`、`config/show`、`skills/list`、`mcp/list`、`doctor/run`）带 `origin` 时必须传入已放行的 `workspace`。拒绝信息不含路径，路径不存在与未放行返回同一个 `denied`，`workspace/complete` 对不存在或越出工作区的目录都返回空列表，远程来源无法借此探测工作区外的文件。
+
+下列操作对远程 `origin` 一律拒绝返回 `denied`：`daemon/status`、`daemon/stop`、`session/revert`、`session/fork`、`auth/status`、`workspace/trust`（带 `set` 变更信任状态时），以及 `workspace/complete` 中传入绝对路径。所有携带 `origin` 的写操作均会在产生的历史事件（`turn_started`、收件箱事件（含 `group/send` 投递）、`user_message`、`decision_resolved`）中持久化 `origin` 字段，确保在任意终端回看都能追溯某句输入或某次审批究竟来自何处。
 
 ## Daemon 侧支撑能力
 
