@@ -1850,6 +1850,18 @@ impl History {
         Ok(())
     }
 
+    /// The branch recorded for this session, when it has a worktree.
+    pub(crate) fn worktree_branch(&self) -> Option<String> {
+        self.db
+            .query_row(
+                "SELECT worktree_branch FROM sessions WHERE id=?1",
+                [&self.session],
+                |row| row.get(0),
+            )
+            .ok()
+            .flatten()
+    }
+
     /// Point this session at a worktree created for it. The branch stays in git
     /// after the directory is removed.
     pub(crate) fn set_worktree(

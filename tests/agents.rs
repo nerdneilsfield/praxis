@@ -1848,6 +1848,95 @@ fn a_worktree_remove_refuses_a_running_turn_and_keeps_queries_usable() -> Result
     Ok(())
 }
 
+#[test]
+fn a_rejected_worktree_spawn_does_not_keep_the_branch() -> Result<()> {
+    let layout = Layout::new()?;
+    git_init(&layout.workspace)?;
+    praxis::config::set_project_trust(&layout.state, &layout.workspace, true)?;
+    let workspace = layout
+        .workspace
+        .canonicalize()?
+        .to_str()
+        .ok_or("non UTF-8 workspace")?
+        .to_owned();
+    let mut gateway = Gateway::start()?;
+    let base_url = gateway.base_url();
+    let config = format!(
+        "[model]\nname = \"reconnect-test\"\nbase_url = \"{base_url}\"\n\
+         [agents]\nmax_wake_depth = 1\n"
+    );
+    let daemon = Daemon::configured(&layout.home, &layout.workspace, &layout.state, &config)?;
+    let created = |workspace: &str| {
+        rpc_request(
+            &layout.state,
+            "session/create",
+            json!({"workspace": workspace, "model": "reconnect-test", "base_url": base_url}),
+        )
+    };
+    let sender = created(&workspace)?;
+    let sender_id = sender["session_id"].as_str().ok_or("no sender")?.to_owned();
+    let woken = created(&workspace)?;
+    let woken_id = woken["session_id"].as_str().ok_or("no woken")?.to_owned();
+    rpc_request(
+        &layout.state,
+        "session/send",
+        json!({
+            "session_id": sender_id,
+            "target": woken_id,
+            "text": "wake at depth 1",
+            "how": "queue",
+        }),
+    )?;
+    gateway.request(Duration::from_secs(10))?;
+    let rejected = rpc_failure(
+        &layout.state,
+        "agent/spawn",
+        json!({
+            "session_id": woken_id,
+            "turn_id": "t1",
+            "prompt": "should be rejected",
+            "name": "leaked",
+            "worktree": true,
+        }),
+    )?;
+    assert!(rejected.contains("max_wake_depth"), "{rejected}");
+    let leaked = git(&layout.workspace, &["branch", "--list", "praxis/leaked"])?;
+    assert!(leaked.is_empty(), "{leaked}");
+    gateway.respond(final_answer("woken done"))?;
+    wait_idle(&layout.state, &woken_id)?;
+
+    let parent = rpc_request(
+        &layout.state,
+        "turn/start",
+        json!({
+            "workspace": workspace,
+            "model": "reconnect-test",
+            "base_url": base_url,
+            "turn": {"message": "parent"},
+        }),
+    )?;
+    let parent_id = parent["session_id"].as_str().ok_or("no parent")?.to_owned();
+    let parent_turn = parent["turn_id"].as_str().ok_or("no turn")?.to_owned();
+    gateway.request(Duration::from_secs(10))?;
+    let spawned: Value = rpc_request(
+        &layout.state,
+        "agent/spawn",
+        json!({
+            "session_id": parent_id,
+            "turn_id": parent_turn,
+            "prompt": "same name",
+            "name": "leaked",
+            "worktree": true,
+        }),
+    )?;
+    assert!(spawned["session_id"].is_string(), "{spawned}");
+    let branches = git(&layout.workspace, &["branch", "--list", "praxis/leaked"])?;
+    assert!(branches.contains("praxis/leaked"), "{branches}");
+    gateway.respond(final_answer("parent done"))?;
+    drop(daemon);
+    Ok(())
+}
+
 fn watch_origin(state: &Path, origin: &Value) -> Result<Vec<Value>> {
     let rt = rpc_rt()?;
     let sock = praxis::daemon::socket_path(state);

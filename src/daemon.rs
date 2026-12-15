@@ -1559,28 +1559,28 @@ pub(crate) fn agent_spawn_op(
             format!("max_running {max} reached"),
         ));
     }
+    let parent_depth = sender_depth(svc, caller);
+    let wake_limit = svc.settings.agents.max_wake_depth;
+    if parent_depth >= wake_limit {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Limit,
+            format!("max_wake_depth {wake_limit} reached"),
+        ));
+    }
+    let group_name = spawn_group_name(svc, caller, group)?;
     let mut session =
         match crate::agent::open_spawned(&config, caller, name, model, effort, worktree) {
             Ok(session) => session,
             Err(error) => return Err(classify_spawn(error)),
         };
     let id = session.id().to_owned();
-    let assigned = match assign_spawn_group(svc, caller, &id, group) {
+    let assigned = match set_spawn_group(svc, &id, group_name.as_deref()) {
         Ok(name) => name,
         Err(error) => {
             session.abandon(&parent_path, worktree);
             return Err(error);
         }
     };
-    let parent_depth = sender_depth(svc, caller);
-    let wake_limit = svc.settings.agents.max_wake_depth;
-    if parent_depth >= wake_limit {
-        session.abandon(&parent_path, worktree);
-        return Err(OpError::new(
-            crate::rpc::types::RpcErrorCode::Limit,
-            format!("max_wake_depth {wake_limit} reached"),
-        ));
-    }
     let turn = match session.next_turn() {
         Ok(turn) => Turn::new(turn, true, parent_depth + 1),
         Err(error) => {
@@ -1676,25 +1676,32 @@ pub(crate) fn agent_spawn_op(
     Ok(id)
 }
 
-/// `Some` joins that group. `None` leaves the child ungrouped.
-fn assign_spawn_group(
+/// The group a spawn will join, recorded before the child row exists.
+/// `None` leaves the child ungrouped.
+fn spawn_group_name(
     svc: &Service,
     caller: &str,
-    child: &str,
     requested: Option<&str>,
 ) -> std::result::Result<Option<String>, OpError> {
-    let name = match requested.map(str::trim).filter(|name| !name.is_empty()) {
+    match requested.map(str::trim).filter(|name| !name.is_empty()) {
         Some(name) => {
             history::ensure_group(&svc.state, name, caller).map_err(OpError::classify)?;
-            name.to_owned()
+            Ok(Some(name.to_owned()))
         }
-        None => match history::session_group(&svc.state, caller).map_err(OpError::classify)? {
-            Some(name) => name,
-            None => return Ok(None),
-        },
+        None => history::session_group(&svc.state, caller).map_err(OpError::classify),
+    }
+}
+
+fn set_spawn_group(
+    svc: &Service,
+    child: &str,
+    name: Option<&str>,
+) -> std::result::Result<Option<String>, OpError> {
+    let Some(name) = name else {
+        return Ok(None);
     };
-    history::set_group(&svc.state, child, &name).map_err(OpError::classify)?;
-    Ok(Some(name))
+    history::set_group(&svc.state, child, name).map_err(OpError::classify)?;
+    Ok(Some(name.to_owned()))
 }
 
 pub(crate) struct GroupDelivery {

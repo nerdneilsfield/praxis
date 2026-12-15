@@ -41,6 +41,12 @@ pub(crate) fn add(parent: &Path, dest: &Path, branch: &str) -> Result<()> {
     Ok(())
 }
 
+/// Delete a branch that is not checked out. Call it after `remove`.
+pub(crate) fn delete_branch(parent: &Path, branch: &str) -> Result<()> {
+    git(parent, &["branch", "-D", branch])?;
+    Ok(())
+}
+
 pub(crate) fn remove(parent: &Path, dest: &Path, force: bool) -> Result<()> {
     let path = dest.to_str().ok_or("non UTF-8 worktree path")?;
     if force {

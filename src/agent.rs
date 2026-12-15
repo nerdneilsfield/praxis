@@ -482,11 +482,15 @@ impl Session {
     }
 
     /// Delete a session that was created and then not started.
-    /// A worktree this spawn just added is removed with it. The branch stays
-    /// only when the user removes the worktree later.
+    /// A worktree this spawn just added is removed with the branch it created.
+    /// A worktree the user removes later keeps its branch.
     pub(crate) fn abandon(self, parent: &Path, worktree: bool) {
         if worktree {
+            let branch = self.history.worktree_branch();
             let _ = crate::worktree::remove(parent, &self.history.workspace, true);
+            if let Some(branch) = branch {
+                let _ = crate::worktree::delete_branch(parent, &branch);
+            }
         }
         let _ = self.discard();
     }
