@@ -452,6 +452,7 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
         eprintln!("praxis: session {id} has an execution whose result is unknown");
     }
     history::release_unanswered(&state)?;
+    crate::runtime::remove_stale_dirs();
     let listener = Arc::new(UnixListener::bind(&path)?);
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
     let bound_id = fs::symlink_metadata(&path)

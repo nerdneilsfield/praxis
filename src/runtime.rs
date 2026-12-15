@@ -255,7 +255,11 @@ impl Kernels {
             .and_then(|ms| started.checked_add(Duration::from_millis(ms)));
         let (cancel, deadline) = history.cancellation().follow_with_deadline(deadline);
         history.cancellation().check()?;
-        let dir = tempfile::Builder::new().prefix("prx-").tempdir_in("/tmp")?;
+        // The pid in the name lets a later daemon remove the directory when
+        // this process ends without dropping it.
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("prx-{}-", std::process::id()))
+            .tempdir_in("/tmp")?;
         let socket = dir.path().join("host");
         let listener = UnixListener::bind(&socket)?;
         listener.set_nonblocking(true)?;
@@ -1603,6 +1607,39 @@ fn output_lines(
     }
     Ok(json!({"lines":lines,"nextOffset":next,"eof":held || reader.fill_buf()?.is_empty()}))
 }
+/// Remove the execution directories in /tmp whose process ended without
+/// removing them, as a killed daemon does. Only directories of this user are
+/// touched.
+pub(crate) fn remove_stale_dirs() {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = std::fs::read_dir("/tmp") else {
+        return;
+    };
+    let uid = unsafe { libc::geteuid() };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix("prx-"))
+            .and_then(|rest| rest.split_once('-'))
+            .and_then(|(pid, _)| pid.parse::<libc::pid_t>().ok())
+        else {
+            continue;
+        };
+        let Ok(meta) = entry.path().symlink_metadata() else {
+            continue;
+        };
+        // kill(pid, 0) fails with ESRCH only when no such process exists.
+        if meta.is_dir()
+            && meta.uid() == uid
+            && unsafe { libc::kill(pid, 0) } == -1
+            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{exit_code, output_lines};
