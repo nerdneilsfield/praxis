@@ -56,9 +56,9 @@ fn config_report(config: &Config) -> String {
 }
 
 pub(crate) fn diff_with_status(config: &Config) -> Result<(String, &'static str)> {
-    let output = git(config, &["diff", "HEAD"])?;
+    let output = git(config, &["diff", "--no-ext-diff", "--no-textconv", "HEAD"])?;
     if output.status.success() {
-        let mut diff = String::from_utf8(output.stdout)?;
+        let mut diff = String::from_utf8_lossy(&output.stdout).into_owned();
         let untracked = git(
             config,
             &["ls-files", "--others", "--exclude-standard", "-z"],
@@ -70,7 +70,18 @@ pub(crate) fn diff_with_status(config: &Config) -> Result<(String, &'static str)
         {
             let path = String::from_utf8_lossy(path);
             // `--no-index` exits with 1 when the files differ.
-            let added = git(config, &["diff", "--no-index", "--", "/dev/null", &path])?;
+            let added = git(
+                config,
+                &[
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-index",
+                    "--",
+                    "/dev/null",
+                    &path,
+                ],
+            )?;
             diff.push_str(&String::from_utf8_lossy(&added.stdout));
         }
         return Ok(if diff.trim().is_empty() {
@@ -95,11 +106,65 @@ pub(crate) fn diff_with_status(config: &Config) -> Result<(String, &'static str)
     .into())
 }
 
+/// Runs git in a workspace that may not be trusted, so repository config
+/// must not start a program: no fsmonitor hook, external diff or textconv.
 fn git(config: &Config, args: &[&str]) -> Result<Output> {
     Ok(Command::new("git")
-        .arg("--no-optional-locks")
+        .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
         .args(args)
         .current_dir(&config.workspace)
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::config::{Config, Options};
+    use std::{fs, process::Command};
+
+    #[test]
+    fn diff_does_not_run_repository_diff_programs() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        let marker = root.path().join("ran");
+        fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .current_dir(&repo)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        git(&["init", "-q"]);
+        fs::write(repo.join("f"), "a\n").unwrap();
+        git(&["add", "f"]);
+        git(&[
+            "-c",
+            "user.name=a",
+            "-c",
+            "user.email=a@b",
+            "commit",
+            "-qm",
+            "i",
+        ]);
+        fs::write(repo.join("f"), "b\n").unwrap();
+        let program = format!("sh -c 'touch {}' --", marker.display());
+        git(&["config", "diff.external", &program]);
+        let path = root.path().join("config.toml");
+        fs::write(&path, "").unwrap();
+        let config = Config::load(Options {
+            workspace: Some(repo.clone()),
+            config: Some(path),
+            state_dir: Some(root.path().join("state")),
+            ..Default::default()
+        })
+        .unwrap();
+        let (diff, status) = super::diff_with_status(&config).unwrap();
+        assert_eq!(status, "changes");
+        assert!(diff.contains("+b"));
+        assert!(!marker.exists());
+    }
 }
