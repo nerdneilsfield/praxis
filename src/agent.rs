@@ -1714,7 +1714,7 @@ impl Session {
                         .filter(|s| !s.is_empty())
                         .unwrap_or("cancelled");
                     input.push(note_item(
-                        format!("Turn cancelled by user (reason: {reason})."),
+                        format!("Turn cancelled (reason: {reason})."),
                         event.seq,
                         &event.turn,
                     ));
@@ -2392,7 +2392,7 @@ mod tests {
                 "call c2",
                 "output c1",
                 "output c2",
-                "user Turn cancelled by user (reason: cancelled).",
+                "user Turn cancelled (reason: cancelled).",
                 "user next"
             ]
         );
