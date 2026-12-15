@@ -55,7 +55,10 @@ use std::{
     collections::{HashMap, HashSet},
     io::{self, BufWriter, Stdout, Write},
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -115,6 +118,7 @@ enum Msg {
     DiffDone(std::result::Result<String, String>),
     CompleteDone(u64, String, Vec<String>),
     Hint(String),
+    Quit,
 }
 
 struct Driver {
@@ -135,7 +139,6 @@ struct Driver {
     last_draw: Instant,
     resize: Option<Instant>,
     deferred_reflow: bool,
-    kitty: bool,
 }
 
 /// Run the interactive terminal front end.
@@ -168,14 +171,26 @@ pub fn run(
     let model = cfg.model.clone();
     let effort = cfg.effort.clone();
     let app = App::new(cfg, model, effort);
-    let (width, height, top, kitty) = setup()?;
-    let _guard = Guard { kitty };
+    let _guard = Guard;
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        restore(kitty);
+        restore();
         hook(info);
     }));
+    let (width, height, top) = setup()?;
     let (tx, rx) = unbounded_channel();
+    // SIGTERM and SIGHUP end the terminal the way Ctrl+Q does, so the screen
+    // and the modes are given back.
+    let mut signals = signal_hook::iterator::Signals::new([
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGHUP,
+    ])?;
+    let signalled = tx.clone();
+    std::thread::spawn(move || {
+        if signals.forever().next().is_some() {
+            let _ = signalled.send(Msg::Quit);
+        }
+    });
     let (inbox_tx, mut inbox_rx) = unbounded_channel::<InboxWork>();
     let inbox_msg_tx = tx.clone();
     let inbox_cfg = app.cfg.clone();
@@ -212,7 +227,6 @@ pub fn run(
         last_draw: Instant::now() - FRAME,
         resize: None,
         deferred_reflow: false,
-        kitty,
     };
     let _enter = runtime.enter();
     driver.restore(session, first_message, &known);
@@ -227,6 +241,8 @@ pub fn run(
     for (_, (_, handle)) in driver.tab_subs.drain() {
         handle.abort();
     }
+    driver.alt = None;
+    leave_alt();
     let _ = driver.term.finish();
     let resume = driver
         .app
@@ -247,17 +263,22 @@ pub fn run(
     outcome
 }
 
+/// Whether the keyboard protocol was pushed, and whether a full-screen view
+/// holds the alternate screen. `restore` undoes both, also from the panic hook.
+static KITTY: AtomicBool = AtomicBool::new(false);
+static ALT: AtomicBool = AtomicBool::new(false);
+
 /// Raw mode, bracketed paste and, where the terminal has it, the keyboard
-/// protocol that tells Shift+Enter from Enter. Returns the size, the row the
-/// cursor is on and whether the protocol was enabled.
-fn setup() -> Result<(u16, u16, u16, bool)> {
+/// protocol that tells Shift+Enter from Enter. Returns the size and the row
+/// the cursor is on.
+fn setup() -> Result<(u16, u16, u16)> {
     enable_raw_mode()?;
     let (width, height) = crossterm::terminal::size()?;
     let (column, mut row) = crossterm::cursor::position().unwrap_or((0, 0));
     let mut out = io::stdout();
     if column > 0 {
         write!(out, "\r\n")?;
-        row = (row + 1).min(height - 1);
+        row = (row + 1).min(height.saturating_sub(1));
     }
     let kitty = supports_keyboard_enhancement().unwrap_or(false);
     execute!(out, EnableBracketedPaste, Hide)?;
@@ -266,26 +287,37 @@ fn setup() -> Result<(u16, u16, u16, bool)> {
             out,
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
         )?;
+        KITTY.store(true, Ordering::Relaxed);
     }
-    Ok((width, height, row, kitty))
+    Ok((width, height, row))
 }
 
-fn restore(kitty: bool) {
+fn enter_alt() -> io::Result<()> {
+    ALT.store(true, Ordering::Relaxed);
+    execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)
+}
+
+fn leave_alt() {
+    if ALT.swap(false, Ordering::Relaxed) {
+        let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
+    }
+}
+
+fn restore() {
+    leave_alt();
     let mut out = io::stdout();
-    if kitty {
+    if KITTY.swap(false, Ordering::Relaxed) {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
     }
     let _ = execute!(out, DisableBracketedPaste, DisableMouseCapture, Show);
     let _ = disable_raw_mode();
 }
 
-struct Guard {
-    kitty: bool,
-}
+struct Guard;
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        restore(self.kitty);
+        restore();
     }
 }
 
@@ -682,6 +714,7 @@ impl Driver {
                 self.app.hint = Some(error);
                 Vec::new()
             }
+            Msg::Quit => vec![(self.app.id, Effect::Quit)],
         };
         self.effects(effects);
         self.prune_tab_subs();
@@ -718,11 +751,11 @@ impl Driver {
             self.app.board.is_some() || self.app.popups.last().is_some_and(Popup::fullscreen);
         if want && self.alt.is_none() {
             self.term.writer().flush()?;
-            execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
+            enter_alt()?;
             self.alt = Some(ratatui::Terminal::new(CrosstermBackend::new(io::stdout()))?);
         } else if !want && self.alt.is_some() {
             self.alt = None;
-            execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen)?;
+            leave_alt();
             self.term.invalidate()?;
         }
         Ok(())
@@ -1216,9 +1249,10 @@ impl Driver {
                 command,
                 AuthCommand::LoginCustom { .. } | AuthCommand::AddAccount
             );
+        let kitty = KITTY.load(Ordering::Relaxed);
         if interactive {
             self.term.finish()?;
-            restore(self.kitty);
+            restore();
         }
         let outcome = std::thread::scope(|scope| {
             scope
@@ -1240,13 +1274,14 @@ impl Driver {
         if interactive {
             enable_raw_mode()?;
             execute!(io::stdout(), EnableBracketedPaste, Hide)?;
-            if self.kitty {
+            if kitty {
                 execute!(
                     io::stdout(),
                     PushKeyboardEnhancementFlags(
                         KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
                     )
                 )?;
+                KITTY.store(true, Ordering::Relaxed);
             }
             self.app.reflow = true;
         }

@@ -97,3 +97,23 @@ fn diagnostics_are_local_without_credentials() {
     ui.enter("/quit");
     ui.wait_exit();
 }
+
+#[test]
+fn quitting_from_the_board_gives_the_screen_back() {
+    let mut ui = Ui::new(90, 24);
+    ui.start();
+    ui.send("\x07");
+    ui.wait("看板");
+    ui.send("\x11");
+    let terminal = ui.terminal.as_mut().unwrap();
+    assert!(terminal.child.wait().unwrap().success());
+    while let Ok(buf) = terminal.output.recv_timeout(super::TIMEOUT) {
+        terminal.feed(&buf);
+    }
+    let screen = terminal.parser.screen();
+    assert!(!screen.alternate_screen());
+    assert_eq!(
+        screen.mouse_protocol_mode(),
+        vt100::MouseProtocolMode::None
+    );
+}
