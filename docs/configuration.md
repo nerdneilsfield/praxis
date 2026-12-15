@@ -22,7 +22,7 @@
 
 同一 provider 支持保存多个账户。传入 `--account <NAME>`（非空且不含 `@` 与空白字符）会把凭据写入 `auth.json` 的 `<provider>@<NAME>` 键，省略时写入 `<provider>` 键。为保持 `auth.json` 与 Pi 凭据格式兼容，全局启用账户选择单独保存在同目录的 `active-accounts.json`（Unix 下同样设为 `0600`，未指定时默认使用 `<provider>` 键）。`praxis auth login` 完成后自动激活该账户，`praxis auth use <provider> [--account <NAME>]` 用于切换启用账户，OAuth 令牌刷新也会写回当时读取的账户条目。
 
-自定义 provider 可运行 `praxis auth login --custom [ID] [--base-url URL] [--api FORMAT]` 接入（可与 `--account` 同用），或在 TUI 的 `/login` 选择框中选择 `custom provider`。未提供的参数会在终端交互提示输入；`--api` 支持 `openai-responses`、`openai-completions` 与 `anthropic-messages`。密钥按 API key 账户写入 `auth.json` 并激活，`baseUrl`、`api` 与从 `GET <baseUrl>/models`（读取 `data[].id` 与 `display_name`）同步到的模型列表写入 `models.json`。运行 `praxis models --refresh` 会重新同步自定义 provider 的模型列表，并保留已有条目中手动填写的名称、上下文窗口、输出上限与价格字段。
+自定义 provider 可运行 `praxis auth login --custom [ID] [--base-url URL] [--api FORMAT]` 接入（`ID` 非空且不含 `/`、`@` 与空白字符，可与 `--account` 同用），或在 TUI 的 `/login` 选择框中选择 `custom provider`。未提供的参数会在终端交互提示输入；`--api` 支持 `openai-responses`、`openai-completions` 与 `anthropic-messages`。先请求 `GET <baseUrl>/models`（读取 `data[].id` 与 `display_name`）同步模型列表，成功后再将密钥按 API key 账户写入 `auth.json` 并激活，`baseUrl`、`api` 与模型列表写入 `models.json`。运行 `praxis models --refresh` 会重新同步自定义 provider 的模型列表，并保留已有条目中手动填写的名称、上下文窗口、输出上限与价格字段。
 
 ### OAuth 账户
 

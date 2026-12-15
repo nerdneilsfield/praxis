@@ -109,7 +109,11 @@ fn models(value: &Value) -> impl Iterator<Item = &Value> {
 }
 
 fn parse_models(value: &Value) -> Vec<ModelEntry> {
-    models(value).filter_map(sanitize_model).collect()
+    let mut seen = HashSet::new();
+    models(value)
+        .filter_map(sanitize_model)
+        .filter(|entry| seen.insert(entry.id.clone()))
+        .collect()
 }
 
 fn parse_clinepass_models(value: &Value) -> Vec<ModelEntry> {
@@ -321,6 +325,10 @@ fn custom_http() -> Result<reqwest::Client> {
         .build()?)
 }
 
+pub(super) fn read_models_file_optional(path: &Path) -> ModelsFile {
+    read_models_file(path).unwrap_or_default()
+}
+
 fn read_models_file(path: &Path) -> Result<ModelsFile> {
     match fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text)
@@ -461,14 +469,11 @@ pub(super) async fn connect_custom(
     api_key: &str,
 ) -> Result<usize> {
     let id = id.trim();
-    if id.is_empty()
-        || id.contains('/')
-        || id.contains('@')
-        || id.chars().any(char::is_whitespace)
-        || id == auth::CUSTOM_PROVIDER_ID
+    if auth::validate_provider_id(id).is_err() || id.contains('/') || id == auth::CUSTOM_PROVIDER_ID
     {
         return Err("provider id must be non-empty and contain no '/', '@' or whitespace".into());
     }
+    let account = account.map(auth::validate_account_name).transpose()?;
     if auth::oauth_provider(id).is_some() {
         return Err(format!("provider id {id:?} is reserved for a built-in OAuth provider").into());
     }
@@ -483,19 +488,20 @@ pub(super) async fn connect_custom(
     if api_key.is_empty() {
         return Err("API key must not be empty".into());
     }
-    store.save_api_key(id, account, api_key)?;
 
     let models_path = config_path.with_file_name("models.json");
-    let mut file = read_models_file(&models_path)?;
-    let entry = file.providers.entry(id.to_owned()).or_default();
-    entry.base_url = Some(base_url.clone());
-    entry.api = Some(api);
-    let headers = resolve_headers(&entry.headers)?;
-    write_models_file(&models_path, &file)?;
+    let file = read_models_file(&models_path)?;
+    let headers = file
+        .providers
+        .get(id)
+        .map(|entry| resolve_headers(&entry.headers))
+        .transpose()?
+        .unwrap_or_default();
 
     let client = custom_http()?;
     let synced = fetch_custom_models(&client, &base_url, api, Some(api_key), &headers).await?;
     let count = synced.len();
+    store.save_api_key(id, account, api_key)?;
     let mut file = read_models_file(&models_path)?;
     let entry = file.providers.entry(id.to_owned()).or_default();
     entry.base_url = Some(base_url);
@@ -545,33 +551,53 @@ struct RefreshTarget {
 pub(super) fn refresh_custom(config_path: &Path) -> Result<(bool, Option<String>)> {
     let models_path = config_path.with_file_name("models.json");
     let mut file = read_models_file(&models_path)?;
-    let targets: Vec<RefreshTarget> = {
+    let mut targets = Vec::new();
+    let mut first_error = None;
+    {
         let store = AuthStore::new(config_path);
-        file.providers
-            .iter()
-            .filter(|(id, _)| auth::builtin_provider(id).is_none())
-            .filter_map(|(id, entry)| {
-                let base_url = entry.base_url.as_deref()?.trim();
-                let api = entry
-                    .api
-                    .filter(|api| *api != ModelApi::OpenaiCodexResponses)?;
-                if base_url.is_empty() {
-                    return None;
+        for (id, entry) in &file.providers {
+            if auth::builtin_provider(id).is_some() {
+                continue;
+            }
+            let Some(base_url) = entry
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+            else {
+                continue;
+            };
+            let Some(api) = entry
+                .api
+                .filter(|api| *api != ModelApi::OpenaiCodexResponses)
+            else {
+                continue;
+            };
+            let key = match resolve_provider_key(&store, id, entry) {
+                Ok(key) => key,
+                Err(error) => {
+                    first_error.get_or_insert_with(|| error.to_string());
+                    continue;
                 }
-                let key = resolve_provider_key(&store, id, entry).unwrap_or_default();
-                let headers = resolve_headers(&entry.headers).unwrap_or_default();
-                Some(RefreshTarget {
-                    id: id.clone(),
-                    base_url: base_url.to_owned(),
-                    api,
-                    key,
-                    headers,
-                })
-            })
-            .collect()
-    };
+            };
+            let headers = match resolve_headers(&entry.headers) {
+                Ok(headers) => headers,
+                Err(error) => {
+                    first_error.get_or_insert_with(|| error.to_string());
+                    continue;
+                }
+            };
+            targets.push(RefreshTarget {
+                id: id.clone(),
+                base_url: base_url.to_owned(),
+                api,
+                key,
+                headers,
+            });
+        }
+    }
     if targets.is_empty() {
-        return Ok((false, None));
+        return Ok((false, first_error));
     }
     let client = custom_http()?;
     let results = tokio::runtime::Builder::new_current_thread()
@@ -595,7 +621,6 @@ pub(super) fn refresh_custom(config_path: &Path) -> Result<(bool, Option<String>
             .await
         });
     let mut any_ok = false;
-    let mut first_error = None;
     for (id, res) in results {
         match res {
             Ok(models) => {
@@ -789,5 +814,80 @@ mod tests {
             .map(|model| model.id.as_str())
             .collect::<Vec<_>>();
         assert_eq!(ids, ["cline-pass/glm-5.3", "cline-pass/kimi-k3"]);
+    }
+
+    #[test]
+    fn connect_custom_writes_nothing_on_failure_and_bad_cache_provider_is_isolated() {
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("config.toml");
+        let state_dir = root.path().join("state");
+        fs::write(&config_path, "").unwrap();
+        let store = AuthStore::new(&config_path);
+        let server = MockServer::start();
+        let failing = server.mock(|when, then| {
+            when.method(GET).path("/v1/models");
+            then.status(500).body("boom");
+        });
+        let err = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(connect_custom(
+                &config_path,
+                &store,
+                "custom-gw",
+                None,
+                &format!("{}/v1", server.base_url()),
+                ModelApi::OpenaiResponses,
+                "secret-key",
+            ))
+            .unwrap_err()
+            .to_string();
+        failing.assert();
+        assert!(err.contains("500"), "{err}");
+        assert!(!config_path.with_file_name("auth.json").exists());
+        assert!(!config_path.with_file_name("models.json").exists());
+
+        write_cache(
+            &state_dir,
+            &Cache {
+                providers: BTreeMap::from([
+                    (
+                        "anthropic".to_owned(),
+                        CachedProvider {
+                            checked_at: 1,
+                            etag: None,
+                            models: vec![ModelEntry {
+                                id: "bad-window".into(),
+                                context_window: Some(0),
+                                ..ModelEntry::default()
+                            }],
+                        },
+                    ),
+                    (
+                        "zai".to_owned(),
+                        CachedProvider {
+                            checked_at: 1,
+                            etag: None,
+                            models: vec![ModelEntry {
+                                id: "cached-good".into(),
+                                context_window: Some(64_000),
+                                max_tokens: Some(4096),
+                                ..ModelEntry::default()
+                            }],
+                        },
+                    ),
+                ]),
+            },
+        )
+        .unwrap();
+        let cfg = Config::load(Options {
+            workspace: Some(root.path().to_path_buf()),
+            config: Some(config_path),
+            state_dir: Some(state_dir),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(cfg.model_spec("zai/cached-good").is_ok());
     }
 }

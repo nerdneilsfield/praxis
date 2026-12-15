@@ -1040,7 +1040,20 @@ impl ModelCatalog {
         let mut catalog = builtin_catalog().clone();
         catalog.remote_catalog_path = Some(catalog::path(state_dir));
         if let Some(models) = catalog::cached_models(state_dir) {
-            let _ = catalog.merge_file(&catalog::path(state_dir), models, MergeMode::Remote);
+            let cache_path = catalog::path(state_dir);
+            for (provider_id, provider) in models.providers {
+                let mut next = catalog.clone();
+                let single = ModelsFile {
+                    providers: BTreeMap::from([(provider_id, provider)]),
+                    ..Default::default()
+                };
+                if next
+                    .merge_file(&cache_path, single, MergeMode::Remote)
+                    .is_ok()
+                {
+                    catalog = next;
+                }
+            }
         }
         let user_models = match fs::read_to_string(path) {
             Ok(text) => catalog.merge_json(path, &text, MergeMode::User)? > 0,
@@ -1106,17 +1119,7 @@ impl ModelCatalog {
                 .get(&provider_id)
                 .cloned()
                 .unwrap_or_default();
-            let mut key_envs = BTreeSet::new();
-            if let Some(api_key) = &provider_api_key {
-                collect_env_references(api_key, &mut key_envs);
-            }
-            if let Some(api_key_env) = &provider_api_key_env {
-                key_envs.insert(api_key_env.clone());
-            }
-            let api_key_env = provider_api_key_env
-                .clone()
-                .or_else(|| key_envs.first().cloned())
-                .unwrap_or_default();
+            let api_key_env = provider_api_key_env.clone().unwrap_or_default();
             for entry in provider.models {
                 let id = entry.id.trim();
                 if id.is_empty() {
@@ -1328,18 +1331,6 @@ impl ModelCatalog {
             .iter()
             .filter(|(_, spec)| spec.id == query)
             .collect::<Vec<_>>();
-        let api_key_matches = matches
-            .iter()
-            .copied()
-            .filter(|(_, spec)| {
-                spec.provider
-                    .as_deref()
-                    .is_none_or(|provider| auth::oauth_provider(provider).is_none())
-            })
-            .collect::<Vec<_>>();
-        if let [(key, spec)] = api_key_matches.as_slice() {
-            return Ok(((*key).clone(), (*spec).clone()));
-        }
         match matches.as_slice() {
             [(key, spec)] => Ok(((*key).clone(), (*spec).clone())),
             [] => Err(format!("unknown model {query:?}").into()),
@@ -1641,13 +1632,10 @@ impl Config {
             return Ok(builtin);
         }
         let (custom, error) = catalog::refresh_custom(&self.config_path)?;
-        if builtin || custom {
-            return Ok(true);
-        }
         if let Some(error) = error {
             return Err(error.into());
         }
-        Ok(false)
+        Ok(builtin || custom)
     }
 
     pub async fn connect_custom_provider(
@@ -2155,30 +2143,66 @@ impl Config {
     }
 
     pub fn auth_providers(&self) -> Vec<AuthProvider> {
-        let mut providers = auth::builtin_providers().cloned().collect::<Vec<_>>();
-        for provider in &mut providers {
-            if let Some(name) = self
-                .model_catalog
-                .providers
-                .get(&provider.id)
-                .and_then(|provider| provider.name.as_deref())
-            {
-                provider.label = name.to_owned();
+        Self::auth_providers_from_entries(self.model_catalog.providers.iter().map(
+            |(id, provider)| {
+                (
+                    id.as_str(),
+                    provider.name.as_deref(),
+                    provider.default_model.as_deref(),
+                    provider.base_url.as_deref(),
+                )
+            },
+        ))
+    }
+
+    pub fn auth_providers_from(config_path: &Path) -> Vec<AuthProvider> {
+        let file = catalog::read_models_file_optional(&config_path.with_file_name("models.json"));
+        let merged = builtin_catalog();
+        Self::auth_providers_from_entries(merged.providers.keys().chain(file.providers.keys()).map(
+            |id| {
+                let user = file.providers.get(id);
+                let base = merged.providers.get(id);
+                (
+                    id.as_str(),
+                    user.and_then(|p| p.name.as_deref())
+                        .or_else(|| base.and_then(|p| p.name.as_deref())),
+                    user.and_then(|p| p.default_model.as_deref())
+                        .or_else(|| base.and_then(|p| p.default_model.as_deref())),
+                    user.and_then(|p| p.base_url.as_deref())
+                        .or_else(|| base.and_then(|p| p.base_url.as_deref())),
+                )
+            },
+        ))
+    }
+
+    fn auth_providers_from_entries<'a>(
+        entries: impl IntoIterator<Item = (&'a str, Option<&'a str>, Option<&'a str>, Option<&'a str>)>,
+    ) -> Vec<AuthProvider> {
+        let mut labels = BTreeMap::<String, String>::new();
+        let mut custom = Vec::new();
+        let mut seen_custom = BTreeSet::new();
+        for (id, name, default_model, base_url) in entries {
+            if auth::builtin_provider(id).is_some() {
+                if let Some(name) = name {
+                    labels.insert(id.to_owned(), name.to_owned());
+                }
+            } else if seen_custom.insert(id) {
+                custom.push(AuthProvider {
+                    id: id.to_owned(),
+                    label: name.unwrap_or(id).to_owned(),
+                    method: auth::auth_method(id),
+                    default_model: default_model.map(str::to_owned),
+                    base_url: base_url.map(str::to_owned),
+                });
             }
         }
-        providers.extend(
-            self.model_catalog
-                .providers
-                .iter()
-                .filter(|(id, _)| auth::builtin_provider(id).is_none())
-                .map(|(id, provider)| AuthProvider {
-                    id: id.clone(),
-                    label: provider.name.as_deref().unwrap_or(id).to_owned(),
-                    method: auth::auth_method(id),
-                    default_model: provider.default_model.clone(),
-                    base_url: provider.base_url.clone(),
-                }),
-        );
+        let mut providers = auth::builtin_providers().cloned().collect::<Vec<_>>();
+        for provider in &mut providers {
+            if let Some(label) = labels.get(&provider.id) {
+                provider.label = label.clone();
+            }
+        }
+        providers.extend(custom);
         providers
     }
 
@@ -2648,5 +2672,71 @@ mod tests {
         git(&configured, &["init"]);
         git(&configured, &["config", "core.worktree", &main_arg]);
         assert_eq!(super::project_root(&configured).unwrap(), configured);
+    }
+
+    #[test]
+    fn resolve_rejects_ambiguous_short_model_id_and_expands_compound_api_key() {
+        let catalog = super::builtin_catalog();
+        let err = catalog.resolve("gpt-6.2-sol").unwrap_err().to_string();
+        assert!(
+            err.contains("ambiguous")
+                && err.contains("openai/gpt-6.2-sol")
+                && err.contains("openai-codex/gpt-6.2-sol"),
+            "{err}"
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let models_path = root.path().join("models.json");
+        fs::write(
+            &models_path,
+            r#"{
+              "providers": {
+                "gw": {
+                  "baseUrl": "https://gw.invalid/v1",
+                  "api": "openai-responses",
+                  "apiKey": "${PRAXIS_TEST_PART_1}:${PRAXIS_TEST_PART_2}",
+                  "models": [{"id": "m1"}]
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        let (loaded, _) = ModelCatalog::load(&models_path, root.path()).unwrap();
+        let (_, spec) = loaded.resolve("gw/m1").unwrap();
+        assert!(spec.api_key_env.is_empty(), "{}", spec.api_key_env);
+        assert!(
+            spec.env_references
+                .contains(&"PRAXIS_TEST_PART_1".to_owned())
+        );
+        assert!(
+            spec.env_references
+                .contains(&"PRAXIS_TEST_PART_2".to_owned())
+        );
+        unsafe {
+            std::env::set_var("PRAXIS_TEST_PART_1", "alpha");
+            std::env::set_var("PRAXIS_TEST_PART_2", "beta");
+        }
+        let mut loaded = loaded;
+        loaded.config_path = Some(root.path().join("config.toml"));
+        let runtime = loaded.runtime(&super::SessionModel {
+            key: "gw/m1".into(),
+            id: "m1".into(),
+            provider: Some("gw".into()),
+            api: spec.api,
+            base_url: spec.base_url.clone(),
+            api_key_env: spec.api_key_env.clone(),
+            api_key_env_explicit: false,
+            env_references: spec.env_references.clone(),
+            context_window: spec.context_window,
+            reserve_output_tokens: spec.reserve_output_tokens,
+            pricing: spec.pricing,
+            name: None,
+            effort: None,
+        });
+        unsafe {
+            std::env::remove_var("PRAXIS_TEST_PART_1");
+            std::env::remove_var("PRAXIS_TEST_PART_2");
+        }
+        assert_eq!(runtime.unwrap().api_key.as_deref(), Some("alpha:beta"));
     }
 }
