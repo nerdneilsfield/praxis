@@ -77,7 +77,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `skills/list` | `workspace?`、`config?` | 与 `praxis skills --json` 相同 |
 | `mcp/list` | `workspace?`、`config?` | 与 `praxis mcp --json` 相同 |
 | `doctor/run` | `workspace?`、`config?`、`session_id?` | 与 `praxis doctor --json` 相同 |
-| `auth/status` | `config?` | `{providers: [...]}` |
+| `auth/status` | `config?` | `{providers: [{id, label, logged_in, account_id, accounts: [{name, active, account_id}]}]}` |
 | `daemon/status` | 无（拒绝远程 `origin`） | `{pid, version, build, build_match, sessions}` |
 | `daemon/stop` | 无（拒绝远程 `origin`） | `{}`，有活动工作时返回 `busy` |
 
@@ -132,6 +132,6 @@ praxis exec --remote devbox --workspace /srv/app "跑一下测试"
 
 远端模式下，客户端不在本地加载 `Config` 也不读取本地状态目录，需要工作区的命令必须显式提供远端路径 `--workspace`（支持 `~` 由远端 Daemon 展开），否则以退出码 `2` 报错。只有客户端自身恢复标签页的状态目录 `<state_dir>/tui-tabs/` 留在本地，按 `(remote_host, project)` 哈希命名隔离，使主检出与它的 git worktree 共用同一份标签页而互不混淆。
 
-远端需安装相同协议版本的 `praxis`：`initialize` 若返回不匹配的 `protocol` 则报错退出；若仅 `build_match` 为 `false`，客户端向标准错误输出构建不一致警告后继续运行，不会替远端重启 Daemon。在 `--remote` 下，`daemon` 子命令仅允许 `daemon status` 与 `daemon stop`（其余返回用法错误 `2`），`auth login`/`auth logout` 与 `exec --foreground` 同样禁用（远程需登录时直接登录远端机器运行）。`/copy` 继续通过 OSC 52 写入本地终端剪贴板。
+远端需安装相同协议版本的 `praxis`：`initialize` 若返回不匹配的 `protocol` 则报错退出；若仅 `build_match` 为 `false`，客户端向标准错误输出构建不一致警告后继续运行，不会替远端重启 Daemon。在 `--remote` 下，`daemon` 子命令仅允许 `daemon status` 与 `daemon stop`（其余返回用法错误 `2`），`auth login`、`auth use`、`auth logout` 与 `exec --foreground` 同样禁用（远程需登录时直接登录远端机器运行）。`/copy` 继续通过 OSC 52 写入本地终端剪贴板。
 
 [Bridge](bridge.md) 同样可以经 `praxis daemon proxy` 连接远端主机上的 Daemon，使渠道服务不必与工作区在同一台机器上部署。

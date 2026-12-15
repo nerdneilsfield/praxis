@@ -24,7 +24,8 @@ praxis group <NAME> create | show | send [--to TO] [--how HOW] <TEXT> | cancel
 praxis sessions [--all] [--json]
 praxis session <ID> <操作>
 praxis models [--refresh] [--json]
-praxis auth login <PROVIDER> | logout <PROVIDER> | status [--json]
+praxis auth login [<PROVIDER>] [--custom [--base-url URL] [--api FORMAT]] [--account NAME]
+praxis auth use <PROVIDER> [--account NAME] | logout <PROVIDER> [--account NAME] | status [--json]
 praxis skills [--json]
 praxis mcp [--json]
 praxis trust status | allow | deny
@@ -72,7 +73,7 @@ praxis host <宿主操作>                       只供回合内的程序使用
 
 `reply` 把最近一条答复原样写到标准输出，便于通过管道直接交给 `| pbcopy` 或 `| wl-copy` 这类剪贴板工具。`cancel` 省略 `--turn` 时取消受理时的活动回合；脚本应当传入从 `exec --json` 拿到的回合 ID，避免在并发消息切换回合后误取消下一个回合。
 
-`model` 和 `effort` 只对指定会话生效，从不顺手创建空会话。新会话使用的模型来自根命令或 `exec` 的 `--model`，没有指定时取配置文件默认值。`name` 在回合内部（`PRAXIS_HOST` 已设置时）调用会拒绝改名，避免运行中程序随意篡改正在协作的会话标识。`worktree remove` 会在会话忙碌时以 `busy` 拒绝删除，移除后保留分支与历史只读可查，并拒绝在该会话发起新回合或投递消息。
+`model` 和 `effort` 只对指定会话生效，不会顺手创建空会话。新会话使用的模型来自根命令或 `exec` 的 `--model`，没有指定时取配置文件默认值。`name` 在回合内部（`PRAXIS_HOST` 已设置时）调用会拒绝改名，避免运行中程序随意篡改正在协作的会话标识。`worktree remove` 会在会话忙碌时以 `busy` 拒绝删除，移除后保留分支与历史只读可查，并拒绝在该会话发起新回合或投递消息。
 
 ## `exec`：非交互执行
 
@@ -132,6 +133,6 @@ praxis host <宿主操作>                       只供回合内的程序使用
 
 ## 环境与诊断
 
-`praxis doctor` 逐项检查工作区、配置文件、项目信任、默认模型、凭据、Daemon 与外部工具依赖，每项状态记为 `ok`、`warn` 或 `FAIL`，只有包含 `FAIL` 时退出码才为 `1`。即使配置文件有语法或未知字段错误，`doctor` 也将其列为一项失败结果（指出文件和键名）并继续完成其余诊断。帮助、`--version`、`daemon` 的生命周期管理以及 `auth` 凭据管理都不依赖可用的模型配置，确保配置写坏时仍能查看文档、清理凭据或重启服务。
+`praxis doctor` 逐项检查工作区、配置文件、项目信任、默认模型、凭据、Daemon 与外部工具依赖，每项状态记为 `ok`、`warn` 或 `FAIL`，只有包含 `FAIL` 时退出码才为 `1`。即使配置文件有语法或未知字段错误，`doctor` 也将其列为一项失败结果（指出文件和键名）并继续完成其余诊断。帮助、`--version`、`daemon` 的生命周期管理以及 `auth` 凭据管理都不依赖可用的模型配置，确保配置写坏时仍能查看文档、清理凭据或重启服务。`auth login`、`auth use` 与 `auth logout` 只在本机配置目录上执行，传入 `--remote` 时报用法错误；`models --refresh` 同时刷新内置缓存与 `models.json` 中的自定义 provider 列表。
 
 `trust status` 只读查询，`trust allow` 和 `trust deny` 显式记录用户的信任决定。

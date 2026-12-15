@@ -79,6 +79,8 @@
 
 `Ctrl+P` 会话选择器与保存开放标签页的 `tui-tabs/` 均按 **`project`** 归并（git 主检出：git common dir 设了 `core.worktree` 时按它解析，否则取公共目录上级；非 git 目录为其自身），因此主仓库与其下的 git worktree 看到一致的会话列表与恢复标签。选择器按最近活动由新到旧展示标题（空会话标 `（空会话）`）、工作区目录名、运行状态、等待决定标记、失败标记、待交付数与折叠子会话计数（`▸ N 个子会话`），支持关键字实时过滤并默认折叠子会话。`Ctrl+G`（`/board`）则全屏展开同一 `project` 下的全部分组、父子缩进、实时进展与最多四格同屏对比，具体操作键见 [Orchestration 看板](orchestration.md#看板)。
 
+`/login`（不带参数）打开账户选择框：未保存凭据的 provider 直接提供登录入口；已有凭据的 provider 逐条列出已保存账户（标注 `active` 或 `saved`），选中即切换全局启用账户；末尾另提供 `add named account`（录入指定 provider 的命名账户）与 `custom provider`（交互录入基址、API 格式与 API key 并同步模型）。
+
 ## 斜杠命令
 
 斜杠命令只在 TUI 输入框内解析，其余入口通过子命令表达对应意图，Core 本身只接收结构化操作：
@@ -86,7 +88,7 @@
 | 用途 | 命令 |
 | --- | --- |
 | 帮助、诊断与退出 | `/help`、`/doctor`（别名 `/status`）、`/version`、`/quit`（别名 `/exit`） |
-| 账户与模型参数 | `/login`、`/logout <provider>`、`/auth status`、`/models`、`/model [名称]`、`/effort [级别]` |
+| 账户与模型参数 | `/login`（支持参数 `<provider> [--account <name>]` 或 `custom [<provider>]`）、`/logout <provider> [--account <name>]`、`/auth use <provider> [--account <name>]`、`/auth status`、`/models`、`/model [名称]`、`/effort [级别]` |
 | 标签页、看板与会话 | `/new`、`/close`、`/board`、`/sessions`（别名 `/resume`）、`/name <名字>`、`/watches`、`/fork` |
 | 运行中干预与恢复 | `/steer <text>`、`/redirect <text>`、`/requeue <seq>`、`/cancel` |
 | 输出查看与文件撤销 | `/copy`（本机 macOS 用 `pbcopy`，其余走 OSC 52）、`/diff`（相对 `HEAD` 含未跟踪文件）、`/revert` |

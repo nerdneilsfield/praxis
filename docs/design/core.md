@@ -139,13 +139,17 @@ Core 通过会话收件箱读取补充消息。工具调用和结果全部配对
 
 用户通过 TUI 的 `/fold [seq]` 或 CLI 的 `praxis session <ID> fold`、模型通过 `praxis host session fold --through SEQ` 将指定序号及之前的工具结果换成紧凑引用；展开使用 `/unfold`、`praxis session <ID> unfold` 或 `praxis host session unfold`。折叠替换工作视图中的工具输出，第一次替换的位置也可能成为下一次前缀缓存失效的位置。`session context` 分开列出稳定前缀、对话和工具输出占用，并列出占用较大的结果及 `seq`，方便用户与模型据此选择折叠范围。用量统计来自正常请求，折叠本身没有模型调用。
 
-显式 `compact` 使用当时可见的工作视图，把交接请求附到历史末尾，保留最近完整回合，不会改写原始历史。交接摘要保留已折叠部分的来源范围；新检查点生效后，摘要覆盖区内的旧折叠边界随旧窗口结束，最近保留的完整回合按原文恢复。例如折叠到 20，压缩覆盖 1–10、保留 11–20 时，新视图中 1–10 由摘要表示，11–20 恢复原始结果；后续展开只作用于新窗口，早期原文仍可按 `seq` 查询。
+显式 `compact` 使用当时可见的工作视图，把交接请求附到历史末尾，保留最近完整回合，不会改写原始历史。若压缩响应因输出上限被截断、意外发出工具调用或仅返回空白内容，Core 把原因写回输入让模型继续重写，直到产出可用摘要。交接摘要保留已折叠部分的来源范围；新检查点生效后，摘要覆盖区内的旧折叠边界随旧窗口结束，最近保留的完整回合按原文恢复。例如折叠到 20，压缩覆盖 1–10、保留 11–20 时，新视图中 1–10 由摘要表示，11–20 恢复原始结果；后续展开只作用于新窗口，早期原文仍可按 `seq` 查询。
 
 用户在 TUI 用 `/pin <seq>`、在 CLI 用 `praxis session <ID> pin <seq>` 固定一条自己的 `user_message`，用 `unpin` 解除（`seq` 不指向本会话 `user_message` 时报错）。这两个命令不开回合、不调用模型，各自写入一条引用原消息 `source_seq` 的事件。固定的原话还在保留区时只展示一次且位置不变；若来源落入压缩摘要覆盖范围，工作视图会在摘要之后补入一条带来源 `seq` 的用户消息。解除固定只影响之后的视图，历史不变。`session context` 逐条列出当前固定的消息及 `seq`，使模型无需从长对话里猜测哪些要求属于永久约束。
 
 ## 模型、凭据与成本
 
-Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四类协议共用同一套会话语义，适配器负责转换协议与用量统计。模型由 `<provider>/<id>` 唯一标识，选择结果随会话保存，切换模型后仍可继续同一份工作。更新供应商模型目录与更新运行时是两件独立的事，凭据单独保存在 `auth.json` 或环境变量中。
+Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四类协议共用同一套会话语义，适配器负责转换协议与用量统计。模型由 `<provider>/<id>` 唯一标识，选择结果随会话保存，切换模型后仍可继续同一份工作。更新供应商模型目录与更新运行时是两件独立的事；`praxis auth login --custom` 接入的自定义 provider 将 API key 存入 `auth.json`、endpoint 与模型条目存入 `models.json`，后续 `praxis models --refresh` 会从其 `/models` 端点重拉模型列表并保留手工设置的名称、上下文窗口与单价。
+
+多账户凭据保存在 `auth.json`（默认使用 `<provider>` 键，命名账户使用 `<provider>@<NAME>`），全局当前启用账户记录在同目录下的 `active-accounts.json`（两者权限均为 `0600`）。不在 `auth.json` 内部附加活跃标记字段，可使 `auth.json` 始终保持纯 Pi 兼容格式，外部工具读写同一凭据文件也不会受额外字段干扰；OAuth 刷新令牌时也会写回最初读出的那个条目键，避免覆盖其他账户。
+
+各供应商所需的会话或回合关联请求头直接在 `builtin-models.json` 与用户 `models.json` 的 `headers` 模板中声明 `{session_id}` 与 `{turn_id}`（例如 `opencode-go` 发送 `x-opencode-session`、`x-opencode-request` 与 `x-opencode-client: "praxis"`，`minimax-code` 与 `minimax-code-global` 发送 `x-mavis-session-id`），由核心在构建客户端与发起每次请求时统一展开，不在 Rust 代码里按供应商名硬编码分支，第三方兼容网关也能用同样配置接入。如果用户在 `models.json` 中为某内置 provider 设置了非空 `headers`，它会整表替换该 provider 的内置映射，因此需要同时保留其中原有的会话头。
 
 每个完成的模型响应记录 `purpose`、总输入 `input_tokens`、`cached_input_tokens`、`cache_creation_tokens`、`output_tokens`、`cost_usd` 与首字延迟 `first_token_ms`。总输入包含缓存读取命中，未命中量等于总输入减去缓存读取量，其中缓存写入按供应商价格单独计算。上游明确报告为 0 的统计记为 0，没有报告的保留缺失或 `null`，不伪造为 0。压缩前后的账单都要对照查看，历史变短与实际费用降低可能发生在不同时间。
 
