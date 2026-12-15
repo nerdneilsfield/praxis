@@ -869,6 +869,7 @@ impl Session {
 
     pub fn context_json(&self) -> Result<Value> {
         let stats = self.context_stats()?;
+        let snapshot = self.history.snapshot()?;
         let pinned: Vec<Value> = self
             .pinned()?
             .into_iter()
@@ -882,6 +883,7 @@ impl Session {
             "reserve_output_tokens": stats.reserve_output_tokens,
             "compacted_through_seq": stats.compacted_through_seq,
             "folded_through_seq": self.folded_through()?,
+            "documents": context::documents_json(&snapshot),
             "pinned": pinned,
         }))
     }

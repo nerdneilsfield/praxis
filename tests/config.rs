@@ -6,6 +6,8 @@ use praxis::{
 };
 use std::{
     env, fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
     os::unix::net::UnixStream,
     process::{Child, Command, Stdio},
     thread,
@@ -642,4 +644,194 @@ fn auth_login_use_and_logout_ignore_broken_config_and_models_files() {
     );
     let store = praxis::auth::AuthStore::new(&config_path);
     assert_eq!(store.api_key("openai").unwrap().as_deref(), Some("sk-2"));
+}
+
+fn read_responses_request(stream: &mut TcpStream) -> serde_json::Value {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    let mut length = 0;
+    loop {
+        line.clear();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        let text = line.trim_end();
+        if text.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = text.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse().unwrap();
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[test]
+fn instructions_include_home_config_project_and_local_agents_in_order() {
+    let (_dir, root) = scratch("agents-files");
+    let home = root.join("home");
+    let workspace = root.join("workspace");
+    let config_dir = root.join("settings");
+    let state = root.join("state");
+    fs::create_dir_all(home.join(".agents")).unwrap();
+    fs::create_dir_all(workspace.join(".praxis/memories")).unwrap();
+    fs::create_dir_all(&config_dir).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    fs::write(
+        config_dir.join("config.toml"),
+        format!("[model]\nname='local'\nbase_url='{base_url}'\napi_key_env=''\n"),
+    )
+    .unwrap();
+    fs::write(home.join(".agents/AGENTS.md"), "HOME_AGENTS_INSTRUCTION").unwrap();
+    fs::write(config_dir.join("AGENTS.md"), "CONFIG_AGENTS_INSTRUCTION").unwrap();
+    fs::write(workspace.join("AGENTS.md"), "PROJECT_AGENTS_INSTRUCTION").unwrap();
+    fs::write(
+        workspace.join("AGENTS.local.md"),
+        "PROJECT_LOCAL_INSTRUCTION",
+    )
+    .unwrap();
+    praxis::config::set_project_trust(&state, &workspace, true).unwrap();
+
+    let gateway = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_responses_request(&mut stream);
+        let instructions = request["instructions"].as_str().unwrap().to_owned();
+        let output = serde_json::json!([{
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "done"}]
+        }]);
+        let body = format!(
+            "{}{}",
+            common::text_delta("done"),
+            common::completed("local", &output, None)
+        );
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        stream.flush().unwrap();
+        instructions
+    });
+    let command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_praxis"));
+        command
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", env::var_os("PATH").unwrap())
+            .arg("--workspace")
+            .arg(&workspace)
+            .arg("--config")
+            .arg(config_dir.join("config.toml"))
+            .arg("--state-dir")
+            .arg(&state);
+        command
+    };
+    let out = command()
+        .args(["exec", "--foreground", "hello"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let instructions = gateway.join().unwrap();
+    let find = |needle: &str| {
+        instructions
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing {needle}: {instructions}"))
+    };
+    let order = [
+        find("HOME_AGENTS_INSTRUCTION"),
+        find("CONFIG_AGENTS_INSTRUCTION"),
+        find("PROJECT_AGENTS_INSTRUCTION"),
+        find("PROJECT_LOCAL_INSTRUCTION"),
+    ];
+    assert!(
+        order.windows(2).all(|pair| pair[0] < pair[1]),
+        "{instructions}"
+    );
+    assert!(
+        instructions.contains("AGENTS.local.md") && instructions.contains(".agents/AGENTS.md"),
+        "{instructions}"
+    );
+
+    let session = String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .find_map(|line| line.strip_prefix("session ").map(str::trim))
+        .unwrap()
+        .to_owned();
+    let context = command()
+        .args(["session", &session, "context", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        context.status.success(),
+        "{}",
+        String::from_utf8_lossy(&context.stderr)
+    );
+    let context: serde_json::Value = serde_json::from_slice(&context.stdout).unwrap();
+    let documents = context["documents"].as_array().unwrap();
+    assert_eq!(documents.len(), 4, "{documents:?}");
+    assert_eq!(documents[0]["scope"], "global");
+    assert_eq!(documents[0]["kind"], "agents");
+    assert!(
+        documents[0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("home/.agents/AGENTS.md")
+    );
+    assert!(
+        documents[1]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("settings/AGENTS.md")
+    );
+    assert_eq!(documents[2]["scope"], "project");
+    assert_eq!(documents[2]["kind"], "agents");
+    assert_eq!(documents[3]["scope"], "project");
+    assert_eq!(documents[3]["kind"], "agents-local");
+    assert!(
+        documents[3]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("workspace/AGENTS.local.md")
+    );
+
+    let report = command()
+        .args(["session", &session, "context"])
+        .output()
+        .unwrap();
+    assert!(
+        report.status.success(),
+        "{}",
+        String::from_utf8_lossy(&report.stderr)
+    );
+    let report = String::from_utf8_lossy(&report.stdout);
+    assert!(
+        report.contains("AGENTS.local.md") && report.contains(".agents/AGENTS.md"),
+        "{report}"
+    );
+    let reloaded = command()
+        .args(["session", &session, "reload"])
+        .output()
+        .unwrap();
+    assert!(
+        reloaded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reloaded.stderr)
+    );
+    let reloaded = String::from_utf8_lossy(&reloaded.stdout);
+    assert!(
+        reloaded.contains("project agents-local")
+            && reloaded.contains("global agents")
+            && reloaded.contains("AGENTS.local.md"),
+        "{reloaded}"
+    );
 }

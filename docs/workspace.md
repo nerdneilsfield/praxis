@@ -2,7 +2,7 @@
 
 ## 项目信任
 
-项目信任决定 Praxis 是否读取工作区内的 `AGENTS.md`、项目记忆、项目技能、`.praxis/project.toml`、`.praxis/mcp.json` 以及 `.praxis/hooks/` 下的 Python 钩子。在项目目录或命令行执行下列子命令查询或变更信任状态：
+项目信任决定 Praxis 是否读取工作区内的 `AGENTS.md`、`AGENTS.local.md`、项目记忆、项目技能、`.praxis/project.toml`、`.praxis/mcp.json` 以及 `.praxis/hooks/` 下的 Python 钩子。在项目目录或命令行执行下列子命令查询或变更信任状态：
 
 ```bash
 praxis trust status
@@ -10,7 +10,7 @@ praxis trust allow
 praxis trust deny
 ```
 
-> 警示：执行 `praxis trust allow` 后，Praxis 会在创建或重载会话时自动加载项目目录下的 `AGENTS.md`、记忆、`.agents/skills/`、`.praxis/hooks/` 下的钩子以及 `.praxis/mcp.json` 中配置的本地 `stdio` MCP 启动命令。模型调用的本地命令以当前用户权限运行，项目信任不提供系统沙箱隔离，授权不可信仓库可能导致任意本地命令被执行；授权前先检查上述项目文件。
+> 警示：执行 `praxis trust allow` 后，Praxis 会在创建或重载会话时自动加载项目目录下的 `AGENTS.md`、`AGENTS.local.md`、记忆、`.agents/skills/`、`.praxis/hooks/` 下的钩子以及 `.praxis/mcp.json` 中配置的本地 `stdio` MCP 启动命令。模型调用的本地命令以当前用户权限运行，项目信任不提供系统沙箱隔离，授权不可信仓库可能导致任意本地命令被执行；授权前先检查上述项目文件。
 
 信任状态按项目记录在状态目录的 `projects.toml` 中。Git 仓库的项目是主检出：git common dir 设了 `core.worktree`（submodule 就是这样）时按它解析，否则取 `git worktree list` 的第一项。工作区必须位于这个主检出或它列出的某个 worktree 之内，否则工作区自成一个项目，所以一个目录不能靠自己的 `.git` 文件或 `core.worktree` 冒充别的项目。主检出和它的所有 worktree 共用同一条记录；非 Git 目录的项目就是该目录。执行 `praxis trust deny` 撤销项目信任后，之前创建的会话在下一次打开、运行或重载之前需要重新执行 `praxis trust allow` 才能继续以受信任状态访问扩展配置。
 
@@ -18,8 +18,10 @@ praxis trust deny
 
 Praxis 在创建会话时把下列入口文件内容固定为上下文快照，使长对话期间前缀保持稳定：
 
-- 全局范围：全局配置目录下的 `AGENTS.md` 与 `memories/MEMORY.md`，默认位于 `$HOME/.config/praxis/`；
-- 项目范围：项目受信任时，读取工作区根目录下的 `AGENTS.md` 与 `<memory_dir>/MEMORY.md`。`<memory_dir>` 默认为 `.praxis/memories`，可通过 `.praxis/project.toml` 或 `[workspaces."<abs_path>"]` 修改。
+- 全局范围：`$HOME/.agents/AGENTS.md`，全局配置目录下的 `AGENTS.md` 与 `memories/MEMORY.md`（默认 `$HOME/.config/praxis/`）；前者更宽泛，排在配置目录指令之前，且不受 `--config` 或 `PRAXIS_CONFIG` 影响；
+- 项目范围：项目受信任时，读取工作区根目录下的 `AGENTS.md`、`AGENTS.local.md`（不进 git 的私人项目指令）与 `<memory_dir>/MEMORY.md`。`<memory_dir>` 默认为 `.praxis/memories`，可通过 `.praxis/project.toml` 或 `[workspaces."<abs_path>"]` 修改。
+
+`/context` 与 `reload` 报告会列出快照中非空的入口文档及其路径。
 
 修改上述文件或切换项目信任后，可在 TUI 输入 `/reload` 或运行 `praxis session <ID> reload` 重新加载入口快照、项目信任、技能与 MCP 配置。需要整理经验时，运行 `/refine` 或 `praxis session <ID> refine [--yes]` 整理项目记忆，运行 `/refine global` 或 `praxis session <ID> refine --global [--yes]` 整理全局记忆；模型生成待变更文件后，Praxis 先展示完整 diff，等待终端确认 `y`、`yes` 或命令行传入 `--yes` 后再写入磁盘。记忆整理只调整记忆文件，不修改 `AGENTS.md`。
 

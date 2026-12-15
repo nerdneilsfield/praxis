@@ -2,7 +2,7 @@
 
 ## 文件位置与优先级
 
-全局配置默认为 `$HOME/.config/praxis/config.toml`。当通过 `--config` 或 `PRAXIS_CONFIG` 指定其他路径时，同目录下的 `models.json`、`mcp.json`、`auth.json`、`active-accounts.json`、`AGENTS.md`、`memories/MEMORY.md` 与 `skills/` 同步切换到该目录。远端同步的模型目录缓存 `catalog.cache` 与模型元数据缓存 `model-metadata.json` 保存在状态目录（默认 `$HOME/.local/state/praxis`）。
+全局配置默认为 `$HOME/.config/praxis/config.toml`。当通过 `--config` 或 `PRAXIS_CONFIG` 指定其他路径时，同目录下的 `models.json`、`mcp.json`、`auth.json`、`active-accounts.json`、`AGENTS.md`、`memories/MEMORY.md` 与 `skills/` 同步切换到该目录；`$HOME/.agents/AGENTS.md` 始终作为更宽泛的全局指令单独加载，不受 `--config` 或 `PRAXIS_CONFIG` 影响。项目受信任时，工作区根目录的 `AGENTS.md` 之后还会加载同目录的 `AGENTS.local.md`。远端同步的模型目录缓存 `catalog.cache` 与模型元数据缓存 `model-metadata.json` 保存在状态目录（默认 `$HOME/.local/state/praxis`）。
 
 配置值按以下优先级由高到低生效：
 

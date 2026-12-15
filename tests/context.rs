@@ -375,7 +375,7 @@ fn compaction_after_a_fold_restores_the_kept_turn_unfolded() -> Result<()> {
     session.turn(&mut model, "fourth")?;
     let request = model.requests.last().unwrap();
     assert!(request.to_string().contains("SUMMARY of the first two"));
-    assert!(!request.to_string().contains("filler"));
+    assert!(!request["input"].to_string().contains("filler"));
     assert_eq!(tool_output(request, "tail"), original);
 
     // A later fold applies to the new window only.

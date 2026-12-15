@@ -188,6 +188,16 @@ fn context_stats_line(stats: &Value) -> String {
 
 pub fn context_report(value: &Value) -> String {
     let mut report = context_stats_line(value);
+    for doc in value["documents"].as_array().into_iter().flatten() {
+        report.push_str(&format!(
+            "\n{} {}: {} · {} lines · ~{} tokens (estimated)",
+            doc["scope"].as_str().unwrap_or_default(),
+            doc["kind"].as_str().unwrap_or_default(),
+            doc["path"].as_str().unwrap_or_default(),
+            doc["lines"],
+            doc["tokens"],
+        ));
+    }
     let folded = value["folded_through_seq"].as_i64().unwrap_or_default();
     if folded > 0 {
         report.push_str(&format!(" · folded through seq {folded}"));

@@ -2,7 +2,7 @@ use crate::{Result, config::Config, refine};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    fs, io,
+    env, fs, io,
     path::{Path, PathBuf},
 };
 
@@ -47,16 +47,25 @@ pub(crate) fn assemble(config: &Config) -> Result<Snapshot> {
         .parent()
         .map(PathBuf::from)
         .unwrap_or_default();
-    let mut documents = vec![
-        document("global", "agents", &global, &global, "AGENTS.md")?,
-        document(
+    let mut documents = Vec::new();
+    if let Some(home) = env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        documents.push(document(
             "global",
-            "memory",
-            &global,
-            &global.join("memories"),
-            "MEMORY.md",
-        )?,
-    ];
+            "agents",
+            &home,
+            &home.join(".agents"),
+            "AGENTS.md",
+        )?);
+    }
+    documents.push(document("global", "agents", &global, &global, "AGENTS.md")?);
+    documents.push(document(
+        "global",
+        "memory",
+        &global,
+        &global.join("memories"),
+        "MEMORY.md",
+    )?);
     if config.project_trusted {
         let project = config.workspace.join(&config.memory_dir);
         documents.push(document(
@@ -65,6 +74,13 @@ pub(crate) fn assemble(config: &Config) -> Result<Snapshot> {
             &config.workspace,
             &config.workspace,
             "AGENTS.md",
+        )?);
+        documents.push(document(
+            "project",
+            "agents-local",
+            &config.workspace,
+            &config.workspace,
+            "AGENTS.local.md",
         )?);
         documents.push(document(
             "project",
@@ -171,22 +187,42 @@ pub(crate) fn memory_dir(snapshot: &Snapshot, scope: &str) -> Result<PathBuf> {
         })
 }
 
-/// Line and estimated token counts of non-empty memory entries.
+/// Line and estimated token counts of non-empty entry documents.
 pub(crate) fn report(snapshot: &Snapshot) -> String {
     let mut lines = Vec::new();
     for doc in snapshot
         .documents
         .iter()
-        .filter(|d| d.kind == "memory" && !d.text.trim().is_empty())
+        .filter(|doc| !doc.text.trim().is_empty())
     {
         let count = doc.text.lines().count();
         let tokens = estimate_tokens(&doc.text);
         lines.push(format!(
-            "{} memory · {count} lines · ~{tokens} tokens (estimated)",
-            doc.scope
+            "{} {}: {} · {count} lines · ~{tokens} tokens (estimated)",
+            doc.scope, doc.kind, doc.path
         ));
     }
     lines.join("\n")
+}
+
+/// Non-empty entry documents as a JSON array for `session/context`.
+pub(crate) fn documents_json(snapshot: &Snapshot) -> Value {
+    Value::Array(
+        snapshot
+            .documents
+            .iter()
+            .filter(|doc| !doc.text.trim().is_empty())
+            .map(|doc| {
+                json!({
+                    "scope": doc.scope,
+                    "kind": doc.kind,
+                    "path": doc.path,
+                    "lines": doc.text.lines().count(),
+                    "tokens": estimate_tokens(&doc.text),
+                })
+            })
+            .collect(),
+    )
 }
 
 pub(crate) fn estimate_tokens(text: &str) -> usize {

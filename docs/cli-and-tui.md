@@ -4,7 +4,7 @@
 
 未传入 `--workspace` 时，Praxis 在 Git 仓库中定位仓库根目录，在非 Git 目录中使用当前目录。会话历史、模型配置快照与文件变更记录保存在状态目录（默认 `$HOME/.local/state/praxis`）的 `history.db` 中，模型目录缓存位于同目录 `catalog.cache`。可通过 `--state-dir` 或 `PRAXIS_STATE_DIR` 修改状态目录位置。
 
-全局配置目录（默认 `$HOME/.config/praxis`）包含 `config.toml`、`models.json`、`mcp.json`、`auth.json`、`active-accounts.json`、`AGENTS.md`、`memories/MEMORY.md` 与 `skills/`。通过 `--config` 或 `PRAXIS_CONFIG` 指定其他配置文件时，上述同级文件一并切换到该目录。
+全局配置目录（默认 `$HOME/.config/praxis`）包含 `config.toml`、`models.json`、`mcp.json`、`auth.json`、`active-accounts.json`、`AGENTS.md`、`memories/MEMORY.md` 与 `skills/`。通过 `--config` 或 `PRAXIS_CONFIG` 指定其他配置文件时，上述同级文件一并切换到该目录；`$HOME/.agents/AGENTS.md` 始终单独加载。项目受信任时，工作区根目录的 `AGENTS.md` 之后还会加载 `AGENTS.local.md`。
 
 除 `praxis exec --foreground`、本机 `praxis daemon status` 以及无 Daemon 运行时的本机 `praxis doctor` 外，所有客户端命令和带有 `--session`、`--last` 或 `--remote` 的 TUI 都会连接后台 Daemon，并在后台尚未运行时自动启动它。本地直接打开空会话 TUI 时，会在首次提交消息或执行交互操作时拉起 Daemon。
 
