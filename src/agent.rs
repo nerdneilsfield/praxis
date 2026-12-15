@@ -1885,6 +1885,8 @@ impl LocalAgents {
                 format!("max_running {} reached", self.max_running),
             ));
         }
+        // An empty name means no name, as for the daemon.
+        let name = name.filter(|name| !name.is_empty());
         if let Some(name) = &name
             && history::name_taken(&delegation.state, name)?
         {
