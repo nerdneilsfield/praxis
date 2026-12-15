@@ -1706,6 +1706,7 @@ pub(crate) fn agent_send_op(
             callback: false,
             retain_when_idle: how == "steer",
             notify,
+            question_id: None,
         },
     )
     .map_err(OpError::classify)
@@ -1750,6 +1751,8 @@ struct AgentSend<'a> {
     /// Steer to an idle session stays in the inbox instead of failing.
     retain_when_idle: bool,
     notify: bool,
+    /// Set when this send is a question. The inbox event carries the id.
+    question_id: Option<&'a str>,
 }
 
 pub(crate) struct Posted {
@@ -1817,6 +1820,10 @@ fn send_payload(send: &AgentSend<'_>, depth: u32, target_turn: Option<&str>) -> 
     }
     if let Some(turn) = target_turn {
         payload["target_turn"] = json!(turn);
+    }
+    if let Some(id) = send.question_id {
+        payload["kind"] = json!("question");
+        payload["question_id"] = json!(id);
     }
     payload
 }
@@ -2195,6 +2202,7 @@ fn fire_watches(svc: &Service, target: &str, kind: &str, body: &str) {
                 callback: true,
                 retain_when_idle: true,
                 notify: false,
+                question_id: None,
             },
         );
         if delivered.is_ok() && watch.once {
@@ -2223,6 +2231,7 @@ fn fire_notifies(svc: &Service, target: &str, turn_id: &str, body: &str) {
                 callback: true,
                 retain_when_idle: false,
                 notify: false,
+                question_id: None,
             },
         );
     }
@@ -2401,9 +2410,193 @@ pub(crate) fn session_send_op(
             callback: false,
             retain_when_idle: how == "steer",
             notify,
+            question_id: None,
         },
     )
     .map_err(OpError::classify)
+}
+
+/// Queue a question and return its id. The asker waits on the subscription.
+pub(crate) fn session_ask_op(
+    svc: &Service,
+    caller: &str,
+    raw_target: &str,
+    text: &str,
+) -> std::result::Result<String, OpError> {
+    if text.trim().is_empty() {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            "session.ask needs text",
+        ));
+    }
+    let target = caller_target_op(svc, caller, raw_target)?;
+    let id = format!("{:x}", rand::random::<u128>());
+    let depth = sender_depth(svc, caller);
+    history::insert_question(&svc.state, &id, caller, depth, &target, text)
+        .map_err(OpError::classify)?;
+    let sender_turn_id = sender_turn(svc, caller);
+    let posted = match post_message(
+        svc,
+        &target,
+        AgentSend {
+            text,
+            how: "queue",
+            from: caller,
+            from_name: session_name(svc, caller),
+            sender_depth: depth,
+            sender_turn: &sender_turn_id,
+            callback: false,
+            retain_when_idle: false,
+            notify: false,
+            question_id: Some(&id),
+        },
+    ) {
+        Ok(posted) => posted,
+        Err(error) => {
+            let _ = history::delete_question(&svc.state, &id);
+            return Err(OpError::classify(error));
+        }
+    };
+    if posted.duplicate {
+        let _ = history::delete_question(&svc.state, &id);
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            "duplicate question",
+        ));
+    }
+    let turn = posted.turn_id.as_deref().unwrap_or("inbox");
+    publish_on(
+        svc,
+        &target,
+        turn,
+        "question_asked",
+        &json!({
+            "question_id": id,
+            "from": caller,
+            "text": text,
+        }),
+    );
+    Ok(id)
+}
+
+/// The asked session answers. A second answer is `already_resolved`.
+pub(crate) fn question_reply_op(
+    svc: &Service,
+    caller: &str,
+    question_id: &str,
+    text: &str,
+) -> std::result::Result<(), OpError> {
+    let Some(target) =
+        history::question_target(&svc.state, question_id).map_err(OpError::classify)?
+    else {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::NotFound,
+            format!("unknown question {question_id}"),
+        ));
+    };
+    if target != caller {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Denied,
+            "only the asked session can reply",
+        ));
+    }
+    let Some(answered) =
+        history::resolve_question(&svc.state, question_id, text).map_err(OpError::classify)?
+    else {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::AlreadyResolved,
+            "already_resolved",
+        ));
+    };
+    publish_on(
+        svc,
+        &answered.target,
+        "inbox",
+        "question_answered",
+        &json!({"question_id": question_id, "text": text}),
+    );
+    if !answered.waiting {
+        queue_answer(
+            svc,
+            &answered.asker,
+            answered.asker_depth,
+            &answered.target,
+            text,
+        );
+    }
+    Ok(())
+}
+
+/// The asker left before the answer. A reply that already landed is queued;
+/// one that arrives later sees `waiting=0` and queues itself.
+pub(crate) fn release_asker(svc: &Service, id: &str) {
+    let text = match history::stop_waiting(&svc.state, id) {
+        Ok(history::WaitStop::Answer(text)) => text,
+        _ => return,
+    };
+    let Ok(Some(route)) = history::question_route(&svc.state, id) else {
+        return;
+    };
+    queue_answer(svc, &route.asker, route.asker_depth, &route.target, &text);
+}
+
+fn queue_answer(svc: &Service, asker: &str, depth: u32, target: &str, text: &str) {
+    let _ = post_message(
+        svc,
+        asker,
+        AgentSend {
+            text,
+            how: "queue",
+            from: target,
+            from_name: session_name(svc, target),
+            sender_depth: depth,
+            sender_turn: "",
+            callback: true,
+            retain_when_idle: false,
+            notify: false,
+            question_id: None,
+        },
+    );
+}
+
+fn publish_on(svc: &Service, session: &str, turn: &str, kind: &str, payload: &Value) {
+    let workspace = history::workspace(&svc.state, session)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let _ = history::publish(&svc.state, session, turn, kind, payload, |event| {
+        notify_watchers(session, &workspace, &svc.watchers, event);
+    });
+}
+
+/// A turn that ends without `reply` answers the questions it was showing.
+fn deliver_answers(svc: &Service, target: &str, turn_id: &str, text: &str) {
+    let ids = match history::unresolved_questions(&svc.state, target, turn_id) {
+        Ok(ids) => ids,
+        Err(_) => return,
+    };
+    for id in ids {
+        let answered = match history::resolve_question(&svc.state, &id, text) {
+            Ok(Some(row)) => row,
+            _ => continue,
+        };
+        publish_on(
+            svc,
+            target,
+            turn_id,
+            "question_answered",
+            &json!({"question_id": id, "text": text}),
+        );
+        if !answered.waiting {
+            queue_answer(
+                svc,
+                &answered.asker,
+                answered.asker_depth,
+                &answered.target,
+                text,
+            );
+        }
+    }
 }
 
 pub(crate) fn session_peer_cancel_op(
@@ -2573,10 +2766,19 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
             .turn_started(&turn.id, op.kind(), origin.as_ref(), turn.depth)
             .and_then(|()| match op {
                 TurnOp::Message(text) => {
+                    let question_id = source_seq.and_then(|seq| {
+                        history::event_question(&svc.state, active.id(), seq)
+                            .ok()
+                            .flatten()
+                    });
+                    if let Some(id) = &question_id {
+                        let _ = history::bind_question(&svc.state, id, &turn.id);
+                    }
                     let source = from.as_ref().map(|id| AgentSource {
                         id: id.as_str(),
                         name: from_name.as_deref(),
                         depth: turn.depth,
+                        question_id: question_id.as_deref(),
                     });
                     model(active, Arc::clone(&slot.entry), &turn.id).and_then(|mut chat| {
                         active.turn_from(
@@ -2630,6 +2832,9 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
             _ => None,
         };
         reap_owned(&svc, &parent_id, &turn.id);
+        if let Ok(text) = &outcome {
+            deliver_answers(&svc, &slot.id, &turn_id, text);
+        }
         let next = close(&svc, &slot, &turn, outcome, &mut session);
         if let Some((kind, body)) = watch {
             fire_watches(&svc, &slot.id, kind, &body);

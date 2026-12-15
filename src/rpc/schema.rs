@@ -318,6 +318,12 @@ pub fn document() -> Value {
     add("session/send", p, r);
 
     let p = generator
+        .subschema_for::<types::SessionQuestionReplyParams>()
+        .to_value();
+    let r = generator.subschema_for::<types::EmptyResult>().to_value();
+    add("session/questionReply", p, r);
+
+    let p = generator
         .subschema_for::<types::AgentTargetParams>()
         .to_value();
     let r = generator.subschema_for::<types::EmptyResult>().to_value();
@@ -357,6 +363,12 @@ pub fn document() -> Value {
             "notification_method": "agent/wait/notification",
             "params": generator.subschema_for::<types::AgentWaitParams>().to_value(),
             "notification": generator.subschema_for::<types::AgentWaitNotification>().to_value(),
+        },
+        "session/ask": {
+            "unsubscribe": "session/ask/unwait",
+            "notification_method": "session/ask/notification",
+            "params": generator.subschema_for::<types::SessionAskParams>().to_value(),
+            "notification": generator.subschema_for::<types::SessionAskNotification>().to_value(),
         },
         "agent/events": {
             "unsubscribe": "agent/events/unwatch",

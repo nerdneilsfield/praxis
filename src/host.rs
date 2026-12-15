@@ -116,6 +116,17 @@ pub(crate) enum Request {
         #[serde(default = "default_notify")]
         notify: bool,
     },
+    /// Ask another session and wait for its answer. `timeout` is milliseconds.
+    #[serde(rename = "session.ask")]
+    SessionAsk {
+        session: String,
+        text: String,
+        #[serde(default)]
+        timeout: Option<u64>,
+    },
+    /// Answer a question this session was asked. Maps to `session/questionReply`.
+    #[serde(rename = "session.reply")]
+    SessionReply { question_id: String, text: String },
     #[serde(rename = "session.cancel")]
     SessionCancel { session: String },
     #[serde(rename = "session.control")]

@@ -5,8 +5,9 @@
 调用本身必须发生在同一次执行里。
 
 子智能体通过 agent.spawn、agent.wait 和 agent.list 调用宿主。delegate 在库内是
-spawn 后立即 wait。Session 上的 status、send、cancel、events、watch、unwatch
-和 control 走 session.*。Agent 是 Session 的子类，只多一个 wait。
+spawn 后立即 wait。Session 上的 status、send、cancel、events、watch、unwatch、
+control 和 ask 走 session.*。praxis.reply 回答一个问题。Agent 是 Session 的子类，
+只多一个 wait。
 praxis.session(ref) 按引用取得任意会话。praxis.parent 每次读取环境变量
 PRAXIS_PARENT：有所有者时运行时写入其会话 ID，顶层会话不设置。该句柄的 id
 是所有者的会话 ID，发给宿主的 session 固定为 parent。
@@ -410,6 +411,41 @@ class Session:
         self.name = row.get("name")
         return _take(Status, row)
 
+    async def ask(self, text, *, timeout=None):
+        """向该会话提问，并在当前代码块里等待回答。timeout 以秒计。
+
+        超时抛出 TimeoutError，问题仍然有效。之后到达的回答进入本会话的收件箱。
+        """
+        reader, writer, token = await _open()
+        try:
+            milliseconds = None if timeout is None else int(round(timeout * 1000))
+            await _request(
+                writer,
+                token,
+                "session.ask",
+                session=self._wire_id,
+                text=text,
+                timeout=milliseconds,
+            )
+            result = None
+            while True:
+                line = await reader.readline()
+                if not line:
+                    break
+                reply = json.loads(line)
+                _check(reply)
+                if "result" in reply:
+                    result = reply["result"]
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        if not isinstance(result, dict):
+            raise PraxisError("宿主没有返回响应")
+        if result.get("timed_out"):
+            raise TimeoutError("session.ask timed out")
+        answer = result.get("text")
+        return answer if isinstance(answer, str) else ""
+
     async def send(self, text, *, how="queue", notify=True):
         """向该会话发消息。how 是 queue、steer 或 redirect，返回 seq。
 
@@ -484,6 +520,11 @@ class Agent(Session):
         if not finished:
             raise PraxisError("宿主没有返回响应")
         return _finished_text(finished[0])
+
+
+async def reply(question_id, text):
+    """回答一个问题。已经被回答时宿主返回 already_resolved。"""
+    await _call("session.reply", question_id=question_id, text=text)
 
 
 def session(ref):

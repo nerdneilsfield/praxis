@@ -45,6 +45,8 @@ pub(crate) const LIFECYCLE: &[&str] = &[
     "turn_finished",
     "turn_failed",
     "turn_cancelled",
+    "question_asked",
+    "question_answered",
     "inbox_queued",
     "inbox_steered",
     "inbox_redirected",
@@ -641,6 +643,178 @@ fn open_state(state: &Path) -> Result<Connection> {
         return Err("unknown session".into());
     }
     connect(&state.canonicalize()?)
+}
+
+pub(crate) struct QuestionRoute {
+    pub asker: String,
+    pub asker_depth: u32,
+    pub target: String,
+}
+
+pub(crate) struct ResolvedQuestion {
+    pub asker: String,
+    pub asker_depth: u32,
+    pub target: String,
+    pub waiting: bool,
+}
+
+pub(crate) enum WaitStop {
+    TimedOut,
+    Answer(String),
+}
+
+/// Record a question the asker is waiting on. `waiting` stays 1 until the ask times out.
+pub(crate) fn insert_question(
+    state: &Path,
+    id: &str,
+    asker: &str,
+    asker_depth: u32,
+    target: &str,
+    text: &str,
+) -> Result<()> {
+    let db = open_state(state)?;
+    db.execute(
+        "INSERT INTO questions(id, asker, asker_depth, target, text, resolved, waiting)
+         VALUES (?1,?2,?3,?4,?5,0,1)",
+        params![id, asker, asker_depth, target, text],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn delete_question(state: &Path, id: &str) -> Result<()> {
+    let db = open_state(state)?;
+    db.execute("DELETE FROM questions WHERE id=?1", [id])?;
+    Ok(())
+}
+
+/// The session the question was sent to, when the row exists.
+pub(crate) fn question_target(state: &Path, id: &str) -> Result<Option<String>> {
+    let db = open_state(state)?;
+    Ok(db
+        .query_row("SELECT target FROM questions WHERE id=?1", [id], |row| {
+            row.get(0)
+        })
+        .optional()?)
+}
+
+pub(crate) fn question_route(state: &Path, id: &str) -> Result<Option<QuestionRoute>> {
+    let db = open_state(state)?;
+    Ok(db
+        .query_row(
+            "SELECT asker, asker_depth, target FROM questions WHERE id=?1",
+            [id],
+            |row| {
+                Ok(QuestionRoute {
+                    asker: row.get(0)?,
+                    asker_depth: row.get::<_, i64>(1)? as u32,
+                    target: row.get(2)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Attach a question to the turn that is showing it to the model.
+pub(crate) fn bind_question(state: &Path, id: &str, turn: &str) -> Result<()> {
+    let db = open_state(state)?;
+    db.execute(
+        "UPDATE questions SET turn_id=?2 WHERE id=?1",
+        params![id, turn],
+    )?;
+    Ok(())
+}
+
+/// First answer wins. `None` means the question was already resolved or missing.
+pub(crate) fn resolve_question(
+    state: &Path,
+    id: &str,
+    answer: &str,
+) -> Result<Option<ResolvedQuestion>> {
+    let db = open_state(state)?;
+    let changed = db.execute(
+        "UPDATE questions SET answer=?2, resolved=1 WHERE id=?1 AND resolved=0",
+        params![id, answer],
+    )?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    Ok(Some(db.query_row(
+        "SELECT asker, asker_depth, target, waiting FROM questions WHERE id=?1",
+        [id],
+        |row| {
+            Ok(ResolvedQuestion {
+                asker: row.get(0)?,
+                asker_depth: row.get::<_, i64>(1)? as u32,
+                target: row.get(2)?,
+                waiting: row.get::<_, i64>(3)? != 0,
+            })
+        },
+    )?))
+}
+
+/// Questions this turn received and nobody has answered.
+pub(crate) fn unresolved_questions(state: &Path, target: &str, turn: &str) -> Result<Vec<String>> {
+    let db = open_state(state)?;
+    let mut stmt =
+        db.prepare("SELECT id FROM questions WHERE target=?1 AND turn_id=?2 AND resolved=0")?;
+    let rows = stmt.query_map(params![target, turn], |row| row.get(0))?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
+/// The answer, once the question is resolved.
+pub(crate) fn question_answer(state: &Path, id: &str) -> Result<Option<String>> {
+    if !state.join("history.db").exists() {
+        return Ok(None);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let row: Option<(i64, Option<String>)> = db
+        .query_row(
+            "SELECT resolved, answer FROM questions WHERE id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        Some((resolved, answer)) if resolved != 0 => Some(answer.unwrap_or_default()),
+        _ => None,
+    })
+}
+
+/// The asker stopped waiting. A concurrent reply wins and its text is returned.
+pub(crate) fn stop_waiting(state: &Path, id: &str) -> Result<WaitStop> {
+    let db = open_state(state)?;
+    let changed = db.execute(
+        "UPDATE questions SET waiting=0 WHERE id=?1 AND resolved=0 AND waiting=1",
+        [id],
+    )?;
+    if changed == 1 {
+        return Ok(WaitStop::TimedOut);
+    }
+    Ok(match question_answer(state, id)? {
+        Some(text) => WaitStop::Answer(text),
+        None => WaitStop::TimedOut,
+    })
+}
+
+/// `question_id` stored on the inbox event that started a turn, when it is a question.
+pub(crate) fn event_question(state: &Path, session: &str, seq: i64) -> Result<Option<String>> {
+    if !state.join("history.db").exists() {
+        return Ok(None);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let payload: Option<String> = db
+        .query_row(
+            "SELECT payload FROM events WHERE session_id=?1 AND seq=?2",
+            params![session, seq],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(payload) = payload else {
+        return Ok(None);
+    };
+    let value: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
+    Ok(value["question_id"].as_str().map(str::to_owned))
 }
 
 /// Full id, then name, then a unique id prefix of at least six characters.

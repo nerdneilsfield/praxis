@@ -379,8 +379,15 @@ fn content_text(item: &Value) -> String {
     } else {
         format!("{} {}", escape_attr(id), escape_attr(name))
     };
+    let mut tag = format!("from=\"{from}\" depth=\"{depth}\"");
+    if let Some(kind) = item["kind"].as_str() {
+        tag.push_str(&format!(" kind=\"{}\"", escape_attr(kind)));
+    }
+    if let Some(question) = item["question_id"].as_str() {
+        tag.push_str(&format!(" question_id=\"{}\"", escape_attr(question)));
+    }
     format!(
-        "<praxis-message from=\"{from}\" depth=\"{depth}\">{}</praxis-message>",
+        "<praxis-message {tag}>{}</praxis-message>",
         escape_body(&text)
     )
 }

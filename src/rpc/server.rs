@@ -5,7 +5,8 @@ use super::{
     types::{
         ActiveSessionInfo, AgentWaitNotification, AgentWaitParams, ClientInfo, DaemonStatusResult,
         EventsWatchParams, InitializeParams, InitializeResult, Origin, PeerEventsParams,
-        RpcErrorCode, SessionNotification, SessionSubscribeParams, WatchNotification,
+        RpcErrorCode, SessionAskNotification, SessionAskParams, SessionNotification,
+        SessionSubscribeParams, WatchNotification,
     },
 };
 use crate::{Result, config::Permission, daemon, history};
@@ -206,6 +207,11 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
         handlers::session_peer_status,
     );
     register_blocking(&mut module, "session/send", handlers::session_send);
+    register_blocking(
+        &mut module,
+        "session/questionReply",
+        handlers::session_question_reply,
+    );
     register_blocking(
         &mut module,
         "session/peerCancel",
@@ -452,6 +458,127 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
             },
         )
         .expect("register agent/wait");
+
+    module
+        .register_subscription(
+            "session/ask",
+            "session/ask/notification",
+            "session/ask/unwait",
+            |params, pending, ctx, _| async move {
+                let params: SessionAskParams = match params.parse() {
+                    Ok(params) => params,
+                    Err(err) => {
+                        pending.reject(err).await;
+                        return;
+                    }
+                };
+                let started = tokio::task::spawn_blocking({
+                    let svc = ctx.svc.clone();
+                    let caller = params.session_id.clone();
+                    let target = params.target.clone();
+                    let text = params.text.clone();
+                    move || {
+                        daemon::session_ask_op(&svc, &caller, &target, &text)
+                            .map_err(|e| rpc_error(e.code, e.message))
+                    }
+                })
+                .await;
+                let question_id = match started {
+                    Ok(Ok(id)) => id,
+                    Ok(Err(err)) => {
+                        pending.reject(err).await;
+                        return;
+                    }
+                    Err(err) => {
+                        pending
+                            .reject(rpc_error(
+                                RpcErrorCode::Failed,
+                                format!("task failed: {err}"),
+                            ))
+                            .await;
+                        return;
+                    }
+                };
+                let Ok(sink) = pending.accept().await else {
+                    let svc = ctx.svc.clone();
+                    let id = question_id.clone();
+                    let _ =
+                        tokio::task::spawn_blocking(move || daemon::release_asker(&svc, &id)).await;
+                    return;
+                };
+                let deadline = params
+                    .timeout
+                    .map(|ms| Instant::now() + Duration::from_millis(ms));
+                loop {
+                    let svc = ctx.svc.clone();
+                    let id = question_id.clone();
+                    let poll = tokio::task::spawn_blocking(move || {
+                        history::question_answer(&svc.state, &id)
+                            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
+                    })
+                    .await;
+                    let answered = match poll {
+                        Ok(Ok(answered)) => answered,
+                        _ => {
+                            let svc = ctx.svc.clone();
+                            let id = question_id.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                daemon::release_asker(&svc, &id)
+                            })
+                            .await;
+                            return;
+                        }
+                    };
+                    if let Some(text) = answered {
+                        let _ = send_notif(
+                            &sink,
+                            &SessionAskNotification::Done {
+                                text,
+                                timed_out: false,
+                            },
+                        )
+                        .await;
+                        return;
+                    }
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        let svc = ctx.svc.clone();
+                        let id = question_id.clone();
+                        let stop = tokio::task::spawn_blocking(move || {
+                            history::stop_waiting(&svc.state, &id)
+                                .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
+                        })
+                        .await;
+                        let note = match stop {
+                            Ok(Ok(history::WaitStop::Answer(text))) => {
+                                SessionAskNotification::Done {
+                                    text,
+                                    timed_out: false,
+                                }
+                            }
+                            _ => SessionAskNotification::Done {
+                                text: String::new(),
+                                timed_out: true,
+                            },
+                        };
+                        let _ = send_notif(&sink, &note).await;
+                        return;
+                    }
+                    tokio::select! {
+                        _ = sink.closed() => {
+                            let svc = ctx.svc.clone();
+                            let id = question_id;
+                            let _ = tokio::task::spawn_blocking(move || {
+                                daemon::release_asker(&svc, &id)
+                            })
+                            .await;
+                            return;
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                    }
+                }
+            },
+        )
+        .expect("register session/ask");
 
     module
         .register_subscription(

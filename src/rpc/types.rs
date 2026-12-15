@@ -790,6 +790,31 @@ pub enum AgentWaitNotification {
     },
 }
 
+/// Parameters for `session/ask`. `timeout` is milliseconds.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionAskParams {
+    pub session_id: String,
+    pub target: String,
+    pub text: String,
+    #[serde(default)]
+    pub timeout: Option<u64>,
+}
+
+/// Notification payload sent under `session/ask/notification`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SessionAskNotification {
+    Done { text: String, timed_out: bool },
+}
+
+/// Parameters for `session/questionReply`. The caller must be the asked session.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionQuestionReplyParams {
+    pub session_id: String,
+    pub question_id: String,
+    pub text: String,
+}
+
 /// Parameters for `agent/events` and `session/events`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PeerEventsParams {

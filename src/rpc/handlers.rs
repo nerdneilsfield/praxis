@@ -13,14 +13,14 @@ use super::{
         SessionCreateResult, SessionEvent, SessionForkResult, SessionHistoryParams,
         SessionHistoryResult, SessionIdParams, SessionNameParams, SessionNameResult,
         SessionPeerControlParams, SessionPeerStatusResult, SessionPeersResult,
-        SessionPendingResult, SessionReplyResult, SessionResolveParams, SessionResolveResult,
-        SessionRevertResult, SessionRunState, SessionSummary, SessionUnwatchParams,
-        SessionWatchInfo, SessionWatchParams, SessionWatchResult, SessionWatchesParams,
-        SessionWatchesResult, SessionWorktreeRemoveParams, SessionsListParams, SessionsListResult,
-        TrustStatusKind, TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
-        WorkspaceCompleteParams, WorkspaceCompleteResult, WorkspaceConfigParams,
-        WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceDiffStatus, WorkspaceTrustParams,
-        WorkspaceTrustResult,
+        SessionPendingResult, SessionQuestionReplyParams, SessionReplyResult, SessionResolveParams,
+        SessionResolveResult, SessionRevertResult, SessionRunState, SessionSummary,
+        SessionUnwatchParams, SessionWatchInfo, SessionWatchParams, SessionWatchResult,
+        SessionWatchesParams, SessionWatchesResult, SessionWorktreeRemoveParams,
+        SessionsListParams, SessionsListResult, TrustStatusKind, TurnCancelParams,
+        TurnCancelResult, TurnStartParams, TurnStartResult, WorkspaceCompleteParams,
+        WorkspaceCompleteResult, WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult,
+        WorkspaceDiffStatus, WorkspaceTrustParams, WorkspaceTrustResult,
     },
 };
 use crate::{
@@ -1097,6 +1097,15 @@ pub(super) fn session_peer_status(
     let session = daemon::session_peer_status_op(svc, &params.session_id, &params.target)
         .map_err(map_op_err)?;
     Ok(SessionPeerStatusResult { session })
+}
+
+pub(super) fn session_question_reply(
+    svc: &Service,
+    params: SessionQuestionReplyParams,
+) -> std::result::Result<EmptyResult, ErrorObjectOwned> {
+    daemon::question_reply_op(svc, &params.session_id, &params.question_id, &params.text)
+        .map_err(map_op_err)?;
+    Ok(EmptyResult {})
 }
 
 pub(super) fn session_send(

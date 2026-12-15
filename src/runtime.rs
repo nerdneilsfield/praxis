@@ -13,8 +13,10 @@ use crate::{
             AgentCallerParams, AgentListResult, AgentSendParams, AgentSendResult, AgentSpawnParams,
             AgentSpawnResult, AgentStatusResult, AgentTargetParams, AgentWaitNotification,
             AgentWaitParams, ControlApplyResult, EmptyResult, PeerEventsParams,
-            SessionNotification, SessionPeerControlParams, SessionPeerStatusResult,
-            SessionPeersResult, SessionUnwatchParams, SessionWatchParams, SessionWatchResult,
+            SessionAskNotification, SessionAskParams, SessionNotification,
+            SessionPeerControlParams, SessionPeerStatusResult, SessionPeersResult,
+            SessionQuestionReplyParams, SessionUnwatchParams, SessionWatchParams,
+            SessionWatchResult,
         },
     },
     skills::Skills,
@@ -318,7 +320,9 @@ impl Kernels {
                         | Request::SessionCancel { .. }
                         | Request::SessionControl { .. }
                         | Request::SessionWatch { .. }
-                        | Request::SessionUnwatch { .. } => {
+                        | Request::SessionUnwatch { .. }
+                        | Request::SessionAsk { .. }
+                        | Request::SessionReply { .. } => {
                             serve_session(stream, req, history, hosted, agents)?;
                         }
                         Request::McpServers => host::respond(stream, Ok(servers.clone())),
@@ -429,6 +433,8 @@ impl Kernels {
                                     | Request::SessionControl { .. }
                                     | Request::SessionWatch { .. }
                                     | Request::SessionUnwatch { .. }
+                                    | Request::SessionAsk { .. }
+                                    | Request::SessionReply { .. }
                                     | Request::McpServers
                                     | Request::McpTools { .. }
                                     | Request::McpCall { .. }
@@ -785,6 +791,30 @@ fn serve_session(
                 );
             });
         }
+        Request::SessionAsk {
+            session,
+            text,
+            timeout,
+        } => {
+            let state = history.state.clone();
+            let caller = history.session.clone();
+            thread::spawn(move || {
+                stream_daemon_ask(&state, &caller, &session, &text, timeout, stream);
+            });
+        }
+        Request::SessionReply { question_id, text } => {
+            let result = daemon_call::<_, EmptyResult>(
+                &history.state,
+                "session/questionReply",
+                SessionQuestionReplyParams {
+                    session_id: history.session.clone(),
+                    question_id,
+                    text,
+                },
+            )
+            .map(|_| json!({}));
+            host::respond(stream, result);
+        }
         _ => host::respond(
             stream,
             Err(host::failure("invalid", "not a session request")),
@@ -825,6 +855,10 @@ fn serve_local_session(
                 stream_local_events(&agents, &state, &session, after, stream);
             });
         }
+        Request::SessionAsk { .. } | Request::SessionReply { .. } => host::respond(
+            stream,
+            Err(host::failure("invalid", "not available without a daemon")),
+        ),
         Request::SessionWatch { .. }
         | Request::SessionUnwatch { .. }
         | Request::SessionControl { .. } => host::respond(
@@ -1016,6 +1050,63 @@ fn stream_daemon_wait(
                     return;
                 }
             }
+        }
+    });
+}
+
+fn stream_daemon_ask(
+    state: &Path,
+    caller: &str,
+    session: &str,
+    text: &str,
+    timeout: Option<u64>,
+    stream: UnixStream,
+) {
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return;
+    };
+    rt.block_on(async {
+        let client = match connect_host_rpc(state).await {
+            Ok(client) => client,
+            Err(error) => {
+                host::respond(stream, Err(error));
+                return;
+            }
+        };
+        let mut sub = match client
+            .subscribe::<_, SessionAskNotification>(
+                "session/ask",
+                SessionAskParams {
+                    session_id: caller.to_owned(),
+                    target: session.to_owned(),
+                    text: text.to_owned(),
+                    timeout,
+                },
+                "session/ask/unwait",
+            )
+            .await
+        {
+            Ok(sub) => sub,
+            Err(error) => {
+                host::respond(stream, Err(rpc_failure(error)));
+                return;
+            }
+        };
+        match sub.next().await {
+            Some(Ok(SessionAskNotification::Done { text, timed_out })) => {
+                host::respond(stream, Ok(json!({"text": text, "timed_out": timed_out})));
+            }
+            Some(Err(error)) => host::respond(stream, Err(error.into())),
+            None => host::respond(
+                stream,
+                Err(host::failure(
+                    "failed",
+                    "session.ask ended without an answer",
+                )),
+            ),
         }
     });
 }

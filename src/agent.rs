@@ -49,6 +49,8 @@ pub(crate) struct AgentSource<'a> {
     pub id: &'a str,
     pub name: Option<&'a str>,
     pub depth: u32,
+    /// Set when this message is a question the sender is waiting on.
+    pub question_id: Option<&'a str>,
 }
 
 pub(crate) trait Inbox: Send {
@@ -470,6 +472,7 @@ impl Session {
             id,
             name: None,
             depth: 0,
+            question_id: None,
         });
         self.run_turn(&mut model, prompt, None, None, source.as_ref(), false)
     }
@@ -1045,6 +1048,10 @@ impl Session {
                 user["from_name"] = json!(name);
             }
             user["depth"] = json!(source.depth);
+            if let Some(id) = source.question_id {
+                user["kind"] = json!("question");
+                user["question_id"] = json!(id);
+            }
         }
         self.history.event("user_message", &user)?;
         input.push(PromptItem::event(

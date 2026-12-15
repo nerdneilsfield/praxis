@@ -37,6 +37,7 @@ answer = await praxis.session("builder").ask("发布包现在用哪种签名方�
 - 提问方的 `ask` 收到回答后返回文本。超时抛出 `TimeoutError`，问题仍然有效；之后到达的回答以 `queue` 投递到提问方的收件箱，与 `notify` 的结果一样。
 - 唤醒深度：问题使对方深度加 1，回答回到提问方原来的深度。
 - 一个问题只接受第一次回答，之后的 `reply` 返回 `already_resolved`。
+- 宿主请求 `session.reply` 对应 RPC `session/questionReply`。`session/reply` 仍是查询最后一条答复。
 
 ## 组
 

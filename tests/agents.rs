@@ -1,8 +1,8 @@
 mod common;
 
 use praxis::rpc::{
-    client::RpcClient,
-    types::{SessionNotification, WatchNotification},
+    client::{RpcClient, rpc_error_code},
+    types::{SessionNotification, SessionQuestionReplyParams, WatchNotification},
 };
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -1744,6 +1744,108 @@ fn a_worker_worktree_is_created_and_removed_without_deleting_the_branch() -> Res
     let branches = git(&layout.workspace, &["branch", "--list", "praxis/rev"])?;
     assert!(branches.contains("praxis/rev"), "{branches}");
     gateway.respond(final_answer("parent done"))?;
+    drop(daemon);
+    Ok(())
+}
+
+fn question_id_of(request: &Value) -> Option<String> {
+    let items = request["input"].as_array()?;
+    for item in items {
+        let Some(content) = item["content"].as_str() else {
+            continue;
+        };
+        let key = "question_id=\"";
+        let Some(start) = content.find(key) else {
+            continue;
+        };
+        let rest = &content[start + key.len()..];
+        let end = rest.find('"')?;
+        return Some(rest[..end].to_owned());
+    }
+    None
+}
+
+#[test]
+fn a_reply_returns_to_ask_and_a_second_reply_is_rejected() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let asker = settle(&layout, &mut gateway, "idle asker")?;
+    let target = settle(&layout, &mut gateway, "idle target")?;
+    let proc = resume(&layout, &gateway.base_url(), &asker, "ask the other")?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&request, "ask the other"), "{request}");
+    gateway.respond(python(&format!(
+        "print('ANSWER', await praxis.session({target:?}).ask('which signature?', timeout=30))\n"
+    )))?;
+
+    let mut question_id = None;
+    let mut saw_answer = false;
+    let mut saw_target_done = false;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline && !(saw_answer && saw_target_done) {
+        let request = gateway.request(Duration::from_secs(10))?;
+        // The question stays in the target's history, so only the first request
+        // that carries it is the delivery. Later requests are tool results.
+        if question_id.is_none()
+            && let Some(id) = question_id_of(&request)
+        {
+            let shown = request["input"].to_string();
+            assert!(shown.contains("kind=\\\"question\\\""), "{request}");
+            let started = payloads(&layout.state, &target, "turn_started")?;
+            assert_eq!(started.len(), 2, "{started:?}");
+            assert_eq!(started[1]["depth"], 1, "{started:?}");
+            question_id = Some(id.clone());
+            gateway.respond(python(&format!(
+                "await praxis.reply({id:?}, 'sigstore')\nprint('REPLIED')\n"
+            )))?;
+            continue;
+        }
+        let blob = tool_blob(&request);
+        if blob.contains("ANSWER sigstore") {
+            saw_answer = true;
+            gateway.respond(final_answer("asker done"))?;
+            continue;
+        }
+        if blob.contains("REPLIED") {
+            saw_target_done = true;
+            gateway.respond(final_answer("target done"))?;
+            continue;
+        }
+        return Err(format!("unexpected model call: {request}").into());
+    }
+    assert!(
+        saw_answer && saw_target_done,
+        "answer={saw_answer} target={saw_target_done}"
+    );
+    let question_id = question_id.ok_or("the question never reached the model")?;
+    finish(proc)?;
+
+    let rt = rpc_rt()?;
+    let sock = praxis::daemon::socket_path(&layout.state);
+    let code = rt
+        .block_on(async move {
+            let client =
+                RpcClient::connect_unix(&sock, "agents-test", env!("CARGO_PKG_VERSION"), None)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            match client
+                .request::<_, Value>(
+                    "session/questionReply",
+                    SessionQuestionReplyParams {
+                        session_id: target,
+                        question_id,
+                        text: "again".to_owned(),
+                    },
+                )
+                .await
+            {
+                Ok(value) => Err(format!("a second reply was accepted: {value}")),
+                Err(error) => Ok(rpc_error_code(&error).unwrap_or_default()),
+            }
+        })
+        .map_err(|error: String| -> Box<dyn std::error::Error> { error.into() })?;
+    assert_eq!(code, "already_resolved");
     drop(daemon);
     Ok(())
 }
