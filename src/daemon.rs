@@ -817,7 +817,7 @@ pub(crate) fn start_turn_op(
     make_claim: impl FnOnce(&StartedTurnInfo) -> Value,
 ) -> std::result::Result<StartedTurnInfo, OpError> {
     op.check().map_err(OpError::classify)?;
-    if id.is_none() && !matches!(op, TurnOp::Message(_)) {
+    if id.is_none() && !matches!(op, TurnOp::Message(_) | TurnOp::Execute { .. }) {
         return Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Invalid,
             "this turn needs a session",

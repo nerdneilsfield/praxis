@@ -640,6 +640,7 @@ fn updates(
             let title = titles
                 .get(call)
                 .cloned()
+                .or_else(|| payload["command"].as_str().and_then(first_line))
                 .unwrap_or_else(|| "execute".into());
             vec![SessionUpdate::ToolCall(
                 ToolCall::new(call.to_owned(), title)
@@ -681,9 +682,15 @@ fn title(call: &Value) -> String {
         .as_str()
         .and_then(|text| serde_json::from_str(text).ok())
         .unwrap_or_default();
-    let line = arguments["command"]
+    arguments["command"]
         .as_str()
-        .and_then(|code| code.lines().find(|line| !line.trim().is_empty()))
-        .unwrap_or_else(|| call["name"].as_str().unwrap_or("execute"));
-    line.trim().chars().take(120).collect()
+        .and_then(first_line)
+        .unwrap_or_else(|| call["name"].as_str().unwrap_or("execute").to_owned())
+}
+
+/// First non-empty line of a program, cut to 120 characters.
+fn first_line(code: &str) -> Option<String> {
+    code.lines()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| line.trim().chars().take(120).collect())
 }

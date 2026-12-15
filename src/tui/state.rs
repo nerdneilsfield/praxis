@@ -441,6 +441,17 @@ impl Tab {
             }
             "execution_started" => {
                 let id = payload["call_id"].as_str().unwrap_or_default();
+                // A program the user ran names itself; a model call was named
+                // by its `model_output`.
+                if let Some(command) = payload["command"].as_str() {
+                    let language = if payload["python"] == true {
+                        "python"
+                    } else {
+                        "shell"
+                    };
+                    self.calls
+                        .insert(id.to_owned(), (language, command.to_owned()));
+                }
                 let (language, code) = self
                     .calls
                     .get(id)

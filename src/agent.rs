@@ -8,7 +8,7 @@ use crate::{
     },
     context, context_budget,
     context_budget::ContextStats,
-    history::{self, History, InboxEntry, Sink, UNKNOWN, output_text, unfinished_executions},
+    history::{self, History, InboxEntry, Sink, output_text, unfinished_executions},
     mcp::Mcp,
     provider::{ProviderResponse, chat::Chat},
     refine::{self, Approver, Outcome},
@@ -92,8 +92,18 @@ pub(crate) struct Execute {
 pub enum TurnOp {
     Message(String),
     Compact {},
-    Refine { global: bool },
-    Distill { goal: String },
+    Refine {
+        global: bool,
+    },
+    Distill {
+        goal: String,
+    },
+    /// A program the user typed (`!sh`, `!py`), run in the session's
+    /// interpreters without asking the model.
+    Execute {
+        python: bool,
+        command: String,
+    },
 }
 
 impl TurnOp {
@@ -104,13 +114,17 @@ impl TurnOp {
             Self::Compact {} => "compact",
             Self::Refine { .. } => "refine",
             Self::Distill { .. } => "distill",
+            Self::Execute { .. } => "execute",
         }
     }
 
-    /// Refuse a message that is nothing but whitespace.
+    /// Refuse a message or a program that is nothing but whitespace.
     pub fn check(&self) -> Result<()> {
         match self {
             Self::Message(text) if text.trim().is_empty() => Err("empty message".into()),
+            Self::Execute { command, .. } if command.trim().is_empty() => {
+                Err("empty command".into())
+            }
             _ => Ok(()),
         }
     }
@@ -379,6 +393,7 @@ impl Session {
                 self.refine(config, &mut make_model(self)?, global, approver)
             }
             TurnOp::Distill { goal } => self.distill(&mut make_model(self)?, &goal, approver),
+            TurnOp::Execute { python, command } => self.execute_turn(python, command),
         }
     }
 
@@ -1199,50 +1214,13 @@ impl Session {
                 self.cancellation.check()?;
                 match call {
                     PlannedCall::Execute { call_id, program } => {
-                        if let Err(error) = self.undo.begin(&mut self.history) {
-                            self.history.event(
-                                "workspace_snapshot_unavailable",
-                                &json!({"error": error.to_string()}),
-                            )?;
-                        }
-                        let mut event = json!({
-                            "execution_id": self.history.next_execution(),
-                            "call_id": call_id
-                        });
-                        program.context = json!({"meter":meter,"seq":self.history.last_seq()});
-                        program.operations.push(json!({"method":if program.python {"python"}else{"shell"},"target":program.command.lines().next().unwrap_or_default()}));
-                        self.history.event("execution_started", &event)?;
-                        let started = Instant::now();
-                        let hosted = self.hosted;
-                        let agents = Arc::clone(&self.local);
-                        let result = self.kernels.lock().unwrap().execute(
-                            &mut self.history,
-                            program,
-                            &self.fixed,
-                            &mut self.mcp,
-                            &self.skills,
-                            delegation.as_ref(),
-                            hosted,
-                            &agents,
-                        );
-                        event["operations"] = Value::Array(std::mem::take(&mut program.operations));
-                        event["duration_ms"] =
-                            json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
-                        match &result {
-                            Ok(value) => {
-                                if let Some(error) = value.get("error") {
-                                    event["error"] = error.clone();
-                                }
-                                event["output"] = Value::String(value.to_string());
-                            }
-                            Err(error) => event["error"] = Value::String(error.to_string()),
-                        }
-                        self.history.event("execution_finished", &event)?;
-                        result?;
+                        let event = json!({"call_id": call_id});
+                        let output =
+                            self.run_program(event, program, &meter, delegation.as_ref())?;
                         let output = json!({
                             "type": "function_call_output",
                             "call_id": call_id,
-                            "output": event["output"]
+                            "output": output
                         });
                         input.push(PromptItem::event(
                             output,
@@ -1330,6 +1308,94 @@ impl Session {
             }
             return Ok(text);
         }
+    }
+
+    /// Run one program in the session's interpreters between an
+    /// `execution_started` and an `execution_finished` record, and return
+    /// its output. `event` names the program for a reader: the model's
+    /// `call_id`, or the command the user ran.
+    fn run_program(
+        &mut self,
+        mut event: Value,
+        program: &mut Execute,
+        meter: &str,
+        delegation: Option<&Delegation>,
+    ) -> Result<Value> {
+        if let Err(error) = self.undo.begin(&mut self.history) {
+            self.history.event(
+                "workspace_snapshot_unavailable",
+                &json!({"error": error.to_string()}),
+            )?;
+        }
+        event["execution_id"] = json!(self.history.next_execution());
+        program.context = json!({"meter":meter,"seq":self.history.last_seq()});
+        program.operations.push(json!({"method":if program.python {"python"}else{"shell"},"target":program.command.lines().next().unwrap_or_default()}));
+        self.history.event("execution_started", &event)?;
+        let started = Instant::now();
+        let hosted = self.hosted;
+        let agents = Arc::clone(&self.local);
+        let result = self.kernels.lock().unwrap().execute(
+            &mut self.history,
+            program,
+            &self.fixed,
+            &mut self.mcp,
+            &self.skills,
+            delegation,
+            hosted,
+            &agents,
+        );
+        event["operations"] = Value::Array(std::mem::take(&mut program.operations));
+        event["duration_ms"] =
+            json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        match &result {
+            Ok(value) => {
+                if let Some(error) = value.get("error") {
+                    event["error"] = error.clone();
+                }
+                event["output"] = Value::String(value.to_string());
+            }
+            Err(error) => event["error"] = Value::String(error.to_string()),
+        }
+        self.history.event("execution_finished", &event)?;
+        result?;
+        Ok(event["output"].take())
+    }
+
+    /// A turn that runs a program the user typed in the interpreters the
+    /// model's calls use. No model is asked; the next turn shows the model
+    /// what ran as a user note.
+    fn execute_turn(&mut self, python: bool, command: String) -> Result<String> {
+        self.prepare_turn();
+        self.history.begin_turn()?;
+        let result = (|| {
+            self.mark_unknown()?;
+            self.cancellation.check()?;
+            let snapshot = self.history.snapshot()?;
+            let input = self.restore()?;
+            let estimate = context_budget::estimate(
+                &snapshot.instructions(),
+                &snapshot.tools(),
+                &self.view(&input)?,
+            );
+            let meter = self.meter(estimate)?;
+            let event = json!({"python": python, "command": command});
+            let mut program = Execute {
+                command,
+                reset: false,
+                python,
+                timeout_ms: None,
+                context: Value::Null,
+                operations: Vec::new(),
+            };
+            self.run_program(event, &mut program, &meter, None)?;
+            self.cancellation.check()?;
+            let cleanup = self.history.processes().cleanup();
+            self.save_changes()?;
+            cleanup?;
+            self.history.finish_turn(&json!({"text": ""}))?;
+            Ok(String::new())
+        })();
+        self.finish_turn(result)
     }
 
     /// Continue the conversation with a built-in request to tidy the project
@@ -1553,17 +1619,9 @@ impl Session {
     /// an execution is never run again.
     fn mark_unknown(&mut self) -> Result<()> {
         let events = self.history.execution_events()?;
-        for (execution_id, call_id, turn) in unfinished_executions(&events) {
-            self.history.event_in(
-                &turn,
-                "execution_finished",
-                &json!({
-                    "execution_id": execution_id,
-                    "call_id": call_id,
-                    "unknown": true,
-                    "output": UNKNOWN
-                }),
-            )?;
+        for (turn, payload) in unfinished_executions(&events) {
+            self.history
+                .event_in(&turn, "execution_finished", &payload)?;
         }
         Ok(())
     }
@@ -1659,6 +1717,22 @@ impl Session {
                             ));
                         }
                     }
+                }
+                "execution_finished" if event.payload["command"].is_string() => {
+                    let prefix = if event.payload["python"] == true {
+                        "!py"
+                    } else {
+                        "!sh"
+                    };
+                    input.push(note_item(
+                        format!(
+                            "The user ran `{prefix}`:\n```\n{}\n```\nResult:\n{}",
+                            event.payload["command"].as_str().unwrap_or_default(),
+                            output_text(&event.payload)
+                        ),
+                        event.seq,
+                        &event.turn,
+                    ));
                 }
                 "execution_finished" => {
                     let call_id = event.payload["call_id"].as_str().unwrap_or_default();

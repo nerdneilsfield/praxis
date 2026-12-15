@@ -368,6 +368,15 @@ impl Printer {
             }
             "execution_started" => {
                 let id = payload["call_id"].as_str().unwrap_or_default();
+                if let Some(command) = payload["command"].as_str() {
+                    let language = if payload["python"] == true {
+                        "python"
+                    } else {
+                        "bash"
+                    };
+                    self.calls
+                        .insert(id.to_owned(), (language, command.to_owned()));
+                }
                 let (language, code) = self
                     .calls
                     .get(id)

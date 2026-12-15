@@ -1714,3 +1714,85 @@ async fn daemon_proxy_flushes_responses_after_stdin_eof() -> Result<()> {
     assert_eq!(ids, [1, 2], "{lines:?}");
     Ok(())
 }
+
+#[tokio::test]
+async fn user_programs_share_the_interpreter_and_reach_the_model() -> Result<()> {
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-rpc-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let start = |turn, session_id| TurnStartParams {
+        workspace: workspace.display().to_string(),
+        turn,
+        session_id,
+        model: Some("rpc-test".into()),
+        effort: None,
+        base_url: Some(gateway.base_url()),
+        config: Some(config_path.display().to_string()),
+        client_msg_id: None,
+        origin: None,
+    };
+    let py = |code: &str| TurnOp::Execute {
+        python: true,
+        command: code.into(),
+    };
+
+    let first: TurnStartResult = client
+        .request("turn/start", start(py("x = 41"), None))
+        .await?;
+    let session = first.session_id.clone();
+    let mut sub = client.subscribe_session(&session, 0).await?;
+    wait_turn_finished(&mut sub, &first.turn_id).await?;
+    let second: TurnStartResult = client
+        .request(
+            "turn/start",
+            start(py("print(x + 1)"), Some(session.clone())),
+        )
+        .await?;
+    wait_turn_finished(&mut sub, &second.turn_id).await?;
+
+    let turn: TurnStartResult = client
+        .request(
+            "turn/start",
+            start(TurnOp::Message("what ran?".into()), Some(session)),
+        )
+        .await?;
+    let request = gateway.next_request().await?;
+    let notes: Vec<&str> = request["input"]
+        .as_array()
+        .ok_or("request has no input")?
+        .iter()
+        .filter_map(|item| item["content"].as_str())
+        .filter(|text| text.starts_with("The user ran"))
+        .collect();
+    assert_eq!(notes.len(), 2, "{request}");
+    assert!(
+        notes[1].contains("print(x + 1)") && notes[1].contains("42"),
+        "{}",
+        notes[1]
+    );
+    gateway.respond(json!([{
+        "type": "function_call",
+        "name": "python",
+        "call_id": "c1",
+        "arguments": json!({"command": "print(x * 2)"}).to_string()
+    }]))?;
+    let request = gateway.next_request().await?;
+    let output = request["input"]
+        .as_array()
+        .ok_or("request has no input")?
+        .iter()
+        .find(|item| item["type"] == "function_call_output")
+        .ok_or("no call output")?;
+    assert!(output["output"].as_str().unwrap_or_default().contains("82"));
+    gateway.respond(final_answer("done"))?;
+    wait_turn_finished(&mut sub, &turn.turn_id).await?;
+    Ok(())
+}

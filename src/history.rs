@@ -1638,14 +1638,8 @@ pub fn recover(state: &Path) -> Result<Vec<String>> {
         let events = query(&db, &id, 0, i64::MAX)?;
         let mut seq = events.last().map_or(0, |event| event.seq);
         let mut touched = false;
-        for (execution, call, turn) in unfinished_executions(&events) {
+        for (turn, payload) in unfinished_executions(&events) {
             seq += 1;
-            let payload = json!({
-                "execution_id": execution,
-                "call_id": call,
-                "unknown": true,
-                "output": UNKNOWN
-            });
             db.execute(
                 "INSERT INTO events(session_id,seq,turn_id,kind,payload) VALUES (?1,?2,?3,?4,?5)",
                 params![id, seq, turn, "execution_finished", payload.to_string()],
@@ -2138,34 +2132,38 @@ pub(crate) fn text_of(kind: &str, payload: &Value) -> String {
     }
 }
 
-/// Executions that started and never got a finished record, as
-/// (execution id, call id, turn). A call that was never started is not an
-/// execution and stays in the history unmarked.
-pub(crate) fn unfinished_executions(events: &[Event]) -> Vec<(String, String, String)> {
-    let mut pending: Vec<(String, String, String)> = Vec::new();
+/// The `execution_finished` records, as (turn, payload), that close the
+/// executions which started and never finished. Each repeats its start
+/// record, so a program the user ran keeps its command. A call that was
+/// never started is not an execution and stays in the history unmarked.
+pub(crate) fn unfinished_executions(events: &[Event]) -> Vec<(String, Value)> {
+    let mut pending: Vec<&Event> = Vec::new();
     for event in events {
         match event.kind.as_str() {
-            "execution_started" => {
-                if let Some(id) = event.payload["execution_id"]
+            "execution_started"
+                if event.payload["execution_id"]
                     .as_str()
-                    .filter(|id| !id.is_empty())
-                {
-                    let call = event.payload["call_id"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned();
-                    pending.push((id.to_owned(), call, event.turn.clone()));
-                }
+                    .is_some_and(|id| !id.is_empty()) =>
+            {
+                pending.push(event);
             }
             "execution_finished" => {
                 if let Some(id) = event.payload["execution_id"].as_str() {
-                    pending.retain(|(execution, _, _)| execution != id);
+                    pending.retain(|started| started.payload["execution_id"] != id);
                 }
             }
             _ => {}
         }
     }
     pending
+        .into_iter()
+        .map(|started| {
+            let mut payload = started.payload.clone();
+            payload["unknown"] = json!(true);
+            payload["output"] = json!(UNKNOWN);
+            (started.turn.clone(), payload)
+        })
+        .collect()
 }
 
 impl History {

@@ -53,12 +53,12 @@ pub fn parse(input: &str) -> Result<Command> {
     if text.is_empty() {
         return Err("空消息".into());
     }
-    let Some((name, arg)) = text.starts_with('/').then(|| {
-        text.split_once(char::is_whitespace)
-            .map_or((text, ""), |(name, arg)| (name, arg.trim()))
-    }) else {
+    let (name, arg) = text
+        .split_once(char::is_whitespace)
+        .map_or((text, ""), |(name, arg)| (name, arg.trim()));
+    if !text.starts_with('/') && name != "!sh" && name != "!py" {
         return Ok(Command::Message(input.to_owned()));
-    };
+    }
     let bare = |command| {
         if arg.is_empty() {
             Ok(command)
@@ -134,6 +134,10 @@ pub fn parse(input: &str) -> Result<Command> {
             "global" => Ok(Command::Turn(TurnOp::Refine { global: true })),
             _ => Err("用法: /refine [global]".into()),
         },
+        "!sh" | "!py" => Ok(Command::Turn(TurnOp::Execute {
+            python: name == "!py",
+            command: text_arg(&format!("{name} <program>"))?,
+        })),
         _ => Ok(Command::Message(input.to_owned())),
     }
 }
@@ -200,6 +204,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/trust", "查看工作区信任"),
     ("/skills", "列出技能"),
     ("/mcp", "查看 MCP 服务"),
+    ("!sh", "在会话的 Bash 中运行 · <command>"),
+    ("!py", "在会话的 Python 中运行 · <code>"),
 ];
 
 /// Commands that cannot run without an argument: completion leaves the cursor
@@ -233,6 +239,8 @@ mod tests {
             Command::Control(ControlOp::SetEffort(_)) => "set-effort",
             Command::Turn(TurnOp::Refine { global: true }) => "refine global",
             Command::Turn(TurnOp::Distill { .. }) => "distill",
+            Command::Turn(TurnOp::Execute { python: true, .. }) => "py",
+            Command::Turn(TurnOp::Execute { python: false, .. }) => "sh",
             Command::Models => "models",
             Command::Effort => "effort",
             Command::Steer(_) => "steer",
@@ -250,6 +258,9 @@ mod tests {
         assert_eq!(kind(" /distill speed up \n"), "distill");
         assert_eq!(kind("/steer more"), "steer");
         assert_eq!(kind("/requeue 5"), "requeue");
+        assert_eq!(kind("!sh ls -a"), "sh");
+        assert_eq!(kind("!py\nx = 1\nprint(x)"), "py");
+        assert_eq!(kind("!shell"), "other");
     }
 
     #[test]
