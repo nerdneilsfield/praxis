@@ -109,7 +109,6 @@ pub fn parse(input: &str) -> Result<Command> {
         "/trust" => bare(Command::Query(Query::Trust)),
         "/skills" => bare(Command::Query(Query::Skills)),
         "/mcp" => bare(Command::Query(Query::Mcp)),
-        "/agents" => Err("/agents 尚未实现".into()),
         "/models" => bare(Command::Models),
         "/model" if arg.is_empty() => Ok(Command::Models),
         "/model" => Ok(Command::Control(ControlOp::SetModel(arg.to_owned()))),
@@ -160,6 +159,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/doctor", "检查本机环境"),
     ("/login", "登录账号"),
     ("/logout", "退出账号 · <provider>"),
+    (
+        "/auth",
+        "切换或查看账号 · use <provider> [--account NAME] | status",
+    ),
     ("/model", "选择或设置模型"),
     ("/effort", "查看或设置思考强度"),
     ("/new", "在新标签页开始空会话"),
@@ -191,7 +194,6 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/trust", "查看工作区信任"),
     ("/skills", "列出技能"),
     ("/mcp", "查看 MCP 服务"),
-    ("/agents", "列出子智能体"),
 ];
 
 /// Commands that cannot run without an argument: completion leaves the cursor
