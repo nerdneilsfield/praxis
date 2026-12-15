@@ -221,6 +221,10 @@ pub(crate) enum Request {
     /// Put structured questions to the user and wait for the answers.
     #[serde(rename = "user.ask")]
     UserAsk { questions: Value },
+    #[serde(rename = "mode.get")]
+    ModeGet,
+    #[serde(rename = "plan.propose")]
+    PlanPropose { summary: String },
     #[serde(rename = "goal.get")]
     GoalGet,
     #[serde(rename = "goal.set")]
@@ -545,6 +549,7 @@ pub(crate) fn code_of(message: &str) -> &'static str {
     {
         "not_found"
     } else if message.starts_with("invalid todo ")
+        || message.contains("plan.propose is only available in plan mode")
         || message.contains("is not a user message of this session")
         || message == "process.read limit must be positive"
         || message == "process.start requires a command string"

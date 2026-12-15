@@ -275,7 +275,25 @@ struct Layout {
 
 impl Layout {
     fn new() -> Result<Self> {
-        let root = TempDir::new()?;
+        Self::with_root(TempDir::new()?)
+    }
+
+    /// A layout whose workspace is not under /tmp, where a read-only sandbox
+    /// still allows temporary writes.
+    fn outside_tmp() -> Result<Self> {
+        let base = if cfg!(target_os = "linux") {
+            Path::new("/dev/shm")
+        } else {
+            Path::new(env!("CARGO_TARGET_TMPDIR"))
+        };
+        let dir = tempfile::Builder::new()
+            .prefix("prx-plan-")
+            .tempdir_in(base)?;
+        let path = dir.path().to_path_buf();
+        Self::with_root(TempDir { path, _dir: dir })
+    }
+
+    fn with_root(root: TempDir) -> Result<Self> {
         let home = root.path.join("home");
         let workspace = root.path.join("work");
         let state = root.path.join("state");
@@ -3310,6 +3328,123 @@ fn model_and_user_todo_updates_reach_the_next_request() -> Result<()> {
     let fork_id = forked["session_id"].as_str().ok_or("fork has no id")?;
     let copied = payloads(&layout.state, fork_id, "todo_updated")?;
     assert_eq!(copied.last().unwrap()["items"][0]["text"], "idle change");
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn plan_mode_blocks_writes_and_approved_proposal_switches_to_build() -> Result<()> {
+    let layout = Layout::outside_tmp()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let session = settle(&layout, &mut gateway, "prepare")?;
+    let applied = rpc_request(
+        &layout.state,
+        "control/apply",
+        json!({
+            "session_id": session,
+            "control": {"set_mode": "plan"},
+            "workspace": layout.workspace,
+        }),
+    )?;
+    assert_eq!(applied["report"], "mode plan", "{applied}");
+
+    // Plan mode adds its rules as a tail note and blocks writes to the workspace.
+    let proc = resume(&layout, &gateway.base_url(), &session, "try to write")?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    let tail = request["input"]
+        .as_array()
+        .and_then(|items| items.last())
+        .and_then(|item| item["content"].as_str())
+        .unwrap_or_default();
+    assert!(tail.contains("Plan mode is active"), "{tail}");
+    assert!(tail.contains("praxis.plan.propose"), "{tail}");
+    gateway.respond(python(
+        "print('mode', await praxis.mode())\n\
+         from pathlib import Path\n\
+         Path('blocked.txt').write_text('x')\n\
+         print('wrote')",
+    ))?;
+    let result = gateway.request(Duration::from_secs(10))?;
+    let output = tool_blob(&result);
+    assert!(output.contains("mode plan"), "{output}");
+    assert!(
+        !layout.workspace.join("blocked.txt").exists(),
+        "plan mode wrote a workspace file"
+    );
+    gateway.respond(final_answer("done"))?;
+    finish(proc)?;
+
+    // An approved proposal switches to build in the same turn and lets the next
+    // execution write. Drive the turn over RPC: an `exec` client would decline
+    // the question itself.
+    let started = rpc_request(
+        &layout.state,
+        "turn/start",
+        json!({
+            "workspace": layout.workspace,
+            "session_id": session,
+            "model": "reconnect-test",
+            "base_url": gateway.base_url(),
+            "turn": {"message": "make a plan"},
+        }),
+    )?;
+    assert_eq!(started["session_id"], session, "{started}");
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(python(
+        "print(await praxis.plan.propose('create approved.txt'))",
+    ))?;
+    let opened = wait_payload(&layout.state, &session, "decision_opened")?;
+    assert_eq!(opened["kind"], "question", "{opened}");
+    let question = &opened["questions"][0];
+    let labels: Vec<&str> = question["options"]
+        .as_array()
+        .ok_or("question has no options")?
+        .iter()
+        .map(|option| option["label"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(labels, ["批准并执行", "继续修改", "留在 plan"]);
+    assert!(
+        question["question"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("create approved.txt"),
+        "{question}"
+    );
+    let decision_id = opened["decision_id"].as_str().ok_or("no decision id")?;
+    let answered = rpc_request(
+        &layout.state,
+        "decision/answer",
+        json!({
+            "session_id": session,
+            "decision_id": decision_id,
+            "accepted": true,
+            "answers": [{"choices": ["批准并执行"]}],
+        }),
+    )?;
+    assert_eq!(answered["resolved"], true, "{answered}");
+
+    let request = gateway.request(Duration::from_secs(10))?;
+    let output = tool_blob(&request);
+    assert!(output.contains("已批准，开始执行"), "{output}");
+    gateway.respond(python(
+        "from pathlib import Path\n\
+         Path('approved.txt').write_text('ok')\n\
+         print('wrote approved')",
+    ))?;
+    let result = gateway.request(Duration::from_secs(10))?;
+    let output = tool_blob(&result);
+    assert!(output.contains("wrote approved"), "{output}");
+    gateway.respond(final_answer("done"))?;
+    wait_idle(&layout.state, &session)?;
+    assert_eq!(
+        fs::read_to_string(layout.workspace.join("approved.txt"))?,
+        "ok"
+    );
+    let modes = payloads(&layout.state, &session, "mode_changed")?;
+    assert_eq!(modes.len(), 2, "{modes:?}");
+    assert_eq!(modes[0]["mode"], "plan");
+    assert_eq!(modes[1]["mode"], "build");
     drop(daemon);
     Ok(())
 }

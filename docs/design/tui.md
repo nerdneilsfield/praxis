@@ -25,7 +25,7 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 
 ## 底部区域
 
-状态行之下的信息栏显示工作区目录名与 git 分支、模型与推理强度、上下文用量条（最近一次请求的输入 Token 与上下文窗口之比）、Todo 完成数/总数（有 Todo 时）和会话累计费用。分支由驱动层在启动和每个回合结束时用 `git branch --show-current` 在后台读取（远程模式不读）；用量与费用来自会话事件里的 `model_usage`，打开会话时随历史回放累加，之后随新事件更新，都不逐帧查询。输入框下方的提示行按状态列出当前有用的按键（空闲、回合运行中、补全菜单、弹窗、展开的输入框），行首是 `F1 帮助` 按钮。窄屏时信息栏依次省略分支、上下文与费用，状态行依次省略 Token 与标题。
+状态行之下的信息栏显示工作区目录名与 git 分支、模型与推理强度、上下文用量条（最近一次请求的输入 Token 与上下文窗口之比）、Todo 完成数/总数（有 Todo 时）、`plan`（plan 模式时）和会话累计费用。分支由驱动层在启动和每个回合结束时用 `git branch --show-current` 在后台读取（远程模式不读）；用量与费用来自会话事件里的 `model_usage`，打开会话时随历史回放累加，之后随新事件更新，都不逐帧查询。输入框下方的提示行按状态列出当前有用的按键（空闲、回合运行中、补全菜单、弹窗、展开的输入框），行首是 `F1 帮助` 按钮。窄屏时信息栏依次省略分支、上下文与费用，状态行依次省略 Token 与标题。
 
 ## 记录
 
@@ -53,7 +53,7 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 | `/steer`、`/redirect` | `inbox/steer`、`inbox/redirect`（附当前 `turn_id`） |
 | `Ctrl+Z` | `inbox/dismiss` 最近一条待交付排队消息 |
 | `/compact`、`/refine`、`/distill`、`!sh`、`!py` | `turn/start` 对应变体（`!sh`、`!py` 为 `Execute`） |
-| `/model`、`/effort`、`/goal`、`/auto`、`/fold`、`/unfold`、`/pin`、`/unpin`、`/reload`、`/todo` 的修改 | `control/apply`（回合进行中 `set_todo` 作为待办条目进入收件箱，由运行中的回合在下次模型请求前写入） |
+| `/model`、`/effort`、`/goal`、`/auto`、`/fold`、`/unfold`、`/pin`、`/unpin`、`/reload`、`/todo` 的修改、`/plan` | `control/apply`（回合进行中 `set_todo` 与 `set_mode` 作为待办条目进入收件箱，由运行中的回合在下次模型请求前写入） |
 | 取消活动回合 | `turn/cancel` |
 | 打开或切换会话 | `session/subscribe`（先订阅再补读） |
 
@@ -112,6 +112,7 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 | 目标 | `/goal`、`/goal [--check "<COMMAND>"] <text>`、`/goal clear` |
 | 自主模式 | `/auto [turns=20] [time=1h] [cost=<美元>]`、`/auto off` |
 | Todo | `/todo`：打开编辑弹窗（`a` 新增、`e`/`Enter` 编辑、`d` 删除、`Space` 切换状态、`Shift+↑/↓` 移动、`Esc` 关闭） |
+| 模式 | `/plan`：切换 build / plan 模式；信息栏在 plan 模式下显示 `plan` |
 | 只读环境状态 | `/config`、`/trust`、`/skills`、`/mcp` |
 
 ## 代码分层与测试

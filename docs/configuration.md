@@ -103,7 +103,7 @@
 | `[execution].result_bytes` | `16384` | 单次执行返回截断字节上限 |
 | `[execution].env_exclude` | `[]` | 从模型进程与本地 MCP 子进程中移除的环境变量名列表，支持 `*` 通配 |
 | `[goal].check` | 未设置 | 用户未在设置目标时指定检查命令时，`goal.done` 使用的检查命令；用会话的 shell 在 workspace 下运行，在本次 `goal.done` 执行期限内运行并受 `[execution].timeout_ms` 约束，最多 10 分钟 |
-| `[sandbox].mode` | `"workspace-write"` | 解释器和后台进程的 sandbox：`"workspace-write"` 可写工作区、`/tmp`、`$TMPDIR` 与 `writable_roots`；`"read-only"` 只可写 `/tmp` 与 `$TMPDIR`；`"off"` 不设 sandbox。见 [Core](design/core.md#sandbox-与越权) |
+| `[sandbox].mode` | `"workspace-write"` | 解释器和后台进程的 sandbox：`"workspace-write"` 可写工作区、`/tmp`、`$TMPDIR` 与 `writable_roots`；`"read-only"` 只可写 `/tmp` 与 `$TMPDIR`；`"off"` 不设 sandbox。plan 模式期间强制使用 `read-only` 并禁用越权，不修改此配置。见 [Core](design/core.md#sandbox-与越权) |
 | `[sandbox].network` | `false` | 是否允许 sandbox 内的程序联网。无论取值，程序都不能新建 Unix socket |
 | `[sandbox].writable_roots` | `[]` | `workspace-write` 模式下额外可写的目录，支持 `~` 与环境变量展开，展开后须为绝对路径 |
 | `[sandbox].approval` | `"on-request"` | 模型请求越权时是否询问用户：`"on-request"` 打开一次决定，`"never"` 直接拒绝 |

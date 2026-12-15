@@ -5,6 +5,7 @@ use praxis::{
     config::{CatalogUse, Config, Options, ProjectTrust, TrustStatus},
     daemon,
     exec::{self, Confirmer, Interrupt, Outcome, Printer},
+    mode::Mode,
     rpc::{
         client::{RpcClient, RpcTarget, SendResult, rpc_error, warn_remote_mismatch},
         format as rpc_format,
@@ -564,6 +565,8 @@ enum SessionOp {
         #[command(subcommand)]
         action: TodoAction,
     },
+    /// Switch between build and plan mode; without a mode, toggle the current one
+    Plan { mode: Option<String> },
 }
 
 #[derive(Subcommand)]
@@ -1708,6 +1711,19 @@ fn session_command(
             Effort {
                 level: Some(level), ..
             } => apply_control(ControlOp::SetEffort(level)).await?,
+            Plan { mode } => {
+                let target = match mode {
+                    Some(raw) => Mode::parse(&raw)?,
+                    None => {
+                        let shown: Value = client
+                            .request("session/show", id_params())
+                            .await
+                            .map_err(rpc_error)?;
+                        Mode::parse(shown["mode"].as_str().unwrap_or("build"))?.toggled()
+                    }
+                };
+                apply_control(ControlOp::SetMode(target)).await?;
+            }
             Goal {
                 text,
                 check,

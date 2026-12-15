@@ -32,7 +32,7 @@ Core 不解析文本命令。斜杠命令属于 [TUI](tui.md) 输入框的语法
 | 类别 | 操作 | 由谁执行 |
 | --- | --- | --- |
 | 回合 (`TurnOp`) | `Message`、`Compact`、`Refine`、`Distill`、`Execute`（用户直接运行的程序，不调用模型） | 会话写入者，持锁执行并产生 `turn_id` |
-| 控制 (`ControlOp`) | `SetModel`、`SetEffort`、`SetGoal`、`ClearGoal`、`Fold`、`Unfold`、`Pin`、`Unpin`、`Reload`、`SetTodo` | 会话写入者，持锁修改状态或写事件，不产生 `turn_id` |
+| 控制 (`ControlOp`) | `SetModel`、`SetEffort`、`SetGoal`、`ClearGoal`、`Fold`、`Unfold`、`Pin`、`Unpin`、`Reload`、`SetTodo`、`SetMode` | 会话写入者，持锁修改状态或写事件，不产生 `turn_id` |
 | 查询 | `show`、`context`、`usage`、`reply`、`pending` | 通过 SQLite WAL 只读连接直接返回，不等待写入者 |
 | 分叉 (`fork`) | 复制已提交事件流创建新会话 | 独立写入新会话记录，排除未结束回合与收件箱待办 |
 
@@ -84,7 +84,7 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 | `schedule add \| list \| rm` | 定时任务增删查（仅 Daemon 托管可用） | Daemon SQLite |
 | `web fetch <URL> [--raw]` | 状态码、最终地址、转换后的正文与产物 `outputId` | 宿主发起的 HTTP 请求 |
 
-内部请求枚举还包含用于跨会话协作与组编排的 `session.list`、`session.status`、`session.events`、`session.send`、`session.ask`、`session.reply`、`session.control`、`session.cancel`、`session.watch`、`session.unwatch` 与 `group.get`、`group.add`、`group.members`、`group.send`、`group.wait`、`group.cancel`，以及 Todo 的 `todo.get`、`todo.set`、`todo.update`，以及定时任务 `schedule.add`、`schedule.list`、`schedule.remove`，语义见 [Agents](agents.md)、[Orchestration](orchestration.md)、[Daemon](daemon.md) 与 [Python 库](python.md)。`user.ask {questions}` 向用户提结构化问题：Daemon 托管时打开 `kind="question"` 的待决定事项，在独立线程上等待回答，不阻塞同一执行的其他宿主请求；本地 foreground 回合返回 `denied`。
+内部请求枚举还包含用于跨会话协作与组编排的 `session.list`、`session.status`、`session.events`、`session.send`、`session.ask`、`session.reply`、`session.control`、`session.cancel`、`session.watch`、`session.unwatch` 与 `group.get`、`group.add`、`group.members`、`group.send`、`group.wait`、`group.cancel`，以及 Todo 的 `todo.get`、`todo.set`、`todo.update`，模式与计划审批的 `mode.get`、`plan.propose`，以及定时任务 `schedule.add`、`schedule.list`、`schedule.remove`，语义见 [Agents](agents.md)、[Orchestration](orchestration.md)、[Daemon](daemon.md) 与 [Python 库](python.md)。`user.ask {questions}` 向用户提结构化问题：Daemon 托管时打开 `kind="question"` 的待决定事项，在独立线程上等待回答，不阻塞同一执行的其他宿主请求；本地 foreground 回合返回 `denied`。`plan.propose` 用同一套问题机制提交计划：只在 plan 模式可用，三个选项为“批准并执行”“继续修改”“留在 plan”；选“批准并执行”时立即写入切回 build 的 `mode_changed` 并返回“已批准，开始执行”，同一回合继续执行，下一次执行按新 sandbox 策略重建解释器，其他选择返回用户选择与自由文本。
 
 网页抓取由宿主直接发出 HTTP 请求：只发 GET，跟随重定向，30 秒超时，只接受 http 和 https。请求不经过解释器所在的进程，所以不受解释器的网络限制。HTML 用 htmd 转成 Markdown，正文写入产物存储；返回值里的 `text` 只带前 `[execution].result_bytes` 字节，完整内容用 `output lines <outputId>` 读取。
 
@@ -98,7 +98,7 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 
 ### Sandbox 与越权
 
-常驻解释器、`praxis host process start` 启动的后台进程、用户的 `!sh`、`!py`、目标检查命令和 hooks（命令 hook 与 Python hook）都在 sandbox 里运行，策略来自全局配置的 `[sandbox]`（见 [配置](../configuration.md)）。默认 `workspace-write`：程序可以读任何文件，只能写工作区、`/tmp`、`$TMPDIR` 和 `writable_roots`；不能联网，也不能新建 Unix socket。工作区是 git worktree 时，`git rev-parse --git-common-dir` 指向的目录同样可写，这样子会话能直接 `git commit`。`read-only` 只保留 `/tmp` 和 `$TMPDIR` 可写。两种模式下，会话输出归档目录 `<state_dir>/artifacts` 都可写，因为程序的输出经这里落盘；状态目录的其余部分（会话历史、项目信任）不可写。
+常驻解释器、`praxis host process start` 启动的后台进程、用户的 `!sh`、`!py`、目标检查命令和 hooks（命令 hook 与 Python hook）都在 sandbox 里运行，策略来自全局配置的 `[sandbox]`（见 [配置](../configuration.md)）。默认 `workspace-write`：程序可以读任何文件，只能写工作区、`/tmp`、`$TMPDIR` 和 `writable_roots`；不能联网，也不能新建 Unix socket。工作区是 git worktree 时，`git rev-parse --git-common-dir` 指向的目录同样可写，这样子会话能直接 `git commit`。`read-only` 只保留 `/tmp` 和 `$TMPDIR` 可写。plan 模式下 sandbox 强制使用 `read-only` 并禁用越权，模式切换后下一次执行重建解释器。两种模式下，会话输出归档目录 `<state_dir>/artifacts` 都可写，因为程序的输出经这里落盘；状态目录的其余部分（会话历史、项目信任）不可写。
 
 宿主不在自身进程里施加限制，而是经隐藏子命令 `praxis sandbox [--mode M] [--network] [--writable PATH]... -- 程序` 启动解释器：子命令先限制自己，再 `exec` 目标程序，此后程序派生的所有子进程都继承同一限制。Linux 用 Landlock 限制写入（读取不受限），用 seccomp 让 `socket` 对 Unix socket 一律失败、对其他协议族在禁网时失败，并禁止 io_uring；`socketpair` 不受影响，宿主通道依赖它。macOS 调用 `/usr/bin/sandbox-exec`，Seatbelt 规则改编自 OpenAI Codex（Apache-2.0，见 `src/sandbox/*.sbpl`）。内核不支持 Landlock 时，解释器拒绝启动并提示可以把 `mode` 设为 `"off"`，不静默降级。这个子命令也可以直接在终端里用来检查策略，例如 `praxis sandbox -- sh -c 'touch ~/x'` 会失败。
 
@@ -203,7 +203,7 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 
 ### 会话事件种类
 
-会话历史库持久化 32 种事件。`inbox_queued`、`inbox_dismissed`、`group_changed`、`unattended_limit` 以及未绑定具体回合的 `question_answered` 使用固定 `turn_id = "inbox"`；折叠与展开使用 `context-fold`；固定与解除固定使用 `context-pin`；用户在回合外设置或清除目标使用 `goal`；自主模式起停使用 `auto`；撤销待决与结算使用 `undo`；空闲时用户直接修改的 Todo 使用 `todo`。其中 20 种生命周期事件同时通过 `events/watch` 向看板和远程 Bridge 广播。用户修改 Todo 时，会话空闲则直接写 `todo_updated`；回合进行中则作为 steer 同路径的待办条目进入收件箱，由运行中的回合在下一次模型请求前写入 `todo_updated` 并在输入末尾追加当前完整列表的 note；用户改动之后的下一次模型请求末尾也会追加同样的 note，不改写历史前缀。
+会话历史库持久化 33 种事件。`inbox_queued`、`inbox_dismissed`、`group_changed`、`unattended_limit` 以及未绑定具体回合的 `question_answered` 使用固定 `turn_id = "inbox"`；折叠与展开使用 `context-fold`；固定与解除固定使用 `context-pin`；用户在回合外设置或清除目标使用 `goal`；自主模式起停使用 `auto`；撤销待决与结算使用 `undo`；空闲时用户直接修改的 Todo 使用 `todo`；用户在回合外切换模式使用 `mode`。其中 21 种生命周期事件同时通过 `events/watch` 向看板和远程 Bridge 广播。用户修改 Todo 时，会话空闲则直接写 `todo_updated`；回合进行中则作为 steer 同路径的待办条目进入收件箱，由运行中的回合在下一次模型请求前写入 `todo_updated` 并在输入末尾追加当前完整列表的 note；用户改动之后的下一次模型请求末尾也会追加同样的 note，不改写历史前缀。plan 模式下 sandbox 强制为只读并禁用越权，plan 规则作为模型请求末尾的 note 注入而不放进系统提示；用户在回合进行中切换模式与 Todo 一样进入收件箱，在运行中回合的下一次模型请求前写入 `mode_changed`。
 
 | kind | 所属分类 | 关键 payload 字段 |
 | --- | --- | --- |
@@ -227,6 +227,7 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 | `goal_cleared` | 生命周期 | 无 |
 | `auto_started` | 生命周期 | `budget`（`turns`、可选 `time_ms` 与 `cost_usd`）、`started_at`（分叉时不复制） |
 | `auto_stopped` | 生命周期 | `reason`（分叉时不复制） |
+| `mode_changed` | 生命周期 | `mode`（`build` 或 `plan`） |
 | `user_message` | 对话内容 | `role`、`content`，可选 `source_seq`、`origin`、`from`、`from_name`、`depth`、`kind`、`question_id` |
 | `model_output` | 对话内容 | 模型输出项 JSON 数组 |
 | `model_usage` | 对话计量 | `purpose`、`input_tokens`、`cached_input_tokens`、`cache_creation_tokens`、`output_tokens`、`cost_usd`、`first_token_ms` |
@@ -245,7 +246,7 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 | 标识 | 作用域与语义 |
 | --- | --- |
 | `session_id` | 会话标识（连同快照、产物、回调、通知、问题与待决定事项编号均使用小写连字符 UUID v4） |
-| `turn_id` | 回合标识（顺序号 `t1`、`t2`…，或固定/专用回合 `inbox`、`undo`、`context-fold`、`context-pin`、`goal`、`auto`、`compact-...`） |
+| `turn_id` | 回合标识（顺序号 `t1`、`t2`…，或固定/专用回合 `inbox`、`undo`、`context-fold`、`context-pin`、`goal`、`auto`、`mode`、`compact-...`） |
 | `seq`、`cursor` | 单会话内已提交事件的递增序号，以及跨全部会话的全局存储顺序号 |
 | `call_id`、`execution_id` | 模型发出的调用标识与宿主生成的执行顺序标识（如 `e1`） |
 | `outputId` | 后续可经 `praxis host output lines` 重新分页读取的产物文件索引 |

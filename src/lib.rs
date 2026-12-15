@@ -14,6 +14,7 @@ mod hooks;
 pub mod host;
 pub mod inspect;
 mod mcp;
+pub mod mode;
 mod process;
 mod provider;
 pub mod refine;

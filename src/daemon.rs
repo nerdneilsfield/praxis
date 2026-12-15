@@ -935,7 +935,10 @@ pub(crate) fn run_control_op(
         let mut guard = session_slot.entry.lock().unwrap();
         let allowed_working = matches!(
             &op,
-            ControlOp::SetTodo(_) | ControlOp::StartAuto { .. } | ControlOp::StopAuto {}
+            ControlOp::SetTodo(_)
+                | ControlOp::SetMode(_)
+                | ControlOp::StartAuto { .. }
+                | ControlOp::StopAuto {}
         );
         if guard.undoing || (guard.working && !allowed_working) {
             return Err(OpError::new(
@@ -955,6 +958,9 @@ pub(crate) fn run_control_op(
         return match op {
             ControlOp::SetTodo(inputs) => {
                 queue_user_todo(svc, &session_slot, inputs).map_err(OpError::classify)
+            }
+            ControlOp::SetMode(mode) => {
+                queue_user_mode(svc, &session_slot, mode).map_err(OpError::classify)
             }
             ControlOp::StartAuto {
                 turns,
@@ -1007,6 +1013,7 @@ fn queue_user_todo(
             depth: 0,
             how: "todo".into(),
             todo: Some(items),
+            mode: None,
         });
     } else {
         let event = history::publish(
@@ -1083,6 +1090,49 @@ fn stop_auto_while_working(svc: &Service, slot: &SessionSlot) -> Result<String> 
     Ok("auto stopped".into())
 }
 
+/// Queue the user's mode switch for the active turn. The turn writes
+/// `mode_changed` before its next model request.
+fn queue_user_mode(svc: &Service, slot: &SessionSlot, mode: crate::mode::Mode) -> Result<String> {
+    let _events = slot.event_lock.lock().unwrap();
+    let mut guard = slot.entry.lock().unwrap();
+    let accepting = guard
+        .active
+        .as_ref()
+        .is_some_and(|active| active.accepting_steer.load(Ordering::Acquire));
+    if accepting {
+        guard.steers.push_back(InboxMessage {
+            seq: 0,
+            text: String::new(),
+            origin: None,
+            from: None,
+            from_name: None,
+            depth: 0,
+            how: "mode".into(),
+            todo: None,
+            mode: Some(mode),
+        });
+    } else {
+        let event = history::publish(
+            &svc.state,
+            &slot.id,
+            "mode",
+            "mode_changed",
+            &json!({"mode": mode.as_str()}),
+            |event| {
+                notify_watchers(
+                    &slot.id,
+                    &slot.workspace,
+                    &slot.project,
+                    &svc.watchers,
+                    event,
+                )
+            },
+        )?;
+        send_all(&mut guard, Frame::Line(event_line(&event)));
+    }
+    Ok(format!("mode {}", mode.as_str()))
+}
+
 /// Queue a follow-up prompt for the next turn of a session. If the session is
 /// already running, append to its queue; otherwise load its config outside the
 /// global lock and start the turn.
@@ -1120,6 +1170,7 @@ fn finish_queued_op(
         depth: 0,
         how: "queue".into(),
         todo: None,
+        mode: None,
     });
     guard.user_paused = false;
     let _ = history::set_unattended(&svc.state, id, 0);
@@ -1366,6 +1417,7 @@ pub(crate) fn steer_op(
             depth: 0,
             how: "steer".into(),
             todo: None,
+            mode: None,
         });
         false
     } else {
@@ -1448,6 +1500,7 @@ pub(crate) fn redirect_op(
             depth: 0,
             how: "redirect".into(),
             todo: None,
+            mode: None,
         });
         // The later redirect overrides the earlier one, which is never delivered.
         if let Some(overridden) = overridden {
@@ -2478,6 +2531,7 @@ fn inbox_message(seq: i64, send: &AgentSend<'_>, depth: u32) -> InboxMessage {
         depth,
         how: send.how.to_owned(),
         todo: None,
+        mode: None,
     }
 }
 
@@ -4519,6 +4573,7 @@ mod tests {
             depth: 0,
             how: "queue".into(),
             todo: None,
+            mode: None,
         }
     }
 
@@ -4658,6 +4713,7 @@ mod tests {
             depth: 0,
             how: "redirect".into(),
             todo: None,
+            mode: None,
         });
         guard.held.push_back(InboxMessage {
             seq: e1.seq,
@@ -4668,6 +4724,7 @@ mod tests {
             depth: 0,
             how: "redirect".into(),
             todo: None,
+            mode: None,
         });
         assert!(flush_held(&svc, &slot, &mut guard).is_none());
         assert_eq!(guard.redirect.as_ref().unwrap().seq, e2.seq);
@@ -4682,6 +4739,7 @@ mod tests {
             depth: 1,
             how: "steer".into(),
             todo: None,
+            mode: None,
         });
         assert!(flush_held(&svc, &slot, &mut guard).is_none());
         assert_eq!(guard.queue.len(), 1);

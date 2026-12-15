@@ -16,6 +16,7 @@ use crate::{
     ControlOp, TurnOp,
     auth::AuthCommand,
     history::Event,
+    mode::Mode,
     rpc::types::QuestionAnswer,
     schedule::ScheduleKind,
     todo::{TodoInput, TodoItem},
@@ -240,6 +241,8 @@ pub struct Tab {
     pub todo: Vec<TodoItem>,
     /// Active autonomous mode progress `(turns_used, max_turns)` from `auto_*` events.
     pub auto: Option<(u32, u32)>,
+    /// The session's build or plan mode from `mode_changed` events.
+    pub mode: Mode,
     /// While `true` the events are history: a question they open is not put
     /// to the user until the whole history is read.
     replay: bool,
@@ -303,6 +306,7 @@ impl Tab {
             questions: Vec::new(),
             todo: Vec::new(),
             auto: None,
+            mode: Mode::Build,
             replay: false,
             ended_turns: HashSet::new(),
             busy: false,
@@ -599,6 +603,9 @@ impl Tab {
                     let reason = payload["reason"].as_str().unwrap_or("stopped");
                     self.notice(format!("自主模式已停止 · {reason}"));
                 }
+            }
+            "mode_changed" => {
+                self.mode = serde_json::from_value(payload["mode"].clone()).unwrap_or(Mode::Build);
             }
             // What a hook said where no model reads it.
             "hook_output" => {
@@ -1478,6 +1485,7 @@ impl Tab {
                 | Command::Requeue(_)
                 | Command::Revert
                 | Command::Todo
+                | Command::Plan
         );
         if needs_daemon && !matches!(link, Link::Ready) {
             if matches!(link, Link::Offline(_)) {
@@ -1525,6 +1533,10 @@ impl Tab {
                 self.popups.push(Popup::Todo(TodoEdit::new(&self.todo)));
                 Vec::new()
             }
+            Command::Plan => vec![Effect::Control {
+                op: ControlOp::SetMode(self.mode.toggled()),
+                session: self.session.clone(),
+            }],
             Command::Schedules => {
                 let session = self.session.clone().ok_or("没有活动会话")?;
                 vec![Effect::Schedules(session)]

@@ -51,6 +51,8 @@ pub enum Command {
     Watches,
     /// `/todo`: edit this session's todo list.
     Todo,
+    /// `/plan`: switch between build and plan mode.
+    Plan,
     /// `/schedule`
     Schedules,
     /// `/schedule <spec> <prompt>`
@@ -210,6 +212,7 @@ pub fn parse(input: &str) -> Result<Command> {
         "/name" => Ok(Command::Name(text_arg("/name <名字>")?)),
         "/watches" => bare(Command::Watches),
         "/todo" => bare(Command::Todo),
+        "/plan" => bare(Command::Plan),
         "/schedule" if arg.is_empty() => Ok(Command::Schedules),
         "/schedule" => crate::schedule::parse_tui_add(arg)
             .map(|(kind, spec, prompt)| Command::ScheduleAdd { kind, spec, prompt })
@@ -309,6 +312,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/name", "设置会话名字 · <名字>"),
     ("/watches", "列出本会话的回调"),
     ("/todo", "编辑本会话的 Todo 列表"),
+    ("/plan", "切换 build / plan 模式"),
     ("/schedule", "列出或新增本会话定时任务 · [<spec> <prompt>]"),
     ("/fork", "从当前会话分叉"),
     ("/cancel", "取消当前回合"),
@@ -444,6 +448,7 @@ mod tests {
             Command::Control(ControlOp::StartAuto { .. }) => "start-auto",
             Command::Control(ControlOp::StopAuto {}) => "stop-auto",
             Command::Query(Query::Goal) => "goal",
+            Command::Plan => "plan",
             Command::Turn(TurnOp::Refine { global: true }) => "refine global",
             Command::Turn(TurnOp::Distill { .. }) => "distill",
             Command::Turn(TurnOp::Execute { python: true, .. }) => "py",
@@ -467,6 +472,7 @@ mod tests {
         assert_eq!(kind("/goal ship it"), "set-goal");
         assert_eq!(kind("/goal clear"), "clear-goal");
         assert_eq!(kind("/goal --check 'cargo test' ship it"), "set-goal");
+        assert_eq!(kind("/plan"), "plan");
         assert!(
             matches!(parse("/goal --check \"cargo test\" ship it").unwrap(),
                 Command::Control(ControlOp::SetGoal { text, check })

@@ -3,6 +3,7 @@ use crate::{
     cancel::Cancellation,
     config::SessionConfig,
     context::Snapshot,
+    mode::Mode,
     process::Registry as ProcessRegistry,
     todo::{self, TodoInput, TodoItem},
 };
@@ -93,6 +94,7 @@ pub(crate) const LIFECYCLE: &[&str] = &[
     "goal_cleared",
     "auto_started",
     "auto_stopped",
+    "mode_changed",
 ];
 
 /// An event of the lifecycle, with the session it belongs to.
@@ -269,6 +271,23 @@ pub fn workspace(state: &Path, session: &str) -> Result<Option<String>> {
 /// The project of the session of that id, if this state directory holds it.
 pub(crate) fn project(state: &Path, session: &str) -> Result<Option<String>> {
     session_column(state, session, "project")
+}
+
+/// The current mode of a session read through a connection of its own.
+pub(crate) fn session_mode(state: &Path, session: &str) -> Result<Mode> {
+    let db = connect(&state.canonicalize()?)?;
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT json_extract(payload,'$.mode') FROM events
+             WHERE session_id=?1 AND kind='mode_changed' ORDER BY seq DESC LIMIT 1",
+            [session],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match raw {
+        Some(raw) => Mode::parse(&raw),
+        None => Ok(Mode::Build),
+    }
 }
 
 fn session_column(state: &Path, session: &str, column: &str) -> Result<Option<String>> {
@@ -2066,7 +2085,7 @@ impl History {
         tx.execute(
             "INSERT INTO events(session_id,seq,turn_id,kind,payload) \
              SELECT ?1,seq,turn_id,kind,payload FROM events WHERE session_id=?2
-             AND (kind IN ('context_fold','context_compact','goal_set','goal_done','goal_cleared','todo_updated') OR turn_id IN
+             AND (kind IN ('context_fold','context_compact','goal_set','goal_done','goal_cleared','todo_updated','mode_changed') OR turn_id IN
                  (SELECT turn_id FROM events WHERE session_id=?2 AND (kind IN ('turn_finished','turn_cancelled','turn_failed') OR (kind='execution_finished' AND json_extract(payload,'$.unknown')=1))))
              AND kind NOT IN ('inbox_queued','inbox_steered','inbox_redirected','inbox_dismissed','auto_started','auto_stopped')",
             params![session, self.session],
@@ -2247,7 +2266,7 @@ impl History {
     /// to no turn.
     pub fn peek_turn(&self) -> Result<String> {
         let turns: i64 = self.db.query_row(
-            "SELECT COUNT(DISTINCT turn_id) FROM events WHERE session_id=?1 AND turn_id NOT IN ('context-fold','context-pin','inbox','undo','goal','auto') AND turn_id NOT LIKE 'compact-%' AND kind NOT IN ('inbox_steered','inbox_redirected','turn_started','group_changed','question_asked')",
+            "SELECT COUNT(DISTINCT turn_id) FROM events WHERE session_id=?1 AND turn_id NOT IN ('context-fold','context-pin','inbox','undo','goal','auto','mode') AND turn_id NOT LIKE 'compact-%' AND kind NOT IN ('inbox_steered','inbox_redirected','turn_started','group_changed','question_asked')",
             [&self.session],
             |r| r.get(0),
         )?;
@@ -2397,6 +2416,43 @@ impl History {
         )?)
     }
 
+    /// The current build or plan mode, from the latest `mode_changed` event.
+    pub fn mode(&self) -> Result<Mode> {
+        let raw: Option<String> = self
+            .db
+            .query_row(
+                "SELECT json_extract(payload,'$.mode') FROM events
+                 WHERE session_id=?1 AND kind='mode_changed' ORDER BY seq DESC LIMIT 1",
+                [&self.session],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(raw) => Mode::parse(&raw),
+            None => Ok(Mode::Build),
+        }
+    }
+
+    pub(crate) fn set_mode(&mut self, turn: &str, mode: Mode) -> Result<()> {
+        self.event_in(turn, "mode_changed", &json!({"mode": mode.as_str()}))
+    }
+
+    /// The latest mode change the user made outside a turn, with its seq.
+    pub(crate) fn latest_user_mode(&self) -> Result<Option<(i64, Mode)>> {
+        let row: Option<(i64, String)> = self
+            .db
+            .query_row(
+                "SELECT seq, json_extract(payload,'$.mode') FROM events
+                 WHERE session_id=?1 AND kind='mode_changed' AND turn_id='mode'
+                 ORDER BY seq DESC LIMIT 1",
+                [&self.session],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(seq, raw)| Ok((seq, Mode::parse(&raw)?)))
+            .transpose()
+    }
+
     /// Ordered events of this session with a sequence number above `after`.
     pub fn events(&self, after: i64, limit: i64) -> Result<Vec<Event>> {
         query(&self.db, &self.session, after, limit)
@@ -2536,6 +2592,7 @@ pub(crate) fn text_of(kind: &str, payload: &Value) -> String {
             .as_str()
             .unwrap_or("auto stopped")
             .to_owned(),
+        "mode_changed" => format!("mode {}", payload["mode"].as_str().unwrap_or_default()),
         "execution_finished" => output_text(payload),
         "context_compact" => payload["summary"].as_str().unwrap_or_default().to_owned(),
         "todo_updated" => match todo::parse_items(payload) {

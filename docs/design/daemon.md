@@ -24,7 +24,7 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以加 `--foreground` 在前台�
 | 领域 | 语义 |
 | --- | --- |
 | `turn/start` | 在会话中开启消息、压缩、记忆整理或提炼回合。登记回合后立即返回受理信息，事件与文本增量经订阅送达 |
-| `control/apply` | 持会话写入锁执行的无回合操作：切换模型或推理强度、`fold`、`unfold`、`pin`、`unpin`、`reload` |
+| `control/apply` | 持会话写入锁执行的无回合操作：切换模型或推理强度、`set_goal`/`clear_goal`、`fold`、`unfold`、`pin`、`unpin`、`reload`、`set_todo`、`set_mode`；`set_todo` 与 `set_mode` 在回合运行中也受理，经收件箱待办条目交给运行中的回合在下一次模型请求前写入事件 |
 | `session/subscribe` | 指定会话与最后已读序号 `after`，先注册实时接收再补读已提交事件，衔接点发出 `state`（`caught_up: true`） |
 | `events/watch` | 按 `project` 订阅会话生命周期事件。参数目录先解析成 `project`（git 仓库取主检出，非 git 目录为其本身），先补读 `after` 之后的事件再发 `state`（`caught_up: true`），后续事件帧附带 `workspace` 与 `project` |
 | `decision/answer` | 回答会话的一个待决定事项。先到者生效并写入 `decision_resolved`（`question` 事项连同 `answers`），后到者返回 `already_resolved` |
@@ -81,7 +81,7 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以加 `--foreground` 在前台�
 
 当 `refine`、`distill` 或 `session/revert` 需要人工确认时，会话写入者持久化 `decision_opened`（`decision_id` 为小写连字符 UUID，含 `kind`、`summary`、`paths`、`diff`，设定超时时另含 `expires_at` 与 `on_timeout`），订阅该会话的连接和匹配 `events/watch` 都会收到。任何有权限的客户端都可以调用 `decision/answer` 应答，先到者生效并写入 `decision_resolved`（附带回答者的 `origin`），其余客户端收到通知后关闭确认框，后到应答返回 `already_resolved`。发起请求的原终端断开连接不会关闭或拒绝待决定事项。
 
-`praxis.ask_user` 打开 `kind="question"` 的事项，`decision_opened` 带 `questions`，回答经 `decision/answer` 的 `answers` 交回 Python；只有 `accepted` 为真且带 `answers` 才算回答，其余都按拒绝交给程序。无人应答时，事项按 Daemon 启动时加载的用户配置 `[decisions.write]`、`[decisions.undo]` 与 `[decisions.question]` 处理（`question` 只有 `timeout`，默认不超时，到期一律拒绝）：配置了 `timeout` 则在到期后按 `on_timeout` 自动写入 `decision_resolved`（`origin` 记为 `{"channel": "timeout"}`，让用户事后能辨识哪些改动未经人工审批）；未配置 `timeout` 则持续等待直到有人应答或回合被取消（取消时记为拒绝）。这两节配置不能在工作区或项目文件里覆盖，避免仓库自身内容替用户批准写入。
+`praxis.ask_user` 打开 `kind="question"` 的事项，`decision_opened` 带 `questions`，回答经 `decision/answer` 的 `answers` 交回 Python；只有 `accepted` 为真且带 `answers` 才算回答，其余都按拒绝交给程序。`praxis.plan.propose` 复用同一 `question` 事项，三个选项为“批准并执行”“继续修改”“留在 plan”；批准时立即写入 `mode_changed` 切回 build 并返回“已批准，开始执行”，当前回合继续，下一次程序执行按新 sandbox 策略重建解释器。无人应答时，事项按 Daemon 启动时加载的用户配置 `[decisions.write]`、`[decisions.undo]` 与 `[decisions.question]` 处理（`question` 只有 `timeout`，默认不超时，到期一律拒绝）：配置了 `timeout` 则在到期后按 `on_timeout` 自动写入 `decision_resolved`（`origin` 记为 `{"channel": "timeout"}`，让用户事后能辨识哪些改动未经人工审批）；未配置 `timeout` 则持续等待直到有人应答或回合被取消（取消时记为拒绝）。这两节配置不能在工作区或项目文件里覆盖，避免仓库自身内容替用户批准写入。
 
 ### 幂等与来源
 

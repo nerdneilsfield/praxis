@@ -12,6 +12,7 @@ use crate::{
     history::{self, History, InboxEntry, Sink, output_text, unfinished_executions},
     hooks::{self, Hooks, Plan, Verdict},
     mcp::Mcp,
+    mode::{self, Mode},
     provider::{ProviderResponse, chat::Chat},
     refine::{self, Approver, Outcome},
     runtime,
@@ -47,6 +48,8 @@ pub(crate) struct InboxMessage {
     pub how: String,
     /// A todo edit carried in the steer queue.
     pub todo: Option<Vec<TodoItem>>,
+    /// A mode switch carried in the steer queue.
+    pub mode: Option<Mode>,
 }
 
 /// Who an agent message is from, filled by the daemon from the caller token.
@@ -178,6 +181,7 @@ pub enum ControlOp {
     Unpin(i64),
     Reload {},
     SetTodo(Vec<TodoInput>),
+    SetMode(Mode),
 }
 
 pub const DEFAULT_AUTO_TURNS: u32 = 20;
@@ -346,6 +350,8 @@ pub struct Session {
     ask: Option<runtime::Ask>,
     /// The seq of the newest user todo edit already shown to the model.
     todo_noted: i64,
+    /// The seq of the newest user mode switch already shown to the model.
+    mode_noted: i64,
 }
 
 enum PlannedCall {
@@ -414,6 +420,8 @@ impl Session {
         let latest_user_todo = history.latest_user_todo()?.map(|(seq, _)| seq).unwrap_or(0);
         let latest_output = history.latest_model_output_seq()?;
         let todo_noted = latest_user_todo.min(latest_output);
+        let latest_user_mode = history.latest_user_mode()?.map(|(seq, _)| seq).unwrap_or(0);
+        let mode_noted = latest_user_mode.min(latest_output);
         Ok(Self {
             history,
             fixed,
@@ -431,6 +439,7 @@ impl Session {
             hosted: false,
             ask: None,
             todo_noted,
+            mode_noted,
         })
     }
 
@@ -588,7 +597,24 @@ impl Session {
                 let items = self.history.set_todo("todo", inputs)?;
                 Ok(todo::report(&items))
             }
+            ControlOp::SetMode(mode) => self.set_mode(mode),
         }
+    }
+
+    fn set_mode(&mut self, mode: Mode) -> Result<String> {
+        self.history.set_mode("mode", mode)?;
+        Ok(format!("mode {}", mode.as_str()))
+    }
+
+    /// The session config for one execution: plan mode forces the sandbox to
+    /// read-only and disables escalation.
+    fn effective_config(&self) -> Result<SessionConfig> {
+        let mut config = self.fixed.clone();
+        if self.history.mode()? == Mode::Plan {
+            config.sandbox.mode = SandboxMode::ReadOnly;
+            config.sandbox.approval = Approval::Never;
+        }
+        Ok(config)
     }
 
     fn set_goal(&mut self, text: String, check: Option<String>) -> Result<String> {
@@ -893,6 +919,7 @@ impl Session {
             "workspace": self.history.workspace,
             "model": self.fixed.model.name,
             "effort": self.fixed.model.effort,
+            "mode": self.history.mode()?.as_str(),
             "last_seq": self.history.last_seq(),
             "last_turn": last_turn,
             "pending": crate::history::pending_inbox(&self.history.state, self.id())?.len(),
@@ -1373,6 +1400,29 @@ impl Session {
         Ok(())
     }
 
+    /// Tell the model about a user mode switch and the rules of plan mode at
+    /// the end of each request, without changing the stable prompt prefix.
+    fn append_mode_note(&mut self, input: &mut Vec<PromptItem>) -> Result<()> {
+        if let Some((seq, mode)) = self.history.latest_user_mode()?
+            && seq > self.mode_noted
+        {
+            input.push(note_item(
+                format!("The session switched to {} mode.", mode.as_str()),
+                seq,
+                "mode",
+            ));
+            self.mode_noted = seq;
+        }
+        if self.history.mode()? == Mode::Plan {
+            input.push(note_item(
+                mode::PLAN_RULES,
+                self.history.last_seq(),
+                self.history.turn_id(),
+            ));
+        }
+        Ok(())
+    }
+
     fn append_steers(
         &mut self,
         input: &mut Vec<PromptItem>,
@@ -1384,6 +1434,16 @@ impl Session {
                 self.history.write_todo(&turn, &items)?;
                 input.push(note_item(
                     todo::note(&items),
+                    self.history.written_seq(),
+                    &turn,
+                ));
+                continue;
+            }
+            if let Some(mode) = message.mode {
+                let turn = self.history.turn_id().to_owned();
+                self.history.set_mode(&turn, mode)?;
+                input.push(note_item(
+                    format!("The session switched to {} mode.", mode.as_str()),
                     self.history.written_seq(),
                     &turn,
                 ));
@@ -1431,6 +1491,7 @@ impl Session {
         loop {
             self.cancellation.check()?;
             self.append_todo_note(input)?;
+            self.append_mode_note(input)?;
             let instructions = snapshot.instructions();
             let tools = snapshot.tools();
             let view = self.view(input)?;
@@ -1615,8 +1676,11 @@ impl Session {
             let plan = self.hooks.plan(HookEvent::TurnEnd);
             if !plan.is_empty() {
                 let payload = self.hook_event(HookEvent::TurnEnd);
+                let config = self.effective_config()?;
                 let mut reasons = Vec::new();
-                for verdict in self.hook_verdicts(HookEvent::TurnEnd, &plan, &payload, None) {
+                for verdict in
+                    self.hook_verdicts(HookEvent::TurnEnd, &plan, &payload, None, &config)
+                {
                     match verdict {
                         Verdict::Block(reason) => {
                             self.show_hook_note(HookEvent::TurnEnd, &reason)?;
@@ -1658,9 +1722,10 @@ impl Session {
         delegation: Option<&Delegation>,
         approver: &mut dyn Approver,
     ) -> Result<Value> {
+        let config = self.effective_config()?;
         // Without a sandbox there is nothing to leave.
-        program.escalate &= self.fixed.sandbox.mode != SandboxMode::Off;
-        let refusal = match (program.escalate, self.fixed.sandbox.approval) {
+        program.escalate &= config.sandbox.mode != SandboxMode::Off;
+        let refusal = match (program.escalate, config.sandbox.approval) {
             (false, _) => None,
             (true, Approval::Never) => Some("escalation disabled by approval = never"),
             (true, Approval::OnRequest) => {
@@ -1679,8 +1744,13 @@ impl Session {
         let plan = self.hooks.plan(HookEvent::BeforeExecution);
         if !plan.is_empty() {
             let payload = self.execution_event(HookEvent::BeforeExecution, &event, program);
-            let verdicts =
-                self.hook_verdicts(HookEvent::BeforeExecution, &plan, &payload, delegation);
+            let verdicts = self.hook_verdicts(
+                HookEvent::BeforeExecution,
+                &plan,
+                &payload,
+                delegation,
+                &config,
+            );
             if let Some(Verdict::Block(reason)) = verdicts
                 .into_iter()
                 .find(|verdict| matches!(verdict, Verdict::Block(_)))
@@ -1704,7 +1774,7 @@ impl Session {
             None => self.kernels.lock().unwrap().execute(
                 &mut self.history,
                 program,
-                &self.fixed,
+                &config,
                 &mut self.mcp,
                 &self.skills,
                 delegation,
@@ -1734,7 +1804,13 @@ impl Session {
             payload["exitCode"] = field("exitCode");
             payload["output"] = field("output");
             payload["error"] = event.get("error").cloned().unwrap_or(Value::Null);
-            self.hook_notes(HookEvent::AfterExecution, &plan, &payload, delegation);
+            self.hook_notes(
+                HookEvent::AfterExecution,
+                &plan,
+                &payload,
+                delegation,
+                &config,
+            );
         }
         result?;
         Ok(event["output"].take())
@@ -1771,8 +1847,9 @@ impl Session {
         plan: &Plan,
         payload: &Value,
         delegation: Option<&Delegation>,
+        config: &SessionConfig,
     ) {
-        for verdict in self.hook_verdicts(event, plan, payload, delegation) {
+        for verdict in self.hook_verdicts(event, plan, payload, delegation, config) {
             if let Verdict::Note(text) = verdict {
                 self.notes.push((event, text));
             }
@@ -1794,6 +1871,7 @@ impl Session {
         plan: &Plan,
         payload: &Value,
         delegation: Option<&Delegation>,
+        config: &SessionConfig,
     ) -> Vec<Verdict> {
         let mut verdicts = Vec::new();
         let artifacts = self.history.state.join("artifacts");
@@ -1802,18 +1880,18 @@ impl Session {
             if self.cancellation.is_cancelled() {
                 break;
             }
-            let process = hooks::command(hook, &self.history.workspace, &artifacts, &self.fixed);
+            let process = hooks::command(hook, &self.history.workspace, &artifacts, config);
             verdicts.extend(hooks::run_command(
                 process,
                 event,
                 hook,
                 payload,
                 self.history.cancellation(),
-                self.fixed.execution.result_bytes,
+                config.execution.result_bytes,
             ));
         }
         if !plan.files.is_empty() {
-            verdicts.extend(self.python_hooks(event, payload, &plan.files, delegation));
+            verdicts.extend(self.python_hooks(event, payload, &plan.files, delegation, config));
         }
         // Nothing a hook said while the turn was being cancelled is reported.
         if self.cancellation.is_cancelled() {
@@ -1829,6 +1907,7 @@ impl Session {
         event: HookEvent,
         program: &str,
         delegation: Option<&Delegation>,
+        config: &SessionConfig,
     ) -> (bool, String) {
         match event {
             // One of the session's interpreters, with the host connection of
@@ -1848,7 +1927,7 @@ impl Session {
                 match kernels.execute(
                     &mut self.history,
                     &mut execute,
-                    &self.fixed,
+                    config,
                     &mut self.mcp,
                     &self.skills,
                     delegation,
@@ -1867,13 +1946,13 @@ impl Session {
             // process, the program on its standard input.
             HookEvent::TurnEnd => {
                 let artifacts = self.history.state.join("artifacts");
-                let run = hooks::python(&self.history.workspace, &artifacts, &self.fixed).and_then(
+                let run = hooks::python(&self.history.workspace, &artifacts, config).and_then(
                     |process| {
                         hooks::run(
                             process,
                             program,
                             self.history.cancellation(),
-                            self.fixed.execution.result_bytes,
+                            config.execution.result_bytes,
                         )
                     },
                 );
@@ -1896,10 +1975,11 @@ impl Session {
         payload: &Value,
         files: &[PathBuf],
         delegation: Option<&Delegation>,
+        config: &SessionConfig,
     ) -> Vec<Verdict> {
         let run = tempfile::NamedTempFile::new().map(|result| {
             let program = hooks::python_program(payload, files, result.path());
-            let (stopped, log) = self.run_python_hooks(event, &program, delegation);
+            let (stopped, log) = self.run_python_hooks(event, &program, delegation, config);
             hooks::python_verdicts(event, &self.history.workspace, stopped, &log, result.path())
         });
         run.unwrap_or_else(|error| {
@@ -2646,6 +2726,7 @@ impl LocalAgents {
             depth: 0,
             how: how.to_owned(),
             todo: None,
+            mode: None,
         };
         let mut inbox = run.inbox.lock().unwrap();
         match how {
@@ -2752,6 +2833,9 @@ impl Delegation {
             self.hooks.clone(),
             0,
         )?;
+        if history::session_mode(&self.state, &self.parent_session)? == Mode::Plan {
+            session.history.set_mode("mode", Mode::Plan)?;
+        }
         if let Some(name) = model {
             let (_, spec) = self.catalog.resolve(&name)?;
             session.select_model(name, spec)?;
@@ -2828,6 +2912,9 @@ pub(crate) fn open_spawned(
         Hooks::from_config(config),
         0,
     )?;
+    if history::session_mode(&config.state_dir, parent)? == Mode::Plan {
+        session.history.set_mode("mode", Mode::Plan)?;
+    }
     if let Some(name) = name
         && let Err(error) = session.set_name(name)
     {
@@ -2962,6 +3049,7 @@ mod tests {
             depth: 0,
             how: "steer".into(),
             todo: None,
+            mode: None,
         }
     }
 

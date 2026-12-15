@@ -7,6 +7,7 @@ use crate::{
     history::{self, History, TurnWatch, text_of},
     host::{self, Request},
     mcp::Mcp,
+    mode::Mode,
     rpc::{
         client::{RpcClient, RpcClientError},
         types::{
@@ -583,6 +584,54 @@ impl Kernels {
                                 )),
                             ),
                         },
+                        Request::PlanPropose { summary } => {
+                            let result = (|| -> Result<Value> {
+                                if history.mode()? != Mode::Plan {
+                                    return Err(host::failure(
+                                        "invalid",
+                                        "plan.propose is only available in plan mode",
+                                    ));
+                                }
+                                let Some(ask) = ask else {
+                                    return Err(host::failure(
+                                        "denied",
+                                        "plan.propose needs the daemon; this turn runs in the foreground",
+                                    ));
+                                };
+                                let question = json!([{
+                                    "question": format!("Approve this plan?\n\n{summary}"),
+                                    "header": "计划审批",
+                                    "options": [
+                                        {"label": "批准并执行", "description": "切换到 build 模式并立即开始执行"},
+                                        {"label": "继续修改", "description": "留在 plan 模式继续修改计划"},
+                                        {"label": "留在 plan", "description": "留在 plan 模式，不开始执行"}
+                                    ],
+                                    "multi": false
+                                }]);
+                                let answers = {
+                                    let gone = || {
+                                        ended.load(Ordering::Acquire)
+                                            || cancellation.is_cancelled()
+                                            || peer_closed(&stream)
+                                    };
+                                    ask(question, &gone)?
+                                }
+                                .ok_or_else(|| {
+                                    host::failure("declined", "the user declined the plan")
+                                })?;
+                                let first = &answers[0];
+                                let choice =
+                                    first["choices"][0].as_str().unwrap_or_default().to_owned();
+                                if choice == "批准并执行" {
+                                    let turn = history.turn_id().to_owned();
+                                    history.set_mode(&turn, Mode::Build)?;
+                                    Ok(json!("已批准，开始执行"))
+                                } else {
+                                    Ok(json!({"choice": choice, "text": first["text"].clone()}))
+                                }
+                            })();
+                            host::respond(stream, result);
+                        }
                         Request::McpServers => host::respond(stream, Ok(servers.clone())),
                         Request::ScheduleAdd { .. }
                         | Request::ScheduleList
@@ -691,6 +740,7 @@ impl Kernels {
                                         history.pin_user_message(seq, false)?;
                                         json!({"seq":seq})
                                     }
+                                    Request::ModeGet => json!(history.mode()?.as_str()),
                                     Request::GoalGet => {
                                         let mut goal = history.goal_state()?;
                                         if let Some(goal) = &mut goal
@@ -803,6 +853,7 @@ impl Kernels {
                                     | Request::McpCall { .. }
                                     | Request::OutputLines { .. }
                                     | Request::UserAsk { .. }
+                                    | Request::PlanPropose { .. }
                                     | Request::ScheduleAdd { .. }
                                     | Request::ScheduleList
                                     | Request::ScheduleRemove { .. }

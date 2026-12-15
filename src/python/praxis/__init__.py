@@ -779,6 +779,27 @@ async def ask_user(questions):
     return await _call("user.ask", questions=questions)
 
 
+async def mode():
+    """返回当前会话模式：build 或 plan。"""
+    return await _call("mode.get")
+
+
+mode.get = mode
+
+
+class plan:
+    """Plan 模式下的计划提交。"""
+
+    @staticmethod
+    async def propose(summary):
+        """提交计划并请用户批准；只在 plan 模式下可用。
+
+        用户选“批准并执行”时切回 build 模式并返回“已批准，开始执行”；
+        其他选择返回 {"choice": ..., "text": ...}。
+        """
+        return await _call("plan.propose", summary=summary)
+
+
 def session(ref):
     """按完整 ID、名字或至少 6 位的 ID 前缀取得会话。解析发生在调用时。"""
     return Session(ref)

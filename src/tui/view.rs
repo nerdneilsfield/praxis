@@ -366,6 +366,7 @@ fn info_bar(app: &App, width: u16) -> Line<'static> {
         60..85 => theme::WARN,
         _ => theme::ERROR,
     };
+    let plan = (app.mode == crate::mode::Mode::Plan).then(|| "plan".to_owned());
     let todo = (!app.todo.is_empty()).then(|| {
         let done = app.todo.iter().filter(|item| item.status == "done").count();
         format!("todo {done}/{}", app.todo.len())
@@ -378,6 +379,7 @@ fn info_bar(app: &App, width: u16) -> Line<'static> {
             2,
         ),
         (Some(model), Style::default(), 0),
+        (plan, theme::fg(theme::WARN), 1),
         (context, theme::fg(context_color), 1),
         (todo, theme::fg(theme::VIOLET), 1),
         (auto, theme::fg(theme::VIOLET), 1),
