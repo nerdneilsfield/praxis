@@ -154,15 +154,11 @@ fn tool_stream(call: &Value) -> String {
 
 #[test]
 fn tool_continuation_and_interrupted_stream() {
-    let root = env::temp_dir().join(format!(
-        "praxis-sse-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&root).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("praxis-sse-")
+        .tempdir()
+        .unwrap();
+    let root = dir.path().to_path_buf();
     let config = root.join("config.toml");
     fs::write(&config, "[model]\nname='real-local'\neffort='high'\n").unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

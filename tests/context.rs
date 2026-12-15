@@ -4,11 +4,7 @@ use praxis::{
 };
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use std::{
-    collections::VecDeque,
-    env, fs,
-    path::{Path, PathBuf},
-};
+use std::{collections::VecDeque, fs, path::Path};
 
 struct Fixture {
     replies: VecDeque<Value>,
@@ -51,15 +47,11 @@ fn reply(text: &str) -> Value {
     }]})
 }
 
-fn root(name: &str) -> PathBuf {
-    env::temp_dir().join(format!(
-        "praxis-context-{name}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ))
+fn root(name: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("praxis-context-{name}-"))
+        .tempdir()
+        .unwrap()
 }
 
 fn config(root: &Path, window: Option<usize>) -> Result<Config> {
@@ -97,8 +89,9 @@ fn last_user(input: &Value) -> Option<&str> {
 
 #[test]
 fn fold_and_unfold_keep_raw_outputs_and_session_state() -> Result<()> {
-    let root = root("fold");
-    let config = config(&root, Some(1000))?;
+    let dir = root("fold");
+    let root = dir.path();
+    let config = config(root, Some(1000))?;
     let mut model = Fixture {
         replies: VecDeque::from([
             call("big", "printf '%08000d' 0"),
@@ -142,8 +135,9 @@ fn fold_and_unfold_keep_raw_outputs_and_session_state() -> Result<()> {
 
 #[test]
 fn long_secondary_compaction_keeps_initial_recent_and_source() -> Result<()> {
-    let root = root("secondary-summary");
-    let config = config(&root, None)?;
+    let dir = root("secondary-summary");
+    let root = dir.path();
+    let config = config(root, None)?;
     let mut model = Fixture {
         replies: VecDeque::from([
             reply("short one"),
@@ -232,8 +226,9 @@ fn long_secondary_compaction_keeps_initial_recent_and_source() -> Result<()> {
 
 #[test]
 fn model_can_fold_previous_outputs_and_set_one_call_timeout() -> Result<()> {
-    let root = root("model-fold");
-    let config = config(&root, None)?;
+    let dir = root("model-fold");
+    let root = dir.path();
+    let config = config(root, None)?;
     let mut wait = call("wait", "");
     wait["output"][0]["arguments"]=json!({"timeout_ms":2500,"command":concat!(env!("CARGO_BIN_EXE_praxis")," host session fold >/dev/null; echo partial; sleep 20")}).to_string().into();
     let mut model = Fixture {
@@ -263,8 +258,9 @@ fn model_can_fold_previous_outputs_and_set_one_call_timeout() -> Result<()> {
 
 #[test]
 fn explicit_compaction_persists_boundaries_without_changing_events() -> Result<()> {
-    let root = root("explicit");
-    let config = config(&root, None)?;
+    let dir = root("explicit");
+    let root = dir.path();
+    let config = config(root, None)?;
     let mut model = Fixture {
         replies: VecDeque::from([reply("one"), reply("two")]),
         compactions: VecDeque::from([call("bad", "return 'must not run'")]),
@@ -304,8 +300,9 @@ fn explicit_compaction_persists_boundaries_without_changing_events() -> Result<(
 
 #[test]
 fn compaction_that_does_not_shorten_context_is_not_recorded() -> Result<()> {
-    let root = root("no-benefit");
-    let config = config(&root, None)?;
+    let dir = root("no-benefit");
+    let root = dir.path();
+    let config = config(root, None)?;
     let mut model = Fixture {
         replies: VecDeque::from([reply("one"), reply("two")]),
         compactions: VecDeque::from([reply(&"x".repeat(10_000))]),
@@ -342,8 +339,9 @@ fn tool_output<'a>(request: &'a Value, call_id: &str) -> &'a str {
 
 #[test]
 fn compaction_after_a_fold_restores_the_kept_turn_unfolded() -> Result<()> {
-    let root = root("fold-compact");
-    let config = config(&root, None)?;
+    let dir = root("fold-compact");
+    let root = dir.path();
+    let config = config(root, None)?;
     let mut model = Fixture {
         replies: VecDeque::from([
             reply("r1"),
@@ -390,8 +388,9 @@ fn compaction_after_a_fold_restores_the_kept_turn_unfolded() -> Result<()> {
 
 #[test]
 fn a_failed_compaction_keeps_the_previous_checkpoint() -> Result<()> {
-    let root = root("failed-compact");
-    let config = config(&root, None)?;
+    let dir = root("failed-compact");
+    let root = dir.path();
+    let config = config(root, None)?;
     let mut model = Fixture {
         replies: VecDeque::from([
             reply("r1"),
@@ -442,8 +441,9 @@ fn a_failed_compaction_keeps_the_previous_checkpoint() -> Result<()> {
 
 #[test]
 fn pinned_user_message_survives_compaction_once_until_unpinned() -> Result<()> {
-    let root = root("pin");
-    let config = config(&root, None)?;
+    let dir = root("pin");
+    let root = dir.path();
+    let config = config(root, None)?;
     let mut model = Fixture {
         replies: VecDeque::from([
             reply("r1"),

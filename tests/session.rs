@@ -91,6 +91,12 @@ impl Script {
     }
 }
 
+fn root(name: &str) -> Result<tempfile::TempDir> {
+    Ok(tempfile::Builder::new()
+        .prefix(&format!("praxis-{name}-"))
+        .tempdir()?)
+}
+
 fn once(reply: Value) -> Fixture {
     Fixture {
         replies: VecDeque::from([reply]),
@@ -100,13 +106,8 @@ fn once(reply: Value) -> Fixture {
 
 #[test]
 fn a1_restore_reload_history_scope_and_no_replay() -> Result<()> {
-    let root = env::temp_dir().join(format!(
-        "praxis-session-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos()
-    ));
+    let dir = root("session")?;
+    let root = dir.path();
     let workspace = root.join("work");
     let other = root.join("other");
     let global = root.join("config");
@@ -407,13 +408,8 @@ fn a1_restore_reload_history_scope_and_no_replay() -> Result<()> {
 
 #[test]
 fn a2_refine_confirmation_scope_and_no_tools() -> Result<()> {
-    let root = env::temp_dir().join(format!(
-        "praxis-refine-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos()
-    ));
+    let dir = root("refine")?;
+    let root = dir.path();
     let workspace = root.join("work");
     let global = root.join("config");
     let state = root.join("state");
@@ -682,13 +678,8 @@ fn a2_refine_confirmation_scope_and_no_tools() -> Result<()> {
 
 #[test]
 fn a4_linked_entry_is_refused_before_it_is_read() -> Result<()> {
-    let root = env::temp_dir().join(format!(
-        "praxis-linked-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos()
-    ));
+    let dir = root("linked")?;
+    let root = dir.path();
     let workspace = root.join("work");
     let global = root.join("config");
     let state = root.join("state");

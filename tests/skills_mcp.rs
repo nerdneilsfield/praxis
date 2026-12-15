@@ -26,15 +26,11 @@ impl Provider for Fixture {
     }
 }
 
-fn root(name: &str) -> std::path::PathBuf {
-    env::temp_dir().join(format!(
-        "praxis-{name}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ))
+fn root(name: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("praxis-{name}-"))
+        .tempdir()
+        .unwrap()
 }
 
 fn execute(call_id: &str, code: &str) -> Value {
@@ -101,7 +97,8 @@ fn call_output(request: &Value, call_id: &str) -> Value {
 
 #[test]
 fn listed_project_skill_is_read_on_demand() -> Result<()> {
-    let root = root("skills-on-demand");
+    let dir = root("skills-on-demand");
+    let root = dir.path();
     let workspace = root.join("work");
     let state = root.join("state");
     let config_path = root.join("config.toml");
@@ -179,7 +176,8 @@ fn listed_project_skill_is_read_on_demand() -> Result<()> {
 
 #[test]
 fn stdio_mcp_reloads_and_reconnects_without_replaying() -> Result<()> {
-    let root = root("stdio-mcp");
+    let dir = root("stdio-mcp");
+    let root = dir.path();
     let workspace = root.join("work");
     let state = root.join("state");
     let config_path = root.join("config.toml");
@@ -280,7 +278,8 @@ fn stdio_mcp_reloads_and_reconnects_without_replaying() -> Result<()> {
 
 #[test]
 fn execute_timeout_cancels_stdio_mcp_request() -> Result<()> {
-    let root = root("stdio-mcp-cancel");
+    let dir = root("stdio-mcp-cancel");
+    let root = dir.path();
     let workspace = root.join("work");
     let state = root.join("state");
     let config_path = root.join("config.toml");
@@ -336,7 +335,8 @@ fn execute_timeout_cancels_stdio_mcp_request() -> Result<()> {
 
 #[test]
 fn mcp_json_merges_project_entries_only_when_trusted() -> Result<()> {
-    let root = root("mcp-json");
+    let dir = root("mcp-json");
+    let root = dir.path();
     let workspace = root.join("work");
     let state = root.join("state");
     let config_path = root.join("config.toml");
@@ -421,7 +421,8 @@ fn mcp_json_merges_project_entries_only_when_trusted() -> Result<()> {
 
 #[test]
 fn a_pending_mcp_call_does_not_block_other_host_calls() -> Result<()> {
-    let root = root("mcp-concurrent");
+    let dir = root("mcp-concurrent");
+    let root = dir.path();
     let workspace = root.join("work");
     let state = root.join("state");
     let config_path = root.join("config.toml");

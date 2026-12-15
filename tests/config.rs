@@ -52,14 +52,11 @@ impl Drop for Daemon {
 
 #[test]
 fn config_sources_and_project_boundary() {
-    let root = env::temp_dir().join(format!(
-        "praxis-config-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let root_dir = tempfile::Builder::new()
+        .prefix("praxis-config-")
+        .tempdir()
+        .unwrap();
+    let root = root_dir.path().to_path_buf();
     fs::create_dir_all(root.join(".praxis")).unwrap();
     let global = root.join("global.toml");
     let project = root.join(".praxis/project.toml");
@@ -140,25 +137,18 @@ fn config_sources_and_project_boundary() {
 
 #[test]
 fn model_catalog_switch_and_effort_persist() {
-    let root = env::temp_dir().join(format!(
-        "praxis-model-config-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&root).unwrap();
+    let root_dir = tempfile::Builder::new()
+        .prefix("praxis-model-")
+        .tempdir()
+        .unwrap();
+    let state_dir = tempfile::Builder::new()
+        .prefix("praxis-state-")
+        .tempdir()
+        .unwrap();
+    let root = root_dir.path().to_path_buf();
+    let state = state_dir.path().to_path_buf();
     let config_path = root.join("config.toml");
     let models_path = root.join("models.json");
-    let state = std::path::PathBuf::from("/tmp").join(format!(
-        "praxis-state-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
     let override_url = "http://127.0.0.1:2/v1";
     let model_url = "http://127.0.0.1:3/v1";
     fs::write(
@@ -318,17 +308,13 @@ fn model_catalog_switch_and_effort_persist() {
     assert!(error.contains("secondary/real-alpha"), "{error}");
 }
 
-fn scratch(name: &str) -> std::path::PathBuf {
-    let root = env::temp_dir().join(format!(
-        "praxis-{name}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&root).unwrap();
-    root
+fn scratch(name: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("praxis-{name}-"))
+        .tempdir()
+        .unwrap();
+    let path = dir.path().to_path_buf();
+    (dir, path)
 }
 
 fn praxis(root: &std::path::Path, args: &[&str]) -> std::process::Output {
@@ -344,7 +330,7 @@ fn praxis(root: &std::path::Path, args: &[&str]) -> std::process::Output {
 
 #[test]
 fn selecting_a_model_or_effort_never_creates_a_session() {
-    let root = scratch("model-no-session");
+    let (_dir, root) = scratch("model-no-session");
     let config_path = root.join("config.toml");
     let state = root.join("state");
     fs::write(&config_path, "").unwrap();
@@ -438,7 +424,7 @@ fn selecting_a_model_or_effort_never_creates_a_session() {
 
 #[test]
 fn bad_configuration_names_file_and_key_and_leaves_help_and_daemon_status_usable() {
-    let root = scratch("bad-config");
+    let (_dir, root) = scratch("bad-config");
     let state = root.join("state");
     let config_path = root.join("config.toml");
     let cli = |args: &[&str]| {
@@ -508,7 +494,7 @@ fn bad_configuration_names_file_and_key_and_leaves_help_and_daemon_status_usable
 
 #[test]
 fn credentials_never_reach_configuration_or_diagnostic_output() {
-    let root = scratch("credential-leak");
+    let (_dir, root) = scratch("credential-leak");
     let state = root.join("state");
     fs::write(root.join("config.toml"), "[model]\nname='gw/m1'\n").unwrap();
     fs::write(
@@ -574,7 +560,7 @@ fn credentials_never_reach_configuration_or_diagnostic_output() {
 
 #[test]
 fn state_dir_follows_cli_then_environment_then_default() {
-    let root = scratch("state-precedence");
+    let (_dir, root) = scratch("state-precedence");
     fs::write(root.join("config.toml"), "").unwrap();
     let show = |cli: Option<&str>, env_dir: Option<&str>| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_praxis"));

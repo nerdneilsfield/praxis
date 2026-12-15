@@ -6,12 +6,12 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
-    env, fs,
+    fs,
     io::Write,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 struct Fixture {
@@ -71,19 +71,10 @@ impl UndoApprover for Script {
     }
 }
 
-fn root(name: &str) -> Result<PathBuf> {
-    let base = if Path::new("/tmp").is_dir() {
-        PathBuf::from("/tmp")
-    } else {
-        env::temp_dir()
-    };
-    let root = base.join(format!(
-        "praxis-{name}-{}-{}",
-        std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-    ));
-    fs::create_dir_all(&root)?;
-    Ok(root)
+fn root(name: &str) -> Result<tempfile::TempDir> {
+    Ok(tempfile::Builder::new()
+        .prefix(&format!("praxis-{name}-"))
+        .tempdir()?)
 }
 
 fn config(workspace: &Path, root: &Path) -> Result<Config> {
@@ -112,11 +103,12 @@ fn git(workspace: &Path, args: &[&str]) -> Result<()> {
 
 #[test]
 fn undo_works_in_a_non_git_workspace() -> Result<()> {
-    let root = root("undo-non-git")?;
+    let dir = root("undo-non-git")?;
+    let root = dir.path();
     let workspace = root.join("work");
     fs::create_dir_all(&workspace)?;
     fs::write(workspace.join("tracked.txt"), "base\n")?;
-    let config = config(&workspace, &root)?;
+    let config = config(&workspace, root)?;
     let mut model = Fixture {
         replies: VecDeque::from([
             call(
@@ -143,7 +135,8 @@ fn undo_works_in_a_non_git_workspace() -> Result<()> {
 
 #[test]
 fn undo_restores_dirty_added_deleted_and_permissions_without_ignored_files() -> Result<()> {
-    let root = root("undo-restore")?;
+    let dir = root("undo-restore")?;
+    let root = dir.path();
     let workspace = root.join("work");
     fs::create_dir_all(&workspace)?;
     git(&workspace, &["init", "-q"])?;
@@ -167,7 +160,7 @@ fn undo_restores_dirty_added_deleted_and_permissions_without_ignored_files() -> 
         workspace.join("modified.txt"),
         fs::Permissions::from_mode(0o640),
     )?;
-    let config = config(&workspace, &root)?;
+    let config = config(&workspace, root)?;
     let mut model = Fixture {
         replies: VecDeque::from([
             call(
@@ -297,7 +290,8 @@ fn undo_restores_dirty_added_deleted_and_permissions_without_ignored_files() -> 
 
 #[test]
 fn ignored_directories_are_collapsed_and_prefix_protected() -> Result<()> {
-    let root = root("undo-ignored-directory")?;
+    let dir = root("undo-ignored-directory")?;
+    let root = dir.path();
     let workspace = root.join("work");
     let target = workspace.join("target");
     fs::create_dir_all(&target)?;
@@ -307,7 +301,7 @@ fn ignored_directories_are_collapsed_and_prefix_protected() -> Result<()> {
     for index in 0..=4096 {
         fs::write(target.join(format!("ignored-{index}.txt")), "")?;
     }
-    let config = config(&workspace, &root)?;
+    let config = config(&workspace, root)?;
     let mut model = Fixture {
         replies: VecDeque::from([
             call(
@@ -365,12 +359,13 @@ fn ignored_directories_are_collapsed_and_prefix_protected() -> Result<()> {
 
 #[test]
 fn undo_preflights_conflicts_and_rechecks_after_confirmation() -> Result<()> {
-    let root = root("undo-conflict")?;
+    let dir = root("undo-conflict")?;
+    let root = dir.path();
     let workspace = root.join("work");
     fs::create_dir_all(&workspace)?;
     git(&workspace, &["init", "-q"])?;
     fs::write(workspace.join("protected.txt"), "base\n")?;
-    let config = config(&workspace, &root)?;
+    let config = config(&workspace, root)?;
     let mut model = Fixture {
         replies: VecDeque::from([
             call(
@@ -422,13 +417,14 @@ fn undo_preflights_conflicts_and_rechecks_after_confirmation() -> Result<()> {
 
 #[test]
 fn snapshot_limits_do_not_fail_the_ordinary_turn() -> Result<()> {
-    let root = root("undo-limit")?;
+    let dir = root("undo-limit")?;
+    let root = dir.path();
     let workspace = root.join("work");
     fs::create_dir_all(&workspace)?;
     for index in 0..=4096 {
         fs::write(workspace.join(format!("file-{index}")), "")?;
     }
-    let config = config(&workspace, &root)?;
+    let config = config(&workspace, root)?;
     let mut model = Fixture {
         replies: VecDeque::from([
             call("echo ok"),
@@ -473,13 +469,14 @@ fn snapshot_limits_do_not_fail_the_ordinary_turn() -> Result<()> {
 
 #[test]
 fn an_aborted_turn_reenables_snapshots_for_the_next_turn() -> Result<()> {
-    let root = root("undo-abort")?;
+    let dir = root("undo-abort")?;
+    let root = dir.path();
     let workspace = root.join("work");
     fs::create_dir_all(&workspace)?;
     for index in 0..=4096 {
         fs::write(workspace.join(format!("file-{index}")), "")?;
     }
-    let config = config(&workspace, &root)?;
+    let config = config(&workspace, root)?;
     let mut model = Fixture {
         replies: VecDeque::from([call("echo partial")]),
     };
@@ -539,14 +536,15 @@ fn cli_undo(workspace: &Path, config: &Path, state: &Path, session: &str) -> Res
 
 #[test]
 fn daemon_undo_keeps_the_session_usable() -> Result<()> {
-    let root = root("undo-daemon")?;
+    let dir = root("undo-daemon")?;
+    let root = dir.path();
     let workspace = root.join("work");
     let state = root.join("state");
     fs::create_dir_all(&workspace)?;
     git(&workspace, &["init", "-q"])?;
     fs::write(workspace.join("a.txt"), "a0\n")?;
     fs::write(workspace.join("b.txt"), "b0\n")?;
-    let config = config(&workspace, &root)?;
+    let config = config(&workspace, root)?;
     let config_path = root.join("config.toml");
     let mut model = Fixture {
         replies: VecDeque::from([
@@ -617,11 +615,12 @@ fn daemon_undo_keeps_the_session_usable() -> Result<()> {
 
 #[test]
 fn undo_refuses_permission_and_file_type_changes_made_after_the_turn() -> Result<()> {
-    let root = root("undo-after-state")?;
+    let dir = root("undo-after-state")?;
+    let root = dir.path();
     let workspace = root.join("work");
     fs::create_dir_all(&workspace)?;
     fs::write(workspace.join("a.txt"), "base\n")?;
-    let config = config(&workspace, &root)?;
+    let config = config(&workspace, root)?;
     let mut model = Fixture {
         replies: VecDeque::from([
             call("printf 'agent\\n' > a.txt; printf 'new\\n' > b.txt; echo done"),
@@ -664,11 +663,12 @@ fn undo_refuses_permission_and_file_type_changes_made_after_the_turn() -> Result
 
 #[test]
 fn undo_restores_files_deleted_together_with_their_directory() -> Result<()> {
-    let root = root("undo-deleted-directory")?;
+    let dir = root("undo-deleted-directory")?;
+    let root = dir.path();
     let workspace = root.join("work");
     fs::create_dir_all(workspace.join("sub/deep"))?;
     fs::write(workspace.join("sub/deep/f.txt"), "kept\n")?;
-    let config = config(&workspace, &root)?;
+    let config = config(&workspace, root)?;
     let mut model = Fixture {
         replies: VecDeque::from([call("rm -r sub; echo done"), reply("done")]),
     };
@@ -740,11 +740,12 @@ fn revert_on_terminal(
 
 #[test]
 fn cli_revert_asks_on_a_terminal_and_never_accepts_without_one() -> Result<()> {
-    let root = root("undo-cli-answers")?;
+    let dir = root("undo-cli-answers")?;
+    let root = dir.path();
     let workspace = root.join("work");
     fs::create_dir_all(&workspace)?;
     fs::write(workspace.join("a.txt"), "base\n")?;
-    let config = config(&workspace, &root)?;
+    let config = config(&workspace, root)?;
     let mut model = Fixture {
         replies: VecDeque::from([call("printf 'agent\\n' > a.txt; echo done"), reply("done")]),
     };
@@ -791,7 +792,7 @@ fn cli_revert_asks_on_a_terminal_and_never_accepts_without_one() -> Result<()> {
     }
     // On a terminal only a plain yes counts.
     for answer in ["\r", "n\r", "yes please\r", "y\x1b\r", "\x04"] {
-        let (success, screen) = revert_on_terminal(&workspace, &root, &id, answer)?;
+        let (success, screen) = revert_on_terminal(&workspace, root, &id, answer)?;
         assert!(success, "{answer:?}: {screen}");
         assert!(screen.contains("a.txt"), "{screen}");
         assert!(
@@ -800,7 +801,7 @@ fn cli_revert_asks_on_a_terminal_and_never_accepts_without_one() -> Result<()> {
         );
         unchanged()?;
     }
-    let (success, screen) = revert_on_terminal(&workspace, &root, &id, " YES \r")?;
+    let (success, screen) = revert_on_terminal(&workspace, root, &id, " YES \r")?;
     assert!(success, "{screen}");
     assert_eq!(fs::read_to_string(workspace.join("a.txt"))?, "base\n");
 

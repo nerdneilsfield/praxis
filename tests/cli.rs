@@ -3,25 +3,25 @@ use serde_json::{Value, json};
 use std::{
     env, fs,
     io::{BufRead, BufReader, Write},
-    path::PathBuf,
     process::{Command, Output, Stdio},
     time::{Duration, Instant},
 };
 
 struct Fixture {
-    root: PathBuf,
+    root: tempfile::TempDir,
     server: MockServer,
 }
 
 impl Fixture {
     fn new(name: &str) -> Self {
-        let root = env::temp_dir().join(format!("praxis-cli-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
+        let root = tempfile::Builder::new()
+            .prefix(&format!("praxis-cli-{name}-"))
+            .tempdir()
+            .unwrap();
         let server = MockServer::start();
-        fs::write(root.join("config.toml"), "[model]\nname='local/m'\n").unwrap();
+        fs::write(root.path().join("config.toml"), "[model]\nname='local/m'\n").unwrap();
         fs::write(
-            root.join("models.json"),
+            root.path().join("models.json"),
             json!({"providers": {"local": {
                 "baseUrl": format!("{}/v1", server.base_url()),
                 "api": "openai-completions",
@@ -35,17 +35,18 @@ impl Fixture {
     }
 
     fn command(&self) -> Command {
+        let root = self.root.path();
         let mut command = Command::new(env!("CARGO_BIN_EXE_praxis"));
         command
             .env_clear()
             .env("PATH", env::var_os("PATH").unwrap())
-            .env("HOME", &self.root)
+            .env("HOME", root)
             .args(["--workspace"])
-            .arg(&self.root)
+            .arg(root)
             .arg("--config")
-            .arg(self.root.join("config.toml"))
+            .arg(root.join("config.toml"))
             .arg("--state-dir")
-            .arg(&self.root);
+            .arg(root);
         command
     }
 
@@ -66,7 +67,6 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = self.command().args(["daemon", "stop"]).output();
-        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -253,7 +253,7 @@ fn programs_in_a_turn_run_the_user_cli_for_exec_and_sessions() {
 fn doctor_lists_a_config_error_as_a_failed_check() {
     let fixture = Fixture::new("doctor");
     fs::write(
-        fixture.root.join("config.toml"),
+        fixture.root.path().join("config.toml"),
         "[model]\nname='local/m'\nbogus_key=1\n",
     )
     .unwrap();
@@ -311,8 +311,8 @@ fn exec_exits_3_when_another_terminal_cancels_the_turn() {
 #[test]
 fn custom_provider_login_writes_auth_and_models_and_refresh_resyncs() {
     let fixture = Fixture::new("custom-provider");
-    fs::remove_file(fixture.root.join("models.json")).unwrap();
-    fs::write(fixture.root.join("config.toml"), "").unwrap();
+    fs::remove_file(fixture.root.path().join("models.json")).unwrap();
+    fs::write(fixture.root.path().join("config.toml"), "").unwrap();
 
     let mut initial = fixture.server.mock(|when, then| {
         when.method(GET)
@@ -345,12 +345,13 @@ fn custom_provider_login_writes_auth_and_models_and_refresh_resyncs() {
     initial.assert();
 
     let auth: Value =
-        serde_json::from_str(&fs::read_to_string(fixture.root.join("auth.json")).unwrap()).unwrap();
+        serde_json::from_str(&fs::read_to_string(fixture.root.path().join("auth.json")).unwrap())
+            .unwrap();
     assert_eq!(auth["my-gw"]["type"], "api_key");
     assert_eq!(auth["my-gw"]["key"], "sk-custom-1");
 
     let models_file: Value =
-        serde_json::from_str(&fs::read_to_string(fixture.root.join("models.json")).unwrap())
+        serde_json::from_str(&fs::read_to_string(fixture.root.path().join("models.json")).unwrap())
             .unwrap();
     assert_eq!(
         models_file["providers"]["my-gw"]["baseUrl"],

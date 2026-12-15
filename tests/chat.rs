@@ -28,19 +28,11 @@ fn run_chat(
     marker: &str,
     final_text: &str,
 ) {
-    let test = std::thread::current()
-        .name()
-        .unwrap_or("unnamed")
-        .to_owned();
-    let root = env::temp_dir().join(format!(
-        "praxis-chat-{test}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&root).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("praxis-chat-")
+        .tempdir()
+        .unwrap();
+    let root = dir.path();
     let config = root.join("config.toml");
     fs::write(&config, "[model]\nname='local-chat'\n").unwrap();
 
@@ -194,15 +186,15 @@ fn run_chat(
     let output = Command::new(env!("CARGO_BIN_EXE_praxis"))
         .env_clear()
         .env("PATH", env::var_os("PATH").unwrap())
-        .env("HOME", &root)
+        .env("HOME", root)
         .env("TEST_GATEWAY_KEY", "gateway-token")
         .env("PRAXIS_TEST_HEADER", "header-secret")
         .arg("--workspace")
-        .arg(&root)
+        .arg(root)
         .arg("--config")
         .arg(&config)
         .arg("--state-dir")
-        .arg(&root)
+        .arg(root)
         .args(["exec", "--foreground", "test"])
         .output()
         .unwrap();
@@ -272,7 +264,7 @@ mod scripted {
     };
     use serde_json::{Value, json};
     use std::{
-        env, fs,
+        fs,
         io::{BufRead, BufReader, Read, Write},
         net::TcpListener,
         path::PathBuf,
@@ -281,6 +273,7 @@ mod scripted {
     };
 
     pub struct Gateway {
+        _dir: tempfile::TempDir,
         pub root: PathBuf,
         pub config: Config,
         pub bodies: Arc<Mutex<Vec<Value>>>,
@@ -288,19 +281,11 @@ mod scripted {
 
     /// Serve the scripted SSE bodies in order and record every request body.
     pub fn gateway(api: &str, bodies: Vec<String>) -> Gateway {
-        let test = thread::current()
-            .name()
-            .unwrap_or("unnamed")
-            .replace("::", "-");
-        let root = env::temp_dir().join(format!(
-            "praxis-chat-{test}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&root).unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("praxis-chat-")
+            .tempdir()
+            .unwrap();
+        let root = dir.path().to_path_buf();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -352,6 +337,7 @@ mod scripted {
         })
         .unwrap();
         Gateway {
+            _dir: dir,
             root,
             config,
             bodies: seen,

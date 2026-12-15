@@ -10,20 +10,16 @@ use std::{
     env, fs,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Stdio},
     thread,
 };
 
-fn root(name: &str) -> PathBuf {
-    env::temp_dir().join(format!(
-        "praxis-{name}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ))
+fn root(name: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("praxis-{name}-"))
+        .tempdir()
+        .unwrap()
 }
 
 fn cli(home: &Path, workspace: &Path, state: &Path, config: &Path) -> Command {
@@ -55,7 +51,8 @@ fn output(command: &mut Command, args: &[&str]) -> Result<std::process::Output> 
 
 #[test]
 fn cli_trust_status_is_independent_of_project_config() -> Result<()> {
-    let root = root("trust-cli");
+    let dir = root("trust-cli");
+    let root = dir.path();
     let home = root.join("home");
     let workspace = root.join("work");
     let state = root.join("state");
@@ -179,7 +176,8 @@ fn respond(stream: &mut TcpStream, output: Value) -> Result<()> {
 
 #[test]
 fn non_tty_run_skips_project_inputs_but_keeps_shell() -> Result<()> {
-    let root = root("trust-nontty");
+    let dir = root("trust-nontty");
+    let root = dir.path();
     let home = root.join("home");
     let workspace = root.join("work");
     let state = root.join("state");
@@ -301,7 +299,8 @@ impl Approver for Unused {
 
 #[test]
 fn revocation_protects_resume_reload_and_refine() -> Result<()> {
-    let root = root("trust-revoke");
+    let dir = root("trust-revoke");
+    let root = dir.path();
     let home = root.join("home");
     let workspace = root.join("work");
     let state = root.join("state");
@@ -383,7 +382,8 @@ fn revocation_protects_resume_reload_and_refine() -> Result<()> {
 
 #[test]
 fn project_skills_and_mcp_servers_load_only_while_the_workspace_is_trusted() -> Result<()> {
-    let root = root("trust-extensions");
+    let dir = root("trust-extensions");
+    let root = dir.path();
     let home = root.join("home");
     let workspace = root.join("work");
     let state = root.join("state");
