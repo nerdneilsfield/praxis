@@ -244,6 +244,15 @@ pub(crate) enum Request {
     ScheduleList,
     #[serde(rename = "schedule.remove")]
     ScheduleRemove { id: String },
+    /// Fetch a page over HTTP. The host makes the request, so a network
+    /// sandbox around the interpreter does not apply to it.
+    #[serde(rename = "web.fetch")]
+    WebFetch {
+        url: String,
+        /// Return the response body as it is instead of converting HTML.
+        #[serde(default)]
+        raw: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -274,6 +283,9 @@ pub enum Action {
     /// Schedule prompts for this or another session
     #[command(subcommand)]
     Schedule(Schedule),
+    /// Fetch a web page
+    #[command(subcommand)]
+    Web(Web),
 }
 #[derive(Subcommand)]
 pub enum Output {
@@ -418,6 +430,17 @@ pub enum Schedule {
     },
 }
 
+#[derive(Subcommand)]
+pub enum Web {
+    /// Fetch a URL and return the page as Markdown, with its outputId
+    Fetch {
+        url: String,
+        /// Return the response body as it is instead of converting HTML
+        #[arg(long)]
+        raw: bool,
+    },
+}
+
 pub const ENDPOINT: &str = "PRAXIS_HOST";
 pub const TOKEN: &str = "PRAXIS_CALL_TOKEN";
 
@@ -456,6 +479,7 @@ pub(crate) fn code_of(message: &str) -> &'static str {
         || message == "process.start requires a command string"
         || message.starts_with("process task id must be")
         || message.starts_with("invalid host request: ")
+        || message.starts_with("web.fetch ")
         || message.contains("arguments must be an object")
     {
         "invalid"
@@ -613,6 +637,7 @@ fn to_request(action: Action) -> Result<Request> {
         },
         Action::Schedule(Schedule::List) => Request::ScheduleList,
         Action::Schedule(Schedule::Rm { id }) => Request::ScheduleRemove { id },
+        Action::Web(Web::Fetch { url, raw }) => Request::WebFetch { url, raw },
     })
 }
 
@@ -698,6 +723,10 @@ mod tests {
         assert_eq!(code_of("unknown session abc"), "not_found");
         assert_eq!(code_of("ambiguous session abcdef"), "invalid");
         assert_eq!(code_of("max_wake_depth 3 reached"), "limit");
+        assert_eq!(
+            code_of("web.fetch accepts http and https urls, not ftp"),
+            "invalid"
+        );
         assert_eq!(code_of("Transport closed"), "failed");
     }
 }

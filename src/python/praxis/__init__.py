@@ -512,6 +512,31 @@ class todo:
 
 
 @dataclass
+class Fetched:
+    """web.fetch 的结果。text 受 result_bytes 限制，完整正文用 output.lines(outputId) 读取。"""
+
+    url: str
+    status: int
+    contentType: str | None
+    text: str
+    outputId: str
+    truncated: bool
+
+
+class web:
+    """网页抓取。请求由宿主发出，不受解释器所在环境的网络限制。"""
+
+    @staticmethod
+    async def fetch(url, *, raw=False):
+        """GET 一个 http 或 https 地址，跟随重定向，30 秒超时。
+
+        HTML 转成 Markdown，其余类型原样返回；raw 为真时不转换。url 是重定向
+        之后的最终地址。
+        """
+        return _take(Fetched, await _call("web.fetch", url=url, raw=raw or None))
+
+
+@dataclass
 class Status:
     """agent.status 和 agent.list 的一项。status 是 running、idle、failed 或 cancelled。"""
 

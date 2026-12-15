@@ -65,6 +65,32 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
             await praxis.history.read(limit=2)
         self.assertEqual(host.requests[0][1]["limit"], 2)
 
+    async def test_web_fetch_request_omits_raw_unless_asked(self):
+        result = {
+            "url": "https://example.com/",
+            "status": 200,
+            "contentType": "text/html",
+            "text": "# Hello",
+            "outputId": "o1",
+            "truncated": False,
+        }
+        async with FakeHost({"result": result}) as host:
+            page = await praxis.web.fetch("https://example.com")
+        self.assertEqual((page.url, page.status, page.text, page.outputId), (
+            "https://example.com/",
+            200,
+            "# Hello",
+            "o1",
+        ))
+        self.assertEqual(page.contentType, "text/html")
+        self.assertFalse(page.truncated)
+        self.assertEqual(
+            host.requests[0][1], {"op": "web.fetch", "url": "https://example.com"}
+        )
+        async with FakeHost({"result": result}) as host:
+            await praxis.web.fetch("https://example.com", raw=True)
+        self.assertEqual(host.requests[0][1]["raw"], True)
+
     async def test_error_codes(self):
         cases = {
             "not_found": praxis.NotFound,

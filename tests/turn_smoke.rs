@@ -4,7 +4,12 @@ use praxis::{
 };
 
 use serde_json::{Value, json};
-use std::{env, fs};
+use std::{
+    env, fs,
+    io::{BufRead, Write},
+    net::TcpListener,
+    thread,
+};
 
 struct Fixture {
     replies: std::vec::IntoIter<Value>,
@@ -667,4 +672,116 @@ fn unknown_function_returns_feedback_and_turn_recovers() -> Result<()> {
         "{feedback}"
     );
     Ok(())
+}
+
+/// Answer one request per page on a local port and return the base URL. The
+/// thread ends after the last page.
+fn serve_pages(pages: &[(&str, &str)]) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let pages: Vec<(String, String)> = pages
+        .iter()
+        .map(|(kind, body)| (kind.to_string(), body.to_string()))
+        .collect();
+    thread::spawn(move || {
+        for (kind, body) in pages {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    base
+}
+
+#[test]
+fn web_fetch_converts_html_and_archives_the_whole_page() {
+    let page = "<html><head><style>p{color:red}</style></head><body><h1>Hello</h1><p>world <a href=\"/x\">link</a></p><script>let x = 0;</script></body></html>";
+    let base = serve_pages(&[
+        ("text/html; charset=utf-8", page),
+        ("text/html", page),
+        ("application/json", "{\"a\":1}"),
+        ("text/html", page),
+        ("text/html", page),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let out = run_calls(
+        dir.path(),
+        "",
+        vec![
+            py(&format!(
+                "page = await praxis.web.fetch({base:?})\nprint(page.status, page.contentType, page.truncated, page.url)\nprint(page.outputId)\nprint(page.text, end=\"\")"
+            )),
+            py(
+                "whole = await praxis.output.lines(page.outputId)\nprint(whole.nextOffset, whole.eof)",
+            ),
+            py(&format!(
+                "raw = await praxis.web.fetch({base:?}, raw=True)\nprint(raw.contentType)\nprint(raw.text, end=\"\")"
+            )),
+            py(&format!(
+                "data = await praxis.web.fetch({base:?})\nprint(data.contentType, data.text)"
+            )),
+            sh(&format!(
+                "praxis host web fetch {base} | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"text\"].splitlines()[0])'"
+            )),
+            py(
+                "try:\n    await praxis.web.fetch(\"ftp://example.com/x\")\nexcept ValueError as exc:\n    print(\"ValueError\", exc)",
+            ),
+        ],
+    );
+    let first = out[0]["output"].as_str().unwrap();
+    let lines: Vec<&str> = first.lines().collect();
+    assert_eq!(
+        lines[0],
+        format!("200 text/html; charset=utf-8 False {base}/"),
+        "{first}"
+    );
+    assert_eq!(lines[2], "# Hello", "{first}");
+    let markdown = lines[2..].join("\n");
+    assert_eq!(markdown, "# Hello\n\nworld [link](/x)", "{first}");
+    assert!(
+        !first.contains("let x") && !first.contains("color:red"),
+        "{first}"
+    );
+    let id = lines[1];
+    assert!(!id.is_empty(), "{first}");
+    let whole: Vec<&str> = out[1]["output"].as_str().unwrap().lines().collect();
+    assert_eq!(whole[0], format!("{} True", markdown.len()), "{:?}", out[1]);
+    let raw = out[2]["output"].as_str().unwrap();
+    assert_eq!(raw, format!("text/html\n{page}"), "{raw}");
+    assert_eq!(
+        out[3]["output"].as_str().unwrap(),
+        "application/json {\"a\":1}\n"
+    );
+    assert_eq!(out[4]["output"].as_str().unwrap(), "# Hello\n");
+    let refused = out[5]["output"].as_str().unwrap();
+    assert!(refused.starts_with("ValueError "), "{refused}");
+
+    // A small result_bytes cuts the text; the outputId still reads the whole page.
+    let out = run_calls(
+        dir.path(),
+        "result_bytes=10",
+        vec![
+            py(&format!(
+                "page = await praxis.web.fetch({base:?})\nprint(page.truncated, len(page.text))"
+            )),
+            py("print((await praxis.output.lines(page.outputId)).nextOffset)"),
+        ],
+    );
+    assert_eq!(out[0]["output"].as_str().unwrap(), "True 10\n");
+    assert_eq!(
+        out[1]["output"].as_str().unwrap(),
+        format!("{}\n", markdown.len())
+    );
 }

@@ -111,7 +111,7 @@ turn continues in background · praxis --session <id>
 | `praxis schedule add\|list\|rm` | 新增（`--at` / `--every` / `--cron`，可选 `--session`）、列出（可选 `--session` / `--json`）或删除定时任务 |
 | `praxis doctor [--json]` | 检查工作区、配置、项目信任、Daemon 与依赖工具，存在 `FAIL` 时退出码为 `1` |
 | `praxis acp` | 通过 stdio 启动 Agent Client Protocol 服务端 |
-| `praxis host <COMMAND>` | 在运行中的模型代码内访问宿主（`output`、`history`、`process`、`skills`、`mcp`、`agent`、`session`、`schedule`）；在回合外调用会报错 |
+| `praxis host <COMMAND>` | 在运行中的模型代码内访问宿主（`output`、`history`、`process`、`skills`、`mcp`、`agent`、`session`、`schedule`、`web`）；在回合外调用会报错 |
 
 ### 退出码
 

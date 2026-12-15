@@ -405,6 +405,10 @@ impl Kernels {
         let servers = mcp.servers();
         let mcp = &*mcp;
         let mut pending = Vec::new();
+        let mut fetches: Vec<(
+            UnixStream,
+            mpsc::Receiver<std::result::Result<Fetched, String>>,
+        )> = Vec::new();
         // Set when this execution ends: a `user.ask` it left waiting is over.
         let ended = Arc::new(AtomicBool::new(false));
         let outcome = thread::scope(|scope| -> Result<_> {
@@ -434,6 +438,20 @@ impl Kernels {
                 let ready = take_requests(&mut pending, &token)?;
                 if ready.is_empty() {
                     thread::sleep(Duration::from_millis(3));
+                }
+                // A fetch answers when its request returns, so that the
+                // connection it came in on does not hold the loop.
+                for (stream, fetched) in std::mem::take(&mut fetches) {
+                    match fetched.try_recv() {
+                        Ok(result) => host::respond(
+                            stream,
+                            result
+                                .map_err(Into::into)
+                                .and_then(|fetched| store(history, fetched, options.result_bytes)),
+                        ),
+                        Err(mpsc::TryRecvError::Empty) => fetches.push((stream, fetched)),
+                        Err(mpsc::TryRecvError::Disconnected) => {}
+                    }
                 }
                 for (stream, req) in ready {
                     let cancellation = cancel.clone();
@@ -556,6 +574,15 @@ impl Kernels {
                                     }),
                                 )
                             });
+                        }
+                        Request::WebFetch { url, raw } => {
+                            let (tx, rx) = mpsc::channel();
+                            scope.spawn(move || {
+                                let _ = tx.send(
+                                    fetch(&url, raw, &cancellation).map_err(|e| e.to_string()),
+                                );
+                            });
+                            fetches.push((stream, rx));
                         }
                         req => {
                             let result = (|| -> Result<Value> {
@@ -720,7 +747,8 @@ impl Kernels {
                                     | Request::UserAsk { .. }
                                     | Request::ScheduleAdd { .. }
                                     | Request::ScheduleList
-                                    | Request::ScheduleRemove { .. } => unreachable!(),
+                                    | Request::ScheduleRemove { .. }
+                                    | Request::WebFetch { .. } => unreachable!(),
                                 })
                             })();
                             host::respond(stream, result);
@@ -752,6 +780,93 @@ impl Kernels {
             json!({"exitCode":status,"cwd":cwd,"stateReset":reset,"outputId":output_id,"output":String::from_utf8_lossy(&bytes),"truncated":size>bytes.len() as u64}),
         )
     }
+}
+/// The response of `web.fetch`, before its body is archived.
+struct Fetched {
+    url: String,
+    status: u16,
+    content_type: Option<String>,
+    body: String,
+    raw: bool,
+}
+
+/// GET one http or https URL and follow its redirects. The host makes the
+/// request, so the network rules that bind the interpreter do not apply.
+fn fetch(url: &str, raw: bool, cancellation: &Cancellation) -> Result<Fetched> {
+    let target = url::Url::parse(url).map_err(|error| format!("web.fetch url: {error}"))?;
+    if !matches!(target.scheme(), "http" | "https") {
+        return Err(format!(
+            "web.fetch accepts http and https urls, not {}",
+            target.scheme()
+        )
+        .into());
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()?;
+        let request = async {
+            let response = client.get(target).send().await?;
+            Ok::<_, reqwest::Error>(Fetched {
+                url: response.url().to_string(),
+                status: response.status().as_u16(),
+                content_type: response
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned),
+                body: response.text().await?,
+                raw,
+            })
+        };
+        tokio::select! {
+            fetched = request => Ok(fetched?),
+            _ = async {
+                while !cancellation.is_cancelled() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            } => Err("turn cancelled".into()),
+        }
+    })
+}
+
+/// Archive the body of a fetched page. The caller sees its first
+/// `result_bytes` bytes and reads the rest with `output.lines(outputId)`.
+fn store(history: &History, fetched: Fetched, result_bytes: usize) -> Result<Value> {
+    let html = fetched
+        .content_type
+        .as_deref()
+        .is_some_and(|kind| kind.contains("html"));
+    let (extension, body) = match (html, fetched.raw) {
+        (true, false) => (
+            "md",
+            htmd::HtmlToMarkdown::builder()
+                .skip_tags(vec!["script", "style"])
+                .build()
+                .convert(&fetched.body)?,
+        ),
+        (true, true) => ("html", fetched.body),
+        (false, _) => ("txt", fetched.body),
+    };
+    let (output_id, _, ()) = history.archive(extension, |mut file| {
+        file.write_all(body.as_bytes())?;
+        Ok(())
+    })?;
+    let mut cut = result_bytes.min(body.len());
+    while !body.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    Ok(json!({
+        "url": fetched.url,
+        "status": fetched.status,
+        "contentType": fetched.content_type,
+        "text": &body[..cut],
+        "outputId": output_id,
+        "truncated": cut < body.len(),
+    }))
 }
 /// Run one `agent.*` request. Waiting and event streams run on their own
 /// thread so this turn can keep accepting host requests.

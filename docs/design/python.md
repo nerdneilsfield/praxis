@@ -126,6 +126,8 @@ todo.update(id, *, status=None, text=None) -> Todo
 schedule.add(prompt: str, *, at: str | float | None = None, every: str | float | None = None, cron: str | None = None, session: Session | str | None = None) -> str
 schedule.list() -> list[Schedule]
 schedule.remove(id: str) -> None
+# 网页
+web.fetch(url: str, *, raw: bool = False) -> Fetched
 ```
 
 `Todo` 的字段是 `id`、`text`、`status`。`todo.set` 替换整个列表，`items` 的每项可以是字符串，或 `{id?, text, status?}` 字典；缺少 `id` 时在会话内递增分配，缺少 `status` 时为 `pending`。`status` 取 `pending | in_progress | done`。每次修改写入一条替换完整列表的 `todo_updated` 事件。`todo.update` 返回修改后的 `Todo`。
@@ -136,6 +138,8 @@ schedule.remove(id: str) -> None
 `mcp.call` 把关键字参数序列化为 JSON 对象。结果若 `isError` 为真，抛出 `McpError`，消息是 text 内容；否则有 `structuredContent` 就返回它；否则把 `type` 为 `text` 的内容按顺序拼接，能 `json.loads` 就返回解析结果，不能就保留字符串；都没有时返回原始字典。
 
 `Process.wait` 由库每 `0.05` 秒轮询一次 `read`，直到 `exitCode` 不是 `None`，宿主不新增请求；到达 `timeout` 时抛出内置 `TimeoutError`。
+
+`web.fetch` 由宿主发出 HTTP 请求：只发 GET，跟随重定向，30 秒超时，只接受 http 和 https。请求不经过解释器所在的进程，所以不受解释器的网络限制。HTML 用 htmd 转成 Markdown（跳过 `script` 与 `style`），其余类型原样返回；`raw=True` 时一律不转换。返回的 `Fetched` 含 `url`（重定向后的最终地址）、`status`、`contentType`、`text`、`outputId` 和 `truncated`；正文写入输出归档，`text` 只带前 `[execution].result_bytes` 字节，完整内容用 `output.lines(outputId)` 读取。
 
 `delegate` 在库内相当于 `spawn(..., notify=False)` 后立即 `wait()`，防止等待返回后又向父会话重复入队通知。这个协程被取消时，库先向子会话发送 `cancel`，再把取消继续抛出。
 
@@ -159,11 +163,11 @@ schedule.remove(id: str) -> None
 | code | 异常 | 典型场景 |
 | --- | --- | --- |
 | `not_found` | `NotFound` | 会话、产物 `outputId`、问题 ID、技能、MCP 服务或 Todo 项不存在 |
-| `invalid` | `ValueError` | 参数不合法，例如 `seq` 超出范围或在非 Git 仓库使用 `worktree=True` |
+| `invalid` | `ValueError` | 参数不合法，例如 `seq` 超出范围、在非 Git 仓库使用 `worktree=True`、`web.fetch` 的地址不是 http 或 https |
 | `denied` | `Denied` | 操作不在当前会话权限内，例如嵌套派生或跨权限操作他人的子会话 |
 | `busy` | `Busy` | 目标会话正在执行不能并行的互斥操作 |
 | `limit` | `LimitExceeded` | 超出并发上限或跨会话唤醒深度限制 |
-| `failed` | `AgentFailed` | 子会话的回合失败，`message` 是失败原因 |
+| `failed` | `AgentFailed` | 子会话的回合失败或网页抓取失败（连接失败、超时），`message` 是失败原因 |
 | `cancelled` | `Cancelled` | 子会话的回合被取消 |
 | `mcp` | `McpError` | MCP 服务返回错误 |
 | `declined` | `Declined` | 用户拒绝回答 `ask_user`，或提问超时、回合被取消 |
@@ -172,7 +176,7 @@ schedule.remove(id: str) -> None
 
 ## 系统提示
 
-系统提示列出当前实际加载的模块概览——包括 `praxis` 异步库（支持顶层 `await`）、`history`/`output`/`process`/`skills`/`mcp`/`context`/`goal`/`todo`/`schedule`、子会话操作（`spawn`、`wait`、`agents`、`delegate`、`parent`）、跨会话协作（`sessions()`、`session(ref)` 及其方法、`reply`）、组操作（`group(name)`）和向用户提问（`ask_user`，抛出 `Declined`），并附上 `await praxis.history.read(limit=20)` 与并发 `spawn` 再 `wait` 的简短示例，不把完整函数签名、docstring 或参数 schema 固定在系统前缀里，以免模型每次推理都为此付费。完整参数与文档由 `help(praxis)` 提供，MCP 工具结构由 `mcp.tools(server)` 按需取得。
+系统提示列出当前实际加载的模块概览——包括 `praxis` 异步库（支持顶层 `await`）、`history`/`output`/`process`/`skills`/`mcp`/`context`/`goal`/`todo`/`schedule`/`web`、子会话操作（`spawn`、`wait`、`agents`、`delegate`、`parent`）、跨会话协作（`sessions()`、`session(ref)` 及其方法、`reply`）、组操作（`group(name)`）和向用户提问（`ask_user`，抛出 `Declined`），并附上 `await praxis.history.read(limit=20)` 与并发 `spawn` 再 `wait` 的简短示例，不把完整函数签名、docstring 或参数 schema 固定在系统前缀里，以免模型每次推理都为此付费。完整参数与文档由 `help(praxis)` 提供，MCP 工具结构由 `mcp.tools(server)` 按需取得。
 
 ## 权限
 
