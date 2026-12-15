@@ -499,12 +499,11 @@ impl App {
         }
     }
 
-    pub fn find_mut(&mut self, id: u64) -> Option<&mut Tab> {
-        self.tabs.iter_mut().find(|tab| tab.id == id)
-    }
-
     pub fn has_tab(&self, id: u64) -> bool {
-        self.tabs.iter().any(|tab| tab.id == id)
+        self.tabs
+            .iter()
+            .chain(self.peeks.iter())
+            .any(|tab| tab.id == id)
     }
 
     /// The worker that followed a tab is done.

@@ -443,7 +443,7 @@ impl Driver {
             } => {
                 let mut effects = Vec::new();
                 let is_active = self.app.id == id;
-                if let Some(tab) = self.app.find_mut(id)
+                if let Some(tab) = self.app.find(id)
                     && tab.session.as_deref() == Some(&session)
                 {
                     if !events.is_empty() {
@@ -463,7 +463,7 @@ impl Driver {
             }
             Msg::SubEvent(id, session, event) => {
                 let is_active = self.app.id == id;
-                if let Some(tab) = self.app.find_mut(id)
+                if let Some(tab) = self.app.find(id)
                     && tab.session.as_deref() == Some(&session)
                 {
                     let kind = event.kind.clone();
@@ -491,7 +491,7 @@ impl Driver {
             }
             Msg::SubDelta(id, session, turn_id, delta) => {
                 let is_active = self.app.id == id;
-                if let Some(tab) = self.app.find_mut(id)
+                if let Some(tab) = self.app.find(id)
                     && tab.session.as_deref() == Some(&session)
                     && turn_id.is_none_or(|t| Some(t) == tab.turn_id)
                 {
@@ -510,7 +510,7 @@ impl Driver {
             }
             Msg::TurnAccepted(id, generation, started) => {
                 let is_active = self.app.id == id;
-                if let Some(tab) = self.app.find_mut(id).filter(|t| t.generation == generation) {
+                if let Some(tab) = self.app.find(id).filter(|t| t.generation == generation) {
                     let prev = tab.session.clone();
                     tab.session = Some(started.session_id.clone());
                     tab.begin(Some(started.turn_id));
@@ -526,7 +526,7 @@ impl Driver {
                 Vec::new()
             }
             Msg::UndoDone(id, generation, result) => {
-                if let Some(tab) = self.app.find_mut(id).filter(|t| t.generation == generation) {
+                if let Some(tab) = self.app.find(id).filter(|t| t.generation == generation) {
                     match result {
                         Ok(text) => {
                             tab.set_notice(&text);
@@ -578,7 +578,7 @@ impl Driver {
                     self.app.created(tab, id.clone());
                     self.ensure_subscribed(tab, &id, after);
                 }
-                if let Some(tab) = self.app.find_mut(tab) {
+                if let Some(tab) = self.app.find(tab) {
                     match op {
                         ControlOp::SetModel(model) => tab.model = Some(model),
                         ControlOp::SetEffort(effort) => tab.effort = Some(effort),
@@ -589,7 +589,7 @@ impl Driver {
                 Vec::new()
             }
             Msg::Control(tab, Err(error)) => {
-                if let Some(tab) = self.app.find_mut(tab) {
+                if let Some(tab) = self.app.find(tab) {
                     tab.hint = Some(error);
                 }
                 Vec::new()
@@ -673,7 +673,7 @@ impl Driver {
                 Vec::new()
             }
             Msg::CompleteDone(tab_id, word, names) => {
-                if let Some(tab) = self.app.find_mut(tab_id) {
+                if let Some(tab) = self.app.find(tab_id) {
                     tab.apply_completion(&word, &names);
                 }
                 Vec::new()
@@ -1119,7 +1119,7 @@ impl Driver {
     /// A new worker follows the tab; the frames of the one before are dropped.
     fn follow(&mut self, tab: u64) -> u64 {
         self.generation += 1;
-        if let Some(tab) = self.app.find_mut(tab) {
+        if let Some(tab) = self.app.find(tab) {
             tab.generation = self.generation;
         }
         self.generation

@@ -103,7 +103,7 @@ fn event(seq: i64, turn: &str, kind: &str, payload: Value) -> Event {
 
 fn delta(app: &mut App, text: &str) {
     let id = app.tabs()[app.active()].id;
-    app.find_mut(id).unwrap().delta(text);
+    app.find(id).unwrap().delta(text);
 }
 
 fn key(code: KeyCode) -> KeyEvent {
