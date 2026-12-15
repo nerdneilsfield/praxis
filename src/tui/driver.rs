@@ -1687,12 +1687,17 @@ async fn fetch_sessions(
     let mut listed: SessionsListResult = client
         .sessions_list(SessionsListParams {
             workspace: Some(cfg.workspace.to_string_lossy().into_owned()),
-            all: Some(false),
+            all: Some(true),
             config: None,
             origin: None,
         })
         .await
         .map_err(|e| rpc_error(e).to_string())?;
+    // Child sessions stay folded unless they wait for a decision: the status
+    // line sends the user here to answer it.
+    listed
+        .sessions
+        .retain(|s| s.parent.is_none() || s.waiting || waiting.contains(&s.session_id));
     listed.sessions.reverse();
     let rows: Vec<popup::PickerRow> = listed
         .sessions
