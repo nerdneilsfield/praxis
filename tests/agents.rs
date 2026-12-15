@@ -2,7 +2,10 @@ mod common;
 
 use praxis::rpc::{
     client::{RpcClient, rpc_error_code, rpc_error_message},
-    types::{GroupSendParams, SessionNotification, SessionQuestionReplyParams, WatchNotification},
+    types::{
+        GroupSendParams, SessionAskNotification, SessionNotification, SessionQuestionReplyParams,
+        WatchNotification,
+    },
 };
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -130,6 +133,14 @@ impl Gateway {
             .send(output)?;
         Ok(())
     }
+
+    fn respond_http_error(&self, status: u16, body: &str) -> Result<()> {
+        self.respond(json!({
+            "gateway_error": true,
+            "status": status,
+            "body": body,
+        }))
+    }
 }
 
 impl Drop for Gateway {
@@ -154,6 +165,16 @@ fn serve(
     let output = responses
         .recv()
         .map_err(|_| "the test dropped the response channel")?;
+    if output.get("gateway_error").and_then(Value::as_bool) == Some(true) {
+        let status = output["status"].as_u64().unwrap_or(500);
+        let body = output["body"].as_str().unwrap_or("error");
+        write!(
+            stream,
+            "HTTP/1.1 {status} Error\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )?;
+        return Ok(());
+    }
     let mut body = String::new();
     let text = common::text(&output);
     if !text.is_empty() {
@@ -2181,6 +2202,142 @@ fn a_host_method_rejects_an_origin_field() -> Result<()> {
         }
     });
     checked?;
+    drop(daemon);
+    Ok(())
+}
+
+struct OpenAsk {
+    rt: tokio::runtime::Runtime,
+    _client: RpcClient,
+    sub: jsonrpsee::core::client::Subscription<SessionAskNotification>,
+}
+
+fn open_ask(
+    state: &Path,
+    session_id: &str,
+    target: &str,
+    text: &str,
+    timeout_ms: u64,
+) -> Result<OpenAsk> {
+    let rt = rpc_rt()?;
+    let sock = praxis::daemon::socket_path(state);
+    let session_id = session_id.to_owned();
+    let target = target.to_owned();
+    let text = text.to_owned();
+    let opened: Result<(
+        RpcClient,
+        jsonrpsee::core::client::Subscription<SessionAskNotification>,
+    )> = rt.block_on(async move {
+        let client =
+            RpcClient::connect_unix(&sock, "agents-test", env!("CARGO_PKG_VERSION"), None).await?;
+        let params = json!({
+            "session_id": session_id,
+            "target": target,
+            "text": text,
+            "timeout": timeout_ms,
+        });
+        match client
+            .subscribe::<_, SessionAskNotification>("session/ask", params, "session/ask/unwait")
+            .await
+        {
+            Ok(sub) => Ok((client, sub)),
+            Err(error) => Err(rpc_error_text(&error).into()),
+        }
+    });
+    let (client, sub) = opened?;
+    Ok(OpenAsk {
+        rt,
+        _client: client,
+        sub,
+    })
+}
+
+fn ask_done(wait: &mut OpenAsk) -> Result<SessionAskNotification> {
+    wait.rt.block_on(async {
+        match tokio::time::timeout(Duration::from_secs(3), wait.sub.next()).await {
+            Ok(Some(Ok(note))) => Ok(note),
+            Ok(Some(Err(error))) => Err(error.to_string().into()),
+            Ok(None) => Err("session/ask closed".into()),
+            Err(_) => Err("session/ask produced no notification".into()),
+        }
+    })
+}
+
+#[test]
+fn a_session_ask_rejects_a_retained_target_and_ends_when_the_turn_fails() -> Result<()> {
+    let layout = Layout::new()?;
+    let workspace = layout.workspace.canonicalize()?;
+    praxis::config::set_project_trust(&layout.state, &workspace, true)?;
+    let workspace = workspace.to_str().ok_or("non UTF-8 workspace")?.to_owned();
+    let mut gateway = Gateway::start()?;
+    let base_url = gateway.base_url();
+    let config = format!("[model]\nname = \"reconnect-test\"\nbase_url = \"{base_url}\"\n");
+    let daemon = Daemon::configured(&layout.home, &layout.workspace, &layout.state, &config)?;
+    let created = |workspace: &str| {
+        rpc_request(
+            &layout.state,
+            "session/create",
+            json!({"workspace": workspace, "model": "reconnect-test", "base_url": base_url}),
+        )
+    };
+    let asker = created(&workspace)?;
+    let asker_id = asker["session_id"].as_str().ok_or("no asker")?.to_owned();
+    let started: Value = rpc_request(
+        &layout.state,
+        "turn/start",
+        json!({
+            "workspace": workspace,
+            "model": "reconnect-test",
+            "base_url": base_url,
+            "turn": {"message": "work before cancel"},
+        }),
+    )?;
+    let paused_id = started["session_id"]
+        .as_str()
+        .ok_or("no session")?
+        .to_owned();
+    let turn_id = started["turn_id"].as_str().ok_or("no turn")?.to_owned();
+    gateway.request(Duration::from_secs(10))?;
+    rpc_request(
+        &layout.state,
+        "turn/cancel",
+        json!({"session_id": paused_id, "turn_id": turn_id}),
+    )?;
+    let rejected = match open_ask(
+        &layout.state,
+        &asker_id,
+        &paused_id,
+        "question while user_paused",
+        2_000,
+    ) {
+        Ok(_) => return Err("session/ask accepted a paused target".into()),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        rejected.contains("busy") && rejected.contains("paused"),
+        "{rejected}"
+    );
+    gateway.respond(final_answer("cancelled"))?;
+    wait_idle(&layout.state, &paused_id)?;
+
+    let target = created(&workspace)?;
+    let target_id = target["session_id"].as_str().ok_or("no target")?.to_owned();
+    let mut asked = open_ask(
+        &layout.state,
+        &asker_id,
+        &target_id,
+        "question whose turn fails",
+        5_000,
+    )?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond_http_error(500, "provider exploded")?;
+    wait_payload(&layout.state, &target_id, "turn_failed")?;
+    match ask_done(&mut asked)? {
+        SessionAskNotification::Done { text, timed_out } => {
+            assert!(!timed_out, "{text}");
+            assert!(!text.is_empty(), "empty failure text");
+        }
+    }
     drop(daemon);
     Ok(())
 }

@@ -2793,6 +2793,28 @@ pub(crate) fn session_ask_op(
             "duplicate question",
         ));
     }
+    if posted.retained {
+        let _ = history::delete_question(&svc.state, &id);
+        let limit = svc.settings.agents.max_wake_depth;
+        if depth >= limit {
+            return Err(OpError::new(
+                crate::rpc::types::RpcErrorCode::Limit,
+                format!("max_wake_depth {limit} reached"),
+            ));
+        }
+        let cap = svc.settings.agents.max_unattended_wakes;
+        let wakes = history::unattended_wakes(&svc.state, &target).map_err(OpError::classify)?;
+        if wakes >= cap {
+            return Err(OpError::new(
+                crate::rpc::types::RpcErrorCode::Limit,
+                format!("max_unattended_wakes {cap} reached"),
+            ));
+        }
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Busy,
+            format!("session {target} is paused"),
+        ));
+    }
     let turn = posted.turn_id.as_deref().unwrap_or("inbox");
     publish_on(
         svc,
@@ -3178,8 +3200,9 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
             _ => None,
         };
         reap_owned(&svc, &parent_id, &turn.id);
-        if let Ok(text) = &outcome {
-            deliver_answers(&svc, &slot.id, &turn_id, text);
+        match &outcome {
+            Ok(text) => deliver_answers(&svc, &slot.id, &turn_id, text),
+            Err(error) => deliver_answers(&svc, &slot.id, &turn_id, &error.to_string()),
         }
         let next = close(&svc, &slot, &turn, outcome, &mut session);
         if let Some((kind, body)) = watch {
