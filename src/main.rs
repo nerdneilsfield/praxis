@@ -812,10 +812,8 @@ fn cli() -> Result<ExitCode> {
                     obj.remove("report");
                 }
                 out_json(&res)?;
-            } else if let Some(report) = res["report"].as_str() {
-                out(report)?;
             } else {
-                out(rpc_format::models_report(&res))?;
+                out(res["report"].as_str().unwrap_or_default())?;
             }
         }
         Action::Auth(AuthAction::Login {

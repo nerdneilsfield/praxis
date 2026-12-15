@@ -70,29 +70,6 @@ fn final_text(items: &[Value]) -> String {
         .collect()
 }
 
-fn hit_rate(cached: u64, input: u64) -> String {
-    cached
-        .saturating_mul(100)
-        .checked_div(input)
-        .map_or_else(|| "-".into(), |percent| format!("{percent}%"))
-}
-
-fn format_cost(cost: f64) -> String {
-    if cost < 0.01 {
-        format!("${cost:.6}")
-    } else {
-        format!("${cost:.4}")
-    }
-}
-
-fn format_latency(ms: u64) -> String {
-    if ms < 1_000 {
-        format!("{ms}ms")
-    } else {
-        format!("{:.2}s", ms as f64 / 1_000.0)
-    }
-}
-
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Execute {
@@ -197,63 +174,6 @@ fn serialize_context<S: serde::Serializer>(
         }),
         serializer,
     )
-}
-
-impl Usage {
-    fn report(&self) -> String {
-        let count = |n: Option<u64>| n.map_or_else(|| "unknown".into(), |n| n.to_string());
-        let cache = |input: Option<u64>, cached: Option<u64>| match (input, cached) {
-            (Some(input), Some(cached)) => format!(
-                "cached {cached} ({}) · uncached {}",
-                hit_rate(cached, input),
-                input.saturating_sub(cached)
-            ),
-            _ => "cached unknown · uncached unknown".into(),
-        };
-        let cost = match self.cost_usd {
-            None => "unknown".into(),
-            Some(cost) if self.unpriced_requests == 0 => format_cost(cost),
-            Some(cost) => format!(
-                "{} + {} unpriced",
-                format_cost(cost),
-                self.unpriced_requests
-            ),
-        };
-        let mut report = self.context.report(false);
-        report.push_str(&format!(
-            "\nusage · {} requests · {} compact · input {} · {} · output {} · cost {cost} · first token {} · tools {} calls / {}",
-            self.requests.len(),
-            self.compactions,
-            count(self.input_tokens),
-            cache(self.input_tokens, self.cached_input_tokens),
-            count(self.output_tokens),
-            self.first_token_ms
-                .map_or_else(|| "unknown".into(), format_latency),
-            self.tool_calls,
-            format_latency(self.tool_ms),
-        ));
-        for request in &self.requests {
-            let write = request
-                .cache_creation_tokens
-                .map(|n| format!(" · cache write {n}"))
-                .unwrap_or_default();
-            report.push_str(&format!(
-                "\nrequest {}#{} · purpose {} · model {} · input {} · {}{write} · output {} · cost {} · first token {}",
-                request.turn,
-                request.seq,
-                request.purpose,
-                request.model.as_deref().unwrap_or("unknown"),
-                count(request.input_tokens),
-                cache(request.input_tokens, request.cached_input_tokens),
-                count(request.output_tokens),
-                request.cost_usd.map_or_else(|| "unknown".into(), format_cost),
-                request
-                    .first_token_ms
-                    .map_or_else(|| "unknown".into(), format_latency),
-            ));
-        }
-        report
-    }
 }
 
 /// One conversation in one workspace, opened by a single writer at a time.
@@ -691,7 +611,7 @@ impl Session {
     }
 
     pub fn usage_report(&self) -> Result<String> {
-        Ok(self.usage()?.report())
+        Ok(crate::rpc::format::usage_report(&self.usage_json()?))
     }
 
     pub fn usage_json(&self) -> Result<Value> {
@@ -846,10 +766,10 @@ impl Session {
             self.history.last_seq()
         );
         if let Some(cost) = cost {
-            line.push_str(&format!(" · {}", format_cost(cost)));
+            line.push_str(&format!(" · {}", crate::rpc::format::format_cost(cost)));
         }
         if let (Some(n), Some(c)) = (input, cached) {
-            line.push_str(&format!(" · cache {}", hit_rate(c, n)));
+            line.push_str(&format!(" · cache {}", crate::rpc::format::hit_rate(c, n)));
         }
         if let Some(ms) = self.fixed.execution.timeout_ms {
             line.push_str(&format!(" · execute {ms} ms"));
@@ -885,19 +805,7 @@ impl Session {
     }
 
     pub fn context_report(&self) -> Result<String> {
-        let mut report = self.context_stats()?.report(false);
-        let seq = self.folded_through()?;
-        if seq > 0 {
-            report.push_str(&format!(" · folded through seq {seq}"));
-        }
-        for (seq, text) in self.pinned()? {
-            let first_line = text.lines().next().unwrap_or_default();
-            report.push_str(&format!(
-                "\npinned seq {seq}: {}",
-                first_line.chars().take(60).collect::<String>()
-            ));
-        }
-        Ok(report)
+        Ok(crate::rpc::format::context_report(&self.context_json()?))
     }
 
     /// Compact old complete turns and report the resulting estimate.

@@ -135,26 +135,6 @@ pub fn mcp_report(value: &Value) -> String {
         .join("\n")
 }
 
-pub fn models_report(value: &Value) -> String {
-    let current = value["current"].as_str();
-    value["models"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|model| {
-            let key = model["key"].as_str().unwrap_or_default();
-            let mark = if current == Some(key) { "*" } else { " " };
-            format!(
-                "{mark} {key} · api {} · context {} · reserve {}",
-                model["api"].as_str().unwrap_or_default(),
-                model["context_window"].as_u64().unwrap_or_default(),
-                model["reserve_output_tokens"].as_u64().unwrap_or_default(),
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 pub fn session_show_report(shown: &Value) -> String {
     format!(
         "session {}\nworkspace {}\nmodel {} · effort {}\nseq {} · pending {}\nlast turn {}",
@@ -207,14 +187,14 @@ pub fn context_report(value: &Value) -> String {
     report
 }
 
-fn hit_rate(cached: u64, input: u64) -> String {
+pub(crate) fn hit_rate(cached: u64, input: u64) -> String {
     cached
         .saturating_mul(100)
         .checked_div(input)
         .map_or_else(|| "-".into(), |percent| format!("{percent}%"))
 }
 
-fn format_cost(cost: f64) -> String {
+pub(crate) fn format_cost(cost: f64) -> String {
     if cost < 0.01 {
         format!("${cost:.6}")
     } else {
