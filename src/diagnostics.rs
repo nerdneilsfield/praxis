@@ -50,19 +50,6 @@ impl Report {
         self.checks.iter().any(|check| check.status == Status::Fail)
     }
 
-    pub fn text(&self) -> String {
-        let mut lines = vec![format!("praxis doctor {}", env!("CARGO_PKG_VERSION"))];
-        lines.extend(self.checks.iter().map(|check| {
-            let status = match check.status {
-                Status::Ok => "ok  ",
-                Status::Warn => "warn",
-                Status::Fail => "FAIL",
-            };
-            format!("{status} {}: {}", check.name, check.detail)
-        }));
-        lines.join("\n")
-    }
-
     pub fn json(&self) -> serde_json::Value {
         serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),

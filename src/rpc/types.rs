@@ -1,6 +1,6 @@
 //! JSON-RPC 2.0 request, response, notification, and error types.
 
-use crate::{ControlOp, InboxEntry, TurnOp};
+use crate::{ControlOp, TurnOp, history::InboxEntry};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

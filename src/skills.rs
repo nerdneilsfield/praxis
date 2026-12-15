@@ -39,31 +39,6 @@ impl Skills {
         }
     }
 
-    pub(crate) fn report(&self) -> String {
-        let skills = self.find();
-        if skills.is_empty() {
-            return "no skills configured".into();
-        }
-        skills
-            .values()
-            .map(|skill| {
-                let invocation = if skill.model_invocation {
-                    ""
-                } else {
-                    " (manual only)"
-                };
-                format!(
-                    "{}{} [{}] {}",
-                    skill.name,
-                    invocation,
-                    skill.scope,
-                    skill.path.display()
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
     pub(crate) fn report_json(&self) -> Value {
         json!({
             "skills": self.find().into_values().map(|skill| json!({

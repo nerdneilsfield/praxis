@@ -236,7 +236,6 @@ pub struct Tab {
     calls: HashMap<String, (&'static str, String)>,
     last_answer: Option<String>,
     last_assistant_turn: Option<String>,
-    failed_event_seen: bool,
     /// The result of the running operation is a report, not an answer.
     plain_result: bool,
     /// The running turn refines or distills: the model's output is a proposal
@@ -290,7 +289,6 @@ impl Tab {
             calls: HashMap::new(),
             last_answer: None,
             last_assistant_turn: None,
-            failed_event_seen: false,
             plain_result: false,
             plain_turn: false,
             initial,
@@ -524,7 +522,6 @@ impl Tab {
                     reason.to_owned()
                 };
                 self.error(text);
-                self.failed_event_seen = true;
                 self.end = Some(End::Failed);
             }
             "context_compact" => self.notice("上下文已压缩"),
@@ -703,7 +700,6 @@ impl Tab {
         }
         self.busy = true;
         self.end = None;
-        self.failed_event_seen = false;
         self.turn_id = turn.or(self.turn_id.take());
     }
 

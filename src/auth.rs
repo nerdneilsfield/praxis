@@ -56,15 +56,6 @@ pub enum AuthMethod {
     ApiKey,
 }
 
-impl AuthMethod {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::OAuth => "OAuth",
-            Self::ApiKey => "Key",
-        }
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AuthProvider {
     pub id: String,

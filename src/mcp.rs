@@ -49,19 +49,6 @@ fn servers(config: &McpConfig) -> impl Iterator<Item = (&String, &'static str, b
     })
 }
 
-pub(crate) fn report(config: &McpConfig) -> String {
-    if config.servers.is_empty() {
-        return "no MCP servers configured".into();
-    }
-    servers(config)
-        .map(|(name, transport, enabled)| {
-            let status = if enabled { "enabled" } else { "disabled" };
-            format!("{name} [{transport}, {status}]")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 pub(crate) fn report_json(config: &McpConfig) -> Value {
     serde_json::json!({
         "servers": servers(config)

@@ -24,12 +24,7 @@ mod undo;
 mod worktree;
 
 pub use agent::{ControlOp, Session, TurnOp, run_configured};
-pub use context_budget::ContextStats;
-pub use history::{
-    InboxEntry, Summary, WatchRow, delete_watch, list_watches, rename_session, resolve_session,
-    summaries,
-};
-pub use provider::{Provider, ProviderResponse, chat::Chat};
+pub use provider::{Provider, ProviderResponse};
 pub use refine::{Approver, accept_answer};
 pub use undo::Approver as UndoApprover;
 

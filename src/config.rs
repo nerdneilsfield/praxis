@@ -1654,11 +1654,6 @@ impl Config {
         catalog::connect_custom(config_path, store, id, account, base_url, api, api_key).await
     }
 
-    /// The configuration file the daemon should read, when the user named one.
-    pub fn daemon_config(&self) -> Option<&Path> {
-        self.config_explicit.then_some(self.config_path.as_path())
-    }
-
     pub fn load(opts: Options) -> Result<Self> {
         Self::load_for(opts, None)
     }
@@ -2132,10 +2127,6 @@ impl Config {
             );
         }
         self.model_catalog.report(current)
-    }
-
-    pub fn model_keys(&self) -> impl Iterator<Item = &str> {
-        self.model_catalog.models.keys().map(String::as_str)
     }
 
     pub fn model_spec(&self, name: &str) -> Result<ModelSpec> {
