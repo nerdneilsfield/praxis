@@ -176,6 +176,9 @@ pub(crate) struct Service {
     pub(crate) lifecycle: Arc<Mutex<()>>,
     pub(crate) stopping: Arc<AtomicBool>,
     spawned: Arc<Mutex<Vec<Spawned>>>,
+    /// Shut down to wake the accept loop; this works even when the socket
+    /// file is gone.
+    listener: Arc<UnixListener>,
 }
 
 /// A connection that follows the lifecycle of every session, or of the
@@ -447,7 +450,7 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
         eprintln!("praxis: session {id} has an execution whose result is unknown");
     }
     history::release_unanswered(&state)?;
-    let listener = UnixListener::bind(&path)?;
+    let listener = Arc::new(UnixListener::bind(&path)?);
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
     let bound_id = fs::symlink_metadata(&path)
         .ok()
@@ -461,6 +464,7 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
         lifecycle: Arc::new(Mutex::new(())),
         stopping: Arc::new(AtomicBool::new(false)),
         spawned: Arc::new(Mutex::new(Vec::new())),
+        listener: Arc::clone(&listener),
     };
     // A signal ends the service the way `stop` does, bridges included. It is
     // watched before the first bridge starts.
@@ -481,7 +485,6 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
     let rpc_ctx = crate::rpc::server::RpcContext::new(svc.clone());
     let bridges = supervise(&svc.settings.bridge, &svc.state, Arc::clone(&svc.stopping));
     let outcome = listen(&listener, &svc, &rpc_ctx, rpc_rt.handle());
-    drop(listener);
     halt(&svc);
     shutdown_sessions(&svc);
     if let Some(bridges) = bridges {
@@ -551,10 +554,10 @@ fn listen(
     rpc_rt: &tokio::runtime::Handle,
 ) -> Result<()> {
     for stream in listener.incoming() {
-        let stream = stream?;
         if svc.stopping.load(Ordering::Acquire) {
             break;
         }
+        let stream = stream?;
         let rpc_ctx = rpc_ctx.clone();
         rpc_rt.spawn(async move {
             if let Err(error) = crate::rpc::server::serve_unix(stream, rpc_ctx).await {
@@ -572,7 +575,13 @@ fn halt(svc: &Service) {
 }
 
 pub(crate) fn wake_accept(svc: &Service) {
-    let _ = UnixStream::connect(socket_path(&svc.state));
+    // SAFETY: the fd belongs to the listener that `svc` keeps alive.
+    unsafe {
+        libc::shutdown(
+            std::os::fd::AsRawFd::as_raw_fd(&*svc.listener),
+            libc::SHUT_RDWR,
+        )
+    };
 }
 
 /// Start the configured bridges and watch them from a thread of their own. One
@@ -4082,6 +4091,7 @@ mod tests {
             lifecycle: Arc::new(Mutex::new(())),
             stopping: Arc::new(AtomicBool::new(false)),
             spawned: Arc::new(Mutex::new(Vec::new())),
+            listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
         };
         let slot = slot(&svc.registry, &svc.state, &sid).unwrap();
         let e1 = crate::history::publish(
