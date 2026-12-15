@@ -110,7 +110,7 @@ Daemon 按 `session_id` 持有 Bash 和 Python 进程。第一次调用某种语
 
 直接运行时由进程内的 Core 持有任务和宿主调用连接。跨终端补充与改向面向 Daemon 托管的回合。单独的脚本若只想读取历史、用量和上下文，可直接访问已提交记录。
 
-直跑和托管使用相同的回连方式。宿主给每次 Bash 或 Python 调用提供临时本地连接地址和本次调用的凭据。宿主从连接确定 session_id、turn_id 和 execution_id，子命令沿用当前会话的写入者与取消信号。本次调用结束后释放回连端点。回连是独立于 `daemon.sock` 的另一套协议，每次执行各自建立连接，格式见 [Core](core.md#哪些能力仍然需要宿主)。`praxis host delegate` 在这次回连上依次发送 `agent.spawn` 和 `agent.wait`，不另设请求。`agent.*` 由宿主转给 Daemon 执行，见上表。`agent.wait` 和 `agent.events` 只在这条回连上流动；客户端断开只结束这次等待或这次事件流，不取消子会话。
+直跑和托管使用相同的回连方式。宿主给每次 Bash 或 Python 调用提供临时本地连接地址和本次调用的凭据。宿主从连接确定 session_id、turn_id 和 execution_id，子命令沿用当前会话的写入者与取消信号。本次调用结束后释放回连端点。回连是独立于 `daemon.sock` 的另一套协议，每次执行各自建立连接，格式见 [Core](core.md#哪些能力仍然需要宿主)。`agent.*` 由宿主转给 Daemon 执行，见上表。`agent.wait` 和 `agent.events` 只在这条回连上流动；客户端断开只结束这次等待或这次事件流，不取消子会话。
 
 `praxis host process start` 把进程交给回合。宿主用独立进程组启动它，返回 taskId 和 outputId。发起它的调用返回或超时后，下一条命令仍能读取同一任务。显式停止或回合结束时，宿主回收进程组，日志仍可通过 outputId 查询。
 

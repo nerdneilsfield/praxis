@@ -15,12 +15,12 @@ Inside either interpreter, these `praxis host` commands return JSON:
   praxis host output lines ID [--offset BYTES] [--contains TEXT] [--limit N]
   praxis host history read [--after SEQ] [--limit N]
   praxis host process start COMMAND | read ID [--offset BYTES] [--limit N] | stop ID
+  praxis host skills [list | read NAME]
+  praxis host mcp list | tools SERVER | call SERVER TOOL [ARGS or - for stdin]
+  praxis host agent spawn [--name NAME] [--model ID] [--effort LEVEL] [--detach] [--worktree] [--group NAME] PROMPT | list | status ID | wait [--any] [--timeout MS] [ID...] | events ID [--after SEQ] | send (ID|parent) TEXT --how queue|steer|redirect | cancel ID
   praxis host session context | fold [--through SEQ] | unfold | pin SEQ | unpin SEQ
-  praxis host skills list | read NAME
-  praxis host mcp list | tools SERVER | call SERVER TOOL [JSON or - for stdin]
-  praxis host delegate [--model ID] [--effort LEVEL] PROMPT (spawn a child, then wait for its answer)
 Background processes belong to this turn.
-The Python process already has the `praxis` module loaded. Example: `events = await praxis.history.read(limit=20)`. Two children, then both answers: `import asyncio; left, right = await asyncio.gather(praxis.spawn("inspect the tests"), praxis.spawn("inspect the build")); print(await left.wait(), await right.wait())`. `help(praxis)` has the rest."#;
+The Python process already has the `praxis` module loaded (async; top-level await supported): `praxis.history`, `praxis.output`, `praxis.process`, `praxis.skills`, `praxis.mcp`, `praxis.context`, child agents (`praxis.spawn`, `praxis.wait`, `praxis.agents`, `praxis.delegate`, `praxis.parent`), cross-session calls (`praxis.sessions()`, `praxis.session(ref)` with `status`/`events`/`send`/`ask`/`watch`/`unwatch`/`control`/`cancel`, `praxis.reply(question_id, text)`), and groups (`await praxis.group(name)` with `add`/`members`/`send`/`wait`/`cancel`). Example: `events = await praxis.history.read(limit=20)`. Two children, then both answers: `import asyncio; left, right = await asyncio.gather(praxis.spawn("inspect the tests"), praxis.spawn("inspect the build")); print(await left.wait(), await right.wait())`. `help(praxis)` has the rest."#;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Document {

@@ -79,7 +79,6 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 | `process start \| read \| stop` | 任务 ID、输出引用、读取位置与退出状态 | 父回合 |
 | `skills [list \| read <NAME>]` | 技能列表与按需加载的正文 | 技能目录 |
 | `mcp list \| tools <SERVER> \| call <SERVER> <TOOL> [ARGS]` | 服务名、工具参数结构或调用结果 | 会话 MCP 连接池 |
-| `delegate [--model ID] [--effort LEVEL] <PROMPT>` | 组合 `agent.spawn` 与 `agent.wait` 的完成结果 `{session_id, status, text, reason}`，父取消时联动取消 | Daemon 子会话 |
 | `agent spawn \| list \| status \| wait \| events \| send \| cancel` | 派生、等待、流式观测、投递与取消当前回合派生的子会话 | Daemon 子会话 |
 | `session context \| fold \| unfold \| pin \| unpin` | 上下文占用估算与工作视图调整结果 | 会话写入者 |
 

@@ -1560,7 +1560,10 @@ fn agent_delegate_has_independent_context_and_follows_parent_cancel() -> Result<
     let (session, first_turn) = session_and_turn(first)?;
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["model"], "reconnect-test");
-    gateway.respond(function_call("praxis host delegate 'inspect from a child'"))?;
+    gateway.respond(function_call(
+        "id=$(praxis host agent spawn 'inspect from a child' | python3 -c \"import json,sys; print(json.load(sys.stdin)['session_id'])\")\n\
+         praxis host agent wait \"$id\"",
+    ))?;
 
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["model"], "reconnect-test");
@@ -1572,7 +1575,7 @@ fn agent_delegate_has_independent_context_and_follows_parent_cancel() -> Result<
     assert_meter_status(&request);
     gateway.respond(function_call(
         "cwd=$(pwd)\n\
-         nested_err=$(praxis host delegate 'too deep' 2>&1)\n\
+         nested_err=$(praxis host agent spawn 'too deep' 2>&1)\n\
          nested_rc=$?\n\
          mcp=$(praxis host mcp list) || exit $?\n\
          printf 'CWD=%s\\nNESTED_RC=%s\\nNESTED_ERR=%s\\nMCP=%s\\n' \"$cwd\" \"$nested_rc\" \"$nested_err\" \"$mcp\"",
@@ -1618,12 +1621,16 @@ fn agent_delegate_has_independent_context_and_follows_parent_cancel() -> Result<
         .ok_or("parent request has no execution output")?;
     let parent_shell: Value = serde_json::from_str(without_meter(parent_output))?;
     assert_eq!(parent_shell["exitCode"], 0, "{parent_shell}");
-    let delegated: Value = serde_json::from_str(
+    let waited: Value = serde_json::from_str(
         parent_shell["output"]
             .as_str()
-            .ok_or("parent shell result has no output")?
-            .trim(),
+            .and_then(|text| text.lines().last())
+            .ok_or("parent shell result has no output")?,
     )?;
+    let delegated = waited["finished"]
+        .as_array()
+        .and_then(|rows| rows.first())
+        .ok_or("agent wait returned no finished child")?;
     assert_eq!(delegated["text"], "child result", "{delegated}");
     assert_eq!(delegated["status"], "finished", "{delegated}");
     assert!(
@@ -1635,19 +1642,29 @@ fn agent_delegate_has_independent_context_and_follows_parent_cancel() -> Result<
     assert_meter_status(&request);
     gateway.respond(final_answer("parent result"))?;
     wait_for_event(&state, &session, &first_turn, "turn_finished")?;
+    let notify_req = gateway.request(Duration::from_secs(10))?;
+    assert!(
+        notify_req["input"].to_string().contains("child result"),
+        "{notify_req}"
+    );
+    gateway.respond(final_answer("notify seen"))?;
+    wait_for_event(&state, &session, "t2", "turn_finished")?;
 
     let second = run_client_prompt_session(
         &home,
         &workspace,
         &state,
         &gateway.base_url(),
-        Some(&session),
+        None,
         "delegate until cancelled",
     )?;
-    let (_, second_turn) = session_and_turn(second)?;
+    let (second_session, second_turn) = session_and_turn(second)?;
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["model"], "reconnect-test");
-    gateway.respond(function_call("praxis host delegate 'wait in the child'"))?;
+    gateway.respond(function_call(
+        "id=$(praxis host agent spawn 'wait in the child' | python3 -c \"import json,sys; print(json.load(sys.stdin)['session_id'])\")\n\
+         praxis host agent wait \"$id\"",
+    ))?;
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(
         without_meter(request["input"][0]["content"].as_str().unwrap()),
@@ -1655,13 +1672,13 @@ fn agent_delegate_has_independent_context_and_follows_parent_cancel() -> Result<
     );
     assert_meter_status(&request);
 
-    let cancelled = cancel_turn(&home, &workspace, &state, &session, &second_turn)?;
+    let cancelled = cancel_turn(&home, &workspace, &state, &second_session, &second_turn)?;
     assert!(
         cancelled.status.success(),
         "{}",
         String::from_utf8_lossy(&cancelled.stderr)
     );
-    wait_for_event(&state, &session, &second_turn, "turn_cancelled")?;
+    wait_for_event(&state, &second_session, &second_turn, "turn_cancelled")?;
     let child_session: String = Connection::open(state.join("history.db"))?.query_row(
         "SELECT id FROM sessions ORDER BY rowid DESC LIMIT 1",
         [],
@@ -1701,7 +1718,7 @@ fn agent_delegate_inherits_the_execute_deadline_without_listing_the_child() -> R
     let _request = gateway.request(Duration::from_secs(10))?;
     let started = Instant::now();
     gateway.respond(function_call(
-        "sleep 0.4; praxis host delegate 'sleep in the child'",
+        "sleep 0.4; id=$(praxis host agent spawn 'sleep in the child' | python3 -c \"import json,sys; print(json.load(sys.stdin)['session_id'])\"); praxis host agent wait \"$id\"",
     ))?;
     let child_request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(

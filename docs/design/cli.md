@@ -126,7 +126,7 @@ praxis host <宿主操作>                       只供回合内的程序使用
 
 ## 宿主命令
 
-回合内的 Bash 和 Python 程序通过 `praxis host` 调用宿主能力，例如 `praxis host output lines`、`praxis host delegate`、`praxis host session fold --through 20`。完整列表见 [Core 的宿主接口](core.md#哪些能力仍然需要宿主)。
+回合内的 Bash 和 Python 程序通过 `praxis host` 调用宿主能力，例如 `praxis host output lines`、`praxis host agent spawn`、`praxis host session fold --through 20`。完整列表见 [Core 的宿主接口](core.md#哪些能力仍然需要宿主)。
 
 `host` 是固定的命名空间。环境变量 `PRAXIS_HOST` 与 `PRAXIS_CALL_TOKEN` 只提供回连地址与凭据，不劫持其他 CLI 子命令的参数解析。因此模型在程序里运行 `praxis exec` 或 `praxis sessions` 时，含义和在用户终端里完全相同。`praxis host` 在回合外运行时报错，明确限制它只能在执行中的程序里使用。所有宿主子命令统一输出单行 JSON。
 
