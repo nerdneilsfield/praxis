@@ -17,7 +17,7 @@ use std::{
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     sync::LazyLock,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
 
@@ -37,6 +37,7 @@ const KIMI_TOKEN_URL: &str = "https://auth.kimi.com/api/oauth/token";
 const GITHUB_COPILOT_USER_AGENT: &str = "GitHubCopilotChat/0.35.0";
 const PRAXIS_USER_AGENT: &str = concat!("praxis/", env!("CARGO_PKG_VERSION"));
 const REFRESH_MARGIN_MS: u64 = 5 * 60 * 1000;
+const AUTH_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const COPILOT_HEADERS: &[(&str, &str)] = &[
     ("user-agent", GITHUB_COPILOT_USER_AGENT),
     ("editor-version", "vscode/1.107.0"),
@@ -126,6 +127,14 @@ pub struct ProviderAccounts {
     pub accounts: Vec<AccountEntry>,
 }
 
+pub(crate) fn validate_provider_id(provider: &str) -> Result<&str> {
+    let provider = provider.trim();
+    if provider.is_empty() || provider.contains('@') || provider.chars().any(char::is_whitespace) {
+        return Err("provider id must be non-empty and contain no '@' or whitespace".into());
+    }
+    Ok(provider)
+}
+
 pub fn validate_account_name(account: &str) -> Result<&str> {
     let account = account.trim();
     if account.is_empty() || account.contains('@') || account.chars().any(char::is_whitespace) {
@@ -135,6 +144,7 @@ pub fn validate_account_name(account: &str) -> Result<&str> {
 }
 
 pub fn account_key(provider: &str, account: Option<&str>) -> Result<String> {
+    let provider = validate_provider_id(provider)?;
     match account {
         Some(name) => Ok(format!("{provider}@{}", validate_account_name(name)?)),
         None => Ok(provider.to_owned()),
@@ -247,7 +257,7 @@ impl AuthStore {
                     None,
                 )
                 .await?;
-                kimi_credential(&token)?
+                kimi_credential(&token, None)?
             }
             _ => unreachable!(),
         };
@@ -324,6 +334,7 @@ impl AuthStore {
     }
 
     pub fn active_account(&self, provider: &str) -> Result<Option<String>> {
+        let provider = validate_provider_id(provider)?;
         active_account_from(&self.read_active_map()?, provider)
     }
 
@@ -335,6 +346,14 @@ impl AuthStore {
             remove_or_write_json(&self.active_path, &active)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn has_saved_provider(&self, provider: &str) -> Result<bool> {
+        let provider = validate_provider_id(provider)?;
+        Ok(self
+            .read_map()?
+            .keys()
+            .any(|key| split_account_key(key).0 == provider))
     }
 
     fn resolve_key(&self, provider: &str) -> Result<String> {
@@ -648,7 +667,7 @@ impl AuthCommand {
                 store.login(provider, Some(&account)).await
             }
             Self::Use { provider, account } => {
-                let label = find_provider(providers, &provider)?.label.clone();
+                let label = provider_label_or_saved(providers, store, &provider)?;
                 store.set_active(&provider, account.as_deref())?;
                 Ok(match account.as_deref().map(str::trim) {
                     Some(name) => format!("{label}: active account set to {name}"),
@@ -656,7 +675,7 @@ impl AuthCommand {
                 })
             }
             Self::Logout { provider, account } => {
-                let label = find_provider(providers, &provider)?.label.clone();
+                let label = provider_label_or_saved(providers, store, &provider)?;
                 store.logout(&provider, account.as_deref())?;
                 Ok(match account.as_deref().map(str::trim) {
                     Some(name) => format!("{label} ({name}): logged out"),
@@ -716,6 +735,20 @@ fn find_provider<'a>(providers: &'a [AuthProvider], id: &str) -> Result<&'a Auth
         .ok_or_else(|| format!("unknown login provider {id:?}").into())
 }
 
+fn provider_label_or_saved(
+    providers: &[AuthProvider],
+    store: &AuthStore,
+    id: &str,
+) -> Result<String> {
+    if let Ok(provider) = find_provider(providers, id) {
+        return Ok(provider.label.clone());
+    }
+    if store.has_saved_provider(id)? {
+        return Ok(id.to_owned());
+    }
+    Err(format!("unknown login provider {id:?}").into())
+}
+
 fn oauth_credential(provider: &str, value: Value) -> Result<StoredCredential> {
     let credential: StoredCredential =
         serde_json::from_value(value).map_err(|error| format!("invalid auth.json: {error}"))?;
@@ -732,11 +765,14 @@ fn oauth_credential(provider: &str, value: Value) -> Result<StoredCredential> {
 fn account_http() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .timeout(AUTH_HTTP_TIMEOUT)
         .build()?)
 }
 
 fn oauth_http(provider: &str) -> Result<OAuthHttpClient> {
     OAuthHttpClient::builder()
+        .redirect(oauth2::reqwest::redirect::Policy::none())
+        .timeout(AUTH_HTTP_TIMEOUT)
         .default_headers(oauth_headers(provider))
         .build()
         .map_err(|error| format!("could not build OAuth HTTP client: {error}").into())
@@ -831,14 +867,21 @@ async fn refresh_kimi(
         .exchange_refresh_token(&RefreshToken::new(refresh_token.to_owned()))
         .request_async(http)
         .await?;
-    kimi_credential(&token).map_err(|error| format!("{label} token refresh failed: {error}").into())
+    kimi_credential(&token, Some(refresh_token))
+        .map_err(|error| format!("{label} token refresh failed: {error}").into())
 }
 
-fn kimi_credential(token: &BasicTokenResponse) -> Result<StoredCredential> {
+fn kimi_credential(
+    token: &BasicTokenResponse,
+    previous_refresh: Option<&str>,
+) -> Result<StoredCredential> {
     let refresh = token
         .refresh_token()
+        .map(|refresh| refresh.secret().as_str())
+        .filter(|refresh| !refresh.is_empty())
+        .or(previous_refresh)
+        .filter(|refresh| !refresh.is_empty())
         .ok_or("Kimi Code token response has no refresh token")?
-        .secret()
         .to_owned();
     let expires_in = token
         .expires_in()
@@ -1071,7 +1114,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let kimi = kimi_credential(&device_token).unwrap();
+            let kimi = kimi_credential(&device_token, None).unwrap();
             assert_eq!(kimi.access, "kimi-access");
             assert_eq!(kimi.refresh, "kimi-refresh");
 
@@ -1092,5 +1135,36 @@ mod tests {
         device.assert();
         token.assert();
         copilot.assert();
+    }
+
+    #[test]
+    fn rejects_provider_id_with_at_and_keeps_kimi_refresh_when_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let store = AuthStore::new(root.path().join("config.toml"));
+        assert!(store.save_api_key("bad@provider", None, "k").is_err());
+
+        let server = MockServer::start();
+        let refresh = server.mock(|when, then| {
+            when.method(POST).path("/kimi-refresh");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(
+                    r#"{"access_token":"kimi-access-2","token_type":"Bearer","expires_in":3600}"#,
+                );
+        });
+        let stored = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(refresh_kimi(
+                &oauth_http(KIMI_CODING).unwrap(),
+                &format!("{}/kimi-refresh", server.base_url()),
+                "kimi-refresh-1",
+                "Kimi Code",
+            ))
+            .unwrap();
+        refresh.assert();
+        assert_eq!(stored.access, "kimi-access-2");
+        assert_eq!(stored.refresh, "kimi-refresh-1");
     }
 }

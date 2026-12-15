@@ -604,3 +604,43 @@ fn state_dir_follows_cli_then_environment_then_default() {
         )
     );
 }
+
+#[test]
+fn auth_login_use_and_logout_ignore_broken_config_and_models_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let config_path = root.join("config.toml");
+    fs::write(&config_path, "bogus_unknown_key = 123\n").unwrap();
+    fs::write(root.join("models.json"), "{not valid json").unwrap();
+    fs::write(
+        root.join("auth.json"),
+        r#"{"openai":{"type":"api_key","key":"sk-1"},"openai@work":{"type":"api_key","key":"sk-2"}}"#,
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_praxis"))
+            .env_clear()
+            .env("HOME", root)
+            .env("PATH", env::var_os("PATH").unwrap())
+            .arg("--config")
+            .arg(&config_path)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let use_work = run(&["auth", "use", "openai", "--account", "work"]);
+    assert!(
+        use_work.status.success(),
+        "{}",
+        String::from_utf8_lossy(&use_work.stderr)
+    );
+    let logout = run(&["auth", "logout", "openai"]);
+    assert!(
+        logout.status.success(),
+        "{}",
+        String::from_utf8_lossy(&logout.stderr)
+    );
+    let store = praxis::auth::AuthStore::new(&config_path);
+    assert_eq!(store.api_key("openai").unwrap().as_deref(), Some("sk-2"));
+}

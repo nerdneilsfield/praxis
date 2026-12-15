@@ -5,10 +5,10 @@ use oauth2::{
     reqwest::Client as OAuthHttpClient,
 };
 use std::{
-    io::{Read as _, Write as _},
-    net::{Ipv4Addr, TcpListener, TcpStream},
+    net::{Ipv4Addr, TcpListener},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use url::form_urlencoded;
 
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -27,6 +27,8 @@ const EXTRA_AUTH_PARAMS: &[(&str, &str)] = &[
 pub(super) async fn login(http: &OAuthHttpClient) -> Result<StoredCredential> {
     let listener = bind_callback()?;
     let port = listener.local_addr()?.port();
+    listener.set_nonblocking(true)?;
+    let listener = tokio::net::TcpListener::from_std(listener)?;
     let redirect_uri = format!("http://localhost:{port}{CALLBACK_PATH}");
     let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
     let client = BasicClient::new(ClientId::new(CLIENT_ID.to_owned()))
@@ -46,13 +48,10 @@ pub(super) async fn login(http: &OAuthHttpClient) -> Result<StoredCredential> {
     println!("Open this URL to log in:\n\n  {url}\n");
     let _ = webbrowser::open(url.as_str());
 
-    let (code, state) = tokio::time::timeout(
-        LOGIN_TIMEOUT,
-        tokio::task::spawn_blocking(move || wait_for_callback(listener)),
-    )
-    .await
-    .map_err(|_| "Callback error: timed out waiting for browser callback (120s)".to_owned())?
-    .map_err(|error| format!("IO error: {error}"))??;
+    let (code, state) = tokio::time::timeout(LOGIN_TIMEOUT, wait_for_callback(listener))
+        .await
+        .map_err(|_| "Callback error: timed out waiting for browser callback (120s)".to_owned())?
+        .map_err(|error| format!("IO error: {error}"))?;
     if state != csrf.secret().as_str() {
         return Err("State mismatch (possible CSRF): received unexpected state value".into());
     }
@@ -105,9 +104,12 @@ fn credential(
     let access = token.access_token().secret().clone();
     let refresh = token
         .refresh_token()
-        .map(|refresh| refresh.secret().clone())
-        .or_else(|| previous_refresh.map(str::to_owned))
-        .unwrap_or_default();
+        .map(|refresh| refresh.secret().as_str())
+        .filter(|refresh| !refresh.is_empty())
+        .or(previous_refresh)
+        .filter(|refresh| !refresh.is_empty())
+        .ok_or("Codex token response has no refresh token")?
+        .to_owned();
     let expires_in = token
         .expires_in()
         .ok_or("Codex token response has no expiry")?
@@ -138,14 +140,24 @@ fn bind_callback() -> Result<TcpListener> {
     })
 }
 
-fn wait_for_callback(listener: TcpListener) -> std::result::Result<(String, String), String> {
+async fn wait_for_callback(
+    listener: tokio::net::TcpListener,
+) -> std::result::Result<(String, String), String> {
     loop {
         let (mut stream, _) = listener
             .accept()
+            .await
             .map_err(|error| format!("IO error: {error}"))?;
-        let request = read_headers(&mut stream).map_err(|error| error.to_string())?;
+        let request =
+            match tokio::time::timeout(Duration::from_secs(5), read_headers(&mut stream)).await {
+                Ok(Ok(request)) => request,
+                Ok(Err(error)) => return Err(error.to_string()),
+                Err(_) => return Err("Callback error: timed out reading request".into()),
+            };
         if !is_callback(&request) {
-            let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+            let _ = stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await;
             continue;
         }
         let html = "<html><body>Login successful. You can close this tab.</body></html>";
@@ -153,16 +165,16 @@ fn wait_for_callback(listener: TcpListener) -> std::result::Result<(String, Stri
             "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
             html.len()
         );
-        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.write_all(response.as_bytes()).await;
         return parse_callback(&request).map_err(|error| error.to_string());
     }
 }
 
-fn read_headers(stream: &mut TcpStream) -> Result<String> {
+async fn read_headers(stream: &mut tokio::net::TcpStream) -> Result<String> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 512];
     loop {
-        let read = stream.read(&mut chunk)?;
+        let read = stream.read(&mut chunk).await?;
         if read == 0 {
             break;
         }
@@ -297,5 +309,24 @@ mod tests {
         });
         exchange.assert();
         refresh.assert();
+    }
+
+    #[test]
+    fn callback_timeout_drops_runtime_without_hanging() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let result =
+                tokio::time::timeout(Duration::from_millis(50), wait_for_callback(listener)).await;
+            assert!(result.is_err());
+        });
+        drop(runtime);
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }
