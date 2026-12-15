@@ -826,8 +826,11 @@ fn project_config(workspace: &Path) -> PathBuf {
 /// The project a directory belongs to. A git checkout, including a linked
 /// worktree, uses the main checkout. That is the `core.worktree` of the
 /// common git dir when it is set, as for a submodule whose git dir lives in
-/// the superproject's `.git/modules`, and the parent of the common git dir
-/// otherwise. Anything else is its own project.
+/// the superproject's `.git/modules`, and the main entry of `git worktree
+/// list` otherwise. The workspace must lie inside that checkout or one of
+/// the listed worktrees: a `.git` file or `core.worktree` pointing elsewhere
+/// does not make a directory part of another project. Anything else is its
+/// own project.
 pub(crate) fn project_root(workspace: &Path) -> Result<PathBuf> {
     let git = |dir: &Path, args: &[&str]| {
         Command::new("git")
@@ -853,14 +856,28 @@ pub(crate) fn project_root(workspace: &Path) -> Result<PathBuf> {
         return Ok(workspace.to_path_buf());
     };
     let common = PathBuf::from(common);
-    let root = match git(&common, &["config", "core.worktree"]) {
-        Some(worktree) => common.join(worktree),
-        None => common
-            .parent()
-            .ok_or("git common dir has no parent")?
-            .to_path_buf(),
+    let worktrees = match git(&common, &["config", "core.worktree"]) {
+        Some(worktree) => vec![common.join(worktree).canonicalize()?],
+        None => {
+            let git_dir = format!("--git-dir={}", common.display());
+            git(
+                workspace,
+                &[&git_dir, "worktree", "list", "--porcelain", "-z"],
+            )
+            .ok_or("git worktree list failed")?
+            .split('\0')
+            .filter_map(|field| field.strip_prefix("worktree "))
+            .filter_map(|path| Path::new(path).canonicalize().ok())
+            .collect()
+        }
     };
-    Ok(root.canonicalize()?)
+    Ok(
+        if worktrees.iter().any(|tree| workspace.starts_with(tree)) {
+            worktrees[0].clone()
+        } else {
+            workspace.to_path_buf()
+        },
+    )
 }
 
 pub fn resolve_state_dir(cli: Option<&Path>) -> Result<PathBuf> {
@@ -2583,5 +2600,21 @@ mod tests {
         );
         let lib = app.join("lib").canonicalize().unwrap();
         assert_eq!(super::project_root(&lib).unwrap(), lib);
+
+        // A directory cannot claim another checkout through its own git
+        // metadata.
+        let gitfile = root.path().join("gitfile");
+        fs::create_dir(&gitfile).unwrap();
+        fs::write(
+            gitfile.join(".git"),
+            format!("gitdir: {}\n", main.join(".git").display()),
+        )
+        .unwrap();
+        assert_eq!(super::project_root(&gitfile).unwrap(), gitfile);
+        let configured = root.path().join("configured");
+        fs::create_dir(&configured).unwrap();
+        git(&configured, &["init"]);
+        git(&configured, &["config", "core.worktree", &main_arg]);
+        assert_eq!(super::project_root(&configured).unwrap(), configured);
     }
 }
