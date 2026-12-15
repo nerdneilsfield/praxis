@@ -77,7 +77,7 @@ Daemon 为跨终端及远程 bridge 提供四项基础设施，TUI 与其他长�
 
 ### 幂等 `client_msg_id`
 
-网络渠道常因超时重试投递同一条消息。`turn/start`、`inbox/queue`、`inbox/steer` 与 `inbox/redirect` 支持携带 `client_msg_id`（例如飞书消息的 `message_id`）。Daemon 在状态库的 `client_messages` 表记录该键及首次受理返回结果；重复到达时直接返回原结果并附加 `duplicate: true`，不再重复执行或重复入队。如果首次请求未获受理则不保留记录，Daemon 启动时也会清理上一次进程遗留的无结果占位记录。重复的 `turn/start` 只返回受理结果，需要结果文本时按返回 `session_id` 调用 `session/subscribe`。
+网络渠道常因超时重试投递同一条消息。`turn/start`、`inbox/queue`、`inbox/steer` 与 `inbox/redirect` 支持携带 `client_msg_id`（例如飞书消息的 `message_id`）。Daemon 在状态库的 `client_messages` 表按 `origin` 与该键记录首次受理返回结果，不同 `origin` 使用同一键互不影响；同一 `origin` 重复到达时直接返回原结果并附加 `duplicate: true`，不再重复执行或重复入队。如果首次请求未获受理则不保留记录，Daemon 启动时也会清理上一次进程遗留的无结果占位记录。重复的 `turn/start` 只返回受理结果，需要结果文本时按返回 `session_id` 调用 `session/subscribe`。
 
 ## Bridge 侧职责
 

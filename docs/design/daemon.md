@@ -84,7 +84,7 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以加 `--foreground` 在前台�
 
 ### 幂等与来源
 
-`turn/start`、`inbox/queue`、`inbox/steer` 与 `inbox/redirect` 支持可选的 `client_msg_id`。Daemon 在状态库的 `client_messages` 表中保存首次受理的返回结果；同一 `client_msg_id` 再次到达时直接返回原结果并标记 `duplicate: true`，避免微信/飞书等渠道重试投递导致同一任务重复执行。未受理成功的请求不保留记录，且 Daemon 启动时会清理上次遗留的未完成占位记录。重复的 `turn/start` 只返回受理结果，订阅进展仍使用 `session/subscribe`。
+`turn/start`、`inbox/queue`、`inbox/steer` 与 `inbox/redirect` 支持可选的 `client_msg_id`。Daemon 在状态库的 `client_messages` 表中按请求的 `origin`（没有则为空）与 `client_msg_id` 保存首次受理的返回结果；同一 `origin` 的同一 `client_msg_id` 再次到达时直接返回原结果并标记 `duplicate: true`，避免微信/飞书等渠道重试投递导致同一任务重复执行。未受理成功的请求不保留记录，且 Daemon 启动时会清理上次遗留的未完成占位记录。重复的 `turn/start` 只返回受理结果，订阅进展仍使用 `session/subscribe`。
 
 上述写操作与查询均支持可选 `origin`（`{"channel": ..., "user": ...}`），用于标识飞书等远程渠道来源。`origin` 必须匹配用户配置 `[[remote]]`，其权限模型与允许工作区列表详见 [Bridge 信任模型](bridge.md#信任模型)。Daemon 在检查权限前先把配置中的允许路径和目标会话路径解析为 `project`，再校验信任状态与是否在允许列表中；未配置来源、权限不够、所在项目未信任或不在列表内，一律拒绝并返回 `denied`。没有 `origin` 的连接来自本机同用户客户端，权限不受限制；而经由宿主代理给模型程序的内部方法则启用 `deny_unknown_fields`，禁止伪造 `origin`。所有带 `origin` 的操作都会把来源记入对应历史事件（`turn_started`、收件箱事件、`user_message`、`decision_resolved`）。
 

@@ -118,7 +118,7 @@ fn backfill_projects(db: &Connection) -> Result<()> {
 }
 
 /// Schema steps in order: the first creates version 3, each later one adds one.
-const MIGRATIONS: [&str; 7] = [
+const MIGRATIONS: [&str; 8] = [
     include_str!("../migrations/001.sql"),
     include_str!("../migrations/002.sql"),
     include_str!("../migrations/003.sql"),
@@ -126,12 +126,13 @@ const MIGRATIONS: [&str; 7] = [
     include_str!("../migrations/005.sql"),
     include_str!("../migrations/006.sql"),
     include_str!("../migrations/007.sql"),
+    include_str!("../migrations/008.sql"),
 ];
 
 fn connect(state: &Path) -> Result<Connection> {
     let mut db = Connection::open(state.join("history.db"))?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
-    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 9 {
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 10 {
         let _guard = MIGRATE.lock().unwrap_or_else(|e| e.into_inner());
         // WAL cannot be turned on inside a transaction.
         db.execute_batch("PRAGMA journal_mode=WAL")?;
@@ -141,8 +142,8 @@ fn connect(state: &Path) -> Result<Connection> {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let step = match tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
                 0 => 0,
-                v @ 3..=8 => v - 2,
-                9 => break,
+                v @ 3..=9 => v - 2,
+                10 => break,
                 v => return Err(format!("unsupported history schema {v}").into()),
             };
             tx.execute_batch(MIGRATIONS[step as usize])?;
@@ -298,21 +299,22 @@ pub(crate) fn lifecycle(state: &Path, after: i64) -> Result<Vec<Watched>> {
         .collect()
 }
 
-/// Reserve the `client_msg_id` of a request. `Ok(None)` means the id is this
-/// request's; `Ok(Some(frame))` is the answer of the earlier request that came
-/// with the same id, which must be repeated instead of running it again.
-pub(crate) fn claim_message(state: &Path, id: &str) -> Result<Option<Value>> {
+/// Reserve the `client_msg_id` of a request within its scope. `Ok(None)`
+/// means the id is this request's; `Ok(Some(frame))` is the answer of the
+/// earlier request that came with the same scope and id, which must be
+/// repeated instead of running it again.
+pub(crate) fn claim_message(state: &Path, scope: &str, id: &str) -> Result<Option<Value>> {
     let db = connect(&state.canonicalize()?)?;
     if db.execute(
-        "INSERT OR IGNORE INTO client_messages(id) VALUES (?1)",
-        [id],
+        "INSERT OR IGNORE INTO client_messages(scope, id) VALUES (?1, ?2)",
+        [scope, id],
     )? == 1
     {
         return Ok(None);
     }
     let answer: Option<String> = db.query_row(
-        "SELECT response FROM client_messages WHERE id=?1",
-        [id],
+        "SELECT response FROM client_messages WHERE scope=?1 AND id=?2",
+        [scope, id],
         |r| r.get(0),
     )?;
     match answer {
@@ -322,19 +324,22 @@ pub(crate) fn claim_message(state: &Path, id: &str) -> Result<Option<Value>> {
 }
 
 /// Record the answer of a request that carried a `client_msg_id`.
-pub(crate) fn answer_message(state: &Path, id: &str, frame: &Value) -> Result<()> {
+pub(crate) fn answer_message(state: &Path, scope: &str, id: &str, frame: &Value) -> Result<()> {
     let db = connect(&state.canonicalize()?)?;
     db.execute(
-        "UPDATE client_messages SET response=?2 WHERE id=?1",
-        params![id, frame.to_string()],
+        "UPDATE client_messages SET response=?3 WHERE scope=?1 AND id=?2",
+        params![scope, id, frame.to_string()],
     )?;
     Ok(())
 }
 
 /// Give up a reserved `client_msg_id`: its request was not answered.
-pub(crate) fn release_message(state: &Path, id: &str) -> Result<()> {
+pub(crate) fn release_message(state: &Path, scope: &str, id: &str) -> Result<()> {
     let db = connect(&state.canonicalize()?)?;
-    db.execute("DELETE FROM client_messages WHERE id=?1", [id])?;
+    db.execute(
+        "DELETE FROM client_messages WHERE scope=?1 AND id=?2",
+        [scope, id],
+    )?;
     Ok(())
 }
 

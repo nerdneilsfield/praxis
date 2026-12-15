@@ -148,16 +148,21 @@ fn session_workspace(
     Ok(PathBuf::from(ws))
 }
 
+/// Claim a `client_msg_id` within the request's origin, so another origin that
+/// reuses the id gets its own answer. The session is not part of the scope: a
+/// channel redelivers a message after the bridge has bound it to a session.
 fn claim_id(
     svc: &Service,
+    origin: Option<&Origin>,
     client_msg_id: Option<&str>,
 ) -> std::result::Result<(Option<daemon::Claim>, Option<Value>), ErrorObjectOwned> {
     let Some(id) = client_msg_id else {
         return Ok((None, None));
     };
-    match history::claim_message(&svc.state, id) {
+    let scope = origin_json(origin).map_or_else(String::new, |origin| origin.to_string());
+    match history::claim_message(&svc.state, &scope, id) {
         Ok(None) => Ok((
-            Some(daemon::Claim::new(svc.state.clone(), id.to_owned())),
+            Some(daemon::Claim::new(svc.state.clone(), scope, id.to_owned())),
             None,
         )),
         Ok(Some(mut cached)) => {
@@ -230,7 +235,7 @@ pub(super) fn turn_start(
     let ws = expand_path(&params.workspace);
     check_origin(svc, params.origin.as_ref(), needed, Some(&ws))?;
 
-    let (claim, cached) = claim_id(svc, params.client_msg_id.as_deref())?;
+    let (claim, cached) = claim_id(svc, params.origin.as_ref(), params.client_msg_id.as_deref())?;
     if let Some(cached) = cached {
         return decode_cached(cached);
     }
@@ -283,7 +288,7 @@ pub(super) fn inbox_queue(
     let ws = session_workspace(svc, &params.session_id, params.workspace.as_deref())?;
     check_origin(svc, params.origin.as_ref(), Permission::Message, Some(&ws))?;
 
-    let (claim, cached) = claim_id(svc, params.client_msg_id.as_deref())?;
+    let (claim, cached) = claim_id(svc, params.origin.as_ref(), params.client_msg_id.as_deref())?;
     if let Some(cached) = cached {
         return decode_cached(cached);
     }
@@ -325,7 +330,7 @@ pub(super) fn inbox_steer(
     let ws = session_workspace(svc, &params.session_id, None)?;
     check_origin(svc, params.origin.as_ref(), Permission::Message, Some(&ws))?;
 
-    let (claim, cached) = claim_id(svc, params.client_msg_id.as_deref())?;
+    let (claim, cached) = claim_id(svc, params.origin.as_ref(), params.client_msg_id.as_deref())?;
     if let Some(cached) = cached {
         return decode_cached(cached);
     }
@@ -361,7 +366,7 @@ pub(super) fn inbox_redirect(
     let ws = session_workspace(svc, &params.session_id, None)?;
     check_origin(svc, params.origin.as_ref(), Permission::Message, Some(&ws))?;
 
-    let (claim, cached) = claim_id(svc, params.client_msg_id.as_deref())?;
+    let (claim, cached) = claim_id(svc, params.origin.as_ref(), params.client_msg_id.as_deref())?;
     if let Some(cached) = cached {
         return decode_cached(cached);
     }

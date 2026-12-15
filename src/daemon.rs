@@ -297,21 +297,23 @@ struct Work {
 /// records that answer; one that fails for any reason gives the id up.
 pub(crate) struct Claim {
     state: PathBuf,
+    scope: String,
     id: String,
     answered: bool,
 }
 
 impl Claim {
-    pub(crate) fn new(state: PathBuf, id: String) -> Self {
+    pub(crate) fn new(state: PathBuf, scope: String, id: String) -> Self {
         Self {
             state,
+            scope,
             id,
             answered: false,
         }
     }
 
     fn commit(mut self, frame: &Value) -> Result<()> {
-        history::answer_message(&self.state, &self.id, frame)?;
+        history::answer_message(&self.state, &self.scope, &self.id, frame)?;
         self.answered = true;
         Ok(())
     }
@@ -320,7 +322,7 @@ impl Claim {
 impl Drop for Claim {
     fn drop(&mut self) {
         if !self.answered {
-            let _ = history::release_message(&self.state, &self.id);
+            let _ = history::release_message(&self.state, &self.scope, &self.id);
         }
     }
 }

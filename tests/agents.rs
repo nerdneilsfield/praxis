@@ -2341,6 +2341,43 @@ fn a_remote_origin_stays_in_the_daemon_config_and_its_workspaces() -> Result<()>
 }
 
 #[test]
+fn a_client_message_id_is_scoped_to_its_origin() -> Result<()> {
+    let layout = Layout::new()?;
+    let workspace = layout.workspace.canonicalize()?;
+    praxis::config::set_project_trust(&layout.state, &workspace, true)?;
+    let workspace = workspace.to_str().ok_or("non UTF-8 workspace")?.to_owned();
+    let mut config =
+        String::from("[model]\nname = \"reconnect-test\"\nbase_url = \"http://127.0.0.1:9\"\n");
+    for user in ["ou_a", "ou_b"] {
+        config.push_str(&format!(
+            "[[remote]]\nchannel = \"feishu\"\nuser = \"{user}\"\n\
+             allow = [\"read\", \"message\"]\nworkspaces = [\"{workspace}\"]\n"
+        ));
+    }
+    let daemon = Daemon::configured(&layout.home, &layout.workspace, &layout.state, &config)?;
+    let mut sessions = HashSet::new();
+    for user in ["ou_a", "ou_b"] {
+        let started = rpc_request(
+            &layout.state,
+            "turn/start",
+            json!({
+                "workspace": workspace,
+                "turn": {"message": "hi"},
+                "client_msg_id": "m1",
+                "origin": {"channel": "feishu", "user": user}
+            }),
+        )?;
+        assert!(started.get("duplicate").is_none(), "{started}");
+        let session_id = started["session_id"].as_str().ok_or("no session")?;
+        wait_idle(&layout.state, session_id)?;
+        sessions.insert(session_id.to_owned());
+    }
+    assert_eq!(sessions.len(), 2);
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
 fn a_host_method_rejects_an_origin_field() -> Result<()> {
     let layout = Layout::new()?;
     let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
