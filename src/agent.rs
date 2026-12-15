@@ -1707,6 +1707,30 @@ impl Session {
                         ));
                     }
                 }
+                "turn_cancelled" => {
+                    Self::interrupt(&mut input, &mut pending);
+                    let reason = event.payload["reason"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("cancelled");
+                    input.push(note_item(
+                        format!("Turn cancelled by user (reason: {reason})."),
+                        event.seq,
+                        &event.turn,
+                    ));
+                }
+                "turn_failed" => {
+                    Self::interrupt(&mut input, &mut pending);
+                    let reason = event.payload["reason"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("unknown");
+                    input.push(note_item(
+                        format!("Turn failed in runtime (reason: {reason})."),
+                        event.seq,
+                        &event.turn,
+                    ));
+                }
                 _ => {}
             }
         }
@@ -2368,6 +2392,7 @@ mod tests {
                 "call c2",
                 "output c1",
                 "output c2",
+                "user Turn cancelled by user (reason: cancelled).",
                 "user next"
             ]
         );
@@ -2384,5 +2409,40 @@ mod tests {
             )
             .unwrap();
         assert_eq!(started, 1);
+    }
+
+    #[test]
+    fn next_turn_sees_cancelled_and_failed_turn_reasons() {
+        struct FailOnce(bool);
+        impl Provider for FailOnce {
+            fn respond(&mut self, request: Value) -> Result<ProviderResponse> {
+                if !self.0 {
+                    self.0 = true;
+                    return Err("network timeout".into());
+                }
+                let items = request["input"].as_array().unwrap();
+                let summary = items
+                    .iter()
+                    .filter_map(|item| item["content"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(summary.contains("cancelled"), "{summary}");
+                assert!(summary.contains("failed"), "{summary}");
+                assert!(summary.contains("network timeout"), "{summary}");
+                Ok(vec![text("seen both")].into())
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let mut session = session(root.path());
+
+        session.cancellation().cancel();
+        let mut unused = script([]);
+        assert!(session.turn(&mut unused, "first").is_err());
+
+        let mut model = FailOnce(false);
+        assert!(session.turn(&mut model, "second").is_err());
+
+        assert_eq!(session.turn(&mut model, "third").unwrap(), "seen both");
     }
 }

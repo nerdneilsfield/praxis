@@ -2032,7 +2032,7 @@ impl History {
         query_events(
             &self.db,
             "SELECT rowid,seq,turn_id,kind,payload FROM events AS e WHERE e.session_id=?1 \
-             AND e.seq>=?2 AND e.kind IN ('user_message','model_output','execution_finished') \
+             AND e.seq>=?2 AND e.kind IN ('user_message','model_output','execution_finished','turn_failed','turn_cancelled') \
              AND e.turn_id IN (SELECT turn_id FROM events WHERE session_id=?1 AND (kind IN ('turn_finished','turn_cancelled','turn_failed') OR (kind='execution_finished' AND json_extract(payload,'$.unknown')=1))) \
              ORDER BY e.seq",
             params![&self.session, after],
