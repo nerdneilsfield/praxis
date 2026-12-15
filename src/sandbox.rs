@@ -113,6 +113,35 @@ fn deny_sockets(network: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn restrict(command: Command, roots: &[PathBuf], network: bool) -> Result<Command> {
+    const BASE: &str = include_str!("sandbox/seatbelt_base_policy.sbpl");
+    const NETWORK: &str = include_str!("sandbox/seatbelt_network_policy.sbpl");
+    let mut policy = format!("{BASE}\n(allow file-read*)\n");
+    let mut seatbelt = Command::new("/usr/bin/sandbox-exec");
+    for (index, root) in roots.iter().enumerate() {
+        policy.push_str(&format!(
+            "(allow file-write* (subpath (param \"WRITABLE_ROOT_{index}\")))\n"
+        ));
+        let mut define = OsString::from(format!("-DWRITABLE_ROOT_{index}="));
+        define.push(root);
+        seatbelt.arg(define);
+    }
+    if network {
+        policy.push_str("(allow network-outbound)\n(allow network-inbound)\n");
+        policy.push_str(NETWORK);
+        // A Unix socket could reach the daemon or another local service.
+        policy.push_str("(deny network-outbound (remote unix-socket))\n");
+    }
+    seatbelt
+        .arg("-p")
+        .arg(policy)
+        .arg("--")
+        .arg(command.get_program())
+        .args(command.get_args());
+    Ok(seatbelt)
+}
+
 /// The command that runs `program` under `policy` in `workspace`.
 /// `artifacts` is where the program's output files live; it stays writable
 /// in every mode.

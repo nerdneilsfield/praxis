@@ -42,3 +42,14 @@ jobs:
           name: praxis-release
           path: praxis-*.tar.gz
           if-no-files-found: error
+
+  macos-sandbox:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Sandbox test
+        run: cargo test --locked --test sandbox
