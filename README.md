@@ -13,13 +13,16 @@ Praxis 用 Rust 编写，支持 Linux 与 macOS 的 `x86_64`、`aarch64` 架构�
 
 运行时需要在 `PATH` 中提供 `git`、`ripgrep`（`rg`）与 Bash（默认 `/bin/bash`，可在配置中修改）；使用 Python 工具时还需要 `python3`。发布的 Linux 归档基于 musl 静态链接，已编入 SQLite 与 rustls；macOS 二进制仅链接系统库。
 
-macOS 与 Linux 可用 Homebrew 安装：
+macOS 与 Linux 推荐用 Homebrew 安装。先添加 tap，再安装：
 
 ```bash
+brew tap nerdneilsfield/apps
 brew install --cask nerdneilsfield/apps/praxis
 ```
 
-也可以从 [GitHub Releases](https://github.com/nerdneilsfield/praxis/releases) 下载对应平台的 `praxis-<version>-<target>.tar.gz` 与 `SHA256SUMS`。其中 `<version>` 为发布版本号（例如 `0.1.0`），`<target>` 取 `linux-x86_64`、`linux-aarch64`、`macos-x86_64` 或 `macos-aarch64`。
+每次发布新版本后，release 工作流会自动更新 tap 里的 cask，用 `brew upgrade --cask praxis` 即可升级，用 `brew uninstall --cask praxis` 卸载。
+
+不用 Homebrew 时，从 [GitHub Releases](https://github.com/nerdneilsfield/praxis/releases) 下载对应平台的 `praxis-<version>-<target>.tar.gz` 与 `SHA256SUMS`。其中 `<version>` 为发布版本号（例如 `0.2.0`），`<target>` 取 `linux-x86_64`、`linux-aarch64`、`macos-x86_64` 或 `macos-aarch64`。
 
 校验归档后将二进制安装到 `$HOME/.local/bin`。以下为 macOS 命令示例；在 Linux 下将 `shasum -a 256 -c -` 替换为 `sha256sum -c -`：
 
