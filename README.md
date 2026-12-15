@@ -1,6 +1,13 @@
 # Praxis
 
-Praxis 是一个 Rust 编写的终端代码代理，支持 Linux 与 macOS 的 `x86_64`、`aarch64` 架构，采用 [MIT License](LICENSE)。它把交互式 TUI、单轮 CLI、常驻 Daemon、编辑器 ACP 服务与内嵌 `praxis` Python 库接到同一套会话历史和执行核心，可在本地多标签页、全屏看板以及经 SSH `--remote` 连接的远程终端间继续对话、派发收件箱指令或派生子会话。在修改工作区文件前，`refine`、`distill` 与 `revert` 会先输出完整 diff 或受影响路径预览，经确认后才会落盘。
+> **More intelligence, less harness.**<br>
+> **More work accomplished, less attention required.**
+
+Praxis 是一个面向编程智能体的通用运行环境。它让模型能把想法写成程序，直接作用于真实环境，再根据结果改变做法。模型越强，同一套运行环境就应该让它完成越多有用的工作。
+
+我们追求的是用户认可的成果，以及为取得这些成果付出的计算、注意力和重复劳动。用户决定想完成什么，并且可以随时改变目标；模型决定如何行动，可以现场写程序、推翻自己的计划；运行时提供能力与反馈；界面让人随时接手，也可以放手几小时后再回来。这些取舍的完整论述见[设计哲学](docs/design/SPEC.md)。
+
+Praxis 用 Rust 编写，支持 Linux 与 macOS 的 `x86_64`、`aarch64` 架构，采用 [MIT License](LICENSE)。交互式 TUI、单轮 CLI、常驻 Daemon、编辑器 ACP 服务与内嵌 `praxis` Python 库共用同一套会话历史和执行核心，可在本地多标签页、看板以及经 SSH `--remote` 连接的远程终端之间继续同一项工作。
 
 ## 安装
 
@@ -99,11 +106,11 @@ praxis groups                                  # 查看当前会话组
 
 ## 文档导航
 
+- [设计哲学](docs/design/SPEC.md)：Praxis 的理念与取舍标准，以及 Core、CLI、TUI、Daemon、RPC、ACP、Python 库、Agents、Orchestration、Bridge 各篇规范的分工。
 - [CLI 与 TUI 手册](docs/cli-and-tui.md)：Daemon 与 `--remote` 机制、完整子命令、文件撤销、TUI 多标签页、看板与快捷键。
 - [配置参考](docs/configuration.md)：优先级规则、`auth.json`、内置账户列表、目录同步缓存、`config.toml`、`models.json` 与 `.praxis/project.toml`。
 - [工作区与扩展](docs/workspace.md)：项目信任、`AGENTS.md` 与记忆整理、自定义技能、MCP 服务与 `praxis acp`。
 - [开发指南](docs/development.md)：编译环境、CI 检查、基准测试、代码模块、`praxis host` / 内嵌 Python `praxis` 库与交叉打包。
-- [设计文档索引](docs/design/SPEC.md)：设计哲学与 Core、CLI、TUI、Daemon、RPC、ACP、Python 库、Agents、Orchestration、Bridge 规范。
 
 ## 许可证
 
