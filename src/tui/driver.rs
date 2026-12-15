@@ -108,9 +108,9 @@ enum Msg {
         u64,
         std::result::Result<(ControlOp, String, Option<String>), String>,
     ),
-    QueryDone(std::result::Result<String, String>),
+    QueryDone(u64, std::result::Result<String, String>),
     SessionsDone(std::result::Result<(Vec<popup::PickerRow>, usize), String>),
-    ModelsDone(std::result::Result<(Vec<popup::PickerRow>, usize), String>),
+    ModelsDone(u64, std::result::Result<(Vec<popup::PickerRow>, usize), String>),
     ProvidersDone(std::result::Result<Vec<popup::PickerRow>, String>),
     ForkDone(std::result::Result<String, String>),
     PeekDone(String, Selection, Vec<history::Event>),
@@ -628,10 +628,12 @@ impl Driver {
                 }
                 Vec::new()
             }
-            Msg::QueryDone(result) => {
-                match result {
-                    Ok(text) => self.app.notice(text),
-                    Err(error) => self.app.hint = Some(error),
+            Msg::QueryDone(tab, result) => {
+                if let Some(tab) = self.app.find(tab) {
+                    match result {
+                        Ok(text) => tab.notice(text),
+                        Err(error) => tab.hint = Some(error),
+                    }
                 }
                 Vec::new()
             }
@@ -655,13 +657,14 @@ impl Driver {
                 }
                 Vec::new()
             }
-            Msg::ModelsDone(result) => {
-                match result {
-                    Ok((rows, selected)) => {
-                        self.app
-                            .show_picker(PickerKind::Models, "模型", rows, selected);
+            Msg::ModelsDone(tab, result) => {
+                if let Some(tab) = self.app.find(tab) {
+                    match result {
+                        Ok((rows, selected)) => {
+                            tab.show_picker(PickerKind::Models, "模型", rows, selected);
+                        }
+                        Err(error) => tab.hint = Some(error),
                     }
-                    Err(error) => self.app.hint = Some(error),
                 }
                 Vec::new()
             }
@@ -1007,7 +1010,7 @@ impl Driver {
                         Ok::<_, String>(format!("名字 {}", named.name))
                     }
                     .await;
-                    let _ = tx.send(Msg::QueryDone(result));
+                    let _ = tx.send(Msg::QueryDone(tab, result));
                 });
             }
             Effect::Watches(session) => {
@@ -1040,14 +1043,14 @@ impl Driver {
                             .join("\n"))
                     }
                     .await;
-                    let _ = tx.send(Msg::QueryDone(result));
+                    let _ = tx.send(Msg::QueryDone(tab, result));
                 });
             }
             Effect::Query(query) => {
-                let session = self.app.session.clone();
+                let session = self.app.find(tab).and_then(|t| t.session.clone());
                 tokio::spawn(async move {
                     let result = run_query(&target, client, &cfg, session, query).await;
-                    let _ = tx.send(Msg::QueryDone(result));
+                    let _ = tx.send(Msg::QueryDone(tab, result));
                 });
             }
             Effect::Sessions => {
@@ -1061,10 +1064,10 @@ impl Driver {
                 });
             }
             Effect::Models => {
-                let current_model = self.app.model.clone();
+                let current_model = self.app.find(tab).and_then(|t| t.model.clone());
                 tokio::spawn(async move {
                     let result = fetch_models(&target, client, &cfg, current_model).await;
-                    let _ = tx.send(Msg::ModelsDone(result));
+                    let _ = tx.send(Msg::ModelsDone(tab, result));
                 });
             }
             Effect::Providers => {
