@@ -910,3 +910,47 @@ fn a_reported_zero_is_zero_and_a_missing_statistic_is_unknown() {
         assert_eq!(usage["cache_creation_tokens"], creation, "{api} {usage}");
     }
 }
+
+#[test]
+fn custom_provider_session_id_header_is_expanded_per_session() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path();
+    let server = MockServer::start();
+    fs::write(root.join("config.toml"), "[model]\nname = \"local/m\"\n").unwrap();
+    fs::write(
+        root.join("models.json"),
+        json!({"providers": {"local": {
+            "baseUrl": format!("{}/v1", server.base_url()),
+            "api": "openai-completions",
+            "apiKey": "key",
+            "headers": {"x-session-id": "{session_id}"},
+            "models": [{"id": "m", "contextWindow": 128000, "maxTokens": 4096}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let config = praxis::config::Config::load(praxis::config::Options {
+        workspace: Some(root.to_path_buf()),
+        config: Some(root.join("config.toml")),
+        state_dir: Some(root.to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut session = praxis::Session::create(&config).unwrap();
+    let expected_session = session.id().to_owned();
+    let body = openai(&[
+        json!({"choices":[{"index":0,"delta":{"content":"ok"}}]}),
+        json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+    ]);
+    let mock = server.mock(|when, then| {
+        when.method(POST)
+            .path("/v1/chat/completions")
+            .header("x-session-id", expected_session);
+        then.status(200)
+            .header("content-type", "text/event-stream")
+            .body(body);
+    });
+    let mut model = session.model().unwrap();
+    session.turn(&mut model, "hi").unwrap();
+    mock.assert();
+}

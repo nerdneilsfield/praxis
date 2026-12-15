@@ -580,18 +580,11 @@ impl Session {
 
     pub fn model(&self) -> Result<Chat> {
         let mut config = self.catalog.runtime(&self.fixed.model)?;
-        let session_header = match self.fixed.model.provider.as_deref() {
-            Some("opencode-go") => Some("x-opencode-session"),
-            Some("minimax-code" | "minimax-code-global") => Some("x-mavis-session-id"),
-            _ => None,
-        };
-        if let Some(header) = session_header
-            && !config
-                .headers
-                .keys()
-                .any(|key| key.eq_ignore_ascii_case(header))
-        {
-            config.headers.insert(header.into(), self.id().into());
+        let session_id = self.id();
+        for value in config.headers.values_mut() {
+            if value.contains("{session_id}") {
+                *value = value.replace("{session_id}", session_id);
+            }
         }
         Chat::new(config, self.fixed.model.effort.clone())
     }

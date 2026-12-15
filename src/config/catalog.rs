@@ -158,11 +158,17 @@ const ACCOUNTS: &[(&str, &str, &str, &str)] = &[
 pub(super) fn add_accounts(file: &mut ModelsFile) {
     for &(id, label, source, url) in ACCOUNTS {
         if let Some(plan) = file.providers.get(source) {
+            let headers = file
+                .providers
+                .get(id)
+                .map(|existing| existing.headers.clone())
+                .unwrap_or_default();
             let account = ProviderEntry {
                 name: Some(label.into()),
                 base_url: Some(url.into()),
                 api: plan.api,
                 default_model: plan.default_model.clone(),
+                headers,
                 models: plan.models.clone(),
                 ..Default::default()
             };

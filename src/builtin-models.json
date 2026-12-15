@@ -424,12 +424,25 @@
         }
       ]
     },
+    "minimax-code": {
+      "headers": {
+        "x-mavis-session-id": "{session_id}"
+      }
+    },
+    "minimax-code-global": {
+      "headers": {
+        "x-mavis-session-id": "{session_id}"
+      }
+    },
     "opencode-go": {
       "name": "OpenCode Go",
       "baseUrl": "https://opencode.ai/inference/go/openai/v1",
       "defaultModel": "glm-5.4",
       "api": "openai-completions",
       "apiKeyEnv": "OPENCODE_API_KEY",
+      "headers": {
+        "x-opencode-session": "{session_id}"
+      },
       "models": [
         {
           "id": "glm-5.4",
