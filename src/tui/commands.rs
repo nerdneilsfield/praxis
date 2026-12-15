@@ -147,7 +147,13 @@ impl Command {
                 | Self::Control(_)
                 | Self::Revert
                 | Self::Fork
-                | Self::Auth(_)
+                | Self::Auth(
+                    AuthCommand::Login { .. }
+                        | AuthCommand::LoginCustom { .. }
+                        | AuthCommand::AddAccount
+                        | AuthCommand::Use { .. }
+                        | AuthCommand::Logout { .. }
+                )
                 | Self::Login
                 | Self::Models
         )

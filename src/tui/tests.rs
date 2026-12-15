@@ -622,3 +622,15 @@ fn the_command_menu_fits_a_short_terminal() {
     app.key(key(KeyCode::Char('/')));
     screen.paint(&mut app);
 }
+
+#[test]
+fn auth_status_runs_during_a_turn() {
+    let mut app = app();
+    app.busy = true;
+    app.editor.set("/auth status");
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(matches!(
+        effects.as_slice(),
+        [(_, Effect::Login(crate::auth::AuthCommand::Status))]
+    ));
+}
