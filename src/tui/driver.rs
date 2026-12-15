@@ -110,7 +110,10 @@ enum Msg {
     ),
     QueryDone(u64, std::result::Result<String, String>),
     SessionsDone(std::result::Result<(Vec<popup::PickerRow>, usize), String>),
-    ModelsDone(u64, std::result::Result<(Vec<popup::PickerRow>, usize), String>),
+    ModelsDone(
+        u64,
+        std::result::Result<(Vec<popup::PickerRow>, usize), String>,
+    ),
     ProvidersDone(std::result::Result<Vec<popup::PickerRow>, String>),
     ForkDone(std::result::Result<String, String>),
     PeekDone(String, Selection, Vec<history::Event>),

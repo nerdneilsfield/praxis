@@ -112,8 +112,5 @@ fn quitting_from_the_board_gives_the_screen_back() {
     }
     let screen = terminal.parser.screen();
     assert!(!screen.alternate_screen());
-    assert_eq!(
-        screen.mouse_protocol_mode(),
-        vt100::MouseProtocolMode::None
-    );
+    assert_eq!(screen.mouse_protocol_mode(), vt100::MouseProtocolMode::None);
 }
