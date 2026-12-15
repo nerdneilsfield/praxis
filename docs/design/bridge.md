@@ -50,7 +50,7 @@ workspaces = ["~/src/praxis"]
 
 带 `origin` 的请求只能作用于 `workspaces` 中且已被信任的工作区。不在配置中的来源一律返回 `error`。没有 `origin` 的请求来自本机用户，权限不受限制。Daemon socket 仍是 `0600`，只有同一用户的进程能连接；bridge 进程本身是可信的，它对 `origin` 的声明是 Daemon 执行策略的依据。
 
-`workspaces` 里的路径可以带 `~`，展开后必须是绝对路径；请求到达时解析成实际目录再比较。工作区是否已信任在请求到达时检查，`watch` 在订阅时检查。表中没有列出的 op（`undo`、`status`、`stop`）对远程来源一律返回 `error`。带 `origin` 的 `watch` 不带 `workspace` 时，只转发该来源被允许且已信任的工作区。
+`workspaces` 里的路径可以带 `~`，展开后必须是绝对路径。请求到达时把路径解析成 project 再比较：git 仓库取 git common dir 的父目录，非 git 目录就是该目录。会话是否被允许，看它的 project 是否在这份列表里。工作区是否已信任在请求到达时检查，`watch` 在订阅时检查。表中没有列出的 op（`undo`、`status`、`stop`）对远程来源一律返回 `error`。带 `origin` 的 `watch` 不带 `workspace` 时，只转发该来源被允许且已信任的 project。
 
 带 `origin` 的写操作把它记入产生的历史事件（`inbox_queued`、`user_message`、`decision_resolved` 等的 `origin` 字段）。用户在任何终端都能看到某条消息或某次批准来自哪个渠道的谁。
 
@@ -70,7 +70,7 @@ workspaces = ["~/src/praxis"]
 
 每个 `event` 帧在 `seq` 之外带 `cursor`，即事件在历史库中的全局顺序号。客户端保存最后处理的 `cursor`，重连时作为 `after` 传入，Daemon 从历史库补读中间的事件。Bridge 由此在重启后恢复，不需要自己保存会话状态。
 
-`watching` 帧没有其他字段，`after` 省略时取 0。转发的 `event` 帧另带 `session_id` 和 `workspace`。同一条连接上，实时事件按 `cursor` 递增到达；`caught_up` 之后的最初几帧可能与补读重复，`cursor` 相同，按 `cursor` 去重即可。
+`watching` 帧没有其他字段，`after` 省略时取 0。转发的 `event` 帧另带 `session_id`、`workspace` 和 `project`。同一条连接上，实时事件按 `cursor` 递增到达；`caught_up` 之后的最初几帧可能与补读重复，`cursor` 相同，按 `cursor` 去重即可。
 
 `turn_started` 的 payload 是 `kind`（`message`、`compact`、`refine`、`distill`）和 `origin`。只有经 Daemon 运行的回合写它；`exec --foreground` 直跑和子智能体的回合没有这个事件。回合在自己的结束事件之前失败或被取消时（例如压缩请求返回了工具调用），Daemon 补写 `turn_failed` 或 `turn_cancelled`，bridge 据此定稿卡片；没有可压缩内容的压缩回合只写 `turn_started`。
 

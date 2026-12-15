@@ -12,7 +12,7 @@ praxis trust deny
 
 > 警示：执行 `praxis trust allow` 后，Praxis 会在创建或重载会话时自动加载项目目录下的 `AGENTS.md`、记忆、`.agents/skills/` 以及 `.praxis/mcp.json` 中配置的本地 `stdio` MCP 启动命令。模型调用的本地命令以当前用户权限运行，项目信任不提供系统沙箱隔离，授权不可信仓库可能导致任意本地命令被执行；授权前先检查上述项目文件。
 
-信任状态按项目根目录保存在状态目录的 `projects.toml` 中；Git 仓库取仓库根目录，非 Git 目录取工作区目录。执行 `praxis trust deny` 撤销项目信任后，之前创建的会话在下一次打开、运行或重载之前需要重新执行 `praxis trust allow` 才能继续以受信任状态访问扩展配置。
+信任状态按项目记录在状态目录的 `projects.toml` 中。Git 仓库的项目是主检出，即 git common dir 的父目录，主检出和它的所有 worktree 共用同一条记录；非 Git 目录的项目就是该目录。执行 `praxis trust deny` 撤销项目信任后，之前创建的会话在下一次打开、运行或重载之前需要重新执行 `praxis trust allow` 才能继续以受信任状态访问扩展配置。
 
 ## 指令文件与记忆
 

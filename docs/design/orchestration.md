@@ -20,7 +20,7 @@ Praxis 的 Daemon 持有所有会话，TUI 能看到每个会话的事件，模�
 `spawn(prompt, worktree=True)` 让子智能体在独立的 git worktree 里工作，与父会话及其他子智能体互不覆盖文件。
 
 - Daemon 在 `state/worktrees/<子会话 ID>` 执行 `git worktree add`，新建分支 `praxis/<名字或 ID 前 8 位>`，起点是父工作区当前的 `HEAD`。父工作区里未提交的修改不会带过去；需要时，父会话先提交。
-- 子会话以该 worktree 为工作区，继承父会话的信任状态、模型和执行设置。它的撤销记录只覆盖这个 worktree。
+- 子会话以该 worktree 为工作区，与主检出属于同一个 project，因此沿用主检出的信任。模型和执行设置仍从父会话继承。它的撤销记录只覆盖这个 worktree。
 - 子智能体结束时，通知里带上分支名和相对起点的提交数。合并由父会话的模型或用户用 git 完成，例如 `git merge praxis/rev`。Daemon 不自动合并。
 - `praxis session <ID> worktree remove` 删除 worktree，对应 RPC `session/worktreeRemove`。worktree 有未提交的修改，或分支有未合并到父工作区 `HEAD` 的提交时拒绝，加 `--force` 才删除。分支保留。
 - 父工作区不是 git 仓库时，`worktree=True` 返回 `invalid`。
@@ -77,7 +77,7 @@ TUI 可以同时打开多个会话，每个会话一个标签页，类似 OpenCo
 - 终端回滚区一次只装一个会话的历史。切换标签时，TUI 清除屏幕与回滚区，按当前宽度重新写出目标会话的记录，和宽度变化时的重排是同一段代码。
 - `Alt+1` 到 `Alt+9` 跳到对应标签，`Alt+←`、`Alt+→` 切换到相邻标签。`/new` 在新标签页里开始一个空会话，`/close` 或 `Alt+W` 关闭当前标签页。关闭只是不再显示，会话及其活动回合照常在 Daemon 中继续。
 - 会话选择器（Ctrl+P）和看板里按 Enter，如果该会话已有标签页就切过去，否则新开一个。
-- 打开的标签页列表保存在状态目录里，按工作区区分。下次在同一工作区打开 TUI 时恢复这些标签页。
+- 打开的标签页列表保存在状态目录 `tui-tabs/` 下，按 project 区分。主检出和它的 worktree 共用同一份。下次在同一 project 打开 TUI 时恢复这些标签页。
 
 ## 看板
 

@@ -28,7 +28,7 @@ use super::{
 use crate::{
     Session,
     auth::{AuthStore, Status as AuthStatus},
-    config::{CatalogUse, Config, Options, Permission, ProjectTrust, TrustStatus},
+    config::{self, CatalogUse, Config, Options, Permission, ProjectTrust, TrustStatus},
     daemon::{self, OpError, Service, StartedTurnInfo},
     diagnostics, history, inspect,
 };
@@ -74,14 +74,18 @@ fn check_origin(
         let canon = ws
             .canonicalize()
             .map_err(|e| rpc_error(RpcErrorCode::Invalid, format!("{}: {e}", ws.display())))?;
-        let name = canon.to_string_lossy();
+        let project = config::project_root(&canon)
+            .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
+        let name = project.to_string_lossy();
         let admitted = daemon::admitted(svc, remote);
         if !admitted.iter().any(|allowed| allowed == name.as_ref()) {
             return Err(rpc_error(
                 RpcErrorCode::Denied,
                 format!(
-                    "workspace {name} is not admitted for remote {}/{}",
-                    remote.channel, remote.user
+                    "workspace {} is not admitted for remote {}/{}",
+                    canon.display(),
+                    remote.channel,
+                    remote.user
                 ),
             ));
         }
@@ -480,13 +484,17 @@ pub(super) fn sessions_list(
             .canonicalize()
             .map_err(|e| rpc_error(RpcErrorCode::Invalid, format!("workspace {ws}: {e}")))?;
         if let Some((remote, admitted)) = &admitted_workspaces {
-            let name = canon.to_string_lossy();
+            let project = config::project_root(&canon)
+                .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
+            let name = project.to_string_lossy();
             if !admitted.iter().any(|allowed| allowed == name.as_ref()) {
                 return Err(rpc_error(
                     RpcErrorCode::Denied,
                     format!(
-                        "workspace {name} is not admitted for remote {}/{}",
-                        remote.channel, remote.user
+                        "workspace {} is not admitted for remote {}/{}",
+                        canon.display(),
+                        remote.channel,
+                        remote.user
                     ),
                 ));
             }
@@ -538,7 +546,7 @@ pub(super) fn sessions_list(
     for summary in summaries {
         if let Some((_, admitted)) = &admitted_workspaces
             && params.workspace.is_none()
-            && !admitted.iter().any(|allowed| allowed == &summary.workspace)
+            && !admitted.iter().any(|allowed| allowed == &summary.project)
         {
             continue;
         }
@@ -556,6 +564,7 @@ pub(super) fn sessions_list(
         sessions.push(SessionSummary {
             session_id: summary.id,
             workspace: summary.workspace,
+            project: summary.project,
             last_seq: summary.last_seq,
             state: if busy {
                 SessionRunState::Running

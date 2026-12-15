@@ -62,6 +62,7 @@ pub(crate) const LIFECYCLE: &[&str] = &[
 pub(crate) struct Watched {
     pub session: String,
     pub workspace: String,
+    pub project: String,
     pub event: Event,
 }
 
@@ -87,10 +88,38 @@ pub(crate) struct History {
 /// Serializes SQLite schema creation/migration inside this process.
 static MIGRATE: Mutex<()> = Mutex::new(());
 
+fn project_key(workspace: &Path) -> Result<String> {
+    Ok(crate::config::project_root(workspace)?
+        .to_str()
+        .ok_or("non UTF-8 workspace")?
+        .to_owned())
+}
+
+/// Fill `project` for sessions created before the column existed. Git cannot
+/// be queried from SQL, so this runs once the rows are visible and then finds
+/// nothing.
+fn backfill_projects(db: &Connection) -> Result<()> {
+    let mut stmt = db.prepare("SELECT id, workspace FROM sessions WHERE project IS NULL")?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    for (id, workspace) in rows {
+        let project = project_key(Path::new(&workspace))?;
+        db.execute(
+            "UPDATE sessions SET project=?2 WHERE id=?1 AND project IS NULL",
+            params![id, project],
+        )?;
+    }
+    Ok(())
+}
+
 fn connect(state: &Path) -> Result<Connection> {
     let db = Connection::open(state.join("history.db"))?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
-    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 8 {
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 9 {
         let _guard = MIGRATE.lock().unwrap_or_else(|e| e.into_inner());
         match db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
             0 => {
@@ -100,6 +129,7 @@ fn connect(state: &Path) -> Result<Connection> {
                 db.execute_batch(include_str!("../migrations/004.sql"))?;
                 db.execute_batch(include_str!("../migrations/005.sql"))?;
                 db.execute_batch(include_str!("../migrations/006.sql"))?;
+                db.execute_batch(include_str!("../migrations/007.sql"))?;
             }
             3 => {
                 db.execute_batch(include_str!("../migrations/002.sql"))?;
@@ -107,27 +137,36 @@ fn connect(state: &Path) -> Result<Connection> {
                 db.execute_batch(include_str!("../migrations/004.sql"))?;
                 db.execute_batch(include_str!("../migrations/005.sql"))?;
                 db.execute_batch(include_str!("../migrations/006.sql"))?;
+                db.execute_batch(include_str!("../migrations/007.sql"))?;
             }
             4 => {
                 db.execute_batch(include_str!("../migrations/003.sql"))?;
                 db.execute_batch(include_str!("../migrations/004.sql"))?;
                 db.execute_batch(include_str!("../migrations/005.sql"))?;
                 db.execute_batch(include_str!("../migrations/006.sql"))?;
+                db.execute_batch(include_str!("../migrations/007.sql"))?;
             }
             5 => {
                 db.execute_batch(include_str!("../migrations/004.sql"))?;
                 db.execute_batch(include_str!("../migrations/005.sql"))?;
                 db.execute_batch(include_str!("../migrations/006.sql"))?;
+                db.execute_batch(include_str!("../migrations/007.sql"))?;
             }
             6 => {
                 db.execute_batch(include_str!("../migrations/005.sql"))?;
                 db.execute_batch(include_str!("../migrations/006.sql"))?;
+                db.execute_batch(include_str!("../migrations/007.sql"))?;
             }
-            7 => db.execute_batch(include_str!("../migrations/006.sql"))?,
-            8 => (),
+            7 => {
+                db.execute_batch(include_str!("../migrations/006.sql"))?;
+                db.execute_batch(include_str!("../migrations/007.sql"))?;
+            }
+            8 => db.execute_batch(include_str!("../migrations/007.sql"))?,
+            9 => (),
             v => return Err(format!("unsupported history schema {v}").into()),
         }
     }
+    backfill_projects(&db)?;
     Ok(db)
 }
 
@@ -202,13 +241,22 @@ fn query(db: &Connection, session: &str, after: i64, limit: i64) -> Result<Vec<E
 
 /// The workspace of the session of that id, if this state directory holds it.
 pub fn workspace(state: &Path, session: &str) -> Result<Option<String>> {
+    session_column(state, session, "workspace")
+}
+
+/// The project of the session of that id, if this state directory holds it.
+pub(crate) fn project(state: &Path, session: &str) -> Result<Option<String>> {
+    session_column(state, session, "project")
+}
+
+fn session_column(state: &Path, session: &str, column: &str) -> Result<Option<String>> {
     if !state.join("history.db").exists() {
         return Ok(None);
     }
     let db = connect(&state.canonicalize()?)?;
     Ok(db
         .query_row(
-            "SELECT workspace FROM sessions WHERE id=?1",
+            &format!("SELECT {column} FROM sessions WHERE id=?1"),
             [session],
             |r| r.get(0),
         )
@@ -228,7 +276,7 @@ pub(crate) fn lifecycle(state: &Path, after: i64) -> Result<Vec<Watched>> {
         .collect::<Vec<_>>()
         .join(",");
     let mut stmt = db.prepare(&format!(
-        "SELECT e.session_id, s.workspace, e.rowid, e.seq, e.turn_id, e.kind, e.payload
+        "SELECT e.session_id, s.workspace, s.project, e.rowid, e.seq, e.turn_id, e.kind, e.payload
          FROM events e JOIN sessions s ON s.id=e.session_id
          WHERE e.rowid>?1 AND e.kind IN ({kinds})
          ORDER BY e.rowid"
@@ -238,28 +286,32 @@ pub(crate) fn lifecycle(state: &Path, after: i64) -> Result<Vec<Watched>> {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
+                r.get::<_, String>(2)?,
                 r.get::<_, i64>(3)?,
-                r.get::<_, String>(4)?,
+                r.get::<_, i64>(4)?,
                 r.get::<_, String>(5)?,
                 r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     rows.into_iter()
-        .map(|(session, workspace, cursor, seq, turn, kind, payload)| {
-            Ok(Watched {
-                session,
-                workspace,
-                event: Event {
-                    cursor,
-                    seq,
-                    turn,
-                    kind,
-                    payload: serde_json::from_str(&payload)?,
-                },
-            })
-        })
+        .map(
+            |(session, workspace, project, cursor, seq, turn, kind, payload)| {
+                Ok(Watched {
+                    session,
+                    workspace,
+                    project,
+                    event: Event {
+                        cursor,
+                        seq,
+                        turn,
+                        kind,
+                        payload: serde_json::from_str(&payload)?,
+                    },
+                })
+            },
+        )
         .collect()
 }
 
@@ -465,6 +517,7 @@ pub fn stored_config(state: &Path, session: &str) -> Result<SessionConfig> {
 pub struct Summary {
     pub id: String,
     pub workspace: String,
+    pub project: String,
     pub last_seq: i64,
     pub pending: usize,
     pub parent: Option<String>,
@@ -473,50 +526,47 @@ pub struct Summary {
     pub unattended: u32,
 }
 
-/// Sessions of one workspace, or of all of them, least recently active first.
-/// `children` includes sessions that have an owner. Reads through a connection
-/// of its own.
+/// Sessions of one project, or of all of them, least recently active first.
+/// A directory is resolved to its project. `children` includes sessions that
+/// have an owner. Reads through a connection of its own.
 pub fn summaries(workspace: Option<&Path>, state: &Path, children: bool) -> Result<Vec<Summary>> {
     if !state.join("history.db").exists() {
         return Ok(Vec::new());
     }
     let state = state.canonicalize()?;
-    let workspace = match workspace {
-        Some(path) => Some(
-            path.canonicalize()?
-                .to_str()
-                .ok_or("non UTF-8 workspace")?
-                .to_owned(),
-        ),
+    let project = match workspace {
+        Some(path) => Some(project_key(&path.canonicalize()?)?),
         None => None,
     };
     let db = connect(&state)?;
     let mut stmt = db.prepare(
-        "SELECT id, workspace, COALESCE((SELECT MAX(seq) FROM events WHERE session_id=sessions.id),0),
+        "SELECT id, workspace, project, COALESCE((SELECT MAX(seq) FROM events WHERE session_id=sessions.id),0),
                 parent_session, name, group_name, unattended_wakes
-         FROM sessions WHERE (?2 OR parent_session IS NULL) AND (?1 IS NULL OR workspace=?1)
+         FROM sessions WHERE (?2 OR parent_session IS NULL) AND (?1 IS NULL OR project=?1)
          ORDER BY COALESCE((SELECT MAX(rowid) FROM events WHERE session_id=sessions.id),0), rowid",
     )?;
     let rows = stmt
-        .query_map(params![workspace, children], |r| {
+        .query_map(params![project, children], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
                 r.get::<_, Option<String>>(4)?,
                 r.get::<_, Option<String>>(5)?,
-                r.get::<_, i64>(6)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, i64>(7)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     rows.into_iter()
         .map(
-            |(id, workspace, last_seq, parent, name, group, unattended)| {
+            |(id, workspace, project, last_seq, parent, name, group, unattended)| {
                 let pending = pending_inbox(&state, &id)?.len();
                 Ok(Summary {
                     id,
                     workspace,
+                    project,
                     last_seq,
                     pending,
                     parent,
@@ -1598,6 +1648,7 @@ impl History {
         fs::create_dir_all(state)?;
         let state = state.canonicalize()?;
         let workspace = workspace.canonicalize()?;
+        let project = project_key(&workspace)?;
         let mut db = connect(&state)?;
         let session = new_id();
         let lock = lock(&state, &session)?;
@@ -1607,11 +1658,12 @@ impl History {
             params![session, body.to_string()],
         )?;
         tx.execute(
-            "INSERT INTO sessions(id,workspace,config,snapshot_id,parent_session) \
-             VALUES (?1,?2,?3,?1,?4)",
+            "INSERT INTO sessions(id,workspace,project,config,snapshot_id,parent_session) \
+             VALUES (?1,?2,?3,?4,?1,?5)",
             params![
                 session,
                 workspace.to_str().ok_or("non UTF-8 workspace")?,
+                project,
                 serde_json::to_string(config)?,
                 parent_session
             ],
@@ -1671,7 +1723,7 @@ impl History {
         })
     }
 
-    /// The top-level sessions of one workspace, least recently active first.
+    /// The top-level sessions of one project, least recently active first.
     pub fn list(workspace: &Path, state: &Path) -> Result<Vec<String>> {
         Ok(summaries(Some(workspace), state, false)?
             .into_iter()
@@ -1683,8 +1735,8 @@ impl History {
         let tx = self.db.unchecked_transaction()?;
         let session = new_id();
         tx.execute(
-            "INSERT INTO sessions(id,workspace,config,snapshot_id,parent_session) \
-             SELECT ?1,workspace,config,snapshot_id,NULL FROM sessions WHERE id=?2",
+            "INSERT INTO sessions(id,workspace,project,config,snapshot_id,parent_session) \
+             SELECT ?1,workspace,project,config,snapshot_id,NULL FROM sessions WHERE id=?2",
             params![session, self.session],
         )?;
         tx.execute(

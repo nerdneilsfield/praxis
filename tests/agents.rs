@@ -512,6 +512,7 @@ fn watch_frames(watcher: &mut Watcher, timeout: Duration) -> Result<Vec<Value>> 
                     turn_id,
                     kind,
                     payload,
+                    ..
                 }))) => {
                     frames.push(json!({
                         "type": "event",
@@ -1744,6 +1745,164 @@ fn a_worker_worktree_is_created_and_removed_without_deleting_the_branch() -> Res
     let branches = git(&layout.workspace, &["branch", "--list", "praxis/rev"])?;
     assert!(branches.contains("praxis/rev"), "{branches}");
     gateway.respond(final_answer("parent done"))?;
+    drop(daemon);
+    Ok(())
+}
+
+fn watch_origin(state: &Path, origin: &Value) -> Result<Vec<Value>> {
+    let rt = rpc_rt()?;
+    let sock = praxis::daemon::socket_path(state);
+    let origin = origin.clone();
+    rt.block_on(async move {
+        let client =
+            RpcClient::connect_unix(&sock, "agents-test", env!("CARGO_PKG_VERSION"), None).await?;
+        let mut sub = client
+            .subscribe::<_, WatchNotification>(
+                "events/watch",
+                json!({"origin": origin, "after": 0}),
+                "events/unwatch",
+            )
+            .await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut frames = Vec::new();
+        loop {
+            let notif = tokio::time::timeout_at(deadline, sub.next())
+                .await
+                .map_err(|_| "watch did not catch up")?
+                .ok_or("watch closed")??;
+            match notif {
+                WatchNotification::State { caught_up: true } => break,
+                WatchNotification::Event {
+                    session_id,
+                    workspace,
+                    project,
+                    kind,
+                    payload,
+                    ..
+                } => frames.push(json!({
+                    "session_id": session_id,
+                    "workspace": workspace,
+                    "project": project,
+                    "kind": kind,
+                    "payload": payload,
+                })),
+                WatchNotification::State { .. } => {}
+            }
+        }
+        Ok(frames)
+    })
+}
+
+#[test]
+fn a_worktree_child_reopens_under_the_main_checkout_project() -> Result<()> {
+    let layout = Layout::new()?;
+    git_init(&layout.workspace)?;
+    let main = layout.workspace.canonicalize()?;
+    let main_s = main.to_str().ok_or("non UTF-8 workspace")?.to_owned();
+    cli(&layout, &["trust", "allow"])?;
+    let _ = command(&layout.home)
+        .arg("--state-dir")
+        .arg(&layout.state)
+        .args(["daemon", "stop"])
+        .output()?;
+    let config = format!(
+        "[[remote]]\nchannel = \"feishu\"\nuser = \"ou_proj\"\nallow = [\"read\"]\nworkspaces = [\"{main_s}\"]\n"
+    );
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::configured(&layout.home, &layout.workspace, &layout.state, &config)?;
+    let parent = exec(&layout, &gateway.base_url(), false, "spawn a worktree")?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(function_call(
+        "raw=$(praxis host agent spawn --worktree --name rev 'edit the tree')\n\
+         id=$(printf '%s\\n' \"$raw\" | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"session_id\"])')\n\
+         praxis host agent wait \"$id\"\n\
+         printf '%s\\n' \"$raw\"",
+    ))?;
+    let followed = child_then_parent(&mut gateway, "edit the tree", final_answer("edited"))?;
+    assert!(
+        tool_blob(&followed).contains("edited") || tool_blob(&followed).contains("finished"),
+        "{}",
+        tool_blob(&followed)
+    );
+    gateway.respond(final_answer("parent done"))?;
+    // The child's completion is injected into the parent after that answer, and
+    // the gateway serves one model call at a time. Answer it before resuming.
+    let follow = gateway.request(Duration::from_secs(15))?;
+    assert!(follow.to_string().contains("turn_finished"), "{follow}");
+    gateway.respond(final_answer("noted"))?;
+    finish(parent)?;
+
+    let (child_id, _, _) = children(&layout.state)?
+        .into_iter()
+        .next()
+        .ok_or("no child")?;
+    let db = db(&layout.state)?;
+    let worktree: String = db.query_row(
+        "SELECT workspace FROM sessions WHERE id=?1",
+        [&child_id],
+        |row| row.get(0),
+    )?;
+    let project: String = db.query_row(
+        "SELECT project FROM sessions WHERE id=?1",
+        [&child_id],
+        |row| row.get(0),
+    )?;
+    assert_ne!(worktree, main_s);
+    assert_eq!(project, main_s);
+
+    let listed = rpc_request(
+        &layout.state,
+        "sessions/list",
+        json!({"workspace": main_s, "all": true}),
+    )?;
+    let row = listed["sessions"]
+        .as_array()
+        .ok_or("sessions/list has no sessions")?
+        .iter()
+        .find(|row| row["session_id"] == child_id)
+        .ok_or("worktree child is missing from the main checkout list")?;
+    assert_eq!(row["project"], main_s);
+    assert_eq!(row["workspace"], worktree);
+
+    let resumed = Proc(
+        command(&layout.home)
+            .arg("--workspace")
+            .arg(&worktree)
+            .arg("--state-dir")
+            .arg(&layout.state)
+            .args([
+                "exec",
+                "--session",
+                &child_id,
+                "--model",
+                "reconnect-test",
+                "--base-url",
+            ])
+            .arg(gateway.base_url())
+            .arg("continue the edit")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let request = gateway.request(Duration::from_secs(15))?;
+    assert!(has_user(&request, "continue the edit"), "{request}");
+    gateway.respond(final_answer("continued"))?;
+    finish(resumed)?;
+
+    let frames = watch_origin(
+        &layout.state,
+        &json!({"channel": "feishu", "user": "ou_proj"}),
+    )?;
+    assert!(
+        frames.iter().any(|frame| {
+            frame["session_id"] == child_id
+                && frame["workspace"] == worktree
+                && frame["project"] == main_s
+                && frame["kind"] == "turn_finished"
+                && frame["payload"]["text"] == "continued"
+        }),
+        "{frames:?}"
+    );
     drop(daemon);
     Ok(())
 }

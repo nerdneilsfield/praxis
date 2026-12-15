@@ -144,9 +144,10 @@ impl Entry {
 pub(crate) struct SessionSlot {
     kernels: Arc<Mutex<crate::runtime::Kernels>>,
     pub(crate) entry: Shared,
-    /// The session of the slot and its workspace, as history records them.
+    /// The session of the slot, the directory it runs in, and its project.
     id: String,
     workspace: String,
+    project: String,
     /// The owning session, when this one was spawned.
     parent: Option<String>,
     /// Always acquired before `entry` when persisting an event and broadcasting it.
@@ -178,12 +179,12 @@ pub(crate) struct Service {
 }
 
 /// A connection that follows the lifecycle of every session, or of the
-/// sessions of the listed workspaces.
+/// sessions of the listed projects.
 pub(crate) struct Watcher {
     id: u64,
     tx: Sender<Frame>,
-    /// `None` watches every workspace; `Some(list)` watches only listed canonical paths.
-    workspaces: Option<Vec<String>>,
+    /// `None` watches every project; `Some(list)` watches only those projects.
+    projects: Option<Vec<String>>,
 }
 
 /// A watcher that leaves nothing behind when its connection goes away.
@@ -193,13 +194,10 @@ impl Watching {
     pub(crate) fn push(
         watchers: &Watchers,
         tx: Sender<Frame>,
-        workspaces: Option<Vec<String>>,
+        projects: Option<Vec<String>>,
     ) -> Self {
         let id = NEXT_SUBSCRIBER.fetch_add(1, Ordering::Relaxed);
-        watchers
-            .lock()
-            .unwrap()
-            .push(Watcher { id, tx, workspaces });
+        watchers.lock().unwrap().push(Watcher { id, tx, projects });
         Self(Arc::clone(watchers), id)
     }
 }
@@ -639,18 +637,16 @@ pub(crate) fn remote<'a>(settings: &'a Settings, origin: &Value) -> Result<&'a R
         })
 }
 
-/// The workspaces of a remote that exist and are trusted, named as history
-/// names them.
+/// The projects of a remote that exist and are trusted. A configured path is
+/// resolved to its project before the trust check.
 pub(crate) fn admitted(svc: &Service, remote: &Remote) -> Vec<String> {
     remote
         .workspaces
         .iter()
         .filter_map(|path| path.canonicalize().ok())
-        .filter(|path| {
-            ProjectTrust::resolve(path.clone(), svc.state.clone())
-                .is_ok_and(|trust| trust.status.is_trusted())
-        })
-        .map(|path| path.to_string_lossy().into_owned())
+        .filter_map(|path| ProjectTrust::resolve(path, svc.state.clone()).ok())
+        .filter(|trust| trust.status.is_trusted())
+        .map(|trust| trust.root.to_string_lossy().into_owned())
         .collect()
 }
 
@@ -1003,7 +999,13 @@ fn append_inbox(
         payload["origin"] = origin.clone();
     }
     let event = history::publish(&svc.state, &slot.id, turn, kind, &payload, |event| {
-        notify_watchers(&slot.id, &slot.workspace, &svc.watchers, event)
+        notify_watchers(
+            &slot.id,
+            &slot.workspace,
+            &slot.project,
+            &svc.watchers,
+            event,
+        )
     })?;
     send_all(guard, Frame::Line(event_line(&event)));
     Ok(event)
@@ -1127,6 +1129,7 @@ pub(crate) fn redirect_op(
                 notify_watchers(
                     &session_slot.id,
                     &session_slot.workspace,
+                    &session_slot.project,
                     &svc.watchers,
                     event,
                 )
@@ -1576,7 +1579,15 @@ pub(crate) fn agent_spawn_op(
             parent_turn,
             "agent_spawned",
             &payload,
-            |event| notify_watchers(caller, &parent_slot.workspace, &svc.watchers, event),
+            |event| {
+                notify_watchers(
+                    caller,
+                    &parent_slot.workspace,
+                    &parent_slot.project,
+                    &svc.watchers,
+                    event,
+                )
+            },
         ) {
             Ok(event) => send_all(&mut guard, Frame::Line(event_line(&event))),
             Err(error) => {
@@ -2198,7 +2209,15 @@ fn admit_unattended(svc: &Service, slot: &SessionSlot, guard: &mut Entry) -> Res
             "inbox",
             "unattended_limit",
             &json!({"text": "已达无人值守上限"}),
-            |event| notify_watchers(&slot.id, &slot.workspace, &svc.watchers, event),
+            |event| {
+                notify_watchers(
+                    &slot.id,
+                    &slot.workspace,
+                    &slot.project,
+                    &svc.watchers,
+                    event,
+                )
+            },
         )?;
         send_all(guard, Frame::Line(event_line(&event)));
         return Ok(false);
@@ -2218,7 +2237,15 @@ fn over_unattended(svc: &Service, slot: &SessionSlot, guard: &mut Entry) -> Resu
         "inbox",
         "unattended_limit",
         &json!({"text": "已达无人值守上限"}),
-        |event| notify_watchers(&slot.id, &slot.workspace, &svc.watchers, event),
+        |event| {
+            notify_watchers(
+                &slot.id,
+                &slot.workspace,
+                &slot.project,
+                &svc.watchers,
+                event,
+            )
+        },
     )?;
     send_all(guard, Frame::Line(event_line(&event)));
     Ok(true)
@@ -2866,8 +2893,12 @@ fn publish_on(svc: &Service, session: &str, turn: &str, kind: &str, payload: &Va
         .ok()
         .flatten()
         .unwrap_or_default();
+    let project = history::project(&svc.state, session)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| workspace.clone());
     let _ = history::publish(&svc.state, session, turn, kind, payload, |event| {
-        notify_watchers(session, &workspace, &svc.watchers, event);
+        notify_watchers(session, &workspace, &project, &svc.watchers, event);
     });
 }
 
@@ -3028,10 +3059,14 @@ fn model(session: &Session, observer: Shared, turn_id: &str) -> Result<Chat> {
 /// Hand every event a session writes to its subscribers, and every lifecycle
 /// event to the watchers.
 fn observe(session: &mut Session, slot: &SessionSlot, watchers: &Watchers) {
-    let (id, workspace) = (slot.id.clone(), slot.workspace.clone());
+    let (id, workspace, project) = (
+        slot.id.clone(),
+        slot.workspace.clone(),
+        slot.project.clone(),
+    );
     let watchers = Arc::clone(watchers);
     session.set_publisher(Box::new(move |event: &Event| {
-        notify_watchers(&id, &workspace, &watchers, event)
+        notify_watchers(&id, &workspace, &project, &watchers, event)
     }));
     let entry = Arc::clone(&slot.entry);
     session.observe(Box::new(move |event: &Event| {
@@ -3257,6 +3292,7 @@ impl Decider<'_> {
                 notify_watchers(
                     &self.slot.id,
                     &self.slot.workspace,
+                    &self.slot.project,
                     &self.svc.watchers,
                     event,
                 )
@@ -3414,6 +3450,7 @@ pub(crate) fn slot(registry: &Registry, state: &Path, id: &str) -> Result<Sessio
     }
     let workspace =
         history::workspace(state, id)?.ok_or_else(|| format!("unknown session {id}"))?;
+    let project = history::project(state, id)?.unwrap_or_else(|| workspace.clone());
     let parent = history::identity(state, id)?.and_then(|(parent, _)| parent);
     Ok(guard
         .entry(id.to_owned())
@@ -3421,6 +3458,7 @@ pub(crate) fn slot(registry: &Registry, state: &Path, id: &str) -> Result<Sessio
             entry: Arc::new(Mutex::new(Entry::default())),
             id: id.to_owned(),
             workspace,
+            project,
             parent,
             ..Default::default()
         })
@@ -3474,7 +3512,15 @@ fn abandon(
         "inbox",
         "inbox_dismissed",
         &payload,
-        |event| notify_watchers(&slot.id, &slot.workspace, &svc.watchers, event),
+        |event| {
+            notify_watchers(
+                &slot.id,
+                &slot.workspace,
+                &slot.project,
+                &svc.watchers,
+                event,
+            )
+        },
     )?;
     send_all(guard, Frame::Line(event_line(&event)));
     guard.forget(seq);
@@ -3494,18 +3540,24 @@ fn send_all(entry: &mut Entry, frame: Frame) {
         .retain(|sub| sub.tx.send(frame.clone()).is_ok());
 }
 
-/// Give a lifecycle event to every watcher of its workspace, with the session
-/// and the workspace it belongs to. It runs while the event is written, so
-/// that every watcher receives the events in cursor order.
-fn notify_watchers(id: &str, workspace: &str, watchers: &Mutex<Vec<Watcher>>, event: &Event) {
+/// Give a lifecycle event to every watcher of its project, with the session,
+/// the directory it runs in, and the project. It runs while the event is
+/// written, so that every watcher receives the events in cursor order.
+fn notify_watchers(
+    id: &str,
+    workspace: &str,
+    project: &str,
+    watchers: &Mutex<Vec<Watcher>>,
+    event: &Event,
+) {
     if !history::LIFECYCLE.contains(&event.kind.as_str()) {
         return;
     }
-    let line = watch_line(id, workspace, event);
+    let line = watch_line(id, workspace, project, event);
     watchers.lock().unwrap().retain(|watcher| {
-        let matched = match &watcher.workspaces {
+        let matched = match &watcher.projects {
             None => true,
-            Some(list) => list.iter().any(|watched| watched == workspace),
+            Some(list) => list.iter().any(|watched| watched == project),
         };
         !matched || watcher.tx.send(Frame::Line(line.clone())).is_ok()
     });
@@ -3524,10 +3576,11 @@ pub(crate) fn event_frame(event: &Event) -> Value {
 
 /// One event as a watcher gets it: the frame of the session's subscribers,
 /// with the session and the workspace it belongs to.
-fn watch_line(id: &str, workspace: &str, event: &Event) -> String {
+fn watch_line(id: &str, workspace: &str, project: &str, event: &Event) -> String {
     let mut frame = event_frame(event);
     frame["session_id"] = json!(id);
     frame["workspace"] = json!(workspace);
+    frame["project"] = json!(project);
     frame.to_string()
 }
 
@@ -3604,12 +3657,12 @@ mod tests {
             payload: json!({}),
         };
 
-        notify_watchers("s-b", "ws-b", &watchers, &event(1, "turn_started"));
+        notify_watchers("s-b", "ws-b", "ws-b", &watchers, &event(1, "turn_started"));
         assert!(rx_empty.try_recv().is_err());
         assert!(rx_a.try_recv().is_err());
         assert_eq!(watchers.lock().unwrap().len(), 2);
 
-        notify_watchers("s-a", "ws-a", &watchers, &event(2, "turn_finished"));
+        notify_watchers("s-a", "ws-a", "ws-a", &watchers, &event(2, "turn_finished"));
         assert!(rx_empty.try_recv().is_err());
         assert!(rx_a.try_recv().is_ok());
     }

@@ -739,6 +739,7 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                     let notif = WatchNotification::Event {
                         session_id: watched.session,
                         workspace: watched.workspace,
+                        project: watched.project,
                         seq: watched.event.seq,
                         cursor: watched.event.cursor,
                         turn_id: watched.event.turn,
@@ -967,24 +968,28 @@ fn prepare_watch(
         None
     };
 
-    let workspaces = if let Some(ws) = params.workspace.as_deref() {
+    let projects = if let Some(ws) = params.workspace.as_deref() {
         let expanded = shellexpand::tilde(ws);
         let canon = Path::new(expanded.as_ref())
             .canonicalize()
             .map_err(|e| rpc_error(RpcErrorCode::Invalid, format!("workspace {ws}: {e}")))?;
-        let canon_str = canon.to_string_lossy().into_owned();
+        let project = crate::config::project_root(&canon)
+            .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
+        let project = project.to_string_lossy().into_owned();
         if let Some((remote, admitted)) = &remote_admitted
-            && !admitted.iter().any(|allowed| allowed == &canon_str)
+            && !admitted.iter().any(|allowed| allowed == &project)
         {
             return Err(rpc_error(
                 RpcErrorCode::Denied,
                 format!(
-                    "workspace {canon_str} is not admitted for remote {}/{}",
-                    remote.channel, remote.user
+                    "workspace {} is not admitted for remote {}/{}",
+                    canon.display(),
+                    remote.channel,
+                    remote.user
                 ),
             ));
         }
-        Some(vec![canon_str])
+        Some(vec![project])
     } else if let Some((remote, admitted)) = remote_admitted {
         if admitted.is_empty() {
             return Err(rpc_error(
@@ -1001,15 +1006,15 @@ fn prepare_watch(
     };
 
     let (tx, mut rx) = mpsc::unbounded_channel::<daemon::Frame>();
-    let watching = daemon::Watching::push(&svc.watchers, tx, workspaces.clone());
+    let watching = daemon::Watching::push(&svc.watchers, tx, projects.clone());
 
     let events: Vec<_> = history::lifecycle(&svc.state, after)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
         .into_iter()
         .filter(|watched| {
-            workspaces
+            projects
                 .as_ref()
-                .is_none_or(|list| list.contains(&watched.workspace))
+                .is_none_or(|list| list.contains(&watched.project))
         })
         .collect();
     let drained = {
@@ -1048,14 +1053,16 @@ fn prepare_subscribe(
                     format!("unknown session {session_id}"),
                 )
             })?;
-        let canon = Path::new(&ws)
-            .canonicalize()
-            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+        let project = history::project(&svc.state, session_id)
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
+            .ok_or_else(|| {
+                rpc_error(
+                    RpcErrorCode::NotFound,
+                    format!("unknown session {session_id}"),
+                )
+            })?;
         let admitted = daemon::admitted(svc, remote);
-        if !admitted
-            .iter()
-            .any(|allowed| allowed == canon.to_string_lossy().as_ref())
-        {
+        if !admitted.iter().any(|allowed| allowed == &project) {
             return Err(rpc_error(
                 RpcErrorCode::Denied,
                 format!("workspace {ws} is not admitted"),
@@ -1124,6 +1131,7 @@ fn frame_to_watch_notification(frame: &daemon::Frame) -> Option<WatchNotificatio
     Some(WatchNotification::Event {
         session_id: value["session_id"].as_str()?.to_owned(),
         workspace: value["workspace"].as_str()?.to_owned(),
+        project: value["project"].as_str()?.to_owned(),
         seq: value["seq"].as_i64()?,
         cursor: value["cursor"].as_i64().unwrap_or_default(),
         turn_id: value["turn_id"].as_str()?.to_owned(),

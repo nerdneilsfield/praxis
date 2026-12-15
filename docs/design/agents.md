@@ -70,7 +70,7 @@ Python 的 `timeout` 以秒为单位，库四舍五入成毫秒再发给宿主�
 
 子智能体与父会话共享工作区。每个会话的撤销只覆盖自己的写入，所以父会话的 `/revert` 不撤销子智能体的修改；用户要撤销子智能体的修改，就在它的会话里执行 `revert`。
 
-两个子智能体同时修改同一文件时，后写的覆盖先写的。需要隔离时，`spawn(..., worktree=True)` 让 Daemon 给子会话建独立的 git worktree，见 [Orchestration](orchestration.md#worktree)。
+两个子智能体同时修改同一文件时，后写的覆盖先写的。需要隔离时，`spawn(..., worktree=True)` 让 Daemon 给子会话建独立的 git worktree，见 [Orchestration](orchestration.md#worktree)。这个 worktree 与主检出是同一个 project：信任、会话列表和远程授权按 project 判断，工作区仍是 worktree 目录本身。
 
 ## 宿主请求
 

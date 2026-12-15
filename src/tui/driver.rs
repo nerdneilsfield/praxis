@@ -13,7 +13,7 @@ use super::{
 use crate::{
     ControlOp, Result,
     auth::{AuthCommand, AuthStore},
-    config::{Config, Options},
+    config::{self, Config, Options},
     history,
     rpc::{
         client::{RpcClient, RpcClientError, RpcTarget, rpc_error, watch_to_event},
@@ -1967,9 +1967,10 @@ struct SavedTabs {
 }
 
 fn tabs_path(cfg: &WorkerConfig) -> PathBuf {
+    let root = config::project_root(&cfg.workspace).unwrap_or_else(|_| cfg.workspace.clone());
     let key = match &cfg.remote {
-        Some(host) => format!("remote@{host}\0{}", cfg.workspace.to_string_lossy()),
-        None => cfg.workspace.to_string_lossy().into_owned(),
+        Some(host) => format!("remote@{host}\0{}", root.to_string_lossy()),
+        None => root.to_string_lossy().into_owned(),
     };
     let hash = format!("{:x}", Sha256::digest(key.as_bytes()));
     cfg.tabs_dir.join(format!("{}.json", &hash[..16]))

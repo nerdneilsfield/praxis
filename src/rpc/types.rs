@@ -107,6 +107,8 @@ pub enum SessionRunState {
 pub struct SessionSummary {
     pub session_id: String,
     pub workspace: String,
+    /// The project this session belongs to. A git worktree shares the main checkout.
+    pub project: String,
     pub last_seq: i64,
     pub state: SessionRunState,
     pub turn_id: Option<String>,
@@ -179,10 +181,12 @@ pub struct EventsWatchParams {
 /// Notification payload sent under `events/notification`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum WatchNotification {
     Event {
         session_id: String,
         workspace: String,
+        project: String,
         seq: i64,
         cursor: i64,
         turn_id: String,

@@ -783,9 +783,18 @@ fn project_config(workspace: &Path) -> PathBuf {
     workspace.join(".praxis/project.toml")
 }
 
-fn project_root(workspace: &Path) -> Result<PathBuf> {
+/// The project a directory belongs to. A git checkout, including a linked
+/// worktree, uses the main checkout: the parent of `git-common-dir`. Anything
+/// else is its own project.
+pub(crate) fn project_root(workspace: &Path) -> Result<PathBuf> {
     if let Ok(out) = Command::new("git")
-        .args(["-c", "core.fsmonitor=false", "rev-parse", "--show-toplevel"])
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+        ])
         .current_dir(workspace)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
@@ -793,7 +802,8 @@ fn project_root(workspace: &Path) -> Result<PathBuf> {
         .output()
         && out.status.success()
     {
-        let root: PathBuf = String::from_utf8(out.stdout)?.trim_end_matches('\n').into();
+        let common = PathBuf::from(String::from_utf8(out.stdout)?.trim_end_matches('\n'));
+        let root = common.parent().ok_or("git common dir has no parent")?;
         return Ok(root.canonicalize()?);
     }
     Ok(workspace.to_path_buf())
@@ -2441,5 +2451,40 @@ mod tests {
                     .contains(&format!("model.base_url = {official_url}"))
             );
         }
+    }
+
+    #[test]
+    fn project_root_follows_the_common_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let main = root.path().join("main");
+        let linked = root.path().join("linked");
+        let plain = root.path().join("plain");
+        fs::create_dir(&main).unwrap();
+        fs::create_dir(&plain).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&main, &["init"]);
+        git(&main, &["config", "user.email", "praxis@example.com"]);
+        git(&main, &["config", "user.name", "praxis"]);
+        fs::write(main.join("README"), "base\n").unwrap();
+        git(&main, &["add", "README"]);
+        git(&main, &["commit", "-m", "base"]);
+        let linked_arg = linked.to_str().unwrap().to_owned();
+        git(&main, &["worktree", "add", "--detach", &linked_arg]);
+        let main_root = super::project_root(&main).unwrap();
+        assert_eq!(main_root, main.canonicalize().unwrap());
+        assert_eq!(super::project_root(&linked).unwrap(), main_root);
+        assert_eq!(super::project_root(&plain).unwrap(), plain);
     }
 }
