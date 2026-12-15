@@ -238,6 +238,8 @@ pub struct Tab {
     pub questions: Vec<Question>,
     /// The session's todo list from `todo_updated` events.
     pub todo: Vec<TodoItem>,
+    /// Active autonomous mode progress `(turns_used, max_turns)` from `auto_*` events.
+    pub auto: Option<(u32, u32)>,
     /// While `true` the events are history: a question they open is not put
     /// to the user until the whole history is read.
     replay: bool,
@@ -300,6 +302,7 @@ impl Tab {
             inbox: Vec::new(),
             questions: Vec::new(),
             todo: Vec::new(),
+            auto: None,
             replay: false,
             ended_turns: HashSet::new(),
             busy: false,
@@ -525,6 +528,11 @@ impl Tab {
                         .unwrap_or(id)
                         .to_owned()
                 });
+                if let Some((used, _)) = &mut self.auto
+                    && !event.turn.starts_with("compact-")
+                {
+                    *used += 1;
+                }
             }
             "turn_finished" => {
                 self.woke = None;
@@ -580,6 +588,17 @@ impl Tab {
             }
             "todo_updated" => {
                 self.todo = serde_json::from_value(payload["items"].clone()).unwrap_or_default();
+            }
+            "auto_started" => {
+                let max = payload["budget"]["turns"].as_u64().unwrap_or(20) as u32;
+                self.auto = Some((0, max));
+            }
+            "auto_stopped" => {
+                self.auto = None;
+                if !self.replay {
+                    let reason = payload["reason"].as_str().unwrap_or("stopped");
+                    self.notice(format!("自主模式已停止 · {reason}"));
+                }
             }
             // What a hook said where no model reads it.
             "hook_output" => {

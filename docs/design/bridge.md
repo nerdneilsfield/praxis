@@ -58,13 +58,14 @@ Daemon 为跨终端及远程 bridge 提供四项基础设施，TUI 与其他长�
 
 ### 全局生命周期订阅 `events/watch`
 
-`session/subscribe` 只面向单个已知会话，而空闲状态的界面或独立 bridge 需要跨全部会话发现新工作与新审批，因此提供 `events/watch`。它只转发以下 18 种生命周期事件，不推送模型输出字符增量，需要实时打字流时再对具体会话调用 `session/subscribe`：
+`session/subscribe` 只面向单个已知会话，而空闲状态的界面或独立 bridge 需要跨全部会话发现新工作与新审批，因此提供 `events/watch`。它只转发以下 20 种生命周期事件，不推送模型输出字符增量，需要实时打字流时再对具体会话调用 `session/subscribe`：
 
 - 回合生命周期：`turn_started`、`turn_finished`、`turn_failed`、`turn_cancelled`
 - 收件箱流转：`inbox_queued`、`inbox_steered`、`inbox_redirected`、`inbox_dismissed`
 - 审批与待决定：`decision_opened`、`decision_resolved`
 - 多会话与协作：`question_asked`、`question_answered`、`agent_spawned`、`group_changed`、`unattended_limit`
 - 目标状态：`goal_set`、`goal_done`、`goal_cleared`
+- 自主模式：`auto_started`、`auto_stopped`
 
 每条通过 `events/notification` 送达的事件除了会话内 `seq`，都带有历史库全局递增序 `cursor` 以及 `session_id`、`workspace`、`project`。Bridge 只需在本地记录已处理的最大 `cursor`，断线重启后带 `after: cursor` 重新订阅，Daemon 即可先补读错过的事件并在衔接点发送 `state`（`caught_up: true`），之后继续实时转发；重连衔接处若出现相同 `cursor` 的重复事件，按 `cursor` 去重即可。
 

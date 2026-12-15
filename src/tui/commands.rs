@@ -62,6 +62,49 @@ pub enum Command {
 }
 
 const GOAL_USAGE: &str = "用法: /goal [--check <COMMAND>] [<text>|clear]";
+const AUTO_USAGE: &str = "用法: /auto [turns=20] [time=1h] [cost=<美元>] | off";
+
+fn auto_command(arg: &str) -> Result<Command> {
+    if arg == "off" {
+        return Ok(Command::Control(ControlOp::StopAuto {}));
+    }
+    let mut turns = None;
+    let mut time: Option<&str> = None;
+    let mut cost = None;
+    for token in arg.split_whitespace() {
+        let Some((key, value)) = token.split_once('=') else {
+            return Err(AUTO_USAGE.into());
+        };
+        if value.is_empty() {
+            return Err(AUTO_USAGE.into());
+        }
+        match key {
+            "turns" => {
+                turns = Some(
+                    value
+                        .parse::<u32>()
+                        .map_err(|_| format!("{AUTO_USAGE} · 无效 turns {value:?}"))?,
+                );
+            }
+            "time" => time = Some(value),
+            "cost" => {
+                let raw = value.strip_prefix('$').unwrap_or(value);
+                cost = Some(
+                    raw.parse::<f64>()
+                        .map_err(|_| format!("{AUTO_USAGE} · 无效 cost {value:?}"))?,
+                );
+            }
+            _ => return Err(AUTO_USAGE.into()),
+        }
+    }
+    let (turns, time_ms, cost_usd) = crate::parse_auto_budget(turns, time, cost)
+        .map_err(|err| format!("{AUTO_USAGE} · {err}"))?;
+    Ok(Command::Control(ControlOp::StartAuto {
+        turns: Some(turns),
+        time_ms: Some(time_ms),
+        cost_usd,
+    }))
+}
 
 fn goal_command(arg: &str) -> Result<Command> {
     if arg.is_empty() {
@@ -182,6 +225,7 @@ pub fn parse(input: &str) -> Result<Command> {
         "/usage" => bare(Command::Query(Query::Usage)),
         "/context" => bare(Command::Query(Query::Context)),
         "/goal" => goal_command(arg),
+        "/auto" => auto_command(arg),
         "/config" => bare(Command::Query(Query::Config)),
         "/trust" => bare(Command::Query(Query::Trust)),
         "/skills" => bare(Command::Query(Query::Skills)),
@@ -225,7 +269,10 @@ pub fn parse(input: &str) -> Result<Command> {
 impl Command {
     /// Whether it may be sent while a turn runs.
     pub fn runs_during_turn(&self) -> bool {
-        !matches!(
+        matches!(
+            self,
+            Self::Control(ControlOp::StartAuto { .. } | ControlOp::StopAuto {})
+        ) || !matches!(
             self,
             Self::Turn(_)
                 | Self::Control(_)
@@ -280,6 +327,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/unpin", "解除固定 · <seq>"),
     ("/compact", "压缩上下文"),
     ("/goal", "查看或设置目标 · [--check <CMD>] [<text>|clear]"),
+    (
+        "/auto",
+        "开启或关闭自主模式 · [turns=20] [time=1h] [cost=<美元>] | off",
+    ),
     ("/reload", "重新加载入口"),
     ("/refine", "整理记忆 · [global]"),
     ("/distill", "提炼脚本或技能 · <goal>"),
@@ -390,6 +441,8 @@ mod tests {
             Command::Control(ControlOp::SetEffort(_)) => "set-effort",
             Command::Control(ControlOp::SetGoal { .. }) => "set-goal",
             Command::Control(ControlOp::ClearGoal {}) => "clear-goal",
+            Command::Control(ControlOp::StartAuto { .. }) => "start-auto",
+            Command::Control(ControlOp::StopAuto {}) => "stop-auto",
             Command::Query(Query::Goal) => "goal",
             Command::Turn(TurnOp::Refine { global: true }) => "refine global",
             Command::Turn(TurnOp::Distill { .. }) => "distill",
@@ -421,6 +474,18 @@ mod tests {
         );
         assert!(parse("/goal --check").is_err());
         assert!(parse("/goal --check \"cargo test\"").is_err());
+        assert_eq!(kind("/auto"), "start-auto");
+        assert_eq!(kind("/auto off"), "stop-auto");
+        assert!(matches!(
+            parse("/auto turns=5 time=30m cost=1.5").unwrap(),
+            Command::Control(ControlOp::StartAuto {
+                turns: Some(5),
+                time_ms: Some(1_800_000),
+                cost_usd: Some(c),
+            }) if (c - 1.5).abs() < 1e-9
+        ));
+        assert!(parse("/auto").unwrap().runs_during_turn());
+        assert!(parse("/auto off").unwrap().runs_during_turn());
         assert_eq!(kind("/steer more"), "steer");
         assert_eq!(kind("/requeue 5"), "requeue");
         assert_eq!(kind("!sh ls -a"), "sh");
@@ -451,6 +516,10 @@ mod tests {
             "/pin x",
             "/pin",
             "/unpin 1 2",
+            "/auto foo",
+            "/auto turns=0",
+            "/auto cost=-1",
+            "/auto off extra",
             "/usage now",
             "/refine local",
             "/steer ",

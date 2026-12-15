@@ -2283,3 +2283,274 @@ async fn escalation_runs_outside_the_sandbox_only_when_approved() -> Result<()> 
     wait_turn_finished(&mut sub, &turn.turn_id).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn auto_mode_requires_check_stops_on_budget_and_goal_done_and_skips_fork() -> Result<()> {
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-auto-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+
+    let base_url = gateway.base_url();
+    let create = || SessionCreateParams {
+        workspace: workspace.display().to_string(),
+        model: Some("rpc-test".into()),
+        effort: None,
+        base_url: Some(base_url.clone()),
+        config: Some(config_path.display().to_string()),
+        origin: None,
+    };
+    let s_budget: SessionCreateResult = client.request("session/create", create()).await?;
+    let s1 = s_budget.session_id;
+
+    // 1. Refuse enabling auto mode without a goal check command.
+    let _: Value = client
+        .request(
+            "control/apply",
+            praxis::rpc::types::ControlApplyParams {
+                session_id: s1.clone(),
+                control: praxis::ControlOp::SetGoal {
+                    text: "no check goal".into(),
+                    check: None,
+                },
+                workspace: Some(workspace.display().to_string()),
+                base_url: None,
+                config: Some(config_path.display().to_string()),
+                origin: None,
+            },
+        )
+        .await?;
+    let err = client
+        .request::<_, Value>(
+            "control/apply",
+            praxis::rpc::types::ControlApplyParams {
+                session_id: s1.clone(),
+                control: praxis::ControlOp::StartAuto {
+                    turns: Some(2),
+                    time_ms: None,
+                    cost_usd: None,
+                },
+                workspace: Some(workspace.display().to_string()),
+                base_url: None,
+                config: Some(config_path.display().to_string()),
+                origin: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("check"),
+        "expected check refusal, got {err}"
+    );
+
+    // 2. turns=2 runs two turns total and writes auto_stopped with budget reason.
+    let _: Value = client
+        .request(
+            "control/apply",
+            praxis::rpc::types::ControlApplyParams {
+                session_id: s1.clone(),
+                control: praxis::ControlOp::SetGoal {
+                    text: "ship auto".into(),
+                    check: Some("true".into()),
+                },
+                workspace: Some(workspace.display().to_string()),
+                base_url: None,
+                config: Some(config_path.display().to_string()),
+                origin: None,
+            },
+        )
+        .await?;
+    let _: Value = client
+        .request(
+            "control/apply",
+            praxis::rpc::types::ControlApplyParams {
+                session_id: s1.clone(),
+                control: praxis::ControlOp::StartAuto {
+                    turns: Some(2),
+                    time_ms: None,
+                    cost_usd: None,
+                },
+                workspace: Some(workspace.display().to_string()),
+                base_url: None,
+                config: Some(config_path.display().to_string()),
+                origin: None,
+            },
+        )
+        .await?;
+
+    let mut sub = client.subscribe_session(&s1, 0).await?;
+    let _: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: workspace.display().to_string(),
+                turn: TurnOp::Message("start auto".into()),
+                session_id: Some(s1.clone()),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(config_path.display().to_string()),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+
+    let req1 = gateway.next_request().await?;
+    assert!(req1["input"].as_array().unwrap().iter().any(|item| {
+        item["content"]
+            .as_str()
+            .is_some_and(|s| s.contains("start auto"))
+    }));
+    gateway.respond(final_answer("turn 1 done"))?;
+
+    let req2 = gateway.next_request().await?;
+    assert!(
+        req2["input"].as_array().unwrap().iter().any(|item| {
+            item["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("自主第 2/2 轮") && s.contains("ship auto"))
+        }),
+        "{req2}"
+    );
+    gateway.respond(final_answer("turn 2 done"))?;
+
+    let stopped_reason = loop {
+        match tokio::time::timeout(Duration::from_secs(5), sub.next()).await? {
+            Some(Ok(SessionNotification::Event { kind, payload, .. }))
+                if kind == "auto_stopped" =>
+            {
+                break payload["reason"].as_str().unwrap_or_default().to_owned();
+            }
+            Some(Ok(_)) => continue,
+            other => return Err(format!("expected auto_stopped, got {other:?}").into()),
+        }
+    };
+    assert!(stopped_reason.contains("budget"), "{stopped_reason}");
+
+    // Fork must not copy auto_started / auto_stopped.
+    let forked: praxis::rpc::types::SessionForkResult = client
+        .request(
+            "session/fork",
+            SessionIdParams {
+                session_id: s1.clone(),
+                workspace: Some(workspace.display().to_string()),
+                config: Some(config_path.display().to_string()),
+                origin: None,
+            },
+        )
+        .await?;
+    let fork_hist: SessionHistoryResult = client
+        .request(
+            "session/history",
+            SessionHistoryParams {
+                session_id: forked.session_id,
+                after: 0,
+                limit: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert!(
+        !fork_hist
+            .events
+            .iter()
+            .any(|ev| ev.kind == "auto_started" || ev.kind == "auto_stopped"),
+        "{fork_hist:?}"
+    );
+
+    // 3. goal.done with passing check stops auto with reason containing `goal`.
+    let s_goal: SessionCreateResult = client.request("session/create", create()).await?;
+    let s2 = s_goal.session_id;
+    let _: Value = client
+        .request(
+            "control/apply",
+            praxis::rpc::types::ControlApplyParams {
+                session_id: s2.clone(),
+                control: praxis::ControlOp::SetGoal {
+                    text: "complete check".into(),
+                    check: Some("true".into()),
+                },
+                workspace: Some(workspace.display().to_string()),
+                base_url: None,
+                config: Some(config_path.display().to_string()),
+                origin: None,
+            },
+        )
+        .await?;
+    let _: Value = client
+        .request(
+            "control/apply",
+            praxis::rpc::types::ControlApplyParams {
+                session_id: s2.clone(),
+                control: praxis::ControlOp::StartAuto {
+                    turns: Some(5),
+                    time_ms: None,
+                    cost_usd: None,
+                },
+                workspace: Some(workspace.display().to_string()),
+                base_url: None,
+                config: Some(config_path.display().to_string()),
+                origin: None,
+            },
+        )
+        .await?;
+    let mut sub2 = client.subscribe_session(&s2, 0).await?;
+    let _: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: workspace.display().to_string(),
+                turn: TurnOp::Message("finish goal".into()),
+                session_id: Some(s2.clone()),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(config_path.display().to_string()),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+
+    let _ = gateway.next_request().await?;
+    gateway.respond(json!([{
+        "type": "function_call",
+        "name": "python",
+        "call_id": "call-goal-done",
+        "arguments": json!({"command": "print(await praxis.goal.done('done'))"}).to_string()
+    }]))?;
+    let req_after_done = gateway.next_request().await?;
+    assert!(
+        req_after_done["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| {
+                item["type"] == "function_call_output"
+                    && item["output"].as_str().unwrap_or_default().contains("True")
+            })
+    );
+    gateway.respond(final_answer("goal finished"))?;
+
+    let goal_stop = loop {
+        match tokio::time::timeout(Duration::from_secs(5), sub2.next()).await? {
+            Some(Ok(SessionNotification::Event { kind, payload, .. }))
+                if kind == "auto_stopped" =>
+            {
+                break payload["reason"].as_str().unwrap_or_default().to_owned();
+            }
+            Some(Ok(_)) => continue,
+            other => return Err(format!("expected auto_stopped, got {other:?}").into()),
+        }
+    };
+    assert!(goal_stop.contains("goal"), "{goal_stop}");
+    Ok(())
+}

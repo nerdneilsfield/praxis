@@ -69,6 +69,7 @@ praxis host <宿主操作>                       只供回合内的程序使用
 | 调整工作视图 | `fold [--through SEQ]`、`unfold`、`pin <SEQ>`、`unpin <SEQ>`、`reload` | Daemon `control/apply` |
 | 选择模型参数 | `model [--json] [NAME]`、`effort [--json] [LEVEL]` | 无参数时 `session/show`；带参数时 `control/apply` |
 | 目标 | `goal [--check <COMMAND>] [<TEXT>\|clear] [--json]` | 显示时 `session/show`；设置或清除时 `control/apply` |
+| 自主模式 | `auto [--turns <N>] [--time <DUR>] [--cost <USD>] \| off` | Daemon `control/apply` |
 | 产生回合的整理 | `compact`、`refine [--global] [--yes]`、`distill [--yes] <GOAL>` | Daemon `turn/start` |
 | 派生与撤销 | `fork`、`revert [--yes]` | Daemon `session/fork` 与 `session/revert` |
 | 命名、回调与隔离 | `name <NAME>`、`watches`、`unwatch <WATCH>`、`worktree remove [--force]` | Daemon 元数据、回调与 Worktree 管理 RPC |

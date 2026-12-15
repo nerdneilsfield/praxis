@@ -28,7 +28,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Debug)]
@@ -161,6 +161,15 @@ pub enum ControlOp {
         check: Option<String>,
     },
     ClearGoal {},
+    StartAuto {
+        #[serde(default)]
+        turns: Option<u32>,
+        #[serde(default)]
+        time_ms: Option<u64>,
+        #[serde(default)]
+        cost_usd: Option<f64>,
+    },
+    StopAuto {},
     Fold {
         through: Option<i64>,
     },
@@ -169,6 +178,100 @@ pub enum ControlOp {
     Unpin(i64),
     Reload {},
     SetTodo(Vec<TodoInput>),
+}
+
+pub const DEFAULT_AUTO_TURNS: u32 = 20;
+pub const DEFAULT_AUTO_TIME_MS: u64 = 3_600_000;
+
+/// Parse and validate `/auto` budget options shared by CLI and TUI.
+pub fn parse_auto_budget(
+    turns: Option<u32>,
+    time: Option<&str>,
+    cost: Option<f64>,
+) -> Result<(u32, u64, Option<f64>)> {
+    let turns = turns.unwrap_or(DEFAULT_AUTO_TURNS);
+    if turns == 0 {
+        return Err("auto turns budget must be at least 1".into());
+    }
+    let time_ms = match time {
+        Some(raw) => {
+            let dur = humantime::parse_duration(raw.trim())
+                .map_err(|e| format!("invalid auto time budget {raw:?}: {e}"))?;
+            if dur.is_zero() {
+                return Err("auto time budget must be positive".into());
+            }
+            u64::try_from(dur.as_millis())?
+        }
+        None => DEFAULT_AUTO_TIME_MS,
+    };
+    if let Some(limit) = cost
+        && (!limit.is_finite() || limit <= 0.0)
+    {
+        return Err("auto cost budget must be a positive number".into());
+    }
+    Ok((turns, time_ms, cost))
+}
+
+pub(crate) fn prepare_start_auto(
+    goal: Option<crate::history::GoalState>,
+    auto: Option<crate::history::AutoState>,
+    config: &Config,
+    turns: Option<u32>,
+    time_ms: Option<u64>,
+    cost_usd: Option<f64>,
+) -> Result<(Value, String, i64, Option<u64>)> {
+    if auto.is_some() {
+        return Err("auto mode is already active".into());
+    }
+    let goal = goal.ok_or("auto mode requires an active goal")?;
+    if goal.done {
+        return Err("auto mode requires an unfinished goal".into());
+    }
+    let check = goal
+        .check
+        .or_else(|| config.goal.check.clone())
+        .filter(|command| !command.trim().is_empty());
+    if check.is_none() {
+        return Err(
+            "auto mode requires a goal check command (use /goal --check <COMMAND> or configure [goal].check)"
+                .into(),
+        );
+    }
+    // TODO(sandbox): reject auto mode when `config.sandbox.mode` is `off` once T2 merges.
+    let turns = turns.unwrap_or(DEFAULT_AUTO_TURNS);
+    if turns == 0 {
+        return Err("auto turns budget must be at least 1".into());
+    }
+    let time_ms = time_ms.or(Some(DEFAULT_AUTO_TIME_MS));
+    if time_ms.is_some_and(|ms| ms == 0) {
+        return Err("auto time budget must be positive".into());
+    }
+    if let Some(limit) = cost_usd
+        && (!limit.is_finite() || limit <= 0.0)
+    {
+        return Err("auto cost budget must be a positive number".into());
+    }
+    let budget = crate::history::AutoBudget {
+        turns,
+        time_ms,
+        cost_usd,
+    };
+    let started_at = crate::schedule::now_millis();
+    let payload = json!({
+        "budget": budget,
+        "started_at": started_at,
+    });
+    let mut report = format!("auto 0/{turns}");
+    if let Some(ms) = time_ms {
+        report.push_str(&format!(
+            " · {}",
+            humantime::format_duration(Duration::from_millis(ms))
+        ));
+    }
+    if let Some(cost) = cost_usd {
+        report.push_str(&format!(" · ${cost:.2}"));
+    }
+    Ok((payload, report, started_at, time_ms))
 }
 
 #[derive(serde::Serialize)]
@@ -468,6 +571,12 @@ impl Session {
             }
             ControlOp::SetGoal { text, check } => self.set_goal(text, check),
             ControlOp::ClearGoal {} => self.clear_goal(),
+            ControlOp::StartAuto {
+                turns,
+                time_ms,
+                cost_usd,
+            } => self.start_auto(config, turns, time_ms, cost_usd),
+            ControlOp::StopAuto {} => self.stop_auto(),
             ControlOp::Fold { through } => self.fold(through),
             ControlOp::Unfold {} => self.fold(Some(0)),
             ControlOp::Pin(seq) => self.pin(seq, true),
@@ -494,8 +603,43 @@ impl Session {
     }
 
     fn clear_goal(&mut self) -> Result<String> {
+        if self.history.auto_state()?.is_some() {
+            self.history
+                .event_in("auto", "auto_stopped", &json!({"reason": "goal cleared"}))?;
+        }
         self.history.event_in("goal", "goal_cleared", &json!({}))?;
         Ok("goal cleared".into())
+    }
+
+    fn start_auto(
+        &mut self,
+        config: &Config,
+        turns: Option<u32>,
+        time_ms: Option<u64>,
+        cost_usd: Option<f64>,
+    ) -> Result<String> {
+        let (payload, report, _, _) = prepare_start_auto(
+            self.history.goal_state()?,
+            self.history.auto_state()?,
+            config,
+            turns,
+            time_ms,
+            cost_usd,
+        )?;
+        self.history.event_in("auto", "auto_started", &payload)?;
+        Ok(report)
+    }
+
+    fn stop_auto(&mut self) -> Result<String> {
+        if self.history.auto_state()?.is_none() {
+            return Err("auto mode is not active".into());
+        }
+        self.history.event_in(
+            "auto",
+            "auto_stopped",
+            &json!({"reason": "stopped by user"}),
+        )?;
+        Ok("auto stopped".into())
     }
 
     fn select_model(&mut self, name: String, spec: crate::config::ModelSpec) -> Result<String> {
@@ -741,6 +885,7 @@ impl Session {
         {
             goal.check = self.fixed.goal.check.clone();
         }
+        let auto = self.history.auto_state()?;
         Ok(json!({
             "session_id": self.id(),
             "workspace": self.history.workspace,
@@ -750,6 +895,7 @@ impl Session {
             "last_turn": last_turn,
             "pending": crate::history::pending_inbox(&self.history.state, self.id())?.len(),
             "goal": goal,
+            "auto": auto,
         }))
     }
 
@@ -1995,9 +2141,15 @@ impl Session {
             "first_token_ms":response.first_token_ms,
         });
         match turn {
-            Some(id) => self.history.event_in(id, "model_usage", &payload),
-            None => self.history.event("model_usage", &payload),
+            Some(id) => self.history.event_in(id, "model_usage", &payload)?,
+            None => self.history.event("model_usage", &payload)?,
         }
+        if let Some((spent, limit)) = self.history.auto_cost_exceeded()? {
+            self.cancellation.cancel_because(&format!(
+                "budget exhausted: cost ${spent:.4} >= ${limit:.4}"
+            ));
+        }
+        Ok(())
     }
 
     fn save_changes(&mut self) -> Result<()> {

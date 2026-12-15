@@ -370,6 +370,7 @@ fn info_bar(app: &App, width: u16) -> Line<'static> {
         let done = app.todo.iter().filter(|item| item.status == "done").count();
         format!("todo {done}/{}", app.todo.len())
     });
+    let auto = app.auto.map(|(used, max)| format!("auto {used}/{max}"));
     let mut parts = vec![
         (
             app.branch.as_ref().map(|branch| format!("⎇ {branch}")),
@@ -379,6 +380,7 @@ fn info_bar(app: &App, width: u16) -> Line<'static> {
         (Some(model), Style::default(), 0),
         (context, theme::fg(context_color), 1),
         (todo, theme::fg(theme::VIOLET), 1),
+        (auto, theme::fg(theme::VIOLET), 1),
         (
             app.spent.map(|cost| format!("${cost:.3}")),
             theme::muted(),

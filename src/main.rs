@@ -511,6 +511,23 @@ enum SessionOp {
         #[arg(long)]
         json: bool,
     },
+    /// Start or stop autonomous mode on the session
+    Auto {
+        /// Pass `off` to stop autonomous mode
+        mode: Option<String>,
+        /// Maximum autonomous turns (default 20)
+        #[arg(long, conflicts_with = "off")]
+        turns: Option<u32>,
+        /// Wall-clock time budget, e.g. 1h or 30m (default 1h)
+        #[arg(long, conflicts_with = "off")]
+        time: Option<String>,
+        /// Maximum spend in USD
+        #[arg(long, conflicts_with = "off")]
+        cost: Option<f64>,
+        /// Stop autonomous mode
+        #[arg(long, conflicts_with = "mode")]
+        off: bool,
+    },
     /// Compress earlier turns
     Compact,
     /// Propose memory edits for review
@@ -1722,6 +1739,41 @@ fn session_command(
                     } else {
                         out(rpc_format::goal_report(&goal))?;
                     }
+                }
+            }
+            Auto {
+                mode,
+                turns,
+                time,
+                cost,
+                off,
+            } => {
+                let stopping = off || mode.as_deref() == Some("off");
+                if stopping {
+                    if turns.is_some()
+                        || time.is_some()
+                        || cost.is_some()
+                        || (off && mode.is_some())
+                    {
+                        usage_error(
+                            "usage: praxis session <ID> auto [--turns N] [--time DURATION] [--cost USD] | off",
+                        );
+                    }
+                    apply_control(ControlOp::StopAuto {}).await?;
+                } else if let Some(other) = mode {
+                    usage_error(&format!(
+                        "unknown auto mode argument {other:?}; expected `off` or --turns/--time/--cost"
+                    ));
+                } else {
+                    let (turns, time_ms, cost_usd) =
+                        praxis::parse_auto_budget(turns, time.as_deref(), cost)
+                            .unwrap_or_else(|err| usage_error(&err.to_string()));
+                    apply_control(ControlOp::StartAuto {
+                        turns: Some(turns),
+                        time_ms: Some(time_ms),
+                        cost_usd,
+                    })
+                    .await?;
                 }
             }
             Fork => {

@@ -203,7 +203,7 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 
 ### 会话事件种类
 
-会话历史库持久化 30 种事件。`inbox_queued`、`inbox_dismissed`、`group_changed`、`unattended_limit` 以及未绑定具体回合的 `question_answered` 使用固定 `turn_id = "inbox"`；折叠与展开使用 `context-fold`；固定与解除固定使用 `context-pin`；用户在回合外设置或清除目标使用 `goal`；撤销待决与结算使用 `undo`；空闲时用户直接修改的 Todo 使用 `todo`。其中 18 种生命周期事件同时通过 `events/watch` 向看板和远程 Bridge 广播。用户修改 Todo 时，会话空闲则直接写 `todo_updated`；回合进行中则作为 steer 同路径的待办条目进入收件箱，由运行中的回合在下一次模型请求前写入 `todo_updated` 并在输入末尾追加当前完整列表的 note；用户改动之后的下一次模型请求末尾也会追加同样的 note，不改写历史前缀。
+会话历史库持久化 32 种事件。`inbox_queued`、`inbox_dismissed`、`group_changed`、`unattended_limit` 以及未绑定具体回合的 `question_answered` 使用固定 `turn_id = "inbox"`；折叠与展开使用 `context-fold`；固定与解除固定使用 `context-pin`；用户在回合外设置或清除目标使用 `goal`；自主模式起停使用 `auto`；撤销待决与结算使用 `undo`；空闲时用户直接修改的 Todo 使用 `todo`。其中 20 种生命周期事件同时通过 `events/watch` 向看板和远程 Bridge 广播。用户修改 Todo 时，会话空闲则直接写 `todo_updated`；回合进行中则作为 steer 同路径的待办条目进入收件箱，由运行中的回合在下一次模型请求前写入 `todo_updated` 并在输入末尾追加当前完整列表的 note；用户改动之后的下一次模型请求末尾也会追加同样的 note，不改写历史前缀。
 
 | kind | 所属分类 | 关键 payload 字段 |
 | --- | --- | --- |
@@ -225,6 +225,8 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 | `goal_set` | 生命周期 | `text`，用户设置时可选 `check`（模型调用不写检查命令） |
 | `goal_done` | 生命周期 | `summary` |
 | `goal_cleared` | 生命周期 | 无 |
+| `auto_started` | 生命周期 | `budget`（`turns`、可选 `time_ms` 与 `cost_usd`）、`started_at`（分叉时不复制） |
+| `auto_stopped` | 生命周期 | `reason`（分叉时不复制） |
 | `user_message` | 对话内容 | `role`、`content`，可选 `source_seq`、`origin`、`from`、`from_name`、`depth`、`kind`、`question_id` |
 | `model_output` | 对话内容 | 模型输出项 JSON 数组 |
 | `model_usage` | 对话计量 | `purpose`、`input_tokens`、`cached_input_tokens`、`cache_creation_tokens`、`output_tokens`、`cost_usd`、`first_token_ms` |
@@ -243,7 +245,7 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 | 标识 | 作用域与语义 |
 | --- | --- |
 | `session_id` | 会话标识（连同快照、产物、回调、通知、问题与待决定事项编号均使用小写连字符 UUID v4） |
-| `turn_id` | 回合标识（顺序号 `t1`、`t2`…，或固定/专用回合 `inbox`、`undo`、`context-fold`、`context-pin`、`goal`、`compact-...`） |
+| `turn_id` | 回合标识（顺序号 `t1`、`t2`…，或固定/专用回合 `inbox`、`undo`、`context-fold`、`context-pin`、`goal`、`auto`、`compact-...`） |
 | `seq`、`cursor` | 单会话内已提交事件的递增序号，以及跨全部会话的全局存储顺序号 |
 | `call_id`、`execution_id` | 模型发出的调用标识与宿主生成的执行顺序标识（如 `e1`） |
 | `outputId` | 后续可经 `praxis host output lines` 重新分页读取的产物文件索引 |

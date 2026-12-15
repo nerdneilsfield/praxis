@@ -639,7 +639,7 @@ impl Driver {
                     self.ensure_subscribed(tab, &id, after);
                 }
                 if let Some(tab) = self.app.find(tab) {
-                    let quiet = matches!(&op, ControlOp::SetTodo(_));
+                    let quiet = matches!(&op, ControlOp::SetTodo(_) | ControlOp::StopAuto {});
                     match op {
                         ControlOp::SetModel(model) => tab.model = Some(model),
                         ControlOp::SetEffort(effort) => tab.effort = Some(effort),

@@ -43,6 +43,25 @@ pub(crate) struct GoalState {
     pub summary: Option<String>,
 }
 
+/// Budget limits for autonomous mode.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct AutoBudget {
+    pub turns: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+}
+
+/// Active autonomous mode state of a session, rebuilt from `auto_*` events.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub(crate) struct AutoState {
+    pub budget: AutoBudget,
+    pub started_at: i64,
+    pub turns_used: u32,
+    pub spent_usd: f64,
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct InboxEntry {
     pub seq: i64,
@@ -72,6 +91,8 @@ pub(crate) const LIFECYCLE: &[&str] = &[
     "goal_set",
     "goal_done",
     "goal_cleared",
+    "auto_started",
+    "auto_stopped",
 ];
 
 /// An event of the lifecycle, with the session it belongs to.
@@ -1637,6 +1658,94 @@ pub fn usage_value(state: &Path, session: &str) -> Result<Value> {
     }))
 }
 
+pub(crate) fn read_goal_state(db: &Connection, session: &str) -> Result<Option<GoalState>> {
+    let events = query_events(
+        db,
+        "SELECT rowid,seq,turn_id,kind,payload FROM events WHERE session_id=?1 \
+         AND kind IN ('goal_set','goal_done','goal_cleared') ORDER BY seq",
+        params![session],
+    )?;
+    let mut state = None;
+    for event in events {
+        match event.kind.as_str() {
+            "goal_set" => {
+                state = Some(GoalState {
+                    text: event.payload["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    check: event.payload["check"].as_str().map(str::to_owned),
+                    done: false,
+                    summary: None,
+                });
+            }
+            "goal_done" => {
+                if let Some(goal) = &mut state {
+                    goal.done = true;
+                    goal.summary = event.payload["summary"].as_str().map(str::to_owned);
+                }
+            }
+            "goal_cleared" => state = None,
+            _ => {}
+        }
+    }
+    Ok(state)
+}
+
+pub(crate) fn goal_state_at(state: &Path, session: &str) -> Result<Option<GoalState>> {
+    if !state.join("history.db").exists() {
+        return Ok(None);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    read_goal_state(&db, session)
+}
+
+pub(crate) fn read_auto_state(db: &Connection, session: &str) -> Result<Option<AutoState>> {
+    let events = query_events(
+        db,
+        "SELECT rowid,seq,turn_id,kind,payload FROM events WHERE session_id=?1 \
+         AND kind IN ('auto_started','auto_stopped') ORDER BY seq DESC LIMIT 1",
+        params![session],
+    )?;
+    let Some(event) = events.into_iter().next() else {
+        return Ok(None);
+    };
+    if event.kind != "auto_started" {
+        return Ok(None);
+    }
+    let budget: AutoBudget = serde_json::from_value(event.payload["budget"].clone())?;
+    let started_at = event.payload["started_at"].as_i64().unwrap_or(0);
+    let turns_used: u32 = db.query_row(
+        "SELECT COUNT(*) FROM events WHERE session_id=?1 AND seq > ?2 AND kind='turn_started' \
+         AND turn_id NOT IN ('context-fold','context-pin','inbox','undo','goal','auto') \
+         AND turn_id NOT LIKE 'compact-%'",
+        params![session, event.seq],
+        |row| row.get(0),
+    )?;
+    let spent_usd: f64 = db.query_row(
+        "SELECT COALESCE(SUM(json_extract(payload,'$.cost_usd')), 0.0) \
+         FROM events \
+         WHERE (session_id=?1 OR session_id IN (SELECT id FROM sessions WHERE parent_session=?1)) \
+           AND kind='model_usage' AND rowid > ?2",
+        params![session, event.cursor],
+        |row| row.get(0),
+    )?;
+    Ok(Some(AutoState {
+        budget,
+        started_at,
+        turns_used,
+        spent_usd,
+    }))
+}
+
+pub(crate) fn auto_state_at(state: &Path, session: &str) -> Result<Option<AutoState>> {
+    if !state.join("history.db").exists() {
+        return Ok(None);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    read_auto_state(&db, session)
+}
+
 /// One child as `agent.list` and `agent.status` report it.
 pub fn describe_agent(
     state: &Path,
@@ -1959,7 +2068,7 @@ impl History {
              SELECT ?1,seq,turn_id,kind,payload FROM events WHERE session_id=?2
              AND (kind IN ('context_fold','context_compact','goal_set','goal_done','goal_cleared','todo_updated') OR turn_id IN
                  (SELECT turn_id FROM events WHERE session_id=?2 AND (kind IN ('turn_finished','turn_cancelled','turn_failed') OR (kind='execution_finished' AND json_extract(payload,'$.unknown')=1))))
-             AND kind NOT IN ('inbox_queued','inbox_steered','inbox_redirected','inbox_dismissed')",
+             AND kind NOT IN ('inbox_queued','inbox_steered','inbox_redirected','inbox_dismissed','auto_started','auto_stopped')",
             params![session, self.session],
         )?;
         // Pins open no turn; keep those whose message the fork has.
@@ -2138,7 +2247,7 @@ impl History {
     /// to no turn.
     pub fn peek_turn(&self) -> Result<String> {
         let turns: i64 = self.db.query_row(
-            "SELECT COUNT(DISTINCT turn_id) FROM events WHERE session_id=?1 AND turn_id NOT IN ('context-fold','context-pin','inbox','undo','goal') AND turn_id NOT LIKE 'compact-%' AND kind NOT IN ('inbox_steered','inbox_redirected','turn_started','group_changed','question_asked')",
+            "SELECT COUNT(DISTINCT turn_id) FROM events WHERE session_id=?1 AND turn_id NOT IN ('context-fold','context-pin','inbox','undo','goal','auto') AND turn_id NOT LIKE 'compact-%' AND kind NOT IN ('inbox_steered','inbox_redirected','turn_started','group_changed','question_asked')",
             [&self.session],
             |r| r.get(0),
         )?;
@@ -2295,37 +2404,24 @@ impl History {
 
     /// The latest goal set, completed or cleared in this session.
     pub(crate) fn goal_state(&self) -> Result<Option<GoalState>> {
-        let events = query_events(
-            &self.db,
-            "SELECT rowid,seq,turn_id,kind,payload FROM events WHERE session_id=?1 \
-             AND kind IN ('goal_set','goal_done','goal_cleared') ORDER BY seq",
-            params![&self.session],
-        )?;
-        let mut state = None;
-        for event in events {
-            match event.kind.as_str() {
-                "goal_set" => {
-                    state = Some(GoalState {
-                        text: event.payload["text"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_owned(),
-                        check: event.payload["check"].as_str().map(str::to_owned),
-                        done: false,
-                        summary: None,
-                    });
-                }
-                "goal_done" => {
-                    if let Some(goal) = &mut state {
-                        goal.done = true;
-                        goal.summary = event.payload["summary"].as_str().map(str::to_owned);
-                    }
-                }
-                "goal_cleared" => state = None,
-                _ => {}
-            }
-        }
-        Ok(state)
+        read_goal_state(&self.db, &self.session)
+    }
+
+    /// Active autonomous mode state of this session, if enabled.
+    pub(crate) fn auto_state(&self) -> Result<Option<AutoState>> {
+        read_auto_state(&self.db, &self.session)
+    }
+
+    /// Return `(spent, limit)` when autonomous mode has a cost budget and
+    /// spending since `auto_started` has reached or exceeded it.
+    pub(crate) fn auto_cost_exceeded(&self) -> Result<Option<(f64, f64)>> {
+        Ok(self.auto_state()?.and_then(|state| {
+            state
+                .budget
+                .cost_usd
+                .filter(|limit| state.spent_usd >= *limit)
+                .map(|limit| (state.spent_usd, limit))
+        }))
     }
 
     pub(crate) fn usage_events(&self) -> Result<Vec<Event>> {
@@ -2435,6 +2531,11 @@ pub(crate) fn text_of(kind: &str, payload: &Value) -> String {
         "goal_set" => payload["text"].as_str().unwrap_or_default().to_owned(),
         "goal_done" => payload["summary"].as_str().unwrap_or_default().to_owned(),
         "goal_cleared" => "goal cleared".into(),
+        "auto_started" => format!("auto started (turns={})", payload["budget"]["turns"]),
+        "auto_stopped" => payload["reason"]
+            .as_str()
+            .unwrap_or("auto stopped")
+            .to_owned(),
         "execution_finished" => output_text(payload),
         "context_compact" => payload["summary"].as_str().unwrap_or_default().to_owned(),
         "todo_updated" => match todo::parse_items(payload) {

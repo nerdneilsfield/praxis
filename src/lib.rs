@@ -27,7 +27,7 @@ pub mod tui;
 mod undo;
 mod worktree;
 
-pub use agent::{ControlOp, Session, TurnOp, run_configured};
+pub use agent::{ControlOp, Session, TurnOp, parse_auto_budget, run_configured};
 pub use provider::{Provider, ProviderResponse};
 pub use refine::{Approver, accept_answer};
 pub use undo::Approver as UndoApprover;

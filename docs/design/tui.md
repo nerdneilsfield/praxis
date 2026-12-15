@@ -53,7 +53,7 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 | `/steer`、`/redirect` | `inbox/steer`、`inbox/redirect`（附当前 `turn_id`） |
 | `Ctrl+Z` | `inbox/dismiss` 最近一条待交付排队消息 |
 | `/compact`、`/refine`、`/distill`、`!sh`、`!py` | `turn/start` 对应变体（`!sh`、`!py` 为 `Execute`） |
-| `/model`、`/effort`、`/goal`、`/fold`、`/unfold`、`/pin`、`/unpin`、`/reload`、`/todo` 的修改 | `control/apply`（回合进行中 `set_todo` 作为待办条目进入收件箱，由运行中的回合在下次模型请求前写入） |
+| `/model`、`/effort`、`/goal`、`/auto`、`/fold`、`/unfold`、`/pin`、`/unpin`、`/reload`、`/todo` 的修改 | `control/apply`（回合进行中 `set_todo` 作为待办条目进入收件箱，由运行中的回合在下次模型请求前写入） |
 | 取消活动回合 | `turn/cancel` |
 | 打开或切换会话 | `session/subscribe`（先订阅再补读） |
 
@@ -110,6 +110,7 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 | 上下文管理与提炼 | `/context`、`/usage`、`/fold [seq]`、`/unfold`、`/pin <seq>`、`/unpin <seq>`、`/compact`、`/reload`、`/refine [global]`、`/distill <goal>` |
 | 拷问 | `/grill <主题>` |
 | 目标 | `/goal`、`/goal [--check "<COMMAND>"] <text>`、`/goal clear` |
+| 自主模式 | `/auto [turns=20] [time=1h] [cost=<美元>]`、`/auto off` |
 | Todo | `/todo`：打开编辑弹窗（`a` 新增、`e`/`Enter` 编辑、`d` 删除、`Space` 切换状态、`Shift+↑/↓` 移动、`Esc` 关闭） |
 | 只读环境状态 | `/config`、`/trust`、`/skills`、`/mcp` |
 

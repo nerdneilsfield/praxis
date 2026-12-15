@@ -771,6 +771,7 @@ impl OpError {
             || message.contains("unknown effort")
             || message.contains("already in use")
             || message.contains("is not a user message")
+            || message.starts_with("auto ")
         {
             RpcErrorCode::Invalid
         } else {
@@ -930,10 +931,13 @@ pub(crate) fn run_control_op(
             "daemon is stopping",
         ));
     }
-    let working_todo = {
+    let working_op = {
         let mut guard = session_slot.entry.lock().unwrap();
-        let todo = matches!(&op, ControlOp::SetTodo(_));
-        if guard.undoing || (guard.working && !todo) {
+        let allowed_working = matches!(
+            &op,
+            ControlOp::SetTodo(_) | ControlOp::StartAuto { .. } | ControlOp::StopAuto {}
+        );
+        if guard.undoing || (guard.working && !allowed_working) {
             return Err(OpError::new(
                 crate::rpc::types::RpcErrorCode::Busy,
                 format!("session {id} has a turn or undo in progress"),
@@ -947,11 +951,22 @@ pub(crate) fn run_control_op(
         }
     };
     drop(lifecycle);
-    if working_todo {
-        let ControlOp::SetTodo(inputs) = op else {
-            unreachable!()
+    if working_op {
+        return match op {
+            ControlOp::SetTodo(inputs) => {
+                queue_user_todo(svc, &session_slot, inputs).map_err(OpError::classify)
+            }
+            ControlOp::StartAuto {
+                turns,
+                time_ms,
+                cost_usd,
+            } => start_auto_while_working(svc, &session_slot, &config, turns, time_ms, cost_usd)
+                .map_err(OpError::classify),
+            ControlOp::StopAuto {} => {
+                stop_auto_while_working(svc, &session_slot).map_err(OpError::classify)
+            }
+            _ => unreachable!(),
         };
-        return queue_user_todo(svc, &session_slot, inputs).map_err(OpError::classify);
     }
     let flag = UndoFlag {
         entry: Arc::clone(&session_slot.entry),
@@ -1013,6 +1028,59 @@ fn queue_user_todo(
         send_all(&mut guard, Frame::Line(event_line(&event)));
     }
     Ok(report)
+}
+
+fn start_auto_while_working(
+    svc: &Service,
+    slot: &SessionSlot,
+    config: &Config,
+    turns: Option<u32>,
+    time_ms: Option<u64>,
+    cost_usd: Option<f64>,
+) -> Result<String> {
+    let _events = slot.event_lock.lock().unwrap();
+    let mut guard = slot.entry.lock().unwrap();
+    let goal = history::goal_state_at(&svc.state, &slot.id)?;
+    let auto = history::auto_state_at(&svc.state, &slot.id)?;
+    let (payload, report, started_at, time_ms) =
+        crate::agent::prepare_start_auto(goal, auto, config, turns, time_ms, cost_usd)?;
+    let event = history::publish(
+        &svc.state,
+        &slot.id,
+        "auto",
+        "auto_started",
+        &payload,
+        |e| {
+            notify_watchers(&slot.id, &slot.workspace, &slot.project, &svc.watchers, e);
+        },
+    )?;
+    send_all(&mut guard, Frame::Line(event_line(&event)));
+    if let Some(turn) = guard.active.clone()
+        && let Some(ms) = time_ms
+    {
+        spawn_auto_deadline(&turn, started_at.saturating_add(ms as i64));
+    }
+    Ok(report)
+}
+
+fn stop_auto_while_working(svc: &Service, slot: &SessionSlot) -> Result<String> {
+    let _events = slot.event_lock.lock().unwrap();
+    let mut guard = slot.entry.lock().unwrap();
+    if history::auto_state_at(&svc.state, &slot.id)?.is_none() {
+        return Err("auto mode is not active".into());
+    }
+    let event = history::publish(
+        &svc.state,
+        &slot.id,
+        "auto",
+        "auto_stopped",
+        &json!({"reason": "stopped by user"}),
+        |e| {
+            notify_watchers(&slot.id, &slot.workspace, &slot.project, &svc.watchers, e);
+        },
+    )?;
+    send_all(&mut guard, Frame::Line(event_line(&event)));
+    Ok("auto stopped".into())
 }
 
 /// Queue a follow-up prompt for the next turn of a session. If the session is
@@ -3711,53 +3779,58 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
                     unattended,
                 )
             })
-            .and_then(|()| match op {
-                TurnOp::Message(text) => {
-                    let source = from.as_ref().map(|id| AgentSource {
-                        id: id.as_str(),
-                        name: from_name.as_deref(),
-                        depth: turn.depth,
-                        question_id: question_id.as_deref(),
-                    });
-                    let mut decider = Decider {
-                        svc: &svc,
-                        slot: &slot,
-                        turn: &turn.id,
-                        cancellation: Some(active.cancellation().clone()),
-                        gone: None,
-                        rule: svc.settings.decisions.write,
-                    };
-                    model(active, Arc::clone(&slot.entry), &turn.id).and_then(|mut chat| {
-                        active.turn_from(
-                            &mut chat,
-                            &text,
-                            source_seq,
-                            origin.as_ref(),
-                            source.as_ref(),
-                            allow_delegation,
-                            &mut decider,
-                        )
-                    })
-                }
-                op => {
-                    let mut decider = Decider {
-                        svc: &svc,
-                        slot: &slot,
-                        turn: &turn.id,
-                        cancellation: Some(active.cancellation().clone()),
-                        gone: None,
-                        rule: svc.settings.decisions.write,
-                    };
-                    let res = active.run_turn_op(&config, op, &mut decider, |session| {
-                        model(session, Arc::clone(&slot.entry), &turn.id)
-                    });
-                    if is_compact {
-                        res.and_then(|report| {
-                            active.finish_compact(&turn.id, &report)?;
-                            Ok(report)
-                        })
+            .and_then(|()| {
+                if let Some(auto) = history::auto_state_at(&svc.state, active.id())?
+                    && let Some(ms) = auto.budget.time_ms
+                {
+                    let deadline_ms = auto.started_at.saturating_add(ms as i64);
+                    if crate::schedule::now_millis() >= deadline_ms {
+                        turn.cancellation
+                            .cancel_because("budget exhausted: time limit reached");
                     } else {
-                        res
+                        spawn_auto_deadline(&turn, deadline_ms);
+                    }
+                }
+                let mut decider = Decider {
+                    svc: &svc,
+                    slot: &slot,
+                    turn: &turn.id,
+                    cancellation: Some(active.cancellation().clone()),
+                    gone: None,
+                    rule: svc.settings.decisions.write,
+                };
+                match op {
+                    TurnOp::Message(text) => {
+                        let source = from.as_ref().map(|id| AgentSource {
+                            id: id.as_str(),
+                            name: from_name.as_deref(),
+                            depth: turn.depth,
+                            question_id: question_id.as_deref(),
+                        });
+                        model(active, Arc::clone(&slot.entry), &turn.id).and_then(|mut chat| {
+                            active.turn_from(
+                                &mut chat,
+                                &text,
+                                source_seq,
+                                origin.as_ref(),
+                                source.as_ref(),
+                                allow_delegation,
+                                &mut decider,
+                            )
+                        })
+                    }
+                    op => {
+                        let res = active.run_turn_op(&config, op, &mut decider, |session| {
+                            model(session, Arc::clone(&slot.entry), &turn.id)
+                        });
+                        if is_compact {
+                            res.and_then(|report| {
+                                active.finish_compact(&turn.id, &report)?;
+                                Ok(report)
+                            })
+                        } else {
+                            res
+                        }
                     }
                 }
             });
@@ -3790,7 +3863,7 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
             Ok(text) => deliver_answers(&svc, &slot.id, &turn_id, text),
             Err(error) => deliver_answers(&svc, &slot.id, &turn_id, &error.to_string()),
         }
-        let next = close(&svc, &slot, &turn, outcome, &mut session);
+        let (next, auto_prompt) = close(&svc, &slot, &turn, outcome, &mut session);
         if let Some((kind, body)) = watch {
             fire_watches(&svc, &slot.id, kind, &body);
             fire_notifies(&svc, &slot.id, &turn_id, &body);
@@ -3801,6 +3874,11 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
             Some(next) => work = next,
             None => {
                 exit_guard.armed = false;
+                if let Some(prompt) = auto_prompt
+                    && !svc.stopping.load(Ordering::Acquire)
+                {
+                    continue_auto(&svc, &slot.id, &turn_id, &prompt);
+                }
                 return;
             }
         }
@@ -4065,7 +4143,7 @@ fn close(
     turn: &Arc<Turn>,
     outcome: Result<String>,
     session: &mut Option<Session>,
-) -> Option<Work> {
+) -> (Option<Work>, Option<String>) {
     let _events = slot.event_lock.lock().unwrap();
     let mut guard = slot.entry.lock().unwrap();
     if guard
@@ -4074,9 +4152,10 @@ fn close(
         .is_none_or(|active| !Arc::ptr_eq(active, turn))
     {
         session.take();
-        return None;
+        return (None, None);
     }
     let cancelled = turn.cancellation.is_cancelled();
+    let cancel_reason = turn.cancellation.reason();
     // Undelivered steers stay in SQLite. A user cancel already moved other
     // sessions' messages to retained; do not start what is left in memory.
     guard.steers.clear();
@@ -4085,8 +4164,12 @@ fn close(
         guard.held.clear();
     }
 
+    let redirect = guard.take_redirect();
+    let redirected = redirect.is_some();
+    let mut unattended_hit = false;
+    let mut first = redirect;
     let next_message = loop {
-        let message = if let Some(redirect) = guard.take_redirect() {
+        let message = if let Some(redirect) = first.take() {
             Some(redirect)
         } else if !guard.user_paused && outcome.is_ok() && !cancelled {
             guard.take_queued()
@@ -4109,6 +4192,7 @@ fn close(
         }
         match admit_unattended(svc, slot, &mut guard) {
             Ok(false) => {
+                unattended_hit = true;
                 guard.delivering.remove(&message.seq);
                 let _ = history::mark_retained(&svc.state, &slot.id, message.seq);
                 resolve_dropped_question(
@@ -4126,20 +4210,85 @@ fn close(
         }
     };
 
+    let mut auto_prompt = None;
+    if let Some(auto) = history::auto_state_at(&svc.state, &slot.id).ok().flatten() {
+        let stop_reason = if redirected {
+            Some("redirected by user".to_owned())
+        } else if cancelled {
+            Some(if svc.stopping.load(Ordering::Acquire) {
+                "daemon stopping".to_owned()
+            } else if cancel_reason.starts_with("budget") {
+                cancel_reason
+            } else {
+                "cancelled by user".to_owned()
+            })
+        } else if let Err(error) = &outcome {
+            Some(format!("turn failed: {error}"))
+        } else if unattended_hit {
+            Some("unattended wake limit reached".to_owned())
+        } else {
+            let goal = history::goal_state_at(&svc.state, &slot.id).ok().flatten();
+            if goal.as_ref().is_none_or(|g| g.done) {
+                Some("goal completed".to_owned())
+            } else if auto.turns_used >= auto.budget.turns {
+                Some(format!(
+                    "budget exhausted: turns {}/{}",
+                    auto.turns_used, auto.budget.turns
+                ))
+            } else if auto
+                .budget
+                .time_ms
+                .is_some_and(|ms| crate::schedule::now_millis() - auto.started_at >= ms as i64)
+            {
+                Some("budget exhausted: time limit reached".to_owned())
+            } else if let Some(limit) = auto.budget.cost_usd
+                && auto.spent_usd >= limit
+            {
+                Some(format!(
+                    "budget exhausted: cost ${:.4} >= ${limit:.4}",
+                    auto.spent_usd
+                ))
+            } else {
+                if next_message.is_none() && !guard.user_paused {
+                    let next_turn = auto.turns_used + 1;
+                    auto_prompt = Some(format!(
+                        "继续推进目标（自主第 {next_turn}/{} 轮）。目标：{}",
+                        auto.budget.turns,
+                        goal.unwrap().text
+                    ));
+                }
+                None
+            }
+        };
+        if let Some(reason) = stop_reason {
+            publish_on_locked(
+                svc,
+                slot,
+                &mut guard,
+                "auto",
+                "auto_stopped",
+                &json!({"reason": reason}),
+            );
+        }
+    }
+
     if let Some(message) = next_message
         && let Ok(next_id) = session.as_ref().unwrap().next_turn()
     {
         let _ = history::bind_notify(&svc.state, &slot.id, message.seq, &next_id);
         let next_turn = Turn::new(next_id, true, message.depth);
         guard.active = Some(Arc::clone(&next_turn));
-        return Some(Work {
-            op: TurnOp::Message(message.text),
-            source_seq: Some(message.seq),
-            origin: message.origin,
-            from: message.from,
-            from_name: message.from_name,
-            turn: next_turn,
-        });
+        return (
+            Some(Work {
+                op: TurnOp::Message(message.text),
+                source_seq: Some(message.seq),
+                origin: message.origin,
+                from: message.from,
+                from_name: message.from_name,
+                turn: next_turn,
+            }),
+            None,
+        );
     }
 
     guard.active = None;
@@ -4147,7 +4296,65 @@ fn close(
     guard.delivering.clear();
     send_all(&mut guard, Frame::Line(idle_state_line()));
     session.take();
-    None
+    (None, auto_prompt)
+}
+
+fn spawn_auto_deadline(turn: &Arc<Turn>, deadline_ms: i64) {
+    let cancel = turn.cancellation.clone();
+    thread::spawn(move || {
+        while !cancel.is_closed() && !cancel.is_cancelled() {
+            let now = crate::schedule::now_millis();
+            if now >= deadline_ms {
+                cancel.cancel_because("budget exhausted: time limit reached");
+                break;
+            }
+            let remaining = Duration::from_millis((deadline_ms - now) as u64);
+            if cancel.wait(remaining) {
+                break;
+            }
+        }
+    });
+}
+
+fn continue_auto(svc: &Service, session_id: &str, turn_id: &str, prompt: &str) {
+    let origin = json!({"channel": "auto"});
+    match post_message(
+        svc,
+        session_id,
+        AgentSend {
+            text: prompt,
+            how: "queue",
+            from: "auto",
+            from_name: None,
+            sender_depth: 0,
+            sender_turn: turn_id,
+            callback: true,
+            retain_when_idle: false,
+            notify: false,
+            question_id: None,
+            origin: Some(&origin),
+        },
+    ) {
+        Ok(posted) if posted.retained => {
+            publish_on(
+                svc,
+                session_id,
+                "auto",
+                "auto_stopped",
+                &json!({"reason": "paused or unattended wake limit reached"}),
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            publish_on(
+                svc,
+                session_id,
+                "auto",
+                "auto_stopped",
+                &json!({"reason": format!("failed to continue: {err}")}),
+            );
+        }
+    }
 }
 
 /// The slot of a session that exists in history. An id from a request that
