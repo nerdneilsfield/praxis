@@ -1,63 +1,68 @@
 # 工作区与扩展
 
-## 信任管理
+## 项目信任
 
-工作区信任控制 Praxis 是否读取项目内的 `AGENTS.md`、项目记忆、项目技能、`.praxis/project.toml` 以及项目级 `.praxis/mcp.json`；模型执行的 Shell 命令仍以当前用户权限运行。授权或调整当前目录信任状态：
+项目信任决定 Praxis 是否读取工作区内的 `AGENTS.md`、项目记忆、项目技能、`.praxis/project.toml` 以及 `.praxis/mcp.json`。在项目目录或命令行执行下列子命令查询或变更信任状态：
 
 ```bash
-praxis trust allow
 praxis trust status
+praxis trust allow
 praxis trust deny
 ```
 
-信任状态按仓库根目录记录在状态目录的 `projects.toml` 中。执行 `praxis trust deny` 撤销信任后，曾在受信任状态下创建的会话需要重新执行 `praxis trust allow` 才能恢复。
+> **Caution:** 执行 `praxis trust allow` 后，Praxis 会在创建或重载会话时自动加载项目目录下的 `AGENTS.md`、记忆、`.agents/skills/` 与 `.praxis/mcp.json`（含其定义的本地 `stdio` MCP 启动命令）。模型调用的本地命令以当前用户权限运行，项目信任不提供系统沙箱隔离；授权前请核对项目中的上述配置文件。
+
+信任状态按项目根目录保存在状态目录的 `projects.toml` 中；Git 仓库取仓库根目录，非 Git 目录取工作区目录。执行 `praxis trust deny` 撤销项目信任后，之前创建的会话在下一次打开、运行或重载之前需要重新执行 `praxis trust allow` 才能继续以受信任状态访问扩展配置。
 
 ## 指令文件与记忆
 
-Praxis 在创建会话时读取全局配置目录（默认 `$HOME/.config/praxis/`）下的 `AGENTS.md` 与 `memories/MEMORY.md`；在受信任工作区同时读取仓库根目录的 `AGENTS.md` 与 `<memory_dir>/MEMORY.md`，`<memory_dir>` 默认为 `.praxis/memories`。
+Praxis 在创建会话时固定以下入口文件内容作为上下文快照：
 
-- 修改上述入口文件后，在会话中执行 `/reload` 可使最新内容生效。
-- 在会话中执行 `/refine` 整理工作区记忆，或执行 `/refine global`（CLI 传参时写作 `"/refine global"`）整理全局记忆；Praxis 会先展示每个待改文件的完整 diff，输入 `y` 或 `yes` 才写入磁盘。
+- 全局范围：全局配置目录下的 `AGENTS.md` 与 `memories/MEMORY.md`，默认位于 `$HOME/.config/praxis/`；
+- 项目范围：项目受信任时，读取工作区根目录下的 `AGENTS.md` 与 `<memory_dir>/MEMORY.md`。`<memory_dir>` 默认为 `.praxis/memories`，可通过 `.praxis/project.toml` 或 `[workspaces."<abs_path>"]` 修改。
+
+修改上述文件或切换项目信任后，在会话内执行以下命令更新：
+
+- **重新加载入口快照、信任、技能与 MCP 配置**：TUI 输入 `/reload`，或在命令行运行 `praxis session <ID> reload`。
+- **整理记忆**：整理项目记忆运行 `/refine` 或 `praxis session <ID> refine [--yes]`；整理全局记忆运行 `/refine global` 或 `praxis session <ID> refine --global [--yes]`。模型生成待变更文件后，Praxis 先展示完整 diff，等待终端确认 `y`、`yes` 或命令行传入 `--yes` 后再写入磁盘。记忆整理只调整记忆文件，不修改 `AGENTS.md`。
 
 ## 自定义技能
 
-每个技能是一个包含 `SKILL.md` 的目录，文件顶部通过 YAML front matter 声明名称与触发说明。Praxis 按以下顺序发现技能（同名后者覆盖前者）：
+每个技能对应一个包含 `SKILL.md` 的目录，文件顶部通过 YAML front matter 声明名称与用途。Praxis 按以下顺序扫描并加载技能，同名时后者覆盖前者：
 
 1. 全局 `$HOME/.agents/skills/`
-2. 全局配置文件同级的 `skills/` 目录
-3. 受信任工作区的 `.agents/skills/`
+2. 全局配置目录下的 `skills/`
+3. 受信任工作区根目录下的 `.agents/skills/`
 
 ```markdown
 ---
 name: review
-description: Review changes for correctness and regressions
+description: Inspect diffs for correctness regressions and concrete bugs
 ---
 
-Inspect the diff and callers, then report concrete defects.
+Inspect the staged or unstaged diff and report concrete failing scenarios.
 ```
 
-若不希望某项技能被模型主动检索和读取，在 front matter 中添加 `disable-model-invocation: true`。
+在 front matter 中加入 `disable-model-invocation: true` 后，该技能只出现在 `praxis skills` / `/skills` 列表中，不会放入提供给模型按需调用的技能目录。
 
 ## MCP 服务
 
-MCP 服务定义在 Pi 兼容的 `mcp.json` 中，顶层字段为 `mcpServers`。Praxis 先读取全局配置目录（默认 `$HOME/.config/praxis/mcp.json`），工作区受信任时再叠加读取 `.praxis/mcp.json`。
+MCP 服务器定义在 Pi 兼容的 `mcp.json` 中，顶层字段为 `mcpServers`。Praxis 先加载全局 `<config_dir>/mcp.json`，当项目受信任时再合并工作区中的 `.praxis/mcp.json`。若项目 `.praxis/mcp.json` 中同名服务只配置了 `"enabled": false`，而没有 `command`、`url`、`type` 等定义字段，则仅停用对应全局服务。
 
 ### 传输类型与字段
 
-`type` 支持以下两种传输方式：
+- `"stdio"`：启动本地子进程 MCP 服务，使用 `command`、`args`、`env` 与 `cwd`，其中相对路径的 `cwd` 基于工作区解析。未配置 `url` 且省略 `type` 时默认使用此方式。
+- `"streamable-http"`（别名 `"http"`）：通过 `url` 与可选 `headers` 连接远端 Streamable HTTP 服务。配置了 `url` 且省略 `type` 时默认使用此方式。
 
-- `"stdio"`：启动本地子进程服务，支持 `command`、`args`、`env` 与 `cwd`，相对路径的 `cwd` 基于当前工作区解析；未配置 `url` 且省略 `type` 时默认使用此项。
-- `"streamable-http"`（别名 `"http"`）：通过 `url` 与可选 `headers` 连接 Streamable HTTP MCP 服务；配置了 `url` 且省略 `type` 时默认使用此项。
-
-所有服务均支持 `enabled`（默认为 `true`）与单次请求超时 `timeout`，其中 `timeout` 单位为秒，并与当前执行的剩余截止时间取较小值。`command`、`args`、`url`、`cwd`、`env` 与 `headers` 中的 `$VAR` 或 `${VAR}` 会展开为环境变量值；若项目 `.praxis/mcp.json` 中某服务仅提供 `"enabled": false` 而不含 `command`、`url` 或 `type`，则仅切换全局同名服务的启用状态。
+两种方式均支持 `enabled` 与单次调用超时 `timeout`。`enabled` 默认为 `true`；`timeout` 单位为秒，并与当前执行的剩余超时取较小值。`command`、`args`、`url`、`cwd` 支持 `$VAR` / `${VAR}` 与 `~` 展开；`env` 与 `headers` 除 `$VAR` / `${VAR}` 与 `~` 外，也支持以 `!` 开头的 `/bin/sh -c` 命令取值，如 `"!pass show mcp/token"`。
 
 ```json
 {
   "mcpServers": {
     "files": {
       "type": "stdio",
-      "command": "bun",
-      "args": ["/absolute/path/to/mcp-files.ts", "/path/to/repo"],
+      "command": "node",
+      "args": ["/path/to/mcp-server.js", "${WORKSPACE}"],
       "timeout": 15
     },
     "remote-docs": {
@@ -71,6 +76,23 @@ MCP 服务定义在 Pi 兼容的 `mcp.json` 中，顶层字段为 `mcpServers`�
 }
 ```
 
-### 隔离与重载
+### 环境变量过滤与重载
 
-启动本地 MCP 子进程时，Praxis 会自动移除模型和 `mcp.json` 中引用到的敏感环境变量，以及全局 `execution.env_exclude` 匹配的变量。MCP 服务在首次被模型列出或调用时按需连接并在会话内复用，连接断线或异常会在后续调用时自动重连；修改 `mcp.json` 或调整工作区信任状态后，在会话中执行 `/reload` 即可重新加载服务配置。
+启动本地 `stdio` MCP 子进程时，Praxis 自动过滤来自模型与 `mcp.json` 引用集中的敏感环境变量，以及全局 `[execution].env_exclude` 匹配的变量。MCP 连接在会话内按需首次建立并复用，断线后于下次调用重连；变更配置或信任状态后运行 `/reload` 或 `praxis session <ID> reload` 使新配置生效。
+
+## 编辑器接入（ACP）
+
+通过 `praxis acp` 可将 Praxis 作为基于 stdio 的 Agent Client Protocol（ACP）服务端接入支持的编辑器（例如 Zed）：
+
+```json
+{
+  "agent_servers": {
+    "Praxis": {
+      "command": "praxis",
+      "args": ["acp"]
+    }
+  }
+}
+```
+
+需要将 `--model`、`--base-url` 或 `--remote` 等选项应用于编辑器建立的会话时，将参数写在 `acp` 之前（例如 `"args": ["--model", "gpt-5.4", "acp"]`）。`praxis acp` 作为 Daemon 客户端运行，不会自动弹出登录或项目信任交互，需先在终端完成对应项目的 `praxis trust allow` 与 `praxis auth login`。

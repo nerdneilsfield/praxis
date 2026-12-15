@@ -2,25 +2,27 @@
 
 ## 文件位置与优先级
 
-全局配置默认为 `$HOME/.config/praxis/config.toml`。当通过 `--config` 或 `PRAXIS_CONFIG` 指定其他路径时，同目录下的 `models.json`、`mcp.json`、`auth.json`、`AGENTS.md`、`memories/MEMORY.md` 与 `skills/` 同步切换到该配置目录；远端同步的模型目录缓存 `catalog.cache` 位于状态目录（默认 `$HOME/.local/state/praxis`）。
+全局配置默认为 `$HOME/.config/praxis/config.toml`。当通过 `--config` 或 `PRAXIS_CONFIG` 指定其他路径时，同目录下的 `models.json`、`mcp.json`、`auth.json`、`AGENTS.md`、`memories/MEMORY.md` 与 `skills/` 同步切换到该目录。远端同步的模型目录缓存 `catalog.cache` 保存在状态目录（默认 `$HOME/.local/state/praxis`）。
 
-同名配置按以下顺序覆盖，由高到低生效：
+配置值按以下优先级由高到低生效：
 
-1. 命令行选项：`--workspace`、`--config`、`--state-dir`、`--model`、`--base-url`
+1. 命令行选项：`--workspace`、`--config`、`--state-dir`、`--model`、`--effort`、`--base-url`
 2. 环境变量：`PRAXIS_CONFIG`、`PRAXIS_STATE_DIR`、`PRAXIS_MODEL`、`PRAXIS_BASE_URL`
 3. 配置文件：`models.json` 与 `config.toml`
-4. 状态目录中的 `catalog.cache` 远端同步缓存
+4. 状态目录缓存：`catalog.cache`
 5. 内置模型目录与默认值
+
+传递 `--remote <HOST>` 或 `PRAXIS_REMOTE` 时，客户端转而在远端主机上按同一顺序解析远端的配置与状态目录（仅由 `--remote` 和 `PRAXIS_REMOTE` 控制连接目标）。
 
 ## 账户认证与内置订阅
 
-登录凭据保存在与 `config.toml` 同级的 `auth.json` 中（Unix 下权限设为 `0600`）。运行 `praxis auth login <provider>`（或在 TUI 输入 `/login`）可完成对应账户授权；运行 `praxis auth logout <provider>` 移除凭据，运行 `praxis auth status` 查看全部状态。
+> **Caution:** `auth.json` 存储 OAuth 刷新令牌与明文 API key（Unix 文件权限设为 `0600`）。将其保留在本机私有配置目录中，避免提交到版本控制仓库或放入多人共享目录，以免泄露账户凭据。
 
-未显式指定 `--model`、`PRAXIS_MODEL` 或 `[model].name`，且未使用自定义 `models.json` 或 `--base-url` / `[model].base_url` 时，Praxis 按内置顺序选择第一个已登录账户的默认模型。
+使用 `praxis auth login <provider>`（或在 TUI 输入 `/login`）保存凭据，使用 `praxis auth logout <provider>` 删除凭据，使用 `praxis auth status` 查看状态。在未显式指定 `--model`、`PRAXIS_MODEL`、`[model].name`，且未指定 `--base-url` 或 `[model].base_url` 时，Praxis 按内置顺序选择首个已登录账户的默认模型（该回退逻辑不检查 `models.json`）。
 
 ### OAuth 账户
 
-下列 6 个账户使用 OAuth 授权，运行时始终绑定内置官方服务地址，不受 `--base-url` 与 `PRAXIS_BASE_URL` 覆盖：
+下列 6 个账户通过 OAuth 授权，运行时固定绑定内置官方接口地址，不受 `--base-url` 或 `PRAXIS_BASE_URL` 覆盖：
 
 | 账户标识 | 显示名称 | 协议 | 默认模型 | 官方端点 |
 | --- | --- | --- | --- | --- |
@@ -31,15 +33,11 @@
 | `minimax-code` | MiniMax Code · China | `anthropic-messages` | `MiniMax-M4` | `https://agent.minimax.cn/mavis/api/v1/llm/v1` |
 | `minimax-code-global` | MiniMax Code · Global | `anthropic-messages` | `MiniMax-M4` | `https://agent.minimax.io/mavis/api/v1/llm/v1` |
 
-其中 `zcode` 继承 `zai` 的模型列表并在每次请求时使用本地保存的业务令牌向 Z.AI 换取项目访问令牌；`minimax-code` 与 `minimax-code-global` 分别继承 `minimax-cn` 与 `minimax` 的模型列表并走各自的官方账户 OAuth 设备码授权流。
+`zcode` 复用 `zai` 的模型列表并在调用前以本地保存的业务令牌向 Z.AI 换取项目访问令牌；`minimax-code` 与 `minimax-code-global` 分别复用 `minimax-cn` 与 `minimax` 的模型列表，采用 PKCE OAuth 设备码授权流。
 
 ### API key 账户与内置订阅
 
-内置目录中其余 provider（以及用户在 `models.json` 中添加的自定义 provider）均采用 API key 方式认证。凭据按以下顺序读取：
-
-1. `auth.json` 中通过 `praxis auth login <provider>` 保存的密钥
-2. `api_key_env` 指定的环境变量（未显式覆盖时使用下表默认环境变量）
-3. `models.json` 中该 provider 声明的 `apiKey`
+其余内置 provider 及 `models.json` 中的自定义 provider 采用 API key 鉴权，凭据读取优先级为：1. `auth.json` 中由 `praxis auth login <provider>` 录入的密钥；2. `api_key_env` 指定的环境变量（未覆盖时使用下表默认环境变量）；3. `models.json` 中对应 provider 声明的 `apiKey`。
 
 | 账户标识 | 显示名称 | 协议 | 默认模型 | 默认环境变量 |
 | --- | --- | --- | --- | --- |
@@ -61,37 +59,77 @@
 
 ## 模型目录同步与缓存
 
-Praxis 将远端拉取的模型列表写入状态目录下的 `catalog.cache`。ClinePass 从官方推荐端点仅同步 `clinePass` 列表，其余内置 provider 从 `pi.dev` 同步模型条目，使用 HTTP `ETag` 与 4 s 单次请求超时，默认缓存有效期为 4 小时。远端目录同步结果仅更新内置已知 provider 下的模型列表、上下文窗口、输出上限与单价，`zcode`、`minimax-code` 与 `minimax-code-global` 自动同步对应上游目录的更新。
+远端模型列表缓存在状态目录的 `catalog.cache` 中，请求采用 HTTP `ETag` 与 `4 s` 单次超时，默认缓存有效期为 4 小时。其中 `clinepass` 从 `https://api.cline.bot/api/v1/ai/cline/recommended-models` 仅读取 `clinePass` 列表，其余内置 provider 从 `https://pi.dev` 同步，`zcode`、`minimax-code` 与 `minimax-code-global` 继承对应上游列表变化。
 
-刷新触发规则如下：
+以下时机触发刷新：
 
-- 手动强制刷新：运行 `praxis models --refresh`。
-- 启动后台刷新：打开 TUI 时在后台按 4 小时有效期执行非强制刷新，不阻塞界面启动。
-- 命令按需刷新：执行 `praxis models`、无参 `/model` 或指定尚未出现在本地目录中的订阅模型标识（如 `cline-pass/...`）时触发刷新；仅当明确指定的订阅模型在本地缺失时强制请求远端，非订阅或直连模式不触发联网刷新。
+- **手动强制刷新**：运行 `praxis models --refresh`。
+- **启动后台检查**：进入 TUI 时在后台按 4 小时有效期刷新，不阻塞界面渲染。
+- **按需刷新**：运行 `praxis models`、无参数 `/model`，或选用了尚未在本地目录中的订阅模型标识（如 `cline-pass/...`）时触发请求；非订阅或直连模式不请求远端目录。
 
 ## 全局 `config.toml`
 
-Praxis 对 `config.toml` 使用严格字段校验，未知字段会报错拒绝加载。MCP 服务列表配置在同目录的 `mcp.json` 中，详见 [工作区与扩展](workspace.md)。
+`config.toml` 开启严格字段校验（`deny_unknown_fields`），存在未知键时拒绝加载。MCP 服务器列表另置于 `mcp.json`，见 [工作区与扩展](workspace.md)。
 
 | 节与键 | 默认值 | 说明 |
 | --- | --- | --- |
-| `[model].name` | 无 | 默认模型名或模型目录中的 `<provider>/<id>` 标识 |
+| `[model].name` | 无 | 默认模型名或 `<provider>/<id>` 标识 |
 | `[model].effort` | 无 | 推理强度：`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max` |
-| `[model].base_url` | 无 | 直连或非 OAuth 模型根地址；传入直连地址且选择非目录模型时使用 OpenAI Responses API |
-| `[model].api_key_env` | `"PRAXIS_API_KEY"` | 读取模型密钥的环境变量名；直连模式下设为空字符串时不要求环境变量 |
-| `[model].context_window` | `128000` | 默认模型上下文窗口上限 |
-| `[model].reserve_output_tokens` | `16384` | 为响应预留的输出 token 上限，须小于 `context_window` |
-| `[execution].shell` | `"/bin/bash"` | 执行 Shell 命令使用的路径 |
-| `[execution].timeout_ms` | `未设置` | 单次工具执行、MCP 调用与子会话共享的超时毫秒数 |
-| `[execution].result_bytes` | `16384` | 单次执行结果的截断字节上限 |
-| `[execution].env_exclude` | `[]` | 从模型 Shell 与 MCP 子进程移除的环境变量列表，支持精确名与 `*` 通配符 |
-| `[workspaces."<abs_path>"].memory_dir` | 无 | 为指定绝对路径工作区覆盖项目记忆目录，须为工作区内相对路径且不含 `..` |
+| `[model].base_url` | 无 | 直连或非 OAuth provider 接口根地址；传入非目录模型时使用 OpenAI Responses API |
+| `[model].api_key_env` | `"PRAXIS_API_KEY"` | 密钥环境变量名；直连无鉴权网关时设为空字符串 `""` |
+| `[model].context_window` | `128000` | 默认模型上下文窗口大小（须大于 `0` 且大于 `reserve_output_tokens`） |
+| `[model].reserve_output_tokens` | `16384` | 为响应预留的输出上限，须小于 `context_window` |
+| `[execution].shell` | `"/bin/bash"` | 执行 Shell 命令使用的解释器路径 |
+| `[execution].timeout_ms` | 未设置 | 单次执行、MCP 调用与同步委派共享的超时上限（毫秒） |
+| `[execution].result_bytes` | `16384` | 单次执行返回截断字节上限 |
+| `[execution].env_exclude` | `[]` | 从模型进程与本地 MCP 子进程中移除的环境变量名列表，支持 `*` 通配 |
+| `[workspaces."<abs_path>"].memory_dir` | 无 | 覆写对应绝对路径工作区的项目记忆目录（工作区内相对路径，不含 `..`） |
+| `[agents].max_running` | `4` | 全局同时运行中的子会话数量上限 |
+| `[agents].max_wake_depth` | `3` | 由用户回合触发的跨会话连锁唤醒深度上限 |
+| `[agents].max_unattended_wakes` | `20` | 自上次用户消息后，允许由其他会话自动唤醒开启回合的最大次数 |
+| `[decisions.write].timeout` | 未设置 | 写入审批等待人工应答的超时时长（`humantime` 格式，如 `"20m"`、`"90s"`） |
+| `[decisions.write].on_timeout` | `"deny"` | 写入超时后的自动结论，取 `"accept"` 或 `"deny"` |
+| `[decisions.undo].timeout` | 未设置 | 撤销确认等待应答的超时时长 |
+| `[decisions.undo].on_timeout` | `"deny"` | 撤销超时后的自动结论，取 `"accept"` 或 `"deny"` |
+| `[[remote]].channel` | 必填 | 允许的远程渠道标识（如 `"feishu"`） |
+| `[[remote]].user` | 必填 | 该渠道允许接入的用户标识 |
+| `[[remote]].allow` | `[]` | 权限集合，元素可为 `"read"`、`"message"`、`"control"`、`"decide"` |
+| `[[remote]].workspaces` | `[]` | 允许该来源操作的工作区路径列表；支持 `~` 与环境变量展开，展开后须为绝对路径 |
+| `[[bridge]].name` | 必填 | Bridge 标识，非空且不含 `/`；输出日志至 `<state_dir>/bridge-<name>.log` |
+| `[[bridge]].command` | 必填 | Bridge 启动命令 |
+| `[[bridge]].args` | `[]` | 传递给 Bridge 命令的参数数组 |
 
-`[execution]` 仅存在于全局配置中，项目仓库内的配置文件无法修改 `env_exclude`。
+`[execution]` 仅存于全局配置。`[decisions]`、`[[remote]]`、`[[bridge]]` 与 `[agents]` 也仅从启动 Daemon 时传入的用户配置文件读取（项目配置文件无权修改），前三项修改后需执行 `praxis daemon restart` 生效。
+
+> **Warning:** 将 `[decisions.write].on_timeout` 或 `[decisions.undo].on_timeout` 设为 `"accept"` 后，无人及时应答时 Daemon 会自动批准文件写入或撤销；在 `[[remote]]` 中授予 `"message"` 或 `"decide"` 权限允许远程用户向已授权且受信任的工作区提交任务或审批写入。配置前请核对允许列表与工作区信任状态，并按需限制 `workspaces` 与 `allow` 权限范围。
+
+示例配置：
+
+```toml
+[decisions.write]
+timeout = "20m"
+on_timeout = "deny"
+
+[agents]
+max_running = 4
+max_wake_depth = 3
+max_unattended_wakes = 20
+
+[[bridge]]
+name = "feishu"
+command = "praxis-feishu"
+args = ["--config", "~/.config/praxis-feishu.toml"]
+
+[[remote]]
+channel = "feishu"
+user = "ou_example_user"
+allow = ["read", "message", "decide"]
+workspaces = ["~/src/repo"]
+```
 
 ## 多模型目录 `models.json`
 
-在全局 `config.toml` 同目录创建 `models.json`，可用于覆写内置 provider、补充自定义模型条目、设置模型单价、自定义请求头以及命令取密钥。`models.json` 与 `catalog.cache`、内置目录合并加载，相同 `<provider>/<id>` 条目以用户 `models.json` 为准；非 OAuth provider 仍可通过 `--base-url` 或 `PRAXIS_BASE_URL` 覆盖接口根地址。
+在全局 `config.toml` 同级目录创建 `models.json`（可选 `$schema` 字段），用于扩充自定义 provider、覆盖内置模型参数、定义费用单价、配置请求头或用外部命令取密钥。相同 `<provider>/<id>` 条目以用户 `models.json` 覆盖合并；非 OAuth provider 仍可用 `--base-url` 或 `PRAXIS_BASE_URL` 覆盖接口基址。
 
 ```json
 {
@@ -112,6 +150,7 @@ Praxis 对 `config.toml` 使用严格字段校验，未知字段会报错拒绝�
           "cost": {
             "input": 2.5,
             "cacheRead": 0.25,
+            "cacheWrite": 0.0,
             "output": 10.0
           }
         }
@@ -121,20 +160,20 @@ Praxis 对 `config.toml` 使用严格字段校验，未知字段会报错拒绝�
 }
 ```
 
-目录字段与解析规则如下：
+解析与展开规则如下：
 
-- **标识解析**：目录中的模型以 `<provider>/<id>` 注册；通过 `[model].name`、`--model`、`PRAXIS_MODEL` 或 `/model` 选择时，可传入 `<provider>/<id>`，当某个 `id` 在目录中唯一时也可直接传入 `<id>`。
-- **接口与参数继承**：每个 provider 声明 `baseUrl`、`api`、`defaultModel`、`apiKey`、`apiKeyEnv` 与 `headers`，单个模型条目可覆写 `baseUrl` 与 `api`，并可选设置 `name`、`contextWindow`（默认 `128000`）、`maxTokens`（默认 `16384`）与 `cost`；`api` 取值为 `"openai-responses"`、`"openai-completions"`、`"anthropic-messages"` 或 `"openai-codex-responses"`。
-- **凭据与请求头展开**：`apiKey` 与 `headers` 字符串支持 `$VAR` 或 `${VAR}` 环境变量展开，或以 `!` 开头通过 `/bin/sh -c` 执行命令并取去除首尾空白的标准输出，例如 `"!pass show api/openai"`。目录引用到的环境变量名会自动加入子进程环境变量过滤列表，解析后的密钥与请求头值不写入 `history.db`。
+- **标识解析**：目录内模型以 `<provider>/<id>` 注册；通过 `[model].name`、`--model`、`PRAXIS_MODEL` 或 `/model` 选择时，可使用 `<provider>/<id>`，当某个 `id` 在全目录中唯一时可直接传 `<id>`。
+- **字段继承**：provider 支持 `name`、`baseUrl`、`defaultModel`、`api`、`apiKey`、`apiKeyEnv` 与 `headers`；单个模型项可覆盖 `baseUrl` 与 `api`，并配置 `name`、`contextWindow`（默认 `128000`）、`maxTokens`（默认 `16384`）与 `cost`；`api` 取 `"openai-responses"`、`"openai-completions"`、`"anthropic-messages"` 或 `"openai-codex-responses"`。
+- **动态取值与环境变量隔离**：`apiKey` 与 `headers` 值支持 `$VAR` / `${VAR}` 与 `~` 展开，或以 `!` 开头执行 `/bin/sh -c <cmd>`（如 `"!pass show api/openai"`）并取去除首尾空白的标准输出。`models.json` 引用到的环境变量会自动加入子进程过滤清单，展开后的凭据与请求头值不写入 `history.db`。
 - **费用单位**：`cost` 下的 `input`、`cacheRead`、`cacheWrite` 与 `output` 单位均为美元 / 百万 token。
 
 ## 项目配置 `.praxis/project.toml`
 
-项目配置文件位于受信任工作区的 `.praxis/project.toml`，可指定项目记忆目录：
+项目配置文件位于受信任工作区的 `.praxis/project.toml`，用于指定项目记忆目录：
 
 ```toml
 [memory]
 dir = ".praxis/memories"
 ```
 
-其中 `memory.dir` 必须为工作区内的相对路径且不含 `..`。
+`memory.dir` 必须为工作区内的相对路径且不含 `..`。

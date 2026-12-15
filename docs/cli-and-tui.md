@@ -1,72 +1,180 @@
 # CLI 与 TUI 手册
 
-## 工作区与会话机制
+## 工作区、Daemon 与远端连接
 
-未传入 `--workspace` 时，Praxis 在 Git 仓库中自动定位仓库根目录，在非 Git 目录中使用当前目录。会话历史、模型配置与文件变更快照保存在状态目录（默认 `$HOME/.local/state/praxis`）的 `history.db` 中，远端模型目录缓存保存在同目录 `catalog.cache`；可通过 `--state-dir` 或环境变量 `PRAXIS_STATE_DIR` 更改状态目录位置。
+未传入 `--workspace` 时，Praxis 在 Git 仓库中定位仓库根目录，在非 Git 目录中使用当前目录。会话历史、模型配置快照与文件变更记录保存在状态目录（默认 `$HOME/.local/state/praxis`）的 `history.db` 中，模型目录缓存位于同目录 `catalog.cache`。可通过 `--state-dir` 或 `PRAXIS_STATE_DIR` 修改状态目录位置。
 
-全局配置文件默认为 `$HOME/.config/praxis/config.toml`，模型目录 `models.json`、MCP 配置 `mcp.json`、登录凭据 `auth.json`、全局指令 `AGENTS.md`、全局记忆 `memories/MEMORY.md` 与 `skills/` 均位于同一配置目录下。
+全局配置目录（默认 `$HOME/.config/praxis`）包含 `config.toml`、`models.json`、`mcp.json`、`auth.json`、`AGENTS.md`、`memories/MEMORY.md` 与 `skills/`。通过 `--config` 或 `PRAXIS_CONFIG` 指定其他配置文件时，上述同级文件一并切换到该目录。
 
-在 TUI 中首次提交消息时，若后台尚未运行服务，Praxis 会自动拉起守护进程。关闭 TUI 不中止正在运行的回合，退出时终端会打印重连命令 `praxis --session <id> tui`。守护进程从自身启动环境读取凭据变量，应在导出环境变量的同一终端启动 TUI 或 `praxis daemon start`。直接执行单轮 CLI 命令且后台未启动守护进程时，命令在当前进程运行；TUI 启动时会在后台自动检查模型目录缓存过期状态。
+除 `praxis exec --foreground`、本机 `praxis daemon status` 以及无 Daemon 运行时的本机 `praxis doctor` 外，所有客户端命令和带有 `--session`、`--last` 或 `--remote` 的 TUI 都会连接后台 Daemon，并在后台尚未运行时自动启动它。本地直接打开空会话 TUI 时，会在首次提交消息或执行交互操作时拉起 Daemon。
 
-## 全局选项
+关闭 TUI 不中止正在运行的回合；若有回合仍在运行，退出时终端打印重连命令：
 
-全局选项位于子命令之前：
+```text
+turn continues in background · praxis --session <id>
+```
 
-| 选项 | 说明 |
-| --- | --- |
-| `--workspace <dir>` | 指定项目根目录 |
-| `--config <file>` | 指定全局配置文件路径，默认为 `$HOME/.config/praxis/config.toml` |
-| `--state-dir <dir>` | 指定状态目录，默认为 `$HOME/.local/state/praxis` |
-| `--session <id>` | 在当前工作区内继续指定会话 |
-| `--model <name>` | 覆盖模型名或模型目录标识 |
-| `--base-url <url>` | 覆盖直连模型或非 OAuth provider 的接口根地址；OAuth 账户始终使用内置官方地址 |
-| `-h`, `--help` | 打印版本号与命令行帮助 |
+通过 `--remote` 连接远端时，输出包含 `--remote <host>`。Daemon 从启动时的进程环境中读取模型 API 密钥环境变量；设置新环境变量后，应在对应终端内首次拉起 Daemon，或执行 `praxis daemon restart` 使新变量生效。
 
-## 命令与斜杠命令
+### 经 SSH 连接远端 Daemon
 
-以 `/` 开头的斜杠命令只在 TUI 输入框内发送，CLI 使用下表的子命令。其中 `/login`、`/logout` 与 `/auth status` 在 TUI 本地执行。
+通过全局选项 `--remote <HOST>` 或环境变量 `PRAXIS_REMOTE` 可连接远端机器上的 Daemon。客户端运行 `ssh -T <HOST> praxis daemon proxy`，在其标准输入输出上转发 JSON-RPC 请求。
+
+- 远端模式下不读取本地配置文件，也不访问本地状态目录（TUI 恢复标签页索引除外，索引按远端主机与工作区保存在本地 `<state_dir>/tui-tabs/` 下）。
+- 传给命令的 `--workspace` 是远端主机上的路径，支持以 `~` 开头由远端展开；需要工作区的操作在远端模式下必须显式提供 `--workspace`。
+- 远端构建标识与本机不一致时，命令行标准错误输出警告并继续运行，客户端不替远端重启 Daemon。
+- 远端模式下，`daemon` 仅允许 `status` 与 `stop`；`auth login`、`auth logout` 与 `exec --foreground` 不可在远端模式下执行。
+
+## 命令行选项
+
+全局选项适用于根命令及所有子命令；会话启动选项仅适用于根命令 `praxis` 与 `praxis exec`：
+
+| 类别 | 选项 | 说明 |
+| --- | --- | --- |
+| 全局选项 | `--workspace <DIR>` | 指定工作区根目录 |
+| 全局选项 | `--config <FILE>` | 指定全局配置文件路径，默认为 `$HOME/.config/praxis/config.toml` |
+| 全局选项 | `--state-dir <DIR>` | 指定状态目录，默认为 `$HOME/.local/state/praxis` |
+| 全局选项 | `--remote <HOST>` | 经 SSH 连接远端 Daemon；也可由 `PRAXIS_REMOTE` 指定 |
+| 全局选项 | `-h`, `--help` | 输出命令行帮助 |
+| 全局选项 | `-V`, `--version` | 输出版本号 |
+| 启动选项 | `--session <ID>` | 在当前工作区续接指定会话（与 `--last` 互斥） |
+| 启动选项 | `--last` | 续接当前工作区最近一次活动的会话 |
+| 启动选项 | `--model <NAME>` | 为新会话指定模型名或 `<provider>/<id>` 标识 |
+| 启动选项 | `--effort <LEVEL>` | 为新会话指定推理强度：`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max` |
+| 启动选项 | `--base-url <URL>` | 覆盖直连或非 OAuth provider 的模型接口地址；OAuth 账户保持内置官方地址 |
+
+## 子命令
+
+### 会话、编排与执行
 
 | 命令 | 说明 |
 | --- | --- |
-| `praxis [--session <id>｜--last] [PROMPT]` | 在当前工作区打开 TUI，可带首条消息；无终端时以退出码 2 失败 |
-| `praxis exec [PROMPT｜-]` | 非交互执行一轮：默认把回答写到 stdout、进度写到 stderr，`--json` 输出事件 JSONL；`--session`/`--last` 续接会话，`--foreground` 在本进程内执行，`--yes` 自动确认 |
-| `praxis sessions [--all] [--json]` | 列出当前工作区（`--all` 为全部）的会话 |
-| `praxis session <id> show｜context｜usage｜reply｜pending` | 直接读取会话数据库的查询，会话忙碌时也立即返回，均支持 `--json` |
-| `praxis session <id> model [<name>]` / `effort [<level>]` | 查看或切换会话模型与推理强度（`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`），不会创建会话 |
-| `praxis session <id> fold [--through <seq>]｜unfold｜pin｜unpin｜reload` | 调整上下文，`reload` 重新加载入口文件、信任状态、项目技能与 `mcp.json` |
-| `praxis session <id> compact｜refine [--global]｜distill <goal>` | 占用一个回合的操作；`refine`、`distill` 展示 diff 后确认 |
-| `praxis session <id> attach [--after <n>]` | 以 JSON 行订阅会话事件与流式文本 |
-| `praxis session <id> cancel [--turn <id>]｜queue｜steer｜redirect｜dismiss` | 向守护进程中的会话取消回合、排队、转向、改道或撤销待处理消息 |
-| `praxis session <id> fork` | 复制会话为新会话 |
-| `praxis session <id> revert [--yes]` | 展示变更路径并确认后，撤销最近一次有文件变更的回合；设计细节见 [undo.md](undo.md) |
-| `praxis models [--refresh] [--json]` | 列出目录中的模型、协议、上下文窗口与单价；`--refresh` 强制同步远端目录缓存 |
-| `praxis auth login｜logout｜status <provider>` | 保存、移除凭据或查看登录状态 |
-| `praxis skills` / `praxis mcp` | 列出技能与 MCP 服务器 |
-| `praxis config show [--sources] [--json]` | 输出合并后的生效配置及来源，不含密钥值 |
-| `praxis trust status｜allow｜deny` | 查询、授权或撤销当前工作区的信任状态 |
-| `praxis daemon start｜stop｜restart｜status` | 管理后台守护进程 |
-| `praxis doctor [--json]` | 检查配置、凭据、信任、守护进程与外部工具，任一检查失败时退出码为 1 |
-| `praxis host <action>` | 仅在回合内的程序中可用，调用宿主操作；回合外报错 |
+| `praxis [OPTIONS] [PROMPT]` | 在终端打开 TUI，可附带首条消息；无终端时以退出码 `2` 失败 |
+| `praxis exec [OPTIONS] <PROMPT>` | 非交互执行一轮。`<PROMPT>` 为 `-` 时从标准输入读取原文；`--json` 输出 JSONL 事件流；`--foreground` 在当前进程执行而不经过 Daemon；`--yes` 自动接受所有确认 |
+| `praxis sessions [--all] [--json]` | 列出当前工作区会话；`--all` 列出全部工作区，并将子会话缩进列在其父会话下方 |
+| `praxis groups` | 列出所有会话组及其创建者和成员数量 |
+| `praxis group <NAME> create` | 创建指定名称的组 |
+| `praxis group <NAME> show` | 列出组成员 ID、名称及运行状态 |
+| `praxis group <NAME> send [OPTIONS] <TEXT>` | 向组内成员广播消息；`--to` 取 `@all`（默认）、`@idle`、`@running` 或 `@<group>`；`--how` 取 `queue`（默认）、`steer` 或 `redirect` |
+| `praxis group <NAME> cancel` | 取消组内成员的活动回合 |
 
-退出码：0 成功，1 失败，2 用法错误，3 回合被取消，130 被第二次 Ctrl+C 中断。需要确认的操作在非终端下拒绝并以 1 退出，传 `--yes` 自动确认。
+### 单会话操作 `praxis session <ID>`
+
+`<ID>` 支持传入完整会话 ID、至少 6 位的 ID 前缀，或会话名称。
+
+| 子命令 | 说明 |
+| --- | --- |
+| `show [--json]` | 查看会话摘要与配置信息 |
+| `context [--json]` | 查看上下文预算、固定消息及主要结果的 `seq` |
+| `usage [--json]` | 查看模型 Token 用量与费用估算 |
+| `reply [--json]` | 输出最后一条助手答复原文 |
+| `pending [--json]` | 列出收件箱中尚未交付的消息 |
+| `attach [--after <AFTER>]` | 以 JSON 帧订阅会话事件与流式文本，`<AFTER>` 默认 `0` |
+| `cancel [--turn <TURN>]` | 取消当前活动回合（可限定目标回合 ID） |
+| `queue [--replace <SEQ>] <TEXT>` | 将消息排入下一回合；`--replace` 同时放弃原待交付消息 `<SEQ>` |
+| `steer [--turn <TURN>] [--replace <SEQ>] <TEXT>` | 向当前活动回合补充指令，可选替换待交付消息 `<SEQ>` |
+| `redirect [--turn <TURN>] <TEXT>` | 取消当前活动回合并按新方向开始新回合 |
+| `dismiss <SEQ>` | 放弃收件箱中指定的待交付消息 |
+| `fold [--through <THROUGH>]` | 折叠工具输出至指定事件序号（省略时折叠全部可折叠部分） |
+| `unfold` | 恢复当前窗口中被折叠的工具输出 |
+| `pin <SEQ>` / `unpin <SEQ>` | 固定或取消固定本会话某条 `user_message` 原文 |
+| `reload` | 重新加载指令文件、记忆、项目信任、技能与 `mcp.json` |
+| `model [--json] [NAME]` / `effort [--json] [LEVEL]` | 查询或切换该会话的模型与推理强度 |
+| `compact` | 压缩较早的对话回合 |
+| `refine [--global] [--yes]` | 整理项目或全局记忆并展示 diff，确认后写入 |
+| `distill [--yes] <GOAL>` | 提取可复用的脚本或技能并展示 diff，确认后写入 |
+| `fork` | 从已提交历史分叉产生新会话 |
+| `revert [--yes]` | 撤销最近一次有文件变更的回合，说明见下文“文件撤销” |
+| `name <NAME>` | 为会话设置 Daemon 内唯一的名称（不可在回合内 `praxis host` 环境执行） |
+| `watches` / `unwatch <WATCH>` | 列出或删除该会话登记的跨会话回调 |
+| `worktree remove [--force]` | 删除子会话的 Git worktree 目录并保留分支 |
+
+> **Caution:** `praxis session <ID> worktree remove` 默认在存在未提交修改或相对父工作区 `HEAD` 有未合并提交时拒绝删除。传入 `--force` 会强制删除该 worktree 目录中尚未提交或未合并的修改且无法恢复；运行前应先提交或合并需要的分支改动。
+
+### 模型、凭据、扩展与服务
+
+| 命令 | 说明 |
+| --- | --- |
+| `praxis models [--refresh] [--json]` | 列出可用模型、协议与单价；`--refresh` 强制同步远端目录缓存 |
+| `praxis auth login <PROVIDER>` | 完成 OAuth 登录或在终端录入 API key |
+| `praxis auth logout <PROVIDER>` | 删除已保存的凭据 |
+| `praxis auth status [--json]` | 查看所有内置与自定义 provider 的登录状态 |
+| `praxis skills [--json]` | 列出发现的技能 |
+| `praxis mcp [--json]` | 列出已配置的 MCP 服务器 |
+| `praxis trust status\|allow\|deny` | 查询、授权或撤销当前项目的信任状态 |
+| `praxis config show [--sources] [--json]` | 打印合并后的配置（不含密钥）及来源标注 |
+| `praxis daemon start\|stop\|restart\|status\|run\|proxy\|schema` | 启动、停止、重启、查看 Daemon，运行前台服务、启动 stdio 代理或输出 JSON Schema |
+| `praxis doctor [--json]` | 检查工作区、配置、项目信任、Daemon 与依赖工具，存在 `FAIL` 时退出码为 `1` |
+| `praxis acp` | 通过 stdio 启动 Agent Client Protocol 服务端 |
+| `praxis host <COMMAND>` | 在运行中的模型代码内访问宿主（`output`、`history`、`process`、`skills`、`mcp`、`delegate`、`agent`、`session`）；在回合外调用会报错 |
+
+### 退出码
+
+命令行进程退出码含义固定如下：
+
+- `0`：执行成功，或 `exec` 回合正常结束；
+- `1`：执行失败、配置错误、Daemon 拒绝或非终端下确认被拒绝；
+- `2`：参数用法错误（包括非终端运行 TUI）；
+- `3`：回合被取消；
+- `130`：`exec` 执行期间收到第二次 `Ctrl+C` 中断。
+
+## 文件撤销（`revert`）
+
+`praxis session <ID> revert [--yes]`（以及 TUI 的 `/revert`）用于还原该会话最近一次记录了文件变更的回合，包括中途被取消或失败但已产生文件改动的回合。命令经 Daemon 执行 `session/revert`，并在待确认期间锁定当前会话，不允许普通 `exec` 并发写入。
+
+> **Caution:** 撤销会覆盖目标路径的现有内容或删除该回合新建的文件。撤销仅作用于工作区文件本身，不会删除对话事件、模型记录、`output` 日志或已存在的空父目录，也不执行 `git reset` / `git checkout` / `git stash`；在家目录 `$HOME` 或根目录 `/` 下快照机制自动禁用。
+
+执行流程如下：
+
+1. 命令输出受影响路径预览，并向授权客户端发出 `decision_opened` 确认请求；若标准输入不是终端且未传入 `--yes`，命令立即拒绝修改并以失败退出。
+2. 人工确认或通过 `--yes` 确认后，Daemon 再次比对工作区文件当前状态与该回合结束时记录的状态。
+3. 若任意文件、权限位或文件类型在回合结束之后又被外部修改，或路径现在位于 `.gitignore` / 符号链接之下，整次撤销直接中止，任何文件都不被更改。
+4. 全部校验通过后，Praxis 还原修改或删除的文件字节与权限位，并删除该回合新增的文件；之后仍可继续在同一会话发送后续消息。
 
 ## TUI 交互
 
-点击工具标题展开或收起。后台任务显示启动命令，展开后可查看任务编号、程序和结果。滚轮滚动时间线或当前弹窗，列表中的命令、模型、会话和登录方式都可点击选择。
+TUI 运行于终端主屏幕（inline 模式），已完成的输出直接写入终端回滚区，可直接使用终端原生的选择、复制与滚轮回看；只有屏幕底部保留进行中执行状态、收件箱列表、状态行与输入框。打开 `Ctrl+T` 完整记录、`/diff` 与 `Ctrl+G` 看板时会临时切换全屏备用界面，退出后恢复原位置。鼠标滚轮仅在弹窗激活时滚动弹窗内容，时间线与选择列表不响应鼠标点击。
 
-| 场景 | 按键 | 作用 |
+### 全局、标签页与输入框按键
+
+| 区域 | 按键 | 行为 |
 | --- | --- | --- |
-| 输入与排队 | `Enter` | 发送任务，运行中发送的新输入进入排队区；若输入框处于全屏状态且内容非空，提交后自动还原自适应高度 |
-| 输入与排队 | `Shift+Enter` / `Alt+Enter` / `Ctrl+J` | 插入换行，并退出工具选择态 |
-| 输入与排版 | `Ctrl+E` | 在自适应、半屏、全屏三种输入框高度间循环切换，同时退出工具选择态 |
-| 输入与排队 | `Ctrl+Z` | 取出最近一条排队输入放回编辑框 |
-| 输入与排队 | `↑` / `↓` | 在未选中工具或处于多行草稿时翻阅输入历史（在首行或末行，也可配合 `Alt`） |
-| 取消与清空 | `Esc` | 当输入框处于半屏或全屏状态时先缩回自适应；否则优先退出工具选择态，若无选中工具且存在运行中回合则取消回合 |
-| 取消与清空 | `Ctrl+C` | 取消运行中的回合（未执行的排队输入退回 `↑` 历史）；空闲时清空输入框 |
-| 工具结果视图 | `Ctrl+O` | 选中最近一次工具输出并切换展开/折叠，正文区按实际折行行数自动滚动至该工具结果 |
-| 工具结果视图 | `↑` / `↓` | 当工具结果处于选中状态且输入框为单行时切换上/下一条工具结果；输入文本、粘贴、换行、`Ctrl+E`、`Esc` 或提交均可退出工具选择态 |
-| 会话与滚屏 | `Ctrl+P` | 打开当前工作区会话选择弹窗，`↑` / `↓` 移动，`Enter` 切换，`Esc` 关闭 |
-| 会话与滚屏 | `PageUp` / `PageDown` / 鼠标滚轮 | 滚动会话正文，按 `Ctrl+End` 跳回正文底部 |
-| 会话与滚屏 | `Ctrl+Q` | 退出 TUI |
-| 账户选择框 | `↑` / `↓` / `j` / `k` / `Enter` / `Esc` | 输入 `/login` 后在可滚动列表中选择账户（`●` 已登录、`○` 未登录），按 `Enter` 暂停 TUI 终端完成登录，按 `Esc` 关闭 |
-| 写入确认框 | `y` / `n` / `Esc` | 同意或拒绝写入 diff；`Ctrl+C` 拒绝并取消回合，`PageUp` / `PageDown` / `↑` / `↓` 滚动 diff |
+| 发送与编辑 | `Enter` | 提交输入；会话忙碌时自动发往收件箱排队（`queue`），全屏编辑器下非空提交后自动恢复自适应高度 |
+| 发送与编辑 | `Shift+Enter` / `Alt+Enter` / `Ctrl+J` | 在草稿内插入换行 |
+| 发送与编辑 | `Ctrl+E` | 在自适应、半屏、全屏三种输入框高度间循环切换 |
+| 发送与编辑 | `Ctrl+U` / `Ctrl+K` / `Ctrl+W` | 删除至行首 / 删除至行尾 / 删除前一个词 |
+| 发送与编辑 | `Ctrl+_` / `Ctrl+7` | 撤销编辑框内上一步编辑操作 |
+| 发送与编辑 | `↑` / `↓` | 补全菜单显示时移动选中项；否则空草稿或在首行按 `↑` 上翻历史输入，浏览中在末行按 `↓` 下翻 |
+| 发送与编辑 | `Tab` | 补全斜杠命令或工作区路径（命令参数就位时补全命令与空格） |
+| 发送与编辑 | `Ctrl+Z` | 撤回收件箱中最近一条 `queue` 消息，把原文放回输入框前部 |
+| 取消与退出 | `Esc` | 逐层退出：最上层弹窗 → 收起当前活动执行详情 → 缩回半屏/全屏输入框 → 取消当前活动回合 |
+| 取消与退出 | `Ctrl+C` | 回合运行中取消回合；空闲且有草稿时清空草稿；空闲且草稿为空时在 2 秒内连按两次退出 |
+| 取消与退出 | `Ctrl+D` / `Ctrl+Q` | 退出 TUI，后台回合继续运行 |
+| 标签页 | `Alt+1`..`Alt+9` | 切换到第 1–9 个标签页 |
+| 标签页 | `Alt+←` / `Alt+→` | 切换到相邻标签页 |
+| 标签页 | `Alt+W` | 关闭当前标签页（不中断后台会话与回合） |
+| 视图切换 | `Ctrl+O` | 展开或收起底部区当前正在运行的执行详情 |
+| 视图切换 | `Ctrl+T` | 打开完整对话与工具记录分页弹窗 |
+| 视图切换 | `Ctrl+P` | 打开当前工作区会话选择器 |
+| 视图切换 | `Ctrl+G` | 打开多会话看板 |
+
+### 弹窗与看板操作
+
+- **选择框（`/login`、`/model`、`Ctrl+P`）**：`↑` / `↓` 移动，`Enter` 选中，`Esc` 关闭，输入字符按关键字即时过滤列表；`Ctrl+P` 列出当前工作区会话并标注运行状态、待决定事项、失败状态、待交付消息数及子会话折叠计数（`▸ N 个子会话`）。
+- **分页器（`Ctrl+T`、`/diff`）**：`q` / `Esc` 关闭；`↑` / `k`、`↓` / `j` 逐行滚动；`PageUp`、`PageDown` / `Space` 翻页；`Home` / `g`、`End` / `G` 跳到首尾；`←` / `h`、`→` / `l` 横向滚动长代码行。
+- **确认框（写入与撤销审批）**：`y` / `Y` 同意，`n` / `N` 或 `Esc` 拒绝，`↑` / `↓` 与 `PageUp` / `PageDown` 滚动预览内容。在写入确认时按 `Ctrl+C` 会拒绝并同时取消回合；在撤销确认时按 `Ctrl+C` 仅拒绝。
+- **看板（`Ctrl+G` / `/board`）**：`↑` / `k`、`↓` / `j` 选择会话，`Tab` 切换分格模式，`Space` 勾选或取消关注（分格最多同时展示 4 个会话进度），`Enter` 在标签页中打开，`m` 发送 `queue` 消息，`s` 发送 `steer` 补充，`x` 取消活动回合，`a` 应答当前待决定事项，`Esc` 退出看板。
+
+### 斜杠命令
+
+斜杠命令只在 TUI 输入框内解析。会话有活动回合运行时，除 `/steer`、`/redirect`、`/requeue`、`/cancel`、`/copy`、`/diff`、`/help`、`/doctor`、`/version`、`/new`、`/close`、`/board`、`/sessions`、`/name`、`/watches`、`/quit` 与只读查询外，其余变更回合或会话状态的命令（包括模型切换、上下文调整、`/compact`、`/refine`、`/distill`、`/revert`、`/fork`、`/login`、`/logout`）会在空闲后才可执行。
+
+| 类别 | 命令 |
+| --- | --- |
+| 帮助与诊断 | `/help`、`/doctor`（别名 `/status`）、`/version`、`/quit`（别名 `/exit`） |
+| 账户与模型 | `/login`、`/logout <provider>`、`/auth status`、`/models`、`/model [<name>]`、`/effort [<level>]` |
+| 多会话与标签页 | `/new`、`/close`、`/board`、`/sessions`（别名 `/resume`）、`/name <名字>`、`/watches`、`/fork` |
+| 回合与收件箱控制 | `/cancel`、`/steer <text>`、`/redirect <text>`、`/requeue <seq>` |
+| 结果与撤销 | `/copy`（本机 macOS 用 `pbcopy`，其余环境经 OSC 52 复制最后答复）、`/diff`（相对 `HEAD` 含未跟踪文件）、`/revert` |
+| 上下文与记忆 | `/context`、`/usage`、`/fold [<seq>]`、`/unfold`、`/pin <seq>`、`/unpin <seq>`、`/compact`、`/reload`、`/refine [global]`、`/distill <goal>` |
+| 环境只读查询 | `/config`、`/trust`、`/skills`、`/mcp` |
