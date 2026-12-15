@@ -36,7 +36,11 @@ use std::{
     },
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
-    sync::{Arc, OnceLock, mpsc},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -314,7 +318,9 @@ impl Kernels {
         let servers = mcp.servers();
         let mcp = &*mcp;
         let mut pending = Vec::new();
-        let (status, timed_out, reset, cwd) = thread::scope(|scope| -> Result<_> {
+        // Set when this execution ends: a `user.ask` it left waiting is over.
+        let ended = Arc::new(AtomicBool::new(false));
+        let outcome = thread::scope(|scope| -> Result<_> {
             loop {
                 if cancel.is_cancelled() {
                     cancel.cancel();
@@ -392,9 +398,13 @@ impl Kernels {
                             }
                             Some(ask) => {
                                 let ask = Arc::clone(ask);
+                                let ended = Arc::clone(&ended);
                                 thread::spawn(move || {
-                                    let gone =
-                                        || cancellation.is_cancelled() || peer_closed(&stream);
+                                    let gone = || {
+                                        ended.load(Ordering::Acquire)
+                                            || cancellation.is_cancelled()
+                                            || peer_closed(&stream)
+                                    };
                                     let result = ask(questions, &gone).and_then(|answers| {
                                         answers.ok_or_else(|| {
                                             host::failure("declined", "the user declined to answer")
@@ -539,7 +549,9 @@ impl Kernels {
                     }
                 }
             }
-        })?;
+        });
+        ended.store(true, Ordering::Release);
+        let (status, timed_out, reset, cwd) = outcome?;
         if !reset {
             *slot = Some(kernel);
         }

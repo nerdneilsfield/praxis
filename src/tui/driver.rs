@@ -1275,10 +1275,14 @@ impl Driver {
         if let Some(index) = saved.active.and_then(|id| self.app.tab_of(&id)) {
             self.app.switch(index);
         }
+        // The first message goes to the session the command line names, or
+        // starts a new one.
         if session.is_some() {
             self.open(session);
-        }
-        if first_message.is_some() {
+            if first_message.is_some() {
+                self.app.initial = first_message;
+            }
+        } else if first_message.is_some() {
             self.app.new_tab(first_message);
         }
     }

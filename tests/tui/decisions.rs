@@ -136,15 +136,10 @@ fn a_question_answered_by_another_connection_closes_here() {
     );
 }
 
-#[test]
-fn a_program_asks_the_user_and_gets_the_answers_back() {
-    let server = MockServer::start();
-    let code = r#"print(await praxis.ask_user([
-    {"question": "Pick one", "options": [{"label": "A"}, {"label": "B"}]},
-    {"question": "Pick some", "multi": True, "options": [{"label": "X"}, {"label": "Y"}]},
-]))"#;
+/// The model's first reply runs `code` in Python.
+fn python_call<'a>(server: &'a MockServer, code: &str) -> Mock<'a> {
     let arguments = json!({"code": code}).to_string();
-    let ask = server.mock(|when, then| {
+    server.mock(|when, then| {
         when.method(POST)
             .path("/v1/messages")
             .body_excludes("tool_result");
@@ -173,7 +168,17 @@ fn a_program_asks_the_user_and_gets_the_answers_back() {
                     ),
                 ],
             ));
-    });
+    })
+}
+
+#[test]
+fn a_program_asks_the_user_and_gets_the_answers_back() {
+    let server = MockServer::start();
+    let code = r#"print(await praxis.ask_user([
+    {"question": "Pick one", "options": [{"label": "A"}, {"label": "B"}]},
+    {"question": "Pick some", "multi": True, "options": [{"label": "X"}, {"label": "Y"}]},
+]))"#;
+    let ask = python_call(&server, code);
     // Python prints the answers, and the model reads them in the tool result.
     let answered = server.mock(|when, then| {
         when.method(POST).path("/v1/messages").body_includes(
@@ -207,4 +212,33 @@ fn a_program_asks_the_user_and_gets_the_answers_back() {
     answered.assert();
     let resolved = ui.wait_events(&ui.session(), "decision_resolved", 1);
     assert_eq!(resolved[0].1["answers"][1]["text"], "more", "{resolved:?}");
+}
+
+#[test]
+fn a_question_left_waiting_ends_with_its_execution() {
+    let server = MockServer::start();
+    // The task keeps its connection open in the interpreter's namespace.
+    let code = r#"import asyncio
+pending = asyncio.ensure_future(praxis.ask_user({"question": "Left?"}))
+await asyncio.sleep(0.5)
+print("left " + "it")"#;
+    let ask = python_call(&server, code);
+    let done = server.mock(|when, then| {
+        when.method(POST)
+            .path("/v1/messages")
+            .body_includes("left it");
+        then.status(200)
+            .header("content-type", "text/event-stream")
+            .body(reply_stream("LEFT-IT"));
+    });
+    let mut ui = Ui::new(100, 30);
+    local_model(&ui, &server);
+    ui.start();
+
+    ui.enter("ask and leave");
+    ui.wait("LEFT-IT");
+    let resolved = ui.wait_events(&ui.session(), "decision_resolved", 1);
+    assert_eq!(resolved[0].1["accepted"], false, "{resolved:?}");
+    ask.assert();
+    done.assert();
 }

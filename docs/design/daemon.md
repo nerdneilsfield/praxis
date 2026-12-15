@@ -80,7 +80,7 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以加 `--foreground` 在前台�
 
 当 `refine`、`distill` 或 `session/revert` 需要人工确认时，会话写入者持久化 `decision_opened`（`decision_id` 为小写连字符 UUID，含 `kind`、`summary`、`paths`、`diff`，设定超时时另含 `expires_at` 与 `on_timeout`），订阅该会话的连接和匹配 `events/watch` 都会收到。任何有权限的客户端都可以调用 `decision/answer` 应答，先到者生效并写入 `decision_resolved`（附带回答者的 `origin`），其余客户端收到通知后关闭确认框，后到应答返回 `already_resolved`。发起请求的原终端断开连接不会关闭或拒绝待决定事项。
 
-`praxis.ask_user` 打开 `kind="question"` 的事项，`decision_opened` 带 `questions`，回答经 `decision/answer` 的 `answers` 交回 Python；只有 `accepted` 为真且带 `answers` 才算回答，其余都按拒绝交给程序。无人应答时，事项按 Daemon 启动时加载的用户配置 `[decisions.write]`、`[decisions.undo]` 与 `[decisions.question]` 处理（`question` 默认不超时）：配置了 `timeout` 则在到期后按 `on_timeout` 自动写入 `decision_resolved`（`origin` 记为 `{"channel": "timeout"}`，让用户事后能辨识哪些改动未经人工审批）；未配置 `timeout` 则持续等待直到有人应答或回合被取消（取消时记为拒绝）。这两节配置不能在工作区或项目文件里覆盖，避免仓库自身内容替用户批准写入。
+`praxis.ask_user` 打开 `kind="question"` 的事项，`decision_opened` 带 `questions`，回答经 `decision/answer` 的 `answers` 交回 Python；只有 `accepted` 为真且带 `answers` 才算回答，其余都按拒绝交给程序。无人应答时，事项按 Daemon 启动时加载的用户配置 `[decisions.write]`、`[decisions.undo]` 与 `[decisions.question]` 处理（`question` 只有 `timeout`，默认不超时，到期一律拒绝）：配置了 `timeout` 则在到期后按 `on_timeout` 自动写入 `decision_resolved`（`origin` 记为 `{"channel": "timeout"}`，让用户事后能辨识哪些改动未经人工审批）；未配置 `timeout` 则持续等待直到有人应答或回合被取消（取消时记为拒绝）。这两节配置不能在工作区或项目文件里覆盖，避免仓库自身内容替用户批准写入。
 
 ### 幂等与来源
 

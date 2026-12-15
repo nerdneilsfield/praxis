@@ -783,7 +783,7 @@ fn a_question_is_answered_by_click_space_and_typed_text() {
     };
     let screen = draw(&mut app);
     assert!(
-        screen.contains("提问 1/3") && screen.contains("( ) B  why"),
+        screen.contains("提问 1/3") && screen.contains("( ) B") && screen.contains("      why"),
         "{screen}"
     );
 
@@ -845,4 +845,111 @@ fn a_question_is_answered_by_click_space_and_typed_text() {
         ])
     );
     assert!(app.popups.is_empty());
+}
+
+fn question_opened(seq: i64, id: &str, questions: Value) -> Event {
+    event(
+        seq,
+        "t1",
+        "decision_opened",
+        json!({"decision_id": id, "kind": "question", "summary": "q", "questions": questions}),
+    )
+}
+
+#[test]
+fn questions_open_together_are_put_one_after_another() {
+    let mut app = app();
+    let one = json!([{"question": "First?", "options": [{"label": "A"}]}]);
+    let two = json!([{"question": "Second?", "options": [{"label": "B"}]}]);
+    // A terminal that comes back shows one of them.
+    app.load(vec![
+        question_opened(1, "q1", one),
+        question_opened(2, "q2", two),
+    ]);
+    assert_eq!(app.popups.len(), 1);
+    let effects = app.key(key(KeyCode::Enter));
+    let [(_, Effect::Answer { decision, .. })] = effects.as_slice() else {
+        panic!("no answer");
+    };
+    let answered = decision.clone();
+    assert!(app.popups.is_empty());
+    // When the daemon has its answer, the other one is put.
+    app.apply(event(
+        3,
+        "t1",
+        "decision_resolved",
+        json!({"decision_id": answered, "accepted": true}),
+    ));
+    let [super::popup::Popup::Ask(ask)] = app.popups.as_slice() else {
+        panic!("the other question is not shown");
+    };
+    assert_ne!(ask.question.id, answered);
+}
+
+#[test]
+fn esc_in_other_keeps_the_earlier_choice() {
+    let mut app = app();
+    app.ask(super::popup::Question::opened(&json!({
+        "decision_id": "q1", "kind": "question", "summary": "Which?",
+        "questions": [
+            {"question": "Which?", "options": [{"label": "A"}]},
+            {"question": "Then?", "options": [{"label": "C"}]},
+        ],
+    })));
+    // A is the answer to the first; back to it, a draft for "other" is dropped.
+    for code in [
+        KeyCode::Enter,
+        KeyCode::Left,
+        KeyCode::Down,
+        KeyCode::Enter,
+        KeyCode::Char('x'),
+        KeyCode::Esc,
+        KeyCode::Right,
+    ] {
+        assert!(app.key(key(code)).is_empty());
+    }
+    let effects = app.key(key(KeyCode::Enter));
+    let [
+        (
+            _,
+            Effect::Answer {
+                answers: Some(answers),
+                ..
+            },
+        ),
+    ] = effects.as_slice()
+    else {
+        panic!("no answer");
+    };
+    assert_eq!(
+        json!(answers),
+        json!([{"choices": ["A"], "text": null}, {"choices": ["C"], "text": null}])
+    );
+}
+
+#[test]
+fn a_long_question_wraps_and_scrolls() {
+    let mut app = app();
+    let long = format!("{} END-OF-QUESTION", "word ".repeat(60));
+    app.ask(super::popup::Question::opened(&json!({
+        "decision_id": "q1", "kind": "question", "summary": "long",
+        "questions": [{"question": long, "options": [
+            {"label": "A", "description": format!("{} END-OF-NOTE", "why ".repeat(20))},
+        ]}],
+    })));
+    let mut screen = Screen::new(40, 12);
+    screen.paint(&mut app);
+    let text = screen.joined();
+    assert!(text.contains("提问 1/1") && text.contains("共 "), "{text}");
+    assert!(!text.contains("END-OF-NOTE"), "{text}");
+    // The rows below come into view; nothing was cut.
+    for _ in 0..10 {
+        app.key(key(KeyCode::PageDown));
+    }
+    screen.paint(&mut app);
+    let text = screen.joined();
+    assert!(
+        text.contains("END-OF-NOTE") && text.contains("其他"),
+        "{text}"
+    );
 }

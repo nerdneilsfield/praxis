@@ -397,11 +397,11 @@ fn hint_line(app: &App, width: u16) -> Line<'static> {
     let (items, _) = app.menu_items();
     let keys = match app.popups.last() {
         Some(Popup::Confirm(_)) => "y 接受 · n/Esc 拒绝 · PgUp/PgDn 滚动",
-        Some(Popup::Ask(ask)) if ask.typing => "输入其他答案 · Enter 确定 · Esc 返回选项",
+        Some(Popup::Ask(ask)) if ask.typing => "输入其他答案 · Enter 确定 · Esc 放弃输入",
         Some(Popup::Ask(ask)) if ask.item().multi => {
-            "↑↓ 移动 · Space 勾选 · Enter 确认本题 · ←→ 换题 · Esc 拒绝回答"
+            "↑↓ 移动 · Space 勾选 · Enter 确认本题 · ←→ 换题 · PgUp/PgDn 滚动 · Esc 拒绝回答"
         }
-        Some(Popup::Ask(_)) => "↑↓ 移动 · Enter 选择 · ←→ 换题 · Esc 拒绝回答",
+        Some(Popup::Ask(_)) => "↑↓ 移动 · Enter 选择 · ←→ 换题 · PgUp/PgDn 滚动 · Esc 拒绝回答",
         Some(_) => "↑↓ 选择 · Enter 确认 · Esc 关闭",
         None if !items.is_empty() => "↑↓ 选择 · Tab 补全 · Enter 执行 · Esc 关闭菜单",
         None if app.editor.is_expanded() => "Enter 发送 · Ctrl+E 切换高度 · Esc 收起",
@@ -596,10 +596,75 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
     }
 }
 
-/// The rows of the question on screen, each with the option it shows.
+/// The rows of the question on screen, each with the option it shows. The
+/// question may take the whole bottom area; what does not fit scrolls.
 fn ask_lines(ask: &Ask, width: u16, room: u16) -> Vec<(Line<'static>, Option<usize>)> {
-    let room = usize::from(room.min(MAX_POPUP));
+    let height = usize::from(room).max(3) - 1;
     let (item, pick) = (ask.item(), ask.pick());
+    let mut body: Vec<(Line<'static>, Option<usize>)> = wrap(&item.question, width)
+        .into_iter()
+        .map(|row| (Line::styled(row, theme::bold()), None))
+        .collect();
+    // Option text is indented past the cursor and the mark.
+    let inner = width.saturating_sub(6).max(1);
+    for index in 0..=item.options.len() {
+        let checked = pick.picked.get(index).copied().unwrap_or(pick.other);
+        let mark = match (item.multi, checked) {
+            (true, true) => "[x] ",
+            (true, false) => "[ ] ",
+            (false, true) => "(•) ",
+            (false, false) => "( ) ",
+        };
+        let selected = index == pick.cursor;
+        let mut rows = Vec::new();
+        let (text, note, muted) = match item.options.get(index) {
+            Some((label, description)) => (label.clone(), description.as_str(), false),
+            None if ask.typing => (format!("其他：{}▏", pick.text), "", false),
+            None if pick.text.is_empty() => ("其他（自由输入）".to_owned(), "", true),
+            None => (format!("其他：{}", pick.text), "", false),
+        };
+        for (number, row) in wrap(&text, inner).into_iter().enumerate() {
+            let lead = match (number, selected) {
+                (0, true) => format!("› {mark}"),
+                (0, false) => format!("  {mark}"),
+                _ => " ".repeat(6),
+            };
+            let style = if muted {
+                theme::muted()
+            } else {
+                Style::default()
+            };
+            rows.push(Line::from(vec![Span::raw(lead), Span::styled(row, style)]));
+        }
+        for row in wrap(note, inner) {
+            rows.push(Line::from(vec![
+                Span::raw(" ".repeat(6)),
+                Span::styled(row, theme::muted()),
+            ]));
+        }
+        body.extend(rows.into_iter().map(|line| {
+            let line = if selected {
+                line.style(theme::selected())
+            } else {
+                line
+            };
+            (line, Some(index))
+        }));
+    }
+    let max = body.len().saturating_sub(height);
+    let mut start = ask.top.get().min(max);
+    if ask.follow {
+        let rows: Vec<usize> = (0..body.len())
+            .filter(|&row| body[row].1 == Some(pick.cursor))
+            .collect();
+        let (first, last) = (rows[0], rows[rows.len() - 1]);
+        if last >= start + height {
+            start = last + 1 - height;
+        }
+        start = start.min(first);
+    }
+    ask.top.set(start);
+
     let pages = ask.picks.len();
     let mut title = vec![Span::styled(
         format!("提问 {}/{pages}", ask.page + 1),
@@ -615,6 +680,17 @@ fn ask_lines(ask: &Ask, width: u16, room: u16) -> Vec<(Line<'static>, Option<usi
         let done = ask.picks.iter().filter(|pick| pick.done).count();
         title.push(Span::styled(format!(" · 已答 {done}"), theme::muted()));
     }
+    if max > 0 {
+        title.push(Span::styled(
+            format!(
+                " · 第 {}–{} 行，共 {} 行",
+                start + 1,
+                (start + height).min(body.len()),
+                body.len()
+            ),
+            theme::muted(),
+        ));
+    }
     if let Some(left) = ask.question.remaining() {
         title.push(Span::styled(
             format!(" · 剩余 {}", countdown(left)),
@@ -622,50 +698,7 @@ fn ask_lines(ask: &Ask, width: u16, room: u16) -> Vec<(Line<'static>, Option<usi
         ));
     }
     let mut out = vec![(cut(Line::from(title), width), None)];
-    for row in wrap(&item.question, width).into_iter().take(3) {
-        out.push((Line::styled(row, theme::bold()), None));
-    }
-    let rows = item.options.len() + 1;
-    let body = room.saturating_sub(out.len()).max(1);
-    let start = pick.cursor.saturating_sub(body - 1);
-    for index in (start..rows).take(body) {
-        let checked = pick.picked.get(index).copied().unwrap_or(pick.other);
-        let mark = match (item.multi, checked) {
-            (true, true) => "[x] ",
-            (true, false) => "[ ] ",
-            (false, true) => "(•) ",
-            (false, false) => "( ) ",
-        };
-        let mut spans = vec![
-            Span::raw(if index == pick.cursor { "› " } else { "  " }),
-            Span::raw(mark),
-        ];
-        match item.options.get(index) {
-            Some((label, description)) => {
-                spans.push(Span::raw(visible(label)));
-                if !description.is_empty() {
-                    spans.push(Span::styled(
-                        format!("  {}", visible(description)),
-                        theme::muted(),
-                    ));
-                }
-            }
-            None if ask.typing => spans.push(Span::raw(format!("其他：{}▏", pick.text))),
-            None if pick.text.is_empty() => {
-                spans.push(Span::styled("其他（自由输入）", theme::muted()));
-            }
-            None => spans.push(Span::raw(format!("其他：{}", pick.text))),
-        }
-        let line = cut(Line::from(spans), width);
-        out.push((
-            if index == pick.cursor {
-                line.style(theme::selected())
-            } else {
-                line
-            },
-            Some(index),
-        ));
-    }
+    out.extend(body.into_iter().skip(start).take(height));
     out
 }
 
@@ -1051,7 +1084,22 @@ fn board(app: &App, area: Rect, buffer: &mut Buffer) {
             Span::styled("▏", theme::muted()),
             Span::styled("  Enter 发送 · Esc 取消", theme::muted()),
         ]),
-        (None, true) => Line::styled("y 接受 · n 拒绝 · Esc 返回", theme::muted()),
+        (None, true) => {
+            let question = board
+                .current()
+                .and_then(|session| app.showing(session))
+                .and_then(|tab| tab.questions.last())
+                .is_some_and(|question| question.kind == ConfirmKind::Question);
+            // A question is answered in its tab; the board can only decline it.
+            Line::styled(
+                if question {
+                    "n 拒绝 · Esc 返回"
+                } else {
+                    "y 接受 · n 拒绝 · Esc 返回"
+                },
+                theme::muted(),
+            )
+        }
         (None, false) => {
             let mut spans = vec![Span::styled(
                 "↑↓ 选择 · Enter 打开 · m 消息 · s 补充 · x 取消 · a 回答 · Tab 分格 · 空格 勾选 · Esc 返回",

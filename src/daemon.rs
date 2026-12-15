@@ -3795,7 +3795,10 @@ fn asker(svc: &Service, slot: &SessionSlot, turn: &str, cancellation: &Cancellat
             turn: &turn,
             cancellation: Some(cancellation.clone()),
             gone: Some(gone),
-            rule: svc.settings.decisions.question,
+            rule: Decision {
+                timeout: svc.settings.decisions.question.timeout,
+                on_timeout: OnTimeout::Deny,
+            },
         }
         .question(questions)
     })

@@ -603,11 +603,29 @@ impl Tab {
                 (_, false) => "已由别处拒绝".to_owned(),
             });
         }
+        self.ask_next();
     }
 
     /// The daemon no longer knows the question, so nothing will resolve it.
     pub fn moot(&mut self, decision: &str) {
         self.questions.retain(|question| question.id != decision);
+        self.ask_next();
+    }
+
+    /// With no question on screen, put the oldest one that is still open.
+    /// Several can be open at once, and a tab that loads the history shows
+    /// only one of them.
+    fn ask_next(&mut self) {
+        let shown = self
+            .popups
+            .iter()
+            .any(|popup| matches!(popup, Popup::Confirm(_) | Popup::Ask(_)));
+        if !self.replay
+            && !shown
+            && let Some(question) = self.questions.first().cloned()
+        {
+            self.ask(question);
+        }
     }
 
     /// A lifecycle event of this tab's session as it happens. A turn that
@@ -854,7 +872,8 @@ impl Tab {
             Some(Popup::Confirm(confirm)) => {
                 confirm.scroll = confirm.scroll.saturating_add_signed(rows);
             }
-            Some(Popup::Form(_) | Popup::Ask(_)) | None => {}
+            Some(Popup::Ask(ask)) => ask.scroll(rows),
+            Some(Popup::Form(_)) | None => {}
         }
     }
 

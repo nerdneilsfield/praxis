@@ -406,7 +406,16 @@ pub struct Decisions {
     pub write: Decision,
     pub undo: Decision,
     /// `praxis.ask_user`. Without a timeout it waits for the user.
-    pub question: Decision,
+    pub question: QuestionDecision,
+}
+
+/// How long `praxis.ask_user` waits. An unanswered question is declined: it
+/// has nothing to accept.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct QuestionDecision {
+    #[serde(deserialize_with = "duration")]
+    pub timeout: Option<Duration>,
 }
 
 fn duration<'de, D: serde::Deserializer<'de>>(

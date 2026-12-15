@@ -261,6 +261,8 @@ enum Action {
     Host(praxis::host::Action),
     /// Open the TUI and have the model research, then question you on a topic
     Grill {
+        #[command(flatten)]
+        start: Start,
         #[arg(required = true)]
         topic: Vec<String>,
     },
@@ -683,14 +685,25 @@ fn cli() -> Result<ExitCode> {
     let Cli {
         global,
         start,
-        mut prompt,
-        mut action,
+        prompt,
+        action,
     } = Cli::parse();
-    // `grill` is the TUI with the grill message as its first message.
-    if let Some(Action::Grill { topic }) = &action {
-        prompt = Some(praxis::grill_prompt(&topic.join(" ")));
-        action = None;
-    }
+    // `grill` is the TUI with the grill message as its first message. Its
+    // start options may come before or after the word `grill`.
+    let (start, prompt, action) = match action {
+        Some(Action::Grill { start: own, topic }) => (
+            Start {
+                session: own.session.or(start.session),
+                last: own.last || start.last,
+                model: own.model.or(start.model),
+                effort: own.effort.or(start.effort),
+                base_url: own.base_url.or(start.base_url),
+            },
+            Some(praxis::grill_prompt(&topic.join(" "))),
+            None,
+        ),
+        action => (start, prompt, action),
+    };
     let target = resolve_target(&global)?;
     let Some(action) = action else {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {

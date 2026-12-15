@@ -7,7 +7,10 @@ use crate::rpc::types::QuestionAnswer;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{
+    cell::Cell,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum ConfirmKind {
@@ -142,6 +145,12 @@ pub struct Ask {
     pub picks: Vec<Pick>,
     /// The line of "other" takes the keys.
     pub typing: bool,
+    /// The text of "other" before typing; Esc puts it back.
+    saved: String,
+    /// The first row drawn. Drawing keeps it in range.
+    pub top: Cell<usize>,
+    /// Drawing scrolls to the cursor; PgUp and PgDn scroll on their own.
+    pub follow: bool,
 }
 
 /// What a key does to an `Ask`: nothing yet, or its answer. `None` declines.
@@ -162,6 +171,9 @@ impl Ask {
             page: 0,
             picks,
             typing: false,
+            saved: String::new(),
+            top: Cell::new(0),
+            follow: false,
         }
     }
 
@@ -179,13 +191,15 @@ impl Ask {
         if self.typing {
             let pick = &mut self.picks[page];
             match key.code {
-                KeyCode::Enter | KeyCode::Esc => {
+                KeyCode::Esc => {
+                    self.typing = false;
+                    pick.text = std::mem::take(&mut self.saved);
+                }
+                KeyCode::Enter => {
                     self.typing = false;
                     pick.other = !pick.text.trim().is_empty();
                     if pick.other && !multi {
                         pick.picked.fill(false);
-                    }
-                    if key.code == KeyCode::Enter && pick.other && !multi {
                         return self.next();
                     }
                 }
@@ -210,19 +224,23 @@ impl Ask {
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 return Some(None);
             }
-            KeyCode::Left | KeyCode::BackTab => self.page = page.saturating_sub(1),
-            KeyCode::Right | KeyCode::Tab => self.page = (page + 1).min(pages - 1),
+            KeyCode::Left | KeyCode::BackTab => self.show(page.saturating_sub(1)),
+            KeyCode::Right | KeyCode::Tab => self.show((page + 1).min(pages - 1)),
             KeyCode::Up => {
                 let pick = &mut self.picks[page];
                 pick.cursor = pick.cursor.saturating_sub(1);
+                self.follow = true;
             }
             KeyCode::Down => {
                 let pick = &mut self.picks[page];
                 pick.cursor = (pick.cursor + 1).min(last);
+                self.follow = true;
             }
+            KeyCode::PageUp => self.scroll(-5),
+            KeyCode::PageDown => self.scroll(5),
             KeyCode::Char(' ') if multi => self.toggle(),
             KeyCode::Enter if multi && self.pick().cursor == last && !self.pick().other => {
-                self.typing = true;
+                self.type_other();
             }
             KeyCode::Enter if multi => return self.next(),
             KeyCode::Enter | KeyCode::Char(' ') => return self.choose(),
@@ -251,6 +269,24 @@ impl Ask {
         }
     }
 
+    /// Move the rows by `rows`, away from the cursor if need be.
+    pub fn scroll(&mut self, rows: isize) {
+        self.follow = false;
+        self.top.set(self.top.get().saturating_add_signed(rows));
+    }
+
+    fn show(&mut self, page: usize) {
+        self.page = page;
+        self.top.set(0);
+        self.follow = false;
+    }
+
+    fn type_other(&mut self) {
+        self.saved = self.picks[self.page].text.clone();
+        self.typing = true;
+        self.follow = true;
+    }
+
     /// Multiple choice: check or uncheck the option under the cursor. "Other"
     /// is checked by typing it.
     fn toggle(&mut self) {
@@ -258,7 +294,7 @@ impl Ask {
         match pick.picked.get_mut(pick.cursor) {
             Some(picked) => *picked = !*picked,
             None if pick.other => pick.other = false,
-            None => self.typing = true,
+            None => self.type_other(),
         }
     }
 
@@ -266,7 +302,7 @@ impl Ask {
     fn choose(&mut self) -> Answered {
         let pick = &mut self.picks[self.page];
         if pick.cursor == pick.picked.len() {
-            self.typing = true;
+            self.type_other();
             return None;
         }
         pick.picked.fill(false);
@@ -285,7 +321,7 @@ impl Ask {
             .find(|&page| !self.picks[page].done);
         match open {
             Some(page) => {
-                self.page = page;
+                self.show(page);
                 None
             }
             None => Some(Some(

@@ -111,8 +111,7 @@
 | `[decisions.write].on_timeout` | `"deny"` | 写入超时后的自动结论，取 `"accept"` 或 `"deny"` |
 | `[decisions.undo].timeout` | 未设置 | 撤销确认等待应答的超时时长 |
 | `[decisions.undo].on_timeout` | `"deny"` | 撤销超时后的自动结论，取 `"accept"` 或 `"deny"` |
-| `[decisions.question].timeout` | 未设置 | `praxis.ask_user` 等待用户回答的超时时长；未设置时一直等到用户回答或回合取消 |
-| `[decisions.question].on_timeout` | `"deny"` | 提问超时后的结论。超时不带答案，取值为 `"accept"` 时 Python 一侧同样抛出 `Declined` |
+| `[decisions.question].timeout` | 未设置 | `praxis.ask_user` 等待用户回答的超时时长；未设置时一直等到用户回答或回合取消。超时一律按拒绝结案（`accepted=false`），这一节没有 `on_timeout` |
 | `[[remote]].channel` | 必填 | 允许的远程渠道标识（如 `"feishu"`） |
 | `[[remote]].user` | 必填 | 该渠道允许接入的用户标识 |
 | `[[remote]].allow` | `[]` | 权限集合，元素可为 `"read"`、`"message"`、`"control"`、`"decide"` |
