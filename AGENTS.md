@@ -15,3 +15,7 @@
 - [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent)
 - [FreeHand](https://github.com/microsoft/FreeHand)
 - [OpenCode](https://github.com/anomalyco/opencode)
+
+## Gotchas
+
+- 这台开发机（6 核、15 GB 内存、无 swap）同时最多跑 2 个 cargo 构建，每个加 `-j2`，测试再加 `-- --test-threads=2`，全量测试一次只跑一套。6 个 worktree 并行跑 `cargo test -j5` 曾把机器压到重启。
