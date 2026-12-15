@@ -43,8 +43,8 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `session/create` | `workspace`、`model?`、`effort?`、`base_url?`、`config?` | `{session_id, model, effort}` |
 | `session/revert` | `session_id`、`workspace?`、`config?` | 写入 `decision_opened` 后挂起等待回答或超时，完成后返回 `{text}` |
 | `session/fork` | `session_id`、`workspace?`、`config?` | `{session_id}` |
-| `sessions/list` | `workspace?`、`all?`、`config?` | `{sessions: [...]}`，含 `session_id`、`workspace`、`project`、`last_seq`、`state`、`turn_id`、`pending`、`parent`、`name`、`group`、`title`、`failed`、`children`、`waiting`、`depth`、`unattended`、`limited`。传入的 `workspace` 先解析成 `project` 再过滤，远程无 `workspace` 时按已放行项目过滤 |
-| `session/show`、`session/usage`、`session/context`、`session/reply`、`session/pending` | `session_id` | 与 CLI 同名查询的 `--json` 输出一致 |
+| `sessions/list` | `workspace?`、`all?`、`config?` | `{sessions: [...]}`，含 `session_id`、`workspace`、`project`、`last_seq`、`state`、`turn_id`、`pending`、`parent`、`name`、`group`、`title`、`failed`、`children`、`waiting`、`depth`、`unattended`、`limited`。`all` 不为真且无 `origin` 时 `workspace` 必填；传入的 `workspace` 先解析成 `project` 再过滤，远程无 `workspace` 时按已放行项目过滤 |
+| `session/show`、`session/usage`、`session/context`、`session/reply`、`session/pending` | `session_id`、`workspace?`、`config?` | 与 CLI 同名查询的 `--json` 输出一致 |
 | `session/history` | `session_id`、`after`（`>= 0`）、`limit?` | `{events: [...]}`，每项含 `seq`、`cursor`、`turn_id`、`kind`、`payload` |
 | `session/resolve` | `reference` | `{session_id}` |
 | `session/name` | `session_id`、`name` | `{name}`，需对该会话所在 `project` 具备 `control` 权限 |
@@ -81,7 +81,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `daemon/status` | 无（拒绝远程 `origin`） | `{pid, version, build, build_match, sessions}` |
 | `daemon/stop` | 无（拒绝远程 `origin`） | `{}`，有活动工作时返回 `busy` |
 
-只读查询由 Daemon 在 `spawn_blocking` 中通过只读 SQLite WAL 连接（带 `busy_timeout`）执行，不等待会话写锁，因此会话忙碌时仍立即返回。除本机 `daemon status` 与无 Daemon 运行时的本机 `doctor` 外，客户端不直接打开状态库文件，本机与远程经过同一条协议路径。
+只读查询由 Daemon 在 `spawn_blocking` 中通过只读 SQLite WAL 连接（带 `busy_timeout`）执行，不等待会话写锁，因此会话忙碌时仍立即返回。除 `praxis exec --foreground`、本机 `daemon status` 与无 Daemon 运行时的本机 `doctor` 外，客户端不直接打开状态库文件，本机与远程经过同一条协议路径。
 
 ## 订阅
 
@@ -89,7 +89,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 
 | 订阅方法 | 取消方法 | 参数 | 通知方法与 `params.result`（带 `type` 标签） |
 | --- | --- | --- | --- |
-| `session/subscribe` | `session/unsubscribe` | `session_id`、`after`（`>= 0`） | `session/notification`：`event`（`seq`、`cursor`、`turn_id`、`kind`、`payload`）、`delta`（`turn_id`、`delta`）、`state`（`caught_up: true`、`busy`、`turn_id`、`model`、`effort`） |
+| `session/subscribe` | `session/unsubscribe` | `session_id`、`after`（`>= 0`） | `session/notification`：`event`（`seq`、`cursor`、`turn_id`、`kind`、`payload`）、`delta`（`turn_id?`、`delta`）、`state`（`caught_up: true`、`busy`、`turn_id`、`model`、`effort`） |
 | `events/watch` | `events/unwatch` | `after?`（默认 `0`）、`workspace?`、`origin?` | `events/notification`：`event`（`session_id`、`workspace`、`project`、`seq`、`cursor`、`turn_id`、`kind`、`payload`）、`state`（`caught_up: true`）。`workspace` 先解析成 `project` 后过滤 |
 | `agent/events` | `agent/events/unwatch` | `session_id`、`target`、`after?` | `agent/events/notification`：格式同 `session/notification` |
 | `session/events` | `session/events/unwatch` | `session_id`、`target`、`after?` | `session/events/notification`：格式同 `session/notification` |

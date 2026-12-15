@@ -123,7 +123,7 @@ Core 通过会话收件箱读取补充消息。工具调用和结果全部配对
 
 父任务的总用量可以展开到各个子会话，按产生请求的会话分别记账；并行委派的费用相加，墙钟时间从父任务起止时间计算。是否委派、交给谁、如何使用答复由调用方决定。
 
-`refine` 整理经验，`distill` 把本次工作中值得复用的程序提取为独立脚本或 Skill。二者复用当前会话，在写入前展示 diff 预览并等待用户选择。用户可以只留下打包测量脚本，下一次在 CI 中直接调用；需要说明适用场景时再附上 `SKILL.md`。普通回合结束时不产生额外推理，脚本的版本与维护沿用仓库本身。
+`refine` 整理经验，`distill` 把本次工作中值得复用的程序提取为独立脚本或技能。二者复用当前会话，在写入前展示 diff 预览并等待用户选择。用户可以只留下打包测量脚本，下一次在 CI 中直接调用；需要说明适用场景时再附上 `SKILL.md`。普通回合结束时不产生额外推理，脚本的版本与维护沿用仓库本身。
 
 ## 同一份工作，三种视图
 
@@ -145,11 +145,11 @@ Core 通过会话收件箱读取补充消息。工具调用和结果全部配对
 
 ## 模型、凭据与成本
 
-Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四类协议共用同一套会话语义，适配器负责转换协议与用量统计。模型由 `<provider>/<id>` 唯一标识，选择结果随会话保存，切换模型后仍可继续同一份工作。更新供应商模型目录与更新运行时是两件独立的事；`praxis auth login --custom` 接入的自定义 provider 将 API key 存入 `auth.json`、endpoint 与模型条目存入 `models.json`，后续 `praxis models --refresh` 会从其 `/models` 端点重拉模型列表并保留手工设置的名称、上下文窗口与单价。
+Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四类协议共用同一套会话语义，适配器负责转换协议与用量统计。模型由 `<provider>/<id>` 唯一标识，选择结果随会话保存，切换模型后仍可继续同一份工作。更新 provider 模型目录与更新运行时是两件独立的事；`praxis auth login --custom` 接入的自定义 provider 将 API key 存入 `auth.json`、endpoint 与模型条目存入 `models.json`，后续 `praxis models --refresh` 会从其 `/models` 端点重拉模型列表并保留手工设置的名称、上下文窗口与单价。
 
 多账户凭据保存在 `auth.json`（默认使用 `<provider>` 键，命名账户使用 `<provider>@<NAME>`），全局当前启用账户记录在同目录下的 `active-accounts.json`（两者权限均为 `0600`）。不在 `auth.json` 内部附加活跃标记字段，可使 `auth.json` 始终保持纯 Pi 兼容格式，外部工具读写同一凭据文件也不会受额外字段干扰；OAuth 刷新令牌时也会写回最初读出的那个条目键，避免覆盖其他账户。
 
-各供应商所需的会话或回合关联请求头直接在 `builtin-models.json` 与用户 `models.json` 的 `headers` 模板中声明 `{session_id}` 与 `{turn_id}`（例如 `opencode-go` 发送 `x-opencode-session`、`x-opencode-request` 与 `x-opencode-client: "praxis"`，`minimax-code` 与 `minimax-code-global` 发送 `x-mavis-session-id`），由核心在构建客户端与发起每次请求时统一展开，不在 Rust 代码里按供应商名硬编码分支，第三方兼容网关也能用同样配置接入。如果用户在 `models.json` 中为某内置 provider 设置了非空 `headers`，它会整表替换该 provider 的内置映射，因此需要同时保留其中原有的会话头。
+各 provider 所需的会话或回合关联请求头直接在 `builtin-models.json` 与用户 `models.json` 的 `headers` 模板中声明 `{session_id}` 与 `{turn_id}`（例如 `opencode-go` 发送 `x-opencode-session`、`x-opencode-request` 与 `x-opencode-client: "praxis"`，`minimax-code` 与 `minimax-code-global` 发送 `x-mavis-session-id`），由核心在构建客户端与发起每次请求时统一展开，不在 Rust 代码里按 provider 名称硬编码分支，第三方兼容网关也能用同样配置接入。如果用户在 `models.json` 中为某内置 provider 设置了非空 `headers`，它会整表替换该 provider 的内置映射，因此需要同时保留其中原有的会话头。
 
 每个完成的模型响应记录 `purpose`、总输入 `input_tokens`、`cached_input_tokens`、`cache_creation_tokens`、`output_tokens`、`cost_usd` 与首字延迟 `first_token_ms`。总输入包含缓存读取命中，未命中量等于总输入减去缓存读取量，其中缓存写入按供应商价格单独计算。上游明确报告为 0 的统计记为 0，没有报告的保留缺失或 `null`，不伪造为 0。压缩前后的账单都要对照查看，历史变短与实际费用降低可能发生在不同时间。
 
@@ -175,8 +175,8 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 | `turn_failed` | 生命周期 | `reason`（失败原因说明） |
 | `question_asked` | 生命周期 | `question_id`、`from`、`text` |
 | `question_answered` | 生命周期 | `question_id`、`text` |
-| `inbox_queued` | 生命周期 | `text`，可选 `origin`、`from`、`from_name`、`question_id` |
-| `inbox_steered` | 生命周期 | `text`、`target_turn`，可选 `origin`、`from`、`from_name` |
+| `inbox_queued` | 生命周期 | `text`，可选 `origin`、`from`、`from_name`、`question_id`、`replaces` |
+| `inbox_steered` | 生命周期 | `text`、`target_turn`，可选 `origin`、`from`、`from_name`、`replaces` |
 | `inbox_redirected` | 生命周期 | `text`、`target_turn`，可选 `origin`、`from`、`from_name` |
 | `inbox_dismissed` | 生命周期 | `source_seq` |
 | `decision_opened` | 生命周期 | `decision_id`、`kind`（`write` 或 `undo`）、`summary`、`paths`、`diff`，可选 `expires_at`、`on_timeout` |
@@ -188,7 +188,7 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 | `model_output` | 对话内容 | 模型输出项 JSON 数组 |
 | `model_usage` | 对话计量 | `purpose`、`input_tokens`、`cached_input_tokens`、`cache_creation_tokens`、`output_tokens`、`cost_usd`、`first_token_ms` |
 | `execution_started` | 程序执行 | `execution_id`、`call_id` |
-| `execution_finished` | 程序执行 | `execution_id`、`call_id`、`operations`、`duration_ms`、`output`，可选 `error`、`unknown` |
+| `execution_finished` | 程序执行 | `call_id`、`output`，可选 `execution_id`、`operations`、`duration_ms`、`error`、`unknown`（执行前拒绝不含前三项；崩溃恢复记 `execution_id`、`call_id`、`unknown`、`output`） |
 | `context_fold` | 工作视图 | `through` |
 | `message_pinned` | 工作视图 | `source_seq` |
 | `message_unpinned` | 工作视图 | `source_seq` |
@@ -199,9 +199,10 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 
 | 标识 | 作用域与语义 |
 | --- | --- |
-| `session_id`、`turn_id` | 哪段工作、哪次用户任务（会话、快照、产物、回调、通知、问题与待决定事项编号均使用小写连字符 UUID） |
+| `session_id` | 会话标识（连同快照、产物、回调、通知、问题与待决定事项编号均使用小写连字符 UUID v4） |
+| `turn_id` | 回合标识（顺序号 `t1`、`t2`…，或固定/专用回合 `inbox`、`undo`、`context-fold`、`context-pin`、`compact-...`） |
 | `seq`、`cursor` | 单会话内已提交事件的递增序号，以及跨全部会话的全局存储顺序号 |
-| `call_id`、`execution_id` | 模型发出的调用与宿主实际执行的程序 |
+| `call_id`、`execution_id` | 模型发出的调用标识与宿主生成的执行顺序标识（如 `e1`） |
 | `outputId` | 后续可经 `praxis host output lines` 重新分页读取的产物文件索引 |
 
 直接运行和后台托管共用这些含义。同一份发布日志可以被模型筛选、被终端展开，也可以被下一次会话提炼成脚本。是否值得把脚本长期留下，由用户根据后续工作决定。

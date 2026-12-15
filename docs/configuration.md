@@ -105,7 +105,7 @@
 | `[[bridge]].command` | 必填 | Bridge 启动命令 |
 | `[[bridge]].args` | `[]` | 传递给 Bridge 命令的参数数组 |
 
-`[execution]` 仅存于全局配置。`[decisions]`、`[[remote]]`、`[[bridge]]` 与 `[agents]` 也仅从启动 Daemon 时传入的用户配置文件读取（项目配置文件无权修改，避免随仓库分发的配置绕过环境隔离、写入审批或远程权限边界）；修改前三项后需执行 `praxis daemon restart` 使常驻服务中的设置生效。
+`[execution]` 仅存于全局配置。`[decisions]`、`[[remote]]`、`[[bridge]]` 与 `[agents]` 也仅从启动 Daemon 时传入的用户配置文件读取（项目配置文件无权修改，避免随仓库分发的配置绕过环境隔离、写入审批或远程权限边界）；修改这些服务端配置后需执行 `praxis daemon restart` 使常驻服务中的设置生效。
 
 > 警告：将 `[decisions.write].on_timeout` 或 `[decisions.undo].on_timeout` 设为 `"accept"` 后，无人及时应答时 Daemon 会自动批准文件写入或撤销，可能导致未审核的变更落盘；在 `[[remote]]` 中授予 `"message"` 或 `"decide"` 权限允许远程用户向授权且所在项目受信任的工作区提交任务或审批写入。配置前核对 `workspaces` 与所属项目的信任状态，并按最小权限原则设置 `allow`；对无人值守的待决定事项保持默认的 `"deny"`。
 

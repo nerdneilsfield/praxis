@@ -33,7 +33,7 @@ praxis --help
 
 > 警告：在运行模型生成的 Bash 与 Python 代码时，Praxis 直接以当前用户权限在工作区中执行命令，不提供容器或系统沙箱，误操作或不可信输入可能损坏本地文件或读取进程环境中的敏感数据。仅在信任的项目和模型网关下运行 Praxis，并在全局 `[execution]` 中配置 `env_exclude` 过滤需要隔离的环境变量。
 
-1. **配置模型认证（二选一）**
+1. 配置模型认证（二选一）
 
    登录订阅或内置账户时，运行以下命令完成 OAuth 授权或录入 API key，凭据保存在 `$HOME/.config/praxis/auth.json`（Unix 权限 `0600`）。支持 OAuth 的账户包括 `openai-codex`、`github-copilot`、`kimi-coding`、`zcode`、`minimax-code` 与 `minimax-code-global`。未显式设置默认模型与 `base_url` 时，Praxis 按内置顺序选用首个已登录账户的默认模型。
 
@@ -54,13 +54,13 @@ praxis --help
    export PRAXIS_API_KEY="<your_api_key>"
    ```
 
-2. **核对生效配置**
+2. 核对生效配置
 
    ```bash
    praxis config show --sources
    ```
 
-   该命令不会输出密钥内容。输出类似如下，行尾括号标注配置来源：
+   该命令不会输出密钥内容。输出片段如下（省略其余模型目录与默认执行配置行），行尾括号标注配置来源：
 
    ```text
    workspace = /path/to/repo (default)
@@ -73,7 +73,7 @@ praxis --help
    model.base_url = https://gateway.example/v1 (/home/user/.config/praxis/config.toml)
    ```
 
-3. **发起第一轮对话**
+3. 发起第一轮对话
 
    进入项目目录后直接运行 `praxis` 打开 TUI，或运行单轮命令：
 
@@ -89,7 +89,7 @@ praxis --help
 praxis                                         # 打开当前工作区 TUI
 praxis --remote devbox --workspace /srv/repo   # 经 SSH 接入远端 Daemon
 praxis auth login minimax-code                 # 完成 MiniMax Code (China) OAuth 登录
-praxis auth status                             # 查看全部内置账户的登录状态
+praxis auth status                             # 查看各 provider 账户的登录状态
 praxis models --refresh                        # 刷新远端模型目录缓存
 praxis models                                  # 列出可用模型、协议与单价
 praxis exec --session <id> "继续修复测试"      # 在指定会话继续运行
