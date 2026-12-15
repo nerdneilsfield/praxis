@@ -20,7 +20,7 @@
 
 使用 `praxis auth login <provider>`（或在 TUI 输入 `/login`）保存凭据，使用 `praxis auth logout <provider>` 删除凭据，使用 `praxis auth status` 查看状态。在未显式指定 `--model`、`PRAXIS_MODEL`、`[model].name`，且未指定 `--base-url` 或 `[model].base_url` 时，Praxis 按内置顺序选择首个已登录账户的默认模型（该回退逻辑不检查 `models.json`）。
 
-可通过 `/login` 菜单中的 `custom provider` 或运行 `praxis auth login --custom`（亦可用 `praxis auth login custom`）接入自定义 provider。按提示填入 provider 标识、接口基址、`models.json` 支持的协议格式（`openai-responses`、`openai-completions` 或 `anthropic-messages`）以及 API key 后，密钥会以与其他 API key 账户相同的格式存入 `auth.json`，provider 的 `baseUrl`、`api` 与从 `GET <baseUrl>/models` 拉取的模型列表会写入 `models.json`；之后运行 `praxis models --refresh` 也会重新向自定义 provider 同步模型并保留原有模型条目中手动配置的元信息。
+自定义 provider 用 `praxis auth login --custom [ID] [--base-url URL] [--api FORMAT]` 接入，TUI 里在 `/login` 菜单选 `custom provider`。没给的参数会在终端提示输入，API 格式是 `openai-responses`、`openai-completions` 或 `anthropic-messages`。key 按 API key 账户的格式存进 `auth.json`；`baseUrl`、`api` 和从 `GET <baseUrl>/models` 拉到的模型写进 `models.json`。`praxis models --refresh` 会重新拉取自定义 provider 的模型列表，已有条目里手写的名称、窗口和单价保留不变。
 
 ### OAuth 账户
 

@@ -338,45 +338,19 @@ fn write_models_file(path: &Path, file: &ModelsFile) -> Result<()> {
     Ok(())
 }
 
+/// The `data[].id` list both OpenAI and Anthropic return from `GET /models`.
 fn parse_custom_page(value: &Value, seen: &mut HashSet<String>) -> Vec<ModelEntry> {
-    let array = value
-        .get("data")
-        .and_then(Value::as_array)
-        .or_else(|| value.get("models").and_then(Value::as_array))
-        .or_else(|| value.as_array());
     let mut out = Vec::new();
-    for item in array.into_iter().flatten() {
-        let Some(raw) = item.as_object() else {
+    for item in value["data"].as_array().into_iter().flatten() {
+        let Some(id) = item["id"].as_str().filter(|id| !id.is_empty()) else {
             continue;
         };
-        let Some(id) = raw.get("id").and_then(Value::as_str).map(str::trim) else {
-            continue;
-        };
-        if id.is_empty() || !seen.insert(id.to_owned()) {
+        if !seen.insert(id.to_owned()) {
             continue;
         }
-        let name = raw
-            .get("display_name")
-            .or_else(|| raw.get("name"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|name| !name.is_empty() && *name != id)
-            .map(str::to_owned);
-        let context_window = raw
-            .get("contextWindow")
-            .or_else(|| raw.get("context_window"))
-            .and_then(Value::as_u64)
-            .and_then(|n| usize::try_from(n).ok());
-        let max_tokens = raw
-            .get("maxTokens")
-            .or_else(|| raw.get("max_tokens"))
-            .and_then(Value::as_u64)
-            .and_then(|n| usize::try_from(n).ok());
         out.push(ModelEntry {
             id: id.to_owned(),
-            name,
-            context_window,
-            max_tokens,
+            name: item["display_name"].as_str().map(str::to_owned),
             ..ModelEntry::default()
         });
     }

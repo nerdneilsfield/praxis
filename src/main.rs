@@ -282,16 +282,17 @@ struct Exec {
 enum AuthAction {
     /// Sign in, save a provider key, or connect a custom provider
     Login {
-        /// Provider id, or `custom` to connect a custom provider
+        /// Provider id; with `--custom`, the id of the new provider
+        #[arg(required_unless_present = "custom")]
         provider: Option<String>,
         /// Connect a custom provider (`baseUrl`, API format, API key) and sync models
         #[arg(long)]
         custom: bool,
-        /// Provider endpoint base URL (with `--custom`)
-        #[arg(long)]
+        /// Provider endpoint base URL
+        #[arg(long, requires = "custom")]
         base_url: Option<String>,
         /// API format: openai-responses, openai-completions, or anthropic-messages
-        #[arg(long)]
+        #[arg(long, requires = "custom")]
         api: Option<String>,
     },
     /// Remove a saved credential
@@ -815,20 +816,14 @@ fn cli() -> Result<ExitCode> {
                     "remote login is not supported; run `praxis auth login` directly on {host}"
                 ));
             }
-            let command = if custom
-                || base_url.is_some()
-                || api.is_some()
-                || provider.as_deref() == Some("custom")
-            {
-                AuthCommand::LoginCustom {
-                    provider: provider.filter(|p| p != "custom"),
+            let command = match provider {
+                _ if custom => AuthCommand::LoginCustom {
+                    provider,
                     base_url,
                     api,
-                }
-            } else if let Some(provider) = provider {
-                AuthCommand::Login(provider)
-            } else {
-                usage_error("missing <PROVIDER> (or pass --custom / custom)")
+                },
+                Some(provider) => AuthCommand::Login(provider),
+                None => unreachable!("clap requires <PROVIDER> without --custom"),
             };
             auth_action(opts, command)?;
         }
