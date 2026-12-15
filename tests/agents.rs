@@ -1907,6 +1907,17 @@ fn a_worktree_child_reopens_under_the_main_checkout_project() -> Result<()> {
     Ok(())
 }
 
+fn rpc_error_text(error: &praxis::rpc::client::RpcClientError) -> String {
+    let praxis::rpc::client::RpcClientError::Call(obj) = error else {
+        return error.to_string();
+    };
+    let data = obj
+        .data()
+        .map(|raw| raw.get().to_owned())
+        .unwrap_or_default();
+    format!("{} {data}", obj.message())
+}
+
 fn rpc_failure(state: &Path, method: &str, params: Value) -> Result<String> {
     let sock = praxis::daemon::socket_path(state);
     rpc_rt()?.block_on(async move {
@@ -1914,11 +1925,7 @@ fn rpc_failure(state: &Path, method: &str, params: Value) -> Result<String> {
             RpcClient::connect_unix(&sock, "agents-test", env!("CARGO_PKG_VERSION"), None).await?;
         match client.request::<_, Value>(method, params).await {
             Ok(value) => Err(format!("{method} succeeded: {value}").into()),
-            Err(error) => Ok(format!(
-                "{} {}",
-                rpc_error_code(&error).unwrap_or_default(),
-                rpc_error_message(&error)
-            )),
+            Err(error) => Ok(rpc_error_text(&error)),
         }
     })
 }
@@ -2039,6 +2046,141 @@ fn a_remote_group_call_follows_member_projects() -> Result<()> {
     )?;
     assert!(sent.contains("calling session"), "{sent}");
     expect_quiet(&mut gateway)?;
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn a_host_method_rejects_an_origin_field() -> Result<()> {
+    let layout = Layout::new()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let workspace = layout
+        .workspace
+        .canonicalize()?
+        .to_str()
+        .ok_or("non UTF-8 workspace")?
+        .to_owned();
+    let created: Value = rpc_request(
+        &layout.state,
+        "session/create",
+        json!({"workspace": workspace}),
+    )?;
+    let session_id = created["session_id"].as_str().ok_or("no session")?;
+    let listed = rpc_request(
+        &layout.state,
+        "agent/list",
+        json!({"session_id": session_id}),
+    )?;
+    assert!(listed["agents"].is_array(), "{listed}");
+
+    let origin = || json!({"channel": "feishu", "user": "stranger"});
+    let calls = [
+        (
+            "agent/spawn",
+            json!({"session_id": "s", "turn_id": "t", "prompt": "p", "origin": origin()}),
+        ),
+        ("agent/list", json!({"session_id": "s", "origin": origin()})),
+        (
+            "agent/status",
+            json!({"session_id": "s", "target": "t", "origin": origin()}),
+        ),
+        (
+            "agent/cancel",
+            json!({"session_id": "s", "target": "t", "origin": origin()}),
+        ),
+        (
+            "agent/send",
+            json!({"session_id": "s", "target": "t", "text": "hi", "how": "queue", "origin": origin()}),
+        ),
+        (
+            "session/peers",
+            json!({"session_id": "s", "origin": origin()}),
+        ),
+        (
+            "session/peerStatus",
+            json!({"session_id": "s", "target": "t", "origin": origin()}),
+        ),
+        (
+            "session/questionReply",
+            json!({"session_id": "s", "question_id": "q", "text": "a", "origin": origin()}),
+        ),
+        (
+            "session/send",
+            json!({"session_id": "s", "target": "t", "text": "hi", "how": "queue", "origin": origin()}),
+        ),
+        (
+            "session/peerCancel",
+            json!({"session_id": "s", "target": "t", "origin": origin()}),
+        ),
+        (
+            "session/peerControl",
+            json!({"session_id": "s", "target": "t", "control": {"reload": {}}, "origin": origin()}),
+        ),
+        (
+            "session/watch",
+            json!({"session_id": "s", "target": "t", "on": ["turn_finished"], "origin": origin()}),
+        ),
+    ];
+    for (method, params) in calls {
+        let err = rpc_failure(&layout.state, method, params)?;
+        assert!(
+            err.contains("unknown field") && err.contains("origin"),
+            "{method}: {err}"
+        );
+    }
+
+    let subs = [
+        (
+            "agent/events",
+            "agent/events/unwatch",
+            json!({"session_id": "s", "target": "t", "origin": origin()}),
+        ),
+        (
+            "agent/wait",
+            "agent/wait/unwait",
+            json!({"session_id": "s", "session_ids": ["t"], "origin": origin()}),
+        ),
+        (
+            "session/events",
+            "session/events/unwatch",
+            json!({"session_id": "s", "target": "t", "origin": origin()}),
+        ),
+        (
+            "session/ask",
+            "session/ask/unwait",
+            json!({"session_id": "s", "target": "t", "text": "q", "origin": origin()}),
+        ),
+    ];
+    let checked: Result<()> = rpc_rt()?.block_on({
+        let state = layout.state.clone();
+        async move {
+            let client = RpcClient::connect_unix(
+                &praxis::daemon::socket_path(&state),
+                "agents-test",
+                env!("CARGO_PKG_VERSION"),
+                None,
+            )
+            .await?;
+            for (method, unsubscribe, params) in subs {
+                match client
+                    .subscribe::<_, Value>(method, params, unsubscribe)
+                    .await
+                {
+                    Ok(_) => {
+                        return Err(format!("{method} accepted an origin field").into());
+                    }
+                    Err(error) => {
+                        let message = rpc_error_text(&error);
+                        if !(message.contains("unknown field") && message.contains("origin")) {
+                            return Err(format!("{method}: {message}").into());
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+    });
+    checked?;
     drop(daemon);
     Ok(())
 }

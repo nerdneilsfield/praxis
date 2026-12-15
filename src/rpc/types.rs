@@ -697,6 +697,7 @@ pub struct EmptyResult {}
 
 /// Parameters for `agent/spawn`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AgentSpawnParams {
     pub session_id: String,
     pub turn_id: String,
@@ -853,6 +854,7 @@ pub struct AgentSpawnResult {
 
 /// Caller-scoped parameters for `agent/list` and `session/peers`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AgentCallerParams {
     pub session_id: String,
 }
@@ -865,6 +867,7 @@ pub struct AgentListResult {
 
 /// Caller-and-target parameters for agent/session host requests.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AgentTargetParams {
     pub session_id: String,
     pub target: String,
@@ -878,6 +881,7 @@ pub struct AgentStatusResult {
 
 /// Parameters for `agent/send` and `session/send`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AgentSendParams {
     pub session_id: String,
     pub target: String,
@@ -897,6 +901,7 @@ pub struct AgentSendResult {
 
 /// Parameters for `agent/wait`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AgentWaitParams {
     pub session_id: String,
     pub session_ids: Vec<String>,
@@ -921,6 +926,7 @@ pub enum AgentWaitNotification {
 
 /// Parameters for `session/ask`. `timeout` is milliseconds.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SessionAskParams {
     pub session_id: String,
     pub target: String,
@@ -938,6 +944,7 @@ pub enum SessionAskNotification {
 
 /// Parameters for `session/questionReply`. The caller must be the asked session.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SessionQuestionReplyParams {
     pub session_id: String,
     pub question_id: String,
@@ -946,6 +953,7 @@ pub struct SessionQuestionReplyParams {
 
 /// Parameters for `agent/events` and `session/events`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct PeerEventsParams {
     pub session_id: String,
     pub target: String,
@@ -967,6 +975,7 @@ pub struct SessionPeerStatusResult {
 
 /// Parameters for `session/peerControl`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SessionPeerControlParams {
     pub session_id: String,
     pub target: String,
@@ -975,6 +984,7 @@ pub struct SessionPeerControlParams {
 
 /// Parameters for `session/watch`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SessionWatchParams {
     pub session_id: String,
     pub target: String,
