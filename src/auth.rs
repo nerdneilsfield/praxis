@@ -14,12 +14,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     sync::LazyLock,
     time::{SystemTime, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
+
+pub const CUSTOM_PROVIDER_ID: &str = "__custom__";
 
 const OPENAI_CODEX: &str = "openai-codex";
 const GITHUB_COPILOT: &str = "github-copilot";
@@ -210,19 +212,23 @@ impl AuthStore {
         Ok(report)
     }
 
-    fn login_api_key(&self, provider: &AuthProvider) -> Result<String> {
-        let prompt = format!("Enter {} API key: ", provider.label);
-        let key = rpassword::prompt_password(prompt)?;
+    pub(crate) fn save_api_key(&self, provider_id: &str, key: &str) -> Result<()> {
         let key = key.trim();
         if key.is_empty() {
             return Err("API key must not be empty".into());
         }
         let mut data = self.read_map()?;
         data.insert(
-            provider.id.clone(),
+            provider_id.to_owned(),
             serde_json::json!({"type": "api_key", "key": key}),
         );
-        write_private_json(&self.path, &data)?;
+        write_private_json(&self.path, &data)
+    }
+
+    fn login_api_key(&self, provider: &AuthProvider) -> Result<String> {
+        let prompt = format!("Enter {} API key: ", provider.label);
+        let key = prompt_secret(&prompt)?;
+        self.save_api_key(&provider.id, &key)?;
         Ok(format!("Saved API key for {}", provider.label))
     }
 
@@ -357,17 +363,64 @@ fn credential_status(provider: &str, value: Option<Value>) -> Result<Status> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AuthCommand {
     Login(String),
+    LoginCustom {
+        provider: Option<String>,
+        base_url: Option<String>,
+        api: Option<String>,
+    },
     Logout(String),
     Status,
+}
+
+fn prompt_line(prompt: &str) -> Result<String> {
+    if io::stdin().is_terminal() {
+        print!("{prompt}");
+        io::stdout().flush()?;
+    }
+    let mut line = String::new();
+    let read = io::stdin().read_line(&mut line)?;
+    if read == 0 {
+        return Err("unexpected end of input".into());
+    }
+    Ok(line.trim().to_owned())
+}
+
+fn prompt_secret(prompt: &str) -> Result<String> {
+    if io::stdin().is_terminal() {
+        Ok(rpassword::prompt_password(prompt)?.trim().to_owned())
+    } else {
+        prompt_line(prompt)
+    }
+}
+
+fn parse_custom_api_choice(raw: &str) -> Result<crate::config::ModelApi> {
+    match raw.trim() {
+        "1" => Ok(crate::config::ModelApi::OpenaiResponses),
+        "2" => Ok(crate::config::ModelApi::OpenaiCompletions),
+        "3" => Ok(crate::config::ModelApi::AnthropicMessages),
+        other => crate::config::parse_custom_api(other),
+    }
 }
 
 impl AuthCommand {
     pub fn parse(args: &[&str]) -> Result<Self> {
         match args {
+            ["login", "custom"] => Ok(Self::LoginCustom {
+                provider: None,
+                base_url: None,
+                api: None,
+            }),
+            ["login", "custom", provider] => Ok(Self::LoginCustom {
+                provider: Some((*provider).to_owned()),
+                base_url: None,
+                api: None,
+            }),
             ["login", provider] => Ok(Self::Login((*provider).to_owned())),
             ["logout", provider] => Ok(Self::Logout((*provider).to_owned())),
             ["auth", "status"] => Ok(Self::Status),
-            _ => Err("expected login <provider>, logout <provider> or auth status".into()),
+            _ => Err(
+                "expected login <provider>, login custom, logout <provider> or auth status".into(),
+            ),
         }
     }
 
@@ -380,7 +433,12 @@ impl AuthCommand {
         }
     }
 
-    pub async fn execute(self, store: &AuthStore, providers: &[AuthProvider]) -> Result<String> {
+    pub async fn execute(
+        self,
+        config_path: &Path,
+        store: &AuthStore,
+        providers: &[AuthProvider],
+    ) -> Result<String> {
         match self {
             Self::Login(provider) => {
                 let provider = providers
@@ -388,6 +446,40 @@ impl AuthCommand {
                     .find(|candidate| candidate.id == provider.as_str())
                     .ok_or_else(|| format!("unknown login provider {provider:?}"))?;
                 store.login(provider).await
+            }
+            Self::LoginCustom {
+                provider,
+                base_url,
+                api,
+            } => {
+                let id = match provider {
+                    Some(id) => id.trim().to_owned(),
+                    None => prompt_line("Provider id: ")?,
+                };
+                let base_url = match base_url {
+                    Some(url) => url.trim().to_owned(),
+                    None => prompt_line("Base URL: ")?,
+                };
+                let api = match api {
+                    Some(raw) => crate::config::parse_custom_api(&raw)?,
+                    None => parse_custom_api_choice(&prompt_line(
+                        "API format (1: openai-responses, 2: openai-completions, 3: anthropic-messages): ",
+                    )?)?,
+                };
+                let key = prompt_secret(&format!("Enter {id} API key: "))?;
+                let count = crate::config::Config::connect_custom_provider(
+                    config_path,
+                    store,
+                    &id,
+                    &base_url,
+                    api,
+                    &key,
+                )
+                .await?;
+                Ok(format!(
+                    "Connected custom provider {id} ({count} model{})",
+                    if count == 1 { "" } else { "s" }
+                ))
             }
             Self::Logout(provider) => {
                 let label = providers

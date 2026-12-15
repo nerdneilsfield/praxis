@@ -5,6 +5,27 @@ use url::Url;
 
 pub(crate) type DeltaSink = Box<dyn FnMut(&str) + Send>;
 
+pub(crate) fn validate_http_url(raw: &str, label: &str) -> Result<Url> {
+    let base = raw.trim();
+    if base.is_empty() {
+        return Err(format!("{label} must not be empty").into());
+    }
+    let url = Url::parse(base).map_err(|_| format!("{label} is not a valid URL"))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(format!(
+            "{label} must be an http or https URL without user info, query or fragment"
+        )
+        .into());
+    }
+    Ok(url)
+}
+
 pub(crate) fn runtime_model_url(config: &RuntimeModel) -> Result<(String, Url)> {
     let base = config
         .base_url
@@ -14,19 +35,7 @@ pub(crate) fn runtime_model_url(config: &RuntimeModel) -> Result<(String, Url)> 
         .ok_or(
             "model.base_url is not configured; set --base-url, PRAXIS_BASE_URL or model.base_url",
         )?;
-    let url = Url::parse(base).map_err(|_| "model.base_url is not a valid URL")?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(
-            "model.base_url must be an http or https URL without user info, query or fragment"
-                .into(),
-        );
-    }
+    let url = validate_http_url(base, "model.base_url")?;
     Ok((config.id.clone(), url))
 }
 

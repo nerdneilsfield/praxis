@@ -189,6 +189,18 @@ impl ModelApi {
     }
 }
 
+pub fn parse_custom_api(raw: &str) -> Result<ModelApi> {
+    match raw.trim() {
+        "openai-responses" => Ok(ModelApi::OpenaiResponses),
+        "openai-completions" => Ok(ModelApi::OpenaiCompletions),
+        "anthropic-messages" => Ok(ModelApi::AnthropicMessages),
+        other => Err(format!(
+            "unsupported API format {other:?}; expected openai-responses, openai-completions, or anthropic-messages"
+        )
+        .into()),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ModelPrices {
@@ -485,23 +497,30 @@ struct Model {
     reserve_output_tokens: Option<usize>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct ModelsFile {
-    #[serde(rename = "$schema")]
+    #[serde(rename = "$schema", skip_serializing_if = "Option::is_none")]
     _schema: Option<String>,
     providers: BTreeMap<String, ProviderEntry>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct ProviderEntry {
+    #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     default_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     api: Option<ModelApi>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     api_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     api_key_env: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     headers: BTreeMap<String, String>,
     models: Vec<ModelEntry>,
 }
@@ -510,23 +529,40 @@ struct ProviderEntry {
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct ModelEntry {
     id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     base_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     api: Option<ModelApi>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     context_window: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "ModelCost::is_empty")]
     cost: ModelCost,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct ModelCost {
+    #[serde(skip_serializing_if = "Option::is_none")]
     input: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     output: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     cache_read: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     cache_write: Option<f64>,
+}
+
+impl ModelCost {
+    fn is_empty(&self) -> bool {
+        self.input.is_none()
+            && self.output.is_none()
+            && self.cache_read.is_none()
+            && self.cache_write.is_none()
+    }
 }
 
 #[derive(Deserialize)]
@@ -1571,7 +1607,29 @@ impl Config {
     }
 
     pub fn refresh_models(&self, force: bool) -> Result<bool> {
-        catalog::refresh(&self.state_dir, force)
+        let builtin = catalog::refresh(&self.state_dir, force)?;
+        if !force {
+            return Ok(builtin);
+        }
+        let (custom, error) = catalog::refresh_custom(&self.config_path)?;
+        if builtin || custom {
+            return Ok(true);
+        }
+        if let Some(error) = error {
+            return Err(error.into());
+        }
+        Ok(false)
+    }
+
+    pub async fn connect_custom_provider(
+        config_path: &Path,
+        store: &AuthStore,
+        id: &str,
+        base_url: &str,
+        api: ModelApi,
+        api_key: &str,
+    ) -> Result<usize> {
+        catalog::connect_custom(config_path, store, id, base_url, api, api_key).await
     }
 
     /// The configuration file the daemon should read, when the user named one.

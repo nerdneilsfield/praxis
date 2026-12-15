@@ -118,7 +118,7 @@ fn auth_action(opts: Options, command: AuthCommand) -> Result<()> {
     let store = AuthStore::new(&config.config_path);
     let providers = config.auth_providers();
     runtime()?
-        .block_on(command.execute(&store, &providers))
+        .block_on(command.execute(&config.config_path, &store, &providers))
         .and_then(out)
 }
 
@@ -280,8 +280,20 @@ struct Exec {
 
 #[derive(Subcommand)]
 enum AuthAction {
-    /// Sign in or save a provider key
-    Login { provider: String },
+    /// Sign in, save a provider key, or connect a custom provider
+    Login {
+        /// Provider id, or `custom` to connect a custom provider
+        provider: Option<String>,
+        /// Connect a custom provider (`baseUrl`, API format, API key) and sync models
+        #[arg(long)]
+        custom: bool,
+        /// Provider endpoint base URL (with `--custom`)
+        #[arg(long)]
+        base_url: Option<String>,
+        /// API format: openai-responses, openai-completions, or anthropic-messages
+        #[arg(long)]
+        api: Option<String>,
+    },
     /// Remove a saved credential
     Logout { provider: String },
     /// Show the sign-in state of every provider
@@ -792,13 +804,33 @@ fn cli() -> Result<ExitCode> {
                 out(rpc_format::models_report(&res))?;
             }
         }
-        Action::Auth(AuthAction::Login { provider }) => {
+        Action::Auth(AuthAction::Login {
+            provider,
+            custom,
+            base_url,
+            api,
+        }) => {
             if let Some(host) = target.remote_host() {
                 usage_error(&format!(
-                    "remote login is not supported; run `praxis auth login {provider}` directly on {host}"
+                    "remote login is not supported; run `praxis auth login` directly on {host}"
                 ));
             }
-            auth_action(opts, AuthCommand::Login(provider))?;
+            let command = if custom
+                || base_url.is_some()
+                || api.is_some()
+                || provider.as_deref() == Some("custom")
+            {
+                AuthCommand::LoginCustom {
+                    provider: provider.filter(|p| p != "custom"),
+                    base_url,
+                    api,
+                }
+            } else if let Some(provider) = provider {
+                AuthCommand::Login(provider)
+            } else {
+                usage_error("missing <PROVIDER> (or pass --custom / custom)")
+            };
+            auth_action(opts, command)?;
         }
         Action::Auth(AuthAction::Logout { provider }) => {
             if let Some(host) = target.remote_host() {

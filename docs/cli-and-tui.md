@@ -95,8 +95,8 @@ turn continues in background · praxis --session <id>
 
 | 命令 | 说明 |
 | --- | --- |
-| `praxis models [--refresh] [--json]` | 列出可用模型、协议与单价；`--refresh` 强制同步远端目录缓存 |
-| `praxis auth login <PROVIDER>` | 完成 OAuth 登录或在终端录入 API key |
+| `praxis models [--refresh] [--json]` | 列出可用模型、协议与单价；`--refresh` 强制同步远端目录缓存与自定义 provider 模型列表 |
+| `praxis auth login [<PROVIDER> \| --custom]` | 完成 OAuth 登录、在终端录入 API key 或配置自定义 provider 并同步其模型列表 |
 | `praxis auth logout <PROVIDER>` | 删除已保存的凭据 |
 | `praxis auth status [--json]` | 查看所有内置与自定义 provider 的登录状态 |
 | `praxis skills [--json]` | 列出发现的技能 |

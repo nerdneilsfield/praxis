@@ -1103,7 +1103,15 @@ impl Tab {
                 op: ControlOp::SetModel(id),
                 session: self.session.clone(),
             }],
-            PickerKind::Auth => vec![Effect::Login(AuthCommand::Login(id))],
+            PickerKind::Auth => vec![Effect::Login(if id == crate::auth::CUSTOM_PROVIDER_ID {
+                AuthCommand::LoginCustom {
+                    provider: None,
+                    base_url: None,
+                    api: None,
+                }
+            } else {
+                AuthCommand::Login(id)
+            })],
         }
     }
 

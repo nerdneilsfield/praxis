@@ -1211,7 +1211,7 @@ impl Driver {
             AuthCommand::Login(id) => providers.iter().find(|p| &p.id == id),
             _ => None,
         };
-        let interactive = provider.is_some();
+        let interactive = provider.is_some() || matches!(command, AuthCommand::LoginCustom { .. });
         if interactive {
             self.term.finish()?;
             restore(self.kitty);
@@ -1223,7 +1223,11 @@ impl Driver {
                         .enable_all()
                         .build()
                         .map_err(|error| error.to_string())?
-                        .block_on(command.clone().execute(&store, &providers))
+                        .block_on(
+                            command
+                                .clone()
+                                .execute(&config.config_path, &store, &providers),
+                        )
                         .map_err(|error| error.to_string())
                 })
                 .join()
@@ -1758,11 +1762,18 @@ async fn fetch_providers(
         )
         .await
         .map_err(|e| rpc_error(e).to_string())?;
-    Ok(auth
+    let mut rows: Vec<_> = auth
         .providers
         .into_iter()
         .map(|p| popup::provider_row(&p.id, &p.label, "", p.logged_in))
-        .collect())
+        .collect();
+    rows.push(popup::provider_row(
+        crate::auth::CUSTOM_PROVIDER_ID,
+        "custom provider",
+        "custom",
+        false,
+    ));
+    Ok(rows)
 }
 
 async fn fetch_peek(

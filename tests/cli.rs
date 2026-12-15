@@ -2,7 +2,7 @@ use httpmock::prelude::*;
 use serde_json::{Value, json};
 use std::{
     env, fs,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Write},
     path::PathBuf,
     process::{Command, Output, Stdio},
     time::{Duration, Instant},
@@ -306,4 +306,96 @@ fn exec_exits_3_when_another_terminal_cancels_the_turn() {
         std::thread::sleep(Duration::from_millis(50));
     };
     assert_eq!(status.code(), Some(3));
+}
+
+#[test]
+fn custom_provider_login_writes_auth_and_models_and_refresh_resyncs() {
+    let fixture = Fixture::new("custom-provider");
+    fs::remove_file(fixture.root.join("models.json")).unwrap();
+    fs::write(fixture.root.join("config.toml"), "").unwrap();
+
+    let mut initial = fixture.server.mock(|when, then| {
+        when.method(GET)
+            .path("/v1/models")
+            .header("authorization", "Bearer sk-custom-1");
+        then.status(200)
+            .header("content-type", "application/json")
+            .body(json!({"data": [{"id": "alpha-1"}, {"id": "alpha-2"}]}).to_string());
+    });
+
+    let mut login = fixture
+        .command()
+        .args(["auth", "login", "--custom"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = login.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            "my-gw\n{}/v1\nopenai-completions\nsk-custom-1",
+            fixture.server.base_url()
+        )
+        .unwrap();
+    }
+    let login = login.wait_with_output().unwrap();
+    assert_eq!(login.status.code(), Some(0), "{}", stderr(&login));
+    initial.assert();
+
+    let auth: Value =
+        serde_json::from_str(&fs::read_to_string(fixture.root.join("auth.json")).unwrap()).unwrap();
+    assert_eq!(auth["my-gw"]["type"], "api_key");
+    assert_eq!(auth["my-gw"]["key"], "sk-custom-1");
+
+    let models_file: Value =
+        serde_json::from_str(&fs::read_to_string(fixture.root.join("models.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        models_file["providers"]["my-gw"]["baseUrl"],
+        format!("{}/v1", fixture.server.base_url())
+    );
+    assert_eq!(
+        models_file["providers"]["my-gw"]["api"],
+        "openai-completions"
+    );
+    assert_eq!(
+        models_file["providers"]["my-gw"]["models"][0]["id"],
+        "alpha-1"
+    );
+    assert_eq!(
+        models_file["providers"]["my-gw"]["models"][1]["id"],
+        "alpha-2"
+    );
+
+    let listed = fixture.command().arg("models").output().unwrap();
+    assert_eq!(listed.status.code(), Some(0), "{}", stderr(&listed));
+    let listed_text = String::from_utf8_lossy(&listed.stdout);
+    assert!(listed_text.contains("my-gw/alpha-1"), "{listed_text}");
+    assert!(listed_text.contains("my-gw/alpha-2"), "{listed_text}");
+
+    initial.delete();
+    let updated = fixture.server.mock(|when, then| {
+        when.method(GET)
+            .path("/v1/models")
+            .header("authorization", "Bearer sk-custom-1");
+        then.status(200)
+            .header("content-type", "application/json")
+            .body(json!({"data": [{"id": "alpha-1"}, {"id": "alpha-3"}]}).to_string());
+    });
+
+    let refreshed = fixture
+        .command()
+        .args(["models", "--refresh"])
+        .output()
+        .unwrap();
+    assert_eq!(refreshed.status.code(), Some(0), "{}", stderr(&refreshed));
+    updated.assert();
+    let refreshed_text = String::from_utf8_lossy(&refreshed.stdout);
+    assert!(refreshed_text.contains("my-gw/alpha-3"), "{refreshed_text}");
+    assert!(
+        !refreshed_text.contains("my-gw/alpha-2"),
+        "{refreshed_text}"
+    );
 }

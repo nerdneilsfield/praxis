@@ -1,9 +1,17 @@
-use super::{ModelCost, ModelEntry, ModelsFile, ProviderEntry, Result, builtin_catalog};
+use super::{
+    ModelApi, ModelCost, ModelEntry, ModelsFile, ProviderEntry, Result, builtin_catalog,
+    resolve_config_value,
+};
+use crate::{
+    auth::{self, AuthStore},
+    provider,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    fs,
-    io::Write,
+    collections::{BTreeMap, HashMap, HashSet},
+    env, fs,
+    io::{self, Write},
     path::{Path, PathBuf},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -295,6 +303,334 @@ pub(crate) fn refresh_background(state_dir: PathBuf) {
     thread::spawn(move || {
         let _ = refresh(&state_dir, false);
     });
+}
+
+const CUSTOM_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
+const ANTHROPIC_MODELS_VERSION: &str = "2023-06-01";
+
+fn custom_http() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(CUSTOM_SYNC_TIMEOUT)
+        .build()?)
+}
+
+fn read_models_file(path: &Path) -> Result<ModelsFile> {
+    match fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|error| format!("{}: {error}", path.display()).into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(ModelsFile::default()),
+        Err(error) => Err(format!("{}: {error}", path.display()).into()),
+    }
+}
+
+fn write_models_file(path: &Path, file: &ModelsFile) -> Result<()> {
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dir)?;
+    let mut bytes = serde_json::to_vec_pretty(file)?;
+    bytes.push(b'\n');
+    let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
+    temporary.write_all(&bytes)?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn parse_custom_page(value: &Value, seen: &mut HashSet<String>) -> Vec<ModelEntry> {
+    let array = value
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| value.get("models").and_then(Value::as_array))
+        .or_else(|| value.as_array());
+    let mut out = Vec::new();
+    for item in array.into_iter().flatten() {
+        let Some(raw) = item.as_object() else {
+            continue;
+        };
+        let Some(id) = raw.get("id").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if id.is_empty() || !seen.insert(id.to_owned()) {
+            continue;
+        }
+        let name = raw
+            .get("display_name")
+            .or_else(|| raw.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && *name != id)
+            .map(str::to_owned);
+        let context_window = raw
+            .get("contextWindow")
+            .or_else(|| raw.get("context_window"))
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok());
+        let max_tokens = raw
+            .get("maxTokens")
+            .or_else(|| raw.get("max_tokens"))
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok());
+        out.push(ModelEntry {
+            id: id.to_owned(),
+            name,
+            context_window,
+            max_tokens,
+            ..ModelEntry::default()
+        });
+    }
+    out
+}
+
+async fn fetch_custom_models(
+    client: &reqwest::Client,
+    base_url: &str,
+    api: ModelApi,
+    api_key: Option<&str>,
+    headers: &BTreeMap<String, String>,
+) -> Result<Vec<ModelEntry>> {
+    if api == ModelApi::OpenaiCodexResponses {
+        return Err("custom provider does not support openai-codex-responses".into());
+    }
+    let validated = provider::validate_http_url(base_url, "base URL")?;
+    let endpoint = format!("{}/models", validated.as_str().trim_end_matches('/'));
+    let mut models = Vec::new();
+    let mut seen = HashSet::new();
+    let mut after_id: Option<String> = None;
+    loop {
+        let mut url = url::Url::parse(&endpoint)?;
+        if let Some(cursor) = after_id.as_deref() {
+            url.query_pairs_mut().append_pair("after_id", cursor);
+        }
+        let mut req = client.get(url).header("accept", "application/json");
+        match api {
+            ModelApi::AnthropicMessages => {
+                if let Some(key) = api_key {
+                    req = req.header("x-api-key", key);
+                }
+                req = req.header("anthropic-version", ANTHROPIC_MODELS_VERSION);
+            }
+            ModelApi::OpenaiResponses | ModelApi::OpenaiCompletions => {
+                if let Some(key) = api_key {
+                    req = req.header("authorization", format!("Bearer {key}"));
+                }
+            }
+            ModelApi::OpenaiCodexResponses => unreachable!(),
+        }
+        for (name, value) in headers {
+            req = req.header(name, value);
+        }
+        let response = req.send().await?;
+        let status = response.status();
+        let body = response.bytes().await?;
+        if !status.is_success() {
+            let detail = String::from_utf8_lossy(&body);
+            let detail = detail.trim();
+            return Err(if detail.is_empty() {
+                format!("GET {endpoint} returned {status}").into()
+            } else {
+                format!("GET {endpoint} returned {status}: {detail}").into()
+            });
+        }
+        let value: Value = serde_json::from_slice(&body)?;
+        let before = models.len();
+        models.extend(parse_custom_page(&value, &mut seen));
+        let has_more = api == ModelApi::AnthropicMessages
+            && value["has_more"].as_bool() == Some(true)
+            && models.len() > before;
+        if let Some(last_id) = value["last_id"].as_str().filter(|id| !id.is_empty())
+            && has_more
+        {
+            after_id = Some(last_id.to_owned());
+        } else {
+            break;
+        }
+    }
+    Ok(models)
+}
+
+fn merge_synced_models(existing: Vec<ModelEntry>, synced: Vec<ModelEntry>) -> Vec<ModelEntry> {
+    let mut by_id: HashMap<String, ModelEntry> = existing
+        .into_iter()
+        .map(|entry| (entry.id.clone(), entry))
+        .collect();
+    synced
+        .into_iter()
+        .map(|mut entry| {
+            if let Some(old) = by_id.remove(&entry.id) {
+                entry.name = old.name.or(entry.name);
+                entry.base_url = old.base_url;
+                entry.api = old.api;
+                entry.context_window = old.context_window.or(entry.context_window);
+                entry.max_tokens = old.max_tokens.or(entry.max_tokens);
+                entry.cost = old.cost;
+            }
+            entry
+        })
+        .collect()
+}
+
+pub(super) async fn connect_custom(
+    config_path: &Path,
+    store: &AuthStore,
+    id: &str,
+    base_url: &str,
+    api: ModelApi,
+    api_key: &str,
+) -> Result<usize> {
+    let id = id.trim();
+    if id.is_empty()
+        || id.contains('/')
+        || id.chars().any(char::is_whitespace)
+        || id == auth::CUSTOM_PROVIDER_ID
+    {
+        return Err("provider id must be non-empty and contain no '/' or whitespace".into());
+    }
+    if auth::oauth_provider(id).is_some() {
+        return Err(format!("provider id {id:?} is reserved for a built-in OAuth provider").into());
+    }
+    if api == ModelApi::OpenaiCodexResponses {
+        return Err("custom provider does not support openai-codex-responses".into());
+    }
+    let base_url = provider::validate_http_url(base_url, "base URL")?
+        .as_str()
+        .trim_end_matches('/')
+        .to_owned();
+    let api_key = api_key.trim();
+    if api_key.is_empty() {
+        return Err("API key must not be empty".into());
+    }
+    store.save_api_key(id, api_key)?;
+
+    let models_path = config_path.with_file_name("models.json");
+    let mut file = read_models_file(&models_path)?;
+    let entry = file.providers.entry(id.to_owned()).or_default();
+    entry.base_url = Some(base_url.clone());
+    entry.api = Some(api);
+    let headers = resolve_headers(&entry.headers)?;
+    write_models_file(&models_path, &file)?;
+
+    let client = custom_http()?;
+    let synced = fetch_custom_models(&client, &base_url, api, Some(api_key), &headers).await?;
+    let count = synced.len();
+    let mut file = read_models_file(&models_path)?;
+    let entry = file.providers.entry(id.to_owned()).or_default();
+    entry.base_url = Some(base_url);
+    entry.api = Some(api);
+    entry.models = merge_synced_models(std::mem::take(&mut entry.models), synced);
+    write_models_file(&models_path, &file)?;
+    Ok(count)
+}
+
+fn resolve_headers(headers: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
+    headers
+        .iter()
+        .map(|(name, value)| Ok((name.clone(), resolve_config_value(value)?)))
+        .collect()
+}
+
+fn resolve_provider_key(
+    store: &AuthStore,
+    provider_id: &str,
+    entry: &ProviderEntry,
+) -> Result<Option<String>> {
+    if let Some(key) = store.api_key(provider_id)? {
+        return Ok(Some(key));
+    }
+    if let Some(env_name) = entry.api_key_env.as_deref().filter(|v| !v.is_empty())
+        && let Ok(key) = env::var(env_name)
+        && !key.is_empty()
+    {
+        return Ok(Some(key));
+    }
+    entry
+        .api_key
+        .as_deref()
+        .map(resolve_config_value)
+        .transpose()
+        .map(|opt| opt.filter(|v| !v.is_empty()))
+}
+
+struct RefreshTarget {
+    id: String,
+    base_url: String,
+    api: ModelApi,
+    key: Option<String>,
+    headers: BTreeMap<String, String>,
+}
+
+pub(super) fn refresh_custom(config_path: &Path) -> Result<(bool, Option<String>)> {
+    let models_path = config_path.with_file_name("models.json");
+    let mut file = read_models_file(&models_path)?;
+    let targets: Vec<RefreshTarget> = {
+        let store = AuthStore::new(config_path);
+        file.providers
+            .iter()
+            .filter(|(id, _)| auth::builtin_provider(id).is_none())
+            .filter_map(|(id, entry)| {
+                let base_url = entry.base_url.as_deref()?.trim();
+                let api = entry
+                    .api
+                    .filter(|api| *api != ModelApi::OpenaiCodexResponses)?;
+                if base_url.is_empty() {
+                    return None;
+                }
+                let key = resolve_provider_key(&store, id, entry).unwrap_or_default();
+                let headers = resolve_headers(&entry.headers).unwrap_or_default();
+                Some(RefreshTarget {
+                    id: id.clone(),
+                    base_url: base_url.to_owned(),
+                    api,
+                    key,
+                    headers,
+                })
+            })
+            .collect()
+    };
+    if targets.is_empty() {
+        return Ok((false, None));
+    }
+    let client = custom_http()?;
+    let results = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            futures_util::future::join_all(targets.into_iter().map(|target| {
+                let client = client.clone();
+                async move {
+                    let res = fetch_custom_models(
+                        &client,
+                        &target.base_url,
+                        target.api,
+                        target.key.as_deref(),
+                        &target.headers,
+                    )
+                    .await;
+                    (target.id, res)
+                }
+            }))
+            .await
+        });
+    let mut any_ok = false;
+    let mut first_error = None;
+    for (id, res) in results {
+        match res {
+            Ok(models) => {
+                if let Some(entry) = file.providers.get_mut(&id) {
+                    entry.models = merge_synced_models(std::mem::take(&mut entry.models), models);
+                    any_ok = true;
+                }
+            }
+            Err(error) => {
+                first_error.get_or_insert_with(|| error.to_string());
+            }
+        }
+    }
+    if any_ok {
+        write_models_file(&models_path, &file)?;
+    }
+    Ok((any_ok, first_error))
 }
 
 #[cfg(test)]
