@@ -82,7 +82,7 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 | `agent spawn \| list \| status \| wait \| events \| send \| cancel` | 派生、等待、流式观测、投递与取消当前回合派生的子会话 | Daemon 子会话 |
 | `session context \| fold \| unfold \| pin \| unpin` | 上下文占用估算与工作视图调整结果 | 会话写入者 |
 
-内部请求枚举还包含用于跨会话协作与组编排的 `session.list`、`session.status`、`session.events`、`session.send`、`session.ask`、`session.reply`、`session.control`、`session.cancel`、`session.watch`、`session.unwatch` 与 `group.get`、`group.add`、`group.members`、`group.send`、`group.wait`、`group.cancel`，语义见 [Agents](agents.md)、[Orchestration](orchestration.md) 与 [Python 库](python.md)。
+内部请求枚举还包含用于跨会话协作与组编排的 `session.list`、`session.status`、`session.events`、`session.send`、`session.ask`、`session.reply`、`session.control`、`session.cancel`、`session.watch`、`session.unwatch` 与 `group.get`、`group.add`、`group.members`、`group.send`、`group.wait`、`group.cancel`，语义见 [Agents](agents.md)、[Orchestration](orchestration.md) 与 [Python 库](python.md)。`user.ask {questions}` 向用户提结构化问题：Daemon 托管时打开 `kind="question"` 的待决定事项，在独立线程上等待回答，不阻塞同一执行的其他宿主请求；本地 foreground 回合返回 `denied`。
 
 `PRAXIS_HOST` 只提供回连地址，不改变 CLI 命令解析，回合内运行 `praxis exec` 与在终端中含义相同，见 [CLI 宿主命令](cli.md#宿主命令)。模型启动的程序继承会话和回合引用，外部终端仍显式指定会话。
 
@@ -181,7 +181,7 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 | `inbox_steered` | 生命周期 | `text`、`target_turn`，可选 `origin`、`from`、`from_name`、`replaces` |
 | `inbox_redirected` | 生命周期 | `text`、`target_turn`，可选 `origin`、`from`、`from_name` |
 | `inbox_dismissed` | 生命周期 | `source_seq` |
-| `decision_opened` | 生命周期 | `decision_id`、`kind`（`write` 或 `undo`）、`summary`、`paths`、`diff`，可选 `expires_at`、`on_timeout` |
+| `decision_opened` | 生命周期 | `decision_id`、`kind`（`write`、`undo` 或 `question`）、`summary`、`paths`、`diff`，`question` 另带 `questions`，可选 `expires_at`、`on_timeout` |
 | `decision_resolved` | 生命周期 | `decision_id`、`accepted`，可选 `origin`（超时自动应答时为 `{"channel": "timeout"}`） |
 | `agent_spawned` | 生命周期 | `childSessionId`、`name`、`detached` |
 | `group_changed` | 生命周期 | `session_id`、`group` |

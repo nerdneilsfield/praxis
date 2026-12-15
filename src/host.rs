@@ -207,6 +207,9 @@ pub(crate) enum Request {
     SessionPin { seq: i64 },
     #[serde(rename = "session.unpin")]
     SessionUnpin { seq: i64 },
+    /// Put structured questions to the user and wait for the answers.
+    #[serde(rename = "user.ask")]
+    UserAsk { questions: Value },
 }
 
 #[derive(Subcommand)]

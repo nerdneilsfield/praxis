@@ -74,6 +74,7 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
             "failed": praxis.AgentFailed,
             "cancelled": praxis.Cancelled,
             "mcp": praxis.McpError,
+            "declined": praxis.Declined,
             "other": praxis.PraxisError,
         }
         for code, exc in cases.items():
@@ -343,6 +344,15 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
             await praxis.context.unpin(3)
         self.assertEqual(host.requests[0][1], {"op": "session.pin", "seq": 3})
         self.assertEqual(host.requests[1][1], {"op": "session.unpin", "seq": 3})
+
+    async def test_ask_user_sends_a_list(self):
+        answer = [{"choices": ["A"], "text": None}]
+        question = {"question": "Which?", "options": [{"label": "A"}]}
+        async with FakeHost({"result": answer}) as host:
+            self.assertEqual(await praxis.ask_user(question), answer)
+        self.assertEqual(
+            host.requests[0][1], {"op": "user.ask", "questions": [question]}
+        )
 
 
 if __name__ == "__main__":

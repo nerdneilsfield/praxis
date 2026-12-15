@@ -128,6 +128,9 @@ pub fn parse(input: &str) -> Result<Command> {
         "/steer" => Ok(Command::Steer(text_arg("/steer <text>")?)),
         "/redirect" => Ok(Command::Redirect(text_arg("/redirect <text>")?)),
         "/requeue" => Ok(Command::Requeue(seq("/requeue <seq>")?)),
+        "/grill" => Ok(Command::Message(crate::grill_prompt(&text_arg(
+            "/grill <主题>",
+        )?))),
         "/distill" => Ok(Command::Turn(TurnOp::Distill {
             goal: text_arg("/distill <goal>")?,
         })),
@@ -202,6 +205,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/reload", "重新加载入口"),
     ("/refine", "整理记忆 · [global]"),
     ("/distill", "提炼脚本或技能 · <goal>"),
+    ("/grill", "让模型调研后逐轮提问，问清方案 · <主题>"),
     ("/config", "查看配置"),
     ("/trust", "查看工作区信任"),
     ("/skills", "列出技能"),
@@ -237,6 +241,7 @@ const MOUSE: &[(&str, &str)] = &[
     ("滚轮 / PgUp / PgDn", "滚动对话记录"),
     ("点击标签", "切换标签页"),
     ("点击 F1 帮助", "打开本帮助"),
+    ("点击提问选项", "单选时选中并进入下一题，多选时勾选"),
     ("拖动选择", "松开后复制所选文字"),
     ("Shift+拖动", "终端原生选择（多数终端支持）"),
 ];
@@ -273,7 +278,15 @@ pub fn help(fullscreen: bool) -> Vec<Line<'static>> {
 pub fn takes_argument(name: &str) -> bool {
     matches!(
         name,
-        "/steer" | "/redirect" | "/requeue" | "/pin" | "/unpin" | "/distill" | "/logout" | "/name"
+        "/steer"
+            | "/redirect"
+            | "/requeue"
+            | "/pin"
+            | "/unpin"
+            | "/distill"
+            | "/grill"
+            | "/logout"
+            | "/name"
     )
 }
 
@@ -321,6 +334,11 @@ mod tests {
         assert_eq!(kind("!sh ls -a"), "sh");
         assert_eq!(kind("!py\nx = 1\nprint(x)"), "py");
         assert_eq!(kind("!shell"), "other");
+        assert!(matches!(
+            parse("/grill 缓存设计").unwrap(),
+            Command::Message(text) if text == crate::grill_prompt("缓存设计")
+                && text.contains("praxis.ask_user")
+        ));
     }
 
     #[test]
@@ -337,6 +355,7 @@ mod tests {
             "/fold abc",
             "/fold -1",
             "/distill",
+            "/grill",
             "/pin x",
             "/pin",
             "/unpin 1 2",

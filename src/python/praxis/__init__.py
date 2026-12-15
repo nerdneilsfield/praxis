@@ -55,6 +55,10 @@ class McpError(PraxisError):
     """MCP 服务返回错误。"""
 
 
+class Declined(PraxisError):
+    """用户拒绝回答提问，或提问超时、回合被取消。"""
+
+
 # invalid 对应内置 ValueError，不继承 PraxisError。见 python.md。
 _CODES = {
     "not_found": NotFound,
@@ -64,6 +68,7 @@ _CODES = {
     "failed": AgentFailed,
     "cancelled": Cancelled,
     "mcp": McpError,
+    "declined": Declined,
 }
 
 
@@ -603,6 +608,22 @@ async def group(name):
     """取得或创建一个组，创建者是当前会话。"""
     await _call("group.get", name=name)
     return Group(name)
+
+
+async def ask_user(questions):
+    """向用户提结构化问题，等用户在 TUI 里回答。需要 daemon。
+
+    questions 是列表，也可以只传一个 dict。每项是
+    {"question": str, "header": str（可选）, "options": [{"label": str,
+    "description": str（可选）}], "multi": bool（默认 False）}。
+    界面总会多给一项“其他”，用户可以自由输入。
+
+    返回同长度的列表，每项是 {"choices": [选中的 label], "text": str 或 None}，
+    text 是“其他”里输入的内容。用户拒绝、超时或回合取消时抛出 Declined。
+    """
+    if isinstance(questions, dict):
+        questions = [questions]
+    return await _call("user.ask", questions=questions)
 
 
 def session(ref):

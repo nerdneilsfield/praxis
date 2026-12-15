@@ -435,7 +435,12 @@ async fn follow_turn(
             } if ev_turn == turn_id => {
                 if kind == "decision_opened" {
                     confirms += 1;
-                    let decision = confirm(cx, id, confirms, &payload).await;
+                    // ACP has no form for structured questions: they are declined.
+                    let decision = if payload["kind"] == "question" {
+                        Ok(false)
+                    } else {
+                        confirm(cx, id, confirms, &payload).await
+                    };
                     let accepted = decision.as_ref().copied().unwrap_or(false);
                     let answer = client
                         .request::<_, DecisionAnswerResult>(
@@ -447,6 +452,7 @@ async fn follow_turn(
                                     .unwrap_or_default()
                                     .to_owned(),
                                 accepted,
+                                answers: None,
                                 origin: None,
                             },
                         )

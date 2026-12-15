@@ -5,7 +5,7 @@ use super::{
     app::App,
     cell::{self, Cell},
     markdown,
-    popup::{ConfirmKind, Pager, PagerSource, Picker, PickerKind, Popup},
+    popup::{Ask, ConfirmKind, Pager, PagerSource, Picker, PickerKind, Popup},
     state::{End, Link, Tab},
     term::Term,
     theme,
@@ -37,6 +37,8 @@ pub struct Plan {
     live_height: u16,
     pending: Vec<Line<'static>>,
     popup: Vec<Line<'static>>,
+    /// The option each popup row shows, when it shows one.
+    options: Vec<Option<usize>>,
     status: Line<'static>,
     info: Line<'static>,
     input_height: u16,
@@ -50,7 +52,10 @@ pub fn plan(app: &App, size: Size) -> Plan {
     // The tab bar, the status line, the info bar and the hint line.
     let mut room = limit.saturating_sub(input_height + 4);
 
-    let popup = inline_popup(app, width, room);
+    let (popup, options): (Vec<_>, Vec<_>) = match app.popups.last() {
+        Some(Popup::Ask(ask)) => ask_lines(ask, width, room).into_iter().unzip(),
+        _ => (inline_popup(app, width, room), Vec::new()),
+    };
     room = room.saturating_sub(popup.len() as u16);
     let pending = pending_lines(app, width, usize::from(room));
     room = room.saturating_sub(pending.len() as u16);
@@ -80,6 +85,7 @@ pub fn plan(app: &App, size: Size) -> Plan {
         live_height,
         pending,
         popup,
+        options,
         status: status_line(app, width),
         info: info_bar(app, width),
         input_height,
@@ -131,6 +137,13 @@ pub fn render(app: &mut App, plan: &Plan, area: Rect, buffer: &mut Buffer) {
 /// Everything below the conversation, from row `y` on: pending messages,
 /// the inline popup, the status line, the info bar, the input and the hints.
 fn bottom(app: &mut App, plan: &Plan, area: Rect, mut y: u16, buffer: &mut Buffer) {
+    let popup = y + plan.pending.len() as u16;
+    app.layout.options = plan
+        .options
+        .iter()
+        .enumerate()
+        .filter_map(|(row, option)| option.map(|option| (popup + row as u16, option)))
+        .collect();
     for lines in [&plan.pending, &plan.popup] {
         for line in lines {
             line.render(Rect::new(area.x, y, area.width, 1), buffer);
@@ -384,6 +397,11 @@ fn hint_line(app: &App, width: u16) -> Line<'static> {
     let (items, _) = app.menu_items();
     let keys = match app.popups.last() {
         Some(Popup::Confirm(_)) => "y 接受 · n/Esc 拒绝 · PgUp/PgDn 滚动",
+        Some(Popup::Ask(ask)) if ask.typing => "输入其他答案 · Enter 确定 · Esc 返回选项",
+        Some(Popup::Ask(ask)) if ask.item().multi => {
+            "↑↓ 移动 · Space 勾选 · Enter 确认本题 · ←→ 换题 · Esc 拒绝回答"
+        }
+        Some(Popup::Ask(_)) => "↑↓ 移动 · Enter 选择 · ←→ 换题 · Esc 拒绝回答",
         Some(_) => "↑↓ 选择 · Enter 确认 · Esc 关闭",
         None if !items.is_empty() => "↑↓ 选择 · Tab 补全 · Enter 执行 · Esc 关闭菜单",
         None if app.editor.is_expanded() => "Enter 发送 · Ctrl+E 切换高度 · Esc 收起",
@@ -576,6 +594,96 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
                 .collect()
         }
     }
+}
+
+/// The rows of the question on screen, each with the option it shows.
+fn ask_lines(ask: &Ask, width: u16, room: u16) -> Vec<(Line<'static>, Option<usize>)> {
+    let room = usize::from(room.min(MAX_POPUP));
+    let (item, pick) = (ask.item(), ask.pick());
+    let pages = ask.picks.len();
+    let mut title = vec![Span::styled(
+        format!("提问 {}/{pages}", ask.page + 1),
+        theme::fg(theme::WARN).add_modifier(Modifier::BOLD),
+    )];
+    if let Some(header) = &item.header {
+        title.push(Span::styled(
+            format!(" · {}", visible(header)),
+            theme::accent(),
+        ));
+    }
+    if pages > 1 {
+        let done = ask.picks.iter().filter(|pick| pick.done).count();
+        title.push(Span::styled(format!(" · 已答 {done}"), theme::muted()));
+    }
+    if let Some(left) = ask.question.remaining() {
+        title.push(Span::styled(
+            format!(" · 剩余 {}", countdown(left)),
+            theme::fg(theme::WARN),
+        ));
+    }
+    let mut out = vec![(cut(Line::from(title), width), None)];
+    for row in wrap(&item.question, width).into_iter().take(3) {
+        out.push((Line::styled(row, theme::bold()), None));
+    }
+    let rows = item.options.len() + 1;
+    let body = room.saturating_sub(out.len()).max(1);
+    let start = pick.cursor.saturating_sub(body - 1);
+    for index in (start..rows).take(body) {
+        let checked = pick.picked.get(index).copied().unwrap_or(pick.other);
+        let mark = match (item.multi, checked) {
+            (true, true) => "[x] ",
+            (true, false) => "[ ] ",
+            (false, true) => "(•) ",
+            (false, false) => "( ) ",
+        };
+        let mut spans = vec![
+            Span::raw(if index == pick.cursor { "› " } else { "  " }),
+            Span::raw(mark),
+        ];
+        match item.options.get(index) {
+            Some((label, description)) => {
+                spans.push(Span::raw(visible(label)));
+                if !description.is_empty() {
+                    spans.push(Span::styled(
+                        format!("  {}", visible(description)),
+                        theme::muted(),
+                    ));
+                }
+            }
+            None if ask.typing => spans.push(Span::raw(format!("其他：{}▏", pick.text))),
+            None if pick.text.is_empty() => {
+                spans.push(Span::styled("其他（自由输入）", theme::muted()));
+            }
+            None => spans.push(Span::raw(format!("其他：{}", pick.text))),
+        }
+        let line = cut(Line::from(spans), width);
+        out.push((
+            if index == pick.cursor {
+                line.style(theme::selected())
+            } else {
+                line
+            },
+            Some(index),
+        ));
+    }
+    out
+}
+
+/// `text` broken into rows of at most `width` columns.
+fn wrap(text: &str, width: u16) -> Vec<String> {
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let mut row = String::new();
+        for character in visible(line).chars() {
+            let wide = Span::raw(format!("{row}{character}")).width() > usize::from(width);
+            if wide && !row.is_empty() {
+                rows.push(std::mem::take(&mut row));
+            }
+            row.push(character);
+        }
+        rows.push(row);
+    }
+    rows
 }
 
 fn picker_lines(picker: &Picker, room: usize, _width: u16) -> Vec<Line<'static>> {

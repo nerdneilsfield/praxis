@@ -6,7 +6,7 @@
 use super::{
     board::{Board, Tell},
     commands,
-    popup::{Pager, PagerSource, PickerKind, PickerRow, Popup},
+    popup::{ConfirmKind, Pager, PagerSource, PickerKind, PickerRow, Popup},
     state::{Effect, InboxAction, Link, Reply, Tab, Unseen, WorkerConfig},
 };
 use crate::history::{BoardSession, Event};
@@ -33,6 +33,8 @@ pub type Effects = Vec<(u64, Effect)>;
 pub struct Layout {
     pub tabs: Vec<(Rect, usize)>,
     pub help: Rect,
+    /// The row of each option of the question on screen.
+    pub options: Vec<(u16, usize)>,
     pub timeline: Rect,
     /// The symbols of the timeline's cells, row by row. The cell behind a
     /// wide character is empty.
@@ -326,6 +328,14 @@ impl App {
     /// layout a click picks a tab or the help, and a drag over the timeline
     /// selects text, which is copied when the button is let go.
     pub fn mouse(&mut self, mouse: MouseEvent) -> Effects {
+        if self.cfg.fullscreen
+            && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+            && let Some(&(_, option)) = self.layout.options.iter().find(|(y, _)| *y == mouse.row)
+        {
+            let id = self.tabs[self.active].id;
+            let effects = self.tabs[self.active].click(option);
+            return self.absorb(id, effects);
+        }
         if !self.cfg.fullscreen || !self.popups.is_empty() {
             self.tabs[self.active].mouse(mouse);
             return Vec::new();
@@ -502,9 +512,13 @@ impl App {
             };
             board.answering = false;
             let session = board.current().map(str::to_owned).unwrap_or_default();
+            // The board can decline a question; answering it needs its tab.
             let decision = self
                 .showing(&session)
                 .and_then(|tab| tab.questions.last())
+                .filter(|question| {
+                    accepted == Some(false) || question.kind != ConfirmKind::Question
+                })
                 .map(|question| question.id.clone());
             return match (decision, accepted) {
                 (Some(decision), Some(accepted)) => vec![(
@@ -513,6 +527,7 @@ impl App {
                         session,
                         decision,
                         accepted,
+                        answers: None,
                     },
                 )],
                 _ => Vec::new(),

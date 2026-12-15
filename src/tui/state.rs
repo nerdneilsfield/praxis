@@ -8,11 +8,11 @@ use super::{
     editor::Editor,
     markdown,
     popup::{
-        Confirm, ConfirmKind, FormKind, Pager, PagerSource, Picker, PickerKind, PickerRow, Popup,
-        Question,
+        Answered, Ask, Confirm, ConfirmKind, FormKind, Pager, PagerSource, Picker, PickerKind,
+        PickerRow, Popup, Question,
     },
 };
-use crate::{ControlOp, TurnOp, auth::AuthCommand, history::Event};
+use crate::{ControlOp, TurnOp, auth::AuthCommand, history::Event, rpc::types::QuestionAnswer};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 use serde_json::Value;
 use std::{
@@ -135,6 +135,8 @@ pub enum Effect {
         session: String,
         decision: String,
         accepted: bool,
+        /// The answers to a question.
+        answers: Option<Vec<QuestionAnswer>>,
     },
     Attach {
         session: String,
@@ -570,10 +572,14 @@ impl Tab {
 
     /// Put a question to the user.
     pub fn ask(&mut self, question: Question) {
-        self.popups.push(Popup::Confirm(Confirm {
-            question,
-            scroll: 0,
-        }));
+        self.popups.push(if question.kind == ConfirmKind::Question {
+            Popup::Ask(Ask::new(question))
+        } else {
+            Popup::Confirm(Confirm {
+                question,
+                scroll: 0,
+            })
+        });
     }
 
     /// The question has an answer, from this terminal or from another.
@@ -581,8 +587,12 @@ impl Tab {
         let id = payload["decision_id"].as_str().unwrap_or_default();
         self.questions.retain(|question| question.id != id);
         let before = self.popups.len();
-        self.popups
-            .retain(|popup| !matches!(popup, Popup::Confirm(confirm) if confirm.question.id == id));
+        self.popups.retain(|popup| match popup {
+            Popup::Confirm(Confirm { question, .. }) | Popup::Ask(Ask { question, .. }) => {
+                question.id != id
+            }
+            _ => true,
+        });
         if self.popups.len() != before {
             let accepted = payload["accepted"] == true;
             self.hint = Some(match (payload["origin"]["channel"].as_str(), accepted) {
@@ -624,7 +634,12 @@ impl Tab {
 
     /// A confirmation shows the time the daemon has left.
     pub fn counting_down(&self) -> bool {
-        matches!(self.popups.last(), Some(Popup::Confirm(confirm)) if confirm.question.deadline.is_some())
+        match self.popups.last() {
+            Some(Popup::Confirm(Confirm { question, .. }) | Popup::Ask(Ask { question, .. })) => {
+                question.deadline.is_some()
+            }
+            _ => false,
+        }
     }
 
     /// Keep the pending messages in step with the daemon's inbox events.
@@ -821,6 +836,7 @@ impl Tab {
         match self.popups.last_mut() {
             None => self.editor.paste(text),
             Some(Popup::Form(form)) => form.paste(text),
+            Some(Popup::Ask(ask)) => ask.paste(text),
             Some(_) => {}
         }
     }
@@ -838,8 +854,40 @@ impl Tab {
             Some(Popup::Confirm(confirm)) => {
                 confirm.scroll = confirm.scroll.saturating_add_signed(rows);
             }
-            Some(Popup::Form(_)) | None => {}
+            Some(Popup::Form(_) | Popup::Ask(_)) | None => {}
         }
+    }
+
+    /// A click on option `index` of the question on screen.
+    pub fn click(&mut self, index: usize) -> Vec<Effect> {
+        match self.popups.last_mut() {
+            Some(Popup::Ask(ask)) => {
+                let answered = ask.click(index);
+                self.answered(answered)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The questions on screen are answered, or declined with `None`.
+    fn answered(&mut self, answered: Answered) -> Vec<Effect> {
+        let Some(answers) = answered else {
+            return Vec::new();
+        };
+        let Some(Popup::Ask(ask)) = self.popups.pop() else {
+            unreachable!()
+        };
+        self.hint = Some(if answers.is_some() {
+            "已回答".into()
+        } else {
+            "已拒绝回答".into()
+        });
+        vec![Effect::Answer {
+            session: self.session.clone().unwrap_or_default(),
+            decision: ask.question.id,
+            accepted: answers.is_some(),
+            answers,
+        }]
     }
 
     fn menu(&self) -> Vec<(&'static str, &'static str)> {
@@ -1085,11 +1133,16 @@ impl Tab {
                     session,
                     decision,
                     accepted,
+                    answers: None,
                 }];
                 if ctrl && write {
                     effects.extend(self.cancel());
                 }
                 effects
+            }
+            Popup::Ask(ask) => {
+                let answered = ask.key(key);
+                self.answered(answered)
             }
             Popup::Pager(pager) => {
                 if pager.key(key, 20) {

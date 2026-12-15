@@ -13,6 +13,7 @@ use crate::{
     history::{self, Event},
     provider::chat::Chat,
     refine::Approver,
+    runtime::Ask,
 };
 use serde_json::{Value, json};
 use std::{
@@ -69,9 +70,17 @@ struct Subscriber {
     tx: Sender<Frame>,
 }
 
-/// Where the first answer to an open decision lands: `accepted`, and the
-/// origin of whoever gave it.
-type Answer = Arc<Mutex<Option<(bool, Option<Value>)>>>;
+/// The first answer to an open decision: whether it was accepted, the answers
+/// to a question, and the origin of whoever gave it.
+#[derive(Clone)]
+pub(crate) struct Reply {
+    pub(crate) accepted: bool,
+    pub(crate) answers: Option<Value>,
+    pub(crate) origin: Option<Value>,
+}
+
+/// Where the first answer to an open decision lands.
+type Answer = Arc<Mutex<Option<Reply>>>;
 
 #[derive(Default)]
 pub(crate) struct Entry {
@@ -1385,6 +1394,7 @@ pub(crate) fn execute_undo(
         slot: session_slot,
         turn: UNDO,
         cancellation: None,
+        gone: None,
         rule: svc.settings.decisions.undo,
     };
     session.undo(&mut decider)
@@ -1404,8 +1414,7 @@ pub(crate) fn answer_decision_op(
     svc: &Service,
     id: &str,
     decision: &str,
-    accepted: bool,
-    origin: Option<Value>,
+    reply: Reply,
 ) -> std::result::Result<(), OpError> {
     let session_slot = slot(&svc.registry, &svc.state, id).map_err(OpError::classify)?;
     let answered = {
@@ -1417,7 +1426,7 @@ pub(crate) fn answer_decision_op(
                 if answer.is_some() {
                     false
                 } else {
-                    *answer = Some((accepted, origin));
+                    *answer = Some(reply);
                     true
                 }
             }
@@ -3458,6 +3467,7 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
         let is_compact = matches!(op, TurnOp::Compact {});
         let active = session.as_mut().unwrap();
         active.set_cancellation(turn.cancellation.clone());
+        active.set_ask(asker(&svc, &slot, &turn.id, &turn.cancellation));
         active.set_inbox(turn.steerable.then(|| {
             Box::new(DaemonInbox {
                 entry: Arc::clone(&slot.entry),
@@ -3513,6 +3523,7 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
                         slot: &slot,
                         turn: &turn.id,
                         cancellation: Some(active.cancellation().clone()),
+                        gone: None,
                         rule: svc.settings.decisions.write,
                     };
                     let res = active.run_turn_op(&config, op, &mut decider, |session| {
@@ -3583,15 +3594,25 @@ struct Decider<'a> {
     /// The turn the decision belongs to.
     turn: &'a str,
     cancellation: Option<Cancellation>,
+    /// Whoever asked stopped waiting; the question is then rejected.
+    gone: Option<&'a dyn Fn() -> bool>,
     rule: Decision,
 }
 
 impl Decider<'_> {
     /// Write the question, wait for its answer and record it. The answer is
-    /// `false` when the turn was cancelled while the question was open.
-    fn ask(&mut self, kind: &str, summary: String, paths: Vec<String>, diff: &str) -> Result<bool> {
+    /// a rejection when the turn was cancelled while the question was open.
+    /// A `question` carries what `praxis.ask_user` asked.
+    fn ask(
+        &mut self,
+        kind: &str,
+        summary: String,
+        paths: Vec<String>,
+        diff: &str,
+        questions: Option<Value>,
+    ) -> Result<Reply> {
         if self.cancelled() {
-            return Ok(false);
+            return Ok(self.default());
         }
         let deadline = self.rule.timeout.map(|timeout| Instant::now() + timeout);
         let id = history::new_id();
@@ -3604,6 +3625,9 @@ impl Decider<'_> {
             "paths": paths,
             "diff": diff,
         });
+        if let Some(questions) = questions {
+            opened["questions"] = questions;
+        }
         if let Some(timeout) = self.rule.timeout {
             opened["expires_at"] = json!(now_millis() + timeout.as_millis() as u64);
             opened["on_timeout"] = json!(self.rule.on_timeout);
@@ -3615,7 +3639,7 @@ impl Decider<'_> {
         })?;
         fire_watches(self.svc, &self.slot.id, "decision_opened", &body);
         fire_notifies(self.svc, &self.slot.id, self.turn, &body);
-        let (accepted, origin) = loop {
+        let reply = loop {
             let expired = deadline.is_some_and(|deadline| Instant::now() >= deadline);
             // The answer stays in place: a later `decide` must find it there.
             let mut slot = answer.lock().unwrap();
@@ -3628,9 +3652,12 @@ impl Decider<'_> {
             drop(slot);
             self.wait();
         };
-        let mut resolved = json!({"decision_id": id, "accepted": accepted});
-        if let Some(origin) = origin {
-            resolved["origin"] = origin;
+        let mut resolved = json!({"decision_id": id, "accepted": reply.accepted});
+        if let Some(answers) = &reply.answers {
+            resolved["answers"] = answers.clone();
+        }
+        if let Some(origin) = &reply.origin {
+            resolved["origin"] = origin.clone();
         }
         self.write("decision_resolved", &resolved, |guard| {
             guard.decisions.remove(&id);
@@ -3650,7 +3677,18 @@ impl Decider<'_> {
         if let Some(cancel) = cancel {
             cancel.cancel();
         }
-        Ok(accepted)
+        Ok(reply)
+    }
+
+    /// Put the questions of `praxis.ask_user` to the user. `None` when they
+    /// were not answered.
+    fn question(&mut self, questions: Value) -> Result<Option<Value>> {
+        let summary = questions[0]["question"]
+            .as_str()
+            .unwrap_or("question")
+            .to_owned();
+        let reply = self.ask("question", summary, Vec::new(), "", Some(questions))?;
+        Ok(reply.answers.filter(|_| reply.accepted))
     }
 
     /// Persist one event of the decision under the locks that order it with
@@ -3683,20 +3721,26 @@ impl Decider<'_> {
 
     /// The answer nobody gave: a cancelled turn rejects, an expired one
     /// follows the configured rule and records that the timeout answered.
-    fn default(&self) -> (bool, Option<Value>) {
+    fn default(&self) -> Reply {
         if self.cancelled() {
-            return (false, None);
+            return Reply {
+                accepted: false,
+                answers: None,
+                origin: None,
+            };
         }
-        (
-            self.rule.on_timeout == OnTimeout::Accept,
-            Some(json!({"channel": "timeout"})),
-        )
+        Reply {
+            accepted: self.rule.on_timeout == OnTimeout::Accept,
+            answers: None,
+            origin: Some(json!({"channel": "timeout"})),
+        }
     }
 
     fn cancelled(&self) -> bool {
         self.cancellation
             .as_ref()
             .is_some_and(Cancellation::is_cancelled)
+            || self.gone.is_some_and(|gone| gone())
     }
 
     /// Give an answer or a cancellation a moment to arrive.
@@ -3717,7 +3761,9 @@ impl Approver for Decider<'_> {
             format!("write {path}"),
             vec![path.to_owned()],
             diff,
+            None,
         )
+        .map(|reply| reply.accepted)
     }
 }
 
@@ -3728,8 +3774,31 @@ impl UndoApprover for Decider<'_> {
             preview.lines().next().unwrap_or(UNDO).to_owned(),
             paths.to_vec(),
             preview,
+            None,
         )
+        .map(|reply| reply.accepted)
     }
+}
+
+/// How a program of this turn asks the user: a `question` decision.
+fn asker(svc: &Service, slot: &SessionSlot, turn: &str, cancellation: &Cancellation) -> Ask {
+    let (svc, slot, turn, cancellation) = (
+        svc.clone(),
+        slot.clone(),
+        turn.to_owned(),
+        cancellation.clone(),
+    );
+    Arc::new(move |questions, gone| {
+        Decider {
+            svc: &svc,
+            slot: &slot,
+            turn: &turn,
+            cancellation: Some(cancellation.clone()),
+            gone: Some(gone),
+            rule: svc.settings.decisions.question,
+        }
+        .question(questions)
+    })
 }
 
 fn now_millis() -> u64 {

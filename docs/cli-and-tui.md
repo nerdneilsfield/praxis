@@ -50,7 +50,8 @@ turn continues in background · praxis --session <id>
 | 命令 | 说明 |
 | --- | --- |
 | `praxis [OPTIONS] [PROMPT]` | 在终端打开 TUI，可附带首条消息；无终端时以退出码 `2` 失败 |
-| `praxis exec [OPTIONS] <PROMPT>` | 非交互执行一轮。`<PROMPT>` 为 `-` 时从标准输入读取原文；`--json` 输出 JSONL 事件流；`--foreground` 在当前进程执行而不经过 Daemon；`--yes` 自动接受所有确认 |
+| `praxis grill [OPTIONS] <TOPIC>...` | 打开 TUI，并把内置的拷问模板作为首条消息发出，等同于在 TUI 里输入 `/grill <TOPIC>` |
+| `praxis exec [OPTIONS] <PROMPT>` | 非交互执行一轮。`<PROMPT>` 为 `-` 时从标准输入读取原文；`--json` 输出 JSONL 事件流；`--foreground` 在当前进程执行而不经过 Daemon；`--yes` 自动接受所有确认；模型的结构化提问（`praxis.ask_user`）一律拒绝 |
 | `praxis sessions [--all] [--json]` | 列出当前 `project`（Git 仓库主检出及其 worktree 共用）的顶层会话；`--all` 列出全部项目，并将子会话缩进两空格列在其父会话下方 |
 | `praxis groups` | 列出所有会话组及其创建者和成员数量 |
 | `praxis group <NAME> create` | 创建指定名称的组 |
@@ -178,6 +179,7 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 | 登录表单 | `/login` 选中 API key provider、`add named account` 或 `custom provider` | 在 TUI 内逐项填写 provider、账户名、base URL、API 格式与 API key，key 以圆点遮盖；`Tab` / `↑` / `↓` 切换字段，`Enter` 进入下一项，在最后一项按 `Enter` 提交，`Esc` 取消。OAuth 登录不离开 TUI：授权链接与验证码显示在对话中，后台等待浏览器完成，等待期间按 `Esc` 取消。登录成功后，没有模型的标签页改用该 provider 的默认模型；provider 没有默认模型时打开模型选择框 |
 | 分页器 | `Ctrl+T`、`/diff` | `q` / `Esc` 关闭；`↑` / `k`、`↓` / `j` 逐行滚动；`PageUp`、`PageDown` / `Space` 翻页；`Home` / `g`、`End` / `G` 跳到首尾；`←` / `h`、`→` / `l` 横向滚动长代码行 |
 | 确认框 | 写入与撤销审批 | `y` / `Y` 同意，`n` / `N` 或 `Esc` 拒绝，`↑` / `↓` 与 `PageUp` / `PageDown` 滚动预览内容。在写入确认时按 `Ctrl+C` 会拒绝并同时取消回合；在撤销确认时按 `Ctrl+C` 仅拒绝 |
+| 提问框 | 模型调用 `praxis.ask_user` | 每页一题，`←` / `→` 或 `Tab` / `Shift+Tab` 换题，`↑` / `↓` 移动。单选题 `Enter` 选中并跳到下一道未答的题；多选题 `Space` 勾选、`Enter` 确认本题。最后一项“其他”按 `Enter`（多选题也可按 `Space`）进入单行输入，`Enter` 确定，`Esc` 返回选项。全部答完后提交；`Esc` 或 `Ctrl+C` 拒绝回答。全屏模式下可以点击选项，效果同单选的 `Enter`、多选的 `Space`。看板上的 `a` 只能拒绝提问，回答要到会话的标签页里 |
 | 看板 | `Ctrl+G` / `/board` | `↑` / `k`、`↓` / `j` 选择会话，`Tab` 切换分格模式，`Space` 勾选或取消关注（分格最多同时展示 4 个会话进度），`Enter` 在标签页中打开，`m` 发送 `queue` 消息，`s` 发送 `steer` 补充，`x` 取消活动回合，`a` 应答当前待决定事项，`Esc` 退出看板 |
 
 ### 斜杠命令
@@ -192,5 +194,6 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 | 回合与收件箱控制 | `/cancel`、`/steer <text>`、`/redirect <text>`、`/requeue <seq>` |
 | 结果与撤销 | `/copy`（本机 macOS 用 `pbcopy`，其余环境经 OSC 52 复制最后答复）、`/diff`（相对 `HEAD` 含未跟踪文件）、`/revert` |
 | 上下文与记忆 | `/context`、`/usage`、`/fold [<seq>]`、`/unfold`、`/pin <seq>`、`/unpin <seq>`、`/compact`、`/reload`、`/refine [global]`、`/distill <goal>` |
+| 拷问 | `/grill <主题>`：发送一条普通消息，内容是内置模板，要求模型先调研代码，再用 `praxis.ask_user` 每轮问 1–4 个会实质改变结果的问题（第一个选项是推荐项并说明理由），问到没有未决问题为止，最后输出共识摘要并单独列出未定条目 |
 | 环境只读查询 | `/config`、`/trust`、`/skills`、`/mcp` |
 | 直接运行程序 | `!sh <command>`、`!py <code>`：前缀之后（可跨多行）的全部内容作为一个回合在会话的 Bash 或 Python 解释器中运行，不调用模型；与模型的 `shell`、`python` 调用共用同一解释器状态，可用 `/cancel` 取消，模型在下一回合看到运行的程序与结果 |

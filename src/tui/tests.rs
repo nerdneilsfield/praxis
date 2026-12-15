@@ -762,3 +762,87 @@ fn the_full_screen_layout_switches_tabs_on_a_click_and_copies_a_drag() {
         Some(format!("已复制 {} 个字符", text.chars().count()).as_str())
     );
 }
+
+#[test]
+fn a_question_is_answered_by_click_space_and_typed_text() {
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    app.ask(super::popup::Question::opened(&json!({
+        "decision_id": "q1", "kind": "question", "summary": "Which?",
+        "questions": [
+            {"question": "Which?", "options": [{"label": "A"}, {"label": "B", "description": "why"}]},
+            {"question": "Which ones?", "multi": true,
+             "options": [{"label": "X"}, {"label": "Y"}, {"label": "Z"}]},
+            {"question": "Anything else?", "header": "Note", "options": [{"label": "P"}]},
+        ],
+    })));
+    let mut terminal = Terminal::new(TestBackend::new(60, 24)).unwrap();
+    let mut draw = |app: &mut App| {
+        terminal.draw(|frame| view::fullscreen(app, frame)).unwrap();
+        terminal.backend().to_string()
+    };
+    let screen = draw(&mut app);
+    assert!(
+        screen.contains("提问 1/3") && screen.contains("( ) B  why"),
+        "{screen}"
+    );
+
+    // A click on an option answers a single choice and shows the next question.
+    let (row, _) = app.layout.options[1];
+    let effects = click(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        Position::new(4, row),
+    );
+    assert!(effects.is_empty());
+    assert!(draw(&mut app).contains("Which ones?"));
+
+    // Space checks options of a multiple choice; Enter confirms them.
+    for code in [
+        KeyCode::Char(' '),
+        KeyCode::Down,
+        KeyCode::Down,
+        KeyCode::Char(' '),
+        KeyCode::Enter,
+    ] {
+        assert!(app.key(key(code)).is_empty());
+    }
+    let screen = draw(&mut app);
+    assert!(screen.contains("提问 3/3 · Note"), "{screen}");
+
+    // "Other" takes typed text.
+    for code in [
+        KeyCode::Down,
+        KeyCode::Enter,
+        KeyCode::Char('o'),
+        KeyCode::Char('k'),
+    ] {
+        assert!(app.key(key(code)).is_empty());
+    }
+    assert!(draw(&mut app).contains("其他：ok▏"));
+    let effects = app.key(key(KeyCode::Enter));
+    let [
+        (
+            _,
+            Effect::Answer {
+                decision,
+                accepted: true,
+                answers: Some(answers),
+                ..
+            },
+        ),
+    ] = effects.as_slice()
+    else {
+        panic!("no answer");
+    };
+    assert_eq!(decision, "q1");
+    assert_eq!(
+        json!(answers),
+        json!([
+            {"choices": ["B"], "text": null},
+            {"choices": ["X", "Z"], "text": null},
+            {"choices": [], "text": "ok"},
+        ])
+    );
+    assert!(app.popups.is_empty());
+}

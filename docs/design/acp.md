@@ -32,6 +32,7 @@
 | `execution_started` | `tool_call`：`kind` 为 `execute`，状态 `in_progress`，标题取命令或代码块的首个非空行 |
 | `execution_finished` | `tool_call_update`：状态为 `completed` 或 `failed`，内容是输出的前 4000 个字符；执行出错、结果未知或退出码非 0 记为 `failed` |
 | `decision_opened`（`kind` 为 `write`） | 见下文的权限确认 |
+| `decision_opened`（`kind` 为 `question`） | 不转发，直接回答 `accepted=false`，模型收到 `Declined` |
 
 `session/load` 回放已提交的事件，因此还包括 `user_message` 对应的 `user_message_chunk` 和 `model_output` 里的输出文本对应的 `agent_message_chunk`。实时回合不重复这两项：编辑器已经显示了用户输入，文本已经通过 `delta` 增量到达。
 

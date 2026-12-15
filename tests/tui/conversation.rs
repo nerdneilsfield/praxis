@@ -10,7 +10,12 @@ fn anthropic(events: &[(&str, Value)]) -> String {
         .collect()
 }
 
-fn stream(id: &str, stop_reason: &str, output_tokens: u64, content: &[(&str, Value)]) -> String {
+pub(super) fn stream(
+    id: &str,
+    stop_reason: &str,
+    output_tokens: u64,
+    content: &[(&str, Value)],
+) -> String {
     let mut events = vec![(
         "message_start",
         json!({"type":"message_start","message":{

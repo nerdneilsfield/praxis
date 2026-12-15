@@ -372,8 +372,20 @@ pub struct DecisionAnswerParams {
     pub session_id: String,
     pub decision_id: String,
     pub accepted: bool,
+    /// The answers to a `question` decision, one per question in order.
+    #[serde(default)]
+    pub answers: Option<Vec<QuestionAnswer>>,
     #[serde(default)]
     pub origin: Option<Origin>,
+}
+
+/// The answer to one question of `praxis.ask_user`: the labels of the chosen
+/// options, and the text the user typed for "other".
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct QuestionAnswer {
+    pub choices: Vec<String>,
+    #[serde(default)]
+    pub text: Option<String>,
 }
 
 /// Result for `decision/answer`.

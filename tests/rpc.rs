@@ -630,6 +630,7 @@ async fn rpc_full_turn_queue_decision_and_history() -> Result<()> {
                 session_id: first.session_id.clone(),
                 decision_id,
                 accepted: true,
+                answers: None,
                 origin: None,
             },
         )

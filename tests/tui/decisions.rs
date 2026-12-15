@@ -1,6 +1,6 @@
 use super::{
     Ui,
-    conversation::reply_stream,
+    conversation::{reply_stream, stream},
     turns::{local_model, reply},
 };
 use httpmock::{Mock, MockServer, prelude::*};
@@ -134,4 +134,77 @@ fn a_question_answered_by_another_connection_closes_here() {
         fs::read_to_string(memory(&ui)).unwrap(),
         "hello from memory\n"
     );
+}
+
+#[test]
+fn a_program_asks_the_user_and_gets_the_answers_back() {
+    let server = MockServer::start();
+    let code = r#"print(await praxis.ask_user([
+    {"question": "Pick one", "options": [{"label": "A"}, {"label": "B"}]},
+    {"question": "Pick some", "multi": True, "options": [{"label": "X"}, {"label": "Y"}]},
+]))"#;
+    let arguments = json!({"code": code}).to_string();
+    let ask = server.mock(|when, then| {
+        when.method(POST)
+            .path("/v1/messages")
+            .body_excludes("tool_result");
+        then.status(200)
+            .header("content-type", "text/event-stream")
+            .body(stream(
+                "msg-ask",
+                "tool_use",
+                10,
+                &[
+                    (
+                        "content_block_start",
+                        json!({"type":"content_block_start","index":0,"content_block":{
+                            "type":"tool_use","id":"call-ask","name":"python","input":{}
+                        }}),
+                    ),
+                    (
+                        "content_block_delta",
+                        json!({"type":"content_block_delta","index":0,"delta":{
+                            "type":"input_json_delta","partial_json":arguments
+                        }}),
+                    ),
+                    (
+                        "content_block_stop",
+                        json!({"type":"content_block_stop","index":0}),
+                    ),
+                ],
+            ));
+    });
+    // Python prints the answers, and the model reads them in the tool result.
+    let answered = server.mock(|when, then| {
+        when.method(POST).path("/v1/messages").body_includes(
+            "[{'choices': ['B'], 'text': None}, {'choices': ['X'], 'text': 'more'}]",
+        );
+        then.status(200)
+            .header("content-type", "text/event-stream")
+            .body(reply_stream("ANSWERS-RECEIVED"));
+    });
+    let mut ui = Ui::new(100, 30);
+    local_model(&ui, &server);
+    ui.start();
+
+    ui.enter("ask me");
+    ui.wait("提问 1/2");
+    // Single choice: move to B and take it.
+    ui.send("\x1b[B");
+    ui.send("\r");
+    ui.wait("Pick some");
+    // Multiple choice: check X, then type "other" and confirm.
+    ui.send(" ");
+    ui.send("\x1b[B");
+    ui.send("\x1b[B");
+    ui.send("\r");
+    ui.send("more");
+    ui.wait("其他：more");
+    ui.send("\r");
+    ui.send("\r");
+    ui.wait("ANSWERS-RECEIVED");
+    ask.assert();
+    answered.assert();
+    let resolved = ui.wait_events(&ui.session(), "decision_resolved", 1);
+    assert_eq!(resolved[0].1["answers"][1]["text"], "more", "{resolved:?}");
 }

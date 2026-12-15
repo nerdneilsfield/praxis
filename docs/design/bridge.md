@@ -44,7 +44,7 @@ workspaces = ["~/src/praxis"]
 | `read` | 会话与工作区只读查询、`sessions/list`、`session/subscribe`、`events/watch`、`session/watches`、`session/resolve`、`group/list`、`group/members`、`group/wait` |
 | `message` | `turn/start`（仅消息回合）、`turn/cancel`、`inbox/queue`、`inbox/steer`、`inbox/redirect`、`inbox/dismiss` |
 | `control` | `control/apply`、`turn/start`（`Compact`/`Refine`/`Distill`/`Execute`）、`session/name`、`session/unwatch`、`session/worktreeRemove`、`group/get`、`group/add`、`group/send`、`group/cancel` |
-| `decide` | `decision/answer`（回答写入确认或撤销预览） |
+| `decide` | `decision/answer`（回答写入确认、撤销预览或结构化提问） |
 
 允许策略以 `project` 与项目信任同时作为硬边界。配置 `workspaces` 中的路径支持 `~` 与环境变量展开并规范化为 `project`（git 仓库主检出：git common dir 设了 `core.worktree` 时按它解析，否则取公共目录上级；非 git 目录为其自身）。只有当该 `project` 既出现在来源的 `workspaces` 中、又已在 `projects.toml` 处于受信任状态时，请求才会被放行。主检出与其下属 git worktree 共用同一个 `project` 与授权范围。远程组操作必须携带非空 `session_id`，调用方会话所属 `project` 须通过来源权限检查；对已存在组还要求组内**所有成员**所属 `project` 都通过检查。`group/list` 只返回全员可见的组（空组无成员隔离问题，可见；成员工作区已删除的组不列出）。
 
@@ -90,7 +90,7 @@ Daemon 为跨终端及远程 bridge 提供四项基础设施，TUI 与其他长�
 1. 启动后建立长连接并发送 `initialize`，按上次落盘的最大 `cursor` 订阅 `events/watch`。
 2. 收到飞书私聊消息后校验发送者，查出绑定的会话（若首轮则选定已放行的默认或指定工作区）；空闲时调用 `turn/start`，忙碌时调用 `inbox/queue`（带 `/steer` 前缀则调用 `inbox/steer`），请求附上 `origin` 与 `client_msg_id`。
 3. 收到该会话的 `turn_started` 事件后发出一张回复卡片，并调用 `session/subscribe` 按 `after` 跟随流式文本增量节流更新卡片。
-4. 收到 `decision_opened` 时发送带摘要或 diff 预览的审批卡片，点击按钮后发送 `decision/answer` 并根据 `{resolved}` 或 `already_resolved` 更新卡片状态。
+4. 收到 `decision_opened` 时发送带摘要或 diff 预览的审批卡片（`kind="question"` 的结构化提问不渲染，直接回答 `accepted=false`），点击按钮后发送 `decision/answer` 并根据 `{resolved}` 或 `already_resolved` 更新卡片状态。
 5. 收到 `turn_finished`、`turn_failed` 或 `turn_cancelled` 后定稿回复卡片、发送结束通知并持久化最新 `cursor`。
 6. 进程重启或网络重连后回到第 1 步，从最近 `cursor` 补齐缺失事件，不丢失进度与审批态。
 

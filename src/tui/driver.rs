@@ -992,6 +992,7 @@ impl Driver {
                 session,
                 decision,
                 accepted,
+                answers,
             } => {
                 tokio::spawn(async move {
                     let res = async {
@@ -1003,6 +1004,7 @@ impl Driver {
                                     session_id: session,
                                     decision_id: decision.clone(),
                                     accepted,
+                                    answers,
                                     origin: None,
                                 },
                             )

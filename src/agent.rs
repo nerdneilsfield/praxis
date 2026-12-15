@@ -206,6 +206,8 @@ pub struct Session {
     /// this empty and forwards `agent.*` to the daemon instead.
     local: std::sync::Arc<LocalAgents>,
     hosted: bool,
+    /// How `user.ask` reaches the user. Only the daemon can ask.
+    ask: Option<runtime::Ask>,
 }
 
 enum PlannedCall {
@@ -282,6 +284,7 @@ impl Session {
             inbox: None,
             local: std::sync::Arc::new(LocalAgents::new(max_running)),
             hosted: false,
+            ask: None,
         })
     }
 
@@ -682,6 +685,10 @@ impl Session {
 
     pub(crate) fn set_event_lock(&mut self, lock: Arc<Mutex<()>>) {
         self.history.set_event_lock(lock);
+    }
+
+    pub(crate) fn set_ask(&mut self, ask: runtime::Ask) {
+        self.ask = Some(ask);
     }
 
     pub(crate) fn set_inbox(&mut self, inbox: Option<Box<dyn Inbox>>) {
@@ -1343,6 +1350,7 @@ impl Session {
             delegation,
             hosted,
             &agents,
+            self.ask.as_ref(),
         );
         event["operations"] = Value::Array(std::mem::take(&mut program.operations));
         event["duration_ms"] =

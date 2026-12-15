@@ -3,6 +3,7 @@
 //! bottom area; the session picker and the pagers fill the screen.
 
 use super::theme;
+use crate::rpc::types::QuestionAnswer;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
@@ -12,6 +13,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub enum ConfirmKind {
     Write,
     Revert,
+    /// `praxis.ask_user`: answered in an `Ask`.
+    Question,
+}
+
+/// One question of `praxis.ask_user`.
+#[derive(Clone)]
+pub struct Item {
+    pub question: String,
+    pub header: Option<String>,
+    /// Label and description of each option. "Other" comes after them.
+    pub options: Vec<(String, String)>,
+    pub multi: bool,
 }
 
 /// A question the daemon waits for an answer to. Any terminal that shows the
@@ -22,6 +35,8 @@ pub struct Question {
     pub kind: ConfirmKind,
     pub path: String,
     pub diff: String,
+    /// The questions of a `Question`.
+    pub items: Vec<Item>,
     /// When the daemon stops waiting. `None` when it waits for an answer.
     pub deadline: Option<Instant>,
     /// What the daemon answers at the deadline.
@@ -31,8 +46,27 @@ pub struct Question {
 impl Question {
     /// The question of a `decision_opened` payload.
     pub fn opened(payload: &Value) -> Self {
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let items: Vec<Item> = payload["questions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|item| Item {
+                question: text(&item["question"]),
+                header: item["header"].as_str().map(str::to_owned),
+                options: item["options"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|option| (text(&option["label"]), text(&option["description"])))
+                    .collect(),
+                multi: item["multi"] == true,
+            })
+            .collect();
         let (kind, path) = if payload["kind"] == "undo" {
             (ConfirmKind::Revert, String::new())
+        } else if payload["kind"] == "question" {
+            (ConfirmKind::Question, text(&payload["summary"]))
         } else {
             let path = payload["paths"][0]
                 .as_str()
@@ -51,7 +85,17 @@ impl Question {
                 .to_owned(),
             kind,
             path,
-            diff: payload["diff"].as_str().unwrap_or_default().to_owned(),
+            // The board shows the questions where a confirmation has its diff.
+            diff: if items.is_empty() {
+                text(&payload["diff"])
+            } else {
+                items
+                    .iter()
+                    .map(|item| item.question.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            },
+            items,
             deadline: payload["expires_at"]
                 .as_u64()
                 .map(|at| Instant::now() + Duration::from_millis(at.saturating_sub(now))),
@@ -63,6 +107,7 @@ impl Question {
         match self.kind {
             ConfirmKind::Write => format!("确认写入 · {}", self.path),
             ConfirmKind::Revert => "确认撤销".into(),
+            ConfirmKind::Question => format!("提问 · {}", self.path),
         }
     }
 
@@ -76,6 +121,192 @@ impl Question {
 pub struct Confirm {
     pub question: Question,
     pub scroll: usize,
+}
+
+/// Where the user is in answering one question.
+#[derive(Clone, Default)]
+pub struct Pick {
+    /// The option under the cursor; `options.len()` is "other".
+    pub cursor: usize,
+    pub picked: Vec<bool>,
+    pub other: bool,
+    pub text: String,
+    pub done: bool,
+}
+
+/// The questions of `praxis.ask_user`, one page each. All of them are
+/// answered before the answer goes out.
+pub struct Ask {
+    pub question: Question,
+    pub page: usize,
+    pub picks: Vec<Pick>,
+    /// The line of "other" takes the keys.
+    pub typing: bool,
+}
+
+/// What a key does to an `Ask`: nothing yet, or its answer. `None` declines.
+pub type Answered = Option<Option<Vec<QuestionAnswer>>>;
+
+impl Ask {
+    pub fn new(question: Question) -> Self {
+        let picks = question
+            .items
+            .iter()
+            .map(|item| Pick {
+                picked: vec![false; item.options.len()],
+                ..Pick::default()
+            })
+            .collect();
+        Self {
+            question,
+            page: 0,
+            picks,
+            typing: false,
+        }
+    }
+
+    pub fn item(&self) -> &Item {
+        &self.question.items[self.page]
+    }
+
+    pub fn pick(&self) -> &Pick {
+        &self.picks[self.page]
+    }
+
+    pub fn key(&mut self, key: KeyEvent) -> Answered {
+        let page = self.page;
+        let multi = self.item().multi;
+        if self.typing {
+            let pick = &mut self.picks[page];
+            match key.code {
+                KeyCode::Enter | KeyCode::Esc => {
+                    self.typing = false;
+                    pick.other = !pick.text.trim().is_empty();
+                    if pick.other && !multi {
+                        pick.picked.fill(false);
+                    }
+                    if key.code == KeyCode::Enter && pick.other && !multi {
+                        return self.next();
+                    }
+                }
+                KeyCode::Backspace => {
+                    pick.text.pop();
+                }
+                KeyCode::Char(ch)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    pick.text.push(ch);
+                }
+                _ => {}
+            }
+            return None;
+        }
+        let last = self.item().options.len();
+        let pages = self.picks.len();
+        match key.code {
+            KeyCode::Esc => return Some(None),
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return Some(None);
+            }
+            KeyCode::Left | KeyCode::BackTab => self.page = page.saturating_sub(1),
+            KeyCode::Right | KeyCode::Tab => self.page = (page + 1).min(pages - 1),
+            KeyCode::Up => {
+                let pick = &mut self.picks[page];
+                pick.cursor = pick.cursor.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                let pick = &mut self.picks[page];
+                pick.cursor = (pick.cursor + 1).min(last);
+            }
+            KeyCode::Char(' ') if multi => self.toggle(),
+            KeyCode::Enter if multi && self.pick().cursor == last && !self.pick().other => {
+                self.typing = true;
+            }
+            KeyCode::Enter if multi => return self.next(),
+            KeyCode::Enter | KeyCode::Char(' ') => return self.choose(),
+            _ => {}
+        }
+        None
+    }
+
+    /// A click on option `index` of the shown question.
+    pub fn click(&mut self, index: usize) -> Answered {
+        if self.typing {
+            return None;
+        }
+        self.picks[self.page].cursor = index;
+        if self.item().multi {
+            self.toggle();
+            None
+        } else {
+            self.choose()
+        }
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        if self.typing {
+            self.picks[self.page].text.push_str(text.trim());
+        }
+    }
+
+    /// Multiple choice: check or uncheck the option under the cursor. "Other"
+    /// is checked by typing it.
+    fn toggle(&mut self) {
+        let pick = &mut self.picks[self.page];
+        match pick.picked.get_mut(pick.cursor) {
+            Some(picked) => *picked = !*picked,
+            None if pick.other => pick.other = false,
+            None => self.typing = true,
+        }
+    }
+
+    /// Single choice: the option under the cursor is the answer.
+    fn choose(&mut self) -> Answered {
+        let pick = &mut self.picks[self.page];
+        if pick.cursor == pick.picked.len() {
+            self.typing = true;
+            return None;
+        }
+        pick.picked.fill(false);
+        pick.picked[pick.cursor] = true;
+        pick.other = false;
+        self.next()
+    }
+
+    /// This question is answered: show the next one that is not, or answer
+    /// them all.
+    fn next(&mut self) -> Answered {
+        self.picks[self.page].done = true;
+        let pages = self.picks.len();
+        let open = (1..pages)
+            .map(|step| (self.page + step) % pages)
+            .find(|&page| !self.picks[page].done);
+        match open {
+            Some(page) => {
+                self.page = page;
+                None
+            }
+            None => Some(Some(
+                self.question
+                    .items
+                    .iter()
+                    .zip(&self.picks)
+                    .map(|(item, pick)| QuestionAnswer {
+                        choices: item
+                            .options
+                            .iter()
+                            .zip(&pick.picked)
+                            .filter(|(_, picked)| **picked)
+                            .map(|((label, _), _)| label.clone())
+                            .collect(),
+                        text: pick.other.then(|| pick.text.trim().to_owned()),
+                    })
+                    .collect(),
+            )),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -192,6 +423,7 @@ impl Form {
 
 pub enum Popup {
     Confirm(Confirm),
+    Ask(Ask),
     Picker(Picker),
     Pager(Pager),
     Form(Form),
@@ -203,7 +435,7 @@ impl Popup {
         match self {
             Self::Pager(_) => true,
             Self::Picker(picker) => picker.kind == PickerKind::Sessions,
-            Self::Confirm(_) | Self::Form(_) => false,
+            Self::Confirm(_) | Self::Ask(_) | Self::Form(_) => false,
         }
     }
 }

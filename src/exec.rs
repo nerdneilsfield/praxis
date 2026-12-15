@@ -471,10 +471,12 @@ async fn answer_decision(
     payload: &Value,
     confirm: &mut Confirmer,
 ) -> Result<()> {
-    let accepted = confirm.path(
-        payload["paths"][0].as_str().unwrap_or_default(),
-        payload["diff"].as_str().unwrap_or_default(),
-    )?;
+    // Structured questions need the TUI; `exec` declines them.
+    let accepted = payload["kind"] != "question"
+        && confirm.path(
+            payload["paths"][0].as_str().unwrap_or_default(),
+            payload["diff"].as_str().unwrap_or_default(),
+        )?;
     send_decision_answer(
         client,
         session_id,
@@ -497,6 +499,7 @@ async fn send_decision_answer(
                 session_id: session_id.to_owned(),
                 decision_id: decision_id.to_owned(),
                 accepted,
+                answers: None,
                 origin: None,
             },
         )

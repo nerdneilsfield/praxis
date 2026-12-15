@@ -48,7 +48,7 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 
 | 用户操作 | 发起的 RPC 调用 |
 | --- | --- |
-| 空闲提交输入 | `turn/start`（`Message`） |
+| 空闲提交输入、`/grill <主题>` | `turn/start`（`Message`，`/grill` 发送内置拷问模板） |
 | 忙碌提交输入 | `inbox/queue` |
 | `/steer`、`/redirect` | `inbox/steer`、`inbox/redirect`（附当前 `turn_id`） |
 | `Ctrl+Z` | `inbox/dismiss` 最近一条待交付排队消息 |
@@ -57,7 +57,7 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 | 取消活动回合 | `turn/cancel` |
 | 打开或切换会话 | `session/subscribe`（先订阅再补读） |
 
-只读查询（`/context`、`/usage`、会话列表）由 Daemon 通过只读 WAL 连接立即返回，不等待正在写入的回合。每个窗口额外持有按 `project` 过滤的 `events/watch` 长订阅（见 [Bridge 支撑能力](bridge.md#全局生命周期订阅-eventswatch)），即使某会话处在后台标签或终端刚空闲，也能即时获知收件箱、回合起止及需要用户批准的 `decision_opened`；待决定确认框弹出后由先到 `decision/answer` 生效并关闭其他终端的同编号弹窗。
+只读查询（`/context`、`/usage`、会话列表）由 Daemon 通过只读 WAL 连接立即返回，不等待正在写入的回合。每个窗口额外持有按 `project` 过滤的 `events/watch` 长订阅（见 [Bridge 支撑能力](bridge.md#全局生命周期订阅-eventswatch)），即使某会话处在后台标签或终端刚空闲，也能即时获知收件箱、回合起止及需要用户批准的 `decision_opened`；待决定确认框弹出后由先到 `decision/answer` 生效并关闭其他终端的同编号弹窗。`kind="question"` 的事项弹出提问框（[`popup.rs`](../../src/tui/popup.rs) 的 `Ask`），每页一题，全部答完后发出带 `answers` 的 `decision/answer`，`Esc` 发出 `accepted=false`；全屏模式绘制时记下每个选项所在的行，点击据此选中。
 
 ## 输入与按键路由
 
@@ -108,6 +108,7 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 | 运行中干预与恢复 | `/steer <text>`、`/redirect <text>`、`/requeue <seq>`、`/cancel` |
 | 输出查看与文件撤销 | `/copy`（本机 macOS 用 `pbcopy`，其余走 OSC 52）、`/diff`（相对 `HEAD` 含未跟踪文件）、`/revert` |
 | 上下文管理与提炼 | `/context`、`/usage`、`/fold [seq]`、`/unfold`、`/pin <seq>`、`/unpin <seq>`、`/compact`、`/reload`、`/refine [global]`、`/distill <goal>` |
+| 拷问 | `/grill <主题>` |
 | 只读环境状态 | `/config`、`/trust`、`/skills`、`/mcp` |
 
 ## 代码分层与测试

@@ -41,6 +41,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Puts the questions of `user.ask` to the user and waits for the answers;
+/// `None` when nobody gave any. The predicate tells it that the program
+/// stopped waiting.
+pub(crate) type Ask = Arc<dyn Fn(Value, &dyn Fn() -> bool) -> Result<Option<Value>> + Send + Sync>;
+
 pub(crate) fn call_error<T>(message: impl Into<String>) -> Result<T> {
     Err(message.into().into())
 }
@@ -243,6 +248,7 @@ impl Kernels {
         delegation: Option<&Delegation>,
         hosted: bool,
         agents: &Arc<LocalAgents>,
+        ask: Option<&Ask>,
     ) -> Result<Value> {
         let options = &config.execution;
         let env_references = &config.env_references()[..];
@@ -374,6 +380,37 @@ impl Kernels {
                         | Request::GroupCancel { .. } => {
                             serve_session(stream, req, history, hosted, agents)?;
                         }
+                        Request::UserAsk { questions } => match ask {
+                            _ if questions.as_array().is_none_or(Vec::is_empty) => {
+                                host::respond(
+                                    stream,
+                                    Err(host::failure(
+                                        "invalid",
+                                        "user.ask needs a list of questions",
+                                    )),
+                                );
+                            }
+                            Some(ask) => {
+                                let ask = Arc::clone(ask);
+                                thread::spawn(move || {
+                                    let gone =
+                                        || cancellation.is_cancelled() || peer_closed(&stream);
+                                    let result = ask(questions, &gone).and_then(|answers| {
+                                        answers.ok_or_else(|| {
+                                            host::failure("declined", "the user declined to answer")
+                                        })
+                                    });
+                                    host::respond(stream, result);
+                                });
+                            }
+                            None => host::respond(
+                                stream,
+                                Err(host::failure(
+                                    "denied",
+                                    "user.ask needs the daemon; this turn runs in the foreground",
+                                )),
+                            ),
+                        },
                         Request::McpServers => host::respond(stream, Ok(servers.clone())),
                         Request::McpTools { server } => {
                             scope.spawn(move || {
@@ -493,7 +530,8 @@ impl Kernels {
                                     | Request::McpServers
                                     | Request::McpTools { .. }
                                     | Request::McpCall { .. }
-                                    | Request::OutputLines { .. } => unreachable!(),
+                                    | Request::OutputLines { .. }
+                                    | Request::UserAsk { .. } => unreachable!(),
                                 })
                             })();
                             host::respond(stream, result);

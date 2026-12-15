@@ -39,7 +39,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `inbox/redirect` | `session_id`、`text`、`turn_id?` | `{seq, turn_id, duplicate?}` |
 | `inbox/dismiss` | `session_id`、`seq`、`workspace?` | `{seq}` |
 | `control/apply` | `session_id`、`control`、`workspace?`、`base_url?`、`config?` | `{report}` |
-| `decision/answer` | `session_id`、`decision_id`、`accepted` | `{resolved}`，已被别人回答时返回 `already_resolved` |
+| `decision/answer` | `session_id`、`decision_id`、`accepted`、`answers?`（`question` 事项的答案，每题一项 `{choices: [string], text?: string}`；写入与撤销只用 `accepted`） | `{resolved}`，已被别人回答时返回 `already_resolved` |
 | `session/create` | `workspace`、`model?`、`effort?`、`base_url?`、`config?` | `{session_id, model, effort}` |
 | `session/revert` | `session_id`、`workspace?`、`config?` | 写入 `decision_opened` 后挂起等待回答或超时，完成后返回 `{text}` |
 | `session/fork` | `session_id`、`workspace?`、`config?` | `{session_id}` |

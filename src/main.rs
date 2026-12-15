@@ -259,6 +259,11 @@ enum Action {
     /// Operations for a program that runs inside a turn
     #[command(subcommand)]
     Host(praxis::host::Action),
+    /// Open the TUI and have the model research, then question you on a topic
+    Grill {
+        #[arg(required = true)]
+        topic: Vec<String>,
+    },
 }
 
 #[derive(Args)]
@@ -678,9 +683,14 @@ fn cli() -> Result<ExitCode> {
     let Cli {
         global,
         start,
-        prompt,
-        action,
+        mut prompt,
+        mut action,
     } = Cli::parse();
+    // `grill` is the TUI with the grill message as its first message.
+    if let Some(Action::Grill { topic }) = &action {
+        prompt = Some(praxis::grill_prompt(&topic.join(" ")));
+        action = None;
+    }
     let target = resolve_target(&global)?;
     let Some(action) = action else {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
@@ -1100,6 +1110,7 @@ fn cli() -> Result<ExitCode> {
         }
         Action::Acp => praxis::acp::run(target, opts)?,
         Action::Host(action) => praxis::host::run(action)?,
+        Action::Grill { .. } => unreachable!(),
     }
     Ok(ExitCode::SUCCESS)
 }

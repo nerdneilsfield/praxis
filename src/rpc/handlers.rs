@@ -436,8 +436,11 @@ pub(super) fn decision_answer(
         svc,
         &params.session_id,
         &params.decision_id,
-        params.accepted,
-        origin_json(params.origin.as_ref()),
+        daemon::Reply {
+            accepted: params.accepted,
+            answers: params.answers.map(|answers| json!(answers)),
+            origin: origin_json(params.origin.as_ref()),
+        },
     )
     .map_err(map_op_err)?;
     Ok(DecisionAnswerResult { resolved: true })

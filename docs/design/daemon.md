@@ -27,7 +27,7 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以加 `--foreground` 在前台�
 | `control/apply` | 持会话写入锁执行的无回合操作：切换模型或推理强度、`fold`、`unfold`、`pin`、`unpin`、`reload` |
 | `session/subscribe` | 指定会话与最后已读序号 `after`，先注册实时接收再补读已提交事件，衔接点发出 `state`（`caught_up: true`） |
 | `events/watch` | 按 `project` 订阅会话生命周期事件。参数目录先解析成 `project`（git 仓库取主检出，非 git 目录为其本身），先补读 `after` 之后的事件再发 `state`（`caught_up: true`），后续事件帧附带 `workspace` 与 `project` |
-| `decision/answer` | 回答会话的一个待决定事项。先到者生效并写入 `decision_resolved`，后到者返回 `already_resolved` |
+| `decision/answer` | 回答会话的一个待决定事项。先到者生效并写入 `decision_resolved`（`question` 事项连同 `answers`），后到者返回 `already_resolved` |
 | `turn/cancel` | 指向会话和具体回合。受理后立即返回，最终结果由回合结束事件给出 |
 | `inbox/queue` | 会话忙时保存原文排在当前回合之后；空闲时立即开启新回合。带 `replaces` 时先放弃原待交付消息 |
 | `inbox/steer` | 补充到活动回合的下一次推理之前；若回合收件箱已关闭则保留为 `retained`。带 `replaces` 时替换指定序号 |
@@ -80,7 +80,7 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以加 `--foreground` 在前台�
 
 当 `refine`、`distill` 或 `session/revert` 需要人工确认时，会话写入者持久化 `decision_opened`（`decision_id` 为小写连字符 UUID，含 `kind`、`summary`、`paths`、`diff`，设定超时时另含 `expires_at` 与 `on_timeout`），订阅该会话的连接和匹配 `events/watch` 都会收到。任何有权限的客户端都可以调用 `decision/answer` 应答，先到者生效并写入 `decision_resolved`（附带回答者的 `origin`），其余客户端收到通知后关闭确认框，后到应答返回 `already_resolved`。发起请求的原终端断开连接不会关闭或拒绝待决定事项。
 
-无人应答时，事项按 Daemon 启动时加载的用户配置 `[decisions.write]` 与 `[decisions.undo]` 处理：配置了 `timeout` 则在到期后按 `on_timeout` 自动写入 `decision_resolved`（`origin` 记为 `{"channel": "timeout"}`，让用户事后能辨识哪些改动未经人工审批）；未配置 `timeout` 则持续等待直到有人应答或回合被取消（取消时记为拒绝）。这两节配置不能在工作区或项目文件里覆盖，避免仓库自身内容替用户批准写入。
+`praxis.ask_user` 打开 `kind="question"` 的事项，`decision_opened` 带 `questions`，回答经 `decision/answer` 的 `answers` 交回 Python；只有 `accepted` 为真且带 `answers` 才算回答，其余都按拒绝交给程序。无人应答时，事项按 Daemon 启动时加载的用户配置 `[decisions.write]`、`[decisions.undo]` 与 `[decisions.question]` 处理（`question` 默认不超时）：配置了 `timeout` 则在到期后按 `on_timeout` 自动写入 `decision_resolved`（`origin` 记为 `{"channel": "timeout"}`，让用户事后能辨识哪些改动未经人工审批）；未配置 `timeout` 则持续等待直到有人应答或回合被取消（取消时记为拒绝）。这两节配置不能在工作区或项目文件里覆盖，避免仓库自身内容替用户批准写入。
 
 ### 幂等与来源
 

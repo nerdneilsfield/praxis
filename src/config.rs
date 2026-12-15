@@ -405,6 +405,8 @@ pub enum OnTimeout {
 pub struct Decisions {
     pub write: Decision,
     pub undo: Decision,
+    /// `praxis.ask_user`. Without a timeout it waits for the user.
+    pub question: Decision,
 }
 
 fn duration<'de, D: serde::Deserializer<'de>>(
