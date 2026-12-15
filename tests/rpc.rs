@@ -484,6 +484,23 @@ async fn wait_turn_finished(
     }
 }
 
+/// The id of the next turn that starts on `sub`.
+async fn wait_turn_started(
+    sub: &mut jsonrpsee::core::client::Subscription<SessionNotification>,
+) -> Result<String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let item = tokio::time::timeout_at(deadline, sub.next())
+            .await?
+            .ok_or("subscription ended unexpectedly")??;
+        if let SessionNotification::Event { turn_id, kind, .. } = item
+            && kind == "turn_started"
+        {
+            return Ok(turn_id);
+        }
+    }
+}
+
 #[tokio::test]
 async fn rpc_full_turn_queue_decision_and_history() -> Result<()> {
     let root = TempDir::new()?;
@@ -553,7 +570,12 @@ async fn rpc_full_turn_queue_decision_and_history() -> Result<()> {
             },
         )
         .await?;
-    let queued_turn = queued.turn_id.ok_or("queued turn id missing")?;
+    // The queue can arrive before the first turn has closed; the daemon then
+    // starts the queued turn itself when it closes, and reports no turn here.
+    let queued_turn = match queued.turn_id {
+        Some(turn) => turn,
+        None => wait_turn_started(&mut sub).await?,
+    };
     gateway.next_request().await?;
     gateway.respond(final_answer("queued rpc reply"))?;
     let queued_payload = wait_turn_finished(&mut sub, &queued_turn).await?;
