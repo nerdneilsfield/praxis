@@ -3217,14 +3217,19 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
                         cancellation: Some(active.cancellation().clone()),
                         rule: svc.settings.decisions.write,
                     };
-                    active.run_turn_op(&config, op, &mut decider, |session| {
+                    let res = active.run_turn_op(&config, op, &mut decider, |session| {
                         model(session, Arc::clone(&slot.entry), &turn.id)
-                    })
+                    });
+                    if is_compact {
+                        res.and_then(|report| {
+                            active.finish_compact(&turn.id, &report)?;
+                            Ok(report)
+                        })
+                    } else {
+                        res
+                    }
                 }
             });
-        if is_compact && let Ok(report) = &outcome {
-            let _ = active.finish_compact(&turn.id, report);
-        }
         // A failure before the turn's last event leaves no end in history;
         // whoever follows the session must still learn that the turn is over.
         if let Err(error) = &outcome {

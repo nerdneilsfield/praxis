@@ -16,6 +16,7 @@ enum Phase {
 
 struct State {
     phase: Phase,
+    closed: bool,
     groups: Vec<i32>,
     reason: String,
 }
@@ -65,6 +66,7 @@ impl Cancellation {
         Arc::new(Inner {
             state: Mutex::new(State {
                 phase: Phase::Running,
+                closed: false,
                 groups: Vec::new(),
                 reason: "cancelled".into(),
             }),
@@ -114,8 +116,8 @@ impl Cancellation {
         }
     }
 
-    pub(crate) fn is_completed(&self) -> bool {
-        self.state().phase == Phase::Completed
+    pub(crate) fn is_closed(&self) -> bool {
+        self.state().closed
     }
 
     pub(crate) fn check(&self) -> Result<()> {
@@ -170,6 +172,7 @@ impl Cancellation {
         let _ancestors = self.ancestors_running(&state)?;
         let value = write()?;
         state.phase = Phase::Completed;
+        state.closed = true;
         self.inner.wake.notify_all();
         Ok(value)
     }
@@ -185,7 +188,21 @@ impl Cancellation {
     /// not. A late request carrying this turn's id cannot reach a later turn.
     pub(crate) fn close(&self) {
         let mut state = self.state();
-        state.phase = Phase::Completed;
+        if state.phase == Phase::Running {
+            let ancestor_cancelled = self
+                .ancestors
+                .iter()
+                .any(|ancestor| ancestor.state.lock().unwrap().phase == Phase::Cancelled);
+            if ancestor_cancelled {
+                state.reason = "所有者回合已结束".into();
+                state.phase = Phase::Cancelled;
+            } else if self.expired() {
+                state.phase = Phase::Cancelled;
+            } else {
+                state.phase = Phase::Completed;
+            }
+        }
+        state.closed = true;
         for group in &state.groups {
             kill_group(*group);
         }

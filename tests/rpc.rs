@@ -1526,3 +1526,140 @@ async fn bridge_child_exits_when_daemon_is_killed_with_sigkill() -> Result<()> {
     cleanup.bridge_pid = None;
     Ok(())
 }
+
+#[tokio::test]
+async fn cancelled_turn_preserves_cancellation_without_firing_failed_watch() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(root.path(), &gateway.base_url())?;
+    let ws_str = workspace.display().to_string();
+    let cfg_str = config_path.display().to_string();
+
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-rpc-cancel-watch-test",
+        env!("CARGO_PKG_VERSION"),
+        Some(build_id().to_owned()),
+    )
+    .await?;
+
+    let create = || {
+        client.request::<_, SessionCreateResult>(
+            "session/create",
+            SessionCreateParams {
+                workspace: ws_str.clone(),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str.clone()),
+                origin: None,
+            },
+        )
+    };
+    let watcher = create().await?;
+    let target = create().await?;
+
+    let _: Value = client
+        .request(
+            "session/watch",
+            json!({
+                "session_id": watcher.session_id,
+                "target": target.session_id,
+                "on": ["turn_failed"],
+                "wake": true,
+                "once": true,
+            }),
+        )
+        .await?;
+
+    let started: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: ws_str.clone(),
+                turn: TurnOp::Message("work to cancel".into()),
+                session_id: Some(target.session_id.clone()),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    gateway.next_request().await?;
+
+    let mut sub = client.subscribe_session(&target.session_id, 0).await?;
+    let cancelled: Value = client
+        .request(
+            "turn/cancel",
+            json!({"session_id": target.session_id, "turn_id": started.turn_id}),
+        )
+        .await?;
+    assert_eq!(cancelled["turn_id"], json!(started.turn_id));
+    let _ = gateway.respond(final_answer("after cancel"));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let item = tokio::time::timeout_at(deadline, sub.next())
+            .await?
+            .ok_or("subscription ended unexpectedly")??;
+        if let SessionNotification::Event {
+            turn_id,
+            kind,
+            payload,
+            ..
+        } = item
+            && turn_id == started.turn_id
+        {
+            if kind == "turn_cancelled" {
+                break;
+            }
+            if kind == "turn_failed" {
+                return Err(format!("cancelled turn emitted turn_failed: {payload}").into());
+            }
+        }
+    }
+    loop {
+        let listed = client
+            .sessions_list(SessionsListParams {
+                workspace: Some(ws_str.clone()),
+                ..Default::default()
+            })
+            .await?;
+        if listed
+            .sessions
+            .iter()
+            .find(|s| s.session_id == target.session_id)
+            .is_some_and(|s| s.state == SessionRunState::Idle)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "target did not return to idle"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let watcher_history: SessionHistoryResult = client
+        .request(
+            "session/history",
+            SessionHistoryParams {
+                session_id: watcher.session_id,
+                after: 0,
+                limit: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert!(
+        watcher_history.events.is_empty(),
+        "turn_failed watcher fired for cancelled turn: {:?}",
+        watcher_history.events
+    );
+    Ok(())
+}

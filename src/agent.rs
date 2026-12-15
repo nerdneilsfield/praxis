@@ -542,8 +542,9 @@ impl Session {
             |row| row.get(0),
         )?;
         if !ended {
+            self.cancellation.close();
             let (kind, payload) = if self.cancellation.is_cancelled() {
-                ("turn_cancelled", json!({"reason": "cancelled"}))
+                ("turn_cancelled", json!({"reason": self.cancellation.reason()}))
             } else {
                 ("turn_failed", json!({"reason": reason}))
             };
@@ -553,8 +554,9 @@ impl Session {
     }
 
     pub(crate) fn finish_compact(&mut self, turn: &str, report: &str) -> Result<()> {
-        self.history
-            .event_in(turn, "turn_finished", &json!({"text": report}))
+        let cancellation = self.cancellation.clone();
+        cancellation
+            .commit(|| self.history.event_in(turn, "turn_finished", &json!({"text": report})))
     }
 
     /// Record that a turn was registered, before it writes anything else. A
@@ -959,6 +961,7 @@ impl Session {
         let items = self.view(&history)?;
         let units = checkpoint::turn_units(&items);
         if units.len() <= 1 {
+            self.cancellation.check()?;
             return self.context_stats();
         }
         let instructions = snapshot.instructions();
@@ -1019,16 +1022,19 @@ impl Session {
             )
             .into());
         }
-        self.history.event_in(
-            turn,
-            "context_compact",
-            &json!({
-                "from_seq": compacted.source_from_seq,
-                "to_seq": compacted.source_to_seq,
-                "summary": compacted.summary,
-                "tail_start_seq": compacted.tail_start_seq
-            }),
-        )?;
+        let cancellation = self.cancellation.clone();
+        cancellation.while_running(|| {
+            self.history.event_in(
+                turn,
+                "context_compact",
+                &json!({
+                    "from_seq": compacted.source_from_seq,
+                    "to_seq": compacted.source_to_seq,
+                    "summary": compacted.summary,
+                    "tail_start_seq": compacted.tail_start_seq
+                }),
+            )
+        })?;
         self.context_stats()
     }
 
@@ -1108,7 +1114,9 @@ impl Session {
         let snapshot = self.history.snapshot()?;
         let out = self.converse(model, &mut input, &snapshot, allow_delegation)?;
         self.cancellation.check()?;
+        let cleanup = self.history.processes().cleanup();
         self.save_changes()?;
+        cleanup?;
         self.history.finish_turn(&json!({"text": out}))?;
         Ok(out)
     }
@@ -1518,7 +1526,7 @@ impl Session {
     }
 
     fn prepare_turn(&mut self) {
-        if self.cancellation.is_completed() {
+        if self.cancellation.is_closed() {
             self.set_cancellation(Cancellation::new());
         }
     }
@@ -1566,11 +1574,10 @@ impl Session {
 
     fn finish_turn(&mut self, result: Result<String>) -> Result<String> {
         self.local.reap();
+        self.cancellation.close();
         let cancelled = self.cancellation.is_cancelled();
-        // `close` marks the cancellation completed, which drops the reason.
         let reason = self.cancellation.reason();
         if cancelled || result.is_err() {
-            self.cancellation.close();
             let cleanup = self.history.processes().cleanup();
             self.save_changes()?;
             if cancelled {
