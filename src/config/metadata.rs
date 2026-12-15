@@ -9,6 +9,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, SystemTime},
 };
@@ -210,6 +211,9 @@ fn strip(name: &str) -> &str {
 /// from the maker, other models.dev, other LiteLLM.
 type Ranked = [Option<Meta>; 4];
 
+/// The cache file an index was built from, and when it was last written.
+type Loaded = (PathBuf, Option<SystemTime>, Arc<Index>);
+
 #[derive(Default)]
 pub(super) struct Index {
     exact: HashMap<String, Meta>,
@@ -218,8 +222,23 @@ pub(super) struct Index {
 }
 
 impl Index {
-    pub(super) fn load(state_dir: &Path) -> Self {
-        Self::build(read_cache(state_dir))
+    /// The index of this state directory's cache. The daemon loads the
+    /// configuration for most requests, so the index is built again only
+    /// when the cache file changed.
+    pub(super) fn load(state_dir: &Path) -> Arc<Self> {
+        static LOADED: Mutex<Option<Loaded>> = Mutex::new(None);
+        let path = path(state_dir);
+        let modified = fs::metadata(&path).and_then(|meta| meta.modified()).ok();
+        let mut loaded = LOADED.lock().unwrap();
+        if let Some((cached, at, index)) = &*loaded
+            && *cached == path
+            && *at == modified
+        {
+            return Arc::clone(index);
+        }
+        let index = Arc::new(Self::build(read_cache(state_dir)));
+        *loaded = Some((path, modified, Arc::clone(&index)));
+        index
     }
 
     fn build(cache: Cache) -> Self {
