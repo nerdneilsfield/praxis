@@ -2053,7 +2053,6 @@ fn user_deliver(
     target: &str,
     text: &str,
     how: &str,
-    origin: Option<Value>,
 ) -> std::result::Result<(i64, bool), OpError> {
     match how {
         "queue" => {
@@ -2077,20 +2076,20 @@ fn user_deliver(
                     config: stored.config_path,
                     ..Default::default()
                 },
-                origin,
+                None,
                 None,
                 |_, _| Value::Null,
             )?;
             Ok((seq, false))
         }
         "steer" => {
-            let (_, seq, _) = steer_op(svc, target, text, None, None, origin, None, |_, _, _| {
+            let (_, seq, _) = steer_op(svc, target, text, None, None, None, None, |_, _, _| {
                 Value::Null
             })?;
             Ok((seq, false))
         }
         "redirect" => {
-            let (_, seq) = redirect_op(svc, target, text, None, origin, None, |_, _| Value::Null)?;
+            let (_, seq) = redirect_op(svc, target, text, None, None, None, |_, _| Value::Null)?;
             Ok((seq, false))
         }
         _ => Err(OpError::new(
@@ -2128,7 +2127,7 @@ pub(crate) fn group_send_op(
     let mut sent = Vec::new();
     for target in targets {
         let (seq, duplicate) = if caller.is_empty() {
-            user_deliver(svc, &target, text, how, None)?
+            user_deliver(svc, &target, text, how)?
         } else {
             let posted = session_send_op(svc, caller, &target, text, how, notify, origin.as_ref())?;
             (posted.seq, posted.duplicate)
@@ -3039,16 +3038,43 @@ fn start_scheduler(svc: Service, stop_rx: std::sync::mpsc::Receiver<()>) -> thre
                     if svc.stopping.load(Ordering::Acquire) {
                         return;
                     }
-                    let origin = json!({"channel": format!("schedule:{}", job.id)});
-                    match user_deliver(&svc, &job.session_id, &job.prompt, "queue", Some(origin)) {
+                    let from = format!("schedule:{}", job.id);
+                    let origin = json!({"channel": &from});
+                    let depth = job
+                        .created_by
+                        .as_deref()
+                        .map_or(0, |creator| sender_depth(&svc, creator));
+                    let callback = job
+                        .created_by
+                        .as_deref()
+                        .is_none_or(|creator| creator == job.session_id);
+                    match post_message(
+                        &svc,
+                        &job.session_id,
+                        AgentSend {
+                            text: &job.prompt,
+                            how: "queue",
+                            from: &from,
+                            from_name: None,
+                            sender_depth: depth,
+                            sender_turn: "",
+                            callback,
+                            retain_when_idle: false,
+                            notify: false,
+                            question_id: None,
+                            origin: Some(&origin),
+                        },
+                    ) {
                         Ok(_) => {}
-                        Err(err) if err.code == crate::rpc::types::RpcErrorCode::Busy => continue,
+                        Err(err)
+                            if OpError::classify(&err).code
+                                == crate::rpc::types::RpcErrorCode::Busy =>
+                        {
+                            continue;
+                        }
                         Err(_) if svc.stopping.load(Ordering::Acquire) => return,
                         Err(err) => {
-                            eprintln!(
-                                "praxis: schedule {} delivery failed: {}",
-                                job.id, err.message
-                            );
+                            eprintln!("praxis: schedule {} delivery failed: {err}", job.id);
                         }
                     }
                     match job.kind {

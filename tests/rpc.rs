@@ -1938,7 +1938,7 @@ async fn schedule_at_delivers_prompt_and_supports_cli_python_and_foreground_deni
         input.iter().any(|item| {
             item["content"]
                 .as_str()
-                .is_some_and(|s| s.starts_with("hello from schedule"))
+                .is_some_and(|s| s.contains("hello from schedule") && s.contains(&at_id))
         }),
         "{request}"
     );
@@ -1961,13 +1961,19 @@ async fn schedule_at_delivers_prompt_and_supports_cli_python_and_foreground_deni
         let has_origin = hist.events.iter().any(|ev| {
             ev.kind == "user_message"
                 && ev.payload["content"] == "hello from schedule"
+                && ev.payload["from"] == format!("schedule:{at_id}")
                 && ev.payload["origin"]["channel"] == format!("schedule:{at_id}")
+        });
+        let has_unattended = hist.events.iter().any(|ev| {
+            ev.kind == "turn_started"
+                && ev.payload["from"] == format!("schedule:{at_id}")
+                && ev.payload["unattended"] == 1
         });
         let has_done = hist
             .events
             .iter()
             .any(|ev| ev.kind == "turn_finished" && ev.payload["text"] == "scheduled run complete");
-        if has_origin && has_done {
+        if has_origin && has_unattended && has_done {
             scheduled_finished = true;
             break;
         }
@@ -1999,16 +2005,19 @@ async fn schedule_at_delivers_prompt_and_supports_cli_python_and_foreground_deni
         "    print('FG_DENIED:' + str(exc))\n",
     );
     let home = root.path.join("home");
+    let fg_ws = workspace.clone();
+    let fg_state = state.clone();
+    let fg_cfg = config_path.clone();
     let fg_child = tokio::task::spawn_blocking(move || {
         Command::new(env!("CARGO_BIN_EXE_praxis"))
             .env("HOME", &home)
             .env("PRAXIS_API_KEY", "rpc-test-key")
             .arg("--workspace")
-            .arg(&workspace)
+            .arg(&fg_ws)
             .arg("--state-dir")
-            .arg(&state)
+            .arg(&fg_state)
             .arg("--config")
-            .arg(&config_path)
+            .arg(&fg_cfg)
             .args(["exec", "--foreground", "test fg schedule"])
             .output()
     });
@@ -2036,6 +2045,115 @@ async fn schedule_at_delivers_prompt_and_supports_cli_python_and_foreground_deni
     gateway.respond(final_answer("done"))?;
     let fg_status = fg_child.await??;
     assert!(fg_status.status.success());
+
+    // A scheduled trigger on a `user_paused` session must retain the message
+    // instead of unpausing or starting a new turn.
+    let cancel_turn: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: workspace.display().to_string(),
+                turn: TurnOp::Execute {
+                    python: false,
+                    command: "sleep 30".into(),
+                },
+                session_id: Some(session.clone()),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(config_path.display().to_string()),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    let _: Value = client
+        .request(
+            "turn/cancel",
+            praxis::rpc::types::TurnCancelParams {
+                session_id: session.clone(),
+                turn_id: Some(cancel_turn.turn_id.clone()),
+                origin: None,
+            },
+        )
+        .await?;
+    loop {
+        match sub.next().await {
+            Some(Ok(SessionNotification::Event { turn_id, kind, .. }))
+                if turn_id == cancel_turn.turn_id && kind == "turn_cancelled" =>
+            {
+                break;
+            }
+            Some(Ok(_)) => continue,
+            other => return Err(format!("expected turn_cancelled, got {other:?}").into()),
+        }
+    }
+    let paused_sched: Value = client
+        .request(
+            "schedule/add",
+            json!({
+                "session_id": session,
+                "prompt": "retained while paused",
+                "kind": "at",
+                "spec": "1s",
+            }),
+        )
+        .await?;
+    let paused_id = paused_sched["id"].as_str().unwrap().to_owned();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut retained_seen = false;
+    while Instant::now() < deadline {
+        let hist: SessionHistoryResult = client
+            .request(
+                "session/history",
+                SessionHistoryParams {
+                    session_id: session.clone(),
+                    after: 0,
+                    limit: None,
+                    origin: None,
+                },
+            )
+            .await?;
+        let has_retained = hist.events.iter().any(|ev| {
+            ev.kind == "inbox_queued"
+                && ev.payload["text"] == "retained while paused"
+                && ev.payload["target_turn"] == "inbox"
+                && ev.payload["from"] == format!("schedule:{paused_id}")
+        });
+        if has_retained {
+            retained_seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        retained_seen,
+        "scheduled message did not enter retained inbox"
+    );
+    // Give the daemon a brief moment and confirm no turn started or model request arrived.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        gateway.requests.try_recv().is_err(),
+        "paused session must not start a turn"
+    );
+    let hist: SessionHistoryResult = client
+        .request(
+            "session/history",
+            SessionHistoryParams {
+                session_id: session,
+                after: 0,
+                limit: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert!(
+        !hist
+            .events
+            .iter()
+            .any(|ev| ev.kind == "user_message" && ev.payload["content"] == "retained while paused"),
+        "{hist:?}"
+    );
 
     Ok(())
 }
