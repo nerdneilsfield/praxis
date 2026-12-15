@@ -969,6 +969,7 @@ impl Session {
                 "instructions": instructions,
                 "tools": tools,
                 "tool_choice": "none",
+                "turn_id": turn,
                 "store": false,
                 "stream": true
             }))?;
@@ -1166,6 +1167,7 @@ impl Session {
                 "instructions": instructions,
                 "tools": tools,
                 "tool_choice": "auto",
+                "turn_id": self.history.turn_id(),
                 "store": false,
                 "stream": true
             }))?;
@@ -1437,6 +1439,7 @@ impl Session {
             "instructions": instructions,
             "tools": tools,
             "tool_choice": "none",
+            "turn_id": self.history.turn_id(),
             "store": false,
             "stream": true
         }))?;
@@ -1495,7 +1498,7 @@ impl Session {
             self.history.event("user_message", &request)?;
             let mut input = context_budget::values(&self.view(&self.restore()?)?);
             input.push(request);
-            let response=model.respond(json!({"input":input,"instructions":snapshot.instructions(),"tools":snapshot.tools(),"tool_choice":"none","store":false,"stream":true}))?;
+            let response=model.respond(json!({"input":input,"instructions":snapshot.instructions(),"tools":snapshot.tools(),"tool_choice":"none","turn_id":self.history.turn_id(),"store":false,"stream":true}))?;
             self.record_response_usage(&response, "distill", None)?;
             self.history
                 .event("model_output", &json!(response.output))?;

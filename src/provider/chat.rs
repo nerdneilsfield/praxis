@@ -87,6 +87,7 @@ impl Chat {
 
 impl Provider for Chat {
     fn respond(&mut self, request: Value) -> Result<ProviderResponse> {
+        let turn_id = request["turn_id"].as_str().map(str::to_owned);
         let (request, tool_choice) = request_from(request)?;
         let mut options = request_options(self.api, self.max_tokens, self.effort.as_deref())?;
         if let Some(tool_choice) = tool_choice {
@@ -104,6 +105,7 @@ impl Provider for Chat {
             delta,
             runtime,
         } = self;
+        let headers = expand_turn_headers(headers, turn_id.as_deref());
         let mut exchange = Box::pin(exchange(
             client,
             target.clone(),
@@ -127,16 +129,31 @@ impl Provider for Chat {
     }
 }
 
+fn expand_turn_headers(
+    headers: &BTreeMap<String, String>,
+    turn_id: Option<&str>,
+) -> BTreeMap<String, String> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let value = match turn_id {
+                Some(id) if value.contains("{turn_id}") => value.replace("{turn_id}", id),
+                _ => value.clone(),
+            };
+            (name.clone(), value)
+        })
+        .collect()
+}
+
 async fn exchange(
     client: &Client,
     mut target: ServiceTarget,
     request: ChatRequest,
     mut options: ChatOptions,
-    headers: &BTreeMap<String, String>,
+    mut headers: BTreeMap<String, String>,
     oauth: Option<&(AuthStore, String)>,
     mut delta: Option<&mut DeltaSink>,
 ) -> Result<ProviderResponse> {
-    let mut headers = headers.clone();
     if let Some((auth, provider)) = oauth {
         let credentials = auth.credentials(provider).await?;
         if matches!(provider.as_str(), "minimax-code" | "minimax-code-global") {

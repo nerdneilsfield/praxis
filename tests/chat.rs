@@ -923,7 +923,7 @@ fn custom_provider_session_id_header_is_expanded_per_session() {
             "baseUrl": format!("{}/v1", server.base_url()),
             "api": "openai-completions",
             "apiKey": "key",
-            "headers": {"x-session-id": "{session_id}"},
+            "headers": {"x-session-id": "{session_id}", "x-turn-id": "{turn_id}"},
             "models": [{"id": "m", "contextWindow": 128000, "maxTokens": 4096}]
         }}})
         .to_string(),
@@ -945,7 +945,8 @@ fn custom_provider_session_id_header_is_expanded_per_session() {
     let mock = server.mock(|when, then| {
         when.method(POST)
             .path("/v1/chat/completions")
-            .header("x-session-id", expected_session);
+            .header("x-session-id", expected_session)
+            .header("x-turn-id", "t1");
         then.status(200)
             .header("content-type", "text/event-stream")
             .body(body);

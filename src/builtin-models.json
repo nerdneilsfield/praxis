@@ -441,7 +441,9 @@
       "api": "openai-completions",
       "apiKeyEnv": "OPENCODE_API_KEY",
       "headers": {
-        "x-opencode-session": "{session_id}"
+        "x-opencode-session": "{session_id}",
+        "x-opencode-request": "{turn_id}",
+        "x-opencode-client": "praxis"
       },
       "models": [
         {

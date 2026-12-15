@@ -168,7 +168,7 @@ workspaces = ["~/src/repo"]
 
 目录中的模型统一以 `<provider>/<id>` 注册；通过 `[model].name`、`--model`、`PRAXIS_MODEL` 或 `/model` 选择时可传入 `<provider>/<id>`，当某个 `id` 在目录中唯一时可直接传 `<id>`。每个 provider 支持配置 `name`、`baseUrl`、`defaultModel`、`api`、`apiKey`、`apiKeyEnv` 与 `headers`，单个模型条目可覆盖 `baseUrl` 与 `api`，并配置 `name`、`contextWindow`（默认 `128000`）、`maxTokens`（默认 `16384`）与 `cost`；`api` 可取 `"openai-responses"`、`"openai-completions"`、`"anthropic-messages"` 或 `"openai-codex-responses"`。
 
-`apiKey` 与 `headers` 字段值支持 `$VAR` / `${VAR}` 与 `~` 展开，也支持以 `!` 开头通过 `/bin/sh -c <cmd>` 取值（如 `"!pass show api/openai"`，取标准输出并去除首尾空白）；`headers` 值中的 `{session_id}` 会在构建请求时替换为当前 Praxis 会话 ID（内置 `opencode-go` 与 `minimax-code` / `minimax-code-global` 亦通过该配置发送会话头，用户 `models.json` 为同一 provider 配置 `headers` 时会覆盖内置请求头）。`models.json` 引用到的环境变量名会自动加入子进程环境变量过滤清单，防止模型执行的命令或本地 MCP 服务意外读取用户密钥，展开后的凭据与请求头值也不会写入 `history.db`。`cost` 下的 `input`、`cacheRead`、`cacheWrite` 与 `output` 单位均为美元 / 百万 token。
+`apiKey` 与 `headers` 字段值支持 `$VAR` / `${VAR}` 与 `~` 展开，也支持以 `!` 开头通过 `/bin/sh -c <cmd>` 取值（如 `"!pass show api/openai"`，取标准输出并去除首尾空白）；`headers` 值还支持 `{session_id}`（Praxis 会话 ID）与 `{turn_id}`（当前回合 ID）模板变量，在构建请求时替换为对应 ID（内置 `opencode-go` 通过该配置发送 `x-opencode-session`、`x-opencode-request` 与 `x-opencode-client`，`minimax-code` / `minimax-code-global` 发送 `x-mavis-session-id`；用户 `models.json` 为同一 provider 配置 `headers` 时会覆盖内置请求头）。`models.json` 引用到的环境变量名会自动加入子进程环境变量过滤清单，防止模型执行的命令或本地 MCP 服务意外读取用户密钥，展开后的凭据与请求头值也不会写入 `history.db`。`cost` 下的 `input`、`cacheRead`、`cacheWrite` 与 `output` 单位均为美元 / 百万 token。
 
 ## 项目配置 `.praxis/project.toml`
 
