@@ -10,6 +10,7 @@ use super::{
     term::Term,
     theme,
 };
+use crate::refine::visible;
 use ratatui::{
     Frame,
     buffer::Buffer,
@@ -347,7 +348,7 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
             let lines: Vec<&str> = confirm.question.diff.lines().collect();
             let start = confirm.scroll.min(lines.len().saturating_sub(body));
             let mut out = vec![Line::styled(
-                confirm.question.title(),
+                visible(&confirm.question.title()),
                 theme::fg(theme::WARN).add_modifier(Modifier::BOLD),
             )];
             out.extend(
@@ -355,7 +356,7 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
                     .iter()
                     .skip(start)
                     .take(body)
-                    .map(|line| Line::styled((*line).to_owned(), theme::diff_color(line))),
+                    .map(|line| Line::styled(visible(line), theme::diff_color(line))),
             );
             let revert = confirm.question.kind == ConfirmKind::Revert;
             let mut line = vec![

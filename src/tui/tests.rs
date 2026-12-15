@@ -634,3 +634,37 @@ fn auth_status_runs_during_a_turn() {
         [(_, Effect::Login(crate::auth::AuthCommand::Status))]
     ));
 }
+
+#[test]
+fn tool_output_shows_control_characters_escaped() {
+    let mut app = app();
+    let mut screen = Screen::new(70, 24);
+    app.apply(event(
+        1,
+        "t1",
+        "model_output",
+        json!([{"type": "function_call", "name": "python", "call_id": "c1",
+                "arguments": json!({"code": "print(1)"}).to_string()}]),
+    ));
+    app.apply(event(
+        2,
+        "t1",
+        "execution_started",
+        json!({"execution_id": "e1", "call_id": "c1"}),
+    ));
+    app.apply(event(
+        3,
+        "t1",
+        "execution_finished",
+        json!({
+            "execution_id": "e1", "call_id": "c1", "duration_ms": 1,
+            "output": json!({"exitCode": 0, "output": "safe\x1b[2Jtail \u{202e}txt.exe\nA\tB"}).to_string(),
+        }),
+    ));
+    screen.paint(&mut app);
+    let text = screen.joined();
+    assert!(
+        text.contains("safe\\u{1b}[2Jtail \\u{202e}txt.exe") && text.contains("A    B"),
+        "{text}"
+    );
+}

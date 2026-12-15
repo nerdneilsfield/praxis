@@ -75,6 +75,11 @@ impl Exec {
             String::new()
         };
         let exit = value["exitCode"].as_i64();
+        let output = output
+            .lines()
+            .map(|line| crate::refine::visible(&line.replace('\t', "    ")))
+            .collect::<Vec<_>>()
+            .join("\n");
         Self {
             language,
             code,

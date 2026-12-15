@@ -260,29 +260,32 @@ fn prepare(history: &History) -> Result<Prepared> {
     })
 }
 
+/// A path may hold a newline or a control character; it is escaped, so that
+/// it cannot add lines to the preview.
 fn describe(change: &Change) -> String {
+    let path = crate::refine::visible(&change.path);
     match (&change.before, &change.after) {
         (None, Some(after)) => format!(
             "delete {} (recorded {}, {})",
-            change.path,
+            path,
             bytes(after.data.len()),
             mode(after.mode)
         ),
         (Some(before), None) => format!(
             "restore deleted {} ({}, {})",
-            change.path,
+            path,
             bytes(before.data.len()),
             mode(before.mode)
         ),
         (Some(before), Some(after)) => format!(
             "restore {} (before {} {}, after {} {})",
-            change.path,
+            path,
             bytes(before.data.len()),
             mode(before.mode),
             bytes(after.data.len()),
             mode(after.mode),
         ),
-        (None, None) => format!("ignore incomplete evidence for {}", change.path),
+        (None, None) => format!("ignore incomplete evidence for {path}"),
     }
 }
 

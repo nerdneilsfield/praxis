@@ -717,7 +717,12 @@ impl Driver {
                     Ok(text) => {
                         let lines = text
                             .lines()
-                            .map(|line| Line::styled(line.to_owned(), theme::diff_color(line)))
+                            .map(|line| {
+                                Line::styled(
+                                    crate::refine::visible(&line.replace('\t', "    ")),
+                                    theme::diff_color(line),
+                                )
+                            })
                             .collect();
                         self.app.show_diff(lines);
                     }

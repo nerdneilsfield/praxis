@@ -271,7 +271,9 @@ pub(crate) fn diff(old: &str, new: &str) -> String {
     out
 }
 
-fn visible(line: &str) -> String {
+/// The line with control characters and bidi overrides written as escapes,
+/// so that shown text cannot move the cursor or reorder what is on screen.
+pub(crate) fn visible(line: &str) -> String {
     let mut out = String::new();
     for ch in line.chars() {
         if ch.is_control()
