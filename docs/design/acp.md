@@ -41,7 +41,7 @@
 | --- | --- |
 | `turn_finished` | `end_turn` |
 | `turn_cancelled` | `cancelled` |
-| `turn_failed`，原因为 `output_limit` | `max_tokens` |
+| `turn_failed`（`reason` 为 `output_limit`） | `max_tokens`（常规回合输出截断由 Core 自动延续，通常不以此结束） |
 | 其他 `turn_failed` 或连接断开 | JSON-RPC 错误，`data` 带失败原因 |
 
 ## 取消与权限

@@ -12,7 +12,7 @@
 
 库只使用标准库。库文件与宿主由同一个二进制写出，Daemon 换了二进制会重启解释器，所以两侧的协议总是同一版本，不做版本协商。
 
-Bash 解释器里继续使用 `praxis host ...` 子命令。两者调用同一套宿主请求，行为一致。
+Bash 解释器里通过 `praxis host agent spawn` 与 `wait` 组合调用子会话，Python 侧提供封装两步的 `praxis.delegate`，两者底层共用同一套宿主请求。
 
 ## 调用约定
 
@@ -151,7 +151,7 @@ context.unpin(seq: int) -> None
 
 ## 系统提示
 
-系统提示只常驻库已经加载、模块名 `praxis`、`await praxis.history.read(limit=20)` 以及并发 `spawn` 两个子会话再分别 `wait` 的简短示例，不把完整 API 清单固定在系统前缀里，以免模型每次推理都为此付费。完整说明由 `help(praxis)` 和各函数的 docstring 提供，MCP 工具的参数结构也由 `mcp.tools(server)` 按需取得。
+系统提示列出当前实际加载的模块概览——包括 `praxis` 异步库（支持顶层 `await`）、`history`/`output`/`process`/`skills`/`mcp`/`context`、子会话操作（`spawn`、`wait`、`agents`、`delegate`、`parent`）、跨会话协作（`sessions()`、`session(ref)` 及其方法、`reply`）和组操作（`group(name)`），并附上 `await praxis.history.read(limit=20)` 与并发 `spawn` 再 `wait` 的简短示例，不把完整函数签名、docstring 或参数 schema 固定在系统前缀里，以免模型每次推理都为此付费。完整参数与文档由 `help(praxis)` 提供，MCP 工具结构由 `mcp.tools(server)` 按需取得。
 
 ## 权限
 

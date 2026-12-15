@@ -43,15 +43,15 @@ Core 不解析文本命令。斜杠命令属于 [TUI](tui.md) 输入框的语法
 | 发生了什么 | 哪一部分停止 | 接下来能做什么 |
 | --- | --- | --- |
 | 命令退出或 Python 抛错 | 当前命令或程序 | 模型读取退出码、异常和输出，自己决定下一步 |
+| 非法函数名、缺参数或参数 JSON 无效 | 该次调用未进入执行 | 记录带 `error` 的 `execution_finished`；参数可序列化成对象时按原 `call_id` 返回错误输出，否则跳过并向模型追加改正提示，回合继续 |
 | 单次执行超时 | 当前解释器和它等待的子调用 | 模型收到 `timedOut`、`elapsedMs` 和 `outputId`，可以读取已有输出并继续 |
-| 用户取消 | 当前回合、待执行调用及所属后台进程 | 接着上次现场发新消息，查看已经发生的变更，或撤销文件修改 |
+| 输出达到上限或空响应 | 单次模型响应 | `output_limit` 时仍执行本响应中有效调用，再附续写提示继续回合（仅 `compact` 遇到 `output_limit` 时返回失败）；空响应附提示继续 |
+| 用户或父会话取消 | 当前回合、待执行调用及所属后台进程 | 接着上次现场发新消息，查看已经发生的变更，或撤销文件修改；原因记入下一回合输入 |
 | 终端断开或服务退出 | 客户端订阅或本地过程 | Daemon 继续托管回合；若服务进程异常退出，下次恢复把未完结调用记为 `unknown` |
 
 模型可用 `timeout_ms` 选择本次等待时间。用户设置了 `[execution].timeout_ms` 时，两者取较短者；两者都省略时，Praxis 不设置执行期限。单独启动的 `process.start` 进程属于回合，可以跨多次调用读取，回合结束或取消时回收。
 
-模型因输出上限停止时，本次响应中的调用一个也不执行，包括已经完整的调用。已有文本照常记录和显示，回合以 `turn_failed` 结束，`reason` 为 `output_limit`。三种协议的触发条件不同：Anthropic 是 `stop_reason=max_tokens`，Chat Completions 是 `finish_reason=length`，Responses 是 `incomplete` 且原因为 `max_output_tokens`。纯文本回答被截断时同样如此，不记为 `turn_finished`，被截断的调用不进入后续上下文。
-
-取消或失败后，已完成的操作及结果进入后续上下文，缺少结果的调用记为中断或未知。服务进程本身退出时，磁盘可能已经改变，内存中的撤销基线也可能丢失。恢复依据已提交事件，不自动重跑命令。
+取消或失败后，已完成的操作及结果进入后续上下文，缺少结果的调用记为中断或未知。再次开启后续回合重放历史时，先前回合的 `turn_cancelled` 与 `turn_failed` 会一并重放为包含原因的提示项，让新回合里的模型知道上次任务为何中断。服务进程本身退出时，磁盘可能已经改变，内存中的撤销基线也可能丢失。恢复依据已提交事件，不自动重跑命令。
 
 ## 工作区里的程序
 
@@ -119,7 +119,7 @@ Core 通过会话收件箱读取补充消息。工具调用和结果全部配对
 
 新会话、`reload` 和 `compact` 形成更新目录的时机。目录为空时省略；非空时注入可按需调用的技能名称和一句话简介，以及已启用 MCP 服务的名称。具体技能正文和 MCP 工具 JSON Schema 仅在模型请求 `skills.read` 或 `mcp.tools` 时按需读取。会话窗口内观察到增删时，在下一轮输入尾部告知变化，历史前缀保持原样以维持缓存稳定。
 
-派生子会话时沿用父会话的模型与推理强度（调用方可分别覆盖），认证沿用对应账户。子会话继承父会话的工作区与入口快照，拥有独立的事件历史与解释器；传入 `worktree=true` 时可分配独立的 Git worktree，未传入时共享同一工作区文件系统。父回合启动委派时即写入 `agent_spawned` 并记录 `childSessionId`，即使父调用提前结束，用户也能找到子会话已经完成的工作。
+派生子会话时沿用父会话的模型与推理强度（调用方可分别覆盖），认证沿用对应账户。子会话继承父会话的工作区、显式 `--config` 配置文件路径与入口快照，拥有独立的事件历史与解释器；传入 `worktree=true` 时可分配独立的 Git worktree，未传入时共享同一工作区文件系统。父回合启动委派时即写入 `agent_spawned` 并记录 `childSessionId`，即使父调用提前结束，用户也能找到子会话已经完成的工作。
 
 父任务的总用量可以展开到各个子会话，按产生请求的会话分别记账；并行委派的费用相加，墙钟时间从父任务起止时间计算。是否委派、交给谁、如何使用答复由调用方决定。
 
@@ -168,7 +168,7 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 | `turn_started` | 生命周期 | `kind`（`message`、`compact`、`refine`、`distill`）、`depth`、`unattended`，可选 `origin`、`from`、`from_name` |
 | `turn_finished` | 生命周期 | `text` |
 | `turn_cancelled` | 生命周期 | `reason` |
-| `turn_failed` | 生命周期 | `reason`（输出截断时为 `"output_limit"`） |
+| `turn_failed` | 生命周期 | `reason`（失败原因说明） |
 | `question_asked` | 生命周期 | `question_id`、`from`、`text` |
 | `question_answered` | 生命周期 | `question_id`、`text` |
 | `inbox_queued` | 生命周期 | `text`，可选 `origin`、`from`、`from_name`、`question_id` |
@@ -195,7 +195,7 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 
 | 标识 | 作用域与语义 |
 | --- | --- |
-| `session_id`、`turn_id` | 哪段工作、哪次用户任务 |
+| `session_id`、`turn_id` | 哪段工作、哪次用户任务（会话、快照、产物、回调、通知、问题与待决定事项编号均使用小写连字符 UUID） |
 | `seq`、`cursor` | 单会话内已提交事件的递增序号，以及跨全部会话的全局存储顺序号 |
 | `call_id`、`execution_id` | 模型发出的调用与宿主实际执行的程序 |
 | `outputId` | 后续可经 `praxis host output lines` 重新分页读取的产物文件索引 |

@@ -93,7 +93,7 @@ praxis auth status                             # 查看全部内置账户的登�
 praxis models --refresh                        # 刷新远端模型目录缓存
 praxis models                                  # 列出可用模型、协议与单价
 praxis exec --session <id> "继续修复测试"      # 在指定会话继续运行
-praxis sessions --all                          # 列出全部工作区会话及子会话
+praxis sessions --all                          # 列出全部项目会话及子会话
 praxis session <id> revert                     # 确认后撤销最近一轮文件改动
 praxis groups                                  # 查看当前会话组
 ```

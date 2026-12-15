@@ -20,7 +20,7 @@ turn continues in background · praxis --session <id>
 
 通过全局选项 `--remote <HOST>` 或环境变量 `PRAXIS_REMOTE` 可连接远端机器上的 Daemon。客户端运行 `ssh -T <HOST> praxis daemon proxy`，在其标准输入输出上转发 JSON-RPC 请求。
 
-- 远端模式下不读取本地配置文件，也不访问本地状态目录（TUI 恢复标签页索引除外，索引按远端主机与工作区保存在本地 `<state_dir>/tui-tabs/` 下）。
+- 远端模式下不读取本地配置文件，也不访问本地状态目录（TUI 恢复标签页索引除外，索引按远端主机与 `project` 保存在本地 `<state_dir>/tui-tabs/` 下）。
 - 传给命令的 `--workspace` 是远端主机上的路径，支持以 `~` 开头由远端展开；需要工作区的操作在远端模式下必须显式提供 `--workspace`。
 - 远端构建标识与本机不一致时，命令行标准错误输出警告并继续运行，客户端不替远端重启 Daemon。
 - 远端模式下，`daemon` 仅允许 `status` 与 `stop`；`auth login`、`auth logout` 与 `exec --foreground` 不可在远端模式下执行。
@@ -38,7 +38,7 @@ turn continues in background · praxis --session <id>
 | 全局选项 | `-h`, `--help` | 输出命令行帮助 |
 | 全局选项 | `-V`, `--version` | 输出版本号 |
 | 启动选项 | `--session <ID>` | 在当前工作区续接指定会话（与 `--last` 互斥） |
-| 启动选项 | `--last` | 续接当前工作区最近一次活动的会话 |
+| 启动选项 | `--last` | 续接当前 `project` 最近一次活动的会话 |
 | 启动选项 | `--model <NAME>` | 为新会话指定模型名或 `<provider>/<id>` 标识 |
 | 启动选项 | `--effort <LEVEL>` | 为新会话指定推理强度：`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max` |
 | 启动选项 | `--base-url <URL>` | 覆盖直连或非 OAuth provider 的模型接口地址；OAuth 账户保持内置官方地址 |
@@ -51,7 +51,7 @@ turn continues in background · praxis --session <id>
 | --- | --- |
 | `praxis [OPTIONS] [PROMPT]` | 在终端打开 TUI，可附带首条消息；无终端时以退出码 `2` 失败 |
 | `praxis exec [OPTIONS] <PROMPT>` | 非交互执行一轮。`<PROMPT>` 为 `-` 时从标准输入读取原文；`--json` 输出 JSONL 事件流；`--foreground` 在当前进程执行而不经过 Daemon；`--yes` 自动接受所有确认 |
-| `praxis sessions [--all] [--json]` | 列出当前工作区会话；`--all` 列出全部工作区，并将子会话缩进列在其父会话下方 |
+| `praxis sessions [--all] [--json]` | 列出当前 `project`（Git 仓库主检出及其 worktree 共用）的顶层会话；`--all` 列出全部项目，并将子会话缩进两空格列在其父会话下方 |
 | `praxis groups` | 列出所有会话组及其创建者和成员数量 |
 | `praxis group <NAME> create` | 创建指定名称的组 |
 | `praxis group <NAME> show` | 列出组成员 ID、名称及运行状态 |
@@ -87,7 +87,7 @@ turn continues in background · praxis --session <id>
 | `revert [--yes]` | 撤销最近一次有文件变更的回合，说明见下文“文件撤销” |
 | `name <NAME>` | 为会话设置 Daemon 内唯一的名称（不可在回合内 `praxis host` 环境执行） |
 | `watches` / `unwatch <WATCH>` | 列出或删除该会话登记的跨会话回调 |
-| `worktree remove [--force]` | 删除子会话的 Git worktree 目录并保留分支 |
+| `worktree remove [--force]` | 删除子会话的 Git worktree 目录并保留分支（忙碌时拒绝；移除后保留只读历史，不再受理新回合） |
 
 > 警示：当子会话的 worktree 目录仍有未提交改动或相对父工作区 `HEAD` 有未合并提交时，`praxis session <ID> worktree remove` 默认拒绝移除。传入 `--force` 会直接删除该目录内尚未提交或未合并的文件改动且无法恢复，运行前先提交或合并需要的分支修改。
 
@@ -155,14 +155,14 @@ TUI 运行于终端主屏幕（inline 模式），已完成的输出直接写入
 | 标签页 | `Alt+W` | 关闭当前标签页（不中断后台会话与回合） |
 | 视图切换 | `Ctrl+O` | 展开或收起底部区当前正在运行的执行详情 |
 | 视图切换 | `Ctrl+T` | 打开完整对话与工具记录分页弹窗 |
-| 视图切换 | `Ctrl+P` | 打开当前工作区会话选择器 |
+| 视图切换 | `Ctrl+P` | 打开当前 `project` 会话选择器 |
 | 视图切换 | `Ctrl+G` | 打开多会话看板 |
 
 ### 弹窗与看板操作
 
 | 弹窗或视图 | 触发入口 | 操作按键与行为 |
 | --- | --- | --- |
-| 选择框 | `/login`、`/model`、`Ctrl+P` | `↑` / `↓` 移动，`Enter` 选中，`Esc` 关闭，输入字符按关键字即时过滤列表；`Ctrl+P` 列出当前工作区会话并标注运行状态、待决定事项、失败状态、待交付消息数及子会话折叠计数（`▸ N 个子会话`） |
+| 选择框 | `/login`、`/model`、`Ctrl+P` | `↑` / `↓` 移动，`Enter` 选中，`Esc` 关闭，输入字符按关键字即时过滤列表；`Ctrl+P` 列出当前 `project` 顶层会话并标注运行状态、待决定事项、失败状态、待交付消息数及子会话折叠计数（`▸ N 个子会话`） |
 | 分页器 | `Ctrl+T`、`/diff` | `q` / `Esc` 关闭；`↑` / `k`、`↓` / `j` 逐行滚动；`PageUp`、`PageDown` / `Space` 翻页；`Home` / `g`、`End` / `G` 跳到首尾；`←` / `h`、`→` / `l` 横向滚动长代码行 |
 | 确认框 | 写入与撤销审批 | `y` / `Y` 同意，`n` / `N` 或 `Esc` 拒绝，`↑` / `↓` 与 `PageUp` / `PageDown` 滚动预览内容。在写入确认时按 `Ctrl+C` 会拒绝并同时取消回合；在撤销确认时按 `Ctrl+C` 仅拒绝 |
 | 看板 | `Ctrl+G` / `/board` | `↑` / `k`、`↓` / `j` 选择会话，`Tab` 切换分格模式，`Space` 勾选或取消关注（分格最多同时展示 4 个会话进度），`Enter` 在标签页中打开，`m` 发送 `queue` 消息，`s` 发送 `steer` 补充，`x` 取消活动回合，`a` 应答当前待决定事项，`Esc` 退出看板 |

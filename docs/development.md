@@ -66,7 +66,7 @@ cargo bench --bench session_resume
 | `src/auth.rs` / `src/auth/{codex,minimax,zcode}.rs` | `auth.json` 读写、OAuth 授权刷新与 API key 管理 |
 | `src/provider.rs` / `src/provider/chat.rs` | 基于 `genai` 的多协议模型调用适配器、用量计量与错误处理 |
 | `src/context.rs` / `src/context_budget.rs` / `src/checkpoint.rs` | `AGENTS.md`/`MEMORY.md` 入口快照、工作视图预算裁剪与压缩检查点 |
-| `src/history.rs` / `migrations/001.sql`..`006.sql` | SQLite WAL 持久化、迁移、事件读写、崩溃恢复、锁、收件箱、组与回调表 |
+| `src/history.rs` / `migrations/001.sql`..`007.sql` | SQLite WAL 持久化、迁移、事件读写、崩溃恢复、锁、收件箱、组、回调与 `project` 列 |
 | `src/undo.rs` | 会话文件基线对比与还原，限制边界见 [核心设计](design/core.md) |
 | `src/runtime.rs` / `src/host.rs` / `src/python/praxis/__init__.py` | 持久化 Bash/Python 解释器、`PRAXIS_HOST` 本地回连服务与内嵌 `praxis` Python 库 |
 | `src/cancel.rs` / `src/process.rs` / `src/worktree.rs` | 进程组取消、后台进程生命周期管理与子会话 Git worktree 操作 |

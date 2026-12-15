@@ -98,7 +98,7 @@
 | `[[remote]].channel` | 必填 | 允许的远程渠道标识（如 `"feishu"`） |
 | `[[remote]].user` | 必填 | 该渠道允许接入的用户标识 |
 | `[[remote]].allow` | `[]` | 权限集合，元素可为 `"read"`、`"message"`、`"control"`、`"decide"` |
-| `[[remote]].workspaces` | `[]` | 允许该来源操作的工作区路径列表；支持 `~` 与环境变量展开，展开后须为绝对路径 |
+| `[[remote]].workspaces` | `[]` | 允许该来源操作的路径列表；支持 `~` 与环境变量展开，展开后须为绝对路径并按所属 `project` 校验权限 |
 | `[[bridge]].name` | 必填 | Bridge 标识，非空且不含 `/`；输出日志至 `<state_dir>/bridge-<name>.log` |
 | `[[bridge]].command` | 必填 | Bridge 启动命令 |
 | `[[bridge]].args` | `[]` | 传递给 Bridge 命令的参数数组 |
