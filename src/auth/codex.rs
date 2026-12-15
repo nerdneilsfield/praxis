@@ -24,7 +24,10 @@ const EXTRA_AUTH_PARAMS: &[(&str, &str)] = &[
     ("originator", "praxis"),
 ];
 
-pub(super) async fn login(http: &OAuthHttpClient) -> Result<StoredCredential> {
+pub(super) async fn login(
+    http: &OAuthHttpClient,
+    show: &(dyn Fn(&str) + Sync),
+) -> Result<StoredCredential> {
     let listener = bind_callback()?;
     let port = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
@@ -45,7 +48,7 @@ pub(super) async fn login(http: &OAuthHttpClient) -> Result<StoredCredential> {
         request = request.add_extra_param(*name, *value);
     }
     let (url, csrf) = request.url();
-    println!("Open this URL to log in:\n\n  {url}\n");
+    show(&format!("Open this URL to log in:\n\n  {url}\n"));
     let _ = webbrowser::open(url.as_str());
 
     let (code, state) = tokio::time::timeout(LOGIN_TIMEOUT, wait_for_callback(listener))

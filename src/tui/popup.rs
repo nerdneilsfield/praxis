@@ -114,10 +114,84 @@ pub struct Pager {
     pub left: u16,
 }
 
+/// What a submitted form does with its values.
+pub enum FormKind {
+    /// Save an API key: the key.
+    ApiKey {
+        label: String,
+        provider: String,
+        account: Option<String>,
+    },
+    /// Connect a custom provider: id, base URL, API format and key.
+    Custom { account: Option<String> },
+    /// Log in to a named account: provider and account name.
+    Account,
+}
+
+pub struct Field {
+    pub label: &'static str,
+    pub value: String,
+    /// The value is shown as dots.
+    pub secret: bool,
+}
+
+/// A few lines of text the user types in, one field at a time.
+pub struct Form {
+    pub kind: FormKind,
+    pub title: String,
+    pub fields: Vec<Field>,
+    pub focus: usize,
+}
+
+impl Form {
+    /// The first empty field has the focus.
+    pub fn new(kind: FormKind, title: String, fields: Vec<Field>) -> Self {
+        let focus = fields.iter().position(|f| f.value.is_empty()).unwrap_or(0);
+        Self {
+            kind,
+            title,
+            fields,
+            focus,
+        }
+    }
+
+    /// Returns the values when Enter on the last field submits the form.
+    pub fn key(&mut self, key: KeyEvent) -> Option<Vec<String>> {
+        let last = self.fields.len() - 1;
+        match key.code {
+            KeyCode::Enter if self.focus == last => {
+                return Some(self.fields.iter().map(|f| f.value.clone()).collect());
+            }
+            KeyCode::Enter | KeyCode::Tab | KeyCode::Down => {
+                self.focus = (self.focus + 1).min(last);
+            }
+            KeyCode::BackTab | KeyCode::Up => self.focus = self.focus.saturating_sub(1),
+            KeyCode::Backspace => {
+                self.fields[self.focus].value.pop();
+            }
+            KeyCode::Char(ch)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.fields[self.focus].value.push(ch);
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// A paste goes into the field as one line.
+    pub fn paste(&mut self, text: &str) {
+        self.fields[self.focus].value.push_str(text.trim());
+    }
+}
+
 pub enum Popup {
     Confirm(Confirm),
     Picker(Picker),
     Pager(Pager),
+    Form(Form),
 }
 
 impl Popup {
@@ -126,7 +200,7 @@ impl Popup {
         match self {
             Self::Pager(_) => true,
             Self::Picker(picker) => picker.kind == PickerKind::Sessions,
-            Self::Confirm(_) => false,
+            Self::Confirm(_) | Self::Form(_) => false,
         }
     }
 }

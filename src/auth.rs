@@ -216,7 +216,13 @@ impl AuthStore {
         })
     }
 
-    pub async fn login(&self, provider: &AuthProvider, account: Option<&str>) -> Result<String> {
+    /// `show` gets what the user has to open or type in the browser.
+    pub async fn login(
+        &self,
+        provider: &AuthProvider,
+        account: Option<&str>,
+        show: &(dyn Fn(&str) + Sync),
+    ) -> Result<String> {
         let account = account.map(validate_account_name).transpose()?;
         let key = account_key(&provider.id, account)?;
         match provider.method {
@@ -225,10 +231,17 @@ impl AuthStore {
         }
         let credential = match provider.id.as_str() {
             id @ ("minimax-code" | "minimax-code-global") => {
-                minimax::login(&account_http()?, id).await?
+                let http = account_http()?;
+                minimax::login(&http, id, show).await?
             }
-            "zcode" => zcode::login(&account_http()?).await?,
-            OPENAI_CODEX => codex::login(&oauth_http(OPENAI_CODEX)?).await?,
+            "zcode" => {
+                let http = account_http()?;
+                zcode::login(&http, show).await?
+            }
+            OPENAI_CODEX => {
+                let http = oauth_http(OPENAI_CODEX)?;
+                codex::login(&http, show).await?
+            }
             GITHUB_COPILOT => {
                 let http = oauth_http(GITHUB_COPILOT)?;
                 let token = device_token(
@@ -237,6 +250,7 @@ impl AuthStore {
                     GITHUB_DEVICE_CODE_URL,
                     GITHUB_ACCESS_TOKEN_URL,
                     Some("read:user"),
+                    show,
                 )
                 .await?;
                 exchange_copilot_token(
@@ -255,6 +269,7 @@ impl AuthStore {
                     KIMI_DEVICE_CODE_URL,
                     KIMI_TOKEN_URL,
                     None,
+                    show,
                 )
                 .await?;
                 kimi_credential(&token, None)?
@@ -548,7 +563,7 @@ fn prompt_secret(prompt: &str) -> Result<String> {
     }
 }
 
-fn parse_custom_api_choice(raw: &str) -> Result<crate::config::ModelApi> {
+pub(crate) fn parse_custom_api_choice(raw: &str) -> Result<crate::config::ModelApi> {
     match raw.trim() {
         "1" => Ok(crate::config::ModelApi::OpenaiResponses),
         "2" => Ok(crate::config::ModelApi::OpenaiCompletions),
@@ -558,20 +573,23 @@ fn parse_custom_api_choice(raw: &str) -> Result<crate::config::ModelApi> {
 }
 
 impl AuthCommand {
+    fn custom(provider: Option<&str>, account: Option<&str>) -> Self {
+        Self::LoginCustom {
+            provider: provider.map(str::to_owned),
+            account: account.map(str::to_owned),
+            base_url: None,
+            api: None,
+        }
+    }
+
     pub fn parse(args: &[&str]) -> Result<Self> {
         match args {
-            ["login", "custom"] => Ok(Self::LoginCustom {
-                provider: None,
-                account: None,
-                base_url: None,
-                api: None,
-            }),
-            ["login", "custom", provider] => Ok(Self::LoginCustom {
-                provider: Some((*provider).to_owned()),
-                account: None,
-                base_url: None,
-                api: None,
-            }),
+            ["login", "custom"] => Ok(Self::custom(None, None)),
+            ["login", "custom", "--account", account] => Ok(Self::custom(None, Some(*account))),
+            ["login", "custom", provider] => Ok(Self::custom(Some(*provider), None)),
+            ["login", "custom", provider, "--account", account] => {
+                Ok(Self::custom(Some(*provider), Some(*account)))
+            }
             ["login", provider] => Ok(Self::Login {
                 provider: (*provider).to_owned(),
                 account: None,
@@ -598,7 +616,7 @@ impl AuthCommand {
             }),
             ["auth", "status"] => Ok(Self::Status),
             _ => Err(
-                "expected login <provider> [--account NAME], login custom, logout <provider> [--account NAME], auth use <provider> [--account NAME] or auth status"
+                "expected login <provider> [--account NAME], login custom [<provider>] [--account NAME], logout <provider> [--account NAME], auth use <provider> [--account NAME] or auth status"
                     .into(),
             ),
         }
@@ -618,11 +636,12 @@ impl AuthCommand {
         config_path: &Path,
         store: &AuthStore,
         providers: &[AuthProvider],
+        show: &(dyn Fn(&str) + Sync),
     ) -> Result<String> {
         match self {
             Self::Login { provider, account } => {
                 let provider = find_provider(providers, &provider)?;
-                store.login(provider, account.as_deref()).await
+                store.login(provider, account.as_deref(), show).await
             }
             Self::LoginCustom {
                 provider,
@@ -645,7 +664,7 @@ impl AuthCommand {
                     )?)?,
                 };
                 let key = prompt_secret(&format!("Enter {id} API key: "))?;
-                let count = crate::config::Config::connect_custom_provider(
+                connect_custom(
                     config_path,
                     store,
                     &id,
@@ -654,17 +673,13 @@ impl AuthCommand {
                     api,
                     &key,
                 )
-                .await?;
-                Ok(format!(
-                    "Connected custom provider {id} ({count} model{})",
-                    if count == 1 { "" } else { "s" }
-                ))
+                .await
             }
             Self::AddAccount => {
                 let provider_id = prompt_line("Provider id: ")?;
                 let provider = find_provider(providers, &provider_id)?;
                 let account = validate_account_name(&prompt_line("Account name: ")?)?.to_owned();
-                store.login(provider, Some(&account)).await
+                store.login(provider, Some(&account), show).await
             }
             Self::Use { provider, account } => {
                 let label = provider_label_or_saved(providers, store, &provider)?;
@@ -704,6 +719,33 @@ impl AuthCommand {
             }
         }
     }
+}
+
+/// Connect a custom provider and say how many models it has.
+pub(crate) async fn connect_custom(
+    config_path: &Path,
+    store: &AuthStore,
+    id: &str,
+    account: Option<&str>,
+    base_url: &str,
+    api: crate::config::ModelApi,
+    key: &str,
+) -> Result<String> {
+    let count = crate::config::Config::connect_custom_provider(
+        config_path,
+        store,
+        id,
+        account,
+        base_url,
+        api,
+        key,
+    )
+    .await?;
+    Ok(format!(
+        "Connected custom provider {} ({count} model{})",
+        id.trim(),
+        if count == 1 { "" } else { "s" }
+    ))
 }
 
 pub fn format_provider_status<'a>(
@@ -801,6 +843,7 @@ async fn device_token(
     device_url: &str,
     token_url: &str,
     scope: Option<&str>,
+    show: &(dyn Fn(&str) + Sync),
 ) -> Result<BasicTokenResponse> {
     let client = BasicClient::new(ClientId::new(client_id.to_owned()))
         .set_device_authorization_url(DeviceAuthorizationUrl::new(device_url.to_owned())?)
@@ -814,8 +857,10 @@ async fn device_token(
         || details.verification_uri().to_string(),
         |url| url.secret().to_owned(),
     );
-    println!("Open {verification_uri}");
-    println!("Enter code: {}", details.user_code().secret());
+    show(&format!(
+        "Open {verification_uri}\nEnter code: {}",
+        details.user_code().secret()
+    ));
     Ok(client
         .exchange_device_access_token(&details)
         .request_async(http, tokio::time::sleep, None)
@@ -999,6 +1044,28 @@ mod tests {
     use httpmock::prelude::*;
 
     #[test]
+    fn login_custom_takes_an_account() {
+        let custom = |provider: Option<&str>| AuthCommand::LoginCustom {
+            provider: provider.map(str::to_owned),
+            account: Some("work".to_owned()),
+            base_url: None,
+            api: None,
+        };
+        assert_eq!(
+            AuthCommand::from_slash("/login custom --account work")
+                .unwrap()
+                .unwrap(),
+            custom(None)
+        );
+        assert_eq!(
+            AuthCommand::from_slash("/login custom acme --account work")
+                .unwrap()
+                .unwrap(),
+            custom(Some("acme"))
+        );
+    }
+
+    #[test]
     fn stores_private_pi_credential() {
         let credential = StoredCredential {
             kind: "oauth".to_owned(),
@@ -1111,6 +1178,7 @@ mod tests {
                 &format!("{}/device", server.base_url()),
                 &format!("{}/token", server.base_url()),
                 Some("read:user"),
+                &|_| {},
             )
             .await
             .unwrap();

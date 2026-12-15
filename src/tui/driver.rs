@@ -5,15 +5,15 @@
 use super::{
     app::{App, Effects, Selection},
     commands::Query,
-    popup::{self, PickerKind, Popup, SessionInfo},
+    popup::{self, Field, Form, FormKind, PickerKind, Popup, SessionInfo},
     state::{Effect, InboxAction, Reply, WorkerConfig},
     term::Term,
     theme, view,
 };
 use crate::{
     ControlOp, Result,
-    auth::{AuthCommand, AuthStore},
-    config::{self, Config, Options},
+    auth::{AuthCommand, AuthMethod, AuthStore},
+    config::{self, Config},
     history,
     rpc::{
         client::{RpcClient, RpcClientError, RpcTarget, rpc_error, watch_to_event},
@@ -38,8 +38,8 @@ use crossterm::{
     cursor::{Hide, Show},
     event::{
         DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, EventStream, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-        PushKeyboardEnhancementFlags,
+        Event, EventStream, KeyCode, KeyEventKind, KeyboardEnhancementFlags,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::{
@@ -120,6 +120,10 @@ enum Msg {
     BoardDone(std::result::Result<BoardData, String>),
     DiffDone(std::result::Result<String, String>),
     CompleteDone(u64, String, Vec<String>),
+    /// What the user has to open or type in the browser to log in.
+    LoginPrompt(String),
+    /// A login ended; the provider it was for, when there is one.
+    LoginDone(Option<String>, std::result::Result<String, String>),
     Hint(String),
     Quit,
 }
@@ -137,7 +141,8 @@ struct Driver {
     rx: UnboundedReceiver<Msg>,
     /// The number of the last worker started; each tab keeps its own.
     generation: u64,
-    login: Option<AuthCommand>,
+    /// The login that runs in the background; Esc stops it.
+    login: Option<AbortHandle>,
     dirty: bool,
     last_draw: Instant,
     resize: Option<Instant>,
@@ -365,11 +370,6 @@ impl Driver {
                 self.resize = None;
                 self.resized()?;
             }
-            if let Some(command) = self.login.take() {
-                drop(events);
-                self.run_login(command)?;
-                events = EventStream::new();
-            }
             if self.app.tabs_changed {
                 self.save_tabs();
             }
@@ -386,6 +386,19 @@ impl Driver {
     fn terminal_event(&mut self, event: Event) {
         self.dirty = true;
         let effects = match event {
+            Event::Key(key)
+                if key.code == KeyCode::Esc
+                    && key.kind == KeyEventKind::Press
+                    && self.login.is_some()
+                    && self.app.popups.is_empty()
+                    && self.app.board.is_none() =>
+            {
+                if let Some(login) = self.login.take() {
+                    login.abort();
+                }
+                self.app.notice("登录已取消");
+                Vec::new()
+            }
             Event::Key(key) => self.app.key(key),
             Event::Paste(text) => {
                 if self.app.board.is_none() {
@@ -710,6 +723,15 @@ impl Driver {
                     }
                     Err(error) => self.app.hint = Some(error),
                 }
+                Vec::new()
+            }
+            Msg::LoginPrompt(text) => {
+                self.app.notice(text);
+                Vec::new()
+            }
+            Msg::LoginDone(provider, result) => {
+                self.login = None;
+                self.login_done(provider, result);
                 Vec::new()
             }
             Msg::CompleteDone(tab_id, word, names) => {
@@ -1084,9 +1106,10 @@ impl Driver {
                     self.app.hint =
                         Some("远程模式下不支持登录，请在远程主机上运行 praxis auth login".into());
                 } else {
-                    self.login = Some(command);
+                    self.auth(command);
                 }
             }
+            Effect::Form(kind, values) => self.form(kind, values),
             Effect::Copy(text) => {
                 let _ = self.term.writer().flush();
                 if let Err(error) = super::copy_text(&text) {
@@ -1231,84 +1254,187 @@ impl Driver {
         }
     }
 
-    /// Login prompts for a key or opens a browser, so the terminal goes back
-    /// to normal for it and the conversation is written again afterwards.
-    fn run_login(&mut self, command: AuthCommand) -> Result<()> {
-        let config = Config::load(Options {
-            workspace: Some(self.app.cfg.workspace.clone()),
-            config: self
-                .app
-                .cfg
-                .config_explicit
-                .then(|| self.app.cfg.config_path.clone()),
-            state_dir: Some(self.app.cfg.state_dir.clone()),
-            model: self.app.cfg.model.clone(),
-            effort: None,
-            base_url: self.app.cfg.base_url.clone(),
-        })?;
-        let store = AuthStore::new(&config.config_path);
-        let providers = config.auth_providers();
+    /// Ask for what a login needs in a form, or run it in the background. The
+    /// terminal stays as it is: keys come from forms and Esc stops a login
+    /// that waits for the browser.
+    fn auth(&mut self, command: AuthCommand) {
+        let path = self.app.cfg.config_path.clone();
+        let providers = Config::auth_providers_from(&path);
+        let field = |label, value: Option<String>, secret| Field {
+            label,
+            value: value.unwrap_or_default(),
+            secret,
+        };
+        let form = match command {
+            AuthCommand::Login { provider, account } => {
+                let Some(info) = providers.iter().find(|p| p.id == provider) else {
+                    self.app
+                        .error(format!("unknown login provider {provider:?}"));
+                    return;
+                };
+                if info.method == AuthMethod::OAuth {
+                    self.app
+                        .notice(format!("正在登录 {} · Esc 取消", info.label));
+                    let command = AuthCommand::Login { provider, account };
+                    self.run_auth(command, path, providers);
+                    return;
+                }
+                let title = match &account {
+                    Some(name) => format!("{} ({name}) API key", info.label),
+                    None => format!("{} API key", info.label),
+                };
+                let kind = FormKind::ApiKey {
+                    label: info.label.clone(),
+                    provider,
+                    account,
+                };
+                Form::new(kind, title, vec![field("API key", None, true)])
+            }
+            AuthCommand::LoginCustom {
+                provider,
+                account,
+                base_url,
+                api,
+            } => Form::new(
+                FormKind::Custom { account },
+                "自定义 provider".into(),
+                vec![
+                    field("Provider id", provider, false),
+                    field("Base URL", base_url, false),
+                    field(
+                        "API format (1 openai-responses · 2 openai-completions · 3 anthropic-messages)",
+                        api,
+                        false,
+                    ),
+                    field("API key", None, true),
+                ],
+            ),
+            AuthCommand::AddAccount => Form::new(
+                FormKind::Account,
+                "添加账号".into(),
+                vec![
+                    field("Provider id", None, false),
+                    field("Account name", None, false),
+                ],
+            ),
+            command => {
+                self.run_auth(command, path, providers);
+                return;
+            }
+        };
+        self.app.popups.push(Popup::Form(form));
+    }
+
+    fn run_auth(
+        &mut self,
+        command: AuthCommand,
+        path: PathBuf,
+        providers: Vec<crate::auth::AuthProvider>,
+    ) {
         let provider = match &command {
-            AuthCommand::Login { provider, .. } => providers.iter().find(|p| &p.id == provider),
+            AuthCommand::Login { provider, .. } | AuthCommand::Use { provider, .. } => {
+                Some(provider.clone())
+            }
             _ => None,
         };
-        let interactive = provider.is_some()
-            || matches!(
-                command,
-                AuthCommand::LoginCustom { .. } | AuthCommand::AddAccount
-            );
-        let kitty = KITTY.load(Ordering::Relaxed);
-        if interactive {
-            self.term.finish()?;
-            restore();
-        }
-        let outcome = std::thread::scope(|scope| {
-            scope
-                .spawn(|| {
-                    tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|error| error.to_string())?
-                        .block_on(
-                            command
-                                .clone()
-                                .execute(&config.config_path, &store, &providers),
-                        )
-                        .map_err(|error| error.to_string())
-                })
-                .join()
-                .unwrap_or_else(|_| Err("login panicked".into()))
+        let tx = self.tx.clone();
+        self.spawn_login(provider, async move {
+            let show = move |text: &str| {
+                let _ = tx.send(Msg::LoginPrompt(text.to_owned()));
+            };
+            command
+                .execute(&path, &AuthStore::new(&path), &providers, &show)
+                .await
+                .map_err(|error| error.to_string())
         });
-        if interactive {
-            enable_raw_mode()?;
-            execute!(io::stdout(), EnableBracketedPaste, Hide)?;
-            if kitty {
-                execute!(
-                    io::stdout(),
-                    PushKeyboardEnhancementFlags(
-                        KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                    )
-                )?;
-                KITTY.store(true, Ordering::Relaxed);
+    }
+
+    fn spawn_login(
+        &mut self,
+        provider: Option<String>,
+        work: impl Future<Output = std::result::Result<String, String>> + Send + 'static,
+    ) {
+        let tx = self.tx.clone();
+        let task = tokio::spawn(async move {
+            let _ = tx.send(Msg::LoginDone(provider, work.await));
+        });
+        if let Some(earlier) = self.login.replace(task.abort_handle()) {
+            earlier.abort();
+        }
+    }
+
+    fn form(&mut self, kind: FormKind, values: Vec<String>) {
+        let path = self.app.cfg.config_path.clone();
+        match kind {
+            FormKind::ApiKey {
+                label,
+                provider,
+                account,
+            } => {
+                let result = AuthStore::new(&path)
+                    .save_api_key(&provider, account.as_deref(), &values[0])
+                    .map(|()| format!("{label} connected"))
+                    .map_err(|error| error.to_string());
+                self.login_done(Some(provider), result);
             }
-            self.app.reflow = true;
-        }
-        self.dirty = true;
-        match outcome {
-            Ok(report) => match provider {
-                Some(provider) => {
-                    if self.app.model.is_none()
-                        && let Some(model) = &provider.default_model
-                    {
-                        self.app.model = Some(format!("{}/{model}", provider.id));
+            FormKind::Custom { account } => {
+                let api = match crate::auth::parse_custom_api_choice(&values[2]) {
+                    Ok(api) => api,
+                    Err(error) => {
+                        self.app.error(error.to_string());
+                        return;
                     }
-                    self.app.notice(format!("{} connected", provider.label));
-                }
-                None => self.app.notice(report),
-            },
-            Err(error) => self.app.error(error),
+                };
+                let id = values[0].trim().to_owned();
+                self.app.notice(format!("正在连接 {id} · Esc 取消"));
+                self.spawn_login(Some(id.clone()), async move {
+                    let store = AuthStore::new(&path);
+                    crate::auth::connect_custom(
+                        &path,
+                        &store,
+                        &id,
+                        account.as_deref(),
+                        &values[1],
+                        api,
+                        &values[3],
+                    )
+                    .await
+                    .map_err(|error| error.to_string())
+                });
+            }
+            FormKind::Account => self.auth(AuthCommand::Login {
+                provider: values[0].trim().to_owned(),
+                account: Some(values[1].trim().to_owned()),
+            }),
         }
-        Ok(())
+    }
+
+    /// Report a login. A tab without a model takes the default of the
+    /// provider, or asks for one when the provider has none.
+    fn login_done(
+        &mut self,
+        provider: Option<String>,
+        result: std::result::Result<String, String>,
+    ) {
+        self.dirty = true;
+        match result {
+            Ok(report) => self.app.notice(report),
+            Err(error) => {
+                self.app.error(error);
+                return;
+            }
+        }
+        let Some(id) = provider.filter(|_| self.app.model.is_none()) else {
+            return;
+        };
+        let default = Config::auth_providers_from(&self.app.cfg.config_path)
+            .into_iter()
+            .find(|p| p.id == id)
+            .and_then(|p| p.default_model);
+        match default {
+            Some(model) => self.app.model = Some(format!("{id}/{model}")),
+            None => self.effect(self.app.id, Effect::Models),
+        }
     }
 }
 

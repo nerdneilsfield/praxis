@@ -46,7 +46,11 @@ struct TokenGrant {
     expires_in: u64,
 }
 
-pub(super) async fn login(http: &reqwest::Client, provider: &str) -> Result<StoredCredential> {
+pub(super) async fn login(
+    http: &reqwest::Client,
+    provider: &str,
+    show: &(dyn Fn(&str) + Sync),
+) -> Result<StoredCredential> {
     let site = site(provider)?;
     let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
     let (status, body) = post_form(
@@ -67,8 +71,10 @@ pub(super) async fn login(http: &reqwest::Client, provider: &str) -> Result<Stor
     let device: DeviceAuthorization = serde_json::from_value(body)?;
     let flow = DeviceFlow::parse(device, verifier.secret().clone())?;
 
-    println!("Open {}", flow.verification_uri);
-    println!("Enter code: {}", flow.user_code);
+    show(&format!(
+        "Open {}\nEnter code: {}",
+        flow.verification_uri, flow.user_code
+    ));
 
     let grant = poll_device_token(http, site, &flow).await?;
     credential(grant, None)

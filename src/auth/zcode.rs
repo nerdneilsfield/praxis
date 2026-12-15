@@ -77,14 +77,14 @@ struct ProjectToken {
     enabled: bool,
 }
 
-pub(super) async fn login(http: &Client) -> Result<StoredCredential> {
+pub(super) async fn login(http: &Client, show: &(dyn Fn(&str) + Sync)) -> Result<StoredCredential> {
     let poll_token = format!(
         "{:032x}{:032x}",
         rand::random::<u128>(),
         rand::random::<u128>()
     );
     let init = oauth_init(http, &poll_token).await?;
-    println!("Open {}", init.authorize_url);
+    show(&format!("Open {}", init.authorize_url));
     let _ = webbrowser::open(&init.authorize_url);
     let oauth_token = oauth_poll(http, &poll_token, init).await?;
     Ok(StoredCredential {

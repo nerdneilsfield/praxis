@@ -394,6 +394,33 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
         Some(Popup::Picker(picker)) if picker.kind != PickerKind::Sessions => {
             picker_lines(picker, room, width)
         }
+        Some(Popup::Form(form)) => {
+            let mut lines = vec![Line::styled(form.title.clone(), theme::fg(theme::VIOLET))];
+            for (index, field) in form.fields.iter().enumerate() {
+                let value = if field.secret {
+                    "•".repeat(field.value.chars().count())
+                } else {
+                    field.value.clone()
+                };
+                let focused = index == form.focus;
+                let line = Line::from(vec![
+                    Span::raw(if focused { "› " } else { "  " }),
+                    Span::styled(format!("{}: ", field.label), theme::muted()),
+                    Span::raw(value),
+                    Span::raw(if focused { "▏" } else { "" }),
+                ]);
+                lines.push(if focused {
+                    line.style(theme::selected())
+                } else {
+                    line
+                });
+            }
+            lines.push(Line::styled(
+                "Tab/↑↓ 切换 · Enter 下一项/提交 · Esc 取消",
+                theme::muted(),
+            ));
+            lines
+        }
         Some(_) => Vec::new(),
         None => {
             let (items, selected) = app.menu_items();

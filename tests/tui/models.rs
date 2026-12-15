@@ -47,9 +47,10 @@ fn minimax_cn_login_picker_resume_and_cancel() {
 
     ui.start();
     ui.enter("/login minimax-cn");
-    ui.wait("MiniMax M Plan CN API key:");
+    ui.wait("MiniMax M Plan CN API key");
     ui.enter("fake-minimax-cn-key");
     ui.wait("MiniMax M Plan CN connected");
+    assert!(!ui.screen().contains("fake-minimax-cn-key"));
     ui.wait("minimax-cn/MiniMax-M4");
 
     let auth: Value =

@@ -8,7 +8,8 @@ use super::{
     editor::Editor,
     markdown,
     popup::{
-        Confirm, ConfirmKind, Pager, PagerSource, Picker, PickerKind, PickerRow, Popup, Question,
+        Confirm, ConfirmKind, FormKind, Pager, PagerSource, Picker, PickerKind, PickerRow, Popup,
+        Question,
     },
 };
 use crate::{ControlOp, TurnOp, auth::AuthCommand, history::Event};
@@ -149,6 +150,8 @@ pub enum Effect {
     Models,
     Providers,
     Login(AuthCommand),
+    /// A login form was filled in.
+    Form(FormKind, Vec<String>),
     Copy(String),
     Fork(String),
     /// Show a session in a tab of its own, or an empty new session.
@@ -793,8 +796,10 @@ impl Tab {
     // ---- input ------------------------------------------------------------
 
     pub fn paste(&mut self, text: &str) {
-        if self.popups.is_empty() {
-            self.editor.paste(text);
+        match self.popups.last_mut() {
+            None => self.editor.paste(text),
+            Some(Popup::Form(form)) => form.paste(text),
+            Some(_) => {}
         }
     }
 
@@ -811,7 +816,7 @@ impl Tab {
             Some(Popup::Confirm(confirm)) => {
                 confirm.scroll = confirm.scroll.saturating_add_signed(rows);
             }
-            None => {}
+            Some(Popup::Form(_)) | None => {}
         }
     }
 
@@ -1069,6 +1074,19 @@ impl Tab {
                     self.popups.pop();
                 }
                 Vec::new()
+            }
+            Popup::Form(form) => {
+                if key.code == KeyCode::Esc {
+                    self.popups.pop();
+                    return Vec::new();
+                }
+                let Some(values) = form.key(key) else {
+                    return Vec::new();
+                };
+                let Some(Popup::Form(form)) = self.popups.pop() else {
+                    unreachable!()
+                };
+                vec![Effect::Form(form.kind, values)]
             }
             Popup::Picker(picker) => match key.code {
                 KeyCode::Esc => {

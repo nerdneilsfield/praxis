@@ -118,7 +118,7 @@ fn auth_action(opts: Options, command: AuthCommand) -> Result<()> {
     let store = AuthStore::new(&config_path);
     let providers = Config::auth_providers_from(&config_path);
     runtime()?
-        .block_on(command.execute(&config_path, &store, &providers))
+        .block_on(command.execute(&config_path, &store, &providers, &|text| println!("{text}")))
         .and_then(out)
 }
 
