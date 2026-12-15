@@ -101,6 +101,7 @@ impl Registry {
         if limit == 0 {
             return call_error("process.read limit must be positive");
         }
+        let capped = limit > MAX_READ_BYTES as u64;
         let limit = usize::try_from(limit.min(MAX_READ_BYTES as u64))?;
         let mut state = self.state.lock().unwrap();
         let Some(task) = state.tasks.get_mut(task_id) else {
@@ -119,7 +120,8 @@ impl Registry {
             "nextOffset": next_offset,
             "eof": next_offset >= size,
             "exitCode": exit_code,
-            "running": exit_code.is_none()
+            "running": exit_code.is_none(),
+            "capped": capped
         });
         history.update_artifact_size(&task.output_id, size)?;
         Ok(result)

@@ -265,6 +265,7 @@ pub enum Process {
         id: String,
         #[arg(long, default_value_t = 0)]
         offset: u64,
+        /// Maximum bytes to read (capped at 64 KiB)
         #[arg(long)]
         limit: Option<u64>,
     },
@@ -393,6 +394,7 @@ pub(crate) fn code_of(message: &str) -> &'static str {
         || message == "process.read limit must be positive"
         || message == "process.start requires a command string"
         || message.starts_with("process task id must be")
+        || message.starts_with("invalid host request: ")
         || message.contains("arguments must be an object")
     {
         "invalid"

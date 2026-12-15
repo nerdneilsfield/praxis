@@ -193,13 +193,14 @@ class Page:
 
 @dataclass
 class Chunk:
-    """一次 process.read。exitCode 在进程退出前是 None。"""
+    """一次 process.read。exitCode 在进程退出前是 None；单次最多读取 64 KiB，超出时 capped 为 True。"""
 
     text: str
     nextOffset: int
     eof: bool
     exitCode: int | None
     running: bool
+    capped: bool = False
 
 
 @dataclass
@@ -690,5 +691,8 @@ async def delegate(prompt, *, model=None, effort=None):
     try:
         return await agent.wait()
     except asyncio.CancelledError:
-        await agent.cancel()
+        try:
+            await agent.cancel()
+        except Exception:
+            pass
         raise

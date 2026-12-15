@@ -157,7 +157,10 @@ fn discover(
         let Ok(text) = fs::read_to_string(&skill_file) else {
             continue;
         };
-        let meta = metadata(&text);
+        let Some(meta) = metadata(&text) else {
+            walk.skip_current_dir();
+            continue;
+        };
         let skill_name = meta
             .name
             .filter(|name| !name.is_empty())
@@ -184,18 +187,30 @@ fn discover(
     }
 }
 
-fn metadata(text: &str) -> Metadata {
+fn metadata(text: &str) -> Option<Metadata> {
     let normalized = text
         .trim_start_matches('\u{feff}')
         .replace("\r\n", "\n")
         .replace('\r', "\n");
     let Some(rest) = normalized.strip_prefix("---\n") else {
-        return Metadata::default();
+        return Some(Metadata::default());
     };
-    let Some(end) = rest.find("\n---") else {
-        return Metadata::default();
+    let yaml = if let Some(after) = rest.strip_prefix("---")
+        && (after.is_empty() || after.starts_with('\n'))
+    {
+        ""
+    } else {
+        let end = rest.find("\n---")?;
+        let tail = &rest[end + 4..];
+        if !tail.is_empty() && !tail.starts_with('\n') {
+            return None;
+        }
+        &rest[..end]
     };
-    serde_saphyr::from_str(&rest[..end]).unwrap_or_default()
+    if yaml.trim().is_empty() {
+        return None;
+    }
+    serde_saphyr::from_str(yaml).ok()
 }
 
 #[derive(Default, Deserialize)]
@@ -216,10 +231,16 @@ mod tests {
     fn front_matter_survives_bom_and_crlf() {
         let meta = metadata(
             "\u{feff}---\r\nname: crlf\r\ndescription: Works\r\ndisable-model-invocation: true\r\n---\r\nbody",
-        );
+        )
+        .unwrap();
         assert_eq!(meta.name.as_deref(), Some("crlf"));
         assert_eq!(meta.description, "Works");
         assert_eq!(meta.disable_model_invocation, Some(true));
+        assert!(metadata("---\n---\nbody").is_none());
+        assert!(
+            metadata("---\ndisable-model-invocation: true\ndescription: [bad\n---\n").is_none()
+        );
+        assert!(metadata("---\ndisable-model-invocation: true\n").is_none());
     }
 
     #[test]

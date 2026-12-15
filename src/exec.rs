@@ -395,19 +395,28 @@ impl Printer {
                     .as_str()
                     .and_then(|output| serde_json::from_str(output).ok())
                     .unwrap_or(Value::Null);
-                self.emit(
-                    "item.completed",
-                    true,
-                    Some(seq),
-                    json!({
-                        "call_id": id,
-                        "language": language,
-                        "code": code,
-                        "exit_code": result["exitCode"],
-                        "output_id": result["outputId"],
-                        "timed_out": result["timedOut"].as_bool().unwrap_or(false),
-                    }),
-                )?;
+                let mut item = json!({
+                    "call_id": id,
+                    "language": language,
+                    "code": code,
+                    "exit_code": result["exitCode"],
+                    "output_id": result["outputId"],
+                    "timed_out": result["timedOut"].as_bool().unwrap_or(false),
+                });
+                if let Some(error) = payload.get("error").filter(|value| !value.is_null()) {
+                    item["error"] = error.clone();
+                }
+                if let Some(unknown) = payload.get("unknown").and_then(Value::as_bool) {
+                    item["unknown"] = json!(unknown);
+                }
+                if let Some(duration_ms) = payload.get("duration_ms").and_then(Value::as_u64) {
+                    item["duration_ms"] = json!(duration_ms);
+                }
+                if let Some(operations) = payload.get("operations").filter(|value| value.is_array())
+                {
+                    item["operations"] = operations.clone();
+                }
+                self.emit("item.completed", true, Some(seq), item)?;
             }
             "model_usage" => {
                 let keys = ["input_tokens", "cached_input_tokens", "output_tokens"];

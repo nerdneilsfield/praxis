@@ -101,7 +101,7 @@ praxis host <宿主操作>                       只供回合内的程序使用
 | `session.started` | 会话已确定 | `model`、`effort`、`created` |
 | `turn.started` | 回合已受理 | `turn_id` |
 | `message.delta` | 助手文本增量，只用于实时显示 | `text` |
-| `item.started`、`item.completed` | 一次程序执行开始或结束 | `call_id`、`language`（`bash` / `python`）、`code`；结束时带 `exit_code`、`output_id`、`timed_out` |
+| `item.started`、`item.completed` | 一次程序执行开始或结束 | `call_id`、`language`（`bash` / `python`）、`code`；结束时带 `exit_code`、`output_id`、`timed_out`，有对应信息时附带 `error`、`unknown`、`duration_ms`、`operations` |
 | `message.completed` | 一段完整的助手文本 | `text` |
 | `turn.completed` | 回合正常结束 | `text`、`usage` |
 | `turn.failed` | 回合失败 | `reason` |

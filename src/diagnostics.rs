@@ -78,7 +78,7 @@ pub fn run(opts: Options) -> Report {
     let mut report = Report { checks: Vec::new() };
     let state = crate::config::resolve_state_dir(opts.state_dir.as_deref());
     let trust = ProjectTrust::from_options(&opts);
-    match Config::load(opts) {
+    let shell = match Config::load(opts) {
         Ok(config) => {
             report.add(
                 "config",
@@ -91,6 +91,7 @@ pub fn run(opts: Options) -> Report {
                 config.workspace.display().to_string(),
             );
             config_checks(&config, None, &mut report);
+            config.execution.shell
         }
         Err(error) => {
             report.add("config", Status::Fail, error.to_string());
@@ -98,9 +99,9 @@ pub fn run(opts: Options) -> Report {
                 report.add("workspace", Status::Ok, trust.root.display().to_string());
             }
             trust_check(&trust, &mut report);
+            Execution::default().shell
         }
-    }
-    let shell = Execution::default().shell;
+    };
     environment_checks(state, &shell, &mut report);
     report
 }
@@ -220,10 +221,14 @@ fn credential_status(config: &Config, model: &SessionModel) -> Result<String> {
             return Ok("configured (models.json, not evaluated)".into());
         }
         if crate::auth::builtin_provider(provider).is_some() || model.api_key_env_explicit {
-            return Ok(format!(
-                "missing (run `praxis auth login {provider}` or set {})",
-                model.api_key_env
-            ));
+            return Ok(if model.api_key_env.is_empty() {
+                format!("missing (run `praxis auth login {provider}`)")
+            } else {
+                format!(
+                    "missing (run `praxis auth login {provider}` or set {})",
+                    model.api_key_env
+                )
+            });
         }
         return Ok(format!("optional (env {} is unset)", model.api_key_env));
     }

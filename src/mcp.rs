@@ -284,10 +284,12 @@ impl Mcp {
         if !server.enabled.unwrap_or(true) {
             return Err(format!("MCP server {name:?} is disabled").into());
         }
+        cancellation.check()?;
         let (deadline, server_timeout) = request_deadline(&server, deadline)?;
         let workspace = self.workspace.clone();
         let execution = self.execution.clone();
         let env_references = self.env_references.clone();
+        drop(servers);
         let client = RUNTIME.block_on(cancellable(
             cancellation,
             deadline,
@@ -315,6 +317,13 @@ impl Mcp {
             },
         ))?;
         let client = Arc::new(client);
+        let mut servers = self.servers.lock().unwrap();
+        if let Some(existing) = servers
+            .get(name)
+            .filter(|c| !c.peer().is_transport_closed())
+        {
+            return Ok(existing.clone());
+        }
         servers.insert(name.to_owned(), client.clone());
         Ok(client)
     }
