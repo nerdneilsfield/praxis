@@ -3976,10 +3976,13 @@ fn bridge_a_turn_that_fails_before_its_last_event_still_records_its_end() -> Res
         }),
     )?;
     fx.gateway.request(Duration::from_secs(10))?;
-    fx.gateway.respond(function_call("true"))?;
+    // Closing the gateway fails the model request.
+    fx.gateway.responses.take();
     let failed = compact.event("turn_failed")?;
-    assert_eq!(
-        failed["payload"]["reason"], "compact does not run tools",
+    assert!(
+        failed["payload"]["reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty()),
         "{failed}"
     );
     wait_until_idle(&fx.state, &session)?;

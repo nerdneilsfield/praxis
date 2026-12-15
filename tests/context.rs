@@ -279,8 +279,19 @@ fn explicit_compaction_persists_boundaries_without_changing_events() -> Result<(
     assert_eq!(model.requests.len(), requests);
 
     session.turn(&mut model, "second turn")?;
+    // The tool call goes back to the model; the script then runs out.
     let error = session.compact(&mut model).unwrap_err().to_string();
-    assert!(error.contains("does not run tools"), "{error}");
+    assert!(error.contains("unexpected model request"), "{error}");
+    assert!(
+        model
+            .requests
+            .last()
+            .unwrap()
+            .to_string()
+            .contains("Tools cannot run during compaction"),
+        "{:?}",
+        model.requests.last()
+    );
     let db = Connection::open(root.join("state/history.db"))?;
     let count: i64 = db.query_row(
         "SELECT COUNT(*) FROM events WHERE session_id=?1 AND kind='context_compact'",
@@ -408,11 +419,19 @@ fn a_failed_compaction_keeps_the_previous_checkpoint() -> Result<()> {
     let before = session.context_stats()?.compacted_through_seq;
     assert_eq!(before, kept.compacted_through_seq);
 
-    for expected in ["does not run tools", "no summary text"] {
-        let error = session.compact(&mut model).unwrap_err().to_string();
-        assert!(error.contains(expected), "{error}");
-        assert_eq!(session.context_stats()?.compacted_through_seq, before);
-    }
+    // A tool call and an empty reply each go back to the model, then the
+    // script runs out and the compaction fails.
+    let error = session.compact(&mut model).unwrap_err().to_string();
+    assert!(error.contains("unexpected model request"), "{error}");
+    assert!(
+        model
+            .requests
+            .last()
+            .unwrap()
+            .to_string()
+            .contains("Your reply had no text")
+    );
+    assert_eq!(session.context_stats()?.compacted_through_seq, before);
     session.turn(&mut model, "six")?;
     let request = model.requests.last().unwrap();
     assert_eq!(values(request)[0]["role"], "user");

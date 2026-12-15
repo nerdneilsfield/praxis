@@ -967,28 +967,37 @@ impl Session {
         }
         let instructions = snapshot.instructions();
         let turn = &units[units.len() - 1].turn;
-        let input = context_budget::compaction_input(&items);
-        let response = model.respond(json!({
-            "input": input,
-            "instructions": instructions,
-            "tools": tools,
-            "tool_choice": "none",
-            "store": false,
-            "stream": true
-        }))?;
-        self.record_response_usage(&response, "compact", Some(turn))?;
-        self.cancellation.check()?;
-        if response.output_limit {
-            return Err("compact response hit the output limit".into());
-        }
-        let output = response.output;
-        if output.iter().any(|item| item["type"] == "function_call") {
-            return Err("compact does not run tools".into());
-        }
-        let summary = final_text(&output).trim().to_owned();
-        if summary.is_empty() {
-            return Err("compact response has no summary text".into());
-        }
+        let mut input = context_budget::compaction_input(&items);
+        // A reply that is not a usable summary goes back to the model with
+        // what was wrong, as in a turn.
+        let summary = loop {
+            let response = model.respond(json!({
+                "input": input,
+                "instructions": instructions,
+                "tools": tools,
+                "tool_choice": "none",
+                "store": false,
+                "stream": true
+            }))?;
+            self.record_response_usage(&response, "compact", Some(turn))?;
+            self.cancellation.check()?;
+            let note = if response.output_limit {
+                "Your summary reached the output limit and was cut off. Write a shorter handoff summary."
+            } else if response
+                .output
+                .iter()
+                .any(|item| item["type"] == "function_call")
+            {
+                "Tools cannot run during compaction. Reply with the handoff summary as text."
+            } else {
+                let summary = final_text(&response.output).trim().to_owned();
+                if !summary.is_empty() {
+                    break summary;
+                }
+                "Your reply had no text. Reply with the handoff summary as text."
+            };
+            input.push(json!({"role": "user", "content": note}));
+        };
 
         let previous_from = checkpoint::previous_source_from(&items);
         let (first_from, _) = units[0].seq_range();
