@@ -444,6 +444,7 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
     fs::create_dir_all(state)?;
     let state = state.canonicalize()?;
     let settings = Arc::new(Settings::load(config)?);
+    crate::config::refresh_model_metadata_background(state.clone());
     let path = socket_path(&state);
     clear(&path)?;
     // Recovery runs before the socket exists, so a client that sees the

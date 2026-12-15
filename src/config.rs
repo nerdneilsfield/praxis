@@ -19,7 +19,9 @@ pub const REASONING_EFFORTS: &[&str] =
     &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 const BUILTIN_MODELS: &str = include_str!("builtin-models.json");
 mod catalog;
+mod metadata;
 pub(crate) use catalog::refresh_background as refresh_models_background;
+pub(crate) use metadata::refresh_background as refresh_model_metadata_background;
 
 fn subscription_model(name: &str) -> bool {
     name.split_once('/').is_some_and(|(provider, _)| {
@@ -245,6 +247,9 @@ pub struct ModelCatalog {
     user_base_urls: BTreeSet<String>,
     remote_models: BTreeSet<String>,
     remote_catalog_path: Option<PathBuf>,
+    /// Models whose context window, or output limit, no catalog file set.
+    unset_context: BTreeSet<String>,
+    unset_reserve: BTreeSet<String>,
 }
 
 #[derive(Clone, Default)]
@@ -1076,9 +1081,35 @@ impl ModelCatalog {
             Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(format!("{}: {error}", path.display()).into()),
         };
+        catalog.fill_missing(&metadata::Index::load(state_dir));
         catalog.normalize_oauth_base_urls();
         catalog.config_path = Some(path.with_file_name("config.toml"));
         Ok((catalog, user_models))
+    }
+
+    /// Fill what no catalog file set from the models.dev and LiteLLM cache.
+    fn fill_missing(&mut self, index: &metadata::Index) {
+        for (key, spec) in &mut self.models {
+            let found = index.lookup(spec.provider.as_deref().unwrap_or_default(), &spec.id);
+            if self.unset_context.contains(key)
+                && let Some(context) = found.context
+            {
+                spec.context_window = context;
+            }
+            if self.unset_reserve.contains(key)
+                && let Some(output) = found.output.filter(|output| *output < spec.context_window)
+            {
+                spec.reserve_output_tokens = output;
+            }
+            if spec.reserve_output_tokens >= spec.context_window {
+                spec.reserve_output_tokens = spec.context_window / 2;
+            }
+            let pricing = &mut spec.pricing;
+            pricing.input = pricing.input.or(found.cost.input);
+            pricing.output = pricing.output.or(found.cost.output);
+            pricing.cached_input = pricing.cached_input.or(found.cost.cache_read);
+            pricing.cache_write = pricing.cache_write.or(found.cost.cache_write);
+        }
     }
 
     fn normalize_oauth_base_urls(&mut self) {
@@ -1284,6 +1315,16 @@ impl ModelCatalog {
                     self.remote_models.insert(key.clone());
                 } else if mode == MergeMode::User {
                     self.remote_models.remove(&key);
+                }
+                for (set, given) in [
+                    (&mut self.unset_context, entry.context_window.is_some()),
+                    (&mut self.unset_reserve, entry.max_tokens.is_some()),
+                ] {
+                    if given {
+                        set.remove(&key);
+                    } else if existing.is_none() {
+                        set.insert(key.clone());
+                    }
                 }
                 self.models.insert(
                     key.clone(),
