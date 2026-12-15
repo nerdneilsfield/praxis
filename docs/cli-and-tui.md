@@ -87,7 +87,7 @@ turn continues in background · praxis --session <id>
 | `revert [--yes]` | 撤销最近一次有文件变更的回合，说明见下文“文件撤销” |
 | `name <NAME>` | 为会话设置 Daemon 内唯一的名称（不可在回合内 `praxis host` 环境执行） |
 | `watches` / `unwatch <WATCH>` | 列出或删除该会话登记的跨会话回调 |
-| `worktree remove [--force]` | 删除子会话的 Git worktree 目录并保留分支（忙碌时拒绝；移除后保留只读历史，不再受理新回合） |
+| `worktree remove [--force]` | 删除子会话的 Git worktree 目录并保留分支（忙碌时拒绝；移除后该会话及从它分叉的会话保留只读历史，不再受理新回合） |
 
 > 警示：当子会话的 worktree 目录仍有未提交改动或相对父工作区 `HEAD` 有未合并提交时，`praxis session <ID> worktree remove` 默认拒绝移除。传入 `--force` 会直接删除该目录内尚未提交或未合并的文件改动且无法恢复，运行前先提交或合并需要的分支修改。
 

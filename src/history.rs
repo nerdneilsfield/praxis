@@ -690,12 +690,14 @@ pub(crate) fn worktree_removed(state: &Path, session: &str) -> Result<bool> {
 
 /// Point the session at `workspace` after its worktree directory is removed.
 /// The git branch stays.
-pub(crate) fn clear_worktree(state: &Path, session: &str, workspace: &str) -> Result<()> {
+/// Move every session in a removed worktree, the owner and its forks, back to
+/// `workspace` as read-only history.
+pub(crate) fn clear_worktree(state: &Path, worktree: &str, workspace: &str) -> Result<()> {
     let db = open_state(state)?;
     db.execute(
         "UPDATE sessions SET workspace=?2, worktree_branch=NULL, worktree_base='removed'
-         WHERE id=?1",
-        params![session, workspace],
+         WHERE workspace=?1",
+        params![worktree, workspace],
     )?;
     Ok(())
 }
@@ -1751,6 +1753,14 @@ impl History {
              AND kind NOT IN ('inbox_queued','inbox_steered','inbox_redirected','inbox_dismissed')",
             params![session, self.session],
         )?;
+        // Pins open no turn; keep those whose message the fork has.
+        tx.execute(
+            "INSERT INTO events(session_id,seq,turn_id,kind,payload) \
+             SELECT ?1,seq,turn_id,kind,payload FROM events WHERE session_id=?2
+             AND kind IN ('message_pinned','message_unpinned')
+             AND json_extract(payload,'$.source_seq') IN (SELECT seq FROM events WHERE session_id=?1)",
+            params![session, self.session],
+        )?;
         tx.execute(
             "INSERT INTO artifacts(id,session_id,path,size) SELECT id,?1,path,size FROM artifacts WHERE session_id=?2",
             params![session, self.session],
@@ -2317,6 +2327,13 @@ mod tests {
         .unwrap();
         fx.history.finish_turn(&json!({"text": "done"})).unwrap();
         assert_eq!(pending_inbox(&fx.state, &id).unwrap().len(), 2);
+        let message = read(&fx.state, &id, 0)
+            .unwrap()
+            .into_iter()
+            .find(|event| event.kind == "user_message")
+            .unwrap()
+            .seq;
+        fx.history.pin_user_message(message, true).unwrap();
 
         let forked = fx.history.fork().unwrap();
         assert!(pending_inbox(&fx.state, &forked).unwrap().is_empty());
@@ -2326,6 +2343,7 @@ mod tests {
             .map(|event| event.kind)
             .collect();
         assert!(kinds.contains(&"user_message".to_owned()), "{kinds:?}");
+        assert!(kinds.contains(&"message_pinned".to_owned()), "{kinds:?}");
         assert!(
             kinds.iter().all(|kind| !kind.starts_with("inbox_")),
             "{kinds:?}"

@@ -1468,7 +1468,8 @@ pub(crate) fn worktree_remove_op(
     }
     crate::worktree::remove(parent_path, &dest, force)
         .map_err(|error| OpError::new(RpcErrorCode::Failed, error.to_string()))?;
-    history::clear_worktree(&svc.state, session, &parent_ws).map_err(OpError::classify)?;
+    history::clear_worktree(&svc.state, &record.workspace, &parent_ws)
+        .map_err(OpError::classify)?;
     if let Some(slot) = svc.registry.lock().unwrap().get_mut(session) {
         slot.workspace = parent_ws;
     }
