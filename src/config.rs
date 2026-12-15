@@ -647,12 +647,9 @@ impl ProjectTrust {
         };
         data.projects.insert(self.root.clone(), trusted);
         fs::create_dir_all(&self.state_dir)?;
-        let text = toml::to_string(&data)?;
-        let temporary = self
-            .state_dir
-            .join(format!(".projects.toml.{}", std::process::id()));
-        fs::write(&temporary, text)?;
-        fs::rename(temporary, path)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(&self.state_dir)?;
+        io::Write::write_all(&mut temporary, toml::to_string(&data)?.as_bytes())?;
+        temporary.persist(path).map_err(|error| error.error)?;
         Ok(())
     }
 }

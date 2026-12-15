@@ -1665,6 +1665,8 @@ impl History {
         parent_session: Option<&str>,
     ) -> Result<Self> {
         fs::create_dir_all(state)?;
+        // Sessions, tool output and logs are private to the user.
+        fs::set_permissions(state, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
         let state = state.canonicalize()?;
         let workspace = workspace.canonicalize()?;
         let project = project_key(&workspace)?;
