@@ -1018,6 +1018,21 @@ enum MergeMode {
 }
 
 impl ModelCatalog {
+    /// Add every variable a provider or model of the catalog reads a key or
+    /// header from, so child processes see none of them.
+    pub(crate) fn add_env_references(&self, references: &mut Vec<String>) {
+        let mut all = references.drain(..).collect::<BTreeSet<_>>();
+        for spec in self.models.values() {
+            all.extend(spec.env_references.iter().cloned());
+        }
+        for provider in self.providers.values() {
+            for value in provider.api_key.iter().chain(provider.headers.values()) {
+                collect_env_references(value, &mut all);
+            }
+        }
+        references.extend(all);
+    }
+
     pub(crate) fn has_api_key(&self, provider: &str) -> bool {
         self.providers
             .get(provider)
@@ -2267,6 +2282,26 @@ mod tests {
         assert_eq!(model.context_window, 200_000);
         assert_eq!(model.reserve_output_tokens, 4096);
         assert_eq!(model.pricing.input, None);
+    }
+
+    #[test]
+    fn provider_key_override_without_models_is_hidden_from_children() {
+        let root = tempfile::tempdir().unwrap();
+        let models_path = root.path().join("models.json");
+        fs::write(
+            &models_path,
+            r#"{"providers": {
+                "openai": {"apiKey": "${OVERRIDE_KEY}", "models": []},
+                "other": {"baseUrl": "https://other.invalid/v1", "api": "openai-responses",
+                          "headers": {"X-Token": "$OTHER_TOKEN"}, "models": [{"id": "m"}]}
+            }}"#,
+        )
+        .unwrap();
+        let (catalog, _) = ModelCatalog::load(&models_path, root.path()).unwrap();
+        let mut references = Vec::new();
+        catalog.add_env_references(&mut references);
+        assert!(references.contains(&"OVERRIDE_KEY".to_owned()));
+        assert!(references.contains(&"OTHER_TOKEN".to_owned()));
     }
 
     #[test]

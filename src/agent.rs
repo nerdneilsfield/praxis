@@ -305,13 +305,14 @@ fn note_item(text: impl Into<String>, seq: i64, turn_id: &str) -> PromptItem {
 impl Session {
     fn from_history(
         history: History,
-        fixed: SessionConfig,
+        mut fixed: SessionConfig,
         catalog: ModelCatalog,
         project_trusted: bool,
         mcp_config: McpConfig,
         skills: Skills,
         max_running: u32,
     ) -> Result<Self> {
+        catalog.add_env_references(&mut fixed.model.env_references);
         let cancellation = history.cancellation().clone();
         let env_references = fixed.env_references();
         let mcp = Mcp::new(
@@ -480,6 +481,8 @@ impl Session {
         self.fixed.model.api_key_env = spec.api_key_env;
         self.fixed.model.api_key_env_explicit = spec.api_key_env_explicit;
         self.fixed.model.env_references = spec.env_references;
+        self.catalog
+            .add_env_references(&mut self.fixed.model.env_references);
         self.fixed.model.context_window = spec.context_window;
         self.fixed.model.reserve_output_tokens = spec.reserve_output_tokens;
         self.fixed.model.pricing = spec.pricing;

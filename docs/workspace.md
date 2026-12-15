@@ -75,7 +75,7 @@ MCP 服务器定义在 Pi 兼容的 `mcp.json` 中，顶层字段为 `mcpServers
 
 ### 环境变量过滤与重载
 
-启动本地 `stdio` MCP 子进程时，Praxis 自动过滤来自模型与 `mcp.json` 引用集中的敏感环境变量以及全局 `[execution].env_exclude` 匹配的变量，防止子进程继承账户或服务密钥。MCP 连接在会话内按需首次建立并复用，断线后于下次调用重连；变更配置或信任状态后运行 `/reload` 或 `praxis session <ID> reload` 使新配置生效。
+启动本地 `stdio` MCP 子进程时，Praxis 自动过滤模型目录（内置 provider 与 `models.json` 中所有 provider 和模型）与 `mcp.json` 引用的敏感环境变量以及全局 `[execution].env_exclude` 匹配的变量，防止子进程继承账户或服务密钥。MCP 连接在会话内按需首次建立并复用，断线后于下次调用重连；变更配置或信任状态后运行 `/reload` 或 `praxis session <ID> reload` 使新配置生效。
 
 ## 编辑器接入（ACP）
 
