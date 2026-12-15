@@ -50,7 +50,7 @@ workspaces = ["~/src/praxis"]
 
 带 `origin` 的请求只能作用于 `workspaces` 中且已被信任的工作区。不在配置中的来源一律返回 `error`。没有 `origin` 的请求来自本机用户，权限不受限制。Daemon socket 仍是 `0600`，只有同一用户的进程能连接；bridge 进程本身是可信的，它对 `origin` 的声明是 Daemon 执行策略的依据。
 
-`workspaces` 里的路径可以带 `~`，展开后必须是绝对路径。请求到达时把路径解析成 project 再比较：git 仓库取 git common dir 的父目录，非 git 目录就是该目录。会话是否被允许，看它的 project 是否在这份列表里。工作区是否已信任在请求到达时检查，`watch` 在订阅时检查。表中没有列出的 op（`undo`、`status`、`stop`）对远程来源一律返回 `error`。带 `origin` 的 `watch` 不带 `workspace` 时，只转发该来源被允许且已信任的 project。
+`workspaces` 里的路径可以带 `~`，展开后必须是绝对路径。请求到达时把路径解析成 project 再比较：git 仓库取主检出，非 git 目录就是该目录。会话是否被允许，看它的 project 是否在这份列表里。工作区是否已信任在请求到达时检查，`watch` 在订阅时检查。表中没有列出的 op（`undo`、`status`、`stop`）对远程来源一律返回 `error`。带 `origin` 的 `watch` 不带 `workspace` 时，只转发该来源被允许且已信任的 project。
 
 带 `origin` 的写操作把它记入产生的历史事件（`inbox_queued`、`user_message`、`decision_resolved` 等的 `origin` 字段）。用户在任何终端都能看到某条消息或某次批准来自哪个渠道的谁。
 

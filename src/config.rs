@@ -788,29 +788,43 @@ fn project_config(workspace: &Path) -> PathBuf {
 }
 
 /// The project a directory belongs to. A git checkout, including a linked
-/// worktree, uses the main checkout: the parent of `git-common-dir`. Anything
-/// else is its own project.
+/// worktree, uses the main checkout. That is the `core.worktree` of the
+/// common git dir when it is set, as for a submodule whose git dir lives in
+/// the superproject's `.git/modules`, and the parent of the common git dir
+/// otherwise. Anything else is its own project.
 pub(crate) fn project_root(workspace: &Path) -> Result<PathBuf> {
-    if let Ok(out) = Command::new("git")
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-common-dir",
-        ])
-        .current_dir(workspace)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        && out.status.success()
-    {
-        let common = PathBuf::from(String::from_utf8(out.stdout)?.trim_end_matches('\n'));
-        let root = common.parent().ok_or("git common dir has no parent")?;
-        return Ok(root.canonicalize()?);
-    }
-    Ok(workspace.to_path_buf())
+    let git = |dir: &Path, args: &[&str]| {
+        Command::new("git")
+            .args(["-c", "core.fsmonitor=false"])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| {
+                String::from_utf8_lossy(&out.stdout)
+                    .trim_end_matches('\n')
+                    .to_owned()
+            })
+    };
+    let Some(common) = git(
+        workspace,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ) else {
+        return Ok(workspace.to_path_buf());
+    };
+    let common = PathBuf::from(common);
+    let root = match git(&common, &["config", "core.worktree"]) {
+        Some(worktree) => common.join(worktree),
+        None => common
+            .parent()
+            .ok_or("git common dir has no parent")?
+            .to_path_buf(),
+    };
+    Ok(root.canonicalize()?)
 }
 
 pub fn resolve_state_dir(cli: Option<&Path>) -> Result<PathBuf> {
@@ -2491,5 +2505,24 @@ mod tests {
         assert_eq!(main_root, main.canonicalize().unwrap());
         assert_eq!(super::project_root(&linked).unwrap(), main_root);
         assert_eq!(super::project_root(&plain).unwrap(), plain);
+
+        // A submodule keeps its git dir under the superproject's .git/modules.
+        let app = root.path().join("app");
+        fs::create_dir(&app).unwrap();
+        git(&app, &["init"]);
+        let main_arg = main.to_str().unwrap().to_owned();
+        git(
+            &app,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                &main_arg,
+                "lib",
+            ],
+        );
+        let lib = app.join("lib").canonicalize().unwrap();
+        assert_eq!(super::project_root(&lib).unwrap(), lib);
     }
 }

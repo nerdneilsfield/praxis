@@ -26,7 +26,7 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以在前台直接运行 Core，T
 | `turn/start` | 在会话中开始一个回合：用户消息、压缩、记忆整理或提炼。服务登记回合后立即返回受理信息，事件与实时文本通过订阅到达 |
 | `control/apply` | 由会话写入者执行、不产生回合的操作：设置模型或推理强度、折叠、展开、固定、解除固定、重新加载入口 |
 | `session/subscribe` | 指定会话和最后已读序号 `after`，先注册实时接收再补读历史，衔接点发送 `state`（`caught_up: true`） |
-| `events/watch` | 订阅一个 project 里会话的生命周期事件。参数里的目录先解析成 project（git common dir 的父目录，非 git 目录就是该目录）。先补读 `after` 之后的事件并发送 `state`（`caught_up: true`），之后持续转发。事件帧带 `workspace` 和 `project` |
+| `events/watch` | 订阅一个 project 里会话的生命周期事件。参数里的目录先解析成 project（git 仓库取主检出，非 git 目录就是该目录）。先补读 `after` 之后的事件并发送 `state`（`caught_up: true`），之后持续转发。事件帧带 `workspace` 和 `project` |
 | `decision/answer` | 回答会话的一个待决定事项。先到的回答生效；事项已有回答时返回 `already_resolved` |
 | `turn/cancel` | 指向会话和具体回合。受理后立即返回，最终结果由回合记录给出 |
 | `inbox/queue` | 会话忙时保存消息，当前回合正常结束后作为下一回合；会话空闲时立即开始新回合。带 `replaces` 时同时放弃一条待交付消息 |

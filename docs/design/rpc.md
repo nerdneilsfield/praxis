@@ -137,7 +137,7 @@ praxis exec --remote devbox --workspace /srv/app "跑一下测试"
 - `--remote HOST` 是全局选项，也可以用环境变量 `PRAXIS_REMOTE`。客户端启动 `ssh -T HOST praxis daemon proxy`（不带客户端本地配置与状态目录），在它的标准输入输出上运行本协议。`HOST` 原样交给 `ssh`，所以 `~/.ssh/config` 中的别名、跳板和密钥都可以用。
 - 鉴权完全由 SSH 负责，Praxis 不监听网络端口。
 - 远程模式下客户端不在本地加载 `Config`、不访问本地状态目录。`--workspace` 是远程机器上的路径（不能依赖本地当前工作目录）；启动需要工作区的方法时未传 `--workspace` 报用法错误，远程的 `~` 由远程 Daemon 展开。
-- TUI 恢复标签页等客户端本地状态按远程主机与 project 隔离存储（远程模式存放在本机状态目录 `tui-tabs/` 下，按 `(remote_host, project)` 哈希命名，不与本机路径混淆）。project 是 git common dir 的父目录，非 git 目录就是该目录。
+- TUI 恢复标签页等客户端本地状态按远程主机与 project 隔离存储（远程模式存放在本机状态目录 `tui-tabs/` 下，按 `(remote_host, project)` 哈希命名，不与本机路径混淆）。project 是 git 仓库的主检出，非 git 目录就是该目录。
 - 连接断开时，远程回合照常运行。客户端重连后用订阅的 `after` 补齐。
 - 远程机器上需要已安装同一构建的 `praxis`。`initialize` 报告 `protocol` 不一致时报错退出；`build_match` 为假时在标准错误输出提示版本不一致并继续运行，不替远程重启 Daemon。
 - `--remote` 下 `daemon` 子命令仅允许 `daemon status`（映射为 `daemon/status`）与 `daemon stop`（映射为 `daemon/stop`），其余 `daemon start/restart/run/proxy/schema` 报用法错误（退出码 `2`）。
