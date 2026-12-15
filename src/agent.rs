@@ -237,7 +237,9 @@ pub(crate) fn prepare_start_auto(
                 .into(),
         );
     }
-    // TODO(sandbox): reject auto mode when `config.sandbox.mode` is `off` once T2 merges.
+    if config.sandbox.mode == crate::config::SandboxMode::Off {
+        return Err("auto mode cannot start when [sandbox].mode is off".into());
+    }
     let turns = turns.unwrap_or(DEFAULT_AUTO_TURNS);
     if turns == 0 {
         return Err("auto turns budget must be at least 1".into());

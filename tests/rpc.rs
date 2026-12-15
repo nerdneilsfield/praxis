@@ -2350,7 +2350,15 @@ async fn auto_mode_requires_check_stops_on_budget_and_goal_done_and_skips_fork()
         "expected check refusal, got {err}"
     );
 
-    // 2. turns=2 runs two turns total and writes auto_stopped with budget reason.
+    // 2. Refuse enabling auto mode when [sandbox].mode = "off", then allow once sandboxed.
+    let sandbox_off_cfg = root.path.join("sandbox-off.toml");
+    fs::write(
+        &sandbox_off_cfg,
+        format!(
+            "{}\n[sandbox]\nmode = \"off\"\n",
+            fs::read_to_string(&config_path)?
+        ),
+    )?;
     let _: Value = client
         .request(
             "control/apply",
@@ -2367,6 +2375,28 @@ async fn auto_mode_requires_check_stops_on_budget_and_goal_done_and_skips_fork()
             },
         )
         .await?;
+    let off_err = client
+        .request::<_, Value>(
+            "control/apply",
+            praxis::rpc::types::ControlApplyParams {
+                session_id: s1.clone(),
+                control: praxis::ControlOp::StartAuto {
+                    turns: Some(2),
+                    time_ms: None,
+                    cost_usd: None,
+                },
+                workspace: Some(workspace.display().to_string()),
+                base_url: None,
+                config: Some(sandbox_off_cfg.display().to_string()),
+                origin: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        off_err.to_string().contains("sandbox"),
+        "expected sandbox refusal, got {off_err}"
+    );
     let _: Value = client
         .request(
             "control/apply",
