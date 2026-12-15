@@ -418,7 +418,7 @@ impl AuthStore {
         let Some(value) = self.read_map()?.remove(key) else {
             return Ok(None);
         };
-        oauth_credential(key, value).map(Some)
+        oauth_credential(split_account_key(key).0, value).map(Some)
     }
 
     fn read_map(&self) -> Result<Map<String, Value>> {
