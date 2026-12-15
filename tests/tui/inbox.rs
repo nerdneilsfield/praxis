@@ -225,11 +225,11 @@ fn switching_back_to_a_session_shows_its_pending_count() {
     assert!(screen.contains("● 空闲"), "{screen}");
 
     ui.send("\x10");
-    ui.wait("会话 ·");
+    ui.wait("个 · 过滤");
     ui.send("\r");
     ui.wait("已暂停");
     let screen = ui.wait("1 待交付");
-    assert!(!screen.contains("会话 ·"), "{screen}");
+    assert!(!screen.contains("个 · 过滤"), "{screen}");
     next.assert_calls(0);
 }
 
@@ -290,7 +290,7 @@ fn an_idle_terminal_sees_what_other_connections_do() {
     fs::write(
         ui.root().join("config.toml"),
         format!(
-            "[model]\nname='tui-local'\n[[remote]]\nchannel = \"feishu\"\nuser = \"ou_1\"\nallow = [\"message\"]\nworkspaces = [\"{}\"]\n",
+            "[tui]\nfullscreen = false\n[model]\nname='tui-local'\n[[remote]]\nchannel = \"feishu\"\nuser = \"ou_1\"\nallow = [\"message\"]\nworkspaces = [\"{}\"]\n",
             ui.workspace().canonicalize().unwrap().display()
         ),
     )

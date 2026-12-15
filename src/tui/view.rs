@@ -1,5 +1,5 @@
 //! Drawing. The bottom area is planned from the state, then painted; the
-//! full-screen views are painted by `fullscreen`.
+//! full-screen views and the full-screen layout are painted by `fullscreen`.
 
 use super::{
     app::App,
@@ -15,9 +15,9 @@ use ratatui::{
     Frame,
     buffer::Buffer,
     layout::{Rect, Size},
-    style::Modifier,
+    style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Paragraph, Widget, Wrap},
+    widgets::{Paragraph, Widget},
 };
 use std::time::Duration;
 
@@ -25,51 +25,72 @@ const MAX_LIVE: u16 = 12;
 const MAX_POPUP: u16 = 14;
 const MAX_PENDING: usize = 5;
 
+/// What the help button says. It starts the hint line.
+const HELP: &str = "F1 帮助";
+
 pub struct Plan {
     pub height: u16,
     tabs: Line<'static>,
+    /// Where each tab's name is on the tab bar: its column and width.
+    tab_spots: Vec<(u16, u16)>,
     live: Vec<Line<'static>>,
     live_height: u16,
     pending: Vec<Line<'static>>,
     popup: Vec<Line<'static>>,
     status: Line<'static>,
+    info: Line<'static>,
     input_height: u16,
+    hint: Line<'static>,
 }
 
 pub fn plan(app: &App, size: Size) -> Plan {
     let width = size.width.max(1);
     let limit = size.height.saturating_sub(1).max(3);
     let input_height = app.editor.height(width, size.height);
-    let mut room = limit.saturating_sub(input_height + 2);
+    // The tab bar, the status line, the info bar and the hint line.
+    let mut room = limit.saturating_sub(input_height + 4);
 
     let popup = inline_popup(app, width, room);
     room = room.saturating_sub(popup.len() as u16);
     let pending = pending_lines(app, width, usize::from(room));
     room = room.saturating_sub(pending.len() as u16);
 
+    // The full-screen layout shows the live records in the timeline.
     let mut live = Vec::new();
-    if app.streaming() {
-        live.extend(markdown::render(app.tail().trim_end(), width));
-    }
-    if let Some(running) = &app.running {
-        live.extend(running.lines(width, app.detail, app.frame));
+    if !app.cfg.fullscreen {
+        if app.streaming() {
+            live.extend(tail(app, width));
+        }
+        if let Some(running) = &app.running {
+            live.extend(running.lines(width, app.detail, app.frame));
+        }
     }
     let live_height = live
         .iter()
         .map(|line| cell::height(line, width))
         .sum::<u16>()
         .min(MAX_LIVE.min(room));
-    let height = 1 + live_height + pending.len() as u16 + popup.len() as u16 + 1 + input_height;
+    let height = 1 + live_height + pending.len() as u16 + popup.len() as u16 + 3 + input_height;
+    let (tabs, tab_spots) = tab_bar(app, width);
     Plan {
         height,
-        tabs: tab_bar(app, width),
+        tabs,
+        tab_spots,
         live,
         live_height,
         pending,
         popup,
         status: status_line(app, width),
+        info: info_bar(app, width),
         input_height,
+        hint: hint_line(app, width),
     }
+}
+
+/// The answer that is still being written, as the rest of its card.
+fn tail(tab: &Tab, width: u16) -> Vec<Line<'static>> {
+    let head = !matches!(tab.cells.last(), Some(Cell::Assistant { .. }));
+    cell::answer(tab.tail(), width, head)
 }
 
 /// Write the records that are not in the scrollback yet and paint the bottom
@@ -95,21 +116,31 @@ pub fn render(app: &mut App, plan: &Plan, area: Rect, buffer: &mut Buffer) {
     y += 1;
     if plan.live_height > 0 {
         let rect = Rect::new(area.x, y, area.width, plan.live_height);
-        let total: u16 = plan.live.iter().map(|l| cell::height(l, area.width)).sum();
-        Paragraph::new(plan.live.clone())
-            .wrap(Wrap { trim: false })
-            .scroll((total.saturating_sub(plan.live_height), 0))
-            .render(rect, buffer);
+        let rows = cell::rows(&plan.live, area.width);
+        blit(
+            &rows,
+            rows.area.height.saturating_sub(plan.live_height),
+            rect,
+            buffer,
+        );
         y += plan.live_height;
     }
+    bottom(app, plan, area, y, buffer);
+}
+
+/// Everything below the conversation, from row `y` on: pending messages,
+/// the inline popup, the status line, the info bar, the input and the hints.
+fn bottom(app: &mut App, plan: &Plan, area: Rect, mut y: u16, buffer: &mut Buffer) {
     for lines in [&plan.pending, &plan.popup] {
         for line in lines {
             line.render(Rect::new(area.x, y, area.width, 1), buffer);
             y += 1;
         }
     }
-    (&plan.status).render(Rect::new(area.x, y, area.width, 1), buffer);
-    y += 1;
+    for line in [&plan.status, &plan.info] {
+        line.render(Rect::new(area.x, y, area.width, 1), buffer);
+        y += 1;
+    }
     let placeholder = if area.width >= 42 {
         "输入消息，/ 查看命令"
     } else {
@@ -120,10 +151,24 @@ pub fn render(app: &mut App, plan: &Plan, area: Rect, buffer: &mut Buffer) {
         buffer,
         placeholder,
     );
+    y += plan.input_height;
+    (&plan.hint).render(Rect::new(area.x, y, area.width, 1), buffer);
+    app.layout.help = Rect::new(area.x, y, Span::raw(HELP).width() as u16, 1);
 }
 
-/// One row of tab names, each with its mark. A narrow screen shortens the names.
-fn tab_bar(app: &App, width: u16) -> Line<'static> {
+/// Copy the rows of `rows` from row `skip` on into `area`.
+fn blit(rows: &Buffer, skip: u16, area: Rect, buffer: &mut Buffer) {
+    let height = area.height.min(rows.area.height.saturating_sub(skip));
+    for y in 0..height {
+        for x in 0..area.width.min(rows.area.width) {
+            buffer[(area.x + x, area.y + y)] = rows[(x, skip + y)].clone();
+        }
+    }
+}
+
+/// One row of tab names, each with its mark, and where each tab is on it. A
+/// narrow screen shortens the names.
+fn tab_bar(app: &App, width: u16) -> (Line<'static>, Vec<(u16, u16)>) {
     let tabs = app.tabs();
     let names: Vec<String> = tabs
         .iter()
@@ -140,11 +185,13 @@ fn tab_bar(app: &App, width: u16) -> Line<'static> {
     } else {
         (usize::from(width).saturating_sub(fixed) / tabs.len()).max(2)
     };
-    let mut spans = Vec::new();
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut spots = Vec::new();
     for (index, name) in names.iter().enumerate() {
         if index > 0 {
             spans.push(Span::raw("  "));
         }
+        let x = Line::from(spans.clone()).width();
         let name = if name.chars().count() > room {
             format!("{}…", name.chars().take(room - 1).collect::<String>())
         } else {
@@ -164,8 +211,13 @@ fn tab_bar(app: &App, width: u16) -> Line<'static> {
             };
             spans.push(Span::styled(format!(" {mark}"), theme::fg(color)));
         }
+        let end = Line::from(spans.clone()).width();
+        spots.push((
+            u16::try_from(x).unwrap_or(u16::MAX),
+            u16::try_from(end - x).unwrap_or(u16::MAX),
+        ));
     }
-    cut(Line::from(spans), width)
+    (cut(Line::from(spans), width), spots)
 }
 
 fn status_line(app: &App, width: u16) -> Line<'static> {
@@ -216,14 +268,8 @@ fn status_line(app: &App, width: u16) -> Line<'static> {
             theme::fg(theme::WARN),
         ));
     }
-    let model = match (&app.model, &app.effort) {
-        (Some(model), Some(effort)) => format!("{model} · {effort}"),
-        (Some(model), None) => model.clone(),
-        _ => "未选择模型".to_owned(),
-    };
     let mut tail = vec![
-        (app.title.clone(), 1),
-        (Some(model), 0),
+        (app.title.clone(), theme::muted(), 1),
         (
             (app.usage.input + app.usage.output > 0).then(|| {
                 format!(
@@ -232,45 +278,126 @@ fn status_line(app: &App, width: u16) -> Line<'static> {
                     compact(app.usage.output)
                 )
             }),
+            theme::muted(),
             2,
         ),
-        (app.usage.cost.map(|cost| format!("${cost:.3}")), 3),
-        (
-            (app.context_tokens > 0 && app.cfg.context_window > 0).then(|| {
-                format!(
-                    "ctx {}%",
-                    app.context_tokens * 100 / app.cfg.context_window as u64
-                )
-            }),
-            0,
-        ),
     ];
-    let used = Line::from(head.clone()).width();
-    let fits = |tail: &[(Option<String>, u8)]| {
-        used + tail
+    // A narrow screen drops the tokens, then the title.
+    fit(&mut tail, Line::from(head.clone()).width(), width);
+    for (text, style, _) in tail {
+        if let Some(text) = text {
+            head.push(Span::styled(format!(" · {text}"), style));
+        }
+    }
+    Line::from(head)
+}
+
+/// Drop the parts of a line with the highest rank first until the rest fits
+/// next to `used` columns.
+fn fit(parts: &mut [(Option<String>, Style, u8)], used: usize, width: u16) {
+    let fits = |parts: &[(Option<String>, Style, u8)]| {
+        used + parts
             .iter()
-            .filter_map(|(text, _)| text.as_ref().map(|text| text.chars().count() + 3))
+            .filter_map(|(text, ..)| {
+                text.as_ref()
+                    .map(|text| Span::raw(text.as_str()).width() + 3)
+            })
             .sum::<usize>()
             <= usize::from(width)
     };
-    // A narrow screen drops the cost, then the tokens, then the title.
     for drop in [3, 2, 1] {
-        if fits(&tail) {
-            break;
+        if fits(parts) {
+            return;
         }
-        for (text, rank) in &mut tail {
+        for (text, _, rank) in parts.iter_mut() {
             if *rank == drop {
                 *text = None;
             }
         }
     }
-    for (text, _) in tail.into_iter().filter(|(text, _)| text.is_some()) {
-        head.push(Span::styled(
-            format!(" · {}", text.unwrap_or_default()),
+}
+
+/// The line above the input: the workspace and its branch, the model and
+/// effort, how full the context is and what the session has cost.
+fn info_bar(app: &App, width: u16) -> Line<'static> {
+    let workspace = &app.cfg.workspace;
+    let directory = workspace.file_name().map_or_else(
+        || workspace.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let model = match (&app.model, &app.effort) {
+        (Some(model), Some(effort)) => format!("{model} · {effort}"),
+        (Some(model), None) => model.clone(),
+        _ => "未选择模型".to_owned(),
+    };
+    let window = app.cfg.context_window as u64;
+    let context = (window > 0).then(|| {
+        let used = app.context_tokens.min(window);
+        let numbers = format!("{}/{}", compact(app.context_tokens), compact(window));
+        if width >= 80 {
+            let filled = (used * 8 / window) as usize;
+            format!(
+                "上下文 {}{} {numbers}",
+                "█".repeat(filled),
+                "░".repeat(8 - filled)
+            )
+        } else {
+            format!("上下文 {numbers}")
+        }
+    });
+    let ratio = app.context_tokens * 100 / window.max(1);
+    let context_color = match ratio {
+        0..60 => theme::OK,
+        60..85 => theme::WARN,
+        _ => theme::ERROR,
+    };
+    let mut parts = vec![
+        (
+            app.branch.as_ref().map(|branch| format!("⎇ {branch}")),
+            theme::fg(theme::VIOLET),
+            2,
+        ),
+        (Some(model), Style::default(), 0),
+        (context, theme::fg(context_color), 1),
+        (
+            app.spent.map(|cost| format!("${cost:.3}")),
             theme::muted(),
-        ));
+            1,
+        ),
+    ];
+    let head = Span::styled(directory, theme::bold());
+    fit(&mut parts, head.width(), width);
+    let mut spans = vec![head];
+    for (index, (text, style, _)) in parts.into_iter().enumerate() {
+        if let Some(text) = text {
+            // The branch follows the directory without a dot.
+            let gap = if index == 0 { " " } else { " · " };
+            spans.push(Span::styled(gap, theme::muted()));
+            spans.push(Span::styled(text, style));
+        }
     }
-    Line::from(head)
+    cut(Line::from(spans), width)
+}
+
+/// The keys that matter now. It starts with the help button.
+fn hint_line(app: &App, width: u16) -> Line<'static> {
+    let (items, _) = app.menu_items();
+    let keys = match app.popups.last() {
+        Some(Popup::Confirm(_)) => "y 接受 · n/Esc 拒绝 · PgUp/PgDn 滚动",
+        Some(_) => "↑↓ 选择 · Enter 确认 · Esc 关闭",
+        None if !items.is_empty() => "↑↓ 选择 · Tab 补全 · Enter 执行 · Esc 关闭菜单",
+        None if app.editor.is_expanded() => "Enter 发送 · Ctrl+E 切换高度 · Esc 收起",
+        None if app.busy => "Enter 排队 · Esc 取消回合 · Ctrl+O 执行详情 · Ctrl+T 记录",
+        None => "Enter 发送 · Shift+Enter 换行 · Ctrl+T 记录 · Ctrl+P 会话 · Ctrl+G 看板",
+    };
+    let mut spans = vec![
+        Span::styled(HELP, theme::accent().add_modifier(Modifier::REVERSED)),
+        Span::styled(format!(" · {keys}"), theme::muted()),
+    ];
+    if app.cfg.fullscreen && app.popups.is_empty() {
+        spans.push(Span::styled(" · 滚轮 滚动 · 拖动 复制", theme::muted()));
+    }
+    cut(Line::from(spans), width)
 }
 
 fn compact(tokens: u64) -> String {
@@ -500,6 +627,10 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
         board(app, area, frame.buffer_mut());
         return;
     }
+    if !app.popups.last().is_some_and(Popup::fullscreen) {
+        screen(app, area, frame.buffer_mut());
+        return;
+    }
     let body = Rect::new(
         area.x,
         area.y + 1,
@@ -566,6 +697,68 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
     }
 }
 
+/// The full-screen layout: the tab bar, the conversation as a timeline that
+/// scrolls, and below it what the inline mode has at the bottom.
+fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
+    let plan = plan(app, area.as_size());
+    let below = plan.height - 1;
+    (&plan.tabs).render(Rect::new(area.x, area.y, area.width, 1), buffer);
+    app.layout.tabs = plan
+        .tab_spots
+        .iter()
+        .enumerate()
+        .map(|(index, &(x, width))| (Rect::new(area.x + x, area.y, width, 1), index))
+        .collect();
+    let body = Rect::new(
+        area.x,
+        area.y + 1,
+        area.width,
+        area.height.saturating_sub(1 + below),
+    );
+    let lines = records(app, body.width, app.detail, app.frame);
+    draw_pager(&mut app.timeline, &lines, body, buffer);
+    app.layout.timeline = body;
+    app.layout.cells = symbols(buffer, body);
+    if let Some((from, to)) = app.selection() {
+        for y in from.y..=to.y {
+            let start = if y == from.y { from.x } else { body.left() };
+            let end = if y == to.y { to.x + 1 } else { body.right() };
+            for x in start..end {
+                buffer[(x, y)].set_style(Style::new().add_modifier(Modifier::REVERSED));
+            }
+        }
+    }
+    bottom(app, &plan, area, body.bottom(), buffer);
+}
+
+/// The symbols of `area`, row by row, for copying. The cell behind a wide
+/// character and the bar of a card are left empty.
+fn symbols(buffer: &Buffer, area: Rect) -> Vec<Vec<String>> {
+    (area.top()..area.bottom())
+        .map(|y| {
+            let mut row = Vec::new();
+            let mut x = area.left();
+            while x < area.right() {
+                let symbol = buffer[(x, y)].symbol().to_owned();
+                let wide = Span::raw(symbol.as_str()).width() > 1;
+                row.push(symbol);
+                if wide && x + 1 < area.right() {
+                    row.push(String::new());
+                    x += 1;
+                }
+                x += 1;
+            }
+            if row.first().is_some_and(|first| first == "┃") {
+                row[0].clear();
+                if let Some(space) = row.get_mut(1) {
+                    space.clear();
+                }
+            }
+            row
+        })
+        .collect()
+}
+
 fn header(buffer: &mut Buffer, area: Rect, text: &str) {
     Line::styled(text.to_owned(), theme::bold())
         .render(Rect::new(area.x, area.y, area.width, 1), buffer);
@@ -584,7 +777,7 @@ fn transcript(app: &App, width: u16) -> Vec<Line<'static>> {
         .flat_map(|cell: &Cell| cell.full_lines(width))
         .collect();
     if app.streaming() {
-        lines.extend(markdown::render(app.tail().trim_end(), width));
+        lines.extend(tail(app, width));
     }
     if let Some(running) = &app.running {
         lines.extend(running.lines(width, true, app.frame));
@@ -593,7 +786,8 @@ fn transcript(app: &App, width: u16) -> Vec<Line<'static>> {
 }
 
 /// Draw the lines that start at `pager.scroll`. Prose wraps; code lines do
-/// not, and `pager.left` moves them sideways. Returns the number of rows.
+/// not, and `pager.left` moves them sideways. A pager that shows the end
+/// keeps following it. Returns the number of rows.
 fn draw_pager(
     pager: &mut Pager,
     lines: &[Line<'static>],
@@ -612,26 +806,21 @@ fn draw_pager(
         .collect();
     let total: usize = heights.iter().map(|h| usize::from(*h)).sum();
     let max = total.saturating_sub(usize::from(body.height));
-    pager.scroll = pager.scroll.min(max);
+    let top = pager.scroll.min(max);
+    pager.max = max;
+    pager.scroll = if top == max { usize::MAX } else { top };
     let mut row = 0usize;
     let mut y = 0u16;
     for (line, rows) in lines.iter().zip(&heights) {
         let rows = *rows;
-        if row + usize::from(rows) <= pager.scroll {
+        if row + usize::from(rows) <= top {
             row += usize::from(rows);
             continue;
         }
         let tmp_area = Rect::new(0, 0, body.width, rows);
         let mut tmp = Buffer::empty(tmp_area);
-        let paragraph = Paragraph::new(line.clone());
-        if markdown::is_code(line) {
-            paragraph.scroll((0, pager.left)).render(tmp_area, &mut tmp);
-        } else {
-            paragraph
-                .wrap(Wrap { trim: false })
-                .render(tmp_area, &mut tmp);
-        }
-        for source in pager.scroll.saturating_sub(row)..usize::from(rows) {
+        cell::draw_line(line, tmp_area, &mut tmp, Some(pager.left));
+        for source in top.saturating_sub(row)..usize::from(rows) {
             if y >= body.height {
                 return total;
             }
@@ -918,7 +1107,7 @@ fn progress(
         pane.height.saturating_sub(1),
     );
     let mut lines = match app.showing(session) {
-        Some(tab) => records(tab, rest.width, app.frame),
+        Some(tab) => records(tab, rest.width, false, app.frame),
         None => vec![Line::styled("读取中…", theme::muted())],
     };
     // Only the last rows are kept, so the scroll fits in a u16.
@@ -930,25 +1119,27 @@ fn progress(
             total >= usize::from(rest.height)
         })
         .unwrap_or(0);
-    let lines = lines.split_off(first);
-    let scroll = total.saturating_sub(rest.height.into());
-    Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0))
-        .render(rest, buffer);
+    let rows = cell::rows(&lines.split_off(first), rest.width);
+    blit(
+        &rows,
+        rows.area.height.saturating_sub(rest.height),
+        rest,
+        buffer,
+    );
 }
 
-fn records(tab: &Tab, width: u16, frame: usize) -> Vec<Line<'static>> {
+/// The records of a tab as the scrollback has them, and what is live.
+fn records(tab: &Tab, width: u16, detail: bool, frame: usize) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = tab
         .cells
         .iter()
         .flat_map(|cell| cell.lines(width))
         .collect();
     if tab.streaming() {
-        lines.extend(markdown::render(tab.tail().trim_end(), width));
+        lines.extend(tail(tab, width));
     }
     if let Some(running) = &tab.running {
-        lines.extend(running.lines(width, false, frame));
+        lines.extend(running.lines(width, detail, frame));
     }
     lines
 }

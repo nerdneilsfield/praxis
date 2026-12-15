@@ -2,16 +2,19 @@
 source: src/tui/tests.rs
 expression: "text.join(\"\\n\")"
 ---
-Here is the code:
 
-  fn main() {
-      println!("hi");
-  }
-
-Done.
-
+┃ 助手
+┃ Here is the code:
+┃
+┃   fn main() {
+┃       println!("hi");
+┃   }
+┃
+┃ Done.
 1 新会话
-● 空闲 · local/model
+● 空闲
+work · local/model · 上下文 0/100.0k
 ╭──────────────────────────────────────────────────────────╮
 │ 输入消息，/ 查看命令                                     │
-╰─────────────────────────── Enter 发送 · Shift+Enter 换行 ╯
+╰──────────────────────────────────────────────────────────╯
+F1 帮助 · Enter 发送 · Shift+Enter 换行 · Ctrl+T 记录 · Ctrl

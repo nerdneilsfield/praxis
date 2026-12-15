@@ -4,7 +4,11 @@ use serde_json::json;
 use std::{fs, time::Duration};
 
 pub(super) fn local_model(ui: &Ui, server: &MockServer) {
-    fs::write(ui.root().join("config.toml"), "[model]\nname='tui-local'\n").unwrap();
+    fs::write(
+        ui.root().join("config.toml"),
+        "[tui]\nfullscreen = false\n[model]\nname='tui-local'\n",
+    )
+    .unwrap();
     fs::write(
         ui.root().join("models.json"),
         json!({"providers":{"local":{

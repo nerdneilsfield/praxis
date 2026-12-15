@@ -2,12 +2,14 @@
 source: src/tui/tests.rs
 expression: "text.join(\"\\n\")"
 ---
-› first  #1
 
+┃ 你 › first  #1
 1 新会话  2 first
 待交付 · 1   Ctrl+Z 取回最近一条排队消息 · /requeue <seq>
 #2    排队          from another terminal
-● 空闲 · 1 待交付 · first · local/model
+● 空闲 · 1 待交付 · first
+work · local/model · 上下文 ░░░░░░░░ 0/100.0k
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ 输入消息，/ 查看命令                                                         │
-╰─────────────────────────────────────────────── Enter 发送 · Shift+Enter 换行 ╯
+╰──────────────────────────────────────────────────────────────────────────────╯
+F1 帮助 · Enter 发送 · Shift+Enter 换行 · Ctrl+T 记录 · Ctrl+P 会话 · Ctrl+G 看

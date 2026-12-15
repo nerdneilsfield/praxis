@@ -114,7 +114,11 @@ fn conversation_tools_copy_revert_fork_and_resume() {
     });
 
     let mut ui = Ui::new(90, 24);
-    fs::write(ui.root().join("config.toml"), "[model]\nname='tui-local'\n").unwrap();
+    fs::write(
+        ui.root().join("config.toml"),
+        "[tui]\nfullscreen = false\n[model]\nname='tui-local'\n",
+    )
+    .unwrap();
     fs::write(
         ui.root().join("models.json"),
         json!({"providers":{"local":{
@@ -252,7 +256,7 @@ fn conversation_tools_copy_revert_fork_and_resume() {
 
     // The picker shows the first line of the first message and a short id.
     ui.enter("/sessions");
-    let screen = ui.wait("会话");
+    let screen = ui.wait("个 · 过滤");
     assert!(
         screen.contains(&original[..8]) && screen.contains(&fork[..8]),
         "{screen}"
@@ -263,7 +267,7 @@ fn conversation_tools_copy_revert_fork_and_resume() {
     ui.wait_idle();
 
     ui.enter("/resume");
-    ui.wait("会话");
+    ui.wait("个 · 过滤");
     ui.send("\x1b[B\r");
     ui.wait_idle();
     ui.enter("/status");

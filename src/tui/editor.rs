@@ -239,8 +239,9 @@ impl Editor {
     }
 
     /// Rows the box takes in a terminal of `screen` rows and `width` columns.
+    /// The tab bar, the status line, the info bar and the hints stay.
     pub fn height(&self, width: u16, screen: u16) -> u16 {
-        let room = screen.saturating_sub(4).max(3);
+        let room = screen.saturating_sub(6).max(3);
         match self.size {
             Size::Auto => self
                 .content_rows(width)
@@ -261,12 +262,6 @@ impl Editor {
     }
 
     pub fn render(&mut self, area: Rect, buffer: &mut Buffer, placeholder: &str) {
-        let hint = match (self.size, area.width) {
-            (Size::Auto, 40..) => " Enter 发送 · Shift+Enter 换行 ",
-            (Size::Auto, _) => " Enter 发送 ",
-            (_, 30..) => " Esc 收起 · Enter 发送 ",
-            _ => " Esc 收起 ",
-        };
         let border = if self.is_expanded() {
             theme::accent()
         } else {
@@ -275,8 +270,7 @@ impl Editor {
         self.area.set_block(
             Block::bordered()
                 .border_type(BorderType::Rounded)
-                .border_style(border)
-                .title_bottom(ratatui::text::Line::styled(hint, theme::muted()).right_aligned()),
+                .border_style(border),
         );
         self.area.set_placeholder_text(placeholder);
         (&self.area).render(area, buffer);

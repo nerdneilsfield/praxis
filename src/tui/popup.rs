@@ -109,9 +109,12 @@ pub enum PagerSource {
 pub struct Pager {
     pub title: String,
     pub source: PagerSource,
-    /// First visible row. It is clamped when drawn, so `usize::MAX` is the end.
+    /// First visible row. `usize::MAX` follows the end; drawing keeps it so
+    /// while the end is shown.
     pub scroll: usize,
     pub left: u16,
+    /// The last first row there was when it was drawn.
+    pub max: usize,
 }
 
 /// What a submitted form does with its values.
@@ -254,6 +257,7 @@ impl Pager {
             source,
             scroll: usize::MAX,
             left: 0,
+            max: usize::MAX,
         }
     }
 
@@ -275,7 +279,7 @@ impl Pager {
     }
 
     pub fn up(&mut self, rows: usize) {
-        self.scroll = self.scroll.saturating_sub(rows);
+        self.scroll = self.scroll.min(self.max).saturating_sub(rows);
     }
 
     pub fn down(&mut self, rows: usize) {

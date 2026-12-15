@@ -135,7 +135,12 @@ impl Ui {
         let state = root.path().join("state");
         fs::create_dir(&workspace).unwrap();
         fs::create_dir(&state).unwrap();
-        fs::write(root.path().join("config.toml"), "").unwrap();
+        // These tests read the scrollback, which the inline mode writes.
+        fs::write(
+            root.path().join("config.toml"),
+            "[tui]\nfullscreen = false\n",
+        )
+        .unwrap();
         praxis::config::set_project_trust(&state, &workspace, true).unwrap();
         Self {
             root,

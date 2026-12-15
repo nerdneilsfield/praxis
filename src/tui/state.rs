@@ -33,6 +33,8 @@ pub struct WorkerConfig {
     pub effort: Option<String>,
     pub context_window: usize,
     pub remote: Option<String>,
+    /// The whole session runs on the alternate screen with the mouse captured.
+    pub fullscreen: bool,
 }
 
 pub enum Link {
@@ -224,7 +226,11 @@ pub struct Tab {
     /// Who started this turn, when it was another session.
     pub woke: Option<String>,
     pub usage: Usage,
+    /// What the whole session has cost so far.
+    pub spent: Option<f64>,
     pub context_tokens: u64,
+    /// The full-screen layout's view of the records.
+    pub timeline: Pager,
     pub end: Option<End>,
     /// A short message for the status line, until the next key.
     pub hint: Option<String>,
@@ -278,7 +284,9 @@ impl Tab {
             turn_started: None,
             woke: None,
             usage: Usage::default(),
+            spent: None,
             context_tokens: 0,
+            timeline: Pager::new("", PagerSource::Transcript),
             end: None,
             hint: None,
             menu_index: 0,
@@ -300,6 +308,12 @@ impl Tab {
 
     fn push(&mut self, cell: Cell) {
         self.cells.push(cell);
+    }
+
+    /// A part of an answer. The first part after other records is headed.
+    fn answer(&mut self, text: String) {
+        let head = !matches!(self.cells.last(), Some(Cell::Assistant { .. }));
+        self.push(Cell::Assistant { text, head });
     }
 
     pub fn notice(&mut self, text: impl Into<String>) {
@@ -347,7 +361,7 @@ impl Tab {
         if closed > 0 {
             let chunk = rest[..closed].to_owned();
             self.stream.committed += closed;
-            self.push(Cell::Assistant(chunk));
+            self.answer(chunk);
         }
     }
 
@@ -355,7 +369,7 @@ impl Tab {
         let stream = std::mem::take(&mut self.stream);
         let rest = &stream.text[stream.committed..];
         if !rest.trim().is_empty() {
-            self.push(Cell::Assistant(rest.to_owned()));
+            self.answer(rest.to_owned());
         }
     }
 
@@ -369,7 +383,7 @@ impl Tab {
             0
         };
         if !text[from..].trim().is_empty() {
-            self.push(Cell::Assistant(text[from..].to_owned()));
+            self.answer(text[from..].to_owned());
         }
         self.last_answer = Some(text.to_owned());
     }
@@ -475,6 +489,7 @@ impl Tab {
                 self.usage.output += payload["output_tokens"].as_u64().unwrap_or_default();
                 if let Some(cost) = payload["cost_usd"].as_f64() {
                     *self.usage.cost.get_or_insert(0.0) += cost;
+                    *self.spent.get_or_insert(0.0) += cost;
                 }
                 self.context_tokens = input;
             }
@@ -505,7 +520,7 @@ impl Tab {
                         self.notice(text);
                         self.plain_result = false;
                     } else {
-                        self.push(Cell::Assistant(text.to_owned()));
+                        self.answer(text.to_owned());
                         self.last_answer = Some(text.to_owned());
                     }
                 }

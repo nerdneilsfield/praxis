@@ -6,7 +6,7 @@ use super::{markdown, theme};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Paragraph, Widget, Wrap},
 };
@@ -15,6 +15,11 @@ use serde_json::Value;
 /// Lines of a finished execution's result the summary shows.
 const TAIL: usize = 4;
 
+/// The first span of a line of a card. It is drawn as a bar down every row
+/// the line takes, so wrapped rows keep it.
+const BAR: &str = "┃ ";
+const BAR_WIDTH: u16 = 2;
+
 pub enum Cell {
     User {
         text: String,
@@ -22,8 +27,12 @@ pub enum Cell {
         /// The channel the message came from, when not from a terminal.
         origin: Option<String>,
     },
-    /// Markdown of the model. A long answer is several cells.
-    Assistant(String),
+    /// Markdown of the model. A long answer is several cells; the first one
+    /// carries the heading of the card.
+    Assistant {
+        text: String,
+        head: bool,
+    },
     Exec(Exec),
     Notice(String),
     Error(String),
@@ -95,25 +104,32 @@ impl Exec {
         }
     }
 
+    fn color(&self) -> Color {
+        if self.failed { theme::ERROR } else { theme::OK }
+    }
+
+    /// The mark, the language, the first line of the code and the badges of
+    /// the exit code and the time it took.
     fn header(&self, width: u16) -> Line<'static> {
-        let (mark, color) = if self.failed {
-            ("✗", theme::ERROR)
-        } else {
-            ("✓", theme::OK)
+        let color = self.color();
+        let exit = match self.exit {
+            Some(code) => format!(" exit {code} "),
+            None if self.failed => " 失败 ".to_owned(),
+            None => String::new(),
         };
-        let meta = match self.exit {
-            Some(code) => format!("exit {code} · {}", duration(self.millis)),
-            None => duration(self.millis),
-        };
+        let time = format!(" {} ", duration(self.millis));
         let name = language_name(self.language);
-        let room = usize::from(width).saturating_sub(name.len() + meta.len() + 8);
+        let room = usize::from(width)
+            .saturating_sub(usize::from(BAR_WIDTH) + name.len() + exit.len() + time.len() + 6);
         Line::from(vec![
-            Span::styled(mark, theme::fg(color)),
-            Span::raw(" "),
+            Span::styled(if self.failed { "✗ " } else { "✓ " }, theme::fg(color)),
             Span::styled(name, theme::bold()),
             Span::raw("  "),
             Span::raw(truncate(first_line(&self.code), room)),
-            Span::styled(format!("  {meta}"), theme::muted()),
+            Span::raw("  "),
+            Span::styled(exit, theme::fg(color).add_modifier(Modifier::REVERSED)),
+            Span::raw(" "),
+            Span::styled(time, theme::muted().add_modifier(Modifier::REVERSED)),
         ])
     }
 
@@ -125,10 +141,10 @@ impl Exec {
             .filter(|l| !l.trim().is_empty())
             .collect();
         let tail = &shown[shown.len().saturating_sub(TAIL)..];
-        let room = usize::from(width).saturating_sub(4);
+        let room = usize::from(width).saturating_sub(usize::from(BAR_WIDTH) + 2);
         for line in tail {
             lines.push(Line::styled(
-                format!("  │ {}", truncate(line, room)),
+                format!("  {}", truncate(line, room)),
                 theme::muted(),
             ));
         }
@@ -143,7 +159,7 @@ impl Exec {
             }
             lines.push(Line::styled(footer, theme::muted()));
         }
-        lines
+        separated(card(lines, self.color()))
     }
 
     /// All of the code and the result, for the full transcript. Their lines
@@ -152,18 +168,18 @@ impl Exec {
         let mut lines = vec![self.header(width)];
         let code = Style::default().bg(theme::CODE_BG);
         for line in self.code.lines() {
-            lines.push(Line::styled(format!("  │ {line}"), code));
+            lines.push(Line::styled(format!("  {line}"), code));
         }
         if !self.output.is_empty() {
-            lines.push(Line::styled("  结果", theme::muted()));
+            lines.push(Line::styled("结果", theme::muted()));
             for line in self.output.lines() {
-                lines.push(Line::styled(format!("  │ {line}"), code));
+                lines.push(Line::styled(format!("  {line}"), code));
             }
         }
         if let Some(id) = &self.output_id {
-            lines.push(Line::styled(format!("  outputId {id}"), theme::muted()));
+            lines.push(Line::styled(format!("outputId {id}"), theme::muted()));
         }
-        lines
+        separated(card(lines, self.color()))
     }
 }
 
@@ -172,7 +188,8 @@ impl Running {
         const SPINNER: [&str; 4] = ["⠋", "⠙", "⠸", "⠴"];
         let name = language_name(self.language);
         let elapsed = format!("  {}s", self.started.elapsed().as_secs());
-        let room = usize::from(width).saturating_sub(name.len() + elapsed.len() + 4);
+        let room = usize::from(width)
+            .saturating_sub(usize::from(BAR_WIDTH) + name.len() + elapsed.len() + 4);
         let mut lines = vec![Line::from(vec![
             Span::styled(SPINNER[frame % SPINNER.len()], theme::fg(theme::WARN)),
             Span::raw(" "),
@@ -185,10 +202,10 @@ impl Running {
             lines.extend(
                 self.code
                     .lines()
-                    .map(|line| Line::styled(format!("  │ {line}"), theme::muted())),
+                    .map(|line| Line::styled(format!("  {line}"), theme::muted())),
             );
         }
-        lines
+        separated(card(lines, theme::WARN))
     }
 }
 
@@ -196,23 +213,21 @@ impl Cell {
     pub fn lines(&self, width: u16) -> Vec<Line<'static>> {
         match self {
             Self::User { text, seq, origin } => {
+                let label = theme::fg(theme::VIOLET).add_modifier(Modifier::BOLD);
                 let mut lines: Vec<Line<'static>> = text
                     .lines()
                     .enumerate()
                     .map(|(index, line)| {
                         let prefix = if index == 0 {
-                            Span::styled(
-                                "› ",
-                                theme::fg(theme::VIOLET).add_modifier(Modifier::BOLD),
-                            )
+                            Span::styled("你 › ", label)
                         } else {
-                            Span::raw("  ")
+                            Span::raw("     ")
                         };
                         Line::from(vec![prefix, Span::raw(line.to_owned())])
                     })
                     .collect();
                 if lines.is_empty() {
-                    lines.push(Line::raw("›"));
+                    lines.push(Line::styled("你 ›", label));
                 }
                 if let (Some(seq), Some(last)) = (seq, lines.last_mut()) {
                     last.push_span(Span::styled(format!("  #{seq}"), theme::muted()));
@@ -220,14 +235,9 @@ impl Cell {
                         last.push_span(Span::styled(format!("  · {origin}"), theme::muted()));
                     }
                 }
-                lines.push(Line::default());
-                lines
+                separated(card(lines, theme::VIOLET))
             }
-            Self::Assistant(text) => {
-                let mut lines = markdown::render(text.trim_end(), width);
-                lines.push(Line::default());
-                lines
-            }
+            Self::Assistant { text, head } => answer(text, width, *head),
             Self::Exec(exec) => exec.summary(width),
             Self::Notice(text) => text
                 .lines()
@@ -261,6 +271,54 @@ impl Cell {
     }
 }
 
+/// A part of an answer as lines of the assistant's card. The first part
+/// starts the card with a blank line and the label; a later part continues it.
+pub fn answer(text: &str, width: u16, head: bool) -> Vec<Line<'static>> {
+    let body = markdown::render(text.trim_end(), width.saturating_sub(BAR_WIDTH));
+    if head {
+        let mut lines = vec![Line::styled(
+            "助手",
+            theme::accent().add_modifier(Modifier::BOLD),
+        )];
+        lines.extend(body);
+        separated(card(lines, theme::ACCENT))
+    } else {
+        let mut lines = vec![Line::default()];
+        lines.extend(body);
+        card(lines, theme::ACCENT)
+    }
+}
+
+/// A card with the blank line that parts it from the record before.
+fn separated(card: Vec<Line<'static>>) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::default()];
+    lines.extend(card);
+    lines
+}
+
+/// The lines with the bar of a card in `color` in front.
+fn card(lines: Vec<Line<'static>>, color: Color) -> Vec<Line<'static>> {
+    lines
+        .into_iter()
+        .map(|mut line| {
+            line.spans.insert(0, Span::styled(BAR, theme::fg(color)));
+            line
+        })
+        .collect()
+}
+
+/// The style of the bar of a card line, and the line without it.
+fn split_bar(line: &Line<'static>) -> (Option<Style>, Line<'static>) {
+    match line.spans.first() {
+        Some(first) if first.content == BAR => {
+            let mut rest = line.clone();
+            rest.spans.remove(0);
+            (Some(first.style), rest)
+        }
+        _ => (None, line.clone()),
+    }
+}
+
 fn first_line(code: &str) -> &str {
     code.lines()
         .find(|line| !line.trim().is_empty())
@@ -291,16 +349,42 @@ fn duration(millis: u64) -> String {
 }
 
 /// How many rows a line takes when it is wrapped at `width`.
-pub fn height(line: &Line<'_>, width: u16) -> u16 {
-    let rows = Paragraph::new(line.clone())
+pub fn height(line: &Line<'static>, width: u16) -> u16 {
+    let (bar, body) = split_bar(line);
+    let width = if bar.is_some() {
+        width.saturating_sub(BAR_WIDTH)
+    } else {
+        width
+    };
+    let rows = Paragraph::new(body)
         .wrap(Wrap { trim: false })
         .line_count(width.max(1));
     u16::try_from(rows).unwrap_or(u16::MAX).max(1)
 }
 
+/// Draw one line into `area`. A card line has its bar on every row. With
+/// `left`, a code line is not wrapped and is moved `left` columns instead.
+pub fn draw_line(line: &Line<'static>, area: Rect, buffer: &mut Buffer, left: Option<u16>) {
+    let (bar, body) = split_bar(line);
+    let mut area = area;
+    if let Some(style) = bar {
+        for y in area.top()..area.bottom() {
+            buffer[(area.x, y)].set_symbol("┃").set_style(style);
+        }
+        let cut = (BAR_WIDTH).min(area.width);
+        area.x += cut;
+        area.width -= cut;
+    }
+    let paragraph = Paragraph::new(body);
+    match left {
+        Some(left) if markdown::is_code(line) => paragraph.scroll((0, left)).render(area, buffer),
+        _ => paragraph.wrap(Wrap { trim: false }).render(area, buffer),
+    }
+}
+
 /// Draw lines into a buffer as wide as the terminal and as tall as they are
 /// when wrapped.
-pub fn rows(lines: &[Line<'_>], width: u16) -> Buffer {
+pub fn rows(lines: &[Line<'static>], width: u16) -> Buffer {
     let heights: Vec<u16> = lines.iter().map(|line| height(line, width)).collect();
     let total = heights.iter().map(|h| usize::from(*h)).sum::<usize>();
     let mut buffer = Buffer::empty(Rect::new(
@@ -314,9 +398,7 @@ pub fn rows(lines: &[Line<'_>], width: u16) -> Buffer {
         if y.saturating_add(rows) > buffer.area.height {
             break;
         }
-        Paragraph::new(line.clone())
-            .wrap(Wrap { trim: false })
-            .render(Rect::new(0, y, width, rows), &mut buffer);
+        draw_line(line, Rect::new(0, y, width, rows), &mut buffer, None);
         y += rows;
     }
     buffer

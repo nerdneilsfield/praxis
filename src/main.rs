@@ -701,6 +701,7 @@ fn cli() -> Result<ExitCode> {
                 effort: config.effort.clone(),
                 context_window: config.context_window,
                 remote: None,
+                fullscreen: praxis::config::Tui::load(global.config.as_deref())?.fullscreen,
             };
             run_tui(target, worker_cfg, None, None, prompt)?;
             return Ok(ExitCode::SUCCESS);
@@ -777,6 +778,11 @@ fn cli() -> Result<ExitCode> {
             effort,
             context_window,
             remote: target.remote_host().map(str::to_owned),
+            // A remote `--config` names a file over there; this one is local.
+            fullscreen: praxis::config::Tui::load(
+                global.config.as_deref().filter(|_| !target.is_remote()),
+            )?
+            .fullscreen,
         };
         run_tui(target, worker_cfg, Some(client), session, prompt)?;
         return Ok(ExitCode::SUCCESS);

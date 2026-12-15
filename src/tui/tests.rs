@@ -10,8 +10,13 @@ use super::{
     view,
 };
 use crate::history::Event;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::{layout::Size, text::Line};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::{
+    Terminal,
+    backend::TestBackend,
+    layout::{Position, Size},
+    text::Line,
+};
 use serde_json::{Value, json};
 use std::{cell::RefCell, io, num::NonZeroU16, rc::Rc};
 
@@ -89,6 +94,7 @@ fn app() -> App {
         effort: None,
         context_window: 100_000,
         remote: None,
+        fullscreen: false,
     };
     let mut app = App::new(cfg, Some("local/model".into()), None);
     app.session = Some("s1".into());
@@ -114,7 +120,7 @@ fn assistant_cells(app: &App) -> Vec<&str> {
     app.cells
         .iter()
         .filter_map(|cell| match cell {
-            Cell::Assistant(text) => Some(text.as_str()),
+            Cell::Assistant { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect()
@@ -666,5 +672,93 @@ fn tool_output_shows_control_characters_escaped() {
     assert!(
         text.contains("safe\\u{1b}[2Jtail \\u{202e}txt.exe") && text.contains("A    B"),
         "{text}"
+    );
+}
+
+fn click(app: &mut App, kind: MouseEventKind, at: Position) -> Vec<(u64, Effect)> {
+    app.mouse(MouseEvent {
+        kind,
+        column: at.x,
+        row: at.y,
+        modifiers: KeyModifiers::NONE,
+    })
+}
+
+#[test]
+fn the_full_screen_layout_switches_tabs_on_a_click_and_copies_a_drag() {
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    app.branch = Some("main".into());
+    let mut events = history("run it", "Running it now.");
+    events.extend([
+        event(
+            4,
+            "t2",
+            "execution_started",
+            json!({"call_id": "c1", "command": "echo hi"}),
+        ),
+        event(
+            5,
+            "t2",
+            "execution_finished",
+            json!({"call_id": "c1", "duration_ms": 12,
+                   "output": "{\"output\": \"hi\", \"exitCode\": 0}"}),
+        ),
+        event(
+            6,
+            "t2",
+            "model_usage",
+            json!({"input_tokens": 30000, "output_tokens": 100, "cost_usd": 0.25}),
+        ),
+    ]);
+    let id = app.tabs()[0].id;
+    app.find(id).unwrap().load(events);
+    app.open_tab("s2".into(), (None, None), history("other", "elsewhere"));
+    app.switch(0);
+    let mut terminal = Terminal::new(TestBackend::new(60, 24)).unwrap();
+    let mut draw = |app: &mut App| {
+        terminal.draw(|frame| view::fullscreen(app, frame)).unwrap();
+        terminal.backend().to_string()
+    };
+    insta::assert_snapshot!("fullscreen", draw(&mut app));
+
+    let second = app.layout.tabs[1].0.as_position();
+    click(&mut app, MouseEventKind::Down(MouseButton::Left), second);
+    assert_eq!(app.active(), 1);
+    assert!(draw(&mut app).contains("elsewhere"));
+    let first = app.layout.tabs[0].0.as_position();
+    click(&mut app, MouseEventKind::Down(MouseButton::Left), first);
+    draw(&mut app);
+
+    let timeline = app.layout.timeline;
+    let row = app
+        .layout
+        .cells
+        .iter()
+        .position(|cells| cells.concat().contains("echo hi"))
+        .unwrap() as u16;
+    let y = timeline.y + row;
+    click(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        Position::new(0, y),
+    );
+    click(
+        &mut app,
+        MouseEventKind::Drag(MouseButton::Left),
+        Position::new(timeline.right(), y),
+    );
+    let effects = click(
+        &mut app,
+        MouseEventKind::Up(MouseButton::Left),
+        Position::new(timeline.right(), y),
+    );
+    let [(_, Effect::Copy(text))] = effects.as_slice() else {
+        panic!("no copy");
+    };
+    assert!(text.starts_with("✓ Shell  echo hi"), "{text:?}");
+    assert_eq!(
+        app.hint.as_deref(),
+        Some(format!("已复制 {} 个字符", text.chars().count()).as_str())
     );
 }

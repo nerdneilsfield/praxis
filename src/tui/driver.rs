@@ -125,6 +125,8 @@ enum Msg {
     /// A login ended; the provider it was for, when there is one.
     LoginDone(Option<String>, std::result::Result<String, String>),
     Hint(String),
+    /// The git branch of the workspace.
+    Branch(Option<String>),
     Quit,
 }
 
@@ -242,6 +244,7 @@ pub fn run(
     if driver.client.is_some() {
         driver.effects(vec![(driver.app.id, Effect::Connect)]);
     }
+    driver.refresh_branch();
     drop(_enter);
     let outcome = runtime.block_on(driver.run());
     watch_handle.abort();
@@ -406,12 +409,7 @@ impl Driver {
                 }
                 Vec::new()
             }
-            Event::Mouse(mouse) => {
-                if self.app.board.is_none() {
-                    self.app.mouse(mouse);
-                }
-                Vec::new()
-            }
+            Event::Mouse(mouse) if self.app.board.is_none() => self.app.mouse(mouse),
             Event::Resize(..) => {
                 self.resize = Some(Instant::now() + RESIZE);
                 Vec::new()
@@ -425,6 +423,11 @@ impl Driver {
     /// The terminal has stopped changing size. A new width needs the history
     /// written again; a new height only moves the bottom area.
     fn resized(&mut self) -> Result<()> {
+        self.dirty = true;
+        // The full-screen layout is drawn from the records on every frame.
+        if self.app.cfg.fullscreen {
+            return Ok(());
+        }
         let (width, height) = crossterm::terminal::size()?;
         let size = Size::new(width, height);
         if width != self.term.size().width {
@@ -437,7 +440,6 @@ impl Driver {
         } else if height != self.term.size().height {
             self.term.set_size(size)?;
         }
-        self.dirty = true;
         Ok(())
     }
 
@@ -519,11 +521,12 @@ impl Driver {
                     let kind = event.kind.clone();
                     let turn = event.turn.clone();
                     let fresh = tab.apply(event);
-                    let ended = matches!(
+                    let over = matches!(
                         kind.as_str(),
                         "turn_finished" | "turn_failed" | "turn_cancelled"
-                    ) && tab.busy
-                        && tab.turn_id.as_deref().is_none_or(|id| id == turn);
+                    );
+                    let ended =
+                        over && tab.busy && tab.turn_id.as_deref().is_none_or(|id| id == turn);
                     if fresh || ended {
                         match kind.as_str() {
                             "turn_started" if !tab.busy => tab.begin(Some(turn)),
@@ -535,6 +538,10 @@ impl Driver {
                     }
                     if is_active {
                         tab.unseen = None;
+                    }
+                    // A turn may have changed the branch.
+                    if over && fresh {
+                        self.refresh_branch();
                     }
                 }
                 Vec::new()
@@ -749,6 +756,10 @@ impl Driver {
                 self.app.hint = Some(error);
                 Vec::new()
             }
+            Msg::Branch(branch) => {
+                self.app.branch = branch;
+                Vec::new()
+            }
             Msg::Quit => vec![(self.app.id, Effect::Quit)],
         };
         self.effects(effects);
@@ -779,11 +790,13 @@ impl Driver {
         Ok(())
     }
 
-    /// Full-screen views use the alternate screen and the mouse wheel; they
-    /// give both back when they close.
+    /// Full-screen views use the alternate screen and the mouse; in the inline
+    /// mode they give both back when they close, and the full-screen layout
+    /// keeps them for the whole session.
     fn sync_alt(&mut self) -> Result<()> {
-        let want =
-            self.app.board.is_some() || self.app.popups.last().is_some_and(Popup::fullscreen);
+        let want = self.app.cfg.fullscreen
+            || self.app.board.is_some()
+            || self.app.popups.last().is_some_and(Popup::fullscreen);
         if want && self.alt.is_none() {
             self.term.writer().flush()?;
             enter_alt()?;
@@ -1183,6 +1196,29 @@ impl Driver {
             }
             Effect::Quit => self.app.quit = true,
         }
+    }
+
+    /// Read the branch of a local workspace in the background.
+    fn refresh_branch(&self) {
+        if self.app.cfg.remote.is_some() {
+            return;
+        }
+        let workspace = self.app.cfg.workspace.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let output = tokio::process::Command::new("git")
+                .arg("-C")
+                .arg(&workspace)
+                .args(["branch", "--show-current"])
+                .output()
+                .await;
+            let branch = output
+                .ok()
+                .filter(|output| output.status.success())
+                .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+                .filter(|branch| !branch.is_empty());
+            let _ = tx.send(Msg::Branch(branch));
+        });
     }
 
     /// A new worker follows the tab; the frames of the one before are dropped.

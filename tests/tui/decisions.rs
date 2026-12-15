@@ -40,7 +40,7 @@ fn a_session_that_waits_for_a_decision_is_offered_and_asks_when_opened() {
     local_model(&ui, &server);
     fs::write(
         ui.root().join("config.toml"),
-        "[model]\nname='tui-local'\n[decisions.write]\ntimeout = \"10m\"\non_timeout = \"deny\"\n",
+        "[tui]\nfullscreen = false\n[model]\nname='tui-local'\n[decisions.write]\ntimeout = \"10m\"\non_timeout = \"deny\"\n",
     )
     .unwrap();
     ui.start();

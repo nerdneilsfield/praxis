@@ -5,11 +5,15 @@
 
 use super::{
     board::{Board, Tell},
-    popup::{PickerKind, PickerRow, Popup},
+    commands,
+    popup::{Pager, PagerSource, PickerKind, PickerRow, Popup},
     state::{Effect, InboxAction, Link, Reply, Tab, Unseen, WorkerConfig},
 };
 use crate::history::{BoardSession, Event};
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::{Position, Rect};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -22,6 +26,21 @@ pub type Selection = (Option<String>, Option<String>);
 
 /// Work for the driver, and the tab it comes from.
 pub type Effects = Vec<(u64, Effect)>;
+
+/// Where the full-screen layout drew what the mouse can reach, as of the
+/// last frame.
+#[derive(Default)]
+pub struct Layout {
+    pub tabs: Vec<(Rect, usize)>,
+    pub help: Rect,
+    pub timeline: Rect,
+    /// The symbols of the timeline's cells, row by row. The cell behind a
+    /// wide character is empty.
+    pub cells: Vec<Vec<String>>,
+}
+
+/// Rows of the timeline that PageUp and PageDown move.
+const PAGE: usize = 20;
 
 /// A session with a turn running, as far as the watch and `status` say.
 pub struct Live {
@@ -48,6 +67,11 @@ pub struct App {
     pub quit: bool,
     /// The list of tabs changed and has to be saved.
     pub tabs_changed: bool,
+    /// The git branch of the workspace, read again when a turn ends.
+    pub branch: Option<String>,
+    pub layout: Layout,
+    /// The cells a left-button drag over the timeline went from and to.
+    pub drag: Option<(Position, Position)>,
 }
 
 impl Deref for App {
@@ -85,6 +109,9 @@ impl App {
             reflow: false,
             quit: false,
             tabs_changed: false,
+            branch: None,
+            layout: Layout::default(),
+            drag: None,
         }
     }
 
@@ -256,6 +283,17 @@ impl App {
         if self.board.is_some() {
             return self.board_key(key);
         }
+        if key.code == KeyCode::F(1) {
+            self.help();
+            return Vec::new();
+        }
+        if self.cfg.fullscreen && self.popups.is_empty() {
+            match key.code {
+                KeyCode::PageUp => return self.scroll(|timeline| timeline.up(PAGE)),
+                KeyCode::PageDown => return self.scroll(|timeline| timeline.down(PAGE)),
+                _ => {}
+            }
+        }
         if key.modifiers.contains(KeyModifiers::ALT) {
             match key.code {
                 KeyCode::Char(digit @ '1'..='9') => self.switch(digit as usize - '1' as usize),
@@ -268,6 +306,100 @@ impl App {
         }
         let effects = self.tabs[self.active].key(key, &mut self.link);
         self.absorb(id, effects)
+    }
+
+    fn help(&mut self) {
+        let mut pager = Pager::new(
+            "帮助",
+            PagerSource::Lines(commands::help(self.cfg.fullscreen)),
+        );
+        pager.scroll = 0;
+        self.popups.push(Popup::Pager(pager));
+    }
+
+    fn scroll(&mut self, by: impl FnOnce(&mut Pager)) -> Effects {
+        by(&mut self.tabs[self.active].timeline);
+        Vec::new()
+    }
+
+    /// The wheel scrolls the timeline or the popup. In the full-screen
+    /// layout a click picks a tab or the help, and a drag over the timeline
+    /// selects text, which is copied when the button is let go.
+    pub fn mouse(&mut self, mouse: MouseEvent) -> Effects {
+        if !self.cfg.fullscreen || !self.popups.is_empty() {
+            self.tabs[self.active].mouse(mouse);
+            return Vec::new();
+        }
+        let at = Position::new(mouse.column, mouse.row);
+        let area = self.layout.timeline;
+        match mouse.kind {
+            MouseEventKind::ScrollUp => return self.scroll(|timeline| timeline.up(3)),
+            MouseEventKind::ScrollDown => return self.scroll(|timeline| timeline.down(3)),
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.drag = None;
+                let tab = self.layout.tabs.iter().find(|(rect, _)| rect.contains(at));
+                if let Some(&(_, index)) = tab {
+                    self.switch(index);
+                } else if self.layout.help.contains(at) {
+                    self.help();
+                } else if area.contains(at) {
+                    self.drag = Some((at, at));
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some((_, to)) = &mut self.drag {
+                    *to = Position::new(
+                        at.x.clamp(area.left(), area.right().saturating_sub(1)),
+                        at.y.clamp(area.top(), area.bottom().saturating_sub(1)),
+                    );
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let text = self.selected();
+                if text.trim().is_empty() {
+                    self.drag = None;
+                } else {
+                    self.hint = Some(format!("已复制 {} 个字符", text.chars().count()));
+                    return vec![(self.tabs[self.active].id, Effect::Copy(text))];
+                }
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    /// The selection's first and last cell, in reading order.
+    pub fn selection(&self) -> Option<(Position, Position)> {
+        let (from, to) = self.drag.filter(|(from, to)| from != to)?;
+        Some(if (from.y, from.x) <= (to.y, to.x) {
+            (from, to)
+        } else {
+            (to, from)
+        })
+    }
+
+    /// The text of the selected cells, a line per row.
+    fn selected(&self) -> String {
+        let Some((from, to)) = self.selection() else {
+            return String::new();
+        };
+        let area = self.layout.timeline;
+        let mut lines = Vec::new();
+        for y in from.y..=to.y {
+            let Some(row) = self.layout.cells.get(usize::from(y - area.y)) else {
+                break;
+            };
+            let start = if y == from.y { from.x - area.x } else { 0 };
+            let end = if y == to.y {
+                to.x - area.x + 1
+            } else {
+                area.width
+            };
+            let end = usize::from(end).min(row.len());
+            let text: String = row[usize::from(start).min(end)..end].concat();
+            lines.push(text.trim_end().to_owned());
+        }
+        lines.join("\n")
     }
 
     /// What the tab asks for and the app can do by itself is done here.

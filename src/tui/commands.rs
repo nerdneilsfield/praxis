@@ -1,7 +1,9 @@
 //! Slash commands. The terminal parses them; the daemon only receives
 //! structured operations.
 
+use super::theme;
 use crate::{ControlOp, Result, TurnOp, auth::AuthCommand};
+use ratatui::text::{Line, Span};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Query {
@@ -207,6 +209,64 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("!sh", "在会话的 Bash 中运行 · <command>"),
     ("!py", "在会话的 Python 中运行 · <code>"),
 ];
+
+/// The keys of the terminal, as `F1` shows them.
+const KEYS: &[(&str, &str)] = &[
+    ("Enter", "发送；回合运行中发入收件箱排队"),
+    ("Shift+Enter / Alt+Enter / Ctrl+J", "换行"),
+    ("Ctrl+E", "切换输入框高度：自适应、半屏、全屏"),
+    ("Ctrl+U / Ctrl+K / Ctrl+W", "删至行首 / 删至行尾 / 删除前词"),
+    ("Ctrl+_ / Ctrl+7", "撤销编辑"),
+    ("↑ / ↓", "补全菜单中移动；空草稿或首末行翻阅历史输入"),
+    ("Tab", "补全斜杠命令或工作区路径"),
+    ("Ctrl+Z", "取回最近一条排队消息"),
+    ("Esc", "逐层退出：弹窗 → 执行详情 → 输入框高度 → 取消回合"),
+    ("Ctrl+C", "取消回合；清空草稿；空闲时连按两次退出"),
+    ("Ctrl+D / Ctrl+Q", "退出，后台回合继续运行"),
+    ("Alt+1..9 / Alt+← / Alt+→", "切换标签页"),
+    ("Alt+W", "关闭当前标签页"),
+    ("Ctrl+O", "展开或收起正在运行的执行"),
+    ("Ctrl+T", "完整记录"),
+    ("Ctrl+P", "会话选择器"),
+    ("Ctrl+G", "多会话看板"),
+    ("F1", "本帮助"),
+];
+
+/// What the mouse does in the full-screen layout.
+const MOUSE: &[(&str, &str)] = &[
+    ("滚轮 / PgUp / PgDn", "滚动对话记录"),
+    ("点击标签", "切换标签页"),
+    ("点击 F1 帮助", "打开本帮助"),
+    ("拖动选择", "松开后复制所选文字"),
+    ("Shift+拖动", "终端原生选择（多数终端支持）"),
+];
+
+/// The lines of the help: keys, the mouse when it is captured, commands.
+pub fn help(fullscreen: bool) -> Vec<Line<'static>> {
+    let row = |(key, text): &(&str, &str)| {
+        let pad = 34usize.saturating_sub(Span::raw(*key).width());
+        Line::from(vec![
+            Span::styled(format!("  {key}{}", " ".repeat(pad)), theme::accent()),
+            Span::raw((*text).to_owned()),
+        ])
+    };
+    let mut lines = vec![Line::styled("按键", theme::bold())];
+    lines.extend(KEYS.iter().map(row));
+    lines.push(Line::default());
+    if fullscreen {
+        lines.push(Line::styled("鼠标", theme::bold()));
+        lines.extend(MOUSE.iter().map(row));
+    } else {
+        lines.push(Line::styled(
+            "inline 模式不捕获鼠标：用终端自己的滚轮、选择与复制",
+            theme::muted(),
+        ));
+    }
+    lines.push(Line::default());
+    lines.push(Line::styled("命令", theme::bold()));
+    lines.extend(COMMANDS.iter().map(row));
+    lines
+}
 
 /// Commands that cannot run without an argument: completion leaves the cursor
 /// after a space instead of submitting.
