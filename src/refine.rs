@@ -2,7 +2,7 @@ use crate::{Result, cancel::Cancellation};
 use serde_json::Value;
 use std::{
     fs,
-    io::ErrorKind,
+    io::{self, ErrorKind},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Component, Path, PathBuf},
 };
@@ -209,12 +209,25 @@ fn apply_one(
             if read(&path)? != shown {
                 return Ok(false);
             }
-            fs::write(&path, &patch.content)?;
-            if executable_shebang && patch.content.starts_with("#!") {
-                let mut perms = fs::metadata(&path)?.permissions();
-                perms.set_mode(perms.mode() | 0o111);
-                fs::set_permissions(&path, perms)?;
+            // Replace the file whole, so an interrupted write leaves the old
+            // text. The umask decides the mode of a new file and which
+            // execute bits a script gains.
+            let executable = executable_shebang && patch.content.starts_with("#!");
+            let mut file = tempfile::Builder::new()
+                .permissions(fs::Permissions::from_mode(if executable {
+                    0o777
+                } else {
+                    0o666
+                }))
+                .tempfile_in(path.parent().ok_or("refine target has no parent")?)?;
+            io::Write::write_all(&mut file, patch.content.as_bytes())?;
+            if let Ok(existing) = fs::metadata(&path) {
+                let created = file.as_file().metadata()?.permissions().mode();
+                file.as_file().set_permissions(fs::Permissions::from_mode(
+                    existing.permissions().mode() | (created & 0o111),
+                ))?;
             }
+            file.persist(&path).map_err(|error| error.error)?;
             Ok(true)
         })?;
         if !written {
