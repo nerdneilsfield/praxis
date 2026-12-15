@@ -2846,3 +2846,151 @@ fn a_spawned_child_loads_the_parent_config_file() -> Result<()> {
     drop(daemon);
     Ok(())
 }
+
+#[test]
+fn grouped_child_finishes_in_its_started_turn() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let home = root.join("home");
+    let workspace = root.join("ws");
+    let state = root.join("state");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir_all(&state)?;
+    let ws = workspace.canonicalize()?.to_string_lossy().into_owned();
+    let mut gateway = Gateway::start()?;
+    let base_url = gateway.base_url();
+    let config = format!("[model]\nname = \"reconnect-test\"\nbase_url = \"{base_url}\"\n");
+    let daemon = Daemon::configured(&home, &workspace, &state, &config)?;
+    let parent = rpc_request(
+        &state,
+        "session/create",
+        json!({"workspace": ws, "model": "reconnect-test", "base_url": base_url}),
+    )?;
+    let parent_id = parent["session_id"]
+        .as_str()
+        .ok_or("no parent")?
+        .to_owned();
+    let spawned = rpc_request(
+        &state,
+        "agent/spawn",
+        json!({
+            "session_id": parent_id,
+            "turn_id": "t1",
+            "prompt": "work in group",
+            "group": "workers",
+        }),
+    )?;
+    let child_id = spawned["session_id"]
+        .as_str()
+        .ok_or("no child")?
+        .to_owned();
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(final_answer("grouped child done"))?;
+
+    let waited = rpc_rt()?.block_on(async {
+        let client = RpcClient::connect_unix(
+            &praxis::daemon::socket_path(&state),
+            "agents-test",
+            env!("CARGO_PKG_VERSION"),
+            None,
+        )
+        .await?;
+        let mut sub = client
+            .subscribe::<_, Value>(
+                "agent/wait",
+                json!({
+                    "session_id": parent_id,
+                    "session_ids": [child_id],
+                }),
+                "agent/wait/unwait",
+            )
+            .await?;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), sub.next()).await? {
+                Some(Ok(val)) if val.get("finished").is_some() => return Ok::<_, Box<dyn std::error::Error>>(val),
+                Some(Ok(_)) => continue,
+                Some(Err(err)) => return Err(err.into()),
+                None => return Err("wait closed".into()),
+            }
+        }
+    })?;
+    assert_eq!(waited["timed_out"], false);
+    assert_eq!(waited["finished"][0]["status"], "finished");
+
+    let db = Connection::open(state.join("history.db"))?;
+    let mut stmt = db.prepare(
+        "SELECT turn_id, kind FROM events WHERE session_id=?1 AND kind IN ('turn_started','turn_finished') ORDER BY seq",
+    )?;
+    let turns = stmt
+        .query_map([&child_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        turns,
+        vec![
+            ("t1".to_owned(), "turn_started".to_owned()),
+            ("t1".to_owned(), "turn_finished".to_owned()),
+        ]
+    );
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn foreground_delegate_writes_turn_started_and_finishes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let home = root.join("home");
+    let workspace = root.join("ws");
+    let state = root.join("state");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir_all(&state)?;
+    let config_path = root.join("config.toml");
+    let mut gateway = Gateway::start()?;
+    let base_url = gateway.base_url();
+    fs::write(
+        &config_path,
+        format!("[model]\nname = \"fg-test\"\nbase_url = \"{base_url}\"\n"),
+    )?;
+
+    let child = command(&home)
+        .env("PRAXIS_API_KEY", "fg-key")
+        .arg("--config")
+        .arg(&config_path)
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--workspace")
+        .arg(&workspace)
+        .args(["exec", "--foreground", "run child delegate"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let first_req = gateway.request(Duration::from_secs(10))?;
+    assert!(first_req.to_string().contains("run child delegate"));
+    gateway.respond(json!([{
+        "type": "function_call",
+        "name": "python",
+        "call_id": "call-delegate",
+        "arguments": json!({"code": "print(await praxis.delegate('hello child'))"}).to_string(),
+    }]))?;
+
+    let child_req = gateway.request(Duration::from_secs(10))?;
+    assert!(child_req.to_string().contains("hello child"), "{child_req}");
+    gateway.respond(final_answer("child reply"))?;
+
+    let final_req = gateway.request(Duration::from_secs(10))?;
+    assert!(final_req.to_string().contains("child reply"), "{final_req}");
+    gateway.respond(final_answer("parent done"))?;
+
+    let out = child.wait_with_output()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "status={} stderr={stderr}", out.status);
+    assert_eq!(stdout.trim(), "parent done");
+    Ok(())
+}

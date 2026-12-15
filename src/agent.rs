@@ -497,15 +497,23 @@ impl Session {
     }
 
     pub(crate) fn run_child(&mut self, prompt: &str, from: Option<&str>) -> Result<String> {
-        let mut model = self.model()?;
-        model.set_cancellation(self.cancellation.clone());
+        self.prepare_turn();
+        self.history.begin_turn()?;
+        let turn = self.history.turn_id().to_owned();
         let source = from.map(|id| AgentSource {
             id,
             name: None,
             depth: 0,
             question_id: None,
         });
-        self.run_turn(&mut model, prompt, None, None, source.as_ref(), false)
+        let result = self
+            .turn_started(&turn, "message", None, 0, from.map(|id| (id, None)), 0)
+            .and_then(|()| {
+                let mut model = self.model()?;
+                model.set_cancellation(self.cancellation.clone());
+                self.turn_inner(&mut model, prompt, None, None, source.as_ref(), false)
+            });
+        self.finish_turn(result)
     }
 
     pub(crate) fn set_name(&mut self, name: &str) -> Result<()> {
