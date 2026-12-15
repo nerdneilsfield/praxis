@@ -18,7 +18,7 @@ Bash 解释器里通过 `praxis host agent spawn` 与 `wait` 组合调用子会�
 
 全部函数都是 `async def`。解释器已经支持顶层 `await`，模型直接写 `await praxis.delegate(...)`，并发时写 `asyncio.gather(...)`，限时用 `asyncio.timeout(...)`。库不提供同步版本：同步版本要么另开事件循环，要么占一个线程，维护两套接口的收益不足以抵消。
 
-宿主连接只在一次执行（一个代码块）期间存在：执行开始时打开临时本地 Unix socket 并写入 `PRAXIS_HOST` 和 `PRAXIS_CALL_TOKEN`，执行结束时销毁。库在每次调用时读取这两个环境变量，不在导入时缓存。由此带来两条使用规则：
+宿主连接只在一次执行（一个代码块）期间有效：执行开始时写入 `PRAXIS_HOST`（形如 `fd:99`，解释器继承的宿主通道）和 `PRAXIS_CALL_TOKEN`，执行结束时清除，之后宿主不再处理这个凭据的请求。库在每次调用时读取这两个环境变量，不在导入时缓存。由此带来两条使用规则：
 
 句柄可以跨代码块保存。`Session`、`Agent`、`Group`、`Process` 等对象只保存目标 ID，下一个代码块里仍可继续调用它们的方法或向它们发消息。
 
@@ -191,7 +191,7 @@ def after_execution(event):
 
 ## 宿主通信协议
 
-协议采用单行 JSON 请求二元组 `[token, Request]` 经临时 Unix socket 发给 `$PRAXIS_HOST`。`Request` 枚举独立于 `clap` 的命令行定义，由单独的 `serde` 类型定义，`praxis host` 子命令负责把命令行参数转换成它，`praxis` 库则直接发送该请求，全部操作语义见 [Core](core.md) 与 [Agents](agents.md)。
+协议采用单行 JSON 请求二元组 `[token, Request]`。每次调用新建一对 socket，把一端经 `$PRAXIS_HOST` 指向的通道用 `SCM_RIGHTS` 发给宿主（Python 用 `socket.send_fds`），在另一端写入请求、关闭写端并读取响应，见 [Core](core.md#哪些能力仍然需要宿主)。`Request` 枚举独立于 `clap` 的命令行定义，由单独的 `serde` 类型定义，`praxis host` 子命令负责把命令行参数转换成它，`praxis` 库则直接发送该请求，全部操作语义见 [Core](core.md) 与 [Agents](agents.md)。
 
 `agent.wait`、`agent.events`、`session.events`、`session.ask` 与 `group.wait` 等流式请求允许在最终 `"result"` 或 `"error"` 之前写出多行 `{"event": ...}`。客户端断开连接只结束这一次等待或事件观察，不影响正在运行的目标会话。
 

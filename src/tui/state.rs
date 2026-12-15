@@ -1146,7 +1146,7 @@ impl Tab {
         };
         match popup {
             Popup::Confirm(confirm) => {
-                let write = confirm.question.kind == ConfirmKind::Write;
+                let write = confirm.question.kind != ConfirmKind::Revert;
                 let answer = match key.code {
                     KeyCode::Char('y' | 'Y') => Some(true),
                     KeyCode::Char('n' | 'N') | KeyCode::Esc => Some(false),

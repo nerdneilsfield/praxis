@@ -516,8 +516,10 @@ fn host_connection_with_a_wrong_token_is_closed_without_reply() {
     let script = r#"
 import os, socket, json
 def ask(token):
-    s = socket.socket(socket.AF_UNIX)
-    s.connect(os.environ["PRAXIS_HOST"])
+    channel = socket.socket(fileno=os.dup(int(os.environ["PRAXIS_HOST"][3:])))
+    s, theirs = socket.socketpair()
+    socket.send_fds(channel, [b"x"], [theirs.fileno()])
+    theirs.close()
     s.sendall(json.dumps([token, {"op": "skills.list"}]).encode())
     s.shutdown(socket.SHUT_WR)
     return s.makefile().read()
@@ -598,9 +600,10 @@ fn observing_the_leader_exit_leaves_the_rest_of_the_process_group_to_the_turn() 
 #[test]
 fn a_silent_host_connection_blocks_neither_other_calls_nor_the_deadline() {
     let dir = tempfile::tempdir().unwrap();
-    let hang = "import os, socket\nhung = socket.socket(socket.AF_UNIX)\nhung.connect(os.environ[\"PRAXIS_HOST\"])\n";
+    let hang = "import os, socket\nchannel = socket.socket(fileno=os.dup(int(os.environ[\"PRAXIS_HOST\"][3:])))\nhung, theirs = socket.socketpair()\nsocket.send_fds(channel, [b\"x\"], [theirs.fileno()])\n";
+    // A child process keeps the channel only when it is passed on.
     let read = format!(
-        "{hang}import subprocess\nr = subprocess.run([{:?}, 'host', 'history', 'read'], capture_output=True, timeout=10)\nprint(r.returncode)\n",
+        "{hang}import subprocess\nr = subprocess.run([{:?}, 'host', 'history', 'read'], capture_output=True, timeout=10, pass_fds=[99])\nprint(r.returncode)\n",
         env!("CARGO_BIN_EXE_praxis")
     );
     let out = run_calls(

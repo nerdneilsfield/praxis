@@ -77,6 +77,14 @@ impl Confirmer {
         self.answer("revert", preview.trim_end(), "undo these changes?")
     }
 
+    fn outside(&mut self, justification: &str, code: &str) -> Result<bool> {
+        self.answer(
+            "escalation",
+            &format!("{justification}\n{code}"),
+            "run this once outside the sandbox?",
+        )
+    }
+
     /// Fail when a confirmation was refused for lack of a terminal.
     pub fn finish(self) -> Result<()> {
         if self.refused.is_empty() {
@@ -90,6 +98,10 @@ impl Confirmer {
 impl Approver for Confirmer {
     fn confirm(&mut self, path: &str, diff: &str) -> Result<bool> {
         self.path(path, diff)
+    }
+
+    fn escalate(&mut self, _python: bool, code: &str, justification: &str) -> Result<bool> {
+        self.outside(justification, code)
     }
 }
 
@@ -471,12 +483,15 @@ async fn answer_decision(
     payload: &Value,
     confirm: &mut Confirmer,
 ) -> Result<()> {
+    let diff = payload["diff"].as_str().unwrap_or_default();
     // Structured questions need the TUI; `exec` declines them.
-    let accepted = payload["kind"] != "question"
-        && confirm.path(
-            payload["paths"][0].as_str().unwrap_or_default(),
-            payload["diff"].as_str().unwrap_or_default(),
-        )?;
+    let accepted = match payload["kind"].as_str() {
+        Some("question") => false,
+        Some("escalate") => {
+            confirm.outside(payload["summary"].as_str().unwrap_or_default(), diff)?
+        }
+        _ => confirm.path(payload["paths"][0].as_str().unwrap_or_default(), diff)?,
+    };
     send_decision_answer(
         client,
         session_id,

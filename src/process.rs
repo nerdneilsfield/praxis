@@ -1,7 +1,7 @@
 use crate::{
     Result,
     cancel::{ProcessGroup, kill_group, set_pdeathsig},
-    config::Execution,
+    config::{Execution, Sandbox},
     history::History,
     runtime::call_error,
     runtime::exit_code,
@@ -13,7 +13,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     os::unix::process::CommandExt,
     path::PathBuf,
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::Mutex,
 };
 
@@ -49,6 +49,7 @@ impl Registry {
         &self,
         history: &History,
         options: &Execution,
+        sandbox: &Sandbox,
         env_references: &[String],
         args: &[Value],
     ) -> Result<Value> {
@@ -57,7 +58,12 @@ impl Registry {
         };
         let (output_id, log, (child, group)) = history.archive("log", |stdout| {
             let stderr = stdout.try_clone()?;
-            let mut command = Command::new(&options.shell);
+            let mut command = crate::sandbox::command(
+                sandbox,
+                &history.workspace,
+                &history.state.join("artifacts"),
+                &options.shell,
+            )?;
             options.filter_env(&mut command, env_references);
             command.process_group(0);
             set_pdeathsig(&mut command);

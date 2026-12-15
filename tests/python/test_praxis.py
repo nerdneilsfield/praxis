@@ -3,7 +3,7 @@
 import asyncio
 import json
 import os
-import tempfile
+import socket
 import unittest
 from pathlib import Path
 
@@ -15,25 +15,39 @@ import praxis
 
 
 class FakeHost:
+    """The host end of a channel: every received descriptor is one request."""
+
     def __init__(self, reply):
         self.reply = reply
         self.requests = []
-        self._dir = tempfile.TemporaryDirectory()
-        self.path = str(Path(self._dir.name) / "host")
         self.release = asyncio.Event()
+        self.tasks = []
 
     async def __aenter__(self):
-        self.server = await asyncio.start_unix_server(self._handle, self.path)
-        os.environ["PRAXIS_HOST"] = self.path
+        self.host, self.client = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.host.setblocking(False)
+        asyncio.get_running_loop().add_reader(self.host, self._accept)
+        os.environ["PRAXIS_HOST"] = f"fd:{self.client.fileno()}"
         os.environ["PRAXIS_CALL_TOKEN"] = "token"
         return self
 
+    def _accept(self):
+        _, fds, _, _ = socket.recv_fds(self.host, 1, 1)
+        for fd in fds:
+            self.tasks.append(asyncio.ensure_future(self._serve(fd)))
+
+    async def _serve(self, fd):
+        reader, writer = await asyncio.open_unix_connection(sock=socket.socket(fileno=fd))
+        await self._handle(reader, writer)
+
     async def __aexit__(self, *_args):
-        self.server.close()
-        await self.server.wait_closed()
+        asyncio.get_running_loop().remove_reader(self.host)
+        for task in self.tasks:
+            task.cancel()
+        self.host.close()
+        self.client.close()
         os.environ.pop("PRAXIS_HOST", None)
         os.environ.pop("PRAXIS_CALL_TOKEN", None)
-        self._dir.cleanup()
 
     async def _handle(self, reader, writer):
         raw = await reader.read()

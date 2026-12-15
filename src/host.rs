@@ -1,14 +1,25 @@
 //! `praxis host`: the operations a program inside a turn can ask of its host.
-//! The endpoint of the executing turn comes from `PRAXIS_HOST`.
+//! The endpoint of the executing turn comes from `PRAXIS_HOST`: `fd:N`, a
+//! datagram socket the interpreter inherited from the host. A client sends
+//! one end of a fresh socket pair over it and talks on the other end, so no
+//! program needs to open a Unix socket of its own; the sandbox forbids that.
 use crate::Result;
 use clap::{ArgGroup, Subcommand};
+use rustix::net::{
+    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
+    SendAncillaryMessage, SendFlags,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     env, error, fmt,
-    io::{self, BufRead, Read, Write},
+    io::{self, BufRead, IoSlice, IoSliceMut, Read, Write},
+    mem::MaybeUninit,
     net::Shutdown,
-    os::unix::net::UnixStream,
+    os::{
+        fd::{AsFd, BorrowedFd},
+        unix::net::{UnixDatagram, UnixStream},
+    },
 };
 
 fn default_notify() -> bool {
@@ -443,6 +454,66 @@ pub enum Web {
 
 pub const ENDPOINT: &str = "PRAXIS_HOST";
 pub const TOKEN: &str = "PRAXIS_CALL_TOKEN";
+/// The descriptor an interpreter holds its end of the host channel on. It is
+/// high so that the programs' own redirections leave it alone.
+pub(crate) const CHANNEL_FD: i32 = 99;
+
+/// Hand the host one end of a new stream over the channel `endpoint` names
+/// and return the other end.
+fn connect(endpoint: &std::ffi::OsStr) -> Result<UnixStream> {
+    let fd = endpoint
+        .to_str()
+        .and_then(|endpoint| endpoint.strip_prefix("fd:"))
+        .and_then(|fd| fd.parse().ok())
+        .ok_or("PRAXIS_HOST does not name a host channel")?;
+    // The variable comes from the host, which keeps this descriptor open in
+    // every program it starts.
+    let channel = unsafe { BorrowedFd::borrow_raw(fd) };
+    let (mine, theirs) = UnixStream::pair()?;
+    let fds = [theirs.as_fd()];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut control = SendAncillaryBuffer::new(&mut space);
+    control.push(SendAncillaryMessage::ScmRights(&fds));
+    rustix::net::sendmsg(
+        channel,
+        &[IoSlice::new(b"x")],
+        &mut control,
+        SendFlags::empty(),
+    )?;
+    Ok(mine)
+}
+
+/// The streams the interpreter's programs sent since the last call, each one
+/// a connection that carries one request.
+pub(crate) fn receive(channel: &UnixDatagram) -> Result<Vec<UnixStream>> {
+    #[cfg(target_os = "linux")]
+    let flags = RecvFlags::DONTWAIT | RecvFlags::CMSG_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let flags = RecvFlags::DONTWAIT;
+    let mut streams = Vec::new();
+    loop {
+        let mut byte = [0u8];
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut control = RecvAncillaryBuffer::new(&mut space);
+        match rustix::net::recvmsg(
+            channel,
+            &mut [IoSliceMut::new(&mut byte)],
+            &mut control,
+            flags,
+        ) {
+            Ok(message) if message.bytes > 0 => {}
+            Ok(_) => break,
+            Err(error) if error == rustix::io::Errno::AGAIN => break,
+            Err(error) => return Err(error.into()),
+        }
+        for message in control.drain() {
+            if let RecvAncillaryMessage::ScmRights(fds) = message {
+                streams.extend(fds.map(UnixStream::from));
+            }
+        }
+    }
+    Ok(streams)
+}
 
 #[derive(Debug)]
 pub(crate) struct Failure {
@@ -657,7 +728,7 @@ pub fn run(action: Action) -> Result<()> {
 }
 
 fn exchange(endpoint: &std::ffi::OsStr, request: &Request) -> Result<Vec<Value>> {
-    let mut stream = UnixStream::connect(endpoint)?;
+    let mut stream = connect(endpoint)?;
     serde_json::to_writer(&mut stream, &(env::var(TOKEN)?, request))?;
     stream.shutdown(Shutdown::Write)?;
     let reader = io::BufReader::new(stream);

@@ -1,7 +1,8 @@
 """Praxis 宿主库。Python 解释器启动时已经导入，并放进全局名字 praxis。
 
-全部函数都是 async，每次调用读取 PRAXIS_HOST 和 PRAXIS_CALL_TOKEN，经 Unix socket
-连接宿主。不要在导入时缓存这两个变量。句柄只保存 id，可以留给后面的代码块；
+全部函数都是 async，每次调用读取 PRAXIS_HOST 和 PRAXIS_CALL_TOKEN。PRAXIS_HOST
+形如 fd:N，是解释器从宿主继承的通道；每次调用新建一对 socket，把一端经通道发给
+宿主，在另一端收发。不要在导入时缓存这两个变量。句柄只保存 id，可以留给后面的代码块；
 调用本身必须发生在同一次执行里。
 
 子智能体通过 agent.spawn、agent.wait 和 agent.list 调用宿主。delegate 在库内是
@@ -16,6 +17,7 @@ PRAXIS_PARENT：有所有者时运行时写入其会话 ID，顶层会话不设�
 import asyncio
 import json
 import os
+import socket
 import time
 from dataclasses import dataclass, fields
 
@@ -93,7 +95,14 @@ async def _open():
     token = os.environ.get("PRAXIS_CALL_TOKEN")
     if not host or not token:
         raise PraxisError(_OUTSIDE)
-    reader, writer = await asyncio.open_unix_connection(host)
+    channel = socket.socket(fileno=os.dup(int(host.removeprefix("fd:"))))
+    mine, theirs = socket.socketpair()
+    try:
+        socket.send_fds(channel, [b"x"], [theirs.fileno()])
+    finally:
+        theirs.close()
+        channel.close()
+    reader, writer = await asyncio.open_unix_connection(sock=mine)
     return reader, writer, token
 
 

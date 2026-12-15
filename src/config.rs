@@ -127,6 +127,7 @@ pub struct SessionConfig {
     pub execution: Execution,
     #[serde(default)]
     pub goal: Goal,
+    pub sandbox: Sandbox,
     #[serde(default)]
     pub mcp_env_references: Vec<String>,
     /// Absent when the session used the default config path.
@@ -295,6 +296,7 @@ struct Global {
     agents: Agents,
     tui: Tui,
     hooks: Vec<Hook>,
+    sandbox: Sandbox,
 }
 
 /// How the terminal front end draws itself, set by the user.
@@ -324,6 +326,47 @@ impl Tui {
         let global: Global = decode(&read(&path, named.is_none())?, &path)?;
         Ok(global.tui)
     }
+}
+
+/// Where the session's programs may write and whether they reach the
+/// network, set by the user. The interpreters take it when they start.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Sandbox {
+    pub mode: SandboxMode,
+    pub network: bool,
+    pub writable_roots: Vec<PathBuf>,
+    pub approval: Approval,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum SandboxMode {
+    /// Write to the workspace, the temporary directories and `writable_roots`.
+    #[default]
+    WorkspaceWrite,
+    /// Write only to the temporary directories.
+    ReadOnly,
+    Off,
+}
+
+impl SandboxMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WorkspaceWrite => "workspace-write",
+            Self::ReadOnly => "read-only",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// Whether the model may ask to run one program outside the sandbox.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Approval {
+    #[default]
+    OnRequest,
+    Never,
 }
 
 /// How many child agents may run at once, set by the user.
@@ -786,6 +829,7 @@ pub struct Config {
     pub model_catalog: ModelCatalog,
     pub execution: Execution,
     pub goal: Goal,
+    pub sandbox: Sandbox,
     pub mcp: Mcp,
     pub mcp_env_references: Vec<String>,
     pub project_root: PathBuf,
@@ -2157,6 +2201,25 @@ impl Config {
             goal.check.clone().unwrap_or_default(),
             origin("goal", "check"),
         );
+        let mut sandbox = g.sandbox;
+        for root in &mut sandbox.writable_roots {
+            *root = PathBuf::from(expand_config_value(
+                root.to_str().ok_or("non UTF-8 sandbox.writable_roots")?,
+            )?);
+            if !root.is_absolute() {
+                return Err(format!("{global}: sandbox.writable_roots must be absolute").into());
+            }
+        }
+        for (key, value) in serde_json::to_value(&sandbox)?.as_object().unwrap() {
+            add(
+                &format!("sandbox.{key}"),
+                value
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| value.to_string()),
+                origin("sandbox", key),
+            )
+        }
         let project = project_config(&workspace);
         let local = project.display().to_string();
         let p: Project = match read(&project, true).and_then(|table| decode(&table, &project)) {
@@ -2242,6 +2305,7 @@ impl Config {
             model_catalog,
             execution,
             goal,
+            sandbox,
             mcp,
             mcp_env_references,
             project_root: trust.root,
@@ -2270,6 +2334,7 @@ impl Config {
             },
             execution: self.execution.clone(),
             goal: self.goal.clone(),
+            sandbox: self.sandbox.clone(),
             mcp_env_references: self.mcp_env_references.clone(),
             config_path: self.config_explicit.then(|| self.config_path.clone()),
         }

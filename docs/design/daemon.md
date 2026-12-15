@@ -105,6 +105,6 @@ Daemon 按 `session_id` 持久化持有 Bash 与 Python 3 子进程，首次调�
 
 直接运行（`--foreground`）时由当前进程内的 Core 直接持有会话写入权与宿主回连端点；Daemon 托管模式下则由 Daemon 内的会话持有写入权，并将跨终端补充、改向、子会话控制、跨会话协作与组操作统一纳入单写者协调。
 
-两种模式共用同一套基于临时 Unix socket（`/tmp/prx-*`）与环境变量 `PRAXIS_HOST`、`PRAXIS_CALL_TOKEN` 的回连通道，每次 `shell` 或 `python` 调用单独分配并在调用结束时回收，协议格式见 [Core](core.md#哪些能力仍然需要宿主)。宿主在代理 `agent/*`、`session/*`（跨会话协作）与 `group/*` 请求时自动绑定当前调用方会话与回合标识，`agent.wait`、`agent.events`、`session.events`、`session.ask` 与 `group.wait` 在该回连上流式转发通知；客户端提前断开等待或事件流连接只结束本次观察，不会取消目标子会话或兄弟会话。
+两种模式共用同一套回连通道：解释器继承的宿主通道（`PRAXIS_HOST=fd:99`）加每次调用单独分配的凭据 `PRAXIS_CALL_TOKEN`，调用结束时凭据失效，协议格式见 [Core](core.md#哪些能力仍然需要宿主)。宿主在代理 `agent/*`、`session/*`（跨会话协作）与 `group/*` 请求时自动绑定当前调用方会话与回合标识，`agent.wait`、`agent.events`、`session.events`、`session.ask` 与 `group.wait` 在该回连上流式转发通知；客户端提前断开等待或事件流连接只结束本次观察，不会取消目标子会话或兄弟会话。
 
 `praxis host process start` 启动的后台任务归属所属回合：宿主在独立进程组启动它并返回 `taskId` 与 `outputId`，原命令返回或超时后同回合后续程序仍可读取其输出，回合正常结束、失败或被取消时宿主统一回收进程组，产物日志持续保留可供查询。

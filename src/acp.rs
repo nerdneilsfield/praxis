@@ -500,12 +500,23 @@ async fn confirm(
     let call_id = format!("confirm-{number}");
     let path = payload["paths"][0].as_str().unwrap_or_default();
     let diff = payload["diff"].as_str().unwrap_or_default();
+    let (title, kind) = if payload["kind"] == "escalate" {
+        (
+            format!(
+                "Run outside the sandbox: {}",
+                payload["summary"].as_str().unwrap_or_default()
+            ),
+            ToolKind::Execute,
+        )
+    } else {
+        (format!("Write {path}"), ToolKind::Edit)
+    };
     notify(
         cx,
         id,
         SessionUpdate::ToolCall(
-            ToolCall::new(call_id.clone(), format!("Write {path}"))
-                .kind(ToolKind::Edit)
+            ToolCall::new(call_id.clone(), title)
+                .kind(kind)
                 .status(ToolCallStatus::Pending)
                 .content(vec![ToolCallContent::from(diff)]),
         ),

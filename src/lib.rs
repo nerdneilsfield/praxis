@@ -19,6 +19,7 @@ mod provider;
 pub mod refine;
 pub mod rpc;
 mod runtime;
+pub mod sandbox;
 pub mod schedule;
 mod skills;
 pub mod todo;

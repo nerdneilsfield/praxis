@@ -88,13 +88,27 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 
 网页抓取由宿主直接发出 HTTP 请求：只发 GET，跟随重定向，30 秒超时，只接受 http 和 https。请求不经过解释器所在的进程，所以不受解释器的网络限制。HTML 用 htmd 转成 Markdown，正文写入产物存储；返回值里的 `text` 只带前 `[execution].result_bytes` 字节，完整内容用 `output lines <outputId>` 读取。
 
-`PRAXIS_HOST` 只提供回连地址，不改变 CLI 命令解析，回合内运行 `praxis exec` 与在终端中含义相同，见 [CLI 宿主命令](cli.md#宿主命令)。模型启动的程序继承会话和回合引用，外部终端仍显式指定会话。
+`PRAXIS_HOST` 只提供回连通道，不改变 CLI 命令解析，回合内运行 `praxis exec` 与在终端中含义相同，见 [CLI 宿主命令](cli.md#宿主命令)；sandbox 开启时这类命令连不上 Daemon，见下文“Sandbox 与越权”。模型启动的程序继承会话和回合引用，外部终端仍显式指定会话。
 
 `output lines` 遇到日志末尾尚无换行符的一段时，若写入方仍在写，这一段暂不返回，`nextOffset` 停在它之前，`eof` 为 `true` 表示已读到当前完整末尾；写入方结束后，这一段作为最后一行返回。本次执行的日志在执行返回前视作仍在写，`process start` 的日志在其首进程退出前视作仍在写，其余产物均已写完。
 
 宿主回连按连接独立处理。一个已连接但尚未发完请求的连接，不阻塞其他连接、取消和期限检查；客户端关闭写端即表示请求发完。
 
-每次启动 `shell` 或 `python` 执行前，宿主在临时路径（`/tmp/prx-*`）新建一个 Unix socket，并通过 `PRAXIS_HOST` 与 `PRAXIS_CALL_TOKEN` 把地址和调用凭据交给解释器。子命令和 Python 库通过这套独立于 `daemon.sock` 的单行 JSON 协议（请求 `[token, Request]`，响应 `{"result": ...}` 或 `{"error":{"code","message"}}`，凭据不符时直接关闭连接）连回当前宿主，并在等待程序返回期间继续响应其他请求；如果让子命令直接去抢父会话写锁，就会与等待它退出的父进程互相死锁。直接运行与 Daemon 托管共用这套处理函数，连接在本次执行结束后释放，异步后台任务由宿主在独立进程组启动并由所属回合托管。
+宿主启动解释器时创建一对数据报 socket，自己留一端，另一端由解释器在固定描述符 99 上继承；每次执行通过 `PRAXIS_HOST=fd:99` 与 `PRAXIS_CALL_TOKEN` 把通道和调用凭据交给程序。客户端每发一个请求，先新建一对流式 socket，把其中一端经 `SCM_RIGHTS` 发到通道上，再在留下的一端收发；宿主在执行期间从通道收取描述符，每收到一个就当作一条新连接。这样程序不必自己打开 Unix socket，sandbox 可以一律禁止。输入、输出日志和退出状态仍放在每次执行新建的临时目录（`/tmp/prx-*`）。子命令和 Python 库通过这套独立于 `daemon.sock` 的单行 JSON 协议（请求 `[token, Request]`，响应 `{"result": ...}` 或 `{"error":{"code","message"}}`，凭据不符时直接关闭连接）连回当前宿主，并在等待程序返回期间继续响应其他请求；如果让子命令直接去抢父会话写锁，就会与等待它退出的父进程互相死锁。直接运行与 Daemon 托管共用这套处理函数，本次执行结束后不再收取请求，上一次执行遗留的请求因凭据不符被关闭；异步后台任务由宿主在独立进程组启动并由所属回合托管。通道是继承的描述符，Bash 启动的子进程会自动带上；Python 的 `subprocess` 默认关闭继承的描述符，要在子进程里运行 `praxis host`，需要传 `pass_fds=[99]`。
+
+### Sandbox 与越权
+
+常驻解释器、`praxis host process start` 启动的后台进程和用户的 `!sh`、`!py` 都在 sandbox 里运行，策略来自全局配置的 `[sandbox]`（见 [配置](../configuration.md)）。默认 `workspace-write`：程序可以读任何文件，只能写工作区、`/tmp`、`$TMPDIR` 和 `writable_roots`；不能联网，也不能新建 Unix socket。工作区是 git worktree 时，`git rev-parse --git-common-dir` 指向的目录同样可写，这样子会话能直接 `git commit`。`read-only` 只保留 `/tmp` 和 `$TMPDIR` 可写。两种模式下，会话输出归档目录 `<state_dir>/artifacts` 都可写，因为程序的输出经这里落盘；状态目录的其余部分（会话历史、项目信任）不可写。
+
+宿主不在自身进程里施加限制，而是经隐藏子命令 `praxis sandbox [--mode M] [--network] [--writable PATH]... -- 程序` 启动解释器：子命令先限制自己，再 `exec` 目标程序，此后程序派生的所有子进程都继承同一限制。Linux 用 Landlock 限制写入（读取不受限），用 seccomp 让 `socket` 对 Unix socket 一律失败、对其他协议族在禁网时失败，并禁止 io_uring；`socketpair` 不受影响，宿主通道依赖它。macOS 调用 `/usr/bin/sandbox-exec`，Seatbelt 规则改编自 OpenAI Codex（Apache-2.0，见 `src/sandbox/*.sbpl`）。内核不支持 Landlock 时，解释器拒绝启动并提示可以把 `mode` 设为 `"off"`，不静默降级。这个子命令也可以直接在终端里用来检查策略，例如 `praxis sandbox -- sh -c 'touch ~/x'` 会失败。
+
+禁止 Unix socket 是为了守住审批边界：程序若能连上 `daemon.sock`，就能自己调用 `decision/answer` 批准越权；连上 D-Bus 或 docker.sock 也能在 sandbox 外启动进程。因此 sandbox 内运行 `praxis exec`、`praxis sessions` 等连接 Daemon 的命令会失败，这是预期行为；需要跨会话协作时使用 `praxis host` 或 `praxis` 库，它们经宿主通道完成。
+
+解释器启动时绑定当时的策略。`/reload` 改变策略后，下一次执行会重建解释器，结果带 `stateReset`。子会话按同一份配置启动，策略相同。
+
+模型需要越出 sandbox 时（例如联网安装依赖、写工作区外的缓存），在 `shell` 或 `python` 调用里加 `escalate: true` 和一句 `justification`。`approval = "on-request"` 时，宿主打开一个 `kind = "escalate"` 的决定，摘要是理由，正文是完整程序；这个决定不受 `[decisions.*]` 超时规则影响，一直等到用户回答或回合取消。批准后，宿主用与常驻解释器相同的引导脚本起一个一次性进程，在 sandbox 外运行这段程序：Python 仍支持顶层 `await` 和 `praxis` 库，Bash 仍可调用 `praxis host`。这个进程不共享常驻解释器的变量、导入和当前目录，结束后即回收。拒绝时调用结果为 `{"error": "user denied escalation"}`；`approval = "never"` 时直接返回 `{"error": "escalation disabled by approval = never"}`。`mode = "off"` 时没有 sandbox，`escalate` 被忽略，程序照常在常驻解释器里运行。
+
+前台模式（`praxis exec --foreground`）在终端上直接询问；标准输入不是终端时，除非传了 `--yes`，越权一律拒绝，命令最后以“not confirmed”失败。本地派生的子会话和 ACP 之外无人应答的场合同样按拒绝处理。
 
 ### 并发与结果归属
 

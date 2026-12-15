@@ -3719,6 +3719,14 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
                         depth: turn.depth,
                         question_id: question_id.as_deref(),
                     });
+                    let mut decider = Decider {
+                        svc: &svc,
+                        slot: &slot,
+                        turn: &turn.id,
+                        cancellation: Some(active.cancellation().clone()),
+                        gone: None,
+                        rule: svc.settings.decisions.write,
+                    };
                     model(active, Arc::clone(&slot.entry), &turn.id).and_then(|mut chat| {
                         active.turn_from(
                             &mut chat,
@@ -3727,6 +3735,7 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
                             origin.as_ref(),
                             source.as_ref(),
                             allow_delegation,
+                            &mut decider,
                         )
                     })
                 }
@@ -3977,6 +3986,17 @@ impl Approver for Decider<'_> {
             None,
         )
         .map(|reply| reply.accepted)
+    }
+
+    /// The question waits for the user: a timeout never lets a program out.
+    fn escalate(&mut self, _python: bool, code: &str, justification: &str) -> Result<bool> {
+        self.rule = Decision::default();
+        let summary = match justification.trim() {
+            "" => "run outside the sandbox",
+            text => text,
+        };
+        self.ask("escalate", summary.to_owned(), Vec::new(), code, None)
+            .map(|reply| reply.accepted)
     }
 }
 

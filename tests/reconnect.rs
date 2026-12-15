@@ -1259,7 +1259,7 @@ fn persistent_interpreters_across_daemon_turns() -> Result<()> {
     assert_eq!(result["exitCode"], 0);
     let mut call = function_call("");
     call[0]["name"] = json!("python");
-    call[0]["arguments"]=json!({"code":"await asyncio.sleep(0)\nprint(n+1)\nsubprocess.check_output(['praxis','host','session','context'])"}).to_string().into();
+    call[0]["arguments"]=json!({"code":"await asyncio.sleep(0)\nprint(n+1)\nsubprocess.check_output(['praxis','host','session','context'], pass_fds=[99])"}).to_string().into();
     gateway.respond(call)?;
     let request = gateway.request(timeout)?;
     let result: Value = serde_json::from_str(without_meter(

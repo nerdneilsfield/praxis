@@ -19,9 +19,16 @@ pub(crate) enum Outcome {
     Unchanged,
 }
 
-/// Decides, one file at a time, whether a shown diff may be written.
+/// Decides, one file at a time, whether a shown diff may be written, and
+/// whether a program may leave the sandbox.
 pub trait Approver {
     fn confirm(&mut self, path: &str, diff: &str) -> Result<bool>;
+
+    /// Whether one program may run once outside the sandbox. Where nobody
+    /// can be asked, it may not.
+    fn escalate(&mut self, _python: bool, _code: &str, _justification: &str) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// Only a literal yes on its own line accepts a diff. Anything else, including

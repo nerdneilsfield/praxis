@@ -19,6 +19,8 @@ pub enum ConfirmKind {
     Revert,
     /// `praxis.ask_user`: answered in an `Ask`.
     Question,
+    /// Run one program outside the sandbox; `path` holds the reason.
+    Escalate,
 }
 
 /// One question of `praxis.ask_user`.
@@ -71,6 +73,9 @@ impl Question {
             (ConfirmKind::Revert, String::new())
         } else if payload["kind"] == "question" {
             (ConfirmKind::Question, text(&payload["summary"]))
+        } else if payload["kind"] == "escalate" {
+            let reason = payload["summary"].as_str().unwrap_or_default();
+            (ConfirmKind::Escalate, reason.to_owned())
         } else {
             let path = payload["paths"][0]
                 .as_str()
@@ -112,6 +117,7 @@ impl Question {
             ConfirmKind::Write => format!("确认写入 · {}", self.path),
             ConfirmKind::Revert => "确认撤销".into(),
             ConfirmKind::Question => format!("提问 · {}", self.path),
+            ConfirmKind::Escalate => format!("允许在 sandbox 外运行一次 · {}", self.path),
         }
     }
 

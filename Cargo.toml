@@ -49,6 +49,11 @@ humantime = "2.4"
 uuid = { version = "1.29.3", features = ["v4"] }
 croner = "5"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+rustix = { version = "1.1.6", features = ["net"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4.8"
+seccompiler = "0.5.0"
 
 [dev-dependencies]
 agent-client-protocol = { version = "5.9.0", features = ["process"] }

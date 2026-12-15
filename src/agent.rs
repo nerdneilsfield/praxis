@@ -4,8 +4,8 @@ use crate::{
     checkpoint,
     checkpoint::PromptItem,
     config::{
-        Config, HookEvent, Mcp as McpConfig, ModelCatalog, REASONING_EFFORTS, SessionConfig,
-        reasoning_effort,
+        Approval, Config, HookEvent, Mcp as McpConfig, ModelCatalog, REASONING_EFFORTS,
+        SandboxMode, SessionConfig, reasoning_effort,
     },
     context, context_budget,
     context_budget::ContextStats,
@@ -85,10 +85,24 @@ pub(crate) struct Execute {
     #[serde(skip)]
     pub python: bool,
     pub timeout_ms: Option<u64>,
+    /// Run once outside the sandbox, after the user approves.
+    #[serde(default)]
+    pub escalate: bool,
+    #[serde(default)]
+    pub justification: String,
     #[serde(skip)]
     pub context: Value,
     #[serde(skip)]
     pub operations: Vec<Value>,
+}
+
+/// The approver of a turn nobody can be asked in: it refuses everything.
+struct Refuse;
+
+impl Approver for Refuse {
+    fn confirm(&mut self, _path: &str, _diff: &str) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// An operation that opens a turn. The writer gives it a turn id.
@@ -419,7 +433,15 @@ impl Session {
     ) -> Result<String> {
         op.check()?;
         match op {
-            TurnOp::Message(text) => self.turn(&mut make_model(self)?, &text),
+            TurnOp::Message(text) => self.run_turn(
+                &mut make_model(self)?,
+                &text,
+                None,
+                None,
+                None,
+                true,
+                approver,
+            ),
             TurnOp::Compact {} => self.compact_report(&mut make_model(self)?),
             TurnOp::Refine { global } => {
                 self.refine(config, &mut make_model(self)?, global, approver)
@@ -516,7 +538,15 @@ impl Session {
             .and_then(|()| {
                 let mut model = self.model()?;
                 model.set_cancellation(self.cancellation.clone());
-                self.turn_inner(&mut model, prompt, None, None, source.as_ref(), false)
+                self.turn_inner(
+                    &mut model,
+                    prompt,
+                    None,
+                    None,
+                    source.as_ref(),
+                    false,
+                    &mut Refuse,
+                )
             });
         self.finish_turn(result)
     }
@@ -923,6 +953,7 @@ impl Session {
         }
         self.project_trusted = config.project_trusted;
         self.fixed.mcp_env_references = config.mcp_env_references.clone();
+        self.fixed.sandbox = config.sandbox.clone();
         self.history.update_config(&self.fixed)?;
         self.skills = Skills::from_config(config);
         self.hooks = Hooks::from_config(config);
@@ -1072,10 +1103,12 @@ impl Session {
         model.context_window - model.reserve_output_tokens
     }
 
+    /// Answer one message. Nobody is asked, so no program leaves the sandbox.
     pub fn turn(&mut self, model: &mut impl Provider, prompt: &str) -> Result<String> {
-        self.run_turn(model, prompt, None, None, None, true)
+        self.run_turn(model, prompt, None, None, None, true, &mut Refuse)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn turn_from(
         &mut self,
         model: &mut impl Provider,
@@ -1084,10 +1117,20 @@ impl Session {
         origin: Option<&Value>,
         source: Option<&AgentSource>,
         allow_delegation: bool,
+        approver: &mut dyn Approver,
     ) -> Result<String> {
-        self.run_turn(model, prompt, source_seq, origin, source, allow_delegation)
+        self.run_turn(
+            model,
+            prompt,
+            source_seq,
+            origin,
+            source,
+            allow_delegation,
+            approver,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_turn(
         &mut self,
         model: &mut impl Provider,
@@ -1096,13 +1139,23 @@ impl Session {
         origin: Option<&Value>,
         source: Option<&AgentSource>,
         allow_delegation: bool,
+        approver: &mut dyn Approver,
     ) -> Result<String> {
         self.prepare_turn();
         self.history.begin_turn()?;
-        let result = self.turn_inner(model, prompt, source_seq, origin, source, allow_delegation);
+        let result = self.turn_inner(
+            model,
+            prompt,
+            source_seq,
+            origin,
+            source,
+            allow_delegation,
+            approver,
+        );
         self.finish_turn(result)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn turn_inner(
         &mut self,
         model: &mut impl Provider,
@@ -1111,6 +1164,7 @@ impl Session {
         origin: Option<&Value>,
         source: Option<&AgentSource>,
         allow_delegation: bool,
+        approver: &mut dyn Approver,
     ) -> Result<String> {
         self.mark_unknown()?;
         self.cancellation.check()?;
@@ -1148,7 +1202,7 @@ impl Session {
             ));
         }
         let snapshot = self.history.snapshot()?;
-        let out = self.converse(model, &mut input, &snapshot, allow_delegation)?;
+        let out = self.converse(model, &mut input, &snapshot, allow_delegation, approver)?;
         self.cancellation.check()?;
         let cleanup = self.history.processes().cleanup();
         self.save_changes()?;
@@ -1221,6 +1275,7 @@ impl Session {
         input: &mut Vec<PromptItem>,
         snapshot: &context::Snapshot,
         allow_delegation: bool,
+        approver: &mut dyn Approver,
     ) -> Result<String> {
         let delegation = allow_delegation
             .then(|| Delegation::new(self))
@@ -1317,8 +1372,13 @@ impl Session {
                 match call {
                     PlannedCall::Execute { call_id, program } => {
                         let event = json!({"call_id": call_id});
-                        let output =
-                            self.run_program(event, program, &meter, delegation.as_ref())?;
+                        let output = self.run_program(
+                            event,
+                            program,
+                            &meter,
+                            delegation.as_ref(),
+                            approver,
+                        )?;
                         let output = json!({
                             "type": "function_call_output",
                             "call_id": call_id,
@@ -1448,7 +1508,18 @@ impl Session {
         program: &mut Execute,
         meter: &str,
         delegation: Option<&Delegation>,
+        approver: &mut dyn Approver,
     ) -> Result<Value> {
+        // Without a sandbox there is nothing to leave.
+        program.escalate &= self.fixed.sandbox.mode != SandboxMode::Off;
+        let refusal = match (program.escalate, self.fixed.sandbox.approval) {
+            (false, _) => None,
+            (true, Approval::Never) => Some("escalation disabled by approval = never"),
+            (true, Approval::OnRequest) => {
+                (!approver.escalate(program.python, &program.command, &program.justification)?)
+                    .then_some("user denied escalation")
+            }
+        };
         if let Err(error) = self.undo.begin(&mut self.history) {
             self.history.event(
                 "workspace_snapshot_unavailable",
@@ -1480,17 +1551,20 @@ impl Session {
         let started = Instant::now();
         let hosted = self.hosted;
         let agents = Arc::clone(&self.local);
-        let result = self.kernels.lock().unwrap().execute(
-            &mut self.history,
-            program,
-            &self.fixed,
-            &mut self.mcp,
-            &self.skills,
-            delegation,
-            hosted,
-            &agents,
-            self.ask.as_ref(),
-        );
+        let result = match refusal {
+            Some(error) => Ok(json!({ "error": error })),
+            None => self.kernels.lock().unwrap().execute(
+                &mut self.history,
+                program,
+                &self.fixed,
+                &mut self.mcp,
+                &self.skills,
+                delegation,
+                hosted,
+                &agents,
+                self.ask.as_ref(),
+            ),
+        };
         event["operations"] = Value::Array(std::mem::take(&mut program.operations));
         event["duration_ms"] =
             json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
@@ -1622,6 +1696,8 @@ impl Session {
                     reset: false,
                     python: true,
                     timeout_ms: Some(hooks::TIMEOUT.as_millis() as u64),
+                    escalate: false,
+                    justification: String::new(),
                     context: json!({}),
                     operations: Vec::new(),
                 };
@@ -1722,10 +1798,12 @@ impl Session {
                 reset: false,
                 python,
                 timeout_ms: None,
+                escalate: false,
+                justification: String::new(),
                 context: Value::Null,
                 operations: Vec::new(),
             };
-            self.run_program(event, &mut program, &meter, None)?;
+            self.run_program(event, &mut program, &meter, None, &mut Refuse)?;
             self.cancellation.check()?;
             let notes = std::mem::take(&mut self.notes);
             for (event, text) in notes {

@@ -61,7 +61,7 @@ fn prepare_trust_local(opts: &Options) -> Result<ProjectTrust> {
     }
     if !trust.status.is_trusted() {
         eprintln!(
-            "project files skipped for {}: trust is {}. User configuration and model shell access remain available; this is not a sandbox.",
+            "project files skipped for {}: trust is {}. User configuration and model shell access remain available; programs still run under the [sandbox] setting.",
             trust.root.display(),
             trust.status.as_str()
         );
@@ -100,7 +100,7 @@ async fn prepare_trust_rpc(client: &RpcClient, workspace: &str) -> Result<TrustS
     }
     if res.trust != TrustStatusKind::Trusted {
         eprintln!(
-            "project files skipped for {workspace}: trust is {}. User configuration and model shell access remain available; this is not a sandbox.",
+            "project files skipped for {workspace}: trust is {}. User configuration and model shell access remain available; programs still run under the [sandbox] setting.",
             rpc_format::trust_word(res.trust)
         );
     }
@@ -291,6 +291,9 @@ enum Action {
     /// Manage scheduled prompts delivered to sessions
     #[command(subcommand)]
     Schedule(ScheduleAction),
+    /// Run a program in the sandbox the interpreters use
+    #[command(hide = true)]
+    Sandbox(praxis::sandbox::Args),
 }
 
 #[derive(Args)]
@@ -782,6 +785,11 @@ fn cli() -> Result<ExitCode> {
         prompt,
         action,
     } = Cli::parse();
+    // The sandbox launcher reads no configuration and needs no HOME.
+    if let Some(Action::Sandbox(args)) = action {
+        praxis::sandbox::run(args)?;
+        return Ok(ExitCode::FAILURE);
+    }
     // `grill` and `chat` both open the TUI with their own start options merged
     // over the root command's.
     let (start, prompt, inline, action) = match action {
@@ -1225,6 +1233,7 @@ fn cli() -> Result<ExitCode> {
         Action::Host(action) => praxis::host::run(action)?,
         Action::Grill { .. } | Action::Chat { .. } => unreachable!(),
         Action::Schedule(op) => schedule_command(&global, &target, op)?,
+        Action::Sandbox(_) => unreachable!("handled before the target"),
     }
     Ok(ExitCode::SUCCESS)
 }

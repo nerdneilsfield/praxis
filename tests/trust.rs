@@ -214,7 +214,10 @@ fn non_tty_run_skips_project_inputs_but_keeps_shell() -> Result<()> {
             "{instructions}"
         );
         assert!(!instructions.contains("PROJECT_ONLY"), "{instructions}");
-        assert!(instructions.contains("not a sandbox"), "{instructions}");
+        assert!(
+            instructions.contains("Programs run in a sandbox"),
+            "{instructions}"
+        );
         respond(
             &mut first,
             json!([{
@@ -255,7 +258,7 @@ fn non_tty_run_skips_project_inputs_but_keeps_shell() -> Result<()> {
         String::from_utf8_lossy(&run.stderr)
     );
     assert_eq!(String::from_utf8(run.stdout)?.trim(), "done");
-    assert!(String::from_utf8(run.stderr)?.contains("not a sandbox"));
+    assert!(String::from_utf8(run.stderr)?.contains("under the [sandbox] setting"));
     assert_eq!(fs::read_to_string(workspace.join("shell-ran"))?, "ran");
     assert!(!state.join("projects.toml").exists());
     gateway.join().unwrap();

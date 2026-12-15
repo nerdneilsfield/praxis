@@ -2157,3 +2157,129 @@ async fn schedule_at_delivers_prompt_and_supports_cli_python_and_foreground_deni
 
     Ok(())
 }
+
+/// The `decision_opened` of `turn` on `sub`.
+async fn wait_decision(
+    sub: &mut jsonrpsee::core::client::Subscription<SessionNotification>,
+    turn: &str,
+) -> Result<Value> {
+    loop {
+        let item = tokio::time::timeout(Duration::from_secs(10), sub.next())
+            .await?
+            .ok_or("subscription closed before decision_opened")??;
+        if let SessionNotification::Event {
+            turn_id,
+            kind,
+            payload,
+            ..
+        } = item
+            && turn_id == turn
+            && kind == "decision_opened"
+        {
+            return Ok(payload);
+        }
+    }
+}
+
+/// The result the model gets for its last call, without the meter line.
+fn call_output(request: &Value) -> Result<String> {
+    Ok(request["input"]
+        .as_array()
+        .ok_or("request has no input")?
+        .iter()
+        .rfind(|item| item["type"] == "function_call_output")
+        .and_then(|item| item["output"].as_str()?.lines().next())
+        .ok_or("no call output")?
+        .to_owned())
+}
+
+#[tokio::test]
+async fn escalation_runs_outside_the_sandbox_only_when_approved() -> Result<()> {
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    // Neither the workspace nor a temporary directory.
+    let outside = Path::new("/dev/shm").join(format!(
+        "escalate-{}",
+        root.path.file_name().unwrap().to_string_lossy()
+    ));
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-rpc-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let turn: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: workspace.display().to_string(),
+                turn: TurnOp::Message("write outside".into()),
+                session_id: None,
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(config_path.display().to_string()),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    let mut sub = client.subscribe_session(&turn.session_id, 0).await?;
+    let touch = format!("touch '{}'", outside.display());
+    let call = |id: &str, args: Value| json!([{"type": "function_call", "name": "shell", "call_id": id, "arguments": args.to_string()}]);
+    gateway.next_request().await?;
+    gateway.respond(call("plain", json!({"command": touch})))?;
+    let request = gateway.next_request().await?;
+    assert!(
+        call_output(&request)?.contains("Permission denied"),
+        "{request}"
+    );
+    assert!(!outside.exists());
+
+    let escalated = format!("{touch} && praxis host history read --limit 1 > /dev/null && echo ok");
+    gateway.respond(call(
+        "approved",
+        json!({"command": escalated, "escalate": true, "justification": "write the cache"}),
+    ))?;
+    let opened = wait_decision(&mut sub, &turn.turn_id).await?;
+    assert_eq!(opened["kind"], "escalate");
+    assert_eq!(opened["summary"], "write the cache");
+    assert_eq!(opened["diff"], escalated);
+    let answer = |decision: &Value, accepted| DecisionAnswerParams {
+        session_id: turn.session_id.clone(),
+        decision_id: decision["decision_id"].as_str().unwrap().to_owned(),
+        accepted,
+        answers: None,
+        origin: None,
+    };
+    let _: DecisionAnswerResult = client
+        .request("decision/answer", answer(&opened, true))
+        .await?;
+    let request = gateway.next_request().await?;
+    let output: Value = serde_json::from_str(&call_output(&request)?)?;
+    assert_eq!(output["exitCode"], 0, "{output}");
+    assert_eq!(output["output"], "ok\n");
+    assert!(outside.exists());
+    fs::remove_file(&outside)?;
+
+    gateway.respond(call(
+        "denied",
+        json!({"command": touch, "escalate": true, "justification": "again"}),
+    ))?;
+    let opened = wait_decision(&mut sub, &turn.turn_id).await?;
+    let _: DecisionAnswerResult = client
+        .request("decision/answer", answer(&opened, false))
+        .await?;
+    let request = gateway.next_request().await?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&call_output(&request)?)?,
+        json!({"error": "user denied escalation"})
+    );
+    assert!(!outside.exists());
+    gateway.respond(final_answer("done"))?;
+    wait_turn_finished(&mut sub, &turn.turn_id).await?;
+    Ok(())
+}

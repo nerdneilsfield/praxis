@@ -2,7 +2,7 @@ use crate::{
     ControlOp, Result,
     agent::{Delegation, Execute, LocalAgents},
     cancel::{Cancellation, ProcessGroup, set_pdeathsig},
-    config::Execution,
+    config::{Execution, Sandbox, SandboxMode},
     daemon,
     history::{self, History, TurnWatch, text_of},
     host::{self, Request},
@@ -34,7 +34,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::unix::{
         io::AsRawFd,
-        net::{UnixListener, UnixStream},
+        net::{UnixDatagram, UnixStream},
         process::{CommandExt, ExitStatusExt},
     },
     path::Path,
@@ -155,11 +155,15 @@ pub(crate) struct Kernels {
     excluded: Vec<String>,
     shell: String,
     patterns: Vec<String>,
+    sandbox: Sandbox,
 }
 
 struct Kernel {
     child: std::process::Child,
     group: Option<ProcessGroup>,
+    /// The host's end of the channel the interpreter's programs send their
+    /// requests over.
+    channel: UnixDatagram,
 }
 
 impl Drop for Kernel {
@@ -172,8 +176,8 @@ impl Drop for Kernel {
 
 const BASH: &str = r#"
 exec 3<&0 </dev/null
-while IFS=' ' read -r _prx_dir PRAXIS_CALL_TOKEN <&3; do
-    export PRAXIS_HOST="$_prx_dir/host" PRAXIS_CALL_TOKEN
+while IFS=' ' read -r _prx_dir PRAXIS_HOST PRAXIS_CALL_TOKEN <&3; do
+    export PRAXIS_HOST PRAXIS_CALL_TOKEN
     . "$_prx_dir/input" 3<&- >|"$_prx_dir/log" 2>&1
     _prx_rc=$?
     unset PRAXIS_HOST PRAXIS_CALL_TOKEN
@@ -194,8 +198,8 @@ ns = {"__name__": "__main__", "praxis": praxis}
 loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
 for line in control:
-    root, token = line.split()
-    os.environ.update(PRAXIS_HOST=root+"/host", PRAXIS_CALL_TOKEN=token)
+    root, host, token = line.split()
+    os.environ.update(PRAXIS_HOST=host, PRAXIS_CALL_TOKEN=token)
     with open(root+"/log", "wb") as log:
         os.dup2(log.fileno(), 1)
         os.dup2(log.fileno(), 2)
@@ -269,24 +273,48 @@ fn spawn_daemon_child(command: Command) -> io::Result<Child> {
 }
 
 impl Kernel {
+    /// Start an interpreter under `sandbox`. It runs one program for each
+    /// line `dir channel token` it reads, until its input closes.
     fn start(
         python: bool,
         history: &History,
         options: &Execution,
         env_references: &[String],
+        sandbox: &Sandbox,
     ) -> Result<Self> {
         let exe = env::current_exe()?;
         let mut paths = vec![exe.parent().unwrap().to_owned()];
         paths.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
+        let artifacts = history.state.join("artifacts");
         let mut command = if python {
-            let mut cmd = Command::new("python3");
+            let mut cmd =
+                crate::sandbox::command(sandbox, &history.workspace, &artifacts, "python3")?;
             cmd.args(["-u", "-c", PYTHON]);
             cmd
         } else {
-            let mut cmd = Command::new(&options.shell);
+            let mut cmd =
+                crate::sandbox::command(sandbox, &history.workspace, &artifacts, &options.shell)?;
             cmd.args(["-c", BASH]);
             cmd
         };
+        let (channel, inherited) = UnixDatagram::pair()?;
+        channel.set_nonblocking(true)?;
+        let fd = inherited.as_raw_fd();
+        // Only async-signal-safe calls between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                let done = if fd == host::CHANNEL_FD {
+                    libc::fcntl(fd, libc::F_SETFD, 0)
+                } else {
+                    libc::dup2(fd, host::CHANNEL_FD)
+                };
+                if done == -1 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
         options.filter_env(&mut command, env_references);
         if python {
             command.env("PRAXIS_PYTHON", install_praxis(history)?);
@@ -307,10 +335,12 @@ impl Kernel {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let child = spawn_daemon_child(command)?;
+        drop(inherited);
         let group = ProcessGroup::new(&crate::cancel::Cancellation::new(), child.id() as i32)?;
         Ok(Self {
             child,
             group: Some(group),
+            channel,
         })
     }
 }
@@ -357,21 +387,28 @@ impl Kernels {
         let dir = tempfile::Builder::new()
             .prefix(&format!("prx-{}-", std::process::id()))
             .tempdir_in("/tmp")?;
-        let socket = dir.path().join("host");
-        let listener = UnixListener::bind(&socket)?;
-        listener.set_nonblocking(true)?;
         let token = format!("{:032x}", rand::random::<u128>());
         let (output_id, path, ()) = history.archive("log", |_| Ok(()))?;
         std::fs::write(dir.path().join("input"), &program.command)?;
         std::os::unix::fs::symlink(path.canonicalize()?, dir.path().join("log"))?;
+        // Interpreters keep the options they started with, so new options
+        // replace them, and the program learns its state is gone.
+        let mut rebuilt = false;
         if self.excluded != env_references
             || self.shell != options.shell
             || self.patterns != options.env_exclude
+            || self.sandbox != config.sandbox
         {
+            rebuilt = if program.python {
+                self.python.is_some()
+            } else {
+                self.bash.is_some()
+            };
             *self = Self {
                 excluded: env_references.to_vec(),
                 shell: options.shell.clone(),
                 patterns: options.env_exclude.clone(),
+                sandbox: config.sandbox.clone(),
                 ..Default::default()
             };
         }
@@ -380,24 +417,40 @@ impl Kernels {
         } else {
             &mut self.bash
         };
-        let mut kernel = match slot.take() {
-            Some(kernel)
-                if !program.reset
-                    && kernel
-                        .group
-                        .as_ref()
-                        .unwrap()
-                        .observe_exit(&kernel.child)?
-                        .is_none() =>
-            {
-                kernel
+        // An approved escalation runs in an interpreter of its own, outside
+        // the sandbox, that ends after this one program.
+        let unconfined = Sandbox {
+            mode: SandboxMode::Off,
+            ..Sandbox::default()
+        };
+        let sandbox = if program.escalate {
+            &unconfined
+        } else {
+            &config.sandbox
+        };
+        let mut kernel = if program.escalate {
+            Kernel::start(program.python, history, options, env_references, sandbox)?
+        } else {
+            match slot.take() {
+                Some(kernel)
+                    if !program.reset
+                        && kernel
+                            .group
+                            .as_ref()
+                            .unwrap()
+                            .observe_exit(&kernel.child)?
+                            .is_none() =>
+                {
+                    kernel
+                }
+                _ => Kernel::start(program.python, history, options, env_references, sandbox)?,
             }
-            _ => Kernel::start(program.python, history, options, env_references)?,
         };
         writeln!(
             kernel.child.stdin.as_mut().unwrap(),
-            "{} {}",
+            "{} fd:{} {}",
             dir.path().display(),
+            host::CHANNEL_FD,
             token
         )?;
         let status_path = dir.path().join("status");
@@ -428,13 +481,11 @@ impl Kernels {
                 if let Some(code) = kernel.group.as_ref().unwrap().observe_exit(&kernel.child)? {
                     break Ok((code as i32, false, true, None));
                 }
-                loop {
-                    match listener.accept() {
-                        Ok((stream, _)) => pending.push((stream, Vec::new())),
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(e) => return Err(e.into()),
-                    }
-                }
+                pending.extend(
+                    host::receive(&kernel.channel)?
+                        .into_iter()
+                        .map(|stream| (stream, Vec::new())),
+                );
                 let ready = take_requests(&mut pending, &token)?;
                 if ready.is_empty() {
                     thread::sleep(Duration::from_millis(3));
@@ -601,6 +652,7 @@ impl Kernels {
                                     Request::ProcessStart { command } => history.processes().start(
                                         history,
                                         options,
+                                        sandbox,
                                         env_references,
                                         &[json!(command)],
                                     )?,
@@ -759,9 +811,10 @@ impl Kernels {
         });
         ended.store(true, Ordering::Release);
         let (status, timed_out, reset, cwd) = outcome?;
-        if !reset {
+        if !reset && !program.escalate {
             *slot = Some(kernel);
         }
+        let reset = (reset && !program.escalate) || rebuilt;
         let file = File::open(path)?;
         let size = file.metadata()?.len();
         history.update_artifact_size(&output_id, size)?;
