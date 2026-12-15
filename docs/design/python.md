@@ -1,28 +1,35 @@
-# Python 库 · 在解释器内调用运行时能力
+# Python 库 · 用程序调用运行时
 
 [设计哲学](SPEC.md) · [Core](core.md) · [Agents](agents.md) · [Orchestration](orchestration.md)
 
-模型在会话的 Python 3 解释器中编写代码时，运行时向全局空间预导入了只依赖 Python 标准库的异步 `praxis` 模块，使代码能够直接查询历史、读取输出、操作后台进程、调用 MCP 工具、管理上下文，以及并发派生和控制多个子会话。
+模型在 Python 解释器里写程序。如果只通过子进程运行 `praxis host ...`，每次查询历史、取完整输出、调用 MCP 工具或派生子会话都要多起一个进程，返回的是字符串，错误只能按文本匹配，也无法同时等待几个子会话。
 
-该库与 Shell 中的 `praxis host ...` 子命令共享同一套宿主协议：一次 Python 调用即可用 `asyncio.gather` 或 `asyncio.timeout` 并发编排多个任务，以强类型对象与异常取代进程拉起和字符串解析。
+`praxis` 库把这些宿主能力变成 Python 里的 `async` 函数。模型可以并发派生子会话，用普通的 `asyncio` 组合等待、超时和失败处理，把结果当作 Python 对象继续计算。这是“工具是函数”“委派也是函数”在 Python 里的直接形式。
 
-## 嵌入与加载机制
+## 进入解释器
 
-库的源码 [`src/python/praxis/__init__.py`](../../src/python/praxis/__init__.py) 通过 `include_str!` 编译进 `praxis` 二进制。启动会话的 Python 进程时，宿主计算库源码的 SHA-256，在 `<state_dir>/<hash>/praxis/__init__.py` 写出文件并将 `<hash>` 目录设置到 `PRAXIS_PYTHON`，初始化脚本将该目录置于 `sys.path` 首位并执行 `import praxis`。整个过程不依赖第三方库与 `pip`，Daemon 升级替换后重开解释器即可保证两侧接口完全一致。
+库的源码 [`src/python/praxis/__init__.py`](../../src/python/praxis/__init__.py) 随二进制内嵌（`include_str!`）。Python 解释器启动时，宿主计算源码 SHA-256 并写入 `<state_dir>/<hash>/praxis/__init__.py`，将 `<hash>` 目录放入 `PRAXIS_PYTHON`，启动脚本把该目录插到 `sys.path` 最前面，导入 `praxis` 并放进全局命名空间。模型不需要 `import` 就能使用，也不依赖 `pip`。
 
-## 调用约定与生命周期
+库只使用标准库。库文件与宿主由同一个二进制写出，Daemon 换了二进制会重启解释器，所以两侧的协议总是同一版本，不做版本协商。
 
-库中所有宿主 IO 方法均为 `async def` 协程或异步生成器，Python 解释器已支持顶层 `await`。不单独提供阻塞同步接口，避免同一解释器内再嵌套事件循环或后台线程。
+Bash 解释器里继续使用 `praxis host ...` 子命令。两者调用同一套宿主请求，行为一致。
 
-每次代码块开始执行时，宿主打开一条临时本地 Unix socket 并注入 `PRAXIS_HOST` 与 `PRAXIS_CALL_TOKEN`，代码块返回后立刻清理并撤销该次凭据；`praxis` 在每次调用时按需读取环境变量，不在导入期缓存。轻量句柄如 `Session`、`Agent`、`Group` 与 `Process` 只保存目标 ID，可在同一会话的下一个 Python 代码块中继续向它们发消息或查询状态；但未等待完毕的协程和 `events()` 异步流会在当前代码块结束时中断，下一个代码块中继续观测需要重新调用 `wait()` 或 `events(after=...)`。
+## 调用约定
 
-在常规执行外部导入或调用该库会抛出 `PraxisError("praxis 只能在执行中的程序里使用")`。
+全部函数都是 `async def`。解释器已经支持顶层 `await`，模型直接写 `await praxis.delegate(...)`，并发时写 `asyncio.gather(...)`，限时用 `asyncio.timeout(...)`。库不提供同步版本：同步版本要么另开事件循环，要么占一个线程，维护两套接口的收益不足以抵消。
 
-## API 参考
+宿主连接只在一次执行（一个代码块）期间存在：执行开始时打开临时本地 Unix socket 并写入 `PRAXIS_HOST` 和 `PRAXIS_CALL_TOKEN`，执行结束时销毁。库在每次调用时读取这两个环境变量，不在导入时缓存。由此带来两条使用规则：
 
-### 会话、组与编排
+句柄可以跨代码块保存。`Session`、`Agent`、`Group`、`Process` 等对象只保存目标 ID，下一个代码块里仍可继续调用它们的方法或向它们发消息。
+
+等待必须在同一个代码块里完成。代码块结束时还没完成的协程和异步迭代器不会继续运行；下一个代码块里继续使用它们会抛出 `PraxisError`。需要跨代码块继续观测时，重新调用 `wait()` 或 `events(after=...)`。
+
+在常规执行之外调用库函数，抛出 `PraxisError("praxis 只能在执行中的程序里使用")`。
+
+## API
 
 ```python
+# 会话、子会话与组，语义见 agents.md 与 orchestration.md
 async def spawn(
     prompt: str,
     *,
@@ -35,31 +42,15 @@ async def spawn(
     group: str | None = None,
 ) -> Agent
 
-async def wait(
-    agents: list[Agent],
-    *,
-    any: bool = False,
-    timeout: float | None = None,
-) -> list[Agent]
-
-async def delegate(
-    prompt: str,
-    *,
-    model: str | None = None,
-    effort: str | None = None,
-) -> str
-
+async def delegate(prompt: str, *, model: str | None = None, effort: str | None = None) -> str
+async def wait(agents: list[Agent], *, any: bool = False, timeout: float | None = None) -> list[Agent]
 async def agents() -> list[Agent]
 async def sessions() -> list[Session]
 def session(ref: str) -> Session
 async def group(name: str) -> Group
 async def reply(question_id: str, text: str) -> None
-parent: Agent | None  # 由模块 __getattr__ 按 PRAXIS_PARENT 动态提供
-```
+parent: Agent | None  # 由模块 __getattr__ 读取 PRAXIS_PARENT 动态返回
 
-`Session` 与 `Agent`、`Group` 方法签名如下：
-
-```python
 class Session:
     id: str
     name: str | None
@@ -97,25 +88,25 @@ class Group:
     ) -> list[dict[str, Any]]
     async def wait(self, *, any: bool = False, timeout: float | None = None) -> list[str]
     async def cancel(self) -> dict[str, Any]
-```
 
-### 历史、产物、进程、扩展与上下文
-
-```python
+# 历史与输出
 history.read(*, after: int = 0, limit: int | None = None) -> list[Event]
 output.lines(id: str, *, offset: int = 0, contains: str | None = None, limit: int | None = None) -> Page
 
+# 后台进程
 process.start(command: str) -> Process
 Process.read(*, offset: int = 0, limit: int | None = None) -> Chunk
 Process.wait(*, timeout: float | None = None) -> int
 Process.stop() -> int
 
+# 扩展
 mcp.servers() -> list[str]
 mcp.tools(server: str) -> list[Tool]
 mcp.call(server: str, tool: str, /, **args) -> Any
 skills.list() -> list[Skill]
 skills.read(name: str) -> str
 
+# 上下文
 context.usage() -> Usage
 context.fold(through: int | None = None) -> int
 context.unfold() -> None
@@ -123,42 +114,49 @@ context.pin(seq: int) -> None
 context.unpin(seq: int) -> None
 ```
 
-### 字段、返回值与计时约定
+返回值是 `dataclass`，字段名与宿主 JSON 一致（如 `nextOffset`、`taskId`、`exitCode`、`meter`、`seq`）。`skills.read` 返回正文文本，`context.fold` 返回折叠到的 `seq`，`context.unfold` 返回 `None`。
 
-- 库中 `Event`、`Page`、`Chunk`、`Skill`、`Tool`、`Usage`、`Status` 等数据类字段直接映射宿主 JSON 字段，包含 `nextOffset`、`taskId`、`exitCode`、`meter` 与 `seq`。
-- `wait`、`Agent.wait`、`Session.ask`、`Group.wait` 与 `Process.wait` 中的 `timeout` 参数在 Python 层统一使用**秒**，类型为 `float | None`，向宿主传输时四舍五入转换为毫秒；超时后抛出内置 `TimeoutError`。其中 `agent.wait` 与 `group.wait` 仅在宿主返回 `timed_out: true` 时抛错，不会取消仍在运行的目标。
-- `delegate` 调用 `spawn` 时显式传入 `notify=False` 再执行 `wait()`，防止等待结束返回后又向父会话重复入队回调；若 `delegate` 协程被 `asyncio.CancelledError` 取消，会在继续抛出异常前先向子会话发送 `cancel`。
-- `mcp.call` 将关键字参数打包为 JSON 对象调用工具。若结果 `isError` 为真则抛出 `McpError`；否则优先返回 `structuredContent`，其次按顺序拼接文本段并尝试解析为 JSON，无法解析时保留原文，均无内容时返回原始字典。
-- `Process.wait` 在 Python 层每隔 `0.05 s` 轮询一次 `read()`，直到拿到非 `None` 退出码或达到 `timeout`。
-- `parent` 每次访问读取环境变量 `PRAXIS_PARENT`。子会话中该变量设置为父会话真实 ID，供其在内部向固定目标 `"parent"` 调用 `agent.send` 向上汇报；顶层会话清除该变量，`parent` 返回 `None`。
-- `spawn` 的 `notify` 默认为 `True`，`group` 省略时子会话加入调用方当前所在组；传入 `worktree=True` 时 Daemon 为子会话分配独立 Git worktree，详见 [Agents](agents.md) 与 [Orchestration](orchestration.md)。
+`mcp.call` 把关键字参数序列化为 JSON 对象。结果若 `isError` 为真，抛出 `McpError`，消息是 text 内容；否则有 `structuredContent` 就返回它；否则把 `type` 为 `text` 的内容按顺序拼接，能 `json.loads` 就返回解析结果，不能就保留字符串；都没有时返回原始字典。
+
+`Process.wait` 由库每 `0.05` 秒轮询一次 `read`，直到 `exitCode` 不是 `None`，宿主不新增请求；到达 `timeout` 时抛出内置 `TimeoutError`。
+
+`delegate` 在库内相当于 `spawn(..., notify=False)` 后立即 `wait()`，防止等待返回后又向父会话重复入队通知。这个协程被取消时，库先向子会话发送 `cancel`，再把取消继续抛出。
+
+`wait`、`Agent.wait`、`Session.ask`、`Group.wait` 的 `timeout` 以秒计，传给宿主时四舍五入成毫秒。宿主返回 `timed_out: true` 时抛出内置 `TimeoutError`，但不取消仍在运行的子会话。`finished` 中状态为 `failed` 或 `cancelled` 时，分别抛出 `AgentFailed` 和 `Cancelled`，消息是 `reason`。`wait` 返回已经结束的 `Agent` 列表，顺序与宿主返回的 `finished` 一致。
+
+`praxis.parent` 每次访问读取环境变量 `PRAXIS_PARENT`。有父会话时环境变量设为父会话 ID，向其调用的 `session_id` 对应固定目标 `"parent"`；顶层会话清除该变量，`parent` 为 `None`。`spawn` 与 `send` 的 `notify` 默认真，`group` 省略时子会话加入调用方当前所在组；`worktree=True` 时 Daemon 为子会话分配独立 Git worktree（省略或假时不发送该字段）。
 
 ## 宿主通信协议
 
-Bash 子命令和 `praxis` 库使用同一套单行 JSON 宿主协议：建立与 `$PRAXIS_HOST` 的连接，发送 `[token, Request]` 后读取响应。其中 `agent.wait`、`agent.events`、`session.events`、`session.ask`、`group.wait` 等流式请求允许宿主先逐行写出 `{"event": ...}`，再写出一行 `"result"` 或 `"error"` 终结并关闭连接。主动断开等待或事件订阅连接只停止本次读取，不会取消正在运行的目标会话。
+协议采用单行 JSON 请求二元组 `[token, Request]` 经临时 Unix socket 发给 `$PRAXIS_HOST`。`Request` 枚举独立于 `clap` 的命令行定义，由单独的 `serde` 类型定义，`praxis host` 子命令负责把命令行参数转换成它，`praxis` 库则直接发送该请求，全部操作语义见 [Core](core.md) 与 [Agents](agents.md)。
+
+`agent.wait`、`agent.events`、`session.events`、`session.ask` 与 `group.wait` 等流式请求允许在最终 `"result"` 或 `"error"` 之前写出多行 `{"event": ...}`。客户端断开连接只结束这一次等待或事件观察，不影响正在运行的目标会话。
 
 ## 错误
 
-宿主错误统一返回 `{"error": {"code": "...", "message": "..."}}`。`invalid` 映射到 Python 内置 `ValueError`，其余已映射错误码对应继承自 `PraxisError` 的子类；`already_resolved` 及未出现在映射表中的错误码默认抛出基类 `PraxisError`。当调用凭据校验失败导致宿主静默关闭连接时，库抛出 `PraxisError("宿主没有返回响应")`：
+宿主错误返回 `{"error": {"code", "message"}}`。除 `invalid` 映射到内置 `ValueError` 外，表中的错误码均对应继承自 `PraxisError` 的子类；`invalid` 单独使用 `ValueError`，因为参数错误和宿主故障不是同一类。`already_resolved` 及表外未归类的错误码默认抛出基类 `PraxisError`。凭据不符时宿主不写响应，库收到空连接后抛出 `PraxisError("宿主没有返回响应")`。
 
-| 宿主错误 `code` | Python 异常 | 典型触发场景 |
+| code | 异常 | 典型场景 |
 | --- | --- | --- |
 | `not_found` | `NotFound` | 会话、产物 `outputId`、问题 ID、技能或 MCP 服务不存在 |
-| `invalid` | `ValueError` | 参数取值不合法，如越界 `seq` 或在非 Git 仓库启用 `worktree=True` |
-| `denied` | `Denied` | 越权操作，如子会话尝试嵌套派生、操作其他会话的私有资源或越权回答问题 |
-| `busy` | `Busy` | 目标会话正在持锁处理互斥操作 |
-| `limit` | `LimitExceeded` | 触发 `[agents]` 并发上限或唤醒深度上限 |
-| `failed` | `AgentFailed` | 子会话回合失败，异常消息包含具体 `reason` |
-| `cancelled` | `Cancelled` | 子会话回合被取消 |
-| `mcp` | `McpError` | MCP 工具调用或服务器协议返回错误 |
-| `already_resolved` 或其余未知码 | `PraxisError` | 问题已有人应答或未归类的宿主错误 |
+| `invalid` | `ValueError` | 参数不合法，例如 `seq` 超出范围或在非 Git 仓库使用 `worktree=True` |
+| `denied` | `Denied` | 操作不在当前会话权限内，例如嵌套派生或跨权限操作他人的子会话 |
+| `busy` | `Busy` | 目标会话正在执行不能并行的互斥操作 |
+| `limit` | `LimitExceeded` | 超出并发上限或跨会话唤醒深度限制 |
+| `failed` | `AgentFailed` | 子会话的回合失败，`message` 是失败原因 |
+| `cancelled` | `Cancelled` | 子会话的回合被取消 |
+| `mcp` | `McpError` | MCP 服务返回错误 |
 
-宿主响应用户取消当前回合时直接终止整个解释器进程组，Python 代码不会捕获到该取消异常。
+用户取消当前回合时，宿主终止整个解释器进程组，Python 代码看不到异常。
 
-## 权限边界
+## 系统提示
 
-`praxis` 库自身不实施访问控制，权限全部由 Rust 宿主依据 `PRAXIS_CALL_TOKEN` 所绑定的会话与回合执行。任何从模型代码传入的 ID 仅作为目标寻址，无法伪造调用方身份或突破回合限制。
+系统提示只常驻库已经加载、模块名 `praxis`、`await praxis.history.read(limit=20)` 以及并发 `spawn` 两个子会话再分别 `wait` 的简短示例，不把完整 API 清单固定在系统前缀里，以免模型每次推理都为此付费。完整说明由 `help(praxis)` 和各函数的 docstring 提供，MCP 工具的参数结构也由 `mcp.tools(server)` 按需取得。
 
-## 系统提示内容
+## 权限
 
-Python 解释器的基础系统提示中固定包含模块已预导入说明、`await praxis.history.read(limit=20)` 样例与并发 `spawn` + `wait` 示例，其余接口说明随代码内嵌的 docstring 由 `help(praxis)` 提供，MCP 工具结构保持按需加载不占用常驻上下文。
+库能做的事不超过当前回合。宿主按 `PRAXIS_CALL_TOKEN` 确定调用方的会话和回合，不接受模型传入的调用方身份。库不做额外校验，所有权限检查都在宿主侧完成，避免规则分散或被脚本绕过。
+
+## 测试
+
+Python 侧单元测试（[`tests/python/test_praxis.py`](../../tests/python/test_praxis.py)）用 `asyncio.start_unix_server` 启动模拟宿主，验证请求格式、错误映射和流式事件，不依赖 Rust。Rust 侧集成测试（[`tests/agents.rs`](../../tests/agents.rs) 与 [`tests/turn_smoke.rs`](../../tests/turn_smoke.rs)）在真实解释器里运行 `praxis` 代码，覆盖并发派生、跨代码块保存句柄、父回合结束时取消子会话，以及在执行外调用报错。

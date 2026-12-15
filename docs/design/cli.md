@@ -1,28 +1,28 @@
-# CLI · 脚本与命令行入口
+# CLI · 把一次行动交给脚本
 
 [设计哲学](SPEC.md) · [Core](core.md) · [TUI](tui.md) · [Daemon](daemon.md) · [ACP](acp.md)
 
-CLI 负责把命令行参数和脚本标准输入翻译成对 Core 或 Daemon 的明确请求，并按可编程规范输出结构化结果与退出码。无论是 CI 自动化运行 `exec` 还是人在终端继续同一会话，底层共享同一套状态机与历史库。
+CI 在夜里提交“找出发布流程中最耗时的步骤”。脚本要拿到最终答复，失败时得到非零退出码，必要时读一份结构化的事件流。第二天早上，开发者在终端里接着同一个会话问“保留调试符号，再比较一次”。两件事走的是同一个 Core 和同一份会话记录。CLI 只负责把参数翻译成明确的操作，再把结果交给下一个程序。
 
 ## 设计原则
 
-**一个意图对应唯一写法。** 创建或续接会话使用根命令或 `exec` 的 `--session` / `--last`；读取或变更某个已有会话一律统一使用 `praxis session <ID> <操作>`，不保留重复写法。
+**一个意图只有一种写法。** 指定会话、续接会话、设置模型各自只有一个入口，同一个词在不同环境里不能有不同含义。
 
-**终端语法不渗透到 Core。** 斜杠命令只在 TUI 输入框内有效；CLI 始终使用子命令和结构化参数。向 `praxis exec '/models'` 传参时，这七个字符会原样作为用户消息提交给模型。
+**终端语法不进入 Core。** 斜杠命令属于 [TUI](tui.md) 的输入框。CLI 用子命令和结构化参数表达操作，Core 只接收结构化的操作类型，不解析任何文本命令。执行 `praxis exec '/models'` 就是把这七个字符交给模型。
 
-**只读查询不阻塞且无副作用。** 查询会话概况、用量、上下文、最后答复、模型列表与待交付消息不会创建空会话，也不等待正在占用写入锁的模型回合。
+**查询没有副作用。** 列出模型、查看用量、读取上下文都不创建会话，也不等待会话写入者。本机读取已提交的数据直接走 SQLite WAL，远端查询由 Daemon 只读返回。
 
-**运行模式显式受控。** 一条命令在前台独立执行还是托管在后台 Daemon，完全由命令选项显式指定，不随状态目录中是否碰巧残留 socket 而隐式切换。
+**托管方式是显式的。** 一条命令在前台独立执行还是经过 Daemon，由命令和参数明确决定，不由状态目录里碰巧有没有 socket 决定。
 
 ## 命令树
 
 ```text
-praxis [启动选项] [PROMPT]
-praxis exec [启动选项] [--json] [--foreground] [--yes] <PROMPT>
+praxis [--session ID | --last] [PROMPT]     终端里打开 TUI，可带首条消息
+praxis exec [--session ID | --last] [--json] [--foreground] [--yes] [PROMPT | -]
 praxis groups
 praxis group <NAME> create | show | send [--to TO] [--how HOW] <TEXT> | cancel
 praxis sessions [--all] [--json]
-praxis session <ID> <子命令>
+praxis session <ID> <操作>
 praxis models [--refresh] [--json]
 praxis auth login <PROVIDER> | logout <PROVIDER> | status [--json]
 praxis skills [--json]
@@ -32,95 +32,106 @@ praxis config show [--sources] [--json]
 praxis daemon start | stop | restart | status | run | proxy | schema
 praxis doctor [--json]
 praxis acp
-praxis host <子命令>
+praxis host <宿主操作>                       只供回合内的程序使用
 ```
 
 ### 选项作用域
 
-全局选项适用于任意命令与子命令，包括 `--workspace <DIR>`、`--config <FILE>`、`--state-dir <DIR>`、`--remote <HOST>`（或环境变量 `PRAXIS_REMOTE`）、`-h`/`--help` 以及 `-V`/`--version`（没有 `version` 子命令）。全局选项不与任何子命令参数同名冲突。
+`--workspace`、`--config`、`--state-dir` 和 `--remote`（也读自 `PRAXIS_REMOTE`）是全局选项，用来选择工作区、配置、状态目录或远程主机，另有 `-h`/`--help` 与 `-V`/`--version`（没有 `version` 子命令）。全局选项不与任何子命令的选项同名，避免位置不同带来歧义。
 
-会话启动选项仅出现在根命令 `praxis` 与 `praxis exec` 上，包括 `--session <ID>`（与 `--last` 互斥）、`--last`、`--model <NAME>`、`--effort <LEVEL>` 与 `--base-url <URL>`。
+`--remote <HOST>` 启动 `ssh -T <HOST> praxis daemon proxy` 在标准输入输出上运行 JSON-RPC 协议，不与 `--foreground` 同时使用，也不加载本机配置或访问本机状态目录；远端模式下需要工作区的命令要求显式传 `--workspace`。`daemon proxy` 把标准输入输出与本机 `daemon.sock` 双向转发；`daemon schema` 输出全部请求、结果与通知的 JSON Schema。
 
-`--remote <HOST>` 启动 `ssh -T <HOST> praxis daemon proxy` 在标准输入输出上承载 JSON-RPC 协议，不可与 `--foreground` 同时使用，也不加载本机配置文件；在远端模式下需要工作区的命令要求显式指定 `--workspace`。`daemon proxy` 把标准输入输出与本机 `daemon.sock` 双向转发；`daemon schema` 输出全部请求、结果与通知类型的 JSON Schema。
+`--session`、`--last`（二者互斥）、`--model`、`--effort` 和 `--base-url` 只出现在根命令和 `exec` 上，用来决定要打开或续接的会话以及新会话的模型配置。
 
-`sessions` 列出当前工作区的会话；加 `--all` 时覆盖全部工作区，并将子会话缩进两空格列在其父会话下方。因为历史库不存储墙钟时间戳，列表按最近事件先后排列并输出会话 ID、工作区、`last_seq`、运行状态、活动回合、`name`（若已命名）与 `pending` 待交付数；运行状态合并自 Daemon。
+`sessions` 列出当前工作区的会话，`--all` 列出全部工作区并将子会话缩进两空格列在其父会话下方。因为历史库不存储墙钟时间戳，所以不显示最近活动时间，只按最近事件的先后排序。每一项包括会话 ID、工作区、`last_seq`、运行状态、活动回合、名称（若已设置）与待交付消息数；运行状态来自 Daemon，Daemon 没有运行时显示为空闲。
 
-### 会话操作 `praxis session <ID>`
+### 会话的指定方式
 
-`<ID>` 支持完整会话 ID、至少 6 位唯一前缀或全局唯一的会话名称。
+| 场景 | 写法 |
+| --- | --- |
+| 新会话 | 省略 `--session` 和 `--last` |
+| 续接指定会话 | 根命令或 `exec` 加 `--session ID` |
+| 续接当前工作区最近活动的会话 | 根命令或 `exec` 加 `--last` |
+| 对会话执行操作 | `praxis session <ID> <操作>`，会话 ID 是唯一的位置参数 |
 
-| 意图 | 操作 | 执行路径 |
+`--session` 只出现在根命令和 `exec` 上，它的含义是“在这个会话里开始下一回合”。`session <ID>` 下的操作都作用于这个会话，因此不再接受 `--session`，避免同一句命令里出现两个互相冲突的会话参数。`<ID>` 支持完整会话 ID、至少 6 位的唯一前缀，或全局唯一的会话名称。
+
+### 会话操作
+
+| 意图 | 操作 | 执行方式 |
 | --- | --- | --- |
-| 查询状态 | `show`、`context`、`usage`、`reply`、`pending`（均支持 `--json`） | Daemon 只读 WAL 查询 |
+| 查看概况 | `show`、`context`、`usage`、`reply`、`pending`（均支持 `--json`） | Daemon 只读 WAL 查询 |
 | 跟随进度 | `attach [--after SEQ]` | Daemon `session/subscribe` |
 | 停止回合 | `cancel [--turn TURN]` | Daemon `turn/cancel` |
-| 运行中收件 | `queue [--replace SEQ] <TEXT>`、`steer [--turn TURN] [--replace SEQ] <TEXT>`、`redirect [--turn TURN] <TEXT>`、`dismiss <SEQ>` | Daemon 收件箱 RPC |
+| 运行中补充 | `queue [--replace SEQ] <TEXT>`、`steer [--turn TURN] [--replace SEQ] <TEXT>`、`redirect [--turn TURN] <TEXT>`、`dismiss <SEQ>` | Daemon 收件箱 RPC |
 | 调整工作视图 | `fold [--through SEQ]`、`unfold`、`pin <SEQ>`、`unpin <SEQ>`、`reload` | Daemon `control/apply` |
-| 切换模型参数 | `model [--json] [NAME]`、`effort [--json] [LEVEL]` | 省略参数调 `session/show`；传参调 `control/apply` |
-| 整理与摘要 | `compact`、`refine [--global] [--yes]`、`distill [--yes] <GOAL>` | Daemon `turn/start` |
-| 派生与还原 | `fork`、`revert [--yes]` | Daemon `session/fork` 与 `session/revert` |
+| 选择模型参数 | `model [--json] [NAME]`、`effort [--json] [LEVEL]` | 无参数时 `session/show`；带参数时 `control/apply` |
+| 产生回合的整理 | `compact`、`refine [--global] [--yes]`、`distill [--yes] <GOAL>` | Daemon `turn/start` |
+| 派生与撤销 | `fork`、`revert [--yes]` | Daemon `session/fork` 与 `session/revert` |
 | 命名、回调与隔离 | `name <NAME>`、`watches`、`unwatch <WATCH>`、`worktree remove [--force]` | Daemon 元数据、回调与 Worktree 管理 RPC |
 
-`reply` 将最近一条助手答复文本原样输出到 `stdout`，可直接管道传递给系统剪贴板工具。`model` / `effort` 设置仅作用于指定既有会话，不创建新会话；`name` 在模型执行回合内（`PRAXIS_HOST` 已设置时）调用会返回错误并拒绝改名。
+`reply` 把最近一条答复原样写到标准输出，便于通过管道直接交给 `| pbcopy` 或 `| wl-copy` 这类剪贴板工具。`cancel` 省略 `--turn` 时取消受理时的活动回合；脚本应当传入从 `exec --json` 拿到的回合 ID，避免在并发消息切换回合后误取消下一个回合。
+
+`model` 和 `effort` 只对指定会话生效，从不顺手创建空会话。新会话使用的模型来自根命令或 `exec` 的 `--model`，没有指定时取配置文件默认值。`name` 在回合内部（`PRAXIS_HOST` 已设置时）调用会拒绝改名，避免运行中程序随意篡改正在协作的会话标识。
 
 ## `exec`：非交互执行
 
-`praxis exec` 向模型提交 `<PROMPT>` 并等待该回合结束，`<PROMPT>` 为 `-` 时从 `stdin` 读取全文保留空白与缩进。
+`exec` 提交一条消息，等待回合结束，再把答复交给调用方。`<PROMPT>` 为 `-` 时从标准输入读取全文，缩进和空行原样保留。
 
 ### 托管方式
 
-默认接入后台 Daemon（尚未运行时自动启动）。调用方断开只释放事件订阅，其余客户端可随时使用 `session <ID> attach`、`steer` 或 `cancel` 介入同一回合；`exec` 向 `stderr` 依次输出 `session <id>`、`turn <turn_id>` 以及每次程序调用首行 `{language} $ <首行>`。
+默认经过 Daemon，Daemon 没有运行时由 `exec` 按需拉起。回合属于会话而不是调用这次命令的终端，调用方断开只释放事件订阅，其他客户端可以随时接上 `session <ID> attach`、`steer` 或 `cancel`。`exec` 在标准错误依次打印 `session <id>`、`turn <turn_id>`，并为每次程序调用打印 `{language} $ <首行>` 进度。
 
-传入 `--foreground` 时在当前进程内直接运行 Core 并持有会话写入权，回合结束立即退出进程，适合一次性容器与自动化 CI 测试。在此模式下，其他终端只可只读查询历史库，无法发送收件箱指令或取消该会话。
+`--foreground` 在当前进程内直接运行 Core 并持有会话写入权，回合结束后进程立刻退出，适合 CI 和一次性容器。在此模式下，其他终端只可只读查询已提交记录，对它发收件箱指令或 `cancel` 会得到明确错误。
 
 ### 输出约定
 
-`stdout` 专用于交付机器或下游程序消费的结果；其余运行进度、确认提示与诊断信息均写入 `stderr`：
+标准输出只放结果，确保上游输出能直接接入脚本管道；其余运行进度、确认提示和错误信息都写到标准错误：
 
-| 输出模式 | 标准输出 (`stdout`) | 标准错误 (`stderr`) |
+| 模式 | 标准输出 (`stdout`) | 标准错误 (`stderr`) |
 | --- | --- | --- |
-| 默认文本模式 | 最终助手答复原文 | 会话 ID、回合 ID、调用进度、确认提示与错误 |
-| `--json` 模式 | JSONL 事件流（每行一个事件对象） | 错误信息 |
+| 默认 | 最终答复的原文 | 会话 ID、回合 ID、调用进度、确认提示和错误 |
+| `--json` | JSONL 事件流，每行一个对象 | 错误 |
 
-`--json` 流输出的事件语义与 Core 对齐，每个对象都携带 `type` 与 `session_id`，回合内部事件额外携带 `turn_id`，落盘历史对应的事件额外携带 `seq`：
+`--json` 的事件与 Core 的会话事件对齐，不暴露 Daemon 内部 JSON-RPC 协议的线格式。每个事件都带 `type` 与 `session_id`；回合内的事件另带 `turn_id`；对应已提交历史的事件带 `seq`：
 
-| `type` | 语义 | 附加关键字段 |
+| `type` | 含义 | 关键字段 |
 | --- | --- | --- |
-| `session.started` | 会话就绪 | `model`、`effort`、`created` |
-| `turn.started` | 回合受理 | `turn_id` |
-| `message.delta` | 实时助手输出增量 | `text` |
-| `item.started` / `item.completed` | 程序执行开始或结束 | `call_id`、`language`（`bash` / `python`）、`code`；结束时带 `exit_code`、`output_id`、`timed_out` |
-| `message.completed` | 一段完整的助手输出文本 | `text` |
-| `turn.completed` | 回合正常完成 | `text`、`usage`（缺失统计为 `null`） |
+| `session.started` | 会话已确定 | `model`、`effort`、`created` |
+| `turn.started` | 回合已受理 | `turn_id` |
+| `message.delta` | 助手文本增量，只用于实时显示 | `text` |
+| `item.started`、`item.completed` | 一次程序执行开始或结束 | `call_id`、`language`（`bash` / `python`）、`code`；结束时带 `exit_code`、`output_id`、`timed_out` |
+| `message.completed` | 一段完整的助手文本 | `text` |
+| `turn.completed` | 回合正常结束 | `text`、`usage` |
 | `turn.failed` | 回合失败 | `reason` |
 | `turn.cancelled` | 回合被取消 | `reason` |
 
-其余单条查询命令在携带 `--json` 时均输出单个 JSON 对象。
+其余单条查询命令携带 `--json` 时输出一个 JSON 对象，而不是事件流。用量中缺失的统计写为 `null`，而不伪写成 `0`，让调用方区分“供应商未上报”和“零消耗”。
 
 ### 退出码
 
 | 退出码 | 含义 |
 | --- | --- |
-| `0` | 命令成功；对于 `exec` 表示回合完成 |
-| `1` | 执行失败，包括回合失败、配置报错、Daemon 拒绝或未获人工确认 |
-| `2` | 命令行参数或运行条件不满足（如非终端启动 TUI） |
+| `0` | 命令成功；对 `exec` 表示回合正常结束 |
+| `1` | 执行失败，包括回合失败、配置错误、Daemon 拒绝或未获人工确认 |
+| `2` | 命令用法或运行条件错误（例如在非终端下直接启动 TUI） |
 | `3` | 回合被取消 |
-| `130` | `exec` 运行期间收到第二次 `Ctrl+C` 强行退出 |
+| `130` | `exec` 运行期间被用户按 Ctrl+C 中断 |
 
-运行 `exec` 期间按第一次 `Ctrl+C` 会向 Daemon 或前台回合发起取消，并在收到 `turn_cancelled` 后正常退出；在收到 `stdout` 管道关闭时（SIGPIPE），CLI 优雅停止输出并返回 `0`，由 Daemon 托管的回合不受影响继续执行。
+`exec` 运行期间按 `Ctrl+C` 会向活动回合发起取消，等待结束记录后以 `130` 退出；第二次按 `Ctrl+C` 直接以 `130` 终止客户端。读取方提前关闭标准输出（`SIGPIPE`）时，CLI 停止写出并以 `0` 退出，由 Daemon 托管的回合继续运行，避免下游管道提前截断输出时误杀后台任务。
 
 ### 确认约定
 
-`refine`、`distill` 与 `revert` 在更改磁盘文件之前触发人工确认。在交互终端中，命令向 `stderr` 打印完整 diff 或待修改路径预览，等待输入 `y`、`yes`（也可由已授权 TUI 或 Bridge 通过 `decision/answer` 应答）。在非交互终端中，若未传入 `--yes`，命令直接拒绝更改并在 `stderr` 列出被拒路径，以退出码 `1` 结束；传入 `--yes` 则自动批准本次命令中的全部确认。
+`refine`、`distill` 和 `revert` 在修改工作区或记忆文件前需要确认。标准输入是终端时，在标准错误展示差异并询问（同时可通过已授权 TUI 或远程 Bridge 的 `decision/answer` 应答）；标准输入不是终端时一律拒绝，并在标准错误列出被拒绝的路径后以退出码 `1` 失败。`--yes` 接受本次命令的全部确认，它是自动化脚本唯一的自动批准入口。普通消息回合不需要逐次确认，模型执行程序的权限边界由项目信任和文件撤销机制守住，见 [Core](core.md)。
 
 ## 宿主命令
 
-回合内部运行的 Bash 与 Python 进程通过 `praxis host` 访问当前回合持有的数据与能力。命令列表见 [Core 的宿主接口](core.md#哪些能力仍然需要宿主)。
+回合内的 Bash 和 Python 程序通过 `praxis host` 调用宿主能力，例如 `praxis host output lines`、`praxis host delegate`、`praxis host session fold --through 20`。完整列表见 [Core 的宿主接口](core.md#哪些能力仍然需要宿主)。
 
-`host` 命名空间完全依托局部连接环境变量 `PRAXIS_HOST` 与 `PRAXIS_CALL_TOKEN` 识别当前执行上下文，不改变其他 CLI 子命令的语义，输出统一为单行 JSON。在未处于回合执行环境中的普通终端里运行 `praxis host` 会报错拒绝。
+`host` 是固定的命名空间。环境变量 `PRAXIS_HOST` 与 `PRAXIS_CALL_TOKEN` 只提供回连地址与凭据，不劫持其他 CLI 子命令的参数解析。因此模型在程序里运行 `praxis exec` 或 `praxis sessions` 时，含义和在用户终端里完全相同。`praxis host` 在回合外运行时报错，明确限制它只能在执行中的程序里使用。所有宿主子命令统一输出单行 JSON。
 
-## 环境检查与项目信任
+## 环境与诊断
 
-`praxis doctor` 逐项输出 `ok`、`warn` 或 `FAIL` 状态并检查工作区、配置文件、凭据、Daemon 状态与外部工具依赖；只有包含至少一项 `FAIL` 时退出码才为 `1`。配置存在语法或未知字段错误时，`doctor` 将其列为一项失败诊断并继续完成其余工具检查。帮助信息、`--version`、`daemon` 生命周期子命令与 `auth` 登录管理可在无有效模型配置下运行。
+`praxis doctor` 逐项检查工作区、配置文件、项目信任、默认模型、凭据、Daemon 与外部工具依赖，每项状态记为 `ok`、`warn` 或 `FAIL`，只有包含 `FAIL` 时退出码才为 `1`。即使配置文件有语法或未知字段错误，`doctor` 也将其列为一项失败结果（指出文件和键名）并继续完成其余诊断。帮助、`--version`、`daemon` 的生命周期管理以及 `auth` 凭据管理都不依赖可用的模型配置，确保配置写坏时仍能查看文档、清理凭据或重启服务。
 
-项目信任状态使用 `praxis trust status` 只读查询，由 `praxis trust allow` 与 `praxis trust deny` 显式授权或撤销。
+`trust status` 只读查询，`trust allow` 和 `trust deny` 显式记录用户的信任决定。

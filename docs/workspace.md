@@ -16,7 +16,7 @@ praxis trust deny
 
 ## 指令文件与记忆
 
-Praxis 在创建会话时固定以下入口文件内容作为上下文快照：
+Praxis 在创建会话时把下列入口文件内容固定为上下文快照，使长对话期间前缀保持稳定：
 
 - 全局范围：全局配置目录下的 `AGENTS.md` 与 `memories/MEMORY.md`，默认位于 `$HOME/.config/praxis/`；
 - 项目范围：项目受信任时，读取工作区根目录下的 `AGENTS.md` 与 `<memory_dir>/MEMORY.md`。`<memory_dir>` 默认为 `.praxis/memories`，可通过 `.praxis/project.toml` 或 `[workspaces."<abs_path>"]` 修改。
@@ -75,7 +75,7 @@ MCP 服务器定义在 Pi 兼容的 `mcp.json` 中，顶层字段为 `mcpServers
 
 ### 环境变量过滤与重载
 
-启动本地 `stdio` MCP 子进程时，Praxis 自动过滤来自模型与 `mcp.json` 引用集中的敏感环境变量，以及全局 `[execution].env_exclude` 匹配的变量。MCP 连接在会话内按需首次建立并复用，断线后于下次调用重连；变更配置或信任状态后运行 `/reload` 或 `praxis session <ID> reload` 使新配置生效。
+启动本地 `stdio` MCP 子进程时，Praxis 自动过滤来自模型与 `mcp.json` 引用集中的敏感环境变量以及全局 `[execution].env_exclude` 匹配的变量，防止子进程继承账户或服务密钥。MCP 连接在会话内按需首次建立并复用，断线后于下次调用重连；变更配置或信任状态后运行 `/reload` 或 `praxis session <ID> reload` 使新配置生效。
 
 ## 编辑器接入（ACP）
 

@@ -101,7 +101,7 @@
 | `[[bridge]].command` | 必填 | Bridge 启动命令 |
 | `[[bridge]].args` | `[]` | 传递给 Bridge 命令的参数数组 |
 
-`[execution]` 仅存于全局配置。`[decisions]`、`[[remote]]`、`[[bridge]]` 与 `[agents]` 也仅从启动 Daemon 时传入的用户配置文件读取（项目配置文件无权修改），前三项修改后需执行 `praxis daemon restart` 生效。
+`[execution]` 仅存于全局配置。`[decisions]`、`[[remote]]`、`[[bridge]]` 与 `[agents]` 也仅从启动 Daemon 时传入的用户配置文件读取（项目配置文件无权修改，避免随仓库分发的配置绕过环境隔离、写入审批或远程权限边界）；修改前三项后需执行 `praxis daemon restart` 使常驻服务中的设置生效。
 
 > 警告：将 `[decisions.write].on_timeout` 或 `[decisions.undo].on_timeout` 设为 `"accept"` 后，无人及时应答时 Daemon 会自动批准文件写入或撤销，可能导致未审核的变更落盘；在 `[[remote]]` 中授予 `"message"` 或 `"decide"` 权限允许远程用户向授权且所在项目受信任的工作区提交任务或审批写入。配置前核对 `workspaces` 与所属项目的信任状态，并按最小权限原则设置 `allow`；对无人值守的待决定事项保持默认的 `"deny"`。
 
@@ -164,7 +164,7 @@ workspaces = ["~/src/repo"]
 
 目录中的模型统一以 `<provider>/<id>` 注册；通过 `[model].name`、`--model`、`PRAXIS_MODEL` 或 `/model` 选择时可传入 `<provider>/<id>`，当某个 `id` 在目录中唯一时可直接传 `<id>`。每个 provider 支持配置 `name`、`baseUrl`、`defaultModel`、`api`、`apiKey`、`apiKeyEnv` 与 `headers`，单个模型条目可覆盖 `baseUrl` 与 `api`，并配置 `name`、`contextWindow`（默认 `128000`）、`maxTokens`（默认 `16384`）与 `cost`；`api` 可取 `"openai-responses"`、`"openai-completions"`、`"anthropic-messages"` 或 `"openai-codex-responses"`。
 
-`apiKey` 与 `headers` 字段值支持 `$VAR` / `${VAR}` 与 `~` 展开，也支持以 `!` 开头通过 `/bin/sh -c <cmd>` 取值（如 `"!pass show api/openai"`，取标准输出并去除首尾空白）。`models.json` 引用到的环境变量名会自动加入子进程环境变量过滤清单，展开后的凭据与请求头值不写入 `history.db`。`cost` 下的 `input`、`cacheRead`、`cacheWrite` 与 `output` 单位均为美元 / 百万 token。
+`apiKey` 与 `headers` 字段值支持 `$VAR` / `${VAR}` 与 `~` 展开，也支持以 `!` 开头通过 `/bin/sh -c <cmd>` 取值（如 `"!pass show api/openai"`，取标准输出并去除首尾空白）。`models.json` 引用到的环境变量名会自动加入子进程环境变量过滤清单，防止模型执行的命令或本地 MCP 服务意外读取用户密钥，展开后的凭据与请求头值也不会写入 `history.db`。`cost` 下的 `input`、`cacheRead`、`cacheWrite` 与 `output` 单位均为美元 / 百万 token。
 
 ## 项目配置 `.praxis/project.toml`
 

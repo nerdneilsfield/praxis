@@ -1,12 +1,14 @@
-# Core · 运行时与执行核心
+# Core · 让模型能改变做法
 
 [设计哲学](SPEC.md) · [CLI](cli.md) · [TUI](tui.md) · [Daemon](daemon.md)
 
-Core 定义模型与工作区环境之间的全部运行时行为，使单机直接执行与后台 Daemon 托管共享同一套会话状态机、工具接口、上下文裁剪与撤销安全边界。
+Core 提供模型与真实环境之间的接口。用户可以指定一套做法，也可以只说“让发布快一点”。两种请求都经过同一个 Rust 会话，区别在于用户给了模型多少选择。
 
 ## 从用户消息到下一次推理
 
-用户输入或内部控制命令进入 Core 后，由同一会话状态机驱动执行并记录事件。模型可直接返回文本，也可并发或依次发出程序调用；Rust 宿主在持久化的解释器中运行程序，再将退出状态、输出截取与日志引用返回给下一轮模型推理。
+一次用户输入开启一个回合。模型可以直接回答，也可以提交程序。Rust 记录模型给出的调用，交给会话中的 Bash 或 Python 执行，再把退出状态、输出和日志引用交给模型。直接运行与后台 Daemon 托管共用这条路径。
+
+假设用户想缩短发布耗时。模型先在 Python 中构建并提取编译记录。
 
 ```python
 import subprocess
@@ -21,109 +23,140 @@ crates = {line.split()[1] for line in build.stdout.splitlines() if "Compiling " 
 print(build.returncode, len(crates))
 ```
 
-若后续追问其中与网络相关的 crate，模型只需在同一个 Python 会话中直接执行 `print(sorted(c for c in crates if "http" in c))`，完整输出保留在变量或产物文件中，进入历史上下文的只有两次打印的精简摘要。
+用户追问哪些依赖与网络有关。下一次调用直接执行 `print(sorted(c for c in crates if "http" in c))`。原始输出仍在 `build.stdout` 里，进入对话的只有两次打印的结果。
 
 ### Core 接收的操作
 
-Core 不解析文本形式的斜杠命令。TUI 负责解析输入中的斜杠命令，CLI 负责解析子命令与参数，二者统一构造以下结构化操作交给 Core 或只读查询函数：
+Core 不解析文本命令。斜杠命令属于 [TUI](tui.md) 输入框的语法，[CLI](cli.md) 用子命令表达同样的意图，两者都翻译成下面的结构化操作或只读查询：
 
-| 操作类型 | 具体变体 | 执行方式与结果 |
+| 类别 | 操作 | 由谁执行 |
 | --- | --- | --- |
-| 回合操作 (`TurnOp`) | `Message`、`Compact`、`Refine`、`Distill` | 持会话写入锁执行并分配 `turn_id` |
-| 控制操作 (`ControlOp`) | `SetModel`、`SetEffort`、`Fold`、`Unfold`、`Pin`、`Unpin`、`Reload` | 持会话写入锁修改状态或写事件，不创建 `turn_id` |
-| 只读查询 | `show`、`context`、`usage`、`reply`、`pending` | 通过 SQLite WAL 只读连接立即返回，不等待写入锁 |
+| 回合 (`TurnOp`) | `Message`、`Compact`、`Refine`、`Distill` | 会话写入者，持锁执行并产生 `turn_id` |
+| 控制 (`ControlOp`) | `SetModel`、`SetEffort`、`Fold`、`Unfold`、`Pin`、`Unpin`、`Reload` | 会话写入者，持锁修改状态或写事件，不产生 `turn_id` |
+| 查询 | `show`、`context`、`usage`、`reply`、`pending` | 通过 SQLite WAL 只读连接直接返回，不等待写入者 |
 | 分叉 (`fork`) | 复制已提交事件流创建新会话 | 独立写入新会话记录，排除未结束回合与收件箱待办 |
 
-消息文本以原样传给模型，保留首行缩进和末尾换行；纯空白消息在解析阶段即被拒绝。
+用户消息的文本原样交给模型，首行缩进和末尾换行都保留；全是空白的消息在解析阶段被拒绝。
 
-### 四种结束方式与恢复原则
+### 四种不同的结束方式
 
-| 发生情况 | 停止边界 | 现场与恢复行为 |
+| 发生了什么 | 哪一部分停止 | 接下来能做什么 |
 | --- | --- | --- |
-| 命令非零退出或 Python 抛异常 | 仅该次执行 | 模型读取退出码、异常或截断输出并决定后续处理 |
-| 单次执行超时 | 当前解释器进程及它等待中的子调用 | 返回 `timedOut`、`elapsedMs` 与 `outputId`，进程重启，回合继续 |
-| 用户主动取消 | 当前回合、待执行的后续调用与所属后台进程 | 保留已完成调用及文件改动，未开始调用按原 `call_id` 记为中断 |
-| 客户端断开或进程崩溃 | 客户端订阅或本地过程 | Daemon 托管中回合继续运行；若服务进程异常退出，下次恢复把未完结调用记为 `unknown` |
+| 命令退出或 Python 抛错 | 当前命令或程序 | 模型读取退出码、异常和输出，自己决定下一步 |
+| 单次执行超时 | 当前解释器和它等待的子调用 | 模型收到 `timedOut`、`elapsedMs` 和 `outputId`，可以读取已有输出并继续 |
+| 用户取消 | 当前回合、待执行调用及所属后台进程 | 接着上次现场发新消息，查看已经发生的变更，或撤销文件修改 |
+| 终端断开或服务退出 | 客户端订阅或本地过程 | Daemon 继续托管回合；若服务进程异常退出，下次恢复把未完结调用记为 `unknown` |
 
-模型可在单次调用传入 `timeout_ms`；若用户配置了全局 `[execution].timeout_ms`，两者取较短者，均未配置时不设执行期限。经 `process.start` 启动的后台任务归属当前回合，跨次调用保持运行并在回合结束或取消时自动回收。
+模型可用 `timeout_ms` 选择本次等待时间。用户设置了 `[execution].timeout_ms` 时，两者取较短者；两者都省略时，Praxis 不设置执行期限。单独启动的 `process.start` 进程属于回合，可以跨多次调用读取，回合结束或取消时回收。
 
-若模型响应因输出上限截断（Anthropic `stop_reason=max_tokens`、Chat Completions `finish_reason=length`、Responses `incomplete` 且原因为 `max_output_tokens`），本次返回中的工具调用一概不执行（包含已完整生成的调用），已生成文本照常记录后回合以 `turn_failed`（`reason: "output_limit"`）结束，截断调用不进入后续输入前缀。
+模型因输出上限停止时，本次响应中的调用一个也不执行，包括已经完整的调用。已有文本照常记录和显示，回合以 `turn_failed` 结束，`reason` 为 `output_limit`。三种协议的触发条件不同：Anthropic 是 `stop_reason=max_tokens`，Chat Completions 是 `finish_reason=length`，Responses 是 `incomplete` 且原因为 `max_output_tokens`。纯文本回答被截断时同样如此，不记为 `turn_finished`，被截断的调用不进入后续上下文。
+
+取消或失败后，已完成的操作及结果进入后续上下文，缺少结果的调用记为中断或未知。服务进程本身退出时，磁盘可能已经改变，内存中的撤销基线也可能丢失。恢复依据已提交事件，不自动重跑命令。
 
 ## 工作区里的程序
 
-模型使用两个持久化的语言接口：执行 Bash 的 `shell(command, timeout_ms, reset)` 与执行 Python 3 的 `python(code, timeout_ms, reset)`。首次调用对应工具时才拉起各自子进程；两个解释器共享工作区文件系统并各自保持工作目录、导出变量与内存对象（Python 运行于支持顶层 `await` 的事件循环中）。
+模型用 `shell(command, timeout_ms, reset)` 执行 Bash，用 `python(code, timeout_ms, reset)` 执行 Python 3。首次调用时启动对应进程。Bash 保留变量、函数和导出环境，Python 保留对象、导入和函数（支持顶层 `await`）。两个解释器共享工作区文件，各自维护当前目录。
 
-Daemon 按会话保持解释器进程，客户端重连不丢失解释器上下文；`exec --foreground` 模式下解释器随命令进程结束；Daemon 重启或新建/分叉会话时重新启动空环境解释器。传递 `reset=true` 会显式销毁并重启选定解释器；Bash 执行 `exit`、`set -e` 退出或执行超时导致进程中止时，返回结果中的 `stateReset` 标记为真。普通 Python 异常不会销毁解释器。
+Daemon 按会话保留解释器，断开终端后重新连接可以继续使用；`exec --foreground` 模式下解释器随命令进程结束。新会话、分叉会话和子会话各自启动解释器，Daemon 重启后从历史恢复对话，解释器从空环境开始。传递 `reset=true` 会先重启选定解释器。Bash 的 `exit`、触发退出的 `set -e` 或单次执行超时会结束该进程，结果中的 `stateReset` 标明这次退出；取消正在执行的程序也会回收对应的进程组。普通 Python 异常保留已定义的变量。
+
+例如对比打包前后的体积，程序在本地完成两次测量和差值计算，只将结果写到标准输出。下次要重复测量，可以直接把这段程序放进仓库。
+
+```sh
+before=$(wc -c < dist/app)
+./scripts/package.sh || exit $?
+after=$(wc -c < dist/app)
+printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before))"
+```
 
 ### 哪些能力仍然需要宿主
 
-文件检索、脚本运行、编译和 Git 读写由解释器直接完成；只有会改变会话持久状态、生命周期受回合管理、或跨连接复用的能力保留在宿主侧：
+命令可以自行读写工作区；文件检索、脚本运行、编译和 Git 读写都不经过宿主。只有 Praxis 持有的会话状态、长期运行的进程、外部连接和子会话通信需要回到 Rust。这些能力暴露在 `praxis host` 命名空间下，脚本通过子命令读取数据，用标准输出串联下一步：
 
-| 宿主接口 (`praxis host`) | 用途 | 状态持有者 |
+| 宿主接口 (`praxis host`) | 返回什么 | 谁持有状态 |
 | --- | --- | --- |
-| `output lines <ID> [--offset] [--contains] [--limit]` | 按字节偏移和子串分页读取大执行日志 | 产物文件存储 |
-| `history read [--after] [--limit]` | 读取本会话已提交历史事件 | SQLite WAL |
-| `process start \| read \| stop` | 启动、读取和停止回合后台进程 | 当前回合 |
-| `skills [list \| read <NAME>]` | 列出可用技能或按需加载正文 | 技能目录 |
-| `mcp list \| tools <SERVER> \| call <SERVER> <TOOL> [ARGS]` | 按需连接 MCP 服务器并执行调用 | 会话 MCP 连接池 |
-| `delegate [--model] [--effort] <PROMPT>` | 依次执行 `agent.spawn` 与 `agent.wait`，父取消时联动取消 | Daemon 子会话 |
-| `agent spawn \| list \| status \| wait \| events \| send \| cancel` | 派生、等待、流式观测、发送消息及取消本回合派生的子会话 | Daemon 子会话 |
-| `session context \| fold \| unfold \| pin \| unpin` | 查询预算并折叠、固定上下文条目 | 当前会话写入者 |
+| `output lines <ID> [--offset N] [--contains TEXT] [--limit N]` | 匹配行、下一字节位置 `nextOffset`、`eof` | 产物存储 |
+| `history read [--after N] [--limit N]` | 带 `seq` 的事件与结果引用 | 会话历史 (SQLite WAL) |
+| `process start \| read \| stop` | 任务 ID、输出引用、读取位置与退出状态 | 父回合 |
+| `skills [list \| read <NAME>]` | 技能列表与按需加载的正文 | 技能目录 |
+| `mcp list \| tools <SERVER> \| call <SERVER> <TOOL> [ARGS]` | 服务名、工具参数结构或调用结果 | 会话 MCP 连接池 |
+| `delegate [--model ID] [--effort LEVEL] <PROMPT>` | 组合 `agent.spawn` 与 `agent.wait` 的完成结果 `{session_id, status, text, reason}`，父取消时联动取消 | Daemon 子会话 |
+| `agent spawn \| list \| status \| wait \| events \| send \| cancel` | 派生、等待、流式观测、投递与取消当前回合派生的子会话 | Daemon 子会话 |
+| `session context \| fold \| unfold \| pin \| unpin` | 上下文占用估算与工作视图调整结果 | 会话写入者 |
 
-除此之外，内部请求枚举还包含用于跨会话协作与组编排的 `session.list`、`session.status`、`session.events`、`session.send`、`session.ask`、`session.reply`、`session.control`、`session.cancel`、`session.watch`、`session.unwatch` 与 `group.get`、`group.add`、`group.members`、`group.send`、`group.wait`、`group.cancel`，具体语义见 [Agents](agents.md)、[Orchestration](orchestration.md) 与 [Python 库](python.md)。
+内部请求枚举还包含用于跨会话协作与组编排的 `session.list`、`session.status`、`session.events`、`session.send`、`session.ask`、`session.reply`、`session.control`、`session.cancel`、`session.watch`、`session.unwatch` 与 `group.get`、`group.add`、`group.members`、`group.send`、`group.wait`、`group.cancel`，语义见 [Agents](agents.md)、[Orchestration](orchestration.md) 与 [Python 库](python.md)。
 
-每次启动 `shell` 或 `python` 执行前，宿主都会生成临时本地 Unix socket（`/tmp/prx-*`），将路径与调用令牌通过环境变量 `PRAXIS_HOST` 与 `PRAXIS_CALL_TOKEN` 注入子进程，在运行外部 CLI 命令时再由终端会话清理或独立管理。协议采用按行分隔的 JSON 请求二元组 `[token, Request]` 与响应 `{"result": ...}` / `{"error": {"code", "message"}}`，凭据校验失败时直接关闭连接。该通道独立于 `daemon.sock`，每个并发子调用各自建立短连接或流式连接，互不阻塞。`output lines` 遇到尚在写入且末尾缺少换行符的行时将 `nextOffset` 停留在末行前并标 `eof: false`，待写入方关闭日志后再输出完整末行。
+`PRAXIS_HOST` 只提供回连地址，不改变 CLI 命令解析，回合内运行 `praxis exec` 与在终端中含义相同，见 [CLI 宿主命令](cli.md#宿主命令)。模型启动的程序继承会话和回合引用，外部终端仍显式指定会话。
 
-环境变量 `PRAXIS_HOST` 不改变 `praxis exec` 等用户向子命令的行为，仅用于 `praxis host` 或内嵌 Python `praxis` 库识别当前执行所在回合，详见 [CLI 宿主的命令设计](cli.md#宿主命令)。
+`output lines` 遇到日志末尾尚无换行符的一段时，若写入方仍在写，这一段暂不返回，`nextOffset` 停在它之前，`eof` 为 `true` 表示已读到当前完整末尾；写入方结束后，这一段作为最后一行返回。本次执行的日志在执行返回前视作仍在写，`process start` 的日志在其首进程退出前视作仍在写，其余产物均已写完。
 
-### 并发与顺序语义
+宿主回连按连接独立处理。一个已连接但尚未发完请求的连接，不阻塞其他连接、取消和期限检查；客户端关闭写端即表示请求发完。
 
-同一条模型响应中若连续给出多个程序调用，宿主按响应中列出的顺序依次执行，避免在无法分析外部命令行副作用的情况下并行篡改工作区文件；显式并发由程序内部使用管道、后台作业或 Python `asyncio.gather` 自行组织。单条执行出错或超时后，同一批响应中的后续调用仍照常运行；若步骤间存在前置依赖，程序自行使用逻辑运算符连接；只有收到用户取消信号时才会跳过未执行的调用并补记中断响应。
+每次启动 `shell` 或 `python` 执行前，宿主在临时路径（`/tmp/prx-*`）新建一个 Unix socket，并通过 `PRAXIS_HOST` 与 `PRAXIS_CALL_TOKEN` 把地址和调用凭据交给解释器。子命令和 Python 库通过这套独立于 `daemon.sock` 的单行 JSON 协议（请求 `[token, Request]`，响应 `{"result": ...}` 或 `{"error":{"code","message"}}`，凭据不符时直接关闭连接）连回当前宿主，并在等待程序返回期间继续响应其他请求；如果让子命令直接去抢父会话写锁，就会与等待它退出的父进程互相死锁。直接运行与 Daemon 托管共用这套处理函数，连接在本次执行结束后释放，异步后台任务由宿主在独立进程组启动并由所属回合托管。
+
+### 并发与结果归属
+
+普通程序用管道、后台作业、`wait` 或语言自带的并发库表达依赖。Rust 并发服务各个宿主子调用，独立读取、委派和外部请求可以先后完成，由程序等待自己需要的结果。模型同一响应中的多个 Bash 或 Python 调用按给出的顺序运行，避免宿主去猜测任意 shell 文本是否会同时修改相同文件。需要前一步成功才继续时，程序用 `&&` 表达；单条命令非零退出或超时后，同批后续调用照常执行。只有收到用户取消时才停止后续调用，并为尚未执行的调用补上带原 `call_id` 的中断结果。
+
+会话写入者按实际发生顺序提交事件，模型请求按原 `call_id` 配对。一个程序启动多个子任务时，每项都有自己的任务或子会话编号；父调用的结果可以只是一行汇总，用户仍能从执行记录追到原命令和输出。
+
+命令结果带 `exitCode`、`outputId` 和可直接阅读的输出；超出用户配置 `[execution].result_bytes` 上限时，交付截断预览和原文引用。`output lines` 的游标指向已扫描的原始字节，未匹配过滤条件的行也推进游标；读到当前末尾与进程退出分别报告，读取结果本身可以直接交给下游脚本处理。
 
 ## 任务进行中改变方向
 
-构建或长耗时任务执行途中，用户在终端或另一客户端输入的新指令通过会话收件箱进入 Core：
+以“缩短发布耗时”为例，构建已经开始。用户的下一句话有几种完全不同的含义：
 
-| 用户意图 | 操作 | 当前回合动作 | 消息流向 |
+| 用户原话 | 操作 | 当前工作 | 消息去向 |
 | --- | --- | --- | --- |
-| “做好后继续测 ARM” | `queue` | 不中断，继续运行 | 当前回合结束后作为新回合入口 |
-| “保留调试符号” | `steer` | 不中断，下一次推理纳入输入 | 写入带 `source_seq` 的 `user_message` 并加入输入 |
-| “停下当前步骤” | `cancel` | 立即取消 | 结算中止现场，原有排队消息保持在收件箱 |
-| “停下，先查重复打包” | `redirect` | 立即取消 | 暂停原有待办后，立即以此文本开启新回合 |
+| “做好后再构建 ARM 包” | `queue` | 继续 | 当前回合正常结束后，作为下一回合 |
+| “保留调试符号” | `steer` | 继续 | 当前回合下一次推理 |
+| “先停下” | `cancel` | 停止 | 保留现场，原有的排队消息留在收件箱 |
+| “停，先查重复打包” | `redirect` | 停止 | 暂停原有排队任务，立即以新方向开启下一回合 |
 
-Core 在工具结果全部配对后与最终答复即将落盘前分别拉取收件箱中的 `steer` 补充。若模型即将结束回合时仍有待交付的 `steer`，当前文本降为中间叙述保留，追加 `user_message` 后继续当前回合推理。最终结算回合与关闭收件箱在同一写入锁内串行完成，确保边界处达到的补充不丢失，已关闭回合后收到的 `steer` 保留为 `retained` 状态供用户 `/requeue`。
+Core 通过会话收件箱读取补充消息。工具调用和结果全部配对后，组装下一次模型请求前取出待交付的 `steer` 原文。模型给出最终文本时，在关闭回合前也会查看一次；若有新要求，保留这段文本作为中间回答，追加带 `source_seq` 的 `user_message` 并继续当前回合。这样，恰好赶在回答末尾的纠正也能生效。
+
+提交最终结果与关闭收件箱由同一写入者排序。已经关闭的回合收到的 `steer` 保留为 `retained` 状态供用户 `/requeue`。取消或失败时，未发送的排队消息仍然可取回；`redirect` 只启动用户指定的新任务，旧队列保持暂停，直到用户重新安排。
 
 ## 能力发现、派生与复用
 
-会话创建、`reload` 或 `compact` 时生成系统入口快照。基础提示仅向模型注入可按需读取的技能名称与一句话简介，以及已配置的 MCP 服务名；完整 `SKILL.md` 正文与具体 MCP 工具 JSON Schema 仅在模型调用 `skills.read` 或 `mcp.tools` 时按需读取。会话过程中加载列表发生变化时，变化通告附在下一轮模型输入末尾，不破坏缓存前缀。
+新会话、`reload` 和 `compact` 形成更新目录的时机。目录为空时省略；非空时注入可按需调用的技能名称和一句话简介，以及已启用 MCP 服务的名称。具体技能正文和 MCP 工具 JSON Schema 仅在模型请求 `skills.read` 或 `mcp.tools` 时按需读取。会话窗口内观察到增删时，在下一轮输入尾部告知变化，历史前缀保持原样以维持缓存稳定。
 
-父会话调用 `delegate` 或 `spawn` 派生子会话时，子会话继承父会话工作区、项目信任与默认执行配置（支持显式覆盖模型和推理强度），拥有独立的对话事件历史与解释器上下文。用量统一按发出请求的会话分别记账，父会话统计可逐级汇总子会话用量。
+派生子会话时沿用父会话的模型与推理强度（调用方可分别覆盖），认证沿用对应账户。子会话继承父会话的工作区与入口快照，拥有独立的事件历史与解释器；传入 `worktree=true` 时可分配独立的 Git worktree，未传入时共享同一工作区文件系统。父回合启动委派时即写入 `agent_spawned` 并记录 `childSessionId`，即使父调用提前结束，用户也能找到子会话已经完成的工作。
 
-`refine`（记忆整理）与 `distill`（脚本与技能提炼）以独立回合复用同一会话窗口运行；前者只提议修改记忆文件，后者提议生成独立脚本与可选 `SKILL.md`，两者在写入前都会生成 diff 预览交由用户或授权客户端确认。
+父任务的总用量可以展开到各个子会话，按产生请求的会话分别记账；并行委派的费用相加，墙钟时间从父任务起止时间计算。是否委派、交给谁、如何使用答复由调用方决定。
 
-## 上下文视图：历史、工作视图与长期记忆
+`refine` 整理经验，`distill` 把本次工作中值得复用的程序提取为独立脚本或 Skill。二者复用当前会话，在写入前展示 diff 预览并等待用户选择。用户可以只留下打包测量脚本，下一次在 CI 中直接调用；需要说明适用场景时再附上 `SKILL.md`。普通回合结束时不产生额外推理，脚本的版本与维护沿用仓库本身。
 
-Core 将工作记录拆分为三层，各自承担不同的持久化与裁剪语义：
+## 同一份工作，三种视图
 
-| 视图层次 | 持久化与裁剪规则 |
-| --- | --- |
-| 历史与产物 | SQLite 与产物目录按 `seq` 不可变追加原始输入、模型响应、执行代码、输出片段与用法记录 |
-| 工作视图 | 每次模型请求从历史恢复并裁剪生成稳定前缀与近期完整回合。用户通过 `/fold [seq]` / `praxis session <ID> fold` 或模型通过 `praxis host session fold` 将早期工具输出折叠为紧凑引用，保留原文可追溯能力；通过 `/pin <seq>` / `/unpin <seq>` 固定或解除固定指定 `user_message` 原文。`compact` 生成带保留范围的摘要检查点：检查点生效后，摘要覆盖区之前的旧折叠边界随旧窗口收口，摘要保留区内的最新完整回合按原文呈现，被固定的远期消息紧随摘要补入一条带来源 `seq` 标注的用户消息 |
-| 长期知识 | 项目及全局的 `AGENTS.md` 与 `MEMORY.md` 在创建或显式 `reload` 时冻结进入口快照，使长对话过程中前缀缓存保持稳定 |
+同一份工作由三种独立维护的视图支撑，各自承担不同的持久化职责。
 
-## 模型适配器、凭据与费用统计
+**事件和产物**保存当时发生的事情。SQLite 与产物目录按 `seq` 不可变追加原始输入、模型响应、执行代码、输出和用量记录。模型的假设可能被推翻，原测量仍然可用；用户恢复会话时可以看到原文和调用结果。
 
-Chat Completions、Responses、OpenAI Codex Responses 与 Anthropic Messages 四类协议通过适配器统一映射到同一套内部会话事件格式，使跨模型切换时历史得以复用。模型统一以 `<provider>/<id>` 标识并随会话保存选择结果。
+**工作上下文**是下一次模型请求需要的材料。系统提示、工具声明和入口快照构成稳定前缀，会话消息按序追加，大输出可通过 `outputId` 取回。
 
-`model_usage` 记录模型请求用途、总输入 `input_tokens`（含命中部分）、`cached_input_tokens`、`cache_creation_tokens`、`output_tokens`、`cost_usd` 与首字延迟 `first_token_ms`。总输入包含缓存读取命中；未命中量为总输入减去读取与写入缓存；当上游未提供对应字段时保持缺失或 `null`，不伪造为 `0`。
+**长期知识**由用户控制。新会话固定当时的全局与受信任项目 `AGENTS.md` 和 `MEMORY.md`，重新连接沿用原快照，显式 `reload` 才采纳磁盘变化。整理记忆时模型只提出差异，由用户决定是否应用，不修改行为规范。
+
+### 折叠、压缩与用户原话
+
+用户通过 TUI 的 `/fold [seq]` 或 CLI 的 `praxis session <ID> fold`、模型通过 `praxis host session fold --through SEQ` 将指定序号及之前的工具结果换成紧凑引用；展开使用 `/unfold`、`praxis session <ID> unfold` 或 `praxis host session unfold`。折叠替换工作视图中的工具输出，第一次替换的位置也可能成为下一次前缀缓存失效的位置。`session context` 分开列出稳定前缀、对话和工具输出占用，并列出占用较大的结果及 `seq`，方便用户与模型据此选择折叠范围。用量统计来自正常请求，折叠本身没有模型调用。
+
+显式 `compact` 使用当时可见的工作视图，把交接请求附到历史末尾，保留最近完整回合，不会改写原始历史。交接摘要保留已折叠部分的来源范围；新检查点生效后，摘要覆盖区内的旧折叠边界随旧窗口结束，最近保留的完整回合按原文恢复。例如折叠到 20，压缩覆盖 1–10、保留 11–20 时，新视图中 1–10 由摘要表示，11–20 恢复原始结果；后续展开只作用于新窗口，早期原文仍可按 `seq` 查询。
+
+用户在 TUI 用 `/pin <seq>`、在 CLI 用 `praxis session <ID> pin <seq>` 固定一条自己的 `user_message`，用 `unpin` 解除（`seq` 不指向本会话 `user_message` 时报错）。这两个命令不开回合、不调用模型，各自写入一条引用原消息 `source_seq` 的事件。固定的原话还在保留区时只展示一次且位置不变；若来源落入压缩摘要覆盖范围，工作视图会在摘要之后补入一条带来源 `seq` 的用户消息。解除固定只影响之后的视图，历史不变。`session context` 逐条列出当前固定的消息及 `seq`，使模型无需从长对话里猜测哪些要求属于永久约束。
+
+## 模型、凭据与成本
+
+Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四类协议共用同一套会话语义，适配器负责转换协议与用量统计。模型由 `<provider>/<id>` 唯一标识，选择结果随会话保存，切换模型后仍可继续同一份工作。更新供应商模型目录与更新运行时是两件独立的事，凭据单独保存在 `auth.json` 或环境变量中。
+
+每个完成的模型响应记录 `purpose`、总输入 `input_tokens`、`cached_input_tokens`、`cache_creation_tokens`、`output_tokens`、`cost_usd` 与首字延迟 `first_token_ms`。总输入包含缓存读取命中，未命中量等于总输入减去缓存读取量，其中缓存写入按供应商价格单独计算。上游明确报告为 0 的统计记为 0，没有报告的保留缺失或 `null`，不伪造为 0。压缩前后的账单都要对照查看，历史变短与实际费用降低可能发生在不同时间。
 
 ## 工作区撤销快照
 
-撤销系统在工作区磁盘文件层提供按回合粒度的数据保护。回合开始时不预先扫描工作区；仅在回合内第一次真实执行 `shell` 或 `python` 调用前，在内存中扫描生成基线。未执行代码的回合不生成快照条目。回合结束（含中途取消或报错失败）时对比基线与终态，仅将内容、存在性或权限位发生改变的条目保存至 `history.db` 的 `workspace_turns` 与 `workspace_files` 表，临时基线本身不落盘。
+撤销系统只在有文件写入风险的回合提供保护，避免纯问答回合承担不必要的磁盘扫描开销。回合开始时不预先扫描工作区；仅在回合内第一次真实执行 `shell` 或 `python` 调用前，在内存中生成工作区基线。没有执行代码的回合不产生撤销记录。回合结束（含中途取消或出错失败）时将终态与基线对比，仅把内容、存在性或权限位发生变化的条目写入 `history.db` 的 `workspace_turns` 与 `workspace_files` 表，存储开销只随改动量而非整个工作区大小增长，临时基线本身不落盘。
 
-单次快照遵守以下硬上限与安全边界：单文件上限 `1 MiB`、可扫描路径上限 `4096`、基线有效文件内容总上限 `64 MiB`、单回合变更总留存上限 `16 MiB`、每会话最多保留 `16` 个有变更的回合。超过任一限制或工作区为 `$HOME` 或 `/` 时，系统写入 `workspace_snapshot_unavailable` 事件并放弃本回合快照，常规模型回合继续完成。扫描始终留在工作区内部，自动排除状态目录、所有 `.git` 路径段、Git 忽略列表路径（在 Git 仓库下以禁用用户配置的 `git ls-files` / `git check-ignore` 确定）、符号链接、硬链接（`nlink != 1`）与特殊文件；只要基线或终态任一侧被排除，该路径即不纳入变更加减。
+单次快照设定明确的资源与安全上限：单文件上限 `1 MiB`、可扫描路径上限 `4096`、基线有效文件内容总上限 `64 MiB`、单回合变更总留存上限 `16 MiB`、每会话最多保留 `16` 个有变更的回合。超过任一限制或工作区为 `$HOME` / `/`（防止扫描整棵用户目录或根文件系统）时，系统写入 `workspace_snapshot_unavailable` 事件并放弃本回合快照，将其视为辅助证据而非强阻断，普通模型回合继续完成。扫描始终留在工作区内部，自动排除状态目录、所有 `.git` 路径段、Git 忽略路径（Git 仓库下用禁用全局配置的 `git ls-files` 与 `git check-ignore` 确定）、符号链接、硬链接（`nlink != 1`）与特殊文件；只要基线或终态任一侧被排除，该路径即不纳入记录，以免从大文件变小或从被忽略变为可见的文件被误判为“本回合新建”。
 
-执行还原时，每次读写和复查前都通过 `lstat` 逐级检验父目录；确认之前及确认之后，系统两次将磁盘现状与记录的 `after` 状态比对。只要任一路径的内容、权限或文件类型在回合后被外部修改，或已落入忽略列表与符号链接之下，整次撤销直接中止，保持零写入。校验全部通过后，系统通过同目录临时文件写入与原子重命名还原字节和权限位，并删除本回合新建文件，从不改动事件历史、产物日志或执行 Git 清理命令。
+执行还原时，每次读写与复查都通过 `lstat` 逐级检验父目录；在发出人工确认前以及用户确认之后，系统两次将磁盘现状与记录的 `after` 状态比对。只要任一路径的内容、权限或文件类型在回合结束后被外部改动，或如今已落入忽略列表与符号链接之下，整次撤销直接在写入前全部中止，避免静默覆盖用户的后续编辑或留下一半被还原的工作区。校验全部通过后，Praxis 通过同目录临时文件写入与原子重命名还原字节和权限位，并删除本回合新建文件，从不改动历史事件、产物日志或调用 `git reset`/`git checkout`。
 
 ## 交付给其他模块的事实
 
@@ -163,7 +196,9 @@ Chat Completions、Responses、OpenAI Codex Responses 与 Anthropic Messages 四
 
 | 标识 | 作用域与语义 |
 | --- | --- |
-| `session_id`、`turn_id` | 唯一标识一次会话及其内部某一个用户回合 |
-| `seq`、`cursor` | 单会话内递增的事件序号，与跨全部会话的全局存储顺序号 |
-| `call_id`、`execution_id` | 模型响应中的调用 ID 与宿主执行记录编号 |
-| `outputId` | 用于经 `praxis host output lines` 重新分页读取的产物文件索引 |
+| `session_id`、`turn_id` | 哪段工作、哪次用户任务 |
+| `seq`、`cursor` | 单会话内已提交事件的递增序号，以及跨全部会话的全局存储顺序号 |
+| `call_id`、`execution_id` | 模型发出的调用与宿主实际执行的程序 |
+| `outputId` | 后续可经 `praxis host output lines` 重新分页读取的产物文件索引 |
+
+直接运行和后台托管共用这些含义。同一份发布日志可以被模型筛选、被终端展开，也可以被下一次会话提炼成脚本。是否值得把脚本长期留下，由用户根据后续工作决定。
