@@ -92,12 +92,25 @@ pub(crate) fn assemble(config: &Config) -> Result<Snapshot> {
     }
     let mut base = BASE.to_owned();
     let skills = crate::skills::Skills::from_config(config).list();
-    for skill in skills.as_array().unwrap() {
-        base.push_str(&format!(
-            "\nSkill {} — {}",
-            skill["name"].as_str().unwrap(),
-            skill["description"].as_str().unwrap()
-        ));
+    let skills = skills.as_array().unwrap();
+    let catalog: String = skills
+        .iter()
+        .map(|skill| {
+            format!(
+                "\nSkill {} — {}",
+                skill["name"].as_str().unwrap(),
+                skill["description"].as_str().unwrap()
+            )
+        })
+        .collect();
+    // The catalog may take at most 2% of the context window; beyond that only names are listed.
+    if estimate_tokens(&catalog) * 50 <= config.context_window {
+        base.push_str(&catalog);
+    } else {
+        base.push_str("\nSkill descriptions omitted to save context; `await praxis.skills.list()` returns them.");
+        for skill in skills {
+            base.push_str(&format!("\nSkill {}", skill["name"].as_str().unwrap()));
+        }
     }
     for (name, server) in &config.mcp.servers {
         if server.enabled.unwrap_or(true) {

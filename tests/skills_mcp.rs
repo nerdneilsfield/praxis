@@ -477,3 +477,46 @@ fn a_pending_mcp_call_does_not_block_other_host_calls() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn oversized_skill_catalog_lists_names_only() -> Result<()> {
+    let dir = root("skills-budget");
+    let root = dir.path();
+    let workspace = root.join("work");
+    let config_path = root.join("config.toml");
+    fs::create_dir_all(&workspace)?;
+    for i in 0..30 {
+        let skill = root.join(format!("skills/skill-{i}"));
+        fs::create_dir_all(&skill)?;
+        fs::write(
+            skill.join("SKILL.md"),
+            format!(
+                "---\nname: skill-{i}\ndescription: {}\n---\nBody.\n",
+                "long description ".repeat(10)
+            ),
+        )?;
+    }
+    fs::write(
+        &config_path,
+        "[model]\nname='fixture'\ncontext_window=20000\nreserve_output_tokens=1000\n",
+    )?;
+    let config = Config::load(Options {
+        workspace: Some(workspace),
+        config: Some(config_path),
+        state_dir: Some(root.join("state")),
+        ..Default::default()
+    })?;
+    let mut model = Fixture {
+        replies: vec![final_text("ok")].into_iter(),
+        requests: vec![],
+    };
+    run_configured(&mut model, &config, "hi")?;
+    let instructions = model.requests[0]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("\nSkill skill-29"), "{instructions}");
+    assert!(!instructions.contains("long description"), "{instructions}");
+    assert!(
+        instructions.contains("praxis.skills.list()"),
+        "{instructions}"
+    );
+    Ok(())
+}
