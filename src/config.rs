@@ -110,12 +110,16 @@ fn env_name_matches(pattern: &str, name: &str) -> bool {
 
 /// Model, credential variable and execution options fixed when a session is
 /// created. The token itself is read from the environment on every run.
+/// `config_path` is the file named by `--config` or `PRAXIS_CONFIG`.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct SessionConfig {
     pub model: SessionModel,
     pub execution: Execution,
     #[serde(default)]
     pub mcp_env_references: Vec<String>,
+    /// Absent when the session used the default config path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<PathBuf>,
 }
 impl SessionConfig {
     pub(crate) fn env_references(&self) -> Vec<String> {
@@ -2022,6 +2026,7 @@ impl Config {
             },
             execution: self.execution.clone(),
             mcp_env_references: self.mcp_env_references.clone(),
+            config_path: self.config_explicit.then(|| self.config_path.clone()),
         }
     }
 

@@ -2729,3 +2729,62 @@ fn a_group_send_reaches_running_and_idle_members_but_not_the_sender() -> Result<
     drop(daemon);
     Ok(())
 }
+
+#[test]
+fn a_spawned_child_loads_the_parent_config_file() -> Result<()> {
+    let layout = Layout::new()?;
+    let workspace = layout
+        .workspace
+        .canonicalize()?
+        .to_str()
+        .ok_or("non UTF-8 workspace")?
+        .to_owned();
+    let mut gateway = Gateway::start()?;
+    let base_url = gateway.base_url();
+    let home_config = "[model]\nname = \"reconnect-test\"\nbase_url = \"http://127.0.0.1:9\"\n";
+    let daemon = Daemon::configured(&layout.home, &layout.workspace, &layout.state, home_config)?;
+    let parent_dir = layout.root.path.join("parent-config");
+    fs::create_dir_all(&parent_dir)?;
+    let parent_config = parent_dir.join("config.toml");
+    fs::write(&parent_config, home_config)?;
+    fs::write(
+        parent_dir.join("models.json"),
+        json!({"providers": {"local": {
+            "baseUrl": base_url,
+            "api": "openai-responses",
+            "apiKeyEnv": "PRAXIS_API_KEY",
+            "models": [{"id": "parent-only", "name": "Parent Only"}]
+        }}})
+        .to_string(),
+    )?;
+    let created = rpc_request(
+        &layout.state,
+        "session/create",
+        json!({
+            "workspace": workspace,
+            "model": "reconnect-test",
+            "base_url": "http://127.0.0.1:9",
+            "config": parent_config,
+        }),
+    )?;
+    let parent_id = created["session_id"]
+        .as_str()
+        .ok_or("no parent")?
+        .to_owned();
+    let spawned = rpc_request(
+        &layout.state,
+        "agent/spawn",
+        json!({
+            "session_id": parent_id,
+            "turn_id": "t1",
+            "prompt": "use the parent catalog",
+            "model": "local/parent-only",
+        }),
+    )?;
+    assert!(spawned["session_id"].is_string(), "{spawned}");
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert!(request.to_string().contains("parent-only"), "{request}");
+    gateway.respond(final_answer("child done"))?;
+    drop(daemon);
+    Ok(())
+}

@@ -1536,10 +1536,12 @@ pub(crate) fn agent_spawn_op(
             )
         })?;
     let parent_path = PathBuf::from(&workspace);
+    let parent_cfg = history::stored_config(&svc.state, caller).map_err(OpError::classify)?;
     let config = Config::load_for(
         Options {
             workspace: Some(parent_path.clone()),
             state_dir: Some(svc.state.clone()),
+            config: parent_cfg.config_path.clone(),
             ..Default::default()
         },
         Some(CatalogUse::Turn),
