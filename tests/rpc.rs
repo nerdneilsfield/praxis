@@ -1663,3 +1663,60 @@ async fn cancelled_turn_preserves_cancellation_without_firing_failed_watch() -> 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn daemon_proxy_flushes_responses_after_stdin_eof() -> Result<()> {
+    let root = TempDir::new()?;
+    let (state, config) = setup_config(&root.path)?;
+    let _guard = DaemonGuard {
+        state: state.clone(),
+    };
+    let mut child = Command::new(env!("CARGO_BIN_EXE_praxis"))
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--config")
+        .arg(&config.config_path)
+        .args(["daemon", "proxy"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "client_name": "eof-test",
+                    "client_version": "0.1.0",
+                    "protocol": PROTOCOL_VERSION,
+                    "build": build_id(),
+                }
+            })
+        )?;
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": 2, "method": "daemon/status"})
+        )?;
+        stdin.flush()?;
+    }
+    let output = child.wait_with_output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines: Vec<Value> = String::from_utf8(output.stdout)?
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let ids: Vec<i64> = lines.iter().filter_map(|v| v["id"].as_i64()).collect();
+    assert_eq!(ids, [1, 2], "{lines:?}");
+    Ok(())
+}

@@ -2995,6 +2995,7 @@ fn foreground_delegate_writes_turn_started_and_finishes() -> Result<()> {
     Ok(())
 }
 
+#[test]
 fn session_ask_resolves_when_queued_question_is_redirected_or_group_cancelled() -> Result<()> {
     let layout = Layout::new()?;
     let mut gateway = Gateway::start()?;

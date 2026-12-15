@@ -33,11 +33,12 @@ use serde_json::Value;
 use std::{
     collections::HashMap,
     fmt::Display,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    thread,
+    time::Duration,
 };
 
 type AcpResult<T> = std::result::Result<T, agent_client_protocol::Error>;
@@ -48,7 +49,6 @@ const PREVIEW_CHARS: usize = 4000;
 struct State {
     target: RpcTarget,
     opts: Options,
-    runtime: tokio::runtime::Handle,
     client: tokio::sync::Mutex<Option<Arc<RpcClient>>>,
     warned: AtomicBool,
     sessions: Mutex<HashMap<String, Arc<Live>>>,
@@ -64,8 +64,19 @@ struct Live {
 /// daemon has named the turn is applied when it does.
 #[derive(Default)]
 struct Turn {
+    busy: bool,
     id: Option<String>,
     cancel: bool,
+}
+
+struct TurnGuard<'a>(&'a Mutex<Turn>);
+
+impl Drop for TurnGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.0.lock() {
+            *guard = Turn::default();
+        }
+    }
 }
 
 fn internal(error: impl Display) -> agent_client_protocol::Error {
@@ -80,7 +91,6 @@ pub fn run(target: RpcTarget, opts: Options) -> Result<()> {
     let state = Arc::new(State {
         target,
         opts,
-        runtime: runtime.handle().clone(),
         client: tokio::sync::Mutex::new(None),
         warned: AtomicBool::new(false),
         sessions: Mutex::default(),
@@ -91,7 +101,7 @@ pub fn run(target: RpcTarget, opts: Options) -> Result<()> {
         Arc::clone(&state),
         Arc::clone(&state),
     );
-    runtime.block_on(
+    let outcome = runtime.block_on(
         Agent
             .v1()
             .name("praxis")
@@ -118,10 +128,12 @@ pub fn run(target: RpcTarget, opts: Options) -> Result<()> {
                             responder: Responder<NewSessionResponse>,
                             _cx| {
                     let state = Arc::clone(&new);
-                    thread::spawn(move || {
-                        responder.respond_with_result(
-                            new_session(&state, request).map(NewSessionResponse::new),
-                        )
+                    tokio::spawn(async move {
+                        let _ = responder.respond_with_result(
+                            new_session(&state, request)
+                                .await
+                                .map(NewSessionResponse::new),
+                        );
                     });
                     Ok(())
                 },
@@ -132,10 +144,12 @@ pub fn run(target: RpcTarget, opts: Options) -> Result<()> {
                             responder: Responder<LoadSessionResponse>,
                             cx: ConnectionTo<Client>| {
                     let state = Arc::clone(&load);
-                    thread::spawn(move || {
-                        responder.respond_with_result(
-                            load_session(&state, &cx, request).map(|()| LoadSessionResponse::new()),
-                        )
+                    tokio::spawn(async move {
+                        let _ = responder.respond_with_result(
+                            load_session(&state, &cx, request)
+                                .await
+                                .map(|()| LoadSessionResponse::new()),
+                        );
                     });
                     Ok(())
                 },
@@ -146,10 +160,12 @@ pub fn run(target: RpcTarget, opts: Options) -> Result<()> {
                             responder: Responder<PromptResponse>,
                             cx: ConnectionTo<Client>| {
                     let state = Arc::clone(&prompt);
-                    thread::spawn(move || {
-                        responder.respond_with_result(
-                            prompt_turn(&state, &cx, request).map(PromptResponse::new),
-                        )
+                    tokio::spawn(async move {
+                        let _ = responder.respond_with_result(
+                            prompt_turn(&state, &cx, request)
+                                .await
+                                .map(PromptResponse::new),
+                        );
                     });
                     Ok(())
                 },
@@ -163,7 +179,9 @@ pub fn run(target: RpcTarget, opts: Options) -> Result<()> {
                 agent_client_protocol::on_receive_notification!(),
             )
             .connect_to(Stdio::new()),
-    )?;
+    );
+    runtime.shutdown_timeout(Duration::from_millis(500));
+    outcome?;
     Ok(())
 }
 
@@ -200,36 +218,34 @@ async fn rpc(state: &State) -> AcpResult<Arc<RpcClient>> {
     Ok(client)
 }
 
-fn open(cwd: std::path::PathBuf, mcp_servers: usize) -> Arc<Live> {
+fn open(workspace: String, mcp_servers: usize) -> Arc<Live> {
     if mcp_servers > 0 {
         eprintln!("praxis acp: ignoring {mcp_servers} MCP server(s) sent by the client");
     }
     Arc::new(Live {
-        workspace: cwd.display().to_string(),
+        workspace,
         turn: Mutex::default(),
     })
 }
 
-fn new_session(state: &State, request: NewSessionRequest) -> AcpResult<SessionId> {
-    let live = open(request.cwd, request.mcp_servers.len());
+async fn new_session(state: &State, request: NewSessionRequest) -> AcpResult<SessionId> {
+    let live = open(request.cwd.display().to_string(), request.mcp_servers.len());
     let workspace = live.workspace.clone();
-    let created: SessionCreateResult = state.runtime.block_on(async {
-        let client = rpc(state).await?;
-        client
-            .request(
-                "session/create",
-                SessionCreateParams {
-                    workspace,
-                    model: state.opts.model.clone(),
-                    effort: state.opts.effort.clone(),
-                    base_url: state.opts.base_url.clone(),
-                    config: state.opts.config.as_ref().map(|p| p.display().to_string()),
-                    origin: None,
-                },
-            )
-            .await
-            .map_err(|e| internal(rpc_error(e)))
-    })?;
+    let client = rpc(state).await?;
+    let created: SessionCreateResult = client
+        .request(
+            "session/create",
+            SessionCreateParams {
+                workspace,
+                model: state.opts.model.clone(),
+                effort: state.opts.effort.clone(),
+                base_url: state.opts.base_url.clone(),
+                config: state.opts.config.as_ref().map(|p| p.display().to_string()),
+                origin: None,
+            },
+        )
+        .await
+        .map_err(|e| internal(rpc_error(e)))?;
     let id = created.session_id;
     state.sessions.lock().unwrap().insert(id.clone(), live);
     Ok(SessionId::new(id))
@@ -237,35 +253,62 @@ fn new_session(state: &State, request: NewSessionRequest) -> AcpResult<SessionId
 
 /// Replay the committed history as updates. A turn that is still running is
 /// not followed: the replay ends where the daemon says it has caught up.
-fn load_session(
+async fn load_session(
     state: &State,
     cx: &ConnectionTo<Client>,
     request: LoadSessionRequest,
 ) -> AcpResult<()> {
-    let live = open(request.cwd, request.mcp_servers.len());
     let id = request.session_id;
+    let client = rpc(state).await?;
+    let show: Value = client
+        .request(
+            "session/show",
+            SessionIdParams {
+                session_id: (*id.0).to_owned(),
+                workspace: None,
+                config: None,
+                origin: None,
+            },
+        )
+        .await
+        .map_err(|e| internal(rpc_error(e)))?;
+    let Some(session_ws) = show["workspace"].as_str() else {
+        return Err(internal("session/show omitted workspace"));
+    };
+    let matches = if state.target.is_remote() {
+        request.cwd == Path::new(session_ws)
+    } else {
+        let wanted = std::fs::canonicalize(&request.cwd).unwrap_or_else(|_| request.cwd.clone());
+        let actual =
+            std::fs::canonicalize(session_ws).unwrap_or_else(|_| PathBuf::from(session_ws));
+        wanted == actual
+    };
+    if !matches {
+        return Err(agent_client_protocol::Error::invalid_params().data(format!(
+            "session {} belongs to workspace {session_ws}, not {}",
+            id.0,
+            request.cwd.display()
+        )));
+    }
+    let live = open(session_ws.to_owned(), request.mcp_servers.len());
     let mut titles = HashMap::new();
-    state.runtime.block_on(async {
-        let client = rpc(state).await?;
-        let mut sub = client
-            .subscribe_session(&*id.0, 0)
-            .await
-            .map_err(|e| internal(rpc_error(e)))?;
-        while let Some(item) = sub.next().await {
-            match item.map_err(internal)? {
-                SessionNotification::Event { kind, payload, .. } => {
-                    for update in updates(&kind, &payload, &mut titles, true) {
-                        notify(cx, &id, update)?;
-                    }
+    let mut sub = client
+        .subscribe_session(&*id.0, 0)
+        .await
+        .map_err(|e| internal(rpc_error(e)))?;
+    while let Some(item) = sub.next().await {
+        match item.map_err(internal)? {
+            SessionNotification::Event { kind, payload, .. } => {
+                for update in updates(&kind, &payload, &mut titles, true) {
+                    notify(cx, &id, update)?;
                 }
-                SessionNotification::State {
-                    caught_up: true, ..
-                } => break,
-                _ => {}
             }
+            SessionNotification::State {
+                caught_up: true, ..
+            } => break,
+            _ => {}
         }
-        Ok::<_, agent_client_protocol::Error>(())
-    })?;
+    }
     state
         .sessions
         .lock()
@@ -274,7 +317,7 @@ fn load_session(
     Ok(())
 }
 
-fn prompt_turn(
+async fn prompt_turn(
     state: &Arc<State>,
     cx: &ConnectionTo<Client>,
     request: PromptRequest,
@@ -282,65 +325,73 @@ fn prompt_turn(
     let id = request.session_id;
     let live = live(state, &id)?;
     let text = prompt_text(&request.prompt)?;
-    *live.turn.lock().unwrap() = Turn::default();
+    {
+        let mut slot = live.turn.lock().unwrap();
+        if slot.busy {
+            return Err(agent_client_protocol::Error::invalid_params()
+                .data(format!("session {} already has a prompt in progress", id.0)));
+        }
+        *slot = Turn {
+            busy: true,
+            id: None,
+            cancel: false,
+        };
+    }
+    let _turn_guard = TurnGuard(&live.turn);
     let workspace = live.workspace.clone();
-    let result = state.runtime.block_on(async {
-        let client = rpc(state).await?;
-        let show: Value = client
-            .request(
-                "session/show",
-                SessionIdParams {
-                    session_id: (*id.0).to_owned(),
-                    workspace: None,
-                    config: None,
-                    origin: None,
-                },
-            )
-            .await
-            .map_err(|e| internal(rpc_error(e)))?;
-        let mut sub = client
-            .subscribe_session(&*id.0, show["last_seq"].as_i64().unwrap_or_default())
-            .await
-            .map_err(|e| internal(rpc_error(e)))?;
-        while let Some(item) = sub.next().await {
-            if matches!(
-                item.map_err(internal)?,
-                SessionNotification::State {
-                    caught_up: true,
-                    ..
-                }
-            ) {
-                break;
+    let client = rpc(state).await?;
+    let show: Value = client
+        .request(
+            "session/show",
+            SessionIdParams {
+                session_id: (*id.0).to_owned(),
+                workspace: None,
+                config: None,
+                origin: None,
+            },
+        )
+        .await
+        .map_err(|e| internal(rpc_error(e)))?;
+    let mut sub = client
+        .subscribe_session(&*id.0, show["last_seq"].as_i64().unwrap_or_default())
+        .await
+        .map_err(|e| internal(rpc_error(e)))?;
+    while let Some(item) = sub.next().await {
+        if matches!(
+            item.map_err(internal)?,
+            SessionNotification::State {
+                caught_up: true,
+                ..
             }
+        ) {
+            break;
         }
-        let started: TurnStartResult = client
-            .request(
-                "turn/start",
-                TurnStartParams {
-                    workspace,
-                    turn: TurnOp::Message(text),
-                    session_id: Some((*id.0).to_owned()),
-                    model: state.opts.model.clone(),
-                    effort: state.opts.effort.clone(),
-                    base_url: state.opts.base_url.clone(),
-                    config: state.opts.config.as_ref().map(|p| p.display().to_string()),
-                    origin: None,
-                    client_msg_id: None,
-                },
-            )
-            .await
-            .map_err(|e| internal(rpc_error(e)))?;
-        {
-            let mut slot = live.turn.lock().unwrap();
-            slot.id = Some(started.turn_id.clone());
-            if slot.cancel {
-                cancel_in_background(state, &id, started.turn_id.clone());
-            }
+    }
+    let started: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace,
+                turn: TurnOp::Message(text),
+                session_id: Some((*id.0).to_owned()),
+                model: state.opts.model.clone(),
+                effort: state.opts.effort.clone(),
+                base_url: state.opts.base_url.clone(),
+                config: state.opts.config.as_ref().map(|p| p.display().to_string()),
+                origin: None,
+                client_msg_id: None,
+            },
+        )
+        .await
+        .map_err(|e| internal(rpc_error(e)))?;
+    {
+        let mut slot = live.turn.lock().unwrap();
+        slot.id = Some(started.turn_id.clone());
+        if slot.cancel {
+            cancel_in_background(state, &id, started.turn_id.clone());
         }
-        follow_turn(cx, &id, &client, &mut sub, &started.turn_id).await
-    });
-    *live.turn.lock().unwrap() = Turn::default();
-    result
+    }
+    follow_turn(cx, &id, &client, &mut sub, &started.turn_id).await
 }
 
 /// Forward one turn's notifications until its terminal event arrives.
@@ -384,8 +435,9 @@ async fn follow_turn(
             } if ev_turn == turn_id => {
                 if kind == "decision_opened" {
                     confirms += 1;
-                    let accepted = confirm(cx, id, confirms, &payload).await?;
-                    match client
+                    let decision = confirm(cx, id, confirms, &payload).await;
+                    let accepted = decision.as_ref().copied().unwrap_or(false);
+                    let answer = client
                         .request::<_, DecisionAnswerResult>(
                             "decision/answer",
                             DecisionAnswerParams {
@@ -398,8 +450,9 @@ async fn follow_turn(
                                 origin: None,
                             },
                         )
-                        .await
-                    {
+                        .await;
+                    decision?;
+                    match answer {
                         Ok(_) => {}
                         Err(RpcClientError::Call(obj))
                             if obj
@@ -490,10 +543,9 @@ fn cancel_turn(state: &Arc<State>, id: &SessionId) {
 }
 
 fn cancel_in_background(state: &Arc<State>, id: &SessionId, turn: String) {
-    let runtime = state.runtime.clone();
     let state = Arc::clone(state);
     let session = (*id.0).to_owned();
-    runtime.spawn(async move {
+    tokio::spawn(async move {
         let Ok(client) = rpc(&state).await else {
             return;
         };

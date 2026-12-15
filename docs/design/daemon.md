@@ -92,7 +92,7 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以加 `--foreground` 在前台�
 
 Daemon 启动时只读取一次指定用户配置文件（来自 `--config`、`PRAXIS_CONFIG` 或默认 `$HOME/.config/praxis/config.toml`；`daemon start` 会把调用方指定的 `--config` 传递给后台进程），从中加载 `[[bridge]]`、`[[remote]]`、`[decisions]` 与 `[agents]`。修改这些服务端配置需要重启 Daemon 才能生效。通过 `agent/spawn` 派生的子会话也会继承父会话创建时记录的显式 `--config` 路径（`config_path`），不会在子会话中意外退回默认配置文件。
 
-配置中的每个 `[[bridge]]`（`name`、`command`、`args`）在监听 socket 就绪后拉起，标准输出与标准错误重定向至 `<state_dir>/bridge-<name>.log`（每次启动清空）。Bridge 异常退出时 Daemon 只把退出状态记入自身标准错误而不自动拉起；收到 `daemon stop`、`SIGTERM` 或 `SIGINT` 时，Daemon 先向所有受管 bridge 发 `SIGTERM`，等待最多 5 秒，仍未退出的强制终止后再关闭自身。
+配置中的每个 `[[bridge]]`（`name`、`command`、`args`）在监听 socket 就绪后拉起，标准输出与标准错误重定向至 `<state_dir>/bridge-<name>.log`（每次启动清空）。Bridge 异常退出时 Daemon 只把退出状态记入自身标准错误而不自动拉起；收到 `daemon stop`、`SIGTERM` 或 `SIGINT` 时，Daemon 先取消活动回合、等待其结束并清理持久解释器，再向所有受管 bridge 发 `SIGTERM`，等待最多 5 秒，仍未退出的强制终止，随后移除自身 socket 并关闭。
 
 ### 会话与解释器
 

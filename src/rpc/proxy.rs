@@ -35,8 +35,15 @@ pub fn run(state: &Path, config: Option<&Path>) -> Result<()> {
 
         tokio::select! {
             res = &mut to_sock => {
-                to_stdout.abort();
-                res.map_err(std::io::Error::other)??;
+                match res.map_err(std::io::Error::other) {
+                    Ok(Ok(_)) => {
+                        to_stdout.await.map_err(std::io::Error::other)??;
+                    }
+                    Ok(Err(err)) | Err(err) => {
+                        to_stdout.abort();
+                        return Err(err.into());
+                    }
+                }
             }
             res = &mut to_stdout => {
                 to_sock.abort();

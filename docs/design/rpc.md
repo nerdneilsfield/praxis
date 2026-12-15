@@ -94,10 +94,10 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `agent/events` | `agent/events/unwatch` | `session_id`、`target`、`after?` | `agent/events/notification`：格式同 `session/notification` |
 | `session/events` | `session/events/unwatch` | `session_id`、`target`、`after?` | `session/events/notification`：格式同 `session/notification` |
 | `agent/wait` | `agent/wait/unwait` | `session_id`、`session_ids`、`any?`、`timeout?` | `agent/wait/notification`：`event`、`done`（`finished`、`timed_out`） |
-| `session/ask` | `session/ask/unwait` | `session_id`、`target`、`text`、`timeout?` | `session/ask/notification`：`done`（`text`、`timed_out`）。问题无法开始新回合而滞留时直接删除孤立问题并返回 `limit` 或 `busy`；目标回合失败或取消时以原因文本结束等待 |
+| `session/ask` | `session/ask/unwait` | `session_id`、`target`、`text`、`timeout?` | `session/ask/notification`：`done`（`text`、`timed_out`）。不能向自身提问（返回 `invalid`）；问题无法开始新回合而滞留时直接删除孤立问题并返回 `limit` 或 `busy`；目标回合结束，或排队期间被改向、暂停、取消、放弃或触及上限时以原因文本结束等待 |
 | `group/wait` | `group/wait/unwait` | `name`、`any?`、`timeout?`、`session_id?` | `group/wait/notification`：`done`（`sessions`、`timed_out`）。`any` 为假时等到除调用方外全员空闲，为真时等到在场运行者任一结束；等待不包括调用方自身，远程调用须全组成员 `project` 具备 `read` 权限 |
 
-`session/subscribe` 先在会话注册实时接收端，再从 `after` 之后补读已提交事件，确保衔接点不遗漏；补读与实时流之间如出现相同 `seq`（或 `events/watch` 的 `cursor`），客户端按序号去重。补读完毕后，在同一条 FIFO 通道中发出 `state`（`caught_up: true`），确保 `busy` 与 `turn_id` 严格对齐补读边界，`delta` 也不会乱序到 `model_output` 或终结事件之后。订阅在回合结束后持续保持，TUI 每个标签页只需维持一条订阅。
+`session/subscribe` 先在会话注册实时接收端，再在同锁下从 `after` 之后补读已提交事件，确保衔接点不遗漏且增量不乱序。补读完毕后，在同一条 FIFO 通道中发出 `state`（`caught_up: true`），会话在回合完全收尾转为空闲时也会发出 `busy: false` 的 `state`，确保 `busy` 与 `turn_id` 严格对齐补读边界，`delta` 也不会乱序到 `model_output` 或终结事件之后。订阅在回合结束后持续保持，TUI 每个标签页只需维持一条订阅。
 
 发起回合与观测回合分成两个独立调用：客户端先建立 `session/subscribe`（新会话在 `turn/start` 返回 `session_id` 后以 `after: 0` 订阅），再观测事件流直至出现对应 `turn_id` 的 `turn_finished`、`turn_failed` 或 `turn_cancelled`（`compact` 回合包括无可压缩内容的情形同样以 `turn_finished` 收尾）。`session/revert` 不产生回合事件，期间通过 `session/subscribe` 接收 `decision_opened` 并调用 `decision/answer`，最终结果由请求的 `{text}` 直接返回。`exec --foreground` 在本地进程直接写库，不经 Daemon 广播路径，因此已连接的 `events/watch` 不会实时收到事件，需在补读时从历史读取。
 

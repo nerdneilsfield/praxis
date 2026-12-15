@@ -56,7 +56,7 @@ await team.send("构建机换成了 arm64", to="@running", how="steer")
 done = await team.wait(any=False)
 ```
 
-`group.send` 按展开后的目标逐一发送并各自遵守 [Agents](agents.md#防止循环) 的防循环规则；`group.members()` 返回成员状态列表；`group.wait(any=...)` 等待除调用方以外全员空闲（`any=False`）或任一正在运行的成员完成（`any=True`）；`group.cancel()` 取消其余成员的活动回合。用户侧提供 `praxis groups` 与 `praxis group <name> show | send | cancel`。
+`group.send` 按展开后的目标逐一发送并各自遵守 [Agents](agents.md#防止循环) 的防循环规则；`group.members()` 返回成员状态列表；`group.wait(any=...)` 等待除调用方以外全员空闲（`any=False`）或任一正在运行的成员完成（`any=True`）；`group.cancel()` 取消其余成员的活动回合，不影响各成员的暂停状态并跳过已结束的成员。用户侧提供 `praxis groups` 与 `praxis group <name> show | send | cancel`。
 
 经远程渠道访问已存在组时，Daemon 要求组内**全部成员**所属 `project` 均已对调用来源放行（读、等待要求 `read` 权限，变更与发送要求 `control` 权限；远程 `group/add` 另须目标成员 `project` 放行，远程 `group/send` 另须提供非空调用方 `session_id`）。空组不包含任何受限会话，在 `group/list` 中对远程来源保持可见。组本身只记录名字与成员关系，不内置任务图或调度策略。
 

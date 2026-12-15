@@ -26,7 +26,6 @@ use std::{
     path::Path,
     sync::{Arc, Mutex, mpsc},
     thread,
-    time::Duration,
 };
 
 /// How a turn ended.
@@ -588,6 +587,7 @@ pub async fn run_turn_rpc(
         );
     }
 
+    let mut reconnected = false;
     loop {
         let stream = sub.as_mut().expect("subscription initialized");
         while let Some(item) = stream.next().await {
@@ -616,6 +616,16 @@ pub async fn run_turn_rpc(
                         return Ok(());
                     }
                 }
+                SessionNotification::State {
+                    caught_up: true,
+                    busy: false,
+                    ..
+                } if reconnected => {
+                    if let Some(interrupt) = interrupt {
+                        interrupt.disarm();
+                    }
+                    return Ok(());
+                }
                 SessionNotification::State { .. } => {}
             }
         }
@@ -625,8 +635,21 @@ pub async fn run_turn_rpc(
             }
             return Ok(());
         }
+        reconnected = true;
         client = Arc::new(target.connect_required(true, "praxis-exec").await?);
         *current_client.lock().unwrap() = Arc::clone(&client);
+        if interrupt.is_some_and(Interrupt::fired) {
+            let _ = client
+                .request::<_, TurnCancelResult>(
+                    "turn/cancel",
+                    TurnCancelParams {
+                        session_id: started.session_id.clone(),
+                        turn_id: Some(started.turn_id.clone()),
+                        origin: None,
+                    },
+                )
+                .await;
+        }
         sub = Some(
             client
                 .subscribe_session(&started.session_id, printer.last_seq)
@@ -649,20 +672,14 @@ pub async fn attach_rpc(
             .subscribe_session(session_id, last_seq)
             .await
             .map_err(rpc_error)?;
-        let mut caught_up = false;
         while let Some(item) = sub.next().await {
             let notif = item?;
             match notif {
                 SessionNotification::State {
                     caught_up: true,
-                    busy: is_busy,
+                    busy: false,
                     ..
-                } => {
-                    caught_up = true;
-                    if !is_busy {
-                        return Ok(());
-                    }
-                }
+                } => return Ok(()),
                 SessionNotification::State { .. } => {}
                 SessionNotification::Delta { turn_id, delta } => {
                     let mut line = json!({
@@ -695,44 +712,10 @@ pub async fn attach_rpc(
                     });
                     writeln!(io::stdout(), "{line}")?;
                     io::stdout().flush()?;
-                    if caught_up
-                        && matches!(
-                            kind.as_str(),
-                            "turn_finished" | "turn_failed" | "turn_cancelled"
-                        )
-                        && settle_or_continue(&client, session_id, &turn_id).await?
-                    {
-                        return Ok(());
-                    }
                 }
             }
         }
         client = Arc::new(target.connect_required(true, "praxis-attach").await?);
-    }
-}
-
-/// Wait briefly after a terminal event on live attach to see whether a queued or
-/// redirected turn started immediately (`true` means the session is now idle).
-async fn settle_or_continue(
-    client: &RpcClient,
-    session_id: &str,
-    ended_turn: &str,
-) -> Result<bool> {
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
-    loop {
-        let status = client.daemon_status().await.map_err(rpc_error)?;
-        match status.sessions.iter().find(|s| s.session_id == session_id) {
-            Some(s) if s.busy => {
-                if s.turn_id.as_deref() != Some(ended_turn) {
-                    return Ok(false);
-                }
-            }
-            _ => return Ok(true),
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Ok(false);
-        }
-        tokio::time::sleep(Duration::from_millis(2)).await;
     }
 }
 
@@ -772,17 +755,16 @@ pub async fn revert_rpc(
     );
     tokio::pin!(revert_fut);
     let mut last_seq = last_seq;
+    let mut sub_open = true;
     loop {
         tokio::select! {
             result = &mut revert_fut => {
                 return Ok(result.map_err(rpc_error)?.text);
             }
-            notif = sub.next() => {
-                if let Some(Ok(SessionNotification::Event {
+            notif = sub.next(), if sub_open => match notif {
+                Some(Ok(SessionNotification::Event {
                     seq, kind, payload, ..
-                })) = notif
-                    && seq > last_seq
-                {
+                })) if seq > last_seq => {
                     last_seq = seq;
                     if kind == "decision_opened" {
                         let accepted = confirm.undo(
@@ -797,6 +779,8 @@ pub async fn revert_rpc(
                         .await?;
                     }
                 }
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => sub_open = false,
             }
         }
     }
@@ -825,8 +809,9 @@ pub fn foreground(
     }));
     let cancellation: Cancellation = session.cancellation().clone();
     if let Some(interrupt) = interrupt {
+        let cancel = cancellation.clone();
         interrupt.arm(move || {
-            cancellation.cancel();
+            cancel.cancel();
         });
     }
     printer.frame(&json!({
@@ -858,7 +843,10 @@ pub fn foreground(
             });
         });
         for frame in rx {
-            printer.frame(&frame)?;
+            if let Err(err) = printer.frame(&frame) {
+                cancellation.cancel();
+                return Err(err);
+            }
         }
         Ok(())
     })

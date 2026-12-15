@@ -368,3 +368,37 @@ fn session_outlives_the_editor_and_can_be_loaded() -> Result<()> {
     assert_eq!(message_text(&replay), "finished");
     Ok(())
 }
+
+#[test]
+fn load_session_rejects_mismatched_cwd_and_concurrent_prompt_is_rejected() -> Result<()> {
+    let other = tempfile::tempdir()?;
+    let fixture = Fixture::start("acp-guards", vec![shell("sleep 1"), answer("first done")])?;
+    drive(&fixture, async |cx, session, updates| {
+        let wrong = cx
+            .send_request(agent_client_protocol::v1::schema::LoadSessionRequest::new(
+                session.clone(),
+                other.path().to_path_buf(),
+            ))
+            .block_task()
+            .await;
+        assert!(wrong.is_err(), "expected workspace mismatch error");
+
+        let first = cx.send_request(PromptRequest::new(session.clone(), vec!["slow".into()]));
+        while !updates
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|update| status(update) == Some(ToolCallStatus::InProgress))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let second = cx
+            .send_request(PromptRequest::new(session, vec!["overlap".into()]))
+            .block_task()
+            .await;
+        assert!(second.is_err(), "expected concurrent prompt rejection");
+        assert_eq!(first.block_task().await?.stop_reason, StopReason::EndTurn);
+        Ok(())
+    })?;
+    Ok(())
+}
