@@ -1208,10 +1208,14 @@ impl Driver {
         let store = AuthStore::new(&config.config_path);
         let providers = config.auth_providers();
         let provider = match &command {
-            AuthCommand::Login(id) => providers.iter().find(|p| &p.id == id),
+            AuthCommand::Login { provider, .. } => providers.iter().find(|p| &p.id == provider),
             _ => None,
         };
-        let interactive = provider.is_some() || matches!(command, AuthCommand::LoginCustom { .. });
+        let interactive = provider.is_some()
+            || matches!(
+                command,
+                AuthCommand::LoginCustom { .. } | AuthCommand::AddAccount
+            );
         if interactive {
             self.term.finish()?;
             restore(self.kitty);
@@ -1762,16 +1766,47 @@ async fn fetch_providers(
         )
         .await
         .map_err(|e| rpc_error(e).to_string())?;
-    let mut rows: Vec<_> = auth
-        .providers
-        .into_iter()
-        .map(|p| popup::provider_row(&p.id, &p.label, "", p.logged_in))
-        .collect();
+    let mut rows = Vec::new();
+    for p in auth.providers {
+        if p.accounts.is_empty() {
+            rows.push(popup::provider_row(
+                &format!("login:{}", p.id),
+                &p.label,
+                "",
+                false,
+                &format!("{} {}", p.id, p.label),
+            ));
+        } else {
+            for account in p.accounts {
+                let key = crate::auth::account_key(&p.id, account.name.as_deref())
+                    .unwrap_or_else(|_| p.id.clone());
+                let name = account.name.as_deref().unwrap_or("default");
+                let method = if account.active { "active" } else { "saved" };
+                let label = format!("{} ({name})", p.label);
+                let search = format!("{} {label}", p.id);
+                rows.push(popup::provider_row(
+                    &format!("use:{key}"),
+                    &label,
+                    method,
+                    account.active,
+                    &search,
+                ));
+            }
+        }
+    }
+    rows.push(popup::provider_row(
+        crate::auth::ADD_ACCOUNT_ID,
+        "add named account",
+        "new",
+        false,
+        "add named account",
+    ));
     rows.push(popup::provider_row(
         crate::auth::CUSTOM_PROVIDER_ID,
         "custom provider",
         "custom",
         false,
+        "custom provider",
     ));
     Ok(rows)
 }

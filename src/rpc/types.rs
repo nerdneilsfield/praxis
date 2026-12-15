@@ -611,6 +611,14 @@ pub struct AuthStatusParams {
     pub origin: Option<Origin>,
 }
 
+/// One saved account under a provider in `auth/status`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AuthAccountStatus {
+    pub name: Option<String>,
+    pub active: bool,
+    pub account_id: Option<String>,
+}
+
 /// One provider entry returned by `auth/status`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct AuthProviderStatus {
@@ -618,6 +626,8 @@ pub struct AuthProviderStatus {
     pub label: String,
     pub logged_in: bool,
     pub account_id: Option<String>,
+    #[serde(default)]
+    pub accounts: Vec<AuthAccountStatus>,
 }
 
 /// Result for `auth/status`.

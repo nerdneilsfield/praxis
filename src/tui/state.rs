@@ -1103,15 +1103,31 @@ impl Tab {
                 op: ControlOp::SetModel(id),
                 session: self.session.clone(),
             }],
-            PickerKind::Auth => vec![Effect::Login(if id == crate::auth::CUSTOM_PROVIDER_ID {
-                AuthCommand::LoginCustom {
-                    provider: None,
-                    base_url: None,
-                    api: None,
-                }
-            } else {
-                AuthCommand::Login(id)
-            })],
+            PickerKind::Auth => {
+                let command = if id == crate::auth::CUSTOM_PROVIDER_ID {
+                    AuthCommand::LoginCustom {
+                        provider: None,
+                        account: None,
+                        base_url: None,
+                        api: None,
+                    }
+                } else if id == crate::auth::ADD_ACCOUNT_ID {
+                    AuthCommand::AddAccount
+                } else if let Some(rest) = id.strip_prefix("use:") {
+                    let (provider, account) = crate::auth::split_account_key(rest);
+                    AuthCommand::Use {
+                        provider: provider.to_owned(),
+                        account: account.map(str::to_owned),
+                    }
+                } else {
+                    let provider = id.strip_prefix("login:").unwrap_or(&id).to_owned();
+                    AuthCommand::Login {
+                        provider,
+                        account: None,
+                    }
+                };
+                vec![Effect::Login(command)]
+            }
         }
     }
 

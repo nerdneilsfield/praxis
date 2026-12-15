@@ -1625,11 +1625,12 @@ impl Config {
         config_path: &Path,
         store: &AuthStore,
         id: &str,
+        account: Option<&str>,
         base_url: &str,
         api: ModelApi,
         api_key: &str,
     ) -> Result<usize> {
-        catalog::connect_custom(config_path, store, id, base_url, api, api_key).await
+        catalog::connect_custom(config_path, store, id, account, base_url, api, api_key).await
     }
 
     /// The configuration file the daemon should read, when the user named one.

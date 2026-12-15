@@ -22,6 +22,7 @@ use std::{
 use tempfile::NamedTempFile;
 
 pub const CUSTOM_PROVIDER_ID: &str = "__custom__";
+pub const ADD_ACCOUNT_ID: &str = "__add_account__";
 
 const OPENAI_CODEX: &str = "openai-codex";
 const GITHUB_COPILOT: &str = "github-copilot";
@@ -111,6 +112,42 @@ pub enum Status {
     LoggedIn { account_id: Option<String> },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountEntry {
+    pub name: Option<String>,
+    pub active: bool,
+    pub account_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderAccounts {
+    pub logged_in: bool,
+    pub account_id: Option<String>,
+    pub accounts: Vec<AccountEntry>,
+}
+
+pub fn validate_account_name(account: &str) -> Result<&str> {
+    let account = account.trim();
+    if account.is_empty() || account.contains('@') || account.chars().any(char::is_whitespace) {
+        return Err("account name must be non-empty and contain no '@' or whitespace".into());
+    }
+    Ok(account)
+}
+
+pub fn account_key(provider: &str, account: Option<&str>) -> Result<String> {
+    match account {
+        Some(name) => Ok(format!("{provider}@{}", validate_account_name(name)?)),
+        None => Ok(provider.to_owned()),
+    }
+}
+
+pub fn split_account_key(key: &str) -> (&str, Option<&str>) {
+    match key.split_once('@') {
+        Some((provider, account)) if !account.is_empty() => (provider, Some(account)),
+        _ => (key, None),
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredCredential {
@@ -123,16 +160,19 @@ struct StoredCredential {
     account_id: Option<String>,
 }
 
-/// Owns the private Pi-format `auth.json` next to `config.toml`.
+/// Owns the private Pi-format `auth.json` and global `active-accounts.json` next to `config.toml`.
 #[derive(Clone)]
 pub struct AuthStore {
     path: PathBuf,
+    active_path: PathBuf,
 }
 
 impl AuthStore {
     pub fn new(config_path: impl AsRef<Path>) -> Self {
+        let config_path = config_path.as_ref();
         Self {
-            path: config_path.as_ref().with_file_name("auth.json"),
+            path: config_path.with_file_name("auth.json"),
+            active_path: config_path.with_file_name("active-accounts.json"),
         }
     }
 
@@ -140,9 +180,10 @@ impl AuthStore {
     pub async fn credentials(&self, provider: &str) -> Result<Credentials> {
         let info = oauth_provider(provider)
             .ok_or_else(|| format!("unknown OAuth provider {provider:?}"))?;
-        let mut current = self.read_oauth(provider)?.ok_or_else(|| {
+        let key = self.resolve_key(provider)?;
+        let mut current = self.read_oauth(&key)?.ok_or_else(|| {
             format!(
-                "{} is not logged in; run `praxis login {provider}`",
+                "{} is not logged in; run `praxis auth login {provider}`",
                 info.label
             )
         })?;
@@ -152,11 +193,12 @@ impl AuthStore {
         if current.expires <= now_ms() + REFRESH_MARGIN_MS {
             current = self.refresh(provider, &current).await.map_err(|error| {
                 format!(
-                    "{} credential refresh failed; run `praxis login {provider}`: {error}",
+                    "{} credential refresh failed; run `praxis auth login {provider}`: {error}",
                     info.label
                 )
             })?;
-            self.write_oauth(provider, &current)?;
+            // Write refreshed tokens back to the exact entry we read from.
+            self.write_oauth(&key, &current)?;
         }
         Ok(Credentials {
             access_token: current.access,
@@ -164,9 +206,11 @@ impl AuthStore {
         })
     }
 
-    pub async fn login(&self, provider: &AuthProvider) -> Result<String> {
+    pub async fn login(&self, provider: &AuthProvider, account: Option<&str>) -> Result<String> {
+        let account = account.map(validate_account_name).transpose()?;
+        let key = account_key(&provider.id, account)?;
         match provider.method {
-            AuthMethod::ApiKey => return self.login_api_key(provider),
+            AuthMethod::ApiKey => return self.login_api_key(provider, account),
             AuthMethod::OAuth => {}
         }
         let credential = match provider.id.as_str() {
@@ -207,62 +251,140 @@ impl AuthStore {
             }
             _ => unreachable!(),
         };
-        let report = login_report(provider, &credential);
-        self.write_oauth(&provider.id, &credential)?;
+        let report = login_report(provider, account, &credential);
+        self.write_oauth(&key, &credential)?;
+        self.set_active(&provider.id, account)?;
         Ok(report)
     }
 
-    pub(crate) fn save_api_key(&self, provider_id: &str, key: &str) -> Result<()> {
+    pub(crate) fn save_api_key(
+        &self,
+        provider_id: &str,
+        account: Option<&str>,
+        key: &str,
+    ) -> Result<()> {
+        let account = account.map(validate_account_name).transpose()?;
         let key = key.trim();
         if key.is_empty() {
             return Err("API key must not be empty".into());
         }
+        let key_name = account_key(provider_id, account)?;
         let mut data = self.read_map()?;
-        data.insert(
-            provider_id.to_owned(),
-            serde_json::json!({"type": "api_key", "key": key}),
-        );
-        write_private_json(&self.path, &data)
+        data.insert(key_name, serde_json::json!({"type": "api_key", "key": key}));
+        write_private_json(&self.path, &data)?;
+        self.set_active(provider_id, account)
     }
 
-    fn login_api_key(&self, provider: &AuthProvider) -> Result<String> {
-        let prompt = format!("Enter {} API key: ", provider.label);
+    fn login_api_key(&self, provider: &AuthProvider, account: Option<&str>) -> Result<String> {
+        let prompt = match account {
+            Some(name) => format!("Enter {} ({name}) API key: ", provider.label),
+            None => format!("Enter {} API key: ", provider.label),
+        };
         let key = prompt_secret(&prompt)?;
-        self.save_api_key(&provider.id, &key)?;
-        Ok(format!("Saved API key for {}", provider.label))
+        self.save_api_key(&provider.id, account, &key)?;
+        Ok(match account {
+            Some(name) => format!("Saved API key for {} (account {name})", provider.label),
+            None => format!("Saved API key for {}", provider.label),
+        })
     }
 
-    pub fn logout(&self, provider: &str) -> Result<()> {
+    pub fn logout(&self, provider: &str, account: Option<&str>) -> Result<()> {
+        let account = account.map(validate_account_name).transpose()?;
+        let key = account_key(provider, account)?;
         let mut data = self.read_map()?;
-        if data.remove(provider).is_none() {
-            return Ok(());
+        let removed = data.remove(&key).is_some();
+        if removed {
+            remove_or_write_json(&self.path, &data)?;
         }
-        if data.is_empty() {
-            match fs::remove_file(&self.path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
+        self.clear_active_if(provider, account)?;
+        Ok(())
+    }
+
+    pub fn set_active(&self, provider: &str, account: Option<&str>) -> Result<()> {
+        let account = account.map(validate_account_name).transpose()?;
+        let key = account_key(provider, account)?;
+        let value = self.read_map()?.remove(&key);
+        if !matches!(credential_status(provider, value)?, Status::LoggedIn { .. }) {
+            return Err(match account {
+                Some(name) => format!("{provider} account {name:?} is not saved in auth.json"),
+                None => format!("{provider} default account is not saved in auth.json"),
             }
-        } else {
-            write_private_json(&self.path, &data)?;
+            .into());
+        }
+        let mut active = self.read_active_map()?;
+        match account {
+            Some(name) => {
+                active.insert(provider.to_owned(), Value::String(name.to_owned()));
+            }
+            None => {
+                active.remove(provider);
+            }
+        }
+        remove_or_write_json(&self.active_path, &active)
+    }
+
+    pub fn active_account(&self, provider: &str) -> Result<Option<String>> {
+        active_account_from(&self.read_active_map()?, provider)
+    }
+
+    fn clear_active_if(&self, provider: &str, account: Option<&str>) -> Result<()> {
+        let mut active = self.read_active_map()?;
+        if active_account_from(&active, provider)?.as_deref() == account
+            && active.remove(provider).is_some()
+        {
+            remove_or_write_json(&self.active_path, &active)?;
         }
         Ok(())
     }
 
-    pub fn status(&self, provider: &str) -> Result<Status> {
-        credential_status(provider, self.read_map()?.remove(provider))
+    fn resolve_key(&self, provider: &str) -> Result<String> {
+        let active = self.active_account(provider)?;
+        account_key(provider, active.as_deref())
     }
 
-    pub fn statuses(&self, providers: &[AuthProvider]) -> Result<Vec<Status>> {
-        let mut data = self.read_map()?;
+    pub fn status(&self, provider: &str) -> Result<Status> {
+        let key = self.resolve_key(provider)?;
+        credential_status(provider, self.read_map()?.remove(&key))
+    }
+
+    pub fn statuses(&self, providers: &[AuthProvider]) -> Result<Vec<ProviderAccounts>> {
+        let data = self.read_map()?;
+        let active_map = self.read_active_map()?;
         providers
             .iter()
-            .map(|info| credential_status(&info.id, data.remove(&info.id)))
+            .map(|info| {
+                let active_name = active_account_from(&active_map, &info.id)?;
+                let mut accounts = Vec::new();
+                for (key, value) in &data {
+                    let (key_provider, name) = split_account_key(key);
+                    if key_provider != info.id {
+                        continue;
+                    }
+                    let Status::LoggedIn { account_id } =
+                        credential_status(&info.id, Some(value.clone()))?
+                    else {
+                        continue;
+                    };
+                    let active = active_name.as_deref() == name;
+                    accounts.push(AccountEntry {
+                        name: name.map(str::to_owned),
+                        active,
+                        account_id,
+                    });
+                }
+                let active_entry = accounts.iter().find(|entry| entry.active);
+                Ok(ProviderAccounts {
+                    logged_in: active_entry.is_some(),
+                    account_id: active_entry.and_then(|entry| entry.account_id.clone()),
+                    accounts,
+                })
+            })
             .collect()
     }
 
     pub fn api_key(&self, provider: &str) -> Result<Option<String>> {
-        let Some(value) = self.read_map()?.remove(provider) else {
+        let key_name = self.resolve_key(provider)?;
+        let Some(value) = self.read_map()?.remove(&key_name) else {
             return Ok(None);
         };
         if value["type"] != "api_key" {
@@ -276,10 +398,13 @@ impl AuthStore {
     }
 
     pub fn default_model(&self) -> Result<Option<String>> {
-        let mut data = self.read_map()?;
+        let data = self.read_map()?;
+        let active = self.read_active_map()?;
         for info in builtin_providers() {
+            let active_name = active_account_from(&active, &info.id)?;
+            let key = account_key(&info.id, active_name.as_deref())?;
             if matches!(
-                credential_status(&info.id, data.remove(&info.id))?,
+                credential_status(&info.id, data.get(&key).cloned())?,
                 Status::LoggedIn { .. }
             ) && let Some(model) = &info.default_model
             {
@@ -289,25 +414,24 @@ impl AuthStore {
         Ok(None)
     }
 
-    fn read_oauth(&self, provider: &str) -> Result<Option<StoredCredential>> {
-        let Some(value) = self.read_map()?.remove(provider) else {
+    fn read_oauth(&self, key: &str) -> Result<Option<StoredCredential>> {
+        let Some(value) = self.read_map()?.remove(key) else {
             return Ok(None);
         };
-        oauth_credential(provider, value).map(Some)
+        oauth_credential(key, value).map(Some)
     }
 
     fn read_map(&self) -> Result<Map<String, Value>> {
-        let text = match fs::read_to_string(&self.path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Map::new()),
-            Err(error) => return Err(error.into()),
-        };
-        serde_json::from_str(&text).map_err(|error| format!("invalid auth.json: {error}").into())
+        read_json_map(&self.path, "invalid auth.json")
     }
 
-    fn write_oauth(&self, provider: &str, credential: &StoredCredential) -> Result<()> {
+    fn read_active_map(&self) -> Result<Map<String, Value>> {
+        read_json_map(&self.active_path, "invalid active-accounts.json")
+    }
+
+    fn write_oauth(&self, key: &str, credential: &StoredCredential) -> Result<()> {
         let mut data = self.read_map()?;
-        data.insert(provider.to_owned(), serde_json::to_value(credential)?);
+        data.insert(key.to_owned(), serde_json::to_value(credential)?);
         write_private_json(&self.path, &data)
     }
 
@@ -362,13 +486,25 @@ fn credential_status(provider: &str, value: Option<Value>) -> Result<Status> {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AuthCommand {
-    Login(String),
+    Login {
+        provider: String,
+        account: Option<String>,
+    },
     LoginCustom {
         provider: Option<String>,
+        account: Option<String>,
         base_url: Option<String>,
         api: Option<String>,
     },
-    Logout(String),
+    AddAccount,
+    Use {
+        provider: String,
+        account: Option<String>,
+    },
+    Logout {
+        provider: String,
+        account: Option<String>,
+    },
     Status,
 }
 
@@ -407,19 +543,44 @@ impl AuthCommand {
         match args {
             ["login", "custom"] => Ok(Self::LoginCustom {
                 provider: None,
+                account: None,
                 base_url: None,
                 api: None,
             }),
             ["login", "custom", provider] => Ok(Self::LoginCustom {
                 provider: Some((*provider).to_owned()),
+                account: None,
                 base_url: None,
                 api: None,
             }),
-            ["login", provider] => Ok(Self::Login((*provider).to_owned())),
-            ["logout", provider] => Ok(Self::Logout((*provider).to_owned())),
+            ["login", provider] => Ok(Self::Login {
+                provider: (*provider).to_owned(),
+                account: None,
+            }),
+            ["login", provider, "--account", account] => Ok(Self::Login {
+                provider: (*provider).to_owned(),
+                account: Some((*account).to_owned()),
+            }),
+            ["logout", provider] => Ok(Self::Logout {
+                provider: (*provider).to_owned(),
+                account: None,
+            }),
+            ["logout", provider, "--account", account] => Ok(Self::Logout {
+                provider: (*provider).to_owned(),
+                account: Some((*account).to_owned()),
+            }),
+            ["auth", "use", provider] => Ok(Self::Use {
+                provider: (*provider).to_owned(),
+                account: None,
+            }),
+            ["auth", "use", provider, "--account", account] => Ok(Self::Use {
+                provider: (*provider).to_owned(),
+                account: Some((*account).to_owned()),
+            }),
             ["auth", "status"] => Ok(Self::Status),
             _ => Err(
-                "expected login <provider>, login custom, logout <provider> or auth status".into(),
+                "expected login <provider> [--account NAME], login custom, logout <provider> [--account NAME], auth use <provider> [--account NAME] or auth status"
+                    .into(),
             ),
         }
     }
@@ -440,15 +601,13 @@ impl AuthCommand {
         providers: &[AuthProvider],
     ) -> Result<String> {
         match self {
-            Self::Login(provider) => {
-                let provider = providers
-                    .iter()
-                    .find(|candidate| candidate.id == provider.as_str())
-                    .ok_or_else(|| format!("unknown login provider {provider:?}"))?;
-                store.login(provider).await
+            Self::Login { provider, account } => {
+                let provider = find_provider(providers, &provider)?;
+                store.login(provider, account.as_deref()).await
             }
             Self::LoginCustom {
                 provider,
+                account,
                 base_url,
                 api,
             } => {
@@ -471,6 +630,7 @@ impl AuthCommand {
                     config_path,
                     store,
                     &id,
+                    account.as_deref(),
                     &base_url,
                     api,
                     &key,
@@ -481,15 +641,27 @@ impl AuthCommand {
                     if count == 1 { "" } else { "s" }
                 ))
             }
-            Self::Logout(provider) => {
-                let label = providers
-                    .iter()
-                    .find(|candidate| candidate.id == provider.as_str())
-                    .ok_or_else(|| format!("unknown login provider {provider:?}"))?
-                    .label
-                    .clone();
-                store.logout(&provider)?;
-                Ok(format!("{label}: logged out"))
+            Self::AddAccount => {
+                let provider_id = prompt_line("Provider id: ")?;
+                let provider = find_provider(providers, &provider_id)?;
+                let account = validate_account_name(&prompt_line("Account name: ")?)?.to_owned();
+                store.login(provider, Some(&account)).await
+            }
+            Self::Use { provider, account } => {
+                let label = find_provider(providers, &provider)?.label.clone();
+                store.set_active(&provider, account.as_deref())?;
+                Ok(match account.as_deref().map(str::trim) {
+                    Some(name) => format!("{label}: active account set to {name}"),
+                    None => format!("{label}: active account set to default"),
+                })
+            }
+            Self::Logout { provider, account } => {
+                let label = find_provider(providers, &provider)?.label.clone();
+                store.logout(&provider, account.as_deref())?;
+                Ok(match account.as_deref().map(str::trim) {
+                    Some(name) => format!("{label} ({name}): logged out"),
+                    None => format!("{label}: logged out"),
+                })
             }
             Self::Status => {
                 let statuses = store.statuses(providers)?;
@@ -497,20 +669,51 @@ impl AuthCommand {
                     .iter()
                     .zip(statuses)
                     .map(|(provider, status)| {
-                        let label = &provider.label;
-                        match status {
-                            Status::LoggedOut => format!("{label}: logged out"),
-                            Status::LoggedIn { account_id: None } => format!("{label}: logged in"),
-                            Status::LoggedIn {
-                                account_id: Some(id),
-                            } => format!("{label}: logged in (account {id})"),
-                        }
+                        format_provider_status(
+                            &provider.label,
+                            status.accounts.iter().map(|entry| {
+                                (
+                                    entry.name.as_deref(),
+                                    entry.active,
+                                    entry.account_id.as_deref(),
+                                )
+                            }),
+                        )
                     })
                     .collect::<Vec<_>>()
                     .join("\n"))
             }
         }
     }
+}
+
+pub fn format_provider_status<'a>(
+    label: &str,
+    accounts: impl IntoIterator<Item = (Option<&'a str>, bool, Option<&'a str>)>,
+) -> String {
+    let entries: Vec<String> = accounts
+        .into_iter()
+        .map(|(name, active, account_id)| {
+            let name = name.unwrap_or("default");
+            let marker = if active { "*" } else { "" };
+            match account_id {
+                Some(id) => format!("{marker}{name} (account {id})"),
+                None => format!("{marker}{name}"),
+            }
+        })
+        .collect();
+    if entries.is_empty() {
+        format!("{label}: logged out")
+    } else {
+        format!("{label}: logged in [{}]", entries.join(", "))
+    }
+}
+
+fn find_provider<'a>(providers: &'a [AuthProvider], id: &str) -> Result<&'a AuthProvider> {
+    providers
+        .iter()
+        .find(|candidate| candidate.id == id)
+        .ok_or_else(|| format!("unknown login provider {id:?}").into())
 }
 
 fn oauth_credential(provider: &str, value: Value) -> Result<StoredCredential> {
@@ -651,12 +854,22 @@ fn kimi_credential(token: &BasicTokenResponse) -> Result<StoredCredential> {
     })
 }
 
-fn login_report(info: &AuthProvider, credential: &StoredCredential) -> String {
+fn login_report(
+    info: &AuthProvider,
+    account: Option<&str>,
+    credential: &StoredCredential,
+) -> String {
+    let suffix = account
+        .map(|name| format!(" (account {name})"))
+        .unwrap_or_default();
     match (info.id.as_str(), credential.account_id.as_deref()) {
         (OPENAI_CODEX, Some(account_id)) => {
-            format!("Logged in to {} (ChatGPT account {account_id})", info.label)
+            format!(
+                "Logged in to {}{suffix} (ChatGPT account {account_id})",
+                info.label
+            )
         }
-        _ => format!("Logged in to {}", info.label),
+        _ => format!("Logged in to {}{suffix}", info.label),
     }
 }
 
@@ -686,6 +899,37 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64
+}
+
+fn read_json_map(path: &Path, invalid_message: &str) -> Result<Map<String, Value>> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(error) => return Err(error.into()),
+    };
+    serde_json::from_str(&text).map_err(|error| format!("{invalid_message}: {error}").into())
+}
+
+fn active_account_from(map: &Map<String, Value>, provider: &str) -> Result<Option<String>> {
+    match map.get(provider) {
+        None => Ok(None),
+        Some(Value::String(name)) => Ok(Some(validate_account_name(name)?.to_owned())),
+        Some(_) => {
+            Err(format!("invalid active account for {provider} in active-accounts.json").into())
+        }
+    }
+}
+
+fn remove_or_write_json(path: &Path, data: &Map<String, Value>) -> Result<()> {
+    if data.is_empty() {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    } else {
+        write_private_json(path, data)
+    }
 }
 
 fn write_private_json(path: &Path, data: &Map<String, Value>) -> Result<()> {
@@ -749,15 +993,15 @@ mod tests {
             r#"{"openai":{"type":"api_key","key":"sk-a"},"anthropic":{"type":"api_key","key":"sk-b"}}"#,
         )
         .unwrap();
-        store.logout("openai").unwrap();
+        store.logout("openai", None).unwrap();
         assert_eq!(store.status("openai").unwrap(), Status::LoggedOut);
         assert_eq!(store.api_key("anthropic").unwrap().as_deref(), Some("sk-b"));
         assert_eq!(
             fs::metadata(&store.path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        store.logout("openai").unwrap();
-        store.logout("anthropic").unwrap();
+        store.logout("openai", None).unwrap();
+        store.logout("anthropic", None).unwrap();
         assert!(!store.path.exists());
     }
 

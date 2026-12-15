@@ -455,6 +455,7 @@ pub(super) async fn connect_custom(
     config_path: &Path,
     store: &AuthStore,
     id: &str,
+    account: Option<&str>,
     base_url: &str,
     api: ModelApi,
     api_key: &str,
@@ -462,10 +463,11 @@ pub(super) async fn connect_custom(
     let id = id.trim();
     if id.is_empty()
         || id.contains('/')
+        || id.contains('@')
         || id.chars().any(char::is_whitespace)
         || id == auth::CUSTOM_PROVIDER_ID
     {
-        return Err("provider id must be non-empty and contain no '/' or whitespace".into());
+        return Err("provider id must be non-empty and contain no '/', '@' or whitespace".into());
     }
     if auth::oauth_provider(id).is_some() {
         return Err(format!("provider id {id:?} is reserved for a built-in OAuth provider").into());
@@ -481,7 +483,7 @@ pub(super) async fn connect_custom(
     if api_key.is_empty() {
         return Err("API key must not be empty".into());
     }
-    store.save_api_key(id, api_key)?;
+    store.save_api_key(id, account, api_key)?;
 
     let models_path = config_path.with_file_name("models.json");
     let mut file = read_models_file(&models_path)?;

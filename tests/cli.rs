@@ -399,3 +399,116 @@ fn custom_provider_login_writes_auth_and_models_and_refresh_resyncs() {
         "{refreshed_text}"
     );
 }
+
+#[test]
+fn multiple_accounts_switch_which_key_is_sent() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path();
+    let server = MockServer::start();
+    fs::write(root.join("config.toml"), "[model]\nname = \"local/m\"\n").unwrap();
+    fs::write(
+        root.join("models.json"),
+        json!({"providers": {"local": {
+            "baseUrl": format!("{}/v1", server.base_url()),
+            "api": "openai-completions",
+            "models": [{"id": "m", "contextWindow": 128000, "maxTokens": 4096}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+
+    let cmd = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_praxis"));
+        command
+            .env_clear()
+            .env("PATH", env::var_os("PATH").unwrap())
+            .env("HOME", root)
+            .args(["--workspace"])
+            .arg(root)
+            .arg("--config")
+            .arg(root.join("config.toml"))
+            .arg("--state-dir")
+            .arg(root);
+        command
+    };
+
+    let run_stdin = |args: &[&str], line: &str| {
+        let mut child = cmd()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{line}").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    };
+
+    run_stdin(&["auth", "login", "local"], "sk-default-key");
+    run_stdin(
+        &["auth", "login", "local", "--account", "work"],
+        "sk-work-key",
+    );
+
+    struct StopDaemon<F: Fn() -> Command>(F);
+    impl<F: Fn() -> Command> Drop for StopDaemon<F> {
+        fn drop(&mut self) {
+            let _ = (self.0)().args(["daemon", "stop"]).output();
+        }
+    }
+    let _daemon_guard = StopDaemon(cmd);
+
+    let status = cmd().args(["auth", "status"]).output().unwrap();
+    assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+    let status_text = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        status_text.contains("local: logged in [default, *work]"),
+        "{status_text}"
+    );
+
+    let mut work_mock = server.mock(|when, then| {
+        when.method(POST)
+            .path("/v1/chat/completions")
+            .header("authorization", "Bearer sk-work-key");
+        then.status(200)
+            .header("content-type", "text/event-stream")
+            .body(sse("from-work"));
+    });
+    let out = cmd().args(["exec", "--foreground", "hi"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    work_mock.assert();
+    work_mock.delete();
+
+    let switched = cmd().args(["auth", "use", "local"]).output().unwrap();
+    assert_eq!(switched.status.code(), Some(0), "{}", stderr(&switched));
+    let status = cmd().args(["auth", "status"]).output().unwrap();
+    assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+    let status_text = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        status_text.contains("local: logged in [*default, work]"),
+        "{status_text}"
+    );
+
+    let default_mock = server.mock(|when, then| {
+        when.method(POST)
+            .path("/v1/chat/completions")
+            .header("authorization", "Bearer sk-default-key");
+        then.status(200)
+            .header("content-type", "text/event-stream")
+            .body(sse("from-default"));
+    });
+    let out = cmd().args(["exec", "--foreground", "hi"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    default_mock.assert();
+
+    let logged_out = cmd()
+        .args(["auth", "logout", "local", "--account", "work"])
+        .output()
+        .unwrap();
+    assert_eq!(logged_out.status.code(), Some(0), "{}", stderr(&logged_out));
+    let auth: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("auth.json")).unwrap()).unwrap();
+    assert!(auth.get("local@work").is_none(), "{auth}");
+    assert_eq!(auth["local"]["key"], "sk-default-key");
+}

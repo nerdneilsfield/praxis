@@ -228,10 +228,16 @@ pub fn model_row(key: &str, logged_in: bool, current: bool) -> PickerRow {
     }
 }
 
-pub fn provider_row(id: &str, label: &str, method: &str, logged_in: bool) -> PickerRow {
+pub fn provider_row(
+    id: &str,
+    label: &str,
+    method: &str,
+    logged_in: bool,
+    search: &str,
+) -> PickerRow {
     PickerRow {
         id: id.to_owned(),
-        search: format!("{id} {label}"),
+        search: search.to_owned(),
         line: Line::from(vec![
             if logged_in {
                 Span::styled("● ", theme::fg(theme::OK))

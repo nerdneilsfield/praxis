@@ -4,14 +4,14 @@ use super::{
     rpc_error,
     types::{
         AgentCallerParams, AgentListResult, AgentSendParams, AgentSendResult, AgentSpawnParams,
-        AgentSpawnResult, AgentStatusResult, AgentTargetParams, AuthProviderStatus,
-        AuthStatusParams, AuthStatusResult, ConfigShowParams, ControlApplyParams,
-        ControlApplyResult, DaemonStopResult, DecisionAnswerParams, DecisionAnswerResult,
-        DoctorRunParams, EmptyResult, GroupAddParams, GroupCancelResult, GroupGetResult,
-        GroupListParams, GroupListResult, GroupMembersResult, GroupNameParams, GroupSendParams,
-        GroupSendResult, GroupSent, InboxDismissParams, InboxDismissResult, InboxQueueParams,
-        InboxQueueResult, InboxRedirectParams, InboxRedirectResult, InboxSteerParams,
-        InboxSteerResult, ModelsListParams, Origin, RpcErrorCode, RpcErrorData,
+        AgentSpawnResult, AgentStatusResult, AgentTargetParams, AuthAccountStatus,
+        AuthProviderStatus, AuthStatusParams, AuthStatusResult, ConfigShowParams,
+        ControlApplyParams, ControlApplyResult, DaemonStopResult, DecisionAnswerParams,
+        DecisionAnswerResult, DoctorRunParams, EmptyResult, GroupAddParams, GroupCancelResult,
+        GroupGetResult, GroupListParams, GroupListResult, GroupMembersResult, GroupNameParams,
+        GroupSendParams, GroupSendResult, GroupSent, InboxDismissParams, InboxDismissResult,
+        InboxQueueParams, InboxQueueResult, InboxRedirectParams, InboxRedirectResult,
+        InboxSteerParams, InboxSteerResult, ModelsListParams, Origin, RpcErrorCode, RpcErrorData,
         SessionCreateParams, SessionCreateResult, SessionEvent, SessionForkResult,
         SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionNameParams,
         SessionNameResult, SessionPeerControlParams, SessionPeerStatusResult, SessionPeersResult,
@@ -27,7 +27,7 @@ use super::{
 };
 use crate::{
     Session,
-    auth::{AuthStore, Status as AuthStatus},
+    auth::AuthStore,
     config::{self, CatalogUse, Config, Options, Permission, ProjectTrust, TrustStatus},
     daemon::{self, OpError, Service, StartedTurnInfo},
     diagnostics, history, inspect,
@@ -937,15 +937,21 @@ pub(super) fn auth_status(
         .into_iter()
         .zip(statuses)
         .map(|(provider, status)| {
-            let (logged_in, account_id) = match status {
-                AuthStatus::LoggedOut => (false, None),
-                AuthStatus::LoggedIn { account_id } => (true, account_id),
-            };
+            let accounts = status
+                .accounts
+                .into_iter()
+                .map(|entry| AuthAccountStatus {
+                    name: entry.name,
+                    active: entry.active,
+                    account_id: entry.account_id,
+                })
+                .collect();
             AuthProviderStatus {
                 id: provider.id,
                 label: provider.label,
-                logged_in,
-                account_id,
+                logged_in: status.logged_in,
+                account_id: status.account_id,
+                accounts,
             }
         })
         .collect();

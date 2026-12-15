@@ -285,6 +285,9 @@ enum AuthAction {
         /// Provider id; with `--custom`, the id of the new provider
         #[arg(required_unless_present = "custom")]
         provider: Option<String>,
+        /// Save credential under `provider@NAME` and make it active
+        #[arg(long, value_name = "NAME")]
+        account: Option<String>,
         /// Connect a custom provider (`baseUrl`, API format, API key) and sync models
         #[arg(long)]
         custom: bool,
@@ -295,8 +298,18 @@ enum AuthAction {
         #[arg(long, requires = "custom")]
         api: Option<String>,
     },
+    /// Switch the active account for a provider (omit `--account` for the default entry)
+    Use {
+        provider: String,
+        #[arg(long, value_name = "NAME")]
+        account: Option<String>,
+    },
     /// Remove a saved credential
-    Logout { provider: String },
+    Logout {
+        provider: String,
+        #[arg(long, value_name = "NAME")]
+        account: Option<String>,
+    },
     /// Show the sign-in state of every provider
     Status {
         #[arg(long)]
@@ -807,6 +820,7 @@ fn cli() -> Result<ExitCode> {
         }
         Action::Auth(AuthAction::Login {
             provider,
+            account,
             custom,
             base_url,
             api,
@@ -819,21 +833,30 @@ fn cli() -> Result<ExitCode> {
             let command = match provider {
                 _ if custom => AuthCommand::LoginCustom {
                     provider,
+                    account,
                     base_url,
                     api,
                 },
-                Some(provider) => AuthCommand::Login(provider),
+                Some(provider) => AuthCommand::Login { provider, account },
                 None => unreachable!("clap requires <PROVIDER> without --custom"),
             };
             auth_action(opts, command)?;
         }
-        Action::Auth(AuthAction::Logout { provider }) => {
+        Action::Auth(AuthAction::Use { provider, account }) => {
+            if let Some(host) = target.remote_host() {
+                usage_error(&format!(
+                    "remote auth use is not supported; run `praxis auth use {provider}` directly on {host}"
+                ));
+            }
+            auth_action(opts, AuthCommand::Use { provider, account })?;
+        }
+        Action::Auth(AuthAction::Logout { provider, account }) => {
             if let Some(host) = target.remote_host() {
                 usage_error(&format!(
                     "remote logout is not supported; run `praxis auth logout {provider}` directly on {host}"
                 ));
             }
-            auth_action(opts, AuthCommand::Logout(provider))?;
+            auth_action(opts, AuthCommand::Logout { provider, account })?;
         }
         Action::Auth(AuthAction::Status { json }) => {
             let res: AuthStatusResult = runtime()?.block_on(async {

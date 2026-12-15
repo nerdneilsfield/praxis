@@ -8,14 +8,16 @@ pub fn auth_report(status: &AuthStatusResult) -> String {
         .providers
         .iter()
         .map(|provider| {
-            let label = &provider.label;
-            if !provider.logged_in {
-                format!("{label}: logged out")
-            } else if let Some(id) = &provider.account_id {
-                format!("{label}: logged in (account {id})")
-            } else {
-                format!("{label}: logged in")
-            }
+            crate::auth::format_provider_status(
+                &provider.label,
+                provider.accounts.iter().map(|entry| {
+                    (
+                        entry.name.as_deref(),
+                        entry.active,
+                        entry.account_id.as_deref(),
+                    )
+                }),
+            )
         })
         .collect::<Vec<_>>()
         .join("\n")
