@@ -81,8 +81,10 @@ pub(crate) fn assemble(config: &Config) -> Result<Snapshot> {
             skill["description"].as_str().unwrap()
         ));
     }
-    for server in config.mcp.servers.keys() {
-        base.push_str(&format!("\nMCP {server}"));
+    for (name, server) in &config.mcp.servers {
+        if server.enabled.unwrap_or(true) {
+            base.push_str(&format!("\nMCP {name}"));
+        }
     }
     Ok(Snapshot {
         base,

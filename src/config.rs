@@ -1428,7 +1428,7 @@ impl ModelCatalog {
                 .is_some_and(|provider| provider.method == auth::AuthMethod::ApiKey)
         {
             return Err(format!(
-                "{} is not logged in; run `praxis login {provider_id}`",
+                "{} is not logged in; run `praxis auth login {provider_id}`",
                 provider.name.as_deref().unwrap_or(provider_id)
             )
             .into());

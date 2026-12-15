@@ -1465,11 +1465,18 @@ fn take_requests(
         match stream.read_to_end(&mut bytes) {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => pending.push((stream, bytes)),
             Ok(_) => {
-                if let Ok((key, req)) = serde_json::from_slice::<(String, Request)>(&bytes)
-                    && key == token
-                {
-                    stream.set_nonblocking(false)?;
-                    ready.push((stream, req));
+                let Ok((key, raw)) = serde_json::from_slice::<(String, Value)>(&bytes) else {
+                    continue;
+                };
+                if key != token {
+                    continue;
+                }
+                stream.set_nonblocking(false)?;
+                match serde_json::from_value::<Request>(raw) {
+                    Ok(req) => ready.push((stream, req)),
+                    Err(error) => {
+                        host::respond(stream, Err(format!("invalid host request: {error}").into()));
+                    }
                 }
             }
             Err(_) => {}

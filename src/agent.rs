@@ -566,7 +566,10 @@ impl Session {
         if !ended {
             self.cancellation.close();
             let (kind, payload) = if self.cancellation.is_cancelled() {
-                ("turn_cancelled", json!({"reason": self.cancellation.reason()}))
+                (
+                    "turn_cancelled",
+                    json!({"reason": self.cancellation.reason()}),
+                )
             } else {
                 ("turn_failed", json!({"reason": reason}))
             };
@@ -577,8 +580,10 @@ impl Session {
 
     pub(crate) fn finish_compact(&mut self, turn: &str, report: &str) -> Result<()> {
         let cancellation = self.cancellation.clone();
-        cancellation
-            .commit(|| self.history.event_in(turn, "turn_finished", &json!({"text": report})))
+        cancellation.commit(|| {
+            self.history
+                .event_in(turn, "turn_finished", &json!({"text": report}))
+        })
     }
 
     /// Record that a turn was registered, before it writes anything else. A
@@ -1039,8 +1044,7 @@ impl Session {
             summary,
             &pinned_items,
             kept_tail,
-            source_from_seq,
-            source_to_seq,
+            (source_from_seq, source_to_seq),
             &instructions,
             &tools,
         ) else {
@@ -1543,6 +1547,8 @@ impl Session {
         self.prepare_turn();
         self.history.begin_turn()?;
         let result = (|| {
+            self.mark_unknown()?;
+            self.cancellation.check()?;
             let snapshot = self.history.snapshot()?;
             let request = json!({"role":"user","content":refine::distill_instruction(goal)});
             self.history.event("user_message", &request)?;
@@ -1550,6 +1556,7 @@ impl Session {
             input.push(request);
             let response=model.respond(json!({"input":input,"instructions":snapshot.instructions(),"tools":snapshot.tools(),"tool_choice":"none","turn_id":self.history.turn_id(),"store":false,"stream":true}))?;
             self.record_response_usage(&response, "distill", None)?;
+            self.cancellation.check()?;
             self.history
                 .event("model_output", &json!(response.output))?;
             let report = refine::apply_distill(
@@ -1697,7 +1704,7 @@ impl Session {
                      pending: &mut Vec<(Value, i64, String)>,
                      deferred: &mut Vec<PromptItem>| {
             Self::interrupt(input, pending);
-            input.extend(deferred.drain(..));
+            input.append(deferred);
         };
         for event in events {
             if pending
@@ -1779,7 +1786,7 @@ impl Session {
                         ));
                     }
                     if pending.is_empty() {
-                        input.extend(deferred_notes.drain(..));
+                        input.append(&mut deferred_notes);
                     }
                 }
                 "turn_cancelled" => {
@@ -2555,7 +2562,10 @@ mod tests {
         let got = shape(&next.requests[0]);
         assert_eq!(got.len(), 6, "{got:?}");
         assert_eq!(&got[..3], ["user go", "call c2", "output c2"]);
-        assert!(got[3].starts_with("user Previous tool call `c1`"), "{got:?}");
+        assert!(
+            got[3].starts_with("user Previous tool call `c1`"),
+            "{got:?}"
+        );
         assert_eq!(&got[4..], ["assistant", "user next"]);
     }
 

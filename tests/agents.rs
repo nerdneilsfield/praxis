@@ -2867,10 +2867,7 @@ fn grouped_child_finishes_in_its_started_turn() -> Result<()> {
         "session/create",
         json!({"workspace": ws, "model": "reconnect-test", "base_url": base_url}),
     )?;
-    let parent_id = parent["session_id"]
-        .as_str()
-        .ok_or("no parent")?
-        .to_owned();
+    let parent_id = parent["session_id"].as_str().ok_or("no parent")?.to_owned();
     let spawned = rpc_request(
         &state,
         "agent/spawn",
@@ -2881,10 +2878,7 @@ fn grouped_child_finishes_in_its_started_turn() -> Result<()> {
             "group": "workers",
         }),
     )?;
-    let child_id = spawned["session_id"]
-        .as_str()
-        .ok_or("no child")?
-        .to_owned();
+    let child_id = spawned["session_id"].as_str().ok_or("no child")?.to_owned();
     gateway.request(Duration::from_secs(10))?;
     gateway.respond(final_answer("grouped child done"))?;
 
@@ -2908,7 +2902,9 @@ fn grouped_child_finishes_in_its_started_turn() -> Result<()> {
             .await?;
         loop {
             match tokio::time::timeout(Duration::from_secs(5), sub.next()).await? {
-                Some(Ok(val)) if val.get("finished").is_some() => return Ok::<_, Box<dyn std::error::Error>>(val),
+                Some(Ok(val)) if val.get("finished").is_some() => {
+                    return Ok::<_, Box<dyn std::error::Error>>(val);
+                }
                 Some(Ok(_)) => continue,
                 Some(Err(err)) => return Err(err.into()),
                 None => return Err("wait closed".into()),
@@ -2990,7 +2986,11 @@ fn foreground_delegate_writes_turn_started_and_finishes() -> Result<()> {
     let out = child.wait_with_output()?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "status={} stderr={stderr}", out.status);
+    assert!(
+        out.status.success(),
+        "status={} stderr={stderr}",
+        out.status
+    );
     assert_eq!(stdout.trim(), "parent done");
     Ok(())
 }

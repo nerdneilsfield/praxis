@@ -544,7 +544,10 @@ fn compaction_checks_unfolded_tail_and_pinned_messages_against_budget() -> Resul
     session.fold(None)?;
 
     let error = session.compact(&mut model).unwrap_err().to_string();
-    assert!(error.contains("exceeding the 2200-token input budget"), "{error}");
+    assert!(
+        error.contains("exceeding the 2200-token input budget"),
+        "{error}"
+    );
     let count: i64 = db.query_row(
         "SELECT COUNT(*) FROM events WHERE session_id=?1 AND kind='context_compact'",
         [session.id()],

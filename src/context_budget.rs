@@ -91,8 +91,7 @@ pub(crate) fn compacted_summary(
     summary: String,
     pinned: &[PromptItem],
     tail: &checkpoint::PromptUnit,
-    source_from_seq: i64,
-    source_to_seq: i64,
+    (source_from_seq, source_to_seq): (i64, i64),
     instructions: &str,
     tools: &Value,
 ) -> Option<CompactedSummary> {

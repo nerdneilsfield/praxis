@@ -200,11 +200,12 @@ async fn exchange(
                 let reported = *reported.lock().unwrap();
                 return output(end, first_token_ms, reported);
             }
-            ChatStreamEvent::Start
-            | ChatStreamEvent::ReasoningChunk(_)
+            ChatStreamEvent::ReasoningChunk(_)
             | ChatStreamEvent::ThoughtSignatureChunk(_)
-            | ChatStreamEvent::ToolCallChunk(_)
-            | ChatStreamEvent::Heartbeat => {}
+            | ChatStreamEvent::ToolCallChunk(_) => {
+                first_token_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
+            }
+            ChatStreamEvent::Start | ChatStreamEvent::Heartbeat => {}
         }
     }
     Err("model stream ended before completion".into())
