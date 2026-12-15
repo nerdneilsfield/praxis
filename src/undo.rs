@@ -882,6 +882,12 @@ fn git(root: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Option<GitOut
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
+    // Read while writing: git answers check-ignore input as it goes, so a
+    // full stdout pipe would otherwise block both sides.
+    let stdout = child.stdout.take().ok_or("git stdout unavailable")?;
+    let stderr = child.stderr.take().ok_or("git stderr unavailable")?;
+    let stdout = thread::spawn(move || read_limited(stdout, MAX_GIT_OUTPUT));
+    let stderr = thread::spawn(move || read_limited(stderr, MAX_GIT_OUTPUT));
     if let Some(input) = input {
         let mut stdin = child.stdin.take().ok_or("git stdin unavailable")?;
         // git may exit before reading, for instance outside a repository. Its
@@ -891,10 +897,6 @@ fn git(root: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Option<GitOut
             _ => {}
         }
     }
-    let stdout = child.stdout.take().ok_or("git stdout unavailable")?;
-    let stderr = child.stderr.take().ok_or("git stderr unavailable")?;
-    let stdout = thread::spawn(move || read_limited(stdout, MAX_GIT_OUTPUT));
-    let stderr = thread::spawn(move || read_limited(stderr, MAX_GIT_OUTPUT));
     let status = child.wait()?;
     let (stdout, a) = stdout.join().map_err(|_| "git stdout reader failed")??;
     let (stderr, b) = stderr.join().map_err(|_| "git stderr reader failed")??;
@@ -921,4 +923,30 @@ fn read_limited(mut reader: impl Read, limit: usize) -> io::Result<(Vec<u8>, boo
         truncated |= copied < read;
     }
     Ok((data, truncated))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, path::Path, process::Command};
+
+    #[test]
+    fn check_ignore_handles_output_larger_than_a_pipe() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(
+            Command::new("git")
+                .arg("init")
+                .arg("-q")
+                .current_dir(root.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(root.path().join(".gitignore"), "*.txt\n").unwrap();
+        let paths: Vec<String> = (0..4000)
+            .map(|i| format!("a_directory_name_long_enough_to_fill_pipes/file_{i:05}.txt"))
+            .collect();
+        let ignored = super::ignored_paths(root.path(), paths.iter().map(String::as_str)).unwrap();
+        assert_eq!(ignored.len(), paths.len());
+        assert!(ignored.contains(Path::new(&paths[0])));
+    }
 }
