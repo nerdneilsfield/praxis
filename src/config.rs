@@ -650,12 +650,24 @@ impl ProjectTrust {
             Err(e) => return Err(format!("{}: {e}", path.display()).into()),
         };
         data.projects.insert(self.root.clone(), trusted);
-        fs::create_dir_all(&self.state_dir)?;
-        let mut temporary = tempfile::NamedTempFile::new_in(&self.state_dir)?;
-        io::Write::write_all(&mut temporary, toml::to_string(&data)?.as_bytes())?;
-        temporary.persist(path).map_err(|error| error.error)?;
-        Ok(())
+        write_atomic(&path, toml::to_string(&data)?.as_bytes())
     }
+}
+
+/// Replace `path` with `bytes` through a temporary file in its directory, so a
+/// reader sees the old file or the new one. The file is readable by its owner
+/// only, which `auth.json` needs.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dir)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
+    io::Write::write_all(&mut temporary, bytes)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 pub struct Config {

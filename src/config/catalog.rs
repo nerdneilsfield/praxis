@@ -10,8 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    env, fs,
-    io::{self, Write},
+    env, fs, io,
     path::{Path, PathBuf},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -50,13 +49,7 @@ fn read_cache(state_dir: &Path) -> Cache {
 }
 
 fn write_cache(state_dir: &Path, cache: &Cache) -> Result<()> {
-    fs::create_dir_all(state_dir)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(state_dir)?;
-    temporary.write_all(&serde_json::to_vec(cache)?)?;
-    temporary
-        .persist(path(state_dir))
-        .map_err(|error| error.error)?;
-    Ok(())
+    super::write_atomic(&path(state_dir), &serde_json::to_vec(cache)?)
 }
 
 fn sanitize_model(value: &Value) -> Option<ModelEntry> {
@@ -339,17 +332,9 @@ fn read_models_file(path: &Path) -> Result<ModelsFile> {
 }
 
 fn write_models_file(path: &Path, file: &ModelsFile) -> Result<()> {
-    let dir = path
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(dir)?;
     let mut bytes = serde_json::to_vec_pretty(file)?;
     bytes.push(b'\n');
-    let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
-    temporary.write_all(&bytes)?;
-    temporary.persist(path).map_err(|error| error.error)?;
-    Ok(())
+    super::write_atomic(path, &bytes)
 }
 
 /// The `data[].id` list both OpenAI and Anthropic return from `GET /models`.

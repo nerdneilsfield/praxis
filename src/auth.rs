@@ -19,7 +19,6 @@ use std::{
     sync::LazyLock,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tempfile::NamedTempFile;
 
 pub const CUSTOM_PROVIDER_ID: &str = "__custom__";
 pub const ADD_ACCOUNT_ID: &str = "__add_account__";
@@ -1012,21 +1011,9 @@ fn remove_or_write_json(path: &Path, data: &Map<String, Value>) -> Result<()> {
 }
 
 fn write_private_json(path: &Path, data: &Map<String, Value>) -> Result<()> {
-    let parent = path.parent().ok_or("auth.json has no parent directory")?;
-    fs::create_dir_all(parent)?;
-    let mut temporary = NamedTempFile::new_in(parent)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        temporary
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    serde_json::to_writer_pretty(temporary.as_file_mut(), data)?;
-    temporary.as_file_mut().write_all(b"\n")?;
-    temporary.as_file().sync_all()?;
-    temporary.persist(path).map_err(|error| error.error)?;
-    Ok(())
+    let mut bytes = serde_json::to_vec_pretty(data)?;
+    bytes.push(b'\n');
+    crate::config::write_atomic(path, &bytes)
 }
 
 #[cfg(test)]
