@@ -128,7 +128,7 @@ praxis --remote devbox --workspace /srv/app
 praxis exec --remote devbox --workspace /srv/app "跑一下测试"
 ```
 
-客户端启动 `ssh -T HOST praxis daemon proxy` 并在标准输入输出上运行同一套 JSON-RPC 协议，直接沿用用户自己的 `~/.ssh/config`（别名、跳板与密钥），Praxis 本身不监听任何网络端口也不额外实现鉴权。断开连接只结束当前客户端转发与订阅，远端回合照常执行，重连后用上次 `seq` 或 `cursor` 补齐。
+客户端启动 `ssh -T -- HOST praxis daemon proxy`（`--` 防止以 `-` 开头的 HOST 被当成 ssh 选项）并在标准输入输出上运行同一套 JSON-RPC 协议，直接沿用用户自己的 `~/.ssh/config`（别名、跳板与密钥），Praxis 本身不监听任何网络端口也不额外实现鉴权。断开连接只结束当前客户端转发与订阅，远端回合照常执行，重连后用上次 `seq` 或 `cursor` 补齐。
 
 远端模式下，客户端不在本地加载 `Config` 也不读取本地状态目录，需要工作区的命令必须显式提供远端路径 `--workspace`（支持 `~` 由远端 Daemon 展开），否则以退出码 `2` 报错。只有客户端自身恢复标签页的状态目录 `<state_dir>/tui-tabs/` 留在本地，按 `(remote_host, project)` 哈希命名隔离，使主检出与它的 git worktree 共用同一份标签页而互不混淆。
 

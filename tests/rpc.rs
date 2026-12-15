@@ -1227,7 +1227,7 @@ async fn exec_remote_runs_turn_via_fake_ssh_proxy() -> Result<()> {
     fs::write(
         &ssh_script,
         format!(
-            "#!/bin/sh\nset -eu\n[ \"$1\" = \"-T\" ]\n[ \"$2\" = \"mock-remote\" ]\nshift 2\n[ \"$*\" = \"praxis daemon proxy\" ]\nexec \"{}\" --state-dir \"{}\" --config \"{}\" daemon proxy\n",
+            "#!/bin/sh\nset -eu\n[ \"$1\" = \"-T\" ]\n[ \"$2\" = \"--\" ]\n[ \"$3\" = \"mock-remote\" ]\nshift 3\n[ \"$*\" = \"praxis daemon proxy\" ]\nexec \"{}\" --state-dir \"{}\" --config \"{}\" daemon proxy\n",
             env!("CARGO_BIN_EXE_praxis"),
             remote_state.display(),
             remote_cfg.display(),

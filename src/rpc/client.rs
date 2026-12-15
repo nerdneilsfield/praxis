@@ -356,7 +356,8 @@ impl RpcTarget {
             }
             Self::Remote { host } => {
                 let mut cmd = Command::new("ssh");
-                cmd.args(["-T", host, "praxis", "daemon", "proxy"]);
+                // `--` keeps a host that starts with `-` from being read as an option.
+                cmd.args(["-T", "--", host, "praxis", "daemon", "proxy"]);
                 let client = RpcClient::connect_stdio_command(
                     &mut cmd,
                     client_name,
