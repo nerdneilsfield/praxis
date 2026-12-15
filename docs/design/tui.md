@@ -39,7 +39,7 @@
 | 忙碌提交输入 | `inbox/queue` |
 | `/steer`、`/redirect` | `inbox/steer`、`inbox/redirect`（附当前 `turn_id`） |
 | `Ctrl+Z` | `inbox/dismiss` 最近一条待交付排队消息 |
-| `/compact`、`/refine`、`/distill` | `turn/start` 对应变体 |
+| `/compact`、`/refine`、`/distill`、`!sh`、`!py` | `turn/start` 对应变体（`!sh`、`!py` 为 `Execute`） |
 | `/model`、`/effort`、`/fold`、`/unfold`、`/pin`、`/unpin`、`/reload` | `control/apply` |
 | 取消活动回合 | `turn/cancel` |
 | 打开或切换会话 | `session/subscribe`（先订阅再补读） |

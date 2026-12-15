@@ -171,7 +171,7 @@ TUI 运行于终端主屏幕（inline 模式），已完成的输出直接写入
 
 ### 斜杠命令
 
-斜杠命令只在 TUI 输入框内解析。会话有活动回合运行时，除 `/steer`、`/redirect`、`/requeue`、`/cancel`、`/copy`、`/diff`、`/help`、`/doctor`、`/version`、`/new`、`/close`、`/board`、`/sessions`、`/name`、`/watches`、`/quit` 与只读查询外，其余变更回合或会话状态的命令（包括模型切换、上下文调整、`/compact`、`/refine`、`/distill`、`/revert`、`/fork`、`/login`、`/logout`、`/auth`、`/models`）会在空闲后才可执行。
+斜杠命令只在 TUI 输入框内解析。会话有活动回合运行时，除 `/steer`、`/redirect`、`/requeue`、`/cancel`、`/copy`、`/diff`、`/help`、`/doctor`、`/version`、`/new`、`/close`、`/board`、`/sessions`、`/name`、`/watches`、`/quit` 与只读查询外，其余变更回合或会话状态的命令（包括模型切换、上下文调整、`/compact`、`/refine`、`/distill`、`!sh`、`!py`、`/revert`、`/fork`、`/login`、`/logout`、`/auth`、`/models`）会在空闲后才可执行。
 
 | 类别 | 命令 |
 | --- | --- |
@@ -182,3 +182,4 @@ TUI 运行于终端主屏幕（inline 模式），已完成的输出直接写入
 | 结果与撤销 | `/copy`（本机 macOS 用 `pbcopy`，其余环境经 OSC 52 复制最后答复）、`/diff`（相对 `HEAD` 含未跟踪文件）、`/revert` |
 | 上下文与记忆 | `/context`、`/usage`、`/fold [<seq>]`、`/unfold`、`/pin <seq>`、`/unpin <seq>`、`/compact`、`/reload`、`/refine [global]`、`/distill <goal>` |
 | 环境只读查询 | `/config`、`/trust`、`/skills`、`/mcp` |
+| 直接运行程序 | `!sh <command>`、`!py <code>`：前缀之后（可跨多行）的全部内容作为一个回合在会话的 Bash 或 Python 解释器中运行，不调用模型；与模型的 `shell`、`python` 调用共用同一解释器状态，可用 `/cancel` 取消，模型在下一回合看到运行的程序与结果 |

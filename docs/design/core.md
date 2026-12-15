@@ -31,7 +31,7 @@ Core 不解析文本命令。斜杠命令属于 [TUI](tui.md) 输入框的语法
 
 | 类别 | 操作 | 由谁执行 |
 | --- | --- | --- |
-| 回合 (`TurnOp`) | `Message`、`Compact`、`Refine`、`Distill` | 会话写入者，持锁执行并产生 `turn_id` |
+| 回合 (`TurnOp`) | `Message`、`Compact`、`Refine`、`Distill`、`Execute`（用户直接运行的程序，不调用模型） | 会话写入者，持锁执行并产生 `turn_id` |
 | 控制 (`ControlOp`) | `SetModel`、`SetEffort`、`Fold`、`Unfold`、`Pin`、`Unpin`、`Reload` | 会话写入者，持锁修改状态或写事件，不产生 `turn_id` |
 | 查询 | `show`、`context`、`usage`、`reply`、`pending` | 通过 SQLite WAL 只读连接直接返回，不等待写入者 |
 | 分叉 (`fork`) | 复制已提交事件流创建新会话 | 独立写入新会话记录，排除未结束回合与收件箱待办 |
@@ -169,7 +169,7 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 
 | kind | 所属分类 | 关键 payload 字段 |
 | --- | --- | --- |
-| `turn_started` | 生命周期 | `kind`（`message`、`compact`、`refine`、`distill`）、`depth`、`unattended`，可选 `origin`、`from`、`from_name` |
+| `turn_started` | 生命周期 | `kind`（`message`、`compact`、`refine`、`distill`、`execute`）、`depth`、`unattended`，可选 `origin`、`from`、`from_name` |
 | `turn_finished` | 生命周期 | `text` |
 | `turn_cancelled` | 生命周期 | `reason` |
 | `turn_failed` | 生命周期 | `reason`（失败原因说明） |
@@ -187,8 +187,8 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 | `user_message` | 对话内容 | `role`、`content`，可选 `source_seq`、`origin`、`from`、`from_name`、`depth`、`kind`、`question_id` |
 | `model_output` | 对话内容 | 模型输出项 JSON 数组 |
 | `model_usage` | 对话计量 | `purpose`、`input_tokens`、`cached_input_tokens`、`cache_creation_tokens`、`output_tokens`、`cost_usd`、`first_token_ms` |
-| `execution_started` | 程序执行 | `execution_id`、`call_id` |
-| `execution_finished` | 程序执行 | `call_id`、`output`，可选 `execution_id`、`operations`、`duration_ms`、`error`、`unknown`（执行前拒绝不含前三项；崩溃恢复记 `execution_id`、`call_id`、`unknown`、`output`） |
+| `execution_started` | 程序执行 | 模型调用为 `execution_id`、`call_id`；用户运行的程序（`Execute` 回合）以 `python`、`command` 代替 `call_id` |
+| `execution_finished` | 程序执行 | `call_id`、`output`，可选 `execution_id`、`operations`、`duration_ms`、`error`、`unknown`（执行前拒绝不含前三项；崩溃恢复沿用 `execution_started` 的字段并加 `unknown`、`output`）。带 `command` 的记录在恢复上下文时变为一条用户侧说明，内容为所运行的程序与结果 |
 | `context_fold` | 工作视图 | `through` |
 | `message_pinned` | 工作视图 | `source_seq` |
 | `message_unpinned` | 工作视图 | `source_seq` |
