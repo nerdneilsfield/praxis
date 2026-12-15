@@ -131,6 +131,11 @@ fn connect(state: &Path) -> Result<Connection> {
     Ok(db)
 }
 
+/// A new random id: a lowercase hyphenated UUID.
+pub(crate) fn new_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
 /// One writer per session: the lock file stays open for the lifetime of the
 /// handle, so a second process fails instead of interleaving events.
 fn try_lock(state: &Path, session: &str) -> Result<Option<SessionLock>> {
@@ -1072,7 +1077,7 @@ pub(crate) fn replace_watch(
     setter_depth: u32,
 ) -> Result<String> {
     let mut db = open_state(state)?;
-    let id: String = db.query_row("SELECT hex(randomblob(16))", [], |row| row.get(0))?;
+    let id = new_id();
     let kinds = serde_json::to_string(on)?;
     let tx = db.transaction()?;
     tx.execute(
@@ -1288,7 +1293,7 @@ pub(crate) fn insert_notify(
     turn_id: Option<&str>,
 ) -> Result<()> {
     let db = open_state(state)?;
-    let id: String = db.query_row("SELECT hex(randomblob(16))", [], |row| row.get(0))?;
+    let id = new_id();
     db.execute(
         "INSERT INTO notifies(id, holder, depth, target, source_seq, turn_id) VALUES (?1,?2,?3,?4,?5,?6)",
         params![id, holder, depth, target, source_seq, turn_id],
@@ -1594,7 +1599,7 @@ impl History {
         let state = state.canonicalize()?;
         let workspace = workspace.canonicalize()?;
         let mut db = connect(&state)?;
-        let session: String = db.query_row("SELECT hex(randomblob(16))", [], |r| r.get(0))?;
+        let session = new_id();
         let lock = lock(&state, &session)?;
         let tx = db.transaction()?;
         tx.execute(
@@ -1676,7 +1681,7 @@ impl History {
 
     pub(crate) fn fork(&self) -> Result<String> {
         let tx = self.db.unchecked_transaction()?;
-        let session: String = tx.query_row("SELECT hex(randomblob(16))", [], |r| r.get(0))?;
+        let session = new_id();
         tx.execute(
             "INSERT INTO sessions(id,workspace,config,snapshot_id,parent_session) \
              SELECT ?1,workspace,config,snapshot_id,NULL FROM sessions WHERE id=?2",
@@ -1760,9 +1765,7 @@ impl History {
 
     /// Record a new snapshot and move the session pointer in one transaction.
     pub fn switch_snapshot(&mut self, body: &Value) -> Result<()> {
-        let id: String = self
-            .db
-            .query_row("SELECT hex(randomblob(16))", [], |r| r.get(0))?;
+        let id = new_id();
         let tx = self.db.transaction()?;
         tx.execute(
             "INSERT INTO snapshots(id,session_id,body) VALUES (?1,?2,?3)",
@@ -2076,9 +2079,7 @@ impl History {
         write: impl FnOnce(File) -> Result<T>,
     ) -> Result<(String, PathBuf, T)> {
         self.cancellation.check()?;
-        let id: String = self
-            .db
-            .query_row("SELECT hex(randomblob(16))", [], |row| row.get(0))?;
+        let id = new_id();
         let relative = format!("artifacts/{id}.{extension}");
         let path = self.state.join(&relative);
         fs::create_dir_all(self.state.join("artifacts"))?;

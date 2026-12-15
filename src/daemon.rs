@@ -2732,7 +2732,7 @@ pub(crate) fn session_ask_op(
         ));
     }
     let target = caller_target_op(svc, caller, raw_target)?;
-    let id = format!("{:x}", rand::random::<u128>());
+    let id = history::new_id();
     let depth = sender_depth(svc, caller);
     history::insert_question(&svc.state, &id, caller, depth, &target, text)
         .map_err(OpError::classify)?;
@@ -3180,7 +3180,7 @@ impl Decider<'_> {
             return Ok(false);
         }
         let deadline = self.rule.timeout.map(|timeout| Instant::now() + timeout);
-        let id = format!("{:x}", rand::random::<u128>());
+        let id = history::new_id();
         let body = format!("decision_opened\n{summary}");
         let stored = summary.clone();
         let mut opened = json!({
