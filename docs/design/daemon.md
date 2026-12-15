@@ -6,116 +6,104 @@
 
 ## 当前服务
 
-Daemon 是 Core 的本地常驻宿主。CLI 可以在前台直接运行 Core，TUI 可以按需启动后台。托管改变了谁持有任务，模型及工具仍由同一套 Core 驱动。
+Daemon 是 Core 的本地常驻宿主。CLI 可以加 `--foreground` 在前台直接运行 Core，TUI 和常规命令则按需启动或连接后台。托管方式只改变了谁持有任务与写锁，模型及工具执行仍由同一套 Core 驱动。
 
 | 层级 | 持有的内容 | 工作结束时 |
 | --- | --- | --- |
-| 服务 | 本地监听、构建身份、活动会话和订阅关系 | 释放监听。历史和产物留在状态目录 |
-| 会话 | 工作区、配置快照、事件序列、当前写入权 | 写入权释放，下一次可以恢复 |
-| 回合 | 用户任务、取消信号、子任务、变更记录和后台进程 | 记录结束状态，回收仍由本回合持有的进程 |
-| 执行 | 本次程序、宿主调用及输出流 | 程序退出，调用结果与产物引用可供后续使用 |
+| 服务 | 本地监听、构建身份、活动会话、组、回调与订阅关系 | 释放监听并有序停止受管 bridge。历史和产物留在状态目录 |
+| 会话 | 工作区、`project`、配置快照、事件序列与当前写入权 | 写入权释放，下一次可以恢复 |
+| 回合 | 用户任务、取消信号、子会话归属、变更记录和后台进程 | 记录结束状态，回收仍由本回合持有的后台进程与未脱离子会话 |
+| 执行 | 本次程序、宿主回连端点及输出流 | 程序退出，调用结果与 `outputId` 可供后续读取 |
 
-客户端拥有草稿、界面焦点和订阅位置。关掉客户端只释放它的订阅。已提交任务与尚在本地排队的草稿有不同的归属。
+客户端只持有未提交的草稿、界面焦点和订阅已读位置。关掉客户端只释放它的订阅，不会打断 Daemon 内已经受理的任务。
 
 ### 受理与交付
 
-本地 Unix socket（状态目录下的 `daemon.sock`）与 `praxis daemon proxy` 的标准输入输出使用同一套 JSON-RPC 2.0 协议，完整的方法表、订阅格式、错误码与远程转发规范见 [RPC](rpc.md)。本节记录各操作的状态机语义。
+本机状态目录下的 `daemon.sock`（权限 `0600`）与 `praxis daemon proxy` 的标准输入输出使用同一套 JSON-RPC 2.0 协议，完整方法、参数、通知格式与业务错误码见 [RPC](rpc.md)。各操作的状态机语义如下：
 
 | 领域 | 语义 |
 | --- | --- |
-| `turn/start` | 在会话中开始一个回合：用户消息、压缩、记忆整理或提炼。服务登记回合后立即返回受理信息，事件与实时文本通过订阅到达 |
-| `control/apply` | 由会话写入者执行、不产生回合的操作：设置模型或推理强度、折叠、展开、固定、解除固定、重新加载入口 |
-| `session/subscribe` | 指定会话和最后已读序号 `after`，先注册实时接收再补读历史，衔接点发送 `state`（`caught_up: true`） |
-| `events/watch` | 订阅一个 project 里会话的生命周期事件。参数里的目录先解析成 project（git 仓库取主检出，非 git 目录就是该目录）。先补读 `after` 之后的事件并发送 `state`（`caught_up: true`），之后持续转发。事件帧带 `workspace` 和 `project` |
-| `decision/answer` | 回答会话的一个待决定事项。先到的回答生效；事项已有回答时返回 `already_resolved` |
-| `turn/cancel` | 指向会话和具体回合。受理后立即返回，最终结果由回合记录给出 |
-| `inbox/queue` | 会话忙时保存消息，当前回合正常结束后作为下一回合；会话空闲时立即开始新回合。带 `replaces` 时同时放弃一条待交付消息 |
-| `inbox/steer` | 补充到活动回合的下一次推理。回合已关闭收件箱时保留为未交付。带 `replaces` 时同时放弃一条待交付消息 |
-| `inbox/redirect` | 取消活动回合，暂停已有排队和未交付的补充，结算后以新方向开启新回合 |
-| `inbox/dismiss` | 按事件序号放弃一条待交付消息。消息已在交付中时被拒绝（`already_resolved`） |
-| `session/revert` | 写入 `decision_opened`，等任意客户端 `decision/answer`，依据回答处理文件后返回报告 |
-| `daemon/status`、`daemon/stop` | 查询服务身份与活动工作，或请求服务结束监听 |
+| `turn/start` | 在会话中开启消息、压缩、记忆整理或提炼回合。登记回合后立即返回受理信息，事件与文本增量经订阅送达 |
+| `control/apply` | 持会话写入锁执行的无回合操作：切换模型或推理强度、`fold`、`unfold`、`pin`、`unpin`、`reload` |
+| `session/subscribe` | 指定会话与最后已读序号 `after`，先注册实时接收再补读已提交事件，衔接点发出 `state`（`caught_up: true`） |
+| `events/watch` | 按 `project` 订阅会话生命周期事件。参数目录先解析成 `project`（git 仓库取主检出，非 git 目录为其本身），先补读 `after` 之后的事件再发 `state`（`caught_up: true`），后续事件帧附带 `workspace` 与 `project` |
+| `decision/answer` | 回答会话的一个待决定事项。先到者生效并写入 `decision_resolved`，后到者返回 `already_resolved` |
+| `turn/cancel` | 指向会话和具体回合。受理后立即返回，最终结果由回合结束事件给出 |
+| `inbox/queue` | 会话忙时保存原文排在当前回合之后；空闲时立即开启新回合。带 `replaces` 时先放弃原待交付消息 |
+| `inbox/steer` | 补充到活动回合的下一次推理之前；若回合收件箱已关闭则保留为 `retained`。带 `replaces` 时替换指定序号 |
+| `inbox/redirect` | 取消活动回合，暂停已有排队与未交付的补充，回合结算后按新方向开始新回合 |
+| `inbox/dismiss` | 按 `seq` 放弃一条待交付消息；已在交付中的消息返回 `already_resolved` |
+| `session/revert` | 写入 `decision_opened`，等待授权客户端 `decision/answer` 或超时配置，校验并还原工作区文件后返回 `{text}` |
+| `session/worktreeRemove` | 会话有活动回合或撤销时拒绝并返回 `busy`；删除 worktree 目录后保留分支并将 `workspace` 指回父工作区，历史继续只读可查，再次发起回合或投递消息返回 `invalid` |
+| `daemon/status`、`daemon/stop` | 查询进程、版本、构建匹配与活动会话；`daemon/stop` 在有活动工作时返回 `busy` |
 
-除本机 `daemon status` 与未运行的本机 `doctor` 外，查询命令也经 Daemon 在 `spawn_blocking` 中以只读连接读取 SQLite（带 `busy_timeout`），不等待会话写入锁，从而支持本机与经 SSH 远程访问的一致视图。协议错误用标准 JSON-RPC 错误码，业务错误用 `-32000` 并附带 `data.code`，详见 [RPC](rpc.md#错误)。
+除本机 `daemon status` 与无 Daemon 运行时的本机 `doctor` 外，只读查询也经 Daemon 在 `spawn_blocking` 中通过 SQLite WAL 只读连接（带 `busy_timeout`）直接执行，不等待会话写锁，使本机与经 SSH 远程访问得到一致视图且互不阻塞。协议与业务错误约定见 [RPC](rpc.md#错误)。
 
 ### 断开与恢复
 
-同一会话按顺序写入，多个终端可订阅。服务先建立订阅，再补读指定序号以后的持久化事件。实时增量用于显示，已提交事件用于恢复。
+同一会话由单一写入者按顺序写事件，多个终端可同时订阅。服务先注册实时订阅再补读 `after` 之后的持久化事件；实时流确保界面连续，持久化事件确保断开后可精确恢复。
 
-假设用户在事件 12 后离开，回来时服务已写到 17。客户端从 12 继续。即使 17 同时出现在补读和实时流中，客户端按 `seq` 去重也只显示一次。终端可以恢复答复，无需再发一次原任务。`exec` 的客户端在连接中断后重连并用 `session/subscribe` 补读，读到 `turn_finished` 就输出答复，读到 `turn_failed` 或 `turn_cancelled` 就报告原因，按 [CLI](cli.md#退出码) 的退出码结束。
+假设用户在事件 12 后离线，回来时服务已写到 17。客户端从 12 恢复订阅，即使 17 同时出现在补读与实时通道中，客户端按 `seq` 去重也只显示一次，无需重发原任务。`exec` 在连接断开重连后从 `session/subscribe` 读到 `turn_finished` 即输出答复，读到 `turn_failed` 或 `turn_cancelled` 即报告原因并按 [CLI 退出码](cli.md#退出码) 结束。
 
-若服务本身中断，启动时从持久化记录恢复。只留下开始记录的操作可能已经改过磁盘。保留“结果未知”这一事实，让用户或模型根据当前工作区决定下一步。
+若 Daemon 进程本身崩溃或被强杀，重启后从 SQLite 已提交记录恢复。可能已经改变磁盘的未完结执行会被标记为结果未知，恢复机制不自动重跑副作用命令，由用户或模型根据工作区现状决定下一步。
 
-### 安装更新
+### 安装更新与读写分离
 
-`daemon start` 启动或复用后台，`daemon run` 在前台提供服务，`daemon proxy` 把标准输入输出双向转发到本机 `daemon.sock`。`daemon status` 展示 PID、版本、构建匹配情况和活动数。活动工作用 `sessions` 查看，该命令由 Daemon 合并运行状态与历史。
+`daemon start` 启动或复用后台，`daemon run` 在前台运行服务，`daemon proxy` 把标准输入输出与本机 `daemon.sock` 双向转发，`daemon status` 展示 PID、版本、构建匹配与活动会话数；`sessions` 命令则通过 Daemon `sessions/list` 合并历史库与实时状态。
 
-构建标识在编译期生成，跨机器经 SSH 连接时只要源码构建一致即匹配；开始本机工作时如检测到空闲旧后台的构建不匹配会替换它，远程客户端只提示不匹配并继续工作。`daemon stop` 和 `daemon restart` 遇到活动任务会返回 `busy`。
+构建标识在编译期由源码信息生成，本机升级后若检测到旧 Daemon 空闲且 `build_match` 为 `false`，客户端会自动替换重启后台；跨机器经 SSH 连接时只要源码构建一致即匹配，远程版本不一致则只输出警告而不擅自重启远端服务。存在活动回合或撤销时，`daemon stop` 与 `daemon restart` 返回 `busy`。
 
-**读取与执行独立。** 同一会话由一个写入者提交事件。另一个终端查看用量、复制已有答复或浏览上下文时，通过 SQLite WAL 读取已提交的事件，无需等待会话写锁。MCP 连接复用共享的 Tokio 运行时。会话连接与运行资源按实际作用域复用，资源在所属作用域结束时释放。
+同一会话始终由单一写入者提交事件，读取用量、上下文或最后答复则走独立只读连接，不需要等写锁。MCP 连接在 Daemon 内复用共享的 Tokio 运行时，连接与解释器资源严格按所属作用域管理并在结束时回收。
 
-分叉从已提交的历史创建新会话，保留已取消回合的现场，排除正在执行的回合。待交付消息属于原会话，分叉出的会话没有待交付消息。已交付的消息作为 `user_message` 保留。
+`session/fork` 从已提交历史创建新会话，保留已取消回合留下的现场并排除尚未结束的回合。待交付消息只属于原会话，分叉新会话不带旧收件箱；已经交付进入对话的消息则作为 `user_message` 保留在历史中。
 
 ### 在运行中交付消息
 
-[Core](core.md#演进--任务进行中改变方向) 定义四种意图。Daemon 负责让多个终端对同一条消息看到相同的状态。已提交的消息由 Daemon 持有，未提交的草稿留在客户端。TUI 在回合运行时把新消息作为 `queue` 提交，`/steer` 和 `/redirect` 分别发送对应操作。
+[Core](core.md#任务进行中改变方向) 定义四种方向意图，Daemon 负责在多终端并发提交时让所有人看到完全一致的状态。未提交的输入草稿留在客户端本地，已提交的消息由 Daemon 持久化。TUI 在回合运行中提交普通消息发出 `inbox/queue`，`/steer` 和 `/redirect` 分别对应 `inbox/steer` 与 `inbox/redirect`。
 
 | 操作 | 目标 | 会话记录 |
 | --- | --- | --- |
-| queue | 会话 | 保存原文和排队顺序。开始下一回合时关联新 turn_id |
-| steer | 会话和活动回合 | 保存原文和目标 turn_id。交付时关联进入模型输入的 user_message |
-| cancel | 会话和活动回合 | 请求取消，随后记录终止现场 |
-| redirect | 会话和活动回合 | 保存新方向，暂停已有 queue 和未交付的 steer，结算后关联新 turn_id |
-| dismiss | 会话内待交付消息的 seq | 记录放弃，该消息不再交付 |
-| 编辑、重新排队 | queue 或 steer 加 `replaces` | 先记录放弃被替换的消息，再记录新消息，新消息的载荷带 `replaces` |
+| `inbox/queue` | 会话 | 保存原文和排队顺序；开启下一回合时绑定新 `turn_id` |
+| `inbox/steer` | 会话与活动回合 | 保存原文和目标 `turn_id`；交付进模型输入时写入带 `source_seq` 的 `user_message` |
+| `turn/cancel` | 会话与具体回合 | 发起取消信号，等待回合写出终止事件与现场 |
+| `inbox/redirect` | 会话与活动回合 | 记录新方向，暂停原有排队与未交付补充，回合结算后开启新回合 |
+| `inbox/dismiss` | 待交付消息 `seq` | 写入 `inbox_dismissed`，该消息不再进入交付 |
+| 编辑或重新排队 | `queue` / `steer` 带 `replaces` | 同锁下先写 `inbox_dismissed`，再写入新消息（payload 带 `replaces`） |
 
-**接收和交付是两件事。** 服务接收原文后以消息所在事件的 seq 作为引用返回。长命令还在运行时，通信端仍能收件。提交顺序由会话写入者管理，网络连接只订阅。把待交付原文写成用户消息时，同时记录来源 seq。多个待交付补充按收到的顺序进入同一次请求。交付表示已纳入请求，模型执行效果由后续事件说明。
+接收和交付刻意分成两步。Daemon 收到补充消息后立即返回事件 `seq` 作为凭证，确保长命令还在跑时终端和远程渠道也能稳定投递而不被写锁卡死；多条待交付补充按提交顺序在下次组装请求前统一进入输入，由会话写入者决定顺序。
 
-例如，在终端 A 启动构建，终端 B 发来“保留调试符号”后离线。模型给出最终文本之前若已有待交付消息，Core 继续该回合。B 重连后按 seq 补读交付记录，无需重发。若终端 C 已取消任务，尚未交付的内容继续保留，用户可以编辑、取回或重新排队。服务重启后，已经提交的用户消息从历史恢复，尚未提交的操作不会因重新订阅而执行。
+例如，终端 A 启动构建后，终端 B 发来“保留调试符号”并离线。只要回合在结束前检查收件箱并取到这条 `steer`，Core 就继续该回合；B 重连后按 `seq` 补读交付记录就能确认已生效，无需重发。如果终端 C 先取消了任务，未交付的排队消息依然留在收件箱中，用户可继续编辑、撤回或用 `/requeue` 重新排队；如果改向启动了新回合，原队列也会继续暂停，直到用户显式重新安排。
 
-改向的新回合完成后，旧队列仍保持暂停，用户可以取回或重新安排。
-
-**编辑与重新排队。** `queue` 和 `steer` 带 `replaces` 时，服务在同一次写入中先记录 `inbox_dismissed`，再记录新消息，并把被替换的消息从内存里的排队、补充和改向中移除。编辑是用同一种操作发新文本。重新排队是用 `queue` 加 `replaces` 发原文，例如把取消后暂停的排队消息，或已保留的补充放回队列。被替换的消息不存在、已放弃或已交付时返回 `error`，什么都不写。
-
-**一条消息要么被放弃，要么被交付。** 服务把消息从队列取出准备交付的那一刻，就在同一把锁下把它标为交付中。此后对它的 `dismiss` 或 `replaces` 返回 `error`（already delivered），消息照常进入模型输入。
-
-**连续两次改向。** 同一回合结算前再次 `redirect`，后一次覆盖前一次。前一次记为 `inbox_dismissed`，不再待交付，也不会开启回合。
+用 `queue` 或 `steer` 携带 `replaces` 修改或重新排队时，服务在同一次锁定写入中先后落盘 `inbox_dismissed` 与新消息，并移除内存队列中的旧项；目标序号不存在、已放弃或已在交付中时拒绝请求并保持零写入。消息一旦被写入者从队列取出准备交付，就在同一把锁下被标为交付中，此后的 `inbox/dismiss` 或 `replaces` 都会得到 `already_resolved`（或已被交付错误），确保“一条消息要么被放弃，要么被交付”，不会两边落空或重复投递。同一回合尚未结算前再次发送 `redirect`，后一次覆盖前一次，前一次记为 `inbox_dismissed`。
 
 ### 待决定事项
 
-`refine`、`distill` 和 `undo` 需要人决定时，会话的写入者写入 `decision_opened`（`decision_id`、`kind`、`summary`、`paths`、`diff`；设定了超时时还有 `expires_at` 和 `on_timeout`）。订阅该会话的连接和所有 `watch` 都收到它。任何客户端在另一条连接上发送 `decide`：先到的回答生效，随后写入 `decision_resolved`（`decision_id`、`accepted`、回答者的 `origin`），后到的回答得到 `error`（`already_resolved`）。发起者断开不再影响事项。
+当 `refine`、`distill` 或 `session/revert` 需要人工确认时，会话写入者持久化 `decision_opened`（`decision_id` 为小写连字符 UUID，含 `kind`、`summary`、`paths`、`diff`，设定超时时另含 `expires_at` 与 `on_timeout`），订阅该会话的连接和匹配 `events/watch` 都会收到。任何有权限的客户端都可以调用 `decision/answer` 应答，先到者生效并写入 `decision_resolved`（附带回答者的 `origin`），其余客户端收到通知后关闭确认框，后到应答返回 `already_resolved`。发起请求的原终端断开连接不再导致确认直接失败。
 
-没有人回答时，事项按用户配置的 `[decisions.write]` 和 `[decisions.undo]` 处理。`timeout` 到期后按 `on_timeout` 回答，`decision_resolved` 的 `origin` 为 `{"channel": "timeout"}`；没有设定 `timeout` 时一直等到回合被取消，此时按拒绝记录。这两项只从 Daemon 启动时读取的用户配置取得，见 [Bridge](bridge.md#待决定事项)。
+无人应答时，事项按 Daemon 启动时加载的用户配置 `[decisions.write]` 与 `[decisions.undo]` 处理：配置了 `timeout` 则在到期后按 `on_timeout` 自动写入 `decision_resolved`（`origin` 记为 `{"channel": "timeout"}`，让用户事后能辨识哪些改动未经人工审批）；未配置 `timeout` 则持续等待直到有人应答或回合被取消（取消时记为拒绝）。这两节配置不能在工作区或项目文件里覆盖，避免仓库自身内容替用户批准写入。
 
 ### 幂等与来源
 
-`turn`、`queue`、`steer`、`redirect` 可以带 `client_msg_id`。Daemon 在状态库的 `client_messages` 表里记录它和第一次的返回帧；同一 `client_msg_id` 再次到达时返回那一帧并加 `duplicate: true`，不再执行。重复的 `turn` 只得到 `accepted`，不跟随回合，需要结果时对会话 `attach`。第一次请求没有被受理时，这个 id 不保留。
+`turn/start`、`inbox/queue`、`inbox/steer` 与 `inbox/redirect` 支持可选的 `client_msg_id`。Daemon 在状态库的 `client_messages` 表中保存首次受理的返回结果；同一 `client_msg_id` 再次到达时直接返回原结果并标记 `duplicate: true`，避免微信/飞书等渠道重试投递导致同一任务重复执行。未受理成功的请求不保留记录，且 Daemon 启动时会清理上次遗留的未完成占位记录。重复的 `turn/start` 只返回受理结果，订阅进展仍使用 `session/subscribe`。
 
-请求可以带可选的 `origin`（`{"channel": ..., "user": ...}`）。带 `origin` 的请求按用户配置的 `[[remote]]` 检查，权限分级和允许的 project 见 [Bridge](bridge.md#信任模型)。配置里的路径解析成 project 后再比较，会话按其 `project` 判断。不在配置中的来源、权限不够的 op、project 不在允许范围内或未信任，都返回 `error`。没有 `origin` 的请求来自本机用户，不受限制。Daemon 把 `origin` 记入它产生的事件：`turn_started`、收件箱事件、消息回合的 `user_message` 和 `decision_resolved`。
+上述写操作与查询均支持可选 `origin`（`{"channel": ..., "user": ...}`），用于标识飞书等远程渠道来源。`origin` 必须匹配用户配置 `[[remote]]`，其权限模型与允许工作区列表详见 [Bridge 信任模型](bridge.md#信任模型)。Daemon 在检查权限前先把配置中的允许路径和目标会话路径解析为 `project`，再校验信任状态与是否在允许列表中；未配置来源、权限不够、所在项目未信任或不在列表内，一律拒绝并返回 `denied`。没有 `origin` 的连接来自本机同用户客户端，权限不受限制；而经由宿主代理给模型程序的内部方法则启用 `deny_unknown_fields`，禁止伪造 `origin`。所有带 `origin` 的操作都会把来源记入对应历史事件（`turn_started`、收件箱事件、`user_message`、`decision_resolved`）。
 
 ### 启动与配置
 
-Daemon 启动时读取一次自己的用户配置（`--config`、`PRAXIS_CONFIG` 或默认路径；`daemon start` 把调用方用 `--config` 指定的文件传给后台），从中取得 `[[bridge]]`、`[[remote]]` 和 `[decisions]`，之后修改这几项需要重启 Daemon。工作区配置没有这些项。
+Daemon 启动时只读取一次指定用户配置文件（来自 `--config`、`PRAXIS_CONFIG` 或默认 `$HOME/.config/praxis/config.toml`；`daemon start` 会把调用方指定的 `--config` 传递给后台进程），从中加载 `[[bridge]]`、`[[remote]]`、`[decisions]` 与 `[agents]`。修改这些服务端配置需要重启 Daemon 才能生效。通过 `agent/spawn` 派生的子会话也会继承父会话创建时记录的显式 `--config` 路径（`config_path`），不会在子会话中意外退回默认配置文件。
 
-配置中的每个 `[[bridge]]`（`name`、`command`、`args`）在监听建立后启动，标准输出和标准错误写入 `state/bridge-<name>.log`，每次启动时清空。命令退出时 Daemon 把退出状态写进自己的标准错误，不重启；启动失败的也只记录。`stop`、SIGTERM 和 SIGINT 结束 Daemon 时，先向各 bridge 发出 SIGTERM，五秒后仍在的进程被强制结束，然后 Daemon 才退出。
-
+配置中的每个 `[[bridge]]`（`name`、`command`、`args`）在监听 socket 就绪后拉起，标准输出与标准错误重定向至 `<state_dir>/bridge-<name>.log`（每次启动清空）。Bridge 异常退出时 Daemon 只把退出状态记入自身标准错误而不自动拉起；收到 `daemon stop`、`SIGTERM` 或 `SIGINT` 时，Daemon 先向所有受管 bridge 发 `SIGTERM`，等待最多 5 秒，仍未退出的强制终止后再关闭自身。
 
 ### 会话与解释器
 
-Daemon 按 `session_id` 持有 Bash 和 Python 进程。第一次调用某种语言时才启动它。回合结束后释放会话写锁，保留解释器。另一个终端接手同一会话时，可以继续使用此前的变量和函数。空闲解释器不计入活动回合。
+Daemon 按 `session_id` 持久化持有 Bash 与 Python 3 子进程，首次调用对应语言时才按需启动。回合结束释放会话写锁，但保留解释器进程及其内存状态与工作目录，因此后续终端接入同一会话时可以直接复用先前定义的函数和变量；空闲解释器不计入活动回合，不影响 `daemon stop`。
 
-分支和委派会话各自启动解释器。取消或改向打断正在运行的程序时，宿主回收对应的进程组，保留另一个空闲解释器。下一次请求的 Meter 列出仍存活的解释器。Daemon 重启后可以恢复历史，进程内的变量随旧进程结束。
+分叉会话与派生子会话各自启动独立的解释器实例。取消或改向中断正在执行的程序时，宿主回收对应的解释器进程组并置 `stateReset`，同时保留另一个未在执行中的空闲解释器。Daemon 进程重启后可以从事件历史完整恢复对话，但进程内存状态随旧守护进程结束，新会话回合从空解释器开始。
 
 ### 程序如何调用当前宿主
 
-直接运行时由进程内的 Core 持有任务和宿主调用连接。跨终端补充与改向面向 Daemon 托管的回合。单独的脚本若只想读取历史、用量和上下文，可直接访问已提交记录。
+直接运行（`--foreground`）时由当前进程内的 Core 直接持有会话写入权与宿主回连端点；Daemon 托管模式下则由 Daemon 内的会话持有写入权，并将跨终端补充、改向、子会话控制、跨会话协作与组操作统一纳入单写者协调。
 
-直跑和托管使用相同的回连方式。宿主给每次 Bash 或 Python 调用提供临时本地连接地址和本次调用的凭据。宿主从连接确定 session_id、turn_id 和 execution_id，子命令沿用当前会话的写入者与取消信号。本次调用结束后释放回连端点。回连是独立于 `daemon.sock` 的另一套协议，每次执行各自建立连接，格式见 [Core](core.md#哪些能力仍然需要宿主)。`agent.*` 由宿主转给 Daemon 执行，见上表。`agent.wait` 和 `agent.events` 只在这条回连上流动；客户端断开只结束这次等待或这次事件流，不取消子会话。
+两种模式共用同一套基于临时 Unix socket（`/tmp/prx-*`）与环境变量 `PRAXIS_HOST`、`PRAXIS_CALL_TOKEN` 的回连通道，每次 `shell` 或 `python` 调用单独分配并在调用结束时回收，协议格式见 [Core](core.md#哪些能力仍然需要宿主)。宿主在代理 `agent/*`、`session/*`（跨会话协作）与 `group/*` 请求时自动绑定当前调用方会话与回合标识，`agent.wait`、`agent.events`、`session.events`、`session.ask` 与 `group.wait` 在该回连上流式转发通知；客户端提前断开等待或事件流连接只结束本次观察，不会取消目标子会话或兄弟会话。
 
-`praxis host process start` 把进程交给回合。宿主用独立进程组启动它，返回 taskId 和 outputId。发起它的调用返回或超时后，下一条命令仍能读取同一任务。显式停止或回合结束时，宿主回收进程组，日志仍可通过 outputId 查询。
-
-## 演进 · 后台工作与通知
-
-**让状态主动抵达客户端。** 从已有事件生成跨会话状态变化。关注事项保留来源标识，重新连接时沿用已读位置。人看到的顺序由 [TUI](tui.md#人在别处时) 定义。服务记录等待回应的时间，用户实际花了多少注意力仍需独立判断。
-
-**停止与重启。** 有活动回合时列出对应会话。用户可以选择 `--when-idle`，等当前工作结束后再停止或重启。
+`praxis host process start` 启动的后台任务归属所属回合：宿主在独立进程组启动它并返回 `taskId` 与 `outputId`，原命令返回或超时后同回合后续程序仍可读取其输出，回合正常结束、失败或被取消时宿主统一回收进程组，产物日志持续保留可供查询。

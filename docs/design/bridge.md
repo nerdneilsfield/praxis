@@ -1,16 +1,16 @@
 # Bridge · 从别处接手工作
 
-[设计哲学](SPEC.md) · [Daemon](daemon.md) · [TUI](tui.md)
+[设计哲学](SPEC.md) · [Daemon](daemon.md) · [RPC](rpc.md) · [TUI](tui.md)
 
-用户离开电脑后，仍想在手机上看到构建做完了没有、补一句要求、批准一次写入。飞书、Telegram、Slack 或网页都可以作为这样的渠道。Praxis 不为每个渠道写一套集成，而是让 Daemon 提供一组渠道无关的操作和通知；每个渠道由一个独立的 bridge 进程接入，负责鉴别渠道上的用户、把消息转成 Daemon 请求、把通知渲染成渠道里的卡片。
+用户离开电脑后，仍想在手机上看到构建做完了没有、补一句要求、批准一次写入。飞书、Telegram、Slack 或网页都可以作为这样的渠道。Praxis 不为每个渠道在核心内实现一套集成，而是让 Daemon 提供渠道无关的 JSON-RPC 操作与通知流；每个渠道由独立的 bridge 进程接入，只负责鉴别外部身份、把消息转成 RPC 请求、把事件渲染成渠道界面。
 
-此前为 paseo、orca 和 herdr 写的三个飞书接入几乎是同一份代码的三次移植：会话绑定、本地排队、消息去重、轮询差分、判断回合是否真正结束、审批回复。其中多数是因为被控工具没有结构化的事件和队列。Praxis 的 Daemon 已经持有收件箱、回合事件和取消信号，本设计补上剩下的部分，使 bridge 只剩渠道相关的代码。
+在先前为多个项目做飞书接入的实践中，会话绑定、本地排队、去重、轮询状态、判断回合是否结束、卡片审批回复往往要在每个接入里重写一遍，根源是被控工具本身缺乏结构化的事件流和收件箱。Praxis 的 Daemon 已经持有收件箱、全生命期事件、幂等表与决策超时机制，使外部 bridge 只需专注渠道侧交互。
 
 ## 形态
 
-Bridge 是普通进程，像 TUI 和 ACP 一样连接 `state/daemon.sock`，使用 [Daemon 线格式](daemon.md#线格式)。用户可以用任何语言写 bridge；协议是逐行 JSON，不需要 SDK。
+Bridge 是普通外部进程，与 TUI、ACP 一样连接 `<state_dir>/daemon.sock`（权限 `0600`），通过长连接 JSON-RPC 2.0 协议通信，也可经 `praxis daemon proxy` 连接远端机器上的 Daemon（见 [RPC](rpc.md)）。由于采用逐行 JSON 与标准 `praxis daemon schema`，外部可用任何语言编写，不强制使用 Rust SDK。
 
-Daemon 可以代为启动 bridge。配置中每个 `[[bridge]]` 项给出名称、命令和参数：
+Daemon 可以随服务代管 bridge。用户配置中每条 `[[bridge]]` 给出 `name`、`command` 与 `args`：
 
 ```toml
 [[bridge]]
@@ -19,19 +19,17 @@ command = "praxis-feishu"
 args = ["--config", "~/.config/praxis-feishu.toml"]
 ```
 
-Daemon 启动时运行它们，停止时结束它们，bridge 的输出写入 `state/bridge-<name>.log`，每次启动时清空。Bridge 退出后 Daemon 把退出状态写进自己的标准错误，不自动重启；启动失败的也只记录。停止时 Daemon 先向 bridge 发出 SIGTERM，五秒后仍在的进程被强制结束。不在配置中的 bridge 可以由 systemd 等外部工具启动，行为相同。
+Daemon 在监听就绪后启动全部受管 bridge，把标准输出与标准错误重定向到 `<state_dir>/bridge-<name>.log`（每次 Daemon 启动清空）。Bridge 退出时，Daemon 仅在自身标准错误记录退出状态而不自动重启；收到停机信号时先向各 bridge 发送 `SIGTERM`，5 秒后强制结束仍存活的进程。用户也可改由 `systemd` 等进程管理器独立启动 bridge，行为完全一致。`[[bridge]]`、`[[remote]]` 与 `[decisions]` 均只从启动 Daemon 的用户配置文件加载，修改后需重启 Daemon 生效。
 
-`[[bridge]]`、`[[remote]]` 和 `[decisions]` 只从 Daemon 自己的用户配置读取：`--config`、`PRAXIS_CONFIG` 或默认路径，`praxis daemon start` 会把调用方用 `--config` 指定的文件传给后台。Daemon 启动时读一次，修改后要重启。
-
-不采用 Daemon 内置 HTTP 服务，因为它要求 Daemon 自己处理网络鉴权，扩大了攻击面。不复用 ACP，因为 ACP 是编辑器协议，没有会话列表、收件箱、跨会话通知和待决定事项。
+Daemon 不内置 HTTP 服务端，避免把网络端口暴露与外部 OAuth/Webhook 验签耦合进核心进程扩大攻击面；也不复用编辑器协议 ACP，因为 ACP 面向编辑器单会话交互，缺少全局会话监控、收件箱插队与跨端审批。
 
 ## 信任模型
 
-远程渠道能发消息，就能让模型执行任意代码。所以边界划在两处。
+远程渠道能触发工作区内的代码执行，因此将身份认证与动作授权清晰划成两层。
 
-Bridge 负责证明“渠道上的这个人是谁”。它用渠道自己的机制校验发送者，例如飞书的 `open_id`、只接受私聊、拒绝被转发到群里的卡片，然后在每个请求上标出 `origin`：`{"channel": "feishu", "user": "ou_..."}`。
+Bridge 负责“验证渠道上的这个人是谁”，通过渠道自身安全机制（如校验飞书 `open_id`、限制只接受私聊、拒绝群里转发的卡片操作等）确认发送者后，在转发给 Daemon 的请求参数中附上 `origin`（如 `{"channel": "feishu", "user": "ou_..."}`）。本地 Unix socket 限制只有同一操作系统用户进程能够连接，Daemon 信任连接其上的 bridge 进程，据此把 `origin` 作为审计与授权依据。
 
-Daemon 负责决定“这个人能做什么”。配置中的 `[[remote]]` 列出允许的来源和各自的权限：
+Daemon 负责“决定这个人能做什么”。用户配置通过 `[[remote]]` 声明允许的 `origin`、权限集合及允许访问的工作区路径：
 
 ```toml
 [[remote]]
@@ -41,97 +39,59 @@ allow = ["read", "message", "decide"]
 workspaces = ["~/src/praxis"]
 ```
 
-| 权限 | 包含的操作 |
+| 权限级别 | 允许调用的方法范围 |
 | --- | --- |
-| `read` | `watch`、`attach`，以及 bridge 自己读取 SQLite |
-| `message` | `turn {"message"}`、`queue`、`steer`、`redirect`、`dismiss`、`cancel` |
-| `control` | `control`，以及 `turn` 的压缩、整理和提炼 |
-| `decide` | `decide`，即回答写入确认和撤销预览 |
+| `read` | 会话与工作区只读查询、`sessions/list`、`session/subscribe`、`events/watch`、`session/watches`、`session/resolve`、`group/list`、`group/members`、`group/wait` |
+| `message` | `turn/start`（仅消息回合）、`turn/cancel`、`inbox/queue`、`inbox/steer`、`inbox/redirect`、`inbox/dismiss` |
+| `control` | `control/apply`、`turn/start`（`Compact`/`Refine`/`Distill`）、`session/name`、`session/unwatch`、`session/worktreeRemove`、`group/get`、`group/add`、`group/send`、`group/cancel` |
+| `decide` | `decision/answer`（回答写入确认或撤销预览） |
 
-带 `origin` 的请求只能作用于 `workspaces` 中且已被信任的工作区。不在配置中的来源一律返回 `error`。没有 `origin` 的请求来自本机用户，权限不受限制。Daemon socket 仍是 `0600`，只有同一用户的进程能连接；bridge 进程本身是可信的，它对 `origin` 的声明是 Daemon 执行策略的依据。
+允许策略以 `project` 与项目信任同时作为硬边界。配置 `workspaces` 中的路径支持 `~` 与环境变量展开并规范化为 `project`（git 仓库主检出：git common dir 设了 `core.worktree` 时按它解析，否则取公共目录上级；非 git 目录为其自身）。只有当该 `project` 既出现在来源的 `workspaces` 中、又已在 `projects.toml` 处于受信任状态时，请求才会被放行。主检出与其下属 git worktree 共用同一个 `project` 与授权范围。对已存在组执行远程操作时，只有组内**所有成员**所属 `project` 都通过来源权限检查且 `group/send` 携带非空 `session_id` 时才允许操作；`group/list` 只返回全员可见的组（空组无成员隔离问题，可见）。
 
-`workspaces` 里的路径可以带 `~`，展开后必须是绝对路径。请求到达时把路径解析成 project 再比较：git 仓库取主检出，非 git 目录就是该目录。会话是否被允许，看它的 project 是否在这份列表里。工作区是否已信任在请求到达时检查，`watch` 在订阅时检查。表中没有列出的 op（`undo`、`status`、`stop`）对远程来源一律返回 `error`。带 `origin` 的 `watch` 不带 `workspace` 时，只转发该来源被允许且已信任的 project。
+下列操作对远程 `origin` 一律拒绝返回 `denied`：`daemon/status`、`daemon/stop`、`session/revert`、`session/fork`、`workspace/trust`（带 `set` 变更信任状态时），以及 `workspace/complete` 中传入绝对路径。所有携带 `origin` 的写操作均会在产生的历史事件（`turn_started`、收件箱事件、`user_message`、`decision_resolved`）中持久化 `origin` 字段，确保在任意终端回看都能追溯某句输入或某次审批究竟来自何处。
 
-带 `origin` 的写操作把它记入产生的历史事件（`inbox_queued`、`user_message`、`decision_resolved` 等的 `origin` 字段）。用户在任何终端都能看到某条消息或某次批准来自哪个渠道的谁。
+## Daemon 侧支撑能力
 
-## Daemon 侧
+Daemon 为跨终端及远程 bridge 提供四项基础设施，TUI 与其他长连接客户端同样使用它们。
 
-本设计对 Daemon 增加四项能力。TUI 同样使用它们。
+### 全局生命周期订阅 `events/watch`
 
-### 全局订阅 `watch`
+`session/subscribe` 只面向单个已知会话，而空闲状态的界面或独立 bridge 需要跨全部会话发现新工作与新审批，因此提供 `events/watch`。它只转发以下 15 种生命周期事件，不推送模型输出字符增量，需要实时打字流时再对具体会话调用 `session/subscribe`：
 
-`attach` 只订阅一个会话。远程渠道和空闲的 TUI 需要知道所有会话里发生了什么，所以新增 `watch`：
+- 回合生命周期：`turn_started`、`turn_finished`、`turn_failed`、`turn_cancelled`
+- 收件箱流转：`inbox_queued`、`inbox_steered`、`inbox_redirected`、`inbox_dismissed`
+- 审批与待决定：`decision_opened`、`decision_resolved`
+- 多会话与协作：`question_asked`、`question_answered`、`agent_spawned`、`group_changed`、`unattended_limit`
 
-| op | 必填字段 | 可选字段 | 返回的帧 |
-| --- | --- | --- | --- |
-| `watch` | 无 | `after`、`workspace`、`origin` | `watching`、`after` 之后的 `event`、`caught_up`，之后持续转发 |
+每条通过 `events/notification` 送达的事件除了会话内 `seq`，都带有历史库全局递增序 `cursor` 以及 `session_id`、`workspace`、`project`。Bridge 只需在本地记录已处理的最大 `cursor`，断线重启后带 `after: cursor` 重新订阅，Daemon 即可先补读错过的事件并在衔接点发送 `state`（`caught_up: true`），之后继续实时转发；重连衔接处若出现相同 `cursor` 的重复事件，按 `cursor` 去重即可。
 
-`watch` 只转发会话生命周期事件：`turn_started`、`turn_finished`（带答复全文）、`turn_failed`、`turn_cancelled`、收件箱事件、`decision_opened`、`decision_resolved`、`agent_spawned`。其中 `turn_started` 是新增的事件种类，在回合登记时写入，字段为回合类型（消息、压缩、整理、提炼）和 `origin`；新会话的第一个 `turn_started` 就是它出现的信号。`watch` 不转发模型输出的增量，需要实时显示答复的客户端再对具体会话 `attach`。
+带 `origin` 订阅 `events/watch` 时：若传入 `workspace`，该路径会先解析成 `project` 并核对是否在已放行列表中；若省略 `workspace`，Daemon 只转发来源于已放行且受信任 `project` 的事件。
 
-每个 `event` 帧在 `seq` 之外带 `cursor`，即事件在历史库中的全局顺序号。客户端保存最后处理的 `cursor`，重连时作为 `after` 传入，Daemon 从历史库补读中间的事件。Bridge 由此在重启后恢复，不需要自己保存会话状态。
-
-`watching` 帧没有其他字段，`after` 省略时取 0。转发的 `event` 帧另带 `session_id`、`workspace` 和 `project`。同一条连接上，实时事件按 `cursor` 递增到达；`caught_up` 之后的最初几帧可能与补读重复，`cursor` 相同，按 `cursor` 去重即可。
-
-`turn_started` 的 payload 是 `kind`（`message`、`compact`、`refine`、`distill`）和 `origin`。只有经 Daemon 运行的回合写它；`exec --foreground` 直跑和子智能体的回合没有这个事件。回合在自己的结束事件之前失败或被取消时（例如压缩请求返回了工具调用），Daemon 补写 `turn_failed` 或 `turn_cancelled`，bridge 据此定稿卡片；没有可压缩内容的压缩回合只写 `turn_started`。
+`turn_started` 在回合被 Daemon 登记执行时立即写入（包括用户直接开启的回合与派生的子会话回合，payload 含 `kind`、`depth`、`unattended` 及可选的 `origin`/`from`/`from_name`），成为新会话或新回合出现的第一信号。只有 `exec --foreground` 不经 Daemon 本地直跑，不会写出 `turn_started` 也不参与实时广播。即使遇到无可压缩内容、`compact` 结束时同样会写入 `turn_finished`（`payload.text` 为压缩报告），回合中途出错或被取消也会由 Daemon 补写 `turn_failed` 或 `turn_cancelled`，保证卡片与状态监听总有明确终点。
 
 ### 待决定事项
 
-今天，写入确认（`confirm`）和撤销预览（`undo_confirm`）只发给发起请求的那条连接，发起者断开就按拒绝处理。远程渠道往往不是发起者，于是无法回答。
+当 `refine`、`distill` 或 `session/revert` 需要人工决定时，会话写入 `decision_opened`（`decision_id` 为小写连字符 UUID，含 `kind`、`summary`、`paths`、`diff`，配置了超时时含 `expires_at` 毫秒时间戳与 `on_timeout`）。所有订阅该会话的连接和匹配的 `events/watch` 都会收到通知，任何具备 `decide` 权限的客户端均可在独立请求中发起 `decision/answer`：先到的应答写入 `decision_resolved`（附回答者 `origin`，本机用户不带 `origin`），后到应答返回 `already_resolved`。发起确认的原始终端即使中途断开，待决定事项也不会关闭。
 
-改为：需要人决定时，会话写入事件 `decision_opened`，字段为 `decision_id`、`kind`（`write` 或 `undo`）、`summary`、`paths` 和 `diff`。所有订阅该会话的连接和所有 `watch` 都会收到它。任何有权限的客户端用 `decide` 回答：
+长时间无人值守任务可通过 Daemon 启动时的用户配置 `[decisions.write]` 与 `[decisions.undo]` 设定到期行为（如 `timeout = "20m"`、`on_timeout = "deny"`）。到期前以人工回答为准；到期时 Daemon 按 `on_timeout` 自动记录 `decision_resolved`（`origin` 记为 `{"channel": "timeout"}`）；未设超时则持续挂起直到人工回答或所属回合取消（取消时按拒绝结案）。工作区或项目配置无权修改这两节规则，防止仓库内容替用户批准写入。由于 JSON-RPC 连接并发派发，`decision/answer` 与其他写操作互不阻塞。
 
-| op | 必填字段 | 可选字段 | 返回的帧 |
-| --- | --- | --- | --- |
-| `decide` | `session_id`、`decision_id`、`accepted` | `origin` | `decided`，或 `error`（`already_resolved`） |
+### 幂等 `client_msg_id`
 
-先到的回答生效，Daemon 在会话的写入者里完成判断，随后写入 `decision_resolved`（带 `accepted` 和 `origin`），其他客户端据此关闭各自的确认框或卡片。发起者断开不再视为拒绝。`praxis exec` 在非终端下立即回答拒绝，`--yes` 时回答接受，行为与 [CLI](cli.md) 的规定一致。
+网络渠道常因超时重试投递同一条消息。`turn/start`、`inbox/queue`、`inbox/steer` 与 `inbox/redirect` 支持携带 `client_msg_id`（例如飞书消息的 `message_id`）。Daemon 在状态库的 `client_messages` 表记录该键及首次受理返回结果；重复到达时直接返回原结果并附加 `duplicate: true`，不再重复执行或重复入队。如果首次请求未获受理则不保留记录，Daemon 启动时也会清理上一次进程遗留的无结果占位记录。重复的 `turn/start` 只返回受理结果，需要结果文本时按返回 `session_id` 调用 `session/subscribe`。
 
-没有人回答时，事项默认一直等待，直到被回答或回合被取消。长时间任务可以按事项种类设定超时后的默认回答：
+## Bridge 侧职责
 
-```toml
-[decisions.write]
-timeout = "20m"
-on_timeout = "accept"   # 或 "deny"
+以下状态管理与界面适配留给各个 bridge 实现：校验渠道身份并过滤非私聊或转发来源；维护渠道会话/话题与 Praxis `session_id` 之间的绑定关系；按渠道形态节流渲染消息卡片（如限制刷新频率、长文本截断提示、完结后补发提醒通知）并把按钮点击映射为 `decision/answer`、`turn/cancel` 或 `inbox/steer`。Bridge 不需要自己实现排队队列、轮询状态机或完成判定，这些均由 Daemon 的收件箱与事件流提供。
 
-[decisions.undo]
-timeout = "10m"
-on_timeout = "deny"
-```
+## 飞书 bridge 典型流程
 
-设定了超时的事项，`decision_opened` 带 `expires_at` 和 `on_timeout`，TUI 和远程卡片据此显示倒计时和到期后的结果。到期时 Daemon 按 `on_timeout` 回答，`decision_resolved` 的 `origin` 为 `{"channel": "timeout"}`，用户事后能看出这次写入是自动批准的。到期前任何人回答，都以人的回答为准。这两项只从用户配置读取，工作区里的配置文件不能设置，避免仓库内容替用户批准写入。`timeout` 的写法如 `90s`、`20m`、`1h`；`on_timeout` 省略时为 `deny`。
-
-几个字段的取值：`decision_id` 是随机的 128 位十六进制串。`summary` 对写入是 `write <路径>`，对撤销是预览的首行；`paths` 是涉及的文件；`diff` 对撤销是预览全文。`expires_at` 是 Unix 毫秒时间戳。`decision_resolved` 的 payload 是 `decision_id`、`accepted` 和回答者的 `origin`，本机用户回答时不带 `origin`。回合被取消时，没有回答的事项按拒绝写入 `decision_resolved`，不带 `origin`。`decide` 和其他 op 一样独占一条连接。
-
-### 幂等
-
-渠道会重复投递同一条消息。`turn`、`queue`、`steer` 和 `redirect` 接受可选的 `client_msg_id`。Daemon 在历史库中记录它与产生的会话和 seq；同一 `client_msg_id` 再次到达时，返回第一次的结果并标记 `duplicate: true`，不再执行。飞书 bridge 直接用飞书的 `message_id`。
-
-第一次请求没有被受理时，这个 id 不保留，重发会再执行一次；上一个 Daemon 留下的、没有回答的 id 在启动时清理。重复的 `turn` 只得到 `accepted`，不跟随回合，需要答复时对会话 `attach`。
-
-### 来源字段
-
-上述写操作都接受可选的 `origin`，按[信任模型](#信任模型)检查权限并记入事件：`turn_started`、收件箱事件、消息回合的 `user_message` 和 `decision_resolved`。`cancel` 产生的 `turn_cancelled` 不带 `origin`。
-
-## Bridge 侧的职责
-
-以下是 Daemon 不承担、留给每个 bridge 的事情：
-
-- 校验渠道用户身份，拒绝非本人或非私聊的输入；
-- 把渠道里的一个对话或话题绑定到一个会话，保存在 bridge 自己的状态里；
-- 渲染：一个回合一张卡片，最多每秒更新一次；回合结束时更新卡片，再单独发一条消息触发手机通知；长答复截断并给出继续阅读的方式；
-- 把卡片上的按钮转成 `decide`、`cancel` 或 `steer`。
-
-Bridge 不需要自己排队、轮询或判断回合是否结束，这些由 Daemon 的收件箱和事件给出。
-
-## 飞书 bridge 的主要流程
-
-1. 启动时连接 Daemon，发送 `watch`，`after` 取上次保存的 `cursor`。
-2. 收到飞书消息，校验发送者，查出绑定的会话。会话空闲时发 `turn {"message"}`，有活动回合时发 `queue`；用户用 `/steer` 前缀时发 `steer`。请求带 `origin` 和 `client_msg_id = message_id`。
-3. 收到该会话的 `turn_started` 后发一张回复卡片，并对会话 `attach`，把增量按秒合并后更新卡片。
-4. 收到 `decision_opened` 时发审批卡片。用户点击后发 `decide`，按返回的 `decided` 或 `already_resolved` 更新卡片。
-5. 收到 `turn_finished` 或 `turn_failed` 时定稿卡片，再发一条完成提醒，保存 `cursor`。
-6. 断线或重启后回到第 1 步，Daemon 补齐中间的事件。
+1. 启动后建立长连接并发送 `initialize`，按上次落盘的最大 `cursor` 订阅 `events/watch`。
+2. 收到飞书私聊消息后校验发送者，查出绑定的会话（若首轮则选定已放行的默认或指定工作区）；空闲时调用 `turn/start`，忙碌时调用 `inbox/queue`（带 `/steer` 前缀则调用 `inbox/steer`），请求附上 `origin` 与 `client_msg_id`。
+3. 收到该会话的 `turn_started` 事件后发出一张回复卡片，并调用 `session/subscribe` 按 `after` 跟随流式文本增量节流更新卡片。
+4. 收到 `decision_opened` 时发送带摘要或 diff 预览的审批卡片，点击按钮后发送 `decision/answer` 并根据 `{resolved}` 或 `already_resolved` 更新卡片状态。
+5. 收到 `turn_finished`、`turn_failed` 或 `turn_cancelled` 后定稿回复卡片、发送结束通知并持久化最新 `cursor`。
+6. 进程重启或网络重连后回到第 1 步，从最近 `cursor` 补齐缺失事件，不丢失进度与审批态。
 
 ## 不做的事
 
-不在 Daemon 中实现任何具体渠道。不支持附件和图片输入。不提供多人共享同一会话的角色模型，`[[remote]]` 只按来源授权。
+不在 Daemon 内实现任何具体外部消息协议，不支持多媒体图片/附件输入，也不提供同一会话内多角色细粒度权限模型——`[[remote]]` 始终按配置来源与 `project` 白名单整体授权。
