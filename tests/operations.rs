@@ -1,7 +1,8 @@
-use std::process::Command;
-use tempfile::TempDir;
+mod common;
 
-struct Cli(TempDir);
+use std::process::Command;
+
+struct Cli(common::Scratch);
 
 impl Cli {
     fn run(&self, args: &[&str]) -> String {
@@ -23,22 +24,10 @@ impl Cli {
         String::from_utf8(out.stdout).unwrap()
     }
 }
-impl Drop for Cli {
-    fn drop(&mut self) {
-        if !std::thread::panicking() {
-            return;
-        }
-        let _ = Command::new(env!("CARGO_BIN_EXE_praxis"))
-            .arg("--state-dir")
-            .arg(self.0.path().join("state"))
-            .args(["daemon", "stop"])
-            .output();
-    }
-}
 
 #[test]
 fn version_and_local_diagnostics_without_a_model() {
-    let cli = Cli(tempfile::tempdir().unwrap());
+    let cli = Cli(common::Scratch::new("praxis-ops-"));
     for arg in ["--version", "-V"] {
         assert_eq!(
             cli.run(&[arg]).trim(),
@@ -53,7 +42,7 @@ fn version_and_local_diagnostics_without_a_model() {
 
 #[test]
 fn detached_daemon_lifecycle() {
-    let cli = Cli(tempfile::tempdir().unwrap());
+    let cli = Cli(common::Scratch::new("praxis-ops-"));
     let daemon = |action| cli.run(&["daemon", action]);
     assert!(daemon("start").contains("started"));
     let first = daemon("status");
@@ -73,7 +62,7 @@ fn a_new_installation_replaces_the_idle_daemon() {
         os::unix::net::UnixListener,
     };
 
-    let cli = Cli(tempfile::tempdir().unwrap());
+    let cli = Cli(common::Scratch::new("praxis-ops-"));
     let state = cli.0.path().join("state");
     std::fs::create_dir_all(&state).unwrap();
     let socket = praxis::daemon::socket_path(&state);
@@ -142,7 +131,7 @@ fn a_new_installation_replaces_the_idle_daemon() {
 
 #[test]
 fn workspace_commands_run_without_credentials() {
-    let cli = Cli(tempfile::tempdir().unwrap());
+    let cli = Cli(common::Scratch::new("praxis-ops-"));
     for args in [&["mcp"][..], &["skills"], &["models"], &["help"]] {
         assert!(!cli.run(args).trim().is_empty(), "{args:?}");
     }
