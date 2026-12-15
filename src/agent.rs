@@ -2143,12 +2143,21 @@ pub(crate) fn open_spawned(
     } else {
         None
     };
-    let fixed = history::stored_config(&config.state_dir, parent)?;
+    let mut fixed = history::stored_config(&config.state_dir, parent)?;
+    fixed.mcp_env_references = config.mcp_env_references.clone();
     let body = history::snapshot_body(&config.state_dir, parent)?;
-    let trusted = body
-        .get("project_trusted")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    if !config.project_trusted
+        && body
+            .get("project_trusted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    {
+        return Err(format!(
+            "session {parent} was created while this project was trusted, but that trust is now \
+             revoked or unset. Reopen the project after deciding trust before spawning from it"
+        )
+        .into());
+    }
     let mut history = History::create(
         &parent_workspace,
         &config.state_dir,
@@ -2175,7 +2184,7 @@ pub(crate) fn open_spawned(
         history,
         fixed,
         config.model_catalog(),
-        trusted,
+        config.project_trusted,
         config.mcp.clone(),
         Skills::from_config(config),
         0,
