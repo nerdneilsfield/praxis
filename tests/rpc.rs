@@ -414,6 +414,14 @@ fn setup_gateway_daemon(
     root: &Path,
     base_url: &str,
 ) -> Result<(PathBuf, PathBuf, PathBuf, DaemonGuard)> {
+    setup_gateway_daemon_with(root, base_url, "")
+}
+
+fn setup_gateway_daemon_with(
+    root: &Path,
+    base_url: &str,
+    extra: &str,
+) -> Result<(PathBuf, PathBuf, PathBuf, DaemonGuard)> {
     let home = root.join("home");
     let workspace = root.join("ws");
     let state = root.join("state");
@@ -424,7 +432,7 @@ fn setup_gateway_daemon(
     fs::write(
         &config_path,
         format!(
-            "[model]\nname = \"rpc-test\"\nbase_url = \"{base_url}\"\n[execution]\nenv_exclude = ['CARGO_PKG_*']\nresult_bytes = 1024\n"
+            "[model]\nname = \"rpc-test\"\nbase_url = \"{base_url}\"\n[execution]\nenv_exclude = ['CARGO_PKG_*']\nresult_bytes = 1024\n{extra}"
         ),
     )?;
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_praxis"));
@@ -2398,6 +2406,110 @@ async fn auto_time_budget_does_not_cancel_a_turn_after_stop_or_restart() -> Resu
     gateway.respond(final_answer("finished"))?;
     let (kind, payload) = wait_next_turn_end(&mut sub).await?;
     assert_eq!(kind, "turn_finished", "{payload}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn auto_turns_do_not_consume_unattended_wakes() -> Result<()> {
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) = setup_gateway_daemon_with(
+        &root.path,
+        &gateway.base_url(),
+        "[agents]\nmax_unattended_wakes = 1\n",
+    )?;
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-auto-wakes-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let created: SessionCreateResult = client
+        .request(
+            "session/create",
+            SessionCreateParams {
+                workspace: workspace.display().to_string(),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(config_path.display().to_string()),
+                origin: None,
+            },
+        )
+        .await?;
+    let session_id = created.session_id;
+    let _: Value = client
+        .request(
+            "control/apply",
+            praxis::rpc::types::ControlApplyParams {
+                session_id: session_id.clone(),
+                control: praxis::ControlOp::SetGoal {
+                    text: "ship auto".into(),
+                    check: Some("true".into()),
+                },
+                workspace: Some(workspace.display().to_string()),
+                base_url: None,
+                config: Some(config_path.display().to_string()),
+                origin: None,
+            },
+        )
+        .await?;
+    let mut sub = client.subscribe_session(&session_id, 0).await?;
+    let _: Value = client
+        .request(
+            "control/apply",
+            praxis::rpc::types::ControlApplyParams {
+                session_id: session_id.clone(),
+                control: praxis::ControlOp::StartAuto {
+                    turns: Some(3),
+                    time_ms: None,
+                    cost_usd: None,
+                },
+                workspace: Some(workspace.display().to_string()),
+                base_url: None,
+                config: Some(config_path.display().to_string()),
+                origin: None,
+            },
+        )
+        .await?;
+    for turn in 1..=3 {
+        let request = tokio::time::timeout(Duration::from_secs(5), gateway.next_request())
+            .await
+            .map_err(|_| format!("missing auto turn {turn} request"))??;
+        let input = request["input"].to_string();
+        assert!(
+            input.contains(&format!("自主第 {turn}/3 轮")),
+            "turn {turn}: {request}"
+        );
+        gateway.respond(final_answer(&format!("turn {turn} done")))?;
+    }
+    let stopped = loop {
+        match tokio::time::timeout(Duration::from_secs(5), sub.next()).await? {
+            Some(Ok(SessionNotification::Event { kind, payload, .. }))
+                if kind == "auto_stopped" =>
+            {
+                break payload["reason"].as_str().unwrap_or_default().to_owned();
+            }
+            Some(Ok(_)) => continue,
+            other => return Err(format!("expected auto_stopped, got {other:?}").into()),
+        }
+    };
+    assert!(stopped.contains("turns 3/3"), "{stopped}");
+    let hist: SessionHistoryResult = client
+        .request(
+            "session/history",
+            SessionHistoryParams {
+                session_id,
+                after: 0,
+                limit: None,
+                origin: None,
+            },
+        )
+        .await?;
+    for event in hist.events.iter().filter(|ev| ev.kind == "turn_started") {
+        assert_eq!(event.payload["unattended"], 0, "{event:?}");
+    }
     Ok(())
 }
 

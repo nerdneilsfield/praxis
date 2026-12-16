@@ -2831,6 +2831,7 @@ fn queue_busy_send(
 
 fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
     let depth = message_depth(send);
+    let auto = send.from == "auto";
     let slot = slot(&svc.registry, &svc.state, id)?;
     {
         let _lifecycle = svc.lifecycle.lock().unwrap();
@@ -2842,7 +2843,7 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
         if guard.undoing {
             return Err(format!("session {id} has an undo in progress").into());
         }
-        if guard.user_paused || depth_blocked(svc, send) {
+        if guard.user_paused || (!auto && depth_blocked(svc, send)) {
             return retain_send(svc, &slot, &mut guard, send, depth);
         }
         if guard.working {
@@ -2869,7 +2870,7 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
     if guard.undoing {
         return Err(format!("session {id} has an undo in progress").into());
     }
-    if guard.user_paused || depth_blocked(svc, send) {
+    if guard.user_paused || (!auto && depth_blocked(svc, send)) {
         return retain_send(svc, &slot, &mut guard, send, depth);
     }
     if guard.working {
@@ -2877,7 +2878,7 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
     }
     ensure_not_foreground(&svc.state, id, &guard)?;
     let mut session = Session::resume(&config, id)?;
-    if !admit_unattended(svc, &slot, &mut guard)? {
+    if !auto && !admit_unattended(svc, &slot, &mut guard)? {
         return retain_send(svc, &slot, &mut guard, send, depth);
     }
     let next_id = session.next_turn()?;
@@ -4341,6 +4342,9 @@ fn close(
         if message.from.is_none() {
             guard.user_paused = false;
             let _ = history::set_unattended(&svc.state, &slot.id, 0);
+            break Some(message);
+        }
+        if message.from.as_deref() == Some("auto") {
             break Some(message);
         }
         match admit_unattended(svc, slot, &mut guard) {
