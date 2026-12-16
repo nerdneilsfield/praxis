@@ -1825,10 +1825,16 @@ impl Session {
                 delegation,
                 &config,
             );
-            if let Some(Verdict::Block(reason)) = verdicts
-                .into_iter()
-                .find(|verdict| matches!(verdict, Verdict::Block(_)))
-            {
+            let mut blocked = None;
+            for verdict in verdicts {
+                match verdict {
+                    Verdict::Block(reason) => {
+                        blocked.get_or_insert(reason);
+                    }
+                    Verdict::Note(text) => self.notes.push((HookEvent::BeforeExecution, text)),
+                }
+            }
+            if let Some(reason) = blocked {
                 let output = json!({"error": reason}).to_string();
                 event["error"] = json!(reason);
                 event["output"] = json!(output);
@@ -3222,6 +3228,33 @@ mod tests {
                 note
             ]
         );
+    }
+
+    #[test]
+    fn what_a_before_execution_hook_says_reaches_the_model_or_the_user() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = hooked_session(
+            root.path(),
+            "[[hooks]]\nevent = \"before_execution\"\ncommand = \"echo checked\"\n",
+        );
+        let note = "Hook `echo checked` (before_execution) says:\nchecked";
+        let mut model = script([vec![call("c1", "echo a")], vec![text("done")]]);
+        session.turn(&mut model, "go").unwrap();
+        assert_eq!(
+            shape(&model.requests[1]),
+            ["user go", "call c1", "output c1", &format!("user {note}")]
+        );
+        // A program the user ran has no model to read the note.
+        session.execute_turn(false, "echo hi".into()).unwrap();
+        let shown: Vec<Value> = session
+            .history
+            .events(0, 100)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.kind == "hook_output")
+            .map(|event| event.payload)
+            .collect();
+        assert_eq!(shown, [json!({"event": "before_execution", "text": note})]);
     }
 
     #[test]
