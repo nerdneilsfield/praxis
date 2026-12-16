@@ -603,6 +603,16 @@ const KEYS: &[(&str, &str)] = &[
     ("F1 / ?（输入框为空时）", "本帮助"),
 ];
 
+/// The keys of the full-screen timeline.
+const TIMELINE: &[(&str, &str)] = &[
+    ("Ctrl+X g / Ctrl+Home", "跳到对话开头"),
+    (
+        "Ctrl+X r",
+        "最近一条回复置顶（没有回复则为最后一条用户消息）",
+    ),
+    ("Ctrl+X G / Ctrl+End", "跳到底部并继续跟随新输出"),
+];
+
 /// What the mouse does in the full-screen layout.
 const MOUSE: &[(&str, &str)] = &[
     ("滚轮 / PgUp / PgDn", "滚动对话记录"),
@@ -628,6 +638,9 @@ pub fn help(fullscreen: bool) -> Vec<Line<'static>> {
     if fullscreen {
         lines.push(Line::styled("鼠标", theme::bold()));
         lines.extend(MOUSE.iter().map(row));
+        lines.push(Line::default());
+        lines.push(Line::styled("时间线", theme::bold()));
+        lines.extend(TIMELINE.iter().map(row));
     } else {
         lines.push(Line::styled(
             "inline 模式不捕获鼠标：用终端自己的滚轮、选择与复制",

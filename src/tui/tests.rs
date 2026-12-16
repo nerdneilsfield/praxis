@@ -1945,3 +1945,63 @@ fn esc_closes_the_help_of_a_command_being_typed_before_it_cancels_the_turn() {
     app.editor.set("/ver");
     assert_eq!(app.menu_items().0, vec![("/version", "显示版本")]);
 }
+
+#[test]
+fn timeline_keys_jump_to_the_start_the_latest_reply_and_the_end() {
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    let user = |text: &str| Cell::User {
+        text: text.into(),
+        seq: None,
+        origin: None,
+        images: Vec::new(),
+    };
+    for turn in 0..6 {
+        app.cells.push(user(&format!("question {turn}")));
+        let text = (0..8)
+            .map(|n| format!("line {turn}-{n}"))
+            .collect::<Vec<_>>();
+        app.cells.push(Cell::Assistant {
+            text: text.join("\n\n"),
+            head: true,
+        });
+    }
+    let screen = |app: &mut App| {
+        drawn(app, 80, 20)
+            .iter()
+            .map(|row| row.concat())
+            .collect::<Vec<_>>()
+    };
+    let leader = |app: &mut App, ch| {
+        app.key(ctrl('x'));
+        app.key(key(KeyCode::Char(ch)));
+    };
+    assert!(screen(&mut app).iter().any(|row| row.contains("line 5-7")));
+
+    leader(&mut app, 'g');
+    let rows = screen(&mut app);
+    assert!(
+        rows[1..4].iter().any(|row| row.contains("question 0")),
+        "{rows:#?}"
+    );
+
+    leader(&mut app, 'r');
+    let rows = screen(&mut app);
+    assert!(
+        rows[1..4].iter().any(|row| row.contains("line 5-0")),
+        "{rows:#?}"
+    );
+    assert!(
+        !rows.iter().any(|row| row.contains("line 4-7")),
+        "{rows:#?}"
+    );
+
+    leader(&mut app, 'g');
+    leader(&mut app, 'G');
+    app.cells.push(user("question 6"));
+    assert!(
+        screen(&mut app)
+            .iter()
+            .any(|row| row.contains("question 6"))
+    );
+}

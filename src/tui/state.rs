@@ -349,6 +349,8 @@ pub struct Tab {
     pub context_tokens: u64,
     /// The full-screen layout's view of the records.
     pub timeline: Pager,
+    /// Ctrl+X r: the next frame scrolls the latest reply to the top.
+    pub jump_reply: bool,
     pub end: Option<End>,
     /// A short message for the status line, until the next key.
     pub hint: Option<String>,
@@ -435,6 +437,7 @@ impl Tab {
             spent: None,
             context_tokens: 0,
             timeline: Pager::new("", PagerSource::Transcript),
+            jump_reply: false,
             end: None,
             hint: None,
             menu_index: 0,

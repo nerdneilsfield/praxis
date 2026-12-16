@@ -1234,7 +1234,7 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
     match app.popups.last_mut() {
         Some(Popup::Pager(pager)) => {
             let lines = lines.unwrap_or_default();
-            let total = draw_pager(pager, &lines, page, buffer);
+            let total = draw_pager(pager, &lines, page, None, buffer);
             header(buffer, area, &format!("{} · {total} 行", pager.title));
             footer(
                 buffer,
@@ -1405,15 +1405,19 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
     let last = (area.x + plan.x + plan.inner).min(left.right().saturating_sub(MARGIN));
     let body = Rect::new(first, left.y, last.saturating_sub(first), height);
     let mut slots = Vec::new();
+    let mut reply = None;
     let lines = records(
         app,
         body.width,
         app.detail,
         app.show_reasoning,
         app.frame,
-        Some(&mut slots),
+        Some((&mut slots, &mut reply)),
     );
-    draw_pager(&mut app.timeline, &lines, body, buffer);
+    let jump = std::mem::take(&mut app.jump_reply)
+        .then_some(reply)
+        .flatten();
+    draw_pager(&mut app.timeline, &lines, body, jump, buffer);
     app.layout.timeline = body;
     app.layout.cells = symbols(buffer, body);
     if let Some((from, to)) = app.selection() {
@@ -1570,16 +1574,21 @@ fn transcript(app: &App, width: u16) -> Vec<Line<'static>> {
 
 /// Draw the lines that start at `pager.scroll`. Prose wraps; code lines do
 /// not, and `pager.left` moves them sideways. A pager that shows the end
-/// keeps following it. Returns the number of rows.
+/// keeps following it. `jump` is the index of a line to put at the top.
+/// Returns the number of rows.
 fn draw_pager(
     pager: &mut Pager,
     lines: &[Line<'static>],
     body: Rect,
+    jump: Option<usize>,
     buffer: &mut Buffer,
 ) -> usize {
     let heights = line_heights(lines, body.width);
     let total: usize = heights.iter().map(|h| usize::from(*h)).sum();
     let max = total.saturating_sub(usize::from(body.height));
+    if let Some(line) = jump {
+        pager.scroll = heights[..line].iter().map(|h| usize::from(*h)).sum();
+    }
     let top = pager.scroll.min(max);
     pager.max = max;
     pager.scroll = if top == max { usize::MAX } else { top };
@@ -1998,25 +2007,40 @@ fn catch_up_lines(catch_up: &CatchUp) -> Vec<Line<'static>> {
     lines
 }
 
-/// The records of a tab as the scrollback has them, and what is live.
+/// Where the full-screen layout gets the rows kept for images and the line of
+/// the latest reply.
+type Full<'a> = (&'a mut Vec<(usize, ImageRef)>, &'a mut Option<usize>);
+
+/// The records of a tab as the scrollback has them, and what is live. The
+/// full-screen layout also gets the rows kept for images and the index of the
+/// line where the latest reply starts, or else the last message of the user.
 fn records(
     tab: &Tab,
     width: u16,
     detail: bool,
     thinking: Thinking,
     frame: usize,
-    mut slots: Option<&mut Vec<(usize, ImageRef)>>,
+    mut full: Option<Full>,
 ) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let (mut head, mut user) = (None, None);
     for cell in &tab.cells {
+        match cell {
+            Cell::Assistant { head: true, .. } => head = Some(lines.len()),
+            Cell::User { .. } => user = Some(lines.len()),
+            _ => {}
+        }
         lines.extend(cell.lines(width, thinking.records()));
         // The full-screen layout keeps free rows below a message for its images.
-        if let (Some(slots), Cell::User { images, .. }) = (slots.as_deref_mut(), cell) {
+        if let (Some((slots, _)), Cell::User { images, .. }) = (full.as_mut(), cell) {
             for image in images {
                 slots.push((lines.len(), image.clone()));
                 lines.extend((0..pictures::ROWS).map(|_| Line::raw("")));
             }
         }
+    }
+    if let Some((_, reply)) = full {
+        *reply = head.or(user);
     }
     if !tab.thinking().is_empty() {
         lines.extend(cell::reasoning(tab.thinking(), thinking.live()));

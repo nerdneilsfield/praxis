@@ -433,6 +433,10 @@ impl App {
             match key.code {
                 KeyCode::PageUp => return self.scroll(|timeline| timeline.up(PAGE)),
                 KeyCode::PageDown => return self.scroll(|timeline| timeline.down(PAGE)),
+                KeyCode::Home if ctrl => return self.scroll(|timeline| timeline.scroll = 0),
+                KeyCode::End if ctrl => {
+                    return self.scroll(|timeline| timeline.scroll = usize::MAX);
+                }
                 _ => {}
             }
         }
@@ -466,6 +470,11 @@ impl App {
                 return vec![(id, Effect::Edit(self.tabs[self.active].editor.expanded()))];
             }
             KeyCode::Char('p') => return vec![(id, Effect::Sessions)],
+            KeyCode::Char('g') if self.cfg.fullscreen => self.tabs[self.active].timeline.scroll = 0,
+            KeyCode::Char('G') if self.cfg.fullscreen => {
+                self.tabs[self.active].timeline.scroll = usize::MAX;
+            }
+            KeyCode::Char('r') if self.cfg.fullscreen => self.tabs[self.active].jump_reply = true,
             _ => {}
         }
         Vec::new()
