@@ -97,6 +97,8 @@ praxis --help
 ## 常见用法
 
 ```bash
+praxis init --global                           # 生成全局默认配置，已有文件不覆盖
+praxis init                                    # 生成当前仓库的 .praxis/project.toml 与 AGENTS.md
 praxis                                         # 打开当前工作区 TUI
 praxis chat "解释 auth 模块的多账户切换"       # 在终端回滚区开启快速对话
 praxis grill "重构发布打包流程"                # 先调研再逐轮结构化提问确认方案
@@ -115,7 +117,7 @@ praxis session <id> revert                     # 确认后撤销最近一轮文�
 praxis groups                                  # 查看当前会话组
 ```
 
-在 TUI 内可输入 `/login` 管理多账户或接入自定义 provider，用 `/plan`、`/todo`、`/goal`、`/auto`、`/schedule` 与 `/grill` 控制规划、目标与定时任务，按 `Ctrl+E` 切换编辑框高度，按 `Ctrl+O` 查看运行中执行的详情，按 `Ctrl+T` 浏览完整记录，按 `Ctrl+G` 打开多会话看板，按 `Alt+1..9` 切换标签页。配置全局或项目 `[[hooks]]` 与 Python 钩子后，Praxis 会在执行前后与回合结束前自动运行检查；模型也可在沙盒内通过 `web.fetch` 抓取网页并在工作区内继续分析。完整命令与快捷键见 [CLI 与 TUI 手册](docs/cli-and-tui.md)。
+在 TUI 内可输入 `/login` 管理多账户或接入自定义 provider，用 `/plan`、`/todo`、`/goal`、`/auto`、`/schedule` 与 `/grill` 控制规划、目标与定时任务，用 `/jobs` 查看后台程序及已运行时间，用 `/models refresh` 刷新模型列表、上下文窗口与价格，按 `F1`（或在输入框为空时按 `?`）打开帮助，按 `Ctrl+E` 切换编辑框高度，按 `Ctrl+O` 查看运行中执行的详情，按 `Ctrl+T` 浏览完整记录，按 `Ctrl+G` 打开多会话看板，按 `Alt+1..9` 切换标签页。配置全局或项目 `[[hooks]]` 与 Python 钩子后，Praxis 会在执行前后与回合结束前自动运行检查；模型也可在沙盒内通过 `web.fetch` 抓取网页并在工作区内继续分析。完整命令与快捷键见 [CLI 与 TUI 手册](docs/cli-and-tui.md)。
 
 ## 配置优先级
 
