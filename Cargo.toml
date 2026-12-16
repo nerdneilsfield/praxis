@@ -39,7 +39,7 @@ toml = "1.2"
 serde = { version = "1.0.230", features = ["derive"] }
 sha2 = "0.10.9"
 libc = { version = "0.2.191", optional = true }
-tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "sync", "net", "io-util", "io-std", "process", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "sync", "net", "io-util", "io-std", "fs", "process", "signal"] }
 jsonrpsee = { version = "0.26", features = ["async-client", "jsonrpsee-types"] }
 schemars = "1"
 unicode-width = "0.2"
