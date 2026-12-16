@@ -35,7 +35,7 @@ A subprocess that itself calls `praxis host` needs `pass_fds=[99]` (pass it to `
 
 ## Background processes
 
-`praxis.process.start(command)` runs the command with the session's shell as a background process of this turn and returns a `Process` (`taskId`, `outputId`). It keeps running across calls and is stopped when the turn ends (or with `stop()`). `read(offset=...)` returns a `Chunk` (`text`, `nextOffset`, `eof`, `exitCode`, `running`, `capped`; at most 64 KiB per read, `capped` is true when more is waiting). `wait(timeout=None)` polls until exit and returns the exit code (`TimeoutError` on timeout); `stop()` returns the exit code. From Bash: `praxis host process start|read|stop`.
+`praxis.process.start(command)` runs the command with the session's shell as a background process of this turn and returns a `Process` (`taskId`, `outputId`). It keeps running across calls and is stopped when the turn ends (or with `stop()`). `read(offset=...)` returns a `Chunk` (`text`, `nextOffset`, `eof`, `exitCode`, `running`, `capped`; 8 KiB per read by default; `limit` above 64 KiB is cut to 64 KiB and `capped` is then true; `eof` means the read reached the end of the log so far). `wait(timeout=None)` polls until exit and returns the exit code (`TimeoutError` on timeout); `stop()` returns the exit code. From Bash: `praxis host process start|read|stop`.
 
 ```python
 import asyncio
@@ -46,7 +46,7 @@ while True:
     chunk = await job.read(offset=offset)
     print(chunk.text, end="")
     offset = chunk.nextOffset
-    if not chunk.running:
+    if not chunk.running and chunk.eof:
         break
     await asyncio.sleep(0.5)
 print("exit code", chunk.exitCode)     # for a server that never exits: await job.stop()
@@ -57,12 +57,12 @@ An `asyncio.create_task(...)` is not a background process. The interpreter's eve
 ## Todo, goal, questions
 
 ```python
-await praxis.todo.set([                                   # replaces the list; items are str or {id?, text, status?, phase?}
+items = await praxis.todo.set([                           # returns the items with their ids; replaces the list; items are str or {id?, text, status?, phase?}
     {"text": "read the tests", "phase": "调研", "status": "in_progress"},
     {"text": "fix the parser", "phase": "实现"},
     {"text": "run cargo test", "phase": "验证"},
 ])
-await praxis.todo.update(1, status="done")               # status: pending | in_progress | done
+await praxis.todo.update(items[0].id, status="done")             # status: pending | in_progress | done
 print(await praxis.todo.get())                           # [Todo(id, text, status, phase)]
 
 await praxis.goal.set("all tests pass")      # the check command can only come from the user
@@ -104,7 +104,7 @@ await praxis.context.compact(instructions="keep the failing test names")   # tak
 
 ```python
 for s in await praxis.skills.list(): print(s.name, s.description)
-text = await praxis.skills.read("praxis-agents")
+print(await praxis.skills.read("praxis-agents"))
 tools = await praxis.mcp.tools("server"); result = await praxis.mcp.call("server", "tool", arg=1)   # raises McpError on isError
 for m in await praxis.models(): print(m.key, m.context_window, m.pricing, m.usable, m.current)
 await praxis.self.control("set_model", name=m.key)    # or "set_effort", effort="high"; applies from the next model request
@@ -117,7 +117,8 @@ sid = await praxis.schedule.add("check the deploy", every="30m")     # exactly o
 print(await praxis.schedule.list()); await praxis.schedule.remove(sid)
 await praxis.name("release-prep"); await praxis.reload()             # rename; re-read config, skills and project instructions
 await praxis.auto.start(goal="make CI green", check="cargo test", turns=20, time="2h", cost=5)   # the user must approve; auto.stop() needs no approval
-await praxis.refine(); await praxis.distill("a script for the release steps"); await praxis.revert()   # queued after this turn; the user accepts the diff
+await praxis.refine(); await praxis.distill("a script for the release steps")   # queued, run after this turn; the user accepts the diff
+await praxis.revert()                                                # runs now, after the user approves the revert; not queued
 ```
 
 `fork`, `auto.start`, `refine`, `distill`, `revert` and `ask_user` need the daemon. Child agents and sessions: read `praxis-agents`.

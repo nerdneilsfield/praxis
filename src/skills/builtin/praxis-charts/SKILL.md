@@ -24,7 +24,7 @@ One JSON object with inline `data.values` and a `mark`:
 
 ## ```mermaid
 
-Charts are drawn for `pie` and `xychart-beta` only; other diagram kinds (flowchart, sequence, and so on) stay as source text, which is still readable for flow and structure.
+Charts are drawn for `pie` and `xychart-beta` only; other diagram kinds (flowchart, sequence, and so on) are drawn as Unicode box diagrams when they fit the width, and stay as source text otherwise.
 
 ```mermaid
 pie title Build time

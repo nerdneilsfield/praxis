@@ -27,7 +27,7 @@ Examples:
 praxis host output lines out-7 --contains "error" --limit 20     # read the rest of a truncated result
 id=$(praxis host process start "npm run dev" | jq -r .taskId); praxis host process read "$id"
 praxis host mcp call files read_file '{"path":"a.txt"}'
-praxis host agent spawn --name tests "run the tests and report failures"; praxis host agent wait
+id=$(praxis host agent spawn --name tests "run the tests and report failures" | jq -r .session_id); praxis host agent wait "$id"
 ```
 
 Background processes belong to the turn and are stopped when it ends.
