@@ -74,13 +74,18 @@ pub(crate) fn project(items: &[PromptItem], through: i64) -> std::borrow::Cow<'_
     std::borrow::Cow::Owned(view)
 }
 
-pub(crate) fn compaction_input(items: &[PromptItem]) -> Vec<Value> {
-    let prompt = json!({
-        "role":"user",
-        "content":"Create a handoff summary from the previous summary, new conversation, and \
-            latest state. Include the goal, constraints, decisions, completed work, blockers, \
-            next steps, and relevant files. Omit empty categories. Return only the handoff summary."
-    });
+/// The conversation followed by the handoff request, with what the model
+/// asked the summary to keep when it scheduled the compaction.
+pub(crate) fn compaction_input(items: &[PromptItem], request: Option<&str>) -> Vec<Value> {
+    let mut content = "Create a handoff summary from the previous summary, new conversation, and \
+        latest state. Include the goal, constraints, decisions, completed work, blockers, \
+        next steps, and relevant files. Omit empty categories. Return only the handoff summary."
+        .to_owned();
+    if let Some(request) = request {
+        content.push_str("\n\nThe summary must also follow these instructions:\n");
+        content.push_str(request);
+    }
+    let prompt = json!({"role":"user","content":content});
     let mut input = values(items);
     input.push(prompt);
     input

@@ -55,6 +55,10 @@ fn root(name: &str) -> tempfile::TempDir {
 }
 
 fn config(root: &Path, window: Option<usize>) -> Result<Config> {
+    config_auto(root, window, 0.0)
+}
+
+fn config_auto(root: &Path, window: Option<usize>, auto_compact: f64) -> Result<Config> {
     let workspace = root.join("work");
     let config_dir = root.join("config");
     fs::create_dir_all(&workspace)?;
@@ -65,7 +69,9 @@ fn config(root: &Path, window: Option<usize>) -> Result<Config> {
     });
     fs::write(
         config_dir.join("config.toml"),
-        format!("[model]\nname='local'\nbase_url='http://127.0.0.1:1/v1'\napi_key_env=''{budget}"),
+        format!(
+            "[model]\nname='local'\nbase_url='http://127.0.0.1:1/v1'\napi_key_env=''{budget}\n[context]\nauto_compact={auto_compact}"
+        ),
     )?;
     Config::load(Options {
         workspace: Some(workspace),
@@ -554,5 +560,78 @@ fn compaction_checks_unfolded_tail_and_pinned_messages_against_budget() -> Resul
         |row| row.get(0),
     )?;
     assert_eq!(count, 0);
+    Ok(())
+}
+
+fn compact_events(root: &Path, id: &str) -> Result<Vec<Value>> {
+    let db = Connection::open(root.join("state/history.db"))?;
+    let mut statement = db.prepare(
+        "SELECT payload FROM events WHERE session_id=?1 AND kind='context_compact' ORDER BY seq",
+    )?;
+    let rows = statement.query_map([id], |row| row.get::<_, String>(0))?;
+    rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+}
+
+#[test]
+fn model_requested_compaction_runs_before_the_next_request_of_the_turn() -> Result<()> {
+    let dir = root("model-compact");
+    let root = dir.path();
+    let config = config(root, None)?;
+    let mut model = Fixture {
+        replies: VecDeque::from([
+            reply("one"),
+            call(
+                "c",
+                "praxis host session compact --instructions 'keep the codename'",
+            ),
+            reply("done"),
+        ]),
+        compactions: VecDeque::from([reply("SUMMARY-OF-FIRST")]),
+        requests: vec![],
+    };
+    let mut session = Session::create(&config)?;
+    let id = session.id().to_owned();
+    session.turn(&mut model, &long("first"))?;
+    session.turn(&mut model, "second")?;
+    let handoff = model
+        .requests
+        .iter()
+        .find(|request| request["tool_choice"] == "none")
+        .expect("compaction request");
+    assert!(last_user(handoff).unwrap().contains("keep the codename"));
+    let last = model.requests.last().unwrap().to_string();
+    assert!(last.contains("SUMMARY-OF-FIRST"));
+    assert!(!last.contains("first filler"));
+    assert!(last.contains("second"));
+    assert_eq!(compact_events(root, &id)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn context_nearly_full_compacts_automatically_once() -> Result<()> {
+    let dir = root("auto-compact");
+    let root = dir.path();
+    let config = config_auto(root, Some(2500), 0.1)?;
+    let mut model = Fixture {
+        replies: VecDeque::from([reply("one"), reply("two")]),
+        compactions: VecDeque::from([reply("SUMMARY-OF-FIRST")]),
+        requests: vec![],
+    };
+    let mut session = Session::create(&config)?;
+    let id = session.id().to_owned();
+    session.turn(&mut model, &long("first"))?;
+    assert!(compact_events(root, &id)?.is_empty());
+    session.turn(&mut model, "second")?;
+    let events = compact_events(root, &id)?;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["auto"], true);
+    assert!(
+        model
+            .requests
+            .last()
+            .unwrap()
+            .to_string()
+            .contains("SUMMARY-OF-FIRST")
+    );
     Ok(())
 }

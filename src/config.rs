@@ -158,6 +158,21 @@ pub struct Goal {
     pub check: Option<String>,
 }
 
+/// How Core manages the working context.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Context {
+    /// Compact before a model request once less than this fraction of the
+    /// input budget is left. `0` turns automatic compaction off.
+    pub auto_compact: f64,
+}
+
+impl Default for Context {
+    fn default() -> Self {
+        Self { auto_compact: 0.10 }
+    }
+}
+
 impl Execution {
     pub(crate) fn filter_env(&self, command: &mut Command, env_references: &[String]) {
         for (name, _) in env::vars_os() {
@@ -214,6 +229,8 @@ pub struct SessionConfig {
     pub execution: Execution,
     #[serde(default)]
     pub goal: Goal,
+    #[serde(default)]
+    pub context: Context,
     pub sandbox: Sandbox,
     #[serde(default)]
     pub mcp_env_references: Vec<String>,
@@ -376,6 +393,7 @@ struct Global {
     #[serde(deserialize_with = "execution_with_defaults")]
     execution: Execution,
     goal: Goal,
+    context: Context,
     workspaces: BTreeMap<PathBuf, Workspace>,
     decisions: Decisions,
     remote: Vec<Remote>,
@@ -931,6 +949,7 @@ pub struct Config {
     pub model_catalog: ModelCatalog,
     pub execution: Execution,
     pub goal: Goal,
+    pub context: Context,
     pub sandbox: Sandbox,
     pub mcp: Mcp,
     pub mcp_env_references: Vec<String>,
@@ -2306,6 +2325,17 @@ impl Config {
             goal.check.clone().unwrap_or_default(),
             origin("goal", "check"),
         );
+        let context = g.context;
+        if !(0.0..1.0).contains(&context.auto_compact) {
+            return Err(
+                format!("{global}: context.auto_compact must be at least 0 and below 1").into(),
+            );
+        }
+        add(
+            "context.auto_compact",
+            context.auto_compact.to_string(),
+            origin("context", "auto_compact"),
+        );
         let mut sandbox = g.sandbox;
         for root in &mut sandbox.writable_roots {
             *root = PathBuf::from(expand_config_value(
@@ -2410,6 +2440,7 @@ impl Config {
             model_catalog,
             execution,
             goal,
+            context,
             sandbox,
             mcp,
             mcp_env_references,
@@ -2439,6 +2470,7 @@ impl Config {
             },
             execution: self.execution.clone(),
             goal: self.goal.clone(),
+            context: self.context.clone(),
             sandbox: self.sandbox.clone(),
             mcp_env_references: self.mcp_env_references.clone(),
             config_path: self.config_explicit.then(|| self.config_path.clone()),

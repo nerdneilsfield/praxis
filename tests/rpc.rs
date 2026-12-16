@@ -2664,7 +2664,8 @@ async fn a_background_process_an_escalation_starts_stays_in_the_sandbox() -> Res
 }
 
 #[tokio::test]
-async fn auto_mode_requires_check_stops_on_budget_and_goal_done_and_skips_fork() -> Result<()> {
+async fn auto_mode_refuses_sandbox_off_stops_on_budget_and_goal_done_and_skips_fork() -> Result<()>
+{
     let root = TempDir::new()?;
     let mut gateway = StubGateway::start()?;
     let (workspace, state, config_path, _guard) =
@@ -2689,7 +2690,7 @@ async fn auto_mode_requires_check_stops_on_budget_and_goal_done_and_skips_fork()
     let s_budget: SessionCreateResult = client.request("session/create", create()).await?;
     let s1 = s_budget.session_id;
 
-    // 1. Refuse enabling auto mode without a goal check command.
+    // 1. A goal without a check command is fine; the next goal carries one.
     let _: Value = client
         .request(
             "control/apply",
@@ -2706,28 +2707,6 @@ async fn auto_mode_requires_check_stops_on_budget_and_goal_done_and_skips_fork()
             },
         )
         .await?;
-    let err = client
-        .request::<_, Value>(
-            "control/apply",
-            praxis::rpc::types::ControlApplyParams {
-                session_id: s1.clone(),
-                control: praxis::ControlOp::StartAuto {
-                    turns: Some(2),
-                    time_ms: None,
-                    cost_usd: None,
-                },
-                workspace: Some(workspace.display().to_string()),
-                base_url: None,
-                config: Some(config_path.display().to_string()),
-                origin: None,
-            },
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("check"),
-        "expected check refusal, got {err}"
-    );
 
     // 2. Refuse enabling auto mode when the session's effective sandbox is off,
     // then allow once the session sandbox is set back to workspace-write.
@@ -2952,6 +2931,61 @@ async fn auto_mode_requires_check_stops_on_budget_and_goal_done_and_skips_fork()
         }
     };
     assert!(goal_stop.contains("goal"), "{goal_stop}");
+
+    // Without a check command the run ends when every todo is done.
+    let s3: SessionCreateResult = client.request("session/create", create()).await?;
+    let s3 = s3.session_id;
+    for control in [
+        praxis::ControlOp::SetGoal {
+            text: "todo goal".into(),
+            check: None,
+        },
+        praxis::ControlOp::StartAuto {
+            turns: Some(5),
+            time_ms: None,
+            cost_usd: None,
+        },
+    ] {
+        let _: Value = client
+            .request(
+                "control/apply",
+                praxis::rpc::types::ControlApplyParams {
+                    session_id: s3.clone(),
+                    control,
+                    workspace: Some(workspace.display().to_string()),
+                    base_url: None,
+                    config: Some(config_path.display().to_string()),
+                    origin: None,
+                },
+            )
+            .await?;
+    }
+    let mut sub3 = client.subscribe_session(&s3, 0).await?;
+    let first = gateway.next_request().await?;
+    assert!(
+        first["input"].to_string().contains("Todo 全部标为 done"),
+        "{first}"
+    );
+    gateway.respond(json!([{
+        "type": "function_call",
+        "name": "python",
+        "call_id": "call-todos",
+        "arguments": json!({"command": "await praxis.todo.set([{'text': 'only', 'status': 'done'}])"}).to_string()
+    }]))?;
+    gateway.next_request().await?;
+    gateway.respond(final_answer("todos finished"))?;
+    let todo_stop = loop {
+        match tokio::time::timeout(Duration::from_secs(5), sub3.next()).await? {
+            Some(Ok(SessionNotification::Event { kind, payload, .. }))
+                if kind == "auto_stopped" =>
+            {
+                break payload["reason"].as_str().unwrap_or_default().to_owned();
+            }
+            Some(Ok(_)) => continue,
+            other => return Err(format!("expected auto_stopped, got {other:?}").into()),
+        }
+    };
+    assert_eq!(todo_stop, "all todos done");
     Ok(())
 }
 

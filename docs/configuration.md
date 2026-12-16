@@ -106,6 +106,7 @@
 | `[execution].result_bytes` | `16384` | 单次执行返回截断字节上限 |
 | `[execution].env_exclude` | `[]` | 从模型进程与本地 MCP 子进程中移除的环境变量名列表，支持 `*` 通配 |
 | `[goal].check` | 未设置 | 用户在设置目标时未指定检查命令时，`goal.done` 默认运行的检查命令；在工作区经会话 shell 于 sandbox 内执行，在本次 `goal.done` 执行的期限内运行，受 `[execution].timeout_ms` 约束，最多 10 分钟 |
+| `[context].auto_compact` | `0.1` | 输入预算只剩这个比例时，Core 在回合内下一次模型请求前自动压缩上下文；`0` 关闭，取值须在 `[0, 1)` 内。见 [Core](design/core.md#折叠压缩与用户原话) |
 | `[sandbox].mode` | `"workspace-write"` | 解释器和后台进程的 sandbox 默认模式：`"workspace-write"` 可写工作区、`/tmp`、`$TMPDIR` 与 `writable_roots`；`"read-only"` 只可写 `/tmp` 与 `$TMPDIR`；`"off"` 不设 sandbox。会话可以单独覆盖模式（见下文说明），plan 模式期间强制使用 `read-only` 并禁用越权（`approval = "never"`）。见 [Core](design/core.md#sandbox-与越权) |
 | `[sandbox].network` | `false` | 是否允许 sandbox 内的程序联网。无论取值，程序都不能新建 Unix socket |
 | `[sandbox].writable_roots` | `[]` | `workspace-write` 模式下额外可写的目录，支持 `~` 与环境变量展开，展开后须为绝对路径 |

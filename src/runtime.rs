@@ -738,6 +738,13 @@ impl Kernels {
                                         history.event("context_fold", &json!({"through":0}))?;
                                         json!({"through":0})
                                     }
+                                    Request::SessionCompact { instructions } => {
+                                        history.event(
+                                            "context_compact_requested",
+                                            &json!({"instructions": instructions}),
+                                        )?;
+                                        Value::Null
+                                    }
                                     Request::SessionPin { seq } => {
                                         history.pin_user_message(seq, true)?;
                                         json!({"seq":seq})

@@ -526,7 +526,8 @@ enum SessionOp {
         #[arg(long)]
         json: bool,
     },
-    /// Start or stop autonomous mode on the session
+    /// Start or stop autonomous mode on the session. It ends when the goal
+    /// is done, or, when the goal has no check command, when every todo is done
     Auto {
         /// Pass `off` to stop autonomous mode
         mode: Option<String>,

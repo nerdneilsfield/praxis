@@ -178,6 +178,8 @@ Core 通过会话收件箱读取补充消息。工具调用和结果全部配对
 
 用户通过 TUI 的 `/fold [seq]` 或 CLI 的 `praxis session <ID> fold`、模型通过 `praxis host session fold --through SEQ` 将指定序号及之前的工具结果换成紧凑引用；展开使用 `/unfold`、`praxis session <ID> unfold` 或 `praxis host session unfold`。折叠替换工作视图中的工具输出，第一次替换的位置也可能成为下一次前缀缓存失效的位置。`session context` 分开列出稳定前缀、对话和工具输出占用，并列出占用较大的结果及 `seq`，方便用户与模型据此选择折叠范围。用量统计来自正常请求，折叠本身没有模型调用。
 
+模型调用 `praxis.context.compact(instructions=None)`（或 `praxis host session compact [--instructions TEXT]`）时，程序运行中不能改写上下文，Core 只写入 `context_compact_requested`，在同一回合下一次模型请求前执行压缩：回合之前已结算的回合换成摘要，当前回合原样保留，`instructions` 附在交接请求末尾；同一边界前多次调用以最后一次为准。此外，`[context].auto_compact` 为剩余输入预算比例（默认 `0.1`），每次模型请求前估算占用超过预算的 `1 - auto_compact` 时 Core 自动压缩；某次压缩没有收益（回合之前没有可压缩的回合或摘要不比原文小）时，本回合不再自动压缩。回合内压缩同样写入 `context_compact`，TUI 显示“上下文已压缩”或“上下文已自动压缩”。
+
 显式 `compact` 使用当时可见的工作视图，把交接请求附到历史末尾，保留最近完整回合，不会改写原始历史。若压缩响应因输出上限被截断、意外发出工具调用或仅返回空白内容，Core 把原因写回输入让模型继续重写，直到产出可用摘要。交接摘要保留已折叠部分的来源范围；新检查点生效后，摘要覆盖区内的旧折叠边界随旧窗口结束，最近保留的完整回合按原文恢复。例如折叠到 20，压缩覆盖 1–10、保留 11–20 时，新视图中 1–10 由摘要表示，11–20 恢复原始结果；后续展开只作用于新窗口，早期原文仍可按 `seq` 查询。
 
 用户在 TUI 用 `/pin <seq>`、在 CLI 用 `praxis session <ID> pin <seq>` 固定一条自己的 `user_message`，用 `unpin` 解除（`seq` 不指向本会话 `user_message` 时报错）。这两个命令不开回合、不调用模型，各自写入一条引用原消息 `source_seq` 的事件。固定的原话还在保留区时只展示一次且位置不变；若来源落入压缩摘要覆盖范围，工作视图会在摘要之后补入一条带来源 `seq` 的用户消息。解除固定只影响之后的视图，历史不变。`session context` 逐条列出当前固定的消息及 `seq`，使模型无需从长对话里猜测哪些要求属于永久约束。
@@ -206,7 +208,7 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 
 ### 会话事件种类
 
-会话历史库持久化 37 种事件。`inbox_queued`、`inbox_dismissed`、`group_changed`、`unattended_limit` 以及未绑定具体回合的 `question_answered` 使用固定 `turn_id = "inbox"`；折叠与展开使用 `context-fold`；固定与解除固定使用 `context-pin`；用户在回合外设置或清除目标使用 `goal`；自主模式起停使用 `auto`；撤销待决与结算使用 `undo`；空闲时用户直接修改的 Todo 使用 `todo`；用户在回合外切换模式使用 `mode`；用户在回合外设置 sandbox 使用 `sandbox`。其中 24 种生命周期事件同时通过 `events/watch` 向看板和远程 Bridge 广播。
+会话历史库持久化 38 种事件。`inbox_queued`、`inbox_dismissed`、`group_changed`、`unattended_limit` 以及未绑定具体回合的 `question_answered` 使用固定 `turn_id = "inbox"`；折叠与展开使用 `context-fold`；固定与解除固定使用 `context-pin`；用户在回合外设置或清除目标使用 `goal`；自主模式起停使用 `auto`；撤销待决与结算使用 `undo`；空闲时用户直接修改的 Todo 使用 `todo`；用户在回合外切换模式使用 `mode`；用户在回合外设置 sandbox 使用 `sandbox`。其中 24 种生命周期事件同时通过 `events/watch` 向看板和远程 Bridge 广播。
 
 用户修改 Todo、切换模式或设置 sandbox 时，会话空闲则直接写 `todo_updated`、`mode_changed` 或 `sandbox_changed`；回合进行中则作为内建 steer 条目进入收件箱，由运行中的回合在下一次模型请求前写入对应事件，并在输入末尾追加当前完整 Todo 列表、模式切换提示或有效 sandbox 说明的 note（不改写历史前缀，用户空闲修改后也会在下一次请求末尾追加同样 note）。`plan` 模式下 sandbox 强制为只读并禁用越权，plan 规则同样作为请求末尾的 note 注入而不放进系统提示。
 
@@ -244,7 +246,8 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 | `context_fold` | 工作视图 | `through` |
 | `message_pinned` | 工作视图 | `source_seq` |
 | `message_unpinned` | 工作视图 | `source_seq` |
-| `context_compact` | 检查点 | `from_seq`、`to_seq`、`summary`、`tail_start_seq` |
+| `context_compact` | 检查点 | `from_seq`、`to_seq`、`summary`、`tail_start_seq`；回合内压缩另有 `auto`（Core 按阈值自动压缩时为 `true`） |
+| `context_compact_requested` | 工作视图 | 可选 `instructions`（模型调用 `praxis.context.compact()` 的登记，下一次模型请求前由 Core 执行） |
 | `model_retry` | 通知 | `attempt`、`delay_ms`、`error` |
 | `todo_updated` | 工作视图 | `items`（每项 `id`、`text`、`status`，`status` 为 `pending`、`in_progress` 或 `done`；每次替换整个列表） |
 | `workspace_snapshot_unavailable` | 撤销异常 | `error` |

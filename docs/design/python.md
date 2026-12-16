@@ -112,6 +112,7 @@ skills.read(name: str) -> str
 context.usage() -> Usage
 context.fold(through: int | None = None) -> int
 context.unfold() -> None
+context.compact(instructions: str | None = None) -> None
 context.pin(seq: int) -> None
 context.unpin(seq: int) -> None
 

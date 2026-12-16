@@ -12,6 +12,10 @@ env_exclude = []
 # [goal]
 # check = "cargo test"
 
+[context]
+# 输入预算只剩这个比例时，Core 在下一次模型请求前自动压缩上下文。0 表示不自动压缩。
+auto_compact = 0.1
+
 [sandbox]
 mode = "workspace-write"
 network = false

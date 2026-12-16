@@ -1792,6 +1792,26 @@ pub(crate) fn goal_state_at(state: &Path, session: &str) -> Result<Option<GoalSt
     read_goal_state(&db, session)
 }
 
+fn read_todo_items(db: &Connection, session: &str) -> Result<Vec<TodoItem>> {
+    let payload: Option<String> = db
+        .query_row(
+            "SELECT payload FROM events WHERE session_id=?1 AND kind='todo_updated'
+             ORDER BY seq DESC LIMIT 1",
+            [session],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match payload {
+        Some(payload) => todo::parse_items(&serde_json::from_str(&payload)?),
+        None => Ok(Vec::new()),
+    }
+}
+
+pub(crate) fn todo_items_at(state: &Path, session: &str) -> Result<Vec<TodoItem>> {
+    let db = connect(&state.canonicalize()?)?;
+    read_todo_items(&db, session)
+}
+
 pub(crate) fn read_auto_state(db: &Connection, session: &str) -> Result<Option<AutoState>> {
     let events = query_events(
         db,
@@ -2454,19 +2474,7 @@ impl History {
 
     /// The latest todo list of the session, or an empty list before any update.
     pub fn todo_items(&self) -> Result<Vec<TodoItem>> {
-        let payload: Option<String> = self
-            .db
-            .query_row(
-                "SELECT payload FROM events WHERE session_id=?1 AND kind='todo_updated'
-                 ORDER BY seq DESC LIMIT 1",
-                [&self.session],
-                |row| row.get(0),
-            )
-            .optional()?;
-        match payload {
-            Some(payload) => todo::parse_items(&serde_json::from_str(&payload)?),
-            None => Ok(Vec::new()),
-        }
+        read_todo_items(&self.db, &self.session)
     }
 
     /// The next id that was never used by a todo of this session.

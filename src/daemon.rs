@@ -1010,13 +1010,28 @@ fn start_auto_on_idle(svc: &Service, session: &str) -> Result<()> {
     if goal.done {
         return Ok(());
     }
-    let prompt = auto_continuation_prompt(&goal.text, auto.turns_used + 1, auto.budget.turns);
+    let prompt = auto_continuation_prompt(
+        &goal.text,
+        auto.turns_used + 1,
+        auto.budget.turns,
+        auto_until_todos(svc, session, &goal),
+    );
     continue_auto(svc, session, "", &prompt);
     Ok(())
 }
 
-fn auto_continuation_prompt(goal: &str, turn: u32, turns: u32) -> String {
-    format!("继续推进目标（自主第 {turn}/{turns} 轮）。目标：{goal}")
+fn auto_continuation_prompt(goal: &str, turn: u32, turns: u32, until_todos: bool) -> String {
+    let mut prompt = format!("继续推进目标（自主第 {turn}/{turns} 轮）。目标：{goal}");
+    if until_todos {
+        prompt.push_str("\n目标没有检查命令：Todo 全部标为 done 后自主模式结束。");
+    }
+    prompt
+}
+
+/// Whether an auto run on this goal ends with its todos, having no check.
+fn auto_until_todos(svc: &Service, session: &str, goal: &history::GoalState) -> bool {
+    history::stored_config(&svc.state, session)
+        .is_ok_and(|fixed| crate::agent::goal_check(goal, &fixed).is_none())
 }
 
 /// Publish one session event under `slot.event_lock` and `guard`, notifying
@@ -4428,8 +4443,17 @@ fn close(
             Some("unattended wake limit reached".to_owned())
         } else {
             let goal = history::goal_state_at(&svc.state, &slot.id).ok().flatten();
+            let until_todos = goal
+                .as_ref()
+                .is_some_and(|goal| auto_until_todos(svc, &slot.id, goal));
             if goal.as_ref().is_none_or(|g| g.done) {
                 Some("goal completed".to_owned())
+            } else if until_todos
+                && history::todo_items_at(&svc.state, &slot.id).is_ok_and(|items| {
+                    !items.is_empty() && items.iter().all(|item| item.status == "done")
+                })
+            {
+                Some("all todos done".to_owned())
             } else if auto.turns_used >= auto.budget.turns {
                 Some(format!(
                     "budget exhausted: turns {}/{}",
@@ -4455,6 +4479,7 @@ fn close(
                         &goal.unwrap().text,
                         next_turn,
                         auto.budget.turns,
+                        until_todos,
                     ));
                 }
                 None

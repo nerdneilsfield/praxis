@@ -84,7 +84,7 @@ turn continues in background · praxis --session <id>
 | `reload` | 重新加载指令文件、记忆、项目信任、技能与 `mcp.json` |
 | `model [--json] [NAME]` / `effort [--json] [LEVEL]` | 查询或切换该会话的模型与推理强度 |
 | `goal [--json] [--check <COMMAND>] [<TEXT>\|clear]` | 查看、设置或清除会话目标；`--check` 指定 `goal.done` 的检查命令，省略文本时查看当前目标，`clear` 清除 |
-| `auto [--turns <N>] [--time <DURATION>] [--cost <USD>] \| off` | 开启或关闭自主模式（默认 `--turns 20`、`--time 1h`；开启要求已有未完成目标、检查命令且会话的有效 sandbox 不为 `off`）；开启后会话空闲时立即排入第一轮续跑消息 |
+| `auto [--turns <N>] [--time <DURATION>] [--cost <USD>] \| off` | 开启或关闭自主模式（默认 `--turns 20`、`--time 1h`；开启要求已有未完成目标且会话的有效 sandbox 不为 `off`；目标没有检查命令时，Todo 全部完成即结束）；开启后会话空闲时立即排入第一轮续跑消息 |
 | `compact` | 压缩较早的对话回合 |
 | `refine [--global] [--yes]` | 整理项目或全局记忆并展示 diff，确认后写入 |
 | `distill [--yes] <GOAL>` | 提取可复用的脚本或技能并展示 diff，确认后写入 |
@@ -208,7 +208,7 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 | 上下文与记忆 | `/context`、`/usage`、`/fold [<seq>]`、`/unfold`、`/pin <seq>`、`/unpin <seq>`、`/compact`、`/reload`、`/refine [global]`、`/distill <goal>` |
 | 拷问 | `/grill <主题>`：发送一条普通消息，内容是内置模板，要求模型先调研代码，再用 `praxis.ask_user` 每轮问 1–4 个会实质改变结果的问题（第一个选项是推荐项并说明理由），问到没有未决问题为止，最后输出共识摘要并单独列出未定条目 |
 | 目标 | `/goal`（查看）、`/goal [--check "<COMMAND>"] <text>`（设置）、`/goal clear`（清除） |
-| 自主模式 | `/auto [turns=20] [time=1h] [cost=<美元>]`（开启，要求已有未完成目标、检查命令且会话的有效 sandbox 不为 `off`）、`/auto off`（关闭） |
+| 自主模式 | `/auto [turns=20] [time=1h] [cost=<美元>]`（开启；目标没有检查命令时，Todo 全部完成即结束，仍受轮数、时间、费用预算限制；要求已有未完成目标且会话的有效 sandbox 不为 `off`）、`/auto off`（关闭） |
 | Todo | `/todo` |
 | 模式 | `/plan`：切换 build / plan 模式（`plan` 模式下 sandbox 强制只读并禁用越权）；回合进行中经 steer 队列由运行中的回合在下次模型请求前写入 `mode_changed` |
 | Sandbox | `/sandbox`（打开选择框）、`/sandbox <workspace-write|read-only|off>`（直接设置）；回合进行中经 steer 队列由运行中的回合在下次模型请求前写入 `sandbox_changed`，并追加当前有效 sandbox 的说明 |

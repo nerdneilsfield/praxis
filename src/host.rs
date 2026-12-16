@@ -214,6 +214,12 @@ pub(crate) enum Request {
     },
     #[serde(rename = "session.unfold")]
     SessionUnfold,
+    /// Compact the context before the next model request of this turn.
+    #[serde(rename = "session.compact")]
+    SessionCompact {
+        #[serde(default)]
+        instructions: Option<String>,
+    },
     #[serde(rename = "session.pin")]
     SessionPin { seq: i64 },
     #[serde(rename = "session.unpin")]
@@ -418,6 +424,12 @@ pub enum Session {
         through: Option<i64>,
     },
     Unfold,
+    /// Compact the context before the next model request of this turn
+    Compact {
+        /// What the summary must keep
+        #[arg(long)]
+        instructions: Option<String>,
+    },
     Pin {
         seq: i64,
     },
@@ -696,6 +708,9 @@ fn to_request(action: Action) -> Result<Request> {
         Action::Session(Session::Context) => Request::SessionContext,
         Action::Session(Session::Fold { through }) => Request::SessionFold { through },
         Action::Session(Session::Unfold) => Request::SessionUnfold,
+        Action::Session(Session::Compact { instructions }) => {
+            Request::SessionCompact { instructions }
+        }
         Action::Session(Session::Pin { seq }) => Request::SessionPin { seq },
         Action::Session(Session::Unpin { seq }) => Request::SessionUnpin { seq },
         Action::Schedule(Schedule::Add {

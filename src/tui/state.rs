@@ -675,6 +675,7 @@ impl Tab {
                 self.error(text);
                 self.end = Some(End::Failed);
             }
+            "context_compact" if payload["auto"] == true => self.notice("上下文已自动压缩"),
             "context_compact" => self.notice("上下文已压缩"),
             "model_retry" => {
                 let error = payload["error"].as_str().unwrap_or_default();

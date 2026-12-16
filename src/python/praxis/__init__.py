@@ -478,6 +478,15 @@ class context:
         await _call("session.unfold")
 
     @staticmethod
+    async def compact(instructions=None):
+        """在本回合下一次模型请求前压缩上下文，instructions 写明摘要必须保留的内容。
+
+        程序运行时上下文不能改写，所以只是登记；之后的 meter 显示压缩结果。
+        同一边界前多次调用以最后一次的 instructions 为准。
+        """
+        await _call("session.compact", instructions=instructions)
+
+    @staticmethod
     async def pin(seq):
         """固定一条 user_message。seq 不是用户消息时宿主返回 invalid。"""
         await _call("session.pin", seq=seq)

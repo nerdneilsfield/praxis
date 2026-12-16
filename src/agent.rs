@@ -250,16 +250,7 @@ pub(crate) fn prepare_start_auto(
     if goal.done {
         return Err("auto mode requires an unfinished goal".into());
     }
-    let check = goal
-        .check
-        .or_else(|| fixed.goal.check.clone())
-        .filter(|command| !command.trim().is_empty());
-    if check.is_none() {
-        return Err(
-            "auto mode requires a goal check command (use /goal --check <COMMAND> or configure [goal].check)"
-                .into(),
-        );
-    }
+    let check = goal_check(&goal, fixed);
     if sandbox == SandboxMode::Off {
         return Err("auto mode cannot start when the session sandbox is off".into());
     }
@@ -296,7 +287,22 @@ pub(crate) fn prepare_start_auto(
     if let Some(cost) = cost_usd {
         report.push_str(&format!(" · ${cost:.2}"));
     }
+    if check.is_none() {
+        report.push_str(" · until all todos are done");
+    }
     Ok((payload, report, started_at, time_ms))
+}
+
+/// The check command `goal.done` runs for this goal. Without one an auto run
+/// ends when every todo is done.
+pub(crate) fn goal_check(
+    goal: &crate::history::GoalState,
+    fixed: &SessionConfig,
+) -> Option<String> {
+    goal.check
+        .clone()
+        .or_else(|| fixed.goal.check.clone())
+        .filter(|command| !command.trim().is_empty())
 }
 
 #[derive(serde::Serialize)]
@@ -373,6 +379,8 @@ pub struct Session {
     mode_noted: i64,
     /// The seq of the newest user sandbox change already shown to the model.
     sandbox_noted: i64,
+    /// The seq of the newest compaction request of the model already acted on.
+    compact_noted: i64,
 }
 
 enum PlannedCall {
@@ -467,6 +475,7 @@ impl Session {
             todo_noted,
             mode_noted,
             sandbox_noted,
+            compact_noted: 0,
         })
     }
 
@@ -540,6 +549,7 @@ impl Session {
             history.update_config(&fixed)?;
         }
         fixed.mcp_env_references = config.mcp_env_references.clone();
+        fixed.context = config.context.clone();
         let skills = Skills::from_config(config);
         Self::from_history(
             history,
@@ -1231,19 +1241,46 @@ impl Session {
 
     pub fn compact(&mut self, model: &mut impl Provider) -> Result<ContextStats> {
         self.prepare_turn();
-        let snapshot = self.history.snapshot()?;
-        let tools = snapshot.tools();
-        let budget = self.context_budget();
         let history = self.restore()?;
-        let items = self.view(&history)?;
-        let history_units = checkpoint::turn_units(&history);
-        if history_units.len() <= 1 {
+        let mut units = checkpoint::turn_units(&history);
+        let Some(tail) = units.pop().filter(|_| !units.is_empty()) else {
             self.cancellation.check()?;
             return self.context_stats();
+        };
+        let budget = self.context_budget();
+        let Some(compacted) = self.summarize(model, &history, &units, &tail, None)? else {
+            return self.context_stats();
+        };
+        if compacted.estimated_after > budget {
+            return Err(format!(
+                "context still needs about {} tokens after compaction, exceeding the \
+                 {budget}-token input budget",
+                compacted.estimated_after
+            )
+            .into());
         }
+        let cancellation = self.cancellation.clone();
+        cancellation.while_running(|| self.record_compact(&tail.turn, &compacted, json!({})))?;
+        self.context_stats()
+    }
+
+    /// Ask the model for a handoff summary of `history` and build the
+    /// checkpoint that stands for `before` and keeps `tail` as it is. `None`
+    /// when the checkpoint would not make the context smaller.
+    fn summarize(
+        &mut self,
+        model: &mut impl Provider,
+        history: &[PromptItem],
+        before: &[checkpoint::PromptUnit],
+        tail: &checkpoint::PromptUnit,
+        request: Option<&str>,
+    ) -> Result<Option<context_budget::CompactedSummary>> {
+        let snapshot = self.history.snapshot()?;
+        let tools = snapshot.tools();
         let instructions = snapshot.instructions();
-        let turn = &history_units[history_units.len() - 1].turn;
-        let mut input = context_budget::compaction_input(&items);
+        let items = self.view(history)?;
+        let turn = &tail.turn;
+        let mut input = context_budget::compaction_input(&items, request);
         // A reply that is not a usable summary goes back to the model with
         // what was wrong, as in a turn.
         let summary = loop {
@@ -1276,51 +1313,105 @@ impl Session {
             input.push(json!({"role": "user", "content": note}));
         };
 
-        let previous_from = checkpoint::previous_source_from(&history);
-        let (first_from, _) = history_units[0].seq_range();
-        let (_, source_to_seq) = history_units[history_units.len() - 2].seq_range();
+        let previous_from = checkpoint::previous_source_from(history);
+        let (first_from, _) = before[0].seq_range();
+        let (_, source_to_seq) = before[before.len() - 1].seq_range();
         let source_from_seq = previous_from.map_or(first_from, |from| first_from.min(from));
-        let kept_tail = &history_units[history_units.len() - 1];
-        let tail_start_seq = kept_tail.first_seq();
+        let tail_start_seq = tail.first_seq();
         let pinned_items: Vec<PromptItem> = self
             .pinned()?
             .into_iter()
             .filter(|(seq, _)| *seq < tail_start_seq)
             .map(|(seq, text)| pinned_item(seq, &text))
             .collect();
-        let Some(compacted) = context_budget::compacted_summary(
+        Ok(context_budget::compacted_summary(
             &items,
             summary,
             &pinned_items,
-            kept_tail,
+            tail,
             (source_from_seq, source_to_seq),
             &instructions,
             &tools,
-        ) else {
-            return self.context_stats();
+        ))
+    }
+
+    fn record_compact(
+        &mut self,
+        turn: &str,
+        compacted: &context_budget::CompactedSummary,
+        mut payload: Value,
+    ) -> Result<()> {
+        payload["from_seq"] = compacted.source_from_seq.into();
+        payload["to_seq"] = compacted.source_to_seq.into();
+        payload["summary"] = compacted.summary.clone().into();
+        payload["tail_start_seq"] = compacted.tail_start_seq.into();
+        self.history.event_in(turn, "context_compact", &payload)
+    }
+
+    /// Compact before the next request of the open turn: the settled turns
+    /// in `input` become a summary, the open turn stays as it is. Returns
+    /// whether the context was rewritten.
+    fn compact_in_turn(
+        &mut self,
+        model: &mut impl Provider,
+        input: &mut Vec<PromptItem>,
+        request: Option<&str>,
+        auto: bool,
+    ) -> Result<bool> {
+        let turn = self.history.turn_id().to_owned();
+        let Some(split) = input.iter().position(|item| item.turn == turn) else {
+            return Ok(false);
         };
-        if compacted.estimated_after > budget {
-            return Err(format!(
-                "context still needs about {} tokens after compaction, exceeding the \
-                 {budget}-token input budget",
-                compacted.estimated_after
-            )
-            .into());
+        let before = checkpoint::turn_units(&input[..split]);
+        if before.is_empty() {
+            return Ok(false);
         }
-        let cancellation = self.cancellation.clone();
-        cancellation.while_running(|| {
-            self.history.event_in(
-                turn,
-                "context_compact",
-                &json!({
-                    "from_seq": compacted.source_from_seq,
-                    "to_seq": compacted.source_to_seq,
-                    "summary": compacted.summary,
-                    "tail_start_seq": compacted.tail_start_seq
-                }),
+        let tail = checkpoint::PromptUnit {
+            turn: turn.clone(),
+            items: input[split..].to_vec(),
+        };
+        let Some(mut compacted) = self.summarize(model, input, &before, &tail, request)? else {
+            return Ok(false);
+        };
+        // Notes of the open turn may carry the seq of an earlier event; the
+        // turn itself starts at its user message.
+        compacted.tail_start_seq = input[split].seq;
+        self.record_compact(&turn, &compacted, json!({"auto": auto}))?;
+        let mut next = vec![checkpoint::summary_item(
+            compacted.summary,
+            self.history.written_seq(),
+            compacted.source_from_seq,
+            compacted.source_to_seq,
+        )];
+        for (seq, text) in self.pinned()? {
+            if seq < compacted.tail_start_seq {
+                next.push(pinned_item(seq, &text));
+            }
+        }
+        next.extend(tail.items);
+        *input = next;
+        Ok(true)
+    }
+
+    /// The instructions of the newest `praxis.context.compact()` of the open
+    /// turn not acted on yet, as `Some("")` when it gave none.
+    fn compact_request(&mut self) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        let request: Option<(i64, String)> = self
+            .history
+            .db
+            .query_row(
+                "SELECT seq, COALESCE(json_extract(payload,'$.instructions'),'') FROM events
+                 WHERE session_id=?1 AND turn_id=?2 AND kind='context_compact_requested' AND seq>?3
+                 ORDER BY seq DESC LIMIT 1",
+                rusqlite::params![self.id(), self.history.turn_id(), self.compact_noted],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
-        })?;
-        self.context_stats()
+            .optional()?;
+        Ok(request.map(|(seq, text)| {
+            self.compact_noted = seq;
+            text
+        }))
     }
 
     fn context_budget(&self) -> usize {
@@ -1565,6 +1656,8 @@ impl Session {
         let delegation = allow_delegation
             .then(|| Delegation::new(self))
             .transpose()?;
+        // Automatic compaction stops for the turn once it no longer helps.
+        let mut auto_compact = self.fixed.context.auto_compact > 0.0;
         loop {
             self.cancellation.check()?;
             self.append_todo_note(input)?;
@@ -1572,6 +1665,22 @@ impl Session {
             self.append_sandbox_note(input)?;
             let instructions = snapshot.instructions();
             let tools = snapshot.tools();
+            let request = self.compact_request()?;
+            let full = auto_compact && {
+                let estimate = context_budget::estimate(&instructions, &tools, &self.view(input)?);
+                estimate as f64
+                    > self.context_budget() as f64 * (1.0 - self.fixed.context.auto_compact)
+            };
+            if (request.is_some() || full)
+                && !self.compact_in_turn(
+                    model,
+                    input,
+                    request.as_deref().filter(|text| !text.is_empty()),
+                    request.is_none(),
+                )?
+            {
+                auto_compact = false;
+            }
             let mut view = self.view(input)?;
             if self.history.mode()? == Mode::Plan {
                 view.to_mut().push(note_item(

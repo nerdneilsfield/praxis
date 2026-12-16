@@ -358,7 +358,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/goal", "查看或设置目标 · [--check <CMD>] [<text>|clear]"),
     (
         "/auto",
-        "开启或关闭自主模式 · [turns=20] [time=1h] [cost=<美元>] | off",
+        "开启或关闭自主模式，无检查命令时 Todo 全部完成即停 · [turns=20] [time=1h] [cost=<美元>] | off",
     ),
     ("/reload", "重新加载入口"),
     ("/refine", "整理记忆 · [global]"),
