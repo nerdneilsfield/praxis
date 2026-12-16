@@ -250,6 +250,9 @@ pub enum Effect {
 pub struct Usage {
     pub input: u64,
     pub output: u64,
+    /// Input tokens the provider reported as cache hits. `None` until one
+    /// request reports any, so a provider without caching shows no hit line.
+    pub cached: Option<u64>,
     pub cost: Option<f64>,
 }
 
@@ -726,6 +729,9 @@ impl Tab {
                 let input = payload["input_tokens"].as_u64().unwrap_or_default();
                 self.usage.input += input;
                 self.usage.output += payload["output_tokens"].as_u64().unwrap_or_default();
+                if let Some(cached) = payload["cached_input_tokens"].as_u64() {
+                    *self.usage.cached.get_or_insert(0) += cached;
+                }
                 if let Some(cost) = payload["cost_usd"].as_f64() {
                     *self.usage.cost.get_or_insert(0.0) += cost;
                     *self.spent.get_or_insert(0.0) += cost;

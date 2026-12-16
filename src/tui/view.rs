@@ -322,11 +322,19 @@ fn status_line(app: &App, width: u16) -> Line<'static> {
         (app.title.clone(), theme::muted(), 1),
         (
             (app.usage.input + app.usage.output > 0).then(|| {
-                format!(
+                let tokens = format!(
                     "↑{} ↓{}",
                     compact(app.usage.input),
                     compact(app.usage.output)
-                )
+                );
+                match app.usage.cached {
+                    Some(cached) if app.usage.input > 0 => format!(
+                        "{tokens} ⚡{} {}",
+                        compact(cached),
+                        crate::rpc::format::hit_rate(cached, app.usage.input)
+                    ),
+                    _ => tokens,
+                }
             }),
             theme::muted(),
             2,

@@ -777,6 +777,35 @@ fn the_command_menu_fits_a_short_terminal() {
 }
 
 #[test]
+fn the_status_line_shows_cache_hits_and_their_rate() {
+    let mut app = app();
+    app.apply(event(
+        1,
+        "t1",
+        "model_usage",
+        json!({"input_tokens": 1000, "cached_input_tokens": 600, "output_tokens": 10}),
+    ));
+    let mut screen = Screen::new(90, 24);
+    screen.paint(&mut app);
+    let text = screen.joined();
+    assert!(text.contains("⚡600 60%"), "{text}");
+
+    // A provider that reports no cache leaves the hit part out.
+    let mut app = self::app();
+    app.apply(event(
+        1,
+        "t1",
+        "model_usage",
+        json!({"input_tokens": 1000, "cached_input_tokens": null, "output_tokens": 10}),
+    ));
+    let mut screen = Screen::new(90, 24);
+    screen.paint(&mut app);
+    let text = screen.joined();
+    assert!(text.contains("↑1.0k ↓10"), "{text}");
+    assert!(!text.contains("⚡"), "{text}");
+}
+
+#[test]
 fn auth_status_runs_during_a_turn() {
     let mut app = app();
     app.busy = true;
