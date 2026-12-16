@@ -1269,11 +1269,12 @@ fn start_auto(
     let (turns, time_ms, cost) = crate::parse_auto_budget(turns, time.as_deref(), cost)
         .map_err(|error| host::failure("invalid", error.to_string()))?;
     let stored = stored_session(history)?;
-    let sandbox = crate::agent::effective_sandbox_mode(
+    let sandbox = crate::agent::effective_permissions(
         history.mode()?,
-        history.sandbox_mode()?,
-        stored.sandbox.mode,
-    );
+        history.permissions()?,
+        stored.sandbox.permissions(),
+    )
+    .sandbox;
     let (mut payload, report, _, _) = crate::agent::prepare_start_auto(
         Some(goal.clone()),
         history.auto_state()?,
@@ -2002,7 +2003,7 @@ fn parse_peer_control(
         "unfold" => Ok(ControlOp::Unfold {}),
         "pin" => Ok(ControlOp::Pin(seq.ok_or("pin needs a seq")?)),
         "unpin" => Ok(ControlOp::Unpin(seq.ok_or("unpin needs a seq")?)),
-        "set_sandbox" => Err(host::failure(
+        "set_permissions" => Err(host::failure(
             "denied",
             "the model cannot change the sandbox",
         )),

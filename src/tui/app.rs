@@ -154,7 +154,7 @@ impl App {
     /// An app with one empty tab.
     pub fn new(cfg: WorkerConfig, model: Option<String>, effort: Option<String>) -> Self {
         let mut first = Tab::new(0, None, model, effort, None);
-        first.sandbox_default = cfg.sandbox;
+        first.permissions_default = cfg.permissions;
         let pictures = Pictures::new();
         Self {
             cfg,
@@ -247,7 +247,7 @@ impl App {
             ),
         };
         let mut tab = Tab::new(id, session, model, effort, initial);
-        tab.sandbox_default = self.cfg.sandbox;
+        tab.permissions_default = self.cfg.permissions;
         if let Some(id) = tab.session.clone() {
             tab.name = self.names.get(&id).cloned();
         }

@@ -1,5 +1,6 @@
 ---
 source: src/tui/tests.rs
+assertion_line: 995
 expression: draw(&mut app)
 ---
 "1 run it  2 other                                           "
@@ -21,7 +22,7 @@ expression: draw(&mut app)
 "                                                            "
 "                                                            "
 "● 空闲 · run it · ↑30.0k ↓100                               " Hidden by multi-width symbols: [(3, " "), (5, " ")]
-"work ⎇ main · local/model · 上下文 30.0k/100.0k · $0.250    " Hidden by multi-width symbols: [(29, " "), (31, " "), (33, " ")]
+"work · local/model · 默认 · 上下文 30.0k/100.0k · $0.250    " Hidden by multi-width symbols: [(22, " "), (24, " "), (29, " "), (31, " "), (33, " ")]
 "  ╭──────────────────────────────────────────────────────╮  "
 "  │ 输入消息，/ 查看命令                                 │  " Hidden by multi-width symbols: [(5, " "), (7, " "), (9, " "), (11, " "), (13, " "), (17, " "), (19, " "), (21, " "), (23, " ")]
 "  ╰──────────────────────────────────────────────────────╯  "

@@ -544,12 +544,101 @@ impl SandboxMode {
 }
 
 /// Whether the model may ask to run one program outside the sandbox.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum Approval {
     #[default]
     OnRequest,
     Never,
+}
+
+impl Approval {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OnRequest => "on-request",
+            Self::Never => "never",
+        }
+    }
+}
+
+/// A sandbox mode with its approval: what a session can override. The four
+/// presets of `/permissions` are the pairs users pick from.
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema,
+)]
+pub struct Permissions {
+    #[serde(rename = "mode")]
+    pub sandbox: SandboxMode,
+    pub approval: Approval,
+}
+
+impl Permissions {
+    pub const PRESETS: [(&'static str, Self); 4] = [
+        (
+            "read-only",
+            Self {
+                sandbox: SandboxMode::ReadOnly,
+                approval: Approval::OnRequest,
+            },
+        ),
+        (
+            "default",
+            Self {
+                sandbox: SandboxMode::WorkspaceWrite,
+                approval: Approval::OnRequest,
+            },
+        ),
+        (
+            "auto",
+            Self {
+                sandbox: SandboxMode::WorkspaceWrite,
+                approval: Approval::Never,
+            },
+        ),
+        (
+            "full-access",
+            Self {
+                sandbox: SandboxMode::Off,
+                approval: Approval::OnRequest,
+            },
+        ),
+    ];
+
+    /// The preset name, `read-only`, `default`, `auto` or `full-access`.
+    /// With the sandbox off the approval does not matter.
+    pub fn preset(self) -> Option<&'static str> {
+        Self::PRESETS
+            .iter()
+            .find(|(_, preset)| {
+                preset.sandbox == self.sandbox
+                    && (self.sandbox == SandboxMode::Off || preset.approval == self.approval)
+            })
+            .map(|(name, _)| *name)
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        Self::PRESETS
+            .iter()
+            .find(|(name, _)| *name == raw)
+            .map(|(_, preset)| *preset)
+            .ok_or_else(|| {
+                format!(
+                    "invalid permissions {raw:?}; expected read-only, default, auto or full-access"
+                )
+                .into()
+            })
+    }
+}
+
+impl Sandbox {
+    pub fn permissions(&self) -> Permissions {
+        Permissions {
+            sandbox: self.mode,
+            approval: self.approval,
+        }
+    }
 }
 
 /// How many child agents may run at once, set by the user.

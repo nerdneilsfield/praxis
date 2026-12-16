@@ -1,5 +1,6 @@
 ---
 source: src/tui/tests.rs
+assertion_line: 307
 expression: "text.join(\"\\n\")"
 ---
 
@@ -8,7 +9,7 @@ expression: "text.join(\"\\n\")"
   待交付 · 1   Ctrl+Z 取回最近一条排队消息 · /requeue <seq>
   #2    排队          from another terminal
 ● 空闲 · 1 待交付 · first
-work · local/model · 上下文 ░░░░░░░░ 0/100.0k
+work · local/model · 默认 · 上下文 ░░░░░░░░ 0/100.0k
   ╭──────────────────────────────────────────────────────────────────────────╮
   │ 输入消息，/ 查看命令                                                     │
   ╰──────────────────────────────────────────────────────────────────────────╯

@@ -171,7 +171,7 @@ web.fetch(url: str, *, raw: bool = False) -> Fetched
 
 `praxis.parent` 每次访问读取环境变量 `PRAXIS_PARENT`。有父会话时环境变量设为父会话 ID，向其调用的 `session_id` 对应固定目标 `"parent"`；顶层会话清除该变量，`parent` 为 `None`。`spawn` 与 `send` 的 `notify` 默认真，`group` 省略时子会话加入调用方当前所在组；`worktree=True` 时 Daemon 为子会话分配独立 Git worktree（省略或假时不发送该字段）。
 
-`praxis.self` 每次访问读取环境变量 `PRAXIS_SELF`（执行期间宿主写入当前会话 ID），返回当前会话的 `Session`；在非执行上下文中为 `None`。`await praxis.self.control("set_model", name=...)` 与 `control("set_effort", effort=...)` 只支持这两项操作，只修改自己的会话配置，记录方式与用户 `/model`、`/effort` 相同（更新会话保存的 `SessionModel`，不写事件），并在本次执行结束后的下一次模型请求生效：宿主在下一次请求前重配模型客户端；传入 `set_sandbox` 一律拒绝，其他操作请用 `praxis.context` 等已有接口。
+`praxis.self` 每次访问读取环境变量 `PRAXIS_SELF`（执行期间宿主写入当前会话 ID），返回当前会话的 `Session`；在非执行上下文中为 `None`。`await praxis.self.control("set_model", name=...)` 与 `control("set_effort", effort=...)` 只支持这两项操作，只修改自己的会话配置，记录方式与用户 `/model`、`/effort` 相同（更新会话保存的 `SessionModel`，不写事件），并在本次执行结束后的下一次模型请求生效：宿主在下一次请求前重配模型客户端；传入 `set_permissions` 一律拒绝，其他操作请用 `praxis.context` 等已有接口。
 
 `praxis.fork(prompt=None, *, name=None)` 走与 `/fork` 相同的已提交历史分叉路径：复制已完成回合、目标、Todo、模式、sandbox 覆盖与上下文快照，排除未结束回合、收件箱待办与自主模式状态；分叉仍是顶层会话，但记录父会话以便调用方通过 `Agent` 句柄 `wait`、`status`、`send`、`cancel` 和 `events` 控制它。`name` 给分叉设置全局唯一名称；`prompt` 非空时作为分叉会话的第一条消息并立即启动一个回合，返回的 `Agent.wait()` 等待该回合。该接口需要 Daemon，`exec --foreground` 下返回 `denied`。
 

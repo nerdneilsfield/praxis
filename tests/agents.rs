@@ -3633,11 +3633,14 @@ fn session_sandbox_override_changes_execution_and_notes_the_model() -> Result<()
         "control/apply",
         json!({
             "session_id": session,
-            "control": {"set_sandbox": "off"},
+            "control": {"set_permissions": {"sandbox": "off", "approval": "on-request"}},
             "workspace": layout.workspace,
         }),
     )?;
-    assert_eq!(applied["report"], "sandbox off", "{applied}");
+    assert_eq!(
+        applied["report"], "permissions off · on-request",
+        "{applied}"
+    );
 
     let proc = resume(&layout, &gateway.base_url(), &session, "write outside")?;
     let request = gateway.request(Duration::from_secs(10))?;
@@ -3647,7 +3650,7 @@ fn session_sandbox_override_changes_execution_and_notes_the_model() -> Result<()
         .and_then(|item| item["content"].as_str())
         .unwrap_or_default();
     assert!(
-        tail.contains("The session sandbox mode is now off."),
+        tail.contains("The session sandbox mode is now off and approval is on-request."),
         "{tail}"
     );
     gateway.respond(python(
@@ -3668,11 +3671,14 @@ fn session_sandbox_override_changes_execution_and_notes_the_model() -> Result<()
         "control/apply",
         json!({
             "session_id": session,
-            "control": {"set_sandbox": "read-only"},
+            "control": {"set_permissions": {"sandbox": "read-only", "approval": "never"}},
             "workspace": layout.workspace,
         }),
     )?;
-    assert_eq!(applied["report"], "sandbox read-only", "{applied}");
+    assert_eq!(
+        applied["report"], "permissions read-only · never",
+        "{applied}"
+    );
     let proc = resume(&layout, &gateway.base_url(), &session, "write inside")?;
     let request = gateway.request(Duration::from_secs(10))?;
     let tail = request["input"]
@@ -3722,7 +3728,7 @@ fn remote_origin_and_model_cannot_change_the_sandbox() -> Result<()> {
             "control/apply",
             json!({
                 "session_id": session,
-                "control": {"set_sandbox": mode},
+                "control": {"set_permissions": {"sandbox": mode, "approval": "on-request"}},
                 "workspace": ws,
                 "origin": {"channel": "feishu", "user": "ou_s"},
             }),
@@ -3736,7 +3742,7 @@ fn remote_origin_and_model_cannot_change_the_sandbox() -> Result<()> {
         json!({
             "session_id": session,
             "target": session,
-            "control": {"set_sandbox": "off"},
+            "control": {"set_permissions": {"sandbox": "off", "approval": "on-request"}},
         }),
     )?;
     assert!(refused.contains("denied"), "{refused}");

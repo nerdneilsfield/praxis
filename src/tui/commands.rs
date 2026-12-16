@@ -1,9 +1,9 @@
 //! Slash commands. The terminal parses them; the daemon only receives
 //! structured operations.
 
-use super::{list, theme};
+use super::{list, popup, theme};
 use crate::{
-    ControlOp, Result, TurnOp, auth::AuthCommand, config::SandboxMode, schedule::ScheduleKind,
+    ControlOp, Result, TurnOp, auth::AuthCommand, config::Permissions, schedule::ScheduleKind,
 };
 use ratatui::text::{Line, Span};
 
@@ -60,8 +60,8 @@ pub enum Command {
     Todo,
     /// `/plan`: switch between build and plan mode.
     Plan,
-    /// `/sandbox`: choose the session sandbox mode.
-    Sandbox,
+    /// `/permissions`: choose the session permissions.
+    Permissions,
     /// `/trust [on|off]`: show the trust picker, or set the trust directly.
     Trust(Option<bool>),
     /// `/schedule`
@@ -227,11 +227,15 @@ pub fn parse(input: &str) -> Result<Command> {
         "/watches" => bare(Command::Watches),
         "/todo" => bare(Command::Todo),
         "/plan" => bare(Command::Plan),
-        "/sandbox" if arg.is_empty() => Ok(Command::Sandbox),
-        "/sandbox" => SandboxMode::parse(arg)
-            .map(|mode| Command::Control(ControlOp::SetSandbox(mode)))
-            .map_err(|err| {
-                format!("用法: /sandbox [workspace-write|read-only|off] · {err}").into()
+        "/permissions" if arg.is_empty() => Ok(Command::Permissions),
+        "/permissions" => popup::PRESETS
+            .iter()
+            .find(|(name, label, _)| arg == *name || arg == *label)
+            .map(|(name, ..)| Permissions::parse(name).expect("a preset name"))
+            .map(|permissions| Command::Control(permissions.into()))
+            .ok_or_else(|| {
+                "用法: /permissions [只读|默认|自动|完全访问 | read-only|default|auto|full-access]"
+                    .into()
             }),
         "/schedule" if arg.is_empty() => Ok(Command::Schedules),
         "/schedule" => crate::schedule::parse_tui_add(arg)
@@ -302,7 +306,9 @@ impl Command {
         matches!(
             self,
             Self::Control(
-                ControlOp::StartAuto { .. } | ControlOp::StopAuto {} | ControlOp::SetSandbox(_)
+                ControlOp::StartAuto { .. }
+                    | ControlOp::StopAuto {}
+                    | ControlOp::SetPermissions { .. }
             )
         ) || !matches!(
             self,
@@ -420,9 +426,9 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "在 build 与 plan 模式之间切换。\nplan 模式下 sandbox 强制只读并禁用越权。",
     ),
     (
-        "/sandbox",
-        "设置本会话的 sandbox · [workspace-write|read-only|off]",
-        "`/sandbox` 打开选择框，`/sandbox <mode>` 直接设置。\n`off` 关闭隔离，请谨慎使用。",
+        "/permissions",
+        "设置本会话的权限 · [只读|默认|自动|完全访问]",
+        "`/permissions` 打开选择框，`/permissions <名称>` 直接设置，也可用 read-only、default、auto、full-access。\n`自动` 不再询问越权，`完全访问` 关闭隔离，请谨慎使用。",
     ),
     (
         "/schedule",
@@ -734,11 +740,11 @@ mod tests {
             Command::Control(ControlOp::StopAuto {}) => "stop-auto",
             Command::Query(Query::Goal) => "goal",
             Command::Plan => "plan",
-            Command::Sandbox => "sandbox",
+            Command::Permissions => "permissions",
             Command::Trust(None) => "trust",
             Command::Trust(Some(true)) => "trust on",
             Command::Trust(Some(false)) => "trust off",
-            Command::Control(ControlOp::SetSandbox(_)) => "set-sandbox",
+            Command::Control(ControlOp::SetPermissions { .. }) => "set-permissions",
             Command::Turn(TurnOp::Refine { global: true }) => "refine global",
             Command::Turn(TurnOp::Distill { .. }) => "distill",
             Command::Turn(TurnOp::Execute { python: true, .. }) => "py",
@@ -763,10 +769,10 @@ mod tests {
         assert_eq!(kind("/goal clear"), "clear-goal");
         assert_eq!(kind("/goal --check 'cargo test' ship it"), "set-goal");
         assert_eq!(kind("/plan"), "plan");
-        assert_eq!(kind("/sandbox"), "sandbox");
-        assert_eq!(kind("/sandbox off"), "set-sandbox");
-        assert_eq!(kind("/sandbox read-only"), "set-sandbox");
-        assert!(parse("/sandbox bogus").is_err());
+        assert_eq!(kind("/permissions"), "permissions");
+        assert_eq!(kind("/permissions 完全访问"), "set-permissions");
+        assert_eq!(kind("/permissions auto"), "set-permissions");
+        assert!(parse("/permissions bogus").is_err());
         assert!(
             matches!(parse("/goal --check \"cargo test\" ship it").unwrap(),
                 Command::Control(ControlOp::SetGoal { text, check })

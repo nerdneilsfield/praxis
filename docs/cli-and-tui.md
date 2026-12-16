@@ -36,7 +36,7 @@ turn continues in background · praxis --session <id>
 | 全局选项 | `--config <FILE>` | 指定全局配置文件路径，默认为 `$HOME/.config/praxis/config.toml` |
 | 全局选项 | `--state-dir <DIR>` | 指定状态目录，默认为 `$HOME/.local/state/praxis` |
 | 全局选项 | `--remote <HOST>` | 经 SSH 连接远端 Daemon；也可由 `PRAXIS_REMOTE` 指定 |
-| 全局选项 | `--sandbox <MODE>` | 为这条命令新建的会话设置 sandbox：`workspace-write`、`read-only` 或 `off`；创建后立即写入 `sandbox_changed`。适用于 TUI 新会话、`praxis chat` 与 `praxis exec` |
+| 全局选项 | `--permissions <PRESET>` | 为这条命令新建的会话设置权限：`read-only`、`default`、`auto` 或 `full-access`；创建后立即写入 `sandbox_changed`。适用于 TUI 新会话、`praxis chat` 与 `praxis exec` |
 | 全局选项 | `-h`, `--help` | 输出命令行帮助 |
 | 全局选项 | `-V`, `--version` | 输出版本号 |
 | 启动选项 | `--session <ID>` | 在当前工作区续接指定会话（与 `--last` 互斥） |
@@ -96,7 +96,7 @@ turn continues in background · praxis --session <id>
 | `worktree remove [--force]` | 删除子会话的 Git worktree 目录并保留分支（忙碌时拒绝；移除后该会话及从它分叉的会话保留只读历史，不再受理新回合） |
 | `todo show [--json]` / `todo set [<TEXT>...]` / `todo update <ID> [--status <STATUS>] [--text <TEXT>]` | 查看或替换该会话的 Todo 列表；`set` 把每个参数作为 `pending` 项，`update` 修改指定项的 `status` 或文本 |
 | `plan [build\|plan]` | 切换会话的 build / plan 模式；省略模式时按当前模式切换（空闲时立即写入，回合进行中随下次模型请求写入） |
-| `sandbox <MODE>` | 设置会话的 sandbox 模式：`workspace-write`、`read-only` 或 `off`（经 `control/apply` 的 `set_sandbox`；回合进行中也可用，下一次模型请求会收到说明） |
+| `permissions <PRESET>` | 设置会话的权限预设：`read-only`、`default`、`auto` 或 `full-access`（经 `control/apply` 的 `set_permissions`；回合进行中也可用，下一次模型请求会收到说明） |
 
 > 警示：当子会话的 worktree 目录仍有未提交改动或相对父工作区 `HEAD` 有未合并提交时，`praxis session <ID> worktree remove` 默认拒绝移除。传入 `--force` 会直接删除该目录内尚未提交或未合并的文件改动且无法恢复，运行前先提交或合并需要的分支修改。
 
@@ -194,7 +194,7 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 
 | 弹窗或视图 | 触发入口 | 操作按键与行为 |
 | --- | --- | --- |
-| 选择框 | `/login`、`/model`、`/schedule`、`/sandbox`、`Ctrl+P` | `↑` / `↓` 移动，`PgUp` / `PgDn` 翻页（标题显示 `第 n/m 页 · k 项`），`Enter` 选中，`Esc` 关闭，顶部搜索行按输入做模糊匹配并按得分排序（多个词须全部匹配；`/` 命令菜单同样模糊匹配，名称前缀匹配者在前）；`Ctrl+P` 会话按工作区分组，标题行不可选中；`/login` 列出已保存账户（选中即激活）、未认证 provider、`add named account` 与 `custom provider` 入口；`/schedule` 列出当前会话的定时任务并按 `d` 删除；`/sandbox` 列出 `read-only`、`workspace-write`、`off` 并标出当前有效值（选中即发 `control/apply`）；`Ctrl+P` 列出当前 `project` 顶层会话与等待决定的子会话，并标注运行状态、待决定事项、失败状态、待交付消息数及子会话折叠计数（`▸ N 个子会话`） |
+| 选择框 | `/login`、`/model`、`/schedule`、`/permissions`、`Ctrl+P` | `↑` / `↓` 移动，`PgUp` / `PgDn` 翻页（标题显示 `第 n/m 页 · k 项`），`Enter` 选中，`Esc` 关闭，顶部搜索行按输入做模糊匹配并按得分排序（多个词须全部匹配；`/` 命令菜单同样模糊匹配，名称前缀匹配者在前）；`Ctrl+P` 会话按工作区分组，标题行不可选中；`/login` 列出已保存账户（选中即激活）、未认证 provider、`add named account` 与 `custom provider` 入口；`/schedule` 列出当前会话的定时任务并按 `d` 删除；`/permissions` 列出 `只读`、`默认`、`自动`、`完全访问` 四个预设并标出当前有效值（选中即发 `control/apply`）；信息栏始终显示当前有效预设（plan 模式显示 `只读`），与预设都不符的组合显示 `sandbox <mode> · <approval>`；`Ctrl+P` 列出当前 `project` 顶层会话与等待决定的子会话，并标注运行状态、待决定事项、失败状态、待交付消息数及子会话折叠计数（`▸ N 个子会话`） |
 | 登录表单 | `/login` 选中 API key provider、`add named account` 或 `custom provider` | 在 TUI 内逐项填写 provider、账户名、base URL、API 格式与 API key，key 以圆点遮盖；`Tab` / `↑` / `↓` 切换字段，`Enter` 进入下一项，在最后一项按 `Enter` 提交，`Esc` 取消。OAuth 登录不离开 TUI：授权链接与验证码显示在对话中，后台等待浏览器完成，等待期间按 `Esc` 取消。登录成功后，没有模型的标签页改用该 provider 的默认模型；provider 没有默认模型时打开模型选择框 |
 | 分页器 | `Ctrl+T`、`/diff` | `q` / `Esc` 关闭；`↑` / `k`、`↓` / `j` 逐行滚动；`PageUp`、`PageDown` / `Space` 翻页；`Home` / `g`、`End` / `G` 跳到首尾；`←` / `h`、`→` / `l` 横向滚动长代码行 |
 | 确认框 | 写入、越权与撤销审批 | `y` / `Y` 同意，`n` / `N` 或 `Esc` 拒绝，`↑` / `↓` 与 `PageUp` / `PageDown` 滚动预览内容。越权审批的标题为“允许在 sandbox 外运行一次 · 理由”，正文是完整程序。在写入或越权确认时按 `Ctrl+C` 会拒绝并同时取消回合；在撤销确认时按 `Ctrl+C` 仅拒绝 |
@@ -207,7 +207,7 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 
 输入框输入 `/` 会打开补全菜单，列出匹配的命令，并把当前选中项（默认第一项）的说明段落显示在菜单下方（暗色）；继续输入参数（如 `/steer fix the test`）后菜单只保留该命令并继续显示它的说明，直到输入不再以该命令开头。垂直空间不足时先去掉说明，再缩短菜单。`/help` 仍按一行摘要列出全部命令。
 
-斜杠命令只在 TUI 输入框内解析。会话有活动回合运行时，除 `/steer`、`/redirect`、`/requeue`、`/cancel`、`/copy`、`/diff`、`/help`、`/doctor`、`/status`、`/version`、`/new`、`/close`、`/board`、`/sessions`、`/name`、`/watches`、`/jobs`、`/todo`、`/plan`、`/sandbox`、`/schedule`、`/btw`、`/auto`、`/grill`、`/auth status`、`/quit` 以及不带修改参数的查询命令（`/effort`、`/goal`、`/context`、`/usage`、`/config`、`/skills`、`/mcp`）外，其余会改变会话或认证状态的命令（`/model`、`/effort <level>`、`/goal <text>|clear`、`/fold`、`/unfold`、`/pin`、`/unpin`、`/reload`、`/compact`、`/refine`、`/distill`、`!sh`、`!py`、`/revert`、`/fork`、`/login`、`/logout`、`/auth use`、`/models`、`/trust`）会被拒绝并提示 `等待当前回合结束`，保留草稿待回合空闲后再执行。
+斜杠命令只在 TUI 输入框内解析。会话有活动回合运行时，除 `/steer`、`/redirect`、`/requeue`、`/cancel`、`/copy`、`/diff`、`/help`、`/doctor`、`/status`、`/version`、`/new`、`/close`、`/board`、`/sessions`、`/name`、`/watches`、`/jobs`、`/todo`、`/plan`、`/permissions`、`/schedule`、`/btw`、`/auto`、`/grill`、`/auth status`、`/quit` 以及不带修改参数的查询命令（`/effort`、`/goal`、`/context`、`/usage`、`/config`、`/skills`、`/mcp`）外，其余会改变会话或认证状态的命令（`/model`、`/effort <level>`、`/goal <text>|clear`、`/fold`、`/unfold`、`/pin`、`/unpin`、`/reload`、`/compact`、`/refine`、`/distill`、`!sh`、`!py`、`/revert`、`/fork`、`/login`、`/logout`、`/auth use`、`/models`、`/trust`）会被拒绝并提示 `等待当前回合结束`，保留草稿待回合空闲后再执行。
 
 | 类别 | 命令 |
 | --- | --- |
@@ -224,7 +224,7 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 | 自主模式 | `/auto [turns=20] [time=1h] [cost=<美元>]`（开启；目标没有检查命令时，Todo 全部完成即结束，仍受轮数、时间、费用预算限制；要求已有未完成目标且会话的有效 sandbox 不为 `off`）、`/auto off`（关闭） |
 | Todo | `/todo` |
 | 模式 | `/plan`：切换 build / plan 模式（`plan` 模式下 sandbox 强制只读并禁用越权）；回合进行中经 steer 队列由运行中的回合在下次模型请求前写入 `mode_changed` |
-| Sandbox | `/sandbox`（打开选择框）、`/sandbox <workspace-write|read-only|off>`（直接设置）；回合进行中经 steer 队列由运行中的回合在下次模型请求前写入 `sandbox_changed`，并追加当前有效 sandbox 的说明 |
+| 权限 | `/permissions`（打开选择框）、`/permissions <只读|默认|自动|完全访问>` 或 `read-only|default|auto|full-access`（直接设置）：`只读` 为 read-only + on-request，`默认` 为 workspace-write + on-request，`自动` 为 workspace-write + never，`完全访问` 为 off；回合进行中经 steer 队列由运行中的回合在下次模型请求前写入 `sandbox_changed`，并追加当前有效 sandbox 与 approval 的说明 |
 | 环境只读查询 | `/config`、`/skills`、`/mcp` |
 | 项目信任 | `/trust`（打开选择框，标题显示项目根目录与当前状态）、`/trust on`、`/trust off`；经 `workspace/trust` 记录当前项目配置摘要，设置后重载当前会话的配置；项目配置变更后状态为 `changed`，需要重新信任；回合进行中不可用 |
 | 直接运行程序 | `!sh <command>`、`!py <code>`：前缀之后（可跨多行）的全部内容作为一个回合在会话的 Bash 或 Python 解释器中运行，不调用模型；与模型的 `shell`、`python` 调用共用同一解释器状态，可用 `/cancel` 取消，模型在下一回合看到运行的程序与结果 |

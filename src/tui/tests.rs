@@ -94,8 +94,8 @@ fn app() -> App {
         effort: None,
         context_window: 100_000,
         remote: None,
-        sandbox: crate::config::SandboxMode::WorkspaceWrite,
-        new_sandbox: None,
+        permissions: crate::config::Permissions::default(),
+        new_permissions: None,
         fullscreen: false,
         theme: crate::config::TuiTheme::Dark,
         max_width: 120,
@@ -2255,4 +2255,31 @@ fn changed_files_show_a_line_folded_and_a_capped_diff_when_light() {
     );
     assert!(light.iter().any(|r| r.contains("省略 23 行")));
     assert!(rows(Detail::Full).iter().any(|r| r.contains("+row 60")));
+}
+
+#[test]
+fn permissions_command_sets_a_preset_and_the_info_bar_shows_it() {
+    let mut app = app();
+    app.editor.set("/permissions 自动");
+    let effects = app.key(key(KeyCode::Enter));
+    let [(_, Effect::Control { op, .. })] = effects.as_slice() else {
+        panic!("no control effect");
+    };
+    assert!(matches!(
+        op,
+        crate::ControlOp::SetPermissions {
+            sandbox: crate::config::SandboxMode::WorkspaceWrite,
+            approval: crate::config::Approval::Never,
+        }
+    ));
+    app.apply(event(
+        1,
+        "sandbox",
+        "sandbox_changed",
+        json!({"mode": "workspace-write", "approval": "never"}),
+    ));
+    assert_eq!(
+        popup::permissions_label(app.effective_permissions()),
+        "自动"
+    );
 }

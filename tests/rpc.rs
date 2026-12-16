@@ -3130,7 +3130,10 @@ async fn auto_mode_refuses_sandbox_off_stops_on_budget_and_goal_done_and_skips_f
             "control/apply",
             praxis::rpc::types::ControlApplyParams {
                 session_id: s1.clone(),
-                control: praxis::ControlOp::SetSandbox(praxis::config::SandboxMode::Off),
+                control: praxis::ControlOp::SetPermissions {
+                    sandbox: praxis::config::SandboxMode::Off,
+                    approval: praxis::config::Approval::OnRequest,
+                },
                 workspace: Some(workspace.display().to_string()),
                 base_url: None,
                 config: Some(config_path.display().to_string()),
@@ -3165,7 +3168,10 @@ async fn auto_mode_refuses_sandbox_off_stops_on_budget_and_goal_done_and_skips_f
             "control/apply",
             praxis::rpc::types::ControlApplyParams {
                 session_id: s1.clone(),
-                control: praxis::ControlOp::SetSandbox(praxis::config::SandboxMode::WorkspaceWrite),
+                control: praxis::ControlOp::SetPermissions {
+                    sandbox: praxis::config::SandboxMode::WorkspaceWrite,
+                    approval: praxis::config::Approval::OnRequest,
+                },
                 workspace: Some(workspace.display().to_string()),
                 base_url: None,
                 config: Some(config_path.display().to_string()),

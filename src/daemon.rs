@@ -7,8 +7,8 @@ use crate::{
     agent::{AgentSource, Inbox, InboxMessage, Session},
     cancel::Cancellation,
     config::{
-        Bridge, CatalogUse, Config, Daemon as Settings, Decision, OnTimeout, Options, ProjectTrust,
-        Remote,
+        Bridge, CatalogUse, Config, Daemon as Settings, Decision, OnTimeout, Options, Permissions,
+        ProjectTrust, Remote,
     },
     history::{self, Event},
     images::ImageRef,
@@ -1091,7 +1091,7 @@ pub(crate) fn run_control_op(
             &op,
             ControlOp::SetTodo(_)
                 | ControlOp::SetMode(_)
-                | ControlOp::SetSandbox(_)
+                | ControlOp::SetPermissions { .. }
                 | ControlOp::StartAuto { .. }
                 | ControlOp::StopAuto {}
         );
@@ -1117,8 +1117,9 @@ pub(crate) fn run_control_op(
             ControlOp::SetMode(mode) => {
                 queue_user_mode(svc, &session_slot, mode).map_err(OpError::classify)
             }
-            ControlOp::SetSandbox(mode) => {
-                queue_user_sandbox(svc, &session_slot, mode).map_err(OpError::classify)
+            ControlOp::SetPermissions { sandbox, approval } => {
+                queue_user_permissions(svc, &session_slot, Permissions { sandbox, approval })
+                    .map_err(OpError::classify)
             }
             ControlOp::StartAuto {
                 turns,
@@ -1302,11 +1303,12 @@ fn start_auto_while_working(
     let goal = history::goal_state_at(&svc.state, &slot.id)?;
     let auto = history::auto_state_at(&svc.state, &slot.id)?;
     let fixed = history::stored_config(&svc.state, &slot.id)?;
-    let sandbox = crate::agent::effective_sandbox_mode(
+    let sandbox = crate::agent::effective_permissions(
         history::session_mode(&svc.state, &slot.id)?,
-        history::session_sandbox(&svc.state, &slot.id)?,
-        fixed.sandbox.mode,
-    );
+        history::session_permissions(&svc.state, &slot.id)?,
+        fixed.sandbox.permissions(),
+    )
+    .sandbox;
     let (payload, report, started_at, time_ms) =
         crate::agent::prepare_start_auto(goal, auto, &fixed, sandbox, turns, time_ms, cost_usd)?;
     let event = history::publish(
@@ -1410,12 +1412,12 @@ fn queue_user_mode(svc: &Service, slot: &SessionSlot, mode: crate::mode::Mode) -
     Ok(format!("mode {}", mode.as_str()))
 }
 
-/// Queue the user's sandbox override for the active turn. The turn writes
+/// Queue the user's permissions override for the active turn. The turn writes
 /// `sandbox_changed` before its next model request.
-fn queue_user_sandbox(
+fn queue_user_permissions(
     svc: &Service,
     slot: &SessionSlot,
-    mode: crate::config::SandboxMode,
+    permissions: Permissions,
 ) -> Result<String> {
     let _events = slot.event_lock.lock().unwrap();
     let mut guard = slot.entry.lock().unwrap();
@@ -1435,7 +1437,7 @@ fn queue_user_sandbox(
             how: "sandbox".into(),
             todo: None,
             mode: None,
-            sandbox: Some(mode),
+            sandbox: Some(permissions),
         });
     } else {
         let event = history::publish(
@@ -1443,7 +1445,7 @@ fn queue_user_sandbox(
             &slot.id,
             "sandbox",
             "sandbox_changed",
-            &json!({"mode": mode.as_str()}),
+            &json!(permissions),
             |event| {
                 notify_watchers(
                     &slot.id,
@@ -1456,7 +1458,11 @@ fn queue_user_sandbox(
         )?;
         send_all(&mut guard, Frame::Line(event_line(&event)));
     }
-    Ok(format!("sandbox {}", mode.as_str()))
+    Ok(format!(
+        "permissions {} · {}",
+        permissions.sandbox.as_str(),
+        permissions.approval.as_str()
+    ))
 }
 
 /// Queue a follow-up prompt for the next turn of a session. If the session is
@@ -4062,7 +4068,7 @@ pub(crate) fn session_peer_control_op(
     raw_target: &str,
     op: ControlOp,
 ) -> std::result::Result<String, OpError> {
-    if matches!(op, ControlOp::SetSandbox(_)) {
+    if matches!(op, ControlOp::SetPermissions { .. }) {
         return Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Denied,
             "the model cannot change the sandbox",

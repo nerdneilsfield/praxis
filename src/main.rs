@@ -1,7 +1,7 @@
 use clap::{ArgGroup, Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
 use praxis::{
     ControlOp, Result, TurnOp,
-    config::{Config, Options, SandboxMode},
+    config::{Config, Options, Permissions, SandboxMode},
     exec::{self, Confirmer, Interrupt, Outcome, Printer},
     mode::Mode,
     rpc::{
@@ -200,9 +200,14 @@ struct Global {
     /// also read from `PRAXIS_REMOTE`)
     #[arg(long, global = true, value_name = "HOST")]
     remote: Option<String>,
-    /// Sandbox mode for sessions this command creates
-    #[arg(long, global = true, value_enum, value_name = "MODE")]
-    sandbox: Option<SandboxMode>,
+    /// Permissions for sessions this command creates: read-only, default,
+    /// auto or full-access
+    #[arg(long, global = true, value_parser = permissions_arg, value_name = "PRESET")]
+    permissions: Option<Permissions>,
+}
+
+fn permissions_arg(raw: &str) -> std::result::Result<Permissions, String> {
+    Permissions::parse(raw).map_err(|error| error.to_string())
 }
 
 /// Which session a command continues, and the model of a new one.
@@ -554,10 +559,10 @@ enum SessionOp {
         #[arg(long, conflicts_with = "level")]
         json: bool,
     },
-    /// Set the session sandbox mode
-    Sandbox {
-        #[arg(value_enum)]
-        mode: SandboxMode,
+    /// Set the session permissions: read-only, default, auto or full-access
+    Permissions {
+        #[arg(value_parser = permissions_arg)]
+        preset: Permissions,
     },
     /// Show, set or clear the goal of the session
     Goal {
@@ -964,8 +969,8 @@ fn cli() -> Result<ExitCode> {
                 effort: config.effort.clone(),
                 context_window: config.context_window,
                 remote: None,
-                sandbox: config.sandbox.mode,
-                new_sandbox: global.sandbox,
+                permissions: config.sandbox.permissions(),
+                new_permissions: global.permissions,
                 fullscreen: !inline && tui.fullscreen,
                 theme: tui.theme,
                 max_width: tui.max_width,
@@ -1052,9 +1057,15 @@ fn cli() -> Result<ExitCode> {
             effort,
             context_window,
             remote: target.remote_host().map(str::to_owned),
-            sandbox: SandboxMode::parse(rpc_format::config_field(&show_cfg, "sandbox.mode"))
+            permissions: Permissions {
+                sandbox: SandboxMode::parse(rpc_format::config_field(&show_cfg, "sandbox.mode"))
+                    .unwrap_or_default(),
+                approval: serde_json::from_value(
+                    rpc_format::config_field(&show_cfg, "sandbox.approval").into(),
+                )
                 .unwrap_or_default(),
-            new_sandbox: global.sandbox,
+            },
+            new_permissions: global.permissions,
             fullscreen: !inline && tui.fullscreen,
             theme: tui.theme,
             max_width: tui.max_width,
@@ -1476,7 +1487,7 @@ fn exec_command(global: &Global, target: &RpcTarget, args: Exec) -> Result<ExitC
                 &mut printer,
                 &mut confirm,
                 Some(&interrupt),
-                global.sandbox,
+                global.permissions,
             )
         }
         #[cfg(not(feature = "local"))]
@@ -1491,7 +1502,7 @@ fn exec_command(global: &Global, target: &RpcTarget, args: Exec) -> Result<ExitC
             prepare_trust_rpc(&client, &ws).await?;
             let mut session = rpc_continued_session(&client, &ws, &args.start).await?;
             if session.is_none()
-                && let Some(mode) = global.sandbox
+                && let Some(permissions) = global.permissions
             {
                 let created: SessionCreateResult = client
                     .request(
@@ -1513,7 +1524,7 @@ fn exec_command(global: &Global, target: &RpcTarget, args: Exec) -> Result<ExitC
                         "control/apply",
                         ControlApplyParams {
                             session_id: id.clone(),
-                            control: ControlOp::SetSandbox(mode),
+                            control: permissions.into(),
                             workspace: Some(ws.clone()),
                             base_url: args.start.base_url.clone(),
                             config: cfg_path.clone(),
@@ -1923,7 +1934,7 @@ fn session_command(
             Effort {
                 level: Some(level), ..
             } => apply_control(ControlOp::SetEffort(level)).await?,
-            Sandbox { mode } => apply_control(ControlOp::SetSandbox(mode)).await?,
+            Permissions { preset } => apply_control(preset.into()).await?,
             Plan { mode } => {
                 let target = match mode {
                     Some(raw) => Mode::parse(&raw)?,

@@ -29,10 +29,8 @@ use unicode_width::UnicodeWidthStr;
 const MAX_LIVE: u16 = 12;
 const TODO_PANEL_MIN: u16 = 96;
 const TODO_PANEL_WIDTH: u16 = 30;
-/// Columns the todo strip may take in the info bar, and where its part is in
-/// the part list of `info_bar`.
+/// Columns the todo strip may take in the info bar.
 const TODO_STRIP_INLINE: usize = 32;
-const TODO_PART: usize = 5;
 const MAX_POPUP: u16 = 14;
 const OVERVIEW_WIDTH: u16 = 32;
 const OVERVIEW_JOBS: usize = 4;
@@ -464,8 +462,8 @@ fn status_line(app: &App, width: u16) -> Line<'static> {
         ));
     }
     let mut tail = vec![
-        (app.title.clone(), theme::muted(), 1),
-        (
+        part(app.title.clone(), theme::muted(), 1),
+        part(
             (app.usage.input + app.usage.output > 0).then(|| {
                 let tokens = format!(
                     "↑{} ↓{}",
@@ -487,24 +485,30 @@ fn status_line(app: &App, width: u16) -> Line<'static> {
     ];
     // A narrow screen drops the tokens, then the title.
     fit(&mut tail, Line::from(head.clone()).width(), width);
-    for (text, style, _) in tail {
-        if let Some(text) = text {
-            head.push(Span::styled(format!(" · {text}"), style));
+    for (spans, _) in tail {
+        if let Some(spans) = spans {
+            head.push(Span::styled(" · ", theme::muted()));
+            head.extend(spans);
         }
     }
     Line::from(head)
 }
 
+/// One part of a line: its spans, or none when it is absent, and its rank.
+type Part = (Option<Vec<Span<'static>>>, u8);
+
+fn part(text: Option<String>, style: Style, rank: u8) -> Part {
+    (text.map(|text| vec![Span::styled(text, style)]), rank)
+}
+
 /// Drop the parts of a line with the highest rank first until the rest fits
 /// next to `used` columns.
-fn fit(parts: &mut [(Option<String>, Style, u8)], used: usize, width: u16) {
-    let fits = |parts: &[(Option<String>, Style, u8)]| {
+fn fit(parts: &mut [Part], used: usize, width: u16) {
+    let fits = |parts: &[Part]| {
         used + parts
             .iter()
-            .filter_map(|(text, ..)| {
-                text.as_ref()
-                    .map(|text| Span::raw(text.as_str()).width() + 3)
-            })
+            .filter_map(|(spans, _)| spans.as_ref())
+            .map(|spans| Line::from(spans.clone()).width() + 3)
             .sum::<usize>()
             <= usize::from(width)
     };
@@ -512,9 +516,9 @@ fn fit(parts: &mut [(Option<String>, Style, u8)], used: usize, width: u16) {
         if fits(parts) {
             return;
         }
-        for (text, _, rank) in parts.iter_mut() {
+        for (spans, rank) in parts.iter_mut() {
             if *rank == drop {
-                *text = None;
+                *spans = None;
             }
         }
     }
@@ -554,15 +558,13 @@ fn info_bar(app: &App, width: u16) -> Line<'static> {
         60..85 => theme::WARN,
         _ => theme::ERROR,
     };
-    let (sandbox, sandbox_style) = match app.effective_sandbox() {
-        crate::config::SandboxMode::Off => (
-            Some("sandbox off".to_owned()),
-            theme::fg(theme::ERROR).add_modifier(Modifier::BOLD),
-        ),
-        crate::config::SandboxMode::ReadOnly => {
-            (Some("read-only".to_owned()), theme::fg(theme::WARN))
-        }
-        crate::config::SandboxMode::WorkspaceWrite => (None, Style::default()),
+    let permissions = app.effective_permissions();
+    let sandbox = Some(popup::permissions_label(permissions));
+    let sandbox_style = match permissions.preset() {
+        Some("read-only") => theme::fg(theme::WARN),
+        Some("auto") => theme::fg(theme::VIOLET),
+        Some("full-access") => theme::fg(theme::ERROR).add_modifier(Modifier::BOLD),
+        _ => theme::muted(),
     };
     let plan = (app.mode == crate::mode::Mode::Plan).then(|| "plan".to_owned());
     // The full-screen layout shows the strip on the tab bar.
@@ -571,26 +573,20 @@ fn info_bar(app: &App, width: u16) -> Line<'static> {
     } else {
         todo_strip(&app.todo, TODO_STRIP_INLINE)
     };
-    let todo = (!strip.is_empty()).then(|| {
-        strip
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect::<String>()
-    });
     let auto = app.auto.map(|(used, max)| format!("auto {used}/{max}"));
     let mut parts = vec![
-        (
+        part(
             app.branch.as_ref().map(|branch| format!("⎇ {branch}")),
             theme::fg(theme::VIOLET),
             2,
         ),
-        (Some(model), Style::default(), 0),
-        (sandbox, sandbox_style, 0),
-        (plan, theme::fg(theme::WARN), 1),
-        (context, theme::fg(context_color), 1),
-        (todo, Style::default(), 1),
-        (auto, theme::fg(theme::VIOLET), 1),
-        (
+        part(Some(model), Style::default(), 0),
+        part(sandbox, sandbox_style, 0),
+        part(plan, theme::fg(theme::WARN), 1),
+        part(context, theme::fg(context_color), 1),
+        ((!strip.is_empty()).then_some(strip), 1),
+        part(auto, theme::fg(theme::VIOLET), 1),
+        part(
             app.spent.map(|cost| format!("${cost:.3}")),
             theme::muted(),
             1,
@@ -599,16 +595,12 @@ fn info_bar(app: &App, width: u16) -> Line<'static> {
     let head = Span::styled(directory, theme::bold());
     fit(&mut parts, head.width(), width);
     let mut spans = vec![head];
-    for (index, (text, style, _)) in parts.into_iter().enumerate() {
-        if let Some(text) = text {
+    for (index, (part, _)) in parts.into_iter().enumerate() {
+        if let Some(part) = part {
             // The branch follows the directory without a dot.
             let gap = if index == 0 { " " } else { " · " };
             spans.push(Span::styled(gap, theme::muted()));
-            if index == TODO_PART {
-                spans.extend(strip.clone());
-            } else {
-                spans.push(Span::styled(text, style));
-            }
+            spans.extend(part);
         }
     }
     cut(Line::from(spans), width)

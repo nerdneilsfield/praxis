@@ -24,7 +24,7 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以加 `--foreground` 在前台�
 | 领域 | 语义 |
 | --- | --- |
 | `turn/start` | 在会话中开启消息、压缩、记忆整理或提炼回合。登记回合后立即返回受理信息，事件与文本增量经订阅送达 |
-| `control/apply` | 持会话写入锁执行的无回合操作：切换模型或推理强度、`set_goal`/`clear_goal`、`start_auto`/`stop_auto`、`fold`、`unfold`、`pin`、`unpin`、`reload`、`set_todo`、`set_mode`、`set_sandbox`；其中 `set_todo`、`set_mode`、`set_sandbox`、`start_auto` 与 `stop_auto` 在回合运行中也受理——`start_auto`/`stop_auto` 直接记录状态（设有时长预算时启动后台计时线程），`set_todo`/`set_mode`/`set_sandbox` 在回合尚可接收补充时进入 steer 队列由运行中回合在下次模型请求前写入事件；带 `origin` 的远程渠道请求一律拒绝 `set_sandbox` |
+| `control/apply` | 持会话写入锁执行的无回合操作：切换模型或推理强度、`set_goal`/`clear_goal`、`start_auto`/`stop_auto`、`fold`、`unfold`、`pin`、`unpin`、`reload`、`set_todo`、`set_mode`、`set_permissions`；其中 `set_todo`、`set_mode`、`set_permissions`、`start_auto` 与 `stop_auto` 在回合运行中也受理——`start_auto`/`stop_auto` 直接记录状态（设有时长预算时启动后台计时线程），`set_todo`/`set_mode`/`set_permissions` 在回合尚可接收补充时进入 steer 队列由运行中回合在下次模型请求前写入事件；带 `origin` 的远程渠道请求一律拒绝 `set_permissions` |
 | `session/subscribe` | 指定会话与最后已读序号 `after`，先注册实时接收再补读已提交事件，衔接点发出 `state`（`caught_up: true`） |
 | `events/watch` | 按 `project` 订阅会话生命周期事件。参数目录先解析成 `project`（git 仓库取主检出，非 git 目录为其本身），先补读 `after` 之后的事件再发 `state`（`caught_up: true`），后续事件帧附带 `workspace` 与 `project` |
 | `decision/answer` | 回答会话的一个待决定事项。先到者生效并写入 `decision_resolved`（`question` 事项连同 `answers`），后到者返回 `already_resolved` |

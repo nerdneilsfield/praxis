@@ -433,7 +433,7 @@ pub(super) fn control_apply(
 ) -> std::result::Result<ControlApplyResult, ErrorObjectOwned> {
     let ws = session_workspace(svc, &params.session_id, params.workspace.as_deref())?;
     check_origin(svc, params.origin.as_ref(), Permission::Control, Some(&ws))?;
-    if params.origin.is_some() && matches!(params.control, ControlOp::SetSandbox(_)) {
+    if params.origin.is_some() && matches!(params.control, ControlOp::SetPermissions { .. }) {
         return Err(rpc_error(
             RpcErrorCode::Denied,
             "remote origins cannot change the sandbox",

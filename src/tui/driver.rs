@@ -832,7 +832,7 @@ impl Driver {
                         &op,
                         ControlOp::SetTodo(_)
                             | ControlOp::SetMode(_)
-                            | ControlOp::SetSandbox(_)
+                            | ControlOp::SetPermissions { .. }
                             | ControlOp::StopAuto {}
                     );
                     match op {
@@ -1222,7 +1222,7 @@ impl Driver {
                         let turn_model = model.or_else(|| cfg.model.clone());
                         let mut session = session;
                         if session.is_none()
-                            && let Some(mode) = cfg.new_sandbox
+                            && let Some(permissions) = cfg.new_permissions
                         {
                             let created: SessionCreateResult = client
                                 .request(
@@ -1244,7 +1244,7 @@ impl Driver {
                                     "control/apply",
                                     ControlApplyParams {
                                         session_id: id.clone(),
-                                        control: ControlOp::SetSandbox(mode),
+                                        control: permissions.into(),
                                         workspace: Some(ws.clone()),
                                         base_url: cfg.base_url.clone(),
                                         config: cfg_path(&cfg),
@@ -2379,15 +2379,15 @@ async fn apply_control(
         }
     };
     if created.is_some()
-        && !matches!(op, ControlOp::SetSandbox(_))
-        && let Some(mode) = cfg.new_sandbox
+        && !matches!(op, ControlOp::SetPermissions { .. })
+        && let Some(permissions) = cfg.new_permissions
     {
         let _: ControlApplyResult = client
             .request(
                 "control/apply",
                 ControlApplyParams {
                     session_id: id.clone(),
-                    control: ControlOp::SetSandbox(mode),
+                    control: permissions.into(),
                     workspace: Some(ws.clone()),
                     base_url: cfg.base_url.clone(),
                     config: cfg_path(cfg),

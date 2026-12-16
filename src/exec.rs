@@ -6,7 +6,7 @@
 use crate::{
     ControlOp, Session,
     cancel::Cancellation,
-    config::{Config, SandboxMode},
+    config::{Config, Permissions},
     daemon,
     history::Event,
     undo::Approver as UndoApprover,
@@ -900,7 +900,7 @@ pub fn foreground(
     printer: &mut Printer,
     confirm: &mut Confirmer,
     interrupt: Option<&Interrupt>,
-    sandbox: Option<SandboxMode>,
+    permissions: Option<Permissions>,
 ) -> Result<()> {
     op.check()?;
     let created = session.is_none();
@@ -913,8 +913,8 @@ pub fn foreground(
     session.observe(Box::new(move |event: &Event| {
         let _ = events.send(daemon::event_frame(event));
     }));
-    if created && let Some(mode) = sandbox {
-        session.run_control(config, ControlOp::SetSandbox(mode))?;
+    if created && let Some(Permissions { sandbox, approval }) = permissions {
+        session.run_control(config, ControlOp::SetPermissions { sandbox, approval })?;
     }
     let cancellation: Cancellation = session.cancellation().clone();
     if let Some(interrupt) = interrupt {

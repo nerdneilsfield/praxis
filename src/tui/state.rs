@@ -15,7 +15,7 @@ use super::{
 use crate::{
     ControlOp, TurnOp,
     auth::AuthCommand,
-    config::SandboxMode,
+    config::{Approval, Permissions, SandboxMode},
     history::Event,
     images::ImageRef,
     mode::Mode,
@@ -43,10 +43,11 @@ pub struct WorkerConfig {
     pub effort: Option<String>,
     pub context_window: usize,
     pub remote: Option<String>,
-    /// The configured sandbox mode of the workspace, for the info bar and picker.
-    pub sandbox: SandboxMode,
-    /// Sandbox override for sessions created by this TUI, from `--sandbox`.
-    pub new_sandbox: Option<SandboxMode>,
+    /// The configured sandbox mode and approval of the workspace, for the
+    /// info bar and picker.
+    pub permissions: Permissions,
+    /// Permissions for sessions created by this TUI, from `--permissions`.
+    pub new_permissions: Option<Permissions>,
     /// The whole session runs on the alternate screen with the mouse captured.
     pub fullscreen: bool,
     pub theme: crate::config::TuiTheme,
@@ -328,10 +329,10 @@ pub struct Tab {
     pub auto: Option<(u32, u32)>,
     /// The session's build or plan mode from `mode_changed` events.
     pub mode: Mode,
-    /// The session's sandbox override from `sandbox_changed` events.
-    pub sandbox: Option<SandboxMode>,
-    /// The configured sandbox mode, used when the session has no override.
-    pub sandbox_default: SandboxMode,
+    /// The session's override from `sandbox_changed` events.
+    pub permissions: Option<Permissions>,
+    /// The configured permissions, used when the session has no override.
+    pub permissions_default: Permissions,
     /// While `true` the events are history: a question they open is not put
     /// to the user until the whole history is read.
     replay: bool,
@@ -422,8 +423,8 @@ impl Tab {
             jobs: Vec::new(),
             auto: None,
             mode: Mode::Build,
-            sandbox: None,
-            sandbox_default: SandboxMode::WorkspaceWrite,
+            permissions: None,
+            permissions_default: Permissions::default(),
             replay: false,
             ended_turns: HashSet::new(),
             busy: false,
@@ -456,11 +457,14 @@ impl Tab {
         }
     }
 
-    pub fn effective_sandbox(&self) -> SandboxMode {
+    pub fn effective_permissions(&self) -> Permissions {
         if self.mode == Mode::Plan {
-            SandboxMode::ReadOnly
+            Permissions {
+                sandbox: SandboxMode::ReadOnly,
+                approval: Approval::Never,
+            }
         } else {
-            self.sandbox.unwrap_or(self.sandbox_default)
+            self.permissions.unwrap_or(self.permissions_default)
         }
     }
 
@@ -867,7 +871,7 @@ impl Tab {
                 self.mode = serde_json::from_value(payload["mode"].clone()).unwrap_or(Mode::Build);
             }
             "sandbox_changed" => {
-                self.sandbox = serde_json::from_value(payload["mode"].clone()).ok();
+                self.permissions = serde_json::from_value(payload.clone()).ok();
             }
             // What a hook said where no model reads it.
             "hook_output" => {
@@ -1795,9 +1799,9 @@ impl Tab {
             }
             PickerKind::Schedules => Vec::new(),
             PickerKind::Trust => vec![Effect::Trust(Some(id == "on"))],
-            PickerKind::Sandbox => match SandboxMode::parse(&id) {
-                Ok(mode) => vec![Effect::Control {
-                    op: ControlOp::SetSandbox(mode),
+            PickerKind::Permissions => match Permissions::parse(&id) {
+                Ok(permissions) => vec![Effect::Control {
+                    op: permissions.into(),
                     session: self.session.clone(),
                 }],
                 Err(_) => Vec::new(),
@@ -1880,7 +1884,7 @@ impl Tab {
                 | Command::Revert
                 | Command::Todo
                 | Command::Plan
-                | Command::Sandbox
+                | Command::Permissions
                 | Command::Trust(_)
         );
         if needs_daemon && !matches!(link, Link::Ready) {
@@ -1934,19 +1938,19 @@ impl Tab {
                 op: ControlOp::SetMode(self.mode.toggled()),
                 session: self.session.clone(),
             }],
-            Command::Sandbox => {
-                let current = self.effective_sandbox();
-                let modes = [
-                    SandboxMode::ReadOnly,
-                    SandboxMode::WorkspaceWrite,
-                    SandboxMode::Off,
-                ];
-                let rows = modes
+            Command::Permissions => {
+                let current = self.effective_permissions();
+                let rows = Permissions::PRESETS
                     .iter()
-                    .map(|mode| crate::tui::popup::sandbox_row(*mode, *mode == current))
+                    .map(|(name, _)| {
+                        crate::tui::popup::permissions_row(name, current.preset() == Some(*name))
+                    })
                     .collect();
-                let selected = modes.iter().position(|mode| *mode == current).unwrap_or(1);
-                self.show_picker(PickerKind::Sandbox, "Sandbox", rows, selected);
+                let selected = Permissions::PRESETS
+                    .iter()
+                    .position(|(name, _)| current.preset() == Some(*name))
+                    .unwrap_or(1);
+                self.show_picker(PickerKind::Permissions, "权限", rows, selected);
                 Vec::new()
             }
             Command::Schedules => {

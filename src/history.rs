@@ -1,7 +1,7 @@
 use crate::{
     Result,
     cancel::Cancellation,
-    config::SandboxMode,
+    config::Permissions,
     config::SessionConfig,
     context::Snapshot,
     mode::Mode,
@@ -335,18 +335,18 @@ pub(crate) fn session_mode(state: &Path, session: &str) -> Result<Mode> {
     }
 }
 
-/// The current session sandbox override, if any, through a connection of its own.
-pub(crate) fn session_sandbox(state: &Path, session: &str) -> Result<Option<SandboxMode>> {
+/// The current session permissions override, if any, through a connection of its own.
+pub(crate) fn session_permissions(state: &Path, session: &str) -> Result<Option<Permissions>> {
     let db = connect(&state.canonicalize()?)?;
     let raw: Option<String> = db
         .query_row(
-            "SELECT json_extract(payload,'$.mode') FROM events
+            "SELECT payload FROM events
              WHERE session_id=?1 AND kind='sandbox_changed' ORDER BY seq DESC LIMIT 1",
             [session],
             |row| row.get(0),
         )
         .optional()?;
-    raw.map(|raw| SandboxMode::parse(&raw)).transpose()
+    Ok(raw.map(|raw| serde_json::from_str(&raw)).transpose()?)
 }
 
 fn session_column(state: &Path, session: &str, column: &str) -> Result<Option<String>> {
@@ -2730,37 +2730,37 @@ impl History {
             .transpose()
     }
 
-    /// The latest session-level sandbox override, if the user set one.
-    pub fn sandbox_mode(&self) -> Result<Option<SandboxMode>> {
+    /// The latest session-level permissions override, if the user set one.
+    pub fn permissions(&self) -> Result<Option<Permissions>> {
         let raw: Option<String> = self
             .db
             .query_row(
-                "SELECT json_extract(payload,'$.mode') FROM events
+                "SELECT payload FROM events
                  WHERE session_id=?1 AND kind='sandbox_changed' ORDER BY seq DESC LIMIT 1",
                 [&self.session],
                 |row| row.get(0),
             )
             .optional()?;
-        raw.map(|raw| SandboxMode::parse(&raw)).transpose()
+        Ok(raw.map(|raw| serde_json::from_str(&raw)).transpose()?)
     }
 
-    pub(crate) fn set_sandbox(&mut self, turn: &str, mode: SandboxMode) -> Result<()> {
-        self.event_in(turn, "sandbox_changed", &json!({"mode": mode.as_str()}))
+    pub(crate) fn set_permissions(&mut self, turn: &str, permissions: Permissions) -> Result<()> {
+        self.event_in(turn, "sandbox_changed", &json!(permissions))
     }
 
-    /// The latest sandbox override the user made outside a turn, with its seq.
-    pub(crate) fn latest_user_sandbox(&self) -> Result<Option<(i64, SandboxMode)>> {
+    /// The latest permissions override the user made outside a turn, with its seq.
+    pub(crate) fn latest_user_sandbox(&self) -> Result<Option<(i64, Permissions)>> {
         let row: Option<(i64, String)> = self
             .db
             .query_row(
-                "SELECT seq, json_extract(payload,'$.mode') FROM events
+                "SELECT seq, payload FROM events
                  WHERE session_id=?1 AND kind='sandbox_changed' AND turn_id='sandbox'
                  ORDER BY seq DESC LIMIT 1",
                 [&self.session],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        row.map(|(seq, raw)| Ok((seq, SandboxMode::parse(&raw)?)))
+        row.map(|(seq, raw)| Ok((seq, serde_json::from_str(&raw)?)))
             .transpose()
     }
 
@@ -2903,7 +2903,11 @@ pub(crate) fn text_of(kind: &str, payload: &Value) -> String {
             .unwrap_or("auto stopped")
             .to_owned(),
         "mode_changed" => format!("mode {}", payload["mode"].as_str().unwrap_or_default()),
-        "sandbox_changed" => format!("sandbox {}", payload["mode"].as_str().unwrap_or_default()),
+        "sandbox_changed" => format!(
+            "permissions {} · {}",
+            payload["mode"].as_str().unwrap_or_default(),
+            payload["approval"].as_str().unwrap_or_default()
+        ),
         "process_started" => format!(
             "process {} started: {}",
             payload["id"].as_str().unwrap_or_default(),

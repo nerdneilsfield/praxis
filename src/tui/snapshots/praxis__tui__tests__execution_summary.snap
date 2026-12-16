@@ -1,5 +1,6 @@
 ---
 source: src/tui/tests.rs
+assertion_line: 235
 expression: "text.join(\"\\n\")"
 ---
 
@@ -9,7 +10,7 @@ expression: "text.join(\"\\n\")"
   ┃ ✓ Python  print('start')   exit 0   1.2s
 1 新会话 ●
 ⠋ 提交中 · 0s
-work · local/model · 上下文 0/100.0k
+work · local/model · 默认 · 上下文 0/100.0k
   ╭────────────────────────────────────────────────────────────────╮
   │ 输入消息，/ 查看命令                                           │
   ╰────────────────────────────────────────────────────────────────╯

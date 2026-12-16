@@ -56,7 +56,7 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 | `Ctrl+Z` | `inbox/dismiss` 最近一条待交付排队消息，并经 `session/blob` 取回它的图片附件 |
 | `Ctrl+V`、粘贴图片路径、`/image <path>` | 本地读取剪贴板图片或图片文件，缩放后以 `[image #n]` 标记附在输入框；随 `turn/start`、`inbox/queue`、`inbox/steer` 或 `inbox/redirect` 的 `images` 发送 |
 | `/compact`、`/refine`、`/distill`、`!sh`、`!py` | `turn/start` 对应变体（`!sh`、`!py` 为 `Execute`） |
-| `/model`、`/effort`、`/goal` 设置或清除、`/auto`、`/fold`、`/unfold`、`/pin`、`/unpin`、`/reload`、`/todo` 修改、`/plan`、`/sandbox` | `control/apply`（`/auto` 与修改中的 `/todo`、`/plan`、`/sandbox` 在回合运行中也会受理；其中运行中的 `set_todo`、`set_mode` 与 `set_sandbox` 经 steer 队列交由运行中回合写入） |
+| `/model`、`/effort`、`/goal` 设置或清除、`/auto`、`/fold`、`/unfold`、`/pin`、`/unpin`、`/reload`、`/todo` 修改、`/plan`、`/permissions` | `control/apply`（`/auto` 与修改中的 `/todo`、`/plan`、`/permissions` 在回合运行中也会受理；其中运行中的 `set_todo`、`set_mode` 与 `set_permissions` 经 steer 队列交由运行中回合写入） |
 | `/schedule`、`/schedule <spec> <prompt>`、定时任务框内按 `d` | `schedule/list`、`schedule/add`、`schedule/remove` |
 | `/goal`（无参数）、`/context`、`/usage` | `session/show`、只读 WAL 查询 |
 | 取消活动回合 | `turn/cancel` |
@@ -120,7 +120,7 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 | 自主模式 | `/auto [turns=20] [time=1h] [cost=<美元>]`、`/auto off` |
 | Todo | `/todo`：打开编辑弹窗（`a` 新增、`e`/`Enter` 编辑、`d` 删除、`Space` 切换状态、`Shift+↑/↓` 移动、`Esc` 关闭） |
 | 模式 | `/plan`：切换 build / plan 模式；信息栏在 plan 模式下显示 `plan` |
-| Sandbox | `/sandbox`：打开选择框选择 `read-only` / `workspace-write` / `off` 并标出当前值，`/sandbox <mode>` 直接设置；信息栏在有效模式为 `off` 时显示醒目的 `sandbox off`，为只读时显示 `read-only` |
+| 权限 | `/permissions`：打开选择框选择 `只读` / `默认` / `自动` / `完全访问` 并标出当前值，`/permissions <名称>` 直接设置；信息栏始终显示当前有效预设（`只读` 警告色、`默认` 弱化、`自动` 紫色、`完全访问` 醒目红），不属于预设的组合显示 `sandbox <mode> · <approval>` |
 | 只读环境状态 | `/config`、`/skills`、`/mcp` |
 
 ## 代码分层与测试

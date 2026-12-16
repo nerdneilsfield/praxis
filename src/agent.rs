@@ -6,7 +6,7 @@ use crate::{
     checkpoint::PromptItem,
     config::{
         Approval, CatalogUse, Config, HookEvent, Mcp as McpConfig, ModelCatalog, Options,
-        REASONING_EFFORTS, SandboxMode, SessionConfig, reasoning_effort,
+        Permissions, REASONING_EFFORTS, Sandbox, SandboxMode, SessionConfig, reasoning_effort,
     },
     context, context_budget,
     context_budget::ContextStats,
@@ -57,7 +57,7 @@ pub(crate) struct InboxMessage {
     /// A mode switch carried in the steer queue.
     pub mode: Option<Mode>,
     /// A sandbox override carried in the steer queue.
-    pub sandbox: Option<SandboxMode>,
+    pub sandbox: Option<Permissions>,
 }
 
 /// Who an agent message is from, filled by the daemon from the caller token.
@@ -119,13 +119,25 @@ impl Approver for Refuse {
         Ok(false)
     }
 }
-pub(crate) fn effective_sandbox_mode(
+/// What the model is told when the user changes the permissions.
+fn permissions_note(sandbox: &Sandbox) -> String {
+    format!(
+        "The session sandbox mode is now {} and approval is {}.",
+        sandbox.mode.as_str(),
+        sandbox.approval.as_str()
+    )
+}
+
+pub(crate) fn effective_permissions(
     plan: Mode,
-    session: Option<SandboxMode>,
-    configured: SandboxMode,
-) -> SandboxMode {
+    session: Option<Permissions>,
+    configured: Permissions,
+) -> Permissions {
     if plan == Mode::Plan {
-        SandboxMode::ReadOnly
+        Permissions {
+            sandbox: SandboxMode::ReadOnly,
+            approval: Approval::Never,
+        }
     } else {
         session.unwrap_or(configured)
     }
@@ -632,7 +644,9 @@ impl Session {
                 Ok(todo::report(&items))
             }
             ControlOp::SetMode(mode) => self.set_mode(mode),
-            ControlOp::SetSandbox(mode) => self.set_sandbox(mode),
+            ControlOp::SetPermissions { sandbox, approval } => {
+                self.set_permissions(Permissions { sandbox, approval })
+            }
         }
     }
 
@@ -641,23 +655,29 @@ impl Session {
         Ok(format!("mode {}", mode.as_str()))
     }
 
-    fn set_sandbox(&mut self, mode: SandboxMode) -> Result<String> {
-        self.history.set_sandbox("sandbox", mode)?;
-        Ok(format!("sandbox {}", mode.as_str()))
+    fn set_permissions(&mut self, permissions: Permissions) -> Result<String> {
+        self.history.set_permissions("sandbox", permissions)?;
+        Ok(format!(
+            "permissions {} · {}",
+            permissions.sandbox.as_str(),
+            permissions.approval.as_str()
+        ))
     }
 
     /// The session config for one execution: plan mode forces the sandbox to
     /// read-only and disables escalation with `approval = never`; otherwise a
-    /// session override wins over the configured mode. Network, writable roots
-    /// and approval all come from the config outside plan mode.
+    /// session override of the mode and approval wins over the configured
+    /// ones. Network and writable roots always come from the config.
     fn effective_config(&self) -> Result<SessionConfig> {
         let mut config = self.fixed.clone();
         let plan = self.history.mode()?;
-        config.sandbox.mode =
-            effective_sandbox_mode(plan, self.history.sandbox_mode()?, config.sandbox.mode);
-        if plan == Mode::Plan {
-            config.sandbox.approval = Approval::Never;
-        }
+        let permissions = effective_permissions(
+            plan,
+            self.history.permissions()?,
+            config.sandbox.permissions(),
+        );
+        config.sandbox.mode = permissions.sandbox;
+        config.sandbox.approval = permissions.approval;
         Ok(config)
     }
 
@@ -1601,12 +1621,8 @@ impl Session {
         if seq <= self.sandbox_noted {
             return Ok(());
         }
-        let mode = self.effective_config()?.sandbox.mode;
-        input.push(note_item(
-            format!("The session sandbox mode is now {}.", mode.as_str()),
-            seq,
-            "sandbox",
-        ));
+        let sandbox = self.effective_config()?.sandbox;
+        input.push(note_item(permissions_note(&sandbox), seq, "sandbox"));
         self.sandbox_noted = seq;
         Ok(())
     }
@@ -1637,12 +1653,12 @@ impl Session {
                 ));
                 continue;
             }
-            if let Some(mode) = message.sandbox {
+            if let Some(permissions) = message.sandbox {
                 let turn = self.history.turn_id().to_owned();
-                self.history.set_sandbox(&turn, mode)?;
-                let effective = self.effective_config()?.sandbox.mode;
+                self.history.set_permissions(&turn, permissions)?;
+                let effective = self.effective_config()?.sandbox;
                 input.push(note_item(
-                    format!("The session sandbox mode is now {}.", effective.as_str()),
+                    permissions_note(&effective),
                     self.history.written_seq(),
                     &turn,
                 ));
@@ -3150,8 +3166,9 @@ impl Delegation {
         if history::session_mode(&self.state, &self.parent_session)? == Mode::Plan {
             session.history.set_mode("mode", Mode::Plan)?;
         }
-        if let Some(mode) = history::session_sandbox(&self.state, &self.parent_session)? {
-            session.history.set_sandbox("sandbox", mode)?;
+        if let Some(permissions) = history::session_permissions(&self.state, &self.parent_session)?
+        {
+            session.history.set_permissions("sandbox", permissions)?;
         }
         if let Some(name) = model {
             let (_, spec) = self.catalog.resolve(&name)?;
@@ -3237,8 +3254,8 @@ pub(crate) fn open_spawned(
     if history::session_mode(&config.state_dir, parent)? == Mode::Plan {
         session.history.set_mode("mode", Mode::Plan)?;
     }
-    if let Some(mode) = history::session_sandbox(&config.state_dir, parent)? {
-        session.history.set_sandbox("sandbox", mode)?;
+    if let Some(permissions) = history::session_permissions(&config.state_dir, parent)? {
+        session.history.set_permissions("sandbox", permissions)?;
     }
     if let Some(name) = name
         && let Err(error) = session.set_name(name)
@@ -3281,6 +3298,26 @@ mod tests {
     use super::*;
     use crate::config::Options;
     use std::collections::VecDeque;
+
+    #[test]
+    fn permissions_override_applies_and_plan_mode_still_wins() {
+        let auto = Permissions::parse("auto").unwrap();
+        let configured = Permissions::default();
+        assert_eq!(
+            effective_permissions(Mode::Build, Some(auto), configured),
+            Permissions {
+                sandbox: SandboxMode::WorkspaceWrite,
+                approval: Approval::Never,
+            }
+        );
+        assert_eq!(
+            effective_permissions(Mode::Plan, Some(auto), configured),
+            Permissions {
+                sandbox: SandboxMode::ReadOnly,
+                approval: Approval::Never,
+            }
+        );
+    }
 
     struct Script {
         replies: VecDeque<Vec<Value>>,

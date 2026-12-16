@@ -4,7 +4,7 @@
 
 use super::{editor::Editor, list, theme};
 use crate::todo::TodoItem;
-use crate::{config::SandboxMode, rpc::types::QuestionAnswer};
+use crate::{config::Permissions, rpc::types::QuestionAnswer};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
@@ -402,7 +402,7 @@ pub enum PickerKind {
     #[cfg_attr(not(feature = "local"), allow(dead_code))]
     Auth,
     Schedules,
-    Sandbox,
+    Permissions,
     Trust,
 }
 
@@ -806,10 +806,53 @@ pub fn trust_row(id: &str, label: &str) -> PickerRow {
         id: id.to_owned(),
         search: label.to_owned(),
         line: Line::from(label.to_owned()),
+        group: None,
     }
 }
 
-pub fn sandbox_row(mode: SandboxMode, current: bool) -> PickerRow {
+/// The permission presets: name, Chinese name and what the preset allows.
+/// The network follows the configuration in every preset.
+pub const PRESETS: [(&str, &str, &str); 4] = [
+    (
+        "read-only",
+        "只读",
+        "只能写临时目录 · 网络按配置 · 越权需确认",
+    ),
+    (
+        "default",
+        "默认",
+        "可写工作区与临时目录 · 网络按配置 · 越权需确认",
+    ),
+    (
+        "auto",
+        "自动",
+        "可写工作区与临时目录 · 网络按配置 · 不询问越权",
+    ),
+    ("full-access", "完全访问", "不隔离，可写任意位置 · 不询问"),
+];
+
+/// The Chinese name of a preset, or `sandbox <mode> · <approval>` for a pair
+/// that is none of them.
+pub fn permissions_label(permissions: Permissions) -> String {
+    match permissions.preset() {
+        Some(name) => PRESETS
+            .iter()
+            .find(|(preset, ..)| *preset == name)
+            .map_or(name, |(_, label, _)| label)
+            .to_owned(),
+        None => format!(
+            "sandbox {} · {}",
+            permissions.sandbox.as_str(),
+            permissions.approval.as_str()
+        ),
+    }
+}
+
+pub fn permissions_row(name: &str, current: bool) -> PickerRow {
+    let (_, label, text) = PRESETS
+        .iter()
+        .find(|(preset, ..)| *preset == name)
+        .expect("a preset name");
     let mark = if current { "● " } else { "○ " };
     let style = if current {
         theme::fg(theme::OK)
@@ -818,14 +861,15 @@ pub fn sandbox_row(mode: SandboxMode, current: bool) -> PickerRow {
     };
     let mut line = Line::from(vec![
         Span::styled(mark, style),
-        Span::raw(mode.as_str().to_owned()),
+        Span::raw(format!("{label:<6}")),
+        Span::styled((*text).to_owned(), theme::muted()),
     ]);
     if current {
         line.push_span(Span::styled("  当前", theme::fg(theme::VIOLET)));
     }
     PickerRow {
-        id: mode.as_str().to_owned(),
-        search: mode.as_str().to_owned(),
+        id: name.to_owned(),
+        search: format!("{label} {name}"),
         line,
         group: None,
     }

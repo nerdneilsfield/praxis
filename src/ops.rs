@@ -1,4 +1,9 @@
-use crate::{Result, config::SandboxMode, mode::Mode, todo::TodoInput};
+use crate::{
+    Result,
+    config::{Approval, Permissions, SandboxMode},
+    mode::Mode,
+    todo::TodoInput,
+};
 
 /// An operation that opens a turn. The writer gives it a turn id.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -75,7 +80,19 @@ pub enum ControlOp {
     Reload {},
     SetTodo(Vec<TodoInput>),
     SetMode(Mode),
-    SetSandbox(SandboxMode),
+    SetPermissions {
+        sandbox: SandboxMode,
+        approval: Approval,
+    },
+}
+
+impl From<Permissions> for ControlOp {
+    fn from(permissions: Permissions) -> Self {
+        Self::SetPermissions {
+            sandbox: permissions.sandbox,
+            approval: permissions.approval,
+        }
+    }
 }
 
 pub const DEFAULT_AUTO_TURNS: u32 = 20;
