@@ -23,6 +23,21 @@ mod metadata;
 pub(crate) use catalog::refresh_background as refresh_models_background;
 pub(crate) use metadata::refresh_background as refresh_model_metadata_background;
 
+/// Download the models.dev and LiteLLM data when the cache is missing or a
+/// day old, so models added just now get their context windows and prices.
+pub(crate) fn refresh_model_metadata_if_stale(state_dir: &Path) -> Result<()> {
+    if metadata::stale(state_dir) {
+        metadata::refresh(state_dir)?;
+    }
+    Ok(())
+}
+
+/// The global configuration file a daemon started with `--config` reads.
+pub(crate) fn global_config_path(config: Option<&Path>) -> Result<PathBuf> {
+    let (config, _) = resolve(config.map(Path::to_path_buf), "PRAXIS_CONFIG", None, "");
+    resolved_config_path(config)
+}
+
 fn subscription_model(name: &str) -> bool {
     name.split_once('/').is_some_and(|(provider, _)| {
         provider == "cline-pass" || auth::builtin_provider(provider).is_some()
@@ -1845,6 +1860,7 @@ impl Config {
         if !force {
             return Ok(builtin);
         }
+        metadata::refresh(&self.state_dir)?;
         let (custom, error) = catalog::refresh_custom(&self.config_path)?;
         if let Some(error) = error {
             return Err(error.into());

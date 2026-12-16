@@ -175,7 +175,10 @@ pub enum Effect {
     /// `d` in `/schedule` picker
     ScheduleRemove(String),
     Sessions,
-    Models,
+    /// Open the model picker; `refresh` fetches every catalog first.
+    Models {
+        refresh: bool,
+    },
     Providers,
     Login(AuthCommand),
     /// A login form was filled in.
@@ -1611,7 +1614,7 @@ impl Tab {
             }
             Command::Auth(command) => vec![Effect::Login(command)],
             Command::Login => vec![Effect::Providers],
-            Command::Models => vec![Effect::Models],
+            Command::Models { refresh } => vec![Effect::Models { refresh }],
             Command::Effort => {
                 self.notice(format!(
                     "effort {}",

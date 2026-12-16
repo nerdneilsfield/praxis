@@ -103,7 +103,7 @@ turn continues in background · praxis --session <id>
 
 | 命令 | 说明 |
 | --- | --- |
-| `praxis models [--refresh] [--json]` | 列出可用模型、协议与单价；`--refresh` 强制同步远端目录缓存与自定义 provider 模型列表 |
+| `praxis models [--refresh] [--json]` | 列出可用模型、协议与单价；`--refresh` 强制同步远端目录缓存、自定义 provider 模型列表与上下文窗口和价格数据 |
 | `praxis auth login [<PROVIDER>] [--account <NAME>] [--custom] [--base-url <URL>] [--api <FORMAT>]` | 完成 OAuth 登录、在终端录入 API key 或配置自定义 provider；传入 `--account` 时保存至 `<provider>@<NAME>` 并激活 |
 | `praxis auth use <PROVIDER> [--account <NAME>]` | 切换该 provider 全局启用的账户；省略 `--account` 时切回默认账户（`<provider>`） |
 | `praxis auth logout <PROVIDER> [--account <NAME>]` | 删除默认或指定命名账户的凭据 |
@@ -198,7 +198,7 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 | 类别 | 命令 |
 | --- | --- |
 | 帮助与诊断 | `/help`、`/doctor`（别名 `/status`）、`/version`、`/quit`（别名 `/exit`） |
-| 账户与模型 | `/login`（可选 `<provider> [--account <name>]` 或 `custom [<provider>] [--account <name>]`）、`/logout <provider> [--account <name>]`、`/auth use <provider> [--account <name>]`、`/auth status`、`/models`、`/model [<name>]`、`/effort [<level>]` |
+| 账户与模型 | `/login`（可选 `<provider> [--account <name>]` 或 `custom [<provider>] [--account <name>]`）、`/logout <provider> [--account <name>]`、`/auth use <provider> [--account <name>]`、`/auth status`、`/models [refresh]`、`/model [<name>]`、`/effort [<level>]` |
 | 多会话与标签页 | `/new`、`/close`、`/board`、`/sessions`（别名 `/resume`）、`/name <名字>`、`/watches`、`/schedule [<spec> <prompt>]`（`<spec>` 支持 `10m`、`every:30m`、`"cron:0 9 * * 1-5"`）、`/fork` |
 | 回合与收件箱控制 | `/cancel`、`/steer <text>`、`/redirect <text>`、`/requeue <seq>` |
 | 结果与撤销 | `/copy`（本机 macOS 用 `pbcopy`，其余环境经 OSC 52 复制最后答复）、`/diff`（相对 `HEAD` 含未跟踪文件）、`/revert` |

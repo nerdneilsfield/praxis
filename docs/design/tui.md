@@ -106,7 +106,7 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 | 用途 | 命令 |
 | --- | --- |
 | 帮助、诊断与退出 | `/help`、`/doctor`（别名 `/status`）、`/version`、`/quit`（别名 `/exit`） |
-| 账户与模型参数 | `/login`（支持参数 `<provider> [--account <name>]` 或 `custom [<provider>]`）、`/logout <provider> [--account <name>]`、`/auth use <provider> [--account <name>]`、`/auth status`、`/models`、`/model [名称]`、`/effort [级别]` |
+| 账户与模型参数 | `/login`（支持参数 `<provider> [--account <name>]` 或 `custom [<provider>]`）、`/logout <provider> [--account <name>]`、`/auth use <provider> [--account <name>]`、`/auth status`、`/models [refresh]`、`/model [名称]`、`/effort [级别]` |
 | 标签页、看板与会话 | `/new`、`/close`、`/board`、`/sessions`（别名 `/resume`）、`/name <名字>`、`/watches`、`/schedule [<spec> <prompt>]`、`/fork` |
 | 运行中干预与恢复 | `/steer <text>`、`/redirect <text>`、`/requeue <seq>`、`/cancel` |
 | 输出查看与文件撤销 | `/copy`（本机 macOS 用 `pbcopy`，其余走 OSC 52）、`/diff`（相对 `HEAD` 含未跟踪文件）、`/revert` |

@@ -24,7 +24,7 @@
 
 同一 provider 支持保存多个账户。传入 `--account <NAME>`（非空且不含 `@` 与空白字符）会把凭据写入 `auth.json` 的 `<provider>@<NAME>` 键，省略时写入 `<provider>` 键。为保持 `auth.json` 与 Pi 凭据格式兼容，全局启用账户选择单独保存在同目录的 `active-accounts.json`（Unix 下同样设为 `0600`，未指定时默认使用 `<provider>` 键）。`praxis auth login` 完成后自动激活该账户，`praxis auth use <provider> [--account <NAME>]` 用于切换启用账户，OAuth 令牌刷新也会写回当时读取的账户条目。
 
-自定义 provider 可运行 `praxis auth login --custom [ID] [--base-url URL] [--api FORMAT]` 接入（`ID` 非空且不含 `/`、`@` 与空白字符，可与 `--account` 同用），或在 TUI 的 `/login` 选择框中选择 `custom provider`。未提供的参数会在终端交互提示输入；`--api` 支持 `openai-responses`、`openai-completions` 与 `anthropic-messages`。先请求 `GET <baseUrl>/models`（读取 `data[].id` 与 `display_name`）同步模型列表，成功后再将密钥按 API key 账户写入 `auth.json` 并激活，`baseUrl`、`api` 与模型列表写入 `models.json`。运行 `praxis models --refresh` 会重新同步自定义 provider 的模型列表，并保留已有条目中手动填写的名称、上下文窗口、输出上限与价格字段。
+自定义 provider 可运行 `praxis auth login --custom [ID] [--base-url URL] [--api FORMAT]` 接入（`ID` 非空且不含 `/`、`@` 与空白字符，可与 `--account` 同用），或在 TUI 的 `/login` 选择框中选择 `custom provider`。未提供的参数会在终端交互提示输入；`--api` 支持 `openai-responses`、`openai-completions` 与 `anthropic-messages`。先请求 `GET <baseUrl>/models`（读取 `data[].id`、`display_name`，以及 provider 报告的上下文窗口 `context_length`、`context_window`、`max_model_len`、`max_input_tokens` 或 `max_context_length`）同步模型列表，成功后再将密钥按 API key 账户写入 `auth.json` 并激活，`baseUrl`、`api` 与模型列表写入 `models.json`。运行 `praxis models --refresh` 会重新同步自定义 provider 的模型列表，并保留已有条目中手动填写的名称、上下文窗口、输出上限与价格字段。
 
 ### OAuth 账户
 
@@ -67,11 +67,12 @@
 
 远端模型列表缓存在状态目录的 `catalog.cache` 中，请求采用 HTTP `ETag` 与 `4 s` 单次超时，默认缓存有效期为 4 小时。其中 `clinepass` 从 `https://api.cline.bot/api/v1/ai/cline/recommended-models` 仅读取 `clinePass` 列表，其余内置 provider 从 `https://pi.dev` 同步，`zcode`、`minimax-code` 与 `minimax-code-global` 继承对应上游列表变化。
 
-以下三类情况会触发远端目录刷新：
+以下几类情况会触发远端目录刷新：
 
 | 刷新类型 | 触发条件与行为 |
 | --- | --- |
-| 手动强制刷新 | 运行 `praxis models --refresh`，同步远端内置目录至 `catalog.cache` 并刷新自定义 provider 模型列表 |
+| 手动强制刷新 | 运行 `praxis models --refresh` 或在 TUI 输入 `/models refresh`，同步远端内置目录至 `catalog.cache`、刷新自定义 provider 模型列表，并重新下载下文的上下文窗口与价格数据 |
+| Daemon 定时刷新 | daemon 启动约 1 分钟后检查一次，之后每小时检查：内置目录按 4 小时有效期刷新，自定义 provider 模型列表每 24 小时同步一次（上游已下架的模型会从列表移除，已有条目手动填写的字段保留） |
 | 启动后台检查 | 进入 TUI 时在后台按 4 小时有效期检查并刷新，不阻塞界面渲染 |
 | 按需刷新 | 运行 `praxis models`、无参数 `/model`，或选用了尚未出现在本地目录中的订阅模型标识（如 `cline-pass/...`）时请求远端；非订阅与直连模式不联网查询 |
 
@@ -83,7 +84,7 @@
 - 补上的值与手工填写的值一样用于上下文预算、用量与费用统计以及 `praxis models` 输出。`maxTokens` 取数据中的输出上限，若不小于上下文窗口则不采用；补齐后如果 `maxTokens` 不小于上下文窗口，则改为上下文窗口的一半。
 - 匹配顺序：先找 models.dev 中同一 provider id 下 `id` 完全相同的条目；再按归一化名称匹配；最后按去掉后缀的名称匹配。归一化会转为小写，去掉路由前缀（`openrouter/anthropic/`、`bedrock/…/`、`us.anthropic.` 等），并把版本号中的 `.` 视同 `-`（`claude-sonnet-4.5` 与 `claude-sonnet-4-5` 相同）。去后缀会去掉 `:free`、`:thinking`、`@20250929`、Bedrock 的 `-v1:0`、`-latest`、`-thinking` 与日期（`-20250929`、`-2025-04-14`）。
 - 同一名称有多个候选时，依次取 models.dev 中模型厂商自己的条目、LiteLLM 中不带路由前缀的条目、models.dev 其他条目、LiteLLM 其他条目；每个字段取第一个有值的候选。这样转售商的加价不会盖过厂商原价。
-- 数据只由 daemon 获取：daemon 启动约 1 分钟后检查缓存，之后每小时检查一次，缓存超过 24 小时才重新下载（单次超时 60 s）。某个来源下载失败时保留它的旧数据。加载配置只读缓存文件，从不等待网络；离线时使用旧缓存，没有缓存时不补任何字段。
+- 数据由 daemon 在后台获取：daemon 启动约 1 分钟后检查缓存，之后每小时检查一次，缓存超过 24 小时才重新下载（单次超时 60 s）。在 TUI 接入自定义 provider 时，缓存缺失或过期会先下载再报告接入成功，避免随后新建的会话按默认值固定上下文窗口；手动强制刷新也会重新下载。某个来源下载失败时保留它的旧数据。加载配置只读缓存文件，从不等待网络；离线时使用旧缓存，没有缓存时不补任何字段。
 - 需要网络访问 `models.dev` 与 `raw.githubusercontent.com`。
 
 ## 全局 `config.toml`

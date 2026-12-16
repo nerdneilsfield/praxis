@@ -185,7 +185,7 @@ Core 通过会话收件箱读取补充消息。工具调用和结果全部配对
 
 Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四类协议共用同一套会话语义，适配器负责转换协议与用量统计。模型由 `<provider>/<id>` 唯一标识，选择结果随会话保存，切换模型后仍可继续同一份工作。更新 provider 模型目录与更新运行时是两件独立的事；`praxis auth login --custom` 接入的自定义 provider 将 API key 存入 `auth.json`、endpoint 与模型条目存入 `models.json`，后续 `praxis models --refresh` 会从其 `/models` 端点重拉模型列表并保留手工设置的名称、上下文窗口与单价。
 
-`/models` 端点通常只返回模型 `id`，没有上下文窗口和价格，导致上下文预算按 `128000` 默认值估算、费用显示为未知。为此目录在合并完内置目录、`catalog.cache` 与 `models.json` 之后，用 models.dev 与 LiteLLM 两份公开数据补齐仍然缺失的字段，已配置的值一律不动。名称按小写、去路由前缀、版本号 `.` 与 `-` 等同、去日期与 `:free` 等后缀逐层匹配，同名候选优先取模型厂商的原价。下载只在 daemon 后台进行，结果写入状态目录的 `model-metadata.json`，超过 24 小时才更新；加载配置只读这个文件，因此离线和首次启动都不会阻塞，只是暂时没有补齐的数据。
+`/models` 端点通常只返回模型 `id`，没有上下文窗口和价格，导致上下文预算按 `128000` 默认值估算、费用显示为未知。为此目录在合并完内置目录、`catalog.cache` 与 `models.json` 之后，用 models.dev 与 LiteLLM 两份公开数据补齐仍然缺失的字段，已配置的值一律不动。名称按小写、去路由前缀、版本号 `.` 与 `-` 等同、去日期与 `:free` 等后缀逐层匹配，同名候选优先取模型厂商的原价。provider 的 `/models` 自己报告了上下文窗口时直接采用。公开数据由 daemon 在后台下载，结果写入状态目录的 `model-metadata.json`，超过 24 小时才更新；同一个后台循环也按期刷新内置目录，并每天同步一次自定义 provider 的模型列表。加载配置只读这个文件，因此离线和首次启动都不会阻塞，只是暂时没有补齐的数据；TUI 接入自定义 provider 时会先补下载，手动刷新也会重新下载。
 
 多账户凭据保存在 `auth.json`（默认使用 `<provider>` 键，命名账户使用 `<provider>@<NAME>`），全局当前启用账户记录在同目录下的 `active-accounts.json`（两者权限均为 `0600`）。不在 `auth.json` 内部附加活跃标记字段，可使 `auth.json` 始终保持纯 Pi 兼容格式，外部工具读写同一凭据文件也不会受额外字段干扰；OAuth 刷新令牌时也会写回最初读出的那个条目键，避免覆盖其他账户。
 

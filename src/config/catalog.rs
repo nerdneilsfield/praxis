@@ -347,9 +347,23 @@ fn parse_custom_page(value: &Value, seen: &mut HashSet<String>) -> Vec<ModelEntr
         if !seen.insert(id.to_owned()) {
             continue;
         }
+        // Field names for the context window used by OpenRouter and Together,
+        // Groq, vLLM, Anthropic and Mistral; plain OpenAI reports none.
+        let context_window = [
+            "context_length",
+            "context_window",
+            "max_model_len",
+            "max_input_tokens",
+            "max_context_length",
+        ]
+        .into_iter()
+        .find_map(|field| item[field].as_u64())
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| *n > 0);
         out.push(ModelEntry {
             id: id.to_owned(),
             name: item["display_name"].as_str().map(str::to_owned),
+            context_window,
             ..ModelEntry::default()
         });
     }
@@ -631,6 +645,33 @@ mod tests {
     use crate::config::{Config, Options};
     use httpmock::prelude::*;
     use serde_json::json;
+
+    #[test]
+    fn a_custom_listing_keeps_the_context_window_the_provider_reports() {
+        let page = json!({"data": [
+            {"id": "openrouter", "context_length": 200000},
+            {"id": "groq", "context_window": 131072},
+            {"id": "vllm", "max_model_len": 32768},
+            {"id": "anthropic", "max_input_tokens": 1000000},
+            {"id": "mistral", "max_context_length": 128000},
+            {"id": "openai"},
+        ]});
+        let windows: Vec<_> = parse_custom_page(&page, &mut HashSet::new())
+            .into_iter()
+            .map(|entry| (entry.id, entry.context_window))
+            .collect();
+        assert_eq!(
+            windows,
+            [
+                ("openrouter".to_owned(), Some(200_000)),
+                ("groq".to_owned(), Some(131_072)),
+                ("vllm".to_owned(), Some(32_768)),
+                ("anthropic".to_owned(), Some(1_000_000)),
+                ("mistral".to_owned(), Some(128_000)),
+                ("openai".to_owned(), None),
+            ]
+        );
+    }
 
     #[test]
     fn remote_cache_etag_offline_and_user_override_share_one_catalog() {

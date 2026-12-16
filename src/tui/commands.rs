@@ -32,7 +32,9 @@ pub enum Command {
     /// `/login` without a provider: choose one.
     Login,
     /// `/model` without a name: choose one.
-    Models,
+    Models {
+        refresh: bool,
+    },
     /// `/effort` without a level: show it.
     Effort,
     Help,
@@ -243,8 +245,10 @@ pub fn parse(input: &str) -> Result<Command> {
         "/trust" => bare(Command::Query(Query::Trust)),
         "/skills" => bare(Command::Query(Query::Skills)),
         "/mcp" => bare(Command::Query(Query::Mcp)),
-        "/models" => bare(Command::Models),
-        "/model" if arg.is_empty() => Ok(Command::Models),
+        "/models" if arg.is_empty() => Ok(Command::Models { refresh: false }),
+        "/models" if arg == "refresh" => Ok(Command::Models { refresh: true }),
+        "/models" => Err("用法: /models [refresh]".into()),
+        "/model" if arg.is_empty() => Ok(Command::Models { refresh: false }),
         "/model" => Ok(Command::Control(ControlOp::SetModel(arg.to_owned()))),
         "/effort" if arg.is_empty() => Ok(Command::Effort),
         "/effort" => Ok(Command::Control(ControlOp::SetEffort(arg.to_owned()))),
@@ -301,7 +305,7 @@ impl Command {
                         | AuthCommand::Logout { .. }
                 )
                 | Self::Login
-                | Self::Models
+                | Self::Models { .. }
         )
     }
 }
@@ -316,6 +320,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "切换或查看账号 · use <provider> [--account NAME] | status",
     ),
     ("/model", "选择或设置模型"),
+    ("/models", "打开模型列表 · refresh 先刷新模型、上下文和价格"),
     ("/effort", "查看或设置思考强度"),
     ("/new", "在新标签页开始空会话"),
     ("/close", "关闭当前标签页 · Alt+W"),
@@ -471,7 +476,7 @@ mod tests {
             Command::Turn(TurnOp::Distill { .. }) => "distill",
             Command::Turn(TurnOp::Execute { python: true, .. }) => "py",
             Command::Turn(TurnOp::Execute { python: false, .. }) => "sh",
-            Command::Models => "models",
+            Command::Models { .. } => "models",
             Command::Effort => "effort",
             Command::Steer(_) => "steer",
             Command::Requeue(5) => "requeue",

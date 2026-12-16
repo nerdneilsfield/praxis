@@ -1311,10 +1311,13 @@ impl Driver {
                     let _ = tx.send(Msg::SessionsDone(result));
                 });
             }
-            Effect::Models => {
+            Effect::Models { refresh } => {
                 let current_model = self.app.find(tab).and_then(|t| t.model.clone());
+                if refresh {
+                    self.app.notice("正在刷新模型列表、上下文和价格");
+                }
                 tokio::spawn(async move {
-                    let result = fetch_models(&target, client, &cfg, current_model).await;
+                    let result = fetch_models(&target, client, &cfg, current_model, refresh).await;
                     let _ = tx.send(Msg::ModelsDone(tab, result));
                 });
             }
@@ -1646,10 +1649,11 @@ impl Driver {
                     }
                 };
                 let id = values[0].trim().to_owned();
+                let state_dir = self.app.cfg.state_dir.clone();
                 self.app.notice(format!("正在连接 {id} · Esc 取消"));
                 self.spawn_login(Some(id.clone()), async move {
                     let store = AuthStore::new(&path);
-                    crate::auth::connect_custom(
+                    let connected = crate::auth::connect_custom(
                         &path,
                         &store,
                         &id,
@@ -1659,7 +1663,15 @@ impl Driver {
                         &values[3],
                     )
                     .await
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| error.to_string())?;
+                    // Models the provider lists without a context window take it
+                    // from this data; a session opened before it arrives would
+                    // keep the default.
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::config::refresh_model_metadata_if_stale(&state_dir).is_ok()
+                    })
+                    .await;
+                    Ok(connected)
                 });
             }
             FormKind::Account => self.auth(AuthCommand::Login {
@@ -1693,7 +1705,7 @@ impl Driver {
             .and_then(|p| p.default_model);
         match default {
             Some(model) => self.app.model = Some(format!("{id}/{model}")),
-            None => self.effect(self.app.id, Effect::Models),
+            None => self.effect(self.app.id, Effect::Models { refresh: false }),
         }
     }
 }
@@ -2168,6 +2180,7 @@ async fn fetch_models(
     existing: Option<Arc<RpcClient>>,
     cfg: &WorkerConfig,
     current_model: Option<String>,
+    refresh: bool,
 ) -> std::result::Result<(Vec<popup::PickerRow>, usize), String> {
     let client = rpc_connect(target, existing).await?;
     let ws = cfg.workspace.to_string_lossy().into_owned();
@@ -2176,7 +2189,7 @@ async fn fetch_models(
         .request(
             "models/list",
             ModelsListParams {
-                refresh: Some(false),
+                refresh: Some(refresh),
                 workspace: Some(ws),
                 config: cfg_file.clone(),
                 origin: None,

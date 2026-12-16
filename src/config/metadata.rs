@@ -293,7 +293,7 @@ impl Index {
     }
 }
 
-fn stale(state_dir: &Path) -> bool {
+pub(super) fn stale(state_dir: &Path) -> bool {
     fs::metadata(path(state_dir))
         .and_then(|meta| meta.modified())
         .ok()
@@ -308,7 +308,7 @@ async fn fetch(client: &reqwest::Client, url: &str) -> Option<Value> {
 
 /// Fetch both sources and rewrite the cache. A source that fails keeps its
 /// previous records.
-fn refresh(state_dir: &Path) -> Result<()> {
+pub(super) fn refresh(state_dir: &Path) -> Result<()> {
     let client = reqwest::Client::builder().timeout(FETCH_TIMEOUT).build()?;
     let (models_dev, litellm) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -329,10 +329,12 @@ fn refresh(state_dir: &Path) -> Result<()> {
     super::write_atomic(&path(state_dir), &serde_json::to_vec(&cache)?)
 }
 
-/// Keep the cache at most a day old for as long as the daemon runs.
-pub(crate) fn refresh_background(state_dir: PathBuf) {
+/// For as long as the daemon runs, keep this cache and the built-in catalogs
+/// at most a day old, and sync the custom providers' model lists once a day.
+pub(crate) fn refresh_background(state_dir: PathBuf, config_path: PathBuf) {
     thread::spawn(move || {
         let mut wait = FIRST_CHECK;
+        let mut custom_synced: Option<std::time::Instant> = None;
         loop {
             thread::sleep(wait);
             wait = CHECK_INTERVAL;
@@ -340,6 +342,19 @@ pub(crate) fn refresh_background(state_dir: PathBuf) {
                 && let Err(error) = refresh(&state_dir)
             {
                 eprintln!("praxis: could not refresh model metadata: {error}");
+            }
+            if let Err(error) = super::catalog::refresh(&state_dir, false) {
+                eprintln!("praxis: could not refresh the model catalogs: {error}");
+            }
+            if custom_synced.is_none_or(|at| at.elapsed() >= MAX_AGE) {
+                custom_synced = Some(std::time::Instant::now());
+                let error = match super::catalog::refresh_custom(&config_path) {
+                    Ok((_, error)) => error,
+                    Err(error) => Some(error.to_string()),
+                };
+                if let Some(error) = error {
+                    eprintln!("praxis: could not sync a custom provider: {error}");
+                }
             }
         }
     });
