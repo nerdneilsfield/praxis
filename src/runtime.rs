@@ -469,9 +469,8 @@ impl Kernels {
             UnixStream,
             mpsc::Receiver<std::result::Result<Fetched, String>>,
         )> = Vec::new();
-        let mut proposals: Vec<
-            mpsc::Receiver<(UnixStream, std::result::Result<Option<Value>, String>)>,
-        > = Vec::new();
+        type AskReply = std::result::Result<Option<Value>, String>;
+        let mut proposals: Vec<mpsc::Receiver<(UnixStream, AskReply)>> = Vec::new();
         // Set when this execution ends: a `user.ask` it left waiting is over.
         let ended = Arc::new(AtomicBool::new(false));
         let outcome = thread::scope(|scope| -> Result<_> {

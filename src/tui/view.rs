@@ -590,9 +590,11 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
                         Span::raw(if index == selected { "› " } else { "  " }),
                         Span::styled(todo_icon(&item.status), todo_color(&item.status)),
                         Span::styled(
-                            (item.id > 0)
-                                .then(|| format!("{} ", item.id))
-                                .unwrap_or_default(),
+                            if item.id > 0 {
+                                format!("{} ", item.id)
+                            } else {
+                                String::new()
+                            },
                             theme::muted(),
                         ),
                         Span::raw(item.text.clone()),
