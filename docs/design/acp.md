@@ -16,7 +16,7 @@
 
 | ACP | praxis |
 | --- | --- |
-| `initialize` | 声明支持 `loadSession`；提示词支持文本、资源链接和嵌入文本资源，不支持图片和音频 |
+| `initialize` | 声明支持 `loadSession`；提示词支持文本、图片、资源链接和嵌入文本资源，不支持音频 |
 | `session/new` | 以 `cwd` 为工作区调用 Daemon `session/create`，记录并返回生成的 `session_id` |
 | `session/load` | 先调 `session/show` 核对 `cwd` 与会话工作区一致，再调用 `session/subscribe`（`after = 0`）补读已提交事件并回放为 `session/update`，收到 `state`（`caught_up: true`）后结束订阅并返回 |
 | `session/prompt` | 拒绝同一会话上的并发请求；先调 `session/show` 读取 `last_seq` 并从该序号订阅 `session/subscribe`，再将文本块与资源内容拼成消息、图片块（`image` 能力为 true）以 `[image #n]` 标记写入文本并随 `images` 一起调用 `turn/start`，持续接收推送直到收到对应 `turn_id` 的终结事件 |
@@ -59,6 +59,7 @@ Daemon 要求确认写文件（例如 `refine`）或放行越权执行（`escala
 | 能力项 | 当前行为与说明 |
 | --- | --- |
 | 客户端 MCP | `session/new` 和 `session/load` 传入的 `mcpServers` 不接入，仅向 `stderr` 输出一行说明，工具继续来自 Praxis 自己的 `mcp.json` |
-| 图片和音频 | 初始化时声明不支持，收到会返回参数错误 |
+| 图片 | 初始化时声明支持；图片块按 `session/prompt` 的方式随 `turn/start` 的 `images` 发送，Daemon 负责校验和缩放 |
+| 音频 | 初始化时声明不支持，收到会返回参数错误 |
 | 模式和模型选择 | 不提供 `session/set_mode` 和 `session/set_model` |
 | 回放时仍在运行的回合 | `session/load` 在 Daemon 报告追上进度时立即返回，不继续流式转发正在进行的回合；需要实时观察时可在终端运行 `praxis session <ID> attach` |
