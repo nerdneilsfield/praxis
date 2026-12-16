@@ -98,6 +98,11 @@ impl Gateway {
                         }
                         if let Err(error) = serve(stream, &requests_tx, &responses_rx) {
                             eprintln!("gateway: {error}");
+                            // A closed gateway stops listening, so the client's
+                            // retry is refused instead of waiting out its backoff.
+                            if error.to_string() == "the test dropped the response channel" {
+                                break;
+                            }
                         }
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -3788,10 +3793,11 @@ fn bridge_a_request_from_an_origin_is_refused_unless_a_remote_allows_it() -> Res
         }),
         "lacks required permission",
     )?;
+    // `daemon/status` needs `read`; a remote with only `message` is refused.
     refused(
         "daemon/status",
-        json!({"origin": phone}),
-        "not available to remote",
+        json!({"origin": {"channel": "feishu", "user": "ou_writer"}}),
+        "lacks required permission",
     )?;
     refused("turn/start", turn(&elsewhere, &phone), "not admitted")?;
     refused("turn/start", turn(&other, &phone), "not admitted")?;
