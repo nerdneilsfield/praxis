@@ -1158,11 +1158,12 @@ fn reconnect_attach_twice_runs_once() -> Result<()> {
     let first = attach(&home, &workspace, &state, &session, 0)?;
     let lines = first_attach_events(first, &gateway, final_answer("done"), 6)?;
     let seqs = event_seqs(lines.iter().map(String::as_str))?;
-    assert_eq!(seqs, (1..=9).collect::<Vec<_>>());
+    // The last one is `workspace_changed`: the turn wrote `marker`.
+    assert_eq!(seqs, (1..=10).collect::<Vec<_>>());
     let marker = fs::read_to_string(workspace.join("marker"))?;
     assert_eq!(marker.matches("run").count(), 1);
 
-    let second = attach(&home, &workspace, &state, &session, 9)?;
+    let second = attach(&home, &workspace, &state, &session, 10)?;
     let output = run_with_timeout(second, Duration::from_secs(10))?;
     assert!(
         output.status.success(),
@@ -1186,7 +1187,7 @@ fn reconnect_attach_twice_runs_once() -> Result<()> {
         String::from_utf8_lossy(&output.stderr)
     );
     let seqs = event_seqs(std::str::from_utf8(&output.stdout)?.lines())?;
-    assert_eq!(seqs, (1..=9).collect::<Vec<_>>());
+    assert_eq!(seqs, (1..=10).collect::<Vec<_>>());
     assert_eq!(marker.matches("run").count(), 1);
     assert!(matches!(
         gateway.requests.try_recv(),
@@ -3163,7 +3164,7 @@ fn run_reports_a_turn_that_failed_while_the_client_was_disconnected() -> Result<
                         writeln!(
                             stream,
                             "{}",
-                            json!({"jsonrpc": "2.0", "id": id, "result": {"trust": "trusted"}})
+                            json!({"jsonrpc": "2.0", "id": id, "result": {"trust": "trusted", "root": "/"}})
                         )?;
                     }
                     Some("turn/start") => {

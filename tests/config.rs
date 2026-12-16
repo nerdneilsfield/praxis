@@ -129,6 +129,8 @@ fn config_sources_and_project_boundary() {
             format!("[{key}]\nbase_url='https://project.invalid'"),
         )
         .unwrap();
+        // A changed project config is not read until it is trusted again.
+        assert!(cli().args(["trust", "allow"]).status().unwrap().success());
         let out = cli().args(["config", "show"]).output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(
