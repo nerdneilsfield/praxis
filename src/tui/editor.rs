@@ -196,6 +196,10 @@ impl Editor {
             KeyCode::Char('_' | '7') if ctrl => {
                 self.area.undo();
             }
+            // Terminals whose Backspace sends ^H report it as Ctrl+H.
+            KeyCode::Char('h') if ctrl => {
+                self.area.delete_char();
+            }
             KeyCode::Char('j') if ctrl => self.area.insert_newline(),
             KeyCode::Enter if alt || shift => self.area.insert_newline(),
             KeyCode::Enter => return false,

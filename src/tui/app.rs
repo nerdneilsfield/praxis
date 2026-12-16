@@ -330,7 +330,14 @@ impl App {
         if self.board.is_some() {
             return self.board_key(key);
         }
-        if key.code == KeyCode::F(1) || (ctrl && key.code == KeyCode::Char('h')) {
+        // `?` in an empty input is the help key that survives SSH: F1 is an
+        // escape sequence a slow link can split, and some terminals take it.
+        let question = key.code == KeyCode::Char('?')
+            && !ctrl
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && self.popups.is_empty()
+            && self.editor.text().is_empty();
+        if key.code == KeyCode::F(1) || question {
             self.help();
             return Vec::new();
         }

@@ -28,7 +28,7 @@ const MAX_POPUP: u16 = 14;
 const MAX_PENDING: usize = 5;
 
 /// What the help button says. It starts the hint line.
-const HELP: &str = "F1 / Ctrl+H 帮助";
+const HELP: &str = "F1 / ? 帮助";
 
 pub struct Plan {
     pub height: u16,

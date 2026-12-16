@@ -116,25 +116,30 @@ fn quitting_from_the_board_gives_the_screen_back() {
 }
 
 #[test]
-fn help_opens_with_ctrl_h_and_f1() {
+fn help_opens_with_f1_and_with_a_question_mark_in_an_empty_input() {
     let mut ui = Ui::new(90, 24);
     ui.start();
-    ui.wait("F1 / Ctrl+H 帮助");
+    ui.wait("F1 / ? 帮助");
 
-    // Single-byte Ctrl+H (0x08) opens help reliably without ESC timing dependence.
-    ui.send("\x08");
+    // `?` is one byte, so a slow SSH link cannot split it as it can F1.
+    ui.send("?");
     let screen = ui.wait("本帮助");
-    assert!(screen.contains("F1 / Ctrl+H"), "{screen}");
+    assert!(screen.contains("F1 / ?"), "{screen}");
     ui.send("\x1b[6~");
     ui.wait("/jobs");
     ui.send("q");
-    ui.wait("F1 / Ctrl+H 帮助");
+    ui.wait("F1 / ? 帮助");
 
-    // Standard F1 sequence also opens help.
     ui.send("\x1bOP");
     ui.wait("本帮助");
     ui.send("\x1b");
-    ui.wait("F1 / Ctrl+H 帮助");
+    ui.wait("F1 / ? 帮助");
+
+    // With text in the input, `?` is just typed; ^H still deletes it.
+    ui.send("why?");
+    ui.wait("why?");
+    ui.send("\x08");
+    ui.wait("why ");
 
     ui.send("\x11");
     ui.wait_exit();
