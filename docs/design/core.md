@@ -205,7 +205,7 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 
 ### 会话事件种类
 
-会话历史库持久化 34 种事件。`inbox_queued`、`inbox_dismissed`、`group_changed`、`unattended_limit` 以及未绑定具体回合的 `question_answered` 使用固定 `turn_id = "inbox"`；折叠与展开使用 `context-fold`；固定与解除固定使用 `context-pin`；用户在回合外设置或清除目标使用 `goal`；自主模式起停使用 `auto`；撤销待决与结算使用 `undo`；空闲时用户直接修改的 Todo 使用 `todo`；用户在回合外切换模式使用 `mode`；用户在回合外设置 sandbox 使用 `sandbox`。其中 22 种生命周期事件同时通过 `events/watch` 向看板和远程 Bridge 广播。
+会话历史库持久化 36 种事件。`inbox_queued`、`inbox_dismissed`、`group_changed`、`unattended_limit` 以及未绑定具体回合的 `question_answered` 使用固定 `turn_id = "inbox"`；折叠与展开使用 `context-fold`；固定与解除固定使用 `context-pin`；用户在回合外设置或清除目标使用 `goal`；自主模式起停使用 `auto`；撤销待决与结算使用 `undo`；空闲时用户直接修改的 Todo 使用 `todo`；用户在回合外切换模式使用 `mode`；用户在回合外设置 sandbox 使用 `sandbox`。其中 24 种生命周期事件同时通过 `events/watch` 向看板和远程 Bridge 广播。
 
 用户修改 Todo、切换模式或设置 sandbox 时，会话空闲则直接写 `todo_updated`、`mode_changed` 或 `sandbox_changed`；回合进行中则作为内建 steer 条目进入收件箱，由运行中的回合在下一次模型请求前写入对应事件，并在输入末尾追加当前完整 Todo 列表、模式切换提示或有效 sandbox 说明的 note（不改写历史前缀，用户空闲修改后也会在下一次请求末尾追加同样 note）。`plan` 模式下 sandbox 强制为只读并禁用越权，plan 规则同样作为请求末尾的 note 注入而不放进系统提示。
 
@@ -233,6 +233,8 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 | `auto_stopped` | 生命周期 | `reason`（分叉时不复制） |
 | `mode_changed` | 生命周期 | `mode`（`build` 或 `plan`） |
 | `sandbox_changed` | 生命周期 | `mode`（`workspace-write`、`read-only` 或 `off`）；会话覆盖只影响 build 模式的 mode，`network`、`writable_roots`、`approval` 取配置，plan 模式强制 `read-only` 与 `approval = never` |
+| `process_started` | 生命周期 | `id`（产物编号）、`command`、`started_at`（Unix 毫秒时间戳）；`process.start` 启动后台进程时写入（分叉时不复制） |
+| `process_exited` | 生命周期 | `id`、`exitCode`（整数或 `null`）、`ended_at`（Unix 毫秒时间戳），可选 `unknown`（崩溃恢复补写为 `true`）；后台进程退出、被停止或回合结束清理时写入（分叉时不复制） |
 | `user_message` | 对话内容 | `role`、`content`，可选 `source_seq`、`origin`、`from`、`from_name`、`depth`、`kind`、`question_id` |
 | `model_output` | 对话内容 | 模型输出项 JSON 数组 |
 | `model_usage` | 对话计量 | `purpose`、`input_tokens`、`cached_input_tokens`、`cache_creation_tokens`、`output_tokens`、`cost_usd`、`first_token_ms` |

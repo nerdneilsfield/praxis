@@ -9,7 +9,7 @@ use crate::{
     },
     context, context_budget,
     context_budget::ContextStats,
-    history::{self, History, InboxEntry, Sink, output_text, unfinished_executions},
+    history::{self, History, InboxEntry, Sink, output_text, unfinished_executions, unfinished_processes},
     hooks::{self, Hooks, Plan, Verdict},
     mcp::Mcp,
     mode::{self, Mode},
@@ -2359,13 +2359,17 @@ impl Session {
         result
     }
 
-    /// Close the records of executions that started and never finished. Such
-    /// an execution is never run again.
+    /// Close the records of executions and background processes that started
+    /// and never finished. Such an execution is never run again.
     fn mark_unknown(&mut self) -> Result<()> {
         let events = self.history.execution_events()?;
         for (turn, payload) in unfinished_executions(&events) {
             self.history
                 .event_in(&turn, "execution_finished", &payload)?;
+        }
+        let process_events = self.history.process_events()?;
+        for (turn, payload) in unfinished_processes(&process_events) {
+            self.history.event_in(&turn, "process_exited", &payload)?;
         }
         Ok(())
     }

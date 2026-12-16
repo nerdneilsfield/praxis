@@ -97,6 +97,8 @@ pub(crate) const LIFECYCLE: &[&str] = &[
     "auto_stopped",
     "mode_changed",
     "sandbox_changed",
+    "process_started",
+    "process_exited",
 ];
 
 /// An event of the lifecycle, with the session it belongs to.
@@ -110,6 +112,60 @@ pub(crate) struct Watched {
 /// Called with every event right after it is written, in sequence order.
 pub(crate) type Sink = Box<dyn FnMut(&Event) + Send>;
 
+#[derive(Default)]
+struct EventBus {
+    sink: Option<Sink>,
+    publish: Option<Sink>,
+}
+
+/// Writes `process_exited` from a background watcher thread or `cleanup()`
+/// while keeping the same serialization and notification chain as `History`.
+#[derive(Clone)]
+pub(crate) struct ProcessEmitter {
+    state: PathBuf,
+    session: String,
+    bus: Arc<Mutex<EventBus>>,
+    event_lock: Arc<Mutex<Option<Arc<Mutex<()>>>>>,
+}
+
+impl ProcessEmitter {
+    pub(crate) fn emit(
+        &self,
+        turn: &str,
+        kind: &str,
+        payload: &Value,
+        artifact: Option<(&str, &Path)>,
+    ) -> Result<()> {
+        let lock = self.event_lock.lock().unwrap().clone();
+        let _guard = lock.as_ref().map(|lock| lock.lock().unwrap());
+        let _order = watched(kind).then(|| ORDER.lock().unwrap());
+        let mut db = connect(&self.state)?;
+        if let Some((id, path)) = artifact
+            && let Ok(meta) = fs::metadata(path)
+        {
+            db.execute(
+                "UPDATE artifacts SET size=?3 WHERE session_id=?1 AND id=?2",
+                params![self.session, id, meta.len()],
+            )?;
+        }
+        let event = append_db(&mut db, &self.session, turn, kind, payload)?;
+        {
+            let mut bus = self.bus.lock().unwrap();
+            if let Some(publish) = &mut bus.publish {
+                publish(&event);
+            }
+        }
+        drop(_order);
+        {
+            let mut bus = self.bus.lock().unwrap();
+            if let Some(sink) = &mut bus.sink {
+                sink(&event);
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct History {
     pub db: Connection,
     pub workspace: PathBuf,
@@ -118,9 +174,9 @@ pub(crate) struct History {
     seq: i64,
     turn: String,
     executions: i64,
-    sink: Option<Sink>,
-    publish: Option<Sink>,
+    bus: Arc<Mutex<EventBus>>,
     event_lock: Option<Arc<Mutex<()>>>,
+    event_lock_slot: Arc<Mutex<Option<Arc<Mutex<()>>>>>,
     cancellation: Cancellation,
     processes: ProcessRegistry,
     _lock: Option<SessionLock>,
@@ -1987,6 +2043,14 @@ pub fn recover(state: &Path) -> Result<Vec<String>> {
             )?;
             touched = true;
         }
+        for (turn, payload) in unfinished_processes(&events) {
+            seq += 1;
+            db.execute(
+                "INSERT INTO events(session_id,seq,turn_id,kind,payload) VALUES (?1,?2,?3,?4,?5)",
+                params![id, seq, turn, "process_exited", payload.to_string()],
+            )?;
+            touched = true;
+        }
         if touched {
             marked.push(id);
         }
@@ -2032,6 +2096,14 @@ impl History {
             ],
         )?;
         tx.commit()?;
+        let bus = Arc::new(Mutex::new(EventBus::default()));
+        let event_lock_slot = Arc::new(Mutex::new(None));
+        let processes = ProcessRegistry::new(ProcessEmitter {
+            state: state.clone(),
+            session: session.clone(),
+            bus: Arc::clone(&bus),
+            event_lock: Arc::clone(&event_lock_slot),
+        });
         Ok(Self {
             db,
             workspace,
@@ -2040,11 +2112,11 @@ impl History {
             seq: 0,
             turn: String::new(),
             executions: 0,
-            sink: None,
-            publish: None,
+            bus,
             event_lock: None,
+            event_lock_slot,
             cancellation: Cancellation::new(),
-            processes: ProcessRegistry::new(),
+            processes,
             _lock: Some(lock),
         })
     }
@@ -2069,6 +2141,14 @@ impl History {
             [id],
             |r| r.get(0),
         )?;
+        let bus = Arc::new(Mutex::new(EventBus::default()));
+        let event_lock_slot = Arc::new(Mutex::new(None));
+        let processes = ProcessRegistry::new(ProcessEmitter {
+            state: state.clone(),
+            session: id.to_owned(),
+            bus: Arc::clone(&bus),
+            event_lock: Arc::clone(&event_lock_slot),
+        });
         Ok(Self {
             db,
             workspace,
@@ -2077,11 +2157,11 @@ impl History {
             seq,
             turn: String::new(),
             executions,
-            sink: None,
-            publish: None,
+            bus,
             event_lock: None,
+            event_lock_slot,
             cancellation: Cancellation::new(),
-            processes: ProcessRegistry::new(),
+            processes,
             _lock: lock,
         })
     }
@@ -2107,7 +2187,7 @@ impl History {
              SELECT ?1,seq,turn_id,kind,payload FROM events WHERE session_id=?2
              AND (kind IN ('context_fold','context_compact','goal_set','goal_done','goal_cleared','todo_updated','mode_changed','sandbox_changed') OR turn_id IN
                  (SELECT turn_id FROM events WHERE session_id=?2 AND (kind IN ('turn_finished','turn_cancelled','turn_failed') OR (kind='execution_finished' AND json_extract(payload,'$.unknown')=1))))
-             AND kind NOT IN ('inbox_queued','inbox_steered','inbox_redirected','inbox_dismissed','auto_started','auto_stopped')",
+             AND kind NOT IN ('inbox_queued','inbox_steered','inbox_redirected','inbox_dismissed','auto_started','auto_stopped','process_started','process_exited')",
             params![session, self.session],
         )?;
         // Pins open no turn; keep those whose message the fork has.
@@ -2128,16 +2208,17 @@ impl History {
 
     /// Hand every event of this session to `sink` as it is written.
     pub fn observe(&mut self, sink: Sink) {
-        self.sink = Some(sink);
+        self.bus.lock().unwrap().sink = Some(sink);
     }
 
     /// Hand every lifecycle event of this session to `publish` while it is
     /// being written, before `sink` sees it.
     pub(crate) fn set_publisher(&mut self, publish: Sink) {
-        self.publish = Some(publish);
+        self.bus.lock().unwrap().publish = Some(publish);
     }
 
     pub(crate) fn set_event_lock(&mut self, lock: Arc<Mutex<()>>) {
+        *self.event_lock_slot.lock().unwrap() = Some(Arc::clone(&lock));
         self.event_lock = Some(lock);
     }
 
@@ -2311,13 +2392,19 @@ impl History {
         let _guard = self.event_lock.as_ref().map(|lock| lock.lock().unwrap());
         let _order = watched(kind).then(|| ORDER.lock().unwrap());
         let event = append_db(&mut self.db, &self.session, turn, kind, payload)?;
-        if let Some(publish) = &mut self.publish {
-            publish(&event);
+        {
+            let mut bus = self.bus.lock().unwrap();
+            if let Some(publish) = &mut bus.publish {
+                publish(&event);
+            }
         }
         drop(_order);
         self.seq = event.seq;
-        if let Some(sink) = &mut self.sink {
-            sink(&event);
+        {
+            let mut bus = self.bus.lock().unwrap();
+            if let Some(sink) = &mut bus.sink {
+                sink(&event);
+            }
         }
         Ok(())
     }
@@ -2565,6 +2652,15 @@ impl History {
         )
     }
 
+    pub(crate) fn process_events(&self) -> Result<Vec<Event>> {
+        query_events(
+            &self.db,
+            "SELECT rowid,seq,turn_id,kind,payload FROM events WHERE session_id=?1 \
+             AND kind IN ('process_started','process_exited') ORDER BY seq",
+            params![&self.session],
+        )
+    }
+
     pub(crate) fn latest_context_compact(&self) -> Result<Option<Event>> {
         Ok(query_events(
             &self.db,
@@ -2657,6 +2753,21 @@ pub(crate) fn text_of(kind: &str, payload: &Value) -> String {
             .to_owned(),
         "mode_changed" => format!("mode {}", payload["mode"].as_str().unwrap_or_default()),
         "sandbox_changed" => format!("sandbox {}", payload["mode"].as_str().unwrap_or_default()),
+        "process_started" => format!(
+            "process {} started: {}",
+            payload["id"].as_str().unwrap_or_default(),
+            payload["command"].as_str().unwrap_or_default()
+        ),
+        "process_exited" => match payload["exitCode"].as_i64() {
+            Some(code) => format!(
+                "process {} exited ({code})",
+                payload["id"].as_str().unwrap_or_default()
+            ),
+            None => format!(
+                "process {} exited (unknown)",
+                payload["id"].as_str().unwrap_or_default()
+            ),
+        },
         "execution_finished" => output_text(payload),
         "context_compact" => payload["summary"].as_str().unwrap_or_default().to_owned(),
         "todo_updated" => match todo::parse_items(payload) {
@@ -2721,6 +2832,44 @@ pub(crate) fn unfinished_executions(events: &[Event]) -> Vec<(String, Value)> {
             payload["unknown"] = json!(true);
             payload["output"] = json!(UNKNOWN);
             (started.turn.clone(), payload)
+        })
+        .collect()
+}
+
+/// The `process_exited` records, as (turn, payload), for background processes
+/// whose `process_started` never saw a `process_exited`.
+pub(crate) fn unfinished_processes(events: &[Event]) -> Vec<(String, Value)> {
+    let mut pending: Vec<&Event> = Vec::new();
+    for event in events {
+        match event.kind.as_str() {
+            "process_started"
+                if event.payload["id"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty()) =>
+            {
+                pending.push(event);
+            }
+            "process_exited" => {
+                if let Some(id) = event.payload["id"].as_str() {
+                    pending.retain(|started| started.payload["id"] != id);
+                }
+            }
+            _ => {}
+        }
+    }
+    let ended_at = crate::schedule::now_millis();
+    pending
+        .into_iter()
+        .map(|started| {
+            (
+                started.turn.clone(),
+                json!({
+                    "id": started.payload["id"],
+                    "exitCode": Value::Null,
+                    "ended_at": ended_at,
+                    "unknown": true,
+                }),
+            )
         })
         .collect()
 }

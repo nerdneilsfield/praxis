@@ -2,7 +2,7 @@ use crate::{
     Result,
     cancel::{ProcessGroup, kill_group, set_pdeathsig},
     config::{Execution, Sandbox},
-    history::History,
+    history::{History, ProcessEmitter},
     runtime::call_error,
     runtime::exit_code,
 };
@@ -14,34 +14,60 @@ use std::{
     os::unix::process::CommandExt,
     path::PathBuf,
     process::{Child, Stdio},
-    sync::Mutex,
+    sync::{Arc, Condvar, Mutex},
+    thread::{self, JoinHandle},
+    time::Duration,
 };
 
 const DEFAULT_READ_BYTES: usize = 8192;
 const MAX_READ_BYTES: usize = 64 * 1024;
+const WATCH_POLL: Duration = Duration::from_millis(100);
 
 pub(crate) struct Registry {
+    inner: Arc<Inner>,
+    watcher: Mutex<Option<JoinHandle<()>>>,
+}
+
+struct Inner {
     state: Mutex<State>,
+    wake: Condvar,
+    emitter: ProcessEmitter,
 }
 
 struct State {
     tasks: HashMap<String, Task>,
+    watcher_active: bool,
 }
 
 struct Task {
     child: Option<Child>,
     group: Option<ProcessGroup>,
     output_id: String,
+    turn_id: String,
     log: PathBuf,
     exit_code: Option<i64>,
+    exited_recorded: bool,
+}
+
+struct ExitNotice {
+    turn_id: String,
+    output_id: String,
+    log: PathBuf,
+    exit_code: i64,
 }
 
 impl Registry {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(emitter: ProcessEmitter) -> Self {
         Self {
-            state: Mutex::new(State {
-                tasks: HashMap::new(),
+            inner: Arc::new(Inner {
+                state: Mutex::new(State {
+                    tasks: HashMap::new(),
+                    watcher_active: false,
+                }),
+                wake: Condvar::new(),
+                emitter,
             }),
+            watcher: Mutex::new(None),
         }
     }
 
@@ -56,7 +82,9 @@ impl Registry {
         let Some(script) = args.first().and_then(Value::as_str) else {
             return call_error("process.start requires a command string");
         };
-        let (output_id, log, (child, group)) = history.archive("log", |stdout| {
+        let turn_id = history.turn_id().to_owned();
+        let started_at = crate::schedule::now_millis();
+        let (output_id, log, (mut child, group)) = history.archive("log", |stdout| {
             let stderr = stdout.try_clone()?;
             let mut command = crate::sandbox::command(
                 sandbox,
@@ -85,17 +113,33 @@ impl Registry {
             };
             Ok((child, group))
         })?;
-        let mut state = self.state.lock().unwrap();
+        if let Err(error) = self.inner.emitter.emit(
+            &turn_id,
+            "process_started",
+            &json!({
+                "id": output_id,
+                "command": script,
+                "started_at": started_at,
+            }),
+            None,
+        ) {
+            let _ = group.stop(&mut child);
+            return Err(error);
+        }
+        let mut state = self.inner.state.lock().unwrap();
         state.tasks.insert(
             output_id.clone(),
             Task {
                 child: Some(child),
                 group: Some(group),
                 output_id: output_id.clone(),
+                turn_id,
                 log,
                 exit_code: None,
+                exited_recorded: false,
             },
         );
+        self.ensure_watcher(&mut state);
         Ok(json!({"taskId": output_id, "outputId": output_id}))
     }
 
@@ -115,60 +159,105 @@ impl Registry {
         }
         let capped = limit > MAX_READ_BYTES as u64;
         let limit = usize::try_from(limit.min(MAX_READ_BYTES as u64))?;
-        let mut state = self.state.lock().unwrap();
-        let Some(task) = state.tasks.get_mut(task_id) else {
-            return call_error(format!("unknown process task {task_id}"));
+        let (result, log_path, size, exited) = {
+            let mut state = self.inner.state.lock().unwrap();
+            let Some(task) = state.tasks.get_mut(task_id) else {
+                return call_error(format!("unknown process task {task_id}"));
+            };
+            task.observe_exit()?;
+            let exited = task.take_exit_notice();
+            let mut file = File::open(&task.log)?;
+            let size = file.metadata()?.len();
+            file.seek(SeekFrom::Start(offset))?;
+            let mut bytes = Vec::new();
+            (&mut file).take(limit as u64).read_to_end(&mut bytes)?;
+            let next_offset = offset + bytes.len() as u64;
+            let exit_code = task.exit_code;
+            let result = json!({
+                "text": String::from_utf8_lossy(&bytes),
+                "nextOffset": next_offset,
+                "eof": next_offset >= size,
+                "exitCode": exit_code,
+                "running": exit_code.is_none(),
+                "capped": capped
+            });
+            (result, task.output_id.clone(), size, exited)
         };
-        task.observe_exit()?;
-        let mut file = File::open(&task.log)?;
-        let size = file.metadata()?.len();
-        file.seek(SeekFrom::Start(offset))?;
-        let mut bytes = Vec::new();
-        (&mut file).take(limit as u64).read_to_end(&mut bytes)?;
-        let next_offset = offset + bytes.len() as u64;
-        let exit_code = task.exit_code;
-        let result = json!({
-            "text": String::from_utf8_lossy(&bytes),
-            "nextOffset": next_offset,
-            "eof": next_offset >= size,
-            "exitCode": exit_code,
-            "running": exit_code.is_none(),
-            "capped": capped
-        });
-        history.update_artifact_size(&task.output_id, size)?;
+        history.update_artifact_size(&log_path, size)?;
+        if let Some(notice) = exited {
+            self.emit_exit(notice)?;
+        }
         Ok(result)
     }
 
     /// Whether the task's leader is still running, so its log may grow.
     pub(crate) fn writing(&self, id: &str) -> bool {
-        let mut state = self.state.lock().unwrap();
-        state
-            .tasks
-            .get_mut(id)
-            .is_some_and(|task| task.observe_exit().is_ok() && task.exit_code.is_none())
+        let (writing, exited) = {
+            let mut state = self.inner.state.lock().unwrap();
+            let Some(task) = state.tasks.get_mut(id) else {
+                return false;
+            };
+            let ok = task.observe_exit().is_ok();
+            let exited = task.take_exit_notice();
+            (ok && task.exit_code.is_none(), exited)
+        };
+        if let Some(notice) = exited {
+            let _ = self.emit_exit(notice);
+        }
+        writing
     }
 
     pub(crate) fn stop(&self, history: &History, args: &[Value]) -> Result<Value> {
         let task_id = task_id(args)?;
-        let mut state = self.state.lock().unwrap();
-        let Some(task) = state.tasks.get_mut(task_id) else {
-            return call_error(format!("unknown process task {task_id}"));
+        let (output_id, log, exit_code, exited) = {
+            let mut state = self.inner.state.lock().unwrap();
+            let Some(task) = state.tasks.get_mut(task_id) else {
+                return call_error(format!("unknown process task {task_id}"));
+            };
+            task.finish()?;
+            let exited = task.take_exit_notice();
+            (
+                task.output_id.clone(),
+                task.log.clone(),
+                task.exit_code.unwrap_or(-1),
+                exited,
+            )
         };
-        task.finish()?;
-        let size = fs::metadata(&task.log)?.len();
-        history.update_artifact_size(&task.output_id, size)?;
+        let size = fs::metadata(&log)?.len();
+        history.update_artifact_size(&output_id, size)?;
+        if let Some(notice) = exited {
+            self.emit_exit(notice)?;
+        }
         Ok(json!({
-            "taskId": task.output_id,
-            "outputId": task.output_id,
-            "exitCode": task.exit_code.unwrap_or(-1)
+            "taskId": output_id,
+            "outputId": output_id,
+            "exitCode": exit_code
         }))
     }
 
     pub(crate) fn cleanup(&self) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
-        let mut first_error = None;
-        for task in state.tasks.values_mut() {
-            if let Err(error) = task.finish()
+        let (exited, mut first_error) = {
+            let mut state = self.inner.state.lock().unwrap();
+            let mut first_error = None;
+            let mut exited = Vec::new();
+            for task in state.tasks.values_mut() {
+                if let Err(error) = task.finish()
+                    && first_error.is_none()
+                {
+                    first_error = Some(error);
+                }
+                if let Some(notice) = task.take_exit_notice() {
+                    exited.push(notice);
+                }
+            }
+            self.inner.wake.notify_all();
+            (exited, first_error)
+        };
+        if let Some(handle) = self.watcher.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+        for notice in exited {
+            if let Err(error) = self.emit_exit(notice)
                 && first_error.is_none()
             {
                 first_error = Some(error);
@@ -179,12 +268,76 @@ impl Registry {
             None => Ok(()),
         }
     }
+
+    fn emit_exit(&self, notice: ExitNotice) -> Result<()> {
+        emit_exit(&self.inner.emitter, notice)
+    }
+
+    fn ensure_watcher(&self, state: &mut State) {
+        if state.watcher_active {
+            return;
+        }
+        if let Some(handle) = self.watcher.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+        state.watcher_active = true;
+        let inner = Arc::clone(&self.inner);
+        let handle = thread::spawn(move || watch_processes(inner));
+        *self.watcher.lock().unwrap() = Some(handle);
+    }
 }
 
 impl Drop for Registry {
     fn drop(&mut self) {
         let _ = self.cleanup();
     }
+}
+
+fn watch_processes(inner: Arc<Inner>) {
+    loop {
+        let exited = {
+            let mut state = inner.state.lock().unwrap();
+            let mut exited = Vec::new();
+            for task in state.tasks.values_mut() {
+                if !task.exited_recorded {
+                    let _ = task.observe_exit();
+                    if let Some(notice) = task.take_exit_notice() {
+                        exited.push(notice);
+                    }
+                }
+            }
+            if !state.tasks.values().any(|task| !task.exited_recorded) {
+                state.watcher_active = false;
+                drop(state);
+                for notice in exited {
+                    let _ = emit_exit(&inner.emitter, notice);
+                }
+                return;
+            }
+            exited
+        };
+        for notice in exited {
+            let _ = emit_exit(&inner.emitter, notice);
+        }
+        let state = inner.state.lock().unwrap();
+        if !state.tasks.values().any(|task| !task.exited_recorded) {
+            continue;
+        }
+        let _ = inner.wake.wait_timeout(state, WATCH_POLL);
+    }
+}
+
+fn emit_exit(emitter: &ProcessEmitter, notice: ExitNotice) -> Result<()> {
+    emitter.emit(
+        &notice.turn_id,
+        "process_exited",
+        &json!({
+            "id": notice.output_id,
+            "exitCode": notice.exit_code,
+            "ended_at": crate::schedule::now_millis(),
+        }),
+        Some((&notice.output_id, &notice.log)),
+    )
 }
 
 impl Task {
@@ -207,6 +360,20 @@ impl Task {
         self.exit_code
             .get_or_insert_with(|| i64::from(exit_code(status)));
         Ok(())
+    }
+
+    fn take_exit_notice(&mut self) -> Option<ExitNotice> {
+        let exit_code = self.exit_code?;
+        if self.exited_recorded {
+            return None;
+        }
+        self.exited_recorded = true;
+        Some(ExitNotice {
+            turn_id: self.turn_id.clone(),
+            output_id: self.output_id.clone(),
+            log: self.log.clone(),
+            exit_code,
+        })
     }
 }
 
