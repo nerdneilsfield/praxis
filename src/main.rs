@@ -838,6 +838,9 @@ fn cli() -> Result<ExitCode> {
         ),
         action => (start, prompt, false, action),
     };
+    if start.session.is_some() && start.last {
+        usage_error("--session and --last cannot be used together");
+    }
     let target = resolve_target(&global)?;
     let Some(action) = action else {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {

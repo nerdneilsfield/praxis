@@ -132,6 +132,25 @@ fn exit_codes_distinguish_failure_and_usage() {
 }
 
 #[test]
+fn merged_start_options_reject_session_and_last_together() {
+    let fixture = Fixture::new("start-conflict");
+    for args in [
+        &["--last", "chat", "--session", "abc"][..],
+        &["--session", "abc", "chat", "--last"],
+        &["--last", "grill", "--session", "abc", "topic"],
+        &["--session", "abc", "grill", "--last", "topic"],
+    ] {
+        let output = fixture.command().args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let err = stderr(&output);
+        assert!(
+            err.contains("--session") && err.contains("--last"),
+            "{args:?}: {err}"
+        );
+    }
+}
+
+#[test]
 fn foreground_exec_rejects_other_terminals_and_exits_130_on_interrupt() {
     let fixture = Fixture::new("foreground");
     fixture.server.mock(|when, then| {
