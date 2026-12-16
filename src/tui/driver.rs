@@ -13,7 +13,9 @@ use super::{
     theme, view,
 };
 use crate::{
-    ControlOp, Result, history, images,
+    ControlOp, Result,
+    config::Permissions,
+    history, images,
     rpc::{
         client::{RpcClient, RpcClientError, RpcTarget, rpc_error, watch_to_event},
         format as rpc_format,
@@ -100,8 +102,15 @@ enum Msg {
         effort: Option<String>,
     },
     SubEvent(u64, String, history::Event),
-    /// The model, effort and context window a session stores after a turn.
-    SessionSynced(u64, String, Option<String>, Option<String>, Option<usize>),
+    /// The model, effort, context window and base permissions a session stores.
+    SessionSynced(
+        u64,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<usize>,
+        Option<Permissions>,
+    ),
     /// A live piece of the reply; the last field says it is reasoning.
     SubDelta(u64, String, Option<String>, String, bool),
     SubClosed(u64, String),
@@ -632,6 +641,7 @@ impl Driver {
                         effects = tab.load(events).into_iter().map(|e| (id, e)).collect();
                     }
                     tab.select_model(model, effort);
+                    effects.push((id, Effect::SyncSession(session.clone())));
                     // A turn this terminal started and the daemon has not
                     // acknowledged yet is not over.
                     if busy {
@@ -692,12 +702,15 @@ impl Driver {
                     Vec::new()
                 }
             }
-            Msg::SessionSynced(id, session, model, effort, window) => {
+            Msg::SessionSynced(id, session, model, effort, window, permissions) => {
                 if let Some(tab) = self.app.find(id)
                     && tab.session.as_deref() == Some(&session)
                 {
                     tab.select_model(model, effort);
                     tab.context_window = window;
+                    if let Some(permissions) = permissions {
+                        tab.permissions_default = permissions;
+                    }
                 }
                 Vec::new()
             }
@@ -1414,6 +1427,7 @@ impl Driver {
                             shown["model"].as_str().map(str::to_owned),
                             shown["effort"].as_str().map(str::to_owned),
                             shown["context_window"].as_u64().map(|n| n as usize),
+                            serde_json::from_value(shown["permissions"].clone()).ok(),
                         ));
                     }
                 });

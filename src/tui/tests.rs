@@ -2062,6 +2062,11 @@ fn session_picker_groups_by_workspace_and_selection_skips_headings() {
     picker.selected = 0;
     picker.turn(true);
     assert_eq!(picker.current().unwrap().id, "b1");
+    // PgUp that lands on a heading goes on backward, not forward again.
+    picker.page.set(1);
+    picker.selected = 2;
+    picker.turn(false);
+    assert_eq!(picker.current().unwrap().id, "a2");
     // A query keeps the groups that still have a match.
     picker.filter = "other".into();
     assert_eq!(heads(picker), ["# /w/other 1", "b1"]);

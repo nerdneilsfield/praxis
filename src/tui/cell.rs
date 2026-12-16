@@ -141,7 +141,8 @@ fn changes(files: &[Change], width: u16, detail: Detail) -> Vec<Line<'static>> {
     }
     let mut lines = vec![Line::styled(head, theme::muted())];
     for file in files {
-        let mut title = format!("{}  +{} −{}", file.path, file.added, file.removed);
+        let path = crate::refine::visible(&file.path);
+        let mut title = format!("{path}  +{} −{}", file.added, file.removed);
         if file.binary {
             title.push_str("  二进制");
         } else if file.status != "modified" {
@@ -157,11 +158,10 @@ fn changes(files: &[Change], width: u16, detail: Detail) -> Vec<Line<'static>> {
         } else {
             rows.len()
         };
-        lines.extend(
-            rows[..keep]
-                .iter()
-                .map(|row| Line::styled(format!("  {row}"), theme::diff_color(row))),
-        );
+        lines.extend(rows[..keep].iter().map(|row| {
+            let clean = crate::refine::visible(&row.replace('\t', "    "));
+            Line::styled(format!("  {clean}"), theme::diff_color(row))
+        }));
         if keep < rows.len() {
             lines.push(omitted(rows.len() - keep));
         }

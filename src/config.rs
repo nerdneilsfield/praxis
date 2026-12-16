@@ -607,13 +607,15 @@ impl Permissions {
     ];
 
     /// The preset name, `read-only`, `default`, `auto` or `full-access`.
-    /// With the sandbox off the approval does not matter.
+    /// With the sandbox off or read-only the approval does not matter: plan
+    /// mode forces read-only with `never`, and that still reads as read-only.
     pub fn preset(self) -> Option<&'static str> {
         Self::PRESETS
             .iter()
             .find(|(_, preset)| {
                 preset.sandbox == self.sandbox
-                    && (self.sandbox == SandboxMode::Off || preset.approval == self.approval)
+                    && (matches!(self.sandbox, SandboxMode::Off | SandboxMode::ReadOnly)
+                        || preset.approval == self.approval)
             })
             .map(|(name, _)| *name)
     }

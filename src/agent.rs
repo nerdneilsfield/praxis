@@ -1006,6 +1006,7 @@ impl Session {
             "context_window": self.fixed.model.context_window,
             "mode": self.history.mode()?.as_str(),
             "sandbox": self.effective_config()?.sandbox.mode.as_str(),
+            "permissions": self.fixed.sandbox.permissions(),
             "last_seq": self.history.last_seq(),
             "last_turn": last_turn,
             "pending": crate::history::pending_inbox(&self.history.state, self.id())?.len(),

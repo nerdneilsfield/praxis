@@ -716,10 +716,15 @@ impl Picker {
     pub fn turn(&mut self, down: bool) {
         let (entries, at) = self.entries();
         let to = list::turn(at, entries.len(), self.page.get(), down);
-        if let Some(Entry::Row(index, _)) = entries[to..]
-            .iter()
-            .find(|entry| matches!(entry, Entry::Row(..)))
-        {
+        let row = |entry: &&Entry| matches!(entry, Entry::Row(..));
+        let ahead = entries[to..].iter().find(row);
+        let behind = entries[..=to].iter().rev().find(row);
+        let found = if down {
+            ahead.or(behind)
+        } else {
+            behind.or(ahead)
+        };
+        if let Some(Entry::Row(index, _)) = found {
             self.selected = *index;
         }
     }
