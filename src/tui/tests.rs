@@ -1624,3 +1624,42 @@ fn restoring_images_without_markers_adds_their_markers() {
         "look\n[image #1]\n\ndraft [image #2]"
     );
 }
+
+/// A wide character in the last column is wrapped onto the next row by the
+/// terminal, over that row's card bar. ratatui's own wrapping put one there
+/// when a long run of Chinese followed a one-column word.
+#[test]
+fn chinese_text_never_ends_in_the_last_column() {
+    let text = "## 第三阶段：重点分析这些场景\n\n> 引用文字：这是一段很长的中文引用内容用来换行测试\n\n| 场景 | 重点检查 |\n| --- | --- |\n| 10_9_77380393650 | 为什么融合之后人数差异这么大 |\n\n这是一段很长的中文段落，包含标点、English words 和数字 12345，用来检查换行是否一致。\n\n- 列表项目一二三四五六七八九十\n\n```\n代码块里的中文内容很长很长很长很长很长\n```\n";
+    for width in 20..=41u16 {
+        let mut app = app();
+        app.cfg.fullscreen = true;
+        app.cells.push(Cell::Assistant {
+            text: text.into(),
+            head: true,
+        });
+        app.name = Some("会话名称很长很长很长很长很长很长".into());
+        let mut terminal = Terminal::new(TestBackend::new(width, 40)).unwrap();
+        terminal
+            .draw(|frame| view::fullscreen(&mut app, frame))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        for y in 0..buffer.area.height {
+            let last = buffer[(width - 1, y)].symbol();
+            assert!(
+                ratatui::text::Span::raw(last).width() <= 1,
+                "width {width}, row {y}: {last:?} ends in the last column"
+            );
+        }
+        // Every row of the card keeps its bar.
+        let rows: Vec<String> = (0..buffer.area.height)
+            .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect();
+        let first = rows.iter().position(|row| row.starts_with('┃')).unwrap();
+        let last = rows.iter().rposition(|row| row.starts_with('┃')).unwrap();
+        assert!(
+            rows[first..=last].iter().all(|row| row.starts_with('┃')),
+            "width {width}: {rows:#?}"
+        );
+    }
+}

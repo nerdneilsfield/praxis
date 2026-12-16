@@ -3421,6 +3421,7 @@ dependencies = [
  "tokio",
  "toml",
  "tui-markdown",
+ "unicode-width",
  "url",
  "uuid",
  "vt100",

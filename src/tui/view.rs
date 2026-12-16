@@ -20,6 +20,7 @@ use ratatui::{
     widgets::{Paragraph, Widget},
 };
 use std::time::Duration;
+use unicode_width::UnicodeWidthChar;
 
 const MAX_LIVE: u16 = 12;
 const TODO_PANEL_MIN: u16 = 96;
@@ -222,7 +223,10 @@ fn tab_bar(app: &App, width: u16) -> (Line<'static>, Vec<(u16, u16)>) {
         .map(|index| (index + 1).to_string().len() + 1 + marks[index].map_or(0, |_| 2))
         .sum::<usize>()
         + 2 * (tabs.len() - 1);
-    let wanted: usize = names.iter().map(|name| name.chars().count()).sum();
+    let wanted: usize = names
+        .iter()
+        .map(|name| Span::raw(name.as_str()).width())
+        .sum();
     let room = if fixed + wanted <= usize::from(width) {
         usize::MAX
     } else {
@@ -235,8 +239,8 @@ fn tab_bar(app: &App, width: u16) -> (Line<'static>, Vec<(u16, u16)>) {
             spans.push(Span::raw("  "));
         }
         let x = Line::from(spans.clone()).width();
-        let name = if name.chars().count() > room {
-            format!("{}…", name.chars().take(room - 1).collect::<String>())
+        let name = if Span::raw(name.as_str()).width() > room {
+            format!("{}…", take_columns(name, room - 1))
         } else {
             name.clone()
         };
@@ -546,19 +550,25 @@ fn truncate_job_label(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// The line with its characters past `width` dropped.
+/// The line with its characters past `width` columns dropped.
 fn cut(mut line: Line<'static>, width: u16) -> Line<'static> {
     let mut room = usize::from(width);
     for span in &mut line.spans {
-        let length = span.content.chars().count();
-        if length > room {
-            span.content = span.content.chars().take(room).collect::<String>().into();
-            room = 0;
-        } else {
-            room -= length;
-        }
+        span.content = take_columns(&span.content, room).into();
+        room -= span.width();
     }
     line
+}
+
+/// The longest start of `text` that is at most `room` columns wide.
+fn take_columns(text: &str, room: usize) -> String {
+    let mut used = 0;
+    text.chars()
+        .take_while(|c| {
+            used += c.width().unwrap_or(0);
+            used <= room
+        })
+        .collect()
 }
 
 /// A duration as it fits on the line of a confirmation.

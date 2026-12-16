@@ -9,9 +9,10 @@ use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Paragraph, Widget, Wrap},
+    widgets::{Paragraph, Widget},
 };
 use serde_json::Value;
+use unicode_width::UnicodeWidthChar;
 
 /// Lines of a finished execution's result the summary shows.
 const TAIL: usize = 4;
@@ -382,6 +383,84 @@ fn duration(millis: u64) -> String {
     }
 }
 
+/// The rows of `line` wrapped at `width` columns. Words stay whole, a word
+/// wider than a row is split, and a wide character never starts in the last
+/// column. ratatui's own wrapping can place one there (a long run of Chinese
+/// after a one-column word), and the terminal then wraps it onto the next row.
+fn wrap(line: &Line<'static>, width: u16) -> Vec<Line<'static>> {
+    #[derive(PartialEq)]
+    enum Kind {
+        Space,
+        Wide,
+        Word,
+    }
+    let kind = |c: char| match c.width().unwrap_or(0) {
+        _ if c.is_whitespace() => Kind::Space,
+        2.. => Kind::Wide,
+        _ => Kind::Word,
+    };
+    let room = usize::from(width.max(1));
+    let cells: Vec<(char, Style)> = line
+        .spans
+        .iter()
+        .flat_map(|span| span.content.chars().map(|c| (c, span.style)))
+        .collect();
+    let mut rows: Vec<Vec<(char, Style)>> = vec![Vec::new()];
+    let mut used = 0;
+    let mut start = 0;
+    while start < cells.len() {
+        let first = kind(cells[start].0);
+        let mut end = start + 1;
+        while first != Kind::Wide && end < cells.len() && kind(cells[end].0) == first {
+            end += 1;
+        }
+        let token = &cells[start..end];
+        let wide: usize = token.iter().map(|(c, _)| c.width().unwrap_or(0)).sum();
+        start = end;
+        if used + wide <= room {
+            rows.last_mut().unwrap().extend_from_slice(token);
+            used += wide;
+        } else if first == Kind::Space {
+            if used > 0 {
+                rows.push(Vec::new());
+                used = 0;
+            }
+        } else {
+            if used > 0 {
+                rows.push(Vec::new());
+                used = 0;
+            }
+            for &(c, style) in token {
+                let columns = c.width().unwrap_or(0);
+                if used > 0 && used + columns > room {
+                    rows.push(Vec::new());
+                    used = 0;
+                }
+                rows.last_mut().unwrap().push((c, style));
+                used += columns;
+            }
+        }
+    }
+    rows.into_iter()
+        .map(|row| {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            let mut text = String::new();
+            let mut style = Style::default();
+            for (c, next) in row {
+                if next != style && !text.is_empty() {
+                    spans.push(Span::styled(std::mem::take(&mut text), style));
+                }
+                style = next;
+                text.push(c);
+            }
+            if !text.is_empty() {
+                spans.push(Span::styled(text, style));
+            }
+            Line::from(spans).style(line.style)
+        })
+        .collect()
+}
+
 /// How many rows a line takes when it is wrapped at `width`.
 pub fn height(line: &Line<'static>, width: u16) -> u16 {
     let (bar, body) = split_bar(line);
@@ -390,10 +469,7 @@ pub fn height(line: &Line<'static>, width: u16) -> u16 {
     } else {
         width
     };
-    let rows = Paragraph::new(body)
-        .wrap(Wrap { trim: false })
-        .line_count(width.max(1));
-    u16::try_from(rows).unwrap_or(u16::MAX).max(1)
+    u16::try_from(wrap(&body, width).len()).unwrap_or(u16::MAX)
 }
 
 /// Draw one line into `area`. A card line has its bar on every row. With
@@ -409,10 +485,18 @@ pub fn draw_line(line: &Line<'static>, area: Rect, buffer: &mut Buffer, left: Op
         area.x += cut;
         area.width -= cut;
     }
-    let paragraph = Paragraph::new(body);
     match left {
-        Some(left) if markdown::is_code(line) => paragraph.scroll((0, left)).render(area, buffer),
-        _ => paragraph.wrap(Wrap { trim: false }).render(area, buffer),
+        Some(left) if markdown::is_code(line) => {
+            Paragraph::new(body).scroll((0, left)).render(area, buffer);
+        }
+        _ => {
+            for (row, y) in wrap(&body, area.width)
+                .into_iter()
+                .zip(area.top()..area.bottom())
+            {
+                row.render(Rect::new(area.x, y, area.width, 1), buffer);
+            }
+        }
     }
 }
 
