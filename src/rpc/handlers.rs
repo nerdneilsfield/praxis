@@ -13,7 +13,7 @@ use super::{
         InboxQueueParams, InboxQueueResult, InboxRedirectParams, InboxRedirectResult,
         InboxSteerParams, InboxSteerResult, ModelsListParams, Origin, RpcErrorCode, RpcErrorData,
         ScheduleAddParams, ScheduleInfo, ScheduleListParams, ScheduleListResult,
-        ScheduleRemoveParams, SessionBtwParams, SessionBtwResult, SessionCreateParams,
+        ScheduleRemoveParams, SessionBlobParams, SessionBlobResult, SessionBtwParams, SessionBtwResult, SessionCreateParams,
         SessionCreateResult, SessionEvent, SessionForkResult, SessionHistoryParams,
         SessionHistoryResult, SessionIdParams, SessionNameParams, SessionNameResult,
         SessionPeerControlParams, SessionPeerStatusResult, SessionPeersResult,
@@ -814,6 +814,25 @@ pub(super) fn session_history(
                 payload: e.payload,
             })
             .collect(),
+    })
+}
+
+pub(super) fn session_blob(
+    svc: &Service,
+    params: SessionBlobParams,
+) -> std::result::Result<SessionBlobResult, ErrorObjectOwned> {
+    let ws = session_workspace(svc, &params.session_id, None)?;
+    check_origin(svc, params.origin.as_ref(), Permission::Read, Some(&ws))?;
+    let image = history::session_image(&svc.state, &params.session_id, &params.sha256)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
+        .ok_or_else(|| rpc_error(RpcErrorCode::NotFound, "no such image in the session"))?;
+    let image: crate::images::ImageRef = serde_json::from_value(image)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    let data = crate::images::load(&svc.state, &image)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    Ok(SessionBlobResult {
+        mime: image.mime,
+        data,
     })
 }
 

@@ -1438,10 +1438,13 @@ fn image_event(state: &std::path::Path) -> Event {
 fn an_image_is_one_line_inline_and_is_drawn_in_the_full_screen_timeline() {
     let state = tempfile::tempdir().unwrap();
     let mut app = app();
-    app.cfg.state_dir = state.path().into();
-    app.pictures = super::pictures::Pictures::new(state.path().into());
+    let shown = image_event(state.path());
+    let sha = shown.payload["images"][0]["sha256"].as_str().unwrap();
+    // The driver fetches the file through the daemon; here it is read from disk.
+    let file = std::fs::read(state.path().join("blobs").join(format!("{sha}.png"))).unwrap();
+    app.pictures.insert(sha.to_owned(), file);
     let id = app.tabs()[0].id;
-    app.find(id).unwrap().load(vec![image_event(state.path())]);
+    app.find(id).unwrap().load(vec![shown]);
 
     // Inline: the scrollback has the line.
     let mut screen = Screen::new(80, 24);
@@ -1492,4 +1495,22 @@ fn image_markers_drop_deleted_images_and_number_the_rest_from_one() {
             .as_deref()
             .is_some_and(|hint| hint.contains("排队"))
     );
+}
+
+#[test]
+fn recalled_history_has_no_attachments_and_the_draft_keeps_its_own() {
+    let mut app = app();
+    let image = crate::rpc::types::ImageInput {
+        mime: "image/png".into(),
+        data: "a".into(),
+        name: None,
+    };
+    app.editor.remember("old message [image #1]");
+    app.editor.attach(image);
+    app.key(key(KeyCode::Up));
+    assert_eq!(app.editor.text(), "old message [image #1]");
+    assert!(app.editor.attached().is_empty());
+    app.key(key(KeyCode::Down));
+    assert_eq!(app.editor.text(), "[image #1]");
+    assert_eq!(app.editor.attached().len(), 1);
 }

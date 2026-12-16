@@ -9,7 +9,7 @@ use praxis::{
         client::RpcClient,
         types::{
             DecisionAnswerParams, DecisionAnswerResult, InboxQueueParams, InboxQueueResult, Origin,
-            ScheduleListParams, ScheduleListResult, SessionBtwParams, SessionBtwResult,
+            ScheduleListParams, ScheduleListResult, SessionBlobParams, SessionBlobResult, SessionBtwParams, SessionBtwResult,
             SessionCreateParams, SessionCreateResult, SessionHistoryParams, SessionHistoryResult,
             SessionIdParams, SessionNotification, SessionRunState, SessionsListParams,
             TrustStatusKind, TurnStartParams, TurnStartResult, WatchNotification,
@@ -908,7 +908,7 @@ async fn an_image_is_stored_once_sent_to_the_model_and_sent_again_on_replay() ->
         .request(
             "session/history",
             SessionHistoryParams {
-                session_id: session_id.unwrap(),
+                session_id: session_id.clone().unwrap(),
                 after: 0,
                 limit: Some(100),
                 origin: None,
@@ -922,6 +922,7 @@ async fn an_image_is_stored_once_sent_to_the_model_and_sent_again_on_replay() ->
         .map(|event| &event.payload["images"][0])
         .collect();
     assert_eq!(refs.len(), 2);
+    let sha = refs[0]["sha256"].as_str().unwrap().to_owned();
     for reference in refs {
         assert_eq!(reference["mime"], "image/png");
         assert_eq!(
@@ -932,6 +933,33 @@ async fn an_image_is_stored_once_sent_to_the_model_and_sent_again_on_replay() ->
         assert_eq!(reference["sha256"].as_str().unwrap().len(), 64);
         assert!(reference.get("data").is_none());
     }
+    // The terminal gets the file through the connection, remote or not.
+    let blob: SessionBlobResult = client
+        .request(
+            "session/blob",
+            SessionBlobParams {
+                session_id: session_id.clone().unwrap(),
+                sha256: sha,
+                origin: None,
+            },
+        )
+        .await?;
+    assert_eq!(blob.mime, "image/png");
+    assert_eq!(
+        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, blob.data)?,
+        png
+    );
+    let missing = client
+        .request::<_, SessionBlobResult>(
+            "session/blob",
+            SessionBlobParams {
+                session_id: session_id.unwrap(),
+                sha256: "0".repeat(64),
+                origin: None,
+            },
+        )
+        .await;
+    assert!(missing.is_err());
     Ok(())
 }
 

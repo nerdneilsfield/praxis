@@ -1991,6 +1991,9 @@ impl Tab {
             .zip(self.turn_id.clone())
             .filter(|_| self.busy)
             .ok_or("没有活动回合 · 直接发送消息")?;
+        if !self.editor.attached().is_empty() {
+            return Err("补充和改向不能带图片 · 等当前回合结束再发送".into());
+        }
         let action = match op {
             "steer" => InboxAction::Steer {
                 session,

@@ -1296,6 +1296,7 @@ fn draw_images(
     buffer: &mut Buffer,
 ) {
     if slots.is_empty() {
+        app.pictures.frame_done();
         return;
     }
     let heights = line_heights(lines, body.width);
@@ -1317,6 +1318,7 @@ fn draw_images(
         );
         app.pictures.draw(image, area, buffer);
     }
+    app.pictures.frame_done();
 }
 
 // ---- the board --------------------------------------------------------------

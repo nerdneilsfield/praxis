@@ -36,6 +36,8 @@ pub struct Editor {
     sent: Vec<String>,
     browsing: Option<usize>,
     draft: String,
+    /// The attachments of the draft while an older message is shown.
+    draft_images: Vec<ImageInput>,
     /// The rect last drawn, so replacing the text keeps the wrap width.
     last_area: Rect,
 }
@@ -55,6 +57,7 @@ impl Editor {
             sent: Vec::new(),
             browsing: None,
             draft: String::new(),
+            draft_images: Vec::new(),
             last_area: Rect::default(),
         }
     }
@@ -279,6 +282,7 @@ impl Editor {
             Some(index) => index.saturating_sub(1),
             None => {
                 self.draft = self.text();
+                self.draft_images = std::mem::take(&mut self.images);
                 self.sent.len() - 1
             }
         };
@@ -296,6 +300,7 @@ impl Editor {
         } else {
             let draft = std::mem::take(&mut self.draft);
             self.set(&draft);
+            self.images = std::mem::take(&mut self.draft_images);
         }
     }
 

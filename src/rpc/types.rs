@@ -532,6 +532,23 @@ pub struct SessionHistoryResult {
     pub events: Vec<SessionEvent>,
 }
 
+/// Parameters for `session/blob`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionBlobParams {
+    pub session_id: String,
+    /// The `sha256` of an image a `user_message` of the session refers to.
+    pub sha256: String,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `session/blob`: the image as it was stored.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionBlobResult {
+    pub mime: String,
+    pub data: String,
+}
+
 /// Parameters for `models/list`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ModelsListParams {

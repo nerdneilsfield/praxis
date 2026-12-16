@@ -188,6 +188,7 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
     register_blocking(&mut module, "session/reply", handlers::session_reply);
     register_blocking(&mut module, "session/pending", handlers::session_pending);
     register_blocking(&mut module, "session/history", handlers::session_history);
+    register_blocking(&mut module, "session/blob", handlers::session_blob);
     register_blocking_default(&mut module, "models/list", handlers::models_list);
     register_blocking_default(&mut module, "workspace/list", handlers::workspace_list);
     register_blocking(&mut module, "workspace/trust", handlers::workspace_trust);

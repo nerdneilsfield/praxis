@@ -181,7 +181,7 @@ impl App {
     pub fn new(cfg: WorkerConfig, model: Option<String>, effort: Option<String>) -> Self {
         let mut first = Tab::new(0, None, model, effort, None);
         first.sandbox_default = cfg.sandbox;
-        let pictures = Pictures::new(cfg.state_dir.clone());
+        let pictures = Pictures::new();
         Self {
             cfg,
             link: Link::Connecting,

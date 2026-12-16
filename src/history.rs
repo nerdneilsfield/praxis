@@ -579,6 +579,26 @@ pub fn pending_inbox(state: &Path, session: &str) -> Result<Vec<InboxEntry>> {
         .collect())
 }
 
+/// The image of the given hash that a `user_message` of the session refers to.
+pub fn session_image(state: &Path, session: &str, sha256: &str) -> Result<Option<Value>> {
+    if !state.join("history.db").exists() {
+        return Ok(None);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let image: Option<String> = db
+        .query_row(
+            "SELECT j.value FROM events e, json_each(e.payload,'$.images') j
+             WHERE e.session_id=?1 AND e.kind='user_message'
+               AND json_extract(j.value,'$.sha256')=?2 LIMIT 1",
+            params![session, sha256],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(image
+        .map(|image| serde_json::from_str(&image))
+        .transpose()?)
+}
+
 /// Events of one session above `after`, read through a connection of its own
 /// so that a reader never waits for the writer of the session.
 pub fn read(state: &Path, session: &str, after: i64) -> Result<Vec<Event>> {

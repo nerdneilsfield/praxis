@@ -171,6 +171,14 @@ pub fn document() -> Value {
     add("session/history", p, r);
 
     let p = generator
+        .subschema_for::<types::SessionBlobParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::SessionBlobResult>()
+        .to_value();
+    add("session/blob", p, r);
+
+    let p = generator
         .subschema_for::<types::ModelsListParams>()
         .to_value();
     add("models/list", p, json!({ "type": "object" }));

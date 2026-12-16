@@ -24,7 +24,7 @@ use crate::{
             ImageInput, InboxDismissParams, InboxDismissResult, InboxQueueParams, InboxQueueResult,
             InboxRedirectParams, InboxRedirectResult, InboxSteerParams, InboxSteerResult,
             ModelsListParams, ScheduleAddParams, ScheduleInfo, ScheduleListParams,
-            ScheduleListResult, ScheduleRemoveParams, SessionBtwParams, SessionBtwResult,
+            ScheduleListResult, ScheduleRemoveParams, SessionBlobParams, SessionBlobResult, SessionBtwParams, SessionBtwResult,
             SessionCreateParams, SessionCreateResult, SessionForkResult, SessionHistoryParams,
             SessionHistoryResult, SessionIdParams, SessionNameParams, SessionNameResult,
             SessionNotification, SessionRevertResult, SessionRunState, SessionSummary,
@@ -37,6 +37,7 @@ use crate::{
     },
     schedule::format_local,
 };
+use base64::Engine as _;
 use crossterm::{
     cursor::{Hide, Show},
     event::{
@@ -81,6 +82,8 @@ type BoardData = (Vec<history::BoardSession>, Vec<(String, Option<String>)>);
 type InboxWork = (u64, RpcTarget, Option<Arc<RpcClient>>, InboxAction, Reply);
 
 enum Msg {
+    /// An image file of the full-screen timeline; empty when it could not be had.
+    Image(String, Vec<u8>),
     WatchReady(Arc<RpcClient>, Vec<SessionSummary>),
     SubState {
         tab: u64,
@@ -469,7 +472,11 @@ impl Driver {
             Event::Key(key) => self.app.key(key),
             Event::Paste(text) => {
                 if self.app.board.is_none() {
-                    match images::pasted_path(&text).filter(|_| self.app.popups.is_empty()) {
+                    // After `/image ` the paste is the argument, not an attachment.
+                    let wants_path = self.app.editor.text().trim_start().starts_with("/image");
+                    let path = images::pasted_path(&text)
+                        .filter(|_| self.app.popups.is_empty() && !wants_path);
+                    match path {
                         Some(path) => self.attach(images::read(&path)),
                         None => self.app.paste(&text),
                     }
@@ -670,6 +677,10 @@ impl Driver {
                     self.ensure_subscribed(id, &session_id, 0);
                 }
                 self.app.note_name(&session_id, nick);
+                Vec::new()
+            }
+            Msg::Image(sha256, file) => {
+                self.app.pictures.insert(sha256, file);
                 Vec::new()
             }
             Msg::UndoDone(id, generation, result) => {
@@ -924,6 +935,7 @@ impl Driver {
         self.sync_alt()?;
         if let Some(alt) = &mut self.alt {
             alt.draw(|frame| view::fullscreen(&mut self.app, frame))?;
+            self.fetch_images();
             return Ok(());
         }
         if self.deferred_reflow && !self.app.streaming() {
@@ -964,6 +976,40 @@ impl Driver {
     fn effects(&mut self, effects: Effects) {
         for (tab, effect) in effects {
             self.effect(tab, effect);
+        }
+    }
+
+    /// Fetch the image files the last frame needed, through the connection the
+    /// terminal uses for everything else, so a remote daemon works too.
+    fn fetch_images(&mut self) {
+        let missing = self.app.pictures.take_missing();
+        let Some(session) = self.app.session.clone().filter(|_| !missing.is_empty()) else {
+            return;
+        };
+        for sha256 in missing {
+            let (target, client) = self.rpc_slot();
+            let (tx, session) = (self.tx.clone(), session.clone());
+            tokio::spawn(async move {
+                let file = async {
+                    let client = rpc_connect(&target, client).await?;
+                    let blob: SessionBlobResult = client
+                        .request(
+                            "session/blob",
+                            SessionBlobParams {
+                                session_id: session,
+                                sha256: sha256.clone(),
+                                origin: None,
+                            },
+                        )
+                        .await
+                        .map_err(|e| rpc_error(e).to_string())?;
+                    base64::engine::general_purpose::STANDARD
+                        .decode(blob.data)
+                        .map_err(|e| e.to_string())
+                }
+                .await;
+                let _ = tx.send(Msg::Image(sha256, file.unwrap_or_default()));
+            });
         }
     }
 

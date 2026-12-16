@@ -59,9 +59,9 @@ fn extension(mime: &str) -> &'static str {
     format_of(mime).map_or("bin", |format| format.extensions_str()[0])
 }
 
-/// Decode the bytes of a png, jpeg, gif or webp file, shrink it when its long
-/// edge is above 2048 px, and wrap it for the wire.
-pub fn encode(bytes: Vec<u8>, name: Option<String>) -> Result<ImageInput> {
+/// Decode the bytes of a png, jpeg, gif or webp file and shrink it when its
+/// long edge is above 2048 px. The result is the file to keep and its mime.
+fn normalize(bytes: Vec<u8>) -> Result<(Vec<u8>, &'static str)> {
     let reader = ImageReader::new(Cursor::new(&bytes)).with_guessed_format()?;
     let format = reader.format().ok_or("not an image file")?;
     let mime = format.to_mime_type();
@@ -69,26 +69,26 @@ pub fn encode(bytes: Vec<u8>, name: Option<String>) -> Result<ImageInput> {
         return Err(format!("{mime} is not supported; use png, jpeg, gif or webp").into());
     }
     let image = reader.decode()?;
-    let data = if image.width().max(image.height()) <= MAX_EDGE {
-        bytes
+    if image.width().max(image.height()) <= MAX_EDGE {
+        return Ok((bytes, mime));
+    }
+    let image = image.resize(MAX_EDGE, MAX_EDGE, FilterType::Lanczos3);
+    let (image, format) = if format == ImageFormat::Jpeg {
+        (DynamicImage::from(image.to_rgb8()), ImageFormat::Jpeg)
     } else {
-        let image = image.resize(MAX_EDGE, MAX_EDGE, FilterType::Lanczos3);
-        let (image, format) = if format == ImageFormat::Jpeg {
-            (DynamicImage::from(image.to_rgb8()), ImageFormat::Jpeg)
-        } else {
-            (image, ImageFormat::Png)
-        };
-        let mut out = Cursor::new(Vec::new());
-        image.write_to(&mut out, format)?;
-        return Ok(ImageInput {
-            mime: format.to_mime_type().to_owned(),
-            data: STANDARD.encode(out.into_inner()),
-            name,
-        });
+        (image, ImageFormat::Png)
     };
+    let mut out = Cursor::new(Vec::new());
+    image.write_to(&mut out, format)?;
+    Ok((out.into_inner(), format.to_mime_type()))
+}
+
+/// Wrap an image file for the wire, shrunk as `normalize` does.
+pub fn encode(bytes: Vec<u8>, name: Option<String>) -> Result<ImageInput> {
+    let (bytes, mime) = normalize(bytes)?;
     Ok(ImageInput {
         mime: mime.to_owned(),
-        data: STANDARD.encode(data),
+        data: STANDARD.encode(bytes),
         name,
     })
 }
@@ -158,19 +158,17 @@ pub fn is_image_file(path: &Path) -> bool {
             })
 }
 
-/// Keep the image under `<state>/blobs` unless a file of that hash is there,
-/// and return what the history records.
+/// Decode the image, shrink it when it is large, keep it under
+/// `<state>/blobs` unless a file of that hash is there, and return what the
+/// history records. The hash is of the file as kept.
 pub fn store(state: &Path, input: &ImageInput) -> Result<ImageRef> {
     let bytes = STANDARD
         .decode(&input.data)
         .map_err(|_| "image data is not base64")?;
-    let reader = ImageReader::new(Cursor::new(&bytes)).with_guessed_format()?;
-    let mime = reader
-        .format()
-        .map(|format| format.to_mime_type())
-        .filter(|mime| format_of(mime).is_some())
-        .ok_or("image is not a png, jpeg, gif or webp file")?;
-    let (width, height) = reader.into_dimensions()?;
+    let (bytes, mime) = normalize(bytes)?;
+    let (width, height) = ImageReader::new(Cursor::new(&bytes))
+        .with_guessed_format()?
+        .into_dimensions()?;
     let image = ImageRef {
         sha256: format!("{:x}", Sha256::digest(&bytes)),
         mime: mime.to_owned(),
@@ -186,6 +184,11 @@ pub fn store(state: &Path, input: &ImageInput) -> Result<ImageRef> {
     Ok(image)
 }
 
+/// The stored file as base64.
+pub fn load(state: &Path, image: &ImageRef) -> Result<String> {
+    Ok(STANDARD.encode(fs::read(image.path(state))?))
+}
+
 /// Replace the `images` of a user message by `{mime, data}` the provider can
 /// send. A blob that is gone becomes a note in the text.
 pub fn inline(state: &Path, item: &mut Value) {
@@ -197,10 +200,10 @@ pub fn inline(state: &Path, item: &mut Value) {
         let Ok(image) = serde_json::from_value::<ImageRef>(image) else {
             continue;
         };
-        match fs::read(image.path(state)) {
-            Ok(bytes) => inlined.push(serde_json::json!({
+        match load(state, &image) {
+            Ok(data) => inlined.push(serde_json::json!({
                 "mime": image.mime,
-                "data": STANDARD.encode(bytes),
+                "data": data,
                 "name": image.name,
             })),
             Err(_) => {
@@ -243,7 +246,12 @@ mod tests {
 
     #[test]
     fn a_large_image_is_shrunk_and_stored_once() {
-        let input = encode(png(4096, 1024), Some("wide.png".into())).unwrap();
+        // A client that did not shrink the image: the daemon does.
+        let input = ImageInput {
+            mime: "image/png".into(),
+            data: STANDARD.encode(png(4096, 1024)),
+            name: Some("wide.png".into()),
+        };
         let state = tempfile::tempdir().unwrap();
         let first = store(state.path(), &input).unwrap();
         assert_eq!((first.width, first.height), (2048, 512));
