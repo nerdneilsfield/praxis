@@ -114,3 +114,28 @@ fn quitting_from_the_board_gives_the_screen_back() {
     assert!(!screen.alternate_screen());
     assert_eq!(screen.mouse_protocol_mode(), vt100::MouseProtocolMode::None);
 }
+
+#[test]
+fn help_opens_with_ctrl_h_and_f1() {
+    let mut ui = Ui::new(90, 24);
+    ui.start();
+    ui.wait("F1 / Ctrl+H 帮助");
+
+    // Single-byte Ctrl+H (0x08) opens help reliably without ESC timing dependence.
+    ui.send("\x08");
+    let screen = ui.wait("本帮助");
+    assert!(screen.contains("F1 / Ctrl+H"), "{screen}");
+    ui.send("\x1b[6~");
+    ui.wait("/jobs");
+    ui.send("q");
+    ui.wait("F1 / Ctrl+H 帮助");
+
+    // Standard F1 sequence also opens help.
+    ui.send("\x1bOP");
+    ui.wait("本帮助");
+    ui.send("\x1b");
+    ui.wait("F1 / Ctrl+H 帮助");
+
+    ui.send("\x11");
+    ui.wait_exit();
+}

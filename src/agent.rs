@@ -9,7 +9,9 @@ use crate::{
     },
     context, context_budget,
     context_budget::ContextStats,
-    history::{self, History, InboxEntry, Sink, output_text, unfinished_executions, unfinished_processes},
+    history::{
+        self, History, InboxEntry, Sink, output_text, unfinished_executions, unfinished_processes,
+    },
     hooks::{self, Hooks, Plan, Verdict},
     mcp::Mcp,
     mode::{self, Mode},

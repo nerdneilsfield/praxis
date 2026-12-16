@@ -330,7 +330,7 @@ impl App {
         if self.board.is_some() {
             return self.board_key(key);
         }
-        if key.code == KeyCode::F(1) {
+        if key.code == KeyCode::F(1) || (ctrl && key.code == KeyCode::Char('h')) {
             self.help();
             return Vec::new();
         }
@@ -867,17 +867,12 @@ impl App {
     pub fn active_jobs_count(&self) -> usize {
         let tab = &self.tabs[self.active];
         let processes = tab.jobs.iter().filter(|job| !job.exited).count();
-        let children = tab
-            .session
-            .as_deref()
-            .map_or(0, |session| {
-                self.children
-                    .values()
-                    .filter(|child| {
-                        child.parent == session && self.live.contains_key(&child.id)
-                    })
-                    .count()
-            });
+        let children = tab.session.as_deref().map_or(0, |session| {
+            self.children
+                .values()
+                .filter(|child| child.parent == session && self.live.contains_key(&child.id))
+                .count()
+        });
         processes + children
     }
 

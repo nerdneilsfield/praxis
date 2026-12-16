@@ -148,12 +148,12 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 
 | 模式 | 屏幕 | 对话记录 | 鼠标 |
 | --- | --- | --- | --- |
-| 全屏（默认） | 启动即进入备用屏幕，退出后终端恢复原样 | 标签栏下方的可滚动时间线；停在底部时自动跟随新输出，滚轮与 `PageUp` / `PageDown` 回看 | 整个会话期间捕获：滚轮滚动时间线，点击标签页切换，点击提示行的 `F1 帮助` 打开帮助，左键拖动选择时间线文字，松开后复制到剪贴板（与 `/copy` 相同：本机 macOS 用 `pbcopy`，其余经 OSC 52）并提示 `已复制 N 个字符` |
+| 全屏（默认） | 启动即进入备用屏幕，退出后终端恢复原样 | 标签栏下方的可滚动时间线；停在底部时自动跟随新输出，滚轮与 `PageUp` / `PageDown` 回看 | 整个会话期间捕获：滚轮滚动时间线，点击标签页切换，点击提示行的 `F1 / Ctrl+H 帮助` 打开帮助，左键拖动选择时间线文字，松开后复制到剪贴板（与 `/copy` 相同：本机 macOS 用 `pbcopy`，其余经 OSC 52）并提示 `已复制 N 个字符` |
 | inline（`fullscreen = false`） | 终端主屏幕，只重绘底部区域 | 已完成的记录写入终端回滚区，退出后仍留在终端里 | 不捕获，终端原生的滚轮、选择与复制照常可用 |
 
 全屏模式捕获鼠标后，多数终端仍可按住 `Shift` 拖动做终端原生选择（个别终端用其他修饰键，以终端文档为准）；只需复制最后一条答复时用 `/copy`。两种模式下，`Ctrl+T` 完整记录、`/diff`、`Ctrl+P` 会话选择器与 `Ctrl+G` 看板都以全屏视图打开；inline 模式在打开期间临时切入备用屏幕并捕获鼠标滚轮，关闭后归还。
 
-对话记录以卡片显示：用户消息、答复与程序执行各带一条彩色竖条和角色标签（`你`、`助手`、`Shell` / `Python`），执行卡片的标题行附带退出码与耗时徽标，钩子的输出（`hook_output` 事件）以普通文本行显示在时间线里。标签栏显示会话绰号，没有绰号时用首条用户消息，再没有则显示「新会话」，窄屏仍截短。输入框上方依次是状态行和信息栏：状态行显示连接与运行状态、待交付数、会话标题与本回合 Token；信息栏显示工作区目录名与 git 分支、模型与推理强度、`plan`（plan 模式时）、`sandbox off`（有效模式为 `off` 时醒目显示）、`read-only`（有效模式为只读时）、上下文用量条（最近一次请求的输入 Token / 上下文窗口）、`todo 完成数/总数`（存在 Todo 时）、`auto k/N`（自主模式开启时）以及会话累计费用。全屏模式在消息区右侧显示 Todo 面板（标题与完整列表），终端宽度不足时隐藏面板，只保留信息栏。分支在启动和每个回合结束时读取，用量与费用随 `model_usage` 事件更新，不逐帧查询。输入框下方的提示行随状态变化（空闲、回合运行中、补全菜单或弹窗打开），行首的 `F1 帮助` 在两种模式下都可按 `F1` 打开，全屏模式下也可点击；帮助列出全部按键、鼠标操作与斜杠命令。
+对话记录以卡片显示：用户消息、答复与程序执行各带一条彩色竖条和角色标签（`你`、`助手`、`Shell` / `Python`），执行卡片的标题行附带退出码与耗时徽标，钩子的输出（`hook_output` 事件）以普通文本行显示在时间线里。标签栏显示会话绰号，没有绰号时用首条用户消息，再没有则显示「新会话」，窄屏仍截短。输入框上方依次是状态行和信息栏：状态行显示连接与运行状态、运行中的后台任务计数（`后台 N`，含本会话后台进程与子会话）、待交付数、会话标题与本回合 Token；信息栏显示工作区目录名与 git 分支、模型与推理强度、`plan`（plan 模式时）、`sandbox off`（有效模式为 `off` 时醒目显示）、`read-only`（有效模式为只读时）、上下文用量条（最近一次请求的输入 Token / 上下文窗口）、`todo 完成数/总数`（存在 Todo 时）、`auto k/N`（自主模式开启时）以及会话累计费用。全屏模式在消息区右侧显示 Todo 面板（标题与完整列表），终端宽度不足时隐藏面板，只保留信息栏。分支在启动和每个回合结束时读取，用量与费用随 `model_usage` 事件更新，不逐帧查询。输入框下方的提示行随状态变化（空闲、回合运行中、补全菜单或弹窗打开），行首的 `F1 / Ctrl+H 帮助` 在两种模式下都可按 `F1` 或 `Ctrl+H` 打开，全屏模式下也可点击；帮助列出全部按键、鼠标操作与斜杠命令。
 
 ### 全局、标签页与输入框按键
 
@@ -177,7 +177,7 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 | 视图切换 | `Ctrl+T` | 打开完整对话与工具记录分页弹窗 |
 | 视图切换 | `Ctrl+P` | 打开当前 `project` 会话选择器 |
 | 视图切换 | `Ctrl+G` | 打开多会话看板 |
-| 视图切换 | `F1` | 打开快捷键帮助（`q` / `Esc` 关闭） |
+| 视图切换 | `F1` / `Ctrl+H` | 打开快捷键帮助（`q` / `Esc` 关闭；SSH 下 `Ctrl+H` 为单字节控制键） |
 | 视图切换 | `PageUp` / `PageDown` | 全屏模式下翻动对话时间线 |
 
 ### 弹窗与看板操作
@@ -191,16 +191,17 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 | 提问框 | 模型调用 `praxis.ask_user` | 每页一题，`←` / `→` 或 `Tab` / `Shift+Tab` 换题，`↑` / `↓` 移动。单选题 `Enter` 选中并跳到下一道未答的题；多选题 `Space` 勾选、`Enter` 确认本题。最后一项“其他”按 `Enter`（多选题也可按 `Space`）进入多行输入，`Enter` 确定，`Shift+Enter` 换行，`Esc` 放弃这次输入并恢复原来的选择。没有选项的题直接打开这个输入框，`Ctrl+E` 在自适应、半屏、全屏高度间切换。题干和选项说明完整换行显示，放不下时 `PageUp` / `PageDown` 或滚轮滚动，正在输入答案时也滚动题目，`↑` / `↓` 会把光标所在选项滚进视野。全部答完后提交；同时有几个提问时逐个弹出；`Esc` 或 `Ctrl+C` 拒绝回答。全屏模式下可以点击选项，效果同单选的 `Enter`、多选的 `Space`。看板上的 `a` 只能拒绝提问，回答要到会话的标签页里 |
 | 看板 | `Ctrl+G` / `/board` | `↑` / `k`、`↓` / `j` 选择会话，`Tab` 切换分格模式，`Space` 勾选或取消关注（分格最多同时展示 4 个会话进度），`Enter` 在标签页中打开，`m` 发送 `queue` 消息，`s` 发送 `steer` 补充，`x` 取消活动回合，`a` 应答当前待决定事项，`Esc` 退出看板 |
 | Todo 编辑框 | `/todo` | `↑` / `↓` 选择，`a` 新增，`e` 或 `Enter` 编辑文本，`d` 删除，`Space` 在 `pending` → `in_progress` → `done` 间切换，`Shift+↑` / `Shift+↓` 移动条目；添加或编辑文本时 `Enter` 保存、`Esc` 取消；空闲时直接修改并记录，回合进行中经 steer 队列由运行中的回合在下次模型请求前写入并通知模型 |
+| 后台任务 | `/jobs` | 列出本会话的后台进程（命令、运行中或退出码、耗时）与子会话（名称、状态、耗时），`↑` / `k`、`↓` / `j` 选择，存在运行中任务时每秒刷新耗时，`Esc` / `q` 关闭 |
 
 ### 斜杠命令
 
-斜杠命令只在 TUI 输入框内解析。会话有活动回合运行时，除 `/steer`、`/redirect`、`/requeue`、`/cancel`、`/copy`、`/diff`、`/help`、`/doctor`、`/version`、`/new`、`/close`、`/board`、`/sessions`、`/name`、`/watches`、`/todo`、`/plan`、`/sandbox`、`/schedule`、`/auto`、`/grill`、`/auth status`、`/quit` 以及不带修改参数的查询命令（`/effort`、`/goal`、`/context`、`/usage`、`/config`、`/trust`、`/skills`、`/mcp`）外，其余会改变会话或认证状态的命令（`/model`、`/effort <level>`、`/goal <text>|clear`、`/fold`、`/unfold`、`/pin`、`/unpin`、`/reload`、`/compact`、`/refine`、`/distill`、`!sh`、`!py`、`/revert`、`/fork`、`/login`、`/logout`、`/auth use`、`/models`）会被拒绝并提示 `等待当前回合结束`，保留草稿待回合空闲后再执行。
+斜杠命令只在 TUI 输入框内解析。会话有活动回合运行时，除 `/steer`、`/redirect`、`/requeue`、`/cancel`、`/copy`、`/diff`、`/help`、`/doctor`、`/version`、`/new`、`/close`、`/board`、`/sessions`、`/name`、`/watches`、`/jobs`、`/todo`、`/plan`、`/sandbox`、`/schedule`、`/auto`、`/grill`、`/auth status`、`/quit` 以及不带修改参数的查询命令（`/effort`、`/goal`、`/context`、`/usage`、`/config`、`/trust`、`/skills`、`/mcp`）外，其余会改变会话或认证状态的命令（`/model`、`/effort <level>`、`/goal <text>|clear`、`/fold`、`/unfold`、`/pin`、`/unpin`、`/reload`、`/compact`、`/refine`、`/distill`、`!sh`、`!py`、`/revert`、`/fork`、`/login`、`/logout`、`/auth use`、`/models`）会被拒绝并提示 `等待当前回合结束`，保留草稿待回合空闲后再执行。
 
 | 类别 | 命令 |
 | --- | --- |
 | 帮助与诊断 | `/help`、`/doctor`（别名 `/status`）、`/version`、`/quit`（别名 `/exit`） |
 | 账户与模型 | `/login`（可选 `<provider> [--account <name>]` 或 `custom [<provider>] [--account <name>]`）、`/logout <provider> [--account <name>]`、`/auth use <provider> [--account <name>]`、`/auth status`、`/models [refresh]`、`/model [<name>]`、`/effort [<level>]` |
-| 多会话与标签页 | `/new`、`/close`、`/board`、`/sessions`（别名 `/resume`）、`/name <名字>`、`/watches`、`/schedule [<spec> <prompt>]`（`<spec>` 支持 `10m`、`every:30m`、`"cron:0 9 * * 1-5"`）、`/fork` |
+| 多会话与标签页 | `/new`、`/close`、`/board`、`/sessions`（别名 `/resume`）、`/name <名字>`、`/watches`、`/jobs`、`/schedule [<spec> <prompt>]`（`<spec>` 支持 `10m`、`every:30m`、`"cron:0 9 * * 1-5"`）、`/fork` |
 | 回合与收件箱控制 | `/cancel`、`/steer <text>`、`/redirect <text>`、`/requeue <seq>` |
 | 结果与撤销 | `/copy`（本机 macOS 用 `pbcopy`，其余环境经 OSC 52 复制最后答复）、`/diff`（相对 `HEAD` 含未跟踪文件）、`/revert` |
 | 上下文与记忆 | `/context`、`/usage`、`/fold [<seq>]`、`/unfold`、`/pin <seq>`、`/unpin <seq>`、`/compact`、`/reload`、`/refine [global]`、`/distill <goal>` |

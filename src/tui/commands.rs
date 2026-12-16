@@ -372,7 +372,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("!py", "在会话的 Python 中运行 · <code>"),
 ];
 
-/// The keys of the terminal, as `F1` shows them.
+/// The keys of the terminal, as `F1` / `Ctrl+H` shows them.
 const KEYS: &[(&str, &str)] = &[
     ("Enter", "发送；回合运行中发入收件箱排队"),
     ("Shift+Enter / Alt+Enter / Ctrl+J", "换行"),
@@ -391,14 +391,14 @@ const KEYS: &[(&str, &str)] = &[
     ("Ctrl+T", "完整记录"),
     ("Ctrl+P", "会话选择器"),
     ("Ctrl+G", "多会话看板"),
-    ("F1", "本帮助"),
+    ("F1 / Ctrl+H", "本帮助"),
 ];
 
 /// What the mouse does in the full-screen layout.
 const MOUSE: &[(&str, &str)] = &[
     ("滚轮 / PgUp / PgDn", "滚动对话记录"),
     ("点击标签", "切换标签页"),
-    ("点击 F1 帮助", "打开本帮助"),
+    ("点击 F1 / Ctrl+H 帮助", "打开本帮助"),
     ("点击提问选项", "单选时选中并进入下一题，多选时勾选"),
     ("拖动选择", "松开后复制所选文字"),
     ("Shift+拖动", "终端原生选择（多数终端支持）"),

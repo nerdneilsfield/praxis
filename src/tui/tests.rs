@@ -1228,7 +1228,10 @@ fn background_jobs_count_in_status_line_and_list_in_jobs_popup() {
     );
     screen.paint(&mut app);
     let text = screen.joined();
-    assert!(!text.contains("后台 1") && !text.contains("后台 2"), "{text}");
+    assert!(
+        !text.contains("后台 1") && !text.contains("后台 2"),
+        "{text}"
+    );
     assert!(text.contains("[子会话] worker-cedar  已退出"), "{text}");
 
     app.key(key(KeyCode::Char('q')));
