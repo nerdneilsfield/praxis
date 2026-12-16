@@ -918,6 +918,7 @@ pub(crate) fn run_control_op(
     op: ControlOp,
     options: Options,
 ) -> std::result::Result<String, OpError> {
+    let start_auto = matches!(&op, ControlOp::StartAuto { .. });
     let wanted = match &op {
         ControlOp::SetModel(name) => CatalogUse::Model(name),
         _ => CatalogUse::Turn,
@@ -988,7 +989,30 @@ pub(crate) fn run_control_op(
         session.run_control(&config, op)
     })();
     drop(flag);
-    result.map_err(OpError::classify)
+    let report = result.map_err(OpError::classify)?;
+    if start_auto {
+        start_auto_on_idle(svc, id).map_err(OpError::classify)?;
+    }
+    Ok(report)
+}
+
+fn start_auto_on_idle(svc: &Service, session: &str) -> Result<()> {
+    let Some(auto) = history::auto_state_at(&svc.state, session)? else {
+        return Ok(());
+    };
+    let Some(goal) = history::goal_state_at(&svc.state, session)? else {
+        return Ok(());
+    };
+    if goal.done {
+        return Ok(());
+    }
+    let prompt = auto_continuation_prompt(&goal.text, auto.turns_used + 1, auto.budget.turns);
+    continue_auto(svc, session, "", &prompt);
+    Ok(())
+}
+
+fn auto_continuation_prompt(goal: &str, turn: u32, turns: u32) -> String {
+    format!("继续推进目标（自主第 {turn}/{turns} 轮）。目标：{goal}")
 }
 
 /// Queue the user's todo replacement for the active turn. The turn writes
@@ -4374,10 +4398,10 @@ fn close(
             } else {
                 if next_message.is_none() && !guard.user_paused {
                     let next_turn = auto.turns_used + 1;
-                    auto_prompt = Some(format!(
-                        "继续推进目标（自主第 {next_turn}/{} 轮）。目标：{}",
+                    auto_prompt = Some(auto_continuation_prompt(
+                        &goal.unwrap().text,
+                        next_turn,
                         auto.budget.turns,
-                        goal.unwrap().text
                     ));
                 }
                 None

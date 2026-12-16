@@ -2285,6 +2285,89 @@ async fn escalation_runs_outside_the_sandbox_only_when_approved() -> Result<()> 
 }
 
 #[tokio::test]
+async fn auto_mode_starts_a_turn_immediately_when_enabled_on_an_idle_session() -> Result<()> {
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-auto-idle-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let created: SessionCreateResult = client
+        .request(
+            "session/create",
+            SessionCreateParams {
+                workspace: workspace.display().to_string(),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(config_path.display().to_string()),
+                origin: None,
+            },
+        )
+        .await?;
+    let session_id = created.session_id;
+    let _: Value = client
+        .request(
+            "control/apply",
+            praxis::rpc::types::ControlApplyParams {
+                session_id: session_id.clone(),
+                control: praxis::ControlOp::SetGoal {
+                    text: "ship auto".into(),
+                    check: Some("true".into()),
+                },
+                workspace: Some(workspace.display().to_string()),
+                base_url: None,
+                config: Some(config_path.display().to_string()),
+                origin: None,
+            },
+        )
+        .await?;
+    let mut sub = client.subscribe_session(&session_id, 0).await?;
+    let _: Value = client
+        .request(
+            "control/apply",
+            praxis::rpc::types::ControlApplyParams {
+                session_id: session_id.clone(),
+                control: praxis::ControlOp::StartAuto {
+                    turns: Some(1),
+                    time_ms: None,
+                    cost_usd: None,
+                },
+                workspace: Some(workspace.display().to_string()),
+                base_url: None,
+                config: Some(config_path.display().to_string()),
+                origin: None,
+            },
+        )
+        .await?;
+    let request = gateway.next_request().await?;
+    let input = request["input"].to_string();
+    assert!(
+        input.contains("自主第 1/1 轮") && input.contains("ship auto"),
+        "{request}"
+    );
+    gateway.respond(final_answer("auto turn done"))?;
+    let stopped = loop {
+        match tokio::time::timeout(Duration::from_secs(5), sub.next()).await? {
+            Some(Ok(SessionNotification::Event { kind, payload, .. }))
+                if kind == "auto_stopped" =>
+            {
+                break payload["reason"].as_str().unwrap_or_default().to_owned();
+            }
+            Some(Ok(_)) => continue,
+            other => return Err(format!("expected auto_stopped, got {other:?}").into()),
+        }
+    };
+    assert!(stopped.contains("turns 1/1"), "{stopped}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn auto_mode_requires_check_stops_on_budget_and_goal_done_and_skips_fork() -> Result<()> {
     let root = TempDir::new()?;
     let mut gateway = StubGateway::start()?;
@@ -2435,29 +2518,13 @@ async fn auto_mode_requires_check_stops_on_budget_and_goal_done_and_skips_fork()
         .await?;
 
     let mut sub = client.subscribe_session(&s1, 0).await?;
-    let _: TurnStartResult = client
-        .request(
-            "turn/start",
-            TurnStartParams {
-                workspace: workspace.display().to_string(),
-                turn: TurnOp::Message("start auto".into()),
-                session_id: Some(s1.clone()),
-                model: Some("rpc-test".into()),
-                effort: None,
-                base_url: Some(gateway.base_url()),
-                config: Some(config_path.display().to_string()),
-                client_msg_id: None,
-                origin: None,
-            },
-        )
-        .await?;
 
     let req1 = gateway.next_request().await?;
-    assert!(req1["input"].as_array().unwrap().iter().any(|item| {
-        item["content"]
-            .as_str()
-            .is_some_and(|s| s.contains("start auto"))
-    }));
+    let req1_input = req1["input"].to_string();
+    assert!(
+        req1_input.contains("自主第 1/2 轮") && req1_input.contains("ship auto"),
+        "{req1}"
+    );
     gateway.respond(final_answer("turn 1 done"))?;
 
     let req2 = gateway.next_request().await?;
@@ -2552,24 +2619,12 @@ async fn auto_mode_requires_check_stops_on_budget_and_goal_done_and_skips_fork()
         )
         .await?;
     let mut sub2 = client.subscribe_session(&s2, 0).await?;
-    let _: TurnStartResult = client
-        .request(
-            "turn/start",
-            TurnStartParams {
-                workspace: workspace.display().to_string(),
-                turn: TurnOp::Message("finish goal".into()),
-                session_id: Some(s2.clone()),
-                model: Some("rpc-test".into()),
-                effort: None,
-                base_url: Some(gateway.base_url()),
-                config: Some(config_path.display().to_string()),
-                client_msg_id: None,
-                origin: None,
-            },
-        )
-        .await?;
 
-    let _ = gateway.next_request().await?;
+    let first = gateway.next_request().await?;
+    assert!(
+        first["input"].to_string().contains("自主第 1/5 轮"),
+        "{first}"
+    );
     gateway.respond(json!([{
         "type": "function_call",
         "name": "python",

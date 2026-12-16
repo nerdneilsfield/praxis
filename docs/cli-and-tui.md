@@ -84,7 +84,7 @@ turn continues in background · praxis --session <id>
 | `reload` | 重新加载指令文件、记忆、项目信任、技能与 `mcp.json` |
 | `model [--json] [NAME]` / `effort [--json] [LEVEL]` | 查询或切换该会话的模型与推理强度 |
 | `goal [--json] [--check <COMMAND>] [<TEXT>\|clear]` | 查看、设置或清除会话目标；`--check` 指定 `goal.done` 的检查命令，省略文本时查看当前目标，`clear` 清除 |
-| `auto [--turns <N>] [--time <DURATION>] [--cost <USD>] \| off` | 开启或关闭自主模式（默认 `--turns 20`、`--time 1h`；开启要求已有未完成目标、检查命令且会话的有效 sandbox 不为 `off`） |
+| `auto [--turns <N>] [--time <DURATION>] [--cost <USD>] \| off` | 开启或关闭自主模式（默认 `--turns 20`、`--time 1h`；开启要求已有未完成目标、检查命令且会话的有效 sandbox 不为 `off`）；开启后会话空闲时立即排入第一轮续跑消息 |
 | `compact` | 压缩较早的对话回合 |
 | `refine [--global] [--yes]` | 整理项目或全局记忆并展示 diff，确认后写入 |
 | `distill [--yes] <GOAL>` | 提取可复用的脚本或技能并展示 diff，确认后写入 |
