@@ -19,3 +19,4 @@
 ## Gotchas
 
 - 这台开发机（6 核、15 GB 内存、无 swap）同时最多跑 2 个 cargo 构建，每个加 `-j2`，测试再加 `-- --test-threads=2`，全量测试一次只跑一套。多个 worktree 或 agent 并行时，cargo 一律经 `scripts/cargo-slot.sh` 排队。6 个 worktree 并行跑 `cargo test -j5` 曾把机器压到重启。
+- 新 worktree 只编 `--lib` 跑单测前，先 `scripts/cargo-slot.sh build -j2` 编出 `target/debug/praxis`。sandbox 启动器找不到它时会退回测试二进制本身，模型的程序不会真正运行，等程序副作用的用例（如 `agent::tests::cancelling_a_call_pairs_the_calls_that_never_started`）会一直挂起并占着 cargo 槽位。
