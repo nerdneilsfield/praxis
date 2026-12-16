@@ -2,7 +2,7 @@
 //! screen and in the scrollback.
 
 use super::{
-    app::App,
+    app::{App, Thinking},
     cell::Cell,
     popup::{self, PickerKind, PickerRow},
     state::{Effect, Link, WorkerConfig},
@@ -1275,7 +1275,14 @@ fn reasoning_is_one_folded_line_until_ctrl_r_opens_every_one() {
     assert!(!text.contains("stored thought") && !text.contains("live thought"));
 
     app.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
-    assert!(app.show_reasoning && app.reflow);
+    assert_eq!(app.show_reasoning, Thinking::Current);
+    // Current opens only the reasoning still being written, not the records.
+    app.printed = 0;
+    let mut screen = Screen::new(60, 24);
+    screen.paint(&mut app);
+    assert!(!screen.joined().contains("stored thought"));
+    app.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    assert!(app.show_reasoning == Thinking::All && app.reflow);
     app.printed = 0;
     let mut screen = Screen::new(60, 24);
     screen.paint(&mut app);

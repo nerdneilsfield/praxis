@@ -2,7 +2,7 @@
 //! full-screen views and the full-screen layout are painted by `fullscreen`.
 
 use super::{
-    app::{App, JobStatus},
+    app::{App, JobStatus, Thinking},
     cell::{self, Cell},
     markdown,
     popup::{Ask, ConfirmKind, Pager, PagerSource, Picker, PickerKind, Popup},
@@ -68,7 +68,7 @@ pub fn plan(app: &App, size: Size) -> Plan {
     let mut live = Vec::new();
     if !app.cfg.fullscreen {
         if !app.thinking().is_empty() {
-            live.extend(cell::reasoning(app.thinking(), app.show_reasoning));
+            live.extend(cell::reasoning(app.thinking(), app.show_reasoning.live()));
         }
         if app.streaming() {
             live.extend(tail(app, width));
@@ -113,7 +113,7 @@ fn tail(tab: &Tab, width: u16) -> Vec<Line<'static>> {
 pub fn paint<W: std::io::Write>(app: &mut App, term: &mut Term<W>) -> std::io::Result<()> {
     let width = term.size().width;
     while app.printed < app.cells.len() {
-        let lines = app.cells[app.printed].lines(width, app.show_reasoning);
+        let lines = app.cells[app.printed].lines(width, app.show_reasoning.records());
         for chunk in lines.chunks(256) {
             term.insert(&cell::rows(chunk, width))?;
         }
@@ -1587,16 +1587,16 @@ fn records(
     tab: &Tab,
     width: u16,
     detail: bool,
-    thinking: bool,
+    thinking: Thinking,
     frame: usize,
 ) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = tab
         .cells
         .iter()
-        .flat_map(|cell| cell.lines(width, thinking))
+        .flat_map(|cell| cell.lines(width, thinking.records()))
         .collect();
     if !tab.thinking().is_empty() {
-        lines.extend(cell::reasoning(tab.thinking(), thinking));
+        lines.extend(cell::reasoning(tab.thinking(), thinking.live()));
     }
     if tab.streaming() {
         lines.extend(tail(tab, width));
