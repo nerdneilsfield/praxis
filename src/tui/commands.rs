@@ -385,7 +385,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "/sessions",
-        "浏览会话",
+        "浏览会话 · /resume",
         "浏览本工作区的会话（别名 `/resume`），选中后在标签页中打开。",
     ),
     (
