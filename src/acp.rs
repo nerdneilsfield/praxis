@@ -3,14 +3,16 @@
 //! session, so the work goes on after the editor closes.
 
 use crate::{
-    Result, TurnOp,
-    config::Options,
+    ControlOp, Result, TurnOp,
+    config::{Options, REASONING_EFFORTS},
+    mode::Mode,
     rpc::{
         client::{RpcClient, RpcClientError, RpcTarget, rpc_error, warn_remote_mismatch},
         types::{
-            DecisionAnswerParams, DecisionAnswerResult, ImageInput, SessionCreateParams,
-            SessionCreateResult, SessionIdParams, SessionNotification, TurnCancelParams,
-            TurnCancelResult, TurnStartParams, TurnStartResult,
+            ControlApplyParams, ControlApplyResult, DecisionAnswerParams, DecisionAnswerResult,
+            ImageInput, ModelsListParams, SessionCreateParams, SessionCreateResult,
+            SessionIdParams, SessionNotification, TurnCancelParams, TurnCancelResult,
+            TurnStartParams, TurnStartResult,
         },
     },
 };
@@ -19,14 +21,16 @@ use agent_client_protocol::{
     v1::{
         ConnectionTo, Responder,
         schema::{
-            AgentCapabilities, CancelNotification, ContentBlock, ContentChunk,
+            AgentCapabilities, CancelNotification, ConfigOptionUpdate, ContentBlock, ContentChunk,
             EmbeddedResourceResource, Implementation, InitializeRequest, InitializeResponse,
             LoadSessionRequest, LoadSessionResponse, NewSessionRequest, NewSessionResponse,
             PermissionOption, PermissionOptionKind, PromptCapabilities, PromptRequest,
-            PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, SessionId,
-            SessionNotification as AcpSessionNotification, SessionUpdate, StopReason, ToolCall,
-            ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
-            UsageUpdate,
+            PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
+            SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
+            SessionConfigSelectOption, SessionId, SessionNotification as AcpSessionNotification,
+            SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
+            StopReason, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate,
+            ToolCallUpdateFields, ToolKind, UsageUpdate,
         },
     },
 };
@@ -96,7 +100,8 @@ pub fn run(target: RpcTarget, opts: Options) -> Result<()> {
         warned: AtomicBool::new(false),
         sessions: Mutex::default(),
     });
-    let (new, load, prompt, cancel) = (
+    let (new, load, prompt, cancel, set) = (
+        Arc::clone(&state),
         Arc::clone(&state),
         Arc::clone(&state),
         Arc::clone(&state),
@@ -132,11 +137,7 @@ pub fn run(target: RpcTarget, opts: Options) -> Result<()> {
                             _cx| {
                     let state = Arc::clone(&new);
                     tokio::spawn(async move {
-                        let _ = responder.respond_with_result(
-                            new_session(&state, request)
-                                .await
-                                .map(NewSessionResponse::new),
-                        );
+                        let _ = responder.respond_with_result(new_session(&state, request).await);
                     });
                     Ok(())
                 },
@@ -148,11 +149,8 @@ pub fn run(target: RpcTarget, opts: Options) -> Result<()> {
                             cx: ConnectionTo<Client>| {
                     let state = Arc::clone(&load);
                     tokio::spawn(async move {
-                        let _ = responder.respond_with_result(
-                            load_session(&state, &cx, request)
-                                .await
-                                .map(|()| LoadSessionResponse::new()),
-                        );
+                        let _ =
+                            responder.respond_with_result(load_session(&state, &cx, request).await);
                     });
                     Ok(())
                 },
@@ -169,6 +167,19 @@ pub fn run(target: RpcTarget, opts: Options) -> Result<()> {
                                 .await
                                 .map(PromptResponse::new),
                         );
+                    });
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |request: SetSessionConfigOptionRequest,
+                            responder: Responder<SetSessionConfigOptionResponse>,
+                            _cx| {
+                    let state = Arc::clone(&set);
+                    tokio::spawn(async move {
+                        let _ =
+                            responder.respond_with_result(set_config_option(&state, request).await);
                     });
                     Ok(())
                 },
@@ -231,7 +242,7 @@ fn open(workspace: String, mcp_servers: usize) -> Arc<Live> {
     })
 }
 
-async fn new_session(state: &State, request: NewSessionRequest) -> AcpResult<SessionId> {
+async fn new_session(state: &State, request: NewSessionRequest) -> AcpResult<NewSessionResponse> {
     let live = open(request.cwd.display().to_string(), request.mcp_servers.len());
     let workspace = live.workspace.clone();
     let client = rpc(state).await?;
@@ -250,8 +261,124 @@ async fn new_session(state: &State, request: NewSessionRequest) -> AcpResult<Ses
         .await
         .map_err(|e| internal(rpc_error(e)))?;
     let id = created.session_id;
+    let options = config_options(state, &client, &id, &live.workspace).await?;
     state.sessions.lock().unwrap().insert(id.clone(), live);
-    Ok(SessionId::new(id))
+    Ok(NewSessionResponse::new(id).config_options(options))
+}
+
+/// The model, mode and effort pickers, with the values the session has now.
+async fn config_options(
+    state: &State,
+    client: &RpcClient,
+    id: &str,
+    workspace: &str,
+) -> AcpResult<Vec<SessionConfigOption>> {
+    let show: Value = client
+        .request(
+            "session/show",
+            SessionIdParams {
+                session_id: id.to_owned(),
+                workspace: None,
+                config: None,
+                origin: None,
+            },
+        )
+        .await
+        .map_err(|e| internal(rpc_error(e)))?;
+    let models: Value = client
+        .request(
+            "models/list",
+            ModelsListParams {
+                refresh: None,
+                workspace: Some(workspace.to_owned()),
+                config: state.opts.config.as_ref().map(|p| p.display().to_string()),
+                origin: None,
+            },
+        )
+        .await
+        .map_err(|e| internal(rpc_error(e)))?;
+    let pick = |values: Vec<String>| -> Vec<SessionConfigSelectOption> {
+        values
+            .into_iter()
+            .map(|value| SessionConfigSelectOption::new(value.clone(), value))
+            .collect()
+    };
+    let model = show["model"].as_str().unwrap_or_default().to_owned();
+    let effort = show["effort"].as_str().unwrap_or("default").to_owned();
+    let mut keys: Vec<String> = models["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["key"].as_str().map(str::to_owned))
+        .collect();
+    if !keys.contains(&model) {
+        keys.insert(0, model.clone());
+    }
+    let efforts: Vec<String> = ["default"]
+        .iter()
+        .chain(REASONING_EFFORTS)
+        .map(|e| (*e).to_owned())
+        .collect();
+    Ok(vec![
+        SessionConfigOption::select("model", "Model", model, pick(keys))
+            .category(SessionConfigOptionCategory::Model),
+        SessionConfigOption::select(
+            "mode",
+            "Mode",
+            show["mode"].as_str().unwrap_or("build").to_owned(),
+            pick(
+                vec![Mode::Build, Mode::Plan]
+                    .into_iter()
+                    .map(|m| m.as_str().to_owned())
+                    .collect(),
+            ),
+        )
+        .category(SessionConfigOptionCategory::Mode),
+        SessionConfigOption::select("effort", "Effort", effort, pick(efforts))
+            .category(SessionConfigOptionCategory::ThoughtLevel),
+    ])
+}
+
+/// Apply the change through the same `control/apply` the TUI uses.
+async fn set_config_option(
+    state: &State,
+    request: SetSessionConfigOptionRequest,
+) -> AcpResult<SetSessionConfigOptionResponse> {
+    let live = live(state, &request.session_id)?;
+    let SessionConfigOptionValue::ValueId { value } = request.value else {
+        return Err(agent_client_protocol::Error::invalid_params()
+            .data("praxis config options are selects"));
+    };
+    let value = (*value.0).to_owned();
+    let control = match &*request.config_id.0 {
+        "model" => ControlOp::SetModel(value),
+        "mode" => ControlOp::SetMode(
+            Mode::parse(&value)
+                .map_err(|e| agent_client_protocol::Error::invalid_params().data(e.to_string()))?,
+        ),
+        "effort" => ControlOp::SetEffort(value),
+        other => {
+            return Err(agent_client_protocol::Error::invalid_params()
+                .data(format!("unknown config option {other}")));
+        }
+    };
+    let client = rpc(state).await?;
+    let _: ControlApplyResult = client
+        .request(
+            "control/apply",
+            ControlApplyParams {
+                session_id: (*request.session_id.0).to_owned(),
+                control,
+                workspace: Some(live.workspace.clone()),
+                base_url: state.opts.base_url.clone(),
+                config: state.opts.config.as_ref().map(|p| p.display().to_string()),
+                origin: None,
+            },
+        )
+        .await
+        .map_err(|e| internal(rpc_error(e)))?;
+    let options = config_options(state, &client, &request.session_id.0, &live.workspace).await?;
+    Ok(SetSessionConfigOptionResponse::new(options))
 }
 
 /// Replay the committed history as updates. A turn that is still running is
@@ -260,7 +387,7 @@ async fn load_session(
     state: &State,
     cx: &ConnectionTo<Client>,
     request: LoadSessionRequest,
-) -> AcpResult<()> {
+) -> AcpResult<LoadSessionResponse> {
     let id = request.session_id;
     let client = rpc(state).await?;
     let show: Value = client
@@ -312,12 +439,13 @@ async fn load_session(
             _ => {}
         }
     }
+    let options = config_options(state, &client, &id.0, &live.workspace).await?;
     state
         .sessions
         .lock()
         .unwrap()
         .insert((*id.0).to_owned(), live);
-    Ok(())
+    Ok(LoadSessionResponse::new().config_options(options))
 }
 
 async fn prompt_turn(
@@ -396,11 +524,12 @@ async fn prompt_turn(
         }
     }
     let size = show["context_window"].as_u64().unwrap_or_default();
-    follow_turn(cx, &id, &client, &mut sub, &started.turn_id, size).await
+    follow_turn(state, cx, &id, &client, &mut sub, &started.turn_id, size).await
 }
 
 /// Forward one turn's notifications until its terminal event arrives.
 async fn follow_turn(
+    state: &State,
     cx: &ConnectionTo<Client>,
     id: &SessionId,
     client: &Arc<RpcClient>,
@@ -489,6 +618,16 @@ async fn follow_turn(
                     "turn_cancelled" => return Ok(StopReason::Cancelled),
                     "turn_failed" if reason == "output_limit" => return Ok(StopReason::MaxTokens),
                     "turn_failed" => return Err(internal(reason)),
+                    // A plan approved by the user switches the session to build.
+                    "mode_changed" => {
+                        let workspace = live(state, id)?.workspace.clone();
+                        let options = config_options(state, client, &id.0, &workspace).await?;
+                        notify(
+                            cx,
+                            id,
+                            SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(options)),
+                        )?;
+                    }
                     // The input of the last call is what the context holds now.
                     "model_usage" => {
                         if let Some(used) = payload["input_tokens"].as_u64() {

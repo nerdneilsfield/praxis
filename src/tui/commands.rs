@@ -367,7 +367,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "/effort",
         "查看或设置思考强度",
-        "`/effort` 显示当前强度，`/effort <level>` 设置本会话的强度。\n可用的级别名取决于所选模型。",
+        "`/effort` 显示当前强度，`/effort <level>` 设置本会话的强度，`/effort default` 恢复配置里的强度。\n可用的级别名取决于所选模型。",
     ),
     (
         "/new",

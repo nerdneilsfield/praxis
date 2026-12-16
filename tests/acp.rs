@@ -6,7 +6,8 @@ use agent_client_protocol::{
     schema::ProtocolVersion,
     v1::schema::{
         CancelNotification, ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest,
-        SessionId, SessionNotification, SessionUpdate, StopReason, ToolCallStatus, ToolKind,
+        SessionConfigKind, SessionConfigOption, SessionId, SessionNotification, SessionUpdate,
+        SetSessionConfigOptionRequest, StopReason, ToolCallStatus, ToolKind,
     },
 };
 use serde_json::{Value, json};
@@ -288,6 +289,57 @@ fn prompt_streams_tool_calls_and_text() -> Result<()> {
         })
         .collect();
     assert_eq!(used, [1234, 1234]);
+    Ok(())
+}
+
+fn current(options: &[SessionConfigOption], id: &str) -> String {
+    let option = options.iter().find(|o| &*o.id.0 == id).unwrap();
+    let SessionConfigKind::Select(select) = &option.kind else {
+        panic!("{id} is not a select");
+    };
+    select.current_value.0.to_string()
+}
+
+#[test]
+fn session_options_show_and_switch_the_mode() -> Result<()> {
+    let fixture = Fixture::start("options", vec![])?;
+    let workspace = fixture.workspace.clone();
+    drive(&fixture, async |cx, session, _| {
+        let created = cx
+            .send_request(NewSessionRequest::new(workspace))
+            .block_task()
+            .await?;
+        let options = created.config_options.unwrap();
+        assert_eq!(current(&options, "mode"), "build");
+        assert_eq!(current(&options, "model"), "acp-test");
+        assert_eq!(current(&options, "effort"), "default");
+        let switched = cx
+            .send_request(SetSessionConfigOptionRequest::new(
+                session.clone(),
+                "mode",
+                "plan",
+            ))
+            .block_task()
+            .await?;
+        assert_eq!(current(&switched.config_options, "mode"), "plan");
+        let effort = cx
+            .send_request(SetSessionConfigOptionRequest::new(
+                session.clone(),
+                "effort",
+                "high",
+            ))
+            .block_task()
+            .await?;
+        assert_eq!(current(&effort.config_options, "effort"), "high");
+        let cleared = cx
+            .send_request(SetSessionConfigOptionRequest::new(
+                session, "effort", "default",
+            ))
+            .block_task()
+            .await?;
+        assert_eq!(current(&cleared.config_options, "effort"), "default");
+        Ok(())
+    })?;
     Ok(())
 }
 

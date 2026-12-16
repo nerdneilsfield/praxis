@@ -604,7 +604,13 @@ impl Session {
                 Ok(report)
             }
             ControlOp::SetEffort(level) => {
-                let report = select_effort_config(&mut self.fixed, &level)?;
+                // `default` drops the session override: the configured effort applies again.
+                let report = if level.trim().eq_ignore_ascii_case("default") {
+                    self.fixed.model.effort = config.session().model.effort;
+                    "effort default".to_owned()
+                } else {
+                    select_effort_config(&mut self.fixed, &level)?
+                };
                 self.history.update_config(&self.fixed)?;
                 Ok(report)
             }
