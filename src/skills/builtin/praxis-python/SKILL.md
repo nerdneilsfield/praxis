@@ -57,9 +57,13 @@ An `asyncio.create_task(...)` is not a background process. The interpreter's eve
 ## Todo, goal, questions
 
 ```python
-await praxis.todo.set(["read the tests", "fix the parser", "run cargo test"])   # replaces the list; items are str or {id?, text, status?}
-await praxis.todo.update(1, status="in_progress")                                # pending | in_progress | done
-print(await praxis.todo.get())                                                   # [Todo(id, text, status)]
+await praxis.todo.set([                                   # replaces the list; items are str or {id?, text, status?, phase?}
+    {"text": "read the tests", "phase": "调研", "status": "in_progress"},
+    {"text": "fix the parser", "phase": "实现"},
+    {"text": "run cargo test", "phase": "验证"},
+])
+await praxis.todo.update(1, status="done")               # status: pending | in_progress | done
+print(await praxis.todo.get())                           # [Todo(id, text, status, phase)]
 
 await praxis.goal.set("all tests pass")      # the check command can only come from the user
 print(await praxis.goal.get())               # {text, check, done, summary} or None
@@ -71,7 +75,7 @@ answers = await praxis.ask_user([
 ])   # [{"choices": [labels], "text": other_or_None}, ...]; raises praxis.Declined if refused or timed out
 ```
 
-`ask_user` needs the daemon.
+For multi-step work group the items into a few named phases with short names such as "调研", "实现", "验证" (items with the same name belong to one phase) and keep one item in_progress at a time. `ask_user` needs the daemon.
 
 ## Plan mode
 

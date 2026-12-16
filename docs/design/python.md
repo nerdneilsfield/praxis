@@ -250,7 +250,7 @@ def after_execution(event):
 
 ## 系统提示
 
-系统提示列出当前实际加载的模块概览——包括 `praxis` 异步库（支持顶层 `await`）、`history`/`output`/`process`/`skills`/`mcp`/`models`/`context`/`goal`/`todo`/`mode`（含 `mode.set("plan")`）/`plan`/`schedule`/`web`、会话自身与分叉（`self.control`、`fork`）、会话控制（`name`、`reload`、`auto.start`/`stop`、`refine`/`distill`、`revert`）、子会话操作（`spawn`、`wait`、`agents`、`delegate`、`parent`）、跨会话协作（`sessions()`、`session(ref)` 及其方法、`reply`）、组操作（`group(name)`）和向用户提问（`ask_user`，抛出 `Declined`），并附上 `await praxis.history.read(limit=20)` 与并发 `spawn` 再 `wait` 的简短示例，不把完整函数签名、docstring 或参数 schema 固定在系统前缀里，以免模型每次推理都为此付费。完整参数与文档由 `help(praxis)` 提供，MCP 工具结构由 `mcp.tools(server)` 按需取得。
+系统提示很短：说明两个常驻解释器，建议优先用 code mode（一段异步 Python 程序完成整个多步任务，用 `asyncio.gather` 并发、`asyncio.create_subprocess_exec` 跑命令，只打印下一步决策所需的内容），长时间任务用 `praxis.process` 起后台进程，并告诉模型 `praxis` 模块的各项能力要先读内置技能。API 的签名与示例不放在系统前缀里，而放在随二进制发布的内置技能 `praxis-python`、`praxis-agents`、`praxis-host`、`praxis-interpreters`、`praxis-charts`（源文件在 `src/skills/builtin/`）中，由模型按需 `await praxis.skills.read(name)` 读取；完整参数与文档仍由 `help(praxis)` 提供，MCP 工具结构由 `mcp.tools(server)` 按需取得。
 
 ## 权限
 
