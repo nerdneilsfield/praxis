@@ -87,6 +87,21 @@ impl Workspace {
         }
     }
 
+    /// Record the reverted paths as they are now in the baseline, so the
+    /// revert itself does not count as a change of this turn.
+    pub(crate) fn rebase(&mut self, history: &History, paths: &[String]) -> Result<()> {
+        let Some(baseline) = &mut self.baseline else {
+            return Ok(());
+        };
+        for path in paths {
+            match inspect(&history.workspace, Path::new(path))? {
+                Some(version) => baseline.included.insert(path.clone(), version),
+                None => baseline.included.remove(path),
+            };
+        }
+        Ok(())
+    }
+
     pub(crate) fn finish(&mut self, history: &mut History) -> Result<()> {
         let result = match self.baseline.take() {
             Some(before) => self.complete(history, before),
@@ -204,6 +219,7 @@ pub(crate) fn undo(history: &mut History, approver: &mut impl Approver) -> Resul
     }
     apply(&history.workspace, &prepared.changes)?;
     forget(history, &prepared.turn)?;
+    history.note_reverted(&prepared.paths);
     Ok(format!(
         "undid {} ({} file{})",
         prepared.turn,

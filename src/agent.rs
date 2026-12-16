@@ -186,7 +186,6 @@ pub(crate) fn reload_history(
     if changed {
         history.switch_snapshot(&next.to_value())?;
     }
-    fixed.mcp_env_references = config.mcp_env_references.clone();
     fixed.sandbox = config.sandbox.clone();
     history.update_config(fixed)?;
     let id = history.snapshot_id()?;
@@ -855,6 +854,8 @@ impl Session {
             serde_json::to_value(&stored.model)? != serde_json::to_value(&self.fixed.model)?;
         if model_changed {
             self.fixed.model = stored.model;
+            self.catalog
+                .add_env_references(&mut self.fixed.model.env_references);
             let mut runtime = self.catalog.runtime(&self.fixed.model)?;
             let session_id = self.id();
             for value in runtime.headers.values_mut() {
@@ -865,7 +866,6 @@ impl Session {
             model.reconfigure(runtime, self.fixed.model.effort.clone())?;
         }
         self.fixed.sandbox = stored.sandbox;
-        self.fixed.mcp_env_references = stored.mcp_env_references;
         Ok(())
     }
 
@@ -1188,6 +1188,7 @@ impl Session {
     /// Re-read the entry files between turns. A new snapshot is recorded only
     /// when a path or the content changed.
     pub fn reload(&mut self, config: &Config) -> Result<String> {
+        self.fixed.mcp_env_references = config.mcp_env_references.clone();
         let report = reload_history(&mut self.history, &mut self.fixed, config)?;
         self.apply_reloaded_config(config)?;
         Ok(report)
@@ -1209,12 +1210,6 @@ impl Session {
         self.hooks = Hooks::from_config(config);
         self.mcp = mcp;
         Ok(())
-    }
-
-    fn reload_live_fields(&mut self) -> Result<()> {
-        let stored: SessionConfig = serde_json::from_str(&self.history.stored_config()?)?;
-        let config = load_reload_config(&self.history, &stored)?;
-        self.apply_reloaded_config(&config)
     }
 
     /// Line and estimated token counts of the memory entries in the snapshot
@@ -1999,7 +1994,7 @@ impl Session {
         let started = Instant::now();
         let hosted = self.hosted;
         let agents = Arc::clone(&self.local);
-        let mut result = match refusal {
+        let result = match refusal {
             Some(error) => Ok(json!({ "error": error })),
             None => self.kernels.lock().unwrap().execute(
                 &mut self.history,
@@ -2015,12 +2010,8 @@ impl Session {
                 self.confirm.as_ref(),
             ),
         };
-        if self.history.take_reload_requested()
-            && result.is_ok()
-            && let Err(error) = self.reload_live_fields()
-        {
-            result = Err(error);
-        }
+        let reverted = self.history.take_reverted();
+        self.undo.rebase(&self.history, &reverted)?;
         event["operations"] = Value::Array(std::mem::take(&mut program.operations));
         event["duration_ms"] =
             json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));

@@ -140,6 +140,7 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
     register_blocking(&mut module, "session/revert", handlers::session_revert);
     register_blocking(&mut module, "session/fork", handlers::session_fork);
     register_blocking(&mut module, "session/enqueue", handlers::session_enqueue);
+    register_blocking(&mut module, "session/arm_auto", handlers::session_arm_auto);
     register_blocking(&mut module, "session/btw", handlers::session_btw);
     register_blocking_default(&mut module, "sessions/list", handlers::sessions_list);
     register_blocking(&mut module, "session/show", handlers::session_show);

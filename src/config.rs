@@ -1380,6 +1380,17 @@ impl ModelCatalog {
             .is_some_and(|p| p.api_key.is_some())
     }
 
+    /// Whether the provider's configured key yields a value now. A `!command`
+    /// key is not run just to list models.
+    fn provider_key_usable(&self, provider: &str) -> bool {
+        self.providers
+            .get(provider)
+            .and_then(|p| p.api_key.as_deref())
+            .is_some_and(|key| {
+                key.starts_with('!') || expand_config_value(key).is_ok_and(|key| !key.is_empty())
+            })
+    }
+
     fn load(path: &Path, state_dir: &Path) -> Result<(Self, bool)> {
         let mut catalog = builtin_catalog().clone();
         catalog.remote_catalog_path = Some(catalog::path(state_dir));
@@ -1877,7 +1888,7 @@ impl ModelCatalog {
                     .and_then(|provider| accounts.get(provider));
                 let logged_in = status.is_some_and(|status| status.logged_in);
                 let has_key = model.provider.as_deref().is_none_or(|provider| {
-                    self.has_api_key(provider)
+                    self.provider_key_usable(provider)
                         || (!model.api_key_env.is_empty()
                             && std::env::var(&model.api_key_env)
                                 .ok()

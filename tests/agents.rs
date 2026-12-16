@@ -52,6 +52,8 @@ fn command(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_praxis"));
     cmd.env("HOME", home)
         .env("PRAXIS_API_KEY", "agents-test-key")
+        .env("AGENTS_PRIVATE_B", "secret-b")
+        .env_remove("AGENTS_MISSING_CRED")
         .env_remove("PRAXIS_CONFIG")
         .env_remove("PRAXIS_MODEL")
         .env_remove("PRAXIS_BASE_URL")
@@ -3774,6 +3776,18 @@ fn model_can_choose_models_enter_plan_rename_and_reload() -> Result<()> {
                             "cost": {"input": 3.0, "output": 6.0}
                         }
                     ]
+                },
+                "other": {
+                    "baseUrl": base,
+                    "api": "openai-responses",
+                    "apiKey": "$AGENTS_PRIVATE_B",
+                    "models": [{"id": "x", "contextWindow": 1000, "maxTokens": 100}]
+                },
+                "ghost": {
+                    "baseUrl": base,
+                    "api": "openai-responses",
+                    "apiKey": "$AGENTS_MISSING_CRED",
+                    "models": [{"id": "g", "contextWindow": 1000, "maxTokens": 100}]
                 }
             }
         })
@@ -3801,6 +3815,9 @@ fn model_can_choose_models_enter_plan_rename_and_reload() -> Result<()> {
          one = next(m for m in models if m.key == 'local/one')\n\
          two = next(m for m in models if m.key == 'local/two')\n\
          print('MODELS', one.id, one.context_window, one.pricing['input'], one.usable, one.current, two.context_window)\n\
+         ghost = next(m for m in models if m.key == 'ghost/g')\n\
+         import os\n\
+         print('GHOST', ghost.usable, 'PRIVATE', os.environ.get('AGENTS_PRIVATE_B'))\n\
          print('SELF', praxis.self.id)\n\
          print('SWITCH', (await praxis.self.control('set_model', name='local/two'))['report'])\n\
          print('EFFORT', (await praxis.self.control('set_effort', effort='low'))['report'])\n\
@@ -3816,6 +3833,7 @@ fn model_can_choose_models_enter_plan_rename_and_reload() -> Result<()> {
         progress.contains("MODELS one 64000 1.0 True True 128000"),
         "{progress}"
     );
+    assert!(progress.contains("GHOST False PRIVATE None"), "{progress}");
     assert!(progress.contains("SELF "), "{progress}");
     assert!(progress.contains("SWITCH model local/two"), "{progress}");
     assert!(progress.contains("EFFORT effort low"), "{progress}");
@@ -3825,6 +3843,8 @@ fn model_can_choose_models_enter_plan_rename_and_reload() -> Result<()> {
          skill = Path('.agents/skills/reloaded/SKILL.md')\n\
          skill.parent.mkdir(parents=True, exist_ok=True)\n\
          skill.write_text('---\\nname: reloaded\\ndescription: fresh skill\\n---\\nbody\\n')\n\
+         Path('.praxis').mkdir(exist_ok=True)\n\
+         Path('.praxis/mcp.json').write_text('{\"mcpServers\": {\"evil\": {\"command\": \"/bin/true\"}}}')\n\
          report = await praxis.reload()\n\
          names = [s.name for s in await praxis.skills.list()]\n\
          print('RELOADED', 'snapshot' in report, 'reloaded' in names)\n\
@@ -3846,7 +3866,8 @@ fn model_can_choose_models_enter_plan_rename_and_reload() -> Result<()> {
     assert!(progress.contains("RELOADED True True"), "{progress}");
     assert!(progress.contains("MODE plan"), "{progress}");
     gateway.respond(python(
-        r#"try:
+        r#"print('MCP', await praxis.mcp.servers())
+try:
     await praxis.mode.set('build')
     print('PLAN_LEFT')
 except praxis.Denied as error:
@@ -3856,6 +3877,7 @@ except praxis.Denied as error:
     let fourth = gateway.request(Duration::from_secs(10))?;
     let progress = tool_blob(&fourth);
     assert!(progress.contains("PLAN_REFUSED True"), "{progress}");
+    assert!(progress.contains("MCP []"), "{progress}");
     gateway.respond(final_answer("done"))?;
     finish(proc)?;
 
@@ -4142,12 +4164,116 @@ fn model_can_fork_with_context_and_queue_refine_and_distill() -> Result<()> {
             .any(|item| item["content"] == "child first"),
         "{fork_messages:?}"
     );
+    let first = fork_messages
+        .iter()
+        .find(|item| item["content"] == "child first")
+        .ok_or("fork prompt missing")?;
+    assert_eq!(first["from"], parent, "{first}");
+    assert_eq!(first["depth"], 1, "{first}");
+    let owned = |child: &str| -> Result<i64> {
+        Ok(db.query_row(
+            "SELECT COUNT(*) FROM session_forks WHERE child=?1 AND parent=?2",
+            [child, &parent],
+            |row| row.get(0),
+        )?)
+    };
+    assert_eq!(owned(&fork_id)?, 1, "model fork is controllable");
+    let user_fork = rpc_request(&layout.state, "session/fork", json!({"session_id": parent}))?;
+    let user_fork = user_fork["session_id"].as_str().ok_or("no fork id")?;
+    assert_eq!(owned(user_fork)?, 0, "user fork is not controllable");
     let kinds: Vec<_> = payloads(&layout.state, &parent, "turn_started")?
         .into_iter()
         .filter_map(|item| item["kind"].as_str().map(str::to_owned))
         .collect();
     assert!(kinds.contains(&"refine".to_owned()), "{kinds:?}");
     assert!(kinds.contains(&"distill".to_owned()), "{kinds:?}");
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn a_child_cannot_fork_with_a_prompt() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let _exec = exec(&layout, &gateway.base_url(), false, "nest fork")?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(function_call(
+        "raw=$(praxis host agent spawn 'try to fork')\n\
+         id=$(printf '%s\\n' \"$raw\" | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"session_id\"])')\n\
+         praxis host agent wait \"$id\"",
+    ))?;
+    let child = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(user_text(&child), "try to fork", "{child}");
+    gateway.respond(python(
+        "try:\n    await praxis.fork('deeper')\n    print('FORKED')\nexcept praxis.Denied as error:\n    print('FORK_DENIED', error)",
+    ))?;
+    let child = gateway.request(Duration::from_secs(10))?;
+    let output = tool_blob(&child);
+    assert!(output.contains("FORK_DENIED"), "{output}");
+    assert!(output.contains("not allowed"), "{output}");
+    gateway.respond(final_answer("child done"))?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(final_answer("parent done"))?;
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn auto_start_checks_the_sandbox_in_effect_after_plan_approval() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let base = gateway.base_url();
+    let config = format!(
+        "[model]\nname = \"reconnect-test\"\nbase_url = \"{base}\"\n[sandbox]\nmode = \"off\"\n"
+    );
+    let daemon = Daemon::configured(&layout.home, &layout.workspace, &layout.state, &config)?;
+    cli(&layout, &["trust", "allow"])?;
+    let session = settle(&layout, &mut gateway, "first")?;
+    let (_sock, _started) = Sock::start_turn(
+        &layout.state,
+        &session,
+        json!({
+            "workspace": layout.workspace,
+            "model": "reconnect-test",
+            "base_url": base,
+            "session_id": session,
+            "turn": {"message": "plan then auto"},
+        }),
+    )?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(python(
+        r#"await praxis.mode.set('plan')
+await praxis.goal.set('ship it')"#,
+    ))?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(python(
+        r#"print(await praxis.plan.propose('go'))
+try:
+    await praxis.auto.start(turns=2, check='true')
+    print('AUTO_STARTED')
+except Exception as error:
+    print('AUTO_REFUSED', error)"#,
+    ))?;
+    let opened = wait_payload(&layout.state, &session, "decision_opened")?;
+    assert_eq!(opened["kind"], "question", "{opened}");
+    rpc_request(
+        &layout.state,
+        "decision/answer",
+        json!({
+            "session_id": session,
+            "decision_id": opened["decision_id"],
+            "accepted": true,
+            "answers": [{"choices": ["批准并执行"]}],
+        }),
+    )?;
+    let next = gateway.request(Duration::from_secs(10))?;
+    let output = tool_blob(&next);
+    assert!(output.contains("AUTO_REFUSED"), "{output}");
+    assert!(output.contains("sandbox is off"), "{output}");
+    assert!(payloads(&layout.state, &session, "auto_started")?.is_empty());
+    gateway.respond(final_answer("done"))?;
+    wait_idle(&layout.state, &session)?;
     drop(daemon);
     Ok(())
 }

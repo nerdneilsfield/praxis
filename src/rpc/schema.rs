@@ -133,6 +133,12 @@ pub fn document() -> Value {
     add("session/enqueue", p, r);
 
     let p = generator
+        .subschema_for::<types::SessionIdParams>()
+        .to_value();
+    let r = generator.subschema_for::<types::EmptyResult>().to_value();
+    add("session/arm_auto", p, r);
+
+    let p = generator
         .subschema_for::<types::SessionBtwParams>()
         .to_value();
     let r = generator

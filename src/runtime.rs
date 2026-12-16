@@ -18,7 +18,7 @@ use crate::{
             GroupWaitNotification, GroupWaitParams, PeerEventsParams, ScheduleAddParams,
             ScheduleInfo, ScheduleListParams, ScheduleListResult, ScheduleRemoveParams,
             SessionAskNotification, SessionAskParams, SessionEnqueueParams, SessionForkParams,
-            SessionForkResult, SessionNotification, SessionPeerControlParams,
+            SessionForkResult, SessionIdParams, SessionNotification, SessionPeerControlParams,
             SessionPeerStatusResult, SessionPeersResult, SessionQuestionReplyParams,
             SessionUnwatchParams, SessionWatchParams, SessionWatchResult,
         },
@@ -678,9 +678,8 @@ impl Kernels {
                                     || cancellation.is_cancelled()
                                     || peer.as_ref().is_some_and(peer_closed)
                             };
-                            let result = start_auto(
-                                history, config, goal, check, turns, time, cost, confirm, &gone,
-                            );
+                            let result =
+                                start_auto(history, goal, check, turns, time, cost, confirm, &gone);
                             host::respond(stream, result);
                         }
                         Request::AutoStop => {
@@ -708,6 +707,7 @@ impl Kernels {
                                             origin: None,
                                             prompt,
                                             name,
+                                            by_model: true,
                                         },
                                     )
                                     .map(|res| json!({"session_id": res.session_id}))
@@ -1225,7 +1225,6 @@ fn stop_auto(history: &mut History) -> Result<Value> {
 #[allow(clippy::too_many_arguments)]
 fn start_auto(
     history: &mut History,
-    config: &SessionConfig,
     goal: Option<String>,
     check: Option<String>,
     turns: Option<u32>,
@@ -1269,11 +1268,17 @@ fn start_auto(
     };
     let (turns, time_ms, cost) = crate::agent::parse_auto_budget(turns, time.as_deref(), cost)
         .map_err(|error| host::failure("invalid", error.to_string()))?;
-    let (payload, report, _, _) = crate::agent::prepare_start_auto(
+    let stored = stored_session(history)?;
+    let sandbox = crate::agent::effective_sandbox_mode(
+        history.mode()?,
+        history.sandbox_mode()?,
+        stored.sandbox.mode,
+    );
+    let (mut payload, report, _, _) = crate::agent::prepare_start_auto(
         Some(goal.clone()),
         history.auto_state()?,
-        config,
-        config.sandbox.mode,
+        &stored,
+        sandbox,
         Some(turns),
         Some(time_ms),
         cost,
@@ -1281,7 +1286,7 @@ fn start_auto(
     .map_err(|error| host::failure("invalid", error.to_string()))?;
     let summary = format!("auto: {}", goal.text);
     let mut detail = format!("goal: {}\n{report}", goal.text);
-    if let Some(command) = crate::agent::goal_check(&goal, config) {
+    if let Some(command) = crate::agent::goal_check(&goal, &stored) {
         detail.push_str(&format!("\ncheck: {command}"));
     }
     if !confirm("auto", summary, Vec::new(), detail, gone)? {
@@ -1297,7 +1302,18 @@ fn start_auto(
         }
         history.event("goal_set", &payload)?;
     }
+    payload["started_at"] = json!(crate::schedule::now_millis());
     history.event_in("auto", "auto_started", &payload)?;
+    daemon_call::<_, EmptyResult>(
+        &history.state,
+        "session/arm_auto",
+        SessionIdParams {
+            session_id: history.session.clone(),
+            workspace: None,
+            config: None,
+            origin: None,
+        },
+    )?;
     Ok(json!(report))
 }
 
@@ -1366,7 +1382,6 @@ fn reload_session(history: &mut History, skills: &mut Skills) -> Result<Value> {
     let config = crate::agent::load_reload_config(history, &stored)?;
     let report = crate::agent::reload_history(history, &mut stored, &config)?;
     *skills = Skills::from_config(&config);
-    history.mark_reload_requested();
     Ok(json!(report))
 }
 

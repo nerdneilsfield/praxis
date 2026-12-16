@@ -380,7 +380,7 @@ fn info_bar(app: &App, width: u16) -> Line<'static> {
         (Some(model), None) => model.clone(),
         _ => "未选择模型".to_owned(),
     };
-    let window = app.cfg.context_window as u64;
+    let window = app.context_window.unwrap_or(app.cfg.context_window) as u64;
     let context = (window > 0).then(|| {
         let used = app.context_tokens.min(window);
         let numbers = format!("{}/{}", compact(app.context_tokens), compact(window));

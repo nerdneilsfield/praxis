@@ -182,6 +182,8 @@ pub enum Effect {
         session: String,
         turn: String,
     },
+    /// Read the model, effort and context window the session now stores.
+    SyncSession(String),
     Answer {
         session: String,
         decision: String,
@@ -293,6 +295,8 @@ pub struct Tab {
     pub session: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// The stored context window, once a turn ended; else the configured one.
+    pub context_window: Option<usize>,
     pub title: Option<String>,
     /// The session nickname, when it has one.
     pub name: Option<String>,
@@ -379,6 +383,7 @@ impl Tab {
             session,
             model,
             effort,
+            context_window: None,
             title: None,
             name: None,
             editor: Editor::new(),

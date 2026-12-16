@@ -99,6 +99,8 @@ enum Msg {
         effort: Option<String>,
     },
     SubEvent(u64, String, history::Event),
+    /// The model, effort and context window a session stores after a turn.
+    SessionSynced(u64, String, Option<String>, Option<String>, Option<usize>),
     /// A live piece of the reply; the last field says it is reasoning.
     SubDelta(u64, String, Option<String>, String, bool),
     SubClosed(u64, String),
@@ -677,6 +679,21 @@ impl Driver {
                     if let Some(payload) = spawned {
                         self.app.note_spawned(&session, &payload);
                     }
+                    if over && fresh {
+                        vec![(id, Effect::SyncSession(session))]
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                }
+            }
+            Msg::SessionSynced(id, session, model, effort, window) => {
+                if let Some(tab) = self.app.find(id)
+                    && tab.session.as_deref() == Some(&session)
+                {
+                    tab.select_model(model, effort);
+                    tab.context_window = window;
                 }
                 Vec::new()
             }
@@ -1319,6 +1336,36 @@ impl Driver {
                 tokio::spawn(async move {
                     let result = apply_control(&target, client, &cfg, session, op).await;
                     let _ = tx.send(Msg::Control(tab, result));
+                });
+            }
+            Effect::SyncSession(session) => {
+                tokio::spawn(async move {
+                    let res = async {
+                        let client = rpc_connect(&target, client).await?;
+                        let shown: Value = client
+                            .request(
+                                "session/show",
+                                SessionIdParams {
+                                    session_id: session.clone(),
+                                    workspace: Some(cfg.workspace.to_string_lossy().into_owned()),
+                                    config: cfg_path(&cfg),
+                                    origin: None,
+                                },
+                            )
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())?;
+                        Ok::<_, String>(shown)
+                    }
+                    .await;
+                    if let Ok(shown) = res {
+                        let _ = tx.send(Msg::SessionSynced(
+                            tab,
+                            session,
+                            shown["model"].as_str().map(str::to_owned),
+                            shown["effort"].as_str().map(str::to_owned),
+                            shown["context_window"].as_u64().map(|n| n as usize),
+                        ));
+                    }
                 });
             }
             Effect::Cancel { session, turn } => {

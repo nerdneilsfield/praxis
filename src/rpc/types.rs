@@ -556,6 +556,10 @@ pub struct SessionForkParams {
     /// Name the fork.
     #[serde(default)]
     pub name: Option<String>,
+    /// The model of `session_id` forks itself: the fork stays controllable by
+    /// it and a prompt is delivered as an agent message.
+    #[serde(default)]
+    pub by_model: bool,
 }
 
 /// Parameters for `session/enqueue`: queue a refine or distill turn behind

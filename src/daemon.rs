@@ -1332,6 +1332,26 @@ fn start_auto_while_working(
     Ok(report)
 }
 
+/// Cancel the active turn when the time budget of an auto run the model just
+/// started ends.
+pub(crate) fn arm_auto_deadline(svc: &Service, id: &str) -> Result<()> {
+    let slot = slot(&svc.registry, &svc.state, id)?;
+    let turn = slot.entry.lock().unwrap().active.clone();
+    if let Some(turn) = turn
+        && let Some(auto) = history::auto_state_at(&svc.state, id)?
+        && let Some(ms) = auto.budget.time_ms
+    {
+        spawn_auto_deadline(
+            svc,
+            id,
+            &turn,
+            auto.started_at,
+            auto.started_at.saturating_add(ms as i64),
+        );
+    }
+    Ok(())
+}
+
 fn stop_auto_while_working(svc: &Service, slot: &SessionSlot) -> Result<String> {
     let _events = slot.event_lock.lock().unwrap();
     let mut guard = slot.entry.lock().unwrap();
@@ -2124,6 +2144,34 @@ pub(crate) fn worktree_remove_op(
         .map_err(OpError::classify)?;
     if let Some(slot) = svc.registry.lock().unwrap().get_mut(session) {
         slot.workspace = parent_ws;
+    }
+    Ok(())
+}
+
+/// The limits `agent.spawn` applies, for a model fork that starts work.
+pub(crate) fn require_fork_prompt(svc: &Service, caller: &str) -> std::result::Result<(), OpError> {
+    if matches!(
+        history::identity(&svc.state, caller).map_err(OpError::classify)?,
+        Some((Some(_), _))
+    ) {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Denied,
+            "nested delegation is not allowed",
+        ));
+    }
+    let max = svc.settings.agents.max_running;
+    if running_children(svc) >= max {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Limit,
+            format!("max_running {max} reached"),
+        ));
+    }
+    let wake_limit = svc.settings.agents.max_wake_depth;
+    if sender_depth(svc, caller) >= wake_limit {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Limit,
+            format!("max_wake_depth {wake_limit} reached"),
+        ));
     }
     Ok(())
 }
@@ -4766,6 +4814,9 @@ fn close(
             }
         };
         if let Some(reason) = stop_reason {
+            if reason.starts_with("budget exhausted") {
+                guard.ops.clear();
+            }
             publish_on_locked(
                 svc,
                 slot,

@@ -34,8 +34,9 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以加 `--foreground` 在前台�
 | `inbox/redirect` | 取消活动回合，暂停已有排队与未交付的补充，回合结算后按新方向开始新回合 |
 | `inbox/dismiss` | 按 `seq` 放弃一条待交付消息；已在交付中的消息返回 `already_resolved` |
 | `session/revert` | 写入 `decision_opened`，等待授权客户端 `decision/answer` 或超时配置，校验并还原工作区文件后返回 `{text}` |
-| `session/fork` | 按已提交历史分叉会话，可带 `name` 与作为分叉第一条消息的 `prompt`；分叉保持顶层会话并记录供调用方控制的父子关系 |
+| `session/fork` | 按已提交历史分叉会话，可带 `name` 与作为分叉第一条消息的 `prompt`；分叉保持顶层会话；`by_model` 为真（模型发起）时才记录供调用方控制的父子关系，`prompt` 经跨会话投递排队并遵守派生与唤醒深度限制 |
 | `session/enqueue` | 在会话活动回合正常结束后排队运行一个 `refine` 或 `distill` 回合 |
+| `session/arm_auto` | 模型开启自主模式、用户批准并写入 `auto_started` 后，为活动回合挂上时间预算的截止计时器 |
 | `session/worktreeRemove` | 会话有活动回合或撤销时拒绝并返回 `busy`；删除 worktree 目录后保留分支并将 `workspace` 指回父工作区，历史继续只读可查，再次发起回合或投递消息返回 `invalid` |
 | `schedule/add`、`schedule/list`、`schedule/remove` | 将定时任务持久化在状态库 `schedules` 表；后台线程每秒检查一次 `next_at`，到期时以 `from = "schedule:<id>"` 沿用跨会话投递路径排队投递（若目标会话此刻忙碌则跳过本次，保持原触发时间并在后续每秒继续重试；保留唤醒深度与无人值守唤醒计数；会话在 `user_paused` 或达上限时进入 `retained`，不自动解除暂停也不清零计数），消息标注 `origin: {"channel": "schedule:<id>"}`。`at` 任务触发后删除，`every` 与 `cron` 重新计算下一次触发时间；Daemon 停止期间错过的触发只补一次 |
 | `daemon/status`、`daemon/stop` | `daemon/status` 接受可选 `origin`（远程需 `read`，带 `origin` 时会话、计数与用量只覆盖该来源已放行的项目），返回进程、活动与用量统计；`daemon/stop` 拒绝远程 `origin`，在有活动工作时返回 `busy` |

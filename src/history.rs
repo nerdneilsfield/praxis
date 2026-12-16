@@ -163,7 +163,8 @@ pub(crate) struct History {
     event_lock_slot: Arc<Mutex<Option<Arc<Mutex<()>>>>>,
     cancellation: Cancellation,
     processes: ProcessRegistry,
-    reload_requested: bool,
+    /// Paths a program of this turn reverted, not yet synced to the undo baseline.
+    reverted: Vec<String>,
     _lock: Option<SessionLock>,
 }
 
@@ -2244,7 +2245,7 @@ impl History {
             event_lock_slot,
             cancellation: Cancellation::new(),
             processes,
-            reload_requested: false,
+            reverted: Vec::new(),
             _lock: Some(lock),
         })
     }
@@ -2290,7 +2291,7 @@ impl History {
             event_lock_slot,
             cancellation: Cancellation::new(),
             processes,
-            reload_requested: false,
+            reverted: Vec::new(),
             _lock: lock,
         })
     }
@@ -2392,12 +2393,12 @@ impl History {
         )?)
     }
 
-    pub(crate) fn mark_reload_requested(&mut self) {
-        self.reload_requested = true;
+    pub(crate) fn note_reverted(&mut self, paths: &[String]) {
+        self.reverted.extend_from_slice(paths);
     }
 
-    pub(crate) fn take_reload_requested(&mut self) -> bool {
-        std::mem::take(&mut self.reload_requested)
+    pub(crate) fn take_reverted(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.reverted)
     }
 
     pub fn update_config(&self, config: &SessionConfig) -> Result<()> {

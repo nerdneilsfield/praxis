@@ -557,6 +557,9 @@ pub(super) fn session_fork(
         Some(prompt) => Some(prompt),
         None => None,
     };
+    if params.by_model && prompt.is_some() {
+        daemon::require_fork_prompt(svc, &params.session_id).map_err(map_op_err)?;
+    }
     let options = build_options(
         svc,
         params.origin.as_ref(),
@@ -571,13 +574,26 @@ pub(super) fn session_fork(
     let view = Session::read_only(&config, &params.session_id)
         .map_err(|e| rpc_error(RpcErrorCode::NotFound, e.to_string()))?;
     let session_id = view
-        .fork_from(Some(&params.session_id))
+        .fork_from(params.by_model.then_some(params.session_id.as_str()))
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     if let Some(name) = name {
         history::rename_session(&svc.state, &session_id, &name)
             .map_err(|e| map_op_err(OpError::classify(e)))?;
     }
     if let Some(prompt) = prompt {
+        if params.by_model {
+            daemon::session_send_op(
+                svc,
+                &params.session_id,
+                &session_id,
+                &prompt,
+                "queue",
+                false,
+                None,
+            )
+            .map_err(map_op_err)?;
+            return Ok(SessionForkResult { session_id });
+        }
         daemon::start_turn_op(
             svc,
             crate::TurnOp::Message(prompt),
@@ -598,6 +614,15 @@ pub(super) fn session_enqueue(
     params: SessionEnqueueParams,
 ) -> std::result::Result<EmptyResult, ErrorObjectOwned> {
     daemon::enqueue_turn_op(svc, &params.session_id, params.op).map_err(map_op_err)?;
+    Ok(EmptyResult {})
+}
+
+pub(super) fn session_arm_auto(
+    svc: &Service,
+    params: SessionIdParams,
+) -> std::result::Result<EmptyResult, ErrorObjectOwned> {
+    daemon::arm_auto_deadline(svc, &params.session_id)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     Ok(EmptyResult {})
 }
 

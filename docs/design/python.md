@@ -181,7 +181,7 @@ web.fetch(url: str, *, raw: bool = False) -> Fetched
 
 `praxis.revert()` 通过现有 `undo::undo` 路径还原本会话最近一个有文件变更的已完成回合，先写入 `kind="undo"` 决定并受 `[decisions.undo]` 超时规则约束，用户接受后再次检查冲突、原子还原字节与权限并返回 `"undid ..."`，拒绝则返回 `"undo cancelled; no files were changed"`。撤销对象是最近一个有文件变更的已完成普通回合，不会撤销当前回合。该接口需要 Daemon，`exec --foreground` 下返回 `denied`。
 
-`praxis.name(text)` 调用与 `session/name` 相同的 `history::rename_session` 将当前会话重命名（空名或重名返回 `invalid`），返回名字。`praxis.reload()` 走与 `/reload` 相同路径，重新读取配置、项目信任、入口指令与记忆快照、技能、钩子与 `mcp.json`，写入新的 `context` 快照并更新会话保存的 sandbox/MCP 环境引用；同一执行里后续 `skills.*` 已看到新目录，下一次模型请求与下一次执行使用新快照和新 sandbox（解释器随之重建）。两个接口在直接运行与 Daemon 下都可用。
+`praxis.name(text)` 调用与 `session/name` 相同的 `history::rename_session` 将当前会话重命名（空名或重名返回 `invalid`），返回名字。`praxis.reload()` 走与 `/reload` 相同路径，重新读取配置、项目信任、入口指令与记忆快照、技能，写入新的 `context` 快照并更新会话保存的 sandbox；会在宿主上启动进程的 `mcp.json` 与钩子沿用当前已生效的定义，新增或改动要等用户自己 `/reload`；同一执行里后续 `skills.*` 已看到新目录，下一次模型请求与下一次执行使用新快照和新 sandbox（解释器随之重建）。两个接口在直接运行与 Daemon 下都可用。
 
 `fork`、`auto.start`、`refine`、`distill` 与 `revert` 需要 Daemon；在 `exec --foreground` 下调用返回 `denied`，消息说明需要 Daemon。
 
