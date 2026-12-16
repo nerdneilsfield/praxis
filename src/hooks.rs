@@ -74,7 +74,7 @@ impl Hooks {
                 .join("hooks"),
         ];
         if config.project_trusted {
-            python.push(config.workspace.join(".praxis/hooks"));
+            python.push(config.project_root.join(".praxis/hooks"));
         }
         Self {
             commands: config.hooks.clone(),

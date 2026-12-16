@@ -195,7 +195,7 @@ web.fetch(url: str, *, raw: bool = False) -> Fetched
 | `after_execution(event)` | 程序运行之后、结果交给模型之前 | 新的会话 Python 解释器，可用 `praxis` |
 | `turn_end(event)` | 模型给出最终文本、回合即将关闭时 | 独立的 `python3`，没有 `PRAXIS_HOST`，`praxis` 为 `None` |
 
-文件放在全局 `config.toml` 同级的 `hooks/` 目录，或工作区的 `.praxis/hooks/`（仅项目受信任时加载）。宿主为每次事件在 `[sandbox]` 设定的沙盒内启动一个新的解释器，按路径顺序加载每个文件、把 `praxis` 放进它的全局命名空间并调用对应函数，函数可以是 `async def`。一个文件抛出异常不影响其他文件，回溯作为该钩子的输出。
+文件放在全局 `config.toml` 同级的 `hooks/` 目录，或项目根目录的 `.praxis/hooks/`（仅项目受信任时加载）。宿主为每次事件在 `[sandbox]` 设定的沙盒内启动一个新的解释器，按路径顺序加载每个文件、把 `praxis` 放进它的全局命名空间并调用对应函数，函数可以是 `async def`。一个文件抛出异常不影响其他文件，回溯作为该钩子的输出。
 
 返回值决定会话怎么做：字符串是给模型的 note（`before_execution`、`after_execution` 的 note 紧跟程序输出，`turn_end` 的只展示给用户）；`{"block": "原因"}` 在 `before_execution` 阻止程序运行，在 `turn_end` 让模型带着原因继续当前回合，在 `after_execution` 只作为 note；`None` 无事。超过 60 秒未结束的解释器被停止。
 

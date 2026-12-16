@@ -949,23 +949,21 @@ pub struct ProjectTrust {
 }
 
 /// SHA-256 over every file a trusted project loads as code or config, as
-/// (path relative to its base, bytes). The config files and hooks come from
-/// the workspace and the skills from the project root, as their loaders read
-/// them.
+/// (path relative to the project root, bytes).
 #[cfg(feature = "local")]
-fn project_digest(workspace: &Path, root: &Path) -> Result<String> {
+fn project_digest(root: &Path) -> Result<String> {
     let mut hash = Sha256::new();
-    for (base, rel) in [
-        (workspace, ".praxis/project.toml"),
-        (workspace, ".praxis/mcp.json"),
-        (workspace, ".praxis/hooks"),
-        (root, ".agents/skills"),
+    for rel in [
+        ".praxis/project.toml",
+        ".praxis/mcp.json",
+        ".praxis/hooks",
+        ".agents/skills",
     ] {
-        let walk = WalkDir::new(base.join(rel))
+        let walk = WalkDir::new(root.join(rel))
             .follow_links(true)
             .sort_by_file_name();
         for entry in walk.into_iter().flatten().filter(|e| e.path().is_file()) {
-            let name = entry.path().strip_prefix(base)?;
+            let name = entry.path().strip_prefix(root)?;
             let bytes = fs::read(entry.path())?;
             hash.update(name.as_os_str().as_encoded_bytes());
             hash.update([0]);
@@ -992,7 +990,7 @@ impl ProjectTrust {
 
     pub fn resolve(workspace: PathBuf, state_dir: PathBuf) -> Result<Self> {
         let root = project_root(&workspace)?;
-        let digest = project_digest(&workspace, &root)?;
+        let digest = project_digest(&root)?;
         let status = match read_trust_file(&state_dir)?.projects.get(&root) {
             Some(TrustEntry { trusted: false, .. }) => TrustStatus::Untrusted,
             Some(entry) if entry.digest.as_deref() == Some(&digest) => TrustStatus::Trusted,
@@ -1109,13 +1107,14 @@ fn decode<T: serde::de::DeserializeOwned>(table: &toml::Table, path: &Path) -> R
 fn load_mcp(
     config_path: &Path,
     workspace: &Path,
+    project_root: &Path,
     project_trusted: bool,
     env_references: &mut BTreeSet<String>,
 ) -> Result<Mcp> {
     let global_path = config_path.with_file_name("mcp.json");
     let mut servers = read_mcp(&global_path)?.servers;
     if project_trusted {
-        let project_path = project_config(workspace).with_file_name("mcp.json");
+        let project_path = project_config(project_root).with_file_name("mcp.json");
         for (name, server) in read_mcp(&project_path)?.servers {
             let overrides_only =
                 server.command.is_none() && server.url.is_none() && server.transport.is_none();
@@ -1226,8 +1225,8 @@ fn workspace() -> Result<PathBuf> {
 }
 
 #[cfg(feature = "local")]
-fn project_config(workspace: &Path) -> PathBuf {
-    workspace.join(".praxis/project.toml")
+fn project_config(project_root: &Path) -> PathBuf {
+    project_root.join(".praxis/project.toml")
 }
 
 /// The project a directory belongs to. A git checkout, including a linked
@@ -2525,7 +2524,13 @@ impl Config {
             &model_origin("api"),
         );
         let mut mcp_env_references = BTreeSet::new();
-        let mcp = load_mcp(&path, &workspace, project_enabled, &mut mcp_env_references)?;
+        let mcp = load_mcp(
+            &path,
+            &workspace,
+            &trust.root,
+            project_enabled,
+            &mut mcp_env_references,
+        )?;
         env_references.extend(mcp_env_references.iter().cloned());
         let mcp_env_references = mcp_env_references.into_iter().collect();
         let execution = g.execution;
@@ -2584,7 +2589,7 @@ impl Config {
                 origin("sandbox", key),
             )
         }
-        let project = project_config(&workspace);
+        let project = project_config(&trust.root);
         let local = project.display().to_string();
         let p: Project = match read(&project, true).and_then(|table| decode(&table, &project)) {
             Ok(project) => project,
@@ -3342,6 +3347,41 @@ mod tests {
                     .contains(&format!("model.base_url = {official_url}"))
             );
         }
+    }
+
+    #[test]
+    fn a_linked_worktree_keeps_the_trust_of_its_project_root() {
+        let root = tempfile::tempdir().unwrap();
+        let main = root.path().join("main");
+        let linked = root.path().join("linked");
+        let state = root.path().join("state");
+        fs::create_dir(&main).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(dir)
+                .args(["-c", "user.email=p@example.com", "-c", "user.name=p"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&main, &["init"]);
+        git(&main, &["commit", "--allow-empty", "-m", "base"]);
+        git(
+            &main,
+            &["worktree", "add", "--detach", linked.to_str().unwrap()],
+        );
+        fs::create_dir(main.join(".praxis")).unwrap();
+        fs::write(main.join(".praxis/project.toml"), "# main\n").unwrap();
+        fs::create_dir(linked.join(".praxis")).unwrap();
+        fs::write(linked.join(".praxis/project.toml"), "# linked\n").unwrap();
+        let resolve = |workspace: &Path| {
+            super::ProjectTrust::resolve(workspace.canonicalize().unwrap(), state.clone()).unwrap()
+        };
+        resolve(&main).record(true).unwrap();
+        assert_eq!(resolve(&linked).status, super::TrustStatus::Trusted);
+        fs::write(main.join(".praxis/project.toml"), "# edited\n").unwrap();
+        assert_eq!(resolve(&linked).status, super::TrustStatus::Changed);
     }
 
     #[test]

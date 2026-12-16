@@ -223,7 +223,7 @@ command = "if ! git diff --quiet --check; then echo 'whitespace errors: run carg
 
 ## 项目配置 `.praxis/project.toml`
 
-项目配置文件位于受信任项目工作区的 `.praxis/project.toml`，用于指定项目记忆目录与项目级命令钩子：
+项目配置文件位于受信任项目根目录（git worktree 使用主检出）的 `.praxis/project.toml`，用于指定项目记忆目录与项目级命令钩子：
 
 ```toml
 [memory]
@@ -257,7 +257,7 @@ command = "git diff --quiet --name-only --diff-filter=ACM HEAD -- '*.rs' || carg
 
 用户用 `!sh`、`!py` 直接运行程序（不经过模型）时没有模型读取 note，`before_execution` 与 `after_execution` 的输出改为写成 `hook_output` 事件展示给用户；`turn_end` 的输出只有让模型继续的原因会交给模型，其余同样写成 `hook_output` 事件。
 
-Python 钩子是文件中与事件同名的函数，文件放在全局 `config.toml` 同级的 `hooks/` 目录，或工作区的 `.praxis/hooks/`（仅项目受信任时加载）：
+Python 钩子是文件中与事件同名的函数，文件放在全局 `config.toml` 同级的 `hooks/` 目录，或项目根目录的 `.praxis/hooks/`（仅项目受信任时加载）：
 
 ```python
 # .praxis/hooks/lint.py

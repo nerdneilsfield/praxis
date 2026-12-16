@@ -46,7 +46,7 @@ Inspect the staged or unstaged diff and report concrete failing scenarios.
 
 ## MCP 服务
 
-MCP 服务器定义在 Pi 兼容的 `mcp.json` 中，顶层字段为 `mcpServers`。Praxis 先加载全局 `<config_dir>/mcp.json`，当项目受信任时再合并工作区中的 `.praxis/mcp.json`。若项目 `.praxis/mcp.json` 中同名服务只配置了 `"enabled": false`，而没有 `command`、`url`、`type` 等定义字段，则仅停用对应全局服务。
+MCP 服务器定义在 Pi 兼容的 `mcp.json` 中，顶层字段为 `mcpServers`。Praxis 先加载全局 `<config_dir>/mcp.json`，当项目受信任时再合并项目根目录中的 `.praxis/mcp.json`。若项目 `.praxis/mcp.json` 中同名服务只配置了 `"enabled": false`，而没有 `command`、`url`、`type` 等定义字段，则仅停用对应全局服务。
 
 ### 传输类型与字段
 

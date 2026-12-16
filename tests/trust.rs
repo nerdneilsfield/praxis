@@ -450,10 +450,7 @@ fn changed_project_config_must_be_trusted_again() -> Result<()> {
     fs::write(&config, "")?;
     fs::create_dir_all(workspace.join(".praxis"))?;
     let project = workspace.join(".praxis/project.toml");
-    fs::write(
-        &project,
-        "[[hooks]]\nevent='turn_end'\ncommand='true'\n",
-    )?;
+    fs::write(&project, "[[hooks]]\nevent='turn_end'\ncommand='true'\n")?;
     let run = |args: &[&str]| -> Result<String> {
         let out = output(&mut cli(&home, &workspace, &state, &config), args)?;
         Ok(String::from_utf8(out.stdout)?)
@@ -463,10 +460,7 @@ fn changed_project_config_must_be_trusted_again() -> Result<()> {
     assert!(run(&["trust", "status"])?.starts_with("trusted:"));
     assert!(run(&["config", "show"])?.contains("project.enabled = true"));
 
-    fs::write(
-        &project,
-        "[[hooks]]\nevent='turn_end'\ncommand='false'\n",
-    )?;
+    fs::write(&project, "[[hooks]]\nevent='turn_end'\ncommand='false'\n")?;
     assert!(run(&["trust", "status"])?.starts_with("changed:"));
     let shown = run(&["config", "show"])?;
     assert!(
