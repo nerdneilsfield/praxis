@@ -18,4 +18,4 @@
 
 ## Gotchas
 
-- 这台开发机（6 核、15 GB 内存、无 swap）同时最多跑 2 个 cargo 构建，每个加 `-j2`，测试再加 `-- --test-threads=2`，全量测试一次只跑一套。6 个 worktree 并行跑 `cargo test -j5` 曾把机器压到重启。
+- 这台开发机（6 核、15 GB 内存、无 swap）同时最多跑 2 个 cargo 构建，每个加 `-j2`，测试再加 `-- --test-threads=2`，全量测试一次只跑一套。多个 worktree 或 agent 并行时，cargo 一律经 `scripts/cargo-slot.sh` 排队。6 个 worktree 并行跑 `cargo test -j5` 曾把机器压到重启。
