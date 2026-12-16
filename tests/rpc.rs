@@ -631,6 +631,7 @@ async fn rpc_btw_answers_during_a_turn_without_touching_history() -> Result<()> 
         "{request}"
     );
     assert!(request["tools"].as_array().is_some_and(|t| !t.is_empty()));
+    assert_eq!(request["tool_choice"], "none");
 
     gateway.next_request().await?;
     gateway.respond(final_answer("job done"))?;

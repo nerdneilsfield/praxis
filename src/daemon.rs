@@ -3927,6 +3927,13 @@ fn observe(session: &mut Session, slot: &SessionSlot, watchers: &Watchers) {
     }));
 }
 
+/// Hand the events of a session opened for reading to its subscribers.
+pub(crate) fn observe_reader(svc: &Service, session: &mut Session) -> Result<()> {
+    let slot = slot(&svc.registry, &svc.state, session.id())?;
+    observe(session, &slot, &svc.watchers);
+    Ok(())
+}
+
 struct DriveGuard {
     slot: SessionSlot,
     armed: bool,

@@ -1536,13 +1536,7 @@ impl Session {
             self.history.written_seq(),
             self.history.turn_id().to_owned(),
         ));
-        if let Some(goal) = self.history.goal_state()?.filter(|goal| !goal.done) {
-            let mut text = format!("Active goal:\n{}", goal.text);
-            let items = self.history.todo_items()?;
-            if !items.is_empty() {
-                text.push_str("\n\nTodo:\n");
-                text.push_str(&todo::list(&items));
-            }
+        if let Some(text) = self.goal_note()? {
             input.push(note_item(
                 text,
                 self.history.written_seq(),
@@ -2707,6 +2701,19 @@ impl Session {
         }
     }
 
+    fn goal_note(&self) -> Result<Option<String>> {
+        let Some(goal) = self.history.goal_state()?.filter(|goal| !goal.done) else {
+            return Ok(None);
+        };
+        let mut text = format!("Active goal:\n{}", goal.text);
+        let items = self.history.todo_items()?;
+        if !items.is_empty() {
+            text.push_str("\n\nTodo:\n");
+            text.push_str(&todo::list(&items));
+        }
+        Ok(Some(text))
+    }
+
     /// Answer a side question about the conversation as the history has it,
     /// a running turn included, in one model response. The request keeps the
     /// instructions, tools and tool choice of a turn so the provider's cache
@@ -2719,9 +2726,16 @@ impl Session {
     ) -> Result<String> {
         let input = self.replay(true)?;
         let mut view = self.view(&input)?.into_owned();
+        let seq = self.history.last_seq();
+        if let Some(text) = self.goal_note()? {
+            view.push(note_item(text, seq, "btw"));
+        }
+        if self.history.mode()? == Mode::Plan {
+            view.push(note_item(mode::PLAN_RULES, seq, "btw"));
+        }
         view.push(note_item(
             format!("{SIDE_QUESTION}\n\n{question}"),
-            self.history.last_seq(),
+            seq,
             "btw",
         ));
         let snapshot = self.history.snapshot()?;
@@ -2729,7 +2743,7 @@ impl Session {
             "input": context_budget::values(&view),
             "instructions": snapshot.instructions(),
             "tools": snapshot.tools(),
-            "tool_choice": "auto",
+            "tool_choice": "none",
             "turn_id": "btw",
             "store": false,
             "stream": true

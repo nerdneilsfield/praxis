@@ -127,7 +127,7 @@ enum Msg {
     SchedulesDone(u64, std::result::Result<Vec<popup::PickerRow>, String>),
     ProvidersDone(std::result::Result<Vec<popup::PickerRow>, String>),
     ForkDone(std::result::Result<String, String>, Option<String>),
-    BtwDone(String, std::result::Result<String, String>),
+    BtwDone(u64, String, std::result::Result<String, String>),
     PeekDone(String, Selection, Vec<history::Event>, Option<String>),
     BoardDone(std::result::Result<BoardData, String>),
     DiffDone(std::result::Result<String, String>),
@@ -777,10 +777,12 @@ impl Driver {
                 }
                 Vec::new()
             }
-            Msg::BtwDone(question, result) => {
-                match result {
-                    Ok(answer) => self.app.show_btw(&question, &answer),
-                    Err(error) => self.app.hint = Some(error),
+            Msg::BtwDone(tab, question, result) => {
+                if let Some(tab) = self.app.find(tab) {
+                    match result {
+                        Ok(answer) => tab.show_btw(&question, &answer),
+                        Err(error) => tab.hint = Some(error),
+                    }
                 }
                 Vec::new()
             }
@@ -790,6 +792,7 @@ impl Driver {
                         self.open(Some(fork.clone()));
                         if prompt.is_some() {
                             self.app.initial = prompt;
+                            self.app.initial_literal = true;
                         }
                         self.app.notice(format!(
                             "已分叉 · {}",
@@ -1414,7 +1417,7 @@ impl Driver {
                         Ok::<_, String>(answer.text)
                     }
                     .await;
-                    let _ = tx.send(Msg::BtwDone(question, result));
+                    let _ = tx.send(Msg::BtwDone(tab, question, result));
                 });
             }
             Effect::Open(session) => self.open(session),

@@ -41,7 +41,7 @@ allow = ["read", "message", "decide"]
 | 权限级别 | 允许调用的方法范围 |
 | --- | --- |
 | `read` | 会话与工作区只读查询、`workspace/list`、`sessions/list`、`session/subscribe`、`events/watch`、`session/watches`、`session/resolve`、`schedule/list`、`group/list`、`group/members`、`group/wait` |
-| `message` | `turn/start`（仅消息回合）、`turn/cancel`、`inbox/queue`、`inbox/steer`、`inbox/redirect`、`inbox/dismiss` |
+| `message` | `turn/start`（仅消息回合）、`turn/cancel`、`inbox/queue`、`inbox/steer`、`inbox/redirect`、`inbox/dismiss`、`session/btw`（同时需要 `read`） |
 | `control` | `control/apply`、`turn/start`（`Compact`/`Refine`/`Distill`/`Execute`）、`session/name`、`session/unwatch`、`session/worktreeRemove`、`schedule/add`、`schedule/remove`、`group/get`、`group/add`、`group/send`、`group/cancel` |
 | `decide` | `decision/answer`（回答写入确认、撤销预览、越权执行确认或结构化提问） |
 

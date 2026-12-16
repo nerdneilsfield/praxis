@@ -313,6 +313,8 @@ pub struct Tab {
     /// and the turn ends with a report of its own.
     plain_turn: bool,
     pub initial: Option<String>,
+    /// `initial` is a message to send as it is, not a line to parse.
+    pub initial_literal: bool,
     pub state_loaded: bool,
     /// Effects of a submit that failed, such as asking the daemon again.
     side: Vec<Effect>,
@@ -375,6 +377,7 @@ impl Tab {
             plain_turn: false,
             state_loaded,
             initial,
+            initial_literal: false,
             side: Vec::new(),
         }
     }
@@ -940,6 +943,12 @@ impl Tab {
     /// The first message of the terminal, once the daemon is there.
     pub fn send_initial(&mut self, link: &mut Link) -> Vec<Effect> {
         match self.initial.take() {
+            Some(message) if self.initial_literal => {
+                self.message(message).unwrap_or_else(|error| {
+                    self.hint = Some(error);
+                    Vec::new()
+                })
+            }
             Some(message) => {
                 self.editor.insert(&message);
                 self.submit(link)

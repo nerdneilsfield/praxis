@@ -451,6 +451,7 @@ pub fn takes_argument(name: &str) -> bool {
             | "/grill"
             | "/logout"
             | "/name"
+            | "/btw"
     )
 }
 

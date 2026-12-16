@@ -546,6 +546,8 @@ pub(super) fn session_btw(
     let mut view = open_read_only(svc, &ids)?;
     let ws = session_workspace(svc, &ids.session_id, ids.workspace.as_deref())?;
     check_origin(svc, ids.origin.as_ref(), Permission::Message, Some(&ws))?;
+    daemon::observe_reader(svc, &mut view)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     let mut model = view
         .model()
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
