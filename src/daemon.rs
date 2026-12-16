@@ -1099,7 +1099,13 @@ fn start_auto_while_working(
     if let Some(turn) = guard.active.clone()
         && let Some(ms) = time_ms
     {
-        spawn_auto_deadline(&turn, started_at.saturating_add(ms as i64));
+        spawn_auto_deadline(
+            svc,
+            &slot.id,
+            &turn,
+            started_at,
+            started_at.saturating_add(ms as i64),
+        );
     }
     Ok(report)
 }
@@ -3935,7 +3941,7 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
                         turn.cancellation
                             .cancel_because("budget exhausted: time limit reached");
                     } else {
-                        spawn_auto_deadline(&turn, deadline_ms);
+                        spawn_auto_deadline(&svc, active.id(), &turn, auto.started_at, deadline_ms);
                     }
                 }
                 let mut decider = Decider {
@@ -4446,13 +4452,27 @@ fn close(
     (None, auto_prompt)
 }
 
-fn spawn_auto_deadline(turn: &Arc<Turn>, deadline_ms: i64) {
+fn spawn_auto_deadline(
+    svc: &Service,
+    session_id: &str,
+    turn: &Arc<Turn>,
+    started_at: i64,
+    deadline_ms: i64,
+) {
     let cancel = turn.cancellation.clone();
+    let state = svc.state.clone();
+    let session_id = session_id.to_owned();
     thread::spawn(move || {
         while !cancel.is_closed() && !cancel.is_cancelled() {
             let now = crate::schedule::now_millis();
             if now >= deadline_ms {
-                cancel.cancel_because("budget exhausted: time limit reached");
+                if history::auto_state_at(&state, &session_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|auto| auto.started_at == started_at)
+                {
+                    cancel.cancel_because("budget exhausted: time limit reached");
+                }
                 break;
             }
             let remaining = Duration::from_millis((deadline_ms - now) as u64);

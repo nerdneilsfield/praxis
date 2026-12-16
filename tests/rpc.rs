@@ -484,6 +484,26 @@ async fn wait_turn_finished(
     }
 }
 
+/// The next `turn_finished`, `turn_cancelled`, or `turn_failed` event on `sub`.
+async fn wait_next_turn_end(
+    sub: &mut jsonrpsee::core::client::Subscription<SessionNotification>,
+) -> Result<(String, Value)> {
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), sub.next()).await? {
+            Some(Ok(SessionNotification::Event { kind, payload, .. }))
+                if matches!(
+                    kind.as_str(),
+                    "turn_finished" | "turn_cancelled" | "turn_failed"
+                ) =>
+            {
+                return Ok((kind, payload));
+            }
+            Some(Ok(_)) => continue,
+            other => return Err(format!("expected turn end, got {other:?}").into()),
+        }
+    }
+}
+
 /// The id of the next turn that starts on `sub`.
 async fn wait_turn_started(
     sub: &mut jsonrpsee::core::client::Subscription<SessionNotification>,
@@ -2281,6 +2301,103 @@ async fn escalation_runs_outside_the_sandbox_only_when_approved() -> Result<()> 
     assert!(!outside.exists());
     gateway.respond(final_answer("done"))?;
     wait_turn_finished(&mut sub, &turn.turn_id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn auto_time_budget_does_not_cancel_a_turn_after_stop_or_restart() -> Result<()> {
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-auto-deadline-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let created: SessionCreateResult = client
+        .request(
+            "session/create",
+            SessionCreateParams {
+                workspace: workspace.display().to_string(),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(config_path.display().to_string()),
+                origin: None,
+            },
+        )
+        .await?;
+    let session_id = created.session_id;
+    let control = |op: praxis::ControlOp| {
+        let client = &client;
+        let session_id = session_id.clone();
+        let workspace = workspace.clone();
+        let config_path = config_path.clone();
+        async move {
+            let _: Value = client
+                .request(
+                    "control/apply",
+                    praxis::rpc::types::ControlApplyParams {
+                        session_id,
+                        control: op,
+                        workspace: Some(workspace.display().to_string()),
+                        base_url: None,
+                        config: Some(config_path.display().to_string()),
+                        origin: None,
+                    },
+                )
+                .await?;
+            Ok::<_, jsonrpsee::core::client::Error>(())
+        }
+    };
+    control(praxis::ControlOp::SetGoal {
+        text: "ship auto".into(),
+        check: Some("true".into()),
+    })
+    .await?;
+    let mut sub = client.subscribe_session(&session_id, 0).await?;
+
+    // `/auto off` followed by `/auto` with a longer time budget: the old
+    // 400ms deadline thread must not cancel the still-running turn.
+    control(praxis::ControlOp::StartAuto {
+        turns: Some(5),
+        time_ms: Some(400),
+        cost_usd: None,
+    })
+    .await?;
+    let _ = gateway.next_request().await?;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    control(praxis::ControlOp::StopAuto {}).await?;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    control(praxis::ControlOp::StartAuto {
+        turns: Some(5),
+        time_ms: Some(60_000),
+        cost_usd: None,
+    })
+    .await?;
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    control(praxis::ControlOp::StopAuto {}).await?;
+    gateway.respond(final_answer("finished"))?;
+    let (kind, payload) = wait_next_turn_end(&mut sub).await?;
+    assert_eq!(kind, "turn_finished", "{payload}");
+
+    // `/auto off` alone: the old deadline thread must not cancel the turn.
+    control(praxis::ControlOp::StartAuto {
+        turns: Some(5),
+        time_ms: Some(400),
+        cost_usd: None,
+    })
+    .await?;
+    let _ = gateway.next_request().await?;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    control(praxis::ControlOp::StopAuto {}).await?;
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    gateway.respond(final_answer("finished"))?;
+    let (kind, payload) = wait_next_turn_end(&mut sub).await?;
+    assert_eq!(kind, "turn_finished", "{payload}");
     Ok(())
 }
 
