@@ -33,6 +33,13 @@ pub struct Item {
     pub multi: bool,
 }
 
+impl Item {
+    /// A question without options is a text box: it opens typing.
+    pub fn text_only(&self) -> bool {
+        self.options.is_empty()
+    }
+}
+
 /// A question the daemon waits for an answer to. Any terminal that shows the
 /// session may answer it with `decide`, and the first answer counts.
 #[derive(Clone)]
@@ -173,7 +180,7 @@ impl Ask {
                 ..Pick::default()
             })
             .collect();
-        Self {
+        let mut ask = Self {
             question,
             page: 0,
             picks,
@@ -181,7 +188,9 @@ impl Ask {
             saved: String::new(),
             top: Cell::new(0),
             follow: false,
-        }
+        };
+        ask.show(0);
+        ask
     }
 
     pub fn item(&self) -> &Item {
@@ -197,11 +206,15 @@ impl Ask {
         let multi = self.item().multi;
         if self.typing {
             let pick = &mut self.picks[page];
+            let text_only = self.question.items[page].text_only();
             match key.code {
+                // A text box has no list to go back to.
+                KeyCode::Esc if text_only => return Some(None),
                 KeyCode::Esc => {
                     self.typing = false;
                     pick.text = std::mem::take(&mut self.saved);
                 }
+                KeyCode::Enter if text_only && pick.text.trim().is_empty() => {}
                 KeyCode::Enter => {
                     self.typing = false;
                     pick.other = !pick.text.trim().is_empty();
@@ -286,6 +299,10 @@ impl Ask {
         self.page = page;
         self.top.set(0);
         self.follow = false;
+        self.typing = false;
+        if self.item().text_only() {
+            self.type_other();
+        }
     }
 
     fn type_other(&mut self) {

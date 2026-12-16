@@ -973,6 +973,44 @@ fn esc_in_other_keeps_the_earlier_choice() {
 }
 
 #[test]
+fn a_question_without_options_is_a_text_box() {
+    let mut app = app();
+    app.ask(super::popup::Question::opened(&json!({
+        "decision_id": "q1", "kind": "question", "summary": "Name?",
+        "questions": [
+            {"question": "Name?"},
+            {"question": "Then?", "options": [{"label": "C"}]},
+        ],
+    })));
+    // Typing starts at once; Enter on nothing stays.
+    for code in [
+        KeyCode::Enter,
+        KeyCode::Char('h'),
+        KeyCode::Char('i'),
+        KeyCode::Enter,
+    ] {
+        assert!(app.key(key(code)).is_empty());
+    }
+    let effects = app.key(key(KeyCode::Enter));
+    let [
+        (
+            _,
+            Effect::Answer {
+                answers: Some(answers),
+                ..
+            },
+        ),
+    ] = effects.as_slice()
+    else {
+        panic!("no answer");
+    };
+    assert_eq!(
+        json!(answers),
+        json!([{"choices": [], "text": "hi"}, {"choices": ["C"], "text": null}])
+    );
+}
+
+#[test]
 fn a_long_question_wraps_and_scrolls() {
     let mut app = app();
     let long = format!("{} END-OF-QUESTION", "word ".repeat(60));

@@ -408,6 +408,9 @@ fn hint_line(app: &App, width: u16) -> Line<'static> {
     let (items, _) = app.menu_items();
     let keys = match app.popups.last() {
         Some(Popup::Confirm(_)) => "y 接受 · n/Esc 拒绝 · PgUp/PgDn 滚动",
+        Some(Popup::Ask(ask)) if ask.typing && ask.item().text_only() => {
+            "输入答案 · Enter 确定 · Esc 拒绝回答"
+        }
         Some(Popup::Ask(ask)) if ask.typing => "输入其他答案 · Enter 确定 · Esc 放弃输入",
         Some(Popup::Ask(ask)) if ask.item().multi => {
             "↑↓ 移动 · Space 勾选 · Enter 确认本题 · ←→ 换题 · PgUp/PgDn 滚动 · Esc 拒绝回答"
@@ -679,6 +682,7 @@ fn ask_lines(ask: &Ask, width: u16, room: u16) -> Vec<(Line<'static>, Option<usi
     for index in 0..=item.options.len() {
         let checked = pick.picked.get(index).copied().unwrap_or(pick.other);
         let mark = match (item.multi, checked) {
+            _ if item.text_only() => "",
             (true, true) => "[x] ",
             (true, false) => "[ ] ",
             (false, true) => "(•) ",
@@ -688,6 +692,10 @@ fn ask_lines(ask: &Ask, width: u16, room: u16) -> Vec<(Line<'static>, Option<usi
         let mut rows = Vec::new();
         let (text, note, muted) = match item.options.get(index) {
             Some((label, description)) => (label.clone(), description.as_str(), false),
+            None if item.text_only() => {
+                let caret = if ask.typing { "▏" } else { "" };
+                (format!("{}{caret}", pick.text), "", false)
+            }
             None if ask.typing => (format!("其他：{}▏", pick.text), "", false),
             None if pick.text.is_empty() => ("其他（自由输入）".to_owned(), "", true),
             None => (format!("其他：{}", pick.text), "", false),
