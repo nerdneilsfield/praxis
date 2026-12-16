@@ -1513,4 +1513,11 @@ fn recalled_history_has_no_attachments_and_the_draft_keeps_its_own() {
     app.key(key(KeyCode::Down));
     assert_eq!(app.editor.text(), "[image #1]");
     assert_eq!(app.editor.attached().len(), 1);
+    // Browsing history again starts from the draft this time, without its image.
+    app.key(key(KeyCode::Up));
+    assert_eq!(app.editor.text(), "old message [image #1]");
+    assert!(app.editor.attached().is_empty());
+    app.key(key(KeyCode::Down));
+    assert_eq!(app.editor.text(), "[image #1]");
+    assert_eq!(app.editor.attached().len(), 1);
 }

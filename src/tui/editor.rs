@@ -277,6 +277,13 @@ impl Editor {
         true
     }
 
+    fn show_history(&mut self, index: usize) {
+        let text = self.sent[index].clone();
+        self.set(&text);
+        self.images.clear();
+        self.browsing = Some(index);
+    }
+
     fn older(&mut self) {
         let index = match self.browsing {
             Some(index) => index.saturating_sub(1),
@@ -286,21 +293,18 @@ impl Editor {
                 self.sent.len() - 1
             }
         };
-        let text = self.sent[index].clone();
-        self.set(&text);
-        self.browsing = Some(index);
+        self.show_history(index);
     }
 
     fn newer(&mut self) {
         let Some(index) = self.browsing else { return };
         if index + 1 < self.sent.len() {
-            let text = self.sent[index + 1].clone();
-            self.set(&text);
-            self.browsing = Some(index + 1);
+            self.show_history(index + 1);
         } else {
             let draft = std::mem::take(&mut self.draft);
             self.set(&draft);
             self.images = std::mem::take(&mut self.draft_images);
+            self.browsing = None;
         }
     }
 
