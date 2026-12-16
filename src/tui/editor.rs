@@ -32,6 +32,8 @@ pub struct Editor {
     sent: Vec<String>,
     browsing: Option<usize>,
     draft: String,
+    /// The rect last drawn, so replacing the text keeps the wrap width.
+    last_area: Rect,
 }
 
 impl Editor {
@@ -48,6 +50,7 @@ impl Editor {
             sent: Vec::new(),
             browsing: None,
             draft: String::new(),
+            last_area: Rect::default(),
         }
     }
 
@@ -78,6 +81,13 @@ impl Editor {
         self.area.move_cursor(CursorMove::Bottom);
         self.area.move_cursor(CursorMove::End);
         self.browsing = None;
+        // A new text area has no width until it is drawn, so wrapped rows
+        // would collapse to logical lines. Draw it once at the last size.
+        let area = self.last_area;
+        if area.width > 0 && area.height > 0 {
+            let mut buffer = Buffer::empty(area);
+            self.render(area, &mut buffer, "");
+        }
     }
 
     pub fn clear(&mut self) {
@@ -189,8 +199,22 @@ impl Editor {
             KeyCode::Char('j') if ctrl => self.area.insert_newline(),
             KeyCode::Enter if alt || shift => self.area.insert_newline(),
             KeyCode::Enter => return false,
-            KeyCode::Up if self.browse_first_row() => self.older(),
-            KeyCode::Down if self.browsing.is_some() && self.on_last_row() => self.newer(),
+            // Up and Down follow wrapped screen rows. History moves only from
+            // the first or the last of those rows.
+            KeyCode::Up
+                if !self.sent.is_empty()
+                    && (self.is_blank() || self.area.screen_cursor().row == 0) =>
+            {
+                self.older();
+            }
+            KeyCode::Up => self.area.move_cursor(CursorMove::Up),
+            KeyCode::Down => {
+                let row = self.area.screen_cursor().row;
+                self.area.move_cursor(CursorMove::Down);
+                if self.browsing.is_some() && self.area.screen_cursor().row == row {
+                    self.newer();
+                }
+            }
             KeyCode::Char(_) if ctrl => return false,
             KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab => return false,
             _ => {
@@ -203,14 +227,6 @@ impl Editor {
             self.browsing = None;
         }
         true
-    }
-
-    fn browse_first_row(&self) -> bool {
-        !self.sent.is_empty() && (self.is_blank() || self.area.cursor().0 == 0)
-    }
-
-    fn on_last_row(&self) -> bool {
-        self.area.cursor().0 + 1 == self.area.lines().len()
     }
 
     fn older(&mut self) {
@@ -252,11 +268,10 @@ impl Editor {
         }
     }
 
-    /// Rows of the bordered box, growing with the text and stopping at `max`.
-    pub fn box_height(&self, width: u16, max: u16) -> u16 {
-        let cap = max.max(1);
-        let rows = self.content_rows(width).saturating_add(2);
-        rows.clamp(3.min(cap), cap)
+    /// Rows of the bordered box. Auto grows with the text. Half and full use
+    /// the same heights as the main input, then stop at `max`.
+    pub fn box_height(&self, width: u16, screen: u16, max: u16) -> u16 {
+        self.height(width, screen).min(max)
     }
 
     fn content_rows(&self, width: u16) -> u16 {
@@ -269,6 +284,7 @@ impl Editor {
     }
 
     pub fn render(&mut self, area: Rect, buffer: &mut Buffer, placeholder: &str) {
+        self.last_area = area;
         let border = if self.is_expanded() {
             theme::accent()
         } else {

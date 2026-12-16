@@ -1083,3 +1083,94 @@ fn a_long_question_wraps_and_scrolls() {
         "{text}"
     );
 }
+
+#[test]
+fn up_and_down_follow_screen_rows_before_history() {
+    let mut app = app();
+    let long = "abcdefghij".repeat(8);
+    app.editor.remember(&long);
+    app.editor.insert("draft");
+    let mut screen = Screen::new(24, 20);
+    screen.paint(&mut app);
+    app.key(key(KeyCode::Up));
+    assert_eq!(app.editor.text(), long);
+    screen.paint(&mut app);
+    assert!(
+        screen.joined().contains("abcdefghij"),
+        "history is on screen"
+    );
+    let end = app.editor.cursor();
+    app.key(key(KeyCode::Up));
+    assert_eq!(app.editor.text(), long);
+    assert!(
+        app.editor.cursor().1 < end.1,
+        "{:?} -> {:?}",
+        end,
+        app.editor.cursor()
+    );
+    app.key(key(KeyCode::Down));
+    assert_eq!(app.editor.text(), long);
+    assert_eq!(app.editor.cursor(), end);
+    app.key(key(KeyCode::Down));
+    assert_eq!(app.editor.text(), "draft");
+    screen.paint(&mut app);
+    assert!(screen.joined().contains("draft"));
+}
+
+#[test]
+fn page_keys_scroll_the_question_while_typing() {
+    let mut app = app();
+    let long = format!("{} END-OF-QUESTION", "word ".repeat(80));
+    app.ask(super::popup::Question::opened(&json!({
+        "decision_id": "q1", "kind": "question", "summary": "long",
+        "questions": [{"question": long}],
+    })));
+    app.key(key(KeyCode::Char('z')));
+    app.key(key(KeyCode::Left));
+    let super::popup::Popup::Ask(ask) = app.popups.last().unwrap() else {
+        panic!("no question");
+    };
+    assert_eq!(ask.editor.cursor(), (0, 0));
+    let mut screen = Screen::new(40, 16);
+    screen.paint(&mut app);
+    assert!(!screen.joined().contains("END-OF-QUESTION"));
+    for _ in 0..12 {
+        app.key(key(KeyCode::PageDown));
+    }
+    screen.paint(&mut app);
+    let text = screen.joined();
+    assert!(text.contains("END-OF-QUESTION"), "{text}");
+    assert!(text.contains('z'), "{text}");
+}
+
+#[test]
+fn ctrl_e_grows_the_question_box() {
+    let mut app = app();
+    app.ask(super::popup::Question::opened(&json!({
+        "decision_id": "q1", "kind": "question", "summary": "Note?",
+        "questions": [{"question": "Note?"}],
+    })));
+    let mut screen = Screen::new(40, 30);
+    let gap = |screen: &mut Screen, app: &mut App| {
+        screen.paint(app);
+        let lines: Vec<_> = screen.joined().lines().map(str::to_owned).collect();
+        let from = lines
+            .iter()
+            .position(|line| line.contains("Note?"))
+            .unwrap();
+        let to = lines.iter().position(|line| line.contains("空闲")).unwrap();
+        to - from
+    };
+    let auto = gap(&mut screen, &mut app);
+    let ctrl_e = KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL);
+    app.key(ctrl_e);
+    let half = gap(&mut screen, &mut app);
+    app.key(ctrl_e);
+    let full = gap(&mut screen, &mut app);
+    app.key(ctrl_e);
+    let again = gap(&mut screen, &mut app);
+    assert!(
+        half > auto && full > half && again == auto,
+        "{auto} {half} {full} {again}"
+    );
+}

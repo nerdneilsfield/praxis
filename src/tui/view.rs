@@ -57,7 +57,7 @@ pub fn plan(app: &App, size: Size) -> Plan {
     let mut room = limit.saturating_sub(input_height + 4);
 
     let (popup, options, ask_box) = match app.popups.last() {
-        Some(Popup::Ask(ask)) => ask_lines(ask, width, room),
+        Some(Popup::Ask(ask)) => ask_lines(ask, width, room, size.height),
         _ => (inline_popup(app, width, room), Vec::new(), 0),
     };
     room = room.saturating_sub(popup.len() as u16 + ask_box);
@@ -445,10 +445,10 @@ fn hint_line(app: &App, width: u16) -> Line<'static> {
     let keys = match app.popups.last() {
         Some(Popup::Confirm(_)) => "y 接受 · n/Esc 拒绝 · PgUp/PgDn 滚动",
         Some(Popup::Ask(ask)) if ask.typing && ask.item().text_only() => {
-            "输入答案 · Enter 确定 · Shift+Enter 换行 · Esc 拒绝回答"
+            "输入答案 · Enter 确定 · Shift+Enter 换行 · Ctrl+E 切换高度 · Esc 拒绝回答"
         }
         Some(Popup::Ask(ask)) if ask.typing => {
-            "输入其他答案 · Enter 确定 · Shift+Enter 换行 · Esc 放弃输入"
+            "输入其他答案 · Enter 确定 · Shift+Enter 换行 · Ctrl+E 切换高度 · Esc 放弃输入"
         }
         Some(Popup::Ask(ask)) if ask.item().multi => {
             "↑↓ 移动 · Space 勾选 · Enter 确认本题 · ←→ 换题 · PgUp/PgDn 滚动 · Esc 拒绝回答"
@@ -715,15 +715,20 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
 
 /// The rows of the question on screen, each with the option it shows. The
 /// question may take the whole bottom area; what does not fit scrolls.
-fn ask_lines(ask: &Ask, width: u16, room: u16) -> (Vec<Line<'static>>, Vec<Option<usize>>, u16) {
-    // The box grows with the text up to ten rows and scrolls inside past that.
-    // The header and one question row stay on screen.
+fn ask_lines(
+    ask: &Ask,
+    width: u16,
+    room: u16,
+    screen: u16,
+) -> (Vec<Line<'static>>, Vec<Option<usize>>, u16) {
+    // Auto grows with the text up to ten rows. Half and full match the main
+    // input. The header and one question row stay on screen.
     let box_height = if ask.typing {
-        let cap = room.saturating_sub(2).min(10);
+        let cap = room.saturating_sub(2);
         if cap < 3 {
             0
         } else {
-            ask.editor.box_height(width, cap).min(cap)
+            ask.editor.box_height(width, screen, cap)
         }
     } else {
         0

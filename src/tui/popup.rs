@@ -209,6 +209,18 @@ impl Ask {
         let multi = self.item().multi;
         if self.typing {
             let text_only = self.question.items[page].text_only();
+            // Page keys scroll the question. The arrows move inside the box.
+            match key.code {
+                KeyCode::PageUp => {
+                    self.scroll(-5);
+                    return None;
+                }
+                KeyCode::PageDown => {
+                    self.scroll(5);
+                    return None;
+                }
+                _ => {}
+            }
             if self.editor.key(key) {
                 self.picks[page].text = self.editor.text();
                 return None;
