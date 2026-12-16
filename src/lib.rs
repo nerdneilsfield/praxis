@@ -1,38 +1,66 @@
 pub mod acp;
+#[cfg(feature = "local")]
 mod agent;
 pub mod auth;
+#[cfg(feature = "local")]
 mod cancel;
+#[cfg(feature = "local")]
 mod checkpoint;
 pub mod config;
+#[cfg(feature = "local")]
 mod context;
+#[cfg(feature = "local")]
 mod context_budget;
+#[cfg(feature = "local")]
 pub mod daemon;
+#[cfg(feature = "local")]
 pub mod diagnostics;
 pub mod exec;
+#[cfg(feature = "local")]
 mod history;
+mod history_types;
+#[cfg(not(feature = "local"))]
+pub(crate) use history_types as history;
+#[cfg(feature = "local")]
 mod hooks;
+#[cfg(feature = "local")]
 pub mod host;
 pub mod images;
+#[cfg(feature = "local")]
 pub mod inspect;
+#[cfg(feature = "local")]
 mod mcp;
 pub mod mode;
+#[cfg(feature = "local")]
 mod nickname;
+mod ops;
+#[cfg(feature = "local")]
 mod process;
+#[cfg(feature = "local")]
 mod provider;
 pub mod refine;
 pub mod rpc;
+#[cfg(feature = "local")]
 mod runtime;
+#[cfg(feature = "local")]
 pub mod sandbox;
 pub mod schedule;
+#[cfg(feature = "local")]
 mod skills;
 pub mod todo;
 pub mod tui;
+#[cfg(feature = "local")]
 mod undo;
+#[cfg(feature = "local")]
 mod worktree;
 
-pub use agent::{ControlOp, Session, TurnOp, parse_auto_budget, run_configured};
+#[cfg(feature = "local")]
+pub use agent::{Session, run_configured};
+pub use ops::{ControlOp, TurnOp, parse_auto_budget};
+#[cfg(feature = "local")]
 pub use provider::{Provider, ProviderResponse};
 pub use refine::{Approver, accept_answer};
+#[cfg(feature = "local")]
 pub use undo::Approver as UndoApprover;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;

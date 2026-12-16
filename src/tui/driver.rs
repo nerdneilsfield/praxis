@@ -2,19 +2,18 @@
 //! terminal events and RPC notifications into state changes, and runs the effects
 //! the state asks for.
 
+#[cfg(feature = "local")]
+use super::popup::{Field, Form, FormKind};
 use super::{
     app::{App, Effects, Selection},
     commands::Query,
-    popup::{self, Field, Form, FormKind, PickerKind, Popup, SessionInfo},
+    popup::{self, PickerKind, Popup, SessionInfo},
     state::{Effect, InboxAction, Reply, WorkerConfig},
     term::Term,
     theme, view,
 };
 use crate::{
-    ControlOp, Result,
-    auth::{AuthCommand, AuthMethod, AuthStore},
-    config::{self, Config},
-    history, images,
+    ControlOp, Result, history, images,
     rpc::{
         client::{RpcClient, RpcClientError, RpcTarget, rpc_error, watch_to_event},
         format as rpc_format,
@@ -36,6 +35,11 @@ use crate::{
         },
     },
     schedule::format_local,
+};
+#[cfg(feature = "local")]
+use crate::{
+    auth::{AuthCommand, AuthMethod, AuthStore},
+    config::{self, Config},
 };
 use base64::Engine as _;
 use crossterm::{
@@ -134,6 +138,7 @@ enum Msg {
         std::result::Result<(Vec<popup::PickerRow>, usize), String>,
     ),
     SchedulesDone(u64, std::result::Result<Vec<popup::PickerRow>, String>),
+    #[cfg(feature = "local")]
     ProvidersDone(std::result::Result<Vec<popup::PickerRow>, String>),
     ForkDone(std::result::Result<String, String>, Option<String>),
     BtwDone(u64, String, std::result::Result<String, String>),
@@ -142,8 +147,10 @@ enum Msg {
     DiffDone(std::result::Result<String, String>),
     CompleteDone(u64, String, Vec<String>),
     /// What the user has to open or type in the browser to log in.
+    #[cfg(feature = "local")]
     LoginPrompt(String),
     /// A login ended; the provider it was for, when there is one.
+    #[cfg(feature = "local")]
     LoginDone(Option<String>, std::result::Result<String, String>),
     Hint(String),
     /// The git branch of the workspace.
@@ -182,6 +189,7 @@ pub fn run(
     session: Option<String>,
     first_message: Option<String>,
 ) -> Result<()> {
+    #[cfg(feature = "local")]
     if !target.is_remote() {
         crate::config::refresh_models_background(cfg.state_dir.clone());
     }
@@ -219,16 +227,28 @@ pub fn run(
     let (tx, rx) = unbounded_channel();
     // SIGTERM and SIGHUP end the terminal the way Ctrl+Q does, so the screen
     // and the modes are given back.
-    let mut signals = signal_hook::iterator::Signals::new([
-        signal_hook::consts::SIGTERM,
-        signal_hook::consts::SIGHUP,
-    ])?;
-    let signalled = tx.clone();
-    std::thread::spawn(move || {
-        if signals.forever().next().is_some() {
-            let _ = signalled.send(Msg::Quit);
-        }
-    });
+    #[cfg(unix)]
+    {
+        let mut signals = signal_hook::iterator::Signals::new([
+            signal_hook::consts::SIGTERM,
+            signal_hook::consts::SIGHUP,
+        ])?;
+        let signalled = tx.clone();
+        std::thread::spawn(move || {
+            if signals.forever().next().is_some() {
+                let _ = signalled.send(Msg::Quit);
+            }
+        });
+    }
+    #[cfg(not(unix))]
+    {
+        let signalled = tx.clone();
+        runtime.spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                let _ = signalled.send(Msg::Quit);
+            }
+        });
+    }
     let (inbox_tx, mut inbox_rx) = unbounded_channel::<InboxWork>();
     let inbox_msg_tx = tx.clone();
     let inbox_cfg = app.cfg.clone();
@@ -852,6 +872,7 @@ impl Driver {
                 }
                 Vec::new()
             }
+            #[cfg(feature = "local")]
             Msg::ProvidersDone(result) => {
                 match result {
                     Ok(rows) => self.app.show_picker(PickerKind::Auth, "登录", rows, 0),
@@ -919,10 +940,12 @@ impl Driver {
                 }
                 Vec::new()
             }
+            #[cfg(feature = "local")]
             Msg::LoginPrompt(text) => {
                 self.app.notice(text);
                 Vec::new()
             }
+            #[cfg(feature = "local")]
             Msg::LoginDone(provider, result) => {
                 self.login = None;
                 self.login_done(provider, result);
@@ -1536,20 +1559,41 @@ impl Driver {
                 });
             }
             Effect::Providers => {
-                tokio::spawn(async move {
-                    let result = fetch_providers(&target, client, &cfg).await;
-                    let _ = tx.send(Msg::ProvidersDone(result));
-                });
+                #[cfg(feature = "local")]
+                {
+                    tokio::spawn(async move {
+                        let result = fetch_providers(&target, client, &cfg).await;
+                        let _ = tx.send(Msg::ProvidersDone(result));
+                    });
+                }
+                #[cfg(not(feature = "local"))]
+                {
+                    let _ = (target, client, cfg, tx);
+                    self.app.hint =
+                        Some("远程模式下不支持登录，请在远程主机上运行 praxis auth login".into());
+                }
             }
             Effect::Login(command) => {
+                #[cfg(feature = "local")]
                 if cfg.remote.is_some() {
                     self.app.hint =
                         Some("远程模式下不支持登录，请在远程主机上运行 praxis auth login".into());
                 } else {
                     self.auth(command);
                 }
+                #[cfg(not(feature = "local"))]
+                {
+                    let _ = command;
+                    self.app.hint =
+                        Some("远程模式下不支持登录，请在远程主机上运行 praxis auth login".into());
+                }
             }
-            Effect::Form(kind, values) => self.form(kind, values),
+            Effect::Form(kind, values) => {
+                #[cfg(feature = "local")]
+                self.form(kind, values);
+                #[cfg(not(feature = "local"))]
+                let _ = (kind, values);
+            }
             Effect::Edit(text) => self.editing = Some(text),
             Effect::PasteImage => match images::from_clipboard() {
                 Ok(image) => {
@@ -1768,6 +1812,7 @@ impl Driver {
     /// Ask for what a login needs in a form, or run it in the background. The
     /// terminal stays as it is: keys come from forms and Esc stops a login
     /// that waits for the browser.
+    #[cfg(feature = "local")]
     fn auth(&mut self, command: AuthCommand) {
         let path = self.app.cfg.config_path.clone();
         let providers = Config::auth_providers_from(&path);
@@ -1836,6 +1881,7 @@ impl Driver {
         self.app.popups.push(Popup::Form(form));
     }
 
+    #[cfg(feature = "local")]
     fn run_auth(
         &mut self,
         command: AuthCommand,
@@ -1860,6 +1906,7 @@ impl Driver {
         });
     }
 
+    #[cfg(feature = "local")]
     fn spawn_login(
         &mut self,
         provider: Option<String>,
@@ -1874,6 +1921,7 @@ impl Driver {
         }
     }
 
+    #[cfg(feature = "local")]
     fn form(&mut self, kind: FormKind, values: Vec<String>) {
         let path = self.app.cfg.config_path.clone();
         match kind {
@@ -1931,6 +1979,7 @@ impl Driver {
 
     /// Report a login. A tab without a model takes the default of the
     /// provider, or asks for one when the provider has none.
+    #[cfg(feature = "local")]
     fn login_done(
         &mut self,
         provider: Option<String>,
@@ -2531,6 +2580,7 @@ async fn fetch_models(
     Ok((rows, selected))
 }
 
+#[cfg(feature = "local")]
 async fn fetch_providers(
     target: &RpcTarget,
     existing: Option<Arc<RpcClient>>,
@@ -2794,7 +2844,14 @@ struct SavedTabs {
 
 fn tabs_path(cfg: &WorkerConfig) -> Option<PathBuf> {
     let dir = cfg.tabs_dir.as_ref()?;
-    let root = config::project_root(&cfg.workspace).unwrap_or_else(|_| cfg.workspace.clone());
+    #[cfg(feature = "local")]
+    let root = if cfg.remote.is_some() {
+        cfg.workspace.clone()
+    } else {
+        config::project_root(&cfg.workspace).unwrap_or_else(|_| cfg.workspace.clone())
+    };
+    #[cfg(not(feature = "local"))]
+    let root = cfg.workspace.clone();
     let key = match &cfg.remote {
         Some(host) => format!("remote@{host}\0{}", root.to_string_lossy()),
         None => root.to_string_lossy().into_owned(),

@@ -394,6 +394,7 @@ impl Ask {
 pub enum PickerKind {
     Sessions,
     Models,
+    #[cfg_attr(not(feature = "local"), allow(dead_code))]
     Auth,
     Schedules,
     Sandbox,
@@ -432,6 +433,7 @@ pub struct Pager {
 }
 
 /// What a submitted form does with its values.
+#[cfg_attr(not(feature = "local"), allow(dead_code))]
 pub enum FormKind {
     /// Save an API key: the key.
     ApiKey {
@@ -462,6 +464,7 @@ pub struct Form {
 
 impl Form {
     /// The first empty field has the focus.
+    #[cfg_attr(not(feature = "local"), allow(dead_code))]
     pub fn new(kind: FormKind, title: String, fields: Vec<Field>) -> Self {
         let focus = fields.iter().position(|f| f.value.is_empty()).unwrap_or(0);
         Self {
@@ -596,6 +599,7 @@ pub enum Popup {
     Ask(Ask),
     Picker(Picker),
     Pager(Pager),
+    #[cfg_attr(not(feature = "local"), allow(dead_code))]
     Form(Form),
     Todo(TodoEdit),
     Jobs(JobsView),
@@ -733,6 +737,7 @@ pub fn sandbox_row(mode: SandboxMode, current: bool) -> PickerRow {
     }
 }
 
+#[cfg(feature = "local")]
 pub fn provider_row(
     id: &str,
     label: &str,

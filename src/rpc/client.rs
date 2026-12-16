@@ -8,7 +8,9 @@ use super::{
         SessionsListResult, WatchNotification,
     },
 };
-use crate::{daemon, history};
+#[cfg(feature = "local")]
+use crate::daemon;
+use crate::history;
 pub use jsonrpsee::core::client::Error as RpcClientError;
 use jsonrpsee::{
     async_client::{Client, ClientBuilder},
@@ -23,14 +25,13 @@ use jsonrpsee::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, value::RawValue};
-use std::{
-    io,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+#[cfg(feature = "local")]
+use std::path::{Path, PathBuf};
+use std::{io, time::Duration};
+#[cfg(feature = "local")]
+use tokio::net::UnixStream;
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
-    net::UnixStream,
     process::{Child, Command},
 };
 
@@ -157,6 +158,7 @@ impl From<&str> for ClientTransportError {
 pub type SendResult<T> = std::result::Result<T, ClientTransportError>;
 
 impl RpcClient {
+    #[cfg(feature = "local")]
     /// Connect to a local daemon Unix socket and perform `initialize`.
     pub async fn connect_unix(
         socket: &Path,
@@ -324,6 +326,7 @@ impl RpcClient {
 /// Where a client sends JSON-RPC requests: local `daemon.sock` or `ssh -T HOST praxis daemon proxy`.
 #[derive(Clone, Debug)]
 pub enum RpcTarget {
+    #[cfg(feature = "local")]
     Local {
         state_dir: PathBuf,
         config: Option<PathBuf>,
@@ -340,6 +343,7 @@ impl RpcTarget {
 
     pub fn remote_host(&self) -> Option<&str> {
         match self {
+            #[cfg(feature = "local")]
             Self::Local { .. } => None,
             Self::Remote { host } => Some(host),
         }
@@ -350,7 +354,9 @@ impl RpcTarget {
         auto_start: bool,
         client_name: &str,
     ) -> SendResult<Option<RpcClient>> {
+        let _ = auto_start;
         match self {
+            #[cfg(feature = "local")]
             Self::Local { state_dir, config } => {
                 connect_local_rpc(state_dir, config.as_deref(), auto_start, client_name).await
             }
@@ -392,6 +398,7 @@ pub fn warn_remote_mismatch(client: &RpcClient) {
     }
 }
 
+#[cfg(feature = "local")]
 pub async fn status_local(state: &Path) -> SendResult<Option<DaemonStatusResult>> {
     let Some(client) = try_connect_local(state, "praxis").await? else {
         return Ok(None);
@@ -399,6 +406,7 @@ pub async fn status_local(state: &Path) -> SendResult<Option<DaemonStatusResult>
     Ok(Some(client.daemon_status().await?))
 }
 
+#[cfg(feature = "local")]
 pub async fn stop_local(state: &Path) -> SendResult<bool> {
     let Some(client) = try_connect_local(state, "praxis").await? else {
         return Ok(false);
@@ -409,6 +417,7 @@ pub async fn stop_local(state: &Path) -> SendResult<bool> {
     Ok(true)
 }
 
+#[cfg(feature = "local")]
 pub async fn ensure_local(
     state: &Path,
     config: Option<&Path>,
@@ -425,6 +434,7 @@ pub async fn ensure_local(
     Ok(("started", start_fresh_local(state, config).await?))
 }
 
+#[cfg(feature = "local")]
 pub async fn start_fresh_local(
     state: &Path,
     config: Option<&Path>,
@@ -461,6 +471,7 @@ pub async fn start_fresh_local(
     }
 }
 
+#[cfg(feature = "local")]
 async fn try_connect_local(state: &Path, client_name: &str) -> SendResult<Option<RpcClient>> {
     let sock = daemon::socket_path(state);
     match RpcClient::connect_unix(
@@ -488,6 +499,7 @@ async fn try_connect_local(state: &Path, client_name: &str) -> SendResult<Option
     }
 }
 
+#[cfg(feature = "local")]
 async fn connect_local_rpc(
     state: &Path,
     config: Option<&Path>,

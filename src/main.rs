@@ -1,9 +1,7 @@
 use clap::{ArgGroup, Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
 use praxis::{
-    ControlOp, Result, Session, TurnOp,
-    auth::{AuthCommand, AuthStore},
-    config::{CatalogUse, Config, Options, ProjectTrust, SandboxMode, TrustStatus},
-    daemon,
+    ControlOp, Result, TurnOp,
+    config::{Config, Options, SandboxMode},
     exec::{self, Confirmer, Interrupt, Outcome, Printer},
     mode::Mode,
     rpc::{
@@ -30,6 +28,13 @@ use praxis::{
     todo::{TodoInput, TodoItem},
     tui::{WorkerConfig, run as run_tui},
 };
+#[cfg(feature = "local")]
+use praxis::{
+    Session,
+    auth::{AuthCommand, AuthStore},
+    config::{CatalogUse, ProjectTrust, TrustStatus},
+    daemon,
+};
 use serde_json::{Value, json};
 use std::{
     fmt::Display,
@@ -48,6 +53,7 @@ fn out_json(value: &Value) -> Result<()> {
     out(serde_json::to_string_pretty(value)?)
 }
 
+#[cfg(feature = "local")]
 fn prepare_trust_local(opts: &Options) -> Result<ProjectTrust> {
     let mut trust = ProjectTrust::from_options(opts)?;
     if trust.status == TrustStatus::Unset && io::stdin().is_terminal() && io::stderr().is_terminal()
@@ -118,6 +124,7 @@ fn prompt_trust(workspace: &str) -> Result<bool> {
     }
 }
 
+#[cfg(feature = "local")]
 fn auth_action(opts: Options, command: AuthCommand) -> Result<()> {
     let config_path = Config::path(&opts)?;
     let store = AuthStore::new(&config_path);
@@ -138,13 +145,17 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(err) => {
+            #[cfg(feature = "local")]
             eprintln!("praxis: {err}");
+            #[cfg(not(feature = "local"))]
+            eprintln!("praxis-remote: {err}");
             ExitCode::FAILURE
         }
     }
 }
 
 #[derive(Parser)]
+#[cfg_attr(not(feature = "local"), command(name = "praxis-remote"))]
 #[command(
     version,
     about = "Praxis · a programmable coding agent. Run without a command to open the TUI.",
@@ -171,6 +182,7 @@ struct Global {
     #[arg(long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
     /// Session data and local service
+    #[cfg(feature = "local")]
     #[arg(long, global = true, value_name = "DIR")]
     state_dir: Option<PathBuf>,
     /// Connect to a remote daemon over SSH (`ssh -T HOST praxis daemon proxy`;
@@ -248,6 +260,10 @@ enum Action {
         json: bool,
     },
     /// Sign in, sign out or check provider accounts
+    #[cfg_attr(
+        not(feature = "local"),
+        command(about = "Check provider account status on the remote daemon")
+    )]
     #[command(subcommand)]
     Auth(AuthAction),
     /// List available skills
@@ -267,6 +283,10 @@ enum Action {
     #[command(subcommand)]
     Config(ConfigAction),
     /// Manage the local background service
+    #[cfg_attr(
+        not(feature = "local"),
+        command(about = "Inspect or stop the remote daemon")
+    )]
     #[command(subcommand)]
     Daemon(DaemonAction),
     /// Check the workspace, the configuration and the tools Praxis needs
@@ -275,6 +295,7 @@ enum Action {
         json: bool,
     },
     /// Create the configuration files that are not already there
+    #[cfg(feature = "local")]
     Init {
         /// Create the global files instead of this project's
         #[arg(long)]
@@ -283,6 +304,7 @@ enum Action {
     /// Serve the Agent Client Protocol on stdio for an editor
     Acp,
     /// Operations for a program that runs inside a turn
+    #[cfg(feature = "local")]
     #[command(subcommand)]
     Host(praxis::host::Action),
     /// Open the TUI and have the model research, then question you on a topic
@@ -302,6 +324,7 @@ enum Action {
     #[command(subcommand)]
     Schedule(ScheduleAction),
     /// Run a program in the sandbox the interpreters use
+    #[cfg(feature = "local")]
     #[command(hide = true)]
     Sandbox(praxis::sandbox::Args),
 }
@@ -314,6 +337,7 @@ struct Exec {
     #[arg(long)]
     json: bool,
     /// Run the turn in this process instead of the daemon
+    #[cfg(feature = "local")]
     #[arg(long)]
     foreground: bool,
     /// Accept every confirmation
@@ -326,6 +350,7 @@ struct Exec {
 #[derive(Subcommand)]
 enum AuthAction {
     /// Sign in, save a provider key, or connect a custom provider
+    #[cfg(feature = "local")]
     Login {
         /// Provider id; with `--custom`, the id of the new provider
         #[arg(required_unless_present = "custom")]
@@ -344,12 +369,14 @@ enum AuthAction {
         api: Option<String>,
     },
     /// Switch the active account for a provider (omit `--account` for the default entry)
+    #[cfg(feature = "local")]
     Use {
         provider: String,
         #[arg(long, value_name = "NAME")]
         account: Option<String>,
     },
     /// Remove a saved credential
+    #[cfg(feature = "local")]
     Logout {
         provider: String,
         #[arg(long, value_name = "NAME")]
@@ -386,10 +413,12 @@ enum ConfigAction {
 #[derive(Subcommand)]
 enum DaemonAction {
     /// Start in the background
+    #[cfg(feature = "local")]
     Start,
     /// Stop an idle service
     Stop,
     /// Replace an idle service
+    #[cfg(feature = "local")]
     Restart,
     /// Show process, activity, sessions and usage over time windows
     Status {
@@ -397,10 +426,13 @@ enum DaemonAction {
         json: bool,
     },
     /// Serve in the foreground
+    #[cfg(feature = "local")]
     Run,
     /// Bridge stdio and the local daemon socket
+    #[cfg(feature = "local")]
     Proxy,
     /// Print the JSON-RPC schema
+    #[cfg(feature = "local")]
     Schema,
 }
 
@@ -654,6 +686,7 @@ fn user_mutation() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "local")]
 fn init_files(global: &Global, for_global: bool) -> Result<ExitCode> {
     let files = if for_global {
         praxis::config::create_global_files(global.config.as_deref())?
@@ -676,10 +709,14 @@ fn init_files(global: &Global, for_global: bool) -> Result<ExitCode> {
 }
 
 fn options(global: &Global, start: Option<&Start>) -> Options {
+    #[cfg(feature = "local")]
+    let state_dir = global.state_dir.clone();
+    #[cfg(not(feature = "local"))]
+    let state_dir = None;
     Options {
         workspace: global.workspace.clone(),
         config: global.config.clone(),
-        state_dir: global.state_dir.clone(),
+        state_dir,
         model: start.and_then(|start| start.model.clone()),
         effort: start.and_then(|start| start.effort.clone()),
         base_url: start.and_then(|start| start.base_url.clone()),
@@ -714,9 +751,14 @@ fn resolve_target(global: &Global) -> Result<RpcTarget> {
     if let Some(host) = host {
         return Ok(RpcTarget::Remote { host });
     }
-    let state_dir = praxis::config::resolve_state_dir(global.state_dir.as_deref())?;
-    let config = global.config.as_deref().map(absolutize).transpose()?;
-    Ok(RpcTarget::Local { state_dir, config })
+    #[cfg(feature = "local")]
+    {
+        let state_dir = praxis::config::resolve_state_dir(global.state_dir.as_deref())?;
+        let config = global.config.as_deref().map(absolutize).transpose()?;
+        Ok(RpcTarget::Local { state_dir, config })
+    }
+    #[cfg(not(feature = "local"))]
+    usage_error("--remote HOST or PRAXIS_REMOTE is required")
 }
 
 fn config_arg(global: &Global, target: &RpcTarget) -> Result<Option<String>> {
@@ -778,6 +820,7 @@ async fn connect_required_rpc(target: &RpcTarget, auto_start: bool) -> SendResul
     Ok(Arc::new(client))
 }
 
+#[cfg(feature = "local")]
 fn local_continued_session(config: &Config, start: &Start) -> Result<Option<String>> {
     if start.last {
         return Ok(Some(
@@ -845,6 +888,7 @@ fn cli() -> Result<ExitCode> {
         action,
     } = Cli::parse();
     // The sandbox launcher reads no configuration and needs no HOME.
+    #[cfg(feature = "local")]
     if let Some(Action::Sandbox(args)) = action {
         praxis::sandbox::run(args)?;
         return Ok(ExitCode::FAILURE);
@@ -873,6 +917,7 @@ fn cli() -> Result<ExitCode> {
         usage_error("--session and --last cannot be used together");
     }
     let target = resolve_target(&global)?;
+    #[cfg(feature = "local")]
     if let Some(Action::Init { global: for_global }) = &action {
         return init_files(&global, *for_global);
     }
@@ -880,6 +925,7 @@ fn cli() -> Result<ExitCode> {
     // the daemon on the other machine. A turn's `praxis host` inherits
     // `PRAXIS_HOST` and runs in the sandbox, which cannot write the home
     // directory; the process that started the turn already created the files.
+    #[cfg(feature = "local")]
     if !target.is_remote()
         && std::env::var_os("PRAXIS_HOST").is_none()
         && let Err(error) = praxis::config::create_global_files(global.config.as_deref())
@@ -890,6 +936,7 @@ fn cli() -> Result<ExitCode> {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             usage_error("the TUI needs a terminal; use `praxis exec` in a script");
         }
+        #[cfg(feature = "local")]
         if !target.is_remote() && start.session.is_none() && !start.last {
             let opts = options(&global, Some(&start));
             prepare_trust_local(&opts)?;
@@ -917,6 +964,10 @@ fn cli() -> Result<ExitCode> {
         let ws = workspace_arg(&global, &target, true)?.unwrap();
         let cfg_arg = config_arg(&global, &target)?;
         let rt = runtime()?;
+        #[cfg(feature = "local")]
+        let state_dir_cli = (!target.is_remote()).then_some(global.state_dir.is_some());
+        #[cfg(not(feature = "local"))]
+        let state_dir_cli = None;
         let (client, session, show_cfg, tabs_dir) = rt.block_on(async {
             let client = connect_required_rpc(&target, true).await?;
             prepare_trust_rpc(&client, &ws).await?;
@@ -927,7 +978,7 @@ fn cli() -> Result<ExitCode> {
                         workspace: Some(ws.clone()),
                         config: cfg_arg.clone(),
                         sources: Some(false),
-                        state_dir_cli: (!target.is_remote()).then_some(global.state_dir.is_some()),
+                        state_dir_cli,
                         env: None,
                         origin: None,
                     },
@@ -951,6 +1002,7 @@ fn cli() -> Result<ExitCode> {
                     .map_err(rpc_error)?;
             }
             let tabs_dir = match &target {
+                #[cfg(feature = "local")]
                 RpcTarget::Local { state_dir, .. } => state_dir.join("tui-tabs"),
                 RpcTarget::Remote { .. } => {
                     praxis::config::resolve_state_dir(None)?.join("tui-tabs")
@@ -1033,6 +1085,7 @@ fn cli() -> Result<ExitCode> {
                 out(res["report"].as_str().unwrap_or_default())?;
             }
         }
+        #[cfg(feature = "local")]
         Action::Auth(AuthAction::Login {
             provider,
             account,
@@ -1057,6 +1110,7 @@ fn cli() -> Result<ExitCode> {
             };
             auth_action(opts, command)?;
         }
+        #[cfg(feature = "local")]
         Action::Auth(AuthAction::Use { provider, account }) => {
             if let Some(host) = target.remote_host() {
                 usage_error(&format!(
@@ -1065,6 +1119,7 @@ fn cli() -> Result<ExitCode> {
             }
             auth_action(opts, AuthCommand::Use { provider, account })?;
         }
+        #[cfg(feature = "local")]
         Action::Auth(AuthAction::Logout { provider, account }) => {
             if let Some(host) = target.remote_host() {
                 usage_error(&format!(
@@ -1180,6 +1235,10 @@ fn cli() -> Result<ExitCode> {
                     base_url: std::env::var("PRAXIS_BASE_URL").ok(),
                 })
             };
+            #[cfg(feature = "local")]
+            let state_dir_cli = (!target.is_remote()).then_some(global.state_dir.is_some());
+            #[cfg(not(feature = "local"))]
+            let state_dir_cli = None;
             let res: Value = runtime()?.block_on(async {
                 let client = connect_required_rpc(&target, true).await?;
                 client
@@ -1189,8 +1248,7 @@ fn cli() -> Result<ExitCode> {
                             workspace: ws,
                             config: explicit_cfg,
                             sources: Some(sources),
-                            state_dir_cli: (!target.is_remote())
-                                .then_some(global.state_dir.is_some()),
+                            state_dir_cli,
                             env,
                             origin: None,
                         },
@@ -1204,9 +1262,11 @@ fn cli() -> Result<ExitCode> {
                 out(res["report"].as_str().unwrap_or_default())?;
             }
         }
+        #[cfg(feature = "local")]
         Action::Daemon(DaemonAction::Schema) => {
             out_json(&praxis::rpc::schema::document())?;
         }
+        #[cfg(feature = "local")]
         Action::Daemon(DaemonAction::Proxy) => {
             if target.is_remote() {
                 usage_error("--remote cannot run `daemon proxy`");
@@ -1215,6 +1275,7 @@ fn cli() -> Result<ExitCode> {
             praxis::rpc::proxy::run(&state, global.config.as_deref())?;
         }
         Action::Daemon(DaemonAction::Status { json }) => {
+            #[cfg(feature = "local")]
             let status: Option<DaemonStatusResult> = if target.is_remote() {
                 Some(runtime()?.block_on(async {
                     let client = connect_required_rpc(&target, false).await?;
@@ -1224,6 +1285,11 @@ fn cli() -> Result<ExitCode> {
                 let state = praxis::config::resolve_state_dir(opts.state_dir.as_deref())?;
                 runtime()?.block_on(praxis::rpc::client::status_local(&state))?
             };
+            #[cfg(not(feature = "local"))]
+            let status: Option<DaemonStatusResult> = Some(runtime()?.block_on(async {
+                let client = connect_required_rpc(&target, false).await?;
+                client.daemon_status().await.map_err(rpc_error)
+            })?);
             match status {
                 Some(status) if json => out_json(&serde_json::to_value(&status)?)?,
                 Some(status) => out(rpc_format::daemon_status_report(&status))?,
@@ -1241,6 +1307,7 @@ fn cli() -> Result<ExitCode> {
                         })?;
                         out("daemon stopped")?;
                     }
+                    #[cfg(feature = "local")]
                     DaemonAction::Status { .. }
                     | DaemonAction::Start
                     | DaemonAction::Restart
@@ -1249,24 +1316,36 @@ fn cli() -> Result<ExitCode> {
                     | DaemonAction::Schema => {
                         usage_error("--remote only supports `daemon status` and `daemon stop`");
                     }
-                }
-            } else {
-                let state = praxis::config::resolve_state_dir(opts.state_dir.as_deref())?;
-                let op = match op {
-                    DaemonAction::Run => {
-                        return daemon::serve(&state, global.config.as_deref())
-                            .map(|()| ExitCode::SUCCESS);
-                    }
-                    DaemonAction::Start => "start",
-                    DaemonAction::Stop => "stop",
-                    DaemonAction::Restart => "restart",
-                    DaemonAction::Status { .. } | DaemonAction::Proxy | DaemonAction::Schema => {
+                    #[cfg(not(feature = "local"))]
+                    DaemonAction::Status { .. } => {
                         unreachable!()
                     }
-                };
-                out(daemon::manage(&state, op, global.config.as_deref())?)?;
+                }
+            } else {
+                #[cfg(feature = "local")]
+                {
+                    let state = praxis::config::resolve_state_dir(opts.state_dir.as_deref())?;
+                    let op = match op {
+                        DaemonAction::Run => {
+                            return daemon::serve(&state, global.config.as_deref())
+                                .map(|()| ExitCode::SUCCESS);
+                        }
+                        DaemonAction::Start => "start",
+                        DaemonAction::Stop => "stop",
+                        DaemonAction::Restart => "restart",
+                        DaemonAction::Status { .. }
+                        | DaemonAction::Proxy
+                        | DaemonAction::Schema => {
+                            unreachable!()
+                        }
+                    };
+                    out(daemon::manage(&state, op, global.config.as_deref())?)?;
+                }
+                #[cfg(not(feature = "local"))]
+                unreachable!("non-local build requires --remote");
             }
         }
+        #[cfg(feature = "local")]
         Action::Init { .. } => unreachable!("init returns before the command match"),
         Action::Doctor { json } => {
             let ws = workspace_arg(&global, &target, false)?;
@@ -1302,10 +1381,13 @@ fn cli() -> Result<ExitCode> {
                     let failed = !value["ok"].as_bool().unwrap_or(false);
                     (value, failed)
                 }
+                #[cfg(feature = "local")]
                 None => {
                     let report = praxis::diagnostics::run(opts);
                     (report.json(), report.failed())
                 }
+                #[cfg(not(feature = "local"))]
+                None => unreachable!("remote target always connects or errors"),
             };
             if json {
                 out_json(&value)?;
@@ -1317,29 +1399,36 @@ fn cli() -> Result<ExitCode> {
             }
         }
         Action::Acp => praxis::acp::run(target, opts)?,
+        #[cfg(feature = "local")]
         Action::Host(action) => praxis::host::run(action)?,
         Action::Grill { .. } | Action::Chat { .. } => unreachable!(),
         Action::Schedule(op) => schedule_command(&global, &target, op)?,
+        #[cfg(feature = "local")]
         Action::Sandbox(_) => unreachable!("handled before the target"),
     }
     Ok(ExitCode::SUCCESS)
 }
 
 fn exit_code(outcome: Outcome) -> ExitCode {
+    #[cfg(feature = "local")]
+    let bin = "praxis";
+    #[cfg(not(feature = "local"))]
+    let bin = "praxis-remote";
     match outcome {
         Outcome::Completed => ExitCode::SUCCESS,
         Outcome::Failed(reason) => {
-            eprintln!("praxis: {reason}");
+            eprintln!("{bin}: {reason}");
             ExitCode::FAILURE
         }
         Outcome::Cancelled(reason) => {
-            eprintln!("praxis: {reason}");
+            eprintln!("{bin}: {reason}");
             ExitCode::from(3)
         }
     }
 }
 
 fn exec_command(global: &Global, target: &RpcTarget, args: Exec) -> Result<ExitCode> {
+    #[cfg(feature = "local")]
     if args.foreground && target.is_remote() {
         usage_error("--remote cannot be combined with --foreground");
     }
@@ -1357,20 +1446,29 @@ fn exec_command(global: &Global, target: &RpcTarget, args: Exec) -> Result<ExitC
     let interrupt = Interrupt::install()?;
     let mut printer = Printer::new(args.json, !args.json);
     let mut confirm = Confirmer::new(args.yes);
-    let run = if args.foreground {
-        let opts = options(global, Some(&args.start));
-        prepare_trust_local(&opts)?;
-        let config = Config::load_for(opts, Some(CatalogUse::Turn))?;
-        let session = local_continued_session(&config, &args.start)?;
-        exec::foreground(
-            &config,
-            session.as_deref(),
-            op,
-            &mut printer,
-            &mut confirm,
-            Some(&interrupt),
-            global.sandbox,
-        )
+    #[cfg(feature = "local")]
+    let foreground = args.foreground;
+    #[cfg(not(feature = "local"))]
+    let foreground = false;
+    let run = if foreground {
+        #[cfg(feature = "local")]
+        {
+            let opts = options(global, Some(&args.start));
+            prepare_trust_local(&opts)?;
+            let config = Config::load_for(opts, Some(CatalogUse::Turn))?;
+            let session = local_continued_session(&config, &args.start)?;
+            exec::foreground(
+                &config,
+                session.as_deref(),
+                op,
+                &mut printer,
+                &mut confirm,
+                Some(&interrupt),
+                global.sandbox,
+            )
+        }
+        #[cfg(not(feature = "local"))]
+        unreachable!()
     } else {
         let ws = workspace_arg(global, target, true)?.unwrap();
         let cfg_path = config_arg(global, target)?;

@@ -1,30 +1,35 @@
-use crate::{
-    Result,
-    auth::{self, AuthProvider, AuthStore},
-};
+use crate::Result;
+#[cfg(feature = "local")]
+use crate::auth::{self, AuthProvider, AuthStore};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     env, fs, io,
     num::NonZeroU64,
-    path::{Component, Path, PathBuf},
-    process::Command,
-    sync::LazyLock,
+    path::{Path, PathBuf},
     time::Duration,
 };
+#[cfg(feature = "local")]
+use std::{collections::BTreeSet, path::Component, process::Command, sync::LazyLock};
 
 pub const DEFAULT_CONTEXT_WINDOW: usize = 128_000;
 pub const DEFAULT_RESERVE_OUTPUT_TOKENS: usize = 16_384;
 pub const REASONING_EFFORTS: &[&str] =
     &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+#[cfg(feature = "local")]
 const BUILTIN_MODELS: &str = include_str!("builtin-models.json");
+#[cfg(feature = "local")]
 mod catalog;
+#[cfg(feature = "local")]
 mod metadata;
+#[cfg(feature = "local")]
 pub(crate) use catalog::refresh_background as refresh_models_background;
+#[cfg(feature = "local")]
 pub(crate) use metadata::refresh_background as refresh_model_metadata_background;
 
 /// Download the models.dev and LiteLLM data when the cache is missing or a
 /// day old, so models added just now get their context windows and prices.
+#[cfg(feature = "local")]
 pub(crate) fn refresh_model_metadata_if_stale(state_dir: &Path) -> Result<()> {
     if metadata::stale(state_dir) {
         metadata::refresh(state_dir)?;
@@ -33,18 +38,24 @@ pub(crate) fn refresh_model_metadata_if_stale(state_dir: &Path) -> Result<()> {
 }
 
 /// The global configuration file a daemon started with `--config` reads.
+#[cfg(feature = "local")]
 pub(crate) fn global_config_path(config: Option<&Path>) -> Result<PathBuf> {
     let (config, _) = resolve(config.map(Path::to_path_buf), "PRAXIS_CONFIG", None, "");
     resolved_config_path(config)
 }
 
+#[cfg(feature = "local")]
 const GLOBAL_CONFIG: &str = include_str!("config/default-global.toml");
+#[cfg(feature = "local")]
 const GLOBAL_AGENTS: &str = include_str!("config/default-global-agents.md");
+#[cfg(feature = "local")]
 const PROJECT_CONFIG: &str = include_str!("config/default-project.toml");
+#[cfg(feature = "local")]
 const PROJECT_AGENTS: &str = include_str!("config/default-project-agents.md");
 
 /// Write the global files that are not already there. Each entry is the path
 /// and whether this call created it. An existing file is left as it is.
+#[cfg(feature = "local")]
 pub fn create_global_files(config: Option<&Path>) -> Result<Vec<(PathBuf, bool)>> {
     let config_path = global_config_path(config)?;
     let dir = config_path
@@ -69,6 +80,7 @@ pub fn create_global_files(config: Option<&Path>) -> Result<Vec<(PathBuf, bool)>
 
 /// Write the project files that are not already there. A git worktree uses
 /// the main checkout, as `project_root` does.
+#[cfg(feature = "local")]
 pub fn create_project_files(workspace: &Path) -> Result<Vec<(PathBuf, bool)>> {
     let root = project_root(workspace)?;
     let praxis = root.join(".praxis");
@@ -87,6 +99,7 @@ pub fn create_project_files(workspace: &Path) -> Result<Vec<(PathBuf, bool)>> {
     ])
 }
 
+#[cfg(feature = "local")]
 fn create_new(path: &Path, bytes: &[u8]) -> Result<bool> {
     match fs::OpenOptions::new()
         .write(true)
@@ -102,6 +115,7 @@ fn create_new(path: &Path, bytes: &[u8]) -> Result<bool> {
     }
 }
 
+#[cfg(feature = "local")]
 fn create_new_dir(path: &Path) -> Result<bool> {
     match fs::create_dir(path) {
         Ok(()) => Ok(true),
@@ -110,6 +124,7 @@ fn create_new_dir(path: &Path) -> Result<bool> {
     }
 }
 
+#[cfg(feature = "local")]
 fn subscription_model(name: &str) -> bool {
     name.split_once('/').is_some_and(|(provider, _)| {
         provider == "cline-pass" || auth::builtin_provider(provider).is_some()
@@ -173,6 +188,7 @@ impl Default for Context {
     }
 }
 
+#[cfg(feature = "local")]
 impl Execution {
     pub(crate) fn filter_env(&self, command: &mut Command, env_references: &[String]) {
         for (name, _) in env::vars_os() {
@@ -192,6 +208,7 @@ impl Execution {
     }
 }
 
+#[cfg(feature = "local")]
 fn env_name_matches(pattern: &str, name: &str) -> bool {
     if !pattern.contains('*') {
         return pattern == name;
@@ -238,6 +255,7 @@ pub struct SessionConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_path: Option<PathBuf>,
 }
+#[cfg(feature = "local")]
 impl SessionConfig {
     pub(crate) fn env_references(&self) -> Vec<String> {
         let mut references = self.model.env_references.clone();
@@ -354,6 +372,7 @@ pub struct ModelSpec {
     pub pricing: ModelPrices,
 }
 
+#[cfg(feature = "local")]
 #[derive(Clone, Default)]
 pub struct ModelCatalog {
     config_path: Option<PathBuf>,
@@ -367,6 +386,7 @@ pub struct ModelCatalog {
     unset_reserve: BTreeSet<String>,
 }
 
+#[cfg(feature = "local")]
 #[derive(Clone, Default)]
 struct CatalogProvider {
     name: Option<String>,
@@ -376,6 +396,7 @@ struct CatalogProvider {
     headers: BTreeMap<String, String>,
 }
 
+#[cfg(feature = "local")]
 pub struct RuntimeModel {
     pub id: String,
     pub api: ModelApi,
@@ -723,6 +744,7 @@ pub enum McpTransport {
     StreamableHttp,
 }
 
+#[cfg(feature = "local")]
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct McpFile {
@@ -760,6 +782,7 @@ struct Model {
     reserve_output_tokens: Option<usize>,
 }
 
+#[cfg(feature = "local")]
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct ModelsFile {
@@ -768,6 +791,7 @@ struct ModelsFile {
     providers: BTreeMap<String, ProviderEntry>,
 }
 
+#[cfg(feature = "local")]
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct ProviderEntry {
@@ -788,6 +812,7 @@ struct ProviderEntry {
     models: Vec<ModelEntry>,
 }
 
+#[cfg(feature = "local")]
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct ModelEntry {
@@ -806,6 +831,7 @@ struct ModelEntry {
     cost: ModelCost,
 }
 
+#[cfg(feature = "local")]
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct ModelCost {
@@ -819,6 +845,7 @@ struct ModelCost {
     cache_write: Option<f64>,
 }
 
+#[cfg(feature = "local")]
 impl ModelCost {
     fn is_empty(&self) -> bool {
         self.input.is_none()
@@ -830,9 +857,11 @@ impl ModelCost {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(not(feature = "local"), allow(dead_code))]
 struct Workspace {
     memory_dir: PathBuf,
 }
+#[cfg(feature = "local")]
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Project {
@@ -840,6 +869,7 @@ struct Project {
     /// Hooks of a trusted project. An untrusted one's file is not read.
     hooks: Vec<Hook>,
 }
+#[cfg(feature = "local")]
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ProjectMemory {
@@ -866,6 +896,7 @@ impl TrustStatus {
     }
 }
 
+#[cfg(feature = "local")]
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 struct TrustFile {
@@ -879,6 +910,7 @@ pub struct ProjectTrust {
     pub status: TrustStatus,
 }
 
+#[cfg(feature = "local")]
 impl ProjectTrust {
     pub fn from_options(opts: &Options) -> Result<Self> {
         let workspace = match &opts.workspace {
@@ -925,6 +957,7 @@ impl ProjectTrust {
 /// Replace `path` with `bytes` through a temporary file in its directory, so a
 /// reader sees the old file or the new one. The file is readable by its owner
 /// only, which `auth.json` needs.
+#[cfg(feature = "local")]
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path
         .parent()
@@ -938,6 +971,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "local")]
 pub struct Config {
     pub workspace: PathBuf,
     pub state_dir: PathBuf,
@@ -992,6 +1026,7 @@ fn decode<T: serde::de::DeserializeOwned>(table: &toml::Table, path: &Path) -> R
         .map_err(|e: toml::de::Error| format!("{}: {e}", path.display()).into())
 }
 
+#[cfg(feature = "local")]
 fn load_mcp(
     config_path: &Path,
     workspace: &Path,
@@ -1060,6 +1095,7 @@ fn load_mcp(
     Ok(Mcp { servers })
 }
 
+#[cfg(feature = "local")]
 fn read_mcp(path: &Path) -> Result<McpFile> {
     match fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text)
@@ -1069,6 +1105,7 @@ fn read_mcp(path: &Path) -> Result<McpFile> {
     }
 }
 
+#[cfg(feature = "local")]
 fn overrides_only_fields(server: &McpServer) -> bool {
     server.args.is_empty()
         && server.env.is_empty()
@@ -1077,6 +1114,7 @@ fn overrides_only_fields(server: &McpServer) -> bool {
         && server.timeout.is_none()
 }
 
+#[cfg(feature = "local")]
 fn expand_option(value: &mut Option<String>) -> Result<()> {
     if let Some(raw) = value {
         *raw = expand_config_value(raw)?;
@@ -1084,6 +1122,7 @@ fn expand_option(value: &mut Option<String>) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "local")]
 fn expand_values(values: &mut [String]) -> Result<()> {
     for value in values {
         *value = expand_config_value(value)?;
@@ -1091,6 +1130,7 @@ fn expand_values(values: &mut [String]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "local")]
 fn workspace() -> Result<PathBuf> {
     let cwd = env::current_dir()?;
     if let Ok(out) = Command::new("git")
@@ -1106,6 +1146,7 @@ fn workspace() -> Result<PathBuf> {
     Ok(cwd)
 }
 
+#[cfg(feature = "local")]
 fn project_config(workspace: &Path) -> PathBuf {
     workspace.join(".praxis/project.toml")
 }
@@ -1118,6 +1159,7 @@ fn project_config(workspace: &Path) -> PathBuf {
 /// the listed worktrees: a `.git` file or `core.worktree` pointing elsewhere
 /// does not make a directory part of another project. Anything else is its
 /// own project.
+#[cfg(feature = "local")]
 pub(crate) fn project_root(workspace: &Path) -> Result<PathBuf> {
     let git = |dir: &Path, args: &[&str]| {
         Command::new("git")
@@ -1167,15 +1209,20 @@ pub(crate) fn project_root(workspace: &Path) -> Result<PathBuf> {
     )
 }
 
+fn home_dir() -> Result<PathBuf> {
+    env::var_os("HOME")
+        .filter(|s| !s.is_empty())
+        .or_else(|| cfg!(windows).then(|| env::var_os("USERPROFILE")).flatten())
+        .map(PathBuf::from)
+        .ok_or_else(|| "HOME is not set".into())
+}
+
 pub fn resolve_state_dir(cli: Option<&Path>) -> Result<PathBuf> {
     let state = match cli {
         Some(path) => path.to_path_buf(),
         None => match env::var_os("PRAXIS_STATE_DIR") {
             Some(path) => PathBuf::from(path),
-            None => env::var_os("HOME")
-                .map(PathBuf::from)
-                .ok_or("HOME is not set")?
-                .join(".local/state/praxis"),
+            None => home_dir()?.join(".local/state/praxis"),
         },
     };
     Ok(if state.is_relative() {
@@ -1188,10 +1235,7 @@ pub fn resolve_state_dir(cli: Option<&Path>) -> Result<PathBuf> {
 fn resolved_config_path(config: Option<PathBuf>) -> Result<PathBuf> {
     let path = match config {
         Some(path) => path,
-        None => env::var_os("HOME")
-            .map(PathBuf::from)
-            .ok_or("HOME is not set")?
-            .join(".config/praxis/config.toml"),
+        None => home_dir()?.join(".config/praxis/config.toml"),
     };
     Ok(if path.is_relative() {
         env::current_dir()?.join(path)
@@ -1200,6 +1244,7 @@ fn resolved_config_path(config: Option<PathBuf>) -> Result<PathBuf> {
     })
 }
 
+#[cfg(feature = "local")]
 fn read_trust_file(state_dir: &Path) -> Result<TrustFile> {
     let path = state_dir.join("projects.toml");
     match fs::read_to_string(&path) {
@@ -1210,6 +1255,7 @@ fn read_trust_file(state_dir: &Path) -> Result<TrustFile> {
     }
 }
 
+#[cfg(feature = "local")]
 fn read_trust(state_dir: &Path, root: &Path) -> Result<TrustStatus> {
     Ok(match read_trust_file(state_dir)?.projects.get(root) {
         Some(true) => TrustStatus::Trusted,
@@ -1218,6 +1264,7 @@ fn read_trust(state_dir: &Path, root: &Path) -> Result<TrustStatus> {
     })
 }
 
+#[cfg(feature = "local")]
 pub fn set_project_trust(state_dir: &Path, workspace: &Path, trusted: bool) -> Result<()> {
     let trust = ProjectTrust::resolve(workspace.canonicalize()?, state_dir.to_path_buf())?;
     trust.record(trusted)
@@ -1283,6 +1330,7 @@ pub fn reasoning_effort(value: &str) -> Option<&'static str> {
         .find(|effort| *effort == value)
 }
 
+#[cfg(feature = "local")]
 fn prices(prices: ModelPrices) -> Result<ModelPrices> {
     if [
         prices.input,
@@ -1299,6 +1347,7 @@ fn prices(prices: ModelPrices) -> Result<ModelPrices> {
     Ok(prices)
 }
 
+#[cfg(feature = "local")]
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum MergeMode {
     Builtin,
@@ -1306,6 +1355,7 @@ enum MergeMode {
     User,
 }
 
+#[cfg(feature = "local")]
 impl ModelCatalog {
     /// Add every variable a provider or model of the catalog reads a key or
     /// header from, so child processes see none of them.
@@ -1821,6 +1871,7 @@ impl ModelCatalog {
     }
 }
 
+#[cfg(feature = "local")]
 static BUILTIN_CATALOG: LazyLock<ModelCatalog> = LazyLock::new(|| {
     let mut catalog = ModelCatalog::default();
     catalog
@@ -1833,12 +1884,14 @@ static BUILTIN_CATALOG: LazyLock<ModelCatalog> = LazyLock::new(|| {
     catalog
 });
 
+#[cfg(feature = "local")]
 fn builtin_catalog() -> &'static ModelCatalog {
     &BUILTIN_CATALOG
 }
 
 /// Provider ids in the order `builtin-models.json` lists them. The catalog
 /// keeps them sorted by id, but the default model follows the file order.
+#[cfg(feature = "local")]
 fn builtin_provider_order() -> Vec<String> {
     #[derive(Deserialize)]
     struct File {
@@ -1851,6 +1904,7 @@ fn builtin_provider_order() -> Vec<String> {
         .collect()
 }
 
+#[cfg(feature = "local")]
 pub(crate) fn builtin_auth_providers() -> Vec<AuthProvider> {
     let order = builtin_provider_order();
     let rank = |id: &str| order.iter().position(|ordered| ordered == id);
@@ -1869,6 +1923,7 @@ pub(crate) fn builtin_auth_providers() -> Vec<AuthProvider> {
     providers
 }
 
+#[cfg(feature = "local")]
 pub(crate) fn resolve_config_value(value: &str) -> Result<String> {
     if let Some(command) = value.strip_prefix('!') {
         let output = Command::new("/bin/sh")
@@ -1885,12 +1940,14 @@ pub(crate) fn resolve_config_value(value: &str) -> Result<String> {
     expand_config_value(value)
 }
 
+#[cfg(feature = "local")]
 fn expand_config_value(value: &str) -> Result<String> {
     shellexpand::full(value)
         .map(|value| value.into_owned())
         .map_err(|error| format!("config environment error: {error}").into())
 }
 
+#[cfg(feature = "local")]
 fn collect_env_references(value: &str, references: &mut BTreeSet<String>) {
     shellexpand::env_with_context_no_errors(value, |name| {
         references.insert(name.to_owned());
@@ -1898,6 +1955,7 @@ fn collect_env_references(value: &str, references: &mut BTreeSet<String>) {
     });
 }
 
+#[cfg(feature = "local")]
 impl ModelPrices {
     pub fn cost(
         &self,
@@ -1944,9 +2002,13 @@ impl ModelPrices {
     }
 }
 
+#[cfg(feature = "local")]
 fn price_report(price: Option<f64>) -> String {
     price.map_or_else(|| "unknown".into(), |price| price.to_string())
 }
+
+#[cfg(not(feature = "local"))]
+pub struct Config;
 
 impl Config {
     pub fn path(opts: &Options) -> Result<PathBuf> {
@@ -1954,6 +2016,13 @@ impl Config {
         resolved_config_path(config)
     }
 
+    pub fn effort_report(effort: Option<&str>) -> String {
+        format!("effort {}", effort.unwrap_or("default"))
+    }
+}
+
+#[cfg(feature = "local")]
+impl Config {
     pub fn refresh_models(&self, force: bool) -> Result<bool> {
         let builtin = catalog::refresh(&self.state_dir, force)?;
         if !force {
@@ -2573,10 +2642,6 @@ impl Config {
         providers
     }
 
-    pub fn effort_report(effort: Option<&str>) -> String {
-        format!("effort {}", effort.unwrap_or("default"))
-    }
-
     pub fn show_json(&self) -> serde_json::Value {
         serde_json::Value::Object(
             self.fields
@@ -2610,7 +2675,7 @@ impl Config {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "local"))]
 mod tests {
     use super::{Config, ModelApi, ModelCatalog, ModelPrices, Options, env_name_matches};
     use std::{fs, path::Path};

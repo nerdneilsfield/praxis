@@ -1,8 +1,13 @@
+#[cfg(feature = "local")]
 mod codex;
+#[cfg(feature = "local")]
 mod minimax;
+#[cfg(feature = "local")]
 mod zcode;
 use crate::Result;
+#[cfg(feature = "local")]
 use jsonwebtoken::dangerous::insecure_decode_claims;
+#[cfg(feature = "local")]
 use oauth2::{
     ClientId, DeviceAuthorizationUrl, RefreshToken, Scope, StandardDeviceAuthorizationResponse,
     TokenResponse, TokenUrl,
@@ -10,8 +15,11 @@ use oauth2::{
     http::{HeaderMap, HeaderValue, header},
     reqwest::Client as OAuthHttpClient,
 };
+#[cfg(feature = "local")]
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "local")]
 use serde_json::{Map, Value};
+#[cfg(feature = "local")]
 use std::{
     fs,
     io::{self, IsTerminal, Write},
@@ -23,26 +31,42 @@ use std::{
 pub const CUSTOM_PROVIDER_ID: &str = "__custom__";
 pub const ADD_ACCOUNT_ID: &str = "__add_account__";
 
+#[cfg(feature = "local")]
 const OPENAI_CODEX: &str = "openai-codex";
+#[cfg(feature = "local")]
 const GITHUB_COPILOT: &str = "github-copilot";
+#[cfg(feature = "local")]
 const KIMI_CODING: &str = "kimi-coding";
+#[cfg(feature = "local")]
 const GITHUB_COPILOT_CLIENT_ID: &str = "Iv1.b507a08c87ecfe98";
+#[cfg(feature = "local")]
 const KIMI_CODING_CLIENT_ID: &str = "17e5f671-d194-4dfb-9706-5516cb48c098";
+#[cfg(feature = "local")]
 const GITHUB_DEVICE_CODE_URL: &str = "https://github.com/login/device/code";
+#[cfg(feature = "local")]
 const GITHUB_ACCESS_TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
+#[cfg(feature = "local")]
 const GITHUB_COPILOT_TOKEN_URL: &str = "https://api.github.com/copilot_internal/v2/token";
+#[cfg(feature = "local")]
 const KIMI_DEVICE_CODE_URL: &str = "https://auth.kimi.com/api/oauth/device_authorization";
+#[cfg(feature = "local")]
 const KIMI_TOKEN_URL: &str = "https://auth.kimi.com/api/oauth/token";
+#[cfg(feature = "local")]
 const GITHUB_COPILOT_USER_AGENT: &str = "GitHubCopilotChat/0.35.0";
+#[cfg(feature = "local")]
 const PRAXIS_USER_AGENT: &str = concat!("praxis/", env!("CARGO_PKG_VERSION"));
+#[cfg(feature = "local")]
 const REFRESH_MARGIN_MS: u64 = 5 * 60 * 1000;
+#[cfg(feature = "local")]
 const AUTH_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(feature = "local")]
 const COPILOT_HEADERS: &[(&str, &str)] = &[
     ("user-agent", GITHUB_COPILOT_USER_AGENT),
     ("editor-version", "vscode/1.107.0"),
     ("editor-plugin-version", "copilot-chat/0.35.0"),
     ("copilot-integration-id", "vscode-chat"),
 ];
+#[cfg(feature = "local")]
 const KIMI_HEADERS: &[(&str, &str)] = &[
     ("user-agent", PRAXIS_USER_AGENT),
     ("x-msh-platform", "praxis"),
@@ -64,6 +88,7 @@ pub struct AuthProvider {
     pub base_url: Option<String>,
 }
 
+#[cfg(feature = "local")]
 pub fn auth_method(provider: &str) -> AuthMethod {
     match provider {
         OPENAI_CODEX
@@ -76,22 +101,27 @@ pub fn auth_method(provider: &str) -> AuthMethod {
     }
 }
 
+#[cfg(feature = "local")]
 static BUILTIN_PROVIDERS: LazyLock<Vec<AuthProvider>> =
     LazyLock::new(crate::config::builtin_auth_providers);
 
+#[cfg(feature = "local")]
 pub fn builtin_providers() -> impl Iterator<Item = &'static AuthProvider> {
     BUILTIN_PROVIDERS.iter()
 }
 
+#[cfg(feature = "local")]
 pub fn builtin_provider(provider: &str) -> Option<&'static AuthProvider> {
     builtin_providers().find(|candidate| candidate.id == provider)
 }
 
+#[cfg(feature = "local")]
 pub fn oauth_provider(provider: &str) -> Option<&'static AuthProvider> {
     builtin_provider(provider).filter(|provider| provider.method == AuthMethod::OAuth)
 }
 
 /// OAuth credentials returned to the model runtime.
+#[cfg(feature = "local")]
 pub struct Credentials {
     pub access_token: String,
     pub account_id: Option<String>,
@@ -148,6 +178,7 @@ pub fn split_account_key(key: &str) -> (&str, Option<&str>) {
     }
 }
 
+#[cfg(feature = "local")]
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredCredential {
@@ -161,12 +192,14 @@ struct StoredCredential {
 }
 
 /// Owns the private Pi-format `auth.json` and global `active-accounts.json` next to `config.toml`.
+#[cfg(feature = "local")]
 #[derive(Clone)]
 pub struct AuthStore {
     path: PathBuf,
     active_path: PathBuf,
 }
 
+#[cfg(feature = "local")]
 impl AuthStore {
     pub fn new(config_path: impl AsRef<Path>) -> Self {
         let config_path = config_path.as_ref();
@@ -490,6 +523,7 @@ impl AuthStore {
     }
 }
 
+#[cfg(feature = "local")]
 fn credential_status(provider: &str, value: Option<Value>) -> Result<Status> {
     let Some(value) = value else {
         return Ok(Status::LoggedOut);
@@ -532,6 +566,7 @@ pub enum AuthCommand {
     Status,
 }
 
+#[cfg(feature = "local")]
 fn prompt_line(prompt: &str) -> Result<String> {
     if io::stdin().is_terminal() {
         print!("{prompt}");
@@ -545,6 +580,7 @@ fn prompt_line(prompt: &str) -> Result<String> {
     Ok(line.trim().to_owned())
 }
 
+#[cfg(feature = "local")]
 fn prompt_secret(prompt: &str) -> Result<String> {
     if io::stdin().is_terminal() {
         Ok(rpassword::prompt_password(prompt)?.trim().to_owned())
@@ -553,6 +589,7 @@ fn prompt_secret(prompt: &str) -> Result<String> {
     }
 }
 
+#[cfg(feature = "local")]
 pub(crate) fn parse_custom_api_choice(raw: &str) -> Result<crate::config::ModelApi> {
     match raw.trim() {
         "1" => Ok(crate::config::ModelApi::OpenaiResponses),
@@ -621,6 +658,7 @@ impl AuthCommand {
         }
     }
 
+    #[cfg(feature = "local")]
     pub async fn execute(
         self,
         config_path: &Path,
@@ -712,6 +750,7 @@ impl AuthCommand {
 }
 
 /// Connect a custom provider and say how many models it has.
+#[cfg(feature = "local")]
 pub(crate) async fn connect_custom(
     config_path: &Path,
     store: &AuthStore,
@@ -760,6 +799,7 @@ pub fn format_provider_status<'a>(
     }
 }
 
+#[cfg(feature = "local")]
 fn find_provider<'a>(providers: &'a [AuthProvider], id: &str) -> Result<&'a AuthProvider> {
     providers
         .iter()
@@ -767,6 +807,7 @@ fn find_provider<'a>(providers: &'a [AuthProvider], id: &str) -> Result<&'a Auth
         .ok_or_else(|| format!("unknown login provider {id:?}").into())
 }
 
+#[cfg(feature = "local")]
 fn provider_label_or_saved(
     providers: &[AuthProvider],
     store: &AuthStore,
@@ -781,6 +822,7 @@ fn provider_label_or_saved(
     Err(format!("unknown login provider {id:?}").into())
 }
 
+#[cfg(feature = "local")]
 fn oauth_credential(provider: &str, value: Value) -> Result<StoredCredential> {
     let credential: StoredCredential =
         serde_json::from_value(value).map_err(|error| format!("invalid auth.json: {error}"))?;
@@ -794,6 +836,7 @@ fn oauth_credential(provider: &str, value: Value) -> Result<StoredCredential> {
     Ok(credential)
 }
 
+#[cfg(feature = "local")]
 fn account_http() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -801,6 +844,7 @@ fn account_http() -> Result<reqwest::Client> {
         .build()?)
 }
 
+#[cfg(feature = "local")]
 fn oauth_http(provider: &str) -> Result<OAuthHttpClient> {
     OAuthHttpClient::builder()
         .redirect(oauth2::reqwest::redirect::Policy::none())
@@ -810,6 +854,7 @@ fn oauth_http(provider: &str) -> Result<OAuthHttpClient> {
         .map_err(|error| format!("could not build OAuth HTTP client: {error}").into())
 }
 
+#[cfg(feature = "local")]
 fn oauth_headers(provider: &str) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
@@ -827,6 +872,7 @@ fn oauth_headers(provider: &str) -> HeaderMap {
     headers
 }
 
+#[cfg(feature = "local")]
 async fn device_token(
     http: &OAuthHttpClient,
     client_id: &str,
@@ -857,6 +903,7 @@ async fn device_token(
         .await?)
 }
 
+#[cfg(feature = "local")]
 async fn exchange_copilot_token(
     http: &OAuthHttpClient,
     token_url: &str,
@@ -890,6 +937,7 @@ async fn exchange_copilot_token(
     })
 }
 
+#[cfg(feature = "local")]
 async fn refresh_kimi(
     http: &OAuthHttpClient,
     token_url: &str,
@@ -906,6 +954,7 @@ async fn refresh_kimi(
         .map_err(|error| format!("{label} token refresh failed: {error}").into())
 }
 
+#[cfg(feature = "local")]
 fn kimi_credential(
     token: &BasicTokenResponse,
     previous_refresh: Option<&str>,
@@ -932,6 +981,7 @@ fn kimi_credential(
     })
 }
 
+#[cfg(feature = "local")]
 fn login_report(
     info: &AuthProvider,
     account: Option<&str>,
@@ -951,17 +1001,20 @@ fn login_report(
     }
 }
 
+#[cfg(feature = "local")]
 #[derive(Deserialize)]
 struct Claims {
     #[serde(rename = "https://api.openai.com/auth")]
     openai: OpenAiClaims,
 }
 
+#[cfg(feature = "local")]
 #[derive(Deserialize)]
 struct OpenAiClaims {
     chatgpt_account_id: String,
 }
 
+#[cfg(feature = "local")]
 fn account_id(access_token: &str) -> Result<String> {
     let claims: Claims = insecure_decode_claims(access_token)
         .map_err(|_| "failed to extract chatgpt_account_id from access token")?;
@@ -972,6 +1025,7 @@ fn account_id(access_token: &str) -> Result<String> {
     Ok(account_id)
 }
 
+#[cfg(feature = "local")]
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -979,6 +1033,7 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+#[cfg(feature = "local")]
 fn read_json_map(path: &Path, invalid_message: &str) -> Result<Map<String, Value>> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
@@ -988,6 +1043,7 @@ fn read_json_map(path: &Path, invalid_message: &str) -> Result<Map<String, Value
     serde_json::from_str(&text).map_err(|error| format!("{invalid_message}: {error}").into())
 }
 
+#[cfg(feature = "local")]
 fn active_account_from(map: &Map<String, Value>, provider: &str) -> Result<Option<String>> {
     match map.get(provider) {
         None => Ok(None),
@@ -998,6 +1054,7 @@ fn active_account_from(map: &Map<String, Value>, provider: &str) -> Result<Optio
     }
 }
 
+#[cfg(feature = "local")]
 fn remove_or_write_json(path: &Path, data: &Map<String, Value>) -> Result<()> {
     if data.is_empty() {
         match fs::remove_file(path) {
@@ -1010,13 +1067,14 @@ fn remove_or_write_json(path: &Path, data: &Map<String, Value>) -> Result<()> {
     }
 }
 
+#[cfg(feature = "local")]
 fn write_private_json(path: &Path, data: &Map<String, Value>) -> Result<()> {
     let mut bytes = serde_json::to_vec_pretty(data)?;
     bytes.push(b'\n');
     crate::config::write_atomic(path, &bytes)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "local"))]
 mod tests {
     use super::*;
     use httpmock::prelude::*;

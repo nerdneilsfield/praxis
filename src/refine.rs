@@ -1,5 +1,9 @@
-use crate::{Result, cancel::Cancellation};
+use crate::Result;
+#[cfg(feature = "local")]
+use crate::cancel::Cancellation;
+#[cfg(feature = "local")]
 use serde_json::Value;
+#[cfg(feature = "local")]
 use std::{
     fs,
     io::{self, ErrorKind},
@@ -7,12 +11,14 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+#[cfg(feature = "local")]
 /// A file the model asked for, with the full text it wants on disk.
 pub(crate) struct Patch {
     pub path: String,
     pub content: String,
 }
 
+#[cfg(feature = "local")]
 pub(crate) enum Outcome {
     Applied,
     Rejected,
@@ -42,6 +48,7 @@ pub fn accept_answer(line: &str) -> bool {
     line.eq_ignore_ascii_case("y") || line.eq_ignore_ascii_case("yes")
 }
 
+#[cfg(feature = "local")]
 /// The text patch the model proposed, as a list of full file replacements.
 pub(crate) fn parse(text: &str) -> Result<Vec<Patch>> {
     let body = text.trim();
@@ -81,6 +88,7 @@ pub(crate) fn parse(text: &str) -> Result<Vec<Patch>> {
 /// real directory, or not exist yet. A link anywhere on the way would let a
 /// write leave the memory directory, so it is refused. The root itself is
 /// taken as given: system aliases such as /var are not this check's concern.
+#[cfg(feature = "local")]
 pub(crate) fn guard(root: &Path, dir: &Path) -> Result<()> {
     let relative = dir.strip_prefix(root).map_err(|_| {
         format!(
@@ -115,6 +123,7 @@ pub(crate) fn guard(root: &Path, dir: &Path) -> Result<()> {
 /// Resolve one proposed name inside the memory directory. Only a plain
 /// Markdown file name of that directory is allowed: no directories, no
 /// traversal, no AGENTS.md, and nothing that is a link or shares its inode.
+#[cfg(feature = "local")]
 pub(crate) fn target(root: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
     let mut parts = Path::new(name).components();
     if !matches!(
@@ -139,6 +148,7 @@ pub(crate) fn target(root: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
 }
 
 /// A regular file that nothing else links to, or a name that does not exist.
+#[cfg(feature = "local")]
 pub(crate) fn plain(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -156,6 +166,7 @@ pub(crate) fn plain(path: &Path) -> Result<()> {
     }
 }
 
+#[cfg(feature = "local")]
 fn read(path: &Path) -> Result<String> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(text),
@@ -170,6 +181,7 @@ fn read(path: &Path) -> Result<String> {
 /// boundary is checked again after every answer, so a directory replaced by a
 /// link while the diff was on screen cannot receive the write. A missing
 /// directory is created only now, after the user accepted.
+#[cfg(feature = "local")]
 pub(crate) fn apply(
     root: &Path,
     dir: &Path,
@@ -186,6 +198,7 @@ pub(crate) fn apply(
     )
 }
 
+#[cfg(feature = "local")]
 fn apply_one(
     resolve: impl Fn() -> Result<PathBuf>,
     patch: &Patch,
@@ -248,6 +261,7 @@ fn apply_one(
 /// escaped so that displayed content cannot imitate the confirmation prompt.
 /// Lines are split on the newline itself, so a text that only differs in its
 /// final newline still shows a changed line.
+#[cfg(feature = "local")]
 pub(crate) fn diff(old: &str, new: &str) -> String {
     let old: Vec<&str> = old.split('\n').collect();
     let new: Vec<&str> = new.split('\n').collect();
@@ -300,6 +314,7 @@ pub(crate) fn visible(line: &str) -> String {
 /// entry file counts as empty. The entry is checked right before it is read,
 /// so a link below the memory directory is refused instead of read into the
 /// request.
+#[cfg(feature = "local")]
 pub(crate) fn instruction(root: &Path, scope: &str, dir: &Path) -> Result<String> {
     let entry = target(root, dir, "MEMORY.md")?;
     let mut out = format!(
@@ -318,6 +333,7 @@ pub(crate) fn instruction(root: &Path, scope: &str, dir: &Path) -> Result<String
 /// Resolve one proposed workspace-relative file path for distill. Allows
 /// ordinary scripts and nested files such as `.agents/skills/<name>/SKILL.md`,
 /// while refusing traversal, `.git`, `AGENTS.md`, links and non-regular files.
+#[cfg(feature = "local")]
 fn distill_target(root: &Path, relative: &str) -> Result<PathBuf> {
     if relative.is_empty() || relative.chars().any(char::is_control) {
         return Err(format!("distill refused '{relative}': invalid path").into());
@@ -355,6 +371,7 @@ fn distill_target(root: &Path, relative: &str) -> Result<PathBuf> {
 /// Built-in distill prompt: asks the model to package reusable work from this
 /// session into standalone workspace scripts and/or project Skills using the
 /// existing `files` JSON format.
+#[cfg(feature = "local")]
 pub(crate) fn distill_instruction(goal: &str) -> String {
     let goal = goal.trim();
     let goal_line = if goal.is_empty() {
@@ -382,6 +399,7 @@ pub(crate) fn distill_instruction(goal: &str) -> String {
 /// Every path is validated before any diff is shown; missing parent directories
 /// are created only after acceptance, and files starting with `#!` are marked
 /// executable.
+#[cfg(feature = "local")]
 pub(crate) fn apply_distill(
     root: &Path,
     text: &str,
@@ -423,7 +441,7 @@ pub(crate) fn apply_distill(
     Ok(report)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "local"))]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;

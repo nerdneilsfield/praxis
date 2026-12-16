@@ -4,7 +4,6 @@ use crate::{
     config::SandboxMode,
     config::SessionConfig,
     context::Snapshot,
-    images::ImageRef,
     mode::Mode,
     process::Registry as ProcessRegistry,
     todo::{self, TodoInput, TodoItem},
@@ -22,20 +21,11 @@ use std::{
 /// their arrival at a watcher are in the same order.
 static ORDER: Mutex<()> = Mutex::new(());
 
+pub use crate::history_types::InboxEntry;
+pub(crate) use crate::history_types::{BoardSession, Event, output_text};
+
 pub(crate) const UNKNOWN: &str =
     "result unknown: the execution did not finish before the session ended";
-
-#[derive(serde::Deserialize)]
-pub(crate) struct Event {
-    pub seq: i64,
-    /// The row of the event in the history of every session, in write order.
-    #[serde(default)]
-    pub cursor: i64,
-    #[serde(rename = "turn_id")]
-    pub turn: String,
-    pub kind: String,
-    pub payload: Value,
-}
 
 /// The latest goal state of a session, rebuilt from its events.
 #[derive(Clone, Debug, serde::Serialize)]
@@ -63,16 +53,6 @@ pub(crate) struct AutoState {
     pub started_at: i64,
     pub turns_used: u32,
     pub spent_usd: f64,
-}
-
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
-pub struct InboxEntry {
-    pub seq: i64,
-    pub kind: String,
-    pub text: String,
-    pub target_turn: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub images: Vec<ImageRef>,
 }
 
 /// The kinds that say what happened to a session. A watcher gets these and
@@ -723,24 +703,6 @@ pub fn summaries(workspace: Option<&Path>, state: &Path, children: bool) -> Resu
             },
         )
         .collect()
-}
-
-/// A session as the TUI board lists it.
-#[derive(Clone)]
-pub(crate) struct BoardSession {
-    pub id: String,
-    pub parent: Option<String>,
-    pub title: String,
-    pub name: Option<String>,
-    pub group: Option<String>,
-    pub failed: bool,
-    pub pending: usize,
-    /// Depth of the latest turn.
-    pub depth: u32,
-    /// Wakes other sessions have started since the user's last message.
-    pub unattended: u32,
-    /// The unattended cap was hit and has not been cleared.
-    pub limited: bool,
 }
 
 /// The owner and name of a session, when the session exists.
@@ -2870,18 +2832,6 @@ impl History {
             |r| r.get(0),
         )?;
         Ok(self.state.join(path))
-    }
-}
-
-/// Tool result recorded for a finished execution, including the error text of
-/// an execution that failed.
-pub(crate) fn output_text(payload: &Value) -> String {
-    match payload.get("output").and_then(Value::as_str) {
-        Some(output) => output.to_owned(),
-        None => match payload.get("error").and_then(Value::as_str) {
-            Some(error) => format!("error: {error}"),
-            None => String::new(),
-        },
     }
 }
 

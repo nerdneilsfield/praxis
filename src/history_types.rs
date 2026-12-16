@@ -1,0 +1,54 @@
+use crate::images::ImageRef;
+use serde_json::Value;
+
+#[derive(serde::Deserialize)]
+pub(crate) struct Event {
+    pub seq: i64,
+    /// The row of the event in the history of every session, in write order.
+    #[serde(default)]
+    pub cursor: i64,
+    #[serde(rename = "turn_id")]
+    pub turn: String,
+    pub kind: String,
+    pub payload: Value,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct InboxEntry {
+    pub seq: i64,
+    pub kind: String,
+    pub text: String,
+    pub target_turn: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageRef>,
+}
+
+/// A session as the TUI board lists it.
+#[derive(Clone)]
+pub(crate) struct BoardSession {
+    pub id: String,
+    pub parent: Option<String>,
+    pub title: String,
+    pub name: Option<String>,
+    pub group: Option<String>,
+    pub failed: bool,
+    pub pending: usize,
+    /// Depth of the latest turn.
+    pub depth: u32,
+    /// Wakes other sessions have started since the user's last message.
+    pub unattended: u32,
+    /// The unattended cap was hit and has not been cleared.
+    pub limited: bool,
+}
+
+/// Tool result recorded for a finished execution, including the error text of
+/// an execution that failed.
+pub(crate) fn output_text(payload: &Value) -> String {
+    match payload.get("output").and_then(Value::as_str) {
+        Some(output) => output.to_owned(),
+        None => match payload.get("error").and_then(Value::as_str) {
+            Some(error) => format!("error: {error}"),
+            None => String::new(),
+        },
+    }
+}

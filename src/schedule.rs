@@ -137,6 +137,7 @@ pub(crate) fn first_run(kind: ScheduleKind, spec: &str, now_ms: i64) -> Result<(
 }
 
 /// Compute the next occurrence strictly after `now_ms` for a repeating schedule.
+#[cfg(feature = "local")]
 pub(crate) fn next_run(kind: ScheduleKind, spec: &str, now_ms: i64) -> Result<i64> {
     match kind {
         ScheduleKind::At => Err("at schedule does not repeat".into()),

@@ -3,16 +3,44 @@ name = "praxis"
 version = "0.3.2"
 edition = "2024"
 
+[features]
+default = ["local"]
+local = [
+    "dep:rusqlite",
+    "dep:libc",
+    "dep:indexmap",
+    "dep:rmcp",
+    "dep:serde-saphyr",
+    "dep:walkdir",
+    "dep:genai",
+    "dep:backon",
+    "dep:httpdate",
+    "dep:reqwest",
+    "dep:htmd",
+    "dep:encoding_rs",
+    "dep:jsonwebtoken",
+    "dep:oauth2",
+    "dep:rpassword",
+    "dep:rand",
+    "dep:webbrowser",
+    "dep:uuid",
+    "dep:rustix",
+    "dep:sysinfo",
+    "dep:landlock",
+    "dep:seccompiler",
+    "jsonrpsee/server-core",
+]
+
 [dependencies]
 serde_json = "1"
-indexmap = { version = "2.15.0", features = ["serde"] }
-rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
+indexmap = { version = "2.15.0", features = ["serde"], optional = true }
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"], optional = true }
 toml = "1.2"
 serde = { version = "1.0.230", features = ["derive"] }
 sha2 = "0.10.9"
-libc = "0.2.191"
-tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "sync", "net", "io-util", "io-std", "process"] }
-jsonrpsee = { version = "0.26", features = ["server-core", "async-client", "jsonrpsee-types"] }
+libc = { version = "0.2.191", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "sync", "net", "io-util", "io-std", "process", "signal"] }
+jsonrpsee = { version = "0.26", features = ["async-client", "jsonrpsee-types"] }
 schemars = "1"
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 crossterm = { version = "0.29", features = ["osc52", "event-stream"] }
@@ -23,7 +51,7 @@ mdwright-latex = "0.1.3"
 mermaid-text = "0.58"
 terminal-colorsaurus = "1.0.3"
 futures-util = "0.3.34"
-rmcp = { version = "3.14.0", default-features = false, features = [
+rmcp = { version = "3.14.0", default-features = false, optional = true, features = [
     "base64",
     "client",
     "macros",
@@ -32,39 +60,41 @@ rmcp = { version = "3.14.0", default-features = false, features = [
     "transport-streamable-http-client-reqwest",
     "reqwest",
 ] }
-serde-saphyr = { version = "3.1.0", default-features = false, features = ["deserialize"] }
-walkdir = "3.1.1"
+serde-saphyr = { version = "3.1.0", default-features = false, features = ["deserialize"], optional = true }
+walkdir = { version = "3.1.1", optional = true }
 shellexpand = "3.1.2"
-genai = "0.7"
-backon = { version = "1.7", default-features = false, features = ["std"] }
-httpdate = "1"
+genai = { version = "0.7", optional = true }
+backon = { version = "1.7", default-features = false, features = ["std"], optional = true }
+httpdate = { version = "1", optional = true }
 url = "2.5.9"
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form"] }
-htmd = "0.7"
-encoding_rs = "0.8"
-jsonwebtoken = { version = "12.0.0", default-features = false }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form"], optional = true }
+htmd = { version = "0.7", optional = true }
+encoding_rs = { version = "0.8", optional = true }
+jsonwebtoken = { version = "12.0.0", default-features = false, optional = true }
 tempfile = "3"
-oauth2 = { version = "5.0.0", default-features = false, features = ["reqwest", "rustls-tls"] }
-rpassword = "7"
-rand = "0.10"
-webbrowser = { version = "1.2.8", default-features = false }
+oauth2 = { version = "5.0.0", default-features = false, features = ["reqwest", "rustls-tls"], optional = true }
+rpassword = { version = "7", optional = true }
+rand = { version = "0.10", optional = true }
+webbrowser = { version = "1.2.8", default-features = false, optional = true }
 clap = { version = "4.6", features = ["derive"] }
 agent-client-protocol = { version = "5.9.0", features = ["stdio"] }
-signal-hook = "0.3"
 humantime = "2.4"
-uuid = { version = "1.29.3", features = ["v4"] }
+uuid = { version = "1.29.3", features = ["v4"], optional = true }
 croner = "5"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-rustix = { version = "1.1.6", features = ["net"] }
+rustix = { version = "1.1.6", features = ["net"], optional = true }
 base64 = "0.23"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 arboard = { version = "3.7", features = ["wayland-data-control"] }
 ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
-sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+sysinfo = { version = "0.40", default-features = false, features = ["system"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-landlock = "0.4.8"
-seccompiler = "0.5.0"
+landlock = { version = "0.4.8", optional = true }
+seccompiler = { version = "0.5.0", optional = true }
 
 [dev-dependencies]
 agent-client-protocol = { version = "5.9.0", features = ["process"] }

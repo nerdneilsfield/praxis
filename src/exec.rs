@@ -2,12 +2,17 @@
 //! daemon turn, or the events of a turn run in this process, become the
 //! command's output and its outcome.
 
+#[cfg(feature = "local")]
 use crate::{
-    ControlOp, Result, Session, TurnOp,
+    ControlOp, Session,
     cancel::Cancellation,
     config::{Config, SandboxMode},
     daemon,
     history::Event,
+    undo::Approver as UndoApprover,
+};
+use crate::{
+    Result, TurnOp,
     refine::{Approver, accept_answer},
     rpc::{
         client::{RpcClient, RpcClientError, RpcTarget, rpc_error},
@@ -17,14 +22,15 @@ use crate::{
             TurnStartResult,
         },
     },
-    undo::Approver as UndoApprover,
 };
 use serde_json::{Value, json};
+#[cfg(feature = "local")]
+use std::sync::mpsc;
 use std::{
     collections::HashMap,
     io::{self, IsTerminal, Write},
     path::Path,
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex},
     thread,
 };
 
@@ -114,6 +120,7 @@ impl Approver for Confirmer {
     }
 }
 
+#[cfg(feature = "local")]
 impl UndoApprover for Confirmer {
     fn confirm(&mut self, _paths: &[String], preview: &str) -> Result<bool> {
         self.undo(preview)
@@ -128,12 +135,35 @@ type Cancel = Box<dyn Fn() + Send>;
 pub struct Interrupt(Arc<Mutex<(bool, Option<Cancel>)>>);
 
 impl Interrupt {
+    #[cfg(unix)]
     pub fn install() -> Result<Self> {
         let interrupt = Self::default();
         let mut signals = signal_hook::iterator::Signals::new([signal_hook::consts::SIGINT])?;
         let shared = interrupt.clone();
         thread::spawn(move || {
             for _ in signals.forever() {
+                let mut state = shared.0.lock().unwrap();
+                if state.0 {
+                    std::process::exit(130);
+                }
+                state.0 = true;
+                if let Some(cancel) = &state.1 {
+                    cancel();
+                }
+            }
+        });
+        Ok(interrupt)
+    }
+
+    #[cfg(not(unix))]
+    pub fn install() -> Result<Self> {
+        let interrupt = Self::default();
+        let shared = interrupt.clone();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        thread::spawn(move || {
+            while rt.block_on(tokio::signal::ctrl_c()).is_ok() {
                 let mut state = shared.0.lock().unwrap();
                 if state.0 {
                     std::process::exit(130);
@@ -207,6 +237,7 @@ impl Printer {
     }
 
     /// A line of progress on standard error.
+    #[cfg(feature = "local")]
     fn note(&self, text: &str) {
         if self.progress && !text.is_empty() {
             eprintln!("{text}");
@@ -842,6 +873,7 @@ pub async fn revert_rpc(
     }
 }
 
+#[cfg(feature = "local")]
 /// Run one message in this process: this process holds the session writer, so
 /// other terminals can only read the committed records.
 pub fn foreground(

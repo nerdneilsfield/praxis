@@ -2,9 +2,13 @@
 
 pub mod client;
 pub mod format;
+#[cfg(feature = "local")]
 mod handlers;
+#[cfg(feature = "local")]
 pub mod proxy;
+#[cfg(feature = "local")]
 pub mod schema;
+#[cfg(feature = "local")]
 pub mod server;
 pub mod types;
 

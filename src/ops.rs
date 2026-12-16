@@ -1,0 +1,111 @@
+use crate::{Result, config::SandboxMode, mode::Mode, todo::TodoInput};
+
+/// An operation that opens a turn. The writer gives it a turn id.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOp {
+    Message(String),
+    Compact {},
+    Refine {
+        global: bool,
+    },
+    Distill {
+        goal: String,
+    },
+    /// A program the user typed (`!sh`, `!py`), run in the session's
+    /// interpreters without asking the model.
+    Execute {
+        python: bool,
+        command: String,
+    },
+}
+
+impl TurnOp {
+    /// The kind of turn this is, as `turn_started` records it.
+    #[cfg(feature = "local")]
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::Message(_) => "message",
+            Self::Compact {} => "compact",
+            Self::Refine { .. } => "refine",
+            Self::Distill { .. } => "distill",
+            Self::Execute { .. } => "execute",
+        }
+    }
+
+    /// Refuse a message or a program that is nothing but whitespace.
+    pub fn check(&self) -> Result<()> {
+        match self {
+            Self::Message(text) if text.trim().is_empty() => Err("empty message".into()),
+            Self::Execute { command, .. } if command.trim().is_empty() => {
+                Err("empty command".into())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// An operation the session writer runs without opening a turn.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlOp {
+    SetModel(String),
+    SetEffort(String),
+    SetGoal {
+        text: String,
+        #[serde(default)]
+        check: Option<String>,
+    },
+    ClearGoal {},
+    StartAuto {
+        #[serde(default)]
+        turns: Option<u32>,
+        #[serde(default)]
+        time_ms: Option<u64>,
+        #[serde(default)]
+        cost_usd: Option<f64>,
+    },
+    StopAuto {},
+    Fold {
+        through: Option<i64>,
+    },
+    Unfold {},
+    Pin(i64),
+    Unpin(i64),
+    Reload {},
+    SetTodo(Vec<TodoInput>),
+    SetMode(Mode),
+    SetSandbox(SandboxMode),
+}
+
+pub const DEFAULT_AUTO_TURNS: u32 = 20;
+pub const DEFAULT_AUTO_TIME_MS: u64 = 3_600_000;
+
+/// Parse and validate `/auto` budget options shared by CLI and TUI.
+pub fn parse_auto_budget(
+    turns: Option<u32>,
+    time: Option<&str>,
+    cost: Option<f64>,
+) -> Result<(u32, u64, Option<f64>)> {
+    let turns = turns.unwrap_or(DEFAULT_AUTO_TURNS);
+    if turns == 0 {
+        return Err("auto turns budget must be at least 1".into());
+    }
+    let time_ms = match time {
+        Some(raw) => {
+            let dur = humantime::parse_duration(raw.trim())
+                .map_err(|e| format!("invalid auto time budget {raw:?}: {e}"))?;
+            if dur.is_zero() {
+                return Err("auto time budget must be positive".into());
+            }
+            u64::try_from(dur.as_millis())?
+        }
+        None => DEFAULT_AUTO_TIME_MS,
+    };
+    if let Some(limit) = cost
+        && (!limit.is_finite() || limit <= 0.0)
+    {
+        return Err("auto cost budget must be a positive number".into());
+    }
+    Ok((turns, time_ms, cost))
+}

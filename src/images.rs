@@ -13,6 +13,7 @@ use std::{fs, io::Cursor, path::Path};
 const MAX_EDGE: u32 = 2048;
 
 /// What the context budget counts for one image, whatever its size.
+#[cfg(feature = "local")]
 pub(crate) const IMAGE_TOKENS: usize = 1_500;
 
 /// An image a `user_message` event refers to. The bytes are in
