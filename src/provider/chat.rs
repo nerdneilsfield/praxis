@@ -724,6 +724,19 @@ fn failed(error: genai::Error, streamed: bool) -> Box<dyn std::error::Error> {
 /// Why the request may pass when sent again, and the wait the server asked
 /// for: 429, a 5xx, Anthropic's in-stream overload, or a connection that
 /// failed before the reply.
+fn refused(error: &reqwest::Error) -> bool {
+    let mut source = std::error::Error::source(error);
+    while let Some(error) = source {
+        if let Some(io) = error.downcast_ref::<std::io::Error>()
+            && io.kind() == std::io::ErrorKind::ConnectionRefused
+        {
+            return true;
+        }
+        source = error.source();
+    }
+    false
+}
+
 fn transient(error: &genai::Error) -> Option<(String, Option<Duration>)> {
     // The streaming path reports a failed status or connection inside
     // `WebStream`.
@@ -732,6 +745,11 @@ fn transient(error: &genai::Error) -> Option<(String, Option<Duration>)> {
             Some(error) => error,
             None => {
                 let error = error.downcast_ref::<reqwest::Error>()?;
+                // Nothing listening at the address is a wrong `base_url` or a
+                // stopped gateway; waiting a minute would only delay the error.
+                if refused(error) {
+                    return None;
+                }
                 return (error.is_connect()
                     || error.is_timeout()
                     || error.is_request()

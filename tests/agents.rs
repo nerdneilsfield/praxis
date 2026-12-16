@@ -2652,7 +2652,7 @@ fn a_session_ask_rejects_a_retained_target_and_ends_when_the_turn_fails() -> Res
         5_000,
     )?;
     gateway.request(Duration::from_secs(10))?;
-    gateway.respond_http_error(500, "provider exploded")?;
+    gateway.respond_http_error(400, "provider exploded")?;
     wait_payload(&layout.state, &target_id, "turn_failed")?;
     match ask_done(&mut asked)? {
         SessionAskNotification::Done { text, timed_out } => {

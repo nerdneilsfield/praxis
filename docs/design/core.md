@@ -46,7 +46,7 @@ Core 不解析文本命令。斜杠命令属于 [TUI](tui.md) 输入框的语法
 | 非法函数名、缺参数或参数 JSON 无效 | 该次调用未进入执行 | 记录带 `error` 的 `execution_finished`；参数可序列化成对象时按原 `call_id` 返回错误输出，否则跳过并向模型追加改正提示，回合继续 |
 | 单次执行超时 | 当前解释器和它等待的子调用 | 模型收到 `timedOut`、`elapsedMs` 和 `outputId`，可以读取已有输出并继续 |
 | 输出达到上限或空响应 | 单次模型响应 | `output_limit` 时仍执行本响应中有效调用，再附续写提示继续回合；空响应附提示继续。`compact` 同样把截断、工具调用和空回复连同原因还给模型重写摘要 |
-| 模型请求遇到 HTTP 429、500、502、503、504、529、Anthropic 的 `overloaded_error` 或响应开始前的连接错误 | 单次模型请求 | 自动重试，最多 4 次；服务端给出 `Retry-After`（秒数或日期）或 `retry-after-ms` 时按其等待，否则指数退避加抖动。累计等待超过 60 秒、服务端要求等待更久、额度耗尽（`insufficient_quota`、`x-should-retry: false`）、已流出任何文本或思维链、或 400/401/403/404、其他状态码，以及响应含 `context_length_exceeded`、`invalid_request_error` 时不重试，按原错误结束回合。每次重试写入 `model_retry` 事件，TUI 显示提示；等待期间取消立即生效 |
+| 模型请求遇到 HTTP 429、500、502、503、504、529、Anthropic 的 `overloaded_error` 或响应开始前的连接错误（连接被拒绝除外） | 单次模型请求 | 自动重试，最多 4 次；服务端给出 `Retry-After`（秒数或日期）或 `retry-after-ms` 时按其等待，否则指数退避加抖动。累计等待超过 60 秒、服务端要求等待更久、额度耗尽（`insufficient_quota`、`x-should-retry: false`）、已流出任何文本或思维链、或 400/401/403/404、其他状态码，连接被拒绝（地址上没有服务在监听），以及响应含 `context_length_exceeded`、`invalid_request_error` 时不重试，按原错误结束回合。每次重试写入 `model_retry` 事件，TUI 显示提示；等待期间取消立即生效 |
 | 用户或父会话取消 | 当前回合、待执行调用及所属后台进程 | 接着上次现场发新消息，查看已经发生的变更，或撤销文件修改；原因记入下一回合输入 |
 | 终端断开或服务退出 | 客户端订阅或本地过程 | Daemon 继续托管回合；若服务进程异常退出，下次恢复把未完结调用记为 `unknown` |
 

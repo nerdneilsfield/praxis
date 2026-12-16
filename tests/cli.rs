@@ -125,7 +125,7 @@ fn exit_codes_distinguish_failure_and_usage() {
     // 1: the turn failed.
     fixture.server.mock(|when, then| {
         when.method(POST).path("/v1/chat/completions");
-        then.status(500).body("boom");
+        then.status(400).body("boom");
     });
     let failed = fixture.exec(&["--foreground", "x"]);
     assert_eq!(failed.status.code(), Some(1), "{}", stderr(&failed));
