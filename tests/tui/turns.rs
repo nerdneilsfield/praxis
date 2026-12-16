@@ -197,6 +197,8 @@ fn streamed_reasoning_is_folded_and_ctrl_r_opens_it() {
     assert!(screen.contains(&folded), "{screen}");
     assert!(!screen.contains("PONDER-STEP"), "{screen}");
 
+    // Ctrl+R cycles folded → current → all; finished reasoning opens at "all".
+    ui.send("\x12");
     ui.send("\x12");
     let screen = ui.wait("PONDER-STEP");
     assert!(screen.contains("▾ 思考"), "{screen}");
