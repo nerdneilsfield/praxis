@@ -3,8 +3,19 @@
 use crate::Result;
 use std::{path::Path, process::Command};
 
+/// The model can write the repository, so its configuration must not start
+/// a program: no hook, no fsmonitor.
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git").current_dir(dir).args(args).output()?;
+    let output = Command::new("git")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+        ])
+        .current_dir(dir)
+        .args(args)
+        .output()?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
         let err = err.trim();
@@ -71,4 +82,74 @@ pub(crate) fn commits_ahead(repo: &Path, branch: &str) -> Result<u64> {
 pub(crate) fn commits_since(dest: &Path, base: &str) -> Result<u64> {
     let spec = format!("{base}..HEAD");
     Ok(git(dest, &["rev-list", "--count", &spec])?.parse()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{add, dirty};
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+        process::Command,
+    };
+
+    /// A repository with one commit whose `post-checkout` hook and fsmonitor
+    /// each run `program`. The model can write both, so the daemon's git must
+    /// not run them.
+    fn repository(root: &Path, program: &str) -> PathBuf {
+        let repo = root.join("repo");
+        fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .current_dir(&repo)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        git(&["init", "-q"]);
+        git(&[
+            "-c",
+            "user.name=a",
+            "-c",
+            "user.email=a@b",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "i",
+        ]);
+        let git_dir = repo.join(".git");
+        let hook = format!("#!/bin/sh\n{program}\n");
+        let scripts = [
+            git_dir.join("hooks/post-checkout"),
+            git_dir.join("fsmonitor"),
+        ];
+        for script in &scripts {
+            fs::write(script, &hook).unwrap();
+            fs::set_permissions(script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // Absolute, so a global hooksPath does not hide them.
+        git(&[
+            "config",
+            "core.hooksPath",
+            git_dir.join("hooks").to_str().unwrap(),
+        ]);
+        git(&["config", "core.fsmonitor", scripts[1].to_str().unwrap()]);
+        repo
+    }
+
+    #[test]
+    fn the_daemons_git_runs_no_program_of_the_repository() {
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join("ran");
+        let repo = repository(root.path(), &format!("touch '{}'", marker.display()));
+        let dest = root.path().join("wt");
+        add(&repo, &dest, "praxis/wt").unwrap();
+        assert!(!dirty(&dest).unwrap());
+        assert!(!marker.exists(), "git ran the repository's program");
+    }
 }

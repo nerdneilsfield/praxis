@@ -17,7 +17,7 @@ Praxis 的 Daemon 持有所有会话，TUI 能够同时观测全部进度，模�
 
 ## Worktree
 
-`spawn(prompt, worktree=True)` 让子会话在独立的 git worktree 里修改文件，避免多个并行子会话彼此覆盖工作区改动。Daemon 先校验 `max_running`、`max_wake_depth` 与所属组，再在 `state/worktrees/<子会话 ID>` 基于父工作区当前 `HEAD` 创建分支 `praxis/<名字或 ID 前 8 位>`。未提交的父工作区改动不会带入新目录，父工作区非 git 仓库时返回 `invalid`。若派生过程中在首个回合启动前失败或被拒，系统在放弃子会话时一并清理新建 worktree 目录及其 Git 分支。
+`spawn(prompt, worktree=True)` 让子会话在独立的 git worktree 里修改文件，避免多个并行子会话彼此覆盖工作区改动。Daemon 先校验 `max_running`、`max_wake_depth` 与所属组，再在 `state/worktrees/<子会话 ID>` 基于父工作区当前 `HEAD` 创建分支 `praxis/<名字或 ID 前 8 位>`。Daemon 为 worktree 运行的 git 命令一律不执行仓库里的 hook 与 fsmonitor：仓库文件是模型可写的，不能借它们在 sandbox 外启动程序。未提交的父工作区改动不会带入新目录，父工作区非 git 仓库时返回 `invalid`。若派生过程中在首个回合启动前失败或被拒，系统在放弃子会话时一并清理新建 worktree 目录及其 Git 分支。
 
 子会话以该 worktree 为实际 `workspace`，同时与主检出共用同一个 `project`（git common dir 设了 `core.worktree` 时按它解析，否则取公共目录上级），因此自动沿用主检出的项目信任；模型、执行设置与显式 `--config` 路径均继承自父会话，撤销快照也只覆盖该 worktree。
 
