@@ -437,6 +437,12 @@ impl Tab {
     }
 
     pub fn reasoning(&mut self, delta: &str) {
+        // Text the reply wrote before this reasoning stays above it.
+        if self.streaming() {
+            let rest = self.stream.text[self.stream.committed..].to_owned();
+            self.stream.committed = self.stream.text.len();
+            self.answer(rest);
+        }
         self.stream.reasoning.push_str(delta);
     }
 
@@ -516,8 +522,12 @@ impl Tab {
             "model_output" => {
                 let mut texts = Vec::new();
                 // The reasoning the history keeps; a reply that streamed its
-                // own is not shown twice.
-                if !self.stream.reasoned && self.stream.reasoning.is_empty() {
+                // own is not shown twice, and one whose answer is already on
+                // screen has no place left above it.
+                if !self.stream.reasoned
+                    && self.stream.reasoning.is_empty()
+                    && self.stream.text.is_empty()
+                {
                     let stored: Vec<&str> = payload
                         .as_array()
                         .into_iter()

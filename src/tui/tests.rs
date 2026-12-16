@@ -1286,3 +1286,24 @@ fn reasoning_is_one_folded_line_until_ctrl_r_opens_every_one() {
         "{text}"
     );
 }
+
+#[test]
+fn reasoning_after_unfinished_text_stays_below_it() {
+    let mut app = app();
+    let id = app.tabs()[app.active()].id;
+    let tab = app.find(id).unwrap();
+    tab.delta("before");
+    tab.reasoning("thought");
+    tab.delta("\n\nafter\n\nnext");
+    let order: Vec<&str> = app
+        .cells
+        .iter()
+        .filter_map(|cell| match cell {
+            Cell::Assistant { text, .. } => Some(text.trim()),
+            Cell::Reasoning(text) => Some(text.trim()),
+            _ => None,
+        })
+        .filter(|text| !text.is_empty())
+        .collect();
+    assert_eq!(order, ["before", "thought", "after"]);
+}

@@ -330,13 +330,13 @@ impl App {
         if ctrl && matches!(key.code, KeyCode::Char('q' | 'd')) {
             return vec![(id, Effect::Quit)];
         }
-        if self.board.is_some() {
-            return self.board_key(key);
-        }
         if ctrl && key.code == KeyCode::Char('r') {
             self.show_reasoning = !self.show_reasoning;
             self.reflow = true;
             return Vec::new();
+        }
+        if self.board.is_some() {
+            return self.board_key(key);
         }
         // `?` in an empty input is the help key that survives SSH: F1 is an
         // escape sequence a slow link can split, and some terminals take it.
