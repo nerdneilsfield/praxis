@@ -1294,7 +1294,7 @@ impl Session {
                 "tool_choice": "none",
                 "turn_id": turn,
                 "store": false,
-                "stream": true
+                "stream": false
             }))?;
             self.record_response_usage(&response, "compact", Some(turn))?;
             self.cancellation.check()?;
