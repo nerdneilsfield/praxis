@@ -12,7 +12,7 @@ use ratatui::{
     widgets::{Paragraph, Widget},
 };
 use serde_json::Value;
-use unicode_width::UnicodeWidthChar;
+use unicode_width::UnicodeWidthStr;
 
 /// Lines of a finished execution's result the summary shows.
 const TAIL: usize = 4;
@@ -394,18 +394,20 @@ fn wrap(line: &Line<'static>, width: u16) -> Vec<Line<'static>> {
         Wide,
         Word,
     }
-    let kind = |c: char| match c.width().unwrap_or(0) {
-        _ if c.is_whitespace() => Kind::Space,
+    let columns = |symbol: &str| UnicodeWidthStr::width(symbol);
+    let kind = |symbol: &str| match columns(symbol) {
+        _ if symbol.chars().all(char::is_whitespace) => Kind::Space,
         2.. => Kind::Wide,
         _ => Kind::Word,
     };
     let room = usize::from(width.max(1));
-    let cells: Vec<(char, Style)> = line
+    let cells: Vec<(&str, Style)> = line
         .spans
         .iter()
-        .flat_map(|span| span.content.chars().map(|c| (c, span.style)))
+        .flat_map(|span| span.styled_graphemes(Style::default()))
+        .map(|grapheme| (grapheme.symbol, grapheme.style))
         .collect();
-    let mut rows: Vec<Vec<(char, Style)>> = vec![Vec::new()];
+    let mut rows: Vec<Vec<(&str, Style)>> = vec![Vec::new()];
     let mut used = 0;
     let mut start = 0;
     while start < cells.len() {
@@ -415,7 +417,7 @@ fn wrap(line: &Line<'static>, width: u16) -> Vec<Line<'static>> {
             end += 1;
         }
         let token = &cells[start..end];
-        let wide: usize = token.iter().map(|(c, _)| c.width().unwrap_or(0)).sum();
+        let wide: usize = token.iter().map(|(symbol, _)| columns(symbol)).sum();
         start = end;
         if used + wide <= room {
             rows.last_mut().unwrap().extend_from_slice(token);
@@ -430,14 +432,14 @@ fn wrap(line: &Line<'static>, width: u16) -> Vec<Line<'static>> {
                 rows.push(Vec::new());
                 used = 0;
             }
-            for &(c, style) in token {
-                let columns = c.width().unwrap_or(0);
-                if used > 0 && used + columns > room {
+            for &(symbol, style) in token {
+                let width = columns(symbol);
+                if used > 0 && used + width > room {
                     rows.push(Vec::new());
                     used = 0;
                 }
-                rows.last_mut().unwrap().push((c, style));
-                used += columns;
+                rows.last_mut().unwrap().push((symbol, style));
+                used += width;
             }
         }
     }
@@ -446,12 +448,12 @@ fn wrap(line: &Line<'static>, width: u16) -> Vec<Line<'static>> {
             let mut spans: Vec<Span<'static>> = Vec::new();
             let mut text = String::new();
             let mut style = Style::default();
-            for (c, next) in row {
+            for (symbol, next) in row {
                 if next != style && !text.is_empty() {
                     spans.push(Span::styled(std::mem::take(&mut text), style));
                 }
                 style = next;
-                text.push(c);
+                text.push_str(symbol);
             }
             if !text.is_empty() {
                 spans.push(Span::styled(text, style));

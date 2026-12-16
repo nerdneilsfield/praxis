@@ -1695,8 +1695,10 @@ fn chinese_text_never_ends_in_the_last_column() {
             .draw(|frame| view::fullscreen(&mut app, frame))
             .unwrap();
         let buffer = terminal.backend().buffer();
-        for y in 0..buffer.area.height {
-            let last = buffer[(width - 1, y)].symbol();
+        // The conversation's last column, and the terminal's.
+        let timeline = app.layout.timeline;
+        for y in timeline.top()..timeline.bottom() {
+            let last = buffer[(timeline.right() - 1, y)].symbol();
             assert!(
                 ratatui::text::Span::raw(last).width() <= 1,
                 "width {width}, row {y}: {last:?} ends in the last column"
@@ -1711,6 +1713,23 @@ fn chinese_text_never_ends_in_the_last_column() {
         assert!(
             rows[first..=last].iter().all(|row| row.starts_with("  ┃")),
             "width {width}: {rows:#?}"
+        );
+    }
+}
+
+#[test]
+fn emoji_with_a_variation_selector_count_two_columns_when_wrapping() {
+    let line = Line::from("⚠️ 注意：这是一段很长的中文内容用来检查换行不丢字。");
+    for width in 20..=41u16 {
+        let rows = super::cell::rows(std::slice::from_ref(&line), width);
+        let text: String = (0..rows.area.height)
+            .flat_map(|y| (0..width).map(move |x| (x, y)))
+            .map(|(x, y)| rows[(x, y)].symbol().to_owned())
+            .filter(|symbol: &String| !symbol.trim().is_empty())
+            .collect();
+        assert!(
+            text.contains("这是一段很长的中文内容用来检查换行不丢字。"),
+            "width {width}: {text}"
         );
     }
 }

@@ -20,7 +20,7 @@ use ratatui::{
     widgets::{Block, Clear, Paragraph, Widget},
 };
 use std::time::Duration;
-use unicode_width::UnicodeWidthChar;
+use unicode_width::UnicodeWidthStr;
 
 const MAX_LIVE: u16 = 12;
 const TODO_PANEL_MIN: u16 = 96;
@@ -598,7 +598,7 @@ fn cut(mut line: Line<'static>, width: u16) -> Line<'static> {
     let mut room = usize::from(width);
     for span in &mut line.spans {
         span.content = take_columns(&span.content, room).into();
-        room -= span.width();
+        room = room.saturating_sub(span.width());
     }
     line
 }
@@ -606,11 +606,13 @@ fn cut(mut line: Line<'static>, width: u16) -> Line<'static> {
 /// The longest start of `text` that is at most `room` columns wide.
 fn take_columns(text: &str, room: usize) -> String {
     let mut used = 0;
-    text.chars()
-        .take_while(|c| {
-            used += c.width().unwrap_or(0);
+    Span::raw(text)
+        .styled_graphemes(Style::default())
+        .take_while(|grapheme| {
+            used += UnicodeWidthStr::width(grapheme.symbol);
             used <= room
         })
+        .map(|grapheme| grapheme.symbol)
         .collect()
 }
 
@@ -1088,10 +1090,12 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
         area.width,
         area.height.saturating_sub(2),
     );
+    let (x, width) = column(app, area.width);
+    let page = Rect::new(area.x + x, body.y, width, body.height);
     let buffer = frame.buffer_mut();
     let lines = match app.popups.last() {
         Some(Popup::Pager(pager)) => match &pager.source {
-            PagerSource::Transcript => Some(transcript(app, area.width)),
+            PagerSource::Transcript => Some(transcript(app, width)),
             PagerSource::Lines(lines) => Some(lines.clone()),
         },
         _ => None,
@@ -1099,7 +1103,7 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
     match app.popups.last_mut() {
         Some(Popup::Pager(pager)) => {
             let lines = lines.unwrap_or_default();
-            let total = draw_pager(pager, &lines, body, buffer);
+            let total = draw_pager(pager, &lines, page, buffer);
             header(buffer, area, &format!("{} · {total} 行", pager.title));
             footer(
                 buffer,
@@ -1214,7 +1218,7 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
             Rect::new(
                 area.x,
                 area.y + 1,
-                area.width.saturating_sub(width + 1),
+                area.width.saturating_sub(width + 2),
                 height,
             ),
         )
@@ -1224,7 +1228,7 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
         |(_, left)| left,
     );
     let first = (area.x + plan.x).max(left.x);
-    let last = (area.x + plan.x + plan.inner).min(left.right());
+    let last = (area.x + plan.x + plan.inner).min(left.right().saturating_sub(MARGIN));
     let body = Rect::new(first, left.y, last.saturating_sub(first), height);
     let mut slots = Vec::new();
     let lines = records(
