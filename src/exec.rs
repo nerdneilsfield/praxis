@@ -13,7 +13,7 @@ use crate::{
 };
 use crate::{
     Result, TurnOp,
-    refine::{Approver, accept_answer},
+    refine::{Approver, accept_answer, visible},
     rpc::{
         client::{RpcClient, RpcClientError, RpcTarget, rpc_error},
         types::{
@@ -66,7 +66,7 @@ impl Confirmer {
         if io::stdin().is_terminal() {
             return ask(detail, question);
         }
-        eprintln!("{detail}");
+        show(detail);
         eprintln!("refused {what}: standard input is not a terminal; pass --yes to accept");
         self.refused.push(what.to_owned());
         Ok(false)
@@ -109,9 +109,16 @@ impl Confirmer {
     }
 }
 
+/// Print a question's detail with control characters escaped, as the TUI does.
+fn show(detail: &str) {
+    for line in detail.lines() {
+        eprintln!("{}", visible(line));
+    }
+}
+
 /// Ask on the terminal and read a yes or a no.
 fn ask(detail: &str, question: &str) -> Result<bool> {
-    eprintln!("{detail}");
+    show(detail);
     eprint!("{question} [y/N] ");
     io::stderr().flush()?;
     let mut answer = String::new();
