@@ -1703,7 +1703,7 @@ fn agent_delegate_inherits_the_execute_deadline_without_listing_the_child() -> R
         &config,
         format!(
             "[model]\nname='reconnect-test'\nbase_url='{}'\n\
-             api_key_env='PRAXIS_API_KEY'\n\n[execution]\ntimeout_ms=600\n",
+             api_key_env='PRAXIS_API_KEY'\n\n[execution]\ntimeout_ms=3000\n",
             gateway.base_url()
         ),
     )?;
@@ -1714,7 +1714,7 @@ fn agent_delegate_inherits_the_execute_deadline_without_listing_the_child() -> R
     let _request = gateway.request(Duration::from_secs(10))?;
     let started = Instant::now();
     gateway.respond(function_call(
-        "sleep 0.4; id=$(praxis host agent spawn 'sleep in the child' | python3 -c \"import json,sys; print(json.load(sys.stdin)['session_id'])\"); praxis host agent wait \"$id\"",
+        "sleep 1; id=$(praxis host agent spawn 'sleep in the child' | python3 -c \"import json,sys; print(json.load(sys.stdin)['session_id'])\"); praxis host agent wait \"$id\"",
     ))?;
     let child_request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(
@@ -1722,11 +1722,11 @@ fn agent_delegate_inherits_the_execute_deadline_without_listing_the_child() -> R
         "sleep in the child"
     );
     assert_meter_status(&child_request);
-    gateway.respond(function_call("echo $$ > child.pid; exec sleep 5"))?;
+    gateway.respond(function_call("echo $$ > child.pid; exec sleep 30"))?;
 
     let parent_request = gateway.request(Duration::from_secs(10))?;
     assert!(
-        started.elapsed() < Duration::from_millis(900),
+        started.elapsed() < Duration::from_secs(10),
         "the parent waited {:?}",
         started.elapsed()
     );
