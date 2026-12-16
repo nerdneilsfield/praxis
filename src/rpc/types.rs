@@ -164,6 +164,9 @@ pub enum SessionNotification {
         turn_id: Option<String>,
         delta: String,
     },
+    /// The model began a function call; the reply's reasoning is complete.
+    /// Live only: it is not replayed.
+    ToolCallStarted { turn_id: Option<String> },
     State {
         caught_up: bool,
         busy: bool,

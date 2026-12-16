@@ -552,6 +552,22 @@ fn the_board_sums_up_what_happened_since_the_session_was_last_seen() {
         "{screen}"
     );
     assert!(screen.contains("›lastline"), "{screen}");
+    // Looking at the preview and leaving it is seeing it.
+    app.key(key(KeyCode::Esc));
+    assert!(!app.news("p9"));
+}
+
+#[test]
+fn the_external_editor_gets_the_pasted_text_in_full() {
+    let mut app = app();
+    let pasted = "line\n".repeat(30);
+    app.editor.paste(&pasted);
+    assert!(app.editor.text().starts_with("[粘贴 #1"));
+    let effects = app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+    let [(_, Effect::Edit(text))] = effects.as_slice() else {
+        panic!("expected an edit effect");
+    };
+    assert_eq!(text, &pasted);
 }
 
 #[test]

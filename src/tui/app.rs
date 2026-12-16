@@ -570,7 +570,11 @@ impl App {
     }
 
     fn since(&self, session: &str) -> i64 {
-        self.viewed.get(session).copied().unwrap_or(self.baseline)
+        self.viewed
+            .get(session)
+            .copied()
+            .unwrap_or_default()
+            .max(self.baseline)
     }
 
     /// A turn ended or a decision opened in the session after the user last
@@ -627,7 +631,31 @@ impl App {
             .collect()
     }
 
+    /// What the board shows of its sessions is seen now.
+    fn see_shown(&mut self) {
+        let Some(board) = &self.board else {
+            return;
+        };
+        for session in board.shown() {
+            if let Some(tab) = self.showing(&session) {
+                let cursor = tab.last_cursor;
+                let seen = self.viewed.entry(session).or_default();
+                *seen = (*seen).max(cursor);
+            }
+        }
+    }
+
     fn board_key(&mut self, key: KeyEvent) -> Effects {
+        if matches!(
+            key.code,
+            KeyCode::Esc
+                | KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Tab
+                | KeyCode::Char(' ' | 'j' | 'k')
+        ) {
+            self.see_shown();
+        }
         let id = self.tabs[self.active].id;
         let Some(board) = &mut self.board else {
             return Vec::new();

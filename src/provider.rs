@@ -7,6 +7,8 @@ use url::Url;
 pub(crate) enum Delta<'a> {
     Text(&'a str),
     Reasoning(&'a str),
+    /// The model began a function call; its arguments follow.
+    ToolCall,
 }
 
 impl Delta<'_> {
@@ -15,6 +17,7 @@ impl Delta<'_> {
         match self {
             Self::Text(text) => ("response.output_text.delta", text),
             Self::Reasoning(text) => ("response.reasoning_text.delta", text),
+            Self::ToolCall => ("response.tool_call.started", ""),
         }
     }
 }

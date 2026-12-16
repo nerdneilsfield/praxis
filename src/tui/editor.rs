@@ -90,6 +90,13 @@ impl Editor {
         }
     }
 
+    /// Put an edited text in the box. It holds the pastes in full, so the
+    /// placeholders are forgotten.
+    pub fn replace(&mut self, text: &str) {
+        self.set(text);
+        self.pastes.clear();
+    }
+
     pub fn clear(&mut self) {
         self.set("");
         self.pastes.clear();

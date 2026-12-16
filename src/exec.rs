@@ -632,7 +632,8 @@ pub async fn run_turn_rpc(
                 SessionNotification::Delta { turn_id, delta } => {
                     printer.delta(turn_id.as_deref(), &delta)?;
                 }
-                SessionNotification::ReasoningDelta { .. } => {}
+                SessionNotification::ReasoningDelta { .. }
+                | SessionNotification::ToolCallStarted { .. } => {}
                 SessionNotification::Event {
                     seq,
                     turn_id,
@@ -723,6 +724,13 @@ pub async fn attach_rpc(
                         "type": "response.output_text.delta",
                         "delta": delta,
                     });
+                    if let Some(turn_id) = turn_id {
+                        line["turn_id"] = json!(turn_id);
+                    }
+                    writeln!(io::stdout(), "{line}")?;
+                }
+                SessionNotification::ToolCallStarted { turn_id } => {
+                    let mut line = json!({"type": "response.tool_call.started"});
                     if let Some(turn_id) = turn_id {
                         line["turn_id"] = json!(turn_id);
                     }

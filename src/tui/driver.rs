@@ -433,13 +433,13 @@ impl Driver {
             .arg(file.path())
             .status();
         setup()?;
-        // The editor may have drawn anywhere: paint everything again.
-        self.app.reflow = true;
+        // The scrollback stays; only the live area is painted again.
+        self.term.invalidate()?;
         self.dirty = true;
         match status {
             Ok(status) if status.success() => {
                 let edited = std::fs::read_to_string(file.path())?;
-                self.app.editor.set(edited.trim_end_matches('\n'));
+                self.app.editor.replace(edited.trim_end_matches('\n'));
             }
             Ok(status) => self.app.hint = Some(format!("编辑器退出：{status}，草稿未改")),
             Err(error) => self.app.hint = Some(format!("无法启动 {editor}：{error}")),
@@ -1887,7 +1887,24 @@ async fn subscribe_session_task(
                     return;
                 }
             }
-            SessionNotification::Delta { .. } | SessionNotification::ReasoningDelta { .. } => {}
+            // The reply turned to a call: its reasoning is complete.
+            SessionNotification::ToolCallStarted { turn_id } if caught_up => {
+                if tx
+                    .send(Msg::SubDelta(
+                        tab,
+                        session.clone(),
+                        turn_id,
+                        String::new(),
+                        false,
+                    ))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            SessionNotification::Delta { .. }
+            | SessionNotification::ReasoningDelta { .. }
+            | SessionNotification::ToolCallStarted { .. } => {}
             SessionNotification::State {
                 caught_up: true,
                 busy,

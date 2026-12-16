@@ -247,6 +247,7 @@ async fn exchange(
     // Once a piece of the reply has been shown, sending the request again
     // would show it twice.
     let mut streamed = false;
+    let mut calling = false;
     while let Some(event) = response.stream.next().await {
         match event.map_err(|error| failed(error, streamed))? {
             ChatStreamEvent::Chunk(chunk) => {
@@ -267,7 +268,14 @@ async fn exchange(
                 let reported = *reported.lock().unwrap();
                 return output(end, first_token_ms, reported);
             }
-            ChatStreamEvent::ThoughtSignatureChunk(_) | ChatStreamEvent::ToolCallChunk(_) => {
+            ChatStreamEvent::ToolCallChunk(_) => {
+                if !calling && let Some(sink) = delta.as_deref_mut() {
+                    sink(Delta::ToolCall);
+                }
+                calling = true;
+                first_token_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
+            }
+            ChatStreamEvent::ThoughtSignatureChunk(_) => {
                 first_token_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
             }
             ChatStreamEvent::Start | ChatStreamEvent::Heartbeat => {}

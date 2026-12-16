@@ -127,12 +127,17 @@ pub enum InboxAction {
 }
 
 /// An event worth a line in the catch-up of a session.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Note {
-    Done,
+    /// A turn ended, with the last line of its answer.
+    Done(Option<String>),
     Failed,
     Program,
     ProgramFailed,
+}
+
+fn payload_text(payload: &Value) -> &str {
+    payload["text"].as_str().unwrap_or_default()
 }
 
 /// What happened in a session after the cursor the user last saw.
@@ -469,24 +474,17 @@ impl Tab {
                 .filter(|(cursor, note)| *cursor > since && want(note))
                 .count()
         };
-        let done = count(|note| matches!(note, Note::Done));
+        let done = count(|note| matches!(note, Note::Done(_)));
         let failed = count(|note| matches!(note, Note::Failed));
         let program_failures = count(|note| matches!(note, Note::ProgramFailed));
         let programs = count(|note| matches!(note, Note::Program)) + program_failures;
         if done + failed + programs + self.questions.len() == 0 {
             return None;
         }
-        let last = self
-            .last_answer
-            .as_deref()
-            .filter(|_| done > 0)
-            .and_then(|text| {
-                text.lines()
-                    .rev()
-                    .map(str::trim)
-                    .find(|line| !line.is_empty())
-                    .map(str::to_owned)
-            });
+        let last = self.log.iter().rev().find_map(|(cursor, note)| match note {
+            Note::Done(line) if *cursor > since => line.clone(),
+            _ => None,
+        });
         Some(CatchUp {
             done,
             failed,
@@ -575,7 +573,14 @@ impl Tab {
         self.last_seq = self.last_seq.max(event.seq);
         self.last_cursor = self.last_cursor.max(event.cursor);
         let note = match event.kind.as_str() {
-            "turn_finished" => Some(Note::Done),
+            "turn_finished" => Some(Note::Done(
+                payload_text(&event.payload)
+                    .lines()
+                    .rev()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .map(str::to_owned),
+            )),
             "turn_failed" => Some(Note::Failed),
             _ => None,
         };
@@ -1250,7 +1255,7 @@ impl Tab {
             }
             KeyCode::Char('p') if ctrl => return vec![Effect::Sessions],
             KeyCode::Char('g') if ctrl => return vec![Effect::Board],
-            KeyCode::Char('x') if ctrl => return vec![Effect::Edit(self.editor.text())],
+            KeyCode::Char('x') if ctrl => return vec![Effect::Edit(self.editor.expanded())],
             KeyCode::Char('z') if ctrl => return self.take_back(),
             KeyCode::Esc => return self.escape(),
             KeyCode::Enter if key.modifiers.is_empty() => return self.submit(link),
