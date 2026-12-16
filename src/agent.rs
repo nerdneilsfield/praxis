@@ -559,6 +559,10 @@ impl Session {
         &self.history.session
     }
 
+    pub fn name(&self) -> Result<Option<String>> {
+        self.history.name()
+    }
+
     pub fn fixed(&self) -> &SessionConfig {
         &self.fixed
     }
@@ -950,8 +954,10 @@ impl Session {
             goal.check = self.fixed.goal.check.clone();
         }
         let auto = self.history.auto_state()?;
+        let name = self.name()?;
         Ok(json!({
             "session_id": self.id(),
+            "name": name,
             "workspace": self.history.workspace,
             "model": self.fixed.model.name,
             "effort": self.fixed.model.effort,
@@ -2681,6 +2687,7 @@ impl LocalAgents {
             return Err(error);
         }
         let id = session.id().to_owned();
+        let stored = session.name()?;
         let cancel = Cancellation::new();
         session.set_cancellation(cancel.clone());
         let inbox = Arc::new(Mutex::new(LocalInbox {
@@ -2693,13 +2700,13 @@ impl LocalAgents {
             "agent_spawned",
             &json!({
                 "childSessionId": id,
-                "name": name,
+                "name": &stored,
                 "detached": false,
             }),
         )?;
         self.runs.lock().unwrap().push(LocalRun {
             id: id.clone(),
-            name: name.clone(),
+            name: stored,
             cancellation: Arc::clone(&slot),
             inbox: Arc::clone(&inbox),
             running: Arc::clone(&running),
@@ -2959,7 +2966,12 @@ pub(crate) fn open_spawned(
     )?;
     if let Some(base) = base {
         let id = history.session.clone();
-        let label = name.filter(|name| !name.is_empty()).unwrap_or(&id[..8]);
+        let nick = history.name()?;
+        let label = name
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .or(nick)
+            .unwrap_or_else(|| id[..8].to_owned());
         let branch = format!("praxis/{label}");
         let dest = config.state_dir.join("worktrees").join(&id);
         if let Err(error) = crate::worktree::add(&parent_workspace, &dest, &branch) {

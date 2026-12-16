@@ -227,6 +227,9 @@ pub struct TurnStartResult {
     pub created: bool,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// The nickname, or the name set later. Absent when the session has none.
+    #[serde(default)]
+    pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duplicate: Option<bool>,
 }
@@ -416,6 +419,9 @@ pub struct SessionCreateResult {
     pub session_id: String,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// The nickname assigned at creation. Absent when every candidate was taken.
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 /// Parameters for session-scoped queries and actions.
@@ -734,7 +740,7 @@ pub struct AgentSpawnParams {
     pub detach: Option<bool>,
     #[serde(default)]
     pub notify: Option<bool>,
-    /// Create `state/worktrees/<id>` on branch `praxis/<name>`.
+    /// Create `state/worktrees/<id>` on branch `praxis/<name>`, or the nickname.
     #[serde(default)]
     pub worktree: Option<bool>,
     /// Join this group. Omitted copies the caller's group, if it has one.

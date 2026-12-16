@@ -788,6 +788,7 @@ pub(crate) struct StartedTurnInfo {
     pub(crate) model: Option<String>,
     pub(crate) effort: Option<String>,
     pub(crate) created: bool,
+    pub(crate) name: Option<String>,
 }
 
 pub(crate) fn begin_stop(svc: &Service) -> std::result::Result<(), OpError> {
@@ -869,6 +870,7 @@ pub(crate) fn start_turn_op(
     };
     let created = id.is_none();
     let session_id = session.id().to_owned();
+    let name = session.name().map_err(OpError::classify)?;
     let turn = match &op {
         TurnOp::Compact {} => Ok(Turn::new(
             format!("compact-{:x}", rand::random::<u64>()),
@@ -896,6 +898,7 @@ pub(crate) fn start_turn_op(
         model: session.fixed().model.name.clone(),
         effort: session.fixed().model.effort.clone(),
         created,
+        name,
     };
     let work = Work {
         op,
@@ -2023,6 +2026,13 @@ pub(crate) fn agent_spawn_op(
             Err(error) => return Err(classify_spawn(error)),
         };
     let id = session.id().to_owned();
+    let stored_name = match session.name() {
+        Ok(name) => name,
+        Err(error) => {
+            session.abandon(&parent_path, worktree);
+            return Err(OpError::classify(error));
+        }
+    };
     let assigned = match set_spawn_group(svc, &id, group_name.as_deref()) {
         Ok(name) => name,
         Err(error) => {
@@ -2047,7 +2057,7 @@ pub(crate) fn agent_spawn_op(
     session.set_event_lock(Arc::clone(&session_slot.event_lock));
     let payload = json!({
         "childSessionId": id,
-        "name": name,
+        "name": stored_name,
         "detached": detach,
     });
     if let Ok(parent_slot) = slot(&svc.registry, &svc.state, caller) {

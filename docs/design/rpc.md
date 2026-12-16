@@ -32,7 +32,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 
 | 方法 | 参数 | 结果 |
 | --- | --- | --- |
-| `turn/start` | `workspace`、`turn`、`session_id?`、`model?`、`effort?`、`base_url?`、`config?` | `{session_id, turn_id, created, model, effort, duplicate?}`，受理后立即返回 |
+| `turn/start` | `workspace`、`turn`、`session_id?`、`model?`、`effort?`、`base_url?`、`config?` | `{session_id, turn_id, created, model, effort, name, duplicate?}`，受理后立即返回。`name` 是会话绰号，没有则为 null |
 | `turn/cancel` | `session_id`、`turn_id?` | `{turn_id}` |
 | `inbox/queue` | `session_id`、`text`、`replaces?`、`workspace?`、`model?`、`base_url?`、`config?` | `{seq, turn_id?, replaces?, duplicate?}` |
 | `inbox/steer` | `session_id`、`text`、`turn_id?`、`replaces?` | `{seq, turn_id, retained, replaces?, duplicate?}` |
@@ -40,7 +40,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `inbox/dismiss` | `session_id`、`seq`、`workspace?` | `{seq}` |
 | `control/apply` | `session_id`、`control`（`ControlOp`，含模型/强度、目标、自主模式、上下文控制、`reload`、`set_todo`、`set_mode`）、`workspace?`、`base_url?`、`config?` | `{report}` |
 | `decision/answer` | `session_id`、`decision_id`、`accepted`、`answers?`（`question` 事项的答案，每题一项 `{choices: [string], text?: string}`；写入、撤销与 `escalate` 越权只用 `accepted`） | `{resolved}`，已被别人回答时返回 `already_resolved` |
-| `session/create` | `workspace`、`model?`、`effort?`、`base_url?`、`config?` | `{session_id, model, effort}` |
+| `session/create` | `workspace`、`model?`、`effort?`、`base_url?`、`config?` | `{session_id, model, effort, name}`。`name` 是创建时分配的绰号，没有则为 null |
 | `session/revert` | `session_id`、`workspace?`、`config?` | 写入 `decision_opened` 后挂起等待回答或超时，完成后返回 `{text}` |
 | `session/fork` | `session_id`、`workspace?`、`config?` | `{session_id}` |
 | `sessions/list` | `workspace?`、`all?`、`config?` | `{sessions: [...]}`，含 `session_id`、`workspace`、`project`、`last_seq`、`state`、`turn_id`、`pending`、`parent`、`name`、`group`、`title`、`failed`、`children`、`waiting`、`depth`、`unattended`、`limited`。`all` 不为真且无 `origin` 时 `workspace` 必填；传入的 `workspace` 先解析成 `project` 再过滤，远程无 `workspace` 时按已放行项目过滤 |
@@ -61,7 +61,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `session/questionReply` | `session_id`、`question_id`、`text` | `{}`。调用方须为被提问会话，二次回答返回 `already_resolved` |
 | `session/peerCancel` | `session_id`、`target` | `{}` |
 | `session/peerControl` | `session_id`、`target`、`control` | `{report}` |
-| `agent/spawn` | `session_id`、`turn_id`、`prompt`、`name?`、`model?`、`effort?`、`detach?`、`notify?`、`worktree?`、`group?` | `{session_id}`。`worktree` 为真时在 `state/worktrees/<子会话 ID>` 建分支 `praxis/<名字或 ID 前 8 位>`，非 git 仓库返回 `invalid`；创建前检查上限与深度，中途被拒时连同分支一并清理。`group` 省略时沿用调用方所在组；`group` 已存在时调用方须是其创建者或成员，否则返回 `denied` |
+| `agent/spawn` | `session_id`、`turn_id`、`prompt`、`name?`、`model?`、`effort?`、`detach?`、`notify?`、`worktree?`、`group?` | `{session_id}`。`worktree` 为真时在 `state/worktrees/<子会话 ID>` 建分支 `praxis/<传入的名字、否则绰号、再否则 ID 前 8 位>`，非 git 仓库返回 `invalid`；创建前检查上限与深度，中途被拒时连同分支一并清理。`group` 省略时沿用调用方所在组；`group` 已存在时调用方须是其创建者或成员，否则返回 `denied` |
 | `agent/list` | `session_id` | `{agents: [...]}` |
 | `agent/status` | `session_id`、`target` | `{agent}` |
 | `agent/send` | `session_id`、`target`、`text`、`how`、`notify?` | `{seq, duplicate?}` |

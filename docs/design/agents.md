@@ -10,7 +10,7 @@ Praxis 将子会话做成一等会话，只提供几项正交的原语：派生�
 
 子会话存储在同一张 `sessions` 表中，带有 `parent_session` 指向父会话、可选全局唯一 `name`，以及 `project`、`group_name`、`worktree_branch`、`worktree_base`、`unattended_wakes` 列；会话 ID、`watch_id`、`notify` ID 与 `question_id` 均为小写连字符 UUID。它拥有独立的事件历史、解释器进程、收件箱和撤销快照，Daemon 用统一的单写者循环驱动所有会话。用户不需要学新命令，可直接用 `praxis session <ID>` 对子会话 `attach`、`steer`、`cancel` 或 `revert`。
 
-名称在 Daemon 内全局唯一，只用作可读句柄，运行时不解析名字含义；`spawn` 时遇到重名直接拒绝。未命名的会话可以同时存在多个。父会话事件历史通过 `agent_spawned`（含 `childSessionId`、`name`、`detached`）记录派生关系。
+创建时没给名字，就从尚未占用的候选里随机分配一个绰号：顶层是 `水果-动物`，子会话在父会话名字后再加一段植物名；父会话没有名字时，子会话也按顶层规则取名。候选都占用，或会话不是 `History::create` 创建的（例如分叉），名字为空。名字全局唯一，只用作可读句柄，运行时不解析含义；`spawn` 传入的名字覆盖绰号，重名直接拒绝。父会话事件历史通过 `agent_spawned`（含 `childSessionId`、`name`、`detached`）记录派生关系，`name` 是落库后的名字。
 
 ## 生命周期与归属
 

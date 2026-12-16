@@ -257,6 +257,7 @@ pub(super) fn turn_start(
         created: info.created,
         model: info.model.clone(),
         effort: info.effort.clone(),
+        name: info.name.clone(),
         duplicate: None,
     };
     let info = daemon::start_turn_op(
@@ -473,10 +474,14 @@ pub(super) fn session_create(
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     let session =
         Session::create(&config).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    let name = session
+        .name()
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     Ok(SessionCreateResult {
         session_id: session.id().to_owned(),
         model: session.fixed().model.name.clone(),
         effort: session.fixed().model.effort.clone(),
+        name,
     })
 }
 

@@ -2011,20 +2011,24 @@ impl History {
         let mut db = connect(&state)?;
         let session = new_id();
         let lock = lock(&state, &session)?;
-        let tx = db.transaction()?;
+        // Immediate: the free nicknames are read and one is taken under the same write lock.
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO snapshots(id,session_id,body) VALUES (?1,?1,?2)",
             params![session, body.to_string()],
         )?;
+        let config = serde_json::to_string(config)?;
+        let name = crate::nickname::allocate(&tx, parent_session)?;
         tx.execute(
-            "INSERT INTO sessions(id,workspace,project,config,snapshot_id,parent_session) \
-             VALUES (?1,?2,?3,?4,?1,?5)",
+            "INSERT INTO sessions(id,workspace,project,config,snapshot_id,parent_session,name) \
+             VALUES (?1,?2,?3,?4,?1,?5,?6)",
             params![
                 session,
                 workspace.to_str().ok_or("non UTF-8 workspace")?,
                 project,
-                serde_json::to_string(config)?,
-                parent_session
+                config,
+                parent_session,
+                name
             ],
         )?;
         tx.commit()?;
@@ -2226,6 +2230,15 @@ impl History {
         )?;
         self.workspace = workspace;
         Ok(())
+    }
+
+    /// The nickname or the name set later, when this session has one.
+    pub fn name(&self) -> Result<Option<String>> {
+        Ok(self.db.query_row(
+            "SELECT name FROM sessions WHERE id=?1",
+            [&self.session],
+            |row| row.get(0),
+        )?)
     }
 
     /// Give this session a name. A name another session already has is refused.
@@ -2770,6 +2783,63 @@ mod tests {
             history,
             _root: root,
         }
+    }
+
+    #[test]
+    fn a_session_gets_an_unused_nickname() {
+        let fx = fixture();
+        let parent = fx.history.name().unwrap().unwrap();
+        let mut parts = parent.split('-');
+        let fruit = parts.next().unwrap();
+        let animal = parts.next().unwrap();
+        assert!(parts.next().is_none(), "{parent}");
+        assert!(crate::nickname::FRUITS.contains(&fruit), "{parent}");
+        assert!(crate::nickname::ANIMALS.contains(&animal), "{parent}");
+
+        let workspace = fx.history.workspace.clone();
+        let state = fx.history.state.clone();
+        let second = History::create(
+            &workspace,
+            &state,
+            &SessionConfig::default(),
+            &json!({}),
+            None,
+        )
+        .unwrap();
+        assert_ne!(second.name().unwrap().unwrap(), parent);
+
+        let child = History::create(
+            &workspace,
+            &state,
+            &SessionConfig::default(),
+            &json!({}),
+            Some(&fx.history.session),
+        )
+        .unwrap();
+        let child_name = child.name().unwrap().unwrap();
+        let plant = child_name
+            .strip_prefix(&format!("{parent}-"))
+            .unwrap_or_else(|| panic!("{child_name}"));
+        assert!(!plant.contains('-'), "{child_name}");
+        assert!(crate::nickname::PLANTS.contains(&plant), "{child_name}");
+
+        fx.history
+            .db
+            .execute(
+                "UPDATE sessions SET name=NULL WHERE id=?1",
+                [&fx.history.session],
+            )
+            .unwrap();
+        let unnamed_parent = History::create(
+            &workspace,
+            &state,
+            &SessionConfig::default(),
+            &json!({}),
+            Some(fx.history.session.as_str()),
+        )
+        .unwrap();
+        let fallback = unnamed_parent.name().unwrap().unwrap();
+        assert_eq!(fallback.split('-').count(), 2, "{fallback}");
     }
 
     #[test]

@@ -15,6 +15,7 @@ pub mod host;
 pub mod inspect;
 mod mcp;
 pub mod mode;
+mod nickname;
 mod process;
 mod provider;
 pub mod refine;

@@ -829,7 +829,15 @@ fn detached_child_survives_the_parent_turn() -> Result<()> {
         .ok_or_else(|| format!("detached child missing from status: {live}"))?;
     assert_eq!(row["busy"], true, "{row}");
     assert_eq!(row["parent"], parent_id);
-    assert!(row["name"].is_null(), "{row}");
+    let name = row["name"].as_str().unwrap_or("");
+    let parts: Vec<_> = name.split('-').collect();
+    assert!(
+        parts.len() >= 2
+            && parts
+                .iter()
+                .all(|part| { !part.is_empty() && part.chars().all(|ch| ch.is_ascii_lowercase()) }),
+        "{row}"
+    );
 
     let cancelled = command(&layout.home)
         .arg("--workspace")
