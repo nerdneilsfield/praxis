@@ -1244,6 +1244,15 @@ fn clear_steers(svc: &Service, slot: &SessionSlot, guard: &mut Entry) {
                 "mode_changed",
                 &json!({"mode": mode.as_str()}),
             );
+        } else if let Some(permissions) = message.sandbox {
+            let _ = publish_session_event(
+                svc,
+                slot,
+                guard,
+                "sandbox",
+                "sandbox_changed",
+                &json!(permissions),
+            );
         }
     }
 }

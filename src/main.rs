@@ -97,7 +97,7 @@ async fn prepare_trust_rpc(client: &RpcClient, workspace: &str) -> Result<TrustS
         && io::stdin().is_terminal()
         && io::stderr().is_terminal()
     {
-        let accepted = prompt_trust(workspace, res.trust == TrustStatusKind::Changed)?;
+        let accepted = prompt_trust(&res.root, res.trust == TrustStatusKind::Changed)?;
         res = client
             .request(
                 "workspace/trust",

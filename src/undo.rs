@@ -204,7 +204,9 @@ impl Workspace {
 fn text(version: &Option<Version>) -> Option<&str> {
     match version {
         None => Some(""),
-        Some(version) => std::str::from_utf8(&version.data).ok(),
+        Some(version) => std::str::from_utf8(&version.data)
+            .ok()
+            .filter(|text| !text.contains('\0')),
     }
 }
 
@@ -250,7 +252,9 @@ fn changed_payload(turn: &str, changes: &[Change]) -> serde_json::Value {
                 )
                 .to_string();
             let fits = diff.len() <= room;
-            room = room.saturating_sub(diff.len());
+            if fits {
+                room -= diff.len();
+            }
             json!({"path": change.path, "status": status, "added": added,
                 "removed": removed, "binary": false,
                 "diff": fits.then_some(diff), "truncated": !fits})
