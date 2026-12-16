@@ -1,0 +1,593 @@
+//! Data charts in answers: mermaid `pie` / `xychart-beta` and Vega-Lite blocks
+//! are drawn by tui-chart into an off-screen buffer and read back as lines.
+
+use mermaid_text::{
+    detect::{DiagramKind, detect},
+    parser,
+    xy_chart::{XAxis, XyOrientation},
+};
+use ratatui::{
+    buffer::{Buffer, Cell},
+    layout::Rect,
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::Widget,
+};
+use serde::Deserialize;
+use serde_json::{Map, Value};
+use tui_chart::{
+    Axis, BarChart, BarGroup, BarOrientation, Heatmap, Histogram, LegendPosition, LineChart,
+    LineMode, PALETTE, PieChart, PieSlice, Series,
+};
+
+/// Narrowest plot worth drawing; below it the source block stays.
+const MIN_WIDTH: u16 = 30;
+const HEIGHT: u16 = 14;
+
+enum Chart {
+    Pie(Vec<(String, f64)>),
+    Lines {
+        mode: LineMode,
+        series: Vec<Series>,
+        labels: Option<Vec<String>>,
+        y_bounds: Option<(f64, f64)>,
+    },
+    Bars {
+        orientation: BarOrientation,
+        names: Vec<String>,
+        groups: Vec<BarGroup>,
+    },
+    Heat {
+        rows: Vec<String>,
+        cols: Vec<String>,
+        cells: Vec<Vec<f64>>,
+    },
+    Hist(Vec<f64>),
+}
+
+/// The lines of the chart a code block describes, `width` columns wide at
+/// most. `None` when the block is not a chart this module draws.
+pub fn render(info: &str, source: &str, width: usize) -> Option<Vec<Line<'static>>> {
+    let width = u16::try_from(width).ok().filter(|w| *w >= MIN_WIDTH)?;
+    let (title, chart) = match info {
+        "mermaid" => mermaid(source)?,
+        "vega-lite" | "vegalite" => vega_lite(source)?,
+        _ => return None,
+    };
+    let height = match &chart {
+        Chart::Heat { rows, .. } => (rows.len() as u16 + 4).clamp(8, 24),
+        Chart::Bars {
+            groups,
+            orientation: BarOrientation::Horizontal,
+            ..
+        } => (groups.len() as u16 * 2 + 3).clamp(HEIGHT, 30),
+        _ => HEIGHT,
+    };
+    let area = Rect::new(0, 0, width, height);
+    let mut buffer = Buffer::empty(area);
+    draw(chart, area, &mut buffer);
+    let mut lines = Vec::new();
+    if let Some(title) = title {
+        lines.push(Line::styled(
+            title,
+            Style::new().add_modifier(Modifier::BOLD),
+        ));
+    }
+    lines.extend(read_back(&buffer));
+    Some(lines)
+}
+
+fn draw(chart: Chart, area: Rect, buffer: &mut Buffer) {
+    match chart {
+        Chart::Pie(slices) => {
+            let slices = slices
+                .iter()
+                .enumerate()
+                .map(|(i, (label, value))| PieSlice::new(label, *value, PALETTE[i % PALETTE.len()]))
+                .collect();
+            PieChart::new(slices).render(area, buffer);
+        }
+        Chart::Lines {
+            mode,
+            series,
+            labels,
+            y_bounds,
+        } => {
+            let single = series.len() == 1;
+            let n = series.iter().map(|s| s.len()).max().unwrap_or(0);
+            let mut x = Axis::new();
+            if let Some(labels) = labels {
+                x = x
+                    .bounds(0.0, n.saturating_sub(1).max(1) as f64)
+                    .labels(labels);
+            }
+            let mut y = Axis::new().grid(true);
+            if let Some((min, max)) = y_bounds {
+                y = y.bounds(min, max);
+            }
+            let legend = if single {
+                LegendPosition::None
+            } else {
+                LegendPosition::TopRight
+            };
+            LineChart::new(series)
+                .mode(mode)
+                .x_axis(x)
+                .y_axis(y)
+                .legend(legend)
+                .render(area, buffer);
+        }
+        Chart::Bars {
+            orientation,
+            names,
+            groups,
+        } => {
+            let mut bars = BarChart::new(groups).orientation(orientation);
+            if names.len() > 1 {
+                bars = bars.series_names(names);
+            }
+            bars.render(area, buffer);
+        }
+        Chart::Heat { rows, cols, cells } => {
+            Heatmap::new(cells)
+                .row_labels(rows)
+                .col_labels(cols)
+                .stretch(true)
+                .render(area, buffer);
+        }
+        Chart::Hist(values) => Histogram::new(values).render(area, buffer),
+    }
+}
+
+/// The style of a cell, with the terminal's default colors left unset so the
+/// code background of the line shows through.
+fn style_of(cell: &Cell) -> Style {
+    let style = cell.style();
+    let mut out = Style::default().add_modifier(style.add_modifier);
+    if let Some(fg) = style.fg.filter(|c| *c != Color::Reset) {
+        out = out.fg(fg);
+    }
+    if let Some(bg) = style.bg.filter(|c| *c != Color::Reset) {
+        out = out.bg(bg);
+    }
+    out
+}
+
+/// One line per buffer row, one span per run of cells with the same style,
+/// without the unstyled blanks at the end of the row.
+fn read_back(buffer: &Buffer) -> Vec<Line<'static>> {
+    let area = buffer.area;
+    (area.top()..area.bottom())
+        .map(|y| {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            for x in area.left()..area.right() {
+                let cell = &buffer[(x, y)];
+                let style = style_of(cell);
+                match spans.last_mut() {
+                    Some(last) if last.style == style => {
+                        last.content.to_mut().push_str(cell.symbol());
+                    }
+                    _ => spans.push(Span::styled(cell.symbol().to_owned(), style)),
+                }
+            }
+            if let Some(last) = spans.last_mut()
+                && last.style == Style::default()
+            {
+                let kept = last.content.trim_end().len();
+                last.content.to_mut().truncate(kept);
+            }
+            Line::from(spans)
+        })
+        .collect()
+}
+
+fn mermaid(source: &str) -> Option<(Option<String>, Chart)> {
+    match detect(source).ok()? {
+        DiagramKind::Pie => {
+            let pie = parser::pie::parse(source).ok()?;
+            let slices = pie.slices.into_iter().map(|s| (s.label, s.value)).collect();
+            Some((pie.title, Chart::Pie(slices)))
+        }
+        DiagramKind::XyChart => {
+            let xy = parser::xy_chart::parse(source).ok()?;
+            let n = xy.data_count();
+            let labels = match &xy.x_axis {
+                XAxis::Categorical { labels } => labels.clone(),
+                XAxis::Numeric { min, max, .. } => (0..n)
+                    .map(|i| {
+                        format!(
+                            "{}",
+                            min + (max - min) * i as f64 / n.saturating_sub(1).max(1) as f64
+                        )
+                    })
+                    .collect(),
+            };
+            let chart = if xy.line_series.is_empty() || !xy.bar_series.is_empty() {
+                let orientation = match xy.orientation {
+                    XyOrientation::Horizontal => BarOrientation::Horizontal,
+                    XyOrientation::Vertical => BarOrientation::Vertical,
+                };
+                let mut names = vec!["bar".to_owned()];
+                let mut columns = vec![xy.bar_series];
+                if !xy.line_series.is_empty() {
+                    names.push("line".to_owned());
+                    columns.push(xy.line_series);
+                }
+                let groups = (0..n)
+                    .map(|i| {
+                        let values = columns.iter().map(|c| c.get(i).copied().unwrap_or(0.0));
+                        BarGroup::new(labels.get(i).cloned().unwrap_or_default(), values)
+                    })
+                    .collect();
+                Chart::Bars {
+                    orientation,
+                    names,
+                    groups,
+                }
+            } else {
+                Chart::Lines {
+                    mode: LineMode::Line,
+                    series: vec![Series::new("line").values(xy.line_series)],
+                    labels: Some(labels),
+                    y_bounds: (xy.y_axis.max > xy.y_axis.min)
+                        .then_some((xy.y_axis.min, xy.y_axis.max)),
+                }
+            };
+            Some((xy.title, chart))
+        }
+        _ => None,
+    }
+}
+
+/// The Vega-Lite subset that is drawn. Unknown keys fail the parse, so a spec
+/// with `transform`, `layer`, `data.url` and the like stays as written.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Spec {
+    #[serde(rename = "$schema")]
+    _schema: Option<String>,
+    #[serde(rename = "description")]
+    _description: Option<String>,
+    #[serde(rename = "width")]
+    _width: Option<Value>,
+    #[serde(rename = "height")]
+    _height: Option<Value>,
+    data: Data,
+    mark: Mark,
+    #[serde(default)]
+    encoding: Encoding,
+    title: Option<Title>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Data {
+    values: Vec<Map<String, Value>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Mark {
+    Name(String),
+    Object { r#type: String },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Title {
+    Text(String),
+    Object { text: String },
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Encoding {
+    x: Option<Channel>,
+    y: Option<Channel>,
+    color: Option<Channel>,
+    theta: Option<Channel>,
+    #[serde(rename = "tooltip")]
+    _tooltip: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Channel {
+    #[serde(default)]
+    field: String,
+    r#type: Option<String>,
+    bin: Option<Value>,
+    aggregate: Option<String>,
+    #[serde(rename = "title")]
+    _title: Option<String>,
+}
+
+fn vega_lite(source: &str) -> Option<(Option<String>, Chart)> {
+    let spec: Spec = serde_json::from_str(source).ok()?;
+    let rows = &spec.data.values;
+    if rows.is_empty() {
+        return None;
+    }
+    let mark = match &spec.mark {
+        Mark::Name(name) | Mark::Object { r#type: name } => name.as_str(),
+    };
+    let Encoding {
+        x, y, color, theta, ..
+    } = &spec.encoding;
+    let title = spec.title.map(|t| match t {
+        Title::Text(text) | Title::Object { text } => text,
+    });
+    // The only aggregate drawn is the count that a histogram's y axis asks for.
+    let histogram = mark == "bar" && x.as_ref()?.bin.is_some();
+    let counted = |c: &Option<Channel>| {
+        c.as_ref()
+            .is_some_and(|c| c.aggregate.as_deref() == Some("count"))
+    };
+    let others = [x, color, theta]
+        .into_iter()
+        .any(|c| c.as_ref().is_some_and(|c| c.aggregate.is_some()));
+    if others || (y.as_ref().is_some_and(|y| y.aggregate.is_some()) && !(histogram && counted(y))) {
+        return None;
+    }
+    let chart = match mark {
+        "arc" => {
+            let (theta, color) = (theta.as_ref()?, color.as_ref()?);
+            Chart::Pie(
+                rows.iter()
+                    .map(|r| Some((text(r, &color.field)?, number(r, &theta.field)?)))
+                    .collect::<Option<_>>()?,
+            )
+        }
+        "rect" => heat(rows, x.as_ref()?, y.as_ref()?, color.as_ref()?)?,
+        "bar" if histogram => Chart::Hist(
+            rows.iter()
+                .map(|r| number(r, &x.as_ref()?.field))
+                .collect::<Option<_>>()?,
+        ),
+        "bar" => bars(rows, x.as_ref()?, y.as_ref()?, color.as_ref())?,
+        "line" | "area" | "point" | "circle" => {
+            let mode = match mark {
+                "line" => LineMode::Line,
+                "area" => LineMode::Area,
+                _ => LineMode::Scatter,
+            };
+            lines(rows, mode, x.as_ref()?, y.as_ref()?, color.as_ref())?
+        }
+        _ => return None,
+    };
+    Some((title, chart))
+}
+
+fn text(row: &Map<String, Value>, field: &str) -> Option<String> {
+    match row.get(field)? {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn number(row: &Map<String, Value>, field: &str) -> Option<f64> {
+    match row.get(field)? {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+fn quantitative(rows: &[Map<String, Value>], channel: &Channel) -> bool {
+    match channel.r#type.as_deref() {
+        Some(kind) => kind == "quantitative",
+        None => rows
+            .first()
+            .is_some_and(|r| r.get(&channel.field).is_some_and(Value::is_number)),
+    }
+}
+
+/// Distinct values in order of first appearance.
+fn distinct(rows: &[Map<String, Value>], field: &str) -> Option<Vec<String>> {
+    let mut seen = Vec::new();
+    for row in rows {
+        let value = text(row, field)?;
+        if !seen.contains(&value) {
+            seen.push(value);
+        }
+    }
+    Some(seen)
+}
+
+fn lines(
+    rows: &[Map<String, Value>],
+    mode: LineMode,
+    x: &Channel,
+    y: &Channel,
+    color: Option<&Channel>,
+) -> Option<Chart> {
+    let categories = if quantitative(rows, x) {
+        None
+    } else {
+        Some(distinct(rows, &x.field)?)
+    };
+    let groups = match color {
+        Some(c) => distinct(rows, &c.field)?,
+        None => vec![y.field.clone()],
+    };
+    let mut series = Vec::new();
+    for group in &groups {
+        let mut points = Vec::new();
+        for row in rows {
+            if color.is_some_and(|c| text(row, &c.field).as_deref() != Some(group.as_str())) {
+                continue;
+            }
+            let at = match &categories {
+                Some(categories) => {
+                    let name = text(row, &x.field)?;
+                    categories.iter().position(|c| *c == name)? as f64
+                }
+                None => number(row, &x.field)?,
+            };
+            points.push((at, number(row, &y.field)?));
+        }
+        series.push(Series::new(group.clone()).data(points).mode(mode));
+    }
+    Some(Chart::Lines {
+        mode,
+        series,
+        labels: categories,
+        y_bounds: None,
+    })
+}
+
+fn bars(
+    rows: &[Map<String, Value>],
+    x: &Channel,
+    y: &Channel,
+    color: Option<&Channel>,
+) -> Option<Chart> {
+    let (category, value, orientation) = if quantitative(rows, y) {
+        (x, y, BarOrientation::Vertical)
+    } else {
+        (y, x, BarOrientation::Horizontal)
+    };
+    let categories = distinct(rows, &category.field)?;
+    let names = match color {
+        Some(c) => distinct(rows, &c.field)?,
+        None => vec![value.field.clone()],
+    };
+    let mut groups: Vec<BarGroup> = categories
+        .iter()
+        .map(|c| BarGroup::new(c.clone(), vec![0.0; names.len()]))
+        .collect();
+    for row in rows {
+        let at = categories
+            .iter()
+            .position(|c| Some(c) == text(row, &category.field).as_ref())?;
+        let series = match color {
+            Some(c) => names
+                .iter()
+                .position(|n| Some(n) == text(row, &c.field).as_ref())?,
+            None => 0,
+        };
+        groups[at].values[series] += number(row, &value.field)?;
+    }
+    Some(Chart::Bars {
+        orientation,
+        names,
+        groups,
+    })
+}
+
+fn heat(rows: &[Map<String, Value>], x: &Channel, y: &Channel, color: &Channel) -> Option<Chart> {
+    let cols = distinct(rows, &x.field)?;
+    let names = distinct(rows, &y.field)?;
+    let mut cells = vec![vec![0.0; cols.len()]; names.len()];
+    for row in rows {
+        let r = names
+            .iter()
+            .position(|n| Some(n) == text(row, &y.field).as_ref())?;
+        let c = cols
+            .iter()
+            .position(|n| Some(n) == text(row, &x.field).as_ref())?;
+        cells[r][c] = number(row, &color.field)?;
+    }
+    Some(Chart::Heat {
+        rows: names,
+        cols,
+        cells,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render;
+
+    fn check(info: &str, source: &str) {
+        let lines = render(info, source, 78).unwrap_or_else(|| panic!("{info} did not render"));
+        let rows: Vec<String> = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(rows.iter().any(|r| !r.trim().is_empty()), "{rows:#?}");
+        for (row, line) in rows.iter().zip(&lines) {
+            assert!(line.width() <= 78, "{row:?}");
+        }
+        eprintln!("{}", rows.join("\n"));
+    }
+
+    #[test]
+    fn scatter() {
+        check(
+            "vega-lite",
+            r#"{"data":{"values":[{"a":1,"b":2},{"a":2,"b":4},{"a":3,"b":3},{"a":4,"b":7}]},
+            "mark":"point","title":"S","encoding":{"x":{"field":"a","type":"quantitative"},"y":{"field":"b","type":"quantitative"}}}"#,
+        );
+    }
+
+    #[test]
+    fn grouped_bars() {
+        check(
+            "vegalite",
+            r#"{"data":{"values":[
+            {"q":"Q1","s":"a","v":3},{"q":"Q1","s":"b","v":5},{"q":"Q2","s":"a","v":4},{"q":"Q2","s":"b","v":2}]},
+            "mark":{"type":"bar"},"encoding":{"x":{"field":"q","type":"nominal"},"y":{"field":"v","type":"quantitative"},"color":{"field":"s","type":"nominal"}}}"#,
+        );
+    }
+
+    #[test]
+    fn pie() {
+        check(
+            "vega-lite",
+            r#"{"data":{"values":[{"k":"x","v":3},{"k":"y","v":5},{"k":"z","v":2}]},
+            "mark":"arc","encoding":{"theta":{"field":"v","type":"quantitative"},"color":{"field":"k","type":"nominal"}}}"#,
+        );
+    }
+
+    #[test]
+    fn heatmap() {
+        check(
+            "vega-lite",
+            r#"{"data":{"values":[
+            {"d":"Mon","h":"am","n":3},{"d":"Mon","h":"pm","n":8},{"d":"Tue","h":"am","n":5},{"d":"Tue","h":"pm","n":1}]},
+            "mark":"rect","encoding":{"x":{"field":"d","type":"ordinal"},"y":{"field":"h","type":"ordinal"},"color":{"field":"n","type":"quantitative"}}}"#,
+        );
+    }
+
+    #[test]
+    fn mermaid_pie_and_xychart() {
+        check(
+            "mermaid",
+            "pie title Pets\n  \"Dogs\" : 386\n  \"Cats\" : 85\n  \"Rats\" : 15\n",
+        );
+        check(
+            "mermaid",
+            "xychart-beta\n  title \"Sales\"\n  x-axis [jan, feb, mar, apr]\n  y-axis \"Revenue\" 0 --> 100\n  bar [10, 40, 25, 80]\n",
+        );
+        check(
+            "mermaid",
+            "xychart-beta\n  x-axis [jan, feb, mar]\n  line [10, 40, 25]\n",
+        );
+    }
+
+    #[test]
+    fn histogram_and_line() {
+        check(
+            "vega-lite",
+            r#"{"data":{"values":[{"a":1},{"a":2},{"a":2},{"a":3},{"a":9}]},
+            "mark":"bar","encoding":{"x":{"field":"a","bin":true,"type":"quantitative"},"y":{"aggregate":"count"}}}"#,
+        );
+    }
+
+    #[test]
+    fn unsupported_stays_as_written() {
+        assert!(render("vega-lite", r#"{"data":{"url":"x.csv"},"mark":"bar"}"#, 78).is_none());
+        assert!(
+            render(
+                "vega-lite",
+                r#"{"data":{"values":[{"a":1}]},"layer":[],"mark":"bar"}"#,
+                78
+            )
+            .is_none()
+        );
+        assert!(render("mermaid", "graph LR\n A-->B", 78).is_none());
+    }
+}

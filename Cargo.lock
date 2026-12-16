@@ -3420,6 +3420,7 @@ dependencies = [
  "terminal-colorsaurus",
  "tokio",
  "toml",
+ "tui-chart",
  "tui-markdown",
  "unicode-width",
  "url",
@@ -5288,6 +5289,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
+name = "tui-chart"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4071b8e9f2d45043e8eefa059d01fc68413d8167dc8ea9bab10c8318a5ac22d3"
+dependencies = [
+ "ratatui",
+ "tui-nuances",
+ "tui-piechart",
+ "unicode-width",
+]
+
+[[package]]
 name = "tui-markdown"
 version = "0.3.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5299,6 +5312,25 @@ dependencies = [
  "ratatui-core",
  "syntect",
  "tracing",
+]
+
+[[package]]
+name = "tui-nuances"
+version = "0.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a48c3413b72765fb3fe535a0b5b8a69797c18c0eb89aae9054a6e0c343f602c9"
+dependencies = [
+ "ratatui",
+]
+
+[[package]]
+name = "tui-piechart"
+version = "1.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b78d1b100368e70deebc61f7680b280ccd67669625b15e1a4e5be90e209b821"
+dependencies = [
+ "ratatui",
+ "tui-nuances",
 ]
 
 [[package]]

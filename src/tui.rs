@@ -18,6 +18,7 @@ use std::io;
 mod app;
 mod board;
 mod cell;
+mod chart;
 mod commands;
 mod driver;
 mod editor;

@@ -1,7 +1,7 @@
 //! Markdown for the conversation: which part of a streaming answer is closed,
 //! and how a closed part looks.
 
-use super::theme;
+use super::{chart, theme};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use ratatui::{
     style::{Modifier, Style},
@@ -68,10 +68,11 @@ pub fn is_code(line: &Line<'_>) -> bool {
 /// renderer below only sees plain text and code blocks. Inline math becomes
 /// text when it fits on one row; display math and diagrams become code blocks.
 /// Anything that does not render, or is wider than `width`, stays as written.
-fn typeset(text: &str, width: u16) -> String {
+fn typeset(text: &str, width: u16) -> (String, Vec<Vec<Line<'static>>>) {
     let room = usize::from(width).saturating_sub(2);
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
-    let mut diagram: Option<String> = None;
+    let mut diagram: Option<(String, String)> = None;
+    let mut charts = Vec::new();
     for (event, range) in Parser::new_ext(text, Options::all()).into_offset_iter() {
         match event {
             Event::InlineMath(source) => {
@@ -94,13 +95,28 @@ fn typeset(text: &str, width: u16) -> String {
                 }
             }
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info)))
-                if info.split_whitespace().next() == Some("mermaid") =>
+                if matches!(
+                    info.split_whitespace().next(),
+                    Some("mermaid" | "vega-lite" | "vegalite")
+                ) =>
             {
-                diagram = Some(String::new());
+                let kind = info.split_whitespace().next().unwrap_or_default();
+                diagram = Some((kind.to_owned(), String::new()));
             }
-            Event::Text(code) if let Some(source) = &mut diagram => source.push_str(&code),
-            Event::End(TagEnd::CodeBlock) if let Some(source) = diagram.take() => {
-                if let Some(art) = diagram_art(&source, room) {
+            Event::Text(code) if let Some((_, source)) = &mut diagram => source.push_str(&code),
+            Event::End(TagEnd::CodeBlock) if let Some((kind, source)) = diagram.take() => {
+                if let Some(drawn) = chart_lines(&kind, &source, room) {
+                    edits.push((
+                        range,
+                        fenced(
+                            [format!("{CHART}{}", charts.len()).as_str()].into_iter(),
+                            "",
+                        ),
+                    ));
+                    charts.push(drawn);
+                } else if kind == "mermaid"
+                    && let Some(art) = diagram_art(&source, room)
+                {
                     edits.push((range, fenced(art.lines(), "")));
                 }
             }
@@ -111,18 +127,31 @@ fn typeset(text: &str, width: u16) -> String {
     for (range, replacement) in edits.into_iter().rev() {
         text.replace_range(range, &replacement);
     }
-    text
+    (text, charts)
 }
 
 /// Every frame lays out the whole history again, so rendered math and
 /// diagrams are remembered by what they were made from. The map is dropped
 /// when it grows large.
-static RENDERED: LazyLock<Mutex<HashMap<Key, Option<String>>>> = LazyLock::new(Default::default);
+static RENDERED: LazyLock<Mutex<HashMap<Key, Option<Rendered>>>> = LazyLock::new(Default::default);
 
 /// Math or diagram, its source, and the room it was fitted to.
-type Key = (bool, String, usize);
+type Key = (Kind, String, usize);
 
-fn remembered(key: Key, render: impl FnOnce() -> Option<String>) -> Option<String> {
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Kind {
+    Math,
+    Diagram,
+    Chart,
+}
+
+#[derive(Clone)]
+enum Rendered {
+    Text(String),
+    Lines(Vec<Line<'static>>),
+}
+
+fn remembered(key: Key, render: impl FnOnce() -> Option<Rendered>) -> Option<Rendered> {
     let mut map = RENDERED.lock().unwrap();
     if let Some(done) = map.get(&key) {
         return done.clone();
@@ -136,19 +165,40 @@ fn remembered(key: Key, render: impl FnOnce() -> Option<String>) -> Option<Strin
 }
 
 fn math(source: &str) -> Option<String> {
-    remembered((false, source.to_owned(), 0), || {
+    let Rendered::Text(math) = remembered((Kind::Math, source.to_owned(), 0), || {
         let math = mdwright_latex::render_unicode_math(source).ok()?;
-        Some(math.lines().join("\n"))
-    })
+        Some(Rendered::Text(math.lines().join("\n")))
+    })?
+    else {
+        return None;
+    };
+    Some(math)
 }
 
 fn diagram_art(source: &str, room: usize) -> Option<String> {
-    remembered((true, source.to_owned(), room), || {
+    let Rendered::Text(art) = remembered((Kind::Diagram, source.to_owned(), room), || {
         let art = mermaid_text::render_with_width(source, Some(room)).ok()?;
         art.lines()
             .all(|row| Span::raw(row).width() <= room)
-            .then_some(art)
-    })
+            .then_some(Rendered::Text(art))
+    })?
+    else {
+        return None;
+    };
+    Some(art)
+}
+
+/// Marks the code block that stands for the chart with that number.
+const CHART: &str = "\u{e000}chart-";
+
+fn chart_lines(kind: &str, source: &str, room: usize) -> Option<Vec<Line<'static>>> {
+    let Rendered::Lines(lines) = remembered((Kind::Chart, source.to_owned(), room), || {
+        chart::render(kind, source, room).map(Rendered::Lines)
+    })?
+    else {
+        return None;
+    };
+    Some(lines)
 }
 
 fn fenced<'a>(rows: impl Iterator<Item = &'a str>, margin: &str) -> String {
@@ -162,7 +212,7 @@ pub fn render(text: &str, width: u16) -> Vec<Line<'static>> {
     let options = tui_markdown::Options::default()
         .table_width(width.max(1))
         .code_theme(theme::code_theme());
-    let text = typeset(text, width);
+    let (text, charts) = typeset(text, width);
     let mut in_code = false;
     let mut lines = Vec::new();
     for line in tui_markdown::from_str_with_options(&text, &options).lines {
@@ -175,6 +225,15 @@ pub fn render(text: &str, width: u16) -> Vec<Line<'static>> {
         let first = spans.first().map_or("", |span| span.content.as_ref());
         if spans.len() == 1 && first.starts_with("```") {
             in_code = !in_code;
+            continue;
+        }
+        let content: String = spans.iter().map(|span| span.content.as_ref()).collect();
+        if in_code && let Some(n) = content.strip_prefix(CHART) {
+            for drawn in &charts[n.parse::<usize>().unwrap()] {
+                let mut spans = drawn.spans.clone();
+                spans.insert(0, Span::raw("  "));
+                lines.push(Line::from(spans).style(Style::default().bg(theme::code_bg())));
+            }
             continue;
         }
         if in_code {
