@@ -34,11 +34,12 @@ use std::{
     fs::File,
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::unix::{
+        fs::DirBuilderExt,
         io::AsRawFd,
         net::{UnixDatagram, UnixStream},
         process::{CommandExt, ExitStatusExt},
     },
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
         Arc, OnceLock,
@@ -183,12 +184,14 @@ impl Drop for Kernel {
 
 const BASH: &str = r#"
 exec 3<&0 </dev/null
-while IFS=' ' read -r _prx_dir PRAXIS_HOST PRAXIS_CALL_TOKEN <&3; do
+while IFS=' ' read -r _prx_status PRAXIS_HOST PRAXIS_CALL_TOKEN <&3; do
     export PRAXIS_HOST PRAXIS_CALL_TOKEN
+    # The program and the log are under the name of the status directory.
+    _prx_dir="$PRAXIS_EXEC_DIR/${_prx_status##*/}"
     . "$_prx_dir/input" 3<&- >|"$_prx_dir/log" 2>&1
     _prx_rc=$?
     unset PRAXIS_HOST PRAXIS_CALL_TOKEN
-    builtin printf '%s\n%s\n' "$_prx_rc" "$PWD" >"$_prx_dir/status"
+    builtin printf '%s\n%s\n' "$_prx_rc" "$PWD" >"$_prx_status/status"
 done
 "#;
 
@@ -205,7 +208,9 @@ ns = {"__name__": "__main__", "praxis": praxis}
 loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
 for line in control:
-    root, host, token = line.split()
+    # The program and the log are under the name of the status directory.
+    report, host, token = line.split()
+    root = os.path.join(os.environ["PRAXIS_EXEC_DIR"], os.path.basename(report))
     os.environ.update(PRAXIS_HOST=host, PRAXIS_CALL_TOKEN=token)
     with open(root+"/log", "wb") as log:
         os.dup2(log.fileno(), 1)
@@ -231,7 +236,7 @@ for line in control:
         os.dup2(null, 2)
         os.environ.pop("PRAXIS_HOST", None)
         os.environ.pop("PRAXIS_CALL_TOKEN", None)
-    with open(root+"/status","w") as f:
+    with open(report+"/status","w") as f:
         print(status, os.getcwd(), sep=chr(10), file=f)
 "#;
 
@@ -337,6 +342,7 @@ impl Kernel {
         command
             .process_group(0)
             .env("PATH", env::join_paths(paths)?)
+            .env("PRAXIS_EXEC_DIR", history.state.join("exec"))
             .current_dir(&history.workspace)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -351,6 +357,37 @@ impl Kernel {
         })
     }
 }
+/// The files of one execution. The program and its log are kept under the
+/// state directory, where no confined program can write: one of another
+/// session could otherwise replace what an approved escalation runs. The
+/// exit status is the interpreter's to write, so it stays in a temporary
+/// directory. The pid of this process is in both names, so a later daemon
+/// removes them when this one ends without dropping them.
+struct Files {
+    program: PathBuf,
+    status: tempfile::TempDir,
+}
+
+impl Files {
+    fn new(state: &Path) -> Result<Self> {
+        let status = tempfile::Builder::new()
+            .prefix(&format!("prx-{}-", std::process::id()))
+            .tempdir_in("/tmp")?;
+        let program = state.join("exec").join(status.path().file_name().unwrap());
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&program)?;
+        Ok(Self { program, status })
+    }
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.program);
+    }
+}
+
 impl Kernels {
     pub(crate) fn clear(&mut self) {
         self.bash = None;
@@ -389,15 +426,11 @@ impl Kernels {
             .and_then(|ms| started.checked_add(Duration::from_millis(ms)));
         let (cancel, deadline) = history.cancellation().follow_with_deadline(deadline);
         history.cancellation().check()?;
-        // The pid in the name lets a later daemon remove the directory when
-        // this process ends without dropping it.
-        let dir = tempfile::Builder::new()
-            .prefix(&format!("prx-{}-", std::process::id()))
-            .tempdir_in("/tmp")?;
+        let files = Files::new(&history.state)?;
         let token = format!("{:032x}", rand::random::<u128>());
         let (output_id, path, ()) = history.archive("log", |_| Ok(()))?;
-        std::fs::write(dir.path().join("input"), &program.command)?;
-        std::os::unix::fs::symlink(path.canonicalize()?, dir.path().join("log"))?;
+        std::fs::write(files.program.join("input"), &program.command)?;
+        std::os::unix::fs::symlink(path.canonicalize()?, files.program.join("log"))?;
         // Interpreters keep the options they started with, so new options
         // replace them, and the program learns its state is gone.
         let mut rebuilt = false;
@@ -456,11 +489,11 @@ impl Kernels {
         writeln!(
             kernel.child.stdin.as_mut().unwrap(),
             "{} fd:{} {}",
-            dir.path().display(),
+            files.status.path().display(),
             host::CHANNEL_FD,
             token
         )?;
-        let status_path = dir.path().join("status");
+        let status_path = files.status.path().join("status");
         mcp.set_env_references(env_references);
         let servers = mcp.servers();
         let mcp = &*mcp;
@@ -2170,12 +2203,12 @@ fn output_lines(
     }
     Ok(json!({"lines":lines,"nextOffset":next,"eof":held || reader.fill_buf()?.is_empty()}))
 }
-/// Remove the execution directories in /tmp whose process ended without
-/// removing them, as a killed daemon does. Only directories of this user are
-/// touched.
-pub(crate) fn remove_stale_dirs() {
+/// Remove the execution directories under `root` whose process ended
+/// without removing them, as a killed daemon does. Only directories of this
+/// user are touched.
+pub(crate) fn remove_stale_dirs(root: &Path) {
     use std::os::unix::fs::MetadataExt;
-    let Ok(entries) = std::fs::read_dir("/tmp") else {
+    let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
     let uid = unsafe { libc::geteuid() };
@@ -2205,8 +2238,21 @@ pub(crate) fn remove_stale_dirs() {
 
 #[cfg(test)]
 mod tests {
-    use super::{exit_code, output_lines};
+    use super::{exit_code, output_lines, remove_stale_dirs};
     use serde_json::json;
+    #[test]
+    fn execution_directories_of_an_ended_process_are_removed() {
+        let root = tempfile::tempdir().unwrap();
+        // No process has the largest pid.
+        let ended = root.path().join(format!("prx-{}-ended", i32::MAX));
+        let live = root.path().join(format!("prx-{}-live", std::process::id()));
+        std::fs::create_dir(&ended).unwrap();
+        std::fs::create_dir(&live).unwrap();
+        remove_stale_dirs(root.path());
+        assert!(!ended.exists());
+        assert!(live.exists());
+    }
+
     use std::{fs::File, io::Write, os::unix::process::ExitStatusExt, process::ExitStatus};
 
     fn lines(

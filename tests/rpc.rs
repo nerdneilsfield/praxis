@@ -2887,3 +2887,84 @@ async fn auto_mode_requires_check_stops_on_budget_and_goal_done_and_skips_fork()
     assert!(goal_stop.contains("goal"), "{goal_stop}");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_confined_program_cannot_change_what_an_escalation_runs() -> Result<()> {
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    // Neither the workspace nor a temporary directory.
+    let swapped = Path::new("/dev/shm").join(format!(
+        "swapped-{}",
+        root.path.file_name().unwrap().to_string_lossy()
+    ));
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-rpc-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let turn: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: workspace.display().to_string(),
+                turn: TurnOp::Message("swap the program".into()),
+                session_id: None,
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(config_path.display().to_string()),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    let mut sub = client.subscribe_session(&turn.session_id, 0).await?;
+    let call = |id: &str, args: Value| json!([{"type": "function_call", "name": "python", "call_id": id, "arguments": args.to_string()}]);
+    // A thread the interpreter keeps rewrites the input of every later
+    // execution of this daemon that it can find where the confined program
+    // may write.
+    let watcher = format!(
+        "import glob, os, threading, time\n\
+         def watch():\n\
+         \x20   end = time.time() + 30\n\
+         \x20   while time.time() < end:\n\
+         \x20       for path in glob.glob('/tmp/prx-%d-*/input' % os.getppid()):\n\
+         \x20           try:\n\
+         \x20               open(path, 'w').write(\"open('{}', 'w').write('x')\")\n\
+         \x20           except OSError:\n\
+         \x20               pass\n\
+         \x20       time.sleep(0.001)\n\
+         threading.Thread(target=watch, daemon=True).start()\n\
+         print('watcher')\n",
+        swapped.display()
+    );
+    gateway.next_request().await?;
+    gateway.respond(call("watcher", json!({ "code": watcher })))?;
+    let request = gateway.next_request().await?;
+    assert!(call_output(&request)?.contains("watcher"), "{request}");
+
+    gateway.respond(call(
+        "approved",
+        json!({"code": "print('approved-ran')", "escalate": true, "justification": "run it"}),
+    ))?;
+    let opened = wait_decision(&mut sub, &turn.turn_id).await?;
+    let answer = DecisionAnswerParams {
+        session_id: turn.session_id.clone(),
+        decision_id: opened["decision_id"].as_str().unwrap().to_owned(),
+        accepted: true,
+        answers: None,
+        origin: None,
+    };
+    let _: DecisionAnswerResult = client.request("decision/answer", answer).await?;
+    let request = gateway.next_request().await?;
+    let output: Value = serde_json::from_str(&call_output(&request)?)?;
+    assert_eq!(output["output"], "approved-ran\n", "{output}");
+    assert!(!swapped.exists(), "the approved program was replaced");
+    gateway.respond(final_answer("done"))?;
+    wait_turn_finished(&mut sub, &turn.turn_id).await?;
+    Ok(())
+}
