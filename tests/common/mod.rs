@@ -57,18 +57,16 @@ pub fn stop_daemons(root: &std::path::Path) {
                 .env("HOME", root)
                 .arg("--state-dir")
                 .arg(root)
-                .args(["daemon", "status"])
+                .args(["daemon", "status", "--json"])
                 .output()
                 .unwrap();
-            let status = String::from_utf8_lossy(&status.stdout);
-            let Some(pid) = status
-                .split_whitespace()
-                .find_map(|word| word.strip_prefix("pid="))
-            else {
+            // `null` when no daemon answers on the socket.
+            let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+            let Some(pid) = status["pid"].as_u64() else {
                 continue;
             };
             std::process::Command::new("kill")
-                .arg(pid)
+                .arg(pid.to_string())
                 .status()
                 .unwrap();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
