@@ -766,10 +766,17 @@ pub(crate) fn status(
     };
     let mut workspaces = HashSet::new();
     let mut sessions = Vec::new();
-    for slot in slots.iter().filter(|slot| in_scope(&slot.project)) {
-        counts.sessions_loaded += 1;
-        workspaces.insert(slot.project.clone());
+    let mut active_busy = Duration::ZERO;
+    for slot in slots.iter() {
         let entry = slot.entry.lock().unwrap();
+        if let Some(turn) = &entry.active {
+            active_busy = active_busy.saturating_add(turn.started.elapsed());
+        }
+        if !in_scope(&slot.project) {
+            continue;
+        }
+        counts.sessions_loaded += 1;
+        workspaces.insert(slot.workspace.clone());
         let busy = entry.working || entry.undoing;
         let subscribers = entry.subscriber_count();
         counts.sessions_running += usize::from(busy);
@@ -794,7 +801,6 @@ pub(crate) fn status(
     }
     counts.workspaces = workspaces.len();
     let uptime = svc.started.elapsed();
-    let working = sessions.iter().any(|session| session.busy);
     let last = LAST_ACTIVITY.load(Ordering::Relaxed);
     let now = crate::schedule::now_millis();
     Ok(DaemonStatusResult {
@@ -804,12 +810,8 @@ pub(crate) fn status(
         build_match,
         started_at: svc.started_at,
         uptime_ms: uptime.as_millis() as u64,
-        busy_ms: BUSY_MS.load(Ordering::Relaxed),
-        last_activity_at: if working {
-            Some(now)
-        } else {
-            (last > 0).then_some(last)
-        },
+        busy_ms: BUSY_MS.load(Ordering::Relaxed) + active_busy.as_millis() as u64,
+        last_activity_at: (last > 0).then_some(last),
         process: process_stats(uptime)?,
         counts,
         usage: history::usage_windows(&svc.state, projects, now)?,
@@ -5137,5 +5139,38 @@ mod tests {
         assert!(flush_held(&svc, &slot, &mut guard).is_none());
         assert_eq!(guard.queue.len(), 1);
         assert_eq!(guard.queue[0].seq, 99);
+    }
+    #[test]
+    fn status_counts_workspaces_not_projects() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+        let registry = Arc::new(Mutex::new(HashMap::new()));
+        for (id, workspace) in [("s1", "/w/one"), ("s2", "/w/two")] {
+            registry.lock().unwrap().insert(
+                id.to_owned(),
+                SessionSlot {
+                    id: id.to_owned(),
+                    workspace: workspace.to_owned(),
+                    project: "/w/main".to_owned(),
+                    entry: Arc::new(Mutex::new(Entry::default())),
+                    ..Default::default()
+                },
+            );
+        }
+        let svc = Service {
+            state: state.clone(),
+            settings: Arc::new(Settings::default()),
+            registry,
+            watchers: Arc::new(Mutex::new(Vec::new())),
+            lifecycle: Arc::new(Mutex::new(())),
+            stopping: Arc::new(AtomicBool::new(false)),
+            spawned: Arc::new(Mutex::new(Vec::new())),
+            started: Instant::now(),
+            started_at: 0,
+            listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
+        };
+        let result = status(&svc, true, None).unwrap();
+        assert_eq!(result.counts.workspaces, 2);
     }
 }

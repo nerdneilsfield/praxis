@@ -38,6 +38,7 @@ fn version_and_local_diagnostics_without_a_model() {
     assert!(report.contains("not configured"), "{report}");
     assert!(!report.contains("test-only-secret"));
     assert!(report.contains("not running"));
+    assert_eq!(cli.run(&["daemon", "status", "--json"]).trim(), "null");
 }
 
 #[test]

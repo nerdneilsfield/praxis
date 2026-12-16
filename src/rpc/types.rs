@@ -113,7 +113,7 @@ pub struct DaemonProcess {
 /// only the projects it is admitted to.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct DaemonCounts {
-    /// Distinct projects of the sessions loaded in the daemon.
+    /// Distinct workspaces of the sessions loaded in the daemon.
     pub workspaces: usize,
     /// Projects trusted on this machine.
     pub trusted_projects: usize,

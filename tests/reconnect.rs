@@ -4067,6 +4067,7 @@ fn daemon_status_reports_activity_resources_and_usage() -> Result<()> {
     // The turn waits on the model; the shell it started is a child process.
     let during = daemon_status(&home, &state)?;
     assert!(during["uptime_ms"].as_u64().unwrap() > 0);
+    assert!(during["busy_ms"].as_u64().unwrap() > 0, "{during}");
     assert!(during["process"]["resident_bytes"].as_u64().unwrap() > 0);
     assert!(during["process"]["children"]["count"].as_u64().unwrap() >= 1);
     assert_eq!(during["counts"]["sessions_loaded"], 1);
@@ -4074,6 +4075,12 @@ fn daemon_status_reports_activity_resources_and_usage() -> Result<()> {
     assert_eq!(during["counts"]["workspaces"], 1);
     assert_eq!(during["usage"][0]["window"], "1h");
     assert_eq!(during["usage"][0]["requests"], 1);
+    let last = during["last_activity_at"].as_i64().unwrap();
+    let busy = during["busy_ms"].as_u64().unwrap();
+    thread::sleep(Duration::from_millis(80));
+    let waiting = daemon_status(&home, &state)?;
+    assert!(waiting["busy_ms"].as_u64().unwrap() > busy, "{waiting}");
+    assert_eq!(waiting["last_activity_at"].as_i64(), Some(last));
 
     gateway.respond(final_answer("done"))?;
     wait_for_event(&state, &session, &turn, "turn_finished")?;
@@ -4087,6 +4094,7 @@ fn daemon_status_reports_activity_resources_and_usage() -> Result<()> {
     };
     assert_eq!(after["counts"]["sessions_running"], 0);
     assert!(after["last_activity_at"].as_i64().unwrap() >= after["started_at"].as_i64().unwrap());
+    assert!(after["last_activity_at"].as_i64().unwrap() >= last);
     for window in after["usage"].as_array().unwrap() {
         assert_eq!(window["requests"], 2, "{window}");
     }
@@ -4097,5 +4105,10 @@ fn daemon_status_reports_activity_resources_and_usage() -> Result<()> {
         .output()?;
     let text = String::from_utf8_lossy(&text.stdout);
     assert!(text.contains("31d") && text.contains("process"), "{text}");
+    let children = text
+        .lines()
+        .find(|line| line.trim_start().starts_with("children "))
+        .unwrap_or_default();
+    assert!(children.contains("virtual"), "{text}");
     Ok(())
 }

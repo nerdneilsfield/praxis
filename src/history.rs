@@ -2336,7 +2336,7 @@ impl History {
              SELECT ?1,seq,turn_id,kind,payload FROM events WHERE session_id=?2
              AND (kind IN ('context_fold','context_compact','goal_set','goal_done','goal_cleared','todo_updated','mode_changed','sandbox_changed') OR turn_id IN
                  (SELECT turn_id FROM events WHERE session_id=?2 AND (kind IN ('turn_finished','turn_cancelled','turn_failed') OR (kind='execution_finished' AND json_extract(payload,'$.unknown')=1))))
-             AND kind NOT IN ('inbox_queued','inbox_steered','inbox_redirected','inbox_dismissed','auto_started','auto_stopped','process_started','process_exited')",
+             AND kind NOT IN ('inbox_queued','inbox_steered','inbox_redirected','inbox_dismissed','model_usage','auto_started','auto_stopped','process_started','process_exited')",
             params![session, self.session],
         )?;
         // Pins open no turn; keep those whose message the fork has.
@@ -3363,6 +3363,14 @@ mod tests {
             &json!({"text": "next"}),
         )
         .unwrap();
+        append(
+            &fx.state,
+            &id,
+            "t1",
+            "model_usage",
+            &json!({"at": 1, "input_tokens": 10, "output_tokens": 2, "cost_usd": 0.01}),
+        )
+        .unwrap();
         fx.history.finish_turn(&json!({"text": "done"})).unwrap();
         assert_eq!(pending_inbox(&fx.state, &id).unwrap().len(), 2);
         let message = read(&fx.state, &id, 0)
@@ -3385,6 +3393,10 @@ mod tests {
         assert!(
             kinds.iter().all(|kind| !kind.starts_with("inbox_")),
             "{kinds:?}"
+        );
+        assert!(
+            kinds.iter().all(|kind| kind != "model_usage"),
+            "fork copied model_usage: {kinds:?}"
         );
     }
 

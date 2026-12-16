@@ -329,7 +329,7 @@ pub fn daemon_status_report(status: &DaemonStatusResult) -> String {
          started {} · uptime {} · busy {} · last activity {}\n\
          process\n  \
          memory {} resident · {} virtual · cpu {:.1}% avg ({})\n  \
-         children {} · {} resident · cpu {}\n\
+         children {} · {} resident · {} virtual · cpu {}\n\
          sessions\n  \
          workspaces {} · trusted projects {} · loaded {} · running {} · auto {} · waiting {} · schedules {} · subscribers {}",
         status.pid,
@@ -347,6 +347,7 @@ pub fn daemon_status_report(status: &DaemonStatusResult) -> String {
         format_ms(process.cpu_time_ms),
         process.children.count,
         format_bytes(process.children.resident_bytes),
+        format_bytes(process.children.virtual_bytes),
         format_ms(process.children.cpu_time_ms),
         counts.workspaces,
         counts.trusted_projects,

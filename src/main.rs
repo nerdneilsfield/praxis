@@ -1227,6 +1227,7 @@ fn cli() -> Result<ExitCode> {
             match status {
                 Some(status) if json => out_json(&serde_json::to_value(&status)?)?,
                 Some(status) => out(rpc_format::daemon_status_report(&status))?,
+                None if json => out_json(&Value::Null)?,
                 None => out("daemon is not running")?,
             }
         }
