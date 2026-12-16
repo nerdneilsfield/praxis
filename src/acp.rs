@@ -525,16 +525,18 @@ async fn confirm(
     let call_id = format!("confirm-{number}");
     let path = payload["paths"][0].as_str().unwrap_or_default();
     let diff = payload["diff"].as_str().unwrap_or_default();
-    let (title, kind) = if payload["kind"] == "escalate" {
-        (
-            format!(
-                "Run outside the sandbox: {}",
-                payload["summary"].as_str().unwrap_or_default()
-            ),
+    let summary = payload["summary"].as_str().unwrap_or_default();
+    let (title, kind) = match payload["kind"].as_str() {
+        Some("escalate") => (
+            format!("Run outside the sandbox: {summary}"),
             ToolKind::Execute,
-        )
-    } else {
-        (format!("Write {path}"), ToolKind::Edit)
+        ),
+        Some("auto") => (
+            format!("Start autonomous mode: {summary}"),
+            ToolKind::Execute,
+        ),
+        Some("undo") => (format!("Undo changes: {summary}"), ToolKind::Edit),
+        _ => (format!("Write {path}"), ToolKind::Edit),
     };
     notify(
         cx,

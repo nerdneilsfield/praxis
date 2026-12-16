@@ -5,8 +5,8 @@ use crate::{
     checkpoint,
     checkpoint::PromptItem,
     config::{
-        Approval, Config, HookEvent, Mcp as McpConfig, ModelCatalog, REASONING_EFFORTS,
-        SandboxMode, SessionConfig, reasoning_effort,
+        Approval, CatalogUse, Config, HookEvent, Mcp as McpConfig, ModelCatalog, Options,
+        REASONING_EFFORTS, SandboxMode, SessionConfig, reasoning_effort,
     },
     context, context_budget,
     context_budget::ContextStats,
@@ -129,6 +129,95 @@ pub(crate) fn effective_sandbox_mode(
     } else {
         session.unwrap_or(configured)
     }
+}
+
+/// Select a model in a session config, the same way `/model` does.
+pub(crate) fn select_model_config(
+    fixed: &mut SessionConfig,
+    catalog: &ModelCatalog,
+    name: &str,
+) -> Result<String> {
+    let (_, spec) = catalog.resolve(name)?;
+    select_model_spec(fixed, catalog, name, spec)
+}
+
+fn select_model_spec(
+    fixed: &mut SessionConfig,
+    catalog: &ModelCatalog,
+    name: &str,
+    spec: crate::config::ModelSpec,
+) -> Result<String> {
+    fixed.model.name = Some(name.to_owned());
+    fixed.model.key = spec.key;
+    fixed.model.id = spec.id;
+    fixed.model.provider = spec.provider;
+    fixed.model.api = spec.api;
+    fixed.model.base_url = spec.base_url;
+    fixed.model.api_key_env = spec.api_key_env;
+    fixed.model.api_key_env_explicit = spec.api_key_env_explicit;
+    fixed.model.env_references = spec.env_references;
+    catalog.add_env_references(&mut fixed.model.env_references);
+    fixed.model.context_window = spec.context_window;
+    fixed.model.reserve_output_tokens = spec.reserve_output_tokens;
+    fixed.model.pricing = spec.pricing;
+    Ok(format!("model {name}"))
+}
+
+/// Set the reasoning effort in a session config, the same way `/effort` does.
+pub(crate) fn select_effort_config(fixed: &mut SessionConfig, level: &str) -> Result<String> {
+    let effort = reasoning_effort(level).ok_or_else(|| {
+        format!(
+            "unknown effort {level:?}; expected one of {}",
+            REASONING_EFFORTS.join(", ")
+        )
+    })?;
+    fixed.model.effort = Some(effort.to_owned());
+    Ok(format!("effort {effort}"))
+}
+
+/// Re-read the entry files into the session history and stored config.
+pub(crate) fn reload_history(
+    history: &mut History,
+    fixed: &mut SessionConfig,
+    config: &Config,
+) -> Result<String> {
+    let next = context::assemble(config)?;
+    let changed = history.snapshot()? != next;
+    if changed {
+        history.switch_snapshot(&next.to_value())?;
+    }
+    fixed.mcp_env_references = config.mcp_env_references.clone();
+    fixed.sandbox = config.sandbox.clone();
+    history.update_config(fixed)?;
+    let id = history.snapshot_id()?;
+    let mut report = format!(
+        "snapshot {id} {}",
+        if changed { "created" } else { "unchanged" }
+    );
+    if !config.project_trusted {
+        report.push_str(
+            "\nproject files disabled: project instructions, memory and skills require trust",
+        );
+    }
+    let stats = context::report(&next);
+    if !stats.is_empty() {
+        report.push('\n');
+        report.push_str(&stats);
+    }
+    Ok(report)
+}
+
+/// Load the configuration a live session reloads from its stored path.
+pub(crate) fn load_reload_config(history: &History, stored: &SessionConfig) -> Result<Config> {
+    Config::load_for(
+        Options {
+            workspace: Some(history.workspace.clone()),
+            state_dir: Some(history.state.clone()),
+            config: stored.config_path.clone(),
+            ..Default::default()
+        },
+        Some(CatalogUse::Turn),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -271,6 +360,8 @@ pub struct Session {
     hosted: bool,
     /// How `user.ask` reaches the user. Only the daemon can ask.
     ask: Option<runtime::Ask>,
+    /// How `auto.start` and `revert` reach the user as decisions.
+    confirm: Option<runtime::Confirm>,
     /// The seq of the newest user todo edit already shown to the model.
     todo_noted: i64,
     /// The seq of the newest user mode switch already shown to the model.
@@ -370,6 +461,7 @@ impl Session {
             local: std::sync::Arc::new(LocalAgents::new(max_running)),
             hosted: false,
             ask: None,
+            confirm: None,
             todo_noted,
             mode_noted,
             sandbox_noted,
@@ -508,17 +600,14 @@ impl Session {
     pub fn run_control(&mut self, config: &Config, op: ControlOp) -> Result<String> {
         match op {
             ControlOp::SetModel(name) => {
-                let spec = config.model_spec(&name)?;
-                self.select_model(name, spec)
+                let report = select_model_config(&mut self.fixed, &self.catalog, &name)?;
+                self.history.update_config(&self.fixed)?;
+                Ok(report)
             }
             ControlOp::SetEffort(level) => {
-                let effort = reasoning_effort(&level).ok_or_else(|| {
-                    format!(
-                        "unknown effort {level:?}; expected one of {}",
-                        REASONING_EFFORTS.join(", ")
-                    )
-                })?;
-                self.select_effort(effort)
+                let report = select_effort_config(&mut self.fixed, &level)?;
+                self.history.update_config(&self.fixed)?;
+                Ok(report)
             }
             ControlOp::SetGoal { text, check } => self.set_goal(text, check),
             ControlOp::ClearGoal {} => self.clear_goal(),
@@ -622,28 +711,15 @@ impl Session {
     }
 
     fn select_model(&mut self, name: String, spec: crate::config::ModelSpec) -> Result<String> {
-        self.fixed.model.name = Some(name.clone());
-        self.fixed.model.key = spec.key;
-        self.fixed.model.id = spec.id;
-        self.fixed.model.provider = spec.provider;
-        self.fixed.model.api = spec.api;
-        self.fixed.model.base_url = spec.base_url;
-        self.fixed.model.api_key_env = spec.api_key_env;
-        self.fixed.model.api_key_env_explicit = spec.api_key_env_explicit;
-        self.fixed.model.env_references = spec.env_references;
-        self.catalog
-            .add_env_references(&mut self.fixed.model.env_references);
-        self.fixed.model.context_window = spec.context_window;
-        self.fixed.model.reserve_output_tokens = spec.reserve_output_tokens;
-        self.fixed.model.pricing = spec.pricing;
+        let report = select_model_spec(&mut self.fixed, &self.catalog, &name, spec)?;
         self.history.update_config(&self.fixed)?;
-        Ok(format!("model {name}"))
+        Ok(report)
     }
 
     fn select_effort(&mut self, effort: &'static str) -> Result<String> {
-        self.fixed.model.effort = Some(effort.to_owned());
+        let report = select_effort_config(&mut self.fixed, effort)?;
         self.history.update_config(&self.fixed)?;
-        Ok(format!("effort {effort}"))
+        Ok(report)
     }
 
     pub(crate) fn run_child(&mut self, prompt: &str, from: Option<&str>) -> Result<String> {
@@ -769,6 +845,28 @@ impl Session {
             emitter.emit(turn, "model_retry", payload, None)
         }));
         Ok(model)
+    }
+
+    /// Pick up a model or effort change made through the model's own session
+    /// handle before the next model request.
+    fn sync_session_config(&mut self, model: &mut impl Provider) -> Result<()> {
+        let stored: SessionConfig = serde_json::from_str(&self.history.stored_config()?)?;
+        let model_changed =
+            serde_json::to_value(&stored.model)? != serde_json::to_value(&self.fixed.model)?;
+        if model_changed {
+            self.fixed.model = stored.model;
+            let mut runtime = self.catalog.runtime(&self.fixed.model)?;
+            let session_id = self.id();
+            for value in runtime.headers.values_mut() {
+                if value.contains("{session_id}") {
+                    *value = value.replace("{session_id}", session_id);
+                }
+            }
+            model.reconfigure(runtime, self.fixed.model.effort.clone())?;
+        }
+        self.fixed.sandbox = stored.sandbox;
+        self.fixed.mcp_env_references = stored.mcp_env_references;
+        Ok(())
     }
 
     /// Token, cost and latency totals of the session. A figure that some
@@ -917,12 +1015,20 @@ impl Session {
         self.ask = Some(ask);
     }
 
+    pub(crate) fn set_confirm(&mut self, confirm: runtime::Confirm) {
+        self.confirm = Some(confirm);
+    }
+
     pub(crate) fn set_inbox(&mut self, inbox: Option<Box<dyn Inbox>>) {
         self.inbox = inbox;
     }
 
     pub fn fork(&self) -> Result<String> {
         self.history.fork()
+    }
+
+    pub fn fork_from(&self, parent: Option<&str>) -> Result<String> {
+        self.history.fork_from(parent)
     }
 
     pub fn last_reply(&self) -> Result<String> {
@@ -1082,43 +1188,33 @@ impl Session {
     /// Re-read the entry files between turns. A new snapshot is recorded only
     /// when a path or the content changed.
     pub fn reload(&mut self, config: &Config) -> Result<String> {
-        let mcp_config = config.mcp.clone();
+        let report = reload_history(&mut self.history, &mut self.fixed, config)?;
+        self.apply_reloaded_config(config)?;
+        Ok(report)
+    }
+
+    fn apply_reloaded_config(&mut self, config: &Config) -> Result<()> {
         let mut env_references = self.fixed.model.env_references.clone();
         env_references.extend(config.mcp_env_references.iter().cloned());
         let mcp = Mcp::new(
-            mcp_config.clone(),
+            config.mcp.clone(),
             &self.history.workspace,
             &self.fixed.execution,
             &env_references,
         )?;
-        let next = context::assemble(config)?;
-        let changed = self.history.snapshot()? != next;
-        if changed {
-            self.history.switch_snapshot(&next.to_value())?;
-        }
         self.project_trusted = config.project_trusted;
         self.fixed.mcp_env_references = config.mcp_env_references.clone();
         self.fixed.sandbox = config.sandbox.clone();
-        self.history.update_config(&self.fixed)?;
         self.skills = Skills::from_config(config);
         self.hooks = Hooks::from_config(config);
         self.mcp = mcp;
-        let id = self.history.snapshot_id()?;
-        let mut report = format!(
-            "snapshot {id} {}",
-            if changed { "created" } else { "unchanged" }
-        );
-        if !config.project_trusted {
-            report.push_str(
-                "\nproject files disabled: project instructions, memory and skills require trust",
-            );
-        }
-        let stats = self.report()?;
-        if !stats.is_empty() {
-            report.push('\n');
-            report.push_str(&stats);
-        }
-        Ok(report)
+        Ok(())
+    }
+
+    fn reload_live_fields(&mut self) -> Result<()> {
+        let stored: SessionConfig = serde_json::from_str(&self.history.stored_config()?)?;
+        let config = load_reload_config(&self.history, &stored)?;
+        self.apply_reloaded_config(&config)
     }
 
     /// Line and estimated token counts of the memory entries in the snapshot
@@ -1457,8 +1553,7 @@ impl Session {
                 self.history.turn_id(),
             ));
         }
-        let snapshot = self.history.snapshot()?;
-        let out = self.converse(model, &mut input, &snapshot, allow_delegation, approver)?;
+        let out = self.converse(model, &mut input, allow_delegation, approver)?;
         self.cancellation.check()?;
         let cleanup = self.history.processes().cleanup();
         self.save_changes()?;
@@ -1586,7 +1681,6 @@ impl Session {
         &mut self,
         model: &mut impl Provider,
         input: &mut Vec<PromptItem>,
-        snapshot: &context::Snapshot,
         allow_delegation: bool,
         approver: &mut dyn Approver,
     ) -> Result<String> {
@@ -1597,9 +1691,11 @@ impl Session {
         let mut auto_compact = self.fixed.context.auto_compact > 0.0;
         loop {
             self.cancellation.check()?;
+            self.sync_session_config(model)?;
             self.append_todo_note(input)?;
             self.append_mode_note(input)?;
             self.append_sandbox_note(input)?;
+            let snapshot = self.history.snapshot()?;
             let instructions = snapshot.instructions();
             let tools = snapshot.tools();
             let request = self.compact_request()?;
@@ -1903,20 +1999,28 @@ impl Session {
         let started = Instant::now();
         let hosted = self.hosted;
         let agents = Arc::clone(&self.local);
-        let result = match refusal {
+        let mut result = match refusal {
             Some(error) => Ok(json!({ "error": error })),
             None => self.kernels.lock().unwrap().execute(
                 &mut self.history,
                 program,
                 &config,
                 &mut self.mcp,
-                &self.skills,
+                &mut self.skills,
                 delegation,
                 hosted,
                 &agents,
                 self.ask.as_ref(),
+                &self.catalog,
+                self.confirm.as_ref(),
             ),
         };
+        if self.history.take_reload_requested()
+            && result.is_ok()
+            && let Err(error) = self.reload_live_fields()
+        {
+            result = Err(error);
+        }
         event["operations"] = Value::Array(std::mem::take(&mut program.operations));
         event["duration_ms"] =
             json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
@@ -2063,11 +2167,13 @@ impl Session {
                     &mut execute,
                     config,
                     &mut self.mcp,
-                    &self.skills,
+                    &mut self.skills,
                     delegation,
                     self.hosted,
                     &self.local,
                     self.ask.as_ref(),
+                    &self.catalog,
+                    self.confirm.as_ref(),
                 ) {
                     Ok(output) => (
                         output["timedOut"] == true,

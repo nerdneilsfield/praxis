@@ -163,6 +163,7 @@ pub(crate) struct History {
     event_lock_slot: Arc<Mutex<Option<Arc<Mutex<()>>>>>,
     cancellation: Cancellation,
     processes: ProcessRegistry,
+    reload_requested: bool,
     _lock: Option<SessionLock>,
 }
 
@@ -199,7 +200,7 @@ fn backfill_projects(db: &Connection) -> Result<()> {
 }
 
 /// Schema steps in order: the first creates version 3, each later one adds one.
-const MIGRATIONS: [&str; 9] = [
+const MIGRATIONS: [&str; 10] = [
     include_str!("../migrations/001.sql"),
     include_str!("../migrations/002.sql"),
     include_str!("../migrations/003.sql"),
@@ -209,12 +210,13 @@ const MIGRATIONS: [&str; 9] = [
     include_str!("../migrations/007.sql"),
     include_str!("../migrations/008.sql"),
     include_str!("../migrations/009.sql"),
+    include_str!("../migrations/010.sql"),
 ];
 
 fn connect(state: &Path) -> Result<Connection> {
     let mut db = Connection::open(state.join("history.db"))?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
-    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 11 {
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 12 {
         let _guard = MIGRATE.lock().unwrap_or_else(|e| e.into_inner());
         // WAL cannot be turned on inside a transaction.
         db.execute_batch("PRAGMA journal_mode=WAL")?;
@@ -224,8 +226,8 @@ fn connect(state: &Path) -> Result<Connection> {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let step = match tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
                 0 => 0,
-                v @ 3..=10 => v - 2,
-                11 => break,
+                v @ 3..=11 => v - 2,
+                12 => break,
                 v => return Err(format!("unsupported history schema {v}").into()),
             };
             tx.execute_batch(MIGRATIONS[step as usize])?;
@@ -718,6 +720,20 @@ pub fn identity(state: &Path, session: &str) -> Result<Option<(Option<String>, O
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?)
+}
+
+/// Whether `parent` created `child` through a model fork. Forks stay top-level
+/// sessions in the list, but `agent.*` calls may control them like children.
+pub(crate) fn is_fork_of(state: &Path, parent: &str, child: &str) -> Result<bool> {
+    if !state.join("history.db").exists() {
+        return Ok(false);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_forks WHERE parent=?1 AND child=?2)",
+        params![parent, child],
+        |row| row.get(0),
+    )?)
 }
 
 /// Sessions owned by `parent`, in creation order.
@@ -2228,6 +2244,7 @@ impl History {
             event_lock_slot,
             cancellation: Cancellation::new(),
             processes,
+            reload_requested: false,
             _lock: Some(lock),
         })
     }
@@ -2273,6 +2290,7 @@ impl History {
             event_lock_slot,
             cancellation: Cancellation::new(),
             processes,
+            reload_requested: false,
             _lock: lock,
         })
     }
@@ -2286,6 +2304,10 @@ impl History {
     }
 
     pub(crate) fn fork(&self) -> Result<String> {
+        self.fork_from(None)
+    }
+
+    pub(crate) fn fork_from(&self, parent: Option<&str>) -> Result<String> {
         let tx = self.db.unchecked_transaction()?;
         let session = new_id();
         tx.execute(
@@ -2293,6 +2315,12 @@ impl History {
              SELECT ?1,workspace,project,config,snapshot_id,NULL FROM sessions WHERE id=?2",
             params![session, self.session],
         )?;
+        if let Some(parent) = parent {
+            tx.execute(
+                "INSERT INTO session_forks(child,parent) VALUES (?1,?2)",
+                params![session, parent],
+            )?;
+        }
         tx.execute(
             "INSERT INTO events(session_id,seq,turn_id,kind,payload) \
              SELECT ?1,seq,turn_id,kind,payload FROM events WHERE session_id=?2
@@ -2362,6 +2390,14 @@ impl History {
             [&self.session],
             |r| r.get(0),
         )?)
+    }
+
+    pub(crate) fn mark_reload_requested(&mut self) {
+        self.reload_requested = true;
+    }
+
+    pub(crate) fn take_reload_requested(&mut self) -> bool {
+        std::mem::take(&mut self.reload_requested)
     }
 
     pub fn update_config(&self, config: &SessionConfig) -> Result<()> {

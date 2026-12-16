@@ -652,6 +652,8 @@ pub enum OnTimeout {
 pub struct Decisions {
     pub write: Decision,
     pub undo: Decision,
+    /// `praxis.auto.start`.
+    pub auto: Decision,
     /// `praxis.ask_user`. Without a timeout it waits for the user.
     pub question: QuestionDecision,
 }
@@ -1822,6 +1824,15 @@ impl ModelCatalog {
         })
     }
 
+    fn pricing_json(pricing: &ModelPrices) -> serde_json::Value {
+        serde_json::json!({
+            "input": pricing.input,
+            "cached_input": pricing.cached_input,
+            "cache_write": pricing.cache_write,
+            "output": pricing.output,
+        })
+    }
+
     pub fn json(&self, current: Option<&str>) -> serde_json::Value {
         let current = current
             .and_then(|name| self.resolve(name).ok())
@@ -1835,8 +1846,64 @@ impl ModelCatalog {
                 "api": model.api.as_str(),
                 "context_window": model.context_window,
                 "reserve_output_tokens": model.reserve_output_tokens,
+                "pricing": Self::pricing_json(&model.pricing),
             })).collect::<Vec<_>>(),
         })
+    }
+
+    /// The model catalog for the model itself: prices and usable accounts.
+    pub fn agent_json(&self, current: Option<&str>) -> Result<serde_json::Value> {
+        let accounts = if let Some(path) = self.config_path.as_deref() {
+            let providers = Config::auth_providers_from(path);
+            let statuses = crate::auth::AuthStore::new(path).statuses(&providers)?;
+            providers
+                .into_iter()
+                .zip(statuses)
+                .map(|(provider, status)| (provider.id, status))
+                .collect::<BTreeMap<_, _>>()
+        } else {
+            BTreeMap::new()
+        };
+        let current = current
+            .and_then(|name| self.resolve(name).ok())
+            .map(|(key, _)| key);
+        let models = self
+            .models
+            .iter()
+            .map(|(key, model)| {
+                let status = model
+                    .provider
+                    .as_deref()
+                    .and_then(|provider| accounts.get(provider));
+                let logged_in = status.is_some_and(|status| status.logged_in);
+                let has_key = model.provider.as_deref().is_none_or(|provider| {
+                    self.has_api_key(provider)
+                        || (!model.api_key_env.is_empty()
+                            && std::env::var(&model.api_key_env)
+                                .ok()
+                                .is_some_and(|value| !value.is_empty()))
+                });
+                let usable = model.provider.is_none() || logged_in || has_key;
+                let account_names: Vec<String> = status
+                    .into_iter()
+                    .flat_map(|status| status.accounts.iter())
+                    .map(|account| account.name.clone().unwrap_or_else(|| "default".to_owned()))
+                    .collect();
+                serde_json::json!({
+                    "key": key,
+                    "id": model.id,
+                    "provider": model.provider,
+                    "api": model.api.as_str(),
+                    "context_window": model.context_window,
+                    "reserve_output_tokens": model.reserve_output_tokens,
+                    "pricing": Self::pricing_json(&model.pricing),
+                    "usable": usable,
+                    "accounts": account_names,
+                    "current": current.as_deref() == Some(key.as_str()),
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(serde_json::json!({"current": current, "models": models}))
     }
 
     pub fn report(&self, current: Option<&str>) -> String {
@@ -2783,6 +2850,18 @@ mod tests {
         assert_eq!(
             plain_daemon.decisions.undo.timeout,
             filled_daemon.decisions.undo.timeout
+        );
+        assert_eq!(
+            plain_daemon.decisions.auto.on_timeout,
+            super::OnTimeout::Deny
+        );
+        assert_eq!(
+            plain_daemon.decisions.auto.on_timeout,
+            filled_daemon.decisions.auto.on_timeout
+        );
+        assert_eq!(
+            plain_daemon.decisions.auto.timeout,
+            filled_daemon.decisions.auto.timeout
         );
         assert_eq!(
             plain_daemon.decisions.question.timeout,

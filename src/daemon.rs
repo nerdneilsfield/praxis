@@ -14,7 +14,7 @@ use crate::{
     images::ImageRef,
     provider::chat::Chat,
     refine::Approver,
-    runtime::Ask,
+    runtime::{Ask, Confirm},
 };
 use serde_json::{Value, json};
 use std::{
@@ -106,6 +106,8 @@ pub(crate) struct Entry {
     pub(crate) undoing: bool,
     pub(crate) decisions: HashMap<String, Answer>,
     queue: VecDeque<InboxMessage>,
+    /// Model-requested refine/distill turns to run after the current turn.
+    ops: VecDeque<TurnOp>,
     steers: VecDeque<InboxMessage>,
     redirect: Option<InboxMessage>,
     /// Steer and redirect that arrived while a decision was unanswered.
@@ -547,6 +549,7 @@ fn shutdown_sessions(svc: &Service) {
             guard.user_paused = true;
             guard.redirect = None;
             guard.queue.clear();
+            guard.ops.clear();
             guard.held.clear();
             if let Some(turn) = &guard.active {
                 cancels.push(turn.cancellation.clone());
@@ -2038,6 +2041,11 @@ pub(crate) fn require_child_op(
             format!("unknown session {target}"),
         )),
         Some((Some(parent), _)) if parent == caller => Ok(()),
+        Some(_)
+            if history::is_fork_of(&svc.state, caller, target).map_err(OpError::classify)? =>
+        {
+            Ok(())
+        }
         Some(_) => Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Denied,
             format!("session {target} is not a child of this session"),
@@ -4127,6 +4135,7 @@ impl Drop for DriveGuard {
             guard.working = false;
             guard.delivering.clear();
             guard.queue.clear();
+            guard.ops.clear();
             guard.steers.clear();
             guard.held.clear();
             guard.redirect = None;
@@ -4162,6 +4171,7 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
         let active = session.as_mut().unwrap();
         active.set_cancellation(turn.cancellation.clone());
         active.set_ask(asker(&svc, &slot, &turn.id, &turn.cancellation));
+        active.set_confirm(confirmer(&svc, &slot, &turn.id, &turn.cancellation));
         active.set_inbox(turn.steerable.then(|| {
             Box::new(DaemonInbox {
                 entry: Arc::clone(&slot.entry),
@@ -4529,6 +4539,70 @@ fn asker(svc: &Service, slot: &SessionSlot, turn: &str, cancellation: &Cancellat
     })
 }
 
+/// How a program of this turn asks the user to approve autonomous mode or a
+/// revert: a `kind="auto"` or `kind="undo"` decision.
+fn confirmer(
+    svc: &Service,
+    slot: &SessionSlot,
+    turn: &str,
+    cancellation: &Cancellation,
+) -> Confirm {
+    let (svc, slot, turn, cancellation) = (
+        svc.clone(),
+        slot.clone(),
+        turn.to_owned(),
+        cancellation.clone(),
+    );
+    Arc::new(move |kind, summary, paths, diff, gone| {
+        let rule = match kind {
+            "auto" => svc.settings.decisions.auto,
+            "undo" => svc.settings.decisions.undo,
+            _ => svc.settings.decisions.write,
+        };
+        Decider {
+            svc: &svc,
+            slot: &slot,
+            turn: &turn,
+            cancellation: Some(cancellation.clone()),
+            gone: Some(gone),
+            rule,
+        }
+        .ask(kind, summary, paths, &diff, None)
+        .map(|reply| reply.accepted)
+    })
+}
+
+/// Queue a model-requested refine or distill turn behind the active turn.
+pub(crate) fn enqueue_turn_op(
+    svc: &Service,
+    id: &str,
+    op: TurnOp,
+) -> std::result::Result<(), OpError> {
+    if !matches!(op, TurnOp::Refine { .. } | TurnOp::Distill { .. }) {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            "session/enqueue only accepts refine and distill",
+        ));
+    }
+    if matches!(&op, TurnOp::Distill { goal } if goal.trim().is_empty()) {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            "distill needs a goal",
+        ));
+    }
+    let session_slot = slot(&svc.registry, &svc.state, id).map_err(OpError::classify)?;
+    let _events = session_slot.event_lock.lock().unwrap();
+    let mut guard = session_slot.entry.lock().unwrap();
+    if !guard.working {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Busy,
+            format!("session {id} has no active turn"),
+        ));
+    }
+    guard.ops.push_back(op);
+    Ok(())
+}
+
 fn now_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -4577,10 +4651,17 @@ fn close(
     if guard.user_paused {
         clear_queue_questions(svc, slot, &mut guard, "session was paused");
         guard.held.clear();
+        guard.ops.clear();
+    }
+    if cancelled || outcome.is_err() {
+        guard.ops.clear();
     }
 
     let redirect = guard.take_redirect();
     let redirected = redirect.is_some();
+    if redirected {
+        guard.ops.clear();
+    }
     let mut unattended_hit = false;
     let mut first = redirect;
     let next_message = loop {
@@ -4696,6 +4777,7 @@ fn close(
         }
     }
 
+    let no_next_message = next_message.is_none();
     if let Some(message) = next_message
         && let Ok(next_id) = session.as_ref().unwrap().next_turn()
     {
@@ -4710,6 +4792,30 @@ fn close(
                 origin: message.origin,
                 from: message.from,
                 from_name: message.from_name,
+                turn: next_turn,
+            }),
+            None,
+        );
+    }
+
+    if no_next_message
+        && outcome.is_ok()
+        && !cancelled
+        && !redirected
+        && !guard.user_paused
+        && let Some(op) = guard.ops.pop_front()
+        && let Ok(next_id) = session.as_ref().unwrap().next_turn()
+    {
+        let next_turn = Turn::new(next_id, false, 0);
+        guard.active = Some(Arc::clone(&next_turn));
+        return (
+            Some(Work {
+                op,
+                images: Vec::new(),
+                source_seq: None,
+                origin: None,
+                from: None,
+                from_name: None,
                 turn: next_turn,
             }),
             None,

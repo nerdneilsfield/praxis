@@ -80,6 +80,14 @@ impl Confirmer {
         self.answer("revert", preview.trim_end(), "undo these changes?")
     }
 
+    pub(crate) fn auto(&mut self, summary: &str, detail: &str) -> Result<bool> {
+        self.answer(
+            "auto start",
+            &format!("{summary}\n{detail}"),
+            "start autonomous mode?",
+        )
+    }
+
     fn outside(&mut self, justification: &str, code: &str) -> Result<bool> {
         if !io::stdin().is_terminal() {
             eprintln!("refused escalation: standard input is not a terminal");
@@ -530,6 +538,8 @@ async fn answer_decision(
         Some("escalate") => {
             confirm.outside(payload["summary"].as_str().unwrap_or_default(), diff)?
         }
+        Some("undo") => confirm.undo(diff)?,
+        Some("auto") => confirm.auto(payload["summary"].as_str().unwrap_or_default(), diff)?,
         _ => confirm.path(payload["paths"][0].as_str().unwrap_or_default(), diff)?,
     };
     send_decision_answer(

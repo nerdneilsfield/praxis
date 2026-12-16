@@ -91,4 +91,9 @@ impl From<Vec<Value>> for ProviderResponse {
 pub trait Provider {
     /// Return the output and provider-reported metrics of a completed response.
     fn respond(&mut self, request: Value) -> Result<ProviderResponse>;
+
+    /// Use a different model or effort for the next request.
+    fn reconfigure(&mut self, _config: RuntimeModel, _effort: Option<String>) -> Result<()> {
+        Ok(())
+    }
 }

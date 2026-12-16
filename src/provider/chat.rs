@@ -49,23 +49,7 @@ pub struct Chat {
 
 impl Chat {
     pub fn new(mut config: RuntimeModel, effort: Option<String>) -> Result<Self> {
-        let kind = match config.api {
-            ModelApi::OpenaiResponses => AdapterKind::OpenAIResp,
-            ModelApi::OpenaiCompletions => AdapterKind::OpenAI,
-            ModelApi::AnthropicMessages => AdapterKind::Anthropic,
-            ModelApi::OpenaiCodexResponses => AdapterKind::OpenAIResp,
-        };
-        let (model, mut url) = runtime_model_url(&config)?;
-        let api_key = take_auth_headers(&mut config.headers)
-            .or(config.api_key)
-            .unwrap_or_default();
-        let auth = AuthData::from_single(api_key);
-        url.set_path(&format!("{}/", url.path().trim_end_matches('/')));
-        let target = ServiceTarget {
-            endpoint: Endpoint::from_owned(url.to_string()),
-            auth,
-            model: ModelIden::new(kind, model),
-        };
+        let target = destination(&mut config)?;
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
@@ -97,9 +81,44 @@ impl Chat {
     pub(crate) fn set_retry_sink(&mut self, sink: RetrySink) {
         self.retry = Some(sink);
     }
+
+    fn apply_model(&mut self, mut config: RuntimeModel, effort: Option<String>) -> Result<()> {
+        let target = destination(&mut config)?;
+        self.target = target;
+        self.effort = effort;
+        self.max_tokens = config.max_tokens;
+        self.headers = config.headers;
+        self.api = config.api;
+        self.oauth = config.oauth;
+        Ok(())
+    }
+}
+
+fn destination(config: &mut RuntimeModel) -> Result<ServiceTarget> {
+    let kind = match config.api {
+        ModelApi::OpenaiResponses => AdapterKind::OpenAIResp,
+        ModelApi::OpenaiCompletions => AdapterKind::OpenAI,
+        ModelApi::AnthropicMessages => AdapterKind::Anthropic,
+        ModelApi::OpenaiCodexResponses => AdapterKind::OpenAIResp,
+    };
+    let (model, mut url) = runtime_model_url(config)?;
+    let api_key = take_auth_headers(&mut config.headers)
+        .or_else(|| config.api_key.clone())
+        .unwrap_or_default();
+    let auth = AuthData::from_single(api_key);
+    url.set_path(&format!("{}/", url.path().trim_end_matches('/')));
+    Ok(ServiceTarget {
+        endpoint: Endpoint::from_owned(url.to_string()),
+        auth,
+        model: ModelIden::new(kind, model),
+    })
 }
 
 impl Provider for Chat {
+    fn reconfigure(&mut self, config: RuntimeModel, effort: Option<String>) -> Result<()> {
+        self.apply_model(config, effort)
+    }
+
     fn respond(&mut self, request: Value) -> Result<ProviderResponse> {
         let turn_id = request["turn_id"].as_str().map(str::to_owned);
         // A request with `"stream": false` (compaction) is not the assistant's answer: nothing streams.

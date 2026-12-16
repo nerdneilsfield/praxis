@@ -1,8 +1,8 @@
 use crate::{
-    ControlOp, Result,
+    ControlOp, Result, TurnOp,
     agent::{Delegation, Execute, LocalAgents},
     cancel::{Cancellation, ProcessGroup, set_pdeathsig},
-    config::{Execution, Sandbox, SandboxMode},
+    config::{Execution, ModelCatalog, Sandbox, SandboxMode, SessionConfig},
     daemon,
     history::{self, History, TurnWatch, text_of},
     host::{self, Request},
@@ -17,14 +17,15 @@ use crate::{
             GroupGetResult, GroupMembersResult, GroupNameParams, GroupSendParams, GroupSendResult,
             GroupWaitNotification, GroupWaitParams, PeerEventsParams, ScheduleAddParams,
             ScheduleInfo, ScheduleListParams, ScheduleListResult, ScheduleRemoveParams,
-            SessionAskNotification, SessionAskParams, SessionNotification,
-            SessionPeerControlParams, SessionPeerStatusResult, SessionPeersResult,
-            SessionQuestionReplyParams, SessionUnwatchParams, SessionWatchParams,
-            SessionWatchResult,
+            SessionAskNotification, SessionAskParams, SessionEnqueueParams, SessionForkParams,
+            SessionForkResult, SessionNotification, SessionPeerControlParams,
+            SessionPeerStatusResult, SessionPeersResult, SessionQuestionReplyParams,
+            SessionUnwatchParams, SessionWatchParams, SessionWatchResult,
         },
     },
     schedule::ScheduleKind,
     skills::Skills,
+    undo,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -54,6 +55,14 @@ use std::{
 /// `None` when nobody gave any. The predicate tells it that the program
 /// stopped waiting.
 pub(crate) type Ask = Arc<dyn Fn(Value, &dyn Fn() -> bool) -> Result<Option<Value>> + Send + Sync>;
+
+/// Opens a decision for `auto.start` or `revert` (kind `"auto"` or `"undo"`):
+/// `(kind, summary, paths, diff, gone) -> accepted`. Only the daemon can ask.
+pub(crate) type Confirm = Arc<
+    dyn Fn(&'static str, String, Vec<String>, String, &dyn Fn() -> bool) -> Result<bool>
+        + Send
+        + Sync,
+>;
 
 pub(crate) fn call_error<T>(message: impl Into<String>) -> Result<T> {
     Err(message.into().into())
@@ -293,6 +302,7 @@ impl Kernel {
         options.filter_env(&mut command, env_references);
         if python {
             command.env("PRAXIS_PYTHON", install_praxis(history)?);
+            command.env("PRAXIS_SELF", &history.session);
             match history::identity(&history.state, &history.session)? {
                 Some((Some(parent), _)) => {
                     command.env("PRAXIS_PARENT", parent);
@@ -370,13 +380,15 @@ impl Kernels {
         &mut self,
         history: &mut History,
         program: &mut Execute,
-        config: &crate::config::SessionConfig,
+        config: &SessionConfig,
         mcp: &mut Mcp,
-        skills: &Skills,
+        skills: &mut Skills,
         delegation: Option<&Delegation>,
         hosted: bool,
         agents: &Arc<LocalAgents>,
         ask: Option<&Ask>,
+        catalog: &ModelCatalog,
+        confirm: Option<&Confirm>,
     ) -> Result<Value> {
         let options = &config.execution;
         let env_references = &config.env_references()[..];
@@ -552,6 +564,19 @@ impl Kernels {
                                 agents,
                             )?;
                         }
+                        Request::SessionControl {
+                            session,
+                            control,
+                            name,
+                            effort,
+                            through,
+                            seq,
+                        } if session == "self" => {
+                            let result = self_control(
+                                history, catalog, &control, name, effort, through, seq,
+                            );
+                            host::respond(stream, result);
+                        }
                         Request::SessionList
                         | Request::SessionStatus { .. }
                         | Request::SessionEvents { .. }
@@ -630,6 +655,88 @@ impl Kernels {
                                     },
                                 );
                             }
+                        }
+                        Request::ModelsList => {
+                            let result = stored_session(history).and_then(|stored| {
+                                catalog.agent_json(stored.model.name.as_deref())
+                            });
+                            host::respond(stream, result);
+                        }
+                        Request::ModeSet { mode } => {
+                            host::respond(stream, set_plan_mode(history, &mode));
+                        }
+                        Request::AutoStart {
+                            goal,
+                            check,
+                            turns,
+                            time,
+                            cost,
+                        } => {
+                            let peer = stream.try_clone().ok();
+                            let gone = || {
+                                ended.load(Ordering::Acquire)
+                                    || cancellation.is_cancelled()
+                                    || peer.as_ref().is_some_and(peer_closed)
+                            };
+                            let result = start_auto(
+                                history, config, goal, check, turns, time, cost, confirm, &gone,
+                            );
+                            host::respond(stream, result);
+                        }
+                        Request::AutoStop => {
+                            host::respond(stream, stop_auto(history));
+                        }
+                        Request::SessionFork { prompt, name } => {
+                            let result = if !hosted {
+                                Err(host::failure(
+                                    "denied",
+                                    "session.fork needs the daemon; this turn runs in the foreground",
+                                ))
+                            } else {
+                                stored_session(history).and_then(|stored| {
+                                    daemon_call::<_, SessionForkResult>(
+                                        &history.state,
+                                        "session/fork",
+                                        SessionForkParams {
+                                            session_id: history.session.clone(),
+                                            workspace: Some(
+                                                history.workspace.to_string_lossy().into_owned(),
+                                            ),
+                                            config: stored
+                                                .config_path
+                                                .map(|path| path.to_string_lossy().into_owned()),
+                                            origin: None,
+                                            prompt,
+                                            name,
+                                        },
+                                    )
+                                    .map(|res| json!({"session_id": res.session_id}))
+                                })
+                            };
+                            host::respond(stream, result);
+                        }
+                        Request::Refine { global } => {
+                            let result = enqueue_turn(history, hosted, TurnOp::Refine { global });
+                            host::respond(stream, result);
+                        }
+                        Request::Distill { goal } => {
+                            let result = enqueue_turn(history, hosted, TurnOp::Distill { goal });
+                            host::respond(stream, result);
+                        }
+                        Request::SessionRevert => {
+                            let peer = stream.try_clone().ok();
+                            let gone = || {
+                                ended.load(Ordering::Acquire)
+                                    || cancellation.is_cancelled()
+                                    || peer.as_ref().is_some_and(peer_closed)
+                            };
+                            host::respond(stream, revert_changes(history, confirm, &gone));
+                        }
+                        Request::SessionName { name } => {
+                            host::respond(stream, rename_session(history, &name));
+                        }
+                        Request::SessionReload => {
+                            host::respond(stream, reload_session(history, skills));
                         }
                         Request::McpServers => host::respond(stream, Ok(servers.clone())),
                         Request::ScheduleAdd { .. }
@@ -867,6 +974,16 @@ impl Kernels {
                                     | Request::OutputLines { .. }
                                     | Request::UserAsk { .. }
                                     | Request::PlanPropose { .. }
+                                    | Request::ModelsList
+                                    | Request::ModeSet { .. }
+                                    | Request::AutoStart { .. }
+                                    | Request::AutoStop
+                                    | Request::SessionFork { .. }
+                                    | Request::Refine { .. }
+                                    | Request::Distill { .. }
+                                    | Request::SessionRevert
+                                    | Request::SessionName { .. }
+                                    | Request::SessionReload
                                     | Request::ScheduleAdd { .. }
                                     | Request::ScheduleList
                                     | Request::ScheduleRemove { .. }
@@ -1047,6 +1164,212 @@ fn store(history: &History, fetched: Fetched, result_bytes: usize) -> Result<Val
         "truncated": fetched.cut || cut < body.len(),
     }))
 }
+fn stored_session(history: &History) -> Result<SessionConfig> {
+    Ok(serde_json::from_str(&history.stored_config()?)?)
+}
+
+fn self_control(
+    history: &mut History,
+    catalog: &ModelCatalog,
+    control: &str,
+    name: Option<String>,
+    effort: Option<String>,
+    through: Option<i64>,
+    seq: Option<i64>,
+) -> Result<Value> {
+    let op = parse_peer_control(control, name, effort, through, seq)?;
+    let mut stored = stored_session(history)?;
+    let report = match op {
+        ControlOp::SetModel(name) => {
+            crate::agent::select_model_config(&mut stored, catalog, &name)?
+        }
+        ControlOp::SetEffort(level) => crate::agent::select_effort_config(&mut stored, &level)?,
+        _ => {
+            return Err(host::failure(
+                "invalid",
+                "self.control supports only set_model and set_effort",
+            ));
+        }
+    };
+    history.update_config(&stored)?;
+    Ok(json!({"report": report}))
+}
+
+fn set_plan_mode(history: &mut History, mode: &str) -> Result<Value> {
+    let mode = Mode::parse(mode)?;
+    if mode != Mode::Plan {
+        return Err(host::failure(
+            "denied",
+            "leaving plan mode is not allowed; use plan.propose",
+        ));
+    }
+    if history.mode()? != Mode::Plan {
+        let turn = history.turn_id().to_owned();
+        history.set_mode(&turn, Mode::Plan)?;
+    }
+    Ok(json!("mode plan"))
+}
+
+fn stop_auto(history: &mut History) -> Result<Value> {
+    if history.auto_state()?.is_none() {
+        return Err(host::failure("invalid", "auto mode is not active"));
+    }
+    history.event_in(
+        "auto",
+        "auto_stopped",
+        &json!({"reason": "stopped by model"}),
+    )?;
+    Ok(json!("auto stopped"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_auto(
+    history: &mut History,
+    config: &SessionConfig,
+    goal: Option<String>,
+    check: Option<String>,
+    turns: Option<u32>,
+    time: Option<String>,
+    cost: Option<f64>,
+    confirm: Option<&Confirm>,
+    gone: &dyn Fn() -> bool,
+) -> Result<Value> {
+    let Some(confirm) = confirm else {
+        return Err(host::failure(
+            "denied",
+            "auto.start needs the daemon; this turn runs in the foreground",
+        ));
+    };
+    let explicit_check = check.and_then(|text| {
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then_some(text)
+    });
+    let current_goal = history.goal_state()?;
+    let mut persist_goal = None;
+    let goal = if let Some(text) = goal {
+        if text.trim().is_empty() {
+            return Err(host::failure("invalid", "auto.start goal cannot be empty"));
+        }
+        let check = explicit_check.or_else(|| current_goal.as_ref().and_then(|g| g.check.clone()));
+        persist_goal = Some((text.clone(), check.clone()));
+        history::GoalState {
+            text,
+            check,
+            done: false,
+            summary: None,
+        }
+    } else {
+        let mut goal = current_goal
+            .ok_or_else(|| host::failure("invalid", "auto mode requires an active goal"))?;
+        if let Some(check) = explicit_check {
+            persist_goal = Some((goal.text.clone(), Some(check.clone())));
+            goal.check = Some(check);
+        }
+        goal
+    };
+    let (turns, time_ms, cost) = crate::agent::parse_auto_budget(turns, time.as_deref(), cost)
+        .map_err(|error| host::failure("invalid", error.to_string()))?;
+    let (payload, report, _, _) = crate::agent::prepare_start_auto(
+        Some(goal.clone()),
+        history.auto_state()?,
+        config,
+        config.sandbox.mode,
+        Some(turns),
+        Some(time_ms),
+        cost,
+    )
+    .map_err(|error| host::failure("invalid", error.to_string()))?;
+    let summary = format!("auto: {}", goal.text);
+    let mut detail = format!("goal: {}\n{report}", goal.text);
+    if let Some(command) = crate::agent::goal_check(&goal, config) {
+        detail.push_str(&format!("\ncheck: {command}"));
+    }
+    if !confirm("auto", summary, Vec::new(), detail, gone)? {
+        return Err(host::failure(
+            "declined",
+            "the user declined to start auto mode",
+        ));
+    }
+    if let Some((text, check)) = persist_goal {
+        let mut payload = json!({"text": text});
+        if let Some(check) = check {
+            payload["check"] = json!(check);
+        }
+        history.event("goal_set", &payload)?;
+    }
+    history.event_in("auto", "auto_started", &payload)?;
+    Ok(json!(report))
+}
+
+struct ConfirmUndo<'a> {
+    confirm: &'a Confirm,
+    gone: &'a dyn Fn() -> bool,
+}
+
+impl undo::Approver for ConfirmUndo<'_> {
+    fn confirm(&mut self, paths: &[String], preview: &str) -> Result<bool> {
+        (self.confirm)(
+            "undo",
+            preview.lines().next().unwrap_or("undo").to_owned(),
+            paths.to_vec(),
+            preview.to_owned(),
+            self.gone,
+        )
+    }
+}
+
+fn revert_changes(
+    history: &mut History,
+    confirm: Option<&Confirm>,
+    gone: &dyn Fn() -> bool,
+) -> Result<Value> {
+    let Some(confirm) = confirm else {
+        return Err(host::failure(
+            "denied",
+            "session.revert needs the daemon; this turn runs in the foreground",
+        ));
+    };
+    let mut approver = ConfirmUndo { confirm, gone };
+    let text = undo::undo(history, &mut approver)?;
+    Ok(json!(text))
+}
+
+fn enqueue_turn(history: &History, hosted: bool, op: TurnOp) -> Result<Value> {
+    if !hosted {
+        return Err(host::failure(
+            "denied",
+            "session.refine and session.distill need the daemon; this turn runs in the foreground",
+        ));
+    }
+    if matches!(&op, TurnOp::Distill { goal } if goal.trim().is_empty()) {
+        return Err(host::failure("invalid", "distill needs a goal"));
+    }
+    let kind = op.kind();
+    daemon_call::<_, EmptyResult>(
+        &history.state,
+        "session/enqueue",
+        SessionEnqueueParams {
+            session_id: history.session.clone(),
+            op,
+        },
+    )?;
+    Ok(json!(format!("queued {kind}")))
+}
+
+fn rename_session(history: &History, name: &str) -> Result<Value> {
+    history::rename_session(&history.state, &history.session, name)?;
+    Ok(json!(name))
+}
+
+fn reload_session(history: &mut History, skills: &mut Skills) -> Result<Value> {
+    let mut stored = stored_session(history)?;
+    let config = crate::agent::load_reload_config(history, &stored)?;
+    let report = crate::agent::reload_history(history, &mut stored, &config)?;
+    *skills = Skills::from_config(&config);
+    history.mark_reload_requested();
+    Ok(json!(report))
+}
+
 /// Run one `agent.*` request. Waiting and event streams run on their own
 /// thread so this turn can keep accepting host requests.
 fn serve_agent(

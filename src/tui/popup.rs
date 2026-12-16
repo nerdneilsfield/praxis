@@ -17,6 +17,8 @@ use std::{
 pub enum ConfirmKind {
     Write,
     Revert,
+    /// Start autonomous mode; `path` holds the summary.
+    Auto,
     /// `praxis.ask_user`: answered in an `Ask`.
     Question,
     /// Run one program outside the sandbox; `path` holds the reason.
@@ -78,6 +80,8 @@ impl Question {
             .collect();
         let (kind, path) = if payload["kind"] == "undo" {
             (ConfirmKind::Revert, String::new())
+        } else if payload["kind"] == "auto" {
+            (ConfirmKind::Auto, text(&payload["summary"]))
         } else if payload["kind"] == "question" {
             (ConfirmKind::Question, text(&payload["summary"]))
         } else if payload["kind"] == "escalate" {
@@ -123,6 +127,7 @@ impl Question {
         match self.kind {
             ConfirmKind::Write => format!("确认写入 · {}", self.path),
             ConfirmKind::Revert => "确认撤销".into(),
+            ConfirmKind::Auto => format!("确认启动自主模式 · {}", self.path),
             ConfirmKind::Question => format!("提问 · {}", self.path),
             ConfirmKind::Escalate => format!("允许在 sandbox 外运行一次 · {}", self.path),
         }

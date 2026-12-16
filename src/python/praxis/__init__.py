@@ -11,7 +11,13 @@ control 和 ask 走 session.*。praxis.reply 回答一个问题。Agent 是 Sess
 只多一个 wait。
 praxis.session(ref) 按引用取得任意会话。praxis.parent 每次读取环境变量
 PRAXIS_PARENT：有所有者时运行时写入其会话 ID，顶层会话不设置。该句柄的 id
-是所有者的会话 ID，发给宿主的 session 固定为 parent。
+是所有者的会话 ID，发给宿主的 session 固定为 parent。praxis.self 每次读取
+PRAXIS_SELF，返回当前会话的 Session；它的 control 以自身为目标，支持
+set_model 与 set_effort。
+praxis.models() 返回 /models 目录（含价格和可用账户）。praxis.fork() 按已提交
+上下文分叉当前会话并返回 Agent；praxis.auto.start()/stop() 请求或关闭自主模式；
+praxis.refine()/praxis.distill() 排队记忆与技能整理；praxis.revert() 经撤销决定
+还原最近改动；praxis.name() 与 praxis.reload() 重命名和重载当前会话。
 """
 
 import asyncio
@@ -223,6 +229,21 @@ class Skill:
     description: str
     scope: str
     path: str
+
+
+@dataclass
+class Model:
+    """models.list 的一项。key 可用于 self.control 的 set_model 或 spawn(model=…)."""
+    key: str
+    id: str
+    provider: str | None
+    api: str
+    context_window: int
+    reserve_output_tokens: int
+    pricing: dict
+    usable: bool
+    accounts: list
+    current: bool = False
 
 
 @dataclass
@@ -569,10 +590,11 @@ class Status:
 class Session:
     """一个会话的句柄。只保存 id，下一个代码块里仍可调用。"""
 
-    def __init__(self, id, name=None, *, wire_id=None):
+    def __init__(self, id, name=None, *, wire_id=None, _self=False):
         self.id = id
         self.name = name
         self._wire_id = id if wire_id is None else wire_id
+        self._self = _self
 
     async def status(self):
         """返回 Status，并把 name 更新为宿主当前记录的名字。"""
@@ -669,10 +691,13 @@ class Session:
         await _call("session.unwatch", session=self._wire_id)
 
     async def control(self, op, *, name=None, effort=None, through=None, seq=None):
-        """执行 set_model、set_effort、fold、unfold、pin 或 unpin。"""
+        """执行 set_model、set_effort、fold、unfold、pin 或 unpin。
+
+        对自己的会话（praxis.self）只支持 set_model 与 set_effort，从下一次模型请求生效。
+        """
         return await _call(
             "session.control",
-            session=self._wire_id,
+            session="self" if self._self else self._wire_id,
             control=op,
             name=name,
             effort=effort,
@@ -795,7 +820,13 @@ async def mode():
     return await _call("mode.get")
 
 
+async def _set_mode(value):
+    """进入 plan 模式；离开 plan 模式使用 plan.propose 由用户批准。"""
+    return await _call("mode.set", mode=value)
+
+
 mode.get = mode
+mode.set = _set_mode
 
 
 class plan:
@@ -811,6 +842,71 @@ class plan:
         return await _call("plan.propose", summary=summary)
 
 
+async def models():
+    """返回用户 /models 看到的模型目录（含当前标记、上下文窗口、价格与可用账户）。"""
+    result = await _call("models.list")
+    return [_take(Model, row) for row in result["models"]]
+
+
+async def fork(prompt=None, *, name=None):
+    """按已提交上下文分叉当前会话并返回 Agent。需要 Daemon。
+
+    prompt 非 None 时作为分叉会话的第一条消息发送；name 给分叉命名。
+    """
+    result = await _call("session.fork", prompt=prompt, name=name)
+    return Agent(result["session_id"], name=name)
+
+
+class auto:
+    """当前会话的自主模式。需要 Daemon。"""
+
+    @staticmethod
+    async def start(goal=None, *, check=None, turns=None, time=None, cost=None):
+        """请求用户批准后开启自主模式，返回报告文本。
+
+        goal 省略时使用当前目标；check 可选，交给用户审批；time 可为
+        humantime 字符串或秒数。用户拒绝、超时或回合取消时抛出 Declined。
+        """
+        return await _call(
+            "auto.start",
+            goal=goal,
+            check=check,
+            turns=turns,
+            time=_schedule_spec(time),
+            cost=cost,
+        )
+
+    @staticmethod
+    async def stop():
+        """关闭自主模式，无需用户批准。"""
+        return await _call("auto.stop")
+
+
+async def refine(global_=False):
+    """在当前回合后排队整理记忆（/refine）；文件差异仍由用户接受。需要 Daemon。"""
+    return await _call("session.refine", **{"global": bool(global_)})
+
+
+async def distill(goal):
+    """在当前回合后排队提炼工作区脚本或技能（/distill）；差异仍由用户接受。需要 Daemon。"""
+    return await _call("session.distill", goal=goal)
+
+
+async def revert():
+    """经用户撤销决定还原最近一个回合的工作区改动。需要 Daemon。"""
+    return await _call("session.revert")
+
+
+async def name(text):
+    """把当前会话重命名为 text。"""
+    return await _call("session.name", name=text)
+
+
+async def reload():
+    """重新读取配置、技能与项目指令（同 /reload）。"""
+    return await _call("session.reload")
+
+
 def session(ref):
     """按完整 ID、名字或至少 6 位的 ID 前缀取得会话。解析发生在调用时。"""
     return Session(ref)
@@ -822,6 +918,11 @@ def __getattr__(name):
         if not parent_id:
             return None
         return Agent(parent_id, wire_id="parent")
+    if name == "self":
+        session_id = os.environ.get("PRAXIS_SELF")
+        if not session_id:
+            return None
+        return Session(session_id, _self=True)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

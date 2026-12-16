@@ -626,6 +626,34 @@ fn resume(layout: &Layout, base_url: &str, session: &str, prompt: &str) -> Resul
     Ok(Proc(cmd.spawn()?))
 }
 
+fn exec_with(
+    layout: &Layout,
+    base_url: &str,
+    session: Option<&str>,
+    model: &str,
+    prompt: &str,
+    yes: bool,
+) -> Result<Proc> {
+    let mut cmd = command(&layout.home);
+    cmd.arg("--workspace")
+        .arg(&layout.workspace)
+        .arg("--state-dir")
+        .arg(&layout.state)
+        .arg("exec");
+    if yes {
+        cmd.arg("--yes");
+    }
+    if let Some(session) = session {
+        cmd.arg("--session").arg(session);
+    }
+    cmd.args(["--model", model, "--base-url"])
+        .arg(base_url)
+        .arg(prompt)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    Ok(Proc(cmd.spawn()?))
+}
+
 /// Wait until the client has exited. Dropping it earlier kills the turn.
 fn finish(mut proc: Proc) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -3712,5 +3740,454 @@ fn remote_origin_and_model_cannot_change_the_sandbox() -> Result<()> {
     assert!(refused.contains("denied"), "{refused}");
     assert!(payloads(&layout.state, &session, "sandbox_changed")?.is_empty());
     drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn model_can_choose_models_enter_plan_rename_and_reload() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let base = gateway.base_url();
+    let config_dir = layout.home.join(".config/praxis");
+    fs::create_dir_all(&config_dir)?;
+    fs::write(
+        config_dir.join("models.json"),
+        json!({
+            "providers": {
+                "local": {
+                    "baseUrl": base,
+                    "api": "openai-responses",
+                    "apiKey": "$PRAXIS_API_KEY",
+                    "models": [
+                        {
+                            "id": "one",
+                            "name": "One",
+                            "contextWindow": 64000,
+                            "maxTokens": 4096,
+                            "cost": {"input": 1.0, "cacheRead": 0.1, "output": 2.0}
+                        },
+                        {
+                            "id": "two",
+                            "name": "Two",
+                            "contextWindow": 128000,
+                            "maxTokens": 8192,
+                            "cost": {"input": 3.0, "output": 6.0}
+                        }
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )?;
+    let config = format!(
+        "[model]\nname = \"local/one\"\nbase_url = \"{base}\"\napi_key_env = \"PRAXIS_API_KEY\"\n"
+    );
+    let daemon = Daemon::configured(&layout.home, &layout.workspace, &layout.state, &config)?;
+    cli(&layout, &["trust", "allow"])?;
+    let proc = exec_with(
+        &layout,
+        &base,
+        None,
+        "local/one",
+        "manage this session",
+        false,
+    )?;
+
+    let first = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(first["model"], "one", "{first}");
+    assert!(has_user(&first, "manage this session"), "{first}");
+    gateway.respond(python(
+        "models = await praxis.models()\n\
+         one = next(m for m in models if m.key == 'local/one')\n\
+         two = next(m for m in models if m.key == 'local/two')\n\
+         print('MODELS', one.id, one.context_window, one.pricing['input'], one.usable, one.current, two.context_window)\n\
+         print('SELF', praxis.self.id)\n\
+         print('SWITCH', (await praxis.self.control('set_model', name='local/two'))['report'])\n\
+         print('EFFORT', (await praxis.self.control('set_effort', effort='low'))['report'])\n\
+         await praxis.name('renamed-by-model')",
+    ))?;
+
+    let second = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(second["model"], "two", "{second}");
+    let second_text = second.to_string();
+    assert!(second_text.contains("reasoning"), "{second}");
+    let progress = tool_blob(&second);
+    assert!(
+        progress.contains("MODELS one 64000 1.0 True True 128000"),
+        "{progress}"
+    );
+    assert!(progress.contains("SELF "), "{progress}");
+    assert!(progress.contains("SWITCH model local/two"), "{progress}");
+    assert!(progress.contains("EFFORT effort low"), "{progress}");
+    gateway.respond(python(
+        "from pathlib import Path\n\
+         Path('AGENTS.md').write_text('RELOAD_MARKER\\n')\n\
+         skill = Path('.agents/skills/reloaded/SKILL.md')\n\
+         skill.parent.mkdir(parents=True, exist_ok=True)\n\
+         skill.write_text('---\\nname: reloaded\\ndescription: fresh skill\\n---\\nbody\\n')\n\
+         report = await praxis.reload()\n\
+         names = [s.name for s in await praxis.skills.list()]\n\
+         print('RELOADED', 'snapshot' in report, 'reloaded' in names)\n\
+         await praxis.mode.set('plan')\n\
+         print('MODE', await praxis.mode())",
+    ))?;
+
+    let third = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(third["model"], "two", "{third}");
+    let instructions = third["instructions"].as_str().unwrap_or_default();
+    assert!(instructions.contains("RELOAD_MARKER"), "{instructions}");
+    let rules = third["input"]
+        .as_array()
+        .and_then(|items| items.last())
+        .and_then(|item| item["content"].as_str())
+        .unwrap_or_default();
+    assert!(rules.contains("Plan mode is active"), "{rules}");
+    let progress = tool_blob(&third);
+    assert!(progress.contains("RELOADED True True"), "{progress}");
+    assert!(progress.contains("MODE plan"), "{progress}");
+    gateway.respond(python(
+        r#"try:
+    await praxis.mode.set('build')
+    print('PLAN_LEFT')
+except praxis.Denied as error:
+    print('PLAN_REFUSED', 'plan.propose' in str(error))"#,
+    ))?;
+
+    let fourth = gateway.request(Duration::from_secs(10))?;
+    let progress = tool_blob(&fourth);
+    assert!(progress.contains("PLAN_REFUSED True"), "{progress}");
+    gateway.respond(final_answer("done"))?;
+    finish(proc)?;
+
+    let session = parent_id(&layout.state)?;
+    let shown = rpc_request(
+        &layout.state,
+        "session/show",
+        json!({"session_id": session}),
+    )?;
+    assert_eq!(shown["name"], "renamed-by-model", "{shown}");
+    assert_eq!(shown["model"], "local/two", "{shown}");
+    assert_eq!(shown["effort"], "low", "{shown}");
+    assert_eq!(shown["mode"], "plan", "{shown}");
+    let modes = payloads(&layout.state, &session, "mode_changed")?;
+    assert_eq!(modes.last().unwrap()["mode"], "plan", "{modes:?}");
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn model_auto_start_waits_for_acceptance_and_revert_uses_undo_decision() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let base = gateway.base_url();
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let first = exec(&layout, &base, false, "create a file")?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(python(
+        "from pathlib import Path\nPath('made.txt').write_text('one\\n')",
+    ))?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(final_answer("made"))?;
+    finish(first)?;
+    let session = parent_id(&layout.state)?;
+    assert_eq!(
+        fs::read_to_string(layout.workspace.join("made.txt"))?,
+        "one\n"
+    );
+
+    let (_sock, started) = Sock::start_turn(
+        &layout.state,
+        &session,
+        json!({
+            "workspace": layout.workspace,
+            "model": "reconnect-test",
+            "base_url": base,
+            "session_id": session,
+            "turn": {"message": "guard the auto start"},
+        }),
+    )?;
+    assert!(started["turn_id"].is_string(), "{started}");
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&request, "guard the auto start"), "{request}");
+    gateway.respond(python(
+        r#"try:
+    await praxis.auto.start('ship it', turns=2)
+    print('AUTO1 unexpected')
+except praxis.Declined:
+    print('AUTO1 declined')
+print('AUTO2', await praxis.auto.start('ship it', turns=2, check='true'))
+print('REVERT', await praxis.revert())
+print('STOP', await praxis.auto.stop())"#,
+    ))?;
+
+    let mut decision = wait_payload(&layout.state, &session, "decision_opened")?;
+    assert_eq!(decision["kind"], "auto", "{decision}");
+    assert!(
+        decision["summary"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("ship it"),
+        "{decision}"
+    );
+    let answer = |decision: &Value, accepted: bool| {
+        rpc_request(
+            &layout.state,
+            "decision/answer",
+            json!({
+                "session_id": session,
+                "decision_id": decision["decision_id"],
+                "accepted": accepted,
+            }),
+        )
+    };
+    answer(&decision, false)?;
+    // Wait until the next decision is open (the rejected decision also stays in history).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let opened = payloads(&layout.state, &session, "decision_opened")?;
+        if opened.len() >= 2 {
+            decision = opened[1].clone();
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err("second auto decision never opened".into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(decision["kind"], "auto", "{decision}");
+    answer(&decision, true)?;
+    loop {
+        let opened = payloads(&layout.state, &session, "decision_opened")?;
+        if opened.len() >= 3 {
+            decision = opened[2].clone();
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err("undo decision never opened".into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(decision["kind"], "undo", "{decision}");
+    assert_eq!(decision["paths"], json!(["made.txt"]), "{decision}");
+    answer(&decision, true)?;
+
+    let parent = gateway.request(Duration::from_secs(10))?;
+    let progress = tool_blob(&parent);
+    assert!(progress.contains("AUTO1 declined"), "{progress}");
+    assert!(progress.contains("AUTO2 auto 0/2"), "{progress}");
+    assert!(progress.contains("REVERT undid"), "{progress}");
+    assert!(progress.contains("STOP auto stopped"), "{progress}");
+    gateway.respond(final_answer("done"))?;
+    wait_idle(&layout.state, &session)?;
+    assert!(!layout.workspace.join("made.txt").exists());
+    let opened = payloads(&layout.state, &session, "decision_opened")?;
+    assert_eq!(opened[0]["kind"], "auto");
+    assert_eq!(opened[1]["kind"], "auto");
+    assert_eq!(opened[2]["kind"], "undo");
+    assert_eq!(payloads(&layout.state, &session, "auto_started")?.len(), 1);
+    assert_eq!(payloads(&layout.state, &session, "auto_stopped")?.len(), 1);
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn model_can_fork_with_context_and_queue_refine_and_distill() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let base = gateway.base_url();
+    let config = format!("[model]\nname = \"reconnect-test\"\nbase_url = \"{base}\"\n");
+    let daemon = Daemon::configured(&layout.home, &layout.workspace, &layout.state, &config)?;
+    cli(&layout, &["trust", "allow"])?;
+    let parent = settle(&layout, &mut gateway, "remember ALPHA")?;
+    let (_sock, started) = Sock::start_turn(
+        &layout.state,
+        &parent,
+        json!({
+            "workspace": layout.workspace,
+            "model": "reconnect-test",
+            "base_url": base,
+            "session_id": parent,
+            "turn": {"message": "fork and queue"},
+        }),
+    )?;
+    assert!(started["turn_id"].is_string(), "{started}");
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&request, "fork and queue"), "{request}");
+    gateway.respond(python(
+        "fork = await praxis.fork('child first', name='model-fork')\n\
+         print('FORKNAME', fork.name)\n\
+         print('FORKREPLY', await fork.wait())\n\
+         print('REFINE', await praxis.refine())\n\
+         print('DISTILL', await praxis.distill('save check'))",
+    ))?;
+
+    let child = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&child, "child first"), "{child}");
+    let child_text = child["input"].to_string();
+    assert!(child_text.contains("remember ALPHA"), "{child}");
+    assert!(child_text.contains("settled"), "{child}");
+    assert!(!child_text.contains("fork and queue"), "{child}");
+    gateway.respond(final_answer("child done"))?;
+
+    let parent_next = gateway.request(Duration::from_secs(10))?;
+    let progress = tool_blob(&parent_next);
+    assert!(progress.contains("FORKNAME model-fork"), "{progress}");
+    assert!(progress.contains("FORKREPLY child done"), "{progress}");
+    assert!(progress.contains("REFINE queued refine"), "{progress}");
+    assert!(progress.contains("DISTILL queued distill"), "{progress}");
+    gateway.respond(final_answer("parent done"))?;
+
+    let refine = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(refine["tool_choice"], "none", "{refine}");
+    assert!(
+        refine["input"]
+            .to_string()
+            .contains("Refine the project memory")
+    );
+    gateway.respond(final_answer(
+        &json!({"files": [{"path": "MEMORY.md", "content": "refined memory\n"}]}).to_string(),
+    ))?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut refine_decision = None;
+    while Instant::now() < deadline {
+        let opened = payloads(&layout.state, &parent, "decision_opened")?;
+        if let Some(opened) = opened.first() {
+            refine_decision = Some(opened.clone());
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let refine_decision = refine_decision.ok_or("refine decision never opened")?;
+    assert_eq!(refine_decision["kind"], "write", "{refine_decision}");
+    assert_eq!(
+        refine_decision["paths"],
+        json!(["MEMORY.md"]),
+        "{refine_decision}"
+    );
+    rpc_request(
+        &layout.state,
+        "decision/answer",
+        json!({
+            "session_id": parent,
+            "decision_id": refine_decision["decision_id"],
+            "accepted": true,
+        }),
+    )?;
+
+    let distill = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(distill["tool_choice"], "none", "{distill}");
+    let distill_text = distill["input"].to_string();
+    assert!(distill_text.contains("Distill reusable work"), "{distill}");
+    assert!(distill_text.contains("save check"), "{distill}");
+    gateway.respond(final_answer(
+        &json!({"files": [{"path": "scripts/check.sh", "content": "#!/bin/sh\necho ok\n"}]})
+            .to_string(),
+    ))?;
+    let mut distill_decision = None;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let opened = payloads(&layout.state, &parent, "decision_opened")?;
+        if opened.len() >= 2 {
+            distill_decision = Some(opened[1].clone());
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let distill_decision = distill_decision.ok_or("distill decision never opened")?;
+    assert_eq!(distill_decision["kind"], "write", "{distill_decision}");
+    assert_eq!(
+        distill_decision["paths"],
+        json!(["scripts/check.sh"]),
+        "{distill_decision}"
+    );
+    rpc_request(
+        &layout.state,
+        "decision/answer",
+        json!({
+            "session_id": parent,
+            "decision_id": distill_decision["decision_id"],
+            "accepted": true,
+        }),
+    )?;
+    wait_idle(&layout.state, &parent)?;
+
+    assert_eq!(
+        fs::read_to_string(layout.workspace.join(".praxis/memories/MEMORY.md"))?,
+        "refined memory\n"
+    );
+    let script = layout.workspace.join("scripts/check.sh");
+    assert_eq!(fs::read_to_string(&script)?, "#!/bin/sh\necho ok\n");
+    let db = db(&layout.state)?;
+    let fork_id: String = db.query_row(
+        "SELECT id FROM sessions WHERE name='model-fork'",
+        [],
+        |row| row.get(0),
+    )?;
+    let fork_parent: Option<String> = db.query_row(
+        "SELECT parent_session FROM sessions WHERE id=?1",
+        [&fork_id],
+        |row| row.get(0),
+    )?;
+    assert!(fork_parent.is_none(), "fork is not top-level");
+    let fork_messages = payloads(&layout.state, &fork_id, "user_message")?;
+    assert!(
+        fork_messages
+            .iter()
+            .any(|item| item["content"] == "remember ALPHA"),
+        "{fork_messages:?}"
+    );
+    assert!(
+        fork_messages
+            .iter()
+            .any(|item| item["content"] == "child first"),
+        "{fork_messages:?}"
+    );
+    let kinds: Vec<_> = payloads(&layout.state, &parent, "turn_started")?
+        .into_iter()
+        .filter_map(|item| item["kind"].as_str().map(str::to_owned))
+        .collect();
+    assert!(kinds.contains(&"refine".to_owned()), "{kinds:?}");
+    assert!(kinds.contains(&"distill".to_owned()), "{kinds:?}");
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn daemon_only_model_commands_are_denied_in_foreground() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let proc = exec(&layout, &gateway.base_url(), true, "foreground commands")?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&request, "foreground commands"), "{request}");
+    gateway.respond(python(
+        r#"async def denied(name, coro):
+    try:
+        await coro
+        print(name, 'ALLOWED')
+    except praxis.Denied as error:
+        print(name, 'daemon' in str(error))
+await denied('fork', praxis.fork())
+await denied('refine', praxis.refine())
+await denied('distill', praxis.distill('check'))
+await denied('auto', praxis.auto.start('ship', check='true'))
+await denied('revert', praxis.revert())
+print('LOCAL', praxis.self is not None, await praxis.mode.set('plan'), await praxis.mode())"#,
+    ))?;
+    let next = gateway.request(Duration::from_secs(10))?;
+    let output = tool_blob(&next);
+    for expected in [
+        "fork True",
+        "refine True",
+        "distill True",
+        "auto True",
+        "revert True",
+        "LOCAL True mode plan plan",
+    ] {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    gateway.respond(final_answer("done"))?;
+    finish(proc)?;
+    let mode = payloads(&layout.state, &parent_id(&layout.state)?, "mode_changed")?;
+    assert_eq!(mode.last().unwrap()["mode"], "plan", "{mode:?}");
     Ok(())
 }

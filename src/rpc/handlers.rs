@@ -13,8 +13,9 @@ use super::{
         InboxQueueParams, InboxQueueResult, InboxRedirectParams, InboxRedirectResult,
         InboxSteerParams, InboxSteerResult, ModelsListParams, Origin, RpcErrorCode, RpcErrorData,
         ScheduleAddParams, ScheduleInfo, ScheduleListParams, ScheduleListResult,
-        ScheduleRemoveParams, SessionBlobParams, SessionBlobResult, SessionBtwParams, SessionBtwResult, SessionCreateParams,
-        SessionCreateResult, SessionEvent, SessionForkResult, SessionHistoryParams,
+        ScheduleRemoveParams, SessionBlobParams, SessionBlobResult, SessionBtwParams,
+        SessionBtwResult, SessionCreateParams, SessionCreateResult, SessionEnqueueParams,
+        SessionEvent, SessionForkParams, SessionForkResult, SessionHistoryParams,
         SessionHistoryResult, SessionIdParams, SessionNameParams, SessionNameResult,
         SessionPeerControlParams, SessionPeerStatusResult, SessionPeersResult,
         SessionPendingResult, SessionQuestionReplyParams, SessionReplyResult, SessionResolveParams,
@@ -526,10 +527,36 @@ pub(super) fn session_revert(
 
 pub(super) fn session_fork(
     svc: &Service,
-    params: SessionIdParams,
+    params: SessionForkParams,
 ) -> std::result::Result<SessionForkResult, ErrorObjectOwned> {
     reject_remote(params.origin.as_ref(), "session/fork")?;
     let ws = session_workspace(svc, &params.session_id, params.workspace.as_deref())?;
+    let name = match params.name {
+        Some(name) if name.is_empty() => {
+            return Err(rpc_error(RpcErrorCode::Invalid, "name cannot be empty"));
+        }
+        Some(name) => Some(name),
+        None => None,
+    };
+    if let Some(name) = &name
+        && history::name_taken(&svc.state, name)
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
+    {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            format!("name {name} is already in use"),
+        ));
+    }
+    let prompt = match params.prompt {
+        Some(prompt) if prompt.trim().is_empty() => {
+            return Err(rpc_error(
+                RpcErrorCode::Invalid,
+                "fork prompt cannot be empty",
+            ));
+        }
+        Some(prompt) => Some(prompt),
+        None => None,
+    };
     let options = build_options(
         svc,
         params.origin.as_ref(),
@@ -539,14 +566,39 @@ pub(super) fn session_fork(
         None,
         None,
     )?;
-    let config =
-        Config::load(options).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    let config = Config::load(options.clone())
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     let view = Session::read_only(&config, &params.session_id)
         .map_err(|e| rpc_error(RpcErrorCode::NotFound, e.to_string()))?;
     let session_id = view
-        .fork()
+        .fork_from(Some(&params.session_id))
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    if let Some(name) = name {
+        history::rename_session(&svc.state, &session_id, &name)
+            .map_err(|e| map_op_err(OpError::classify(e)))?;
+    }
+    if let Some(prompt) = prompt {
+        daemon::start_turn_op(
+            svc,
+            crate::TurnOp::Message(prompt),
+            Vec::new(),
+            Some(&session_id),
+            options,
+            None,
+            None,
+            |_| Value::Null,
+        )
+        .map_err(map_op_err)?;
+    }
     Ok(SessionForkResult { session_id })
+}
+
+pub(super) fn session_enqueue(
+    svc: &Service,
+    params: SessionEnqueueParams,
+) -> std::result::Result<EmptyResult, ErrorObjectOwned> {
+    daemon::enqueue_turn_op(svc, &params.session_id, params.op).map_err(map_op_err)?;
+    Ok(EmptyResult {})
 }
 
 pub(super) fn session_btw(

@@ -540,6 +540,33 @@ pub struct SessionIdParams {
     pub origin: Option<Origin>,
 }
 
+/// Parameters for `session/fork`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionForkParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub config: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+    /// Send this as the first message of the fork.
+    #[serde(default)]
+    pub prompt: Option<String>,
+    /// Name the fork.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// Parameters for `session/enqueue`: queue a refine or distill turn behind
+/// the active turn of a session.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionEnqueueParams {
+    pub session_id: String,
+    pub op: crate::TurnOp,
+}
+
 /// Parameters for `session/btw`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionBtwParams {

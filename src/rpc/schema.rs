@@ -119,12 +119,18 @@ pub fn document() -> Value {
     add("session/revert", p, r);
 
     let p = generator
-        .subschema_for::<types::SessionIdParams>()
+        .subschema_for::<types::SessionForkParams>()
         .to_value();
     let r = generator
         .subschema_for::<types::SessionForkResult>()
         .to_value();
     add("session/fork", p, r);
+
+    let p = generator
+        .subschema_for::<types::SessionEnqueueParams>()
+        .to_value();
+    let r = generator.subschema_for::<types::EmptyResult>().to_value();
+    add("session/enqueue", p, r);
 
     let p = generator
         .subschema_for::<types::SessionBtwParams>()

@@ -227,10 +227,54 @@ pub(crate) enum Request {
     /// Put structured questions to the user and wait for the answers.
     #[serde(rename = "user.ask")]
     UserAsk { questions: Value },
+    #[serde(rename = "models.list")]
+    ModelsList,
     #[serde(rename = "mode.get")]
     ModeGet,
+    /// Enter plan mode. Leaving plan mode stays `plan.propose`.
+    #[serde(rename = "mode.set")]
+    ModeSet { mode: String },
     #[serde(rename = "plan.propose")]
     PlanPropose { summary: String },
+    /// Start autonomous mode for this session after a user decision.
+    #[serde(rename = "auto.start")]
+    AutoStart {
+        #[serde(default)]
+        goal: Option<String>,
+        #[serde(default)]
+        check: Option<String>,
+        #[serde(default)]
+        turns: Option<u32>,
+        #[serde(default)]
+        time: Option<String>,
+        #[serde(default)]
+        cost: Option<f64>,
+    },
+    #[serde(rename = "auto.stop")]
+    AutoStop,
+    /// Fork this session's committed history into a new session and optionally send its first message.
+    #[serde(rename = "session.fork")]
+    SessionFork {
+        #[serde(default)]
+        prompt: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+    },
+    /// Queue a refine or distill turn after this turn.
+    #[serde(rename = "session.refine")]
+    Refine {
+        #[serde(default)]
+        global: bool,
+    },
+    #[serde(rename = "session.distill")]
+    Distill { goal: String },
+    /// Revert the latest recorded workspace changes after a user decision.
+    #[serde(rename = "session.revert")]
+    SessionRevert,
+    #[serde(rename = "session.name")]
+    SessionName { name: String },
+    #[serde(rename = "session.reload")]
+    SessionReload,
     #[serde(rename = "goal.get")]
     GoalGet,
     #[serde(rename = "goal.set")]
@@ -569,6 +613,10 @@ pub(crate) fn code_of(message: &str) -> &'static str {
         || message.starts_with("invalid host request: ")
         || message.starts_with("web.fetch ")
         || message.contains("arguments must be an object")
+        || message.contains("unknown effort")
+        || message.starts_with("invalid mode")
+        || message.starts_with("auto ")
+        || message.starts_with("name ")
     {
         "invalid"
     } else if message.contains("max_running")

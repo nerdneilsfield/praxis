@@ -421,6 +421,101 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
             host.requests[0][1], {"op": "user.ask", "questions": [question]}
         )
 
+    async def test_model_command_requests(self):
+        row = {
+            "key": "local/one",
+            "id": "one",
+            "provider": "local",
+            "api": "openai-responses",
+            "context_window": 64000,
+            "reserve_output_tokens": 4096,
+            "pricing": {"input": 1.0, "cached_input": 0.1, "cache_write": None, "output": 2.0},
+            "usable": True,
+            "accounts": ["default"],
+            "current": True,
+        }
+
+        def reply(request):
+            op = request[1]["op"]
+            if op == "models.list":
+                return {"result": {"current": "local/one", "models": [row]}}
+            if op == "session.fork":
+                return {"result": {"session_id": "forked"}}
+            if op == "session.control":
+                return {"result": {"report": "model local/two"}}
+            if op == "session.refine":
+                return {"result": "queued refine"}
+            if op == "session.distill":
+                return {"result": "queued distill"}
+            return {"result": ""}
+
+        os.environ["PRAXIS_SELF"] = "owner-session"
+        try:
+            async with FakeHost(reply) as host:
+                self.assertEqual(praxis.self.id, "owner-session")
+                report = await praxis.self.control("set_model", name="local/two")
+                models = await praxis.models()
+                forked = await praxis.fork("go", name="worker")
+                await praxis.fork()
+                await praxis.mode.set("plan")
+                await praxis.auto.start("ship", turns=3, time=2, cost=1.5)
+                await praxis.auto.stop()
+                await praxis.refine()
+                await praxis.refine(True)
+                await praxis.distill("save check")
+                await praxis.revert()
+                await praxis.name("renamed")
+                await praxis.reload()
+        finally:
+            os.environ.pop("PRAXIS_SELF", None)
+        self.assertIsNone(praxis.self)
+
+        self.assertEqual(report, {"report": "model local/two"})
+        self.assertEqual(
+            host.requests[0][1],
+            {
+                "op": "session.control",
+                "session": "self",
+                "control": "set_model",
+                "name": "local/two",
+            },
+        )
+        self.assertEqual(host.requests[1][1], {"op": "models.list"})
+        self.assertEqual(models[0].key, "local/one")
+        self.assertTrue(models[0].usable)
+        self.assertEqual(models[0].accounts, ["default"])
+        self.assertEqual(models[0].pricing["input"], 1.0)
+        self.assertTrue(models[0].current)
+        self.assertEqual(
+            host.requests[2][1],
+            {"op": "session.fork", "prompt": "go", "name": "worker"},
+        )
+        self.assertEqual(
+            host.requests[3][1], {"op": "session.fork"}
+        )
+        self.assertIsInstance(forked, praxis.Agent)
+        self.assertEqual((forked.id, forked.name), ("forked", "worker"))
+        self.assertEqual(host.requests[4][1], {"op": "mode.set", "mode": "plan"})
+        self.assertEqual(
+            host.requests[5][1],
+            {
+                "op": "auto.start",
+                "goal": "ship",
+                "turns": 3,
+                "time": "2s",
+                "cost": 1.5,
+            },
+        )
+        self.assertEqual(host.requests[6][1], {"op": "auto.stop"})
+        self.assertEqual(host.requests[7][1], {"op": "session.refine", "global": False})
+        self.assertEqual(host.requests[8][1], {"op": "session.refine", "global": True})
+        self.assertEqual(
+            host.requests[9][1], {"op": "session.distill", "goal": "save check"}
+        )
+        self.assertEqual(host.requests[10][1], {"op": "session.revert"})
+        self.assertEqual(host.requests[11][1], {"op": "session.name", "name": "renamed"})
+        self.assertEqual(host.requests[12][1], {"op": "session.reload"})
+
     async def test_schedule_add_list_remove(self):
         row = {
             "id": "sched-1",
