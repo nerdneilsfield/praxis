@@ -1237,3 +1237,52 @@ fn background_jobs_count_in_status_line_and_list_in_jobs_popup() {
     app.key(key(KeyCode::Char('q')));
     assert!(app.popups.is_empty());
 }
+
+#[test]
+fn reasoning_is_one_folded_line_until_ctrl_r_opens_every_one() {
+    let call = |seq: i64, reasoning: &str| {
+        event(
+            seq,
+            "t1",
+            "model_output",
+            json!([{"type": "function_call", "name": "shell", "call_id": format!("c{seq}"),
+                    "arguments": json!({"command": "ls"}).to_string(),
+                    "reasoning_content": [reasoning]}]),
+        )
+    };
+    let mut app = app();
+    // History keeps reasoning on the first call of a reply.
+    app.load(vec![call(1, "stored thought")]);
+    // A live reply shows what it streamed, and its stored copy is not shown again.
+    let id = app.tabs()[app.active()].id;
+    app.find(id).unwrap().reasoning("live thought");
+    app.apply(call(2, "live thought"));
+    let folded = app
+        .cells
+        .iter()
+        .filter(|cell| matches!(cell, Cell::Reasoning(_)))
+        .count();
+    assert_eq!(folded, 2);
+
+    let mut screen = Screen::new(60, 24);
+    screen.paint(&mut app);
+    let text = screen.joined();
+    assert!(
+        text.contains("▸ 思考 · 14 字") && text.contains("▸ 思考 · 12 字"),
+        "{text}"
+    );
+    assert!(!text.contains("stored thought") && !text.contains("live thought"));
+
+    app.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    assert!(app.show_reasoning && app.reflow);
+    app.printed = 0;
+    let mut screen = Screen::new(60, 24);
+    screen.paint(&mut app);
+    let text = screen.joined();
+    assert!(
+        text.contains("▾ 思考 · 14 字")
+            && text.contains("  stored thought")
+            && text.contains("  live thought"),
+        "{text}"
+    );
+}

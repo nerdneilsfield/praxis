@@ -111,6 +111,8 @@ pub struct App {
     pub drag: Option<(Position, Position)>,
     /// Nicknames learned from create, list, show and `/name`.
     names: HashMap<String, String>,
+    /// Ctrl+R: every tab shows the reasoning of its replies in full.
+    pub show_reasoning: bool,
 }
 
 impl Deref for App {
@@ -154,6 +156,7 @@ impl App {
             layout: Layout::default(),
             drag: None,
             names: HashMap::new(),
+            show_reasoning: false,
         }
     }
 
@@ -329,6 +332,11 @@ impl App {
         }
         if self.board.is_some() {
             return self.board_key(key);
+        }
+        if ctrl && key.code == KeyCode::Char('r') {
+            self.show_reasoning = !self.show_reasoning;
+            self.reflow = true;
+            return Vec::new();
         }
         // `?` in an empty input is the help key that survives SSH: F1 is an
         // escape sequence a slow link can split, and some terminals take it.

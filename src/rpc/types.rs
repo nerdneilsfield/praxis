@@ -158,6 +158,12 @@ pub enum SessionNotification {
         turn_id: Option<String>,
         delta: String,
     },
+    /// A piece of the model's reasoning text, apart from the answer. Live
+    /// only: it is not replayed.
+    ReasoningDelta {
+        turn_id: Option<String>,
+        delta: String,
+    },
     State {
         caught_up: bool,
         busy: bool,

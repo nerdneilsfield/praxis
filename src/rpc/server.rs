@@ -1155,6 +1155,10 @@ fn frame_to_notification(frame: &daemon::Frame) -> Option<SessionNotification> {
             turn_id: value["turn_id"].as_str().map(str::to_owned),
             delta: value["delta"].as_str()?.to_owned(),
         }),
+        "response.reasoning_text.delta" => Some(SessionNotification::ReasoningDelta {
+            turn_id: value["turn_id"].as_str().map(str::to_owned),
+            delta: value["delta"].as_str()?.to_owned(),
+        }),
         "state" => Some(SessionNotification::State {
             caught_up: value["caught_up"].as_bool()?,
             busy: value["busy"].as_bool()?,

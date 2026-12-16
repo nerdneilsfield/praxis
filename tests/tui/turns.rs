@@ -1,4 +1,7 @@
-use super::{Ui, conversation::reply_stream};
+use super::{
+    Ui,
+    conversation::{reply_stream, stream},
+};
 use httpmock::{Mock, MockServer, prelude::*};
 use serde_json::json;
 use std::{fs, time::Duration};
@@ -136,6 +139,67 @@ fn a_terminal_that_returns_mid_turn_shows_each_message_once() {
     assert_eq!(screen.matches("REPLY-ONE").count(), 1, "{screen}");
     assert_eq!(screen.matches("› message-one").count(), 1, "{screen}");
     slow.assert_calls(1);
+}
+
+#[test]
+fn streamed_reasoning_is_folded_and_ctrl_r_opens_it() {
+    let server = MockServer::start();
+    let thinking = "PONDER-STEP checks the workspace";
+    let body = stream(
+        "msg-think",
+        "end_turn",
+        5,
+        &[
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":0,
+                "content_block":{"type":"thinking","thinking":""}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,
+                "delta":{"type":"thinking_delta","thinking":thinking}}),
+            ),
+            (
+                "content_block_stop",
+                json!({"type":"content_block_stop","index":0}),
+            ),
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":1,
+                "content_block":{"type":"text","text":""}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":1,
+                "delta":{"type":"text_delta","text":"THOUGHT-REPLY"}}),
+            ),
+            (
+                "content_block_stop",
+                json!({"type":"content_block_stop","index":1}),
+            ),
+        ],
+    );
+    server.mock(|when, then| {
+        when.method(POST).path("/v1/messages");
+        then.status(200)
+            .header("content-type", "text/event-stream")
+            .body(body);
+    });
+    let mut ui = Ui::new(90, 30);
+    local_model(&ui, &server);
+    ui.start();
+
+    ui.enter("think first");
+    ui.wait("THOUGHT-REPLY");
+    let screen = ui.wait_idle();
+    let folded = format!("▸ 思考 · {} 字", thinking.chars().count());
+    assert!(screen.contains(&folded), "{screen}");
+    assert!(!screen.contains("PONDER-STEP"), "{screen}");
+
+    ui.send("\x12");
+    let screen = ui.wait("PONDER-STEP");
+    assert!(screen.contains("▾ 思考"), "{screen}");
 }
 
 #[test]

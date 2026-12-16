@@ -211,6 +211,10 @@ struct Stream {
     text: String,
     /// Bytes of `text` already written to the scrollback.
     committed: usize,
+    /// Reasoning of the reply, until the reply's answer starts.
+    reasoning: String,
+    /// The reasoning of the reply is a record already.
+    reasoned: bool,
 }
 
 /// How a background tab ended its last turn, until somebody looks at it.
@@ -427,7 +431,26 @@ impl Tab {
         &self.stream.text[self.stream.committed..]
     }
 
+    /// Reasoning of the reply that is still being written.
+    pub fn thinking(&self) -> &str {
+        &self.stream.reasoning
+    }
+
+    pub fn reasoning(&mut self, delta: &str) {
+        self.stream.reasoning.push_str(delta);
+    }
+
+    /// The reasoning of the reply becomes a record, before its answer.
+    fn flush_reasoning(&mut self) {
+        let text = std::mem::take(&mut self.stream.reasoning);
+        if !text.trim().is_empty() {
+            self.push(Cell::Reasoning(text));
+            self.stream.reasoned = true;
+        }
+    }
+
     pub fn delta(&mut self, delta: &str) {
+        self.flush_reasoning();
         self.stream.text.push_str(delta);
         let rest = &self.stream.text[self.stream.committed..];
         let closed = markdown::closed_prefix(rest);
@@ -439,6 +462,7 @@ impl Tab {
     }
 
     fn flush_stream(&mut self) {
+        self.flush_reasoning();
         let stream = std::mem::take(&mut self.stream);
         let rest = &stream.text[stream.committed..];
         if !rest.trim().is_empty() {
@@ -449,6 +473,7 @@ impl Tab {
     /// An assistant message that is complete. What the deltas already wrote
     /// is not written again.
     fn assistant_message(&mut self, text: &str) {
+        self.flush_reasoning();
         let stream = std::mem::take(&mut self.stream);
         let from = if text.starts_with(&stream.text[..stream.committed]) {
             stream.committed
@@ -490,6 +515,18 @@ impl Tab {
             }
             "model_output" => {
                 let mut texts = Vec::new();
+                // The reasoning the history keeps; a reply that streamed its
+                // own is not shown twice.
+                if !self.stream.reasoned && self.stream.reasoning.is_empty() {
+                    let stored: Vec<&str> = payload
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|item| item["reasoning_content"].as_array().into_iter().flatten())
+                        .filter_map(Value::as_str)
+                        .collect();
+                    self.stream.reasoning = stored.join("\n\n");
+                }
                 for item in payload.as_array().into_iter().flatten() {
                     if item["type"] == "function_call" {
                         let language = if item["name"] == "python" {

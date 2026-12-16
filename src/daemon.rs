@@ -3866,8 +3866,9 @@ fn model(session: &Session, observer: Shared, turn_id: &str) -> Result<Chat> {
     model.set_cancellation(session.cancellation().clone());
     let turn_id = turn_id.to_owned();
     model.set_delta_sink(Box::new(move |delta| {
+        let (kind, delta) = delta.frame();
         let line = json!({
-            "type": "response.output_text.delta",
+            "type": kind,
             "turn_id": turn_id,
             "delta": delta,
         })

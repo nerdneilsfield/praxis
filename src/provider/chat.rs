@@ -3,7 +3,7 @@ use crate::{
     auth::AuthStore,
     cancel::Cancellation,
     config::{ModelApi, RuntimeModel},
-    provider::{DeltaSink, Usage, runtime_model_url},
+    provider::{Delta, DeltaSink, Usage, runtime_model_url},
 };
 use futures_util::StreamExt;
 use genai::{
@@ -192,7 +192,13 @@ async fn exchange(
         match event.map_err(model_error)? {
             ChatStreamEvent::Chunk(chunk) => {
                 if let Some(sink) = delta.as_deref_mut() {
-                    sink(&chunk.content);
+                    sink(Delta::Text(&chunk.content));
+                }
+                first_token_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
+            }
+            ChatStreamEvent::ReasoningChunk(chunk) => {
+                if let Some(sink) = delta.as_deref_mut() {
+                    sink(Delta::Reasoning(&chunk.content));
                 }
                 first_token_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
             }
@@ -200,9 +206,7 @@ async fn exchange(
                 let reported = *reported.lock().unwrap();
                 return output(end, first_token_ms, reported);
             }
-            ChatStreamEvent::ReasoningChunk(_)
-            | ChatStreamEvent::ThoughtSignatureChunk(_)
-            | ChatStreamEvent::ToolCallChunk(_) => {
+            ChatStreamEvent::ThoughtSignatureChunk(_) | ChatStreamEvent::ToolCallChunk(_) => {
                 first_token_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
             }
             ChatStreamEvent::Start | ChatStreamEvent::Heartbeat => {}

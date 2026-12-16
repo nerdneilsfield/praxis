@@ -33,6 +33,9 @@ pub enum Cell {
         text: String,
         head: bool,
     },
+    /// The model's reasoning before a reply, folded to one line unless the
+    /// reasoning is shown.
+    Reasoning(String),
     Exec(Exec),
     Notice(String),
     Error(String),
@@ -210,7 +213,8 @@ impl Running {
 }
 
 impl Cell {
-    pub fn lines(&self, width: u16) -> Vec<Line<'static>> {
+    /// The lines of the record; `thinking` opens the reasoning.
+    pub fn lines(&self, width: u16, thinking: bool) -> Vec<Line<'static>> {
         match self {
             Self::User { text, seq, origin } => {
                 let label = theme::fg(theme::VIOLET).add_modifier(Modifier::BOLD);
@@ -238,6 +242,7 @@ impl Cell {
                 separated(card(lines, theme::VIOLET))
             }
             Self::Assistant { text, head } => answer(text, width, *head),
+            Self::Reasoning(text) => reasoning(text, thinking),
             Self::Exec(exec) => exec.summary(width),
             Self::Notice(text) => text
                 .lines()
@@ -266,9 +271,26 @@ impl Cell {
     pub fn full_lines(&self, width: u16) -> Vec<Line<'static>> {
         match self {
             Self::Exec(exec) => exec.full(width),
-            other => other.lines(width),
+            other => other.lines(width, true),
         }
     }
+}
+
+/// Reasoning as one line with its length, followed by its text when `open`.
+pub fn reasoning(text: &str, open: bool) -> Vec<Line<'static>> {
+    let text = text.trim();
+    let mark = if open { "▾" } else { "▸" };
+    let mut lines = vec![Line::styled(
+        format!("{mark} 思考 · {} 字", text.chars().count()),
+        theme::muted(),
+    )];
+    if open {
+        lines.extend(
+            text.lines()
+                .map(|line| Line::styled(format!("  {line}"), theme::muted())),
+        );
+    }
+    separated(lines)
 }
 
 /// A part of an answer as lines of the assistant's card. The first part

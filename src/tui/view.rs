@@ -67,6 +67,9 @@ pub fn plan(app: &App, size: Size) -> Plan {
     // The full-screen layout shows the live records in the timeline.
     let mut live = Vec::new();
     if !app.cfg.fullscreen {
+        if !app.thinking().is_empty() {
+            live.extend(cell::reasoning(app.thinking(), app.show_reasoning));
+        }
         if app.streaming() {
             live.extend(tail(app, width));
         }
@@ -110,7 +113,7 @@ fn tail(tab: &Tab, width: u16) -> Vec<Line<'static>> {
 pub fn paint<W: std::io::Write>(app: &mut App, term: &mut Term<W>) -> std::io::Result<()> {
     let width = term.size().width;
     while app.printed < app.cells.len() {
-        let lines = app.cells[app.printed].lines(width);
+        let lines = app.cells[app.printed].lines(width, app.show_reasoning);
         for chunk in lines.chunks(256) {
             term.insert(&cell::rows(chunk, width))?;
         }
@@ -1141,7 +1144,7 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
         Rect::new(area.x, area.y + 1, area.width, height),
         |(_, left)| left,
     );
-    let lines = records(app, body.width, app.detail, app.frame);
+    let lines = records(app, body.width, app.detail, app.show_reasoning, app.frame);
     draw_pager(&mut app.timeline, &lines, body, buffer);
     app.layout.timeline = body;
     app.layout.cells = symbols(buffer, body);
@@ -1209,6 +1212,9 @@ fn transcript(app: &App, width: u16) -> Vec<Line<'static>> {
         .iter()
         .flat_map(|cell: &Cell| cell.full_lines(width))
         .collect();
+    if !app.thinking().is_empty() {
+        lines.extend(cell::reasoning(app.thinking(), true));
+    }
     if app.streaming() {
         lines.extend(tail(app, width));
     }
@@ -1555,7 +1561,7 @@ fn progress(
         pane.height.saturating_sub(1),
     );
     let mut lines = match app.showing(session) {
-        Some(tab) => records(tab, rest.width, false, app.frame),
+        Some(tab) => records(tab, rest.width, false, app.show_reasoning, app.frame),
         None => vec![Line::styled("读取中…", theme::muted())],
     };
     // Only the last rows are kept, so the scroll fits in a u16.
@@ -1577,12 +1583,21 @@ fn progress(
 }
 
 /// The records of a tab as the scrollback has them, and what is live.
-fn records(tab: &Tab, width: u16, detail: bool, frame: usize) -> Vec<Line<'static>> {
+fn records(
+    tab: &Tab,
+    width: u16,
+    detail: bool,
+    thinking: bool,
+    frame: usize,
+) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = tab
         .cells
         .iter()
-        .flat_map(|cell| cell.lines(width))
+        .flat_map(|cell| cell.lines(width, thinking))
         .collect();
+    if !tab.thinking().is_empty() {
+        lines.extend(cell::reasoning(tab.thinking(), thinking));
+    }
     if tab.streaming() {
         lines.extend(tail(tab, width));
     }

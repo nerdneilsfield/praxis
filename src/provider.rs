@@ -3,7 +3,23 @@ use crate::{Result, config::RuntimeModel};
 use serde_json::Value;
 use url::Url;
 
-pub(crate) type DeltaSink = Box<dyn FnMut(&str) + Send>;
+/// A piece of the reply the model is streaming.
+pub(crate) enum Delta<'a> {
+    Text(&'a str),
+    Reasoning(&'a str),
+}
+
+impl Delta<'_> {
+    /// The `type` of the frame the daemon writes for this piece, and its text.
+    pub(crate) fn frame(&self) -> (&'static str, &str) {
+        match self {
+            Self::Text(text) => ("response.output_text.delta", text),
+            Self::Reasoning(text) => ("response.reasoning_text.delta", text),
+        }
+    }
+}
+
+pub(crate) type DeltaSink = Box<dyn FnMut(Delta<'_>) + Send>;
 
 pub(crate) fn validate_http_url(raw: &str, label: &str) -> Result<Url> {
     let base = raw.trim();

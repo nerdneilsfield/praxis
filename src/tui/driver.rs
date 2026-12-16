@@ -91,7 +91,8 @@ enum Msg {
         effort: Option<String>,
     },
     SubEvent(u64, String, history::Event),
-    SubDelta(u64, String, Option<String>, String),
+    /// A live piece of the reply; the last field says it is reasoning.
+    SubDelta(u64, String, Option<String>, String, bool),
     SubClosed(u64, String),
     TurnAccepted(u64, u64, TurnStartResult),
     UndoDone(u64, u64, std::result::Result<String, String>),
@@ -576,13 +577,17 @@ impl Driver {
                 }
                 Vec::new()
             }
-            Msg::SubDelta(id, session, turn_id, delta) => {
+            Msg::SubDelta(id, session, turn_id, delta, reasoning) => {
                 let is_active = self.app.id == id;
                 if let Some(tab) = self.app.find(id)
                     && tab.session.as_deref() == Some(&session)
                     && turn_id.is_none_or(|t| tab.turn_id.as_ref().is_none_or(|own| *own == t))
                 {
-                    tab.delta(&delta);
+                    if reasoning {
+                        tab.reasoning(&delta);
+                    } else {
+                        tab.delta(&delta);
+                    }
                     if is_active {
                         tab.unseen = None;
                     }
@@ -1783,13 +1788,21 @@ async fn subscribe_session_task(
             }
             SessionNotification::Delta { turn_id, delta } if caught_up => {
                 if tx
-                    .send(Msg::SubDelta(tab, session.clone(), turn_id, delta))
+                    .send(Msg::SubDelta(tab, session.clone(), turn_id, delta, false))
                     .is_err()
                 {
                     return;
                 }
             }
-            SessionNotification::Delta { .. } => {}
+            SessionNotification::ReasoningDelta { turn_id, delta } if caught_up => {
+                if tx
+                    .send(Msg::SubDelta(tab, session.clone(), turn_id, delta, true))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            SessionNotification::Delta { .. } | SessionNotification::ReasoningDelta { .. } => {}
             SessionNotification::State {
                 caught_up: true,
                 busy,

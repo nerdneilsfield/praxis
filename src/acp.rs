@@ -427,6 +427,15 @@ async fn follow_turn(
                     SessionUpdate::AgentMessageChunk(ContentChunk::new(delta.into())),
                 )?;
             }
+            SessionNotification::ReasoningDelta { turn_id: t, delta }
+                if t.as_deref().is_none_or(|t| t == turn_id) =>
+            {
+                notify(
+                    cx,
+                    id,
+                    SessionUpdate::AgentThoughtChunk(ContentChunk::new(delta.into())),
+                )?;
+            }
             SessionNotification::Event {
                 turn_id: ev_turn,
                 kind,
