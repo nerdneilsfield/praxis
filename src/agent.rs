@@ -1437,8 +1437,8 @@ impl Session {
         Ok(())
     }
 
-    /// Tell the model about a user mode switch and the rules of plan mode at
-    /// the end of each request, without changing the stable prompt prefix.
+    /// Tell the model about a user mode switch at the end of the request,
+    /// without changing the stable prompt prefix.
     fn append_mode_note(&mut self, input: &mut Vec<PromptItem>) -> Result<()> {
         if let Some((seq, mode)) = self.history.latest_user_mode()?
             && seq > self.mode_noted
@@ -1449,13 +1449,6 @@ impl Session {
                 "mode",
             ));
             self.mode_noted = seq;
-        }
-        if self.history.mode()? == Mode::Plan {
-            input.push(note_item(
-                mode::PLAN_RULES,
-                self.history.last_seq(),
-                self.history.turn_id(),
-            ));
         }
         Ok(())
     }
@@ -1560,7 +1553,14 @@ impl Session {
             self.append_sandbox_note(input)?;
             let instructions = snapshot.instructions();
             let tools = snapshot.tools();
-            let view = self.view(input)?;
+            let mut view = self.view(input)?;
+            if self.history.mode()? == Mode::Plan {
+                view.to_mut().push(note_item(
+                    mode::PLAN_RULES,
+                    self.history.last_seq(),
+                    self.history.turn_id(),
+                ));
+            }
             let meter = self.meter(context_budget::estimate(&instructions, &tools, &view))?;
             let request_input = context_budget::values(&view);
             let response = model.respond(json!({

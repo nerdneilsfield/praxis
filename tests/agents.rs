@@ -3366,6 +3366,17 @@ fn plan_mode_blocks_writes_and_approved_proposal_switches_to_build() -> Result<(
          print('wrote')",
     ))?;
     let result = gateway.request(Duration::from_secs(10))?;
+    let plan_notes = result["input"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            item["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("Plan mode is active"))
+        })
+        .count();
+    assert_eq!(plan_notes, 1, "PLAN_RULES repeated in {}", result["input"]);
     let output = tool_blob(&result);
     assert!(output.contains("mode plan"), "{output}");
     assert!(
@@ -3425,6 +3436,12 @@ fn plan_mode_blocks_writes_and_approved_proposal_switches_to_build() -> Result<(
     assert_eq!(answered["resolved"], true, "{answered}");
 
     let request = gateway.request(Duration::from_secs(10))?;
+    let stale_plan = serde_json::to_string(&request["input"])?.contains("Plan mode is active");
+    assert!(
+        !stale_plan,
+        "stale PLAN_RULES after build switch: {}",
+        request["input"]
+    );
     let output = tool_blob(&request);
     assert!(output.contains("已批准，开始执行"), "{output}");
     gateway.respond(python(
