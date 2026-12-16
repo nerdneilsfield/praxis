@@ -98,4 +98,4 @@ MCP 服务器定义在 Pi 兼容的 `mcp.json` 中，顶层字段为 `mcpServers
 }
 ```
 
-需要将 `--model`、`--base-url` 或 `--remote` 等选项应用于编辑器建立的会话时，将参数写在 `acp` 之前（例如 `"args": ["--model", "gpt-5.4", "acp"]`）。`praxis acp` 作为 Daemon 客户端运行，不会自动弹出登录或项目信任交互，需先在终端完成对应项目的 `praxis trust allow` 与 `praxis auth login`。
+需要将 `--model`、`--base-url` 或 `--remote` 等选项应用于编辑器建立的会话时，将参数写在 `acp` 之前（例如 `"args": ["--model", "gpt-5.4", "acp"]`）。编辑器的会话配置里可以直接切换模型、模式（`build` / `plan`）与推理强度（`default` 表示回到配置默认值），效果等同 TUI 的 `/model`、`/plan`、`/effort`；权限预设不能经 ACP 修改。`praxis acp` 作为 Daemon 客户端运行，不会自动弹出登录或项目信任交互，需先在终端完成对应项目的 `praxis trust allow` 与 `praxis auth login`。

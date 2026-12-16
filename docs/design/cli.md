@@ -30,7 +30,7 @@ praxis auth login [<PROVIDER>] [--custom [--base-url URL] [--api FORMAT]] [--acc
 praxis auth use <PROVIDER> [--account NAME] | logout <PROVIDER> [--account NAME] | status [--json]
 praxis skills [--json]
 praxis mcp [--json]
-praxis trust status | allow | deny
+praxis trust status | allow | deny              信任按项目配置的摘要记录，配置改动后需重新 allow
 praxis config show [--sources] [--json]
 praxis daemon start | stop | restart | status [--json] | run | proxy | schema
 praxis schedule add (--at SPEC | --every DURATION | --cron EXPR) [--session ID] <PROMPT> | list [--session ID] [--json] | rm <ID>
@@ -46,7 +46,7 @@ praxis host <宿主操作>                       只供回合内的程序使用
 
 `--remote <HOST>` 启动 `ssh -T -- <HOST> praxis daemon proxy` 在标准输入输出上运行 JSON-RPC 协议，不与 `--foreground` 同时使用，也不加载本机配置或访问本机状态目录；远端模式下需要工作区的命令要求显式传 `--workspace`。`daemon proxy` 把标准输入输出与本机 `daemon.sock` 双向转发；`daemon schema` 输出全部请求、结果与通知的 JSON Schema。关闭默认 `local` feature 编译的 `praxis-remote` 瘦客户端（支持 Windows、macOS 与 Linux）强制要求 `--remote` 或 `PRAXIS_REMOTE`，命令树只包含可经远端 Daemon 执行的命令与子命令，不包含 `init`、`host`、`daemon start/restart/run/proxy/schema`、`auth login/use/logout` 及 `exec --foreground`。
 
-`--session`、`--last`（二者互斥）、`--model`、`--effort` 和 `--base-url` 出现在根命令、`chat`、`grill` 和 `exec` 上，用来决定要打开或续接的会话以及新会话的模型配置。
+`--session`、`--last`（二者互斥）、`--model`、`--effort` 和 `--base-url` 出现在根命令、`chat`、`grill` 和 `exec` 上，用来决定要打开或续接的会话以及新会话的模型配置。`--permissions <PRESET>` 是全局选项，取 `read-only`、`default`、`auto` 或 `full-access`，为这条命令新建的会话设置权限（创建后立即写入 `sandbox_changed`）。
 
 `sessions` 列出当前 `project` 的顶层会话（按 Git 仓库主检出归并 worktree，非 Git 目录为其自身），`--all` 列出全部项目并将子会话缩进两空格列在其父会话下方。因为历史库不存储墙钟时间戳，所以不显示最近活动时间，只按最近事件的先后排序。每一项包括会话 ID（小写连字符 UUID）、工作区、`last_seq`、运行状态、活动回合、名称（若已设置）与待交付消息数；运行状态来自 Daemon，Daemon 没有运行时显示为空闲。
 
@@ -75,6 +75,7 @@ praxis host <宿主操作>                       只供回合内的程序使用
 | 自主模式 | `auto [--turns <N>] [--time <DUR>] [--cost <USD>] \| off` | Daemon `control/apply` |
 | Todo 清单 | `todo show [--json] \| set [<TEXT>...] \| update <ID> [--status S] [--text T]` | 查询与修改起点读 `session/history`；改写经 `control/apply`（`set_todo`） |
 | 模式切换 | `plan [build\|plan]` | 省略参数时先读 `session/show`；切模式经 `control/apply`（`set_mode`） |
+| 权限预设 | `permissions <PRESET>` | `control/apply`（`set_permissions`），回合进行中也可用 |
 | 产生回合的整理 | `compact`、`refine [--global] [--yes]`、`distill [--yes] <GOAL>` | Daemon `turn/start` |
 | 派生与撤销 | `fork`、`revert [--yes]` | Daemon `session/fork` 与 `session/revert` |
 | 命名、回调与隔离 | `name <NAME>`、`watches`、`unwatch <WATCH>`、`worktree remove [--force]` | Daemon 元数据、回调与 Worktree 管理 RPC |

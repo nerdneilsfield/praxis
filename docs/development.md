@@ -46,6 +46,8 @@ cargo clippy --locked --all-targets -- -D warnings
 
 `tests/` 下的集成测试会在临时目录启动子进程、连接 `127.0.0.1` 回环模拟网关，并运行 `tests/skills_mcp.rs` 与 `tests/reconnect.rs` 中的 Bun stdio MCP 测试夹具；运行全量测试需环境允许本地回环监听、子进程创建和 `bun`。在 macOS 上另设 `macos-sandbox` 任务执行 `cargo test --locked --test sandbox` 验证 Seatbelt 沙盒行为（Linux 下的 Landlock 与 seccomp 测试随默认 `cargo test` 运行）。
 
+在内存有限的开发机上，用 [`scripts/cargo-slot.sh`](../scripts/cargo-slot.sh) 代替直接运行 `cargo`，例如 `scripts/cargo-slot.sh test -j2 -- --test-threads=2`。脚本用文件锁保证整台机器同一时间只有一个 cargo 在运行，把它放进上限 6 GB、不使用 swap 的 systemd scope（需要 `flock` 与用户级 systemd），以 `nice -n 10` 降低优先级，并在 cargo 退出后杀掉 scope 内遗留的测试 Daemon 进程，结束时打印本次运行的内存峰值。开发构建只保留行号调试信息以控制 `target/` 体积，并通过 `sccache`（需要已安装，端口默认 4227）在多个 worktree 之间共享编译好的依赖；设置 `RUSTC_WRAPPER=` 为空可以关闭 sccache。只编 `--lib` 跑单测前，先用 `scripts/cargo-slot.sh build -j2` 编出 `target/debug/praxis`，否则沙盒启动器找不到二进制，依赖程序副作用的用例会一直挂起。
+
 长会话恢复与上下文预算基准测试位于 [`benches/session_resume.rs`](../benches/session_resume.rs)，通过构造 512 轮历史的 SQLite 会话测量 `Session::resume` 与 `Session::context_stats` 耗时：
 
 ```bash
@@ -70,7 +72,7 @@ cargo bench --bench session_resume
 | `src/auth.rs` / `src/auth/{codex,minimax,zcode}.rs` | `auth.json` 与 `active-accounts.json` 读写、多账户切换、OAuth 授权刷新与 API key 管理 |
 | `src/provider.rs` / `src/provider/chat.rs` | 基于 `genai` 的多协议模型调用适配器、用量计量与错误处理 |
 | `src/context.rs` / `src/context_budget.rs` / `src/checkpoint.rs` | `AGENTS.md`/`MEMORY.md` 入口快照、技能目录阈值裁剪、工作视图预算裁剪与压缩检查点 |
-| `src/history.rs` / `migrations/001.sql`..`009.sql` | SQLite WAL 持久化、迁移（至 `user_version = 11`）、事件读写、崩溃恢复、锁、收件箱、组、回调、定时任务与 `project` 列 |
+| `src/history.rs` / `migrations/001.sql`..`010.sql` | SQLite WAL 持久化、迁移（至 `user_version = 12`）、事件读写、崩溃恢复、锁、收件箱、组、回调、定时任务与 `project` 列 |
 | `src/undo.rs` | 会话文件基线对比与还原，限制边界见 [核心设计](design/core.md) |
 | `src/mode.rs` / `src/todo.rs` / `src/schedule.rs` | `build` / `plan` 模式定义与规则、Todo 规范化及 `at`/`every`/`cron` 定时调度解析与格式化 |
 | `src/hooks.rs` / `src/python/hooks_runner.py` | 命令钩子与 Python 钩子的规划、进程组运行及退出码 / JSON 判定解析 |

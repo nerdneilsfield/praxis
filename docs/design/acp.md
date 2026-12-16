@@ -22,7 +22,11 @@
 | `session/prompt` | 拒绝同一会话上的并发请求；先调 `session/show` 读取 `last_seq` 并从该序号订阅 `session/subscribe`，再将文本块与资源内容拼成消息、图片块（`image` 能力为 true）以 `[image #n]` 标记写入文本并随 `images` 一起调用 `turn/start`，持续接收推送直到收到对应 `turn_id` 的终结事件 |
 | `session/cancel` | 用 `turn/start` 返回的 `turn_id` 调 `turn/cancel`；在 `turn_id` 尚未到达前收到的取消先记下状态，收到后再发出 |
 
-提示词转换规则：文本块原样拼接；资源链接格式化为 `[名称](uri)`，嵌入文本资源附上 URI 与内容，各自独立成行。会话沿用自身已选模型。
+提示词转换规则：文本块原样拼接；资源链接格式化为 `[名称](uri)`，嵌入文本资源附上 URI 与内容，各自独立成行。
+
+## 会话配置项
+
+`session/new` 与 `session/load` 的响应带三个下拉式 `configOptions`：`model`（类别 model，取模型目录里的 `<provider>/<id>`，当前模型不在目录里时补在最前）、`mode`（类别 mode，`build` 或 `plan`）与 `effort`（类别 thought_level，`default` 加各推理强度）。编辑器用 `session/set_config_option` 修改，`acp` 把它翻译成与 TUI 的 `/model`、`/plan`、`/effort` 相同的 `control/apply`，再返回更新后的完整配置项；`effort` 取 `default` 时去掉会话级覆盖，回到配置文件的默认值。计划获批使会话从 `plan` 切回 `build` 时，服务端主动通知编辑器更新 `mode`。权限预设不在配置项里，也不能经 ACP 修改。
 
 ## 事件到 `session/update`
 
@@ -61,5 +65,5 @@ Daemon 要求确认写文件（例如 `refine`）或放行越权执行（`escala
 | 客户端 MCP | `session/new` 和 `session/load` 传入的 `mcpServers` 不接入，仅向 `stderr` 输出一行说明，工具继续来自 Praxis 自己的 `mcp.json` |
 | 图片 | 初始化时声明支持；图片块按 `session/prompt` 的方式随 `turn/start` 的 `images` 发送，Daemon 负责校验和缩放 |
 | 音频 | 初始化时声明不支持，收到会返回参数错误 |
-| 模式和模型选择 | 不提供 `session/set_mode` 和 `session/set_model` |
+| 模式和模型选择 | 不提供 `session/set_mode` 和 `session/set_model`，改用下文的会话配置项 |
 | 回放时仍在运行的回合 | `session/load` 在 Daemon 报告追上进度时立即返回，不继续流式转发正在进行的回合；需要实时观察时可在终端运行 `praxis session <ID> attach` |

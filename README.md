@@ -9,7 +9,11 @@ Praxis 是一个面向编程智能体的通用运行环境。它让模型能把�
 
 Praxis 用 Rust 编写，支持 Linux 与 macOS 的 `x86_64`、`aarch64` 架构，采用 [MIT License](LICENSE)。交互式 TUI、终端内快速对话 `praxis chat`、单轮命令 `praxis exec`、常驻 Daemon、编辑器 ACP 服务与内嵌 `praxis` Python 库共用同一套会话历史和执行核心，可在本地多标签页、看板以及经 SSH `--remote` 连接的远端终端之间接续同一项工作。
 
-用户可以在同一个会话里按任务需要调整协作方式：通过 `praxis grill` 或 `/grill` 让模型先调研代码再发起结构化提问澄清方案，通过 `/plan` 进入只读的 `plan` 模式拟定 Todo 步骤并等待批准后再切换到 `build` 模式执行，也可以在设置目标与检查命令后开启自主模式 `/auto` 或由 `praxis schedule` 按日程唤醒会话。模型执行的命令、钩子和后台进程默认运行在 `[sandbox]` 隔离环境中，需要时可通过 `escalate` 向用户申请单次放行，同时借助内置 `web.fetch`、历史查询与子会话编排完成调研和修改。
+模型拿到的系统提示很短，只说明两个常驻解释器（Bash 与 Python），并建议优先使用 code mode：用一段异步 Python 程序完成整个多步任务，并发、循环和后处理都写在程序里，只打印下一步决策需要的内容。`praxis` 库的各项能力不放在提示里，而是写成随二进制发布的内置技能（`praxis-python`、`praxis-agents`、`praxis-host`、`praxis-interpreters`、`praxis-charts`），模型按需读取；同名的全局或项目技能会覆盖内置技能。
+
+用户可以在同一个会话里按任务需要调整协作方式：通过 `praxis grill` 或 `/grill` 让模型先调研代码再发起结构化提问澄清方案，通过 `/plan` 进入只读的 `plan` 模式拟定分阶段的 Todo 步骤并等待批准后再切换到 `build` 模式执行，也可以在设置目标与检查命令后开启自主模式 `/auto` 或由 `praxis schedule` 按日程唤醒会话。模型执行的命令、钩子和后台进程运行在 `[sandbox]` 隔离环境中；用 `read-only`、`default`、`auto`、`full-access` 四个权限预设（`/permissions` 或 `--permissions`）可以按会话调整隔离与审批方式，模型本人和远程渠道都不能改动它们。需要越出隔离时，模型通过 `escalate` 向用户申请单次放行。会话还可以借助内置 `web.fetch`、历史查询与子会话编排完成调研和修改，回答里的 vega-lite 与 mermaid `pie` / `xychart` 代码块会在 TUI 中画成图表。
+
+离开电脑之后，会话仍由 Daemon 持有：编辑器通过 `praxis acp`（模型、模式与推理强度作为会话配置项暴露给编辑器）接入同一个会话，飞书等聊天渠道通过独立的 Bridge 进程接入，只能操作本机已信任的项目。
 
 ## 安装
 
@@ -55,7 +59,7 @@ praxis --help
 
 ## 快速开始
 
-> 警告：模型生成的命令与钩子默认在 `[sandbox]`（`workspace-write`）限制下运行，Linux 使用 Landlock 与 seccomp，macOS 使用 Seatbelt，只允许写入工作区、`/tmp`、`$TMPDIR` 及显式配置的 `writable_roots`，禁止联网与新建 Unix socket。但读权限仍覆盖当前操作系统用户可读的文件，且将 `[sandbox].mode` 设为 `"off"`、批准 `escalate` 越权请求，以及受信任项目 `.praxis/mcp.json` 中的本地 `stdio` MCP 启动命令都不经过此限制。只在信任的项目中执行 `praxis trust allow`，并在全局 `[execution].env_exclude` 中过滤需要隔离的环境变量。
+> 警告：模型生成的命令与钩子默认在 `[sandbox]`（`workspace-write`，即 `default` 权限预设）限制下运行，Linux 使用 Landlock 与 seccomp，macOS 使用 Seatbelt，只允许写入工作区、`/tmp`、`$TMPDIR` 及显式配置的 `writable_roots`，禁止联网与新建 Unix socket。但读权限仍覆盖当前操作系统用户可读的文件，且 `full-access` 预设（或 `[sandbox].mode = "off"`）、批准 `escalate` 越权请求，以及受信任项目 `.praxis/mcp.json` 中的本地 `stdio` MCP 启动命令都不经过此限制。项目信任绑定项目配置的 SHA-256 摘要，配置文件改动后需要重新信任。只在信任的项目中执行 `praxis trust allow`，并在全局 `[execution].env_exclude` 中过滤需要隔离的环境变量。
 
 1. 配置模型认证（二选一）
 
@@ -105,7 +109,7 @@ praxis --help
    praxis exec "说明这个仓库的入口与主要模块"
    ```
 
-   在交互终端首次访问尚未授权的项目时，Praxis 会询问是否信任该项目；信任后加载全局 `~/.agents/AGENTS.md`、配置目录指令与记忆，以及受信任项目的 `AGENTS.md`、`AGENTS.local.md`、记忆、`.agents/skills/`、`.praxis/hooks/` 与 `.praxis/mcp.json`（技能目录超过上下文窗口的 2% 时自动缩略为名称清单）。`exec` 完成后，`stderr` 输出 `session <id>`、`turn <turn_id>` 与程序首行进度，`stdout` 输出回答文本。
+   在交互终端首次访问尚未授权的项目时，Praxis 会询问是否信任该项目；信任后加载全局 `~/.agents/AGENTS.md`、配置目录指令与记忆，以及受信任项目的 `AGENTS.md`、`AGENTS.local.md`、记忆、`.agents/skills/`、`.praxis/hooks/` 与 `.praxis/mcp.json`。技能目录中内置技能排在最前，目录超过上下文窗口的 2% 时其余技能缩略为名称清单。项目配置变化后信任状态变为 `changed`，在 TUI 里用 `/trust` 重新确认。`exec` 完成后，`stderr` 输出 `session <id>`、`turn <turn_id>` 与程序首行进度，`stdout` 输出回答文本。
 
 ## 常见用法
 
@@ -120,6 +124,7 @@ praxis auth login --custom gateway             # 接入自定义 provider 并拉
 praxis auth login openai-codex --account work  # 为同一 provider 登录命名账户并启用
 praxis models --refresh                        # 刷新远端目录缓存与自定义 provider 列表
 praxis exec --session <id> "继续修复测试"      # 在指定会话继续运行
+praxis exec --permissions read-only "审阅当前改动"  # 新会话以只读权限运行
 praxis sessions --all                          # 列出全部项目会话及子会话
 praxis session <id> plan                       # 切换 build / plan 只读规划模式
 praxis session <id> todo show                  # 查看当前会话的任务清单
@@ -130,7 +135,7 @@ praxis session <id> revert                     # 确认后撤销最近一轮文�
 praxis groups                                  # 查看当前会话组
 ```
 
-在 TUI 内可输入 `/login` 管理多账户或接入自定义 provider，用 `/plan`、`/todo`、`/goal`、`/auto`、`/schedule` 与 `/grill` 控制规划、目标与定时任务，用 `/jobs` 查看后台程序及已运行时间，用 `/models refresh` 刷新模型列表、上下文窗口与价格，按 `F1`（或在输入框为空时按 `?`）打开帮助，按 `Ctrl+E` 切换编辑框高度，按 `Ctrl+O` 在折叠、轻度展开和完全展开之间切换执行与思维链的详情，按 `Ctrl+V` 或 `/image <path>` 附上图片，按 `Ctrl+T` 浏览完整记录，按 `Ctrl+G` 打开多会话看板，按 `Ctrl+X` 再按 `n`/`w`/`1..9`/`h`/`l` 新建、关闭、切换标签页（`Ctrl+X e` 在外部编辑器里改草稿）。配置全局或项目 `[[hooks]]` 与 Python 钩子后，Praxis 会在执行前后与回合结束前自动运行检查；模型也可在沙盒内通过 `web.fetch` 抓取网页并在工作区内继续分析。完整命令与快捷键见 [CLI 与 TUI 手册](docs/cli-and-tui.md)。
+在 TUI 内可输入 `/login` 管理多账户或接入自定义 provider，用 `/plan`、`/todo`、`/goal`、`/auto`、`/schedule` 与 `/grill` 控制规划、目标与定时任务，用 `/permissions` 切换权限预设，用 `/trust` 查看或变更项目信任，用 `/jobs` 查看后台程序及已运行时间，用 `/models refresh` 刷新模型列表、上下文窗口与价格，按 `F1`（或在输入框为空时按 `?`）打开帮助，按 `Ctrl+E` 切换编辑框高度，按 `Ctrl+O` 在折叠、轻度展开和完全展开之间切换执行、思维链与每回合文件改动 diff 的详情，所有选择列表支持模糊搜索与 `PgUp` / `PgDn` 翻页，按 `Ctrl+V` 或 `/image <path>` 附上图片，按 `Ctrl+T` 浏览完整记录，按 `Ctrl+G` 打开多会话看板，按 `Ctrl+X` 再按 `n`/`w`/`1..9`/`h`/`l` 新建、关闭、切换标签页（`Ctrl+X e` 在外部编辑器里改草稿）。配置全局或项目 `[[hooks]]` 与 Python 钩子后，Praxis 会在执行前后与回合结束前自动运行检查；模型也可在沙盒内通过 `web.fetch` 抓取网页并在工作区内继续分析。完整命令与快捷键见 [CLI 与 TUI 手册](docs/cli-and-tui.md)。
 
 ## 配置优先级
 
@@ -139,10 +144,10 @@ praxis groups                                  # 查看当前会话组
 ## 文档导航
 
 - [设计哲学](docs/design/SPEC.md)：Praxis 的理念与取舍标准，以及 Core、CLI、TUI、Daemon、RPC、ACP、Python 库、Agents、Orchestration、Bridge 各篇规范的分工。
-- [CLI 与 TUI 手册](docs/cli-and-tui.md)：Daemon 与 `--remote` 机制、完整子命令（含 `chat`、`grill`、`plan`、`todo`、`goal`、`auto`、`schedule`）、文件撤销、TUI 多标签页、看板与快捷键。
-- [配置参考](docs/configuration.md)：优先级规则、`auth.json` 多账户与自定义 provider、目录同步缓存、`config.toml`（含 `[sandbox]`、`[goal]`、`[decisions]`、`[[hooks]]`）、`models.json` 与 `.praxis/project.toml`。
-- [工作区与扩展](docs/workspace.md)：项目信任、`AGENTS.md` / `AGENTS.local.md` 与记忆整理、自定义技能、钩子、MCP 服务与 `praxis acp`。
-- [开发指南](docs/development.md)：编译环境、CI 检查、基准测试、代码模块、`praxis host` / 内嵌 Python `praxis` 库与交叉打包。
+- [CLI 与 TUI 手册](docs/cli-and-tui.md)：Daemon 与 `--remote` 机制、完整子命令（含 `chat`、`grill`、`plan`、`todo`、`goal`、`auto`、`schedule`、`permissions`）、文件撤销、TUI 多标签页、看板、图表与快捷键。
+- [配置参考](docs/configuration.md)：优先级规则、`auth.json` 多账户与自定义 provider、目录同步缓存、`config.toml`（含 `[sandbox]` 与权限预设、`[goal]`、`[decisions]`、`[[hooks]]`）、`models.json` 与 `.praxis/project.toml`。
+- [工作区与扩展](docs/workspace.md)：项目信任与配置摘要、`AGENTS.md` / `AGENTS.local.md` 与记忆整理、内置与自定义技能、钩子、MCP 服务与 `praxis acp`。
+- [开发指南](docs/development.md)：编译环境、`scripts/cargo-slot.sh` 与 sccache、CI 检查、基准测试、代码模块、`praxis host` / 内嵌 Python `praxis` 库与交叉打包。
 
 ## 许可证
 
