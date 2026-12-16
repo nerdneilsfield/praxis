@@ -2,6 +2,7 @@
 //! placeholders and three sizes.
 
 use super::theme;
+use crate::rpc::types::ImageInput;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     buffer::Buffer,
@@ -29,6 +30,9 @@ pub struct Editor {
     size: Size,
     /// The original text behind each `[粘贴 #n · L 行]` placeholder.
     pastes: Vec<String>,
+    /// The images behind the `[image #n]` markers, in the order they were
+    /// attached. A marker that was deleted from the text drops its image.
+    images: Vec<ImageInput>,
     sent: Vec<String>,
     browsing: Option<usize>,
     draft: String,
@@ -47,6 +51,7 @@ impl Editor {
             area,
             size: Size::Auto,
             pastes: Vec::new(),
+            images: Vec::new(),
             sent: Vec::new(),
             browsing: None,
             draft: String::new(),
@@ -100,6 +105,26 @@ impl Editor {
     pub fn clear(&mut self) {
         self.set("");
         self.pastes.clear();
+        self.images.clear();
+    }
+
+    /// Attach an image and put its marker at the cursor.
+    pub fn attach(&mut self, image: ImageInput) {
+        self.images.push(image);
+        let marker = format!("[image #{}]", self.images.len());
+        self.insert(&marker);
+    }
+
+    /// The images whose markers are still in the text, in text order of
+    /// attachment.
+    pub fn attached(&self) -> Vec<ImageInput> {
+        let text = self.text();
+        self.images
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| text.contains(&format!("[image #{}]", index + 1)))
+            .map(|(_, image)| image.clone())
+            .collect()
     }
 
     pub fn insert(&mut self, text: &str) {
@@ -119,9 +144,18 @@ impl Editor {
         }
     }
 
-    /// The text to send: the placeholders replaced by what was pasted.
+    /// The text to send: the placeholders replaced by what was pasted, and
+    /// the image markers numbered again from 1 as `attached` lists the images.
     pub fn expanded(&self) -> String {
         let mut text = self.text();
+        let mut number = 0;
+        for index in 0..self.images.len() {
+            let marker = format!("[image #{}]", index + 1);
+            if text.contains(&marker) {
+                number += 1;
+                text = text.replace(&marker, &format!("[image #{number}]"));
+            }
+        }
         for (index, paste) in self.pastes.iter().enumerate() {
             let lines = paste.lines().count();
             text = text.replace(&format!("[粘贴 #{} · {lines} 行]", index + 1), paste);

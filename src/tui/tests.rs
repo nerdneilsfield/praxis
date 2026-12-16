@@ -1418,3 +1418,78 @@ fn reasoning_after_unfinished_text_stays_below_it() {
         .collect();
     assert_eq!(order, ["before", "thought", "after"]);
 }
+
+fn image_event(state: &std::path::Path) -> Event {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([200, 30, 30, 255]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let input = crate::images::encode(png.into_inner(), Some("red.png".into())).unwrap();
+    let stored = crate::images::store(state, &input).unwrap();
+    event(
+        1,
+        "t1",
+        "user_message",
+        json!({"role": "user", "content": "look [image #1]", "images": [stored]}),
+    )
+}
+
+#[test]
+fn an_image_is_one_line_inline_and_is_drawn_in_the_full_screen_timeline() {
+    let state = tempfile::tempdir().unwrap();
+    let mut app = app();
+    app.cfg.state_dir = state.path().into();
+    app.pictures = super::pictures::Pictures::new(state.path().into());
+    let id = app.tabs()[0].id;
+    app.find(id).unwrap().load(vec![image_event(state.path())]);
+
+    // Inline: the scrollback has the line.
+    let mut screen = Screen::new(80, 24);
+    screen.paint(&mut app);
+    let text = screen.text();
+    assert!(
+        text.iter()
+            .any(|row| row.contains("[image #1 · 8×8 · red.png]")),
+        "{text:#?}"
+    );
+
+    // Full screen: the line, and below it halfblocks in the picture's colour.
+    app.cfg.fullscreen = true;
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| view::fullscreen(&mut app, frame))
+        .unwrap();
+    let screen = terminal.backend().to_string();
+    assert!(screen.contains("[image #1 · 8×8 · red.png]"), "{screen}");
+    assert!(screen.contains('▀'), "{screen}");
+}
+
+#[test]
+fn image_markers_drop_deleted_images_and_number_the_rest_from_one() {
+    let mut app = app();
+    let image = |name: &str| crate::rpc::types::ImageInput {
+        mime: "image/png".into(),
+        data: name.into(),
+        name: None,
+    };
+    for name in ["a", "b", "c"] {
+        app.editor.attach(image(name));
+    }
+    assert_eq!(app.editor.text(), "[image #1][image #2][image #3]");
+    app.editor.set("[image #1] and [image #3]");
+    let attached: Vec<_> = app.editor.attached().into_iter().map(|i| i.data).collect();
+    assert_eq!(attached, ["a", "c"]);
+    assert_eq!(app.editor.expanded(), "[image #1] and [image #2]");
+
+    // An image cannot wait in the queue behind a running turn.
+    app.busy = true;
+    let mut link = Link::Ready;
+    app.editor.set("[image #1]");
+    app.editor.attach(image("d"));
+    assert!(app.submit(&mut link).is_empty());
+    assert!(
+        app.hint
+            .as_deref()
+            .is_some_and(|hint| hint.contains("排队"))
+    );
+}

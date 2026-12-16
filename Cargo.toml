@@ -56,6 +56,10 @@ uuid = { version = "1.29.3", features = ["v4"] }
 croner = "5"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 rustix = { version = "1.1.6", features = ["net"] }
+base64 = "0.23"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+arboard = { version = "3.7", features = ["wayland-data-control"] }
+ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4.8"
@@ -63,7 +67,6 @@ seccompiler = "0.5.0"
 
 [dev-dependencies]
 agent-client-protocol = { version = "5.9.0", features = ["process"] }
-base64 = "0.23"
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 httpmock = { version = "0.9", default-features = false }
 portable-pty = "0.9"

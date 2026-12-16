@@ -6,6 +6,7 @@
 use super::{
     board::{Board, Tell},
     commands,
+    pictures::Pictures,
     popup::{ConfirmKind, Pager, PagerSource, PickerKind, PickerRow, Popup},
     state::{CatchUp, Effect, InboxAction, Link, Reply, Tab, Unseen, WorkerConfig},
 };
@@ -121,6 +122,8 @@ pub struct App {
     names: HashMap<String, String>,
     /// Ctrl+R: how much reasoning every tab shows in full.
     pub show_reasoning: Thinking,
+    /// The images the full-screen timeline draws.
+    pub pictures: Pictures,
 }
 
 /// Which reasoning is open; Ctrl+R goes to the next one.
@@ -178,6 +181,7 @@ impl App {
     pub fn new(cfg: WorkerConfig, model: Option<String>, effort: Option<String>) -> Self {
         let mut first = Tab::new(0, None, model, effort, None);
         first.sandbox_default = cfg.sandbox;
+        let pictures = Pictures::new(cfg.state_dir.clone());
         Self {
             cfg,
             link: Link::Connecting,
@@ -201,6 +205,7 @@ impl App {
             drag: None,
             names: HashMap::new(),
             show_reasoning: Thinking::Folded,
+            pictures,
         }
     }
 

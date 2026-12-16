@@ -3,6 +3,7 @@
 //! resize and the full transcript all come from the same data.
 
 use super::{markdown, theme};
+use crate::images::ImageRef;
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -26,6 +27,9 @@ pub enum Cell {
         seq: Option<i64>,
         /// The channel the message came from, when not from a terminal.
         origin: Option<String>,
+        /// The images of the message. The full-screen layout draws them below
+        /// the card; everywhere else a line stands for each.
+        images: Vec<ImageRef>,
     },
     /// Markdown of the model. A long answer is several cells; the first one
     /// carries the heading of the card.
@@ -216,7 +220,12 @@ impl Cell {
     /// The lines of the record; `thinking` opens the reasoning.
     pub fn lines(&self, width: u16, thinking: bool) -> Vec<Line<'static>> {
         match self {
-            Self::User { text, seq, origin } => {
+            Self::User {
+                text,
+                seq,
+                origin,
+                images,
+            } => {
                 let label = theme::fg(theme::VIOLET).add_modifier(Modifier::BOLD);
                 let mut lines: Vec<Line<'static>> = text
                     .lines()
@@ -239,6 +248,9 @@ impl Cell {
                         last.push_span(Span::styled(format!("  · {origin}"), theme::muted()));
                     }
                 }
+                lines.extend(images.iter().enumerate().map(|(index, image)| {
+                    Line::styled(format!("     {}", image.label(index + 1)), theme::muted())
+                }));
                 separated(card(lines, theme::VIOLET))
             }
             Self::Assistant { text, head } => answer(text, width, *head),

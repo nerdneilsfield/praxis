@@ -11,6 +11,7 @@ use crate::{
         Remote,
     },
     history::{self, Event},
+    images::ImageRef,
     provider::chat::Chat,
     refine::Approver,
     runtime::Ask,
@@ -293,6 +294,8 @@ impl Inbox for DaemonInbox {
 
 struct Work {
     op: TurnOp,
+    /// The images of a message turn, already stored.
+    images: Vec<ImageRef>,
     source_seq: Option<i64>,
     /// Where the message of this turn came from, when not from a terminal.
     origin: Option<Value>,
@@ -827,6 +830,7 @@ pub(crate) fn begin_stop(svc: &Service) -> std::result::Result<(), OpError> {
 pub(crate) fn start_turn_op(
     svc: &Service,
     op: TurnOp,
+    images: Vec<ImageRef>,
     id: Option<&str>,
     options: Options,
     origin: Option<Value>,
@@ -902,6 +906,7 @@ pub(crate) fn start_turn_op(
     };
     let work = Work {
         op,
+        images,
         source_seq: None,
         origin,
         from: None,
@@ -1464,6 +1469,7 @@ pub(crate) fn queue_op(
     drop(lifecycle);
     let work = Work {
         op: TurnOp::Message(text.to_owned()),
+        images: Vec::new(),
         source_seq: Some(event.seq),
         origin,
         from: None,
@@ -2155,6 +2161,7 @@ pub(crate) fn agent_spawn_op(
     // The opening prompt is the child's own task, not a message from another session.
     let work = Work {
         op: TurnOp::Message(prompt.to_owned()),
+        images: Vec::new(),
         source_seq: None,
         origin: None,
         from: None,
@@ -2978,6 +2985,7 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
     drop(lifecycle);
     let work = Work {
         op: TurnOp::Message(send.text.to_owned()),
+        images: Vec::new(),
         source_seq: Some(event.seq),
         origin: send.origin.cloned(),
         from: Some(send.from.to_owned()),
@@ -3973,6 +3981,7 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
     loop {
         let Work {
             op,
+            images,
             source_seq,
             origin,
             from,
@@ -4045,6 +4054,7 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
                             active.turn_from(
                                 &mut chat,
                                 &text,
+                                &images,
                                 source_seq,
                                 origin.as_ref(),
                                 source.as_ref(),
@@ -4525,6 +4535,7 @@ fn close(
         return (
             Some(Work {
                 op: TurnOp::Message(message.text),
+                images: Vec::new(),
                 source_seq: Some(message.seq),
                 origin: message.origin,
                 from: message.from,

@@ -17,8 +17,9 @@ use crate::{
     auth::AuthCommand,
     config::SandboxMode,
     history::Event,
+    images::ImageRef,
     mode::Mode,
-    rpc::types::QuestionAnswer,
+    rpc::types::{ImageInput, QuestionAnswer},
     schedule::ScheduleKind,
     todo::{TodoInput, TodoItem},
 };
@@ -159,7 +160,13 @@ pub enum Effect {
         op: TurnOp,
         session: Option<String>,
         model: Option<String>,
+        /// The images of a message.
+        images: Vec<ImageInput>,
     },
+    /// Ctrl+V: attach the image on the clipboard, if there is one.
+    PasteImage,
+    /// `/image <path>`: attach an image file.
+    AttachImage(String),
     Undo(String),
     Send(InboxAction, Reply),
     Complete(String),
@@ -602,10 +609,15 @@ impl Tab {
                         .map(|line| line.chars().take(40).collect());
                 }
                 self.editor.remember(text);
+                let images: Vec<ImageRef> = payload
+                    .get("images")
+                    .and_then(|images| serde_json::from_value(images.clone()).ok())
+                    .unwrap_or_default();
                 self.push(Cell::User {
                     text: text.to_owned(),
                     seq: Some(event.seq),
                     origin: origin(payload),
+                    images,
                 });
             }
             "model_output" => {
@@ -1257,6 +1269,7 @@ impl Tab {
             KeyCode::Char('g') if ctrl => return vec![Effect::Board],
             KeyCode::Char('x') if ctrl => return vec![Effect::Edit(self.editor.expanded())],
             KeyCode::Char('z') if ctrl => return self.take_back(),
+            KeyCode::Char('v') if ctrl => return vec![Effect::PasteImage],
             KeyCode::Esc => return self.escape(),
             KeyCode::Enter if key.modifiers.is_empty() => return self.submit(link),
             KeyCode::Tab => return self.complete_path(),
@@ -1741,6 +1754,10 @@ impl Tab {
         if text.trim().is_empty() {
             return Vec::new();
         }
+        if let Some(path) = commands::image_path(&text) {
+            self.editor.set("");
+            return vec![Effect::AttachImage(path.to_owned())];
+        }
         let mut effects = match self.run(&text, link) {
             Ok(effects) => {
                 self.editor.take();
@@ -1925,6 +1942,10 @@ impl Tab {
     }
 
     fn start(&mut self, op: TurnOp) -> Vec<Effect> {
+        self.start_with(op, Vec::new())
+    }
+
+    fn start_with(&mut self, op: TurnOp, images: Vec<ImageInput>) -> Vec<Effect> {
         self.busy = true;
         self.turn_started = Some(Instant::now());
         self.turn_id = None;
@@ -1935,14 +1956,18 @@ impl Tab {
             op,
             session: self.session.clone(),
             model,
+            images,
         }]
     }
 
     fn message(&mut self, text: String) -> Result<Vec<Effect>, String> {
-        if self.busy {
+        let images = self.editor.attached();
+        if !self.busy {
+            Ok(self.start_with(TurnOp::Message(text), images))
+        } else if images.is_empty() {
             self.queue(text, None)
         } else {
-            Ok(self.start(TurnOp::Message(text)))
+            Err("排队消息不能带图片 · 等当前回合结束再发送".into())
         }
     }
 

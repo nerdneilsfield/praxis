@@ -12,6 +12,18 @@ pub struct Origin {
     pub user: String,
 }
 
+/// An image sent with a message: `png`, `jpeg`, `gif` or `webp` bytes in
+/// base64. The daemon stores it once by content hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ImageInput {
+    /// `image/png`, `image/jpeg`, `image/gif` or `image/webp`.
+    pub mime: String,
+    pub data: String,
+    /// The file name the image came from, shown next to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
 /// Application error codes carried in JSON-RPC `-32000` error `data.code`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -226,6 +238,9 @@ pub struct TurnStartParams {
     pub origin: Option<Origin>,
     #[serde(default)]
     pub client_msg_id: Option<String>,
+    /// Images of a `message` turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageInput>,
 }
 
 /// Result for `turn/start`.

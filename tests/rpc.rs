@@ -568,6 +568,7 @@ async fn rpc_btw_answers_during_a_turn_without_touching_history() -> Result<()> 
                 config: Some(cfg_str.clone()),
                 client_msg_id: None,
                 origin: None,
+                images: Vec::new(),
             },
         )
         .await?;
@@ -702,6 +703,7 @@ async fn rpc_full_turn_queue_decision_and_history() -> Result<()> {
                 config: Some(cfg_str.clone()),
                 client_msg_id: None,
                 origin: None,
+                images: Vec::new(),
             },
         )
         .await?;
@@ -754,6 +756,7 @@ async fn rpc_full_turn_queue_decision_and_history() -> Result<()> {
                 config: Some(cfg_str),
                 client_msg_id: None,
                 origin: None,
+                images: Vec::new(),
             },
         )
         .await?;
@@ -823,6 +826,115 @@ async fn rpc_full_turn_queue_decision_and_history() -> Result<()> {
     Ok(())
 }
 
+/// The `input_image` parts of a model request, in order.
+fn image_parts(request: &Value) -> Vec<String> {
+    request["input"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|item| item["content"].as_array().into_iter().flatten())
+        .filter(|part| part["type"] == "input_image")
+        .filter_map(|part| part["image_url"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[tokio::test]
+async fn an_image_is_stored_once_sent_to_the_model_and_sent_again_on_replay() -> Result<()> {
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let ws_str = workspace.display().to_string();
+    let cfg_str = config_path.display().to_string();
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-rpc-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let _: WorkspaceTrustResult = client
+        .request(
+            "workspace/trust",
+            WorkspaceTrustParams {
+                workspace: ws_str.clone(),
+                set: Some(true),
+                origin: None,
+            },
+        )
+        .await?;
+
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(3, 2).write_to(&mut png, image::ImageFormat::Png)?;
+    let png = png.into_inner();
+    let image = praxis::images::encode(png.clone(), Some("dot.png".into()))?;
+    let data_url = format!("data:image/png;base64,{}", image.data);
+
+    let mut session_id = None;
+    for (index, text) in ["first [image #1]", "second [image #1]"]
+        .into_iter()
+        .enumerate()
+    {
+        let started: TurnStartResult = client
+            .request(
+                "turn/start",
+                TurnStartParams {
+                    workspace: ws_str.clone(),
+                    turn: TurnOp::Message(text.into()),
+                    session_id: session_id.clone(),
+                    model: Some("rpc-test".into()),
+                    effort: None,
+                    base_url: Some(gateway.base_url()),
+                    config: Some(cfg_str.clone()),
+                    client_msg_id: None,
+                    origin: None,
+                    images: vec![image.clone()],
+                },
+            )
+            .await?;
+        let mut sub = client.subscribe_session(&started.session_id, 0).await?;
+        session_id = Some(started.session_id.clone());
+        let request = gateway.next_request().await?;
+        // The second request carries the first message's image again.
+        assert_eq!(image_parts(&request), vec![data_url.clone(); index + 1]);
+        gateway.respond(final_answer("seen"))?;
+        wait_turn_finished(&mut sub, &started.turn_id).await?;
+    }
+
+    let blobs: Vec<_> = fs::read_dir(state.join("blobs"))?.collect::<std::io::Result<_>>()?;
+    assert_eq!(blobs.len(), 1);
+    assert_eq!(fs::read(blobs[0].path())?, png);
+    let history: SessionHistoryResult = client
+        .request(
+            "session/history",
+            SessionHistoryParams {
+                session_id: session_id.unwrap(),
+                after: 0,
+                limit: Some(100),
+                origin: None,
+            },
+        )
+        .await?;
+    let refs: Vec<&Value> = history
+        .events
+        .iter()
+        .filter(|event| event.kind == "user_message")
+        .map(|event| &event.payload["images"][0])
+        .collect();
+    assert_eq!(refs.len(), 2);
+    for reference in refs {
+        assert_eq!(reference["mime"], "image/png");
+        assert_eq!(
+            (reference["width"].as_u64(), reference["height"].as_u64()),
+            (Some(3), Some(2))
+        );
+        assert_eq!(reference["name"], "dot.png");
+        assert_eq!(reference["sha256"].as_str().unwrap().len(), 64);
+        assert!(reference.get("data").is_none());
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn events_watch_receives_lifecycle_and_unwatches() -> Result<()> {
     let root = TempDir::new()?;
@@ -865,6 +977,7 @@ async fn events_watch_receives_lifecycle_and_unwatches() -> Result<()> {
                 config: Some(cfg_str.clone()),
                 client_msg_id: None,
                 origin: None,
+                images: Vec::new(),
             },
         )
         .await?;
@@ -915,6 +1028,7 @@ async fn events_watch_receives_lifecycle_and_unwatches() -> Result<()> {
                 config: Some(cfg_str.clone()),
                 client_msg_id: None,
                 origin: None,
+                images: Vec::new(),
             },
         )
         .await?;
@@ -956,6 +1070,7 @@ async fn events_watch_receives_lifecycle_and_unwatches() -> Result<()> {
                 config: Some(cfg_str),
                 client_msg_id: None,
                 origin: None,
+                images: Vec::new(),
             },
         )
         .await?;
@@ -1078,6 +1193,7 @@ async fn single_connection_multiple_subscriptions_and_concurrent_requests() -> R
                 config: Some(cfg_str.clone()),
                 client_msg_id: None,
                 origin: None,
+                images: Vec::new(),
             },
         )
         .await?;
@@ -1097,6 +1213,7 @@ async fn single_connection_multiple_subscriptions_and_concurrent_requests() -> R
                 config: Some(cfg_str),
                 client_msg_id: None,
                 origin: None,
+                images: Vec::new(),
             },
         )
         .await?;
@@ -1178,6 +1295,7 @@ async fn subscribe_reconnect_with_after_delivers_remaining_events() -> Result<()
                 config: Some(cfg_str.clone()),
                 client_msg_id: None,
                 origin: None,
+                images: Vec::new(),
             },
         )
         .await?;
@@ -1224,6 +1342,7 @@ async fn subscribe_reconnect_with_after_delivers_remaining_events() -> Result<()
                 config: Some(cfg_str),
                 client_msg_id: None,
                 origin: None,
+                images: Vec::new(),
             },
         )
         .await?;
@@ -1326,6 +1445,7 @@ async fn queries_return_immediately_while_session_is_busy() -> Result<()> {
                 config: Some(cfg_str.clone()),
                 client_msg_id: None,
                 origin: None,
+                images: Vec::new(),
             },
         )
         .await?;
@@ -1542,6 +1662,7 @@ async fn watch_empty_admitted_denied_and_workspace_filter_persists_across_other_
                 config: Some(cfg_str.clone()),
                 client_msg_id: None,
                 origin: None,
+                images: Vec::new(),
             },
         )
         .await?;
@@ -1583,6 +1704,7 @@ async fn watch_empty_admitted_denied_and_workspace_filter_persists_across_other_
                 config: Some(cfg_str),
                 client_msg_id: None,
                 origin: None,
+                images: Vec::new(),
             },
         )
         .await?;
@@ -1761,6 +1883,7 @@ async fn cancelled_turn_preserves_cancellation_without_firing_failed_watch() -> 
                 config: Some(cfg_str),
                 client_msg_id: None,
                 origin: None,
+                images: Vec::new(),
             },
         )
         .await?;
@@ -1919,6 +2042,7 @@ async fn user_programs_share_the_interpreter_and_reach_the_model() -> Result<()>
         config: Some(config_path.display().to_string()),
         client_msg_id: None,
         origin: None,
+        images: Vec::new(),
     };
     let py = |code: &str| TurnOp::Execute {
         python: true,
@@ -2072,6 +2196,7 @@ async fn schedule_at_delivers_prompt_and_supports_cli_python_and_foreground_deni
                 config: Some(config_path.display().to_string()),
                 client_msg_id: None,
                 origin: None,
+                images: Vec::new(),
             },
         )
         .await?;
@@ -2222,6 +2347,7 @@ async fn schedule_at_delivers_prompt_and_supports_cli_python_and_foreground_deni
                 config: Some(config_path.display().to_string()),
                 client_msg_id: None,
                 origin: None,
+                images: Vec::new(),
             },
         )
         .await?;
@@ -2382,6 +2508,7 @@ async fn escalation_runs_outside_the_sandbox_only_when_approved() -> Result<()> 
                 config: Some(config_path.display().to_string()),
                 client_msg_id: None,
                 origin: None,
+                images: Vec::new(),
             },
         )
         .await?;
@@ -2757,6 +2884,7 @@ async fn a_background_process_an_escalation_starts_stays_in_the_sandbox() -> Res
                 config: Some(config_path.display().to_string()),
                 client_msg_id: None,
                 origin: None,
+                images: Vec::new(),
             },
         )
         .await?;
@@ -3151,6 +3279,7 @@ async fn a_confined_program_cannot_change_what_an_escalation_runs() -> Result<()
                 config: Some(config_path.display().to_string()),
                 client_msg_id: None,
                 origin: None,
+                images: Vec::new(),
             },
         )
         .await?;

@@ -329,7 +329,7 @@ fn request_from(request: Value) -> Result<(ChatRequest, Option<ToolChoice>)> {
     while index < input.len() {
         let item = &input[index];
         if item["role"] == "user" {
-            messages.push(ChatMessage::user(with_meter(index, content_text(item))));
+            messages.push(user_message(with_meter(index, content_text(item)), item));
             index += 1;
             continue;
         }
@@ -447,6 +447,25 @@ fn request_from(request: Value) -> Result<(ChatRequest, Option<ToolChoice>)> {
         None => None,
     };
     Ok((chat, tool_choice))
+}
+
+/// A user message; its images follow the text as image parts.
+fn user_message(text: String, item: &Value) -> ChatMessage {
+    let images = item["images"]
+        .as_array()
+        .filter(|images| !images.is_empty());
+    let Some(images) = images else {
+        return ChatMessage::user(text);
+    };
+    let mut parts = vec![ContentPart::Text(text)];
+    parts.extend(images.iter().filter_map(|image| {
+        Some(ContentPart::from_binary_base64(
+            image["mime"].as_str()?,
+            image["data"].as_str()?,
+            None,
+        ))
+    }));
+    ChatMessage::user(MessageContent::from_parts(parts))
 }
 
 fn content_text(item: &Value) -> String {
@@ -795,6 +814,97 @@ mod tests {
         assert_eq!(
             headers,
             BTreeMap::from([("x-provider".into(), "header-value".into())])
+        );
+    }
+
+    /// The body of the one request a model endpoint gets for a message that
+    /// carries an image.
+    fn body_for_image(api: ModelApi) -> Value {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                    length = n.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        });
+        let mut chat = Chat::new(
+            RuntimeModel {
+                id: "m".into(),
+                api,
+                base_url: Some(url),
+                api_key: Some("key".into()),
+                max_tokens: 1024,
+                headers: BTreeMap::new(),
+                oauth: None,
+            },
+            None,
+        )
+        .unwrap();
+        let request = serde_json::json!({
+            "instructions": "be brief",
+            "input": [{
+                "role": "user",
+                "content": "look [image #1]",
+                "images": [{"mime": "image/png", "data": "iVBORw0KGgo=", "name": "a.png"}],
+            }],
+            "tools": [],
+        });
+        assert!(chat.respond(request).is_err());
+        server.join().unwrap()
+    }
+
+    #[test]
+    fn an_image_goes_out_in_the_format_of_each_api() {
+        let data_url = "data:image/png;base64,iVBORw0KGgo=";
+        let body = body_for_image(ModelApi::OpenaiResponses);
+        let parts = &body["input"][0]["content"];
+        assert!(
+            parts
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|part| { part["type"] == "input_image" && part["image_url"] == data_url }),
+            "{body}"
+        );
+        let body = body_for_image(ModelApi::OpenaiCompletions);
+        let messages = body["messages"].as_array().unwrap();
+        let user = messages.iter().find(|message| message["role"] == "user");
+        let parts = &user.unwrap()["content"];
+        assert!(
+            parts.as_array().unwrap().iter().any(|part| {
+                part["type"] == "image_url" && part["image_url"]["url"] == data_url
+            }),
+            "{body}"
+        );
+        let body = body_for_image(ModelApi::AnthropicMessages);
+        let parts = &body["messages"][0]["content"];
+        assert!(
+            parts.as_array().unwrap().iter().any(|part| {
+                part["type"] == "image"
+                    && part["source"]["type"] == "base64"
+                    && part["source"]["media_type"] == "image/png"
+                    && part["source"]["data"] == "iVBORw0KGgo="
+            }),
+            "{body}"
         );
     }
 

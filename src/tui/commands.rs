@@ -347,6 +347,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/btw", "旁路提问，不进入对话 · <question>"),
     ("/cancel", "取消当前回合"),
     ("/quit", "退出"),
+    ("/image", "附加图片 · <path> · Ctrl+V 粘贴剪贴板图片"),
     ("/steer", "补充给当前回合 · <text>"),
     ("/redirect", "取消并按新方向开始 · <text>"),
     ("/requeue", "把待交付消息放回队列 · <seq>"),
@@ -440,10 +441,19 @@ pub fn help(fullscreen: bool) -> Vec<Line<'static>> {
 
 /// Commands that cannot run without an argument: completion leaves the cursor
 /// after a space instead of submitting.
+/// The path of `/image <path>`. Joined to a workspace, an absolute path stays.
+pub fn image_path(text: &str) -> Option<&str> {
+    let path = text.trim().strip_prefix("/image")?;
+    path.starts_with(char::is_whitespace)
+        .then(|| path.trim())
+        .filter(|path| !path.is_empty())
+}
+
 pub fn takes_argument(name: &str) -> bool {
     matches!(
         name,
         "/steer"
+            | "/image"
             | "/redirect"
             | "/requeue"
             | "/pin"

@@ -22,6 +22,7 @@ mod commands;
 mod driver;
 mod editor;
 mod markdown;
+mod pictures;
 mod popup;
 mod state;
 mod term;

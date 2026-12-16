@@ -13,6 +13,7 @@ use crate::{
         self, History, InboxEntry, Sink, output_text, unfinished_executions, unfinished_processes,
     },
     hooks::{self, Hooks, Plan, Verdict},
+    images::{self, ImageRef},
     mcp::Mcp,
     mode::{self, Mode},
     provider::{ProviderResponse, chat::Chat},
@@ -595,6 +596,7 @@ impl Session {
             TurnOp::Message(text) => self.run_turn(
                 &mut make_model(self)?,
                 &text,
+                &[],
                 None,
                 None,
                 None,
@@ -769,6 +771,7 @@ impl Session {
                 self.turn_inner(
                     &mut model,
                     prompt,
+                    &[],
                     None,
                     None,
                     source.as_ref(),
@@ -1097,6 +1100,15 @@ impl Session {
                 Ok((seq, text))
             })
             .collect()
+    }
+
+    /// The items as the model gets them: the images with their bytes.
+    fn request_values(&self, items: &[PromptItem]) -> Vec<Value> {
+        let mut values = context_budget::values(items);
+        for value in &mut values {
+            images::inline(&self.history.state, value);
+        }
+        values
     }
 
     fn view<'a>(&self, items: &'a [PromptItem]) -> Result<std::borrow::Cow<'a, [PromptItem]>> {
@@ -1448,7 +1460,7 @@ impl Session {
 
     /// Answer one message. Nobody is asked, so no program leaves the sandbox.
     pub fn turn(&mut self, model: &mut impl Provider, prompt: &str) -> Result<String> {
-        self.run_turn(model, prompt, None, None, None, true, &mut Refuse)
+        self.run_turn(model, prompt, &[], None, None, None, true, &mut Refuse)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1456,6 +1468,7 @@ impl Session {
         &mut self,
         model: &mut impl Provider,
         prompt: &str,
+        images: &[ImageRef],
         source_seq: Option<i64>,
         origin: Option<&Value>,
         source: Option<&AgentSource>,
@@ -1465,6 +1478,7 @@ impl Session {
         self.run_turn(
             model,
             prompt,
+            images,
             source_seq,
             origin,
             source,
@@ -1478,6 +1492,7 @@ impl Session {
         &mut self,
         model: &mut impl Provider,
         prompt: &str,
+        images: &[ImageRef],
         source_seq: Option<i64>,
         origin: Option<&Value>,
         source: Option<&AgentSource>,
@@ -1489,6 +1504,7 @@ impl Session {
         let result = self.turn_inner(
             model,
             prompt,
+            images,
             source_seq,
             origin,
             source,
@@ -1503,6 +1519,7 @@ impl Session {
         &mut self,
         model: &mut impl Provider,
         prompt: &str,
+        images: &[ImageRef],
         source_seq: Option<i64>,
         origin: Option<&Value>,
         source: Option<&AgentSource>,
@@ -1514,6 +1531,9 @@ impl Session {
         let mut input = self.restore()?;
         self.cancellation.check()?;
         let mut user = json!({"role": "user", "content": prompt});
+        if !images.is_empty() {
+            user["images"] = json!(images);
+        }
         if let Some(seq) = source_seq {
             user["source_seq"] = json!(seq);
         }
@@ -1705,7 +1725,7 @@ impl Session {
             }
             let view = self.request_view(input)?;
             let meter = self.meter(context_budget::estimate(&instructions, &tools, &view))?;
-            let request_input = context_budget::values(&view);
+            let request_input = self.request_values(&view);
             let response = model.respond(json!({
                 "input": request_input,
                 "meter":meter,
@@ -2326,7 +2346,7 @@ impl Session {
         ));
         let instructions = snapshot.instructions();
         let tools = snapshot.tools();
-        let request_input = context_budget::values(&self.view(&input)?);
+        let request_input = self.request_values(&self.view(&input)?);
         let response = model.respond(json!({
             "input": request_input,
             "instructions": instructions,
@@ -2391,7 +2411,7 @@ impl Session {
             let snapshot = self.history.snapshot()?;
             let request = json!({"role":"user","content":refine::distill_instruction(goal)});
             self.history.event("user_message", &request)?;
-            let mut input = context_budget::values(&self.view(&self.restore()?)?);
+            let mut input = self.request_values(&self.view(&self.restore()?)?);
             input.push(request);
             let response=model.respond(json!({"input":input,"instructions":snapshot.instructions(),"tools":snapshot.tools(),"tool_choice":"none","turn_id":self.history.turn_id(),"store":false,"stream":true}))?;
             self.record_response_usage(&response, "distill", None)?;
@@ -3493,7 +3513,7 @@ mod tests {
         let mut model = script([vec![escalate], vec![text("done")]]);
         let mut asked = Escalations(0);
         session
-            .turn_from(&mut model, "go", None, None, None, true, &mut asked)
+            .turn_from(&mut model, "go", &[], None, None, None, true, &mut asked)
             .unwrap();
         assert_eq!(asked.0, 0);
         let output = model.requests[1]["input"]

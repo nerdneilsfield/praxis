@@ -1,6 +1,7 @@
 use crate::{
     checkpoint::{self, PromptItem},
     context,
+    images::{self, IMAGE_TOKENS},
 };
 use serde_json::{Value, json};
 
@@ -41,7 +42,8 @@ pub(crate) struct CompactedSummary {
 }
 
 fn item_tokens(item: &PromptItem) -> usize {
-    context::estimate_tokens(&item.value.to_string()).max(8)
+    let images = item.value["images"].as_array().map_or(0, Vec::len);
+    context::estimate_tokens(&item.value.to_string()).max(8) + images * IMAGE_TOKENS
 }
 
 fn fixed_tokens(instructions: &str, tools: &Value) -> usize {
@@ -87,6 +89,14 @@ pub(crate) fn compaction_input(items: &[PromptItem], request: Option<&str>) -> V
     }
     let prompt = json!({"role":"user","content":content});
     let mut input = values(items);
+    for item in &mut input {
+        // A summary keeps a reference to an image, not its bytes.
+        if let Some(label) = images::describe(item) {
+            let text = item["content"].as_str().unwrap_or_default();
+            item["content"] = format!("{text}\n{label}").into();
+            item.as_object_mut().map(|item| item.remove("images"));
+        }
+    }
     input.push(prompt);
     input
 }

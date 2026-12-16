@@ -261,9 +261,16 @@ pub(super) fn turn_start(
         name: info.name.clone(),
         duplicate: None,
     };
+    let images = params
+        .images
+        .iter()
+        .map(|image| crate::images::store(&svc.state, image))
+        .collect::<crate::Result<Vec<_>>>()
+        .map_err(|err| rpc_error(RpcErrorCode::Invalid, err.to_string()))?;
     let info = daemon::start_turn_op(
         svc,
         params.turn,
+        images,
         params.session_id.as_deref(),
         options,
         origin_json(params.origin.as_ref()),

@@ -12,6 +12,7 @@ pub mod exec;
 mod history;
 mod hooks;
 pub mod host;
+pub mod images;
 pub mod inspect;
 mod mcp;
 pub mod mode;

@@ -14,14 +14,14 @@ use crate::{
     ControlOp, Result,
     auth::{AuthCommand, AuthMethod, AuthStore},
     config::{self, Config},
-    history,
+    history, images,
     rpc::{
         client::{RpcClient, RpcClientError, RpcTarget, rpc_error, watch_to_event},
         format as rpc_format,
         types::{
             AuthStatusParams, AuthStatusResult, ConfigShowParams, ControlApplyParams,
             ControlApplyResult, DecisionAnswerParams, DecisionAnswerResult, DoctorRunParams,
-            InboxDismissParams, InboxDismissResult, InboxQueueParams, InboxQueueResult,
+            ImageInput, InboxDismissParams, InboxDismissResult, InboxQueueParams, InboxQueueResult,
             InboxRedirectParams, InboxRedirectResult, InboxSteerParams, InboxSteerResult,
             ModelsListParams, ScheduleAddParams, ScheduleInfo, ScheduleListParams,
             ScheduleListResult, ScheduleRemoveParams, SessionBtwParams, SessionBtwResult,
@@ -204,6 +204,9 @@ pub fn run(
     }));
     theme::init(app.cfg.theme);
     let (width, height, top) = setup()?;
+    if app.cfg.fullscreen {
+        app.pictures.detect();
+    }
     let (tx, rx) = unbounded_channel();
     // SIGTERM and SIGHUP end the terminal the way Ctrl+Q does, so the screen
     // and the modes are given back.
@@ -466,7 +469,10 @@ impl Driver {
             Event::Key(key) => self.app.key(key),
             Event::Paste(text) => {
                 if self.app.board.is_none() {
-                    self.app.paste(&text);
+                    match images::pasted_path(&text).filter(|_| self.app.popups.is_empty()) {
+                        Some(path) => self.attach(images::read(&path)),
+                        None => self.app.paste(&text),
+                    }
                 }
                 Vec::new()
             }
@@ -1001,6 +1007,14 @@ impl Driver {
         }
     }
 
+    /// Put an image in the input of the shown tab, or say why not.
+    fn attach(&mut self, image: Result<ImageInput>) {
+        match image {
+            Ok(image) => self.app.editor.attach(image),
+            Err(error) => self.app.hint = Some(format!("无法附加图片: {error}")),
+        }
+    }
+
     fn effect(&mut self, tab: u64, effect: Effect) {
         let cfg = self.app.cfg.clone();
         let tx = self.tx.clone();
@@ -1019,7 +1033,12 @@ impl Driver {
                     let _ = tx.send(Msg::Ready(ready));
                 });
             }
-            Effect::Turn { op, session, model } => {
+            Effect::Turn {
+                op,
+                session,
+                model,
+                images,
+            } => {
                 let generation = self.follow(tab);
                 if let Some(sid) = &session {
                     let after = self.app.find(tab).map(|t| t.last_seq).unwrap_or_default();
@@ -1078,6 +1097,7 @@ impl Driver {
                                     config: cfg_path(&cfg),
                                     origin: None,
                                     client_msg_id: None,
+                                    images,
                                 },
                             )
                             .await
@@ -1413,6 +1433,18 @@ impl Driver {
             }
             Effect::Form(kind, values) => self.form(kind, values),
             Effect::Edit(text) => self.editing = Some(text),
+            Effect::PasteImage => match images::from_clipboard() {
+                Ok(image) => {
+                    if let Some(image) = image {
+                        self.attach(Ok(image));
+                    }
+                }
+                Err(error) => self.attach(Err(error)),
+            },
+            Effect::AttachImage(path) => {
+                let path = shellexpand::tilde(&path);
+                self.attach(images::read(&cfg.workspace.join(path.as_ref())));
+            }
             Effect::Copy(text) => {
                 let _ = self.term.writer().flush();
                 if let Err(error) = super::copy_text(&text) {

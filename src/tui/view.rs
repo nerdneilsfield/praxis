@@ -4,13 +4,13 @@
 use super::{
     app::{App, JobStatus, Thinking},
     cell::{self, Cell},
-    markdown,
+    markdown, pictures,
     popup::{Ask, ConfirmKind, Pager, PagerSource, Picker, PickerKind, Popup},
     state::{CatchUp, End, Link, Tab},
     term::Term,
     theme,
 };
-use crate::refine::visible;
+use crate::{images::ImageRef, refine::visible};
 use ratatui::{
     Frame,
     buffer::Buffer,
@@ -1144,7 +1144,15 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
         Rect::new(area.x, area.y + 1, area.width, height),
         |(_, left)| left,
     );
-    let lines = records(app, body.width, app.detail, app.show_reasoning, app.frame);
+    let mut slots = Vec::new();
+    let lines = records(
+        app,
+        body.width,
+        app.detail,
+        app.show_reasoning,
+        app.frame,
+        Some(&mut slots),
+    );
     draw_pager(&mut app.timeline, &lines, body, buffer);
     app.layout.timeline = body;
     app.layout.cells = symbols(buffer, body);
@@ -1157,6 +1165,7 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
             }
         }
     }
+    draw_images(app, &lines, &slots, body, buffer);
     if let Some((panel, _)) = todo_area {
         let divider = panel.x.saturating_sub(1);
         for y in panel.y..panel.bottom() {
@@ -1233,16 +1242,7 @@ fn draw_pager(
     body: Rect,
     buffer: &mut Buffer,
 ) -> usize {
-    let heights: Vec<u16> = lines
-        .iter()
-        .map(|line| {
-            if markdown::is_code(line) {
-                1
-            } else {
-                cell::height(line, body.width)
-            }
-        })
-        .collect();
+    let heights = line_heights(lines, body.width);
     let total: usize = heights.iter().map(|h| usize::from(*h)).sum();
     let max = total.saturating_sub(usize::from(body.height));
     let top = pager.scroll.min(max);
@@ -1271,6 +1271,52 @@ fn draw_pager(
         row += usize::from(rows);
     }
     total
+}
+
+fn line_heights(lines: &[Line<'static>], width: u16) -> Vec<u16> {
+    lines
+        .iter()
+        .map(|line| {
+            if markdown::is_code(line) {
+                1
+            } else {
+                cell::height(line, width)
+            }
+        })
+        .collect()
+}
+
+/// Draw the images whose rows are all on screen. `slots` has the index of the
+/// first of the rows kept for each image in `lines`.
+fn draw_images(
+    app: &mut App,
+    lines: &[Line<'static>],
+    slots: &[(usize, ImageRef)],
+    body: Rect,
+    buffer: &mut Buffer,
+) {
+    if slots.is_empty() {
+        return;
+    }
+    let heights = line_heights(lines, body.width);
+    let top = app.timeline.scroll.min(app.timeline.max);
+    for (index, image) in slots {
+        let start = heights[..*index]
+            .iter()
+            .map(|h| usize::from(*h))
+            .sum::<usize>();
+        let end = start + usize::from(pictures::ROWS);
+        if start < top || end > top + usize::from(body.height) {
+            continue;
+        }
+        let area = Rect::new(
+            body.x + 5,
+            body.y + u16::try_from(start - top).unwrap_or_default(),
+            body.width.saturating_sub(5),
+            pictures::ROWS,
+        );
+        app.pictures.draw(image, area, buffer);
+    }
 }
 
 // ---- the board --------------------------------------------------------------
@@ -1566,7 +1612,7 @@ fn progress(
     }
     let rest = Rect::new(pane.x, top, pane.width, pane.bottom().saturating_sub(top));
     let mut lines = match app.showing(session) {
-        Some(tab) => records(tab, rest.width, false, app.show_reasoning, app.frame),
+        Some(tab) => records(tab, rest.width, false, app.show_reasoning, app.frame, None),
         None => vec![Line::styled("读取中…", theme::muted())],
     };
     // Only the last rows are kept, so the scroll fits in a u16.
@@ -1622,12 +1668,19 @@ fn records(
     detail: bool,
     thinking: Thinking,
     frame: usize,
+    mut slots: Option<&mut Vec<(usize, ImageRef)>>,
 ) -> Vec<Line<'static>> {
-    let mut lines: Vec<Line<'static>> = tab
-        .cells
-        .iter()
-        .flat_map(|cell| cell.lines(width, thinking.records()))
-        .collect();
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for cell in &tab.cells {
+        lines.extend(cell.lines(width, thinking.records()));
+        // The full-screen layout keeps free rows below a message for its images.
+        if let (Some(slots), Cell::User { images, .. }) = (slots.as_deref_mut(), cell) {
+            for image in images {
+                slots.push((lines.len(), image.clone()));
+                lines.extend((0..pictures::ROWS).map(|_| Line::raw("")));
+            }
+        }
+    }
     if !tab.thinking().is_empty() {
         lines.extend(cell::reasoning(tab.thinking(), thinking.live()));
     }

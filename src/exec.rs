@@ -576,6 +576,7 @@ pub async fn run_turn_rpc(
                 config: config.map(|p| p.to_string_lossy().into_owned()),
                 origin: None,
                 client_msg_id: None,
+                images: Vec::new(),
             },
         )
         .await

@@ -8,9 +8,9 @@ use crate::{
     rpc::{
         client::{RpcClient, RpcClientError, RpcTarget, rpc_error, warn_remote_mismatch},
         types::{
-            DecisionAnswerParams, DecisionAnswerResult, SessionCreateParams, SessionCreateResult,
-            SessionIdParams, SessionNotification, TurnCancelParams, TurnCancelResult,
-            TurnStartParams, TurnStartResult,
+            DecisionAnswerParams, DecisionAnswerResult, ImageInput, SessionCreateParams,
+            SessionCreateResult, SessionIdParams, SessionNotification, TurnCancelParams,
+            TurnCancelResult, TurnStartParams, TurnStartResult,
         },
     },
 };
@@ -116,7 +116,9 @@ pub fn run(target: RpcTarget, opts: Options) -> Result<()> {
                                 AgentCapabilities::new()
                                     .load_session(true)
                                     .prompt_capabilities(
-                                        PromptCapabilities::new().embedded_context(true),
+                                        PromptCapabilities::new()
+                                            .embedded_context(true)
+                                            .image(true),
                                     ),
                             )
                             .agent_info(Implementation::new("praxis", env!("CARGO_PKG_VERSION"))),
@@ -325,7 +327,7 @@ async fn prompt_turn(
 ) -> AcpResult<StopReason> {
     let id = request.session_id;
     let live = live(state, &id)?;
-    let text = prompt_text(&request.prompt)?;
+    let (text, images) = prompt_text(&request.prompt)?;
     {
         let mut slot = live.turn.lock().unwrap();
         if slot.busy {
@@ -381,6 +383,7 @@ async fn prompt_turn(
                 config: state.opts.config.as_ref().map(|p| p.display().to_string()),
                 origin: None,
                 client_msg_id: None,
+                images,
             },
         )
         .await
@@ -609,14 +612,24 @@ fn notify(cx: &ConnectionTo<Client>, id: &SessionId, update: SessionUpdate) -> A
 }
 
 /// Text blocks are joined as they are. A link or an attached resource starts
-/// on its own line.
-fn prompt_text(blocks: &[ContentBlock]) -> AcpResult<String> {
+/// on its own line. An image block becomes an `[image #n]` marker in the text
+/// and an attachment.
+fn prompt_text(blocks: &[ContentBlock]) -> AcpResult<(String, Vec<ImageInput>)> {
     let mut text = String::new();
+    let mut images = Vec::new();
     for block in blocks {
         let piece = match block {
             ContentBlock::Text(block) => {
                 text.push_str(&block.text);
                 continue;
+            }
+            ContentBlock::Image(image) => {
+                images.push(ImageInput {
+                    mime: image.mime_type.clone(),
+                    data: image.data.clone(),
+                    name: None,
+                });
+                format!("[image #{}]", images.len())
             }
             ContentBlock::ResourceLink(link) => format!("[{}]({})", link.name, link.uri),
             ContentBlock::Resource(resource) => match &resource.resource {
@@ -630,7 +643,7 @@ fn prompt_text(blocks: &[ContentBlock]) -> AcpResult<String> {
             },
             _ => {
                 return Err(agent_client_protocol::Error::invalid_params()
-                    .data("praxis accepts text and resources only"));
+                    .data("praxis accepts text, images and resources only"));
             }
         };
         if !text.is_empty() && !text.ends_with('\n') {
@@ -638,7 +651,7 @@ fn prompt_text(blocks: &[ContentBlock]) -> AcpResult<String> {
         }
         text.push_str(&piece);
     }
-    Ok(text)
+    Ok((text, images))
 }
 
 /// Updates for one committed event. The model's text and the user's message

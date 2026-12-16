@@ -238,7 +238,7 @@ where
                         .block_task()
                         .await?;
                     assert!(init.agent_capabilities.load_session);
-                    assert!(!init.agent_capabilities.prompt_capabilities.image);
+                    assert!(init.agent_capabilities.prompt_capabilities.image);
                     let created = cx
                         .send_request(NewSessionRequest::new(workspace))
                         .block_task()
