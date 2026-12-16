@@ -8,6 +8,11 @@
 # Dev builds keep only line tables: full debug info made each worktree's
 # target/ grow by tens of gigabytes.
 export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-line-tables-only}"
+# sccache shares compiled dependencies between worktrees. Its server runs the
+# compilers, so it must start inside the scope: a port of its own keeps cargo
+# from reaching a server started elsewhere, and the cleanup below stops it.
+export RUSTC_WRAPPER="${RUSTC_WRAPPER-sccache}"
+export SCCACHE_SERVER_PORT="${SCCACHE_SERVER_PORT:-4227}"
 # flock -o closes the lock fd before running cargo: a test daemon that outlives
 # its test would otherwise inherit the fd and hold the slot forever.
 exec flock -o "${TMPDIR:-/tmp}/praxis-cargo-slot.lock" \
