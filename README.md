@@ -13,7 +13,7 @@ Praxis 用 Rust 编写，支持 Linux 与 macOS 的 `x86_64`、`aarch64` 架构�
 
 用户可以在同一个会话里按任务需要调整协作方式：通过 `praxis grill` 或 `/grill` 让模型先调研代码再发起结构化提问澄清方案，通过 `/plan` 进入只读的 `plan` 模式拟定分阶段的 Todo 步骤并等待批准后再切换到 `build` 模式执行，也可以在设置目标与检查命令后开启自主模式 `/auto` 或由 `praxis schedule` 按日程唤醒会话。模型执行的命令、钩子和后台进程运行在 `[sandbox]` 隔离环境中；用 `read-only`、`default`、`auto`、`full-access` 四个权限预设（`/permissions` 或 `--permissions`）可以按会话调整隔离与审批方式，模型本人和远程渠道都不能改动它们。需要越出隔离时，模型通过 `escalate` 向用户申请单次放行。会话还可以借助内置 `web.fetch`、历史查询与子会话编排完成调研和修改，回答里的 vega-lite 与 mermaid `pie` / `xychart` 代码块会在 TUI 中画成图表。
 
-离开电脑之后，会话仍由 Daemon 持有：编辑器通过 `praxis acp`（模型、模式与推理强度作为会话配置项暴露给编辑器）接入同一个会话，飞书等聊天渠道通过独立的 Bridge 进程接入，只能操作本机已信任的项目。
+离开电脑之后，会话仍由 Daemon 持有：编辑器通过 `praxis acp`（模型、模式与推理强度作为会话配置项暴露给编辑器）接入同一个会话，[Paseo](https://paseo.sh) 经 [paseo-praxis](https://github.com/nerdneilsfield/paseo-praxis) 插件走同一条 ACP 通道；飞书通过独立的 Bridge 进程 [praxis-feishu](https://github.com/nerdneilsfield/praxis-feishu) 接入，只能操作本机已信任的项目；[magpie-praxis](https://github.com/nerdneilsfield/magpie-praxis) 则把 magpie 的模型、指令、MCP 服务与技能写进 Praxis 的全局配置。
 
 ## 安装
 
