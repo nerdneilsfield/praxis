@@ -1799,14 +1799,6 @@ impl Session {
         let config = self.effective_config()?;
         // Without a sandbox there is nothing to leave.
         program.escalate &= config.sandbox.mode != SandboxMode::Off;
-        let refusal = match (program.escalate, config.sandbox.approval) {
-            (false, _) => None,
-            (true, Approval::Never) => Some("escalation disabled by approval = never"),
-            (true, Approval::OnRequest) => {
-                (!approver.escalate(program.python, &program.command, &program.justification)?)
-                    .then_some("user denied escalation")
-            }
-        };
         if let Err(error) = self.undo.begin(&mut self.history) {
             self.history.event(
                 "workspace_snapshot_unavailable",
@@ -1842,6 +1834,15 @@ impl Session {
                 return Ok(json!(output));
             }
         }
+        // A program a hook stopped is not put to the user.
+        let refusal = match (program.escalate, config.sandbox.approval) {
+            (false, _) => None,
+            (true, Approval::Never) => Some("escalation disabled by approval = never"),
+            (true, Approval::OnRequest) => {
+                (!approver.escalate(program.python, &program.command, &program.justification)?)
+                    .then_some("user denied escalation")
+            }
+        };
         event["execution_id"] = json!(self.history.next_execution());
         program.context = json!({"meter":meter,"seq":self.history.last_seq()});
         program.operations.push(json!({"method":if program.python {"python"}else{"shell"},"target":program.command.lines().next().unwrap_or_default()}));
@@ -3255,6 +3256,47 @@ mod tests {
             .map(|event| event.payload)
             .collect();
         assert_eq!(shown, [json!({"event": "before_execution", "text": note})]);
+    }
+
+    /// Counts the escalations it is asked about, and approves them.
+    struct Escalations(usize);
+
+    impl Approver for Escalations {
+        fn confirm(&mut self, _path: &str, _diff: &str) -> Result<bool> {
+            Ok(false)
+        }
+
+        fn escalate(&mut self, _python: bool, _code: &str, _justification: &str) -> Result<bool> {
+            self.0 += 1;
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn a_program_a_hook_blocks_is_not_put_to_the_user_for_escalation() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = hooked_session(
+            root.path(),
+            "[[hooks]]\nevent = \"before_execution\"\ncommand = \"echo blocked >&2; exit 2\"\n",
+        );
+        let escalate = json!({"type": "function_call", "name": "shell", "call_id": "c1",
+            "arguments": json!({"command": "echo out", "escalate": true,
+                "justification": "needs more"}).to_string()});
+        let mut model = script([vec![escalate], vec![text("done")]]);
+        let mut asked = Escalations(0);
+        session
+            .turn_from(&mut model, "go", None, None, None, true, &mut asked)
+            .unwrap();
+        assert_eq!(asked.0, 0);
+        let output = model.requests[1]["input"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["output"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(output, json!({"error": "blocked"}).to_string());
     }
 
     #[test]
