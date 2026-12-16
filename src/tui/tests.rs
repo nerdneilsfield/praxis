@@ -2,7 +2,7 @@
 //! screen and in the scrollback.
 
 use super::{
-    app::{App, Thinking},
+    app::App,
     cell::Cell,
     popup::{self, PickerKind, PickerRow},
     state::{Effect, Link, Reply, WorkerConfig},
@@ -222,17 +222,64 @@ fn a_running_execution_is_visible_and_its_summary_names_the_output() {
     let text = screen.text();
     let summary = text.iter().position(|row| row.contains("exit 0")).unwrap();
     assert!(text[summary].contains("Python"), "{text:#?}");
-    assert!(
-        text.iter()
-            .any(|row| row.contains("outputId out-7") && row.contains("30 行")),
-        "{text:#?}"
-    );
-    assert!(text.iter().any(|row| row.contains("row 30")));
+    assert!(!text.iter().any(|row| row.contains("row ")), "{text:#?}");
     assert!(
         !text.iter().any(|row| row.contains("执行 Python")),
         "no longer running"
     );
     insta::assert_snapshot!("execution_summary", text.join("\n"));
+
+    // Expanded, the whole code and the whole output follow the header.
+    app.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+    app.printed = 0;
+    let mut screen = Screen::new(70, 60);
+    screen.paint(&mut app);
+    let text = screen.text();
+    for needle in ["print('rows')", "row 1", "row 30", "outputId out-7"] {
+        assert!(
+            text.iter().any(|row| row.contains(needle)),
+            "{needle}: {text:#?}"
+        );
+    }
+}
+
+#[test]
+fn a_failed_execution_keeps_the_tail_of_its_output_when_folded() {
+    let mut app = app();
+    app.apply(event(
+        1,
+        "t1",
+        "model_output",
+        json!([{"type": "function_call", "name": "shell", "call_id": "c1",
+                "arguments": json!({"command": "make\nmake test"}).to_string()}]),
+    ));
+    app.apply(event(
+        2,
+        "t1",
+        "execution_started",
+        json!({"execution_id": "e1", "call_id": "c1"}),
+    ));
+    let output = (1..=6).map(|n| format!("line {n}\n")).collect::<String>();
+    app.apply(event(
+        3,
+        "t1",
+        "execution_finished",
+        json!({
+            "execution_id": "e1", "call_id": "c1", "duration_ms": 10,
+            "output": json!({"exitCode": 2, "output": output}).to_string(),
+        }),
+    ));
+    let mut screen = Screen::new(70, 30);
+    screen.paint(&mut app);
+    let text = screen.joined();
+    assert!(
+        text.contains("exit 2") && text.contains("line 6") && text.contains("line 4"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("line 3") && !text.contains("make test"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -950,6 +997,7 @@ fn tool_output_shows_control_characters_escaped() {
             "output": json!({"exitCode": 0, "output": "safe\x1b[2Jtail \u{202e}txt.exe\nA\tB"}).to_string(),
         }),
     ));
+    app.expanded = true;
     screen.paint(&mut app);
     let text = screen.joined();
     assert!(
@@ -1479,7 +1527,7 @@ fn background_jobs_count_in_status_line_and_list_in_jobs_popup() {
 }
 
 #[test]
-fn reasoning_is_one_folded_line_until_ctrl_r_opens_every_one() {
+fn reasoning_is_one_folded_line_until_ctrl_o_opens_every_one() {
     let call = |seq: i64, reasoning: &str| {
         event(
             seq,
@@ -1513,15 +1561,8 @@ fn reasoning_is_one_folded_line_until_ctrl_r_opens_every_one() {
     );
     assert!(!text.contains("stored thought") && !text.contains("live thought"));
 
-    app.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
-    assert_eq!(app.show_reasoning, Thinking::Current);
-    // Current opens only the reasoning still being written, not the records.
-    app.printed = 0;
-    let mut screen = Screen::new(60, 24);
-    screen.paint(&mut app);
-    assert!(!screen.joined().contains("stored thought"));
-    app.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
-    assert!(app.show_reasoning == Thinking::All && app.reflow);
+    app.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+    assert!(app.expanded && app.reflow);
     app.printed = 0;
     let mut screen = Screen::new(60, 24);
     screen.paint(&mut app);

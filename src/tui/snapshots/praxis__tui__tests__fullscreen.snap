@@ -10,7 +10,7 @@ expression: draw(&mut app)
 "  ┃ Running it now.                                         "
 "                                                            "
 "  ┃ ✓ Shell  echo hi   exit 0   12ms                        "
-"  ┃   hi                                                    "
+"                                                            "
 "                                                            "
 "                                                            "
 "                                                            "

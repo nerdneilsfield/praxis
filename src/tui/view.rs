@@ -2,7 +2,7 @@
 //! full-screen views and the full-screen layout are painted by `fullscreen`.
 
 use super::{
-    app::{App, JobStatus, Thinking},
+    app::{App, JobStatus},
     cell::{self, Cell},
     commands, markdown, pictures,
     popup::{Ask, ConfirmKind, Pager, PagerSource, Picker, PickerKind, Popup},
@@ -103,13 +103,13 @@ pub fn plan(app: &App, size: Size) -> Plan {
     let mut live = Vec::new();
     if !app.cfg.fullscreen {
         if !app.thinking().is_empty() {
-            live.extend(cell::reasoning(app.thinking(), app.show_reasoning.live()));
+            live.extend(cell::reasoning(app.thinking(), app.expanded));
         }
         if app.streaming() {
             live.extend(tail(app, width));
         }
         if let Some(running) = &app.running {
-            live.extend(running.lines(width, app.detail, app.frame));
+            live.extend(running.lines(width, app.expanded, app.frame));
         }
     }
     let live_height = live
@@ -151,7 +151,7 @@ pub fn paint<W: std::io::Write>(app: &mut App, term: &mut Term<W>) -> std::io::R
     let full = term.size().width;
     let (x, width) = column(app, full);
     while app.printed < app.cells.len() {
-        let lines = app.cells[app.printed].lines(width, app.show_reasoning.records());
+        let lines = app.cells[app.printed].lines(width, app.expanded);
         for chunk in lines.chunks(256) {
             term.insert(&inset(&cell::rows(chunk, width), x, full))?;
         }
@@ -640,7 +640,7 @@ fn hint_line(app: &App, width: u16) -> Line<'static> {
         }
         None if !items.is_empty() => "Esc 关闭提示",
         None if app.editor.is_expanded() => "Enter 发送 · Ctrl+E 切换高度 · Esc 收起",
-        None if app.busy => "Enter 排队 · Esc 取消回合 · Ctrl+O 执行详情 · Ctrl+T 记录",
+        None if app.busy => "Enter 排队 · Esc 取消回合 · Ctrl+O 详情 · Ctrl+T 记录",
         None => {
             "Enter 发送 · Shift+Enter 换行 · Ctrl+T 记录 · Ctrl+P 会话 · Ctrl+G 看板 · Ctrl+X 标签页"
         }
@@ -1409,8 +1409,7 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
     let lines = records(
         app,
         body.width,
-        app.detail,
-        app.show_reasoning,
+        app.expanded,
         app.frame,
         Some((&mut slots, &mut reply)),
     );
@@ -1558,7 +1557,7 @@ fn transcript(app: &App, width: u16) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = app
         .cells
         .iter()
-        .flat_map(|cell: &Cell| cell.full_lines(width))
+        .flat_map(|cell: &Cell| cell.lines(width, true))
         .collect();
     if !app.thinking().is_empty() {
         lines.extend(cell::reasoning(app.thinking(), true));
@@ -1958,7 +1957,7 @@ fn progress(
     }
     let rest = Rect::new(pane.x, top, pane.width, pane.bottom().saturating_sub(top));
     let mut lines = match app.showing(session) {
-        Some(tab) => records(tab, rest.width, false, app.show_reasoning, app.frame, None),
+        Some(tab) => records(tab, rest.width, app.expanded, app.frame, None),
         None => vec![Line::styled("读取中…", theme::muted())],
     };
     // Only the last rows are kept, so the scroll fits in a u16.
@@ -2017,8 +2016,7 @@ type Full<'a> = (&'a mut Vec<(usize, ImageRef)>, &'a mut Option<usize>);
 fn records(
     tab: &Tab,
     width: u16,
-    detail: bool,
-    thinking: Thinking,
+    expanded: bool,
     frame: usize,
     mut full: Option<Full>,
 ) -> Vec<Line<'static>> {
@@ -2030,7 +2028,7 @@ fn records(
             Cell::User { .. } => user = Some(lines.len()),
             _ => {}
         }
-        lines.extend(cell.lines(width, thinking.records()));
+        lines.extend(cell.lines(width, expanded));
         // The full-screen layout keeps free rows below a message for its images.
         if let (Some((slots, _)), Cell::User { images, .. }) = (full.as_mut(), cell) {
             for image in images {
@@ -2043,13 +2041,13 @@ fn records(
         *reply = head.or(user);
     }
     if !tab.thinking().is_empty() {
-        lines.extend(cell::reasoning(tab.thinking(), thinking.live()));
+        lines.extend(cell::reasoning(tab.thinking(), expanded));
     }
     if tab.streaming() {
         lines.extend(tail(tab, width));
     }
     if let Some(running) = &tab.running {
-        lines.extend(running.lines(width, detail, frame));
+        lines.extend(running.lines(width, expanded, frame));
     }
     lines
 }

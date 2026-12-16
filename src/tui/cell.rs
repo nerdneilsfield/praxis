@@ -14,8 +14,8 @@ use ratatui::{
 use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
 
-/// Lines of a finished execution's result the summary shows.
-const TAIL: usize = 4;
+/// Lines of a failed execution's result the folded record shows.
+const TAIL: usize = 3;
 
 /// The first span of a line of a card. It is drawn as a bar down every row
 /// the line takes, so wrapped rows keep it.
@@ -141,37 +141,28 @@ impl Exec {
         ])
     }
 
-    fn summary(&self, width: u16) -> Vec<Line<'static>> {
+    /// The header, and for a failure the last lines of its result.
+    fn folded(&self, width: u16) -> Vec<Line<'static>> {
         let mut lines = vec![self.header(width)];
-        let shown: Vec<&str> = self
-            .output
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .collect();
-        let tail = &shown[shown.len().saturating_sub(TAIL)..];
-        let room = usize::from(width).saturating_sub(usize::from(BAR_WIDTH) + 2);
-        for line in tail {
-            lines.push(Line::styled(
-                format!("  {}", truncate(line, room)),
-                theme::muted(),
-            ));
-        }
-        let total = self.output.lines().count();
-        if tail.len() < total || self.truncated {
-            let mut footer = format!("  └ {total} 行");
-            if self.truncated {
-                footer.push_str(" · 已截断");
+        if self.failed {
+            let shown: Vec<&str> = self
+                .output
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .collect();
+            let room = usize::from(width).saturating_sub(usize::from(BAR_WIDTH) + 2);
+            for line in &shown[shown.len().saturating_sub(TAIL)..] {
+                lines.push(Line::styled(
+                    format!("  {}", truncate(line, room)),
+                    theme::muted(),
+                ));
             }
-            if let Some(id) = &self.output_id {
-                footer.push_str(&format!(" · outputId {id}"));
-            }
-            lines.push(Line::styled(footer, theme::muted()));
         }
         separated(card(lines, self.color()))
     }
 
-    /// All of the code and the result, for the full transcript. Their lines
-    /// are marked as code so that they are not wrapped there.
+    /// All of the code and the result. Their lines are marked as code so
+    /// that they are not wrapped.
     fn full(&self, width: u16) -> Vec<Line<'static>> {
         let mut lines = vec![self.header(width)];
         let code = Style::default().bg(theme::code_bg());
@@ -184,6 +175,9 @@ impl Exec {
                 lines.push(Line::styled(format!("  {line}"), code));
             }
         }
+        if self.truncated {
+            lines.push(Line::styled("已截断", theme::muted()));
+        }
         if let Some(id) = &self.output_id {
             lines.push(Line::styled(format!("outputId {id}"), theme::muted()));
         }
@@ -192,7 +186,7 @@ impl Exec {
 }
 
 impl Running {
-    pub fn lines(&self, width: u16, detail: bool, frame: usize) -> Vec<Line<'static>> {
+    pub fn lines(&self, width: u16, expanded: bool, frame: usize) -> Vec<Line<'static>> {
         const SPINNER: [&str; 4] = ["⠋", "⠙", "⠸", "⠴"];
         let name = language_name(self.language);
         let elapsed = format!("  {}s", self.started.elapsed().as_secs());
@@ -206,7 +200,7 @@ impl Running {
             Span::raw(truncate(first_line(&self.code), room)),
             Span::styled(elapsed, theme::muted()),
         ])];
-        if detail {
+        if expanded {
             lines.extend(
                 self.code
                     .lines()
@@ -218,8 +212,9 @@ impl Running {
 }
 
 impl Cell {
-    /// The lines of the record; `thinking` opens the reasoning.
-    pub fn lines(&self, width: u16, thinking: bool) -> Vec<Line<'static>> {
+    /// The lines of the record; `expanded` shows an execution and reasoning
+    /// in full.
+    pub fn lines(&self, width: u16, expanded: bool) -> Vec<Line<'static>> {
         match self {
             Self::User {
                 text,
@@ -255,8 +250,9 @@ impl Cell {
                 separated(card(lines, theme::VIOLET))
             }
             Self::Assistant { text, head } => answer(text, width, *head),
-            Self::Reasoning(text) => reasoning(text, thinking),
-            Self::Exec(exec) => exec.summary(width),
+            Self::Reasoning(text) => reasoning(text, expanded),
+            Self::Exec(exec) if expanded => exec.full(width),
+            Self::Exec(exec) => exec.folded(width),
             Self::Notice(text) => text
                 .lines()
                 .enumerate()
@@ -277,14 +273,6 @@ impl Cell {
                     )
                 })
                 .collect(),
-        }
-    }
-
-    /// The lines of the full transcript.
-    pub fn full_lines(&self, width: u16) -> Vec<Line<'static>> {
-        match self {
-            Self::Exec(exec) => exec.full(width),
-            other => other.lines(width, true),
         }
     }
 }

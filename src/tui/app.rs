@@ -124,45 +124,12 @@ pub struct App {
     pub drag: Option<(Position, Position)>,
     /// Nicknames learned from create, list, show and `/name`.
     names: HashMap<String, String>,
-    /// Ctrl+R: how much reasoning every tab shows in full.
-    pub show_reasoning: Thinking,
+    /// Ctrl+O: executions and reasoning show their code and output in full.
+    pub expanded: bool,
     /// The images the full-screen timeline draws.
     pub pictures: Pictures,
     /// Ctrl+X was pressed: the next key picks a tab action.
     pub leader: bool,
-}
-
-/// Which reasoning is open; Ctrl+R goes to the next one.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum Thinking {
-    /// Every reasoning is one line.
-    #[default]
-    Folded,
-    /// Only the reasoning of the reply being written, until its answer or
-    /// its call starts.
-    Current,
-    /// Every reasoning.
-    All,
-}
-
-impl Thinking {
-    fn next(self) -> Self {
-        match self {
-            Self::Folded => Self::Current,
-            Self::Current => Self::All,
-            Self::All => Self::Folded,
-        }
-    }
-
-    /// The reasoning records of earlier replies are open.
-    pub fn records(self) -> bool {
-        self == Self::All
-    }
-
-    /// The reasoning still being written is open.
-    pub fn live(self) -> bool {
-        self != Self::Folded
-    }
 }
 
 impl Deref for App {
@@ -211,7 +178,7 @@ impl App {
             layout: Layout::default(),
             drag: None,
             names: HashMap::new(),
-            show_reasoning: Thinking::Folded,
+            expanded: false,
             pictures,
             leader: false,
         }
@@ -394,13 +361,13 @@ impl App {
         if std::mem::take(&mut self.leader) && self.popups.is_empty() {
             return self.leader_key(key);
         }
-        if ctrl && key.code == KeyCode::Char('r') {
-            self.show_reasoning = self.show_reasoning.next();
+        if ctrl && key.code == KeyCode::Char('o') {
+            self.expanded = !self.expanded;
             self.hint = Some(
-                match self.show_reasoning {
-                    Thinking::Folded => "思维链：全部折叠",
-                    Thinking::Current => "思维链：只展开正在生成的",
-                    Thinking::All => "思维链：全部展开",
+                if self.expanded {
+                    "详情：展开"
+                } else {
+                    "详情：折叠"
                 }
                 .to_owned(),
             );

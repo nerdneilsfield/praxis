@@ -314,8 +314,6 @@ pub struct Tab {
     pub printed: usize,
     stream: Stream,
     pub running: Option<Running>,
-    /// Ctrl+O: the code of the running execution is shown.
-    pub detail: bool,
     pub inbox: Vec<InboxItem>,
     /// The questions of the session that nobody has answered yet, oldest first.
     pub questions: Vec<Question>,
@@ -417,7 +415,6 @@ impl Tab {
             printed: 0,
             stream: Stream::default(),
             running: None,
-            detail: false,
             inbox: Vec::new(),
             questions: Vec::new(),
             todo: Vec::new(),
@@ -1322,7 +1319,6 @@ impl Tab {
         }
         match key.code {
             KeyCode::Char('c') if ctrl => return self.ctrl_c(),
-            KeyCode::Char('o') if ctrl => self.detail = !self.detail,
             KeyCode::Char('t') if ctrl => {
                 self.popups.push(Popup::Pager(Pager::new(
                     "完整记录",
@@ -1345,12 +1341,9 @@ impl Tab {
         Vec::new()
     }
 
-    /// Esc leaves one layer: the active execution's detail, the expanded
-    /// editor, and then the turn.
+    /// Esc leaves one layer: the expanded editor, and then the turn.
     fn escape(&mut self) -> Vec<Effect> {
-        if self.detail {
-            self.detail = false;
-        } else if self.editor.shrink() {
+        if self.editor.shrink() {
         } else if self.busy {
             return self.cancel();
         }

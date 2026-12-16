@@ -199,7 +199,6 @@ fn conversation_tools_copy_revert_fork_and_resume() {
         screen.contains("Shell  praxis host process start"),
         "{screen}"
     );
-    assert!(screen.contains("taskId"), "{screen}");
 
     // Ctrl+T shows every execution in full on the alternate screen.
     ui.send("\x14");
@@ -210,6 +209,7 @@ fn conversation_tools_copy_revert_fork_and_resume() {
     );
     assert!(
         full.contains("结果")
+            && full.contains("taskId")
             && full.contains("printf background")
             && full.contains("created-by-tui.txt"),
         "{full}"
