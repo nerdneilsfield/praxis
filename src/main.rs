@@ -1913,6 +1913,7 @@ fn session_command(
                     .request(
                         "inbox/queue",
                         InboxQueueParams {
+                            images: Vec::new(),
                             session_id: id.to_owned(),
                             text,
                             replaces: replace,
@@ -1941,6 +1942,7 @@ fn session_command(
                     .request(
                         "inbox/steer",
                         InboxSteerParams {
+                            images: Vec::new(),
                             session_id: id.to_owned(),
                             text,
                             turn_id: turn,
@@ -1968,6 +1970,7 @@ fn session_command(
                     .request(
                         "inbox/redirect",
                         InboxRedirectParams {
+                            images: Vec::new(),
                             session_id: id.to_owned(),
                             text,
                             turn_id: turn,

@@ -54,7 +54,7 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 | 忙碌提交输入 | `inbox/queue` |
 | `/steer`、`/redirect` | `inbox/steer`、`inbox/redirect`（附当前 `turn_id`） |
 | `Ctrl+Z` | `inbox/dismiss` 最近一条待交付排队消息 |
-| `Ctrl+V`、粘贴图片路径、`/image <path>` | 本地读取剪贴板图片或图片文件，缩放后以 `[image #n]` 标记附在输入框；随 `turn/start` 的 `images` 发送，不经 `inbox/queue` |
+| `Ctrl+V`、粘贴图片路径、`/image <path>` | 本地读取剪贴板图片或图片文件，缩放后以 `[image #n]` 标记附在输入框；随 `turn/start`、`inbox/queue`、`inbox/steer` 或 `inbox/redirect` 的 `images` 发送 |
 | `/compact`、`/refine`、`/distill`、`!sh`、`!py` | `turn/start` 对应变体（`!sh`、`!py` 为 `Execute`） |
 | `/model`、`/effort`、`/goal` 设置或清除、`/auto`、`/fold`、`/unfold`、`/pin`、`/unpin`、`/reload`、`/todo` 修改、`/plan`、`/sandbox` | `control/apply`（`/auto` 与修改中的 `/todo`、`/plan`、`/sandbox` 在回合运行中也会受理；其中运行中的 `set_todo`、`set_mode` 与 `set_sandbox` 经 steer 队列交由运行中回合写入） |
 | `/schedule`、`/schedule <spec> <prompt>`、定时任务框内按 `d` | `schedule/list`、`schedule/add`、`schedule/remove` |
@@ -93,7 +93,7 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 
 回合执行期间通过输入框发出的普通消息通过 `inbox/queue` 即时提交 Daemon 保存，不滞留本地终端，因此切到其他标签页或关闭终端也不会丢失待办；待交付列表（收件箱）直接呈现在状态行上方并完全由 `inbox_queued`、`inbox_steered`、`inbox_redirected`、`inbox_dismissed` 及带 `source_seq` 的 `user_message` 事件流推导重建。来自其他会话或远程渠道的消息会同时标出发送来源。
 
-回合取消或失败后，先前排队的消息继续保留在收件箱待命，用户可按 `Ctrl+Z` 放回编辑框修改或用 `/requeue <seq>` 以 `inbox/queue`（带 `replaces`）原样重新排队。`/steer` 与 `/redirect` 附上当前 `turn_id` 发送，`steer` 在收件箱中依次显示 `pending`、`delivered` 与回合关闭未及送达时的 `retained`。`/pin <seq>` 与 `/unpin <seq>` 针对会话历史中 `user_message` 的 `seq` 执行；而 `Ctrl+Z` 与 `/requeue <seq>` 针对收件箱排队事件的 `seq` 执行。回合进行中除收件箱操作与不互斥的控制或只读查询外，会修改模型、上下文、目标或执行磁盘操作的命令会被拒绝并提示 `等待当前回合结束`，具体命令表见 [CLI 与 TUI 手册](../cli-and-tui.md#斜杠命令)。
+回合取消或失败后，先前排队的消息继续保留在收件箱待命，用户可按 `Ctrl+Z` 放回编辑框修改或用 `/requeue <seq>` 以 `inbox/queue`（带 `replaces`）原样重新排队。`/steer` 与 `/redirect` 附上当前 `turn_id` 发送，排队消息、`/steer` 与 `/redirect` 的图片随各自 RPC 的 `images` 提交并由 Daemon 存储、随交付的 `user_message` 发给模型；`steer` 在收件箱中依次显示 `pending`、`delivered` 与回合关闭未及送达时的 `retained`。`/pin <seq>` 与 `/unpin <seq>` 针对会话历史中 `user_message` 的 `seq` 执行；而 `Ctrl+Z` 与 `/requeue <seq>` 针对收件箱排队事件的 `seq` 执行。回合进行中除收件箱操作与不互斥的控制或只读查询外，会修改模型、上下文、目标或执行磁盘操作的命令会被拒绝并提示 `等待当前回合结束`，具体命令表见 [CLI 与 TUI 手册](../cli-and-tui.md#斜杠命令)。
 
 ## 状态行、会话选择器与看板
 

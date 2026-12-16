@@ -1484,16 +1484,23 @@ fn image_markers_drop_deleted_images_and_number_the_rest_from_one() {
     assert_eq!(attached, ["a", "c"]);
     assert_eq!(app.editor.expanded(), "[image #1] and [image #2]");
 
-    // An image cannot wait in the queue behind a running turn.
+    // An image waits in the queue behind a running turn.
+    app.session = Some("s1".into());
     app.busy = true;
     let mut link = Link::Ready;
-    app.editor.set("[image #1]");
+    app.editor.clear();
     app.editor.attach(image("d"));
-    assert!(app.submit(&mut link).is_empty());
+    let effects = app.submit(&mut link);
     assert!(
-        app.hint
-            .as_deref()
-            .is_some_and(|hint| hint.contains("排队"))
+        matches!(
+            effects.as_slice(),
+            [Effect::Send(
+                super::state::InboxAction::Queue { text, images, .. },
+                _
+            )] if text == "[image #1]" && images.len() == 1
+        ),
+        "{:?}",
+        effects.len()
     );
 }
 

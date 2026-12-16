@@ -34,9 +34,9 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | --- | --- | --- |
 | `turn/start` | `workspace`、`turn`、`session_id?`、`model?`、`effort?`、`base_url?`、`config?`、`images?` | `{session_id, turn_id, created, model, effort, name, duplicate?}`，受理后立即返回。`name` 是会话绰号，没有则为 null |
 | `turn/cancel` | `session_id`、`turn_id?` | `{turn_id}` |
-| `inbox/queue` | `session_id`、`text`、`replaces?`、`workspace?`、`model?`、`base_url?`、`config?` | `{seq, turn_id?, replaces?, duplicate?}` |
-| `inbox/steer` | `session_id`、`text`、`turn_id?`、`replaces?` | `{seq, turn_id, retained, replaces?, duplicate?}` |
-| `inbox/redirect` | `session_id`、`text`、`turn_id?` | `{seq, turn_id, duplicate?}` |
+| `inbox/queue` | `session_id`、`text`、`images?`、`replaces?`、`workspace?`、`model?`、`base_url?`、`config?` | `{seq, turn_id?, replaces?, duplicate?}` |
+| `inbox/steer` | `session_id`、`text`、`images?`、`turn_id?`、`replaces?` | `{seq, turn_id, retained, replaces?, duplicate?}` |
+| `inbox/redirect` | `session_id`、`text`、`images?`、`turn_id?` | `{seq, turn_id, duplicate?}` |
 | `inbox/dismiss` | `session_id`、`seq`、`workspace?` | `{seq}` |
 | `control/apply` | `session_id`、`control`（`ControlOp`，含模型/强度、目标、自主模式、上下文控制、`reload`、`set_todo`、`set_mode`）、`workspace?`、`base_url?`、`config?` | `{report}` |
 | `decision/answer` | `session_id`、`decision_id`、`accepted`、`answers?`（`question` 事项的答案，每题一项 `{choices: [string], text?: string}`；写入、撤销与 `escalate` 越权只用 `accepted`） | `{resolved}`，已被别人回答时返回 `already_resolved` |
@@ -45,7 +45,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `session/fork` | `session_id`、`workspace?`、`config?` | `{session_id}` |
 | `session/btw` | `session_id`、`question`、`workspace?`、`config?` | `{text}`。旁路提问：以会话已提交历史（含仍在运行的回合，没有结果的调用记为 `still running`）加上问题发起一次不允许调用工具的模型请求，请求沿用回合的 instructions 与 tools（`tool_choice` 为 `none`）以命中 prompt cache，并带上当前目标与 plan 模式的提示。只读打开会话，不占写锁，因此回合运行中也可调用；问题和答复都不写入历史，只写一条 `purpose` 为 `btw` 的 `model_usage`。需要 `read` 与 `message` 两项权限；用量计入会话，`/auto` 的费用预算也会计入；答复在完成后一次返回，不推送增量 |
 | `sessions/list` | `workspace?`、`all?`、`config?` | `{sessions: [...]}`，含 `session_id`、`workspace`、`project`、`last_seq`、`state`、`turn_id`、`pending`、`parent`、`name`、`group`、`title`、`failed`、`children`、`waiting`、`depth`、`unattended`、`limited`。`all` 不为真且无 `origin` 时 `workspace` 必填；传入的 `workspace` 先解析成 `project` 再过滤，远程无 `workspace` 时按已放行项目过滤 |
-| `session/show`、`session/usage`、`session/context`、`session/reply`、`session/pending` | `session_id`、`workspace?`、`config?` | 与 CLI 同名查询的 `--json` 输出一致；`session/show` 还带 `context_window`（当前模型的上下文窗口，单位 token） |
+| `session/show`、`session/usage`、`session/context`、`session/reply`、`session/pending` | `session_id`、`workspace?`、`config?` | 与 CLI 同名查询的 `--json` 输出一致；`session/show` 还带 `context_window`（当前模型的上下文窗口，单位 token）；`session/pending` 的每个待交付项含可选 `images` 引用 |
 | `session/blob` | `session_id`、`sha256` | `{mime, data}`：该会话某条 `user_message` 引用的图片，`data` 为 base64；会话里没有这张图返回 `not_found`；需要 `read` 权限。TUI 全屏模式经它取图，本机和 `--remote` 走同一条路径 |
 | `session/history` | `session_id`、`after`（`>= 0`）、`limit?` | `{events: [...]}`，每项含 `seq`、`cursor`、`turn_id`、`kind`、`payload` |
 | `session/resolve` | `reference` | `{session_id}` |
@@ -107,7 +107,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 
 `delta` 是答复正文的增量，`reasoning_delta` 是模型思维链（reasoning）的增量，二者形状相同（`{"type":"reasoning_delta","turn_id":"t1","delta":"…"}`），分开推送，客户端可以单独渲染思维链。`tool_call_started`（帧类型 `response.tool_call.started`）在模型开始一次函数调用时推送一次，客户端据此收起已写完的思维链。三者都只在实时回合中推送，补读时不回放；思维链是否有文本取决于 provider，没有时不推送。历史中只有带工具调用的回复在首个 `function_call` 条目的 `reasoning_content`（字符串数组）里保存思维链，供下一轮回放给模型；纯文本回复的思维链不写入历史。
 
-`turn/start` 的 `images` 随 `message` 回合发送，每项 `{mime, data, name?}`：`mime` 为 `image/png`、`image/jpeg`、`image/gif` 或 `image/webp`，`data` 是 base64 编码的文件内容，`name` 是显示用的文件名。客户端可以先把长边缩到 2048 px 以内以省带宽；Daemon 无论如何都解码校验，长边超过 2048 px 的再缩小并重新编码，然后按所存文件的 SHA-256 把每张图片只存一份到 `<state_dir>/blobs/<sha256>.<扩展名>`，`user_message` 事件只记录引用，格式不对返回 `invalid`。`images` 目前只用于 `turn/start`，`inbox/queue`、`inbox/steer`、`inbox/redirect` 不带图片。
+`turn/start` 与 `inbox/queue`、`inbox/steer`、`inbox/redirect` 的 `images` 随各自消息发送，每项 `{mime, data, name?}`：`mime` 为 `image/png`、`image/jpeg`、`image/gif` 或 `image/webp`，`data` 是 base64 编码的文件内容，`name` 是显示用的文件名。客户端可以先把长边缩到 2048 px 以内以省带宽；Daemon 无论如何都解码校验，长边超过 2048 px 的再缩小并重新编码，然后按所存文件的 SHA-256 把每张图片只存一份到 `<state_dir>/blobs/<sha256>.<扩展名>`，收件箱事件和最终交付的 `user_message` 只记录图片引用，格式不对返回 `invalid`。
 
 发起回合与观测回合分成两个独立调用：客户端先建立 `session/subscribe`（新会话在 `turn/start` 返回 `session_id` 后以 `after: 0` 订阅），再观测事件流直至出现对应 `turn_id` 的 `turn_finished`、`turn_failed` 或 `turn_cancelled`（`compact` 回合包括无可压缩内容的情形同样以 `turn_finished` 收尾）。`session/revert` 不产生回合事件，期间通过 `session/subscribe` 接收 `decision_opened` 并调用 `decision/answer`，最终结果由请求的 `{text}` 直接返回。`exec --foreground` 在本地进程直接写库，不经 Daemon 广播路径，因此已连接的 `events/watch` 不会实时收到事件，需在补读时从历史读取。
 

@@ -17,7 +17,7 @@ pub(crate) const IMAGE_TOKENS: usize = 1_500;
 
 /// An image a `user_message` event refers to. The bytes are in
 /// `<state_dir>/blobs/<sha256>.<ext>`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ImageRef {
     pub sha256: String,
     pub mime: String,

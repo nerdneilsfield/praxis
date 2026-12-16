@@ -4,6 +4,7 @@ use crate::{
     config::SandboxMode,
     config::SessionConfig,
     context::Snapshot,
+    images::ImageRef,
     mode::Mode,
     process::Registry as ProcessRegistry,
     todo::{self, TodoInput, TodoItem},
@@ -70,6 +71,8 @@ pub struct InboxEntry {
     pub kind: String,
     pub text: String,
     pub target_turn: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageRef>,
 }
 
 /// The kinds that say what happened to a session. A watcher gets these and
@@ -566,6 +569,8 @@ pub fn pending_inbox(state: &Path, session: &str) -> Result<Vec<InboxEntry>> {
                 other => other,
             }
             .to_owned();
+            let images =
+                serde_json::from_value(event.payload["images"].clone()).unwrap_or_default();
             InboxEntry {
                 seq: event.seq,
                 kind,
@@ -574,6 +579,7 @@ pub fn pending_inbox(state: &Path, session: &str) -> Result<Vec<InboxEntry>> {
                     .unwrap_or_default()
                     .to_owned(),
                 target_turn: event.payload["target_turn"].as_str().map(str::to_owned),
+                images,
             }
         })
         .collect())

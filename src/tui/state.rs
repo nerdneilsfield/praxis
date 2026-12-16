@@ -108,17 +108,20 @@ pub enum InboxAction {
     Queue {
         session: String,
         text: String,
+        images: Vec<ImageInput>,
         replaces: Option<i64>,
     },
     Steer {
         session: String,
         text: String,
+        images: Vec<ImageInput>,
         turn: String,
         replaces: Option<i64>,
     },
     Redirect {
         session: String,
         text: String,
+        images: Vec<ImageInput>,
         turn: String,
     },
     Dismiss {
@@ -1822,7 +1825,7 @@ impl Tab {
                     .find(|item| item.seq == seq && !item.delivered)
                     .ok_or_else(|| format!("没有待交付消息 #{seq}"))?;
                 let text = item.text.clone();
-                self.queue(text, Some(seq))?
+                self.queue(text, Some(seq), Vec::new())?
             }
             Command::Query(query) => vec![Effect::Query(query)],
             Command::Name(name) => {
@@ -1964,19 +1967,23 @@ impl Tab {
         let images = self.editor.attached();
         if !self.busy {
             Ok(self.start_with(TurnOp::Message(text), images))
-        } else if images.is_empty() {
-            self.queue(text, None)
         } else {
-            Err("排队消息不能带图片 · 等当前回合结束再发送".into())
+            self.queue(text, None, images)
         }
     }
 
-    fn queue(&mut self, text: String, replaces: Option<i64>) -> Result<Vec<Effect>, String> {
+    fn queue(
+        &mut self,
+        text: String,
+        replaces: Option<i64>,
+        images: Vec<ImageInput>,
+    ) -> Result<Vec<Effect>, String> {
         let session = self.session.clone().ok_or("等待会话编号")?;
         Ok(vec![Effect::Send(
             InboxAction::Queue {
                 session,
                 text: text.clone(),
+                images,
                 replaces,
             },
             Reply::Queued { text, replaces },
@@ -1991,19 +1998,19 @@ impl Tab {
             .zip(self.turn_id.clone())
             .filter(|_| self.busy)
             .ok_or("没有活动回合 · 直接发送消息")?;
-        if !self.editor.attached().is_empty() {
-            return Err("补充和改向不能带图片 · 等当前回合结束再发送".into());
-        }
+        let images = self.editor.attached();
         let action = match op {
             "steer" => InboxAction::Steer {
                 session,
                 text,
+                images,
                 turn,
                 replaces: None,
             },
             _ => InboxAction::Redirect {
                 session,
                 text,
+                images,
                 turn,
             },
         };

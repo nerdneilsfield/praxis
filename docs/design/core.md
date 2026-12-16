@@ -150,7 +150,7 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 | “先停下” | `cancel` | 停止 | 保留现场，原有的排队消息留在收件箱 |
 | “停，先查重复打包” | `redirect` | 停止 | 暂停原有排队任务，立即以新方向开启下一回合 |
 
-Core 通过会话收件箱读取补充消息。工具调用和结果全部配对后，组装下一次模型请求前取出待交付的 `steer` 原文。模型给出最终文本时，在关闭回合前也会查看一次；若有新要求，保留这段文本作为中间回答，追加带 `source_seq` 的 `user_message` 并继续当前回合。这样，恰好赶在回答末尾的纠正也能生效。
+排队、补充与改向消息也可以带图片，图片在 Daemon 侧解码、缩放并按内容哈希存储，收件箱事件与历史重建记录引用，交付为 `user_message` 时把引用带进对话并随请求发送给模型。Core 通过会话收件箱读取补充消息。工具调用和结果全部配对后，组装下一次模型请求前取出待交付的 `steer` 原文。模型给出最终文本时，在关闭回合前也会查看一次；若有新要求，保留这段文本作为中间回答，追加带 `source_seq` 的 `user_message` 并继续当前回合。这样，恰好赶在回答末尾的纠正也能生效。
 
 提交最终结果与关闭收件箱由同一写入者排序。已经关闭的回合收到的 `steer` 保留为 `retained` 状态供用户 `/requeue`。取消或失败时，未发送的排队消息仍然可取回；`redirect` 只启动用户指定的新任务，旧队列保持暂停，直到用户重新安排。
 
@@ -220,9 +220,9 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 | `turn_failed` | 生命周期 | `reason`（失败原因说明） |
 | `question_asked` | 生命周期 | `question_id`、`from`、`text` |
 | `question_answered` | 生命周期 | `question_id`、`text` |
-| `inbox_queued` | 生命周期 | `text`，可选 `origin`、`from`、`from_name`、`question_id`、`replaces` |
-| `inbox_steered` | 生命周期 | `text`、`target_turn`，可选 `origin`、`from`、`from_name`、`replaces` |
-| `inbox_redirected` | 生命周期 | `text`、`target_turn`，可选 `origin`、`from`、`from_name` |
+| `inbox_queued` | 生命周期 | `text`，可选 `images`（图片引用，格式同 `user_message`）、`origin`、`from`、`from_name`、`question_id`、`replaces` |
+| `inbox_steered` | 生命周期 | `text`、`target_turn`，可选 `images`（图片引用，格式同 `user_message`）、`origin`、`from`、`from_name`、`replaces` |
+| `inbox_redirected` | 生命周期 | `text`、`target_turn`，可选 `images`（图片引用，格式同 `user_message`）、`origin`、`from`、`from_name` |
 | `inbox_dismissed` | 生命周期 | `source_seq` |
 | `decision_opened` | 生命周期 | `decision_id`、`kind`（`write`、`undo`、`question` 或 `escalate`）、`summary`、`paths`、`diff`（`escalate` 时 `paths` 为空、`diff` 为程序正文），`question` 另带 `questions`，配置了超时时含 `expires_at`、`on_timeout` |
 | `decision_resolved` | 生命周期 | `decision_id`、`accepted`，可选 `answers`、`origin`（超时自动应答时为 `{"channel": "timeout"}`） |

@@ -790,6 +790,7 @@ impl App {
             Tell::Message => InboxAction::Queue {
                 session,
                 text,
+                images: Vec::new(),
                 replaces: None,
             },
             Tell::Steer => {
@@ -802,6 +803,7 @@ impl App {
                 InboxAction::Steer {
                     session,
                     text,
+                    images: Vec::new(),
                     turn,
                     replaces: None,
                 }

@@ -64,10 +64,10 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以加 `--foreground` 在前台�
 
 | 操作 | 目标 | 会话记录 |
 | --- | --- | --- |
-| `inbox/queue` | 会话 | 保存原文和排队顺序；开启下一回合时绑定新 `turn_id` |
-| `inbox/steer` | 会话与活动回合 | 保存原文和目标 `turn_id`；交付进模型输入时写入带 `source_seq` 的 `user_message` |
+| `inbox/queue` | 会话 | 保存原文、可选图片引用和排队顺序；开启下一回合时绑定新 `turn_id` |
+| `inbox/steer` | 会话与活动回合 | 保存原文、可选图片引用和目标 `turn_id`；交付进模型输入时写入带 `source_seq` 与图片引用的 `user_message` |
 | `turn/cancel` | 会话与具体回合 | 发起取消信号，等待回合写出终止事件与现场 |
-| `inbox/redirect` | 会话与活动回合 | 记录新方向，暂停原有排队与未交付补充，回合结算后开启新回合 |
+| `inbox/redirect` | 会话与活动回合 | 记录带可选图片引用的新方向，暂停原有排队与未交付补充，回合结算后开启新回合 |
 | `inbox/dismiss` | 待交付消息 `seq` | 写入 `inbox_dismissed`，该消息不再进入交付 |
 | 编辑或重新排队 | `queue` / `steer` 带 `replaces` | 同锁下先写 `inbox_dismissed`，再写入新消息（payload 带 `replaces`） |
 

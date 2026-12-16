@@ -226,6 +226,17 @@ pub(super) fn daemon_stop(
     Ok(DaemonStopResult {})
 }
 
+fn store_images(
+    svc: &Service,
+    images: &[crate::rpc::types::ImageInput],
+) -> std::result::Result<Vec<crate::images::ImageRef>, ErrorObjectOwned> {
+    images
+        .iter()
+        .map(|image| crate::images::store(&svc.state, image))
+        .collect::<crate::Result<Vec<_>>>()
+        .map_err(|err| rpc_error(RpcErrorCode::Invalid, err.to_string()))
+}
+
 pub(super) fn turn_start(
     svc: &Service,
     params: TurnStartParams,
@@ -261,12 +272,7 @@ pub(super) fn turn_start(
         name: info.name.clone(),
         duplicate: None,
     };
-    let images = params
-        .images
-        .iter()
-        .map(|image| crate::images::store(&svc.state, image))
-        .collect::<crate::Result<Vec<_>>>()
-        .map_err(|err| rpc_error(RpcErrorCode::Invalid, err.to_string()))?;
+    let images = store_images(svc, &params.images)?;
     let info = daemon::start_turn_op(
         svc,
         params.turn,
@@ -324,6 +330,7 @@ pub(super) fn inbox_queue(
         svc,
         &params.session_id,
         &params.text,
+        store_images(svc, &params.images)?,
         replaces,
         options,
         origin_json(params.origin.as_ref()),
@@ -358,6 +365,7 @@ pub(super) fn inbox_steer(
         svc,
         &params.session_id,
         &params.text,
+        store_images(svc, &params.images)?,
         params.turn_id.as_deref(),
         replaces,
         origin_json(params.origin.as_ref()),
@@ -391,6 +399,7 @@ pub(super) fn inbox_redirect(
         svc,
         &params.session_id,
         &params.text,
+        store_images(svc, &params.images)?,
         params.turn_id.as_deref(),
         origin_json(params.origin.as_ref()),
         claim,

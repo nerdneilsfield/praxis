@@ -11,9 +11,9 @@ use praxis::{
             DecisionAnswerParams, DecisionAnswerResult, InboxQueueParams, InboxQueueResult, Origin,
             ScheduleListParams, ScheduleListResult, SessionBlobParams, SessionBlobResult, SessionBtwParams, SessionBtwResult,
             SessionCreateParams, SessionCreateResult, SessionHistoryParams, SessionHistoryResult,
-            SessionIdParams, SessionNotification, SessionRunState, SessionsListParams,
-            TrustStatusKind, TurnStartParams, TurnStartResult, WatchNotification,
-            WorkspaceTrustParams, WorkspaceTrustResult,
+            SessionIdParams, SessionNotification, SessionPendingResult, SessionRunState,
+            SessionsListParams, TrustStatusKind, TurnStartParams, TurnStartResult,
+            WatchNotification, WorkspaceTrustParams, WorkspaceTrustResult,
         },
     },
 };
@@ -721,6 +721,7 @@ async fn rpc_full_turn_queue_decision_and_history() -> Result<()> {
             InboxQueueParams {
                 session_id: first.session_id.clone(),
                 text: "queued rpc follow-up".into(),
+                images: Vec::new(),
                 replaces: None,
                 workspace: Some(ws_str.clone()),
                 model: Some("rpc-test".into()),
@@ -960,6 +961,105 @@ async fn an_image_is_stored_once_sent_to_the_model_and_sent_again_on_replay() ->
         )
         .await;
     assert!(missing.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_queued_image_is_pending_and_reaches_the_next_model_request() -> Result<()> {
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let ws_str = workspace.display().to_string();
+    let cfg_str = config_path.display().to_string();
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-rpc-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let _: WorkspaceTrustResult = client
+        .request(
+            "workspace/trust",
+            WorkspaceTrustParams {
+                workspace: ws_str.clone(),
+                set: Some(true),
+                origin: None,
+            },
+        )
+        .await?;
+
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(3, 2).write_to(&mut png, image::ImageFormat::Png)?;
+    let image = praxis::images::encode(png.into_inner(), Some("queued.png".into()))?;
+    let data_url = format!("data:image/png;base64,{}", image.data);
+
+    let first: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: ws_str.clone(),
+                turn: TurnOp::Message("first turn".into()),
+                session_id: None,
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str.clone()),
+                client_msg_id: None,
+                origin: None,
+                images: Vec::new(),
+            },
+        )
+        .await?;
+    let mut sub = client.subscribe_session(&first.session_id, 0).await?;
+    let first_req = gateway.next_request().await?;
+    assert!(image_parts(&first_req).is_empty(), "{first_req}");
+
+    let queued: InboxQueueResult = client
+        .request(
+            "inbox/queue",
+            InboxQueueParams {
+                session_id: first.session_id.clone(),
+                text: "queued [image #1]".into(),
+                images: vec![image.clone()],
+                replaces: None,
+                workspace: Some(ws_str),
+                model: Some("rpc-test".into()),
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert!(queued.turn_id.is_none());
+
+    let pending: SessionPendingResult = client
+        .request(
+            "session/pending",
+            SessionIdParams {
+                session_id: first.session_id.clone(),
+                workspace: None,
+                config: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert_eq!(pending.pending.len(), 1);
+    assert_eq!(pending.pending[0].images.len(), 1);
+    assert_eq!(
+        pending.pending[0].images[0].name.as_deref(),
+        Some("queued.png")
+    );
+
+    gateway.respond(final_answer("first reply"))?;
+    wait_turn_finished(&mut sub, &first.turn_id).await?;
+    let queued_turn = wait_turn_started(&mut sub).await?;
+    let queued_req = gateway.next_request().await?;
+    assert_eq!(image_parts(&queued_req), vec![data_url]);
+    gateway.respond(final_answer("queued reply"))?;
+    wait_turn_finished(&mut sub, &queued_turn).await?;
     Ok(())
 }
 

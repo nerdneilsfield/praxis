@@ -1122,6 +1122,7 @@ fn queue_user_todo(
     if accepting {
         guard.steers.push_back(InboxMessage {
             seq: 0,
+            images: Vec::new(),
             text: String::new(),
             origin: None,
             from: None,
@@ -1221,6 +1222,7 @@ fn queue_user_mode(svc: &Service, slot: &SessionSlot, mode: crate::mode::Mode) -
     if accepting {
         guard.steers.push_back(InboxMessage {
             seq: 0,
+            images: Vec::new(),
             text: String::new(),
             origin: None,
             from: None,
@@ -1260,6 +1262,7 @@ fn queue_user_sandbox(
     if accepting {
         guard.steers.push_back(InboxMessage {
             seq: 0,
+            images: Vec::new(),
             text: String::new(),
             origin: None,
             from: None,
@@ -1304,6 +1307,7 @@ fn finish_queued_op(
     lifecycle: std::sync::MutexGuard<'_, ()>,
     id: &str,
     text: &str,
+    images: Vec<ImageRef>,
     replaced: Option<i64>,
     origin: Option<Value>,
     claim: Option<Claim>,
@@ -1315,13 +1319,14 @@ fn finish_queued_op(
         &mut guard,
         "inbox",
         "inbox_queued",
-        json!({"text": text}),
+        with_images(json!({"text": text}), &images),
         replaced,
         origin.as_ref(),
     )
     .map_err(OpError::classify)?;
     guard.queue.push_back(InboxMessage {
         seq: event.seq,
+        images,
         text: text.to_owned(),
         origin,
         from: None,
@@ -1347,6 +1352,7 @@ pub(crate) fn queue_op(
     svc: &Service,
     id: &str,
     text: &str,
+    images: Vec<ImageRef>,
     replaced: Option<i64>,
     mut options: Options,
     origin: Option<Value>,
@@ -1398,6 +1404,7 @@ pub(crate) fn queue_op(
                 lifecycle,
                 id,
                 text,
+                images,
                 replaced,
                 origin,
                 claim,
@@ -1436,6 +1443,7 @@ pub(crate) fn queue_op(
             lifecycle,
             id,
             text,
+            images,
             replaced,
             origin,
             claim,
@@ -1450,7 +1458,7 @@ pub(crate) fn queue_op(
         &mut guard,
         "inbox",
         "inbox_queued",
-        json!({"text": text}),
+        with_images(json!({"text": text}), &images),
         replaced,
         origin.as_ref(),
     )
@@ -1469,7 +1477,7 @@ pub(crate) fn queue_op(
     drop(lifecycle);
     let work = Work {
         op: TurnOp::Message(text.to_owned()),
-        images: Vec::new(),
+        images,
         source_seq: Some(event.seq),
         origin,
         from: None,
@@ -1483,7 +1491,14 @@ pub(crate) fn queue_op(
     Ok((event.seq, Some(next_id)))
 }
 
-/// Queue a follow-up prompt for the next turn of a session. If the session is
+/// The refs of a message's images, kept on its inbox event.
+fn with_images(mut payload: Value, images: &[ImageRef]) -> Value {
+    if !images.is_empty() {
+        payload["images"] = json!(images);
+    }
+    payload
+}
+
 /// Write a new queued or steered message. When it replaces a pending one, that
 /// one is dismissed first, under the same locks.
 #[allow(clippy::too_many_arguments)]
@@ -1522,6 +1537,7 @@ pub(crate) fn steer_op(
     svc: &Service,
     id: &str,
     text: &str,
+    images: Vec<ImageRef>,
     turn_id: Option<&str>,
     replaced: Option<i64>,
     origin: Option<Value>,
@@ -1561,7 +1577,7 @@ pub(crate) fn steer_op(
         &mut guard,
         &target_turn,
         "inbox_steered",
-        json!({"text": text, "target_turn": target_turn}),
+        with_images(json!({"text": text, "target_turn": target_turn}), &images),
         replaced,
         origin.as_ref(),
     )
@@ -1571,6 +1587,7 @@ pub(crate) fn steer_op(
     let retained = if active.accepting_steer.load(Ordering::Acquire) {
         guard.steers.push_back(InboxMessage {
             seq: event.seq,
+            images,
             text: text.to_owned(),
             origin,
             from: None,
@@ -1597,6 +1614,7 @@ pub(crate) fn redirect_op(
     svc: &Service,
     id: &str,
     text: &str,
+    images: Vec<ImageRef>,
     turn_id: Option<&str>,
     origin: Option<Value>,
     claim: Option<Claim>,
@@ -1624,7 +1642,7 @@ pub(crate) fn redirect_op(
             ));
         }
         let target_turn = active.id.clone();
-        let mut payload = json!({"text": text, "target_turn": target_turn});
+        let mut payload = with_images(json!({"text": text, "target_turn": target_turn}), &images);
         if let Some(origin) = &origin {
             payload["origin"] = origin.clone();
         }
@@ -1655,6 +1673,7 @@ pub(crate) fn redirect_op(
         let _ = history::set_unattended(&svc.state, id, 0);
         let overridden = guard.set_redirect(InboxMessage {
             seq: event.seq,
+            images,
             text: text.to_owned(),
             origin: origin.clone(),
             from: None,
@@ -2361,6 +2380,7 @@ fn user_deliver(
                 svc,
                 target,
                 text,
+                Vec::new(),
                 None,
                 Options {
                     workspace: Some(PathBuf::from(workspace)),
@@ -2375,13 +2395,23 @@ fn user_deliver(
             Ok((seq, false))
         }
         "steer" => {
-            let (_, seq, _) = steer_op(svc, target, text, None, None, None, None, |_, _, _| {
-                Value::Null
-            })?;
+            let (_, seq, _) = steer_op(
+                svc,
+                target,
+                text,
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+                |_, _, _| Value::Null,
+            )?;
             Ok((seq, false))
         }
         "redirect" => {
-            let (_, seq) = redirect_op(svc, target, text, None, None, None, |_, _| Value::Null)?;
+            let (_, seq) = redirect_op(svc, target, text, Vec::new(), None, None, None, |_, _| {
+                Value::Null
+            })?;
             Ok((seq, false))
         }
         _ => Err(OpError::new(
@@ -2695,6 +2725,7 @@ fn send_payload(send: &AgentSend<'_>, depth: u32, target_turn: Option<&str>) -> 
 fn inbox_message(seq: i64, send: &AgentSend<'_>, depth: u32) -> InboxMessage {
     InboxMessage {
         seq,
+        images: Vec::new(),
         text: send.text.to_owned(),
         origin: send.origin.cloned(),
         from: Some(send.from.to_owned()),
@@ -4535,7 +4566,7 @@ fn close(
         return (
             Some(Work {
                 op: TurnOp::Message(message.text),
-                images: Vec::new(),
+                images: message.images,
                 source_seq: Some(message.seq),
                 origin: message.origin,
                 from: message.from,
@@ -4781,6 +4812,7 @@ mod tests {
     fn message(seq: i64) -> InboxMessage {
         InboxMessage {
             seq,
+            images: Vec::new(),
             text: format!("m{seq}"),
             origin: None,
             from: None,
@@ -4922,6 +4954,7 @@ mod tests {
         guard.active = Some(Turn::new("t1".into(), false, 0));
         guard.set_redirect(InboxMessage {
             seq: e2.seq,
+            images: Vec::new(),
             text: "newer-user".into(),
             origin: None,
             from: None,
@@ -4934,6 +4967,7 @@ mod tests {
         });
         guard.held.push_back(InboxMessage {
             seq: e1.seq,
+            images: Vec::new(),
             text: "old-held".into(),
             origin: None,
             from: None,
@@ -4950,6 +4984,7 @@ mod tests {
         guard.redirect = None;
         guard.held.push_back(InboxMessage {
             seq: 99,
+            images: Vec::new(),
             text: "steered".into(),
             origin: None,
             from: Some("other".into()),

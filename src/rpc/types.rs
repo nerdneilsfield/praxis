@@ -293,6 +293,9 @@ pub struct InboxQueueParams {
     pub origin: Option<Origin>,
     #[serde(default)]
     pub client_msg_id: Option<String>,
+    /// Images of the message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageInput>,
 }
 
 /// Result for `inbox/queue`.
@@ -319,6 +322,9 @@ pub struct InboxSteerParams {
     pub origin: Option<Origin>,
     #[serde(default)]
     pub client_msg_id: Option<String>,
+    /// Images of the message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageInput>,
 }
 
 /// Result for `inbox/steer`.
@@ -344,6 +350,9 @@ pub struct InboxRedirectParams {
     pub origin: Option<Origin>,
     #[serde(default)]
     pub client_msg_id: Option<String>,
+    /// Images of the message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageInput>,
 }
 
 /// Result for `inbox/redirect`.

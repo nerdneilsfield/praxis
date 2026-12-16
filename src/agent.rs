@@ -39,6 +39,8 @@ use std::{
 pub(crate) struct InboxMessage {
     pub seq: i64,
     pub text: String,
+    /// Images stored with the message.
+    pub images: Vec<ImageRef>,
     /// The channel user the message came from, when it did not come from a terminal.
     pub origin: Option<Value>,
     /// The session that sent the message, when it was not the user.
@@ -1663,6 +1665,9 @@ impl Session {
                 "content": message.text,
                 "source_seq": message.seq,
             });
+            if !message.images.is_empty() {
+                user["images"] = json!(message.images);
+            }
             if let Some(origin) = message.origin {
                 user["origin"] = origin;
             }
@@ -3029,6 +3034,7 @@ impl LocalAgents {
         let event = history::publish(state, id, turn_id, kind, &payload, |_| {})?;
         let message = InboxMessage {
             seq: event.seq,
+            images: Vec::new(),
             text: text.to_owned(),
             origin: None,
             from: Some(from.to_owned()),
@@ -3371,6 +3377,7 @@ mod tests {
     fn steer(seq: i64, text: &str) -> InboxMessage {
         InboxMessage {
             seq,
+            images: Vec::new(),
             text: text.into(),
             origin: None,
             from: None,

@@ -2024,6 +2024,7 @@ async fn send_inbox(
         InboxAction::Queue {
             session,
             text,
+            images,
             replaces,
         } => {
             let res: InboxQueueResult = client
@@ -2032,6 +2033,7 @@ async fn send_inbox(
                     InboxQueueParams {
                         session_id: session,
                         text,
+                        images,
                         replaces,
                         workspace: Some(cfg.workspace.to_string_lossy().into_owned()),
                         model: cfg.model.clone(),
@@ -2048,6 +2050,7 @@ async fn send_inbox(
         InboxAction::Steer {
             session,
             text,
+            images,
             turn,
             replaces,
         } => {
@@ -2057,6 +2060,7 @@ async fn send_inbox(
                     InboxSteerParams {
                         session_id: session,
                         text,
+                        images,
                         turn_id: Some(turn),
                         replaces,
                         origin: None,
@@ -2070,6 +2074,7 @@ async fn send_inbox(
         InboxAction::Redirect {
             session,
             text,
+            images,
             turn,
         } => {
             let res: InboxRedirectResult = client
@@ -2078,6 +2083,7 @@ async fn send_inbox(
                     InboxRedirectParams {
                         session_id: session,
                         text,
+                        images,
                         turn_id: Some(turn),
                         origin: None,
                         client_msg_id: None,
