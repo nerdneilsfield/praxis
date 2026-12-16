@@ -37,7 +37,7 @@ if [ "$os" = "windows" ]; then
   if command -v pwsh >/dev/null 2>&1; then
     ps="pwsh"
   fi
-  (cd "$staging" && "$ps" -NoProfile -Command "Compress-Archive -Path '${name}${ext}','LICENSE','README.md' -DestinationPath '${out}' -Force")
+  (cd "$staging" && "$ps" -NoProfile -Command "Compress-Archive -Path '${name}${ext}','LICENSE','README.md' -DestinationPath '../../${bundle}.zip' -Force")
   printf '%s\n' "$out"
 else
   tar -C dist -czf "${bundle}.tar.gz" \
