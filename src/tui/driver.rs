@@ -104,7 +104,7 @@ enum Msg {
         backlog: bool,
         event: history::Event,
     },
-    CaughtUp(Vec<SessionSummary>),
+    CaughtUp(Vec<SessionSummary>, i64),
     /// `/name` succeeded: the session and the name now stored.
     Renamed(String, String),
     Moot(String),
@@ -696,7 +696,8 @@ impl Driver {
                     effects
                 }
             }
-            Msg::CaughtUp(sessions) => {
+            Msg::CaughtUp(sessions, cursor) => {
+                self.app.caught_up(cursor);
                 self.app.sync_sessions(&sessions, true);
                 for id in self.app.unnamed() {
                     let title = sessions
@@ -2555,7 +2556,7 @@ async fn watched_once(
                     .await
                     .map(|l| l.sessions)
                     .unwrap_or_default();
-                let _ = tx.send(Msg::CaughtUp(rows));
+                let _ = tx.send(Msg::CaughtUp(rows, *cursor));
             }
             WatchNotification::State { .. } => {}
             WatchNotification::Event { .. } => {

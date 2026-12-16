@@ -476,6 +476,85 @@ fn the_board_lists_children_under_their_parent_and_enter_opens_a_tab() {
 }
 
 #[test]
+fn the_board_sums_up_what_happened_since_the_session_was_last_seen() {
+    let at = |cursor: i64, mut event: Event| {
+        event.cursor = cursor;
+        event
+    };
+    let events = vec![
+        at(
+            10,
+            event(1, "t1", "turn_started", json!({"kind": "message"})),
+        ),
+        at(
+            11,
+            event(
+                2,
+                "t1",
+                "execution_finished",
+                json!({"call_id": "c", "output": "{\"exitCode\":1}"}),
+            ),
+        ),
+        at(
+            12,
+            event(
+                3,
+                "t1",
+                "turn_finished",
+                json!({"text": "all done\n\nlast line"}),
+            ),
+        ),
+        at(20, event(4, "t2", "turn_failed", json!({"reason": "boom"}))),
+    ];
+    let mut app = app();
+    app.caught_up(11);
+    app.peek("p9".into(), Default::default(), events);
+    let summary = app.catch_up("p9").unwrap();
+    // Only what is after the cursor the TUI started at counts.
+    assert_eq!((summary.done, summary.failed, summary.programs), (1, 1, 0));
+    assert_eq!(summary.last.as_deref(), Some("last line"));
+    app.watch(
+        "p9",
+        None,
+        at(21, event(5, "t3", "turn_finished", json!({}))),
+    );
+    assert!(app.news("p9"));
+    app.key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+    app.board_data(
+        vec![crate::history::BoardSession {
+            id: "p9".into(),
+            parent: None,
+            title: "nine".into(),
+            name: None,
+            group: None,
+            failed: false,
+            pending: 0,
+            depth: 0,
+            unattended: 0,
+            limited: false,
+        }],
+        Vec::new(),
+    );
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 12)).unwrap();
+    terminal
+        .draw(|frame| view::fullscreen(&mut app, frame))
+        .unwrap();
+    let screen: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .filter(|symbol| *symbol != " ")
+        .collect();
+    assert!(
+        screen.contains("●新") && screen.contains("自上次查看"),
+        "{screen}"
+    );
+    assert!(screen.contains("›lastline"), "{screen}");
+}
+
+#[test]
 fn the_status_line_names_the_waker_and_the_board_groups_sessions() {
     use crate::history::BoardSession;
     let mut app = app();
@@ -662,7 +741,11 @@ fn a_large_paste_is_sent_in_full_and_kept_when_the_send_fails() {
 #[test]
 fn a_watched_turn_start_does_not_skip_the_events_before_it() {
     let mut app = app();
-    let effects = app.watch("s1", None, event(7, "t1", "turn_started", json!({})));
+    let effects = app.watch(
+        "s1",
+        None,
+        event(7, "t1", "turn_started", json!({"kind": "message"})),
+    );
     assert!(
         matches!(effects.as_slice(), [(_, Effect::Attach { session, after: 0 })] if session == "s1")
     );
@@ -1196,7 +1279,11 @@ fn background_jobs_count_in_status_line_and_list_in_jobs_popup() {
             json!({"childSessionId": "c1", "name": "worker-cedar", "detached": true}),
         ),
     );
-    app.watch("c1", None, event(1, "t1", "turn_started", json!({})));
+    app.watch(
+        "c1",
+        None,
+        event(1, "t1", "turn_started", json!({"kind": "message"})),
+    );
 
     let mut screen = Screen::new(90, 20);
     screen.paint(&mut app);

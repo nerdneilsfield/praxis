@@ -126,6 +126,27 @@ pub enum InboxAction {
     },
 }
 
+/// An event worth a line in the catch-up of a session.
+#[derive(Clone, Copy)]
+enum Note {
+    Done,
+    Failed,
+    Program,
+    ProgramFailed,
+}
+
+/// What happened in a session after the cursor the user last saw.
+pub struct CatchUp {
+    pub done: usize,
+    pub failed: usize,
+    pub programs: usize,
+    pub program_failures: usize,
+    /// Questions and decisions that wait for an answer, whenever they came.
+    pub asking: usize,
+    /// The last line of the answer, when a turn ended.
+    pub last: Option<String>,
+}
+
 /// Work for the driver.
 pub enum Effect {
     Connect,
@@ -306,6 +327,10 @@ pub struct Tab {
     quit_armed: Option<Instant>,
     seen: HashSet<i64>,
     pub last_seq: i64,
+    /// The cursor of the newest event applied.
+    pub last_cursor: i64,
+    /// What happened, for the board's catch-up of a session.
+    log: Vec<(i64, Note)>,
     calls: HashMap<String, (&'static str, String)>,
     last_answer: Option<String>,
     last_assistant_turn: Option<String>,
@@ -374,6 +399,8 @@ impl Tab {
             last_seq: 0,
             calls: HashMap::new(),
             last_answer: None,
+            last_cursor: 0,
+            log: Vec::new(),
             last_assistant_turn: None,
             plain_result: false,
             plain_turn: false,
@@ -431,6 +458,43 @@ impl Tab {
             }],
             None => Vec::new(),
         }
+    }
+
+    /// The summary of what happened after `since`, none when nothing did.
+    /// It is read from the records; no model is asked.
+    pub fn catch_up(&self, since: i64) -> Option<CatchUp> {
+        let count = |want: fn(&Note) -> bool| {
+            self.log
+                .iter()
+                .filter(|(cursor, note)| *cursor > since && want(note))
+                .count()
+        };
+        let done = count(|note| matches!(note, Note::Done));
+        let failed = count(|note| matches!(note, Note::Failed));
+        let program_failures = count(|note| matches!(note, Note::ProgramFailed));
+        let programs = count(|note| matches!(note, Note::Program)) + program_failures;
+        if done + failed + programs + self.questions.len() == 0 {
+            return None;
+        }
+        let last = self
+            .last_answer
+            .as_deref()
+            .filter(|_| done > 0)
+            .and_then(|text| {
+                text.lines()
+                    .rev()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .map(str::to_owned)
+            });
+        Some(CatchUp {
+            done,
+            failed,
+            programs,
+            program_failures,
+            asking: self.questions.len(),
+            last,
+        })
     }
 
     pub fn streaming(&self) -> bool {
@@ -509,6 +573,15 @@ impl Tab {
             return false;
         }
         self.last_seq = self.last_seq.max(event.seq);
+        self.last_cursor = self.last_cursor.max(event.cursor);
+        let note = match event.kind.as_str() {
+            "turn_finished" => Some(Note::Done),
+            "turn_failed" => Some(Note::Failed),
+            _ => None,
+        };
+        if let Some(note) = note {
+            self.log.push((event.cursor, note));
+        }
         self.track_inbox(&event);
         let payload = &event.payload;
         match event.kind.as_str() {
@@ -612,7 +685,16 @@ impl Tab {
                 let id = payload["call_id"].as_str().unwrap_or_default();
                 let (language, code) = self.calls.remove(id).unwrap_or(("shell", String::new()));
                 self.running = None;
-                self.push(Cell::Exec(Exec::finished(language, code, payload)));
+                let exec = Exec::finished(language, code, payload);
+                self.log.push((
+                    event.cursor,
+                    if exec.failed {
+                        Note::ProgramFailed
+                    } else {
+                        Note::Program
+                    },
+                ));
+                self.push(Cell::Exec(exec));
             }
             "model_usage" => {
                 let input = payload["input_tokens"].as_u64().unwrap_or_default();

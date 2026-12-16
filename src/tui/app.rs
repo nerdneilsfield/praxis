@@ -7,7 +7,7 @@ use super::{
     board::{Board, Tell},
     commands,
     popup::{ConfirmKind, Pager, PagerSource, PickerKind, PickerRow, Popup},
-    state::{Effect, InboxAction, Link, Reply, Tab, Unseen, WorkerConfig},
+    state::{CatchUp, Effect, InboxAction, Link, Reply, Tab, Unseen, WorkerConfig},
 };
 use crate::{
     history::{BoardSession, Event},
@@ -98,6 +98,14 @@ pub struct App {
     live: HashMap<String, Live>,
     children: HashMap<String, ChildSession>,
     pub board: Option<Board>,
+    /// The cursor of the last event of each session the user looked at, kept
+    /// in memory for this run of the TUI only.
+    viewed: HashMap<String, i64>,
+    /// The cursor of the newest turn end or decision of each session.
+    heard_at: HashMap<String, i64>,
+    /// The cursor of the history when the TUI started: what happened before
+    /// it counts as seen.
+    baseline: i64,
     pub frame: usize,
     /// The screen and the scrollback have to be written again.
     pub reflow: bool,
@@ -181,6 +189,9 @@ impl App {
             live: HashMap::new(),
             children: HashMap::new(),
             board: None,
+            viewed: HashMap::new(),
+            heard_at: HashMap::new(),
+            baseline: 0,
             frame: 0,
             reflow: false,
             quit: false,
@@ -285,6 +296,7 @@ impl App {
     /// the one that is opened.
     fn add(&mut self, tab: Tab) -> u64 {
         let id = tab.id;
+        self.leave();
         self.board = None;
         self.peeks.clear();
         let blank = &self.tabs[self.active];
@@ -315,6 +327,7 @@ impl App {
     }
 
     pub fn switch(&mut self, index: usize) {
+        self.leave();
         self.board = None;
         self.peeks.clear();
         if index < self.tabs.len() && index != self.active {
@@ -334,6 +347,7 @@ impl App {
 
     /// The shown tab goes away; its session carries on in the daemon.
     pub fn close(&mut self) {
+        self.leave();
         self.tabs.remove(self.active);
         if self.tabs.is_empty() {
             let tab = self.make(None, Default::default(), None);
@@ -536,7 +550,44 @@ impl App {
 
     // ---- the board --------------------------------------------------------
 
+    /// The user stops looking at the shown session: what it has done so far
+    /// is seen.
+    fn leave(&mut self) {
+        if self.board.is_some() {
+            return;
+        }
+        let tab = &self.tabs[self.active];
+        if let Some(session) = &tab.session {
+            self.viewed.insert(session.clone(), tab.last_cursor);
+        }
+    }
+
+    /// The history cursor of the daemon when the TUI caught up with it.
+    pub fn caught_up(&mut self, cursor: i64) {
+        if self.baseline == 0 {
+            self.baseline = cursor;
+        }
+    }
+
+    fn since(&self, session: &str) -> i64 {
+        self.viewed.get(session).copied().unwrap_or(self.baseline)
+    }
+
+    /// A turn ended or a decision opened in the session after the user last
+    /// looked at it.
+    pub fn news(&self, session: &str) -> bool {
+        self.heard_at
+            .get(session)
+            .is_some_and(|cursor| *cursor > self.since(session))
+    }
+
+    /// What happened in the session since the user last looked at it.
+    pub fn catch_up(&self, session: &str) -> Option<CatchUp> {
+        self.showing(session)?.catch_up(self.since(session))
+    }
+
     fn open_board(&mut self) -> Effects {
+        self.leave();
         self.board = Some(Board::new());
         vec![(self.tabs[self.active].id, Effect::Refresh)]
     }
@@ -1021,6 +1072,12 @@ impl App {
     /// shows the session applies it; for the others it is only remembered.
     pub fn watch(&mut self, session: &str, title: Option<String>, event: Event) -> Effects {
         self.heard(session, title, &event);
+        if matches!(
+            event.kind.as_str(),
+            "turn_finished" | "turn_failed" | "decision_opened"
+        ) {
+            self.heard_at.insert(session.to_owned(), event.cursor);
+        }
         self.note_board(session, &event);
         match event.kind.as_str() {
             "agent_spawned" => {

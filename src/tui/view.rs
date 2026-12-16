@@ -6,7 +6,7 @@ use super::{
     cell::{self, Cell},
     markdown,
     popup::{Ask, ConfirmKind, Pager, PagerSource, Picker, PickerKind, Popup},
-    state::{End, Link, Tab},
+    state::{CatchUp, End, Link, Tab},
     term::Term,
     theme,
 };
@@ -1459,6 +1459,9 @@ fn board_row(
     ));
     let (state, color) = row_state(app, session);
     spans.push(Span::styled(format!("  {state}"), theme::fg(color)));
+    if app.news(&session.id) {
+        spans.push(Span::styled("  ● 新", theme::fg(theme::WARN)));
+    }
     spans.push(Span::styled(
         format!("  唤醒{}", session.depth),
         theme::muted(),
@@ -1554,12 +1557,14 @@ fn progress(
         ),
     ]);
     cut(head, pane.width).render(Rect::new(pane.x, pane.y, pane.width, 1), buffer);
-    let rest = Rect::new(
-        pane.x,
-        pane.y + 1,
-        pane.width,
-        pane.height.saturating_sub(1),
-    );
+    let mut top = pane.y + 1;
+    if let Some(catch_up) = app.catch_up(session) {
+        for line in catch_up_lines(&catch_up) {
+            cut(line, pane.width).render(Rect::new(pane.x, top, pane.width, 1), buffer);
+            top += 1;
+        }
+    }
+    let rest = Rect::new(pane.x, top, pane.width, pane.bottom().saturating_sub(top));
     let mut lines = match app.showing(session) {
         Some(tab) => records(tab, rest.width, false, app.show_reasoning, app.frame),
         None => vec![Line::styled("读取中…", theme::muted())],
@@ -1580,6 +1585,34 @@ fn progress(
         rest,
         buffer,
     );
+}
+
+/// The lines that say what happened since the user last looked.
+fn catch_up_lines(catch_up: &CatchUp) -> Vec<Line<'static>> {
+    let mut parts = Vec::new();
+    if catch_up.done > 0 {
+        parts.push(format!("完成 {} 回合", catch_up.done));
+    }
+    if catch_up.failed > 0 {
+        parts.push(format!("失败 {} 回合", catch_up.failed));
+    }
+    if catch_up.programs > 0 {
+        parts.push(format!(
+            "执行 {} 次（失败 {}）",
+            catch_up.programs, catch_up.program_failures
+        ));
+    }
+    if catch_up.asking > 0 {
+        parts.push(format!("待回答 {}", catch_up.asking));
+    }
+    let mut lines = vec![Line::styled(
+        format!("自上次查看：{}", parts.join(" · ")),
+        theme::fg(theme::WARN),
+    )];
+    if let Some(last) = &catch_up.last {
+        lines.push(Line::styled(format!("› {last}"), theme::muted()));
+    }
+    lines
 }
 
 /// The records of a tab as the scrollback has them, and what is live.
