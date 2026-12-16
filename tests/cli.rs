@@ -580,3 +580,65 @@ fn session_goal_commands_set_show_and_clear() {
     assert_eq!(shown.status.code(), Some(0), "{}", stderr(&shown));
     assert_eq!(String::from_utf8_lossy(&shown.stdout).trim(), "no goal");
 }
+
+#[test]
+fn session_todo_set_does_not_fetch_history() {
+    let fixture = Fixture::new("todo-set");
+    let sock = fixture.root.path().join("daemon.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let seen = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+        let mut methods = Vec::new();
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap() > 0 {
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let id = req["id"].clone();
+            let method = req["method"].as_str().unwrap_or_default().to_owned();
+            let result = match method.as_str() {
+                "initialize" => json!({
+                    "protocol": praxis::rpc::PROTOCOL_VERSION,
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "build": praxis::rpc::build_id(),
+                    "build_match": true,
+                    "pid": std::process::id(),
+                }),
+                "session/resolve" => json!({"session_id": "s1"}),
+                "control/apply" => json!({"report": "todo 0/1"}),
+                other => {
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {"code": -32000, "message": format!("unexpected {other}")}
+                    });
+                    writeln!(writer, "{resp}").unwrap();
+                    methods.push(method);
+                    break;
+                }
+            };
+            methods.push(method);
+            writeln!(
+                writer,
+                "{}",
+                json!({"jsonrpc": "2.0", "id": id, "result": result})
+            )
+            .unwrap();
+            line.clear();
+        }
+        methods
+    });
+
+    let set = fixture
+        .command()
+        .args(["session", "s1", "todo", "set", "one"])
+        .output()
+        .unwrap();
+    let methods = seen.join().unwrap();
+    assert_eq!(set.status.code(), Some(0), "{}", stderr(&set));
+    assert!(
+        !methods.iter().any(|m| m == "session/history"),
+        "{methods:?}"
+    );
+    assert_eq!(String::from_utf8_lossy(&set.stdout).trim(), "todo 0/1");
+}

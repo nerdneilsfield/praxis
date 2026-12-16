@@ -2020,68 +2020,71 @@ fn session_command(
                     }
                 }
             }
-            Todo { action } => {
-                let result: SessionHistoryResult = client
-                    .request(
-                        "session/history",
-                        SessionHistoryParams {
-                            session_id: id.to_owned(),
-                            after: 0,
-                            limit: None,
-                            origin: None,
-                        },
-                    )
-                    .await
-                    .map_err(rpc_error)?;
-                let mut items: Vec<TodoItem> = result
-                    .events
-                    .into_iter()
-                    .rev()
-                    .find(|event| event.kind == "todo_updated")
-                    .map(|event| serde_json::from_value(event.payload["items"].clone()))
-                    .transpose()?
-                    .unwrap_or_default();
-                match action {
-                    TodoAction::Show { json } => {
-                        if json {
-                            out_json(&json!({"session_id": id, "items": items}))?;
-                        } else if items.is_empty() {
-                            out("no todo items")?;
-                        } else {
-                            for item in &items {
-                                out(format!("{}. [{}] {}", item.id, item.status, item.text))?;
+            Todo { action } => match action {
+                TodoAction::Set { items: texts } => {
+                    let inputs = texts.into_iter().map(TodoInput::Text).collect();
+                    apply_control(ControlOp::SetTodo(inputs)).await?;
+                }
+                action => {
+                    let result: SessionHistoryResult = client
+                        .request(
+                            "session/history",
+                            SessionHistoryParams {
+                                session_id: id.to_owned(),
+                                after: 0,
+                                limit: None,
+                                origin: None,
+                            },
+                        )
+                        .await
+                        .map_err(rpc_error)?;
+                    let mut items: Vec<TodoItem> = result
+                        .events
+                        .into_iter()
+                        .rev()
+                        .find(|event| event.kind == "todo_updated")
+                        .map(|event| serde_json::from_value(event.payload["items"].clone()))
+                        .transpose()?
+                        .unwrap_or_default();
+                    match action {
+                        TodoAction::Show { json } => {
+                            if json {
+                                out_json(&json!({"session_id": id, "items": items}))?;
+                            } else if items.is_empty() {
+                                out("no todo items")?;
+                            } else {
+                                for item in &items {
+                                    out(format!("{}. [{}] {}", item.id, item.status, item.text))?;
+                                }
                             }
                         }
-                    }
-                    TodoAction::Set { items: texts } => {
-                        let inputs = texts.into_iter().map(TodoInput::Text).collect();
-                        apply_control(ControlOp::SetTodo(inputs)).await?;
-                    }
-                    TodoAction::Update {
-                        id: item_id,
-                        status,
-                        text,
-                    } => {
-                        let item = items
-                            .iter_mut()
-                            .find(|item| item.id == item_id)
-                            .ok_or_else(|| format!("unknown todo id {item_id}"))?;
-                        if let Some(status) = status {
-                            item.status = status;
+                        TodoAction::Update {
+                            id: item_id,
+                            status,
+                            text,
+                        } => {
+                            let item = items
+                                .iter_mut()
+                                .find(|item| item.id == item_id)
+                                .ok_or_else(|| format!("unknown todo id {item_id}"))?;
+                            if let Some(status) = status {
+                                item.status = status;
+                            }
+                            if let Some(text) = text {
+                                item.text = text;
+                            }
+                            let inputs = items
+                                .iter()
+                                .map(|item| {
+                                    TodoInput::item(item.id, item.text.clone(), item.status.clone())
+                                })
+                                .collect();
+                            apply_control(ControlOp::SetTodo(inputs)).await?;
                         }
-                        if let Some(text) = text {
-                            item.text = text;
-                        }
-                        let inputs = items
-                            .iter()
-                            .map(|item| {
-                                TodoInput::item(item.id, item.text.clone(), item.status.clone())
-                            })
-                            .collect();
-                        apply_control(ControlOp::SetTodo(inputs)).await?;
+                        TodoAction::Set { .. } => unreachable!(),
                     }
                 }
-            }
+            },
             Worktree(WorktreeOp::Remove { force }) => {
                 let _: EmptyResult = client
                     .request(
