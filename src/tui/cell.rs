@@ -17,6 +17,42 @@ use unicode_width::UnicodeWidthStr;
 /// Lines of a failed execution's result the folded record shows.
 const TAIL: usize = 3;
 
+/// Code lines, output lines and diff lines the light level keeps.
+const LIGHT_CODE: usize = 12;
+const LIGHT_OUTPUT: usize = 20;
+const LIGHT_DIFF: usize = 40;
+
+/// How much of an execution and of reasoning is shown; Ctrl+O cycles it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Detail {
+    #[default]
+    Folded,
+    Light,
+    Full,
+}
+
+impl Detail {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Folded => Self::Light,
+            Self::Light => Self::Full,
+            Self::Full => Self::Folded,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Folded => "折叠",
+            Self::Light => "轻度展开",
+            Self::Full => "完全展开",
+        }
+    }
+}
+
+fn omitted(count: usize) -> Line<'static> {
+    Line::styled(format!("  … 省略 {count} 行"), theme::muted())
+}
+
 /// The first span of a line of a card. It is drawn as a bar down every row
 /// the line takes, so wrapped rows keep it.
 const BAR: &str = "┃ ";
@@ -161,18 +197,44 @@ impl Exec {
         separated(card(lines, self.color()))
     }
 
-    /// All of the code and the result. Their lines are marked as code so
-    /// that they are not wrapped.
-    fn full(&self, width: u16) -> Vec<Line<'static>> {
+    /// The code and the result, all of it or the light part. Their lines
+    /// are marked as code so that they are not wrapped.
+    fn expanded(&self, width: u16, detail: Detail) -> Vec<Line<'static>> {
+        let light = detail == Detail::Light;
         let mut lines = vec![self.header(width)];
         let code = Style::default().bg(theme::code_bg());
-        for line in self.code.lines() {
+        let source: Vec<&str> = self.code.lines().collect();
+        let keep = if light {
+            LIGHT_CODE.min(source.len())
+        } else {
+            source.len()
+        };
+        for line in &source[..keep] {
             lines.push(Line::styled(format!("  {line}"), code));
+        }
+        if keep < source.len() {
+            lines.push(omitted(source.len() - keep));
         }
         if !self.output.is_empty() {
             lines.push(Line::styled("结果", theme::muted()));
-            for line in self.output.lines() {
-                lines.push(Line::styled(format!("  {line}"), code));
+            let rows: Vec<&str> = self.output.lines().collect();
+            let diff = rows
+                .iter()
+                .any(|row| row.starts_with("@@") || row.starts_with("diff --git"));
+            let (from, to) = match (light, diff) {
+                (false, _) => (0, rows.len()),
+                (true, true) => (0, LIGHT_DIFF.min(rows.len())),
+                (true, false) => (rows.len().saturating_sub(LIGHT_OUTPUT), rows.len()),
+            };
+            if from > 0 {
+                lines.push(omitted(from));
+            }
+            for row in &rows[from..to] {
+                let style = if diff { theme::diff_color(row) } else { code };
+                lines.push(Line::styled(format!("  {row}"), style));
+            }
+            if to < rows.len() {
+                lines.push(omitted(rows.len() - to));
             }
         }
         if self.truncated {
@@ -186,7 +248,7 @@ impl Exec {
 }
 
 impl Running {
-    pub fn lines(&self, width: u16, expanded: bool, frame: usize) -> Vec<Line<'static>> {
+    pub fn lines(&self, width: u16, detail: Detail, frame: usize) -> Vec<Line<'static>> {
         const SPINNER: [&str; 4] = ["⠋", "⠙", "⠸", "⠴"];
         let name = language_name(self.language);
         let elapsed = format!("  {}s", self.started.elapsed().as_secs());
@@ -200,21 +262,28 @@ impl Running {
             Span::raw(truncate(first_line(&self.code), room)),
             Span::styled(elapsed, theme::muted()),
         ])];
-        if expanded {
+        if detail != Detail::Folded {
+            let source: Vec<&str> = self.code.lines().collect();
+            let keep = match detail {
+                Detail::Light => LIGHT_CODE.min(source.len()),
+                _ => source.len(),
+            };
             lines.extend(
-                self.code
-                    .lines()
+                source[..keep]
+                    .iter()
                     .map(|line| Line::styled(format!("  {line}"), theme::muted())),
             );
+            if keep < source.len() {
+                lines.push(omitted(source.len() - keep));
+            }
         }
         separated(card(lines, theme::WARN))
     }
 }
 
 impl Cell {
-    /// The lines of the record; `expanded` shows an execution and reasoning
-    /// in full.
-    pub fn lines(&self, width: u16, expanded: bool) -> Vec<Line<'static>> {
+    /// The lines of the record at the level of `detail`.
+    pub fn lines(&self, width: u16, detail: Detail) -> Vec<Line<'static>> {
         match self {
             Self::User {
                 text,
@@ -250,9 +319,9 @@ impl Cell {
                 separated(card(lines, theme::VIOLET))
             }
             Self::Assistant { text, head } => answer(text, width, *head),
-            Self::Reasoning(text) => reasoning(text, expanded),
-            Self::Exec(exec) if expanded => exec.full(width),
-            Self::Exec(exec) => exec.folded(width),
+            Self::Reasoning(text) => reasoning(text, detail),
+            Self::Exec(exec) if detail == Detail::Folded => exec.folded(width),
+            Self::Exec(exec) => exec.expanded(width, detail),
             Self::Notice(text) => text
                 .lines()
                 .enumerate()
@@ -277,19 +346,33 @@ impl Cell {
     }
 }
 
-/// Reasoning as one line with its length, followed by its text when `open`.
-pub fn reasoning(text: &str, open: bool) -> Vec<Line<'static>> {
+/// Reasoning as one line with its length, followed by its text unless
+/// folded; the light level keeps the first lines.
+pub fn reasoning(text: &str, detail: Detail) -> Vec<Line<'static>> {
     let text = text.trim();
-    let mark = if open { "▾" } else { "▸" };
+    let mark = if detail == Detail::Folded {
+        "▸"
+    } else {
+        "▾"
+    };
     let mut lines = vec![Line::styled(
         format!("{mark} 思考 · {} 字", text.chars().count()),
         theme::muted(),
     )];
-    if open {
+    if detail != Detail::Folded {
+        let rows: Vec<&str> = text.lines().collect();
+        let keep = match detail {
+            Detail::Light => LIGHT_CODE.min(rows.len()),
+            _ => rows.len(),
+        };
         lines.extend(
-            text.lines()
+            rows[..keep]
+                .iter()
                 .map(|line| Line::styled(format!("  {line}"), theme::muted())),
         );
+        if keep < rows.len() {
+            lines.push(omitted(rows.len() - keep));
+        }
     }
     separated(lines)
 }

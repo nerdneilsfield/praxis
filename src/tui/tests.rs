@@ -3,7 +3,7 @@
 
 use super::{
     app::App,
-    cell::Cell,
+    cell::{Cell, Detail, Exec},
     popup::{self, PickerKind, PickerRow},
     state::{Effect, Link, Reply, WorkerConfig},
     term::Term,
@@ -228,19 +228,6 @@ fn a_running_execution_is_visible_and_its_summary_names_the_output() {
         "no longer running"
     );
     insta::assert_snapshot!("execution_summary", text.join("\n"));
-
-    // Expanded, the whole code and the whole output follow the header.
-    app.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
-    app.printed = 0;
-    let mut screen = Screen::new(70, 60);
-    screen.paint(&mut app);
-    let text = screen.text();
-    for needle in ["print('rows')", "row 1", "row 30", "outputId out-7"] {
-        assert!(
-            text.iter().any(|row| row.contains(needle)),
-            "{needle}: {text:#?}"
-        );
-    }
 }
 
 #[test]
@@ -997,7 +984,7 @@ fn tool_output_shows_control_characters_escaped() {
             "output": json!({"exitCode": 0, "output": "safe\x1b[2Jtail \u{202e}txt.exe\nA\tB"}).to_string(),
         }),
     ));
-    app.expanded = true;
+    app.detail = Detail::Full;
     screen.paint(&mut app);
     let text = screen.joined();
     assert!(
@@ -1562,7 +1549,7 @@ fn reasoning_is_one_folded_line_until_ctrl_o_opens_every_one() {
     assert!(!text.contains("stored thought") && !text.contains("live thought"));
 
     app.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
-    assert!(app.expanded && app.reflow);
+    assert!(app.detail == Detail::Light && app.reflow);
     app.printed = 0;
     let mut screen = Screen::new(60, 24);
     screen.paint(&mut app);
@@ -2045,4 +2032,88 @@ fn timeline_keys_jump_to_the_start_the_latest_reply_and_the_end() {
             .iter()
             .any(|row| row.contains("question 6"))
     );
+}
+
+fn exec_rows(output: &str, detail: Detail) -> Vec<String> {
+    let code = (1..=30)
+        .map(|n| format!("code {n}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let payload = json!({
+        "duration_ms": 5,
+        "output": json!({"exitCode": 0, "output": output}).to_string(),
+    });
+    let cell = Cell::Exec(Exec::finished("python", code, &payload));
+    cell.lines(80, detail)
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn execution_detail_levels_cut_code_and_output() {
+    let output = (1..=50)
+        .map(|n| format!("out {n}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let count = |rows: &[String], prefix: &str| rows.iter().filter(|r| r.contains(prefix)).count();
+
+    let folded = exec_rows(&output, Detail::Folded);
+    assert_eq!(count(&folded, "code "), 1, "{folded:#?}");
+    assert_eq!(count(&folded, "out "), 0);
+
+    let light = exec_rows(&output, Detail::Light);
+    // The header holds the first code line, so 12 code rows plus the header.
+    assert_eq!(count(&light, "code "), 13, "{light:#?}");
+    assert_eq!(count(&light, "out "), 20);
+    assert!(light.iter().any(|r| r.contains("省略 18 行")));
+    assert!(light.iter().any(|r| r.contains("省略 30 行")));
+    assert!(
+        light.iter().any(|r| r.contains("out 50")) && !light.iter().any(|r| r.contains("out 30"))
+    );
+
+    let full = exec_rows(&output, Detail::Full);
+    assert_eq!(count(&full, "code "), 31);
+    assert_eq!(count(&full, "out "), 50);
+    assert_eq!(count(&full, "省略"), 0);
+}
+
+#[test]
+fn light_detail_keeps_the_head_of_a_diff_in_diff_colours() {
+    let mut diff = vec![
+        "diff --git a/f b/f".to_owned(),
+        "@@ -1,60 +1,60 @@".to_owned(),
+    ];
+    diff.extend((1..=60).map(|n| format!("+added {n}")));
+    let code = "git diff".to_owned();
+    let payload = json!({
+        "duration_ms": 5,
+        "output": json!({"exitCode": 0, "output": diff.join("\n")}).to_string(),
+    });
+    let lines = Cell::Exec(Exec::finished("shell", code, &payload)).lines(80, Detail::Light);
+    let text: Vec<String> = lines
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect()
+        })
+        .collect();
+    assert!(text.iter().any(|r| r.contains("diff --git")), "{text:#?}");
+    assert!(
+        text.iter().any(|r| r.contains("+added 38"))
+            && !text.iter().any(|r| r.contains("+added 39"))
+    );
+    assert!(text.iter().any(|r| r.contains("省略 22 行")));
+    let added = lines
+        .iter()
+        .find(|l| l.to_string().contains("+added 1"))
+        .unwrap();
+    assert_eq!(added.style, super::theme::diff_color("+added 1"));
 }

@@ -5,6 +5,7 @@
 
 use super::{
     board::{Board, Tell},
+    cell::Detail,
     commands,
     pictures::Pictures,
     popup::{ConfirmKind, Pager, PagerSource, PickerKind, PickerRow, Popup},
@@ -124,8 +125,8 @@ pub struct App {
     pub drag: Option<(Position, Position)>,
     /// Nicknames learned from create, list, show and `/name`.
     names: HashMap<String, String>,
-    /// Ctrl+O: executions and reasoning show their code and output in full.
-    pub expanded: bool,
+    /// Ctrl+O: how much of executions and reasoning is shown.
+    pub detail: Detail,
     /// The images the full-screen timeline draws.
     pub pictures: Pictures,
     /// Ctrl+X was pressed: the next key picks a tab action.
@@ -178,7 +179,7 @@ impl App {
             layout: Layout::default(),
             drag: None,
             names: HashMap::new(),
-            expanded: false,
+            detail: Detail::Folded,
             pictures,
             leader: false,
         }
@@ -362,15 +363,8 @@ impl App {
             return self.leader_key(key);
         }
         if ctrl && key.code == KeyCode::Char('o') {
-            self.expanded = !self.expanded;
-            self.hint = Some(
-                if self.expanded {
-                    "详情：展开"
-                } else {
-                    "详情：折叠"
-                }
-                .to_owned(),
-            );
+            self.detail = self.detail.next();
+            self.hint = Some(format!("详情：{}", self.detail.name()));
             self.reflow = true;
             return Vec::new();
         }
