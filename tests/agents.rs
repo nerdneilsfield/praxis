@@ -4320,14 +4320,22 @@ fn running_model_forks_count_toward_max_running() -> Result<()> {
     gateway.respond(python(
         "await praxis.fork('first fork')\ntry:\n    await praxis.fork('second fork')\n    print('SECOND_STARTED')\nexcept Exception as error:\n    print('SECOND_REFUSED', error)",
     ))?;
-    let parent = gateway.request(Duration::from_secs(10))?;
-    let output = tool_blob(&parent);
-    assert!(output.contains("SECOND_REFUSED"), "{output}");
-    assert!(output.contains("max_running"), "{output}");
-    gateway.respond(final_answer("parent done"))?;
-    let child = gateway.request(Duration::from_secs(10))?;
-    assert!(has_user(&child, "first fork"), "{child}");
-    gateway.respond(final_answer("first done"))?;
+    // The first fork's request and the parent's next one race.
+    let (mut parent_seen, mut fork_seen) = (false, false);
+    for _ in 0..2 {
+        let request = gateway.request(Duration::from_secs(10))?;
+        if has_user(&request, "first fork") {
+            fork_seen = true;
+            gateway.respond(final_answer("first done"))?;
+        } else {
+            let output = tool_blob(&request);
+            assert!(output.contains("SECOND_REFUSED"), "{output}");
+            assert!(output.contains("max_running"), "{output}");
+            parent_seen = true;
+            gateway.respond(final_answer("parent done"))?;
+        }
+    }
+    assert!(parent_seen && fork_seen);
     drop(daemon);
     Ok(())
 }
@@ -4347,14 +4355,22 @@ fn sending_to_an_idle_model_fork_respects_max_running() -> Result<()> {
     gateway.respond(python(
         "idle = await praxis.fork()\nawait praxis.fork('busy fork')\ntry:\n    await idle.send('wake up')\n    print('WOKEN')\nexcept Exception as error:\n    print('WAKE_REFUSED', error)",
     ))?;
-    let parent = gateway.request(Duration::from_secs(10))?;
-    let output = tool_blob(&parent);
-    assert!(output.contains("WAKE_REFUSED"), "{output}");
-    assert!(output.contains("max_running"), "{output}");
-    gateway.respond(final_answer("parent done"))?;
-    let child = gateway.request(Duration::from_secs(10))?;
-    assert!(has_user(&child, "busy fork"), "{child}");
-    gateway.respond(final_answer("busy done"))?;
+    // The busy fork's first request and the parent's next one race.
+    let (mut parent_seen, mut fork_seen) = (false, false);
+    for _ in 0..2 {
+        let request = gateway.request(Duration::from_secs(10))?;
+        if has_user(&request, "busy fork") {
+            fork_seen = true;
+            gateway.respond(final_answer("busy done"))?;
+        } else {
+            let output = tool_blob(&request);
+            assert!(output.contains("WAKE_REFUSED"), "{output}");
+            assert!(output.contains("max_running"), "{output}");
+            parent_seen = true;
+            gateway.respond(final_answer("parent done"))?;
+        }
+    }
+    assert!(parent_seen && fork_seen);
     drop(daemon);
     Ok(())
 }

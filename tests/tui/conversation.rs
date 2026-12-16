@@ -170,7 +170,8 @@ fn conversation_tools_copy_revert_fork_and_resume() {
     run_git(&["config", "user.name", "Praxis Test"]);
     run_git(&["config", "user.email", "praxis@example.invalid"]);
     run_git(&["config", "commit.gpgsign", "false"]);
-    run_git(&["add", "tracked.txt"]);
+    // The fixture skill is committed, so /diff shows only what the turn changed.
+    run_git(&["add", "tracked.txt", ".agents"]);
     run_git(&["commit", "-q", "-m", "initial"]);
     ui.start();
 
@@ -203,16 +204,19 @@ fn conversation_tools_copy_revert_fork_and_resume() {
     // Ctrl+T shows every execution in full on the alternate screen.
     ui.send("\x14");
     // The pager can reach the pty in pieces; wait for the whole page.
-    let full = ui.wait_for(
-        |screen| screen.contains("完整记录") && screen.contains("printf background"),
+    ui.wait_for(
+        |screen| {
+            [
+                "完整记录",
+                "结果",
+                "taskId",
+                "printf background",
+                "created-by-tui.txt",
+            ]
+            .iter()
+            .all(|part| screen.contains(part))
+        },
         "the full record",
-    );
-    assert!(
-        full.contains("结果")
-            && full.contains("taskId")
-            && full.contains("printf background")
-            && full.contains("created-by-tui.txt"),
-        "{full}"
     );
     ui.send("\x1b");
     ui.wait_idle();
