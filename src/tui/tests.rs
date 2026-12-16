@@ -2117,3 +2117,47 @@ fn light_detail_keeps_the_head_of_a_diff_in_diff_colours() {
         .unwrap();
     assert_eq!(added.style, super::theme::diff_color("+added 1"));
 }
+
+#[test]
+fn changed_files_show_a_line_folded_and_a_capped_diff_when_light() {
+    let mut diff = String::from("--- a/f.rs\n+++ b/f.rs\n@@ -0,0 +1,60 @@\n");
+    diff.extend((1..=60).map(|n| format!("+row {n}\n")));
+    let payload = json!({"turn_id": "t1", "files": [
+        {"path": "f.rs", "status": "added", "added": 60, "removed": 0, "binary": false, "diff": diff},
+        {"path": "img.png", "status": "modified", "added": 0, "removed": 0, "binary": true, "diff": null},
+    ]});
+    let mut app = app();
+    app.apply(event(1, "t1", "workspace_changed", payload));
+    let rows = |detail| -> Vec<String> {
+        app.cells[0]
+            .lines(80, detail)
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect()
+    };
+    let folded = rows(Detail::Folded);
+    assert!(
+        folded
+            .iter()
+            .any(|r| r.contains("✎ 改动 2 个文件  +60 −0  f.rs img.png")),
+        "{folded:#?}"
+    );
+    assert!(!folded.iter().any(|r| r.contains("+row 1")));
+    let light = rows(Detail::Light);
+    assert!(light.iter().any(|r| r.contains("f.rs  +60 −0  added")));
+    assert!(
+        light
+            .iter()
+            .any(|r| r.contains("img.png") && r.contains("二进制"))
+    );
+    assert!(
+        light.iter().any(|r| r.contains("+row 37")) && !light.iter().any(|r| r.contains("+row 38"))
+    );
+    assert!(light.iter().any(|r| r.contains("省略 23 行")));
+    assert!(rows(Detail::Full).iter().any(|r| r.contains("+row 60")));
+}

@@ -826,3 +826,51 @@ fn cli_revert_asks_on_a_terminal_and_never_accepts_without_one() -> Result<()> {
         .output()?;
     Ok(())
 }
+
+#[test]
+fn a_turn_that_changes_files_writes_one_workspace_changed_event() -> Result<()> {
+    let dir = root("undo-changed-event")?;
+    let root = dir.path();
+    let workspace = root.join("work");
+    fs::create_dir_all(&workspace)?;
+    fs::write(workspace.join("old.txt"), "one\ntwo\n")?;
+    let config = config(&workspace, root)?;
+    let mut model = Fixture {
+        replies: VecDeque::from([
+            call("printf 'one\\nTWO\\n' > old.txt; printf 'new\\n' > new.txt"),
+            reply("done"),
+            call("true"),
+            reply("nothing"),
+        ]),
+    };
+    let mut session = Session::create(&config)?;
+    let id = session.id().to_owned();
+    session.turn(&mut model, "edit and create")?;
+    session.turn(&mut model, "change nothing")?;
+
+    let db = Connection::open(root.join("state/history.db"))?;
+    let mut statement =
+        db.prepare("SELECT payload FROM events WHERE session_id=?1 AND kind='workspace_changed'")?;
+    let payloads: Vec<Value> = statement
+        .query_map([&id], |row| row.get::<_, String>(0))?
+        .map(|text| Ok(serde_json::from_str(&text?)?))
+        .collect::<Result<_>>()?;
+    assert_eq!(payloads.len(), 1, "{payloads:?}");
+    let files = payloads[0]["files"].as_array().unwrap();
+    let file = |path: &str| files.iter().find(|file| file["path"] == path).unwrap();
+    let edited = file("old.txt");
+    assert_eq!(edited["status"], "modified");
+    assert_eq!(
+        (edited["added"].as_u64(), edited["removed"].as_u64()),
+        (Some(1), Some(1))
+    );
+    let diff = edited["diff"].as_str().unwrap();
+    assert!(
+        diff.contains("--- a/old.txt") && diff.contains("-two") && diff.contains("+TWO"),
+        "{diff}"
+    );
+    let created = file("new.txt");
+    assert_eq!(created["status"], "added");
+    assert!(created["diff"].as_str().unwrap().contains("+new"));
+    Ok(())
+}

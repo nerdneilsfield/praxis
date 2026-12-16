@@ -8,6 +8,7 @@ default = ["local"]
 local = [
     "dep:rusqlite",
     "dep:libc",
+    "dep:similar",
     "dep:indexmap",
     "dep:rmcp",
     "dep:serde-saphyr",
@@ -39,6 +40,7 @@ toml = "1.2"
 serde = { version = "1.0.230", features = ["derive"] }
 sha2 = "0.10.9"
 libc = { version = "0.2.191", optional = true }
+similar = { version = "3", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "sync", "net", "io-util", "io-std", "fs", "process", "signal"] }
 jsonrpsee = { version = "0.26", features = ["async-client", "jsonrpsee-types"] }
 schemars = "1"

@@ -252,6 +252,7 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 | `context_compact_requested` | 工作视图 | 可选 `instructions`（模型调用 `praxis.context.compact()` 的登记，下一次模型请求前由 Core 执行） |
 | `model_retry` | 通知 | `attempt`、`delay_ms`、`error` |
 | `todo_updated` | 工作视图 | `items`（每项 `id`、`text`、`status`，`status` 为 `pending`、`in_progress` 或 `done`；每次替换整个列表） |
+| `workspace_changed` | 撤销异常 | `turn_id`、`files`（每项 `path`、`status`：`added`、`deleted`、`modified` 或 `mode`，`added`、`removed` 行数，`binary`，`diff` 为带 3 行上下文的统一 diff 或 `null`，`truncated`）；回合结束、工作区快照完成且有文件变化时写入一条，没有变化不写。一条事件的 diff 文本总计最多 256 KB，超出的文件只留行数并置 `truncated`；二进制或非 UTF-8 文件置 `binary` 且无 diff |
 | `workspace_snapshot_unavailable` | 撤销异常 | `error` |
 | `hook_output` | 钩子 | `event`、`text`；回合结束时钩子的输出，或没有模型读取的钩子输出，只展示给用户 |
 

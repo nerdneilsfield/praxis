@@ -3,7 +3,7 @@
 //! here reads a file or a socket.
 
 use super::{
-    cell::{Cell, Exec, Running},
+    cell::{self, Cell, Exec, Running},
     commands::{self, Command, Query},
     editor::Editor,
     markdown,
@@ -745,6 +745,12 @@ impl Tab {
                     },
                 ));
                 self.push(Cell::Exec(exec));
+            }
+            "workspace_changed" => {
+                let files = cell::Change::parse(payload);
+                if !files.is_empty() {
+                    self.push(Cell::Changes(files));
+                }
             }
             "model_usage" => {
                 let input = payload["input_tokens"].as_u64().unwrap_or_default();

@@ -78,6 +78,8 @@ pub enum Cell {
     /// reasoning is shown.
     Reasoning(String),
     Exec(Exec),
+    /// The files a turn changed, from a `workspace_changed` event.
+    Changes(Vec<Change>),
     Notice(String),
     Error(String),
 }
@@ -92,6 +94,79 @@ pub struct Exec {
     pub exit: Option<i64>,
     pub failed: bool,
     pub millis: u64,
+}
+
+/// One file of a `workspace_changed` event.
+pub struct Change {
+    pub path: String,
+    pub status: String,
+    pub added: u64,
+    pub removed: u64,
+    pub binary: bool,
+    pub diff: Option<String>,
+}
+
+impl Change {
+    /// The files of a `workspace_changed` payload.
+    pub fn parse(payload: &Value) -> Vec<Self> {
+        payload["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|file| Self {
+                path: file["path"].as_str().unwrap_or_default().to_owned(),
+                status: file["status"].as_str().unwrap_or_default().to_owned(),
+                added: file["added"].as_u64().unwrap_or_default(),
+                removed: file["removed"].as_u64().unwrap_or_default(),
+                binary: file["binary"] == true,
+                diff: file["diff"].as_str().map(str::to_owned),
+            })
+            .collect()
+    }
+}
+
+fn changes(files: &[Change], width: u16, detail: Detail) -> Vec<Line<'static>> {
+    let added: u64 = files.iter().map(|file| file.added).sum();
+    let removed: u64 = files.iter().map(|file| file.removed).sum();
+    let mut head = format!("✎ 改动 {} 个文件  +{added} −{removed}", files.len());
+    if detail == Detail::Folded {
+        let names = files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>();
+        head.push_str("  ");
+        head.push_str(&names.join(" "));
+        let room = usize::from(width).saturating_sub(usize::from(BAR_WIDTH));
+        return separated(card(
+            vec![Line::styled(truncate(&head, room), theme::muted())],
+            theme::ACCENT,
+        ));
+    }
+    let mut lines = vec![Line::styled(head, theme::muted())];
+    for file in files {
+        let mut title = format!("{}  +{} −{}", file.path, file.added, file.removed);
+        if file.binary {
+            title.push_str("  二进制");
+        } else if file.status != "modified" {
+            title.push_str(&format!("  {}", file.status));
+        }
+        lines.push(Line::styled(title, theme::bold()));
+        let Some(diff) = &file.diff else {
+            continue;
+        };
+        let rows: Vec<&str> = diff.lines().collect();
+        let keep = if detail == Detail::Light {
+            LIGHT_DIFF.min(rows.len())
+        } else {
+            rows.len()
+        };
+        lines.extend(
+            rows[..keep]
+                .iter()
+                .map(|row| Line::styled(format!("  {row}"), theme::diff_color(row))),
+        );
+        if keep < rows.len() {
+            lines.push(omitted(rows.len() - keep));
+        }
+    }
+    separated(card(lines, theme::ACCENT))
 }
 
 /// An execution that has started and not finished.
@@ -320,6 +395,7 @@ impl Cell {
             }
             Self::Assistant { text, head } => answer(text, width, *head),
             Self::Reasoning(text) => reasoning(text, detail),
+            Self::Changes(files) => changes(files, width, detail),
             Self::Exec(exec) if detail == Detail::Folded => exec.folded(width),
             Self::Exec(exec) => exec.expanded(width, detail),
             Self::Notice(text) => text

@@ -1,5 +1,7 @@
 use crate::{Result, history::History};
 use rusqlite::{OptionalExtension, params};
+use serde_json::json;
+use similar::{ChangeTag, TextDiff};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
@@ -16,6 +18,8 @@ const MAX_FILES: usize = 4096;
 const MAX_WORKSPACE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CHANGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SNAPSHOTS: i64 = 16;
+/// Diff text of one `workspace_changed` event.
+const MAX_DIFF_BYTES: usize = 256 * 1024;
 const MAX_GIT_OUTPUT: usize = 64 * 1024 * 1024;
 
 /// Confirms one complete undo plan: the files it touches and what the user
@@ -155,7 +159,7 @@ impl Workspace {
             "INSERT INTO workspace_turns(session_id,turn_id,status,created_at) VALUES (?1,?2,'complete',?3)",
             params![history.session, turn, now],
         )?;
-        for change in changes {
+        for change in &changes {
             for (side, version) in [
                 ("before", change.before.as_ref()),
                 ("after", change.after.as_ref()),
@@ -189,8 +193,70 @@ impl Workspace {
             params![history.session, MAX_SNAPSHOTS],
         )?;
         tx.commit()?;
-        Ok(())
+        history.event_in(
+            &turn,
+            "workspace_changed",
+            &changed_payload(&turn, &changes),
+        )
     }
+}
+
+fn text(version: &Option<Version>) -> Option<&str> {
+    match version {
+        None => Some(""),
+        Some(version) => std::str::from_utf8(&version.data).ok(),
+    }
+}
+
+/// The `workspace_changed` payload: per file the status, the line counts and
+/// a unified diff, with the diff text of all files capped.
+fn changed_payload(turn: &str, changes: &[Change]) -> serde_json::Value {
+    let mut room = MAX_DIFF_BYTES;
+    let files: Vec<_> = changes
+        .iter()
+        .map(|change| {
+            let status = match (&change.before, &change.after) {
+                (None, _) => "added",
+                (_, None) => "deleted",
+                (Some(old), Some(new)) if old.data == new.data => "mode",
+                _ => "modified",
+            };
+            let (Some(old), Some(new)) = (text(&change.before), text(&change.after)) else {
+                return json!({"path": change.path, "status": status, "added": 0,
+                    "removed": 0, "binary": true, "diff": null, "truncated": false});
+            };
+            let lines = TextDiff::from_lines(old, new);
+            let (mut added, mut removed) = (0, 0);
+            for line in lines.iter_all_changes() {
+                match line.tag() {
+                    ChangeTag::Insert => added += 1,
+                    ChangeTag::Delete => removed += 1,
+                    ChangeTag::Equal => {}
+                }
+            }
+            let name = |side: &str, present: bool| {
+                if present {
+                    format!("{side}/{}", change.path)
+                } else {
+                    "/dev/null".to_owned()
+                }
+            };
+            let diff = lines
+                .unified_diff()
+                .context_radius(3)
+                .header(
+                    &name("a", change.before.is_some()),
+                    &name("b", change.after.is_some()),
+                )
+                .to_string();
+            let fits = diff.len() <= room;
+            room = room.saturating_sub(diff.len());
+            json!({"path": change.path, "status": status, "added": added,
+                "removed": removed, "binary": false,
+                "diff": fits.then_some(diff), "truncated": !fits})
+        })
+        .collect();
+    json!({"turn_id": turn, "files": files})
 }
 
 /// Show and, after approval and a fresh conflict check, apply the newest
