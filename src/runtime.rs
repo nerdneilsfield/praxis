@@ -469,6 +469,9 @@ impl Kernels {
             UnixStream,
             mpsc::Receiver<std::result::Result<Fetched, String>>,
         )> = Vec::new();
+        let mut proposals: Vec<
+            mpsc::Receiver<(UnixStream, std::result::Result<Option<Value>, String>)>,
+        > = Vec::new();
         // Set when this execution ends: a `user.ask` it left waiting is over.
         let ended = Arc::new(AtomicBool::new(false));
         let outcome = thread::scope(|scope| -> Result<_> {
@@ -511,6 +514,29 @@ impl Kernels {
                         Err(mpsc::TryRecvError::Disconnected) => {}
                     }
                 }
+                for rx in std::mem::take(&mut proposals) {
+                    match rx.try_recv() {
+                        Ok((stream, result)) => {
+                            let reply = ask_value(result, "the user declined the plan").and_then(
+                                |answers| {
+                                    let first = &answers[0];
+                                    let choice =
+                                        first["choices"][0].as_str().unwrap_or_default().to_owned();
+                                    if choice == "批准并执行" {
+                                        let turn = history.turn_id().to_owned();
+                                        history.set_mode(&turn, Mode::Build)?;
+                                        Ok(json!("已批准，开始执行"))
+                                    } else {
+                                        Ok(json!({"choice": choice, "text": first["text"].clone()}))
+                                    }
+                                },
+                            );
+                            host::respond(stream, reply);
+                        }
+                        Err(mpsc::TryRecvError::Empty) => proposals.push(rx),
+                        Err(mpsc::TryRecvError::Disconnected) => {}
+                    }
+                }
                 for (stream, req) in ready {
                     let cancellation = cancel.clone();
                     match req {
@@ -549,8 +575,8 @@ impl Kernels {
                         | Request::GroupCancel { .. } => {
                             serve_session(stream, req, history, hosted, agents)?;
                         }
-                        Request::UserAsk { questions } => match ask {
-                            _ if questions.as_array().is_none_or(Vec::is_empty) => {
+                        Request::UserAsk { questions } => {
+                            if questions.as_array().is_none_or(Vec::is_empty) {
                                 host::respond(
                                     stream,
                                     Err(host::failure(
@@ -558,46 +584,33 @@ impl Kernels {
                                         "user.ask needs a list of questions",
                                     )),
                                 );
-                            }
-                            Some(ask) => {
-                                let ask = Arc::clone(ask);
-                                let ended = Arc::clone(&ended);
-                                thread::spawn(move || {
-                                    let gone = || {
-                                        ended.load(Ordering::Acquire)
-                                            || cancellation.is_cancelled()
-                                            || peer_closed(&stream)
-                                    };
-                                    let result = ask(questions, &gone).and_then(|answers| {
-                                        answers.ok_or_else(|| {
-                                            host::failure("declined", "the user declined to answer")
-                                        })
-                                    });
-                                    host::respond(stream, result);
-                                });
-                            }
-                            None => host::respond(
-                                stream,
-                                Err(host::failure(
-                                    "denied",
+                            } else {
+                                spawn_ask(
+                                    ask,
+                                    stream,
+                                    questions,
+                                    cancellation,
+                                    &ended,
                                     "user.ask needs the daemon; this turn runs in the foreground",
-                                )),
-                            ),
-                        },
+                                    |stream, result| {
+                                        host::respond(
+                                            stream,
+                                            ask_value(result, "the user declined to answer"),
+                                        );
+                                    },
+                                );
+                            }
+                        }
                         Request::PlanPropose { summary } => {
-                            let result = (|| -> Result<Value> {
-                                if history.mode()? != Mode::Plan {
-                                    return Err(host::failure(
+                            if history.mode()? != Mode::Plan {
+                                host::respond(
+                                    stream,
+                                    Err(host::failure(
                                         "invalid",
                                         "plan.propose is only available in plan mode",
-                                    ));
-                                }
-                                let Some(ask) = ask else {
-                                    return Err(host::failure(
-                                        "denied",
-                                        "plan.propose needs the daemon; this turn runs in the foreground",
-                                    ));
-                                };
+                                    )),
+                                );
+                            } else {
                                 let question = json!([{
                                     "question": format!("Approve this plan?\n\n{summary}"),
                                     "header": "计划审批",
@@ -608,29 +621,20 @@ impl Kernels {
                                     ],
                                     "multi": false
                                 }]);
-                                let answers = {
-                                    let gone = || {
-                                        ended.load(Ordering::Acquire)
-                                            || cancellation.is_cancelled()
-                                            || peer_closed(&stream)
-                                    };
-                                    ask(question, &gone)?
-                                }
-                                .ok_or_else(|| {
-                                    host::failure("declined", "the user declined the plan")
-                                })?;
-                                let first = &answers[0];
-                                let choice =
-                                    first["choices"][0].as_str().unwrap_or_default().to_owned();
-                                if choice == "批准并执行" {
-                                    let turn = history.turn_id().to_owned();
-                                    history.set_mode(&turn, Mode::Build)?;
-                                    Ok(json!("已批准，开始执行"))
-                                } else {
-                                    Ok(json!({"choice": choice, "text": first["text"].clone()}))
-                                }
-                            })();
-                            host::respond(stream, result);
+                                let (tx, rx) = mpsc::channel();
+                                proposals.push(rx);
+                                spawn_ask(
+                                    ask,
+                                    stream,
+                                    question,
+                                    cancellation,
+                                    &ended,
+                                    "plan.propose needs the daemon; this turn runs in the foreground",
+                                    move |stream, result| {
+                                        let _ = tx.send((stream, result));
+                                    },
+                                );
+                            }
                         }
                         Request::McpServers => host::respond(stream, Ok(servers.clone())),
                         Request::ScheduleAdd { .. }
@@ -1689,6 +1693,36 @@ fn peer_closed(stream: &UnixStream) -> bool {
     };
     let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
     rc > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+}
+
+fn ask_value(
+    result: std::result::Result<Option<Value>, String>,
+    declined: &'static str,
+) -> Result<Value> {
+    result?.ok_or_else(|| host::failure("declined", declined))
+}
+
+fn spawn_ask(
+    ask: Option<&Ask>,
+    stream: UnixStream,
+    questions: Value,
+    cancellation: Cancellation,
+    ended: &Arc<AtomicBool>,
+    denied: &str,
+    on_done: impl FnOnce(UnixStream, std::result::Result<Option<Value>, String>) + Send + 'static,
+) {
+    let Some(ask) = ask else {
+        host::respond(stream, Err(host::failure("denied", denied)));
+        return;
+    };
+    let ask = Arc::clone(ask);
+    let ended = Arc::clone(ended);
+    thread::spawn(move || {
+        let gone =
+            || ended.load(Ordering::Acquire) || cancellation.is_cancelled() || peer_closed(&stream);
+        let result = ask(questions, &gone).map_err(|error| error.to_string());
+        on_done(stream, result);
+    });
 }
 
 async fn next_sub_item<T: DeserializeOwned>(

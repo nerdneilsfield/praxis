@@ -3403,9 +3403,10 @@ fn plan_mode_blocks_writes_and_approved_proposal_switches_to_build() -> Result<(
     assert_eq!(started["session_id"], session, "{started}");
     gateway.request(Duration::from_secs(10))?;
     gateway.respond(python(
-        "print(await praxis.plan.propose('create approved.txt'))",
+        "import asyncio\nasync def mark():\n    await asyncio.sleep(0.05)\n    await praxis.todo.set(['waiting for plan approval'])\nside = asyncio.create_task(mark())\nprint(await praxis.plan.propose('create approved.txt'))\nawait side",
     ))?;
     let opened = wait_payload(&layout.state, &session, "decision_opened")?;
+    wait_payload(&layout.state, &session, "todo_updated")?;
     assert_eq!(opened["kind"], "question", "{opened}");
     let question = &opened["questions"][0];
     let labels: Vec<&str> = question["options"]
