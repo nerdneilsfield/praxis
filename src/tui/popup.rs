@@ -549,9 +549,8 @@ impl TodoEdit {
                 None => false,
             },
             None => {
-                let id = self.items.iter().map(|item| item.id).max().unwrap_or(0) + 1;
                 self.items.push(TodoItem {
-                    id,
+                    id: 0,
                     text,
                     status: "pending".to_owned(),
                 });

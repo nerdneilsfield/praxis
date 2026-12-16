@@ -54,12 +54,21 @@ fn todo_popup_edits_status_text_order_and_delete() {
     assert_eq!(latest(&events)[0]["text"], "first");
     ui.wait("todo 1/1");
 
+    // Adding a new item after deleting #2 must receive #3 from the daemon, not reuse #2.
+    ui.send("a");
+    ui.send("third\r");
+    let events = ui.wait_events(&session, "todo_updated", 8);
+    assert_eq!(latest(&events).as_array().unwrap().len(), 2);
+    assert_eq!(latest(&events)[1]["text"], "third");
+    assert_eq!(latest(&events)[1]["id"], 3);
+    ui.wait("todo 1/2");
+
     ui.send("\x1b");
     let screen = ui.wait_for(
         |screen| !screen.contains("Todo ·"),
         "the todo popup to close",
     );
-    assert!(screen.contains("todo 1/1"), "{screen}");
+    assert!(screen.contains("todo 1/2"), "{screen}");
     ui.enter("/quit");
     ui.wait_exit();
 }

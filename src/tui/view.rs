@@ -589,7 +589,12 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
                     Line::from(vec![
                         Span::raw(if index == selected { "› " } else { "  " }),
                         Span::styled(todo_icon(&item.status), todo_color(&item.status)),
-                        Span::styled(format!("{} ", item.id), theme::muted()),
+                        Span::styled(
+                            (item.id > 0)
+                                .then(|| format!("{} ", item.id))
+                                .unwrap_or_default(),
+                            theme::muted(),
+                        ),
                         Span::raw(item.text.clone()),
                     ]),
                     width,
@@ -606,8 +611,8 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
             if let Some((index, text)) = &todo.editing {
                 let label = match index {
                     Some(index) => match todo.items.get(*index) {
-                        Some(item) => format!("编辑 #{}: ", item.id),
-                        None => "编辑: ".to_owned(),
+                        Some(item) if item.id > 0 => format!("编辑 #{}: ", item.id),
+                        _ => "编辑: ".to_owned(),
                     },
                     None => "新增: ".to_owned(),
                 };

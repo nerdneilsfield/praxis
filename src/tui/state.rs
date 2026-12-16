@@ -614,6 +614,14 @@ impl Tab {
             }
             "todo_updated" => {
                 self.todo = serde_json::from_value(payload["items"].clone()).unwrap_or_default();
+                for popup in &mut self.popups {
+                    if let Popup::Todo(todo) = popup
+                        && todo.editing.is_none()
+                    {
+                        todo.items = self.todo.clone();
+                        todo.selected = todo.selected.min(todo.items.len().saturating_sub(1));
+                    }
+                }
             }
             "auto_started" => {
                 let max = payload["budget"]["turns"].as_u64().unwrap_or(20) as u32;
@@ -1721,7 +1729,11 @@ impl Tab {
 fn todo_inputs(items: &[TodoItem]) -> Vec<TodoInput> {
     items
         .iter()
-        .map(|item| TodoInput::item(item.id, item.text.clone(), item.status.clone()))
+        .map(|item| TodoInput::Item {
+            id: (item.id > 0).then_some(item.id),
+            text: item.text.clone(),
+            status: Some(item.status.clone()),
+        })
         .collect()
 }
 
