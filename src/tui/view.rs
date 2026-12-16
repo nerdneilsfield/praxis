@@ -2,7 +2,7 @@
 //! full-screen views and the full-screen layout are painted by `fullscreen`.
 
 use super::{
-    app::App,
+    app::{App, JobStatus},
     cell::{self, Cell},
     markdown,
     popup::{Ask, ConfirmKind, Pager, PagerSource, Picker, PickerKind, Popup},
@@ -295,6 +295,13 @@ fn status_line(app: &App, width: u16) -> Line<'static> {
     if let Some(hint) = &app.hint {
         head.push(Span::styled(format!(" · {hint}"), theme::fg(theme::WARN)));
     }
+    let jobs = app.active_jobs_count();
+    if jobs > 0 {
+        head.push(Span::styled(
+            format!(" · 后台 {jobs}"),
+            theme::fg(theme::ACCENT),
+        ));
+    }
     let pending = app.pending_count();
     if pending > 0 {
         head.push(Span::styled(
@@ -458,6 +465,7 @@ fn hint_line(app: &App, width: u16) -> Line<'static> {
         Some(Popup::Todo(_)) => {
             "a 新增 · e/Enter 编辑 · d 删除 · Space 切换状态 · Shift+↑↓ 移动 · Esc 关闭"
         }
+        Some(Popup::Jobs(_)) => "↑↓ 选择 · Esc/q 关闭",
         Some(_) => "↑↓ 选择 · Enter 确认 · Esc 关闭",
         None if !items.is_empty() => "↑↓ 选择 · Tab 补全 · Enter 执行 · Esc 关闭菜单",
         None if app.editor.is_expanded() => "Enter 发送 · Ctrl+E 切换高度 · Esc 收起",
@@ -510,6 +518,18 @@ fn pending_lines(app: &App, width: u16, room: usize) -> Vec<Line<'static>> {
         lines.push(cut(Line::from(spans), width));
     }
     lines
+}
+
+fn truncate_job_label(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let mut short: String = head.chars().take(max_chars.saturating_sub(1)).collect();
+        short.push('…');
+        short
+    } else {
+        head
+    }
 }
 
 /// The line with its characters past `width` dropped.
@@ -682,6 +702,66 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
                 "Tab/↑↓ 切换 · Enter 下一项/提交 · Esc 取消",
                 theme::muted(),
             ));
+            lines
+        }
+        Some(Popup::Jobs(jobs)) => {
+            let rows = app.job_rows();
+            let active = rows
+                .iter()
+                .filter(|row| row.status == JobStatus::Running)
+                .count();
+            jobs.count.set(rows.len());
+            let mut header = vec![Span::styled(
+                format!("后台任务 · {}", rows.len()),
+                theme::fg(theme::VIOLET).add_modifier(Modifier::BOLD),
+            )];
+            if active > 0 {
+                header.push(Span::styled(
+                    format!(" · {active} 运行中"),
+                    theme::fg(theme::WARN),
+                ));
+            }
+            let mut lines = vec![Line::from(header)];
+            let body = room.saturating_sub(2).max(1);
+            let total = rows.len();
+            let selected = jobs.selected.min(total.saturating_sub(1));
+            let start = selected.saturating_sub(body.saturating_sub(1));
+            for (index, row) in rows.iter().enumerate().skip(start).take(body) {
+                let (status_text, status_color) = match row.status {
+                    JobStatus::Running => ("运行中".to_owned(), theme::WARN),
+                    JobStatus::Exited(Some(code)) => (
+                        format!("已退出 ({code})"),
+                        if code == 0 { theme::OK } else { theme::ERROR },
+                    ),
+                    JobStatus::Exited(None) => ("已退出 (未知)".to_owned(), theme::ERROR),
+                    JobStatus::Failed => ("已退出 (失败)".to_owned(), theme::ERROR),
+                    JobStatus::Cancelled => ("已取消".to_owned(), theme::WARN),
+                    JobStatus::Done => ("已退出".to_owned(), theme::OK),
+                };
+                let label = truncate_job_label(&visible(&row.label.replace(['\n', '\r'], " ")), 32);
+                let mut spans = vec![
+                    Span::raw(if index == selected { "› " } else { "  " }),
+                    Span::styled(format!("[{}] ", row.kind), theme::muted()),
+                    Span::raw(label),
+                    Span::styled(format!("  {status_text}"), theme::fg(status_color)),
+                ];
+                if let Some(elapsed) = row.elapsed {
+                    spans.push(Span::styled(
+                        format!(" · {}", countdown(elapsed)),
+                        theme::muted(),
+                    ));
+                }
+                let line = cut(Line::from(spans), width);
+                lines.push(if index == selected {
+                    line.style(theme::selected())
+                } else {
+                    line
+                });
+            }
+            if total == 0 {
+                lines.push(Line::styled("  （无后台任务）", theme::muted()));
+            }
+            lines.push(Line::styled("↑↓ 选择 · Esc/q 关闭", theme::muted()));
             lines
         }
         Some(_) => Vec::new(),

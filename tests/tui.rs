@@ -22,6 +22,8 @@ mod conversation;
 mod decisions;
 #[path = "tui/inbox.rs"]
 mod inbox;
+#[path = "tui/jobs.rs"]
+mod jobs;
 #[path = "tui/keys.rs"]
 mod keys;
 #[path = "tui/layout.rs"]

@@ -8,8 +8,8 @@ use super::{
     editor::Editor,
     markdown,
     popup::{
-        Answered, Ask, Confirm, ConfirmKind, FormKind, Pager, PagerSource, Picker, PickerKind,
-        PickerRow, Popup, Question, TodoEdit,
+        Answered, Ask, Confirm, ConfirmKind, FormKind, JobsView, Pager, PagerSource, Picker,
+        PickerKind, PickerRow, Popup, Question, TodoEdit,
     },
 };
 use crate::{
@@ -220,6 +220,18 @@ pub enum Unseen {
     Failed,
 }
 
+/// A background process started by the session via `process.start`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProcessJob {
+    pub id: String,
+    pub command: String,
+    pub started_at: i64,
+    pub ended_at: Option<i64>,
+    pub exit_code: Option<i64>,
+    pub unknown: bool,
+    pub exited: bool,
+}
+
 /// Everything that belongs to one open session: what the user is typing, the
 /// records, the messages the daemon holds, the popups and the connection that
 /// follows it. The terminal keeps a list of them.
@@ -249,6 +261,8 @@ pub struct Tab {
     pub questions: Vec<Question>,
     /// The session's todo list from `todo_updated` events.
     pub todo: Vec<TodoItem>,
+    /// Background processes started in this session via `process_*` events.
+    pub jobs: Vec<ProcessJob>,
     /// Active autonomous mode progress `(turns_used, max_turns)` from `auto_*` events.
     pub auto: Option<(u32, u32)>,
     /// The session's build or plan mode from `mode_changed` events.
@@ -322,6 +336,7 @@ impl Tab {
             inbox: Vec::new(),
             questions: Vec::new(),
             todo: Vec::new(),
+            jobs: Vec::new(),
             auto: None,
             mode: Mode::Build,
             sandbox: None,
@@ -659,6 +674,31 @@ impl Tab {
                 }
             }
             "decision_resolved" => self.resolved(payload),
+            "process_started" => {
+                let id = payload["id"].as_str().unwrap_or_default().to_owned();
+                if !id.is_empty() && !self.jobs.iter().any(|job| job.id == id) {
+                    self.jobs.push(ProcessJob {
+                        id,
+                        command: payload["command"].as_str().unwrap_or_default().to_owned(),
+                        started_at: payload["started_at"]
+                            .as_i64()
+                            .unwrap_or_else(crate::schedule::now_millis),
+                        ended_at: None,
+                        exit_code: None,
+                        unknown: false,
+                        exited: false,
+                    });
+                }
+            }
+            "process_exited" => {
+                let id = payload["id"].as_str().unwrap_or_default();
+                if let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {
+                    job.exited = true;
+                    job.exit_code = payload["exitCode"].as_i64();
+                    job.ended_at = payload["ended_at"].as_i64();
+                    job.unknown = payload["unknown"] == true;
+                }
+            }
             _ => {}
         }
         true
@@ -972,6 +1012,14 @@ impl Tab {
                 confirm.scroll = confirm.scroll.saturating_add_signed(rows);
             }
             Some(Popup::Ask(ask)) => ask.scroll(rows),
+            Some(Popup::Jobs(jobs)) => {
+                if rows < 0 {
+                    jobs.selected = jobs.selected.saturating_sub(1);
+                } else {
+                    let max = jobs.count.get().saturating_sub(1);
+                    jobs.selected = (jobs.selected + 1).min(max);
+                }
+            }
             Some(Popup::Form(_)) | Some(Popup::Todo(_)) | None => {}
         }
     }
@@ -1401,6 +1449,26 @@ impl Tab {
                 }
                 _ => Vec::new(),
             },
+            Popup::Jobs(jobs) => match key.code {
+                KeyCode::Esc | KeyCode::Char('q')
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    self.popups.pop();
+                    Vec::new()
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    jobs.selected = jobs.selected.saturating_sub(1);
+                    Vec::new()
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    let max = jobs.count.get().saturating_sub(1);
+                    jobs.selected = (jobs.selected + 1).min(max);
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            },
             Popup::Picker(picker) => match key.code {
                 KeyCode::Esc => {
                     self.popups.pop();
@@ -1611,6 +1679,10 @@ impl Tab {
                     spec,
                     prompt,
                 }]
+            }
+            Command::Jobs => {
+                self.popups.push(Popup::Jobs(JobsView::default()));
+                Vec::new()
             }
             Command::Auth(command) => vec![Effect::Login(command)],
             Command::Login => vec![Effect::Providers],

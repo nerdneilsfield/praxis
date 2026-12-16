@@ -9,7 +9,10 @@ use super::{
     popup::{ConfirmKind, Pager, PagerSource, PickerKind, PickerRow, Popup},
     state::{Effect, InboxAction, Link, Reply, Tab, Unseen, WorkerConfig},
 };
-use crate::history::{BoardSession, Event};
+use crate::{
+    history::{BoardSession, Event},
+    rpc::types::{SessionRunState, SessionSummary},
+};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -18,7 +21,7 @@ use serde_json::Value;
 use std::{
     collections::HashMap,
     ops::{Deref, DerefMut},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// The model and the effort a session was given.
@@ -50,6 +53,37 @@ pub struct Live {
     pub since: Instant,
 }
 
+/// A child session spawned from a parent session.
+#[derive(Clone, Debug)]
+pub struct ChildSession {
+    pub id: String,
+    pub parent: String,
+    pub name: Option<String>,
+    pub title: String,
+    pub failed: bool,
+    pub cancelled: bool,
+    pub started_at: Option<i64>,
+    pub ended_at: Option<i64>,
+}
+
+/// Status shown for a row in `/jobs`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JobStatus {
+    Running,
+    Exited(Option<i64>),
+    Failed,
+    Cancelled,
+    Done,
+}
+
+/// One row of `/jobs`: either a background process or a child session.
+pub struct JobRow {
+    pub kind: &'static str,
+    pub label: String,
+    pub status: JobStatus,
+    pub elapsed: Option<Duration>,
+}
+
 pub struct App {
     pub cfg: WorkerConfig,
     pub link: Link,
@@ -62,6 +96,7 @@ pub struct App {
     /// titles when known.
     waiting: Vec<(String, Option<String>)>,
     live: HashMap<String, Live>,
+    children: HashMap<String, ChildSession>,
     pub board: Option<Board>,
     pub frame: usize,
     /// The screen and the scrollback have to be written again.
@@ -109,6 +144,7 @@ impl App {
             next_id: 1,
             waiting: Vec::new(),
             live: HashMap::new(),
+            children: HashMap::new(),
             board: None,
             frame: 0,
             reflow: false,
@@ -733,11 +769,182 @@ impl App {
             return;
         };
         self.names.insert(session.to_owned(), name.clone());
+        if let Some(child) = self.children.get_mut(session) {
+            child.name = Some(name.clone());
+        }
         for tab in self.tabs.iter_mut().chain(self.peeks.iter_mut()) {
             if tab.session.as_deref() == Some(session) {
                 tab.name = Some(name.clone());
             }
         }
+    }
+
+    /// Synchronize session names, running state, and child relationships from `sessions/list`.
+    pub fn sync_sessions(&mut self, sessions: &[SessionSummary], update_live: bool) {
+        if update_live {
+            self.live.retain(|id, _| {
+                sessions
+                    .iter()
+                    .any(|s| s.session_id == *id && s.state == SessionRunState::Running)
+            });
+        }
+        for s in sessions {
+            self.note_name(&s.session_id, s.name.clone());
+            if update_live && s.state == SessionRunState::Running {
+                let live = self.live.entry(s.session_id.clone()).or_insert(Live {
+                    turn: None,
+                    since: Instant::now(),
+                });
+                live.turn = s.turn_id.clone().or(live.turn.take());
+            }
+            if let Some(parent) = &s.parent {
+                let entry = self
+                    .children
+                    .entry(s.session_id.clone())
+                    .or_insert_with(|| ChildSession {
+                        id: s.session_id.clone(),
+                        parent: parent.clone(),
+                        name: s.name.clone(),
+                        title: s.title.clone(),
+                        failed: s.failed,
+                        cancelled: false,
+                        started_at: None,
+                        ended_at: None,
+                    });
+                entry.parent = parent.clone();
+                if s.name.as_ref().is_some_and(|n| !n.is_empty()) {
+                    entry.name = s.name.clone();
+                }
+                if !s.title.is_empty() {
+                    entry.title = s.title.clone();
+                }
+                entry.failed = s.failed;
+                if s.state == SessionRunState::Running {
+                    entry.cancelled = false;
+                    entry.ended_at = None;
+                }
+            }
+        }
+    }
+
+    /// Remember a child session announced by an `agent_spawned` event.
+    pub fn note_spawned(&mut self, parent: &str, payload: &Value) {
+        let Some(child_id) = payload["childSessionId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+        else {
+            return;
+        };
+        let name = payload["name"]
+            .as_str()
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned);
+        if let Some(name) = &name {
+            self.names.insert(child_id.to_owned(), name.clone());
+        }
+        let now = crate::schedule::now_millis();
+        let entry = self
+            .children
+            .entry(child_id.to_owned())
+            .or_insert_with(|| ChildSession {
+                id: child_id.to_owned(),
+                parent: parent.to_owned(),
+                name: name.clone(),
+                title: String::new(),
+                failed: false,
+                cancelled: false,
+                started_at: Some(now),
+                ended_at: None,
+            });
+        entry.parent = parent.to_owned();
+        if name.is_some() {
+            entry.name = name;
+        }
+        entry.started_at.get_or_insert(now);
+    }
+
+    /// Running background processes and child sessions of the active tab.
+    pub fn active_jobs_count(&self) -> usize {
+        let tab = &self.tabs[self.active];
+        let processes = tab.jobs.iter().filter(|job| !job.exited).count();
+        let children = tab
+            .session
+            .as_deref()
+            .map_or(0, |session| {
+                self.children
+                    .values()
+                    .filter(|child| {
+                        child.parent == session && self.live.contains_key(&child.id)
+                    })
+                    .count()
+            });
+        processes + children
+    }
+
+    /// Background processes and child sessions of the active tab, for `/jobs`.
+    pub fn job_rows(&self) -> Vec<JobRow> {
+        let tab = &self.tabs[self.active];
+        let now = crate::schedule::now_millis();
+        let mut rows: Vec<JobRow> = tab
+            .jobs
+            .iter()
+            .map(|job| {
+                let status = if !job.exited {
+                    JobStatus::Running
+                } else {
+                    JobStatus::Exited((!job.unknown).then_some(job.exit_code).flatten())
+                };
+                let end = job.ended_at.unwrap_or(now);
+                let elapsed = Some(Duration::from_millis(
+                    end.saturating_sub(job.started_at).max(0) as u64,
+                ));
+                JobRow {
+                    kind: "进程",
+                    label: job.command.clone(),
+                    status,
+                    elapsed,
+                }
+            })
+            .collect();
+        if let Some(session) = tab.session.as_deref() {
+            let mut children: Vec<&ChildSession> = self
+                .children
+                .values()
+                .filter(|child| child.parent == session)
+                .collect();
+            children.sort_by(|a, b| a.started_at.cmp(&b.started_at).then(a.id.cmp(&b.id)));
+            for child in children {
+                let label = child
+                    .name
+                    .as_deref()
+                    .filter(|name| !name.is_empty())
+                    .or((!child.title.is_empty()).then_some(child.title.as_str()))
+                    .unwrap_or(&child.id[..child.id.len().min(8)])
+                    .to_owned();
+                let (status, elapsed) = if let Some(live) = self.live.get(&child.id) {
+                    (JobStatus::Running, Some(live.since.elapsed()))
+                } else {
+                    let status = if child.failed {
+                        JobStatus::Failed
+                    } else if child.cancelled {
+                        JobStatus::Cancelled
+                    } else {
+                        JobStatus::Done
+                    };
+                    let elapsed = child.started_at.zip(child.ended_at).map(|(start, end)| {
+                        Duration::from_millis(end.saturating_sub(start).max(0) as u64)
+                    });
+                    (status, elapsed)
+                };
+                rows.push(JobRow {
+                    kind: "子会话",
+                    label,
+                    status,
+                    elapsed,
+                });
+            }
+        }
+        rows
     }
 
     pub fn tick(&mut self) {
@@ -750,6 +957,13 @@ impl App {
         self.tabs[self.active].busy || (self.board.is_some() && !self.live.is_empty())
     }
 
+    /// Whether a popup shows a 1-second timer or elapsed job duration.
+    pub fn counting_down(&self) -> bool {
+        self.tabs[self.active].counting_down()
+            || (matches!(self.tabs[self.active].popups.last(), Some(Popup::Jobs(_)))
+                && self.active_jobs_count() > 0)
+    }
+
     // ---- the other sessions of the workspace ------------------------------
 
     /// A lifecycle event of the workspace as it happens. The tab or peek that
@@ -758,6 +972,9 @@ impl App {
         self.heard(session, title, &event);
         self.note_board(session, &event);
         match event.kind.as_str() {
+            "agent_spawned" => {
+                self.note_spawned(session, &event.payload);
+            }
             "turn_started" => {
                 self.live.insert(
                     session.to_owned(),
@@ -766,9 +983,20 @@ impl App {
                         since: Instant::now(),
                     },
                 );
+                if let Some(child) = self.children.get_mut(session) {
+                    child.failed = false;
+                    child.cancelled = false;
+                    child.ended_at = None;
+                    child.started_at = Some(crate::schedule::now_millis());
+                }
             }
             "turn_finished" | "turn_failed" | "turn_cancelled" => {
                 self.live.remove(session);
+                if let Some(child) = self.children.get_mut(session) {
+                    child.failed = event.kind == "turn_failed";
+                    child.cancelled = event.kind == "turn_cancelled";
+                    child.ended_at = Some(crate::schedule::now_millis());
+                }
             }
             _ => {}
         }

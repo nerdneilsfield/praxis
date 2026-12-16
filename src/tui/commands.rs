@@ -67,6 +67,8 @@ pub enum Command {
         spec: String,
         prompt: String,
     },
+    /// `/jobs`: list background processes and child sessions.
+    Jobs,
 }
 
 const GOAL_USAGE: &str = "用法: /goal [--check <COMMAND>] [<text>|clear]";
@@ -232,6 +234,7 @@ pub fn parse(input: &str) -> Result<Command> {
                 format!("用法: /schedule [10m | every:30m | \"cron:0 9 * * 1-5\"] <prompt> · {err}")
                     .into()
             }),
+        "/jobs" => bare(Command::Jobs),
         "/fork" => bare(Command::Fork),
         "/cancel" => bare(Command::Cancel),
         "/copy" => bare(Command::Copy),
@@ -328,6 +331,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/sessions", "浏览会话"),
     ("/name", "设置会话名字 · <名字>"),
     ("/watches", "列出本会话的回调"),
+    ("/jobs", "查看后台进程与子会话"),
     ("/todo", "编辑本会话的 Todo 列表"),
     ("/plan", "切换 build / plan 模式"),
     (

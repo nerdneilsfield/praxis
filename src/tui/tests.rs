@@ -1174,3 +1174,63 @@ fn ctrl_e_grows_the_question_box() {
         "{auto} {half} {full} {again}"
     );
 }
+
+#[test]
+fn background_jobs_count_in_status_line_and_list_in_jobs_popup() {
+    let mut app = app();
+    let now = crate::schedule::now_millis();
+    app.apply(event(
+        1,
+        "t1",
+        "process_started",
+        json!({"id": "p1", "command": "sleep 5", "started_at": now - 2_000}),
+    ));
+    app.watch(
+        "s1",
+        None,
+        event(
+            2,
+            "t1",
+            "agent_spawned",
+            json!({"childSessionId": "c1", "name": "worker-cedar", "detached": true}),
+        ),
+    );
+    app.watch("c1", None, event(1, "t1", "turn_started", json!({})));
+
+    let mut screen = Screen::new(90, 20);
+    screen.paint(&mut app);
+    let text = screen.joined();
+    assert!(text.contains("后台 2"), "{text}");
+
+    app.editor.set("/jobs");
+    app.key(key(KeyCode::Enter));
+    screen.paint(&mut app);
+    let text = screen.joined();
+    assert!(text.contains("后台任务 · 2 · 2 运行中"), "{text}");
+    assert!(text.contains("[进程] sleep 5  运行中"), "{text}");
+    assert!(text.contains("[子会话] worker-cedar  运行中"), "{text}");
+
+    app.apply(event(
+        3,
+        "t1",
+        "process_exited",
+        json!({"id": "p1", "exitCode": 0, "ended_at": now + 1_000}),
+    ));
+    screen.paint(&mut app);
+    let text = screen.joined();
+    assert!(text.contains("后台 1"), "{text}");
+    assert!(text.contains("[进程] sleep 5  已退出 (0) · 3s"), "{text}");
+
+    app.watch(
+        "c1",
+        None,
+        event(2, "t1", "turn_finished", json!({"text": "done"})),
+    );
+    screen.paint(&mut app);
+    let text = screen.joined();
+    assert!(!text.contains("后台 1") && !text.contains("后台 2"), "{text}");
+    assert!(text.contains("[子会话] worker-cedar  已退出"), "{text}");
+
+    app.key(key(KeyCode::Char('q')));
+    assert!(app.popups.is_empty());
+}

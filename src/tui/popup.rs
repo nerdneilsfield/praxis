@@ -582,6 +582,13 @@ impl TodoEdit {
     }
 }
 
+/// Viewing the session's background processes and child sessions with `/jobs`.
+#[derive(Default)]
+pub struct JobsView {
+    pub selected: usize,
+    pub count: Cell<usize>,
+}
+
 // Ask owns the text area, which is larger than the other popups.
 #[allow(clippy::large_enum_variant)]
 pub enum Popup {
@@ -591,6 +598,7 @@ pub enum Popup {
     Pager(Pager),
     Form(Form),
     Todo(TodoEdit),
+    Jobs(JobsView),
 }
 
 impl Popup {
@@ -599,7 +607,9 @@ impl Popup {
         match self {
             Self::Pager(_) => true,
             Self::Picker(picker) => picker.kind == PickerKind::Sessions,
-            Self::Confirm(_) | Self::Ask(_) | Self::Form(_) | Self::Todo(_) => false,
+            Self::Confirm(_) | Self::Ask(_) | Self::Form(_) | Self::Todo(_) | Self::Jobs(_) => {
+                false
+            }
         }
     }
 }

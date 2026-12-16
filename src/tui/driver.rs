@@ -27,8 +27,9 @@ use crate::{
             ScheduleListResult, ScheduleRemoveParams, SessionCreateParams, SessionCreateResult,
             SessionForkResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
             SessionNameParams, SessionNameResult, SessionNotification, SessionRevertResult,
-            SessionRunState, SessionWatchesParams, SessionWatchesResult, SessionsListParams,
-            SessionsListResult, TurnCancelParams, TurnCancelResult, TurnStartParams,
+            SessionRunState, SessionSummary, SessionWatchesParams, SessionWatchesResult,
+            SessionsListParams, SessionsListResult, TurnCancelParams, TurnCancelResult,
+            TurnStartParams,
             TurnStartResult, WatchNotification, WorkspaceCompleteParams, WorkspaceCompleteResult,
             WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceTrustParams,
             WorkspaceTrustResult,
@@ -80,7 +81,7 @@ type BoardData = (Vec<history::BoardSession>, Vec<(String, Option<String>)>);
 type InboxWork = (u64, RpcTarget, Option<Arc<RpcClient>>, InboxAction, Reply);
 
 enum Msg {
-    WatchReady(Arc<RpcClient>, HashMap<String, Option<String>>),
+    WatchReady(Arc<RpcClient>, Vec<SessionSummary>),
     SubState {
         tab: u64,
         session: String,
@@ -102,7 +103,7 @@ enum Msg {
         backlog: bool,
         event: history::Event,
     },
-    CaughtUp(Vec<(String, Option<String>, String)>),
+    CaughtUp(Vec<SessionSummary>),
     /// `/name` succeeded: the session and the name now stored.
     Renamed(String, String),
     Moot(String),
@@ -174,27 +175,23 @@ pub fn run(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let known: HashMap<String, Option<String>> = match &client {
+    let initial_sessions: Vec<SessionSummary> = match &client {
         Some(client) => runtime
             .block_on(client.sessions_list(SessionsListParams {
                 workspace: Some(cfg.workspace.to_string_lossy().into_owned()),
-                all: Some(false),
+                all: Some(true),
                 config: None,
                 origin: None,
             }))
-            .map(|list| {
-                list.sessions
-                    .into_iter()
-                    .map(|s| (s.session_id, s.name))
-                    .collect()
-            })
+            .map(|list| list.sessions)
             .unwrap_or_default(),
-        None => HashMap::new(),
+        None => Vec::new(),
     };
 
     let model = cfg.model.clone();
     let effort = cfg.effort.clone();
-    let app = App::new(cfg, model, effort);
+    let mut app = App::new(cfg, model, effort);
+    app.sync_sessions(&initial_sessions, true);
     let _guard = Guard;
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -253,6 +250,10 @@ pub fn run(
         deferred_reflow: false,
     };
     let _enter = runtime.enter();
+    let known: HashSet<String> = initial_sessions
+        .iter()
+        .map(|s| s.session_id.clone())
+        .collect();
     driver.restore(session, first_message, &known);
     driver.app.reflow = false;
     if driver.client.is_some() {
@@ -460,17 +461,17 @@ impl Driver {
     fn message(&mut self, msg: Msg) {
         self.dirty = true;
         let effects = match msg {
-            Msg::WatchReady(client, known) => {
+            Msg::WatchReady(client, sessions) => {
                 self.client = Some(client);
                 let effects = self.app.ready(Ok(()));
-                for (id, name) in &known {
-                    self.app.note_name(id, name.clone());
-                }
+                self.app.sync_sessions(&sessions, true);
                 if !self.tabs_restored {
                     self.tabs_restored = true;
+                    let known: HashSet<String> =
+                        sessions.iter().map(|s| s.session_id.clone()).collect();
                     let saved = load_tabs(&self.app.cfg);
                     for id in saved.sessions {
-                        if known.contains_key(&id) {
+                        if known.contains(&id) {
                             self.open(Some(id));
                         }
                     }
@@ -513,6 +514,11 @@ impl Driver {
                 if let Some(tab) = self.app.find(id)
                     && tab.session.as_deref() == Some(&session)
                 {
+                    let spawned: Vec<Value> = events
+                        .iter()
+                        .filter(|event| event.kind == "agent_spawned")
+                        .map(|event| event.payload.clone())
+                        .collect();
                     if !events.is_empty() {
                         effects = tab.load(events).into_iter().map(|e| (id, e)).collect();
                     }
@@ -527,12 +533,16 @@ impl Driver {
                     if is_active {
                         tab.unseen = None;
                     }
+                    for payload in spawned {
+                        self.app.note_spawned(&session, &payload);
+                    }
                     effects.extend(self.app.finish_sub_state(id));
                 }
                 effects
             }
             Msg::SubEvent(id, session, event) => {
                 let is_active = self.app.id == id;
+                let spawned = (event.kind == "agent_spawned").then(|| event.payload.clone());
                 if let Some(tab) = self.app.find(id)
                     && tab.session.as_deref() == Some(&session)
                 {
@@ -560,6 +570,9 @@ impl Driver {
                     // A turn may have changed the branch.
                     if over && fresh {
                         self.refresh_branch();
+                    }
+                    if let Some(payload) = spawned {
+                        self.app.note_spawned(&session, &payload);
                     }
                 }
                 Vec::new()
@@ -633,18 +646,17 @@ impl Driver {
                     effects
                 }
             }
-            Msg::CaughtUp(rows) => {
-                for (id, name, _) in &rows {
-                    self.app.note_name(id, name.clone());
-                }
+            Msg::CaughtUp(sessions) => {
+                self.app.sync_sessions(&sessions, true);
                 for id in self.app.unnamed() {
-                    let title = rows
+                    let title = sessions
                         .iter()
-                        .find(|(session, _, _)| session == &id)
-                        .map(|(_, name, title)| {
-                            name.clone()
+                        .find(|s| s.session_id == id)
+                        .map(|s| {
+                            s.name
+                                .clone()
                                 .filter(|name| !name.is_empty())
-                                .unwrap_or_else(|| title.clone())
+                                .unwrap_or_else(|| s.title.clone())
                         })
                         .unwrap_or_default();
                     self.app.name(&id, title);
@@ -1470,14 +1482,11 @@ impl Driver {
         &mut self,
         session: Option<String>,
         first_message: Option<String>,
-        known: &HashMap<String, Option<String>>,
+        known: &HashSet<String>,
     ) {
-        for (id, name) in known {
-            self.app.note_name(id, name.clone());
-        }
         let saved = load_tabs(&self.app.cfg);
         for id in saved.sessions {
-            if known.contains_key(&id) {
+            if known.contains(&id) {
                 self.open(Some(id));
             }
         }
@@ -2419,20 +2428,15 @@ async fn watched_once(
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "daemon is not running".to_owned())?,
     );
-    let known: HashMap<String, Option<String>> = client
+    let known: Vec<SessionSummary> = client
         .sessions_list(SessionsListParams {
             workspace: Some(workspace.to_owned()),
-            all: Some(false),
+            all: Some(true),
             config: None,
             origin: None,
         })
         .await
-        .map(|l| {
-            l.sessions
-                .into_iter()
-                .map(|s| (s.session_id, s.name))
-                .collect()
-        })
+        .map(|l| l.sessions)
         .unwrap_or_default();
     let _ = tx.send(Msg::WatchReady(Arc::clone(&client), known));
     let mut sub = client
@@ -2448,17 +2452,12 @@ async fn watched_once(
                 let rows = client
                     .sessions_list(SessionsListParams {
                         workspace: Some(workspace.to_owned()),
-                        all: Some(false),
+                        all: Some(true),
                         config: None,
                         origin: None,
                     })
                     .await
-                    .map(|l| {
-                        l.sessions
-                            .into_iter()
-                            .map(|s| (s.session_id, s.name, s.title))
-                            .collect()
-                    })
+                    .map(|l| l.sessions)
                     .unwrap_or_default();
                 let _ = tx.send(Msg::CaughtUp(rows));
             }
