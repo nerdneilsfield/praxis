@@ -1306,7 +1306,7 @@ fn overview(app: &App, body: Rect, limit: u16, buffer: &mut Buffer) {
         ]));
     }
     let height = (lines.len() as u16 + 2).min(body.height);
-    let x = if limit >= body.right() + width + 1 {
+    let x = if limit > body.right() + width {
         limit - width
     } else {
         body.right() - width
