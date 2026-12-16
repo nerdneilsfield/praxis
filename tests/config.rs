@@ -685,7 +685,14 @@ fn instructions_include_home_config_project_and_local_agents_in_order() {
         format!("[model]\nname='local'\nbase_url='{base_url}'\napi_key_env=''\n"),
     )
     .unwrap();
-    fs::write(home.join(".agents/AGENTS.md"), "HOME_AGENTS_INSTRUCTION").unwrap();
+    // Shared between tools, this file is often a link into dotfiles.
+    fs::create_dir_all(root.join("dotfiles")).unwrap();
+    fs::write(root.join("dotfiles/AGENTS.md"), "HOME_AGENTS_INSTRUCTION").unwrap();
+    std::os::unix::fs::symlink(
+        root.join("dotfiles/AGENTS.md"),
+        home.join(".agents/AGENTS.md"),
+    )
+    .unwrap();
     fs::write(config_dir.join("AGENTS.md"), "CONFIG_AGENTS_INSTRUCTION").unwrap();
     fs::write(workspace.join("AGENTS.md"), "PROJECT_AGENTS_INSTRUCTION").unwrap();
     fs::write(

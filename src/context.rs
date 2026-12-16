@@ -52,14 +52,13 @@ pub(crate) fn assemble(config: &Config) -> Result<Snapshot> {
         .map(PathBuf::from)
         .unwrap_or_default();
     let mut documents = Vec::new();
+    // Shared with other tools and often a link into dotfiles. Nothing writes
+    // it, so it is read as it is.
     if let Some(home) = env::var_os("HOME") {
-        let home = PathBuf::from(home);
-        documents.push(document(
+        documents.push(read_document(
             "global",
             "agents",
-            &home,
-            &home.join(".agents"),
-            "AGENTS.md",
+            &PathBuf::from(home).join(".agents/AGENTS.md"),
         )?);
     }
     documents.push(document("global", "agents", &global, &global, "AGENTS.md")?);
@@ -137,7 +136,12 @@ fn document(scope: &str, kind: &str, root: &Path, dir: &Path, name: &str) -> Res
     refine::guard(root, dir)?;
     let path = dir.join(name);
     refine::plain(&path)?;
-    let text = match fs::read_to_string(&path) {
+    read_document(scope, kind, &path)
+}
+
+/// An entry file as it is; a missing one is empty.
+fn read_document(scope: &str, kind: &str, path: &Path) -> Result<Document> {
+    let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("{}: {e}", path.display()).into()),
