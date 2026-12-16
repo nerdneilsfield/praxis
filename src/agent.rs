@@ -982,6 +982,7 @@ impl Session {
             "workspace": self.history.workspace,
             "model": self.fixed.model.name,
             "effort": self.fixed.model.effort,
+            "context_window": self.fixed.model.context_window,
             "mode": self.history.mode()?.as_str(),
             "sandbox": self.effective_config()?.sandbox.mode.as_str(),
             "last_seq": self.history.last_seq(),

@@ -32,6 +32,7 @@
 | `reasoning_delta` | `agent_thought_chunk` |
 | `execution_started` | `tool_call`：`kind` 为 `execute`，状态 `in_progress`，标题取命令或代码块的首个非空行 |
 | `execution_finished` | `tool_call_update`：状态为 `completed` 或 `failed`，内容是输出的前 4000 个字符；执行出错、结果未知或退出码非 0 记为 `failed` |
+| `model_usage`（实时回合） | `usage_update`：`used` 取这次调用的 `input_tokens`（上下文当前占用），`size` 取 `session/show` 返回的 `context_window`；不带 `cost`，也不填 `prompt` 响应的 `usage` 字段（该字段在 5.9 里属于 `unstable_end_turn_token_usage`，上游已计划移除） |
 | `decision_opened`（`kind` 为 `write`） | 见下文的权限确认（`ToolKind::Edit`） |
 | `decision_opened`（`kind` 为 `escalate`） | 见下文的权限确认（`ToolKind::Execute`，标题为 `Run outside the sandbox: <summary>`，正文为程序源码） |
 | `decision_opened`（`kind` 为 `question`） | 不转发，直接回答 `accepted=false`，模型收到 `Declined` |

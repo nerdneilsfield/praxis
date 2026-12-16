@@ -156,7 +156,8 @@ fn serve(stream: &mut std::net::TcpStream, output: Option<Value>) -> Result<()> 
         );
     }
     body += &event(json!({"type": "response.completed", "response": {
-        "id": "r", "model": "acp-test", "status": "completed", "output": output}}));
+        "id": "r", "model": "acp-test", "status": "completed", "output": output,
+        "usage": {"input_tokens": 1234, "output_tokens": 5}}}));
     write!(
         stream,
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -278,6 +279,15 @@ fn prompt_streams_tool_calls_and_text() -> Result<()> {
         [ToolCallStatus::InProgress, ToolCallStatus::Completed]
     );
     assert_eq!(message_text(&updates), "all done");
+    // The input of the last model call is the context in use.
+    let used: Vec<u64> = updates
+        .iter()
+        .filter_map(|update| match update {
+            SessionUpdate::UsageUpdate(usage) => Some(usage.used),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(used, [1234, 1234]);
     Ok(())
 }
 

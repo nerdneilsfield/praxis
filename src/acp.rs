@@ -26,6 +26,7 @@ use agent_client_protocol::{
             PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, SessionId,
             SessionNotification as AcpSessionNotification, SessionUpdate, StopReason, ToolCall,
             ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+            UsageUpdate,
         },
     },
 };
@@ -391,7 +392,8 @@ async fn prompt_turn(
             cancel_in_background(state, &id, started.turn_id.clone());
         }
     }
-    follow_turn(cx, &id, &client, &mut sub, &started.turn_id).await
+    let size = show["context_window"].as_u64().unwrap_or_default();
+    follow_turn(cx, &id, &client, &mut sub, &started.turn_id, size).await
 }
 
 /// Forward one turn's notifications until its terminal event arrives.
@@ -401,6 +403,7 @@ async fn follow_turn(
     client: &Arc<RpcClient>,
     sub: &mut jsonrpsee::core::client::Subscription<SessionNotification>,
     turn_id: &str,
+    size: u64,
 ) -> AcpResult<StopReason> {
     let mut titles = HashMap::new();
     let mut confirms = 0;
@@ -483,6 +486,16 @@ async fn follow_turn(
                     "turn_cancelled" => return Ok(StopReason::Cancelled),
                     "turn_failed" if reason == "output_limit" => return Ok(StopReason::MaxTokens),
                     "turn_failed" => return Err(internal(reason)),
+                    // The input of the last call is what the context holds now.
+                    "model_usage" => {
+                        if let Some(used) = payload["input_tokens"].as_u64() {
+                            notify(
+                                cx,
+                                id,
+                                SessionUpdate::UsageUpdate(UsageUpdate::new(used, size)),
+                            )?;
+                        }
+                    }
                     _ => {
                         for update in updates(&kind, &payload, &mut titles, false) {
                             notify(cx, id, update)?;
