@@ -1464,7 +1464,11 @@ fn overview(app: &App, body: Rect, limit: u16, buffer: &mut Buffer) {
         lines.push(cut(
             Line::from(vec![
                 Span::styled("● ", theme::fg(theme::ACCENT)),
-                Span::raw(format!("{} {}", job.kind, job.label)),
+                Span::raw(format!(
+                    "{} {}",
+                    job.kind,
+                    visible(&job.label.replace(['\n', '\r'], " "))
+                )),
             ]),
             inner,
         ));

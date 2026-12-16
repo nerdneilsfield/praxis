@@ -1790,6 +1790,17 @@ fn emoji_with_a_variation_selector_count_two_columns_when_wrapping() {
     }
 }
 
+#[test]
+fn trailing_spaces_past_the_width_do_not_add_a_row() {
+    let line = Line::from("abcd ");
+    assert_eq!(
+        super::cell::rows(std::slice::from_ref(&line), 4)
+            .area
+            .height,
+        1
+    );
+}
+
 #[tokio::test]
 async fn changed_lines_count_untracked_files_and_work_before_the_first_commit() {
     let dir = tempfile::tempdir().unwrap();

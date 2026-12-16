@@ -73,8 +73,13 @@ fn typeset(text: &str, width: u16) -> (String, Vec<Vec<Line<'static>>>) {
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     let mut diagram: Option<(String, String)> = None;
     let mut charts = Vec::new();
+    // Replacements are fenced blocks without the `>` or list indent, so they
+    // are only made at the top level.
+    let mut depth = 0usize;
     for (event, range) in Parser::new_ext(text, Options::all()).into_offset_iter() {
         match event {
+            Event::Start(Tag::BlockQuote(..) | Tag::List(_)) => depth += 1,
+            Event::End(TagEnd::BlockQuote(..) | TagEnd::List(_)) => depth -= 1,
             Event::InlineMath(source) => {
                 if let Some(row) = math(&source).filter(|math| !math.contains('\n')) {
                     let escaped = row
@@ -89,7 +94,7 @@ fn typeset(text: &str, width: u16) -> (String, Vec<Vec<Line<'static>>>) {
                     edits.push((range, escaped));
                 }
             }
-            Event::DisplayMath(source) => {
+            Event::DisplayMath(source) if depth == 0 => {
                 if let Some(math) = math(&source) {
                     edits.push((range, fenced(math.lines(), "\n\n")));
                 }
@@ -105,6 +110,9 @@ fn typeset(text: &str, width: u16) -> (String, Vec<Vec<Line<'static>>>) {
             }
             Event::Text(code) if let Some((_, source)) = &mut diagram => source.push_str(&code),
             Event::End(TagEnd::CodeBlock) if let Some((kind, source)) = diagram.take() => {
+                if depth > 0 {
+                    continue;
+                }
                 if let Some(drawn) = chart_lines(&kind, &source, room) {
                     edits.push((
                         range,
@@ -228,11 +236,16 @@ pub fn render(text: &str, width: u16) -> Vec<Line<'static>> {
             continue;
         }
         let content: String = spans.iter().map(|span| span.content.as_ref()).collect();
-        if in_code && let Some(n) = content.strip_prefix(CHART) {
-            for drawn in &charts[n.parse::<usize>().unwrap()] {
-                let mut spans = drawn.spans.clone();
+        if in_code
+            && let Some(drawn) = content
+                .strip_prefix(CHART)
+                .and_then(|n| n.parse::<usize>().ok())
+                .and_then(|n| charts.get(n))
+        {
+            for row in drawn {
+                let mut spans = row.spans.clone();
                 spans.insert(0, Span::raw("  "));
-                lines.push(Line::from(spans).style(Style::default().bg(theme::code_bg())));
+                lines.push(Line::from(spans).style(row.style.bg(theme::code_bg())));
             }
             continue;
         }
@@ -306,6 +319,13 @@ mod tests {
             .join("\n");
         assert!(streamed.contains("└"), "{streamed}");
         assert!(!streamed.contains("| 10_9_77380393650 | 4 |"), "{streamed}");
+    }
+
+    #[test]
+    fn a_chart_in_a_quote_or_a_forged_marker_does_not_leak_or_panic() {
+        let quoted = "> ```mermaid\n> pie\n>   \"A\" : 60\n>   \"B\" : 40\n> ```\n";
+        assert!(!text(quoted, 60).contains('\u{e000}'));
+        assert!(!text("```\n\u{e000}chart-7\n```\n", 60).is_empty());
     }
 
     #[test]

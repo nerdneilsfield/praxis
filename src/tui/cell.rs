@@ -423,7 +423,7 @@ fn wrap(line: &Line<'static>, width: u16) -> Vec<Line<'static>> {
             rows.last_mut().unwrap().extend_from_slice(token);
             used += wide;
         } else if first == Kind::Space {
-            if used > 0 {
+            if used > 0 && start < cells.len() {
                 rows.push(Vec::new());
                 used = 0;
             }

@@ -19,6 +19,7 @@ use tui_chart::{
     Axis, BarChart, BarGroup, BarOrientation, Heatmap, Histogram, LegendPosition, LineChart,
     LineMode, PALETTE, PieChart, PieSlice, Series,
 };
+use unicode_width::UnicodeWidthStr;
 
 /// Narrowest plot worth drawing; below it the source block stays.
 const MIN_WIDTH: u16 = 30;
@@ -94,11 +95,10 @@ fn draw(chart: Chart, area: Rect, buffer: &mut Buffer) {
             y_bounds,
         } => {
             let single = series.len() == 1;
-            let n = series.iter().map(|s| s.len()).max().unwrap_or(0);
             let mut x = Axis::new();
             if let Some(labels) = labels {
                 x = x
-                    .bounds(0.0, n.saturating_sub(1).max(1) as f64)
+                    .bounds(0.0, labels.len().saturating_sub(1).max(1) as f64)
                     .labels(labels);
             }
             let mut y = Axis::new().grid(true);
@@ -160,8 +160,10 @@ fn read_back(buffer: &Buffer) -> Vec<Line<'static>> {
     (area.top()..area.bottom())
         .map(|y| {
             let mut spans: Vec<Span<'static>> = Vec::new();
-            for x in area.left()..area.right() {
+            let mut x = area.left();
+            while x < area.right() {
                 let cell = &buffer[(x, y)];
+                x += cell.symbol().width().max(1) as u16;
                 let style = style_of(cell);
                 match spans.last_mut() {
                     Some(last) if last.style == style => {
@@ -318,11 +320,18 @@ fn vega_lite(source: &str) -> Option<(Option<String>, Chart)> {
         Title::Text(text) | Title::Object { text } => text,
     });
     // The only aggregate drawn is the count that a histogram's y axis asks for.
-    let histogram = mark == "bar" && x.as_ref()?.bin.is_some();
+    let binned = |c: &Option<Channel>| {
+        c.as_ref()
+            .is_some_and(|c| !matches!(c.bin, None | Some(Value::Bool(false))))
+    };
     let counted = |c: &Option<Channel>| {
         c.as_ref()
             .is_some_and(|c| c.aggregate.as_deref() == Some("count"))
     };
+    let histogram = mark == "bar" && binned(x) && counted(y) && color.is_none();
+    if !histogram && [x, y, color, theta].into_iter().any(binned) {
+        return None;
+    }
     let others = [x, color, theta]
         .into_iter()
         .any(|c| c.as_ref().is_some_and(|c| c.aggregate.is_some()));
@@ -589,5 +598,27 @@ mod tests {
             .is_none()
         );
         assert!(render("mermaid", "graph LR\n A-->B", 78).is_none());
+    }
+
+    #[test]
+    fn wide_labels_keep_their_columns() {
+        let lines = render("mermaid", "pie\n  \"苹果\" : 60\n  \"香蕉\" : 40", 78).unwrap();
+        let rows: Vec<String> = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(rows.iter().any(|r| r.contains("苹果")), "{rows:#?}");
+    }
+
+    #[test]
+    fn bin_is_drawn_only_as_a_histogram() {
+        let chart = |bin: &str| {
+            let source = format!(
+                r#"{{"data":{{"values":[{{"x":1,"y":10}},{{"x":2,"y":20}}]}},"mark":"bar","encoding":{{"x":{{"field":"x",{bin}}},"y":{{"field":"y","type":"quantitative"}}}}}}"#
+            );
+            render("vega-lite", &source, 78)
+        };
+        assert!(chart(r#""bin":false"#).is_some());
+        assert!(chart(r#""bin":true"#).is_none());
     }
 }
