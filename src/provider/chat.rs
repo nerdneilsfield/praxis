@@ -129,6 +129,7 @@ impl Provider for Chat {
             let mut waited = Duration::ZERO;
             let mut attempt = 0;
             loop {
+                cancellation.check()?;
                 let error = match exchange(
                     client,
                     target.clone(),
@@ -716,7 +717,7 @@ fn transient(error: &genai::Error) -> Option<(String, Option<Duration>)> {
         error => error,
     };
     let status = error.status()?;
-    if status.as_u16() != 429 && !status.is_server_error() {
+    if !matches!(status.as_u16(), 429 | 500 | 502..=504 | 529) {
         return None;
     }
     let headers = error.headers();
@@ -724,9 +725,14 @@ fn transient(error: &genai::Error) -> Option<(String, Option<Duration>)> {
     // A spent quota answers 429 too, and stays spent.
     let text = error.to_string();
     if header("x-should-retry") == Some("false")
-        || ["insufficient_quota", "usage_limit_reached"]
-            .iter()
-            .any(|code| text.contains(code))
+        || [
+            "insufficient_quota",
+            "usage_limit_reached",
+            "context_length_exceeded",
+            "invalid_request_error",
+        ]
+        .iter()
+        .any(|code| text.contains(code))
     {
         return None;
     }
