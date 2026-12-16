@@ -445,25 +445,39 @@ impl Driver {
         Ok(())
     }
 
-    /// Give the terminal to `$VISUAL` or `$EDITOR` (`vi` otherwise) on a temp
-    /// file holding the draft, then take it back and put the result in the draft.
+    /// Give the terminal to `$VISUAL` or `$EDITOR` (`vi` on Unix,
+    /// `notepad.exe` on Windows) on a temp file holding the draft, then take it
+    /// back and put the result in the draft.
     fn edit(&mut self, text: &str) -> Result<()> {
+        let default = if cfg!(windows) { "notepad.exe" } else { "vi" };
         let editor = ["VISUAL", "EDITOR"]
             .iter()
             .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
-            .unwrap_or_else(|| "vi".into());
+            .unwrap_or_else(|| default.into());
         let mut file = tempfile::Builder::new().suffix(".md").tempfile()?;
         file.write_all(text.as_bytes())?;
         file.flush()?;
         self.term.writer().flush()?;
         self.alt = None;
         restore();
+        #[cfg(not(windows))]
         let status = std::process::Command::new("sh")
             .arg("-c")
             .arg(format!("{editor} \"$1\""))
             .arg("sh")
             .arg(file.path())
             .status();
+        #[cfg(windows)]
+        let status = {
+            use std::os::windows::process::CommandExt;
+            let mut command = std::ffi::OsString::from(format!("\"{editor} \""));
+            command.push(file.path());
+            command.push("\"\"");
+            std::process::Command::new("cmd")
+                .args(["/S", "/C"])
+                .raw_arg(command)
+                .status()
+        };
         setup()?;
         // The scrollback stays; only the live area is painted again.
         self.term.invalidate()?;

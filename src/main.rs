@@ -1010,7 +1010,6 @@ fn cli() -> Result<ExitCode> {
             };
             Ok::<_, Box<dyn std::error::Error>>((client, session, show_cfg, tabs_dir))
         })?;
-        drop(rt);
         let default_model = match rpc_format::config_field(&show_cfg, "model.name") {
             "" => None,
             s => Some(s.to_owned()),
