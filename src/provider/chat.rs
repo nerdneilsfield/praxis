@@ -102,6 +102,8 @@ impl Chat {
 impl Provider for Chat {
     fn respond(&mut self, request: Value) -> Result<ProviderResponse> {
         let turn_id = request["turn_id"].as_str().map(str::to_owned);
+        // A compaction request is not the assistant's answer: nothing streams.
+        let quiet = request["tool_choice"] == "none";
         let (request, tool_choice) = request_from(request)?;
         let mut options = request_options(self.api, self.max_tokens, self.effort.as_deref())?;
         if let Some(tool_choice) = tool_choice {
@@ -137,7 +139,7 @@ impl Provider for Chat {
                     options.clone(),
                     headers.clone(),
                     oauth.as_ref(),
-                    delta.as_mut(),
+                    delta.as_mut().filter(|_| !quiet),
                 )
                 .await
                 {

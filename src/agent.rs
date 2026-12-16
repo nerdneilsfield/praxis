@@ -1248,7 +1248,8 @@ impl Session {
             return self.context_stats();
         };
         let budget = self.context_budget();
-        let Some(compacted) = self.summarize(model, &history, &units, &tail, None)? else {
+        let Some(compacted) = self.summarize(model, &history, &units, &tail, None, &history)?
+        else {
             return self.context_stats();
         };
         if compacted.estimated_after > budget {
@@ -1274,13 +1275,15 @@ impl Session {
         before: &[checkpoint::PromptUnit],
         tail: &checkpoint::PromptUnit,
         request: Option<&str>,
+        settled: &[PromptItem],
     ) -> Result<Option<context_budget::CompactedSummary>> {
         let snapshot = self.history.snapshot()?;
         let tools = snapshot.tools();
         let instructions = snapshot.instructions();
         let items = self.view(history)?;
         let turn = &tail.turn;
-        let mut input = context_budget::compaction_input(&items, request);
+        // The summarizer reads the settled part only.
+        let mut input = context_budget::compaction_input(&self.view(settled)?, request);
         // A reply that is not a usable summary goes back to the model with
         // what was wrong, as in a turn.
         let summary = loop {
@@ -1370,7 +1373,9 @@ impl Session {
             turn: turn.clone(),
             items: input[split..].to_vec(),
         };
-        let Some(mut compacted) = self.summarize(model, input, &before, &tail, request)? else {
+        let Some(mut compacted) =
+            self.summarize(model, input, &before, &tail, request, &input[..split])?
+        else {
             return Ok(false);
         };
         // Notes of the open turn may carry the seq of an earlier event; the
@@ -1412,6 +1417,23 @@ impl Session {
             self.compact_noted = seq;
             text
         }))
+    }
+
+    /// The view sent with a model request: the working view plus the plan
+    /// rules in plan mode.
+    fn request_view<'a>(
+        &self,
+        input: &'a [PromptItem],
+    ) -> Result<std::borrow::Cow<'a, [PromptItem]>> {
+        let mut view = self.view(input)?;
+        if self.history.mode()? == Mode::Plan {
+            view.to_mut().push(note_item(
+                mode::PLAN_RULES,
+                self.history.last_seq(),
+                self.history.turn_id(),
+            ));
+        }
+        Ok(view)
     }
 
     fn context_budget(&self) -> usize {
@@ -1667,7 +1689,8 @@ impl Session {
             let tools = snapshot.tools();
             let request = self.compact_request()?;
             let full = auto_compact && {
-                let estimate = context_budget::estimate(&instructions, &tools, &self.view(input)?);
+                let view = self.request_view(input)?;
+                let estimate = context_budget::estimate(&instructions, &tools, &view);
                 estimate as f64
                     > self.context_budget() as f64 * (1.0 - self.fixed.context.auto_compact)
             };
@@ -1681,14 +1704,7 @@ impl Session {
             {
                 auto_compact = false;
             }
-            let mut view = self.view(input)?;
-            if self.history.mode()? == Mode::Plan {
-                view.to_mut().push(note_item(
-                    mode::PLAN_RULES,
-                    self.history.last_seq(),
-                    self.history.turn_id(),
-                ));
-            }
+            let view = self.request_view(input)?;
             let meter = self.meter(context_budget::estimate(&instructions, &tools, &view))?;
             let request_input = context_budget::values(&view);
             let response = model.respond(json!({

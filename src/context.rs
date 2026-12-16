@@ -22,7 +22,7 @@ Inside either interpreter, these `praxis host` commands return JSON:
   praxis host skills [list | read NAME]
   praxis host mcp list | tools SERVER | call SERVER TOOL [ARGS or - for stdin]
   praxis host agent spawn [--name NAME] [--model ID] [--effort LEVEL] [--detach] [--worktree] [--group NAME] PROMPT | list | status ID | wait [--any] [--timeout MS] [ID...] | events ID [--after SEQ] | send (ID|parent) TEXT --how queue|steer|redirect | cancel ID
-  praxis host session context | fold [--through SEQ] | unfold | pin SEQ | unpin SEQ
+  praxis host session context | fold [--through SEQ] | unfold | compact [--instructions TEXT] | pin SEQ | unpin SEQ
   praxis host schedule add (--at SPEC | --every DURATION | --cron EXPR) [--session ID] PROMPT | list | rm ID
   praxis host web fetch [--raw] URL
 Background processes belong to this turn.

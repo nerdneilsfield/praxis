@@ -1010,11 +1010,22 @@ fn start_auto_on_idle(svc: &Service, session: &str) -> Result<()> {
     if goal.done {
         return Ok(());
     }
+    let until_todos = auto_until_todos(svc, session, &goal);
+    if until_todos && todos_all_done(svc, session) {
+        publish_on(
+            svc,
+            session,
+            "auto",
+            "auto_stopped",
+            &json!({"reason": "all todos done"}),
+        );
+        return Ok(());
+    }
     let prompt = auto_continuation_prompt(
         &goal.text,
         auto.turns_used + 1,
         auto.budget.turns,
-        auto_until_todos(svc, session, &goal),
+        until_todos,
     );
     continue_auto(svc, session, "", &prompt);
     Ok(())
@@ -1026,6 +1037,11 @@ fn auto_continuation_prompt(goal: &str, turn: u32, turns: u32, until_todos: bool
         prompt.push_str("\n目标没有检查命令：Todo 全部标为 done 后自主模式结束。");
     }
     prompt
+}
+
+fn todos_all_done(svc: &Service, session: &str) -> bool {
+    history::todo_items_at(&svc.state, session)
+        .is_ok_and(|items| !items.is_empty() && items.iter().all(|item| item.status == "done"))
 }
 
 /// Whether an auto run on this goal ends with its todos, having no check.
@@ -4448,11 +4464,7 @@ fn close(
                 .is_some_and(|goal| auto_until_todos(svc, &slot.id, goal));
             if goal.as_ref().is_none_or(|g| g.done) {
                 Some("goal completed".to_owned())
-            } else if until_todos
-                && history::todo_items_at(&svc.state, &slot.id).is_ok_and(|items| {
-                    !items.is_empty() && items.iter().all(|item| item.status == "done")
-                })
-            {
+            } else if until_todos && todos_all_done(svc, &slot.id) {
                 Some("all todos done".to_owned())
             } else if auto.turns_used >= auto.budget.turns {
                 Some(format!(

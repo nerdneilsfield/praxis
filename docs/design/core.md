@@ -81,7 +81,7 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 | `skills [list \| read <NAME>]` | 技能列表与按需加载的正文 | 技能目录 |
 | `mcp list \| tools <SERVER> \| call <SERVER> <TOOL> [ARGS]` | 服务名、工具参数结构或调用结果 | 会话 MCP 连接池 |
 | `agent spawn \| list \| status \| wait \| events \| send \| cancel` | 派生、等待、流式观测、投递与取消当前回合派生的子会话 | Daemon 子会话 |
-| `session context \| fold \| unfold \| pin \| unpin` | 上下文占用估算与工作视图调整结果 | 会话写入者 |
+| `session context \| fold \| unfold \| compact \| pin \| unpin` | 上下文占用估算与工作视图调整结果 | 会话写入者 |
 | `schedule add \| list \| rm` | 定时任务增删查（仅 Daemon 托管可用） | Daemon SQLite |
 | `web fetch <URL> [--raw]` | 状态码、最终地址、转换后的正文与产物 `outputId` | 宿主发起的 HTTP 请求 |
 

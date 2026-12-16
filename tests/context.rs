@@ -599,6 +599,7 @@ fn model_requested_compaction_runs_before_the_next_request_of_the_turn() -> Resu
         .find(|request| request["tool_choice"] == "none")
         .expect("compaction request");
     assert!(last_user(handoff).unwrap().contains("keep the codename"));
+    assert!(!handoff["input"].to_string().contains("second"));
     let last = model.requests.last().unwrap().to_string();
     assert!(last.contains("SUMMARY-OF-FIRST"));
     assert!(!last.contains("first filler"));
