@@ -1670,7 +1670,6 @@ impl Session {
                             self.history.written_seq(),
                             self.history.turn_id().to_owned(),
                         ));
-                        self.flush_notes(input);
                     }
                     PlannedCall::Reject {
                         call_id,
@@ -1708,6 +1707,9 @@ impl Session {
                     }
                 }
             }
+            // Notes follow every output of the response: a message between
+            // two tool results breaks the pairing of Chat requests.
+            self.flush_notes(input);
             for note in deferred_notes {
                 input.push(note_item(
                     note,
@@ -3076,11 +3078,18 @@ mod tests {
     }
 
     fn session(root: &Path) -> Session {
+        hooked_session(root, "")
+    }
+
+    /// A session whose configuration ends with `hooks`.
+    fn hooked_session(root: &Path, hooks: &str) -> Session {
         let workspace = root.join("work");
         std::fs::create_dir_all(&workspace).unwrap();
         std::fs::write(
             root.join("config.toml"),
-            "[model]\nname='local'\nbase_url='http://127.0.0.1:1/v1'\napi_key_env=''\n",
+            format!(
+                "[model]\nname='local'\nbase_url='http://127.0.0.1:1/v1'\napi_key_env=''\n{hooks}"
+            ),
         )
         .unwrap();
         let config = Config::load(Options {
@@ -3186,6 +3195,33 @@ mod tests {
             .filter_map(|event| event.payload["source_seq"].as_i64())
             .collect();
         assert_eq!(sources, [7, 9]);
+    }
+
+    #[test]
+    fn hook_notes_follow_all_outputs_of_one_response() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = hooked_session(
+            root.path(),
+            "[[hooks]]\nevent = \"after_execution\"\ncommand = \"echo noted\"\n",
+        );
+        let mut model = script([
+            vec![call("c1", "echo a"), call("c2", "echo b")],
+            vec![text("done")],
+        ]);
+        session.turn(&mut model, "build").unwrap();
+        let note = "user Hook `echo noted` (after_execution) says:\nnoted";
+        assert_eq!(
+            shape(&model.requests[1]),
+            [
+                "user build",
+                "call c1",
+                "call c2",
+                "output c1",
+                "output c2",
+                note,
+                note
+            ]
+        );
     }
 
     #[test]
