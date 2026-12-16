@@ -1,0 +1,84 @@
+# 下面写出的值与省略时相同。没有默认值，或者“不设置”本身有含义的键只写在注释里。
+
+[execution]
+shell = "/bin/bash"
+result_bytes = 16384
+env_exclude = []
+
+# 单次执行、MCP 调用与同步委派的超时（毫秒）。不设置表示不限时。
+# timeout_ms = 600000
+
+# 设置目标时若没有写检查命令，goal.done 运行这一条。不设置表示没有默认检查。
+# [goal]
+# check = "cargo test"
+
+[sandbox]
+mode = "workspace-write"
+network = false
+writable_roots = []
+approval = "on-request"
+
+[tui]
+fullscreen = true
+
+[agents]
+max_running = 4
+max_wake_depth = 3
+max_unattended_wakes = 20
+
+[decisions.write]
+on_timeout = "deny"
+
+# 写入审批等待应答的时长。不设置表示一直等到有人回答。
+# timeout = "20m"
+
+[decisions.undo]
+on_timeout = "deny"
+
+# 撤销确认等待应答的时长。不设置表示一直等到有人回答。
+# timeout = "20m"
+
+# praxis.ask_user 等待回答的时长。不设置表示一直等到用户回答或回合取消；超时按拒绝结案。这一节没有 on_timeout。
+# [decisions.question]
+# timeout = "20m"
+
+# 写出 name 后不再按已登录账户自动选择模型。
+# [model]
+# name = "openai/gpt-6.2-sol"
+
+# 推理强度：none、minimal、low、medium、high、xhigh、max。不设置表示用模型自己的默认。
+# effort = "medium"
+
+# 直连或非 OAuth 接口根地址。写出后不再按已登录账户自动选择模型。
+# base_url = "https://api.openai.com/v1"
+
+# 密钥环境变量。写成 "PRAXIS_API_KEY" 也算显式设置，和省略不同；直连无鉴权时用空字符串。
+# api_key_env = "PRAXIS_API_KEY"
+
+# 模型不在目录中时使用的上下文窗口。不设置则用 128000，目录里的模型仍用各自的窗口；写上就把直连模型固定成这个数。
+# context_window = 128000
+
+# 为响应预留的输出上限，须小于 context_window。不设置时按模型目录取值，没有则用 16384。
+# reserve_output_tokens = 16384
+
+# 按工作区绝对路径覆写该项目的记忆目录，路径相对工作区且不含 ..。不设置表示用项目配置或 .praxis/memories。
+# [workspaces."/absolute/path/to/repo"]
+# memory_dir = "notes"
+
+# 允许这个远程用户接入 daemon。不写表示不接受远程渠道。
+# [[remote]]
+# channel = "feishu"
+# user = "ou_example"
+# allow = ["read", "message"]
+# workspaces = ["~/src/repo"]
+
+# daemon 启动时拉起、退出时停下的 bridge。不写表示不拉起。
+# [[bridge]]
+# name = "feishu"
+# command = "praxis-feishu"
+# args = ["--config", "~/.config/praxis-feishu.toml"]
+
+# 全局钩子，经 execution.shell 在工作区运行，事件 JSON 从标准输入读入。
+# [[hooks]]
+# event = "turn_end"
+# command = "echo ok"

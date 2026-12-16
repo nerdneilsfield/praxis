@@ -4,6 +4,8 @@
 
 全局配置默认为 `$HOME/.config/praxis/config.toml`。当通过 `--config` 或 `PRAXIS_CONFIG` 指定其他路径时，同目录下的 `models.json`、`mcp.json`、`auth.json`、`active-accounts.json`、`AGENTS.md`、`memories/MEMORY.md` 与 `skills/` 同步切换到该目录；`$HOME/.agents/AGENTS.md` 始终作为更宽泛的全局指令单独加载，不受 `--config` 或 `PRAXIS_CONFIG` 影响。项目受信任时，工作区根目录的 `AGENTS.md` 之后还会加载同目录的 `AGENTS.local.md`。远端同步的模型目录缓存 `catalog.cache` 与模型元数据缓存 `model-metadata.json` 保存在状态目录（默认 `$HOME/.local/state/praxis`）。
 
+本机第一次启动（TUI、`exec`、`chat`、`models` 以及其他会加载配置的命令）时，如果全局目录里还没有 `config.toml`、`AGENTS.md` 和 `skills/`，Praxis 会创建它们。`--remote` 不在本机创建，由远端 daemon 自己处理。`praxis init` 在当前项目根（Git worktree 归主检出）创建 `.praxis/project.toml` 和 `AGENTS.md`；`praxis init --global` 创建上述全局文件，并逐个打印路径。已有文件不会被覆盖，目录已经存在也不算错误。
+
 配置值按以下优先级由高到低生效：
 
 1. 命令行选项：`--workspace`、`--config`、`--state-dir`、`--model`、`--effort`、`--base-url`

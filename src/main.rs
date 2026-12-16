@@ -274,6 +274,12 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Create the configuration files that are not already there
+    Init {
+        /// Create the global files instead of this project's
+        #[arg(long)]
+        global: bool,
+    },
     /// Serve the Agent Client Protocol on stdio for an editor
     Acp,
     /// Operations for a program that runs inside a turn
@@ -644,6 +650,27 @@ fn user_mutation() -> Result<()> {
     Ok(())
 }
 
+fn init_files(global: &Global, for_global: bool) -> Result<ExitCode> {
+    let files = if for_global {
+        praxis::config::create_global_files(global.config.as_deref())?
+    } else {
+        let workspace = match global.workspace.as_deref() {
+            Some(path) => absolutize(path)?,
+            None => std::env::current_dir()?,
+        };
+        praxis::config::create_project_files(&workspace)?
+    };
+    for (path, created) in files {
+        let state = if created {
+            "已创建"
+        } else {
+            "已存在，未改动"
+        };
+        out(format!("{} {state}", path.display()))?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn options(global: &Global, start: Option<&Start>) -> Options {
     Options {
         workspace: global.workspace.clone(),
@@ -842,6 +869,19 @@ fn cli() -> Result<ExitCode> {
         usage_error("--session and --last cannot be used together");
     }
     let target = resolve_target(&global)?;
+    if let Some(Action::Init { global: for_global }) = &action {
+        return init_files(&global, *for_global);
+    }
+    // One local startup creates the global files. `--remote` leaves that to
+    // the daemon on the other machine. A turn's `praxis host` inherits
+    // `PRAXIS_HOST` and runs in the sandbox, which cannot write the home
+    // directory; the process that started the turn already created the files.
+    if !target.is_remote()
+        && std::env::var_os("PRAXIS_HOST").is_none()
+        && let Err(error) = praxis::config::create_global_files(global.config.as_deref())
+    {
+        eprintln!("praxis: warning: {error}");
+    }
     let Some(action) = action else {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             usage_error("the TUI needs a terminal; use `praxis exec` in a script");
@@ -1217,6 +1257,7 @@ fn cli() -> Result<ExitCode> {
                 out(daemon::manage(&state, op, global.config.as_deref())?)?;
             }
         }
+        Action::Init { .. } => unreachable!("init returns before the command match"),
         Action::Doctor { json } => {
             let ws = workspace_arg(&global, &target, false)?;
             let remote = target.is_remote();

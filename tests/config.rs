@@ -87,7 +87,9 @@ fn config_sources_and_project_boundary() {
     let defaults = show(&mut cli());
     assert!(defaults.contains("execution.shell"));
     assert!(!defaults.contains("execution.bun"));
-    assert!(!root.join(".config").exists());
+    assert!(root.join(".config/praxis/config.toml").exists());
+    assert!(!root.join(".config/praxis/auth.json").exists());
+    assert!(!root.join(".config/praxis/models.json").exists());
     fs::write(
         &global,
         "[model]\nname='file-model'\nbase_url='https://file.invalid'\napi_key_env='TEST_KEY'",

@@ -38,6 +38,78 @@ pub(crate) fn global_config_path(config: Option<&Path>) -> Result<PathBuf> {
     resolved_config_path(config)
 }
 
+const GLOBAL_CONFIG: &str = include_str!("config/default-global.toml");
+const GLOBAL_AGENTS: &str = include_str!("config/default-global-agents.md");
+const PROJECT_CONFIG: &str = include_str!("config/default-project.toml");
+const PROJECT_AGENTS: &str = include_str!("config/default-project-agents.md");
+
+/// Write the global files that are not already there. Each entry is the path
+/// and whether this call created it. An existing file is left as it is.
+pub fn create_global_files(config: Option<&Path>) -> Result<Vec<(PathBuf, bool)>> {
+    let config_path = global_config_path(config)?;
+    let dir = config_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    let agents = dir.join("AGENTS.md");
+    let skills = dir.join("skills");
+    Ok(vec![
+        (
+            config_path.clone(),
+            create_new(&config_path, GLOBAL_CONFIG.as_bytes())?,
+        ),
+        (
+            agents.clone(),
+            create_new(&agents, GLOBAL_AGENTS.as_bytes())?,
+        ),
+        (skills.clone(), create_new_dir(&skills)?),
+    ])
+}
+
+/// Write the project files that are not already there. A git worktree uses
+/// the main checkout, as `project_root` does.
+pub fn create_project_files(workspace: &Path) -> Result<Vec<(PathBuf, bool)>> {
+    let root = project_root(workspace)?;
+    let praxis = root.join(".praxis");
+    fs::create_dir_all(&praxis).map_err(|error| format!("{}: {error}", praxis.display()))?;
+    let project = praxis.join("project.toml");
+    let agents = root.join("AGENTS.md");
+    Ok(vec![
+        (
+            project.clone(),
+            create_new(&project, PROJECT_CONFIG.as_bytes())?,
+        ),
+        (
+            agents.clone(),
+            create_new(&agents, PROJECT_AGENTS.as_bytes())?,
+        ),
+    ])
+}
+
+fn create_new(path: &Path, bytes: &[u8]) -> Result<bool> {
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut file) => {
+            io::Write::write_all(&mut file, bytes)?;
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(format!("{}: {error}", path.display()).into()),
+    }
+}
+
+fn create_new_dir(path: &Path) -> Result<bool> {
+    match fs::create_dir(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(format!("{}: {error}", path.display()).into()),
+    }
+}
+
 fn subscription_model(name: &str) -> bool {
     name.split_once('/').is_some_and(|(provider, _)| {
         provider == "cline-pass" || auth::builtin_provider(provider).is_some()
@@ -2517,6 +2589,138 @@ mod tests {
         assert!(!env_name_matches("*TOKEN*", "SERVICE_PASSWORD"));
         assert!(!env_name_matches("AWS_*", "SERVICE_AWS_KEY"));
         assert!(!env_name_matches("*_KEY", "SERVICE_KEY_OLD"));
+    }
+
+    #[test]
+    fn default_templates_load_like_a_missing_file() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("work");
+        fs::create_dir(&workspace).unwrap();
+        let state = root.path().join("state");
+        let bare = root.path().join("bare.toml");
+        let generated = root.path().join("generated.toml");
+        fs::write(&bare, "").unwrap();
+        fs::write(&generated, super::GLOBAL_CONFIG).unwrap();
+        let load = |config: &Path| {
+            Config::load(Options {
+                workspace: Some(workspace.clone()),
+                config: Some(config.to_path_buf()),
+                state_dir: Some(state.clone()),
+                ..Options::default()
+            })
+            .unwrap()
+        };
+        let plain = load(&bare);
+        let filled = load(&generated);
+        assert_eq!(plain.model, filled.model);
+        assert!(filled.model.is_none());
+        assert_eq!(plain.context_window, filled.context_window);
+        assert_eq!(plain.reserve_output_tokens, filled.reserve_output_tokens);
+        assert_eq!(plain.effort, filled.effort);
+        assert_eq!(plain.base_url, filled.base_url);
+        assert_eq!(plain.api_key_env, filled.api_key_env);
+        assert_eq!(plain.api_key_env_explicit, filled.api_key_env_explicit);
+        assert_eq!(plain.execution.shell, filled.execution.shell);
+        assert_eq!(plain.execution.timeout_ms, filled.execution.timeout_ms);
+        assert_eq!(plain.execution.result_bytes, filled.execution.result_bytes);
+        assert_eq!(plain.execution.env_exclude, filled.execution.env_exclude);
+        assert_eq!(plain.sandbox, filled.sandbox);
+        assert_eq!(plain.goal.check, filled.goal.check);
+        assert_eq!(plain.agents.max_running, filled.agents.max_running);
+        assert_eq!(plain.agents.max_wake_depth, filled.agents.max_wake_depth);
+        assert_eq!(
+            plain.agents.max_unattended_wakes,
+            filled.agents.max_unattended_wakes
+        );
+        assert!(plain.hooks.is_empty() && filled.hooks.is_empty());
+        let source = |config: &Config, key: &str| -> String {
+            config
+                .fields
+                .iter()
+                .find(|(name, _, _)| name == key)
+                .map(|(_, _, origin)| origin.clone())
+                .unwrap()
+        };
+        for key in [
+            "model.name",
+            "model.effort",
+            "model.base_url",
+            "model.context_window",
+            "model.reserve_output_tokens",
+            "model.api_key_env",
+        ] {
+            assert_eq!(source(&plain, key), source(&filled, key), "{key}");
+            assert_eq!(source(&filled, key), "default", "{key}");
+        }
+        let plain_model = plain.model_spec("openai-codex/gpt-6.2-sol").unwrap();
+        let filled_model = filled.model_spec("openai-codex/gpt-6.2-sol").unwrap();
+        assert_eq!(plain_model.context_window, filled_model.context_window);
+        assert_eq!(filled_model.context_window, 500_000);
+        assert!(super::Tui::load(Some(&bare)).unwrap().fullscreen);
+        assert_eq!(
+            super::Tui::load(Some(&bare)).unwrap().fullscreen,
+            super::Tui::load(Some(&generated)).unwrap().fullscreen
+        );
+        let plain_daemon = super::Daemon::load(Some(&bare)).unwrap();
+        let filled_daemon = super::Daemon::load(Some(&generated)).unwrap();
+        assert_eq!(
+            plain_daemon.decisions.write.on_timeout,
+            filled_daemon.decisions.write.on_timeout
+        );
+        assert_eq!(
+            plain_daemon.decisions.write.timeout,
+            filled_daemon.decisions.write.timeout
+        );
+        assert_eq!(
+            plain_daemon.decisions.undo.on_timeout,
+            filled_daemon.decisions.undo.on_timeout
+        );
+        assert_eq!(
+            plain_daemon.decisions.undo.timeout,
+            filled_daemon.decisions.undo.timeout
+        );
+        assert_eq!(
+            plain_daemon.decisions.question.timeout,
+            filled_daemon.decisions.question.timeout
+        );
+        assert!(plain_daemon.remote.is_empty() && filled_daemon.remote.is_empty());
+        assert!(plain_daemon.bridge.is_empty() && filled_daemon.bridge.is_empty());
+
+        let with_project = root.path().join("with-project");
+        let without_project = root.path().join("without-project");
+        fs::create_dir(&with_project).unwrap();
+        fs::create_dir(&without_project).unwrap();
+        fs::create_dir(with_project.join(".praxis")).unwrap();
+        fs::write(
+            with_project.join(".praxis/project.toml"),
+            super::PROJECT_CONFIG,
+        )
+        .unwrap();
+        for project in [&with_project, &without_project] {
+            super::ProjectTrust::resolve(project.canonicalize().unwrap(), state.clone())
+                .unwrap()
+                .record(true)
+                .unwrap();
+        }
+        let load_project = |workspace: &Path| {
+            Config::load(Options {
+                workspace: Some(workspace.to_path_buf()),
+                config: Some(bare.clone()),
+                state_dir: Some(state.clone()),
+                ..Options::default()
+            })
+            .unwrap()
+        };
+        let with_file = load_project(&with_project);
+        let without_file = load_project(&without_project);
+        assert_eq!(with_file.memory_dir, without_file.memory_dir);
+        assert_eq!(
+            with_file.memory_dir,
+            std::path::PathBuf::from(".praxis/memories")
+        );
+        assert!(with_file.hooks.is_empty() && without_file.hooks.is_empty());
+        assert!(!bare.with_file_name("auth.json").exists());
+        assert!(!bare.with_file_name("models.json").exists());
     }
 
     #[test]

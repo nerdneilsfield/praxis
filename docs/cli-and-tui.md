@@ -115,6 +115,7 @@ turn continues in background · praxis --session <id>
 | `praxis daemon start\|stop\|restart\|status\|run\|proxy\|schema` | 启动、停止、重启、查看 Daemon，运行前台服务、启动 stdio 代理或输出 JSON Schema |
 | `praxis schedule add\|list\|rm` | 新增（`--at` / `--every` / `--cron`，可选 `--session`）、列出（可选 `--session` / `--json`）或删除定时任务 |
 | `praxis doctor [--json]` | 检查工作区、配置、项目信任、Daemon 与依赖工具，存在 `FAIL` 时退出码为 `1` |
+| `praxis init [--global]` | 创建当前项目还没有的 `.praxis/project.toml` 与根目录 `AGENTS.md`；`--global` 改为创建全局 `config.toml`、`AGENTS.md` 与空的 `skills/`。已有文件不覆盖，并逐个打印“已创建”或“已存在，未改动” |
 | `praxis acp` | 通过 stdio 启动 Agent Client Protocol 服务端 |
 | `praxis host <COMMAND>` | 在运行中的模型代码内访问宿主（`output`、`history`、`process`、`skills`、`mcp`、`agent`、`session`、`schedule`、`web`）；在回合外调用会报错 |
 
