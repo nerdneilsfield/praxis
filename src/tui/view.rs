@@ -17,7 +17,7 @@ use ratatui::{
     layout::{Rect, Size},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Paragraph, Widget},
+    widgets::{Block, Clear, Paragraph, Widget},
 };
 use std::time::Duration;
 use unicode_width::UnicodeWidthChar;
@@ -26,6 +26,8 @@ const MAX_LIVE: u16 = 12;
 const TODO_PANEL_MIN: u16 = 96;
 const TODO_PANEL_WIDTH: u16 = 30;
 const MAX_POPUP: u16 = 14;
+const OVERVIEW_WIDTH: u16 = 32;
+const OVERVIEW_JOBS: usize = 4;
 const MAX_PENDING: usize = 5;
 
 /// What the help button says. It starts the hint line.
@@ -1253,7 +1255,71 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
         }
         todo_panel(app, panel, buffer);
     }
+    overview(app, body, left.right(), buffer);
     bottom(app, &plan, area, body.bottom(), buffer);
+}
+
+/// The floating Overview: running background work, the tokens used and the
+/// changed lines. It sits in the free space right of the conversation when
+/// there is room (up to `limit`), else over the top right of the conversation.
+fn overview(app: &App, body: Rect, limit: u16, buffer: &mut Buffer) {
+    let jobs: Vec<_> = app
+        .job_rows()
+        .into_iter()
+        .filter(|job| job.status == JobStatus::Running)
+        .collect();
+    let (added, removed) = app.changes.unwrap_or_default();
+    if jobs.is_empty() && added + removed == 0 {
+        return;
+    }
+    let width = OVERVIEW_WIDTH.min(body.width);
+    let inner = width.saturating_sub(2);
+    let mut lines = Vec::new();
+    for job in jobs.iter().take(OVERVIEW_JOBS) {
+        lines.push(cut(
+            Line::from(vec![
+                Span::styled("● ", theme::fg(theme::ACCENT)),
+                Span::raw(format!("{} {}", job.kind, job.label)),
+            ]),
+            inner,
+        ));
+    }
+    if jobs.len() > OVERVIEW_JOBS {
+        lines.push(Line::styled(
+            format!("… 另有 {} 个", jobs.len() - OVERVIEW_JOBS),
+            theme::muted(),
+        ));
+    }
+    lines.push(Line::styled(
+        format!(
+            "↑{} ↓{}",
+            compact(app.usage.input),
+            compact(app.usage.output)
+        ),
+        theme::muted(),
+    ));
+    if added + removed > 0 {
+        lines.push(Line::from(vec![
+            Span::styled(format!("+{added}"), theme::fg(theme::OK)),
+            Span::raw(" "),
+            Span::styled(format!("-{removed}"), theme::fg(theme::ERROR)),
+        ]));
+    }
+    let height = (lines.len() as u16 + 2).min(body.height);
+    let x = if limit >= body.right() + width + 1 {
+        limit - width
+    } else {
+        body.right() - width
+    };
+    let rect = Rect::new(x, body.y, width, height);
+    Clear.render(rect, buffer);
+    Paragraph::new(lines)
+        .block(
+            Block::bordered()
+                .border_style(theme::muted())
+                .title(Span::styled("Overview", theme::bold())),
+        )
+        .render(rect, buffer);
 }
 
 /// The symbols of `area`, row by row, for copying. The cell behind a wide

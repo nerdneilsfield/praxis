@@ -156,7 +156,7 @@ enum Msg {
     LoginDone(Option<String>, std::result::Result<String, String>),
     Hint(String),
     /// The git branch of the workspace.
-    Branch(Option<String>),
+    Branch(Option<String>, Option<(u64, u64)>),
     Quit,
 }
 
@@ -992,8 +992,9 @@ impl Driver {
                 self.app.hint = Some(error);
                 Vec::new()
             }
-            Msg::Branch(branch) => {
+            Msg::Branch(branch, changes) => {
                 self.app.branch = branch;
+                self.app.changes = changes;
                 Vec::new()
             }
             Msg::Quit => vec![(self.app.id, Effect::Quit)],
@@ -1762,7 +1763,7 @@ impl Driver {
         }
     }
 
-    /// Read the branch of a local workspace in the background.
+    /// Read the branch and the changed lines of a local workspace in the background.
     fn refresh_branch(&self) {
         if self.app.cfg.remote.is_some() {
             return;
@@ -1781,7 +1782,25 @@ impl Driver {
                 .filter(|output| output.status.success())
                 .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
                 .filter(|branch| !branch.is_empty());
-            let _ = tx.send(Msg::Branch(branch));
+            let numstat = tokio::process::Command::new("git")
+                .arg("-C")
+                .arg(&workspace)
+                .args(["diff", "HEAD", "--numstat"])
+                .output()
+                .await;
+            let changes = numstat
+                .ok()
+                .filter(|output| output.status.success())
+                .map(|output| {
+                    String::from_utf8_lossy(&output.stdout)
+                        .lines()
+                        .filter_map(|line| {
+                            let mut fields = line.split('\t');
+                            Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
+                        })
+                        .fold((0, 0), |(a, d), (x, y): (u64, u64)| (a + x, d + y))
+                });
+            let _ = tx.send(Msg::Branch(branch, changes));
         });
     }
 

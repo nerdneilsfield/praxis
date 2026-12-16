@@ -115,6 +115,8 @@ pub struct App {
     pub tabs_changed: bool,
     /// The git branch of the workspace, read again when a turn ends.
     pub branch: Option<String>,
+    /// Lines added and removed in the working tree against HEAD.
+    pub changes: Option<(u64, u64)>,
     pub layout: Layout,
     /// The cells a left-button drag over the timeline went from and to.
     pub drag: Option<(Position, Position)>,
@@ -203,6 +205,7 @@ impl App {
             quit: false,
             tabs_changed: false,
             branch: None,
+            changes: None,
             layout: Layout::default(),
             drag: None,
             names: HashMap::new(),

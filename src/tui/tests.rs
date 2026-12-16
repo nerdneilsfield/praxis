@@ -1772,6 +1772,41 @@ fn the_conversation_and_the_input_keep_to_max_width_and_a_margin() {
 }
 
 #[test]
+fn the_overview_shows_running_jobs_beside_the_column_or_over_its_corner() {
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    app.changes = Some((12, 3));
+    let overview_at = |rows: &[Vec<String>]| {
+        rows.iter().skip(1).find_map(|row| {
+            let text = row.concat();
+            text.find("Overview").map(|at| row[..at].len())
+        })
+    };
+
+    // Nothing running and no changes: no panel.
+    app.changes = None;
+    assert_eq!(overview_at(&drawn(&mut app, 300, 30)), None);
+
+    app.changes = Some((12, 3));
+    app.apply(event(
+        1,
+        "t1",
+        "process_started",
+        json!({"id": "p1", "command": "sleep 5", "started_at": crate::schedule::now_millis()}),
+    ));
+    // A wide terminal: the panel is right of the 90..210 column, not over it.
+    let rows = drawn(&mut app, 300, 30);
+    let x = overview_at(&rows).expect("panel");
+    assert!(x >= 211, "{x}");
+    assert!(rows.iter().any(|row| row.concat().contains("sleep 5")));
+    assert!(rows.iter().any(|row| row.concat().contains("+12")));
+
+    // A narrow one: it floats inside the column's top right corner.
+    let rows = drawn(&mut app, 100, 30);
+    assert!(overview_at(&rows).expect("panel") >= 66);
+}
+
+#[test]
 fn esc_closes_the_help_of_a_command_being_typed_before_it_cancels_the_turn() {
     let mut app = app();
     app.busy = true;
