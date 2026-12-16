@@ -29,6 +29,9 @@ SQLite 由 `rusqlite` 的 `bundled` 特性静态编入二进制，无需系统 `
 ```bash
 cargo build --release --locked
 cargo install --path . --locked
+
+# 只编译连接远端 Daemon 的瘦客户端 praxis-remote（不编入本机执行引擎、SQLite 与 Daemon）
+cargo build --release --no-default-features --locked
 ```
 
 ## 测试、基准与静态检查
@@ -55,6 +58,7 @@ cargo bench --bench session_resume
 
 | 路径 | 职责 |
 | --- | --- |
+| `src/lib.rs` / `src/ops.rs` / `src/history_types.rs` | crate 入口与共享协议类型；默认启用的 `local` feature 控制本机执行核心、Daemon 与认证存储，关闭时只编译 `praxis-remote` 瘦客户端 |
 | `src/main.rs` | `clap` CLI 参数定义、首次项目信任提示、本地 `daemon`/`auth`/`host`/`acp` 入口与 RPC 客户端分发 |
 | `src/daemon.rs` | Daemon 进程管理、单写者会话锁、事件广播、收件箱调度、Bridge 托管与决策超时 |
 | `src/rpc/` | JSON-RPC 2.0 协议层：`types.rs`、`schema.rs`、`server.rs`、`handlers.rs`、`client.rs`、`proxy.rs`、`format.rs` |
@@ -107,4 +111,4 @@ cargo zigbuild --release --locked \
 ./scripts/package-release.sh aarch64-apple-darwin
 ```
 
-[`scripts/package-release.sh`](../scripts/package-release.sh) 将 `target/<triple>/release/praxis`（省略参数时取 `target/release/praxis`）、`LICENSE` 与 `README.md` 打包为 `praxis-<version>-<os>-<arch>.tar.gz`。标签格式 `v*` 推送或工作流手动触发时，由 `.github/workflows/release.yml` 统一构建四种归档并生成 `SHA256SUMS` 发布到 GitHub Releases。随后 `homebrew` 任务用 [`scripts/homebrew-cask.sh`](../scripts/homebrew-cask.sh) 按 `SHA256SUMS` 生成 `Casks/praxis.rb`，推送到 [nerdneilsfield/homebrew-apps](https://github.com/nerdneilsfield/homebrew-apps)；推送使用仓库 secret `TAP_GITHUB_TOKEN`。
+[`scripts/package-release.sh`](../scripts/package-release.sh) 将 `target/<triple>/release/praxis`（省略参数时取 `target/release/praxis`）、`LICENSE` 与 `README.md` 打包为 `praxis-<version>-<os>-<arch>.tar.gz`；传入 `--remote` 时将 `--no-default-features` 构建的二进制打包为 `praxis-remote-<version>-<os>-<arch>.tar.gz`（Windows 下生成含 `praxis-remote.exe` 的 `.zip`）。标签格式 `v*` 推送或工作流手动触发时，由 `.github/workflows/release.yml` 统一构建四种 Unix 架构的完整版与瘦客户端归档以及 `x86_64-pc-windows-msvc` 的 `praxis-remote` 归档并生成 `SHA256SUMS` 发布到 GitHub Releases。随后 `homebrew` 任务用 [`scripts/homebrew-cask.sh`](../scripts/homebrew-cask.sh) 与 [`scripts/scoop-manifest.sh`](../scripts/scoop-manifest.sh) 按 `SHA256SUMS` 生成 `Casks/praxis.rb`、`Casks/praxis-remote.rb` 与 `bucket/praxis-remote.json`，推送到 [nerdneilsfield/homebrew-apps](https://github.com/nerdneilsfield/homebrew-apps)；推送使用仓库 secret `TAP_GITHUB_TOKEN`。

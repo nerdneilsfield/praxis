@@ -24,6 +24,7 @@ turn continues in background · praxis --session <id>
 - 传给命令的 `--workspace` 是远端主机上的路径，支持以 `~` 开头由远端展开；需要工作区的操作在远端模式下必须显式提供 `--workspace`。
 - 远端构建标识与本机不一致时，命令行标准错误输出警告并继续运行，客户端不替远端重启 Daemon。
 - 远端模式下，`daemon` 仅允许 `status` 与 `stop`；`auth login`、`auth use`、`auth logout` 与 `exec --foreground` 不可在远端模式下执行。
+- 单独发行的瘦客户端 `praxis-remote`（支持 Windows、macOS 与 Linux，关闭 `local` feature 构建）只包含 TUI、ACP 与上述远端可用的 CLI 命令，不包含本机 Daemon 与执行核心，必须传入 `--remote <HOST>` 或设置 `PRAXIS_REMOTE`。
 
 ## 命令行选项
 

@@ -22,9 +22,22 @@ brew tap nerdneilsfield/apps
 brew install --cask nerdneilsfield/apps/praxis
 ```
 
-每次发布新版本后，release 工作流会自动更新 tap 里的 cask，用 `brew upgrade --cask praxis` 即可升级，用 `brew uninstall --cask praxis` 卸载。
+如果只需要从本机经 SSH 连接远端 Daemon（不需要本机执行核心与 Daemon，支持 Windows、macOS 与 Linux），可安装瘦客户端 `praxis-remote`（仅需系统 `PATH` 中有 `ssh`）：
 
-不用 Homebrew 时，从 [GitHub Releases](https://github.com/nerdneilsfield/praxis/releases) 下载对应平台的 `praxis-<version>-<target>.tar.gz` 与 `SHA256SUMS`。其中 `<version>` 为发布版本号（例如 `0.2.0`），`<target>` 取 `linux-x86_64`、`linux-aarch64`、`macos-x86_64` 或 `macos-aarch64`。
+```bash
+# macOS / Linux (Homebrew)
+brew install --cask nerdneilsfield/apps/praxis-remote
+```
+
+```powershell
+# Windows (Scoop)
+scoop bucket add nerdneilsfield https://github.com/nerdneilsfield/homebrew-apps
+scoop install nerdneilsfield/praxis-remote
+```
+
+每次发布新版本后，release 工作流会自动更新 tap 里的 cask 与 Scoop 清单，用 `brew upgrade --cask praxis`（或 `praxis-remote`）、`scoop update praxis-remote` 即可升级，用 `brew uninstall --cask praxis` 卸载。
+
+不用 Homebrew / Scoop 时，从 [GitHub Releases](https://github.com/nerdneilsfield/praxis/releases) 下载对应平台的 `praxis-<version>-<target>.tar.gz`、`praxis-remote-<version>-<target>.tar.gz`（Windows 为 `praxis-remote-<version>-windows-x86_64.zip`）与 `SHA256SUMS`。其中 `<version>` 为发布版本号（例如 `0.2.0`），`<target>` 取 `linux-x86_64`、`linux-aarch64`、`macos-x86_64` 或 `macos-aarch64`。
 
 校验归档后将二进制安装到 `$HOME/.local/bin`。以下为 macOS 命令示例；在 Linux 下将 `shasum -a 256 -c -` 替换为 `sha256sum -c -`：
 
