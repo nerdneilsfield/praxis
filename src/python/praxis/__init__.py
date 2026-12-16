@@ -265,11 +265,12 @@ class Usage:
 
 @dataclass
 class Todo:
-    """Todo 列表的一项。status 是 pending、in_progress 或 done。"""
+    """Todo 列表的一项。status 是 pending、in_progress 或 done；phase 是所属阶段名，可为 None。"""
 
     id: int
     text: str
     status: str
+    phase: str | None = None
 
 
 @dataclass
@@ -529,7 +530,7 @@ class todo:
 
     @staticmethod
     async def set(items):
-        """替换整个列表。items 的每项是字符串或 {id?, text, status?} 字典。"""
+        """替换整个列表。items 的每项是字符串或 {id?, text, status?, phase?} 字典。多步工作按阶段分组：phase 用「调研」「实现」「验证」这类短名，同名属于同一阶段，同一时刻只留一项 in_progress。"""
         if isinstance(items, (str, dict)):
             items = [items]
         normalized = []

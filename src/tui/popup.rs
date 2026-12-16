@@ -518,6 +518,8 @@ pub struct TodoEdit {
     pub selected: usize,
     /// The text being typed: `None` index adds a new item.
     pub editing: Option<(Option<usize>, String)>,
+    /// The text field holds the selected item's phase, not its text.
+    pub phase_edit: bool,
 }
 
 impl TodoEdit {
@@ -526,6 +528,7 @@ impl TodoEdit {
             items: items.to_vec(),
             selected: 0,
             editing: None,
+            phase_edit: false,
         }
     }
 
@@ -566,6 +569,16 @@ impl TodoEdit {
         let Some((index, text)) = self.editing.take() else {
             return false;
         };
+        if std::mem::take(&mut self.phase_edit) {
+            let phase = Some(text.trim().to_owned()).filter(|phase| !phase.is_empty());
+            return match index.and_then(|index| self.items.get_mut(index)) {
+                Some(item) => {
+                    item.phase = phase;
+                    true
+                }
+                None => false,
+            };
+        }
         if text.trim().is_empty() {
             return false;
         }
@@ -582,6 +595,7 @@ impl TodoEdit {
                     id: 0,
                     text,
                     status: "pending".to_owned(),
+                    phase: None,
                 });
                 self.selected = self.items.len() - 1;
                 true

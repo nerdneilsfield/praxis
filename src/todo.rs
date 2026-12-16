@@ -16,6 +16,10 @@ pub struct TodoItem {
     pub id: u32,
     pub text: String,
     pub status: String,
+    /// The named phase the item belongs to. Phases are ordered by first
+    /// appearance in the list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
 }
 
 /// One entry a caller supplies to `SetTodo` or `praxis.todo.set`: a plain
@@ -31,17 +35,60 @@ pub enum TodoInput {
         text: String,
         #[serde(default)]
         status: Option<String>,
+        #[serde(default)]
+        phase: Option<String>,
     },
 }
 
-impl TodoInput {
-    pub fn item(id: u32, text: impl Into<String>, status: impl Into<String>) -> Self {
+impl From<&TodoItem> for TodoInput {
+    fn from(item: &TodoItem) -> Self {
         Self::Item {
-            id: Some(id),
-            text: text.into(),
-            status: Some(status.into()),
+            id: Some(item.id),
+            text: item.text.clone(),
+            status: Some(item.status.clone()),
+            phase: item.phase.clone(),
         }
     }
+}
+
+/// The items of one phase. Items without a phase form the phase named "".
+pub struct Phase<'a> {
+    pub name: &'a str,
+    pub items: Vec<&'a TodoItem>,
+}
+
+impl Phase<'_> {
+    pub fn done(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|item| item.status == "done")
+            .count()
+    }
+
+    pub fn finished(&self) -> bool {
+        self.done() == self.items.len()
+    }
+}
+
+/// Group the items by phase name, phases in order of first appearance.
+pub fn phases(items: &[TodoItem]) -> Vec<Phase<'_>> {
+    let mut phases: Vec<Phase> = Vec::new();
+    for item in items {
+        let name = item.phase.as_deref().unwrap_or("");
+        match phases.iter_mut().find(|phase| phase.name == name) {
+            Some(phase) => phase.items.push(item),
+            None => phases.push(Phase {
+                name,
+                items: vec![item],
+            }),
+        }
+    }
+    phases
+}
+
+/// The first phase that has an item not done, or `None` when all are done.
+pub fn current_phase(phases: &[Phase]) -> Option<usize> {
+    phases.iter().position(|phase| !phase.finished())
 }
 
 #[cfg(feature = "local")]
@@ -61,9 +108,14 @@ pub(crate) fn normalize(inputs: Vec<TodoInput>, next_id: u32) -> Result<Vec<Todo
     let mut seen = HashSet::new();
     let mut items = Vec::with_capacity(inputs.len());
     for input in inputs {
-        let (id, text, status) = match input {
-            TodoInput::Text(text) => (None, text, None),
-            TodoInput::Item { id, text, status } => (id, text, status),
+        let (id, text, status, phase) = match input {
+            TodoInput::Text(text) => (None, text, None, None),
+            TodoInput::Item {
+                id,
+                text,
+                status,
+                phase,
+            } => (id, text, status, phase),
         };
         if text.trim().is_empty() {
             return Err("invalid todo item: text cannot be empty".into());
@@ -85,7 +137,13 @@ pub(crate) fn normalize(inputs: Vec<TodoInput>, next_id: u32) -> Result<Vec<Todo
         if !seen.insert(id) {
             return Err(format!("invalid todo item: duplicate id {id}").into());
         }
-        items.push(TodoItem { id, text, status });
+        let phase = phase.filter(|phase| !phase.trim().is_empty());
+        items.push(TodoItem {
+            id,
+            text,
+            status,
+            phase,
+        });
     }
     Ok(items)
 }
@@ -112,12 +170,16 @@ pub(crate) fn note(items: &[TodoItem]) -> String {
     text
 }
 
-/// One line per item: `id. [status] text`.
+/// One line per item: `id. [status] text`, with `(phase)` before the text
+/// when the item has a phase.
 #[cfg(feature = "local")]
 pub(crate) fn list(items: &[TodoItem]) -> String {
     items
         .iter()
-        .map(|item| format!("{}. [{}] {}\n", item.id, item.status, item.text))
+        .map(|item| match &item.phase {
+            Some(phase) => format!("{}. [{}] ({phase}) {}\n", item.id, item.status, item.text),
+            None => format!("{}. [{}] {}\n", item.id, item.status, item.text),
+        })
         .collect()
 }
 

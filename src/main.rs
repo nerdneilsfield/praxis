@@ -2226,12 +2226,7 @@ fn session_command(
                             if let Some(text) = text {
                                 item.text = text;
                             }
-                            let inputs = items
-                                .iter()
-                                .map(|item| {
-                                    TodoInput::item(item.id, item.text.clone(), item.status.clone())
-                                })
-                                .collect();
+                            let inputs = items.iter().map(TodoInput::from).collect();
                             apply_control(ControlOp::SetTodo(inputs)).await?;
                         }
                         TodoAction::Set { .. } => unreachable!(),

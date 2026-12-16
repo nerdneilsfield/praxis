@@ -36,6 +36,8 @@ pub type Effects = Vec<(u64, Effect)>;
 #[derive(Default)]
 pub struct Layout {
     pub tabs: Vec<(Rect, usize)>,
+    /// The heading row of each phase in the todo panel, with the phase name.
+    pub todo_heads: Vec<(Rect, String)>,
     pub help: Rect,
     /// The row of each option of the question on screen.
     pub options: Vec<(u16, usize)>,
@@ -510,6 +512,14 @@ impl App {
                 let tab = self.layout.tabs.iter().find(|(rect, _)| rect.contains(at));
                 if let Some(&(_, index)) = tab {
                     self.switch(index);
+                } else if let Some((_, name)) = self
+                    .layout
+                    .todo_heads
+                    .iter()
+                    .find(|(rect, _)| rect.contains(at))
+                {
+                    let name = name.clone();
+                    self.tabs[self.active].toggle_phase(&name);
                 } else if self.layout.help.contains(at) {
                     self.help();
                 } else if area.contains(at) {

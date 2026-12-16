@@ -14,7 +14,7 @@ fn todo_popup_edits_status_text_order_and_delete() {
 
     ui.send("a");
     ui.send("first\r");
-    ui.wait("todo 0/1");
+    ui.wait("○ 0/1");
     let session = ui.session();
     let events = ui.wait_events(&session, "todo_updated", 1);
     assert_eq!(latest(&events)[0]["text"], "first");
@@ -26,7 +26,7 @@ fn todo_popup_edits_status_text_order_and_delete() {
     ui.send(" ");
     let events = ui.wait_events(&session, "todo_updated", 3);
     assert_eq!(latest(&events)[0]["status"], "done");
-    ui.wait("todo 1/1");
+    ui.wait("● 1/1");
 
     ui.send("a");
     ui.send("second\r");
@@ -52,7 +52,7 @@ fn todo_popup_edits_status_text_order_and_delete() {
     let events = ui.wait_events(&session, "todo_updated", 7);
     assert_eq!(latest(&events).as_array().unwrap().len(), 1);
     assert_eq!(latest(&events)[0]["text"], "first");
-    ui.wait("todo 1/1");
+    ui.wait("● 1/1");
 
     // Adding a new item after deleting #2 must receive #3 from the daemon, not reuse #2.
     ui.send("a");
@@ -61,14 +61,14 @@ fn todo_popup_edits_status_text_order_and_delete() {
     assert_eq!(latest(&events).as_array().unwrap().len(), 2);
     assert_eq!(latest(&events)[1]["text"], "third");
     assert_eq!(latest(&events)[1]["id"], 3);
-    ui.wait("todo 1/2");
+    ui.wait("●○ 1/2");
 
     ui.send("\x1b");
     let screen = ui.wait_for(
         |screen| !screen.contains("Todo ·"),
         "the todo popup to close",
     );
-    assert!(screen.contains("todo 1/2"), "{screen}");
+    assert!(screen.contains("●○ 1/2"), "{screen}");
     ui.enter("/quit");
     ui.wait_exit();
 }
@@ -82,7 +82,7 @@ fn fullscreen_todo_panel_hides_on_narrow_screen() {
     ui.wait("Todo · 0/0");
     ui.send("a");
     ui.send("panel item\r");
-    ui.wait("todo 0/1");
+    ui.wait("○ 0/1");
     let session = ui.session();
     ui.wait_events(&session, "todo_updated", 1);
     ui.send("\x1b");
@@ -92,7 +92,7 @@ fn fullscreen_todo_panel_hides_on_narrow_screen() {
 
     ui.resize(80, 30);
     let screen = ui.wait_for(
-        |screen| !screen.contains("Todo · 0/1") && screen.contains("todo 0/1"),
+        |screen| !screen.contains("Todo · 0/1") && screen.contains("○ 0/1"),
         "the panel to hide and the info bar to remain",
     );
     assert!(!screen.contains("panel item"), "{screen}");

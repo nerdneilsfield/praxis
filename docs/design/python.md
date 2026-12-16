@@ -147,7 +147,7 @@ web.fetch(url: str, *, raw: bool = False) -> Fetched
 
 `Model` 的字段是 `key`、`id`、`provider`、`api`、`context_window`、`reserve_output_tokens`、`pricing`（`input`/`cached_input`/`cache_write`/`output`，单位美元/百万 Token）、`usable`、`accounts` 与 `current`。`models()` 返回与用户 `/models` 相同的目录；`key` 可直接传给 `praxis.self.control("set_model", name=...)` 或 `spawn(model=...)`。
 
-`Todo` 的字段是 `id`、`text`、`status`。`todo.set` 替换整个列表，`items` 的每项可以是字符串，或 `{id?, text, status?}` 字典；缺少 `id` 时在会话内递增分配，缺少 `status` 时为 `pending`。`status` 取 `pending | in_progress | done`。每次修改写入一条替换完整列表的 `todo_updated` 事件。`todo.update` 返回修改后的 `Todo`。
+`Todo` 的字段是 `id`、`text`、`status`、`phase`。`todo.set` 替换整个列表，`items` 的每项可以是字符串，或 `{id?, text, status?, phase?}` 字典；`phase` 是所属阶段的短名（如“调研”“实现”“验证”），可省略，同名条目属于同一阶段，阶段按首次出现的顺序排列，多步工作应分成几个阶段并保持一项 `in_progress`；缺少 `id` 时在会话内递增分配，缺少 `status` 时为 `pending`。`status` 取 `pending | in_progress | done`。每次修改写入一条替换完整列表的 `todo_updated` 事件。`todo.update` 返回修改后的 `Todo`。
 
 `schedule.add` 的 `at`、`every` 与 `cron` 参数必须恰传一个；`session` 省略时投递给当前会话，触发时通过收件箱排队唤醒目标会话。在 `exec --foreground` 下调用 `schedule.*` 会抛出 `Denied`。
 

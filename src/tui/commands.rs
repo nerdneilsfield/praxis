@@ -407,7 +407,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "/todo",
         "编辑本会话的 Todo 列表",
-        "编辑本会话的 Todo 列表，`a` 新增、`e`/Enter 编辑、`d` 删除、Space 切换状态。\n回合进行中经 steer 队列由运行中的回合在下次模型请求前写入。",
+        "编辑本会话的 Todo 列表，`a` 新增、`e`/Enter 编辑、`p` 设置阶段、`d` 删除、Space 切换状态。\n回合进行中经 steer 队列由运行中的回合在下次模型请求前写入。",
     ),
     (
         "/plan",

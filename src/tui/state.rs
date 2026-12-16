@@ -319,6 +319,9 @@ pub struct Tab {
     pub questions: Vec<Question>,
     /// The session's todo list from `todo_updated` events.
     pub todo: Vec<TodoItem>,
+    /// Phases the user opened or collapsed in the todo panel. A phase not
+    /// listed is open when it is the current one.
+    pub todo_open: HashMap<String, bool>,
     /// Background processes started in this session via `process_*` events.
     pub jobs: Vec<ProcessJob>,
     /// Active autonomous mode progress `(turns_used, max_turns)` from `auto_*` events.
@@ -373,6 +376,19 @@ pub struct Tab {
 }
 
 impl Tab {
+    /// Whether the todo panel shows the items of the phase `name`.
+    pub fn todo_expanded(&self, name: &str) -> bool {
+        self.todo_open.get(name).copied().unwrap_or_else(|| {
+            let phases = crate::todo::phases(&self.todo);
+            crate::todo::current_phase(&phases).is_some_and(|at| phases[at].name == name)
+        })
+    }
+
+    pub fn toggle_phase(&mut self, name: &str) {
+        let open = self.todo_expanded(name);
+        self.todo_open.insert(name.to_owned(), !open);
+    }
+
     pub fn new(
         id: u64,
         session: Option<String>,
@@ -401,6 +417,7 @@ impl Tab {
             inbox: Vec::new(),
             questions: Vec::new(),
             todo: Vec::new(),
+            todo_open: HashMap::new(),
             jobs: Vec::new(),
             auto: None,
             mode: Mode::Build,
@@ -1548,6 +1565,7 @@ impl Tab {
                     match key.code {
                         KeyCode::Esc => {
                             todo.editing = None;
+                            todo.phase_edit = false;
                         }
                         KeyCode::Backspace => {
                             if let Some((_, text)) = &mut todo.editing {
@@ -1608,6 +1626,13 @@ impl Tab {
                     KeyCode::Char('e') | KeyCode::Enter => {
                         if let Some(item) = todo.items.get(todo.selected) {
                             todo.editing = Some((Some(todo.selected), item.text.clone()));
+                        }
+                    }
+                    KeyCode::Char('p') => {
+                        if let Some(item) = todo.items.get(todo.selected) {
+                            todo.editing =
+                                Some((Some(todo.selected), item.phase.clone().unwrap_or_default()));
+                            todo.phase_edit = true;
                         }
                     }
                     KeyCode::Char('d') => {
@@ -2078,6 +2103,7 @@ fn todo_inputs(items: &[TodoItem]) -> Vec<TodoInput> {
             id: (item.id > 0).then_some(item.id),
             text: item.text.clone(),
             status: Some(item.status.clone()),
+            phase: item.phase.clone(),
         })
         .collect()
 }

@@ -10,7 +10,11 @@ use super::{
     term::Term,
     theme,
 };
-use crate::{images::ImageRef, refine::visible};
+use crate::{
+    images::ImageRef,
+    refine::visible,
+    todo::{self, TodoItem},
+};
 use ratatui::{
     Frame,
     buffer::Buffer,
@@ -25,6 +29,10 @@ use unicode_width::UnicodeWidthStr;
 const MAX_LIVE: u16 = 12;
 const TODO_PANEL_MIN: u16 = 96;
 const TODO_PANEL_WIDTH: u16 = 30;
+/// Columns the todo strip may take in the info bar, and where its part is in
+/// the part list of `info_bar`.
+const TODO_STRIP_INLINE: usize = 32;
+const TODO_PART: usize = 5;
 const MAX_POPUP: u16 = 14;
 const OVERVIEW_WIDTH: u16 = 32;
 const OVERVIEW_JOBS: usize = 4;
@@ -305,7 +313,93 @@ fn tab_bar(app: &App, width: u16) -> (Line<'static>, Vec<(u16, u16)>) {
             u16::try_from(end - x).unwrap_or(u16::MAX),
         ));
     }
+    let used = Line::from(spans.clone()).width();
+    if app.cfg.fullscreen
+        && !app.todo.is_empty()
+        && let Some(room) = usize::from(width).checked_sub(used + 2)
+    {
+        let strip = todo_strip(&app.todo, room);
+        let strip_width = Line::from(strip.clone()).width();
+        if strip_width <= room {
+            spans.push(Span::raw(
+                " ".repeat(usize::from(width) - used - strip_width),
+            ));
+            spans.extend(strip);
+        }
+    }
     (cut(Line::from(spans), width), spots)
+}
+
+/// The name of a phase as shown; items without a phase are "其他".
+fn phase_label<'a>(phase: &todo::Phase<'a>) -> &'a str {
+    if phase.name.is_empty() {
+        "其他"
+    } else {
+        phase.name
+    }
+}
+
+/// The progress of the todo list as dots, one per item: `调研 ●●● 实现 ●◐○`
+/// with phases, `●●◐○○ 2/5` without. It gives up the names of the finished
+/// and later phases, then all but the current phase, then the dots, as
+/// `width` columns get too few.
+fn todo_strip(items: &[TodoItem], width: usize) -> Vec<Span<'static>> {
+    let done = items.iter().filter(|item| item.status == "done").count();
+    let count = Span::styled(format!("{done}/{}", items.len()), theme::muted());
+    let fits = |spans: &[Span<'static>]| Line::from(spans.to_vec()).width() <= width;
+    let pips = |items: &[&TodoItem]| -> Vec<Span<'static>> {
+        items
+            .iter()
+            .map(|item| match item.status.as_str() {
+                "done" => Span::styled("●", theme::fg(theme::OK)),
+                "in_progress" => Span::styled("◐", theme::fg(theme::WARN)),
+                _ => Span::styled("○", theme::muted()),
+            })
+            .collect()
+    };
+    if items.iter().all(|item| item.phase.is_none()) {
+        let mut spans = pips(&items.iter().collect::<Vec<_>>());
+        spans.push(Span::styled(" ", theme::muted()));
+        spans.push(count.clone());
+        return if fits(&spans) { spans } else { vec![count] };
+    }
+    let phases = todo::phases(items);
+    let current = todo::current_phase(&phases);
+    let name = phase_label;
+    let strip = |names_of_all: bool| {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        for (at, phase) in phases.iter().enumerate() {
+            if at > 0 {
+                spans.push(Span::raw(" "));
+            }
+            if names_of_all || current == Some(at) {
+                let style = match current {
+                    Some(now) if at == now => theme::bold(),
+                    Some(now) if at > now => theme::muted(),
+                    _ => Style::default(),
+                };
+                spans.push(Span::styled(name(phase).to_owned(), style));
+                spans.push(Span::raw(" "));
+            }
+            spans.extend(pips(&phase.items));
+        }
+        spans
+    };
+    for names_of_all in [true, false] {
+        let spans = strip(names_of_all);
+        if fits(&spans) {
+            return spans;
+        }
+    }
+    let phase = &phases[current.unwrap_or(phases.len() - 1)];
+    let mut spans = vec![
+        Span::styled(name(phase).to_owned(), theme::bold()),
+        Span::raw(" "),
+    ];
+    spans.extend(pips(&phase.items));
+    spans.push(Span::raw(" "));
+    spans.push(count.clone());
+    if fits(&spans) { spans } else { vec![count] }
 }
 
 fn status_line(app: &App, width: u16) -> Line<'static> {
@@ -471,9 +565,17 @@ fn info_bar(app: &App, width: u16) -> Line<'static> {
         crate::config::SandboxMode::WorkspaceWrite => (None, Style::default()),
     };
     let plan = (app.mode == crate::mode::Mode::Plan).then(|| "plan".to_owned());
-    let todo = (!app.todo.is_empty()).then(|| {
-        let done = app.todo.iter().filter(|item| item.status == "done").count();
-        format!("todo {done}/{}", app.todo.len())
+    // The full-screen layout shows the strip on the tab bar.
+    let strip = if app.cfg.fullscreen || app.todo.is_empty() {
+        Vec::new()
+    } else {
+        todo_strip(&app.todo, TODO_STRIP_INLINE)
+    };
+    let todo = (!strip.is_empty()).then(|| {
+        strip
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>()
     });
     let auto = app.auto.map(|(used, max)| format!("auto {used}/{max}"));
     let mut parts = vec![
@@ -486,7 +588,7 @@ fn info_bar(app: &App, width: u16) -> Line<'static> {
         (sandbox, sandbox_style, 0),
         (plan, theme::fg(theme::WARN), 1),
         (context, theme::fg(context_color), 1),
-        (todo, theme::fg(theme::VIOLET), 1),
+        (todo, Style::default(), 1),
         (auto, theme::fg(theme::VIOLET), 1),
         (
             app.spent.map(|cost| format!("${cost:.3}")),
@@ -502,7 +604,11 @@ fn info_bar(app: &App, width: u16) -> Line<'static> {
             // The branch follows the directory without a dot.
             let gap = if index == 0 { " " } else { " · " };
             spans.push(Span::styled(gap, theme::muted()));
-            spans.push(Span::styled(text, style));
+            if index == TODO_PART {
+                spans.extend(strip.clone());
+            } else {
+                spans.push(Span::styled(text, style));
+            }
         }
     }
     cut(Line::from(spans), width)
@@ -525,7 +631,7 @@ fn hint_line(app: &App, width: u16) -> Line<'static> {
         Some(Popup::Ask(_)) => "↑↓ 移动 · Enter 选择 · ←→ 换题 · PgUp/PgDn 滚动 · Esc 拒绝回答",
         Some(Popup::Todo(todo)) if todo.editing.is_some() => "输入文本 · Enter 保存 · Esc 取消",
         Some(Popup::Todo(_)) => {
-            "a 新增 · e/Enter 编辑 · d 删除 · Space 切换状态 · Shift+↑↓ 移动 · Esc 关闭"
+            "a 新增 · e/Enter 编辑 · p 阶段 · d 删除 · Space 切换状态 · Shift+↑↓ 移动 · Esc 关闭"
         }
         Some(Popup::Jobs(_)) => "↑↓ 选择 · Esc/q 关闭",
         Some(_) => "↑↓ 选择 · Enter 确认 · Esc 关闭",
@@ -705,8 +811,21 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
             let body = room.saturating_sub(reserved).max(1);
             let total = todo.items.len();
             let selected = todo.selected.min(total.saturating_sub(1));
-            let start = selected.saturating_sub(body.saturating_sub(1));
-            for (index, item) in todo.items.iter().enumerate().skip(start).take(body) {
+            let grouped = todo.items.iter().any(|item| item.phase.is_some());
+            let mut rows = Vec::new();
+            let mut selected_row = 0;
+            let mut last = None;
+            for (index, item) in todo.items.iter().enumerate() {
+                if grouped && last != Some(&item.phase) {
+                    last = Some(&item.phase);
+                    rows.push(Line::styled(
+                        format!("▾ {}", item.phase.as_deref().unwrap_or("其他")),
+                        theme::muted(),
+                    ));
+                }
+                if index == selected {
+                    selected_row = rows.len();
+                }
                 let line = cut(
                     Line::from(vec![
                         Span::raw(if index == selected { "› " } else { "  " }),
@@ -723,18 +842,24 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
                     ]),
                     width,
                 );
-                lines.push(if index == selected {
+                rows.push(if index == selected {
                     line.style(theme::selected())
                 } else {
                     line
                 });
             }
+            let start = selected_row.saturating_sub(body.saturating_sub(1));
+            lines.extend(rows.into_iter().skip(start).take(body));
             if total == 0 && todo.editing.is_none() {
                 lines.push(Line::styled("  （空）按 a 新增", theme::muted()));
             }
             if let Some((index, text)) = &todo.editing {
                 let label = match index {
                     Some(index) => match todo.items.get(*index) {
+                        Some(item) if todo.phase_edit && item.id > 0 => {
+                            format!("阶段 #{}: ", item.id)
+                        }
+                        Some(_) if todo.phase_edit => "阶段: ".to_owned(),
                         Some(item) if item.id > 0 => format!("编辑 #{}: ", item.id),
                         _ => "编辑: ".to_owned(),
                     },
@@ -746,7 +871,7 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
                 if todo.editing.is_some() {
                     "Enter 保存 · Esc 取消"
                 } else {
-                    "a 新增 · e/Enter 编辑 · d 删除 · Space 状态 · Shift+↑↓ 移动 · Esc 关闭"
+                    "a 新增 · e/Enter 编辑 · p 阶段 · d 删除 · Space 状态 · Shift+↑↓ 移动 · Esc 关闭"
                 },
                 theme::muted(),
             ));
@@ -1174,8 +1299,10 @@ fn todo_color(status: &str) -> ratatui::style::Style {
     }
 }
 
-/// The todo list beside the timeline in the full-screen layout.
-fn todo_panel(app: &App, area: Rect, buffer: &mut Buffer) {
+/// The todo list beside the timeline in the full-screen layout. With phases
+/// each phase is a heading line that opens or closes its items. Returns the
+/// rows of the headings.
+fn todo_panel(app: &App, area: Rect, buffer: &mut Buffer) -> Vec<(Rect, String)> {
     let done = app.todo.iter().filter(|item| item.status == "done").count();
     let mut lines = vec![Line::from(vec![
         Span::styled("Todo", theme::bold()),
@@ -1185,17 +1312,58 @@ fn todo_panel(app: &App, area: Rect, buffer: &mut Buffer) {
         "─".repeat(usize::from(area.width)),
         theme::muted(),
     ));
-    for item in &app.todo {
-        lines.push(cut(
+    let item_line = |item: &TodoItem, indent: &'static str| {
+        cut(
             Line::from(vec![
+                Span::raw(indent),
                 Span::styled(todo_icon(&item.status), todo_color(&item.status)),
                 Span::styled(format!("{} ", item.id), theme::muted()),
                 Span::raw(item.text.clone()),
             ]),
             area.width,
-        ));
+        )
+    };
+    let mut heads = Vec::new();
+    if app.todo.iter().all(|item| item.phase.is_none()) {
+        lines.extend(app.todo.iter().map(|item| item_line(item, "")));
+    } else {
+        let phases = todo::phases(&app.todo);
+        let current = todo::current_phase(&phases);
+        for (at, phase) in phases.iter().enumerate() {
+            let open = app.todo_expanded(phase.name);
+            let style = if current == Some(at) {
+                theme::bold()
+            } else {
+                Style::default()
+            };
+            let row = area.y + lines.len() as u16;
+            if row < area.bottom() {
+                heads.push((Rect::new(area.x, row, area.width, 1), phase.name.to_owned()));
+            }
+            lines.push(cut(
+                Line::styled(
+                    format!(
+                        "{} {} {}/{}",
+                        if open { "▾" } else { "▸" },
+                        if phase.name.is_empty() {
+                            "其他"
+                        } else {
+                            phase.name
+                        },
+                        phase.done(),
+                        phase.items.len()
+                    ),
+                    style,
+                ),
+                area.width,
+            ));
+            if open {
+                lines.extend(phase.items.iter().map(|item| item_line(item, "  ")));
+            }
+        }
     }
     Paragraph::new(lines).render(area, buffer);
+    heads
 }
 
 /// The full-screen layout: the tab bar, the conversation as a timeline that
@@ -1263,7 +1431,10 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
         for y in panel.y..panel.bottom() {
             Line::styled("│", theme::muted()).render(Rect::new(divider, y, 1, 1), buffer);
         }
-        todo_panel(app, panel, buffer);
+        let heads = todo_panel(app, panel, buffer);
+        app.layout.todo_heads = heads;
+    } else {
+        app.layout.todo_heads.clear();
     }
     overview(app, body, left.right(), buffer);
     bottom(app, &plan, area, body.bottom(), buffer);
@@ -1853,4 +2024,54 @@ fn records(
         lines.extend(running.lines(width, detail, frame));
     }
     lines
+}
+
+#[cfg(test)]
+mod todo_strip_tests {
+    use super::*;
+
+    fn item(status: &str, phase: Option<&str>) -> TodoItem {
+        TodoItem {
+            id: 1,
+            text: String::new(),
+            status: status.to_owned(),
+            phase: phase.map(str::to_owned),
+        }
+    }
+
+    fn text(items: &[TodoItem], width: usize) -> String {
+        todo_strip(items, width)
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn strip_gives_up_names_then_dots_as_the_width_shrinks() {
+        let items = [
+            item("done", Some("调研")),
+            item("done", Some("调研")),
+            item("done", Some("调研")),
+            item("done", Some("实现")),
+            item("in_progress", Some("实现")),
+            item("pending", Some("实现")),
+            item("pending", Some("验证")),
+            item("pending", Some("验证")),
+        ];
+        assert_eq!(text(&items, 25), "调研 ●●● 实现 ●◐○ 验证 ○○");
+        assert_eq!(text(&items, 15), "●●● 实现 ●◐○ ○○");
+        assert_eq!(text(&items, 12), "实现 ●◐○ 4/8");
+        assert_eq!(text(&items, 11), "4/8");
+    }
+
+    #[test]
+    fn strip_without_phases_ends_with_the_count() {
+        let items = [
+            item("done", None),
+            item("in_progress", None),
+            item("pending", None),
+        ];
+        assert_eq!(text(&items, 7), "●◐○ 1/3");
+        assert_eq!(text(&items, 6), "1/3");
+    }
 }
