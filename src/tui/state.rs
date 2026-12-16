@@ -185,6 +185,8 @@ pub enum Effect {
     /// A login form was filled in.
     Form(FormKind, Vec<String>),
     Copy(String),
+    /// Edit the draft in `$VISUAL` or `$EDITOR`.
+    Edit(String),
     Fork(String, Option<String>),
     /// `/btw`
     Btw {
@@ -1166,6 +1168,7 @@ impl Tab {
             }
             KeyCode::Char('p') if ctrl => return vec![Effect::Sessions],
             KeyCode::Char('g') if ctrl => return vec![Effect::Board],
+            KeyCode::Char('x') if ctrl => return vec![Effect::Edit(self.editor.text())],
             KeyCode::Char('z') if ctrl => return self.take_back(),
             KeyCode::Esc => return self.escape(),
             KeyCode::Enter if key.modifiers.is_empty() => return self.submit(link),

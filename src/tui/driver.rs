@@ -161,6 +161,8 @@ struct Driver {
     last_draw: Instant,
     resize: Option<Instant>,
     deferred_reflow: bool,
+    /// The draft to edit in an external editor, once the event loop is idle.
+    editing: Option<String>,
 }
 
 /// Run the interactive terminal front end.
@@ -251,6 +253,7 @@ pub fn run(
         last_draw: Instant::now() - FRAME,
         resize: None,
         deferred_reflow: false,
+        editing: None,
     };
     let _enter = runtime.enter();
     let known: HashSet<String> = initial_sessions
@@ -380,6 +383,12 @@ impl Driver {
             while let Ok(msg) = self.rx.try_recv() {
                 self.message(msg);
             }
+            if let Some(text) = self.editing.take() {
+                // The editor reads the terminal, so the event stream stops.
+                drop(events);
+                self.edit(&text)?;
+                events = EventStream::new();
+            }
             if self.app.animated() && self.last_draw.elapsed() >= TICK {
                 self.app.tick();
                 self.dirty = true;
@@ -400,6 +409,40 @@ impl Driver {
             if self.dirty && self.last_draw.elapsed() >= FRAME {
                 self.render()?;
             }
+        }
+        Ok(())
+    }
+
+    /// Give the terminal to `$VISUAL` or `$EDITOR` (`vi` otherwise) on a temp
+    /// file holding the draft, then take it back and put the result in the draft.
+    fn edit(&mut self, text: &str) -> Result<()> {
+        let editor = ["VISUAL", "EDITOR"]
+            .iter()
+            .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
+            .unwrap_or_else(|| "vi".into());
+        let mut file = tempfile::Builder::new().suffix(".md").tempfile()?;
+        file.write_all(text.as_bytes())?;
+        file.flush()?;
+        self.term.writer().flush()?;
+        self.alt = None;
+        restore();
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("{editor} \"$1\""))
+            .arg("sh")
+            .arg(file.path())
+            .status();
+        setup()?;
+        // The editor may have drawn anywhere: paint everything again.
+        self.app.reflow = true;
+        self.dirty = true;
+        match status {
+            Ok(status) if status.success() => {
+                let edited = std::fs::read_to_string(file.path())?;
+                self.app.editor.set(edited.trim_end_matches('\n'));
+            }
+            Ok(status) => self.app.hint = Some(format!("编辑器退出：{status}，草稿未改")),
+            Err(error) => self.app.hint = Some(format!("无法启动 {editor}：{error}")),
         }
         Ok(())
     }
@@ -1368,6 +1411,7 @@ impl Driver {
                 }
             }
             Effect::Form(kind, values) => self.form(kind, values),
+            Effect::Edit(text) => self.editing = Some(text),
             Effect::Copy(text) => {
                 let _ = self.term.writer().flush();
                 if let Err(error) = super::copy_text(&text) {
