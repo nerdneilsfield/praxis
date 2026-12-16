@@ -2843,6 +2843,72 @@ mod tests {
     }
 
     #[test]
+    fn a_full_pool_reclaims_the_least_active_nickname() {
+        let fx = fixture();
+        let parent = fx.history.session.clone();
+        let parent_name = fx.history.name().unwrap().unwrap();
+        let mut holders = Vec::new();
+        for plant in crate::nickname::PLANTS {
+            let id = new_id();
+            let name = format!("{parent_name}-{plant}");
+            fx.history
+                .db
+                .execute(
+                    "INSERT INTO sessions(id,workspace,project,config,snapshot_id,parent_session,name) \
+                     SELECT ?1, workspace, project, config, ?1, id, ?2 FROM sessions WHERE id=?3",
+                    params![id, name, parent],
+                )
+                .unwrap();
+            holders.push((id, name));
+        }
+        // Holder 0 was created first. Its event is written last, so creation
+        // order and recency pick it, and only the oldest event picks holder 1.
+        let mut order: Vec<usize> = (1..holders.len()).collect();
+        order.push(0);
+        for index in order {
+            append(
+                &fx.state,
+                &holders[index].0,
+                "t0",
+                "user_message",
+                &json!({"role": "user", "content": "x"}),
+            )
+            .unwrap();
+        }
+        let stale = holders[1].1.clone();
+        let fresh = holders[0].1.clone();
+        let child = History::create(
+            &fx.history.workspace,
+            &fx.state,
+            &SessionConfig::default(),
+            &json!({}),
+            Some(&parent),
+        )
+        .unwrap();
+        assert_eq!(child.name().unwrap().as_deref(), Some(stale.as_str()));
+        let reclaimed: Option<String> = fx
+            .history
+            .db
+            .query_row(
+                "SELECT name FROM sessions WHERE id=?1",
+                [&holders[1].0],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(reclaimed.is_none(), "{reclaimed:?}");
+        let kept: String = fx
+            .history
+            .db
+            .query_row(
+                "SELECT name FROM sessions WHERE id=?1",
+                [&holders[0].0],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, fresh);
+    }
+
+    #[test]
     fn a_steer_recorded_before_the_turn_opens_does_not_take_its_id() {
         // The daemon announces turn t1 as soon as it accepts the work, and a
         // steer may name it before Core writes the first event of t1. The

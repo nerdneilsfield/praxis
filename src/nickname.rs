@@ -118,8 +118,11 @@ pub(crate) const PLANTS: &[&str] = &[
     "zinnia",
 ];
 
-/// An unused nickname, or nothing when every candidate is taken.
+/// A nickname that no session currently holds.
 /// A session with a parent that already has a name gets one more word.
+/// When every candidate is taken, the least recently active holder is cleared
+/// and its name is reused. Events have no timestamp; the last event's `rowid`
+/// is the write order `summaries` already sorts by, then the session's own `rowid`.
 pub(crate) fn allocate(tx: &Connection, parent: Option<&str>) -> Result<Option<String>> {
     let parent_name: Option<String> = match parent {
         Some(id) => tx
@@ -136,12 +139,11 @@ pub(crate) fn allocate(tx: &Connection, parent: Option<&str>) -> Result<Option<S
         .query_map([], |row| row.get(0))?
         .collect::<std::result::Result<_, _>>()?;
     drop(stmt);
-    let free = match parent_name.as_deref() {
+    let candidates: Vec<String> = match parent_name.as_deref() {
         Some(parent) => PLANTS
             .iter()
             .map(|word| format!("{parent}-{word}"))
-            .filter(|name| !taken.contains(name))
-            .collect::<Vec<_>>(),
+            .collect(),
         None => FRUITS
             .iter()
             .flat_map(|fruit| {
@@ -149,14 +151,36 @@ pub(crate) fn allocate(tx: &Connection, parent: Option<&str>) -> Result<Option<S
                     .iter()
                     .map(move |animal| format!("{fruit}-{animal}"))
             })
-            .filter(|name| !taken.contains(name))
             .collect(),
     };
-    if free.is_empty() {
-        return Ok(None);
+    let free: Vec<&String> = candidates
+        .iter()
+        .filter(|name| !taken.contains(name.as_str()))
+        .collect();
+    if !free.is_empty() {
+        let index = (rand::random::<u64>() as usize) % free.len();
+        return Ok(Some(free[index].clone()));
     }
-    let index = (rand::random::<u64>() as usize) % free.len();
-    Ok(Some(free[index].clone()))
+    let wanted: HashSet<&str> = candidates.iter().map(String::as_str).collect();
+    let mut stmt = tx.prepare(
+        "SELECT id, name FROM sessions WHERE name IS NOT NULL \
+         ORDER BY COALESCE((SELECT MAX(rowid) FROM events WHERE session_id=sessions.id),0), rowid",
+    )?;
+    let mut rows = stmt.query([])?;
+    let found = loop {
+        let Some(row) = rows.next()? else {
+            break None;
+        };
+        let name: String = row.get(1)?;
+        if wanted.contains(name.as_str()) {
+            break Some((row.get::<_, String>(0)?, name));
+        }
+    };
+    drop(rows);
+    drop(stmt);
+    let (id, name) = found.ok_or("nickname candidates are taken but no session holds one")?;
+    tx.execute("UPDATE sessions SET name=NULL WHERE id=?1", [&id])?;
+    Ok(Some(name))
 }
 
 #[cfg(test)]
