@@ -280,6 +280,7 @@ mod scripted {
     }
 
     /// Serve the scripted SSE bodies in order and record every request body.
+    /// A script that starts with `HTTP/` is sent as the whole response.
     pub fn gateway(api: &str, bodies: Vec<String>) -> Gateway {
         let dir = tempfile::Builder::new()
             .prefix("praxis-chat-")
@@ -311,6 +312,10 @@ mod scripted {
                     .lock()
                     .unwrap()
                     .push(serde_json::from_slice(&request).unwrap());
+                if body.starts_with("HTTP/") {
+                    stream.write_all(body.as_bytes()).unwrap();
+                    continue;
+                }
                 write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -963,4 +968,55 @@ fn empty_model_stream_feeds_back_and_records_usage() {
             .contains("contained neither text nor tool calls")
     );
     assert_eq!(events_of(&g.root, "model_usage").len(), 2);
+}
+
+#[test]
+fn a_rate_limited_request_is_sent_again_after_the_wait_the_server_asked_for() {
+    let limited = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let g = scripted::gateway(
+        "openai-completions",
+        vec![limited.to_owned(), text_reply("openai-completions", "ok")],
+    );
+    let mut session = scripted::session(&g);
+    let mut model = session.model().unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(session.turn(&mut model, "hi").unwrap(), "ok");
+    assert!(started.elapsed() >= std::time::Duration::from_secs(1));
+    assert_eq!(g.bodies.lock().unwrap().len(), 2);
+    let retries = events_of(&g.root, "model_retry");
+    assert_eq!(retries.len(), 1);
+    assert_eq!(retries[0]["attempt"], 1);
+    assert_eq!(retries[0]["delay_ms"], 1000);
+}
+
+#[test]
+fn a_rejected_request_is_not_sent_again() {
+    let rejected = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let g = scripted::gateway(
+        "openai-completions",
+        vec![rejected.to_owned(), text_reply("openai-completions", "ok")],
+    );
+    let mut session = scripted::session(&g);
+    let mut model = session.model().unwrap();
+    assert!(session.turn(&mut model, "hi").is_err());
+    assert_eq!(g.bodies.lock().unwrap().len(), 1);
+    assert!(events_of(&g.root, "model_retry").is_empty());
+}
+
+#[test]
+fn a_stream_that_breaks_after_text_is_not_sent_again() {
+    let chunk = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"par\"}}]}\n\n";
+    let cut = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{chunk}",
+        chunk.len() + 100
+    );
+    let g = scripted::gateway(
+        "openai-completions",
+        vec![cut, text_reply("openai-completions", "ok")],
+    );
+    let mut session = scripted::session(&g);
+    let mut model = session.model().unwrap();
+    assert!(session.turn(&mut model, "hi").is_err());
+    assert_eq!(g.bodies.lock().unwrap().len(), 1);
+    assert!(events_of(&g.root, "model_retry").is_empty());
 }

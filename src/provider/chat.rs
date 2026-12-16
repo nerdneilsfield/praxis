@@ -3,8 +3,9 @@ use crate::{
     auth::AuthStore,
     cancel::Cancellation,
     config::{ModelApi, RuntimeModel},
-    provider::{Delta, DeltaSink, Usage, runtime_model_url},
+    provider::{Delta, DeltaSink, RetrySink, Usage, runtime_model_url},
 };
+use backon::{BackoffBuilder, ExponentialBuilder};
 use futures_util::StreamExt;
 use genai::{
     Client, ModelIden, ServiceTarget,
@@ -15,15 +16,22 @@ use genai::{
     },
     resolver::{AuthData, Endpoint},
 };
-use serde_json::Value;
+use reqwest::header::HeaderMap;
+use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    fmt,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::runtime::Runtime;
 
 const CANCEL_POLL: Duration = Duration::from_millis(25);
+/// How often one request is sent again after a transient failure.
+const RETRIES: usize = 4;
+/// The longest the retries of one request wait in all. A server that asks
+/// for more is not waited for.
+const RETRY_WAIT: Duration = Duration::from_secs(60);
 
 pub struct Chat {
     client: Client,
@@ -35,6 +43,7 @@ pub struct Chat {
     oauth: Option<(AuthStore, String)>,
     cancellation: Cancellation,
     delta: Option<DeltaSink>,
+    retry: Option<RetrySink>,
     runtime: Runtime,
 }
 
@@ -70,6 +79,7 @@ impl Chat {
             oauth: config.oauth,
             cancellation: Cancellation::new(),
             delta: None,
+            retry: None,
             runtime: tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?,
@@ -82,6 +92,10 @@ impl Chat {
 
     pub(crate) fn set_delta_sink(&mut self, sink: DeltaSink) {
         self.delta = Some(sink);
+    }
+
+    pub(crate) fn set_retry_sink(&mut self, sink: RetrySink) {
+        self.retry = Some(sink);
     }
 }
 
@@ -103,18 +117,57 @@ impl Provider for Chat {
             oauth,
             cancellation,
             delta,
+            retry,
             runtime,
         } = self;
         let headers = expand_turn_headers(headers, turn_id.as_deref());
-        let mut exchange = Box::pin(exchange(
-            client,
-            target.clone(),
-            request,
-            options,
-            headers,
-            oauth.as_ref(),
-            delta.as_mut(),
-        ));
+        let mut exchange = Box::pin(async {
+            let mut backoff = ExponentialBuilder::default()
+                .with_jitter()
+                .with_max_times(RETRIES)
+                .build();
+            let mut waited = Duration::ZERO;
+            let mut attempt = 0;
+            loop {
+                let error = match exchange(
+                    client,
+                    target.clone(),
+                    request.clone(),
+                    options.clone(),
+                    headers.clone(),
+                    oauth.as_ref(),
+                    delta.as_mut(),
+                )
+                .await
+                {
+                    Ok(response) => return Ok(response),
+                    Err(error) => error,
+                };
+                let Some(transient) = error.downcast_ref::<Transient>() else {
+                    return Err(error);
+                };
+                let Some(delay) = backoff.next().map(|delay| transient.delay.unwrap_or(delay))
+                else {
+                    return Err(error);
+                };
+                if waited + delay > RETRY_WAIT {
+                    return Err(error);
+                }
+                waited += delay;
+                attempt += 1;
+                if let Some(sink) = retry.as_mut() {
+                    sink(
+                        turn_id.as_deref().unwrap_or_default(),
+                        &json!({
+                            "attempt": attempt,
+                            "delay_ms": delay.as_millis() as u64,
+                            "error": transient.reason,
+                        }),
+                    )?;
+                }
+                tokio::time::sleep(delay).await;
+            }
+        });
         runtime.block_on(async {
             loop {
                 match tokio::time::timeout(CANCEL_POLL, &mut exchange).await {
@@ -186,20 +239,25 @@ async fn exchange(
     let mut response = client
         .exec_chat_stream(target, request, Some(&options))
         .await
-        .map_err(model_error)?;
+        .map_err(|error| failed(error, false))?;
     let mut first_token_ms = None;
+    // Once a piece of the reply has been shown, sending the request again
+    // would show it twice.
+    let mut streamed = false;
     while let Some(event) = response.stream.next().await {
-        match event.map_err(model_error)? {
+        match event.map_err(|error| failed(error, streamed))? {
             ChatStreamEvent::Chunk(chunk) => {
                 if let Some(sink) = delta.as_deref_mut() {
                     sink(Delta::Text(&chunk.content));
                 }
+                streamed = true;
                 first_token_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
             }
             ChatStreamEvent::ReasoningChunk(chunk) => {
                 if let Some(sink) = delta.as_deref_mut() {
                     sink(Delta::Reasoning(&chunk.content));
                 }
+                streamed = true;
                 first_token_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
             }
             ChatStreamEvent::End(end) => {
@@ -600,6 +658,97 @@ fn map_usage(usage: &GenaiUsage, reported: ReportedCache) -> Option<Usage> {
         cache_creation_tokens,
         output_tokens,
     })
+}
+
+/// A failure that may pass when the same request is sent again, before any
+/// of the reply was streamed.
+#[derive(Debug)]
+struct Transient {
+    /// What went wrong, in one line.
+    reason: String,
+    /// The wait the server asked for.
+    delay: Option<Duration>,
+    /// The error the request fails with when it is not sent again.
+    message: String,
+}
+
+impl fmt::Display for Transient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Transient {}
+
+fn failed(error: genai::Error, streamed: bool) -> Box<dyn std::error::Error> {
+    match transient(&error).filter(|_| !streamed) {
+        Some((reason, delay)) => Box::new(Transient {
+            reason,
+            delay,
+            message: model_error(error).to_string(),
+        }),
+        None => model_error(error),
+    }
+}
+
+/// Why the request may pass when sent again, and the wait the server asked
+/// for: 429, a 5xx, Anthropic's in-stream overload, or a connection that
+/// failed before the reply.
+fn transient(error: &genai::Error) -> Option<(String, Option<Duration>)> {
+    // The streaming path reports a failed status or connection inside
+    // `WebStream`.
+    let error = match error {
+        genai::Error::WebStream { error, .. } => match error.downcast_ref::<genai::Error>() {
+            Some(error) => error,
+            None => {
+                let error = error.downcast_ref::<reqwest::Error>()?;
+                return (error.is_connect()
+                    || error.is_timeout()
+                    || error.is_request()
+                    || error.is_body())
+                .then(|| (error.to_string(), None));
+            }
+        },
+        genai::Error::ChatResponse { body, .. } => {
+            return (body.pointer("/error/type") == Some(&json!("overloaded_error")))
+                .then(|| ("overloaded_error".to_owned(), None));
+        }
+        error => error,
+    };
+    let status = error.status()?;
+    if status.as_u16() != 429 && !status.is_server_error() {
+        return None;
+    }
+    let headers = error.headers();
+    let header = |name| headers?.get(name)?.to_str().ok();
+    // A spent quota answers 429 too, and stays spent.
+    let text = error.to_string();
+    if header("x-should-retry") == Some("false")
+        || ["insufficient_quota", "usage_limit_reached"]
+            .iter()
+            .any(|code| text.contains(code))
+    {
+        return None;
+    }
+    Some((format!("HTTP {status}"), headers.and_then(server_delay)))
+}
+
+/// The wait asked by `retry-after-ms`, or `retry-after` in seconds or as a date.
+fn server_delay(headers: &HeaderMap) -> Option<Duration> {
+    let header = |name| headers.get(name)?.to_str().ok();
+    if let Some(ms) = header("retry-after-ms").and_then(|ms| ms.trim().parse::<f64>().ok()) {
+        return Duration::try_from_secs_f64(ms / 1000.0).ok();
+    }
+    let after = header("retry-after")?.trim();
+    match after.parse() {
+        Ok(seconds) => Some(Duration::from_secs(seconds)),
+        Err(_) => Some(
+            httpdate::parse_http_date(after)
+                .ok()?
+                .duration_since(SystemTime::now())
+                .unwrap_or_default(),
+        ),
+    }
 }
 
 fn model_error(error: genai::Error) -> Box<dyn std::error::Error> {

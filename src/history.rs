@@ -118,8 +118,9 @@ struct EventBus {
     publish: Option<Sink>,
 }
 
-/// Writes `process_exited` from a background watcher thread or `cleanup()`
-/// while keeping the same serialization and notification chain as `History`.
+/// Writes `process_exited` from a background watcher thread or `cleanup()`,
+/// and `model_retry` from the model client, while keeping the same
+/// serialization and notification chain as `History`.
 #[derive(Clone)]
 pub(crate) struct ProcessEmitter {
     state: PathBuf,
@@ -2232,6 +2233,17 @@ impl History {
 
     pub(crate) fn processes(&self) -> &ProcessRegistry {
         &self.processes
+    }
+
+    /// A writer of this session's events for code that does not hold the
+    /// history, such as the model client.
+    pub(crate) fn emitter(&self) -> ProcessEmitter {
+        ProcessEmitter {
+            state: self.state.clone(),
+            session: self.session.clone(),
+            bus: Arc::clone(&self.bus),
+            event_lock: Arc::clone(&self.event_lock_slot),
+        }
     }
 
     pub fn stored_config(&self) -> Result<String> {

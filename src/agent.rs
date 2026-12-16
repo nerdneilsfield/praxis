@@ -853,7 +853,12 @@ impl Session {
                 *value = value.replace("{session_id}", session_id);
             }
         }
-        Chat::new(config, self.fixed.model.effort.clone())
+        let mut model = Chat::new(config, self.fixed.model.effort.clone())?;
+        let emitter = self.history.emitter();
+        model.set_retry_sink(Box::new(move |turn, payload| {
+            emitter.emit(turn, "model_retry", payload, None)
+        }));
+        Ok(model)
     }
 
     /// Token, cost and latency totals of the session. A figure that some

@@ -360,6 +360,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "backon"
+version = "1.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa51bf3329e243b4ceebb25fddaa797b3e2d225c733b215548ffd1fa99294d5d"
+dependencies = [
+ "fastrand",
+]
+
+[[package]]
 name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2996,6 +3005,7 @@ name = "praxis"
 version = "0.3.2"
 dependencies = [
  "agent-client-protocol",
+ "backon",
  "base64 0.23.1",
  "chrono",
  "clap",
@@ -3006,6 +3016,7 @@ dependencies = [
  "futures-util",
  "genai",
  "htmd",
+ "httpdate",
  "httpmock",
  "humantime",
  "indexmap 2.15.0",

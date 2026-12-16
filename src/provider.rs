@@ -21,6 +21,10 @@ impl Delta<'_> {
 
 pub(crate) type DeltaSink = Box<dyn FnMut(Delta<'_>) + Send>;
 
+/// Told of each retry of a model request: the turn and the `model_retry`
+/// payload.
+pub(crate) type RetrySink = Box<dyn FnMut(&str, &Value) -> Result<()> + Send>;
+
 pub(crate) fn validate_http_url(raw: &str, label: &str) -> Result<Url> {
     let base = raw.trim();
     if base.is_empty() {

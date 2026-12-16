@@ -676,6 +676,14 @@ impl Tab {
                 self.end = Some(End::Failed);
             }
             "context_compact" => self.notice("上下文已压缩"),
+            "model_retry" => {
+                let error = payload["error"].as_str().unwrap_or_default();
+                let seconds = payload["delay_ms"].as_u64().unwrap_or_default() as f64 / 1000.0;
+                let attempt = payload["attempt"].as_u64().unwrap_or_default();
+                self.notice(format!(
+                    "模型请求失败 · {error} · {seconds:.1} 秒后第 {attempt} 次重试"
+                ));
+            }
             "workspace_snapshot_unavailable" => {
                 let error = payload["error"].as_str().unwrap_or_default();
                 self.notice(format!("工作区快照不可用 · {error}"));
