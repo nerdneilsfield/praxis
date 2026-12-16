@@ -15,7 +15,8 @@ exec flock -o "${TMPDIR:-/tmp}/praxis-cargo-slot.lock" \
   sh -c '
     nice -n 10 cargo "$@"
     status=$?
-    procs=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/cgroup.procs
-    for pid in $(cat "$procs"); do [ "$pid" = $$ ] || kill -9 "$pid" 2>/dev/null; done
+    cgroup=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
+    echo "cargo-slot: peak memory $(($(cat "$cgroup/memory.peak") / 1048576)) MiB" >&2
+    for pid in $(cat "$cgroup/cgroup.procs"); do [ "$pid" = $$ ] || kill -9 "$pid" 2>/dev/null; done
     exit $status
   ' sh "$@"
