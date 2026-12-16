@@ -44,7 +44,7 @@ Python 中所有超时参数以秒为单位，库内四舍五入转换为毫秒�
 
 调用方身份完全依据宿主 socket 对应的 `PRAXIS_CALL_TOKEN` 裁决，参数里的 `session_id` 或 `target` 仅用于定位目标会话。任意会话均可对其他会话调用 `session.send`、`session.control` 与 `session.cancel`；磁盘文件撤销（`revert`）只对用户开放；`agent.*` 除子会话通过 `"parent"` 调用 `agent.send` 外，其余操作仅限调用方自己派生的子会话（操作他人子会话返回 `denied`）。
 
-子会话继承父会话的工作区、项目信任状态、模型凭据、默认执行配置，以及父会话创建时记录的显式配置文件路径（`--config` 或 `PRAXIS_CONFIG`），不会在派生时意外退回用户默认配置。全局 `[agents].max_running`（默认 `4`）限制整个 Daemon（或 `--foreground` 单进程）内同时运行中的子会话总数，超出时 `spawn` 返回 `limit`（脱离运行的未结束子会话同样占用名额）。子会话的用量按各自产生的模型请求独立记账，并在统计父会话时逐级汇总。
+子会话继承父会话的工作区、项目信任状态、模型凭据、默认执行配置、`[sandbox]` 策略与当前模式（父会话处于 `plan` 模式时，子会话同样以 `plan` 模式启动），以及父会话创建时记录的显式配置文件路径（`--config` 或 `PRAXIS_CONFIG`），不会在派生时意外退回用户默认配置。全局 `[agents].max_running`（默认 `4`）限制整个 Daemon（或 `--foreground` 单进程）内同时运行中的子会话总数，超出时 `spawn` 返回 `limit`（脱离运行的未结束子会话同样占用名额）。子会话的用量按各自产生的模型请求独立记账，并在统计父会话时逐级汇总。
 
 默认情况下，子会话与父会话共享同一工作区文件系统；每个会话的撤销快照只覆盖各自实际执行的写入范围，父会话的 `/revert` 不会还原某个子会话修改的文件，需在该子会话中单独执行撤销。多个子会话并发修改同一份文件时会发生覆盖；需要文件级隔离时，可使用 `spawn(..., worktree=True)` 为子会话创建独立 git worktree（见 [Orchestration Worktree](orchestration.md#worktree)）。该 worktree 与主检出属于同一个 `project`（git common dir 设了 `core.worktree` 时按它解析，否则取公共目录上级），共用项目信任、会话列表过滤与远程放行策略。派生检查在创建 worktree 之前完成上限、深度与组归属校验；若建立中途在开始首轮前失败或被拒，系统在放弃会话的同时清理创建的 worktree 目录及其分支。
 

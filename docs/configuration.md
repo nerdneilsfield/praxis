@@ -102,7 +102,7 @@
 | `[execution].timeout_ms` | 未设置 | 单次执行、MCP 调用与同步委派共享的超时上限（毫秒） |
 | `[execution].result_bytes` | `16384` | 单次执行返回截断字节上限 |
 | `[execution].env_exclude` | `[]` | 从模型进程与本地 MCP 子进程中移除的环境变量名列表，支持 `*` 通配 |
-| `[goal].check` | 未设置 | 用户未在设置目标时指定检查命令时，`goal.done` 使用的检查命令；用会话的 shell 在 workspace 下运行，在本次 `goal.done` 执行期限内运行并受 `[execution].timeout_ms` 约束，最多 10 分钟 |
+| `[goal].check` | 未设置 | 用户在设置目标时未指定检查命令时，`goal.done` 默认运行的检查命令；在工作区经会话 shell 于 sandbox 内执行，自身有 10 分钟超时上限并随回合取消停止 |
 | `[sandbox].mode` | `"workspace-write"` | 解释器和后台进程的 sandbox：`"workspace-write"` 可写工作区、`/tmp`、`$TMPDIR` 与 `writable_roots`；`"read-only"` 只可写 `/tmp` 与 `$TMPDIR`；`"off"` 不设 sandbox。plan 模式期间强制使用 `read-only` 并禁用越权，不修改此配置。见 [Core](design/core.md#sandbox-与越权) |
 | `[sandbox].network` | `false` | 是否允许 sandbox 内的程序联网。无论取值，程序都不能新建 Unix socket |
 | `[sandbox].writable_roots` | `[]` | `workspace-write` 模式下额外可写的目录，支持 `~` 与环境变量展开，展开后须为绝对路径 |
@@ -127,7 +127,7 @@
 | `[[hooks]].event` | 必填 | 钩子触发时机：`before_execution`、`after_execution` 或 `turn_end`，见[钩子](#钩子) |
 | `[[hooks]].command` | 必填 | 钩子命令，经 `[execution].shell -c` 在工作区运行，事件 JSON 写入标准输入 |
 
-`[execution]`、`[goal]`、`[sandbox]` 与 `[tui]` 仅存于全局配置。会话创建时记下 `[execution]` 与 `[sandbox]`；修改 `[sandbox]` 后，已有会话在 `/reload` 后改用新策略，常驻解释器随之重启，下一次执行结果带 `stateReset`。`[[hooks]]` 在全局与项目配置中都可声明，项目文件的条目只在项目受信任时加载，排在全局条目之后运行。`[tui]` 由 TUI 进程在本机读取，修改后重新打开 TUI 即生效；使用 `--remote` 时同样读取本机配置。`[decisions]`、`[[remote]]`、`[[bridge]]` 与 `[agents]` 也仅从启动 Daemon 时传入的用户配置文件读取（项目配置文件无权修改，避免随仓库分发的配置绕过环境隔离、写入审批或远程权限边界）；修改这些服务端配置后需执行 `praxis daemon restart` 使常驻服务中的设置生效。
+`[execution]`、`[goal]`、`[sandbox]` 与 `[tui]` 仅存于全局配置。会话创建时记录 `[execution]` 与 `[sandbox]`；修改 `[sandbox]` 后，已有会话在 `/reload` 后改用新策略，常驻解释器随之重启，下一次执行结果带 `stateReset`（`/reload` 同时更新项目信任、入口快照、技能、`mcp.json` 与钩子，不重新读取 `[execution]` 与 `[goal]`）。`[[hooks]]` 在全局与项目配置中都可声明，项目文件的条目只在项目受信任时加载，排在全局条目之后运行。`[tui]` 由 TUI 进程在本机读取，修改后重新打开 TUI 即生效；使用 `--remote` 时同样读取本机配置。`[decisions]`、`[[remote]]`、`[[bridge]]` 与 `[agents]` 也仅从启动 Daemon 时传入的用户配置文件读取（项目配置文件无权修改，避免随仓库分发的配置绕过环境隔离、写入审批或远程权限边界）；修改这些服务端配置后需执行 `praxis daemon restart` 使常驻服务中的设置生效。
 
 > 警告：将 `[decisions.write].on_timeout` 或 `[decisions.undo].on_timeout` 设为 `"accept"` 后，无人及时应答时 Daemon 会自动批准文件写入或撤销，可能导致未审核的变更落盘；在 `[[remote]]` 中授予 `"message"` 或 `"decide"` 权限允许远程用户向授权且所在项目受信任的工作区提交任务或审批写入。配置前核对 `workspaces` 与所属项目的信任状态，并按最小权限原则设置 `allow`；对无人值守的待决定事项保持默认的 `"deny"`。
 
@@ -211,7 +211,7 @@ command = "if ! git diff --quiet --check; then echo 'whitespace errors: run carg
 
 ## 项目配置 `.praxis/project.toml`
 
-项目配置文件位于受信任项目工作区的 `.praxis/project.toml`，用于指定项目记忆目录：
+项目配置文件位于受信任项目工作区的 `.praxis/project.toml`，用于指定项目记忆目录与项目级命令钩子：
 
 ```toml
 [memory]
@@ -226,7 +226,7 @@ command = "git diff --quiet --name-only --diff-filter=ACM HEAD -- '*.rs' || carg
 
 ## 钩子
 
-钩子让用户在会话的固定位置插入自己的检查或收尾。一次事件先运行全局配置的 `[[hooks]]`，再运行项目配置的 `[[hooks]]`，最后运行 Python hook：
+钩子让用户在会话的固定位置插入自己的检查或收尾。一次事件先运行全局配置的 `[[hooks]]`，再运行项目配置的 `[[hooks]]`，最后按路径顺序运行 Python 钩子：
 
 | 事件 | 触发时机 | 能否改变会话走向 |
 | --- | --- | --- |
@@ -234,7 +234,7 @@ command = "git diff --quiet --name-only --diff-filter=ACM HEAD -- '*.rs' || carg
 | `after_execution` | 程序运行之后、结果交给模型之前 | 只能补充说明 |
 | `turn_end` | 模型给出最终文本、回合即将关闭时 | 可以让模型继续当前回合 |
 
-命令 hook 以 `[execution].shell -c <command>` 在工作区运行，环境变量过滤与模型程序相同，事件 JSON 写入标准输入。公共字段为 `event`、`session_id`、`turn_id`、`workspace`；执行类事件另带 `python`（是否 Python 程序）、`code`（程序正文）与模型调用时的 `call_id`，`after_execution` 再带 `exitCode`、`output` 与 `error`（程序没有正常结束时为例外说明，否则为 `null`）。
+命令钩子以 `[execution].shell -c <command>` 在工作区运行，环境变量过滤与模型程序相同，事件 JSON 写入标准输入。公共字段为 `event`、`session_id`、`turn_id`、`workspace`；执行类事件另带 `python`（是否 Python 程序）、`code`（程序正文）与模型调用时的 `call_id`，`after_execution` 再带 `exitCode`、`output` 与 `error`（程序没有正常结束时为例外说明，否则为 `null`）。
 
 | 结束方式 | 含义 |
 | --- | --- |
@@ -245,7 +245,7 @@ command = "git diff --quiet --name-only --diff-filter=ACM HEAD -- '*.rs' || carg
 
 用户用 `!sh`、`!py` 直接运行程序（不经过模型）时没有模型读取 note，`before_execution` 与 `after_execution` 的输出改为写成 `hook_output` 事件展示给用户；`turn_end` 的输出只有让模型继续的原因会交给模型，其余同样写成 `hook_output` 事件。
 
-Python hook 是文件中与事件同名的函数，文件放在全局 `config.toml` 同级的 `hooks/` 目录，或工作区的 `.praxis/hooks/`（仅项目受信任时加载）：
+Python 钩子是文件中与事件同名的函数，文件放在全局 `config.toml` 同级的 `hooks/` 目录，或工作区的 `.praxis/hooks/`（仅项目受信任时加载）：
 
 ```python
 # .praxis/hooks/lint.py
@@ -263,6 +263,6 @@ def after_execution(event):
     return f"formatted {len(files)} file(s): {' '.join(files)}"
 ```
 
-函数返回字符串等同于命令 hook 的标准输出，返回 `{"block": "原因"}` 等同于退出码 2，返回 `None` 无事。`before_execution` 与 `after_execution` 在会话的 Python 解释器中运行，可以直接使用 `praxis`；`turn_end` 在独立的 `python3` 中运行，没有宿主连接。详见 [Python 库](design/python.md#钩子)。
+函数返回字符串等同于命令钩子的标准输出，返回 `{"block": "原因"}` 等同于退出码 2，返回 `None` 无事。`before_execution` 与 `after_execution` 在会话的 Python 解释器中运行，可以直接使用 `praxis`；`turn_end` 在独立的 `python3` 中运行，没有宿主连接。详见 [Python 库](design/python.md#钩子)。
 
-> 警告：hook 与模型程序一样在 `[sandbox]` 设定的 sandbox 里以当前用户权限运行；`mode = "off"` 时没有任何隔离。sandbox 只限制写入和联网，hook 仍能读取所有文件。配置前确认命令内容与 `hooks/` 目录下文件的来源可信。
+> 警告：钩子与模型程序一样在 `[sandbox]` 设定的 sandbox 里以当前用户权限运行；`mode = "off"` 时没有任何隔离。sandbox 只限制写入和联网，钩子仍能读取当前用户可读的所有文件。项目目录的 `[[hooks]]` 与 `.praxis/hooks/` 在 `praxis trust allow` 后生效，启用前须确认配置与脚本内容可信。

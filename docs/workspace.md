@@ -42,7 +42,7 @@ description: Inspect diffs for correctness regressions and concrete bugs
 Inspect the staged or unstaged diff and report concrete failing scenarios.
 ```
 
-在 front matter 中加入 `disable-model-invocation: true` 后，该技能只出现在 `praxis skills` / `/skills` 列表中，不会放入提供给模型按需调用的技能目录。
+在 front matter 中加入 `disable-model-invocation: true` 后，该技能只出现在 `praxis skills` / `/skills` 列表中，不会放入提供给模型按需调用的技能目录。技能目录按字符估算超过当前模型 `context_window` 的 `2%` 时，系统提示只列出技能名称并提示模型通过 `await praxis.skills.list()` 读取简介。
 
 ## MCP 服务
 
@@ -81,7 +81,7 @@ MCP 服务器定义在 Pi 兼容的 `mcp.json` 中，顶层字段为 `mcpServers
 
 ## 钩子
 
-项目可以带两类钩子定义，都只在项目受信任时加载：`.praxis/project.toml` 里的 `[[hooks]]`，以及 `.praxis/hooks/*.py` 里与事件同名的 Python 函数。运行时机、事件字段与退出码约定见[配置参考](configuration.md#钩子)，Python 写法见 [Python 库](design/python.md#钩子)。
+用户可在全局配置与项目配置中定义两类钩子：全局 `config.toml` 或受信任项目 `.praxis/project.toml` 中的 `[[hooks]]` 命令钩子，以及 `<config_dir>/hooks/*.py` 或受信任项目 `.praxis/hooks/*.py` 中的 Python 钩子。执行时先运行全局配置，再运行项目配置，最后按路径顺序运行 Python 钩子。运行时机、事件字段与退出码约定见[配置参考](configuration.md#钩子)，Python 写法见 [Python 库](design/python.md#钩子)。
 
 ## 编辑器接入（ACP）
 

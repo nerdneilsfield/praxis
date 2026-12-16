@@ -41,7 +41,7 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-`tests/` 下的集成测试会在临时目录启动子进程、连接 `127.0.0.1` 回环模拟网关，并运行 `tests/skills_mcp.rs` 与 `tests/reconnect.rs` 中的 Bun stdio MCP 测试夹具；运行全量测试需环境允许本地回环监听、子进程创建和 `bun`。
+`tests/` 下的集成测试会在临时目录启动子进程、连接 `127.0.0.1` 回环模拟网关，并运行 `tests/skills_mcp.rs` 与 `tests/reconnect.rs` 中的 Bun stdio MCP 测试夹具；运行全量测试需环境允许本地回环监听、子进程创建和 `bun`。在 macOS 上另设 `macos-sandbox` 任务执行 `cargo test --locked --test sandbox` 验证 Seatbelt 沙盒行为（Linux 下的 Landlock 与 seccomp 测试随默认 `cargo test` 运行）。
 
 长会话恢复与上下文预算基准测试位于 [`benches/session_resume.rs`](../benches/session_resume.rs)，通过构造 512 轮历史的 SQLite 会话测量 `Session::resume` 与 `Session::context_stats` 耗时：
 
@@ -62,13 +62,16 @@ cargo bench --bench session_resume
 | `src/acp.rs` | 基于 `agent-client-protocol` 的 stdio ACP 客户端适配器 |
 | `src/agent.rs` | 单会话回合循环、`TurnOp`/`ControlOp` 执行与 `--foreground` 本地子会话运行 |
 | `src/exec.rs` | `praxis exec`、`attach`、`revert` 的 RPC 与前台事件格式化及退出码映射 |
-| `src/config.rs` / `src/config/catalog.rs` / `src/builtin-models.json` | 全局 `config.toml`、`models.json`、`mcp.json`、远端 `catalog.cache` 与自定义模型同步、目录合并及 `projects.toml` 信任读写 |
+| `src/config.rs` / `src/config/catalog.rs` / `src/config/metadata.rs` / `src/builtin-models.json` | 全局 `config.toml`、`models.json`、`mcp.json`、远端 `catalog.cache`、模型元数据补全（`model-metadata.json`）与自定义模型同步、目录合并及 `projects.toml` 信任读写 |
 | `src/auth.rs` / `src/auth/{codex,minimax,zcode}.rs` | `auth.json` 与 `active-accounts.json` 读写、多账户切换、OAuth 授权刷新与 API key 管理 |
 | `src/provider.rs` / `src/provider/chat.rs` | 基于 `genai` 的多协议模型调用适配器、用量计量与错误处理 |
-| `src/context.rs` / `src/context_budget.rs` / `src/checkpoint.rs` | `AGENTS.md`/`MEMORY.md` 入口快照、工作视图预算裁剪与压缩检查点 |
-| `src/history.rs` / `migrations/001.sql`..`008.sql` | SQLite WAL 持久化、迁移、事件读写、崩溃恢复、锁、收件箱、组、回调与 `project` 列 |
+| `src/context.rs` / `src/context_budget.rs` / `src/checkpoint.rs` | `AGENTS.md`/`MEMORY.md` 入口快照、技能目录阈值裁剪、工作视图预算裁剪与压缩检查点 |
+| `src/history.rs` / `migrations/001.sql`..`009.sql` | SQLite WAL 持久化、迁移（至 `user_version = 11`）、事件读写、崩溃恢复、锁、收件箱、组、回调、定时任务与 `project` 列 |
 | `src/undo.rs` | 会话文件基线对比与还原，限制边界见 [核心设计](design/core.md) |
-| `src/runtime.rs` / `src/host.rs` / `src/python/praxis/__init__.py` | 持久化 Bash/Python 解释器、`PRAXIS_HOST` 本地回连服务与内嵌 `praxis` Python 库 |
+| `src/mode.rs` / `src/todo.rs` / `src/schedule.rs` | `build` / `plan` 模式定义与规则、Todo 规范化及 `at`/`every`/`cron` 定时调度解析与格式化 |
+| `src/hooks.rs` / `src/python/hooks_runner.py` | 命令钩子与 Python 钩子的规划、进程组运行及退出码 / JSON 判定解析 |
+| `src/sandbox.rs` / `src/sandbox/*.sbpl` | 隐藏子命令 `praxis sandbox`：Linux Landlock + seccomp 与 macOS Seatbelt 沙盒启动器 |
+| `src/runtime.rs` / `src/host.rs` / `src/python/praxis/__init__.py` | 持久化 Bash/Python 解释器、`PRAXIS_HOST`（`fd:99`）与 `SCM_RIGHTS` 回连服务、网页抓取 `web.fetch` 及内嵌 `praxis` Python 库 |
 | `src/cancel.rs` / `src/process.rs` / `src/worktree.rs` | 进程组取消、后台进程生命周期管理与子会话 Git worktree 操作 |
 | `src/refine.rs` / `src/skills.rs` / `src/mcp.rs` / `src/diagnostics.rs` / `src/inspect.rs` | 记忆整理/提炼、技能发现、基于 `rmcp` 的 MCP 客户端与 `doctor` 检查 |
 | `benches/session_resume.rs` | 512 轮历史 `resume` 与 `context_stats` Criterion 微基准 |

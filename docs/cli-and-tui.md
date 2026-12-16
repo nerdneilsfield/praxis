@@ -52,7 +52,7 @@ turn continues in background · praxis --session <id>
 | `praxis [OPTIONS] [PROMPT]` | 在终端打开 TUI，可附带首条消息；无终端时以退出码 `2` 失败 |
 | `praxis chat [OPTIONS] [<QUESTION>...]` | 以 inline 模式打开快速对话（无视 `[tui].fullscreen`）；无 `--session` / `--last` 时只开一个新会话，不恢复上次 TUI 的标签页；给出问题时作为首条消息发出，否则仅打开输入框，可在下面继续追问，`/quit` 或 `Ctrl+D` 退出后记录留在终端回滚区 |
 | `praxis grill [OPTIONS] <TOPIC>...` | 打开 TUI，并把内置的拷问模板作为首条消息发出，等同于在 TUI 里输入 `/grill <TOPIC>`。接受与 `praxis` 相同的 `--session`、`--last`、`--model`、`--effort`、`--base-url`；指定会话时消息发给该会话，否则开新会话 |
-| `praxis exec [OPTIONS] <PROMPT>` | 非交互执行一轮。`<PROMPT>` 为 `-` 时从标准输入读取原文；`--json` 输出 JSONL 事件流；`--foreground` 在当前进程执行而不经过 Daemon；`--yes` 自动接受写入与撤销确认，不批准越权运行；模型的结构化提问（`praxis.ask_user`）一律拒绝 |
+| `praxis exec [OPTIONS] <PROMPT>` | 非交互执行一轮。`<PROMPT>` 为 `-` 时从标准输入读取原文；`--json` 输出 JSONL 事件流；`--foreground` 在当前进程执行而不经过 Daemon；`--yes` 自动接受写入与撤销确认，不批准越权运行；模型的结构化提问（`praxis.ask_user`）与计划审批（`praxis.plan.propose`）在非交互模式下按拒绝处理（`--foreground` 下返回 `denied`） |
 | `praxis sessions [--all] [--json]` | 列出当前 `project`（Git 仓库主检出及其 worktree 共用）的顶层会话；`--all` 列出全部项目，并将子会话缩进两空格列在其父会话下方 |
 | `praxis groups` | 列出所有会话组及其创建者和成员数量 |
 | `praxis group <NAME> create` | 创建指定名称的组 |
@@ -83,7 +83,7 @@ turn continues in background · praxis --session <id>
 | `reload` | 重新加载指令文件、记忆、项目信任、技能与 `mcp.json` |
 | `model [--json] [NAME]` / `effort [--json] [LEVEL]` | 查询或切换该会话的模型与推理强度 |
 | `goal [--json] [--check <COMMAND>] [<TEXT>\|clear]` | 查看、设置或清除会话目标；`--check` 指定 `goal.done` 的检查命令，省略文本时查看当前目标，`clear` 清除 |
-| `auto [--turns <N>] [--time <DURATION>] [--cost <USD>] \| off` | 开启或关闭自主模式（要求已有未完成目标、检查命令且 `[sandbox].mode` 不为 `off`） |
+| `auto [--turns <N>] [--time <DURATION>] [--cost <USD>] \| off` | 开启或关闭自主模式（默认 `--turns 20`、`--time 1h`；开启要求已有未完成目标、检查命令且 `[sandbox].mode` 不为 `off`） |
 | `compact` | 压缩较早的对话回合 |
 | `refine [--global] [--yes]` | 整理项目或全局记忆并展示 diff，确认后写入 |
 | `distill [--yes] <GOAL>` | 提取可复用的脚本或技能并展示 diff，确认后写入 |
@@ -93,7 +93,7 @@ turn continues in background · praxis --session <id>
 | `watches` / `unwatch <WATCH>` | 列出或删除该会话登记的跨会话回调 |
 | `worktree remove [--force]` | 删除子会话的 Git worktree 目录并保留分支（忙碌时拒绝；移除后该会话及从它分叉的会话保留只读历史，不再受理新回合） |
 | `todo show [--json]` / `todo set [<TEXT>...]` / `todo update <ID> [--status <STATUS>] [--text <TEXT>]` | 查看或替换该会话的 Todo 列表；`set` 把每个参数作为 `pending` 项，`update` 修改指定项的 `status` 或文本 |
-| `plan [build\|plan]` | 切换会话的 build / plan 模式；省略模式时按当前模式切换（经 `control/apply` 的 `set_mode`） |
+| `plan [build\|plan]` | 切换会话的 build / plan 模式；省略模式时按当前模式切换（空闲时立即写入，回合进行中随下次模型请求写入） |
 
 > 警示：当子会话的 worktree 目录仍有未提交改动或相对父工作区 `HEAD` 有未合并提交时，`praxis session <ID> worktree remove` 默认拒绝移除。传入 `--force` 会直接删除该目录内尚未提交或未合并的文件改动且无法恢复，运行前先提交或合并需要的分支修改。
 
@@ -187,11 +187,11 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 | 确认框 | 写入、越权与撤销审批 | `y` / `Y` 同意，`n` / `N` 或 `Esc` 拒绝，`↑` / `↓` 与 `PageUp` / `PageDown` 滚动预览内容。越权审批的标题为“允许在 sandbox 外运行一次 · 理由”，正文是完整程序。在写入或越权确认时按 `Ctrl+C` 会拒绝并同时取消回合；在撤销确认时按 `Ctrl+C` 仅拒绝 |
 | 提问框 | 模型调用 `praxis.ask_user` | 每页一题，`←` / `→` 或 `Tab` / `Shift+Tab` 换题，`↑` / `↓` 移动。单选题 `Enter` 选中并跳到下一道未答的题；多选题 `Space` 勾选、`Enter` 确认本题。最后一项“其他”按 `Enter`（多选题也可按 `Space`）进入单行输入，`Enter` 确定，`Esc` 放弃这次输入并恢复原来的选择。题干和选项说明完整换行显示，放不下时 `PageUp` / `PageDown` 或滚轮滚动，`↑` / `↓` 会把光标所在选项滚进视野。全部答完后提交；同时有几个提问时逐个弹出；`Esc` 或 `Ctrl+C` 拒绝回答。全屏模式下可以点击选项，效果同单选的 `Enter`、多选的 `Space`。看板上的 `a` 只能拒绝提问，回答要到会话的标签页里 |
 | 看板 | `Ctrl+G` / `/board` | `↑` / `k`、`↓` / `j` 选择会话，`Tab` 切换分格模式，`Space` 勾选或取消关注（分格最多同时展示 4 个会话进度），`Enter` 在标签页中打开，`m` 发送 `queue` 消息，`s` 发送 `steer` 补充，`x` 取消活动回合，`a` 应答当前待决定事项，`Esc` 退出看板 |
-| Todo 编辑框 | `/todo` | `↑` / `↓` 选择，`a` 新增，`e` 或 `Enter` 编辑文本，`d` 删除，`Space` 在 `pending` → `in_progress` → `done` 间切换，`Shift+↑` / `Shift+↓` 移动条目；添加或编辑文本时 `Enter` 保存、`Esc` 取消；空闲时直接发 `control/apply`，回合进行中走收件箱待办条目，由运行中的回合在下次模型请求前写入并通知模型 |
+| Todo 编辑框 | `/todo` | `↑` / `↓` 选择，`a` 新增，`e` 或 `Enter` 编辑文本，`d` 删除，`Space` 在 `pending` → `in_progress` → `done` 间切换，`Shift+↑` / `Shift+↓` 移动条目；添加或编辑文本时 `Enter` 保存、`Esc` 取消；空闲时直接修改并记录，回合进行中经 steer 队列由运行中的回合在下次模型请求前写入并通知模型 |
 
 ### 斜杠命令
 
-斜杠命令只在 TUI 输入框内解析。会话有活动回合运行时，除 `/steer`、`/redirect`、`/requeue`、`/cancel`、`/copy`、`/diff`、`/help`、`/doctor`、`/version`、`/new`、`/close`、`/board`、`/sessions`、`/name`、`/watches`、`/todo`、`/plan`、`/schedule`、`/auto`、`/quit` 与只读查询外，其余变更回合或会话状态的命令（包括模型切换、上下文调整、`/goal`、`/compact`、`/refine`、`/distill`、`!sh`、`!py`、`/revert`、`/fork`、`/login`、`/logout`、`/auth`、`/models`）会在空闲后才可执行。
+斜杠命令只在 TUI 输入框内解析。会话有活动回合运行时，除 `/steer`、`/redirect`、`/requeue`、`/cancel`、`/copy`、`/diff`、`/help`、`/doctor`、`/version`、`/new`、`/close`、`/board`、`/sessions`、`/name`、`/watches`、`/todo`、`/plan`、`/schedule`、`/auto`、`/grill`、`/auth status`、`/quit` 以及不带修改参数的查询命令（`/effort`、`/goal`、`/context`、`/usage`、`/config`、`/trust`、`/skills`、`/mcp`）外，其余会改变会话或认证状态的命令（`/model`、`/effort <level>`、`/goal <text>|clear`、`/fold`、`/unfold`、`/pin`、`/unpin`、`/reload`、`/compact`、`/refine`、`/distill`、`!sh`、`!py`、`/revert`、`/fork`、`/login`、`/logout`、`/auth use`、`/models`）会被拒绝并提示 `等待当前回合结束`，保留草稿待回合空闲后再执行。
 
 | 类别 | 命令 |
 | --- | --- |
@@ -205,6 +205,6 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 | 目标 | `/goal`（查看）、`/goal [--check "<COMMAND>"] <text>`（设置）、`/goal clear`（清除） |
 | 自主模式 | `/auto [turns=20] [time=1h] [cost=<美元>]`（开启，要求已有未完成目标、检查命令且 `[sandbox].mode` 不为 `off`）、`/auto off`（关闭） |
 | Todo | `/todo` |
-| 模式 | `/plan`：切换 build / plan 模式；回合进行中走收件箱待办条目，由运行中的回合在下次模型请求前写入 `mode_changed` |
+| 模式 | `/plan`：切换 build / plan 模式（`plan` 模式下 sandbox 强制只读并禁用越权）；回合进行中经 steer 队列由运行中的回合在下次模型请求前写入 `mode_changed` |
 | 环境只读查询 | `/config`、`/trust`、`/skills`、`/mcp` |
 | 直接运行程序 | `!sh <command>`、`!py <code>`：前缀之后（可跨多行）的全部内容作为一个回合在会话的 Bash 或 Python 解释器中运行，不调用模型；与模型的 `shell`、`python` 调用共用同一解释器状态，可用 `/cancel` 取消，模型在下一回合看到运行的程序与结果 |

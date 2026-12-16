@@ -44,7 +44,7 @@ workspaces = ["~/src/praxis"]
 | `read` | 会话与工作区只读查询、`sessions/list`、`session/subscribe`、`events/watch`、`session/watches`、`session/resolve`、`schedule/list`、`group/list`、`group/members`、`group/wait` |
 | `message` | `turn/start`（仅消息回合）、`turn/cancel`、`inbox/queue`、`inbox/steer`、`inbox/redirect`、`inbox/dismiss` |
 | `control` | `control/apply`、`turn/start`（`Compact`/`Refine`/`Distill`/`Execute`）、`session/name`、`session/unwatch`、`session/worktreeRemove`、`schedule/add`、`schedule/remove`、`group/get`、`group/add`、`group/send`、`group/cancel` |
-| `decide` | `decision/answer`（回答写入确认、撤销预览或结构化提问） |
+| `decide` | `decision/answer`（回答写入确认、撤销预览、越权执行确认或结构化提问） |
 
 允许策略以 `project` 与项目信任同时作为硬边界。配置 `workspaces` 中的路径支持 `~` 与环境变量展开并规范化为 `project`（git 仓库主检出：git common dir 设了 `core.worktree` 时按它解析，否则取公共目录上级；非 git 目录为其自身）。只有当该 `project` 既出现在来源的 `workspaces` 中、又已在 `projects.toml` 处于受信任状态时，请求才会被放行。主检出与其下属 git worktree 共用同一个 `project` 与授权范围。远程组操作必须携带非空 `session_id`，调用方会话所属 `project` 须通过来源权限检查；对已存在组还要求组内**所有成员**所属 `project` 都通过检查。`group/list` 只返回全员可见的组（空组无成员隔离问题，可见；成员工作区已删除的组不列出）。
 
@@ -58,14 +58,14 @@ Daemon 为跨终端及远程 bridge 提供四项基础设施，TUI 与其他长�
 
 ### 全局生命周期订阅 `events/watch`
 
-`session/subscribe` 只面向单个已知会话，而空闲状态的界面或独立 bridge 需要跨全部会话发现新工作与新审批，因此提供 `events/watch`。它只转发以下 20 种生命周期事件，不推送模型输出字符增量，需要实时打字流时再对具体会话调用 `session/subscribe`：
+`session/subscribe` 只面向单个已知会话，而空闲状态的界面或独立 bridge 需要跨全部会话发现新工作与新审批，因此提供 `events/watch`。它只转发以下 21 种生命周期事件，不推送模型输出字符增量，需要实时打字流时再对具体会话调用 `session/subscribe`：
 
 - 回合生命周期：`turn_started`、`turn_finished`、`turn_failed`、`turn_cancelled`
 - 收件箱流转：`inbox_queued`、`inbox_steered`、`inbox_redirected`、`inbox_dismissed`
 - 审批与待决定：`decision_opened`、`decision_resolved`
 - 多会话与协作：`question_asked`、`question_answered`、`agent_spawned`、`group_changed`、`unattended_limit`
 - 目标状态：`goal_set`、`goal_done`、`goal_cleared`
-- 自主模式：`auto_started`、`auto_stopped`
+- 模式与自主运行：`mode_changed`、`auto_started`、`auto_stopped`
 
 每条通过 `events/notification` 送达的事件除了会话内 `seq`，都带有历史库全局递增序 `cursor` 以及 `session_id`、`workspace`、`project`。Bridge 只需在本地记录已处理的最大 `cursor`，断线重启后带 `after: cursor` 重新订阅，Daemon 即可先补读错过的事件并在衔接点发送 `state`（`caught_up: true`），之后继续实时转发；重连衔接处若出现相同 `cursor` 的重复事件，按 `cursor` 去重即可。
 
@@ -75,9 +75,9 @@ Daemon 为跨终端及远程 bridge 提供四项基础设施，TUI 与其他长�
 
 ### 待决定事项
 
-当 `refine`、`distill` 或 `session/revert` 需要人工决定时，会话写入 `decision_opened`（`decision_id` 为小写连字符 UUID，含 `kind`、`summary`、`paths`、`diff`，配置了超时时含 `expires_at` 毫秒时间戳与 `on_timeout`）。所有订阅该会话的连接和匹配的 `events/watch` 都会收到通知，任何具备 `decide` 权限的客户端均可在独立请求中发起 `decision/answer`：先到的应答写入 `decision_resolved`（附回答者 `origin`，本机用户不带 `origin`），后到应答返回 `already_resolved`。发起确认的原始终端即使中途断开，待决定事项也不会关闭。
+当 `refine`、`distill`、`session/revert`、`escalate` 越权或 `praxis.ask_user` / `praxis.plan.propose` 需要人工决定时，会话写入 `decision_opened`（`decision_id` 为小写连字符 UUID，含 `kind`、`summary`、`paths`、`diff`，`question` 另带 `questions`，配置了超时时含 `expires_at` 毫秒时间戳与 `on_timeout`）。所有订阅该会话的连接和匹配的 `events/watch` 都会收到通知，任何具备 `decide` 权限的客户端均可在独立请求中发起 `decision/answer`：先到的应答写入 `decision_resolved`（附回答者 `origin`，本机用户不带 `origin`），后到应答返回 `already_resolved`。发起确认的原始终端即使中途断开，待决定事项也不会关闭。
 
-长时间无人值守任务可通过 Daemon 启动时的用户配置 `[decisions.write]` 与 `[decisions.undo]` 设定到期行为（如 `timeout = "20m"`、`on_timeout = "deny"`）。到期前以人工回答为准；到期时 Daemon 按 `on_timeout` 自动记录 `decision_resolved`（`origin` 记为 `{"channel": "timeout"}`）；未设超时则持续挂起直到人工回答或所属回合取消（取消时按拒绝结案）。工作区或项目配置无权修改这两节规则，防止仓库内容替用户批准写入。由于 JSON-RPC 连接并发派发，`decision/answer` 与其他写操作互不阻塞。
+长时间无人值守任务可通过 Daemon 启动时的用户配置 `[decisions.write]` 与 `[decisions.undo]` 设定到期行为（如 `timeout = "20m"`、`on_timeout = "deny"`），`[decisions.question]` 可设置超时且到期一律拒绝。到期前以人工回答为准；到期时 Daemon 按规则自动记录 `decision_resolved`（`origin` 记为 `{"channel": "timeout"}`）；`escalate` 不设超时、永不因超时自动放行；未设超时则持续挂起直到人工回答或所属回合取消（取消时按拒绝结案）。工作区或项目配置无权修改决策规则，防止仓库内容替用户批准写入或越权。由于 JSON-RPC 连接并发派发，`decision/answer` 与其他写操作互不阻塞。
 
 ### 幂等 `client_msg_id`
 
@@ -92,7 +92,7 @@ Daemon 为跨终端及远程 bridge 提供四项基础设施，TUI 与其他长�
 1. 启动后建立长连接并发送 `initialize`，按上次落盘的最大 `cursor` 订阅 `events/watch`。
 2. 收到飞书私聊消息后校验发送者，查出绑定的会话（若首轮则选定已放行的默认或指定工作区）；空闲时调用 `turn/start`，忙碌时调用 `inbox/queue`（带 `/steer` 前缀则调用 `inbox/steer`），请求附上 `origin` 与 `client_msg_id`。
 3. 收到该会话的 `turn_started` 事件后发出一张回复卡片，并调用 `session/subscribe` 按 `after` 跟随流式文本增量节流更新卡片。
-4. 收到 `decision_opened` 时发送带摘要或 diff 预览的审批卡片（`kind="question"` 的结构化提问不渲染，直接回答 `accepted=false`），点击按钮后发送 `decision/answer` 并根据 `{resolved}` 或 `already_resolved` 更新卡片状态。
+4. 收到 `decision_opened` 时，对写入、撤销与 `escalate` 越权确认发送带摘要、文件路径或程序内容的审批卡片（`kind="question"` 的结构化提问不渲染，直接回答 `accepted=false`），点击按钮后发送 `decision/answer` 并根据 `{resolved}` 或 `already_resolved` 更新卡片状态。
 5. 收到 `turn_finished`、`turn_failed` 或 `turn_cancelled` 后定稿回复卡片、发送结束通知并持久化最新 `cursor`。
 6. 进程重启或网络重连后回到第 1 步，从最近 `cursor` 补齐缺失事件，不丢失进度与审批态。
 

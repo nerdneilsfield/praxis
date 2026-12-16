@@ -24,7 +24,7 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以加 `--foreground` 在前台�
 | 领域 | 语义 |
 | --- | --- |
 | `turn/start` | 在会话中开启消息、压缩、记忆整理或提炼回合。登记回合后立即返回受理信息，事件与文本增量经订阅送达 |
-| `control/apply` | 持会话写入锁执行的无回合操作：切换模型或推理强度、`set_goal`/`clear_goal`、`fold`、`unfold`、`pin`、`unpin`、`reload`、`set_todo`、`set_mode`；`set_todo` 与 `set_mode` 在回合运行中也受理，经收件箱待办条目交给运行中的回合在下一次模型请求前写入事件 |
+| `control/apply` | 持会话写入锁执行的无回合操作：切换模型或推理强度、`set_goal`/`clear_goal`、`start_auto`/`stop_auto`、`fold`、`unfold`、`pin`、`unpin`、`reload`、`set_todo`、`set_mode`；其中 `set_todo`、`set_mode`、`start_auto` 与 `stop_auto` 在回合运行中也受理——`start_auto`/`stop_auto` 直接记录状态（设有时长预算时启动后台计时线程），`set_todo`/`set_mode` 在回合尚可接收补充时进入 steer 队列由运行中回合在下次模型请求前写入事件 |
 | `session/subscribe` | 指定会话与最后已读序号 `after`，先注册实时接收再补读已提交事件，衔接点发出 `state`（`caught_up: true`） |
 | `events/watch` | 按 `project` 订阅会话生命周期事件。参数目录先解析成 `project`（git 仓库取主检出，非 git 目录为其本身），先补读 `after` 之后的事件再发 `state`（`caught_up: true`），后续事件帧附带 `workspace` 与 `project` |
 | `decision/answer` | 回答会话的一个待决定事项。先到者生效并写入 `decision_resolved`（`question` 事项连同 `answers`），后到者返回 `already_resolved` |
@@ -35,7 +35,7 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以加 `--foreground` 在前台�
 | `inbox/dismiss` | 按 `seq` 放弃一条待交付消息；已在交付中的消息返回 `already_resolved` |
 | `session/revert` | 写入 `decision_opened`，等待授权客户端 `decision/answer` 或超时配置，校验并还原工作区文件后返回 `{text}` |
 | `session/worktreeRemove` | 会话有活动回合或撤销时拒绝并返回 `busy`；删除 worktree 目录后保留分支并将 `workspace` 指回父工作区，历史继续只读可查，再次发起回合或投递消息返回 `invalid` |
-| `schedule/add`、`schedule/list`、`schedule/remove` | 将定时任务持久化在状态库 `schedules` 表；后台线程每秒检查一次 `next_at`，到期时以 `from = "schedule:<id>"` 沿用跨会话投递路径排队投递（保留唤醒深度与无人值守唤醒计数；会话在 `user_paused` 或达上限时进入 `retained`，不自动解除暂停也不清零计数），消息标注 `origin: {"channel": "schedule:<id>"}`。`at` 任务触发后删除，`every` 与 `cron` 重新计算下一次触发时间；Daemon 停止期间错过的触发只补一次 |
+| `schedule/add`、`schedule/list`、`schedule/remove` | 将定时任务持久化在状态库 `schedules` 表；后台线程每秒检查一次 `next_at`，到期时以 `from = "schedule:<id>"` 沿用跨会话投递路径排队投递（若目标会话此刻忙碌则跳过本次，保持原触发时间并在后续每秒继续重试；保留唤醒深度与无人值守唤醒计数；会话在 `user_paused` 或达上限时进入 `retained`，不自动解除暂停也不清零计数），消息标注 `origin: {"channel": "schedule:<id>"}`。`at` 任务触发后删除，`every` 与 `cron` 重新计算下一次触发时间；Daemon 停止期间错过的触发只补一次 |
 | `daemon/status`、`daemon/stop` | 查询进程、版本、构建匹配与活动会话；`daemon/stop` 在有活动工作时返回 `busy` |
 
 除 `praxis exec --foreground`、本机 `daemon status` 与无 Daemon 运行时的本机 `doctor` 外，只读查询也经 Daemon 在 `spawn_blocking` 中通过 SQLite WAL 只读连接（带 `busy_timeout`）直接执行，不等待会话写锁，使本机与经 SSH 远程访问得到一致视图且互不阻塞。协议与业务错误约定见 [RPC](rpc.md#错误)。
@@ -79,9 +79,18 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以加 `--foreground` 在前台�
 
 ### 待决定事项
 
-当 `refine`、`distill` 或 `session/revert` 需要人工确认时，会话写入者持久化 `decision_opened`（`decision_id` 为小写连字符 UUID，含 `kind`、`summary`、`paths`、`diff`，设定超时时另含 `expires_at` 与 `on_timeout`），订阅该会话的连接和匹配 `events/watch` 都会收到。任何有权限的客户端都可以调用 `decision/answer` 应答，先到者生效并写入 `decision_resolved`（附带回答者的 `origin`），其余客户端收到通知后关闭确认框，后到应答返回 `already_resolved`。发起请求的原终端断开连接不会关闭或拒绝待决定事项。
+当 `refine`、`distill`、`session/revert`、`escalate` 越权、`praxis.ask_user` 或 `praxis.plan.propose` 需要人工确认时，会话写入者持久化 `decision_opened`（`decision_id` 为小写连字符 UUID，含 `kind`、`summary`、`paths`、`diff`，`question` 另带 `questions`，设定超时时另含 `expires_at` 与 `on_timeout`），订阅该会话的连接和匹配 `events/watch` 都会收到。任何有权限的客户端都可以调用 `decision/answer` 应答，先到者生效并写入 `decision_resolved`（附带回答者的 `origin`），其余客户端收到通知后关闭确认框，后到应答返回 `already_resolved`。发起请求的原终端断开连接不会关闭或拒绝待决定事项。
 
-`praxis.ask_user` 打开 `kind="question"` 的事项，`decision_opened` 带 `questions`，回答经 `decision/answer` 的 `answers` 交回 Python；只有 `accepted` 为真且带 `answers` 才算回答，其余都按拒绝交给程序。`praxis.plan.propose` 复用同一 `question` 事项，三个选项为“批准并执行”“继续修改”“留在 plan”；批准时立即写入 `mode_changed` 切回 build 并返回“已批准，开始执行”，当前回合继续，下一次程序执行按新 sandbox 策略重建解释器。无人应答时，事项按 Daemon 启动时加载的用户配置 `[decisions.write]`、`[decisions.undo]` 与 `[decisions.question]` 处理（`question` 只有 `timeout`，默认不超时，到期一律拒绝）：配置了 `timeout` 则在到期后按 `on_timeout` 自动写入 `decision_resolved`（`origin` 记为 `{"channel": "timeout"}`，让用户事后能辨识哪些改动未经人工审批）；未配置 `timeout` 则持续等待直到有人应答或回合被取消（取消时记为拒绝）。这两节配置不能在工作区或项目文件里覆盖，避免仓库自身内容替用户批准写入。
+`praxis.ask_user` 打开 `kind="question"` 的事项，`decision_opened` 带 `questions`，回答经 `decision/answer` 的 `answers` 交回 Python；只有 `accepted` 为真且带 `answers` 才算回答，其余都按拒绝交给程序。`praxis.plan.propose` 复用同一 `question` 事项，三个选项为“批准并执行”“继续修改”“留在 plan”；批准时立即写入 `mode_changed` 切回 build 并返回“已批准，开始执行”，当前回合继续，下一次程序执行按新 sandbox 策略重建解释器。
+
+无人应答时，事项按 Daemon 启动时加载的用户配置处理：`[decisions.write]` 与 `[decisions.undo]` 配置了 `timeout` 则到期按 `on_timeout` 自动写入 `decision_resolved`（`origin` 记为 `{"channel": "timeout"}`，让用户事后能辨识哪些改动未经人工审批）；`[decisions.question]` 只有 `timeout`，默认不超时，到期一律拒绝；`escalate` 越权确认不读取超时配置，也永不因超时自动放行，始终等待人工回答或所属回合取消（取消时记为拒绝）。工作区或项目配置文件无权覆盖这些规则，避免仓库自身内容替用户批准写入或越权。
+
+### 自主模式
+
+自主模式由 Daemon 的会话闭环驱动。开启 `auto` 前要求会话存在未完成目标、已配置目标检查命令且 `[sandbox].mode` 不为 `off`，预算默认 `turns = 20`、`time = 1h`、费用上限可选（开启后若设置 `time` 预算，当前及后续回合启动时会挂载计时线程并在到期时取消回合）。每次回合在 `close()` 结算时，Daemon 读取历史中的自主状态，统计自 `auto_started` 以来的回合数，并汇总本会话及其全部派生子会话的 `model_usage` 费用：
+
+1. 若目标已完成、会话被 `redirect`、被用户或预算触发取消、回合失败、触发无人值守上限或 Daemon 正在停机，Daemon 写入 `auto_stopped` 并记录原因。
+2. 否则，若当前没有后续用户或排队消息需要立即在同一写者循环内接续且未处于 `user_paused`，Daemon 以 `origin = {"channel": "auto"}`、`from = "auto"` 通过收件箱向该会话排队投递下一轮推进提示（`"继续推进目标（自主第 k/N 轮）。目标：..."`）；若因暂停或无人值守计数被保留为 `retained`，同样写入 `auto_stopped`。
 
 ### 幂等与来源
 

@@ -7,7 +7,9 @@ Praxis 是一个面向编程智能体的通用运行环境。它让模型能把�
 
 我们追求的是用户认可的成果，以及为取得这些成果付出的计算、注意力和重复劳动。用户决定想完成什么，并且可以随时改变目标；模型决定如何行动，可以现场写程序、推翻自己的计划；运行时提供能力与反馈；界面让人随时接手，也可以放手几小时后再回来。这些取舍的完整论述见[设计哲学](docs/design/SPEC.md)。
 
-Praxis 用 Rust 编写，支持 Linux 与 macOS 的 `x86_64`、`aarch64` 架构，采用 [MIT License](LICENSE)。交互式 TUI、单轮 CLI、常驻 Daemon、编辑器 ACP 服务与内嵌 `praxis` Python 库共用同一套会话历史和执行核心，可在本地多标签页、看板以及经 SSH `--remote` 连接的远程终端之间继续同一项工作。
+Praxis 用 Rust 编写，支持 Linux 与 macOS 的 `x86_64`、`aarch64` 架构，采用 [MIT License](LICENSE)。交互式 TUI、终端内快速对话 `praxis chat`、单轮命令 `praxis exec`、常驻 Daemon、编辑器 ACP 服务与内嵌 `praxis` Python 库共用同一套会话历史和执行核心，可在本地多标签页、看板以及经 SSH `--remote` 连接的远端终端之间接续同一项工作。
+
+用户可以在同一个会话里按任务需要调整协作方式：通过 `praxis grill` 或 `/grill` 让模型先调研代码再发起结构化提问澄清方案，通过 `/plan` 进入只读的 `plan` 模式拟定 Todo 步骤并等待批准后再切换到 `build` 模式执行，也可以在设置目标与检查命令后开启自主模式 `/auto` 或由 `praxis schedule` 按日程唤醒会话。模型执行的命令、钩子和后台进程默认运行在 `[sandbox]` 隔离环境中，需要时可通过 `escalate` 向用户申请单次放行，同时借助内置 `web.fetch`、历史查询与子会话编排完成调研和修改。
 
 ## 安装
 
@@ -40,11 +42,11 @@ praxis --help
 
 ## 快速开始
 
-> 警告：在运行模型生成的 Bash 与 Python 代码时，Praxis 直接以当前用户权限在工作区中执行命令，不提供容器或系统沙箱，误操作或不可信输入可能损坏本地文件或读取进程环境中的敏感数据。仅在信任的项目和模型网关下运行 Praxis，并在全局 `[execution]` 中配置 `env_exclude` 过滤需要隔离的环境变量。
+> 警告：模型生成的命令与钩子默认在 `[sandbox]`（`workspace-write`）限制下运行，Linux 使用 Landlock 与 seccomp，macOS 使用 Seatbelt，只允许写入工作区、`/tmp`、`$TMPDIR` 及显式配置的 `writable_roots`，禁止联网与新建 Unix socket。但读权限仍覆盖当前操作系统用户可读的文件，且将 `[sandbox].mode` 设为 `"off"`、批准 `escalate` 越权请求，以及受信任项目 `.praxis/mcp.json` 中的本地 `stdio` MCP 启动命令都不经过此限制。只在信任的项目中执行 `praxis trust allow`，并在全局 `[execution].env_exclude` 中过滤需要隔离的环境变量。
 
 1. 配置模型认证（二选一）
 
-   登录订阅或内置账户时，运行以下命令完成 OAuth 授权或录入 API key，凭据保存在 `$HOME/.config/praxis/auth.json`（Unix 权限 `0600`）。支持 OAuth 的账户包括 `openai-codex`、`github-copilot`、`kimi-coding`、`zcode`、`minimax-code` 与 `minimax-code-global`。未显式设置默认模型与 `base_url` 时，Praxis 按内置顺序选用首个已登录账户的默认模型。
+   登录订阅或内置账户时，运行以下命令完成 OAuth 授权或录入 API key，凭据保存在 `$HOME/.config/praxis/auth.json`（Unix 权限 `0600`）。支持 OAuth 的账户包括 `openai-codex`、`github-copilot`、`kimi-coding`、`zcode`、`minimax-code` 与 `minimax-code-global`。传入 `--account <名称>` 可为同一 provider 保存多个账户并用 `praxis auth use` 切换，接入兼容网关可直接运行 `praxis auth login --custom`；未显式设置默认模型与 `base_url` 时，Praxis 按内置顺序选用首个已登录启用账户的默认模型。
 
    ```bash
    praxis auth login openai-codex
@@ -84,41 +86,47 @@ praxis --help
 
 3. 发起第一轮对话
 
-   进入项目目录后直接运行 `praxis` 打开 TUI，或运行单轮命令：
+   进入项目目录后直接运行 `praxis` 打开 TUI，运行 `praxis chat` 在终端回滚区开启快速对话，运行 `praxis grill "<主题>"` 让模型先调研再逐轮提问确认方案细节，或运行单轮脚本命令：
 
    ```bash
    praxis exec "说明这个仓库的入口与主要模块"
    ```
 
-   在交互终端首次访问尚未授权的项目时，Praxis 会询问是否信任该项目。执行完成后，`stderr` 输出 `session <id>`、`turn <turn_id>` 与程序首行进度，`stdout` 输出回答文本。
+   在交互终端首次访问尚未授权的项目时，Praxis 会询问是否信任该项目；信任后加载全局 `~/.agents/AGENTS.md`、配置目录指令与记忆，以及受信任项目的 `AGENTS.md`、`AGENTS.local.md`、记忆、`.agents/skills/`、`.praxis/hooks/` 与 `.praxis/mcp.json`（技能目录超过上下文窗口的 2% 时自动缩略为名称清单）。`exec` 完成后，`stderr` 输出 `session <id>`、`turn <turn_id>` 与程序首行进度，`stdout` 输出回答文本。
 
 ## 常见用法
 
 ```bash
 praxis                                         # 打开当前工作区 TUI
+praxis chat "解释 auth 模块的多账户切换"       # 在终端回滚区开启快速对话
+praxis grill "重构发布打包流程"                # 先调研再逐轮结构化提问确认方案
 praxis --remote devbox --workspace /srv/repo   # 经 SSH 接入远端 Daemon
-praxis auth login minimax-code                 # 完成 MiniMax Code (China) OAuth 登录
-praxis auth status                             # 查看各 provider 账户的登录状态
-praxis models --refresh                        # 刷新远端模型目录缓存
-praxis models                                  # 列出可用模型、协议与单价
+praxis auth login --custom gateway             # 接入自定义 provider 并拉取模型列表
+praxis auth login openai-codex --account work  # 为同一 provider 登录命名账户并启用
+praxis models --refresh                        # 刷新远端目录缓存与自定义 provider 列表
 praxis exec --session <id> "继续修复测试"      # 在指定会话继续运行
 praxis sessions --all                          # 列出全部项目会话及子会话
+praxis session <id> plan                       # 切换 build / plan 只读规划模式
+praxis session <id> todo show                  # 查看当前会话的任务清单
+praxis session <id> goal --check "cargo test" "修复全部测试"
+praxis session <id> auto --turns 10 --time 30m # 在目标与检查命令下自主推进多轮
+praxis schedule add --cron "0 9 * * 1-5" "检查夜间 CI 失败原因"
 praxis session <id> revert                     # 确认后撤销最近一轮文件改动
 praxis groups                                  # 查看当前会话组
 ```
 
-在 TUI 内可输入 `/login` 选择账户，按 `Ctrl+E` 循环切换编辑框高度（自适应、半屏、全屏），按 `Ctrl+O` 查看当前运行中执行的详情，按 `Ctrl+T` 浏览完整记录，按 `Ctrl+G` 打开多会话看板，按 `Alt+1..9` 切换标签页。完整命令与快捷键见 [CLI 与 TUI 手册](docs/cli-and-tui.md)。
+在 TUI 内可输入 `/login` 管理多账户或接入自定义 provider，用 `/plan`、`/todo`、`/goal`、`/auto`、`/schedule` 与 `/grill` 控制规划、目标与定时任务，按 `Ctrl+E` 切换编辑框高度，按 `Ctrl+O` 查看运行中执行的详情，按 `Ctrl+T` 浏览完整记录，按 `Ctrl+G` 打开多会话看板，按 `Alt+1..9` 切换标签页。配置全局或项目 `[[hooks]]` 与 Python 钩子后，Praxis 会在执行前后与回合结束前自动运行检查；模型也可在沙盒内通过 `web.fetch` 抓取网页并在工作区内继续分析。完整命令与快捷键见 [CLI 与 TUI 手册](docs/cli-and-tui.md)。
 
 ## 配置优先级
 
-同名配置的生效优先级从高到低依次为：命令行选项（如 `--workspace`、`--config`、`--state-dir`、`--model`、`--effort`、`--base-url`）、环境变量（`PRAXIS_*`）、用户配置文件（`models.json` 与 `config.toml`）、状态目录的 `catalog.cache` 缓存，以及内置目录与默认值。传入 `--remote` 或 `PRAXIS_REMOTE` 时，客户端转而使用远端主机上的配置与状态目录。
+同名配置的生效优先级从高到低依次为：命令行选项（如 `--workspace`、`--config`、`--state-dir`、`--model`、`--effort`、`--base-url`）、环境变量（`PRAXIS_*`）、用户配置文件（`models.json` 与 `config.toml`）、状态目录的 `catalog.cache` 缓存，以及内置目录、模型元数据缓存与默认值。传入 `--remote` 或 `PRAXIS_REMOTE` 时，客户端转而使用远端主机上的配置与状态目录。
 
 ## 文档导航
 
 - [设计哲学](docs/design/SPEC.md)：Praxis 的理念与取舍标准，以及 Core、CLI、TUI、Daemon、RPC、ACP、Python 库、Agents、Orchestration、Bridge 各篇规范的分工。
-- [CLI 与 TUI 手册](docs/cli-and-tui.md)：Daemon 与 `--remote` 机制、完整子命令、文件撤销、TUI 多标签页、看板与快捷键。
-- [配置参考](docs/configuration.md)：优先级规则、`auth.json`、内置账户列表、目录同步缓存、`config.toml`、`models.json` 与 `.praxis/project.toml`。
-- [工作区与扩展](docs/workspace.md)：项目信任、`AGENTS.md` 与记忆整理、自定义技能、MCP 服务与 `praxis acp`。
+- [CLI 与 TUI 手册](docs/cli-and-tui.md)：Daemon 与 `--remote` 机制、完整子命令（含 `chat`、`grill`、`plan`、`todo`、`goal`、`auto`、`schedule`）、文件撤销、TUI 多标签页、看板与快捷键。
+- [配置参考](docs/configuration.md)：优先级规则、`auth.json` 多账户与自定义 provider、目录同步缓存、`config.toml`（含 `[sandbox]`、`[goal]`、`[decisions]`、`[[hooks]]`）、`models.json` 与 `.praxis/project.toml`。
+- [工作区与扩展](docs/workspace.md)：项目信任、`AGENTS.md` / `AGENTS.local.md` 与记忆整理、自定义技能、钩子、MCP 服务与 `praxis acp`。
 - [开发指南](docs/development.md)：编译环境、CI 检查、基准测试、代码模块、`praxis host` / 内嵌 Python `praxis` 库与交叉打包。
 
 ## 许可证

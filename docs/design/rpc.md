@@ -38,8 +38,8 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `inbox/steer` | `session_id`、`text`、`turn_id?`、`replaces?` | `{seq, turn_id, retained, replaces?, duplicate?}` |
 | `inbox/redirect` | `session_id`、`text`、`turn_id?` | `{seq, turn_id, duplicate?}` |
 | `inbox/dismiss` | `session_id`、`seq`、`workspace?` | `{seq}` |
-| `control/apply` | `session_id`、`control`、`workspace?`、`base_url?`、`config?` | `{report}` |
-| `decision/answer` | `session_id`、`decision_id`、`accepted`、`answers?`（`question` 事项的答案，每题一项 `{choices: [string], text?: string}`；写入与撤销只用 `accepted`） | `{resolved}`，已被别人回答时返回 `already_resolved` |
+| `control/apply` | `session_id`、`control`（`ControlOp`，含模型/强度、目标、自主模式、上下文控制、`reload`、`set_todo`、`set_mode`）、`workspace?`、`base_url?`、`config?` | `{report}` |
+| `decision/answer` | `session_id`、`decision_id`、`accepted`、`answers?`（`question` 事项的答案，每题一项 `{choices: [string], text?: string}`；写入、撤销与 `escalate` 越权只用 `accepted`） | `{resolved}`，已被别人回答时返回 `already_resolved` |
 | `session/create` | `workspace`、`model?`、`effort?`、`base_url?`、`config?` | `{session_id, model, effort}` |
 | `session/revert` | `session_id`、`workspace?`、`config?` | 写入 `decision_opened` 后挂起等待回答或超时，完成后返回 `{text}` |
 | `session/fork` | `session_id`、`workspace?`、`config?` | `{session_id}` |
@@ -51,9 +51,9 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `session/watches` | `session_id` | `{watches: [{id, target, on_kinds, wake, once}]}` |
 | `session/watch` | `session_id`、`target`、`on`、`wake?`、`once?` | `{watch_id}`，供宿主跨会话登记回调 |
 | `session/unwatch` | `session_id`、`watch?`、`target?` | `{}` |
-| `schedule/add` | `session_id`、`prompt`、`kind`（`at` \| `every` \| `cron`）、`spec`、`caller?` | `{id, session_id, prompt, kind, spec, next_at, created_by, created_at}` |
-| `schedule/list` | `session_id?`、`caller?` | `{schedules: [...]}` |
-| `schedule/remove` | `id`、`caller?` | `{}` |
+| `schedule/add` | `session_id`、`prompt`、`kind`（`at` \| `every` \| `cron`）、`spec`、`caller?` | `{id, session_id, prompt, kind, spec, next_at, created_by, created_at}`；远程 `origin` 须具备目标 `project` 的 `control` 权限，且不能同时传 `caller` |
+| `schedule/list` | `session_id?`、`caller?` | `{schedules: [...]}`；远程 `origin` 要求 `read` 权限（省略 `session_id` 时仅返回已放行项目的任务） |
+| `schedule/remove` | `id`、`caller?` | `{}`；远程 `origin` 要求对应任务所属 `project` 的 `control` 权限，且不能同时传 `caller` |
 | `session/worktreeRemove` | `session_id`、`force?` | `{}`。有活动回合或撤销时返回 `busy`；有未提交改动或未合并提交时须 `force=true` 否则返回 `invalid`；删除后保留分支、会话保持只读可查，新回合或投递消息报 `invalid` |
 | `session/peers` | `session_id` | `{sessions: [...]}` |
 | `session/peerStatus` | `session_id`、`target` | `{session}` |

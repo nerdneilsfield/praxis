@@ -32,13 +32,13 @@ Core 不解析文本命令。斜杠命令属于 [TUI](tui.md) 输入框的语法
 | 类别 | 操作 | 由谁执行 |
 | --- | --- | --- |
 | 回合 (`TurnOp`) | `Message`、`Compact`、`Refine`、`Distill`、`Execute`（用户直接运行的程序，不调用模型） | 会话写入者，持锁执行并产生 `turn_id` |
-| 控制 (`ControlOp`) | `SetModel`、`SetEffort`、`SetGoal`、`ClearGoal`、`Fold`、`Unfold`、`Pin`、`Unpin`、`Reload`、`SetTodo`、`SetMode` | 会话写入者，持锁修改状态或写事件，不产生 `turn_id` |
+| 控制 (`ControlOp`) | `SetModel`、`SetEffort`、`SetGoal`、`ClearGoal`、`StartAuto`、`StopAuto`、`Fold`、`Unfold`、`Pin`、`Unpin`、`Reload`、`SetTodo`、`SetMode` | 会话写入者，持锁修改状态或写事件，不产生 `turn_id` |
 | 查询 | `show`、`context`、`usage`、`reply`、`pending` | 通过 SQLite WAL 只读连接直接返回，不等待写入者 |
 | 分叉 (`fork`) | 复制已提交事件流创建新会话 | 独立写入新会话记录，排除未结束回合与收件箱待办 |
 
 用户消息的文本原样交给模型，首行缩进和末尾换行都保留；全是空白的消息在解析阶段被拒绝。
 
-### 四种不同的结束方式
+### 执行与回合的结束方式
 
 | 发生了什么 | 哪一部分停止 | 接下来能做什么 |
 | --- | --- | --- |
@@ -84,7 +84,7 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 | `schedule add \| list \| rm` | 定时任务增删查（仅 Daemon 托管可用） | Daemon SQLite |
 | `web fetch <URL> [--raw]` | 状态码、最终地址、转换后的正文与产物 `outputId` | 宿主发起的 HTTP 请求 |
 
-内部请求枚举还包含用于跨会话协作与组编排的 `session.list`、`session.status`、`session.events`、`session.send`、`session.ask`、`session.reply`、`session.control`、`session.cancel`、`session.watch`、`session.unwatch` 与 `group.get`、`group.add`、`group.members`、`group.send`、`group.wait`、`group.cancel`，以及 Todo 的 `todo.get`、`todo.set`、`todo.update`，模式与计划审批的 `mode.get`、`plan.propose`，以及定时任务 `schedule.add`、`schedule.list`、`schedule.remove`，语义见 [Agents](agents.md)、[Orchestration](orchestration.md)、[Daemon](daemon.md) 与 [Python 库](python.md)。`user.ask {questions}` 向用户提结构化问题：Daemon 托管时打开 `kind="question"` 的待决定事项，在独立线程上等待回答，不阻塞同一执行的其他宿主请求；本地 foreground 回合返回 `denied`。`plan.propose` 用同一套问题机制提交计划：只在 plan 模式可用，三个选项为“批准并执行”“继续修改”“留在 plan”；选“批准并执行”时立即写入切回 build 的 `mode_changed` 并返回“已批准，开始执行”，同一回合继续执行，下一次执行按新 sandbox 策略重建解释器，其他选择返回用户选择与自由文本。
+内部请求枚举还包含用于跨会话协作与组编排的 `session.list`、`session.status`、`session.events`、`session.send`、`session.ask`、`session.reply`、`session.control`、`session.cancel`、`session.watch`、`session.unwatch` 与 `group.get`、`group.add`、`group.members`、`group.send`、`group.wait`、`group.cancel`，目标的 `goal.get`、`goal.set`、`goal.done`，Todo 的 `todo.get`、`todo.set`、`todo.update`，模式与计划审批的 `mode.get`、`plan.propose`，以及定时任务 `schedule.add`、`schedule.list`、`schedule.remove`，语义见 [Agents](agents.md)、[Orchestration](orchestration.md)、[Daemon](daemon.md) 与 [Python 库](python.md)。`user.ask {questions}` 向用户提结构化问题：Daemon 托管时打开 `kind="question"` 的待决定事项，在独立线程上等待回答，不阻塞同一执行的其他宿主请求；本地 foreground 回合返回 `denied`。`plan.propose` 用同一套问题机制提交计划：只在 plan 模式可用，三个选项为“批准并执行”“继续修改”“留在 plan”；选“批准并执行”时立即写入切回 build 的 `mode_changed` 并返回“已批准，开始执行”，同一回合继续执行，下一次执行按新 sandbox 策略重建解释器，其他选择返回用户选择与自由文本。
 
 网页抓取由宿主直接发出 HTTP 请求：只发 GET，跟随重定向，30 秒超时，只接受 http 和 https。请求不经过解释器所在的进程，所以不受解释器的网络限制。HTML 用 htmd 转成 Markdown，正文写入产物存储；返回值里的 `text` 只带前 `[execution].result_bytes` 字节，完整内容用 `output lines <outputId>` 读取。
 
@@ -98,13 +98,13 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 
 ### Sandbox 与越权
 
-常驻解释器、`praxis host process start` 启动的后台进程、用户的 `!sh`、`!py`、目标检查命令和 hooks（命令 hook 与 Python hook）都在 sandbox 里运行，策略来自全局配置的 `[sandbox]`（见 [配置](../configuration.md)）。默认 `workspace-write`：程序可以读任何文件，只能写工作区、`/tmp`、`$TMPDIR` 和 `writable_roots`；不能联网，也不能新建 Unix socket。工作区是 git worktree 时，`git rev-parse --git-common-dir` 指向的目录同样可写，这样子会话能直接 `git commit`。`read-only` 只保留 `/tmp` 和 `$TMPDIR` 可写。plan 模式下 sandbox 强制使用 `read-only` 并禁用越权，模式切换后下一次执行重建解释器。两种模式下，会话输出归档目录 `<state_dir>/artifacts` 都可写，因为程序的输出经这里落盘；状态目录的其余部分（会话历史、项目信任）不可写。
+常驻解释器、`praxis host process start` 启动的后台进程、用户的 `!sh`、`!py`、目标检查命令和钩子（命令钩子与 Python 钩子）都在 sandbox 里运行，策略来自全局配置的 `[sandbox]`（见 [配置参考](../configuration.md)）。默认 `workspace-write`：程序可以读任何文件，只能写工作区、`/tmp`、`$TMPDIR` 和 `writable_roots`；不能联网，也不能新建 Unix socket。工作区是 git worktree 时，`git rev-parse --git-common-dir` 指向的目录同样可写，这样子会话能直接 `git commit`。`read-only` 只保留 `/tmp` 和 `$TMPDIR` 可写。plan 模式下 sandbox 强制使用 `read-only` 并禁用越权，模式切换后下一次执行重建解释器。两种模式下，会话输出归档目录 `<state_dir>/artifacts` 都可写，因为程序的输出经这里落盘；状态目录的其余部分（会话历史、项目信任）不可写。
 
 宿主不在自身进程里施加限制，而是经隐藏子命令 `praxis sandbox [--mode M] [--network] [--writable PATH]... -- 程序` 启动解释器：子命令先限制自己，再 `exec` 目标程序，此后程序派生的所有子进程都继承同一限制。Linux 用 Landlock 限制写入（读取不受限），用 seccomp 让 `socket` 对 Unix socket 一律失败、对其他协议族在禁网时失败，并禁止 io_uring；`socketpair` 不受影响，宿主通道依赖它。macOS 调用 `/usr/bin/sandbox-exec`，Seatbelt 规则改编自 OpenAI Codex（Apache-2.0，见 `src/sandbox/*.sbpl`）。内核不支持 Landlock 时，解释器拒绝启动并提示可以把 `mode` 设为 `"off"`，不静默降级。这个子命令也可以直接在终端里用来检查策略，例如 `praxis sandbox -- sh -c 'touch ~/x'` 会失败。
 
 禁止 Unix socket 是为了守住审批边界：程序若能连上 `daemon.sock`，就能自己调用 `decision/answer` 批准越权；连上 D-Bus 或 docker.sock 也能在 sandbox 外启动进程。因此 sandbox 内运行 `praxis exec`、`praxis sessions` 等连接 Daemon 的命令会失败，这是预期行为；需要跨会话协作时使用 `praxis host` 或 `praxis` 库，它们经宿主通道完成。
 
-解释器启动时绑定当时的策略。`/reload` 改变策略后，下一次执行会重建解释器，结果带 `stateReset`。子会话按同一份配置启动，策略相同。
+解释器启动时绑定当时的策略。`/reload` 改变策略后，下一次执行会重建解释器，结果带 `stateReset`。子会话按父会话配置启动并继承相同的 `[sandbox]` 策略；父会话处于 `plan` 模式时，派生的子会话同样以 `plan` 模式启动。
 
 模型需要越出 sandbox 时（例如联网安装依赖、写工作区外的缓存），在 `shell` 或 `python` 调用里加 `escalate: true` 和一句 `justification`。`approval = "on-request"` 时，宿主打开一个 `kind = "escalate"` 的决定，摘要是理由，正文是完整程序；这个决定不受 `[decisions.*]` 超时规则影响，一直等到用户回答或回合取消。批准后，宿主用与常驻解释器相同的引导脚本起一个一次性进程，在 sandbox 外运行这段程序：Python 仍支持顶层 `await` 和 `praxis` 库，Bash 仍可调用 `praxis host`。这个进程不共享常驻解释器的变量、导入和当前目录，结束后即回收。拒绝时调用结果为 `{"error": "user denied escalation"}`；`approval = "never"` 时直接返回 `{"error": "escalation disabled by approval = never"}`。`mode = "off"` 时没有 sandbox，`escalate` 被忽略，程序照常在常驻解释器里运行。
 
@@ -120,21 +120,21 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 
 ### 钩子
 
-钩子是用户要求在会话固定位置运行的程序，定义方式见[配置参考](../configuration.md#钩子)。一次事件先运行命令 hook，再运行 Python hook；每个 hook 在工作区启动，环境变量过滤与模型程序相同，各占一个进程组，超过 60 秒被停止，取消回合同时停止正在运行的 hook。
+钩子是用户要求在会话固定位置运行的程序，定义方式见[配置参考](../configuration.md#钩子)。一次事件先运行命令钩子，再按路径顺序运行 Python 钩子；每个钩子在工作区于 sandbox 内启动，环境变量过滤与模型程序相同，各占一个进程组，超过 60 秒被停止，取消回合同时停止正在运行的钩子。
 
 | 写法 | 进程 |
 | --- | --- |
-| 命令 hook（`[[hooks]]`） | `[execution].shell -c COMMAND`，事件 JSON 在标准输入 |
-| Python hook（与事件同名的函数） | `before_execution`、`after_execution` 在一个新的会话 Python 解释器里运行，与模型程序共用同一套宿主连接，可用 `praxis`；`turn_end` 在独立的 `python3` 里运行，没有宿主连接 |
+| 命令钩子（`[[hooks]]`） | `[execution].shell -c COMMAND`，事件 JSON 在标准输入 |
+| Python 钩子（与事件同名的函数） | `before_execution`、`after_execution` 在一个新的会话 Python 解释器里运行，与模型程序共用同一套宿主连接，可用 `praxis`；`turn_end` 在独立的 `python3` 里运行，没有宿主连接 |
 
-| 时机 | hook 的结论 | 会话的做法 |
+| 时机 | 钩子的结论 | 会话的做法 |
 | --- | --- | --- |
 | `before_execution` | 退出码 2，或返回 `{"block": reason}` | 程序不运行。记一条带 `error` 与 `output` 的 `execution_finished`，模型在输出位置读到原因 |
 | `before_execution`、`after_execution` | 其余有输出的结束方式 | 以 note 紧跟这次程序输出进入下一次模型请求 |
 | `turn_end` | 退出码 2，或返回 `{"block": reason}` | 回合不结束：原因作为 note 交给模型，模型继续当前回合 |
 | `turn_end` | 其余有输出的结束方式 | 写成 `hook_output` 事件展示给用户，不进入模型上下文 |
 
-`after_execution` 的退出码 2 与 `{"block": reason}` 不阻止任何事（程序已经运行），只把 stderr 或 reason 作为 note。用户用 `!sh`、`!py` 直接运行程序的回合没有模型读取 note，hook 的输出同样写成 `hook_output` 事件。事件 JSON 的字段见配置参考；hook 需要本轮改动过的文件时自行运行 `git diff --name-only`，撤销快照按回合而非按执行计算，不提供给 hook。
+`after_execution` 的退出码 2 与 `{"block": reason}` 不阻止任何事（程序已经运行），只把 stderr 或 reason 作为 note。用户用 `!sh`、`!py` 直接运行程序的回合没有模型读取 note，钩子的输出同样写成 `hook_output` 事件。事件 JSON 的字段见配置参考；钩子需要本轮改动过的文件时自行运行 `git diff --name-only`，撤销快照按回合而非按执行计算，不提供给钩子。
 
 ## 任务进行中改变方向
 
@@ -155,7 +155,7 @@ Core 通过会话收件箱读取补充消息。工具调用和结果全部配对
 
 新会话、`reload` 和 `compact` 形成更新目录的时机。目录为空时省略；非空时注入可按需调用的技能名称和一句话简介，以及已启用 MCP 服务的名称。技能目录按估算超过上下文窗口的 2% 时只列技能名称，并提示用 `praxis.skills.list()` 查看简介。具体技能正文和 MCP 工具 JSON Schema 仅在模型请求 `skills.read` 或 `mcp.tools` 时按需读取。会话窗口内观察到增删时，在下一轮输入尾部告知变化，历史前缀保持原样以维持缓存稳定。
 
-派生子会话时沿用父会话的模型与推理强度（调用方可分别覆盖），认证沿用对应账户。子会话继承父会话的工作区、显式 `--config` 配置文件路径与入口快照，拥有独立的事件历史与解释器；传入 `worktree=true` 时可分配独立的 Git worktree，未传入时共享同一工作区文件系统。父回合启动委派时即写入 `agent_spawned` 并记录 `childSessionId`，即使父调用提前结束，用户也能找到子会话已经完成的工作。
+派生子会话时沿用父会话的模型、推理强度（调用方可分别覆盖）、`[sandbox]` 策略与模式（父会话为 `plan` 时子会话同样以 `plan` 启动），认证沿用对应账户。子会话继承父会话的工作区、显式 `--config` 配置文件路径与入口快照，拥有独立的事件历史与解释器；传入 `worktree=true` 时可分配独立的 Git worktree，未传入时共享同一工作区文件系统。父回合启动委派时即写入 `agent_spawned` 并记录 `childSessionId`，即使父调用提前结束，用户也能找到子会话已经完成的工作。
 
 父任务的总用量可以展开到各个子会话，按产生请求的会话分别记账；并行委派的费用相加，墙钟时间从父任务起止时间计算。是否委派、交给谁、如何使用答复由调用方决定。
 
@@ -203,7 +203,9 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 
 ### 会话事件种类
 
-会话历史库持久化 33 种事件。`inbox_queued`、`inbox_dismissed`、`group_changed`、`unattended_limit` 以及未绑定具体回合的 `question_answered` 使用固定 `turn_id = "inbox"`；折叠与展开使用 `context-fold`；固定与解除固定使用 `context-pin`；用户在回合外设置或清除目标使用 `goal`；自主模式起停使用 `auto`；撤销待决与结算使用 `undo`；空闲时用户直接修改的 Todo 使用 `todo`；用户在回合外切换模式使用 `mode`。其中 21 种生命周期事件同时通过 `events/watch` 向看板和远程 Bridge 广播。用户修改 Todo 时，会话空闲则直接写 `todo_updated`；回合进行中则作为 steer 同路径的待办条目进入收件箱，由运行中的回合在下一次模型请求前写入 `todo_updated` 并在输入末尾追加当前完整列表的 note；用户改动之后的下一次模型请求末尾也会追加同样的 note，不改写历史前缀。plan 模式下 sandbox 强制为只读并禁用越权，plan 规则作为模型请求末尾的 note 注入而不放进系统提示；用户在回合进行中切换模式与 Todo 一样进入收件箱，在运行中回合的下一次模型请求前写入 `mode_changed`。
+会话历史库持久化 33 种事件。`inbox_queued`、`inbox_dismissed`、`group_changed`、`unattended_limit` 以及未绑定具体回合的 `question_answered` 使用固定 `turn_id = "inbox"`；折叠与展开使用 `context-fold`；固定与解除固定使用 `context-pin`；用户在回合外设置或清除目标使用 `goal`；自主模式起停使用 `auto`；撤销待决与结算使用 `undo`；空闲时用户直接修改的 Todo 使用 `todo`；用户在回合外切换模式使用 `mode`。其中 21 种生命周期事件同时通过 `events/watch` 向看板和远程 Bridge 广播。
+
+用户修改 Todo 或切换模式时，会话空闲则直接写 `todo_updated` 或 `mode_changed`；回合进行中则作为内建 steer 条目进入收件箱，由运行中的回合在下一次模型请求前写入对应事件，并在输入末尾追加当前完整 Todo 列表或模式切换提示的 note（不改写历史前缀，用户空闲修改后也会在下一次请求末尾追加同样 note）。`plan` 模式下 sandbox 强制为只读并禁用越权，plan 规则同样作为请求末尾的 note 注入而不放进系统提示。
 
 | kind | 所属分类 | 关键 payload 字段 |
 | --- | --- | --- |
@@ -217,8 +219,8 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 | `inbox_steered` | 生命周期 | `text`、`target_turn`，可选 `origin`、`from`、`from_name`、`replaces` |
 | `inbox_redirected` | 生命周期 | `text`、`target_turn`，可选 `origin`、`from`、`from_name` |
 | `inbox_dismissed` | 生命周期 | `source_seq` |
-| `decision_opened` | 生命周期 | `decision_id`、`kind`（`write`、`undo` 或 `question`）、`summary`、`paths`、`diff`，`question` 另带 `questions`，可选 `expires_at`、`on_timeout` |
-| `decision_resolved` | 生命周期 | `decision_id`、`accepted`，可选 `origin`（超时自动应答时为 `{"channel": "timeout"}`） |
+| `decision_opened` | 生命周期 | `decision_id`、`kind`（`write`、`undo`、`question` 或 `escalate`）、`summary`、`paths`、`diff`（`escalate` 时 `paths` 为空、`diff` 为程序正文），`question` 另带 `questions`，配置了超时时含 `expires_at`、`on_timeout` |
+| `decision_resolved` | 生命周期 | `decision_id`、`accepted`，可选 `answers`、`origin`（超时自动应答时为 `{"channel": "timeout"}`） |
 | `agent_spawned` | 生命周期 | `childSessionId`、`name`、`detached` |
 | `group_changed` | 生命周期 | `session_id`、`group` |
 | `unattended_limit` | 生命周期 | `text`（`"已达无人值守上限"`） |
@@ -239,7 +241,7 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 | `context_compact` | 检查点 | `from_seq`、`to_seq`、`summary`、`tail_start_seq` |
 | `todo_updated` | 工作视图 | `items`（每项 `id`、`text`、`status`，`status` 为 `pending`、`in_progress` 或 `done`；每次替换整个列表） |
 | `workspace_snapshot_unavailable` | 撤销异常 | `error` |
-| `hook_output` | 钩子 | `event`、`text`；回合结束时 hook 的输出，或没有模型读取的 hook 输出，只展示给用户 |
+| `hook_output` | 钩子 | `event`、`text`；回合结束时钩子的输出，或没有模型读取的钩子输出，只展示给用户 |
 
 ### 标识约定
 

@@ -18,6 +18,8 @@ CI 在夜里提交“找出发布流程中最耗时的步骤”。脚本要拿�
 
 ```text
 praxis [--session ID | --last] [PROMPT]     终端里打开 TUI，可带首条消息
+praxis chat [OPTIONS] [<QUESTION>...]       以 inline 模式打开快速对话
+praxis grill [OPTIONS] <TOPIC>...           打开 TUI，先调研再逐轮提问澄清方案
 praxis exec [--session ID | --last] [--json] [--foreground] [--yes] [PROMPT | -]
 praxis groups
 praxis group <NAME> create | show | send [--to TO] [--how HOW] <TEXT> | cancel
@@ -43,7 +45,7 @@ praxis host <宿主操作>                       只供回合内的程序使用
 
 `--remote <HOST>` 启动 `ssh -T -- <HOST> praxis daemon proxy` 在标准输入输出上运行 JSON-RPC 协议，不与 `--foreground` 同时使用，也不加载本机配置或访问本机状态目录；远端模式下需要工作区的命令要求显式传 `--workspace`。`daemon proxy` 把标准输入输出与本机 `daemon.sock` 双向转发；`daemon schema` 输出全部请求、结果与通知的 JSON Schema。
 
-`--session`、`--last`（二者互斥）、`--model`、`--effort` 和 `--base-url` 只出现在根命令和 `exec` 上，用来决定要打开或续接的会话以及新会话的模型配置。
+`--session`、`--last`（二者互斥）、`--model`、`--effort` 和 `--base-url` 出现在根命令、`chat`、`grill` 和 `exec` 上，用来决定要打开或续接的会话以及新会话的模型配置。
 
 `sessions` 列出当前 `project` 的顶层会话（按 Git 仓库主检出归并 worktree，非 Git 目录为其自身），`--all` 列出全部项目并将子会话缩进两空格列在其父会话下方。因为历史库不存储墙钟时间戳，所以不显示最近活动时间，只按最近事件的先后排序。每一项包括会话 ID（小写连字符 UUID）、工作区、`last_seq`、运行状态、活动回合、名称（若已设置）与待交付消息数；运行状态来自 Daemon，Daemon 没有运行时显示为空闲。
 
@@ -52,11 +54,11 @@ praxis host <宿主操作>                       只供回合内的程序使用
 | 场景 | 写法 |
 | --- | --- |
 | 新会话 | 省略 `--session` 和 `--last` |
-| 续接指定会话 | 根命令或 `exec` 加 `--session ID` |
-| 续接当前 `project` 最近活动的会话 | 根命令或 `exec` 加 `--last` |
+| 续接指定会话 | 根命令、`chat`、`grill` 或 `exec` 加 `--session ID` |
+| 续接当前 `project` 最近活动的会话 | 根命令、`chat`、`grill` 或 `exec` 加 `--last` |
 | 对会话执行操作 | `praxis session <ID> <操作>`，会话 ID 是唯一的位置参数 |
 
-`--session` 只出现在根命令和 `exec` 上，它的含义是“在这个会话里开始下一回合”。`session <ID>` 下的操作都作用于这个会话，因此不再接受 `--session`，避免同一句命令里出现两个互相冲突的会话参数。`<ID>` 支持完整会话 ID、至少 6 位的唯一前缀，或全局唯一的会话名称。
+`--session` 只出现在根命令、`chat`、`grill` 和 `exec` 上，它的含义是“在这个会话里继续或开始下一回合”。`session <ID>` 下的操作都作用于这个会话，因此不再接受 `--session`，避免同一句命令里出现两个互相冲突的会话参数。`<ID>` 支持完整会话 ID、至少 6 位的唯一前缀，或全局唯一的会话名称。
 
 ### 会话操作
 
@@ -70,6 +72,8 @@ praxis host <宿主操作>                       只供回合内的程序使用
 | 选择模型参数 | `model [--json] [NAME]`、`effort [--json] [LEVEL]` | 无参数时 `session/show`；带参数时 `control/apply` |
 | 目标 | `goal [--check <COMMAND>] [<TEXT>\|clear] [--json]` | 显示时 `session/show`；设置或清除时 `control/apply` |
 | 自主模式 | `auto [--turns <N>] [--time <DUR>] [--cost <USD>] \| off` | Daemon `control/apply` |
+| Todo 清单 | `todo show [--json] \| set [<TEXT>...] \| update <ID> [--status S] [--text T]` | 查询与修改起点读 `session/history`；改写经 `control/apply`（`set_todo`） |
+| 模式切换 | `plan [build\|plan]` | 省略参数时先读 `session/show`；切模式经 `control/apply`（`set_mode`） |
 | 产生回合的整理 | `compact`、`refine [--global] [--yes]`、`distill [--yes] <GOAL>` | Daemon `turn/start` |
 | 派生与撤销 | `fork`、`revert [--yes]` | Daemon `session/fork` 与 `session/revert` |
 | 命名、回调与隔离 | `name <NAME>`、`watches`、`unwatch <WATCH>`、`worktree remove [--force]` | Daemon 元数据、回调与 Worktree 管理 RPC |
@@ -126,7 +130,7 @@ praxis host <宿主操作>                       只供回合内的程序使用
 
 ### 确认约定
 
-`refine`、`distill` 和 `revert` 在修改工作区或记忆文件前需要确认。标准输入是终端时，在标准错误展示差异并询问（同时可通过已授权 TUI 或远程 Bridge 的 `decision/answer` 应答）；标准输入不是终端时一律拒绝，并在标准错误列出被拒绝的路径后以退出码 `1` 失败。`--yes` 接受本次命令的全部确认，它是自动化脚本唯一的自动批准入口。普通消息回合不需要逐次确认，模型执行程序的权限边界由项目信任和文件撤销机制守住，见 [Core](core.md)。
+`refine`、`distill` 和 `revert` 在修改工作区或记忆文件前需要确认。标准输入是终端时，在标准错误展示差异并询问（同时可通过已授权 TUI 或远程 Bridge 的 `decision/answer` 应答）；标准输入不是终端时一律拒绝，并在标准错误列出被拒绝的路径后以退出码 `1` 失败。`--yes` 接受这些文件写入与撤销确认，但从不批准模型程序的 sandbox 越权（`escalate` 仅在终端询问，无终端时拒绝）。普通消息回合不需要逐次确认，模型执行程序的权限边界由项目信任、`[sandbox]` 和文件撤销机制守住，见 [Core](core.md)。
 
 ## 宿主命令
 

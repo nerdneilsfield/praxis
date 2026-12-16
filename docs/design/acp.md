@@ -31,7 +31,8 @@
 | `delta` | `agent_message_chunk` |
 | `execution_started` | `tool_call`：`kind` 为 `execute`，状态 `in_progress`，标题取命令或代码块的首个非空行 |
 | `execution_finished` | `tool_call_update`：状态为 `completed` 或 `failed`，内容是输出的前 4000 个字符；执行出错、结果未知或退出码非 0 记为 `failed` |
-| `decision_opened`（`kind` 为 `write`） | 见下文的权限确认 |
+| `decision_opened`（`kind` 为 `write`） | 见下文的权限确认（`ToolKind::Edit`） |
+| `decision_opened`（`kind` 为 `escalate`） | 见下文的权限确认（`ToolKind::Execute`，标题为 `Run outside the sandbox: <summary>`，正文为程序源码） |
 | `decision_opened`（`kind` 为 `question`） | 不转发，直接回答 `accepted=false`，模型收到 `Declined` |
 
 `session/load` 回放已提交的事件，因此还包括 `user_message` 对应的 `user_message_chunk` 和 `model_output` 里的输出文本对应的 `agent_message_chunk`。实时回合不重复这两项：编辑器已经显示了用户输入，文本已经通过 `delta` 增量到达。
@@ -49,7 +50,7 @@
 
 取消只停止回合，已完成的调用和写入仍是事实，与 [TUI](tui.md) 里取消的含义一致。`session/cancel` 之后回合照常记录 `turn_cancelled`，`session/prompt` 以 `cancelled` 返回。
 
-Daemon 要求确认写文件时（例如 `refine`），会话写入 `decision_opened`。`acp` 先发一个 `kind` 为 `edit`、内容为差异的 `tool_call`，再发 `session/request_permission`，选项是允许一次（`allow`）和拒绝（`reject`），编辑器的回答经 Daemon 的 `decision/answer` 提交。只有选中 `allow` 才回答接受；编辑器取消或连接断开都回答拒绝。其他人先回答时，Daemon 返回 `already_resolved`，编辑器的后到回答不再生效。回合等待期间，待决定事项不因编辑器断开而关闭，仍可在终端或远程渠道应答，见 [Daemon](daemon.md)。
+Daemon 要求确认写文件（例如 `refine`）或放行越权执行（`escalate`）时，会话写入 `decision_opened`。`acp` 按类型发出对应 `tool_call`（写入确认的 `kind` 为 `edit`、标题为 `Write <path>`、内容为差异；越权确认的 `kind` 为 `execute`、标题为 `Run outside the sandbox: <summary>`、内容为程序源码），再发 `session/request_permission`，选项是允许一次（`allow`）和拒绝（`reject`），编辑器的回答经 Daemon 的 `decision/answer` 提交。只有选中 `allow` 才回答接受；编辑器取消或连接断开都回答拒绝。其他人先回答时，Daemon 返回 `already_resolved`，编辑器的后到回答不再生效。回合等待期间，待决定事项不因编辑器断开而关闭，仍可在终端或远程渠道应答，见 [Daemon](daemon.md)。
 
 ## 暂不支持
 

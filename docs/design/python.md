@@ -134,6 +134,7 @@ web.fetch(url: str, *, raw: bool = False) -> Fetched
 ```
 
 `Todo` 的字段是 `id`、`text`、`status`。`todo.set` 替换整个列表，`items` 的每项可以是字符串，或 `{id?, text, status?}` 字典；缺少 `id` 时在会话内递增分配，缺少 `status` 时为 `pending`。`status` 取 `pending | in_progress | done`。每次修改写入一条替换完整列表的 `todo_updated` 事件。`todo.update` 返回修改后的 `Todo`。
+
 `schedule.add` 的 `at`、`every` 与 `cron` 参数必须恰传一个；`session` 省略时投递给当前会话，触发时通过收件箱排队唤醒目标会话。在 `exec --foreground` 下调用 `schedule.*` 会抛出 `Denied`。
 
 返回值是 `dataclass`，字段名与宿主 JSON 一致（如 `nextOffset`、`taskId`、`exitCode`、`meter`、`seq`）。`skills.read` 返回正文文本，`context.fold` 返回折叠到的 `seq`，`context.unfold` 返回 `None`。
@@ -151,13 +152,14 @@ web.fetch(url: str, *, raw: bool = False) -> Fetched
 `plan.propose(summary)` 通过 `ask_user` 的同一套问题机制打开一个 `kind="question"` 事项，三个选项为“批准并执行”“继续修改”“留在 plan”，题目包含 `summary`。只在 plan 模式下可用，其他模式返回 `invalid`（Python 抛 `ValueError`）；`exec --foreground` 下返回 `denied`。选“批准并执行”时立即写入 `mode_changed` 切回 build 并返回 `"已批准，开始执行"`，当前回合继续执行，下一次程序执行按 build 的 sandbox 策略重建解释器；其他选择返回 `{"choice": ..., "text": ...}`。用户拒绝、超时或回合取消时抛出 `Declined`。`await praxis.mode()`（或 `await praxis.mode.get()`）返回当前会话模式 `build` 或 `plan`。plan 模式下 sandbox 强制只读并禁用越权，plan 规则通过请求末尾 note 注入。
 
 `ask_user` 向用户提结构化问题，对应宿主请求 `user.ask {questions}`，只在 Daemon 托管的回合里可用；`exec --foreground` 下返回 `denied`。`questions` 是列表，每项为 `{"question": str, "header": str?, "options": [{"label": str, "description": str?}]?, "multi": bool = False}`，只传一个 dict 时库把它包成列表，空列表返回 `invalid`。Daemon 为这次提问打开 `kind="question"` 的待决定事项，`decision_opened` 带上 `questions`；用户在 TUI 里逐题作答。有选项的题目单选或多选（`multi`），界面总会多给一项“其他（自由输入）”；省略 `options` 或给空列表的题目是文本框，切到这道题就直接输入，Enter 确定，Esc 拒绝回答。返回值与问题一一对应，每项为 `{"choices": [选中的 label], "text": str | None}`，`text` 是“其他”里输入的内容。用户拒绝、提问超时或回合取消时抛出 `Declined`；程序放弃等待（例如被 `asyncio.timeout` 取消或进程退出），或发出请求的这次执行已经结束（例如 `create_task` 之后没有等待）时，宿主按拒绝结案。等待期间同一程序的其他宿主请求照常处理。
-`praxis.goal.set(text)` 写入会话事件 `goal_set`，不接受检查命令参数，模型无法修改检查命令；检查命令只能来自用户的 `/goal --check "…" <text>`、CLI 的 `praxis session <ID> goal --check "…" <text>` 或配置 `[goal].check`。`goal.get()` 返回 `{"text", "check", "done", "summary"}`，没有目标时为 `None`；`check` 是生效的检查命令。`goal.done(summary)` 在会话的 shell 和 workspace 下运行检查命令，没有检查命令时直接写入 `goal_done`；检查命令在本次 `goal.done` 执行的期限内运行，受 `[execution].timeout_ms` 约束，最多 10 分钟。通过时写入 `goal_done` 并返回 `{"done": true}`；未通过时返回 `{"done": false, "exitCode": ..., "output": ...}`。有未完成目标时，回合开始会在输入末尾追加目标原文的 note。
+
+`praxis.goal.set(text)` 写入会话事件 `goal_set`，不接受检查命令参数，模型无法修改检查命令；检查命令只能来自用户的 `/goal --check "…" <text>`、CLI 的 `praxis session <ID> goal --check "…" <text>` 或配置 `[goal].check`。`goal.get()` 返回 `{"text", "check", "done", "summary"}`，没有目标时为 `None`；`check` 是生效的检查命令。`goal.done(summary)` 在工作区以会话的 shell（于 sandbox 内）运行检查命令，没有检查命令时直接写入 `goal_done`；检查命令自身有 10 分钟超时上限并在取消回合时停止（若所在的 `python` 调用超时，程序会先结束）。通过时写入 `goal_done` 并返回 `{"done": true}`；未通过时返回 `{"done": false, "exitCode": ..., "output": ...}`。有未完成目标时，回合开始会在输入末尾追加目标原文的 note。
 
 `praxis.parent` 每次访问读取环境变量 `PRAXIS_PARENT`。有父会话时环境变量设为父会话 ID，向其调用的 `session_id` 对应固定目标 `"parent"`；顶层会话清除该变量，`parent` 为 `None`。`spawn` 与 `send` 的 `notify` 默认真，`group` 省略时子会话加入调用方当前所在组；`worktree=True` 时 Daemon 为子会话分配独立 Git worktree（省略或假时不发送该字段）。
 
 ## 钩子
 
-钩子（hook）让用户在会话的固定位置插入自己的程序。Python hook 是文件里与事件同名的函数，参数是事件字典，见[配置参考](../configuration.md#钩子)：
+钩子让用户在会话的固定位置插入自己的程序。Python 钩子是文件里与事件同名的函数，参数是事件字典，见[配置参考](../configuration.md#钩子)：
 
 | 事件 | 时机 | 运行方式 |
 | --- | --- | --- |
@@ -165,7 +167,7 @@ web.fetch(url: str, *, raw: bool = False) -> Fetched
 | `after_execution(event)` | 程序运行之后、结果交给模型之前 | 新的会话 Python 解释器，可用 `praxis` |
 | `turn_end(event)` | 模型给出最终文本、回合即将关闭时 | 独立的 `python3`，没有 `PRAXIS_HOST`，`praxis` 为 `None` |
 
-文件放在全局 `config.toml` 同级的 `hooks/` 目录，或工作区的 `.praxis/hooks/`（仅项目受信任时加载）。宿主为每次事件启动一个新的解释器，按路径顺序加载每个文件、把 `praxis` 放进它的全局命名空间并调用对应函数，函数可以是 `async def`。一个文件抛出异常不影响其他文件，回溯作为该 hook 的输出。
+文件放在全局 `config.toml` 同级的 `hooks/` 目录，或工作区的 `.praxis/hooks/`（仅项目受信任时加载）。宿主为每次事件在 `[sandbox]` 设定的沙盒内启动一个新的解释器，按路径顺序加载每个文件、把 `praxis` 放进它的全局命名空间并调用对应函数，函数可以是 `async def`。一个文件抛出异常不影响其他文件，回溯作为该钩子的输出。
 
 返回值决定会话怎么做：字符串是给模型的 note（`before_execution`、`after_execution` 的 note 紧跟程序输出，`turn_end` 的只展示给用户）；`{"block": "原因"}` 在 `before_execution` 阻止程序运行，在 `turn_end` 让模型带着原因继续当前回合，在 `after_execution` 只作为 note；`None` 无事。超过 60 秒未结束的解释器被停止。
 
