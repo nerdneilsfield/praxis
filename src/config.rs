@@ -434,7 +434,12 @@ pub struct Tui {
     pub fullscreen: bool,
     /// The palette for the terminal's background. `auto` asks the terminal.
     pub theme: TuiTheme,
+    /// The widest the conversation and the input get, in columns.
+    pub max_width: u16,
 }
+
+/// The columns `[tui].max_width` accepts.
+pub const TUI_MAX_WIDTH: std::ops::RangeInclusive<u16> = 40..=200;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -450,6 +455,7 @@ impl Default for Tui {
         Self {
             fullscreen: true,
             theme: TuiTheme::Auto,
+            max_width: 120,
         }
     }
 }
@@ -464,6 +470,15 @@ impl Tui {
         let path = Config::path(&options)?;
         let (named, _) = resolve(options.config, "PRAXIS_CONFIG", None, "");
         let global: Global = decode(&read(&path, named.is_none())?, &path)?;
+        if !TUI_MAX_WIDTH.contains(&global.tui.max_width) {
+            return Err(format!(
+                "{}: tui.max_width must be between {} and {} columns",
+                path.display(),
+                TUI_MAX_WIDTH.start(),
+                TUI_MAX_WIDTH.end()
+            )
+            .into());
+        }
         Ok(global.tui)
     }
 }
@@ -2775,6 +2790,19 @@ mod tests {
     }
 
     #[test]
+    fn tui_max_width_outside_its_range_is_an_error() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.toml");
+        for width in [39, 201] {
+            fs::write(&path, format!("[tui]\nmax_width = {width}\n")).unwrap();
+            let error = super::Tui::load(Some(&path)).unwrap_err().to_string();
+            assert!(error.contains("between 40 and 200"), "{error}");
+        }
+        fs::write(&path, "[tui]\nmax_width = 200\n").unwrap();
+        assert_eq!(super::Tui::load(Some(&path)).unwrap().max_width, 200);
+    }
+
+    #[test]
     fn default_templates_load_like_a_missing_file() {
         let root = tempfile::tempdir().unwrap();
         let workspace = root.path().join("work");
@@ -2840,6 +2868,11 @@ mod tests {
         assert_eq!(plain_model.context_window, filled_model.context_window);
         assert_eq!(filled_model.context_window, 500_000);
         assert!(super::Tui::load(Some(&bare)).unwrap().fullscreen);
+        assert_eq!(super::Tui::load(Some(&bare)).unwrap().max_width, 120);
+        assert_eq!(
+            super::Tui::load(Some(&generated)).unwrap().max_width,
+            super::Tui::load(Some(&bare)).unwrap().max_width
+        );
         assert_eq!(
             super::Tui::load(Some(&bare)).unwrap().fullscreen,
             super::Tui::load(Some(&generated)).unwrap().fullscreen

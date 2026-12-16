@@ -957,6 +957,7 @@ fn cli() -> Result<ExitCode> {
                 new_sandbox: global.sandbox,
                 fullscreen: !inline && tui.fullscreen,
                 theme: tui.theme,
+                max_width: tui.max_width,
             };
             run_tui(target, worker_cfg, None, None, prompt)?;
             return Ok(ExitCode::SUCCESS);
@@ -1045,6 +1046,7 @@ fn cli() -> Result<ExitCode> {
             new_sandbox: global.sandbox,
             fullscreen: !inline && tui.fullscreen,
             theme: tui.theme,
+            max_width: tui.max_width,
         };
         run_tui(target, worker_cfg, Some(client), session, prompt)?;
         return Ok(ExitCode::SUCCESS);

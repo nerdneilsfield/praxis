@@ -114,6 +114,7 @@
 | `[workspaces."<abs_path>"].memory_dir` | 无 | 覆写对应绝对路径工作区的项目记忆目录（工作区内相对路径，不含 `..`） |
 | `[tui].fullscreen` | `true` | TUI 启动即进入备用屏幕并在整个会话期间捕获鼠标；设为 `false` 使用 inline 模式，把记录写入终端回滚区并保留终端原生选择，见 [TUI 交互](cli-and-tui.md#tui-交互) |
 | `[tui].theme` | `"auto"` | TUI 配色：`"auto"` 在启动时（进入原始模式前）用 OSC 11 查询终端背景色，终端不应答或无法判断时用深色；`"dark"` / `"light"` 强制指定。只影响依赖背景的颜色（代码块底色与语法高亮主题） |
+| `[tui].max_width` | `120` | 对话记录（正文、代码块、表格、图、工具调用详情）和输入框的最大宽度，单位列，允许 40–200，超出范围时加载配置报错。终端更宽时全屏模式整列居中、inline 模式靠左，两侧各至少留 2 列空白；标签栏、状态行与信息栏仍占满终端宽度 |
 | `[agents].max_running` | `4` | 全局同时运行中的子会话数量上限 |
 | `[agents].max_wake_depth` | `3` | 由用户回合触发的跨会话连锁唤醒深度上限 |
 | `[agents].max_unattended_wakes` | `20` | 自上次用户消息后，允许由其他会话自动唤醒开启回合的最大次数 |
@@ -143,6 +144,7 @@
 [tui]
 fullscreen = true
 theme = "auto"
+max_width = 120
 
 [sandbox]
 mode = "workspace-write"

@@ -98,6 +98,7 @@ fn app() -> App {
         new_sandbox: None,
         fullscreen: false,
         theme: crate::config::TuiTheme::Dark,
+        max_width: 120,
     };
     let mut app = App::new(cfg, Some("local/model".into()), None);
     app.session = Some("s1".into());
@@ -917,7 +918,7 @@ fn the_full_screen_layout_switches_tabs_on_a_click_and_copies_a_drag() {
     click(
         &mut app,
         MouseEventKind::Down(MouseButton::Left),
-        Position::new(0, y),
+        Position::new(timeline.x, y),
     );
     click(
         &mut app,
@@ -1196,7 +1197,7 @@ fn a_long_question_wraps_and_scrolls() {
             {"label": "A", "description": format!("{} END-OF-NOTE", "why ".repeat(20))},
         ]}],
     })));
-    let mut screen = Screen::new(40, 12);
+    let mut screen = Screen::new(44, 12);
     screen.paint(&mut app);
     let text = screen.joined();
     assert!(text.contains("提问 1/1") && text.contains("共 "), "{text}");
@@ -1655,11 +1656,67 @@ fn chinese_text_never_ends_in_the_last_column() {
         let rows: Vec<String> = (0..buffer.area.height)
             .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
             .collect();
-        let first = rows.iter().position(|row| row.starts_with('┃')).unwrap();
-        let last = rows.iter().rposition(|row| row.starts_with('┃')).unwrap();
+        let first = rows.iter().position(|row| row.starts_with("  ┃")).unwrap();
+        let last = rows.iter().rposition(|row| row.starts_with("  ┃")).unwrap();
         assert!(
-            rows[first..=last].iter().all(|row| row.starts_with('┃')),
+            rows[first..=last].iter().all(|row| row.starts_with("  ┃")),
             "width {width}: {rows:#?}"
         );
     }
+}
+
+fn drawn(app: &mut App, width: u16, height: u16) -> Vec<Vec<String>> {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| view::fullscreen(app, frame)).unwrap();
+    let buffer = terminal.backend().buffer();
+    (0..height)
+        .map(|y| {
+            (0..width)
+                .map(|x| buffer[(x, y)].symbol().to_owned())
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn the_conversation_and_the_input_keep_to_max_width_and_a_margin() {
+    let text =
+        "这是一段很长的中文段落，包含标点、English words 和数字 12345，用来填满每一行。".repeat(8);
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    app.cells.push(Cell::Assistant { text, head: true });
+
+    // A 300 column terminal: the column is 120 wide and centered. The tab bar
+    // and the status line still start at the left edge.
+    let rows = drawn(&mut app, 300, 30);
+    let column = |row: &Vec<String>| {
+        let first = row.iter().position(|s| s != " ");
+        let last = row.iter().rposition(|s| s != " ");
+        first.zip(last)
+    };
+    for (y, row) in rows.iter().enumerate().take(30 - 6).skip(1) {
+        if let Some((first, last)) = column(row) {
+            assert!(first >= 90 && last < 210, "row {y}: {first}..{last}");
+        }
+    }
+    let bar = rows
+        .iter()
+        .find(|row| row.contains(&"┃".to_owned()))
+        .unwrap();
+    assert_eq!(bar.iter().position(|s| s == "┃"), Some(90));
+    assert_eq!(rows[30 - 4][90], "╭");
+    assert_eq!(rows[30 - 4][209], "╮");
+    assert_eq!(rows[0][0], "1");
+    assert_eq!(rows[30 - 6][0], "●");
+
+    // A 40 column terminal keeps two columns free on each side.
+    let rows = drawn(&mut app, 40, 30);
+    for y in (1..30 - 6).chain(30 - 4..30 - 1) {
+        for x in [0, 1, 38, 39] {
+            assert_eq!(rows[y][x], " ", "row {y}, column {x}: {:?}", rows[y]);
+        }
+    }
+    assert!(rows[1..30 - 6].iter().any(|row| row[2] == "┃"));
+    assert_eq!(rows[30 - 4][2], "╭");
+    assert_eq!(rows[30 - 4][37], "╮");
 }

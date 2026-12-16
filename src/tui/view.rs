@@ -31,8 +31,31 @@ const MAX_PENDING: usize = 5;
 /// What the help button says. It starts the hint line.
 const HELP: &str = "F1 / ? 帮助";
 
+/// Columns kept empty on each side of the conversation and the input.
+const MARGIN: u16 = 2;
+
+/// Where the conversation and the input are in a terminal `total` columns
+/// wide: the first column and the width. The full-screen layout centers them;
+/// inline mode keeps them at the left.
+fn column(app: &App, total: u16) -> (u16, u16) {
+    let width = app
+        .cfg
+        .max_width
+        .min(total.saturating_sub(2 * MARGIN))
+        .max(1);
+    let x = if app.cfg.fullscreen {
+        total.saturating_sub(width) / 2
+    } else {
+        MARGIN
+    };
+    (x, width)
+}
+
 pub struct Plan {
     pub height: u16,
+    /// First column and width of the conversation and the input.
+    x: u16,
+    inner: u16,
     tabs: Line<'static>,
     /// Where each tab's name is on the tab bar: its column and width.
     tab_spots: Vec<(u16, u16)>,
@@ -51,7 +74,8 @@ pub struct Plan {
 }
 
 pub fn plan(app: &App, size: Size) -> Plan {
-    let width = size.width.max(1);
+    let full = size.width.max(1);
+    let (x, width) = column(app, full);
     let limit = size.height.saturating_sub(1).max(3);
     let input_height = app.editor.height(width, size.height);
     // The tab bar, the status line, the info bar and the hint line.
@@ -85,9 +109,11 @@ pub fn plan(app: &App, size: Size) -> Plan {
         .min(MAX_LIVE.min(room));
     let height =
         1 + live_height + pending.len() as u16 + popup.len() as u16 + ask_box + 3 + input_height;
-    let (tabs, tab_spots) = tab_bar(app, width);
+    let (tabs, tab_spots) = tab_bar(app, full);
     Plan {
         height,
+        x,
+        inner: width,
         tabs,
         tab_spots,
         live,
@@ -96,10 +122,10 @@ pub fn plan(app: &App, size: Size) -> Plan {
         popup,
         options,
         ask_box,
-        status: status_line(app, width),
-        info: info_bar(app, width),
+        status: status_line(app, full),
+        info: info_bar(app, full),
         input_height,
-        hint: hint_line(app, width),
+        hint: hint_line(app, full),
     }
 }
 
@@ -112,11 +138,12 @@ fn tail(tab: &Tab, width: u16) -> Vec<Line<'static>> {
 /// Write the records that are not in the scrollback yet and paint the bottom
 /// area. `reflow` has been dealt with by the caller.
 pub fn paint<W: std::io::Write>(app: &mut App, term: &mut Term<W>) -> std::io::Result<()> {
-    let width = term.size().width;
+    let full = term.size().width;
+    let (x, width) = column(app, full);
     while app.printed < app.cells.len() {
         let lines = app.cells[app.printed].lines(width, app.show_reasoning.records());
         for chunk in lines.chunks(256) {
-            term.insert(&cell::rows(chunk, width))?;
+            term.insert(&inset(&cell::rows(chunk, width), x, full))?;
         }
         app.printed += 1;
     }
@@ -126,13 +153,25 @@ pub fn paint<W: std::io::Write>(app: &mut App, term: &mut Term<W>) -> std::io::R
     })
 }
 
+/// `rows` moved `x` columns right in a buffer `width` columns wide.
+fn inset(rows: &Buffer, x: u16, width: u16) -> Buffer {
+    let mut buffer = Buffer::empty(Rect::new(0, 0, width, rows.area.height));
+    blit(
+        rows,
+        0,
+        Rect::new(x, 0, rows.area.width, rows.area.height),
+        &mut buffer,
+    );
+    buffer
+}
+
 pub fn render(app: &mut App, plan: &Plan, area: Rect, buffer: &mut Buffer) {
     let mut y = area.y;
     (&plan.tabs).render(Rect::new(area.x, y, area.width, 1), buffer);
     y += 1;
     if plan.live_height > 0 {
-        let rect = Rect::new(area.x, y, area.width, plan.live_height);
-        let rows = cell::rows(&plan.live, area.width);
+        let rect = Rect::new(area.x + plan.x, y, plan.inner, plan.live_height);
+        let rows = cell::rows(&plan.live, plan.inner);
         blit(
             &rows,
             rows.area.height.saturating_sub(plan.live_height),
@@ -156,7 +195,7 @@ fn bottom(app: &mut App, plan: &Plan, area: Rect, mut y: u16, buffer: &mut Buffe
         .collect();
     for lines in [&plan.pending, &plan.popup] {
         for line in lines {
-            line.render(Rect::new(area.x, y, area.width, 1), buffer);
+            line.render(Rect::new(area.x + plan.x, y, plan.inner, 1), buffer);
             y += 1;
         }
     }
@@ -169,7 +208,7 @@ fn bottom(app: &mut App, plan: &Plan, area: Rect, mut y: u16, buffer: &mut Buffe
             "其他"
         };
         ask.editor.render(
-            Rect::new(area.x, y, area.width, plan.ask_box),
+            Rect::new(area.x + plan.x, y, plan.inner, plan.ask_box),
             buffer,
             placeholder,
         );
@@ -185,7 +224,7 @@ fn bottom(app: &mut App, plan: &Plan, area: Rect, mut y: u16, buffer: &mut Buffe
         "输入消息"
     };
     app.editor.render(
-        Rect::new(area.x, y, area.width, plan.input_height),
+        Rect::new(area.x + plan.x, y, plan.inner, plan.input_height),
         buffer,
         placeholder,
     );
@@ -1176,10 +1215,13 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
             ),
         )
     });
-    let body = todo_area.map_or(
+    let left = todo_area.map_or(
         Rect::new(area.x, area.y + 1, area.width, height),
         |(_, left)| left,
     );
+    let first = (area.x + plan.x).max(left.x);
+    let last = (area.x + plan.x + plan.inner).min(left.right());
+    let body = Rect::new(first, left.y, last.saturating_sub(first), height);
     let mut slots = Vec::new();
     let lines = records(
         app,

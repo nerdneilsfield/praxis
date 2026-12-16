@@ -26,6 +26,8 @@ approval = "on-request"
 fullscreen = true
 # 配色：auto 在启动时查询终端背景色，无法判断时用深色；也可设为 dark 或 light。
 theme = "auto"
+# 对话和输入框的最大宽度（列，40-200）；终端更宽时居中。
+max_width = 120
 
 [agents]
 max_running = 4
