@@ -87,6 +87,8 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 
 内部请求枚举还包含用于跨会话协作与组编排的 `session.list`、`session.status`、`session.events`、`session.send`、`session.ask`、`session.reply`、`session.control`、`session.cancel`、`session.watch`、`session.unwatch` 与 `group.get`、`group.add`、`group.members`、`group.send`、`group.wait`、`group.cancel`，目标的 `goal.get`、`goal.set`、`goal.done`，Todo 的 `todo.get`、`todo.set`、`todo.update`，模式与计划审批的 `mode.get`、`plan.propose`，以及定时任务 `schedule.add`、`schedule.list`、`schedule.remove`，语义见 [Agents](agents.md)、[Orchestration](orchestration.md)、[Daemon](daemon.md) 与 [Python 库](python.md)。`user.ask {questions}` 向用户提结构化问题：Daemon 托管时打开 `kind="question"` 的待决定事项，在独立线程上等待回答，不阻塞同一执行的其他宿主请求；本地 foreground 回合返回 `denied`。`plan.propose` 用同一套问题机制提交计划：只在 plan 模式可用，三个选项为“批准并执行”“继续修改”“留在 plan”；选“批准并执行”时立即写入切回 build 的 `mode_changed` 并返回“已批准，开始执行”，同一回合继续执行，下一次执行按新 sandbox 策略重建解释器，其他选择返回用户选择与自由文本。
 
+面向模型的会话命令复用上述宿主路径：`session.control` 以 `session="self"` 定向自己的会话时由当前回合写入者直接更新保存的模型或推理强度（与用户 `/model`、`/effort` 同一配置路径），下一次模型请求前重配模型客户端；`models.list` 返回带价格、可用账户与当前标记的模型目录；`mode.set {mode}` 只允许进入 `plan`（写 `mode_changed`），离开仍需 `plan.propose` 批准；`session.name {name}` 走 `history::rename_session`；`session.reload` 重新读取配置、信任、入口快照、技能与钩子并更新保存配置，下一次模型请求和执行即采用。`session.fork {prompt?, name?}` 通过 Daemon 的 `session/fork` 复制已提交历史（与 `/fork` 相同），可选命名并把 `prompt` 作为分叉的第一条消息启动回合；分叉仍是顶层会话，另记父子关系以便调用方用 `agent.*` 等待和控制。`session.refine {global}`、`session.distill {goal}` 把对应 `TurnOp` 排入 Daemon 会话写者队列，在当前回合正常结束后按顺序运行；`auto.start` 在检查目标、sandbox 与预算后打开 `kind="auto"` 决定（受 `[decisions.auto]` 约束），仅用户接受后写 `goal_set`（如有覆盖）与 `auto_started`，`auto.stop` 无需批准直接写 `auto_stopped`；`session.revert` 在当前回合内经 `kind="undo"` 决定（受 `[decisions.undo]` 约束）调用现有 `undo::undo`。这些需要人工决定的命令在 `exec --foreground` 下返回 `denied`。
+
 网页抓取由宿主直接发出 HTTP 请求：只发 GET，跟随重定向，30 秒超时，只接受 http 和 https。请求不经过解释器所在的进程，所以不受解释器的网络限制。正文最多读取 `[execution].result_bytes` 的 256 倍（默认 4 MiB），余下部分丢弃；`Content-Type` 不是文本类（`text/*`、JSON、XML、JavaScript、YAML）时返回 `invalid`，不做有损解码。HTML 用 htmd 转成 Markdown，正文写入产物存储；返回值里的 `text` 只带前 `[execution].result_bytes` 字节，完整内容用 `output lines <outputId>` 读取，页面被截断或被丢弃时 `truncated` 为真。
 
 `PRAXIS_HOST` 只提供回连通道，不改变 CLI 命令解析，回合内运行 `praxis exec` 与在终端中含义相同，见 [CLI 宿主命令](cli.md#宿主命令)；sandbox 开启时这类命令连不上 Daemon，见下文“Sandbox 与越权”。模型启动的程序继承会话和回合引用，外部终端仍显式指定会话。
@@ -224,7 +226,7 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 | `inbox_steered` | 生命周期 | `text`、`target_turn`，可选 `images`（图片引用，格式同 `user_message`）、`origin`、`from`、`from_name`、`replaces` |
 | `inbox_redirected` | 生命周期 | `text`、`target_turn`，可选 `images`（图片引用，格式同 `user_message`）、`origin`、`from`、`from_name` |
 | `inbox_dismissed` | 生命周期 | `source_seq` |
-| `decision_opened` | 生命周期 | `decision_id`、`kind`（`write`、`undo`、`question` 或 `escalate`）、`summary`、`paths`、`diff`（`escalate` 时 `paths` 为空、`diff` 为程序正文），`question` 另带 `questions`，配置了超时时含 `expires_at`、`on_timeout` |
+| `decision_opened` | 生命周期 | `decision_id`、`kind`（`write`、`undo`、`auto`、`question` 或 `escalate`）、`summary`、`paths`、`diff`（`escalate` 时 `paths` 为空、`diff` 为程序正文；`auto` 时 `paths` 为空、`diff` 为目标、预算与可选检查命令），`question` 另带 `questions`，配置了超时时含 `expires_at`、`on_timeout` |
 | `decision_resolved` | 生命周期 | `decision_id`、`accepted`，可选 `answers`、`origin`（超时自动应答时为 `{"channel": "timeout"}`） |
 | `agent_spawned` | 生命周期 | `childSessionId`、`name`、`detached` |
 | `group_changed` | 生命周期 | `session_id`、`group` |

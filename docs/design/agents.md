@@ -42,7 +42,7 @@ Python 中所有超时参数以秒为单位，库内四舍五入转换为毫秒�
 
 ## 权限、工作区与继承
 
-调用方身份完全依据宿主 socket 对应的 `PRAXIS_CALL_TOKEN` 裁决，参数里的 `session_id` 或 `target` 仅用于定位目标会话。任意会话均可对其他会话调用 `session.send`、`session.control` 与 `session.cancel`；磁盘文件撤销（`revert`）只对用户开放；`agent.*` 除子会话通过 `"parent"` 调用 `agent.send` 外，其余操作仅限调用方自己派生的子会话（操作他人子会话返回 `denied`）。
+调用方身份完全依据宿主 socket 对应的 `PRAXIS_CALL_TOKEN` 裁决，参数里的 `session_id` 或 `target` 仅用于定位目标会话。任意会话均可对其他会话调用 `session.send`、`session.control` 与 `session.cancel`；模型可通过 `praxis.revert` 经撤销决定回滚自己最近的已完成改动；`agent.*` 除子会话通过 `"parent"` 调用 `agent.send` 外，其余操作仅限调用方自己派生的子会话以及模型经 `praxis.fork` 创建的分叉会话（操作他人子会话返回 `denied`）。
 
 子会话继承父会话的工作区、项目信任状态、模型凭据、默认执行配置、`[sandbox]` 策略与当前模式（父会话处于 `plan` 模式时，子会话同样以 `plan` 模式启动），以及父会话创建时记录的显式配置文件路径（`--config` 或 `PRAXIS_CONFIG`），不会在派生时意外退回用户默认配置。全局 `[agents].max_running`（默认 `4`）限制整个 Daemon（或 `--foreground` 单进程）内同时运行中的子会话总数，超出时 `spawn` 返回 `limit`（脱离运行的未结束子会话同样占用名额）。子会话的用量按各自产生的模型请求独立记账，并在统计父会话时逐级汇总。
 

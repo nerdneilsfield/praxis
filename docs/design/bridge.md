@@ -43,7 +43,7 @@ allow = ["read", "message", "decide"]
 | `read` | 会话与工作区只读查询、`workspace/list`、`sessions/list`、`session/subscribe`、`events/watch`、`session/watches`、`session/resolve`、`schedule/list`、`group/list`、`group/members`、`group/wait` |
 | `message` | `turn/start`（仅消息回合）、`turn/cancel`、`inbox/queue`、`inbox/steer`、`inbox/redirect`、`inbox/dismiss`、`session/btw`（同时需要 `read`） |
 | `control` | `control/apply`、`turn/start`（`Compact`/`Refine`/`Distill`/`Execute`）、`session/name`、`session/unwatch`、`session/worktreeRemove`、`schedule/add`、`schedule/remove`、`group/get`、`group/add`、`group/send`、`group/cancel` |
-| `decide` | `decision/answer`（回答写入确认、撤销预览、越权执行确认或结构化提问） |
+| `decide` | `decision/answer`（回答写入确认、撤销预览、自主模式开启、越权执行确认或结构化提问） |
 
 允许策略以项目信任作为唯一的硬边界。请求的工作区先规范化为 `project`（git 仓库主检出：git common dir 设了 `core.worktree` 时按它解析，否则取公共目录上级；非 git 目录为其自身），只有该 `project` 在 `projects.toml` 中处于受信任状态且目录仍存在时，请求才会被放行；这些项目即“已放行项目”，对每个 `[[remote]]` 都相同。信任状态只能由本机修改，带 `origin` 的 `workspace/trust` 传入 `set` 一律拒绝。Bridge 可调用 `workspace/list` 取得已放行项目的列表，让用户从中选择工作区。主检出与其下属 git worktree 共用同一个 `project` 与授权范围。远程组操作必须携带非空 `session_id`，调用方会话所属 `project` 须通过来源权限检查；对已存在组还要求组内**所有成员**所属 `project` 都通过检查。`group/list` 只返回全员可见的组（空组无成员隔离问题，可见；成员工作区已删除的组不列出）。
 
@@ -74,9 +74,9 @@ Daemon 为跨终端及远程 bridge 提供四项基础设施，TUI 与其他长�
 
 ### 待决定事项
 
-当 `refine`、`distill`、`session/revert`、`escalate` 越权或 `praxis.ask_user` / `praxis.plan.propose` 需要人工决定时，会话写入 `decision_opened`（`decision_id` 为小写连字符 UUID，含 `kind`、`summary`、`paths`、`diff`，`question` 另带 `questions`，配置了超时时含 `expires_at` 毫秒时间戳与 `on_timeout`）。所有订阅该会话的连接和匹配的 `events/watch` 都会收到通知，任何具备 `decide` 权限的客户端均可在独立请求中发起 `decision/answer`：先到的应答写入 `decision_resolved`（附回答者 `origin`，本机用户不带 `origin`），后到应答返回 `already_resolved`。发起确认的原始终端即使中途断开，待决定事项也不会关闭。
+当 `refine`、`distill`、`session/revert`、`praxis.auto.start`、`escalate` 越权或 `praxis.ask_user` / `praxis.plan.propose` 需要人工决定时，会话写入 `decision_opened`（`decision_id` 为小写连字符 UUID，含 `kind`、`summary`、`paths`、`diff`，`question` 另带 `questions`，配置了超时时含 `expires_at` 毫秒时间戳与 `on_timeout`）。所有订阅该会话的连接和匹配的 `events/watch` 都会收到通知，任何具备 `decide` 权限的客户端均可在独立请求中发起 `decision/answer`：先到的应答写入 `decision_resolved`（附回答者 `origin`，本机用户不带 `origin`），后到应答返回 `already_resolved`。发起确认的原始终端即使中途断开，待决定事项也不会关闭。
 
-长时间无人值守任务可通过 Daemon 启动时的用户配置 `[decisions.write]` 与 `[decisions.undo]` 设定到期行为（如 `timeout = "20m"`、`on_timeout = "deny"`），`[decisions.question]` 可设置超时且到期一律拒绝。到期前以人工回答为准；到期时 Daemon 按规则自动记录 `decision_resolved`（`origin` 记为 `{"channel": "timeout"}`）；`escalate` 不设超时、永不因超时自动放行；未设超时则持续挂起直到人工回答或所属回合取消（取消时按拒绝结案）。工作区或项目配置无权修改决策规则，防止仓库内容替用户批准写入或越权。由于 JSON-RPC 连接并发派发，`decision/answer` 与其他写操作互不阻塞。
+长时间无人值守任务通过 Daemon 启动时的用户配置 `[decisions.write]`、`[decisions.undo]` 与 `[decisions.auto]` 设定到期行为（如 `timeout = "20m"`、`on_timeout = "deny"`），`[decisions.question]` 可设置超时且到期一律拒绝。到期前以人工回答为准；到期时 Daemon 按规则自动记录 `decision_resolved`（`origin` 记为 `{"channel": "timeout"}`）；`escalate` 不设超时、永不因超时自动放行；未设超时则持续挂起直到人工回答或所属回合取消（取消时按拒绝结案）。工作区或项目配置无权修改决策规则，防止仓库内容替用户批准写入或越权。由于 JSON-RPC 连接并发派发，`decision/answer` 与其他写操作互不阻塞。
 
 ### 幂等 `client_msg_id`
 

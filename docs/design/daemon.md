@@ -34,6 +34,8 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以加 `--foreground` 在前台�
 | `inbox/redirect` | 取消活动回合，暂停已有排队与未交付的补充，回合结算后按新方向开始新回合 |
 | `inbox/dismiss` | 按 `seq` 放弃一条待交付消息；已在交付中的消息返回 `already_resolved` |
 | `session/revert` | 写入 `decision_opened`，等待授权客户端 `decision/answer` 或超时配置，校验并还原工作区文件后返回 `{text}` |
+| `session/fork` | 按已提交历史分叉会话，可带 `name` 与作为分叉第一条消息的 `prompt`；分叉保持顶层会话并记录供调用方控制的父子关系 |
+| `session/enqueue` | 在会话活动回合正常结束后排队运行一个 `refine` 或 `distill` 回合 |
 | `session/worktreeRemove` | 会话有活动回合或撤销时拒绝并返回 `busy`；删除 worktree 目录后保留分支并将 `workspace` 指回父工作区，历史继续只读可查，再次发起回合或投递消息返回 `invalid` |
 | `schedule/add`、`schedule/list`、`schedule/remove` | 将定时任务持久化在状态库 `schedules` 表；后台线程每秒检查一次 `next_at`，到期时以 `from = "schedule:<id>"` 沿用跨会话投递路径排队投递（若目标会话此刻忙碌则跳过本次，保持原触发时间并在后续每秒继续重试；保留唤醒深度与无人值守唤醒计数；会话在 `user_paused` 或达上限时进入 `retained`，不自动解除暂停也不清零计数），消息标注 `origin: {"channel": "schedule:<id>"}`。`at` 任务触发后删除，`every` 与 `cron` 重新计算下一次触发时间；Daemon 停止期间错过的触发只补一次 |
 | `daemon/status`、`daemon/stop` | `daemon/status` 接受可选 `origin`（远程需 `read`，带 `origin` 时会话、计数与用量只覆盖该来源已放行的项目），返回进程、活动与用量统计；`daemon/stop` 拒绝远程 `origin`，在有活动工作时返回 `busy` |
@@ -79,11 +81,11 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以加 `--foreground` 在前台�
 
 ### 待决定事项
 
-当 `refine`、`distill`、`session/revert`、`escalate` 越权、`praxis.ask_user` 或 `praxis.plan.propose` 需要人工确认时，会话写入者持久化 `decision_opened`（`decision_id` 为小写连字符 UUID，含 `kind`、`summary`、`paths`、`diff`，`question` 另带 `questions`，设定超时时另含 `expires_at` 与 `on_timeout`），订阅该会话的连接和匹配 `events/watch` 都会收到。任何有权限的客户端都可以调用 `decision/answer` 应答，先到者生效并写入 `decision_resolved`（附带回答者的 `origin`），其余客户端收到通知后关闭确认框，后到应答返回 `already_resolved`。发起请求的原终端断开连接不会关闭或拒绝待决定事项。
+当 `refine`、`distill`、`session/revert`、`praxis.auto.start`、`escalate` 越权、`praxis.ask_user` 或 `praxis.plan.propose` 需要人工确认时，会话写入者持久化 `decision_opened`（`decision_id` 为小写连字符 UUID，含 `kind`、`summary`、`paths`、`diff`，`question` 另带 `questions`，设定超时时另含 `expires_at` 与 `on_timeout`），订阅该会话的连接和匹配 `events/watch` 都会收到。任何有权限的客户端都可以调用 `decision/answer` 应答，先到者生效并写入 `decision_resolved`（附带回答者的 `origin`），其余客户端收到通知后关闭确认框，后到应答返回 `already_resolved`。发起请求的原终端断开连接不会关闭或拒绝待决定事项。
 
 `praxis.ask_user` 打开 `kind="question"` 的事项，`decision_opened` 带 `questions`，回答经 `decision/answer` 的 `answers` 交回 Python；只有 `accepted` 为真且带 `answers` 才算回答，其余都按拒绝交给程序。`praxis.plan.propose` 复用同一 `question` 事项，三个选项为“批准并执行”“继续修改”“留在 plan”；批准时立即写入 `mode_changed` 切回 build 并返回“已批准，开始执行”，当前回合继续，下一次程序执行按新 sandbox 策略重建解释器。
 
-无人应答时，事项按 Daemon 启动时加载的用户配置处理：`[decisions.write]` 与 `[decisions.undo]` 配置了 `timeout` 则到期按 `on_timeout` 自动写入 `decision_resolved`（`origin` 记为 `{"channel": "timeout"}`，让用户事后能辨识哪些改动未经人工审批）；`[decisions.question]` 只有 `timeout`，默认不超时，到期一律拒绝；`escalate` 越权确认不读取超时配置，也永不因超时自动放行，始终等待人工回答或所属回合取消（取消时记为拒绝）。工作区或项目配置文件无权覆盖这些规则，避免仓库自身内容替用户批准写入或越权。
+无人应答时，事项按 Daemon 启动时加载的用户配置处理：`[decisions.write]`、`[decisions.undo]` 与 `[decisions.auto]` 配置了 `timeout` 则到期按 `on_timeout` 自动写入 `decision_resolved`（`origin` 记为 `{"channel": "timeout"}`，让用户事后能辨识哪些改动未经人工审批；`[decisions.auto]` 默认 `on_timeout = "deny"`）；`[decisions.question]` 只有 `timeout`，默认不超时，到期一律拒绝；`escalate` 越权确认不读取超时配置，也永不因超时自动放行，始终等待人工回答或所属回合取消（取消时记为拒绝）。工作区或项目配置文件无权覆盖这些规则，避免仓库自身内容替用户批准写入或越权。
 
 ### 自主模式
 

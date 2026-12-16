@@ -51,7 +51,18 @@ async def group(name: str) -> Group
 async def reply(question_id: str, text: str) -> None
 async def ask_user(questions: list[dict] | dict) -> list[dict]
 async def mode() -> str  # 当前会话模式：build 或 plan；也可用 await mode.get()
+mode.set(mode: str) -> str  # 进入 plan；离开 plan 只能由 plan.propose 经用户批准
 parent: Agent | None  # 由模块 __getattr__ 读取 PRAXIS_PARENT 动态返回
+self: Session | None  # 由模块 __getattr__ 读取 PRAXIS_SELF 动态返回
+async def models() -> list[Model]
+async def fork(prompt: str | None = None, *, name: str | None = None) -> Agent
+auto.start(goal: str | None = None, *, check: str | None = None, turns: int | None = None, time: str | float | None = None, cost: float | None = None) -> str
+auto.stop() -> str
+async def refine(global_: bool = False) -> str
+async def distill(goal: str) -> str
+async def revert() -> str
+async def name(text: str) -> str
+async def reload() -> str
 
 class Session:
     id: str
@@ -134,6 +145,8 @@ schedule.remove(id: str) -> None
 web.fetch(url: str, *, raw: bool = False) -> Fetched
 ```
 
+`Model` 的字段是 `key`、`id`、`provider`、`api`、`context_window`、`reserve_output_tokens`、`pricing`（`input`/`cached_input`/`cache_write`/`output`，单位美元/百万 Token）、`usable`、`accounts` 与 `current`。`models()` 返回与用户 `/models` 相同的目录；`key` 可直接传给 `praxis.self.control("set_model", name=...)` 或 `spawn(model=...)`。
+
 `Todo` 的字段是 `id`、`text`、`status`。`todo.set` 替换整个列表，`items` 的每项可以是字符串，或 `{id?, text, status?}` 字典；缺少 `id` 时在会话内递增分配，缺少 `status` 时为 `pending`。`status` 取 `pending | in_progress | done`。每次修改写入一条替换完整列表的 `todo_updated` 事件。`todo.update` 返回修改后的 `Todo`。
 
 `schedule.add` 的 `at`、`every` 与 `cron` 参数必须恰传一个；`session` 省略时投递给当前会话，触发时通过收件箱排队唤醒目标会话。在 `exec --foreground` 下调用 `schedule.*` 会抛出 `Denied`。
@@ -150,13 +163,27 @@ web.fetch(url: str, *, raw: bool = False) -> Fetched
 
 `wait`、`Agent.wait`、`Session.ask`、`Group.wait` 的 `timeout` 以秒计，传给宿主时四舍五入成毫秒。宿主返回 `timed_out: true` 时抛出内置 `TimeoutError`，但不取消仍在运行的子会话。`finished` 中状态为 `failed` 或 `cancelled` 时，分别抛出 `AgentFailed` 和 `Cancelled`，消息是 `reason`。`wait` 返回已经结束的 `Agent` 列表，顺序与宿主返回的 `finished` 一致。
 
-`plan.propose(summary)` 通过 `ask_user` 的同一套问题机制打开一个 `kind="question"` 事项，三个选项为“批准并执行”“继续修改”“留在 plan”，题目包含 `summary`。只在 plan 模式下可用，其他模式返回 `invalid`（Python 抛 `ValueError`）；`exec --foreground` 下返回 `denied`。选“批准并执行”时立即写入 `mode_changed` 切回 build 并返回 `"已批准，开始执行"`，当前回合继续执行，下一次程序执行按 build 的 sandbox 策略重建解释器；其他选择返回 `{"choice": ..., "text": ...}`。用户拒绝、超时或回合取消时抛出 `Declined`。`await praxis.mode()`（或 `await praxis.mode.get()`）返回当前会话模式 `build` 或 `plan`。plan 模式下 sandbox 强制只读并禁用越权（`approval = "never"`），plan 规则通过请求末尾 note 注入。
+`plan.propose(summary)` 通过 `ask_user` 的同一套问题机制打开一个 `kind="question"` 事项，三个选项为“批准并执行”“继续修改”“留在 plan”，题目包含 `summary`。只在 plan 模式下可用，其他模式返回 `invalid`（Python 抛 `ValueError`）；`exec --foreground` 下返回 `denied`。选“批准并执行”时立即写入 `mode_changed` 切回 build 并返回 `"已批准，开始执行"`，当前回合继续执行，下一次程序执行按 build 的 sandbox 策略重建解释器；其他选择返回 `{"choice": ..., "text": ...}`。用户拒绝、超时或回合取消时抛出 `Declined`。`await praxis.mode()`（或 `await praxis.mode.get()`）返回当前会话模式 `build` 或 `plan`。模型可以调用 `await praxis.mode.set("plan")` 自行进入 plan 模式并写入 `mode_changed`，下一次模型请求和程序执行立即生效；尝试 `mode.set("build")` 返回 `denied`，离开 plan 仍必须通过 `plan.propose` 由用户批准。plan 模式下 sandbox 强制只读并禁用越权（`approval = "never"`），plan 规则通过请求末尾 note 注入。
 
 `ask_user` 向用户提结构化问题，对应宿主请求 `user.ask {questions}`，只在 Daemon 托管的回合里可用；`exec --foreground` 下返回 `denied`。`questions` 是列表，每项为 `{"question": str, "header": str?, "options": [{"label": str, "description": str?}]?, "multi": bool = False}`，只传一个 dict 时库把它包成列表，空列表返回 `invalid`。Daemon 为这次提问打开 `kind="question"` 的待决定事项，`decision_opened` 带上 `questions`；用户在 TUI 里逐题作答。有选项的题目单选或多选（`multi`），界面总会多给一项“其他（自由输入）”；省略 `options` 或给空列表的题目是可换行的文本框，切到这道题就直接输入，Enter 确定，Shift+Enter 换行，Esc 拒绝回答。返回值与问题一一对应，每项为 `{"choices": [选中的 label], "text": str | None}`，`text` 是“其他”里输入的内容。用户拒绝、提问超时或回合取消时抛出 `Declined`；程序放弃等待（例如被 `asyncio.timeout` 取消或进程退出），或发出请求的这次执行已经结束（例如 `create_task` 之后没有等待）时，宿主按拒绝结案。等待期间同一程序的其他宿主请求照常处理。
 
 `praxis.goal.set(text)` 写入会话事件 `goal_set`，不接受检查命令参数，模型无法修改检查命令；检查命令只能来自用户的 `/goal --check "…" <text>`、CLI 的 `praxis session <ID> goal --check "…" <text>` 或配置 `[goal].check`。`goal.get()` 返回 `{"text", "check", "done", "summary"}`，没有目标时为 `None`；`check` 是生效的检查命令。`goal.done(summary)` 在工作区以会话的 shell（于 sandbox 内）运行检查命令，没有检查命令时直接写入 `goal_done`；检查命令在本次 `goal.done` 执行的期限内运行，受 `[execution].timeout_ms` 约束，最多 10 分钟，回合取消时停止。通过时写入 `goal_done` 并返回 `{"done": true}`；未通过时返回 `{"done": false, "exitCode": ..., "output": ...}`，`output` 是标准输出接着标准错误，各保留最后 `[execution].result_bytes` 字节，截断时以 `[truncated]` 开头。有未完成目标时，回合开始会在输入末尾追加一条 note，内容是目标原文，有 todo 时附上当前 todo。
 
 `praxis.parent` 每次访问读取环境变量 `PRAXIS_PARENT`。有父会话时环境变量设为父会话 ID，向其调用的 `session_id` 对应固定目标 `"parent"`；顶层会话清除该变量，`parent` 为 `None`。`spawn` 与 `send` 的 `notify` 默认真，`group` 省略时子会话加入调用方当前所在组；`worktree=True` 时 Daemon 为子会话分配独立 Git worktree（省略或假时不发送该字段）。
+
+`praxis.self` 每次访问读取环境变量 `PRAXIS_SELF`（执行期间宿主写入当前会话 ID），返回当前会话的 `Session`；在非执行上下文中为 `None`。`await praxis.self.control("set_model", name=...)` 与 `control("set_effort", effort=...)` 只支持这两项操作，只修改自己的会话配置，记录方式与用户 `/model`、`/effort` 相同（更新会话保存的 `SessionModel`，不写事件），并在本次执行结束后的下一次模型请求生效：宿主在下一次请求前重配模型客户端；传入 `set_sandbox` 一律拒绝，其他操作请用 `praxis.context` 等已有接口。
+
+`praxis.fork(prompt=None, *, name=None)` 走与 `/fork` 相同的已提交历史分叉路径：复制已完成回合、目标、Todo、模式、sandbox 覆盖与上下文快照，排除未结束回合、收件箱待办与自主模式状态；分叉仍是顶层会话，但记录父会话以便调用方通过 `Agent` 句柄 `wait`、`status`、`send`、`cancel` 和 `events` 控制它。`name` 给分叉设置全局唯一名称；`prompt` 非空时作为分叉会话的第一条消息并立即启动一个回合，返回的 `Agent.wait()` 等待该回合。该接口需要 Daemon，`exec --foreground` 下返回 `denied`。
+
+`praxis.auto.start(goal=None, *, check=None, turns=None, time=None, cost=None)` 请求用户批准为当前会话开启自主模式，对应 `kind="auto"` 待决定事项，受 `[decisions.auto]` 的超时规则约束（默认到期拒绝）。`goal` 省略时使用当前未完成目标；提供时先校验非空并可在批准后覆盖目标，`check` 可覆盖该目标的检查命令；预算默认 `turns=20`、`time=1h`，`time` 可用 `humantime` 字符串或秒数，`cost` 为正的美元上限。目标、sandbox、预算和是否已在自主模式都在打开决定前检查。只有用户接受后才写入 `goal_set`（如有覆盖）与 `auto_started`，本回合结束后由 Daemon 按正常自主模式续跑；拒绝、超时或回合取消抛出 `Declined`。`await praxis.auto.stop()` 无需批准，写入 `auto_stopped`（`reason="stopped by model"`）；`auto.start` 需要 Daemon（`exec --foreground` 下返回 `denied`），`auto.stop` 不需要。
+
+`praxis.refine(global_=False)` 与 `praxis.distill(goal)` 把与 `/refine [global]`、`/distill <goal>` 相同的独立回合排到当前回合之后：当前会话写入者在当前回合正常结束后把 `turn_started` 的 kind 记为 `refine` 或 `distill` 并运行原有流程，模型提议的记忆或脚本、技能文件差异仍分别经 `[decisions.write]` 的 `kind="write"` 决定由用户逐个接受；当前回合取消、失败或被重定向时排队请求丢弃。调用立即返回 `"queued refine"` 或 `"queued distill"`，需要 Daemon，`exec --foreground` 下返回 `denied`；`distill` 的空目标返回 `invalid`。
+
+`praxis.revert()` 通过现有 `undo::undo` 路径还原本会话最近一个有文件变更的已完成回合，先写入 `kind="undo"` 决定并受 `[decisions.undo]` 超时规则约束，用户接受后再次检查冲突、原子还原字节与权限并返回 `"undid ..."`，拒绝则返回 `"undo cancelled; no files were changed"`。撤销对象是最近一个有文件变更的已完成普通回合，不会撤销当前回合。该接口需要 Daemon，`exec --foreground` 下返回 `denied`。
+
+`praxis.name(text)` 调用与 `session/name` 相同的 `history::rename_session` 将当前会话重命名（空名或重名返回 `invalid`），返回名字。`praxis.reload()` 走与 `/reload` 相同路径，重新读取配置、项目信任、入口指令与记忆快照、技能、钩子与 `mcp.json`，写入新的 `context` 快照并更新会话保存的 sandbox/MCP 环境引用；同一执行里后续 `skills.*` 已看到新目录，下一次模型请求与下一次执行使用新快照和新 sandbox（解释器随之重建）。两个接口在直接运行与 Daemon 下都可用。
+
+`fork`、`auto.start`、`refine`、`distill` 与 `revert` 需要 Daemon；在 `exec --foreground` 下调用返回 `denied`，消息说明需要 Daemon。
 
 ## 钩子
 
@@ -217,13 +244,13 @@ def after_execution(event):
 | `failed` | `AgentFailed` | 子会话的回合失败或网页抓取失败（连接失败、超时），`message` 是失败原因 |
 | `cancelled` | `Cancelled` | 子会话的回合被取消 |
 | `mcp` | `McpError` | MCP 服务返回错误 |
-| `declined` | `Declined` | 用户拒绝回答 `ask_user`，或提问超时、回合被取消 |
+| `declined` | `Declined` | 用户拒绝回答 `ask_user` 或拒绝 `auto.start`，或提问/自主开启决定超时、回合被取消 |
 
 用户取消当前回合时，宿主终止整个解释器进程组，Python 代码看不到异常。
 
 ## 系统提示
 
-系统提示列出当前实际加载的模块概览——包括 `praxis` 异步库（支持顶层 `await`）、`history`/`output`/`process`/`skills`/`mcp`/`context`/`goal`/`todo`/`mode`/`plan`/`schedule`/`web`、子会话操作（`spawn`、`wait`、`agents`、`delegate`、`parent`）、跨会话协作（`sessions()`、`session(ref)` 及其方法、`reply`）、组操作（`group(name)`）和向用户提问（`ask_user`，抛出 `Declined`），并附上 `await praxis.history.read(limit=20)` 与并发 `spawn` 再 `wait` 的简短示例，不把完整函数签名、docstring 或参数 schema 固定在系统前缀里，以免模型每次推理都为此付费。完整参数与文档由 `help(praxis)` 提供，MCP 工具结构由 `mcp.tools(server)` 按需取得。
+系统提示列出当前实际加载的模块概览——包括 `praxis` 异步库（支持顶层 `await`）、`history`/`output`/`process`/`skills`/`mcp`/`models`/`context`/`goal`/`todo`/`mode`（含 `mode.set("plan")`）/`plan`/`schedule`/`web`、会话自身与分叉（`self.control`、`fork`）、会话控制（`name`、`reload`、`auto.start`/`stop`、`refine`/`distill`、`revert`）、子会话操作（`spawn`、`wait`、`agents`、`delegate`、`parent`）、跨会话协作（`sessions()`、`session(ref)` 及其方法、`reply`）、组操作（`group(name)`）和向用户提问（`ask_user`，抛出 `Declined`），并附上 `await praxis.history.read(limit=20)` 与并发 `spawn` 再 `wait` 的简短示例，不把完整函数签名、docstring 或参数 schema 固定在系统前缀里，以免模型每次推理都为此付费。完整参数与文档由 `help(praxis)` 提供，MCP 工具结构由 `mcp.tools(server)` 按需取得。
 
 ## 权限
 

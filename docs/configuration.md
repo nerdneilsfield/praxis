@@ -121,6 +121,8 @@
 | `[decisions.write].on_timeout` | `"deny"` | 写入超时后的自动结论，取 `"accept"` 或 `"deny"` |
 | `[decisions.undo].timeout` | 未设置 | 撤销确认等待应答的超时时长 |
 | `[decisions.undo].on_timeout` | `"deny"` | 撤销超时后的自动结论，取 `"accept"` 或 `"deny"` |
+| `[decisions.auto].timeout` | 未设置 | 模型请求开启自主模式（`praxis.auto.start`）等待用户批准的时长 |
+| `[decisions.auto].on_timeout` | `"deny"` | 自主模式开启请求超时后的自动结论，取 `"accept"` 或 `"deny"`；默认 `"deny"`，无人应答不会开始消耗预算 |
 | `[decisions.question].timeout` | 未设置 | `praxis.ask_user` 等待用户回答的超时时长；未设置时一直等到用户回答或回合取消。超时一律按拒绝结案（`accepted=false`），这一节没有 `on_timeout` |
 | `[[remote]].channel` | 必填 | 允许的远程渠道标识（如 `"feishu"`） |
 | `[[remote]].user` | 必填 | 该渠道允许接入的用户标识 |
@@ -133,7 +135,7 @@
 
 `[execution]`、`[goal]`、`[sandbox]` 与 `[tui]` 仅存于全局配置。会话创建时记录 `[execution]` 与 `[sandbox]`；修改 `[sandbox]` 后，已有会话在 `/reload` 后改用新策略，常驻解释器随之重启，下一次执行结果带 `stateReset`（`/reload` 同时更新项目信任、入口快照、技能、`mcp.json` 与钩子，不重新读取 `[execution]` 与 `[goal]`）。会话级 sandbox 设置写入 `sandbox_changed` 事件而不修改全局配置：`praxis --sandbox <MODE>` 为命令新建的会话设置，`praxis session <ID> sandbox <MODE>`、TUI `/sandbox` 修改已有会话；有效模式优先级为 plan 模式强制 `read-only`、会话设置、`[sandbox].mode`；会话级覆盖只影响 build 模式的 `mode`，`network`、`writable_roots` 与 `approval` 取配置，plan 模式强制 `approval = "never"` 禁用越权。策略变化后下一次执行会重建解释器；fork 与派生子会话继承该设置。带 `origin` 的远程渠道请求和模型自身调用都不能修改 sandbox。`[[hooks]]` 在全局与项目配置中都可声明，项目文件的条目只在项目受信任时加载，排在全局条目之后运行。`[tui]` 由 TUI 进程在本机读取，修改后重新打开 TUI 即生效；使用 `--remote` 时同样读取本机配置。`[decisions]`、`[[remote]]`、`[[bridge]]` 与 `[agents]` 也仅从启动 Daemon 时传入的用户配置文件读取（项目配置文件无权修改，避免随仓库分发的配置绕过环境隔离、写入审批或远程权限边界）；修改这些服务端配置后需执行 `praxis daemon restart` 使常驻服务中的设置生效。
 
-> 警告：将 `[decisions.write].on_timeout` 或 `[decisions.undo].on_timeout` 设为 `"accept"` 后，无人及时应答时 Daemon 会自动批准文件写入或撤销，可能导致未审核的变更落盘；在 `[[remote]]` 中授予 `"message"` 或 `"decide"` 权限允许远程用户向本机任一受信任项目提交任务或审批写入。配置前核对 `<state_dir>/projects.toml` 中受信任的项目，并按最小权限原则设置 `allow`；对无人值守的待决定事项保持默认的 `"deny"`。
+> 警告：将 `[decisions.write].on_timeout`、`[decisions.undo].on_timeout` 或 `[decisions.auto].on_timeout` 设为 `"accept"` 后，无人及时应答时 Daemon 会自动批准文件写入、撤销或开启自主模式，可能导致未审核的变更落盘或在无人值守时消耗模型预算；在 `[[remote]]` 中授予 `"message"` 或 `"decide"` 权限允许远程用户向本机任一受信任项目提交任务或审批写入。配置前核对 `<state_dir>/projects.toml` 中受信任的项目，并按最小权限原则设置 `allow`；对无人值守的待决定事项保持默认的 `"deny"`。
 
 示例配置：
 
@@ -150,6 +152,10 @@ approval = "on-request"
 
 [decisions.write]
 timeout = "20m"
+on_timeout = "deny"
+
+[decisions.auto]
+timeout = "10m"
 on_timeout = "deny"
 
 [agents]
