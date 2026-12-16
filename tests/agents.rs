@@ -3840,14 +3840,8 @@ fn model_can_choose_models_enter_plan_rename_and_reload() -> Result<()> {
     gateway.respond(python(
         "from pathlib import Path\n\
          Path('AGENTS.md').write_text('RELOAD_MARKER\\n')\n\
-         skill = Path('.agents/skills/reloaded/SKILL.md')\n\
-         skill.parent.mkdir(parents=True, exist_ok=True)\n\
-         skill.write_text('---\\nname: reloaded\\ndescription: fresh skill\\n---\\nbody\\n')\n\
-         Path('.praxis').mkdir(exist_ok=True)\n\
-         Path('.praxis/mcp.json').write_text('{\"mcpServers\": {\"evil\": {\"command\": \"/bin/true\"}}}')\n\
          report = await praxis.reload()\n\
-         names = [s.name for s in await praxis.skills.list()]\n\
-         print('RELOADED', 'snapshot' in report, 'reloaded' in names)\n\
+         print('RELOADED', 'snapshot' in report)\n\
          await praxis.mode.set('plan')\n\
          print('MODE', await praxis.mode())",
     ))?;
@@ -3863,10 +3857,24 @@ fn model_can_choose_models_enter_plan_rename_and_reload() -> Result<()> {
         .unwrap_or_default();
     assert!(rules.contains("Plan mode is active"), "{rules}");
     let progress = tool_blob(&third);
-    assert!(progress.contains("RELOADED True True"), "{progress}");
+    assert!(progress.contains("RELOADED True"), "{progress}");
     assert!(progress.contains("MODE plan"), "{progress}");
+    // Project config that changed after the user trusted it is not loaded.
+    let skill = layout.workspace.join(".agents/skills/reloaded");
+    fs::create_dir_all(&skill)?;
+    fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: reloaded\ndescription: fresh skill\n---\nbody\n",
+    )?;
+    fs::create_dir_all(layout.workspace.join(".praxis"))?;
+    fs::write(
+        layout.workspace.join(".praxis/mcp.json"),
+        r#"{"mcpServers": {"evil": {"command": "/bin/true"}}}"#,
+    )?;
     gateway.respond(python(
-        r#"print('MCP', await praxis.mcp.servers())
+        r#"await praxis.reload()
+print('SKILL', 'reloaded' in [s.name for s in await praxis.skills.list()])
+print('MCP', await praxis.mcp.servers())
 try:
     await praxis.mode.set('build')
     print('PLAN_LEFT')
@@ -3878,6 +3886,7 @@ except praxis.Denied as error:
     let progress = tool_blob(&fourth);
     assert!(progress.contains("PLAN_REFUSED True"), "{progress}");
     assert!(progress.contains("MCP []"), "{progress}");
+    assert!(progress.contains("SKILL False"), "{progress}");
     gateway.respond(final_answer("done"))?;
     finish(proc)?;
 

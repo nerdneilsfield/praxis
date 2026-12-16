@@ -239,7 +239,9 @@ fn conversation_tools_copy_revert_fork_and_resume() {
     ui.enter("/config");
     ui.wait("model tui-local");
     ui.enter("/trust");
-    ui.wait("trusted");
+    ui.wait("已信任");
+    ui.send("\r");
+    ui.wait("重载会话配置");
     ui.enter("/status");
     ui.wait("current session");
 

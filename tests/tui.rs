@@ -148,7 +148,6 @@ impl Ui {
             "[tui]\nfullscreen = false\n",
         )
         .unwrap();
-        praxis::config::set_project_trust(&state, &workspace, true).unwrap();
         Self {
             root,
             workspace,
@@ -238,6 +237,8 @@ impl Ui {
         self.open_args(&args);
     }
     fn open_args(&mut self, args: &[&str]) {
+        // Trusted as the fixtures left it when the terminal opens.
+        praxis::config::set_project_trust(&self.state, &self.workspace, true).unwrap();
         let pair = native_pty_system().openpty(self.size).unwrap();
         let mut cmd = CommandBuilder::new(BIN);
         cmd.env_clear();
