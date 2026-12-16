@@ -1,0 +1,1 @@
+补充（来自交叉审阅，已采纳）：prepare_start_auto 里对检查命令和 sandbox 的校验，改为用会话自身的固定配置（Session::fixed，或工作回合路径从 history::stored_config 还原的配置），不要用控制请求加载的 Config。原因：会话用 --config A 创建，之后控制请求加载默认配置 B，两者的 [goal].check 和 [sandbox] 可能不同，用 B 校验会放过不该开启的情况。另外 cargo 脚本已移入仓库 scripts/cargo-slot.sh，你变基到最新 master 后可以改用它（和 /tmp 下那份用同一组锁）。
