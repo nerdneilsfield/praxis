@@ -127,7 +127,7 @@ pub struct App {
     /// The images the full-screen timeline draws.
     pub pictures: Pictures,
     /// Ctrl+X was pressed: the next key picks a tab action.
-    leader: bool,
+    pub leader: bool,
 }
 
 /// Which reasoning is open; Ctrl+R goes to the next one.
@@ -388,6 +388,10 @@ impl App {
         if ctrl && matches!(key.code, KeyCode::Char('q' | 'd')) {
             return vec![(id, Effect::Quit)];
         }
+        // The key after Ctrl+X. A popup that came up meanwhile gets the key.
+        if std::mem::take(&mut self.leader) && self.popups.is_empty() {
+            return self.leader_key(key);
+        }
         if ctrl && key.code == KeyCode::Char('r') {
             self.show_reasoning = self.show_reasoning.next();
             self.hint = Some(
@@ -404,15 +408,8 @@ impl App {
         if self.board.is_some() {
             return self.board_key(key);
         }
-        if self.leader {
-            return self.leader_key(key);
-        }
         if ctrl && key.code == KeyCode::Char('x') && self.popups.is_empty() {
             self.leader = true;
-            self.hint = Some(
-                "Ctrl+X · n 新建 · w 关闭 · 1-9 跳转 · h/l 切换 · e 编辑器 · p 会话 · Esc 取消"
-                    .into(),
-            );
             return Vec::new();
         }
         if ctrl && matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
@@ -454,8 +451,6 @@ impl App {
 
     /// The key after Ctrl+X. Any key that is not one of these only cancels.
     fn leader_key(&mut self, key: KeyEvent) -> Effects {
-        self.leader = false;
-        self.hint = None;
         let id = self.tabs[self.active].id;
         match key.code {
             KeyCode::Char('n') => {
@@ -492,6 +487,7 @@ impl App {
     /// layout a click picks a tab or the help, and a drag over the timeline
     /// selects text, which is copied when the button is let go.
     pub fn mouse(&mut self, mouse: MouseEvent) -> Effects {
+        self.leader = false;
         if self.cfg.fullscreen
             && mouse.kind == MouseEventKind::Down(MouseButton::Left)
             && let Some(&(_, option)) = self.layout.options.iter().find(|(y, _)| *y == mouse.row)

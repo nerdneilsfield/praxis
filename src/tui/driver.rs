@@ -513,6 +513,7 @@ impl Driver {
             }
             Event::Key(key) => self.app.key(key),
             Event::Paste(text) => {
+                self.app.leader = false;
                 if self.app.board.is_none() {
                     // After `/image ` the paste is the argument, not an attachment.
                     let wants_path = self.app.editor.text().trim_start().starts_with("/image");
@@ -1782,24 +1783,7 @@ impl Driver {
                 .filter(|output| output.status.success())
                 .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
                 .filter(|branch| !branch.is_empty());
-            let numstat = tokio::process::Command::new("git")
-                .arg("-C")
-                .arg(&workspace)
-                .args(["diff", "HEAD", "--numstat"])
-                .output()
-                .await;
-            let changes = numstat
-                .ok()
-                .filter(|output| output.status.success())
-                .map(|output| {
-                    String::from_utf8_lossy(&output.stdout)
-                        .lines()
-                        .filter_map(|line| {
-                            let mut fields = line.split('\t');
-                            Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
-                        })
-                        .fold((0, 0), |(a, d), (x, y): (u64, u64)| (a + x, d + y))
-                });
+            let changes = changed_lines(&workspace).await;
             let _ = tx.send(Msg::Branch(branch, changes));
         });
     }
@@ -2945,4 +2929,50 @@ fn load_tabs(cfg: &WorkerConfig) -> SavedTabs {
         .and_then(|path| std::fs::read(path).ok())
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
+}
+
+/// Lines added and removed against HEAD, untracked files counted as added.
+/// A repository without a commit is compared with the empty tree.
+pub(super) async fn changed_lines(workspace: &std::path::Path) -> Option<(u64, u64)> {
+    let git = |args: &[&str]| {
+        let mut command = tokio::process::Command::new("git");
+        command.arg("-C").arg(workspace).args(args);
+        async move {
+            command
+                .output()
+                .await
+                .ok()
+                .filter(|output| output.status.success())
+        }
+    };
+    let base = if git(&["rev-parse", "--verify", "-q", "HEAD"])
+        .await
+        .is_some()
+    {
+        "HEAD"
+    } else {
+        "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    };
+    let numstat = git(&["diff", base, "--numstat"]).await?;
+    let (mut added, removed) = String::from_utf8_lossy(&numstat.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
+        })
+        .fold((0, 0), |(a, d), (x, y): (u64, u64)| (a + x, d + y));
+    let untracked = git(&["ls-files", "--others", "--exclude-standard", "-z"]).await?;
+    for name in untracked
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|n| !n.is_empty())
+    {
+        let path = workspace.join(String::from_utf8_lossy(name).as_ref());
+        if let Ok(bytes) = tokio::fs::read(path).await {
+            let lines = bytes.iter().filter(|byte| **byte == b'\n').count()
+                + usize::from(bytes.last().is_some_and(|byte| *byte != b'\n'));
+            added += lines as u64;
+        }
+    }
+    Some((added, removed))
 }

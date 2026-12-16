@@ -386,14 +386,10 @@ fn the_leader_key_picks_a_tab_action_and_esc_cancels_it() {
     app.editor.set("draft one");
     // Ctrl+X n opens a tab.
     app.key(ctrl('x'));
-    assert!(
-        app.hint
-            .as_deref()
-            .is_some_and(|hint| hint.contains("n 新建"))
-    );
+    assert!(app.leader);
     app.key(key(KeyCode::Char('n')));
     assert_eq!((app.tabs().len(), app.active()), (2, 1));
-    assert!(app.hint.is_none());
+    assert!(!app.leader);
     // Ctrl+X 1 jumps back, Ctrl+Tab and Ctrl+Shift+Tab step.
     app.key(ctrl('x'));
     app.key(key(KeyCode::Char('1')));
@@ -423,6 +419,54 @@ fn the_leader_key_picks_a_tab_action_and_esc_cancels_it() {
     app.key(ctrl('x'));
     app.key(key(KeyCode::Char('w')));
     assert_eq!(app.tabs().len(), 1);
+
+    // A decision that comes up after Ctrl+X gets its key: n rejects it.
+    app.key(ctrl('x'));
+    app.ask(super::popup::Question::opened(&json!({
+        "decision_id": "d1", "kind": "undo", "diff": "- a",
+    })));
+    let effects = app.key(key(KeyCode::Char('n')));
+    assert!(matches!(
+        effects.as_slice(),
+        [(
+            _,
+            Effect::Answer {
+                accepted: false,
+                ..
+            }
+        )]
+    ));
+    assert_eq!(app.tabs().len(), 1);
+
+    // Ctrl+R after Ctrl+X cancels the leader instead of leaving it half-open.
+    app.key(ctrl('x'));
+    app.key(ctrl('r'));
+    app.key(key(KeyCode::Char('n')));
+    assert_eq!(app.tabs().len(), 1);
+    assert_eq!(app.editor.text(), "n");
+
+    // A click cancels it too.
+    app.key(ctrl('x'));
+    click(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        Position::new(0, 0),
+    );
+    app.key(key(KeyCode::Char('n')));
+    assert_eq!(app.tabs().len(), 1);
+}
+
+#[test]
+fn the_leader_hint_is_on_the_status_line_and_fits_a_phone() {
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    app.key(ctrl('x'));
+    let rows = drawn(&mut app, 60, 20);
+    let text: Vec<String> = rows
+        .iter()
+        .map(|row| row.concat().replace(" ", ""))
+        .collect();
+    assert!(text.iter().any(|row| row.contains("p会话")), "{text:#?}");
 }
 
 #[test]
@@ -1734,6 +1778,38 @@ fn emoji_with_a_variation_selector_count_two_columns_when_wrapping() {
     }
 }
 
+#[tokio::test]
+async fn changed_lines_count_untracked_files_and_work_before_the_first_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    run(&["init", "-q"]);
+    std::fs::write(dir.path().join("new.txt"), "a\nb\nc").unwrap();
+    // No commit yet: the untracked file is all there is.
+    assert_eq!(super::driver::changed_lines(dir.path()).await, Some((3, 0)));
+    run(&["add", "new.txt"]);
+    assert_eq!(super::driver::changed_lines(dir.path()).await, Some((3, 0)));
+    run(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-qm",
+        "x",
+    ]);
+    std::fs::write(dir.path().join("new.txt"), "a\n").unwrap();
+    std::fs::write(dir.path().join("other.txt"), "x\ny\n").unwrap();
+    assert_eq!(super::driver::changed_lines(dir.path()).await, Some((2, 2)));
+}
+
 fn drawn(app: &mut App, width: u16, height: u16) -> Vec<Vec<String>> {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal.draw(|frame| view::fullscreen(app, frame)).unwrap();
@@ -1823,6 +1899,9 @@ fn the_overview_shows_running_jobs_beside_the_column_or_over_its_corner() {
     // A narrow one: it floats inside the column's top right corner.
     let rows = drawn(&mut app, 100, 30);
     assert!(overview_at(&rows).expect("panel") >= 66);
+
+    // Too narrow to float without hiding the conversation: no panel.
+    assert_eq!(overview_at(&drawn(&mut app, 40, 30)), None);
 }
 
 #[test]

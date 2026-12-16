@@ -343,6 +343,12 @@ fn status_line(app: &App, width: u16) -> Line<'static> {
     if let Some(hint) = &app.hint {
         head.push(Span::styled(format!(" · {hint}"), theme::fg(theme::WARN)));
     }
+    if app.leader {
+        head.push(Span::styled(
+            " · ^X: n新建 w关闭 1-9 h/l切换 e编辑 p会话",
+            theme::fg(theme::WARN),
+        ));
+    }
     let jobs = app.active_jobs_count();
     if jobs > 0 {
         head.push(Span::styled(
@@ -1276,6 +1282,10 @@ fn overview(app: &App, body: Rect, limit: u16, buffer: &mut Buffer) {
     if jobs.is_empty() && added + removed == 0 {
         return;
     }
+    let beside = limit > body.right() + OVERVIEW_WIDTH;
+    if !beside && body.width < 2 * OVERVIEW_WIDTH {
+        return;
+    }
     let width = OVERVIEW_WIDTH.min(body.width);
     let inner = width.saturating_sub(2);
     let mut lines = Vec::new();
@@ -1310,7 +1320,7 @@ fn overview(app: &App, body: Rect, limit: u16, buffer: &mut Buffer) {
         ]));
     }
     let height = (lines.len() as u16 + 2).min(body.height);
-    let x = if limit > body.right() + width {
+    let x = if beside {
         limit - width
     } else {
         body.right() - width
