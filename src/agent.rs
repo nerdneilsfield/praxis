@@ -1413,8 +1413,14 @@ impl Session {
             self.history.turn_id().to_owned(),
         ));
         if let Some(goal) = self.history.goal_state()?.filter(|goal| !goal.done) {
+            let mut text = format!("Active goal:\n{}", goal.text);
+            let items = self.history.todo_items()?;
+            if !items.is_empty() {
+                text.push_str("\n\nTodo:\n");
+                text.push_str(&todo::list(&items));
+            }
             input.push(note_item(
-                format!("Active goal:\n{}", goal.text),
+                text,
                 self.history.written_seq(),
                 self.history.turn_id(),
             ));

@@ -433,7 +433,7 @@ fn goal_done_runs_check_and_the_next_turn_gets_the_goal_note() -> Result<()> {
     let mut session = Session::create(&config)?;
     let replies = vec![
         json!({"output":[{"type":"function_call","name":"python","call_id":"set","arguments":json!({
-            "command":"g = await praxis.goal.set('ship the goal')\nprint(g['text'], g['done'])"
+            "command":"g = await praxis.goal.set('ship the goal')\nawait praxis.todo.set(['write ready'])\nprint(g['text'], g['done'])"
         }).to_string()}]}),
         final_text("goal set"),
         json!({"output":[{"type":"function_call","name":"python","call_id":"done","arguments":json!({
@@ -451,7 +451,7 @@ fn goal_done_runs_check_and_the_next_turn_gets_the_goal_note() -> Result<()> {
     let input = model.requests[2]["input"].as_array().unwrap();
     assert_eq!(
         input.last().unwrap()["content"],
-        "Active goal:\nship the goal",
+        "Active goal:\nship the goal\n\nTodo:\n1. [pending] write ready\n",
         "{input:?}"
     );
     let outputs: Vec<Value> = model.requests[3]["input"]

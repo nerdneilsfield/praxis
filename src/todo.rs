@@ -100,10 +100,16 @@ pub(crate) fn note(items: &[TodoItem]) -> String {
     if items.is_empty() {
         text.push_str("(empty)\n");
     }
-    for item in items {
-        text.push_str(&format!("{}. [{}] {}\n", item.id, item.status, item.text));
-    }
+    text.push_str(&list(items));
     text
+}
+
+/// One line per item: `id. [status] text`.
+pub(crate) fn list(items: &[TodoItem]) -> String {
+    items
+        .iter()
+        .map(|item| format!("{}. [{}] {}\n", item.id, item.status, item.text))
+        .collect()
 }
 
 pub(crate) fn parse_items(payload: &Value) -> Result<Vec<TodoItem>> {
