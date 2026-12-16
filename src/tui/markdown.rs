@@ -2,7 +2,7 @@
 //! and how a closed part looks.
 
 use super::theme;
-use pulldown_cmark::{Event, Options, Parser};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
@@ -33,16 +33,81 @@ pub fn closed_prefix(text: &str) -> usize {
 /// Whether a rendered line belongs to a code block. Code lines fill their row
 /// with a background and are the only lines that do.
 pub fn is_code(line: &Line<'_>) -> bool {
-    line.style.bg == Some(theme::CODE_BG)
+    line.style.bg == Some(theme::code_bg())
+}
+
+/// Replace math and mermaid diagrams by Unicode text, so that the markdown
+/// renderer below only sees plain text and code blocks. Inline math becomes
+/// text when it fits on one row; display math and diagrams become code blocks.
+/// Anything that does not render, or is wider than `width`, stays as written.
+fn typeset(text: &str, width: u16) -> String {
+    let room = usize::from(width).saturating_sub(2);
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let mut diagram: Option<String> = None;
+    for (event, range) in Parser::new_ext(text, Options::all()).into_offset_iter() {
+        match event {
+            Event::InlineMath(source) => {
+                if let Ok(math) = mdwright_latex::render_unicode_math(&source)
+                    && let [row] = math.lines()
+                {
+                    let escaped = row
+                        .chars()
+                        .flat_map(|c| {
+                            c.is_ascii_punctuation()
+                                .then_some('\\')
+                                .into_iter()
+                                .chain([c])
+                        })
+                        .collect();
+                    edits.push((range, escaped));
+                }
+            }
+            Event::DisplayMath(source) => {
+                if let Ok(math) = mdwright_latex::render_unicode_math(&source) {
+                    edits.push((
+                        range,
+                        fenced(math.lines().iter().map(String::as_str), "\n\n"),
+                    ));
+                }
+            }
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info)))
+                if info.split_whitespace().next() == Some("mermaid") =>
+            {
+                diagram = Some(String::new());
+            }
+            Event::Text(code) if let Some(source) = &mut diagram => source.push_str(&code),
+            Event::End(TagEnd::CodeBlock) if let Some(source) = diagram.take() => {
+                if let Ok(art) = mermaid_text::render_with_width(&source, Some(room))
+                    && art.lines().all(|row| Span::raw(row).width() <= room)
+                {
+                    edits.push((range, fenced(art.lines(), "")));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut text = text.to_owned();
+    for (range, replacement) in edits.into_iter().rev() {
+        text.replace_range(range, &replacement);
+    }
+    text
+}
+
+fn fenced<'a>(rows: impl Iterator<Item = &'a str>, margin: &str) -> String {
+    let body = rows.map(str::trim_end).collect::<Vec<_>>().join("\n");
+    format!("{margin}```\n{body}\n```\n{margin}")
 }
 
 /// Render markdown as styled lines: headings, quotes and code blocks are
 /// shown by their style, without the `#`, `>` and fence characters.
 pub fn render(text: &str, width: u16) -> Vec<Line<'static>> {
-    let options = tui_markdown::Options::default().table_width(width.max(1));
+    let options = tui_markdown::Options::default()
+        .table_width(width.max(1))
+        .code_theme(theme::code_theme());
+    let text = typeset(text, width);
     let mut in_code = false;
     let mut lines = Vec::new();
-    for line in tui_markdown::from_str_with_options(text, &options).lines {
+    for line in tui_markdown::from_str_with_options(&text, &options).lines {
         let style = line.style;
         let mut spans = line
             .spans
@@ -59,7 +124,7 @@ pub fn render(text: &str, width: u16) -> Vec<Line<'static>> {
                 span.style.bg = None;
             }
             spans.insert(0, Span::raw("  "));
-            lines.push(Line::from(spans).style(Style::default().bg(theme::CODE_BG)));
+            lines.push(Line::from(spans).style(Style::default().bg(theme::code_bg())));
             continue;
         }
         if first.len() <= 7 && first.ends_with(' ') && first.trim_end().bytes().all(|b| b == b'#') {
@@ -73,4 +138,30 @@ pub fn render(text: &str, width: u16) -> Vec<Line<'static>> {
         lines.push(Line::from(spans).style(style));
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render;
+
+    fn text(markdown: &str, width: u16) -> String {
+        render(markdown, width)
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn math_and_mermaid_become_unicode_text() {
+        let markdown = "Inline: $x^2 + \\alpha_1 * 2$ and $\\mathbb{R}$, `$x^2$`.\n\n$$\n\\sum_{i=1}^{n} i = \\frac{n(n+1)}{2}\n$$\n\n```mermaid\ngraph LR\n  A[Start] --> B[End]\n```\n";
+        insta::assert_snapshot!("math_and_mermaid", text(markdown, 60));
+        // Too narrow for the diagram: the source block stays.
+        assert!(text(markdown, 12).contains("graph LR"));
+    }
 }

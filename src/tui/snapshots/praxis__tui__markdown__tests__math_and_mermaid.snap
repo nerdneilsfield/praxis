@@ -1,0 +1,13 @@
+---
+source: src/tui/markdown.rs
+expression: "text(markdown, 60)"
+---
+Inline: x²+α₁*2 and $\mathbb{R}$, $x^2$.
+
+         n(n+1)
+  ∑ⁿᵢ₌₁i=──────
+           2
+
+  ┌───────┐     ┌─────┐
+  │ Start │────▸│ End │
+  └───────┘     └─────┘

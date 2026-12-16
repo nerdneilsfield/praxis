@@ -48,6 +48,7 @@ pub struct WorkerConfig {
     pub new_sandbox: Option<SandboxMode>,
     /// The whole session runs on the alternate screen with the mouse captured.
     pub fullscreen: bool,
+    pub theme: crate::config::TuiTheme,
 }
 
 pub enum Link {

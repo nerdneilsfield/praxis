@@ -169,7 +169,7 @@ impl Exec {
     /// are marked as code so that they are not wrapped there.
     fn full(&self, width: u16) -> Vec<Line<'static>> {
         let mut lines = vec![self.header(width)];
-        let code = Style::default().bg(theme::CODE_BG);
+        let code = Style::default().bg(theme::code_bg());
         for line in self.code.lines() {
             lines.push(Line::styled(format!("  {line}"), code));
         }

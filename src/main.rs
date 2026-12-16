@@ -891,6 +891,7 @@ fn cli() -> Result<ExitCode> {
             let opts = options(&global, Some(&start));
             prepare_trust_local(&opts)?;
             let config = Config::load(opts)?;
+            let tui = praxis::config::Tui::load(global.config.as_deref())?;
             let worker_cfg = WorkerConfig {
                 workspace: config.workspace.clone(),
                 tabs_dir: (!inline).then(|| config.state_dir.join("tui-tabs")),
@@ -904,8 +905,8 @@ fn cli() -> Result<ExitCode> {
                 remote: None,
                 sandbox: config.sandbox.mode,
                 new_sandbox: global.sandbox,
-                fullscreen: !inline
-                    && praxis::config::Tui::load(global.config.as_deref())?.fullscreen,
+                fullscreen: !inline && tui.fullscreen,
+                theme: tui.theme,
             };
             run_tui(target, worker_cfg, None, None, prompt)?;
             return Ok(ExitCode::SUCCESS);
@@ -971,6 +972,9 @@ fn cli() -> Result<ExitCode> {
         let resolved_cfg = rpc_format::config_field(&show_cfg, "config");
         let model = start.model.or(default_model);
         let effort = start.effort.or(default_effort);
+        // A remote `--config` names a file over there; this one is local.
+        let tui =
+            praxis::config::Tui::load(global.config.as_deref().filter(|_| !target.is_remote()))?;
         let worker_cfg = WorkerConfig {
             workspace: PathBuf::from(resolved_ws),
             state_dir: PathBuf::from(resolved_state),
@@ -985,12 +989,8 @@ fn cli() -> Result<ExitCode> {
             sandbox: SandboxMode::parse(rpc_format::config_field(&show_cfg, "sandbox.mode"))
                 .unwrap_or_default(),
             new_sandbox: global.sandbox,
-            // A remote `--config` names a file over there; this one is local.
-            fullscreen: !inline
-                && praxis::config::Tui::load(
-                    global.config.as_deref().filter(|_| !target.is_remote()),
-                )?
-                .fullscreen,
+            fullscreen: !inline && tui.fullscreen,
+            theme: tui.theme,
         };
         run_tui(target, worker_cfg, Some(client), session, prompt)?;
         return Ok(ExitCode::SUCCESS);

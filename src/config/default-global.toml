@@ -24,6 +24,8 @@ approval = "on-request"
 
 [tui]
 fullscreen = true
+# 配色：auto 在启动时查询终端背景色，无法判断时用深色；也可设为 dark 或 light。
+theme = "auto"
 
 [agents]
 max_running = 4

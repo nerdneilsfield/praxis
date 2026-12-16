@@ -411,11 +411,25 @@ pub struct Tui {
     /// Take the alternate screen and the mouse for the whole session instead
     /// of writing the conversation into the terminal's scrollback.
     pub fullscreen: bool,
+    /// The palette for the terminal's background. `auto` asks the terminal.
+    pub theme: TuiTheme,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum TuiTheme {
+    #[default]
+    Auto,
+    Dark,
+    Light,
 }
 
 impl Default for Tui {
     fn default() -> Self {
-        Self { fullscreen: true }
+        Self {
+            fullscreen: true,
+            theme: TuiTheme::Auto,
+        }
     }
 }
 

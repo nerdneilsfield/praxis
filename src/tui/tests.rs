@@ -97,6 +97,7 @@ fn app() -> App {
         sandbox: crate::config::SandboxMode::WorkspaceWrite,
         new_sandbox: None,
         fullscreen: false,
+        theme: crate::config::TuiTheme::Dark,
     };
     let mut app = App::new(cfg, Some("local/model".into()), None);
     app.session = Some("s1".into());

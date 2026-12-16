@@ -198,6 +198,7 @@ pub fn run(
         restore();
         hook(info);
     }));
+    theme::init(app.cfg.theme);
     let (width, height, top) = setup()?;
     let (tx, rx) = unbounded_channel();
     // SIGTERM and SIGHUP end the terminal the way Ctrl+Q does, so the screen
