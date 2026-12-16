@@ -7,6 +7,10 @@ use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
+use std::{
+    collections::HashMap,
+    sync::{LazyLock, Mutex},
+};
 
 /// Byte length of the part of `text` that no later text can change: all
 /// top-level blocks (paragraph, list, code block, table, ...) except the last.
@@ -47,9 +51,7 @@ fn typeset(text: &str, width: u16) -> String {
     for (event, range) in Parser::new_ext(text, Options::all()).into_offset_iter() {
         match event {
             Event::InlineMath(source) => {
-                if let Ok(math) = mdwright_latex::render_unicode_math(&source)
-                    && let [row] = math.lines()
-                {
+                if let Some(row) = math(&source).filter(|math| !math.contains('\n')) {
                     let escaped = row
                         .chars()
                         .flat_map(|c| {
@@ -63,11 +65,8 @@ fn typeset(text: &str, width: u16) -> String {
                 }
             }
             Event::DisplayMath(source) => {
-                if let Ok(math) = mdwright_latex::render_unicode_math(&source) {
-                    edits.push((
-                        range,
-                        fenced(math.lines().iter().map(String::as_str), "\n\n"),
-                    ));
+                if let Some(math) = math(&source) {
+                    edits.push((range, fenced(math.lines(), "\n\n")));
                 }
             }
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info)))
@@ -77,9 +76,7 @@ fn typeset(text: &str, width: u16) -> String {
             }
             Event::Text(code) if let Some(source) = &mut diagram => source.push_str(&code),
             Event::End(TagEnd::CodeBlock) if let Some(source) = diagram.take() => {
-                if let Ok(art) = mermaid_text::render_with_width(&source, Some(room))
-                    && art.lines().all(|row| Span::raw(row).width() <= room)
-                {
+                if let Some(art) = diagram_art(&source, room) {
                     edits.push((range, fenced(art.lines(), "")));
                 }
             }
@@ -91,6 +88,43 @@ fn typeset(text: &str, width: u16) -> String {
         text.replace_range(range, &replacement);
     }
     text
+}
+
+/// Every frame lays out the whole history again, so rendered math and
+/// diagrams are remembered by what they were made from. The map is dropped
+/// when it grows large.
+static RENDERED: LazyLock<Mutex<HashMap<Key, Option<String>>>> = LazyLock::new(Default::default);
+
+/// Math or diagram, its source, and the room it was fitted to.
+type Key = (bool, String, usize);
+
+fn remembered(key: Key, render: impl FnOnce() -> Option<String>) -> Option<String> {
+    let mut map = RENDERED.lock().unwrap();
+    if let Some(done) = map.get(&key) {
+        return done.clone();
+    }
+    let done = render();
+    if map.len() >= 512 {
+        map.clear();
+    }
+    map.insert(key, done.clone());
+    done
+}
+
+fn math(source: &str) -> Option<String> {
+    remembered((false, source.to_owned(), 0), || {
+        let math = mdwright_latex::render_unicode_math(source).ok()?;
+        Some(math.lines().join("\n"))
+    })
+}
+
+fn diagram_art(source: &str, room: usize) -> Option<String> {
+    remembered((true, source.to_owned(), room), || {
+        let art = mermaid_text::render_with_width(source, Some(room)).ok()?;
+        art.lines()
+            .all(|row| Span::raw(row).width() <= room)
+            .then_some(art)
+    })
 }
 
 fn fenced<'a>(rows: impl Iterator<Item = &'a str>, margin: &str) -> String {
