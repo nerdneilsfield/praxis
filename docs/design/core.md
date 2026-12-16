@@ -186,7 +186,7 @@ Core 通过会话收件箱读取补充消息。工具调用和结果全部配对
 
 ## 模型、凭据与成本
 
-Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四类协议共用同一套会话语义，适配器负责转换协议与用量统计。模型由 `<provider>/<id>` 唯一标识，选择结果随会话保存，切换模型后仍可继续同一份工作。更新 provider 模型目录与更新运行时是两件独立的事；`praxis auth login --custom` 接入的自定义 provider 将 API key 存入 `auth.json`、endpoint 与模型条目存入 `models.json`，后续 `praxis models --refresh` 会从其 `/models` 端点重拉模型列表并保留手工设置的名称、上下文窗口与单价。
+Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四类协议共用同一套会话语义，适配器负责转换协议与用量统计。用户消息带图片时，请求时按 `sha256` 从 `<state_dir>/blobs` 读出字节，依次转成 `input_image`（Responses 与 Codex，data URL）、`image_url`（Chat Completions，data URL）和 `image`（Anthropic，base64 source）；重放历史时每次请求都会带上这些图片，上下文估算每张图片按固定 1500 token 计。压缩请求里的图片只留 `[image #n · 宽×高 · 文件名]` 文本引用，摘要不含图片字节。模型由 `<provider>/<id>` 唯一标识，选择结果随会话保存，切换模型后仍可继续同一份工作。更新 provider 模型目录与更新运行时是两件独立的事；`praxis auth login --custom` 接入的自定义 provider 将 API key 存入 `auth.json`、endpoint 与模型条目存入 `models.json`，后续 `praxis models --refresh` 会从其 `/models` 端点重拉模型列表并保留手工设置的名称、上下文窗口与单价。
 
 `/models` 端点通常只返回模型 `id`，没有上下文窗口和价格，导致上下文预算按 `128000` 默认值估算、费用显示为未知。为此目录在合并完内置目录、`catalog.cache` 与 `models.json` 之后，用 models.dev 与 LiteLLM 两份公开数据补齐仍然缺失的字段，已配置的值一律不动。名称按小写、去路由前缀、版本号 `.` 与 `-` 等同、去日期与 `:free` 等后缀逐层匹配，同名候选优先取模型厂商的原价。provider 的 `/models` 自己报告了上下文窗口时直接采用。公开数据由 daemon 在后台下载，结果写入状态目录的 `model-metadata.json`，超过 24 小时才更新；同一个后台循环也按期刷新内置目录，并每天同步一次自定义 provider 的模型列表。加载配置只读这个文件，因此离线和首次启动都不会阻塞，只是暂时没有补齐的数据；TUI 接入自定义 provider 时会先补下载，手动刷新也会重新下载。
 
@@ -238,7 +238,7 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 | `sandbox_changed` | 生命周期 | `mode`（`workspace-write`、`read-only` 或 `off`）；会话覆盖只影响 build 模式的 mode，`network`、`writable_roots`、`approval` 取配置，plan 模式强制 `read-only` 与 `approval = never` |
 | `process_started` | 生命周期 | `id`（产物编号）、`command`、`started_at`（Unix 毫秒时间戳）；`process.start` 启动后台进程时写入（分叉时不复制） |
 | `process_exited` | 生命周期 | `id`、`exitCode`（整数或 `null`）、`ended_at`（Unix 毫秒时间戳），可选 `unknown`（崩溃恢复补写为 `true`）；后台进程退出、被停止或回合结束清理时写入（分叉时不复制） |
-| `user_message` | 对话内容 | `role`、`content`，可选 `source_seq`、`origin`、`from`、`from_name`、`depth`、`kind`、`question_id` |
+| `user_message` | 对话内容 | `role`、`content`，可选 `source_seq`、`origin`、`from`、`from_name`、`depth`、`kind`、`question_id`、`images`（`[{sha256, mime, width, height, name?}]`，图片内容在 `<state_dir>/blobs/<sha256>.<扩展名>`，同一内容只存一份） |
 | `model_output` | 对话内容 | 模型输出项 JSON 数组 |
 | `model_usage` | 对话计量 | `purpose`、`input_tokens`、`cached_input_tokens`、`cache_creation_tokens`、`output_tokens`、`cost_usd`、`first_token_ms` |
 | `execution_started` | 程序执行 | 模型调用为 `execution_id`、`call_id`；用户运行的程序（`Execute` 回合）以 `python`、`command` 代替 `call_id` |

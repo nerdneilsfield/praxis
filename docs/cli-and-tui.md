@@ -168,6 +168,8 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 | 发送与编辑 | `Ctrl+_` / `Ctrl+7` | 撤销编辑框内上一步编辑操作 |
 | 发送与编辑 | `↑` / `↓` | 补全菜单显示时移动选中项；否则空草稿或在第一条屏幕行按 `↑` 上翻历史输入，浏览中在最后一条屏幕行按 `↓` 下翻 |
 | 发送与编辑 | `Tab` | 补全斜杠命令或工作区路径（命令参数就位时补全命令与空格） |
+| 发送与编辑 | `Ctrl+V` | 读取系统剪贴板里的图片（Linux 同时支持 Wayland 与 X11），缩到长边 2048 px 以内后附在光标处，显示为 `[image #n]`；剪贴板里没有图片时不做任何事。把标记从草稿里删掉，对应的图片随之去掉。图片只随直接发出的消息走，会话忙碌需要排队时会提示等回合结束再发 |
+| 发送与编辑 | 粘贴图片路径 | 粘贴的内容恰好是一个存在的图片文件的绝对路径或 `file://` URL（终端拖放文件时就是这样）时，附上图片，而不是插入路径文字 |
 | 发送与编辑 | `Ctrl+Z` | 撤回收件箱中最近一条 `queue` 消息，把原文放回输入框前部 |
 | 取消与退出 | `Esc` | 逐层退出：最上层弹窗 → 收起当前活动执行详情 → 缩回半屏/全屏输入框 → 取消当前活动回合 |
 | 取消与退出 | `Ctrl+C` | 回合运行中取消回合；空闲且有草稿时清空草稿；空闲且草稿为空时在 2 秒内连按两次退出 |
@@ -207,6 +209,7 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 | 账户与模型 | `/login`（可选 `<provider> [--account <name>]` 或 `custom [<provider>] [--account <name>]`）、`/logout <provider> [--account <name>]`、`/auth use <provider> [--account <name>]`、`/auth status`、`/models [refresh]`、`/model [<name>]`、`/effort [<level>]` |
 | 多会话与标签页 | `/new`、`/close`、`/board`、`/sessions`（别名 `/resume`）、`/name <名字>`、`/watches`、`/jobs`、`/schedule [<spec> <prompt>]`（`<spec>` 支持 `10m`、`every:30m`、`"cron:0 9 * * 1-5"`）、`/fork [<prompt>]`（带 `<prompt>` 时切换到分叉后立即把它作为分叉的第一条消息发送）、`/btw <question>`（旁路提问，答复显示在可 `Esc` 关闭的浮层里，不进入对话、不影响运行中的回合，回合运行中也可用；用量记入 `model_usage`，`purpose` 为 `btw`，也计入 `/auto` 的费用预算） |
 | 回合与收件箱控制 | `/cancel`、`/steer <text>`、`/redirect <text>`、`/requeue <seq>` |
+| 图片 | `/image <path>`：把 png、jpeg、gif 或 webp 文件附在输入框（相对路径按工作区解析）；全屏模式在消息下方显示图片，inline 模式只显示 `[image #n · 宽×高 · 文件名]` 一行 |
 | 结果与撤销 | `/copy`（本机 macOS 用 `pbcopy`，其余环境经 OSC 52 复制最后答复）、`/diff`（相对 `HEAD` 含未跟踪文件）、`/revert` |
 | 上下文与记忆 | `/context`、`/usage`、`/fold [<seq>]`、`/unfold`、`/pin <seq>`、`/unpin <seq>`、`/compact`、`/reload`、`/refine [global]`、`/distill <goal>` |
 | 拷问 | `/grill <主题>`：发送一条普通消息，内容是内置模板，要求模型先调研代码，再用 `praxis.ask_user` 每轮问 1–4 个会实质改变结果的问题（第一个选项是推荐项并说明理由），问到没有未决问题为止，最后输出共识摘要并单独列出未定条目 |

@@ -34,7 +34,7 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 
 | 记录类型 | 来源 | 写入回滚区时显示 |
 | --- | --- | --- |
-| 用户消息 | `user_message` 及带 `source_seq` 的交付 | `你 ›` 后接原文，末尾附淡色 `#seq` |
+| 用户消息 | `user_message` 及带 `source_seq` 的交付 | `你 ›` 后接原文，末尾附淡色 `#seq`；带图片时其下每张图一行淡色 `[image #n · 宽×高 · 文件名]`，全屏模式再在卡片下方留出 10 行，用 `ratatui-image` 画出图片（该区域整块在屏内时才画，否则只剩那一行），inline 模式只有那一行 |
 | 答复 | `delta` 增量与 `model_output` / `turn_finished` | 经 `tui-markdown` 渲染后的样式文本 |
 | 叙述 | 工具调用之间的模型中间文字 | 与答复同样保留渲染，不因工具运行而丢弃 |
 | 思维链 | `reasoning_delta` 增量；重开会话时取 `model_output` 中 `function_call` 条目的 `reasoning_content` | 默认折叠为一行淡色 `▸ 思考 · N 字`，`Ctrl+R` 切到“全部展开”后在其下列出全文；`Ctrl+T` 完整记录总是展开 |
@@ -54,6 +54,7 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 | 忙碌提交输入 | `inbox/queue` |
 | `/steer`、`/redirect` | `inbox/steer`、`inbox/redirect`（附当前 `turn_id`） |
 | `Ctrl+Z` | `inbox/dismiss` 最近一条待交付排队消息 |
+| `Ctrl+V`、粘贴图片路径、`/image <path>` | 本地读取剪贴板图片或图片文件，缩放后以 `[image #n]` 标记附在输入框；随 `turn/start` 的 `images` 发送，不经 `inbox/queue` |
 | `/compact`、`/refine`、`/distill`、`!sh`、`!py` | `turn/start` 对应变体（`!sh`、`!py` 为 `Execute`） |
 | `/model`、`/effort`、`/goal` 设置或清除、`/auto`、`/fold`、`/unfold`、`/pin`、`/unpin`、`/reload`、`/todo` 修改、`/plan`、`/sandbox` | `control/apply`（`/auto` 与修改中的 `/todo`、`/plan`、`/sandbox` 在回合运行中也会受理；其中运行中的 `set_todo`、`set_mode` 与 `set_sandbox` 经 steer 队列交由运行中回合写入） |
 | `/schedule`、`/schedule <spec> <prompt>`、定时任务框内按 `d` | `schedule/list`、`schedule/add`、`schedule/remove` |
