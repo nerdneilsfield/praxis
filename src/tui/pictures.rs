@@ -50,8 +50,13 @@ impl Pictures {
         std::mem::take(&mut self.missing)
     }
 
-    /// An image file arrived; an empty one stands for a failed fetch.
+    /// An image file arrived; an empty one stands for a failed fetch, so it
+    /// is not cached and the next frame asks for it again.
     pub fn insert(&mut self, sha256: String, file: Vec<u8>) {
+        if file.is_empty() {
+            self.asked.remove(&sha256);
+            return;
+        }
         self.files.insert(sha256, file);
     }
 
@@ -84,5 +89,35 @@ impl Pictures {
             let area = Rect::new(area.x, area.y, area.width.min(COLUMNS), area.height);
             StatefulImage::default().render(area, buffer, protocol);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image(sha: &str) -> ImageRef {
+        ImageRef {
+            sha256: sha.to_owned(),
+            mime: "image/png".to_owned(),
+            width: 8,
+            height: 8,
+            name: None,
+        }
+    }
+
+    #[test]
+    fn a_failed_fetch_is_not_cached_and_is_asked_again() {
+        let mut pictures = Pictures::new();
+        let image = image("sha");
+        let area = Rect::new(0, 0, 10, 10);
+        let mut buffer = Buffer::empty(area);
+        pictures.draw(&image, area, &mut buffer);
+        assert_eq!(pictures.take_missing(), vec!["sha"]);
+        pictures.insert("sha".to_owned(), Vec::new());
+        assert!(!pictures.files.contains_key("sha"));
+        let mut buffer = Buffer::empty(area);
+        pictures.draw(&image, area, &mut buffer);
+        assert_eq!(pictures.take_missing(), vec!["sha"]);
     }
 }

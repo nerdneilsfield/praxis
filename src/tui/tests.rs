@@ -5,7 +5,7 @@ use super::{
     app::{App, Thinking},
     cell::Cell,
     popup::{self, PickerKind, PickerRow},
-    state::{Effect, Link, WorkerConfig},
+    state::{Effect, Link, Reply, WorkerConfig},
     term::Term,
     view,
 };
@@ -1527,4 +1527,44 @@ fn recalled_history_has_no_attachments_and_the_draft_keeps_its_own() {
     app.key(key(KeyCode::Down));
     assert_eq!(app.editor.text(), "[image #1]");
     assert_eq!(app.editor.attached().len(), 1);
+}
+
+#[test]
+fn restoring_a_queued_message_merges_its_images_before_the_draft_images() {
+    let image = |name: &str| crate::rpc::types::ImageInput {
+        mime: "image/png".into(),
+        data: name.into(),
+        name: None,
+    };
+    let mut app = app();
+    let id = app.tabs()[app.active()].id;
+    let tab = app.find(id).unwrap();
+    tab.editor.set("draft");
+    tab.editor.attach(image("draft-image"));
+    tab.editor.set("draft [image #1]");
+    let effects = tab.reply(
+        Reply::Queued {
+            text: "[image #1] queued".into(),
+            images: vec![image("queued-image")],
+            replaces: None,
+        },
+        Err("connection lost".into()),
+    );
+    assert!(effects.is_empty());
+    assert_eq!(tab.editor.text(), "[image #1] queued\n\ndraft [image #2]");
+    let attached: Vec<_> = tab
+        .editor
+        .attached()
+        .into_iter()
+        .map(|image| image.data)
+        .collect();
+    assert_eq!(attached, ["queued-image", "draft-image"]);
+    assert_eq!(
+        tab.editor.expanded(),
+        "[image #1] queued\n\ndraft [image #2]"
+    );
+    tab.editor.clear();
+    tab.editor.prepend("[image #1]", vec![image("only")]);
+    assert_eq!(tab.editor.text(), "[image #1]");
+    assert_eq!(tab.editor.attached().len(), 1);
 }

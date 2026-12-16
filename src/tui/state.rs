@@ -78,6 +78,7 @@ pub struct InboxItem {
     pub seq: i64,
     pub kind: InboxKind,
     pub text: String,
+    pub images: Vec<ImageRef>,
     pub origin: Option<String>,
     /// The turn a steer or redirect was sent to.
     pub turn: Option<String>,
@@ -91,14 +92,11 @@ pub struct InboxItem {
 pub enum Reply {
     Queued {
         text: String,
+        images: Vec<ImageInput>,
         replaces: Option<i64>,
     },
     Steered,
     Redirected,
-    Dismissed {
-        seq: i64,
-        text: String,
-    },
     /// A message the board sent to a session; the board shows the outcome.
     Told,
 }
@@ -123,10 +121,6 @@ pub enum InboxAction {
         text: String,
         images: Vec<ImageInput>,
         turn: String,
-    },
-    Dismiss {
-        session: String,
-        seq: i64,
     },
 }
 
@@ -170,6 +164,13 @@ pub enum Effect {
     PasteImage,
     /// `/image <path>`: attach an image file.
     AttachImage(String),
+    /// Ctrl+Z: take a queued message, with its images, back into the draft.
+    Dismiss {
+        session: String,
+        seq: i64,
+        text: String,
+        images: Vec<ImageRef>,
+    },
     Undo(String),
     Send(InboxAction, Reply),
     Complete(String),
@@ -980,6 +981,7 @@ impl Tab {
                     seq: event.seq,
                     kind,
                     text: payload["text"].as_str().unwrap_or_default().to_owned(),
+                    images: serde_json::from_value(payload["images"].clone()).unwrap_or_default(),
                     origin: origin(payload),
                     turn: payload["target_turn"].as_str().map(str::to_owned),
                     delivered: false,
@@ -1109,13 +1111,8 @@ impl Tab {
         let frame = match result {
             Ok(frame) => frame,
             Err(error) => {
-                match reply {
-                    Reply::Queued { text, .. } => self.editor.prepend(&text),
-                    Reply::Dismissed { seq, .. } if error.contains("already delivered") => {
-                        self.hint = Some(format!("#{seq} 已交付 · 模型已收到"));
-                        return Vec::new();
-                    }
-                    _ => {}
+                if let Reply::Queued { text, images, .. } = reply {
+                    self.editor.prepend(&text, images);
                 }
                 self.hint = Some(error);
                 return Vec::new();
@@ -1148,13 +1145,24 @@ impl Tab {
             }
             Reply::Redirected => self.hint = Some(format!("正在改向 · #{seq}")),
             Reply::Told => {}
-            Reply::Dismissed { seq, text } => {
-                self.inbox.retain(|item| item.seq != seq);
-                self.editor.prepend(&text);
-                self.hint = Some(format!("#{seq} 已取回草稿"));
-            }
         }
         Vec::new()
+    }
+
+    /// The daemon answered a withdrawn queued message; put its text and images
+    /// back in front of the draft.
+    pub fn dismissed(&mut self, seq: i64, text: String, result: Result<Vec<ImageInput>, String>) {
+        match result {
+            Ok(images) => {
+                self.inbox.retain(|item| item.seq != seq);
+                self.editor.prepend(&text, images);
+                self.hint = Some(format!("#{seq} 已取回草稿"));
+            }
+            Err(error) if error.contains("already delivered") => {
+                self.hint = Some(format!("#{seq} 已交付 · 模型已收到"));
+            }
+            Err(error) => self.hint = Some(error),
+        }
     }
 
     // ---- input ------------------------------------------------------------
@@ -1415,16 +1423,12 @@ impl Tab {
         let Some(session) = self.session.clone() else {
             return Vec::new();
         };
-        vec![Effect::Send(
-            InboxAction::Dismiss {
-                session,
-                seq: item.seq,
-            },
-            Reply::Dismissed {
-                seq: item.seq,
-                text: item.text,
-            },
-        )]
+        vec![Effect::Dismiss {
+            session,
+            seq: item.seq,
+            text: item.text,
+            images: item.images,
+        }]
     }
 
     // ---- popups -----------------------------------------------------------
@@ -1983,10 +1987,14 @@ impl Tab {
             InboxAction::Queue {
                 session,
                 text: text.clone(),
+                images: images.clone(),
+                replaces,
+            },
+            Reply::Queued {
+                text,
                 images,
                 replaces,
             },
-            Reply::Queued { text, replaces },
         )])
     }
 

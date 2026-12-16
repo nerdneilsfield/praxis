@@ -24,15 +24,15 @@ use crate::{
             ImageInput, InboxDismissParams, InboxDismissResult, InboxQueueParams, InboxQueueResult,
             InboxRedirectParams, InboxRedirectResult, InboxSteerParams, InboxSteerResult,
             ModelsListParams, ScheduleAddParams, ScheduleInfo, ScheduleListParams,
-            ScheduleListResult, ScheduleRemoveParams, SessionBlobParams, SessionBlobResult, SessionBtwParams, SessionBtwResult,
-            SessionCreateParams, SessionCreateResult, SessionForkResult, SessionHistoryParams,
-            SessionHistoryResult, SessionIdParams, SessionNameParams, SessionNameResult,
-            SessionNotification, SessionRevertResult, SessionRunState, SessionSummary,
-            SessionWatchesParams, SessionWatchesResult, SessionsListParams, SessionsListResult,
-            TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
-            WatchNotification, WorkspaceCompleteParams, WorkspaceCompleteResult,
-            WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceTrustParams,
-            WorkspaceTrustResult,
+            ScheduleListResult, ScheduleRemoveParams, SessionBlobParams, SessionBlobResult,
+            SessionBtwParams, SessionBtwResult, SessionCreateParams, SessionCreateResult,
+            SessionForkResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
+            SessionNameParams, SessionNameResult, SessionNotification, SessionRevertResult,
+            SessionRunState, SessionSummary, SessionWatchesParams, SessionWatchesResult,
+            SessionsListParams, SessionsListResult, TurnCancelParams, TurnCancelResult,
+            TurnStartParams, TurnStartResult, WatchNotification, WorkspaceCompleteParams,
+            WorkspaceCompleteResult, WorkspaceConfigParams, WorkspaceDiffParams,
+            WorkspaceDiffResult, WorkspaceTrustParams, WorkspaceTrustResult,
         },
     },
     schedule::format_local,
@@ -112,6 +112,12 @@ enum Msg {
     Renamed(String, String),
     Moot(String),
     Reply(u64, Reply, std::result::Result<Value, String>),
+    Dismissed {
+        tab: u64,
+        seq: i64,
+        text: String,
+        images: std::result::Result<Vec<crate::rpc::types::ImageInput>, String>,
+    },
     Ready(std::result::Result<(), String>),
     #[allow(clippy::type_complexity)]
     Control(
@@ -744,6 +750,17 @@ impl Driver {
                 Vec::new()
             }
             Msg::Reply(tab, reply, result) => self.app.reply(tab, reply, result),
+            Msg::Dismissed {
+                tab,
+                seq,
+                text,
+                images,
+            } => {
+                if let Some(tab) = self.app.find(tab) {
+                    tab.dismissed(seq, text, images);
+                }
+                Vec::new()
+            }
             Msg::Ready(result) => self.app.ready(result),
             Msg::Control(tab, Ok((op, report, created))) => {
                 if let Some((id, name)) = created {
@@ -1187,6 +1204,57 @@ impl Driver {
             }
             Effect::Send(action, reply) => {
                 let _ = self.inbox_tx.send((tab, target, client, action, reply));
+            }
+            Effect::Dismiss {
+                session,
+                seq,
+                text,
+                images,
+            } => {
+                tokio::spawn(async move {
+                    let result = async {
+                        let client = rpc_connect(&target, client).await?;
+                        let mut loaded = Vec::with_capacity(images.len());
+                        for image in images {
+                            let blob: SessionBlobResult = client
+                                .request(
+                                    "session/blob",
+                                    SessionBlobParams {
+                                        session_id: session.clone(),
+                                        sha256: image.sha256,
+                                        origin: None,
+                                    },
+                                )
+                                .await
+                                .map_err(|e| rpc_error(e).to_string())?;
+                            loaded.push(ImageInput {
+                                mime: blob.mime,
+                                data: blob.data,
+                                name: image.name,
+                            });
+                        }
+                        let _: InboxDismissResult = client
+                            .request(
+                                "inbox/dismiss",
+                                InboxDismissParams {
+                                    session_id: session,
+                                    seq,
+                                    workspace: Some(cfg.workspace.to_string_lossy().into_owned()),
+                                    origin: None,
+                                },
+                            )
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())?;
+                        Ok::<_, String>(loaded)
+                    }
+                    .await;
+                    let _ = tx.send(Msg::Dismissed {
+                        tab,
+                        seq,
+                        text,
+                        images: result,
+                    });
+                });
             }
             Effect::Complete(word) => {
                 tokio::spawn(async move {
@@ -2087,21 +2155,6 @@ async fn send_inbox(
                         turn_id: Some(turn),
                         origin: None,
                         client_msg_id: None,
-                    },
-                )
-                .await
-                .map_err(|e| rpc_error(e).to_string())?;
-            serde_json::to_value(res).map_err(|e| e.to_string())
-        }
-        InboxAction::Dismiss { session, seq } => {
-            let res: InboxDismissResult = client
-                .request(
-                    "inbox/dismiss",
-                    InboxDismissParams {
-                        session_id: session,
-                        seq,
-                        workspace: Some(cfg.workspace.to_string_lossy().into_owned()),
-                        origin: None,
                     },
                 )
                 .await

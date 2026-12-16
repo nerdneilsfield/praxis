@@ -373,3 +373,55 @@ fn an_idle_terminal_sees_what_other_connections_do() {
     slow.assert_calls(1);
     third.assert();
 }
+
+#[test]
+fn ctrl_z_takes_back_a_queued_image_message_and_merges_the_draft_images() {
+    let server = MockServer::start();
+    let slow = reply(
+        &server,
+        "message-one",
+        &["[image #1]", "[image #2] draft"],
+        "REPLY-ONE",
+        Duration::from_secs(30),
+    );
+    let mut ui = Ui::new(110, 30);
+    local_model(&ui, &server);
+    ui.start();
+    for (name, color) in [
+        ("red.png", [200, 30, 30, 255]),
+        ("blue.png", [30, 30, 200, 255]),
+    ] {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(8, 8, image::Rgba(color))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        fs::write(ui.workspace().join(name), png.into_inner()).unwrap();
+    }
+
+    ui.enter("message-one");
+    ui.wait_busy();
+    wait_called(&slow);
+    ui.send("/image red.png\r");
+    ui.wait("[image #1]");
+    ui.send("\r");
+    ui.wait("待交付 · 1");
+    let session = ui.session();
+    let queued = ui.wait_events(&session, "inbox_queued", 1);
+    assert_eq!(queued[0].1["text"], "[image #1]");
+    assert_eq!(queued[0].1["images"][0]["name"], "red.png");
+
+    ui.send("/image blue.png\r");
+    ui.send(" draft");
+    ui.wait("draft");
+    ui.send("\x1a");
+    ui.wait("已取回草稿");
+    ui.wait_events(&session, "inbox_dismissed", 1);
+
+    ui.send("\r");
+    let queued = ui.wait_events(&session, "inbox_queued", 2);
+    let last = &queued[1].1;
+    assert_eq!(last["text"], "[image #1]\n\n[image #2] draft");
+    assert_eq!(last["images"][0]["name"], "red.png");
+    assert_eq!(last["images"][1]["name"], "blue.png");
+    slow.assert_calls(1);
+}

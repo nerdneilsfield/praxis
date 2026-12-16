@@ -616,7 +616,8 @@ pub struct SessionHistoryResult {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionBlobParams {
     pub session_id: String,
-    /// The `sha256` of an image a `user_message` of the session refers to.
+    /// The `sha256` of an image an event of the session refers to; a queued
+    /// message's images work before delivery too.
     pub sha256: String,
     #[serde(default)]
     pub origin: Option<Origin>,

@@ -177,14 +177,20 @@ impl Editor {
         text
     }
 
-    /// Put text back in front of what is being typed.
-    pub fn prepend(&mut self, text: &str) {
+    /// Put text and its images back in front of what is being typed. The
+    /// restored markers stay as they are; the draft's markers move behind them.
+    pub fn prepend(&mut self, text: &str, images: Vec<ImageInput>) {
         let draft = self.text();
-        if draft.trim().is_empty() {
-            self.set(text);
+        let draft_images = std::mem::take(&mut self.images);
+        let shift = images.len();
+        let restored = if draft.trim().is_empty() {
+            text.to_owned()
         } else {
-            self.set(&format!("{text}\n\n{draft}"));
-        }
+            format!("{text}\n\n{}", shift_markers(&draft, shift))
+        };
+        self.set(&restored);
+        self.images = images;
+        self.images.extend(draft_images);
     }
 
     /// Remember a message that was sent from somewhere else.
@@ -352,6 +358,28 @@ impl Editor {
         self.area.set_placeholder_text(placeholder);
         (&self.area).render(area, buffer);
     }
+}
+
+fn shift_markers(text: &str, offset: usize) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("[image #") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + "[image #".len()..];
+        if let Some((digits, tail)) = after.split_once(']')
+            && !digits.is_empty()
+            && digits.bytes().all(|byte| byte.is_ascii_digit())
+            && let Ok(number) = digits.parse::<usize>()
+        {
+            out.push_str(&format!("[image #{}]", number + offset));
+            rest = tail;
+            continue;
+        }
+        out.push_str("[image #");
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn wrapped_rows(line: &str, width: usize) -> u16 {

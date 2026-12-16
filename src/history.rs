@@ -585,7 +585,8 @@ pub fn pending_inbox(state: &Path, session: &str) -> Result<Vec<InboxEntry>> {
         .collect())
 }
 
-/// The image of the given hash that a `user_message` of the session refers to.
+/// The image of the given hash that an event of the session refers to: a
+/// delivered message or one still in the inbox.
 pub fn session_image(state: &Path, session: &str, sha256: &str) -> Result<Option<Value>> {
     if !state.join("history.db").exists() {
         return Ok(None);
@@ -594,7 +595,8 @@ pub fn session_image(state: &Path, session: &str, sha256: &str) -> Result<Option
     let image: Option<String> = db
         .query_row(
             "SELECT j.value FROM events e, json_each(e.payload,'$.images') j
-             WHERE e.session_id=?1 AND e.kind='user_message'
+             WHERE e.session_id=?1
+               AND e.kind IN ('user_message','inbox_queued','inbox_steered','inbox_redirected')
                AND json_extract(j.value,'$.sha256')=?2 LIMIT 1",
             params![session, sha256],
             |row| row.get(0),
