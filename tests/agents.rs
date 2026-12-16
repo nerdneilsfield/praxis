@@ -3450,6 +3450,128 @@ fn plan_mode_blocks_writes_and_approved_proposal_switches_to_build() -> Result<(
 }
 
 #[test]
+fn queued_todo_and_mode_survive_cancel_and_redirect() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let session = settle(&layout, &mut gateway, "prepare")?;
+
+    // Turn 1: while waiting on the model, queue todo and mode changes, then cancel.
+    let started = rpc_request(
+        &layout.state,
+        "turn/start",
+        json!({
+            "workspace": layout.workspace,
+            "session_id": session,
+            "model": "reconnect-test",
+            "base_url": gateway.base_url(),
+            "turn": {"message": "will cancel"},
+        }),
+    )?;
+    let turn_id = started["turn_id"].as_str().ok_or("no turn_id")?;
+    gateway.request(Duration::from_secs(10))?;
+
+    let applied = rpc_request(
+        &layout.state,
+        "control/apply",
+        json!({
+            "session_id": session,
+            "control": {"set_todo": ["survive cancel"]},
+            "workspace": layout.workspace,
+        }),
+    )?;
+    assert_eq!(applied["report"], "todo 0/1");
+    let applied = rpc_request(
+        &layout.state,
+        "control/apply",
+        json!({
+            "session_id": session,
+            "control": {"set_mode": "plan"},
+            "workspace": layout.workspace,
+        }),
+    )?;
+    assert_eq!(applied["report"], "mode plan");
+
+    rpc_request(
+        &layout.state,
+        "turn/cancel",
+        json!({"session_id": session, "turn_id": turn_id}),
+    )?;
+    gateway.respond(final_answer("cancelled"))?;
+    wait_idle(&layout.state, &session)?;
+
+    let todos = payloads(&layout.state, &session, "todo_updated")?;
+    assert_eq!(todos.len(), 1, "{todos:?}");
+    assert_eq!(todos[0]["items"][0]["text"], "survive cancel");
+    let modes = payloads(&layout.state, &session, "mode_changed")?;
+    assert_eq!(modes.len(), 1, "{modes:?}");
+    assert_eq!(modes[0]["mode"], "plan");
+
+    // Turn 2: queue todo and mode changes while running, then redirect.
+    let started = rpc_request(
+        &layout.state,
+        "turn/start",
+        json!({
+            "workspace": layout.workspace,
+            "session_id": session,
+            "model": "reconnect-test",
+            "base_url": gateway.base_url(),
+            "turn": {"message": "will redirect"},
+        }),
+    )?;
+    let turn_id = started["turn_id"].as_str().ok_or("no turn_id")?;
+    gateway.request(Duration::from_secs(10))?;
+
+    rpc_request(
+        &layout.state,
+        "control/apply",
+        json!({
+            "session_id": session,
+            "control": {"set_todo": ["survive redirect"]},
+            "workspace": layout.workspace,
+        }),
+    )?;
+    rpc_request(
+        &layout.state,
+        "control/apply",
+        json!({
+            "session_id": session,
+            "control": {"set_mode": "build"},
+            "workspace": layout.workspace,
+        }),
+    )?;
+    rpc_request(
+        &layout.state,
+        "inbox/redirect",
+        json!({
+            "session_id": session,
+            "turn_id": turn_id,
+            "text": "new direction",
+        }),
+    )?;
+    gateway.respond(final_answer("old"))?;
+
+    let redirected = gateway.request(Duration::from_secs(10))?;
+    let input_text = serde_json::to_string(&redirected["input"])?;
+    assert!(input_text.contains("survive redirect"), "{input_text}");
+    assert!(
+        input_text.contains("switched to build mode"),
+        "{input_text}"
+    );
+    gateway.respond(final_answer("redirected"))?;
+    wait_idle(&layout.state, &session)?;
+
+    let todos = payloads(&layout.state, &session, "todo_updated")?;
+    assert_eq!(todos.len(), 2, "{todos:?}");
+    assert_eq!(todos[1]["items"][0]["text"], "survive redirect");
+    let modes = payloads(&layout.state, &session, "mode_changed")?;
+    assert_eq!(modes.len(), 2, "{modes:?}");
+    assert_eq!(modes[1]["mode"], "build");
+
+    drop(daemon);
+    Ok(())
+}
+#[test]
 fn session_sandbox_override_changes_execution_and_notes_the_model() -> Result<()> {
     let layout = Layout::outside_tmp()?;
     let mut gateway = Gateway::start()?;

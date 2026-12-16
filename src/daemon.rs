@@ -1015,6 +1015,54 @@ fn auto_continuation_prompt(goal: &str, turn: u32, turns: u32) -> String {
     format!("继续推进目标（自主第 {turn}/{turns} 轮）。目标：{goal}")
 }
 
+/// Publish one session event under `slot.event_lock` and `guard`, notifying
+/// both active subscribers and workspace watchers.
+fn publish_session_event(
+    svc: &Service,
+    slot: &SessionSlot,
+    guard: &mut Entry,
+    turn: &str,
+    kind: &str,
+    payload: &Value,
+) -> Result<()> {
+    let event = history::publish(&svc.state, &slot.id, turn, kind, payload, |event| {
+        notify_watchers(
+            &slot.id,
+            &slot.workspace,
+            &slot.project,
+            &svc.watchers,
+            event,
+        )
+    })?;
+    send_all(guard, Frame::Line(event_line(&event)));
+    Ok(())
+}
+
+/// Persist any queued todo/mode changes before clearing the in-memory steer queue.
+fn clear_steers(svc: &Service, slot: &SessionSlot, guard: &mut Entry) {
+    for message in std::mem::take(&mut guard.steers) {
+        if let Some(items) = message.todo {
+            let _ = publish_session_event(
+                svc,
+                slot,
+                guard,
+                "todo",
+                "todo_updated",
+                &crate::todo::payload(&items),
+            );
+        } else if let Some(mode) = message.mode {
+            let _ = publish_session_event(
+                svc,
+                slot,
+                guard,
+                "mode",
+                "mode_changed",
+                &json!({"mode": mode.as_str()}),
+            );
+        }
+    }
+}
+
 /// Queue the user's todo replacement for the active turn. The turn writes
 /// `todo_updated` and appends the note before its next model request.
 fn queue_user_todo(
@@ -1045,23 +1093,14 @@ fn queue_user_todo(
             sandbox: None,
         });
     } else {
-        let event = history::publish(
-            &svc.state,
-            &slot.id,
+        publish_session_event(
+            svc,
+            slot,
+            &mut guard,
             "todo",
             "todo_updated",
             &crate::todo::payload(&items),
-            |event| {
-                notify_watchers(
-                    &slot.id,
-                    &slot.workspace,
-                    &slot.project,
-                    &svc.watchers,
-                    event,
-                )
-            },
         )?;
-        send_all(&mut guard, Frame::Line(event_line(&event)));
     }
     Ok(report)
 }
@@ -1153,23 +1192,14 @@ fn queue_user_mode(svc: &Service, slot: &SessionSlot, mode: crate::mode::Mode) -
             sandbox: None,
         });
     } else {
-        let event = history::publish(
-            &svc.state,
-            &slot.id,
+        publish_session_event(
+            svc,
+            slot,
+            &mut guard,
             "mode",
             "mode_changed",
             &json!({"mode": mode.as_str()}),
-            |event| {
-                notify_watchers(
-                    &slot.id,
-                    &slot.workspace,
-                    &slot.project,
-                    &svc.watchers,
-                    event,
-                )
-            },
         )?;
-        send_all(&mut guard, Frame::Line(event_line(&event)));
     }
     Ok(format!("mode {}", mode.as_str()))
 }
@@ -1578,7 +1608,7 @@ pub(crate) fn redirect_op(
         // Pause existing queued items and undelivered steers: they remain
         // persisted in SQLite as undelivered and will not auto-run.
         clear_queue_questions(svc, &session_slot, &mut guard, "session was redirected");
-        guard.steers.clear();
+        clear_steers(svc, &session_slot, &mut guard);
         active.accepting_steer.store(false, Ordering::Release);
         guard.user_paused = false;
         let _ = history::set_unattended(&svc.state, id, 0);
@@ -3015,7 +3045,7 @@ fn post_redirect(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted
             });
         }
         clear_queue_questions(svc, &slot, &mut guard, "session was redirected");
-        guard.steers.clear();
+        clear_steers(svc, &slot, &mut guard);
         active.accepting_steer.store(false, Ordering::Release);
         if let Some(overridden) = guard.set_redirect(message) {
             abandon(svc, &slot, &mut guard, overridden.seq, None)?;
@@ -3150,7 +3180,7 @@ fn flush_held(svc: &Service, slot: &SessionSlot, guard: &mut Entry) -> Option<Ca
             return None;
         }
         clear_queue_questions(svc, slot, guard, "session was redirected");
-        guard.steers.clear();
+        clear_steers(svc, slot, guard);
         let cancel = guard.active.as_ref().map(|active| {
             active.accepting_steer.store(false, Ordering::Release);
             active.cancellation.clone()
@@ -4310,9 +4340,10 @@ fn close(
     }
     let cancelled = turn.cancellation.is_cancelled();
     let cancel_reason = turn.cancellation.reason();
-    // Undelivered steers stay in SQLite. A user cancel already moved other
-    // sessions' messages to retained; do not start what is left in memory.
-    guard.steers.clear();
+    // Undelivered steers stay in SQLite. Flush any in-memory todo/mode
+    // edits so they survive cancellation or failure; a user cancel already
+    // moved other sessions' messages to retained.
+    clear_steers(svc, slot, &mut guard);
     if guard.user_paused {
         clear_queue_questions(svc, slot, &mut guard, "session was paused");
         guard.held.clear();
