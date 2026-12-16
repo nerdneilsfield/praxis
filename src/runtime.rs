@@ -1266,7 +1266,7 @@ fn start_auto(
         }
         goal
     };
-    let (turns, time_ms, cost) = crate::agent::parse_auto_budget(turns, time.as_deref(), cost)
+    let (turns, time_ms, cost) = crate::parse_auto_budget(turns, time.as_deref(), cost)
         .map_err(|error| host::failure("invalid", error.to_string()))?;
     let stored = stored_session(history)?;
     let sandbox = crate::agent::effective_sandbox_mode(
