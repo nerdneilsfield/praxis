@@ -641,7 +641,10 @@ impl Driver {
                 if let Some(tab) = self.app.find(tab) {
                     let quiet = matches!(
                         &op,
-                        ControlOp::SetTodo(_) | ControlOp::SetMode(_) | ControlOp::StopAuto {}
+                        ControlOp::SetTodo(_)
+                            | ControlOp::SetMode(_)
+                            | ControlOp::SetSandbox(_)
+                            | ControlOp::StopAuto {}
                     );
                     match op {
                         ControlOp::SetModel(model) => tab.model = Some(model),
@@ -905,14 +908,51 @@ impl Driver {
                 tokio::spawn(async move {
                     let res = async {
                         let client = rpc_connect(&target, client).await?;
+                        let ws = cfg.workspace.to_string_lossy().into_owned();
+                        let turn_model = model.or_else(|| cfg.model.clone());
+                        let mut session = session;
+                        if session.is_none()
+                            && let Some(mode) = cfg.new_sandbox
+                        {
+                            let created: SessionCreateResult = client
+                                .request(
+                                    "session/create",
+                                    SessionCreateParams {
+                                        workspace: ws.clone(),
+                                        model: turn_model.clone(),
+                                        effort: cfg.effort.clone(),
+                                        base_url: cfg.base_url.clone(),
+                                        config: cfg_path(&cfg),
+                                        origin: None,
+                                    },
+                                )
+                                .await
+                                .map_err(|e| rpc_error(e).to_string())?;
+                            let id = created.session_id;
+                            let _: ControlApplyResult = client
+                                .request(
+                                    "control/apply",
+                                    ControlApplyParams {
+                                        session_id: id.clone(),
+                                        control: ControlOp::SetSandbox(mode),
+                                        workspace: Some(ws.clone()),
+                                        base_url: cfg.base_url.clone(),
+                                        config: cfg_path(&cfg),
+                                        origin: None,
+                                    },
+                                )
+                                .await
+                                .map_err(|e| rpc_error(e).to_string())?;
+                            session = Some(id);
+                        }
                         client
                             .request::<_, TurnStartResult>(
                                 "turn/start",
                                 TurnStartParams {
-                                    workspace: cfg.workspace.to_string_lossy().into_owned(),
+                                    workspace: ws,
                                     turn: op,
                                     session_id: session,
-                                    model: model.or_else(|| cfg.model.clone()),
+                                    model: turn_model,
                                     effort: cfg.effort.clone(),
                                     base_url: cfg.base_url.clone(),
                                     config: cfg_path(&cfg),
@@ -1827,6 +1867,25 @@ async fn apply_control(
             (res.session_id.clone(), Some(res.session_id))
         }
     };
+    if created.is_some()
+        && !matches!(op, ControlOp::SetSandbox(_))
+        && let Some(mode) = cfg.new_sandbox
+    {
+        let _: ControlApplyResult = client
+            .request(
+                "control/apply",
+                ControlApplyParams {
+                    session_id: id.clone(),
+                    control: ControlOp::SetSandbox(mode),
+                    workspace: Some(ws.clone()),
+                    base_url: cfg.base_url.clone(),
+                    config: cfg_path(cfg),
+                    origin: None,
+                },
+            )
+            .await
+            .map_err(|e| rpc_error(e).to_string())?;
+    }
     let res: ControlApplyResult = client
         .request(
             "control/apply",

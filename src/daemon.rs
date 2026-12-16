@@ -937,6 +937,7 @@ pub(crate) fn run_control_op(
             &op,
             ControlOp::SetTodo(_)
                 | ControlOp::SetMode(_)
+                | ControlOp::SetSandbox(_)
                 | ControlOp::StartAuto { .. }
                 | ControlOp::StopAuto {}
         );
@@ -962,11 +963,14 @@ pub(crate) fn run_control_op(
             ControlOp::SetMode(mode) => {
                 queue_user_mode(svc, &session_slot, mode).map_err(OpError::classify)
             }
+            ControlOp::SetSandbox(mode) => {
+                queue_user_sandbox(svc, &session_slot, mode).map_err(OpError::classify)
+            }
             ControlOp::StartAuto {
                 turns,
                 time_ms,
                 cost_usd,
-            } => start_auto_while_working(svc, &session_slot, &config, turns, time_ms, cost_usd)
+            } => start_auto_while_working(svc, &session_slot, turns, time_ms, cost_usd)
                 .map_err(OpError::classify),
             ControlOp::StopAuto {} => {
                 stop_auto_while_working(svc, &session_slot).map_err(OpError::classify)
@@ -1014,6 +1018,7 @@ fn queue_user_todo(
             how: "todo".into(),
             todo: Some(items),
             mode: None,
+            sandbox: None,
         });
     } else {
         let event = history::publish(
@@ -1040,7 +1045,6 @@ fn queue_user_todo(
 fn start_auto_while_working(
     svc: &Service,
     slot: &SessionSlot,
-    config: &Config,
     turns: Option<u32>,
     time_ms: Option<u64>,
     cost_usd: Option<f64>,
@@ -1049,8 +1053,14 @@ fn start_auto_while_working(
     let mut guard = slot.entry.lock().unwrap();
     let goal = history::goal_state_at(&svc.state, &slot.id)?;
     let auto = history::auto_state_at(&svc.state, &slot.id)?;
+    let fixed = history::stored_config(&svc.state, &slot.id)?;
+    let sandbox = crate::agent::effective_sandbox_mode(
+        history::session_mode(&svc.state, &slot.id)?,
+        history::session_sandbox(&svc.state, &slot.id)?,
+        fixed.sandbox.mode,
+    );
     let (payload, report, started_at, time_ms) =
-        crate::agent::prepare_start_auto(goal, auto, config, turns, time_ms, cost_usd)?;
+        crate::agent::prepare_start_auto(goal, auto, &fixed, sandbox, turns, time_ms, cost_usd)?;
     let event = history::publish(
         &svc.state,
         &slot.id,
@@ -1110,6 +1120,7 @@ fn queue_user_mode(svc: &Service, slot: &SessionSlot, mode: crate::mode::Mode) -
             how: "mode".into(),
             todo: None,
             mode: Some(mode),
+            sandbox: None,
         });
     } else {
         let event = history::publish(
@@ -1131,6 +1142,54 @@ fn queue_user_mode(svc: &Service, slot: &SessionSlot, mode: crate::mode::Mode) -
         send_all(&mut guard, Frame::Line(event_line(&event)));
     }
     Ok(format!("mode {}", mode.as_str()))
+}
+
+/// Queue the user's sandbox override for the active turn. The turn writes
+/// `sandbox_changed` before its next model request.
+fn queue_user_sandbox(
+    svc: &Service,
+    slot: &SessionSlot,
+    mode: crate::config::SandboxMode,
+) -> Result<String> {
+    let _events = slot.event_lock.lock().unwrap();
+    let mut guard = slot.entry.lock().unwrap();
+    let accepting = guard
+        .active
+        .as_ref()
+        .is_some_and(|active| active.accepting_steer.load(Ordering::Acquire));
+    if accepting {
+        guard.steers.push_back(InboxMessage {
+            seq: 0,
+            text: String::new(),
+            origin: None,
+            from: None,
+            from_name: None,
+            depth: 0,
+            how: "sandbox".into(),
+            todo: None,
+            mode: None,
+            sandbox: Some(mode),
+        });
+    } else {
+        let event = history::publish(
+            &svc.state,
+            &slot.id,
+            "sandbox",
+            "sandbox_changed",
+            &json!({"mode": mode.as_str()}),
+            |event| {
+                notify_watchers(
+                    &slot.id,
+                    &slot.workspace,
+                    &slot.project,
+                    &svc.watchers,
+                    event,
+                )
+            },
+        )?;
+        send_all(&mut guard, Frame::Line(event_line(&event)));
+    }
+    Ok(format!("sandbox {}", mode.as_str()))
 }
 
 /// Queue a follow-up prompt for the next turn of a session. If the session is
@@ -1171,6 +1230,7 @@ fn finish_queued_op(
         how: "queue".into(),
         todo: None,
         mode: None,
+        sandbox: None,
     });
     guard.user_paused = false;
     let _ = history::set_unattended(&svc.state, id, 0);
@@ -1418,6 +1478,7 @@ pub(crate) fn steer_op(
             how: "steer".into(),
             todo: None,
             mode: None,
+            sandbox: None,
         });
         false
     } else {
@@ -1501,6 +1562,7 @@ pub(crate) fn redirect_op(
             how: "redirect".into(),
             todo: None,
             mode: None,
+            sandbox: None,
         });
         // The later redirect overrides the earlier one, which is never delivered.
         if let Some(overridden) = overridden {
@@ -2532,6 +2594,7 @@ fn inbox_message(seq: i64, send: &AgentSend<'_>, depth: u32) -> InboxMessage {
         how: send.how.to_owned(),
         todo: None,
         mode: None,
+        sandbox: None,
     }
 }
 
@@ -3636,6 +3699,12 @@ pub(crate) fn session_peer_control_op(
     raw_target: &str,
     op: ControlOp,
 ) -> std::result::Result<String, OpError> {
+    if matches!(op, ControlOp::SetSandbox(_)) {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Denied,
+            "the model cannot change the sandbox",
+        ));
+    }
     let target = caller_target_op(svc, caller, raw_target)?;
     let slot = slot(&svc.registry, &svc.state, &target).map_err(OpError::classify)?;
     let stored = history::stored_config(&svc.state, &target).map_err(OpError::classify)?;
@@ -4574,6 +4643,7 @@ mod tests {
             how: "queue".into(),
             todo: None,
             mode: None,
+            sandbox: None,
         }
     }
 
@@ -4714,6 +4784,7 @@ mod tests {
             how: "redirect".into(),
             todo: None,
             mode: None,
+            sandbox: None,
         });
         guard.held.push_back(InboxMessage {
             seq: e1.seq,
@@ -4725,6 +4796,7 @@ mod tests {
             how: "redirect".into(),
             todo: None,
             mode: None,
+            sandbox: None,
         });
         assert!(flush_held(&svc, &slot, &mut guard).is_none());
         assert_eq!(guard.redirect.as_ref().unwrap().seq, e2.seq);
@@ -4740,6 +4812,7 @@ mod tests {
             how: "steer".into(),
             todo: None,
             mode: None,
+            sandbox: None,
         });
         assert!(flush_held(&svc, &slot, &mut guard).is_none());
         assert_eq!(guard.queue.len(), 1);

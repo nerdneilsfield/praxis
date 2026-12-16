@@ -2,7 +2,7 @@ use clap::{ArgGroup, Args, CommandFactory, Parser, Subcommand, error::ErrorKind}
 use praxis::{
     ControlOp, Result, Session, TurnOp,
     auth::{AuthCommand, AuthStore},
-    config::{CatalogUse, Config, Options, ProjectTrust, TrustStatus},
+    config::{CatalogUse, Config, Options, ProjectTrust, SandboxMode, TrustStatus},
     daemon,
     exec::{self, Confirmer, Interrupt, Outcome, Printer},
     mode::Mode,
@@ -17,13 +17,13 @@ use praxis::{
             InboxDismissParams, InboxDismissResult, InboxQueueParams, InboxQueueResult,
             InboxRedirectParams, InboxRedirectResult, InboxSteerParams, InboxSteerResult,
             ModelsListParams, ScheduleAddParams, ScheduleInfo, ScheduleListParams,
-            ScheduleListResult, ScheduleRemoveParams, SessionForkResult, SessionHistoryParams,
-            SessionHistoryResult, SessionIdParams, SessionNameParams, SessionNameResult,
-            SessionPendingResult, SessionReplyResult, SessionResolveParams, SessionResolveResult,
-            SessionUnwatchParams, SessionWatchesParams, SessionWatchesResult,
-            SessionWorktreeRemoveParams, SessionsListParams, SessionsListResult, TrustStatusKind,
-            TurnCancelParams, TurnCancelResult, WorkspaceConfigParams, WorkspaceTrustParams,
-            WorkspaceTrustResult,
+            ScheduleListResult, ScheduleRemoveParams, SessionCreateParams, SessionCreateResult,
+            SessionForkResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
+            SessionNameParams, SessionNameResult, SessionPendingResult, SessionReplyResult,
+            SessionResolveParams, SessionResolveResult, SessionUnwatchParams, SessionWatchesParams,
+            SessionWatchesResult, SessionWorktreeRemoveParams, SessionsListParams,
+            SessionsListResult, TrustStatusKind, TurnCancelParams, TurnCancelResult,
+            WorkspaceConfigParams, WorkspaceTrustParams, WorkspaceTrustResult,
         },
     },
     schedule::{ScheduleKind, format_local},
@@ -177,6 +177,9 @@ struct Global {
     /// also read from `PRAXIS_REMOTE`)
     #[arg(long, global = true, value_name = "HOST")]
     remote: Option<String>,
+    /// Sandbox mode for sessions this command creates
+    #[arg(long, global = true, value_enum, value_name = "MODE")]
+    sandbox: Option<SandboxMode>,
 }
 
 /// Which session a command continues, and the model of a new one.
@@ -498,6 +501,11 @@ enum SessionOp {
         level: Option<String>,
         #[arg(long, conflicts_with = "level")]
         json: bool,
+    },
+    /// Set the session sandbox mode
+    Sandbox {
+        #[arg(value_enum)]
+        mode: SandboxMode,
     },
     /// Show, set or clear the goal of the session
     Goal {
@@ -850,6 +858,8 @@ fn cli() -> Result<ExitCode> {
                 effort: config.effort.clone(),
                 context_window: config.context_window,
                 remote: None,
+                sandbox: config.sandbox.mode,
+                new_sandbox: global.sandbox,
                 fullscreen: !inline
                     && praxis::config::Tui::load(global.config.as_deref())?.fullscreen,
             };
@@ -928,6 +938,9 @@ fn cli() -> Result<ExitCode> {
             effort,
             context_window,
             remote: target.remote_host().map(str::to_owned),
+            sandbox: SandboxMode::parse(rpc_format::config_field(&show_cfg, "sandbox.mode"))
+                .unwrap_or_default(),
+            new_sandbox: global.sandbox,
             // A remote `--config` names a file over there; this one is local.
             fullscreen: !inline
                 && praxis::config::Tui::load(
@@ -1302,6 +1315,7 @@ fn exec_command(global: &Global, target: &RpcTarget, args: Exec) -> Result<ExitC
             &mut printer,
             &mut confirm,
             Some(&interrupt),
+            global.sandbox,
         )
     } else {
         let ws = workspace_arg(global, target, true)?.unwrap();
@@ -1311,7 +1325,41 @@ fn exec_command(global: &Global, target: &RpcTarget, args: Exec) -> Result<ExitC
         rt.block_on(async {
             let client = connect_required_rpc(target, true).await?;
             prepare_trust_rpc(&client, &ws).await?;
-            let session = rpc_continued_session(&client, &ws, &args.start).await?;
+            let mut session = rpc_continued_session(&client, &ws, &args.start).await?;
+            if session.is_none()
+                && let Some(mode) = global.sandbox
+            {
+                let created: SessionCreateResult = client
+                    .request(
+                        "session/create",
+                        SessionCreateParams {
+                            workspace: ws.clone(),
+                            model: args.start.model.clone(),
+                            effort: args.start.effort.clone(),
+                            base_url: args.start.base_url.clone(),
+                            config: cfg_path.clone(),
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)?;
+                let id = created.session_id;
+                let _: ControlApplyResult = client
+                    .request(
+                        "control/apply",
+                        ControlApplyParams {
+                            session_id: id.clone(),
+                            control: ControlOp::SetSandbox(mode),
+                            workspace: Some(ws.clone()),
+                            base_url: args.start.base_url.clone(),
+                            config: cfg_path.clone(),
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)?;
+                session = Some(id);
+            }
             exec::run_turn_rpc(
                 target,
                 client,
@@ -1711,6 +1759,7 @@ fn session_command(
             Effort {
                 level: Some(level), ..
             } => apply_control(ControlOp::SetEffort(level)).await?,
+            Sandbox { mode } => apply_control(ControlOp::SetSandbox(mode)).await?,
             Plan { mode } => {
                 let target = match mode {
                     Some(raw) => Mode::parse(&raw)?,

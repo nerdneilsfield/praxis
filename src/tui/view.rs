@@ -366,6 +366,16 @@ fn info_bar(app: &App, width: u16) -> Line<'static> {
         60..85 => theme::WARN,
         _ => theme::ERROR,
     };
+    let (sandbox, sandbox_style) = match app.effective_sandbox() {
+        crate::config::SandboxMode::Off => (
+            Some("sandbox off".to_owned()),
+            theme::fg(theme::ERROR).add_modifier(Modifier::BOLD),
+        ),
+        crate::config::SandboxMode::ReadOnly => {
+            (Some("read-only".to_owned()), theme::fg(theme::WARN))
+        }
+        crate::config::SandboxMode::WorkspaceWrite => (None, Style::default()),
+    };
     let plan = (app.mode == crate::mode::Mode::Plan).then(|| "plan".to_owned());
     let todo = (!app.todo.is_empty()).then(|| {
         let done = app.todo.iter().filter(|item| item.status == "done").count();
@@ -379,6 +389,7 @@ fn info_bar(app: &App, width: u16) -> Line<'static> {
             2,
         ),
         (Some(model), Style::default(), 0),
+        (sandbox, sandbox_style, 0),
         (plan, theme::fg(theme::WARN), 1),
         (context, theme::fg(context_color), 1),
         (todo, theme::fg(theme::VIOLET), 1),

@@ -35,6 +35,7 @@ turn continues in background · praxis --session <id>
 | 全局选项 | `--config <FILE>` | 指定全局配置文件路径，默认为 `$HOME/.config/praxis/config.toml` |
 | 全局选项 | `--state-dir <DIR>` | 指定状态目录，默认为 `$HOME/.local/state/praxis` |
 | 全局选项 | `--remote <HOST>` | 经 SSH 连接远端 Daemon；也可由 `PRAXIS_REMOTE` 指定 |
+| 全局选项 | `--sandbox <MODE>` | 为这条命令新建的会话设置 sandbox：`workspace-write`、`read-only` 或 `off`；创建后立即写入 `sandbox_changed`。适用于 TUI 新会话、`praxis chat` 与 `praxis exec` |
 | 全局选项 | `-h`, `--help` | 输出命令行帮助 |
 | 全局选项 | `-V`, `--version` | 输出版本号 |
 | 启动选项 | `--session <ID>` | 在当前工作区续接指定会话（与 `--last` 互斥） |
@@ -83,7 +84,7 @@ turn continues in background · praxis --session <id>
 | `reload` | 重新加载指令文件、记忆、项目信任、技能与 `mcp.json` |
 | `model [--json] [NAME]` / `effort [--json] [LEVEL]` | 查询或切换该会话的模型与推理强度 |
 | `goal [--json] [--check <COMMAND>] [<TEXT>\|clear]` | 查看、设置或清除会话目标；`--check` 指定 `goal.done` 的检查命令，省略文本时查看当前目标，`clear` 清除 |
-| `auto [--turns <N>] [--time <DURATION>] [--cost <USD>] \| off` | 开启或关闭自主模式（默认 `--turns 20`、`--time 1h`；开启要求已有未完成目标、检查命令且 `[sandbox].mode` 不为 `off`） |
+| `auto [--turns <N>] [--time <DURATION>] [--cost <USD>] \| off` | 开启或关闭自主模式（默认 `--turns 20`、`--time 1h`；开启要求已有未完成目标、检查命令且会话的有效 sandbox 不为 `off`） |
 | `compact` | 压缩较早的对话回合 |
 | `refine [--global] [--yes]` | 整理项目或全局记忆并展示 diff，确认后写入 |
 | `distill [--yes] <GOAL>` | 提取可复用的脚本或技能并展示 diff，确认后写入 |
@@ -94,6 +95,7 @@ turn continues in background · praxis --session <id>
 | `worktree remove [--force]` | 删除子会话的 Git worktree 目录并保留分支（忙碌时拒绝；移除后该会话及从它分叉的会话保留只读历史，不再受理新回合） |
 | `todo show [--json]` / `todo set [<TEXT>...]` / `todo update <ID> [--status <STATUS>] [--text <TEXT>]` | 查看或替换该会话的 Todo 列表；`set` 把每个参数作为 `pending` 项，`update` 修改指定项的 `status` 或文本 |
 | `plan [build\|plan]` | 切换会话的 build / plan 模式；省略模式时按当前模式切换（空闲时立即写入，回合进行中随下次模型请求写入） |
+| `sandbox <MODE>` | 设置会话的 sandbox 模式：`workspace-write`、`read-only` 或 `off`（经 `control/apply` 的 `set_sandbox`；回合进行中也可用，下一次模型请求会收到说明） |
 
 > 警示：当子会话的 worktree 目录仍有未提交改动或相对父工作区 `HEAD` 有未合并提交时，`praxis session <ID> worktree remove` 默认拒绝移除。传入 `--force` 会直接删除该目录内尚未提交或未合并的文件改动且无法恢复，运行前先提交或合并需要的分支修改。
 
@@ -150,7 +152,7 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 
 全屏模式捕获鼠标后，多数终端仍可按住 `Shift` 拖动做终端原生选择（个别终端用其他修饰键，以终端文档为准）；只需复制最后一条答复时用 `/copy`。两种模式下，`Ctrl+T` 完整记录、`/diff`、`Ctrl+P` 会话选择器与 `Ctrl+G` 看板都以全屏视图打开；inline 模式在打开期间临时切入备用屏幕并捕获鼠标滚轮，关闭后归还。
 
-对话记录以卡片显示：用户消息、答复与程序执行各带一条彩色竖条和角色标签（`你`、`助手`、`Shell` / `Python`），执行卡片的标题行附带退出码与耗时徽标，钩子的输出（`hook_output` 事件）以普通文本行显示在时间线里。输入框上方依次是状态行和信息栏：状态行显示连接与运行状态、待交付数、会话标题与本回合 Token；信息栏显示工作区目录名与 git 分支、模型与推理强度、`plan`（plan 模式时）、上下文用量条（最近一次请求的输入 Token / 上下文窗口）、`todo 完成数/总数`（存在 Todo 时）、`auto k/N`（自主模式开启时）以及会话累计费用。全屏模式在消息区右侧显示 Todo 面板（标题与完整列表），终端宽度不足时隐藏面板，只保留信息栏。分支在启动和每个回合结束时读取，用量与费用随 `model_usage` 事件更新，不逐帧查询。输入框下方的提示行随状态变化（空闲、回合运行中、补全菜单或弹窗打开），行首的 `F1 帮助` 在两种模式下都可按 `F1` 打开，全屏模式下也可点击；帮助列出全部按键、鼠标操作与斜杠命令。
+对话记录以卡片显示：用户消息、答复与程序执行各带一条彩色竖条和角色标签（`你`、`助手`、`Shell` / `Python`），执行卡片的标题行附带退出码与耗时徽标，钩子的输出（`hook_output` 事件）以普通文本行显示在时间线里。输入框上方依次是状态行和信息栏：状态行显示连接与运行状态、待交付数、会话标题与本回合 Token；信息栏显示工作区目录名与 git 分支、模型与推理强度、`plan`（plan 模式时）、`sandbox off`（有效模式为 `off` 时醒目显示）、`read-only`（有效模式为只读时）、上下文用量条（最近一次请求的输入 Token / 上下文窗口）、`todo 完成数/总数`（存在 Todo 时）、`auto k/N`（自主模式开启时）以及会话累计费用。全屏模式在消息区右侧显示 Todo 面板（标题与完整列表），终端宽度不足时隐藏面板，只保留信息栏。分支在启动和每个回合结束时读取，用量与费用随 `model_usage` 事件更新，不逐帧查询。输入框下方的提示行随状态变化（空闲、回合运行中、补全菜单或弹窗打开），行首的 `F1 帮助` 在两种模式下都可按 `F1` 打开，全屏模式下也可点击；帮助列出全部按键、鼠标操作与斜杠命令。
 
 ### 全局、标签页与输入框按键
 
@@ -181,7 +183,7 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 
 | 弹窗或视图 | 触发入口 | 操作按键与行为 |
 | --- | --- | --- |
-| 选择框 | `/login`、`/model`、`/schedule`、`Ctrl+P` | `↑` / `↓` 移动，`Enter` 选中，`Esc` 关闭，输入字符按关键字即时过滤列表；`/login` 列出已保存账户（选中即激活）、未认证 provider、`add named account` 与 `custom provider` 入口；`/schedule` 列出当前会话的定时任务并按 `d` 删除；`Ctrl+P` 列出当前 `project` 顶层会话与等待决定的子会话，并标注运行状态、待决定事项、失败状态、待交付消息数及子会话折叠计数（`▸ N 个子会话`） |
+| 选择框 | `/login`、`/model`、`/schedule`、`/sandbox`、`Ctrl+P` | `↑` / `↓` 移动，`Enter` 选中，`Esc` 关闭，输入字符按关键字即时过滤列表；`/login` 列出已保存账户（选中即激活）、未认证 provider、`add named account` 与 `custom provider` 入口；`/schedule` 列出当前会话的定时任务并按 `d` 删除；`/sandbox` 列出 `read-only`、`workspace-write`、`off` 并标出当前有效值（选中即发 `control/apply`）；`Ctrl+P` 列出当前 `project` 顶层会话与等待决定的子会话，并标注运行状态、待决定事项、失败状态、待交付消息数及子会话折叠计数（`▸ N 个子会话`） |
 | 登录表单 | `/login` 选中 API key provider、`add named account` 或 `custom provider` | 在 TUI 内逐项填写 provider、账户名、base URL、API 格式与 API key，key 以圆点遮盖；`Tab` / `↑` / `↓` 切换字段，`Enter` 进入下一项，在最后一项按 `Enter` 提交，`Esc` 取消。OAuth 登录不离开 TUI：授权链接与验证码显示在对话中，后台等待浏览器完成，等待期间按 `Esc` 取消。登录成功后，没有模型的标签页改用该 provider 的默认模型；provider 没有默认模型时打开模型选择框 |
 | 分页器 | `Ctrl+T`、`/diff` | `q` / `Esc` 关闭；`↑` / `k`、`↓` / `j` 逐行滚动；`PageUp`、`PageDown` / `Space` 翻页；`Home` / `g`、`End` / `G` 跳到首尾；`←` / `h`、`→` / `l` 横向滚动长代码行 |
 | 确认框 | 写入、越权与撤销审批 | `y` / `Y` 同意，`n` / `N` 或 `Esc` 拒绝，`↑` / `↓` 与 `PageUp` / `PageDown` 滚动预览内容。越权审批的标题为“允许在 sandbox 外运行一次 · 理由”，正文是完整程序。在写入或越权确认时按 `Ctrl+C` 会拒绝并同时取消回合；在撤销确认时按 `Ctrl+C` 仅拒绝 |
@@ -191,7 +193,7 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 
 ### 斜杠命令
 
-斜杠命令只在 TUI 输入框内解析。会话有活动回合运行时，除 `/steer`、`/redirect`、`/requeue`、`/cancel`、`/copy`、`/diff`、`/help`、`/doctor`、`/version`、`/new`、`/close`、`/board`、`/sessions`、`/name`、`/watches`、`/todo`、`/plan`、`/schedule`、`/auto`、`/grill`、`/auth status`、`/quit` 以及不带修改参数的查询命令（`/effort`、`/goal`、`/context`、`/usage`、`/config`、`/trust`、`/skills`、`/mcp`）外，其余会改变会话或认证状态的命令（`/model`、`/effort <level>`、`/goal <text>|clear`、`/fold`、`/unfold`、`/pin`、`/unpin`、`/reload`、`/compact`、`/refine`、`/distill`、`!sh`、`!py`、`/revert`、`/fork`、`/login`、`/logout`、`/auth use`、`/models`）会被拒绝并提示 `等待当前回合结束`，保留草稿待回合空闲后再执行。
+斜杠命令只在 TUI 输入框内解析。会话有活动回合运行时，除 `/steer`、`/redirect`、`/requeue`、`/cancel`、`/copy`、`/diff`、`/help`、`/doctor`、`/version`、`/new`、`/close`、`/board`、`/sessions`、`/name`、`/watches`、`/todo`、`/plan`、`/sandbox`、`/schedule`、`/auto`、`/grill`、`/auth status`、`/quit` 以及不带修改参数的查询命令（`/effort`、`/goal`、`/context`、`/usage`、`/config`、`/trust`、`/skills`、`/mcp`）外，其余会改变会话或认证状态的命令（`/model`、`/effort <level>`、`/goal <text>|clear`、`/fold`、`/unfold`、`/pin`、`/unpin`、`/reload`、`/compact`、`/refine`、`/distill`、`!sh`、`!py`、`/revert`、`/fork`、`/login`、`/logout`、`/auth use`、`/models`）会被拒绝并提示 `等待当前回合结束`，保留草稿待回合空闲后再执行。
 
 | 类别 | 命令 |
 | --- | --- |
@@ -203,8 +205,9 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 | 上下文与记忆 | `/context`、`/usage`、`/fold [<seq>]`、`/unfold`、`/pin <seq>`、`/unpin <seq>`、`/compact`、`/reload`、`/refine [global]`、`/distill <goal>` |
 | 拷问 | `/grill <主题>`：发送一条普通消息，内容是内置模板，要求模型先调研代码，再用 `praxis.ask_user` 每轮问 1–4 个会实质改变结果的问题（第一个选项是推荐项并说明理由），问到没有未决问题为止，最后输出共识摘要并单独列出未定条目 |
 | 目标 | `/goal`（查看）、`/goal [--check "<COMMAND>"] <text>`（设置）、`/goal clear`（清除） |
-| 自主模式 | `/auto [turns=20] [time=1h] [cost=<美元>]`（开启，要求已有未完成目标、检查命令且 `[sandbox].mode` 不为 `off`）、`/auto off`（关闭） |
+| 自主模式 | `/auto [turns=20] [time=1h] [cost=<美元>]`（开启，要求已有未完成目标、检查命令且会话的有效 sandbox 不为 `off`）、`/auto off`（关闭） |
 | Todo | `/todo` |
 | 模式 | `/plan`：切换 build / plan 模式（`plan` 模式下 sandbox 强制只读并禁用越权）；回合进行中经 steer 队列由运行中的回合在下次模型请求前写入 `mode_changed` |
+| Sandbox | `/sandbox`（打开选择框）、`/sandbox <workspace-write|read-only|off>`（直接设置）；回合进行中经 steer 队列由运行中的回合在下次模型请求前写入 `sandbox_changed`，并追加当前有效 sandbox 的说明 |
 | 环境只读查询 | `/config`、`/trust`、`/skills`、`/mcp` |
 | 直接运行程序 | `!sh <command>`、`!py <code>`：前缀之后（可跨多行）的全部内容作为一个回合在会话的 Bash 或 Python 解释器中运行，不调用模型；与模型的 `shell`、`python` 调用共用同一解释器状态，可用 `/cancel` 取消，模型在下一回合看到运行的程序与结果 |

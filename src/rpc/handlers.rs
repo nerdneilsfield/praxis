@@ -28,7 +28,7 @@ use super::{
     },
 };
 use crate::{
-    Session,
+    ControlOp, Session,
     auth::AuthStore,
     config::{self, CatalogUse, Config, Options, Permission, ProjectTrust, TrustStatus},
     daemon::{self, OpError, Service, StartedTurnInfo},
@@ -414,6 +414,12 @@ pub(super) fn control_apply(
 ) -> std::result::Result<ControlApplyResult, ErrorObjectOwned> {
     let ws = session_workspace(svc, &params.session_id, params.workspace.as_deref())?;
     check_origin(svc, params.origin.as_ref(), Permission::Control, Some(&ws))?;
+    if params.origin.is_some() && matches!(params.control, ControlOp::SetSandbox(_)) {
+        return Err(rpc_error(
+            RpcErrorCode::Denied,
+            "remote origins cannot change the sandbox",
+        ));
+    }
     let options = build_options(
         svc,
         params.origin.as_ref(),

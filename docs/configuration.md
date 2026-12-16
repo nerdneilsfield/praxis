@@ -103,7 +103,7 @@
 | `[execution].result_bytes` | `16384` | 单次执行返回截断字节上限 |
 | `[execution].env_exclude` | `[]` | 从模型进程与本地 MCP 子进程中移除的环境变量名列表，支持 `*` 通配 |
 | `[goal].check` | 未设置 | 用户在设置目标时未指定检查命令时，`goal.done` 默认运行的检查命令；在工作区经会话 shell 于 sandbox 内执行，在本次 `goal.done` 执行的期限内运行，受 `[execution].timeout_ms` 约束，最多 10 分钟 |
-| `[sandbox].mode` | `"workspace-write"` | 解释器和后台进程的 sandbox：`"workspace-write"` 可写工作区、`/tmp`、`$TMPDIR` 与 `writable_roots`；`"read-only"` 只可写 `/tmp` 与 `$TMPDIR`；`"off"` 不设 sandbox。plan 模式期间强制使用 `read-only` 并禁用越权，不修改此配置。见 [Core](design/core.md#sandbox-与越权) |
+| `[sandbox].mode` | `"workspace-write"` | 解释器和后台进程的 sandbox 默认模式：`"workspace-write"` 可写工作区、`/tmp`、`$TMPDIR` 与 `writable_roots`；`"read-only"` 只可写 `/tmp` 与 `$TMPDIR`；`"off"` 不设 sandbox。会话可以单独覆盖模式（见下文说明），plan 模式期间强制使用 `read-only` 并禁用越权（`approval = "never"`）。见 [Core](design/core.md#sandbox-与越权) |
 | `[sandbox].network` | `false` | 是否允许 sandbox 内的程序联网。无论取值，程序都不能新建 Unix socket |
 | `[sandbox].writable_roots` | `[]` | `workspace-write` 模式下额外可写的目录，支持 `~` 与环境变量展开，展开后须为绝对路径 |
 | `[sandbox].approval` | `"on-request"` | 模型请求越权时是否询问用户：`"on-request"` 打开一次决定，`"never"` 直接拒绝 |
@@ -127,7 +127,7 @@
 | `[[hooks]].event` | 必填 | 钩子触发时机：`before_execution`、`after_execution` 或 `turn_end`，见[钩子](#钩子) |
 | `[[hooks]].command` | 必填 | 钩子命令，经 `[execution].shell -c` 在工作区运行，事件 JSON 写入标准输入 |
 
-`[execution]`、`[goal]`、`[sandbox]` 与 `[tui]` 仅存于全局配置。会话创建时记录 `[execution]` 与 `[sandbox]`；修改 `[sandbox]` 后，已有会话在 `/reload` 后改用新策略，常驻解释器随之重启，下一次执行结果带 `stateReset`（`/reload` 同时更新项目信任、入口快照、技能、`mcp.json` 与钩子，不重新读取 `[execution]` 与 `[goal]`）。`[[hooks]]` 在全局与项目配置中都可声明，项目文件的条目只在项目受信任时加载，排在全局条目之后运行。`[tui]` 由 TUI 进程在本机读取，修改后重新打开 TUI 即生效；使用 `--remote` 时同样读取本机配置。`[decisions]`、`[[remote]]`、`[[bridge]]` 与 `[agents]` 也仅从启动 Daemon 时传入的用户配置文件读取（项目配置文件无权修改，避免随仓库分发的配置绕过环境隔离、写入审批或远程权限边界）；修改这些服务端配置后需执行 `praxis daemon restart` 使常驻服务中的设置生效。
+`[execution]`、`[goal]`、`[sandbox]` 与 `[tui]` 仅存于全局配置。会话创建时记录 `[execution]` 与 `[sandbox]`；修改 `[sandbox]` 后，已有会话在 `/reload` 后改用新策略，常驻解释器随之重启，下一次执行结果带 `stateReset`（`/reload` 同时更新项目信任、入口快照、技能、`mcp.json` 与钩子，不重新读取 `[execution]` 与 `[goal]`）。会话级 sandbox 设置写入 `sandbox_changed` 事件而不修改全局配置：`praxis --sandbox <MODE>` 为命令新建的会话设置，`praxis session <ID> sandbox <MODE>`、TUI `/sandbox` 修改已有会话；有效模式优先级为 plan 模式强制 `read-only`、会话设置、`[sandbox].mode`；会话级覆盖只影响 build 模式的 `mode`，`network`、`writable_roots` 与 `approval` 取配置，plan 模式强制 `approval = "never"` 禁用越权。策略变化后下一次执行会重建解释器；fork 与派生子会话继承该设置。带 `origin` 的远程渠道请求和模型自身调用都不能修改 sandbox。`[[hooks]]` 在全局与项目配置中都可声明，项目文件的条目只在项目受信任时加载，排在全局条目之后运行。`[tui]` 由 TUI 进程在本机读取，修改后重新打开 TUI 即生效；使用 `--remote` 时同样读取本机配置。`[decisions]`、`[[remote]]`、`[[bridge]]` 与 `[agents]` 也仅从启动 Daemon 时传入的用户配置文件读取（项目配置文件无权修改，避免随仓库分发的配置绕过环境隔离、写入审批或远程权限边界）；修改这些服务端配置后需执行 `praxis daemon restart` 使常驻服务中的设置生效。
 
 > 警告：将 `[decisions.write].on_timeout` 或 `[decisions.undo].on_timeout` 设为 `"accept"` 后，无人及时应答时 Daemon 会自动批准文件写入或撤销，可能导致未审核的变更落盘；在 `[[remote]]` 中授予 `"message"` 或 `"decide"` 权限允许远程用户向授权且所在项目受信任的工作区提交任务或审批写入。配置前核对 `workspaces` 与所属项目的信任状态，并按最小权限原则设置 `allow`；对无人值守的待决定事项保持默认的 `"deny"`。
 

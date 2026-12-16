@@ -137,12 +137,13 @@ pub fn mcp_report(value: &Value) -> String {
 
 pub fn session_show_report(shown: &Value) -> String {
     format!(
-        "session {}\nworkspace {}\nmodel {} · effort {} · mode {}\nseq {} · pending {}\nlast turn {}",
+        "session {}\nworkspace {}\nmodel {} · effort {} · mode {} · sandbox {}\nseq {} · pending {}\nlast turn {}",
         shown["session_id"].as_str().unwrap_or_default(),
         shown["workspace"].as_str().unwrap_or_default(),
         shown["model"].as_str().unwrap_or("not configured"),
         shown["effort"].as_str().unwrap_or("default"),
         shown["mode"].as_str().unwrap_or("build"),
+        shown["sandbox"].as_str().unwrap_or("workspace-write"),
         shown["last_seq"],
         shown["pending"],
         match shown["last_turn"].as_object() {

@@ -15,6 +15,7 @@ use super::{
 use crate::{
     ControlOp, TurnOp,
     auth::AuthCommand,
+    config::SandboxMode,
     history::Event,
     mode::Mode,
     rpc::types::QuestionAnswer,
@@ -41,6 +42,10 @@ pub struct WorkerConfig {
     pub effort: Option<String>,
     pub context_window: usize,
     pub remote: Option<String>,
+    /// The configured sandbox mode of the workspace, for the info bar and picker.
+    pub sandbox: SandboxMode,
+    /// Sandbox override for sessions created by this TUI, from `--sandbox`.
+    pub new_sandbox: Option<SandboxMode>,
     /// The whole session runs on the alternate screen with the mouse captured.
     pub fullscreen: bool,
 }
@@ -243,6 +248,10 @@ pub struct Tab {
     pub auto: Option<(u32, u32)>,
     /// The session's build or plan mode from `mode_changed` events.
     pub mode: Mode,
+    /// The session's sandbox override from `sandbox_changed` events.
+    pub sandbox: Option<SandboxMode>,
+    /// The configured sandbox mode, used when the session has no override.
+    pub sandbox_default: SandboxMode,
     /// While `true` the events are history: a question they open is not put
     /// to the user until the whole history is read.
     replay: bool,
@@ -307,6 +316,8 @@ impl Tab {
             todo: Vec::new(),
             auto: None,
             mode: Mode::Build,
+            sandbox: None,
+            sandbox_default: SandboxMode::WorkspaceWrite,
             replay: false,
             ended_turns: HashSet::new(),
             busy: false,
@@ -331,6 +342,14 @@ impl Tab {
             plain_turn: false,
             initial,
             side: Vec::new(),
+        }
+    }
+
+    pub fn effective_sandbox(&self) -> SandboxMode {
+        if self.mode == Mode::Plan {
+            SandboxMode::ReadOnly
+        } else {
+            self.sandbox.unwrap_or(self.sandbox_default)
         }
     }
 
@@ -606,6 +625,9 @@ impl Tab {
             }
             "mode_changed" => {
                 self.mode = serde_json::from_value(payload["mode"].clone()).unwrap_or(Mode::Build);
+            }
+            "sandbox_changed" => {
+                self.sandbox = serde_json::from_value(payload["mode"].clone()).ok();
             }
             // What a hook said where no model reads it.
             "hook_output" => {
@@ -1424,6 +1446,13 @@ impl Tab {
                 vec![Effect::Login(command)]
             }
             PickerKind::Schedules => Vec::new(),
+            PickerKind::Sandbox => match SandboxMode::parse(&id) {
+                Ok(mode) => vec![Effect::Control {
+                    op: ControlOp::SetSandbox(mode),
+                    session: self.session.clone(),
+                }],
+                Err(_) => Vec::new(),
+            },
         }
     }
 
@@ -1486,6 +1515,7 @@ impl Tab {
                 | Command::Revert
                 | Command::Todo
                 | Command::Plan
+                | Command::Sandbox
         );
         if needs_daemon && !matches!(link, Link::Ready) {
             if matches!(link, Link::Offline(_)) {
@@ -1537,6 +1567,21 @@ impl Tab {
                 op: ControlOp::SetMode(self.mode.toggled()),
                 session: self.session.clone(),
             }],
+            Command::Sandbox => {
+                let current = self.effective_sandbox();
+                let modes = [
+                    SandboxMode::ReadOnly,
+                    SandboxMode::WorkspaceWrite,
+                    SandboxMode::Off,
+                ];
+                let rows = modes
+                    .iter()
+                    .map(|mode| crate::tui::popup::sandbox_row(*mode, *mode == current))
+                    .collect();
+                let selected = modes.iter().position(|mode| *mode == current).unwrap_or(1);
+                self.show_picker(PickerKind::Sandbox, "Sandbox", rows, selected);
+                Vec::new()
+            }
             Command::Schedules => {
                 let session = self.session.clone().ok_or("没有活动会话")?;
                 vec![Effect::Schedules(session)]

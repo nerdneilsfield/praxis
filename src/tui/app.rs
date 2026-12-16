@@ -96,7 +96,8 @@ fn tag(id: u64, effects: Vec<Effect>) -> Effects {
 impl App {
     /// An app with one empty tab.
     pub fn new(cfg: WorkerConfig, model: Option<String>, effort: Option<String>) -> Self {
-        let first = Tab::new(0, None, model, effort, None);
+        let mut first = Tab::new(0, None, model, effort, None);
+        first.sandbox_default = cfg.sandbox;
         Self {
             cfg,
             link: Link::Connecting,
@@ -178,7 +179,9 @@ impl App {
                 None,
             ),
         };
-        Tab::new(id, session, model, effort, initial)
+        let mut tab = Tab::new(id, session, model, effort, initial);
+        tab.sandbox_default = self.cfg.sandbox;
+        tab
     }
 
     /// An empty tab, shown. The first message goes out when the daemon is there.

@@ -339,7 +339,18 @@ pub struct Sandbox {
     pub approval: Approval,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, clap::ValueEnum)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Deserialize,
+    Eq,
+    PartialEq,
+    Serialize,
+    clap::ValueEnum,
+    schemars::JsonSchema,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum SandboxMode {
     /// Write to the workspace, the temporary directories and `writable_roots`.
@@ -356,6 +367,18 @@ impl SandboxMode {
             Self::WorkspaceWrite => "workspace-write",
             Self::ReadOnly => "read-only",
             Self::Off => "off",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "workspace-write" => Ok(Self::WorkspaceWrite),
+            "read-only" => Ok(Self::ReadOnly),
+            "off" => Ok(Self::Off),
+            _ => Err(format!(
+                "invalid sandbox mode {raw:?}; expected workspace-write, read-only or off"
+            )
+            .into()),
         }
     }
 }

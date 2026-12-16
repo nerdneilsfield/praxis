@@ -3,8 +3,8 @@
 //! bottom area; the session picker and the pagers fill the screen.
 
 use super::theme;
-use crate::rpc::types::QuestionAnswer;
 use crate::todo::TodoItem;
+use crate::{config::SandboxMode, rpc::types::QuestionAnswer};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
@@ -375,6 +375,7 @@ pub enum PickerKind {
     Models,
     Auth,
     Schedules,
+    Sandbox,
 }
 
 pub struct PickerRow {
@@ -675,6 +676,27 @@ pub fn model_row(key: &str, logged_in: bool, current: bool) -> PickerRow {
     PickerRow {
         id: key.to_owned(),
         search: key.to_owned(),
+        line,
+    }
+}
+
+pub fn sandbox_row(mode: SandboxMode, current: bool) -> PickerRow {
+    let mark = if current { "● " } else { "○ " };
+    let style = if current {
+        theme::fg(theme::OK)
+    } else {
+        theme::muted()
+    };
+    let mut line = Line::from(vec![
+        Span::styled(mark, style),
+        Span::raw(mode.as_str().to_owned()),
+    ]);
+    if current {
+        line.push_span(Span::styled("  当前", theme::fg(theme::VIOLET)));
+    }
+    PickerRow {
+        id: mode.as_str().to_owned(),
+        search: mode.as_str().to_owned(),
         line,
     }
 }

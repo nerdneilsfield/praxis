@@ -3448,3 +3448,129 @@ fn plan_mode_blocks_writes_and_approved_proposal_switches_to_build() -> Result<(
     drop(daemon);
     Ok(())
 }
+
+#[test]
+fn session_sandbox_override_changes_execution_and_notes_the_model() -> Result<()> {
+    let layout = Layout::outside_tmp()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let session = settle(&layout, &mut gateway, "prepare")?;
+
+    let applied = rpc_request(
+        &layout.state,
+        "control/apply",
+        json!({
+            "session_id": session,
+            "control": {"set_sandbox": "off"},
+            "workspace": layout.workspace,
+        }),
+    )?;
+    assert_eq!(applied["report"], "sandbox off", "{applied}");
+
+    let proc = resume(&layout, &gateway.base_url(), &session, "write outside")?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    let tail = request["input"]
+        .as_array()
+        .and_then(|items| items.last())
+        .and_then(|item| item["content"].as_str())
+        .unwrap_or_default();
+    assert!(
+        tail.contains("The session sandbox mode is now off."),
+        "{tail}"
+    );
+    gateway.respond(python(
+        "import os\n\
+         from pathlib import Path\n\
+         Path(os.environ['HOME'], 'outside.txt').write_text('ok')\n\
+         print('wrote outside')",
+    ))?;
+    let result = gateway.request(Duration::from_secs(10))?;
+    let output = tool_blob(&result);
+    assert!(output.contains("wrote outside"), "{output}");
+    assert_eq!(fs::read_to_string(layout.home.join("outside.txt"))?, "ok");
+    gateway.respond(final_answer("done"))?;
+    finish(proc)?;
+
+    let applied = rpc_request(
+        &layout.state,
+        "control/apply",
+        json!({
+            "session_id": session,
+            "control": {"set_sandbox": "read-only"},
+            "workspace": layout.workspace,
+        }),
+    )?;
+    assert_eq!(applied["report"], "sandbox read-only", "{applied}");
+    let proc = resume(&layout, &gateway.base_url(), &session, "write inside")?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    let tail = request["input"]
+        .as_array()
+        .and_then(|items| items.last())
+        .and_then(|item| item["content"].as_str())
+        .unwrap_or_default();
+    assert!(tail.contains("read-only"), "{tail}");
+    gateway.respond(python(
+        "from pathlib import Path\n\
+         Path('blocked.txt').write_text('x')\n\
+         print('wrote inside')",
+    ))?;
+    let result = gateway.request(Duration::from_secs(10))?;
+    let output = tool_blob(&result);
+    assert!(!output.contains("wrote inside"), "{output}");
+    assert!(!layout.workspace.join("blocked.txt").exists());
+    gateway.respond(final_answer("done"))?;
+    finish(proc)?;
+
+    let changes = payloads(&layout.state, &session, "sandbox_changed")?;
+    assert_eq!(changes.len(), 2, "{changes:?}");
+    assert_eq!(changes[0]["mode"], "off");
+    assert_eq!(changes[1]["mode"], "read-only");
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn remote_origin_and_model_cannot_change_the_sandbox() -> Result<()> {
+    let layout = Layout::new()?;
+    let workspace = layout.workspace.canonicalize()?;
+    let ws = workspace.to_str().ok_or("non UTF-8 workspace")?.to_owned();
+    praxis::config::set_project_trust(&layout.state, &workspace, true)?;
+    let config = format!(
+        "[model]\nname = \"reconnect-test\"\nbase_url = \"http://127.0.0.1:9\"\n\
+         [[remote]]\nchannel = \"feishu\"\nuser = \"ou_s\"\n\
+         allow = [\"read\", \"message\", \"control\"]\nworkspaces = [\"{ws}\"]\n"
+    );
+    let daemon = Daemon::configured(&layout.home, &layout.workspace, &layout.state, &config)?;
+    let created: Value = rpc_request(&layout.state, "session/create", json!({"workspace": ws}))?;
+    let session = created["session_id"]
+        .as_str()
+        .ok_or("no session")?
+        .to_owned();
+    for mode in ["off", "read-only"] {
+        let refused = rpc_failure(
+            &layout.state,
+            "control/apply",
+            json!({
+                "session_id": session,
+                "control": {"set_sandbox": mode},
+                "workspace": ws,
+                "origin": {"channel": "feishu", "user": "ou_s"},
+            }),
+        )?;
+        assert!(refused.contains("denied"), "{refused}");
+        assert!(refused.contains("sandbox"), "{refused}");
+    }
+    let refused = rpc_failure(
+        &layout.state,
+        "session/peerControl",
+        json!({
+            "session_id": session,
+            "target": session,
+            "control": {"set_sandbox": "off"},
+        }),
+    )?;
+    assert!(refused.contains("denied"), "{refused}");
+    assert!(payloads(&layout.state, &session, "sandbox_changed")?.is_empty());
+    drop(daemon);
+    Ok(())
+}

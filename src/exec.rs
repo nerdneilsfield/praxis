@@ -3,9 +3,9 @@
 //! command's output and its outcome.
 
 use crate::{
-    Result, Session, TurnOp,
+    ControlOp, Result, Session, TurnOp,
     cancel::Cancellation,
-    config::Config,
+    config::{Config, SandboxMode},
     daemon,
     history::Event,
     refine::{Approver, accept_answer},
@@ -831,6 +831,7 @@ pub fn foreground(
     printer: &mut Printer,
     confirm: &mut Confirmer,
     interrupt: Option<&Interrupt>,
+    sandbox: Option<SandboxMode>,
 ) -> Result<()> {
     op.check()?;
     let created = session.is_none();
@@ -843,6 +844,9 @@ pub fn foreground(
     session.observe(Box::new(move |event: &Event| {
         let _ = events.send(daemon::event_frame(event));
     }));
+    if created && let Some(mode) = sandbox {
+        session.run_control(config, ControlOp::SetSandbox(mode))?;
+    }
     let cancellation: Cancellation = session.cancellation().clone();
     if let Some(interrupt) = interrupt {
         let cancel = cancellation.clone();

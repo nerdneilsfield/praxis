@@ -26,7 +26,7 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 
 ## 底部区域
 
-状态行之下的信息栏依次显示工作区目录名与 git 分支、模型与推理强度、`plan`（plan 模式时）、上下文用量条（最近一次请求的输入 Token 与上下文窗口之比）、`todo 完成数/总数`（有 Todo 时）、`auto k/N`（自主模式开启时）和会话累计费用。分支由驱动层在启动和每个回合结束时用 `git branch --show-current` 在后台读取（远程模式不读）；用量、费用与自主状态随历史回放与新事件更新，不逐帧查询。输入框下方的提示行按状态列出当前有用的按键（空闲、回合运行中、补全菜单、弹窗、展开的输入框），行首是 `F1 帮助` 按钮。窄屏时信息栏依次省略分支、上下文与费用，状态行依次省略 Token 与标题。
+状态行之下的信息栏依次显示工作区目录名与 git 分支、模型与推理强度、`plan`（plan 模式时）、`sandbox off`（有效模式为 `off` 时醒目标出）、`read-only`（有效模式为只读时）、上下文用量条（最近一次请求的输入 Token 与上下文窗口之比）、`todo 完成数/总数`（有 Todo 时）、`auto k/N`（自主模式开启时）和会话累计费用。分支由驱动层在启动和每个回合结束时用 `git branch --show-current` 在后台读取（远程模式不读）；用量、费用与自主状态随历史回放与新事件更新，不逐帧查询。输入框下方的提示行按状态列出当前有用的按键（空闲、回合运行中、补全菜单、弹窗、展开的输入框），行首是 `F1 帮助` 按钮。窄屏时信息栏依次省略分支、上下文与费用，状态行依次省略 Token 与标题。
 
 ## 记录
 
@@ -54,7 +54,7 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 | `/steer`、`/redirect` | `inbox/steer`、`inbox/redirect`（附当前 `turn_id`） |
 | `Ctrl+Z` | `inbox/dismiss` 最近一条待交付排队消息 |
 | `/compact`、`/refine`、`/distill`、`!sh`、`!py` | `turn/start` 对应变体（`!sh`、`!py` 为 `Execute`） |
-| `/model`、`/effort`、`/goal` 设置或清除、`/auto`、`/fold`、`/unfold`、`/pin`、`/unpin`、`/reload`、`/todo` 修改、`/plan` | `control/apply`（`/auto` 与修改中的 `/todo`、`/plan` 在回合运行中也会受理；其中运行中的 `set_todo` 与 `set_mode` 经 steer 队列交由运行中回合写入） |
+| `/model`、`/effort`、`/goal` 设置或清除、`/auto`、`/fold`、`/unfold`、`/pin`、`/unpin`、`/reload`、`/todo` 修改、`/plan`、`/sandbox` | `control/apply`（`/auto` 与修改中的 `/todo`、`/plan`、`/sandbox` 在回合运行中也会受理；其中运行中的 `set_todo`、`set_mode` 与 `set_sandbox` 经 steer 队列交由运行中回合写入） |
 | `/schedule`、`/schedule <spec> <prompt>`、定时任务框内按 `d` | `schedule/list`、`schedule/add`、`schedule/remove` |
 | `/goal`（无参数）、`/context`、`/usage` | `session/show`、只读 WAL 查询 |
 | 取消活动回合 | `turn/cancel` |
@@ -116,6 +116,7 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 | 自主模式 | `/auto [turns=20] [time=1h] [cost=<美元>]`、`/auto off` |
 | Todo | `/todo`：打开编辑弹窗（`a` 新增、`e`/`Enter` 编辑、`d` 删除、`Space` 切换状态、`Shift+↑/↓` 移动、`Esc` 关闭） |
 | 模式 | `/plan`：切换 build / plan 模式；信息栏在 plan 模式下显示 `plan` |
+| Sandbox | `/sandbox`：打开选择框选择 `read-only` / `workspace-write` / `off` 并标出当前值，`/sandbox <mode>` 直接设置；信息栏在有效模式为 `off` 时显示醒目的 `sandbox off`，为只读时显示 `read-only` |
 | 只读环境状态 | `/config`、`/trust`、`/skills`、`/mcp` |
 
 ## 代码分层与测试

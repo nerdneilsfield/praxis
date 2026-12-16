@@ -2,7 +2,9 @@
 //! structured operations.
 
 use super::theme;
-use crate::{ControlOp, Result, TurnOp, auth::AuthCommand, schedule::ScheduleKind};
+use crate::{
+    ControlOp, Result, TurnOp, auth::AuthCommand, config::SandboxMode, schedule::ScheduleKind,
+};
 use ratatui::text::{Line, Span};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -53,6 +55,8 @@ pub enum Command {
     Todo,
     /// `/plan`: switch between build and plan mode.
     Plan,
+    /// `/sandbox`: choose the session sandbox mode.
+    Sandbox,
     /// `/schedule`
     Schedules,
     /// `/schedule <spec> <prompt>`
@@ -213,6 +217,12 @@ pub fn parse(input: &str) -> Result<Command> {
         "/watches" => bare(Command::Watches),
         "/todo" => bare(Command::Todo),
         "/plan" => bare(Command::Plan),
+        "/sandbox" if arg.is_empty() => Ok(Command::Sandbox),
+        "/sandbox" => SandboxMode::parse(arg)
+            .map(|mode| Command::Control(ControlOp::SetSandbox(mode)))
+            .map_err(|err| {
+                format!("用法: /sandbox [workspace-write|read-only|off] · {err}").into()
+            }),
         "/schedule" if arg.is_empty() => Ok(Command::Schedules),
         "/schedule" => crate::schedule::parse_tui_add(arg)
             .map(|(kind, spec, prompt)| Command::ScheduleAdd { kind, spec, prompt })
@@ -274,7 +284,9 @@ impl Command {
     pub fn runs_during_turn(&self) -> bool {
         matches!(
             self,
-            Self::Control(ControlOp::StartAuto { .. } | ControlOp::StopAuto {})
+            Self::Control(
+                ControlOp::StartAuto { .. } | ControlOp::StopAuto {} | ControlOp::SetSandbox(_)
+            )
         ) || !matches!(
             self,
             Self::Turn(_)
@@ -313,6 +325,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/watches", "列出本会话的回调"),
     ("/todo", "编辑本会话的 Todo 列表"),
     ("/plan", "切换 build / plan 模式"),
+    (
+        "/sandbox",
+        "设置本会话的 sandbox · [workspace-write|read-only|off]",
+    ),
     ("/schedule", "列出或新增本会话定时任务 · [<spec> <prompt>]"),
     ("/fork", "从当前会话分叉"),
     ("/cancel", "取消当前回合"),
@@ -449,6 +465,8 @@ mod tests {
             Command::Control(ControlOp::StopAuto {}) => "stop-auto",
             Command::Query(Query::Goal) => "goal",
             Command::Plan => "plan",
+            Command::Sandbox => "sandbox",
+            Command::Control(ControlOp::SetSandbox(_)) => "set-sandbox",
             Command::Turn(TurnOp::Refine { global: true }) => "refine global",
             Command::Turn(TurnOp::Distill { .. }) => "distill",
             Command::Turn(TurnOp::Execute { python: true, .. }) => "py",
@@ -473,6 +491,10 @@ mod tests {
         assert_eq!(kind("/goal clear"), "clear-goal");
         assert_eq!(kind("/goal --check 'cargo test' ship it"), "set-goal");
         assert_eq!(kind("/plan"), "plan");
+        assert_eq!(kind("/sandbox"), "sandbox");
+        assert_eq!(kind("/sandbox off"), "set-sandbox");
+        assert_eq!(kind("/sandbox read-only"), "set-sandbox");
+        assert!(parse("/sandbox bogus").is_err());
         assert!(
             matches!(parse("/goal --check \"cargo test\" ship it").unwrap(),
                 Command::Control(ControlOp::SetGoal { text, check })

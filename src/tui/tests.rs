@@ -94,6 +94,8 @@ fn app() -> App {
         effort: None,
         context_window: 100_000,
         remote: None,
+        sandbox: crate::config::SandboxMode::WorkspaceWrite,
+        new_sandbox: None,
         fullscreen: false,
     };
     let mut app = App::new(cfg, Some("local/model".into()), None);

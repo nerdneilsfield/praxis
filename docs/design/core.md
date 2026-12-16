@@ -32,7 +32,7 @@ Core 不解析文本命令。斜杠命令属于 [TUI](tui.md) 输入框的语法
 | 类别 | 操作 | 由谁执行 |
 | --- | --- | --- |
 | 回合 (`TurnOp`) | `Message`、`Compact`、`Refine`、`Distill`、`Execute`（用户直接运行的程序，不调用模型） | 会话写入者，持锁执行并产生 `turn_id` |
-| 控制 (`ControlOp`) | `SetModel`、`SetEffort`、`SetGoal`、`ClearGoal`、`StartAuto`、`StopAuto`、`Fold`、`Unfold`、`Pin`、`Unpin`、`Reload`、`SetTodo`、`SetMode` | 会话写入者，持锁修改状态或写事件，不产生 `turn_id` |
+| 控制 (`ControlOp`) | `SetModel`、`SetEffort`、`SetGoal`、`ClearGoal`、`StartAuto`、`StopAuto`、`Fold`、`Unfold`、`Pin`、`Unpin`、`Reload`、`SetTodo`、`SetMode`、`SetSandbox` | 会话写入者，持锁修改状态或写事件，不产生 `turn_id` |
 | 查询 | `show`、`context`、`usage`、`reply`、`pending` | 通过 SQLite WAL 只读连接直接返回，不等待写入者 |
 | 分叉 (`fork`) | 复制已提交事件流创建新会话 | 独立写入新会话记录，排除未结束回合与收件箱待办 |
 
@@ -98,7 +98,9 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 
 ### Sandbox 与越权
 
-常驻解释器、`praxis host process start` 启动的后台进程、用户的 `!sh`、`!py`、目标检查命令和钩子（命令钩子与 Python 钩子）都在 sandbox 里运行，策略来自全局配置的 `[sandbox]`（见 [配置参考](../configuration.md)）。默认 `workspace-write`：程序可以读任何文件，只能写工作区、`/tmp`、`$TMPDIR` 和 `writable_roots`；不能联网，也不能新建 Unix socket。工作区是 git worktree 时，`git rev-parse --git-common-dir` 指向的目录同样可写，这样子会话能直接 `git commit`。`read-only` 只保留 `/tmp` 和 `$TMPDIR` 可写。plan 模式下 sandbox 强制使用 `read-only` 并禁用越权，模式切换后下一次执行重建解释器。两种模式下，会话输出归档目录 `<state_dir>/artifacts` 都可写，因为程序的输出经这里落盘；状态目录的其余部分（会话历史、项目信任）不可写。
+常驻解释器、`praxis host process start` 启动的后台进程、用户的 `!sh`、`!py`、目标检查命令和钩子（命令钩子与 Python 钩子）都在 sandbox 里运行，策略来自全局配置的 `[sandbox]`（见 [配置参考](../configuration.md)）与会话级覆盖。默认 `workspace-write`：程序可以读任何文件，只能写工作区、`/tmp`、`$TMPDIR` 和 `writable_roots`；不能联网，也不能新建 Unix socket。工作区是 git worktree 时，`git rev-parse --git-common-dir` 指向的目录同样可写，这样子会话能直接 `git commit`。`read-only` 只保留 `/tmp` 和 `$TMPDIR` 可写。两种模式下，会话输出归档目录 `<state_dir>/artifacts` 都可写，因为程序的输出经这里落盘；状态目录的其余部分（会话历史、项目信任）不可写。
+
+有效 sandbox 模式按以下顺序计算：plan 模式强制 `read-only` 并禁用越权（`approval = "never"`）；否则会话若通过 `ControlOp::SetSandbox` 设置了 `sandbox_changed` 事件就用它的模式；否则用配置里的 `[sandbox].mode`。会话级覆盖只影响 build 模式的 `mode`，`network`、`writable_roots` 与 `approval` 取配置；plan 模式的 `approval` 强制为 `never`。策略变化后（配置 reload、plan 模式切换或会话设置变化），下一次执行重建解释器，结果带 `stateReset`。fork 复制 `sandbox_changed`，派生子会话继承父会话的设置。用户设置 sandbox 后，下一次模型请求末尾追加一条说明当前有效模式的 note。allow 为 `control` 的带 `origin` 远程渠道请求一律拒绝 `SetSandbox`，本地 `--remote` 客户端与终端一样可以设置；模型自身通过 `session.control` / `session/peerControl` 也无法修改任何会话的 sandbox。自主模式检查的是会话的有效 sandbox，有效模式为 `off` 时拒绝开启。
 
 宿主不在自身进程里施加限制，而是经隐藏子命令 `praxis sandbox [--mode M] [--network] [--writable PATH]... -- 程序` 启动解释器：子命令先限制自己，再 `exec` 目标程序，此后程序派生的所有子进程都继承同一限制。Linux 用 Landlock 限制写入（读取不受限），用 seccomp 让 `socket` 对 Unix socket 一律失败、对其他协议族在禁网时失败，并禁止 io_uring；`socketpair` 不受影响，宿主通道依赖它。macOS 调用 `/usr/bin/sandbox-exec`，Seatbelt 规则改编自 OpenAI Codex（Apache-2.0，见 `src/sandbox/*.sbpl`）。内核不支持 Landlock 时，解释器拒绝启动并提示可以把 `mode` 设为 `"off"`，不静默降级。这个子命令也可以直接在终端里用来检查策略，例如 `praxis sandbox -- sh -c 'touch ~/x'` 会失败。
 
@@ -203,9 +205,9 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 
 ### 会话事件种类
 
-会话历史库持久化 33 种事件。`inbox_queued`、`inbox_dismissed`、`group_changed`、`unattended_limit` 以及未绑定具体回合的 `question_answered` 使用固定 `turn_id = "inbox"`；折叠与展开使用 `context-fold`；固定与解除固定使用 `context-pin`；用户在回合外设置或清除目标使用 `goal`；自主模式起停使用 `auto`；撤销待决与结算使用 `undo`；空闲时用户直接修改的 Todo 使用 `todo`；用户在回合外切换模式使用 `mode`。其中 21 种生命周期事件同时通过 `events/watch` 向看板和远程 Bridge 广播。
+会话历史库持久化 34 种事件。`inbox_queued`、`inbox_dismissed`、`group_changed`、`unattended_limit` 以及未绑定具体回合的 `question_answered` 使用固定 `turn_id = "inbox"`；折叠与展开使用 `context-fold`；固定与解除固定使用 `context-pin`；用户在回合外设置或清除目标使用 `goal`；自主模式起停使用 `auto`；撤销待决与结算使用 `undo`；空闲时用户直接修改的 Todo 使用 `todo`；用户在回合外切换模式使用 `mode`；用户在回合外设置 sandbox 使用 `sandbox`。其中 22 种生命周期事件同时通过 `events/watch` 向看板和远程 Bridge 广播。
 
-用户修改 Todo 或切换模式时，会话空闲则直接写 `todo_updated` 或 `mode_changed`；回合进行中则作为内建 steer 条目进入收件箱，由运行中的回合在下一次模型请求前写入对应事件，并在输入末尾追加当前完整 Todo 列表或模式切换提示的 note（不改写历史前缀，用户空闲修改后也会在下一次请求末尾追加同样 note）。`plan` 模式下 sandbox 强制为只读并禁用越权，plan 规则同样作为请求末尾的 note 注入而不放进系统提示。
+用户修改 Todo、切换模式或设置 sandbox 时，会话空闲则直接写 `todo_updated`、`mode_changed` 或 `sandbox_changed`；回合进行中则作为内建 steer 条目进入收件箱，由运行中的回合在下一次模型请求前写入对应事件，并在输入末尾追加当前完整 Todo 列表、模式切换提示或有效 sandbox 说明的 note（不改写历史前缀，用户空闲修改后也会在下一次请求末尾追加同样 note）。`plan` 模式下 sandbox 强制为只读并禁用越权，plan 规则同样作为请求末尾的 note 注入而不放进系统提示。
 
 | kind | 所属分类 | 关键 payload 字段 |
 | --- | --- | --- |
@@ -230,6 +232,7 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 | `auto_started` | 生命周期 | `budget`（`turns`、可选 `time_ms` 与 `cost_usd`）、`started_at`（分叉时不复制） |
 | `auto_stopped` | 生命周期 | `reason`（分叉时不复制） |
 | `mode_changed` | 生命周期 | `mode`（`build` 或 `plan`） |
+| `sandbox_changed` | 生命周期 | `mode`（`workspace-write`、`read-only` 或 `off`）；会话覆盖只影响 build 模式的 mode，`network`、`writable_roots`、`approval` 取配置，plan 模式强制 `read-only` 与 `approval = never` |
 | `user_message` | 对话内容 | `role`、`content`，可选 `source_seq`、`origin`、`from`、`from_name`、`depth`、`kind`、`question_id` |
 | `model_output` | 对话内容 | 模型输出项 JSON 数组 |
 | `model_usage` | 对话计量 | `purpose`、`input_tokens`、`cached_input_tokens`、`cache_creation_tokens`、`output_tokens`、`cost_usd`、`first_token_ms` |
@@ -248,7 +251,7 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 | 标识 | 作用域与语义 |
 | --- | --- |
 | `session_id` | 会话标识（连同快照、产物、回调、通知、问题与待决定事项编号均使用小写连字符 UUID v4） |
-| `turn_id` | 回合标识（顺序号 `t1`、`t2`…，或固定/专用回合 `inbox`、`undo`、`context-fold`、`context-pin`、`goal`、`auto`、`mode`、`compact-...`） |
+| `turn_id` | 回合标识（顺序号 `t1`、`t2`…，或固定/专用回合 `inbox`、`undo`、`context-fold`、`context-pin`、`goal`、`auto`、`mode`、`sandbox`、`compact-...`） |
 | `seq`、`cursor` | 单会话内已提交事件的递增序号，以及跨全部会话的全局存储顺序号 |
 | `call_id`、`execution_id` | 模型发出的调用标识与宿主生成的执行顺序标识（如 `e1`） |
 | `outputId` | 后续可经 `praxis host output lines` 重新分页读取的产物文件索引 |

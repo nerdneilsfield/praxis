@@ -50,6 +50,8 @@ pub(crate) struct InboxMessage {
     pub todo: Option<Vec<TodoItem>>,
     /// A mode switch carried in the steer queue.
     pub mode: Option<Mode>,
+    /// A sandbox override carried in the steer queue.
+    pub sandbox: Option<SandboxMode>,
 }
 
 /// Who an agent message is from, filled by the daemon from the caller token.
@@ -182,6 +184,7 @@ pub enum ControlOp {
     Reload {},
     SetTodo(Vec<TodoInput>),
     SetMode(Mode),
+    SetSandbox(SandboxMode),
 }
 
 pub const DEFAULT_AUTO_TURNS: u32 = 20;
@@ -216,10 +219,24 @@ pub fn parse_auto_budget(
     Ok((turns, time_ms, cost))
 }
 
+pub(crate) fn effective_sandbox_mode(
+    plan: Mode,
+    session: Option<SandboxMode>,
+    configured: SandboxMode,
+) -> SandboxMode {
+    if plan == Mode::Plan {
+        SandboxMode::ReadOnly
+    } else {
+        session.unwrap_or(configured)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_start_auto(
     goal: Option<crate::history::GoalState>,
     auto: Option<crate::history::AutoState>,
-    config: &Config,
+    fixed: &SessionConfig,
+    sandbox: SandboxMode,
     turns: Option<u32>,
     time_ms: Option<u64>,
     cost_usd: Option<f64>,
@@ -233,7 +250,7 @@ pub(crate) fn prepare_start_auto(
     }
     let check = goal
         .check
-        .or_else(|| config.goal.check.clone())
+        .or_else(|| fixed.goal.check.clone())
         .filter(|command| !command.trim().is_empty());
     if check.is_none() {
         return Err(
@@ -241,8 +258,8 @@ pub(crate) fn prepare_start_auto(
                 .into(),
         );
     }
-    if config.sandbox.mode == crate::config::SandboxMode::Off {
-        return Err("auto mode cannot start when [sandbox].mode is off".into());
+    if sandbox == SandboxMode::Off {
+        return Err("auto mode cannot start when the session sandbox is off".into());
     }
     let turns = turns.unwrap_or(DEFAULT_AUTO_TURNS);
     if turns == 0 {
@@ -352,6 +369,8 @@ pub struct Session {
     todo_noted: i64,
     /// The seq of the newest user mode switch already shown to the model.
     mode_noted: i64,
+    /// The seq of the newest user sandbox change already shown to the model.
+    sandbox_noted: i64,
 }
 
 enum PlannedCall {
@@ -422,6 +441,11 @@ impl Session {
         let todo_noted = latest_user_todo.min(latest_output);
         let latest_user_mode = history.latest_user_mode()?.map(|(seq, _)| seq).unwrap_or(0);
         let mode_noted = latest_user_mode.min(latest_output);
+        let latest_user_sandbox = history
+            .latest_user_sandbox()?
+            .map(|(seq, _)| seq)
+            .unwrap_or(0);
+        let sandbox_noted = latest_user_sandbox.min(latest_output);
         Ok(Self {
             history,
             fixed,
@@ -440,6 +464,7 @@ impl Session {
             ask: None,
             todo_noted,
             mode_noted,
+            sandbox_noted,
         })
     }
 
@@ -586,7 +611,7 @@ impl Session {
                 turns,
                 time_ms,
                 cost_usd,
-            } => self.start_auto(config, turns, time_ms, cost_usd),
+            } => self.start_auto(turns, time_ms, cost_usd),
             ControlOp::StopAuto {} => self.stop_auto(),
             ControlOp::Fold { through } => self.fold(through),
             ControlOp::Unfold {} => self.fold(Some(0)),
@@ -598,6 +623,7 @@ impl Session {
                 Ok(todo::report(&items))
             }
             ControlOp::SetMode(mode) => self.set_mode(mode),
+            ControlOp::SetSandbox(mode) => self.set_sandbox(mode),
         }
     }
 
@@ -606,12 +632,21 @@ impl Session {
         Ok(format!("mode {}", mode.as_str()))
     }
 
+    fn set_sandbox(&mut self, mode: SandboxMode) -> Result<String> {
+        self.history.set_sandbox("sandbox", mode)?;
+        Ok(format!("sandbox {}", mode.as_str()))
+    }
+
     /// The session config for one execution: plan mode forces the sandbox to
-    /// read-only and disables escalation.
+    /// read-only and disables escalation with `approval = never`; otherwise a
+    /// session override wins over the configured mode. Network, writable roots
+    /// and approval all come from the config outside plan mode.
     fn effective_config(&self) -> Result<SessionConfig> {
         let mut config = self.fixed.clone();
-        if self.history.mode()? == Mode::Plan {
-            config.sandbox.mode = SandboxMode::ReadOnly;
+        let plan = self.history.mode()?;
+        config.sandbox.mode =
+            effective_sandbox_mode(plan, self.history.sandbox_mode()?, config.sandbox.mode);
+        if plan == Mode::Plan {
             config.sandbox.approval = Approval::Never;
         }
         Ok(config)
@@ -641,15 +676,16 @@ impl Session {
 
     fn start_auto(
         &mut self,
-        config: &Config,
         turns: Option<u32>,
         time_ms: Option<u64>,
         cost_usd: Option<f64>,
     ) -> Result<String> {
+        let sandbox = self.effective_config()?.sandbox.mode;
         let (payload, report, _, _) = prepare_start_auto(
             self.history.goal_state()?,
             self.history.auto_state()?,
-            config,
+            &self.fixed,
+            sandbox,
             turns,
             time_ms,
             cost_usd,
@@ -920,6 +956,7 @@ impl Session {
             "model": self.fixed.model.name,
             "effort": self.fixed.model.effort,
             "mode": self.history.mode()?.as_str(),
+            "sandbox": self.effective_config()?.sandbox.mode.as_str(),
             "last_seq": self.history.last_seq(),
             "last_turn": last_turn,
             "pending": crate::history::pending_inbox(&self.history.state, self.id())?.len(),
@@ -1423,6 +1460,23 @@ impl Session {
         Ok(())
     }
 
+    fn append_sandbox_note(&mut self, input: &mut Vec<PromptItem>) -> Result<()> {
+        let Some((seq, _)) = self.history.latest_user_sandbox()? else {
+            return Ok(());
+        };
+        if seq <= self.sandbox_noted {
+            return Ok(());
+        }
+        let mode = self.effective_config()?.sandbox.mode;
+        input.push(note_item(
+            format!("The session sandbox mode is now {}.", mode.as_str()),
+            seq,
+            "sandbox",
+        ));
+        self.sandbox_noted = seq;
+        Ok(())
+    }
+
     fn append_steers(
         &mut self,
         input: &mut Vec<PromptItem>,
@@ -1444,6 +1498,17 @@ impl Session {
                 self.history.set_mode(&turn, mode)?;
                 input.push(note_item(
                     format!("The session switched to {} mode.", mode.as_str()),
+                    self.history.written_seq(),
+                    &turn,
+                ));
+                continue;
+            }
+            if let Some(mode) = message.sandbox {
+                let turn = self.history.turn_id().to_owned();
+                self.history.set_sandbox(&turn, mode)?;
+                let effective = self.effective_config()?.sandbox.mode;
+                input.push(note_item(
+                    format!("The session sandbox mode is now {}.", effective.as_str()),
                     self.history.written_seq(),
                     &turn,
                 ));
@@ -1492,6 +1557,7 @@ impl Session {
             self.cancellation.check()?;
             self.append_todo_note(input)?;
             self.append_mode_note(input)?;
+            self.append_sandbox_note(input)?;
             let instructions = snapshot.instructions();
             let tools = snapshot.tools();
             let view = self.view(input)?;
@@ -2727,6 +2793,7 @@ impl LocalAgents {
             how: how.to_owned(),
             todo: None,
             mode: None,
+            sandbox: None,
         };
         let mut inbox = run.inbox.lock().unwrap();
         match how {
@@ -2836,6 +2903,9 @@ impl Delegation {
         if history::session_mode(&self.state, &self.parent_session)? == Mode::Plan {
             session.history.set_mode("mode", Mode::Plan)?;
         }
+        if let Some(mode) = history::session_sandbox(&self.state, &self.parent_session)? {
+            session.history.set_sandbox("sandbox", mode)?;
+        }
         if let Some(name) = model {
             let (_, spec) = self.catalog.resolve(&name)?;
             session.select_model(name, spec)?;
@@ -2914,6 +2984,9 @@ pub(crate) fn open_spawned(
     )?;
     if history::session_mode(&config.state_dir, parent)? == Mode::Plan {
         session.history.set_mode("mode", Mode::Plan)?;
+    }
+    if let Some(mode) = history::session_sandbox(&config.state_dir, parent)? {
+        session.history.set_sandbox("sandbox", mode)?;
     }
     if let Some(name) = name
         && let Err(error) = session.set_name(name)
@@ -3050,6 +3123,7 @@ mod tests {
             how: "steer".into(),
             todo: None,
             mode: None,
+            sandbox: None,
         }
     }
 

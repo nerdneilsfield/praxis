@@ -1595,6 +1595,10 @@ fn parse_peer_control(
         "unfold" => Ok(ControlOp::Unfold {}),
         "pin" => Ok(ControlOp::Pin(seq.ok_or("pin needs a seq")?)),
         "unpin" => Ok(ControlOp::Unpin(seq.ok_or("unpin needs a seq")?)),
+        "set_sandbox" => Err(host::failure(
+            "denied",
+            "the model cannot change the sandbox",
+        )),
         _ => Err("control must be set_model, set_effort, fold, unfold, pin or unpin".into()),
     }
 }
