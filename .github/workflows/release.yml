@@ -51,16 +51,51 @@ jobs:
           rustup target add ${{ matrix.target }}
           cargo zigbuild --release --locked --target ${{ matrix.target }}
           ./scripts/package-release.sh ${{ matrix.target }}
+          cargo zigbuild --release --locked --no-default-features --target ${{ matrix.target }}
+          ./scripts/package-release.sh --remote ${{ matrix.target }}
 
       - uses: actions/upload-artifact@v7
         with:
           name: praxis-${{ matrix.target }}
-          path: praxis-${{ env.VERSION }}-*.tar.gz
+          path: |
+            praxis-${{ env.VERSION }}-*.tar.gz
+            praxis-remote-${{ env.VERSION }}-*.tar.gz
+          if-no-files-found: error
+
+  build-remote-windows:
+    if: github.ref_type == 'tag'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check release tag
+        shell: bash
+        run: |
+          pkgid="$(cargo pkgid)"
+          version="${GITHUB_REF_NAME#v}"
+          test "$version" = "${pkgid##*#}"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build and package
+        shell: bash
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          cargo build --release --locked --no-default-features --target x86_64-pc-windows-msvc
+          ./scripts/package-release.sh --remote x86_64-pc-windows-msvc
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: praxis-remote-x86_64-pc-windows-msvc
+          path: praxis-remote-${{ env.VERSION }}-windows-x86_64.zip
           if-no-files-found: error
 
   release:
     if: github.ref_type == 'tag'
-    needs: build
+    needs: [build, build-remote-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -76,12 +111,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum praxis-*.tar.gz > SHA256SUMS
+          sha256sum praxis-*.tar.gz praxis-remote-*.zip > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --generate-notes \
-            praxis-*.tar.gz SHA256SUMS
+            praxis-*.tar.gz praxis-remote-*.zip SHA256SUMS
 
   homebrew:
     if: github.ref_type == 'tag'
@@ -100,11 +135,14 @@ jobs:
           gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS
           gh auth setup-git
           gh repo clone nerdneilsfield/homebrew-apps tap -- --depth 1
+          mkdir -p tap/Casks tap/bucket
           ./scripts/homebrew-cask.sh "$version" SHA256SUMS > tap/Casks/praxis.rb
+          ./scripts/homebrew-cask.sh --remote "$version" SHA256SUMS > tap/Casks/praxis-remote.rb
+          ./scripts/scoop-manifest.sh "$version" SHA256SUMS > tap/bucket/praxis-remote.json
           cd tap
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Casks/praxis.rb
+          git add Casks/praxis.rb Casks/praxis-remote.rb bucket/praxis-remote.json
           if git diff --cached --quiet; then
             echo "cask already at $version"
           else

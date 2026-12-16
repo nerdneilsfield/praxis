@@ -55,11 +55,42 @@ jobs:
       - name: Package release
         run: ./scripts/package-release.sh
 
+      - name: Build thin remote client
+        run: cargo build --release --locked --no-default-features
+
+      - name: Package thin remote client
+        run: ./scripts/package-release.sh --remote
+
       - uses: actions/upload-artifact@v7
         with:
           name: praxis-release
-          path: praxis-*.tar.gz
+          path: |
+            praxis-*.tar.gz
+            praxis-remote-*.tar.gz
           if-no-files-found: error
+
+  remote-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      - name: Clippy thin remote client
+        run: cargo clippy --locked --no-default-features -- -D warnings
+
+      - name: Build thin remote client
+        run: cargo build --release --locked --no-default-features
+
+      - name: Package thin remote client
+        shell: bash
+        run: ./scripts/package-release.sh --remote
 
   macos-sandbox:
     runs-on: macos-latest
