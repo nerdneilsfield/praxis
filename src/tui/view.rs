@@ -4,7 +4,7 @@
 use super::{
     app::{App, JobStatus, Thinking},
     cell::{self, Cell},
-    markdown, pictures,
+    commands, markdown, pictures,
     popup::{Ask, ConfirmKind, Pager, PagerSource, Picker, PickerKind, Popup},
     state::{CatchUp, End, Link, Tab},
     term::Term,
@@ -470,7 +470,10 @@ fn hint_line(app: &App, width: u16) -> Line<'static> {
         }
         Some(Popup::Jobs(_)) => "↑↓ 选择 · Esc/q 关闭",
         Some(_) => "↑↓ 选择 · Enter 确认 · Esc 关闭",
-        None if !items.is_empty() => "↑↓ 选择 · Tab 补全 · Enter 执行 · Esc 关闭菜单",
+        None if !items.is_empty() && app.menu_completing() => {
+            "↑↓ 选择 · Tab 补全 · Enter 执行 · Esc 关闭菜单"
+        }
+        None if !items.is_empty() => "Esc 关闭提示",
         None if app.editor.is_expanded() => "Enter 发送 · Ctrl+E 切换高度 · Esc 收起",
         None if app.busy => "Enter 排队 · Esc 取消回合 · Ctrl+O 执行详情 · Ctrl+T 记录",
         None => "Enter 发送 · Shift+Enter 换行 · Ctrl+T 记录 · Ctrl+P 会话 · Ctrl+G 看板",
@@ -773,9 +776,22 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
             if items.is_empty() {
                 return Vec::new();
             }
-            let count = items.len().min(8).min(room);
+            let shown = items.len().min(8);
+            let help: Vec<Line<'static>> = commands::help_text(items[selected].0)
+                .map(|text| wrap(text, width.saturating_sub(2).max(1)))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|row| Line::styled(format!("  {row}"), theme::muted()))
+                .collect();
+            // The help is dropped before the menu is shrunk.
+            let help = if room >= shown + help.len() {
+                help
+            } else {
+                Vec::new()
+            };
+            let count = shown.min(room);
             let start = (selected + 1).saturating_sub(count);
-            items
+            let mut lines: Vec<Line<'static>> = items
                 .iter()
                 .enumerate()
                 .skip(start)
@@ -791,7 +807,9 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
                         line
                     }
                 })
-                .collect()
+                .collect();
+            lines.extend(help);
+            lines
         }
     }
 }

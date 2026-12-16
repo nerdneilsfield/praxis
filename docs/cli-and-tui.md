@@ -202,6 +202,8 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 
 ### 斜杠命令
 
+输入框输入 `/` 会打开补全菜单，列出匹配的命令，并把当前选中项（默认第一项）的说明段落显示在菜单下方（暗色）；继续输入参数（如 `/steer fix the test`）后菜单只保留该命令并继续显示它的说明，直到输入不再以该命令开头。垂直空间不足时先去掉说明，再缩短菜单。`/help` 仍按一行摘要列出全部命令。
+
 斜杠命令只在 TUI 输入框内解析。会话有活动回合运行时，除 `/steer`、`/redirect`、`/requeue`、`/cancel`、`/copy`、`/diff`、`/help`、`/doctor`、`/status`、`/version`、`/new`、`/close`、`/board`、`/sessions`、`/name`、`/watches`、`/jobs`、`/todo`、`/plan`、`/sandbox`、`/schedule`、`/btw`、`/auto`、`/grill`、`/auth status`、`/quit` 以及不带修改参数的查询命令（`/effort`、`/goal`、`/context`、`/usage`、`/config`、`/trust`、`/skills`、`/mcp`）外，其余会改变会话或认证状态的命令（`/model`、`/effort <level>`、`/goal <text>|clear`、`/fold`、`/unfold`、`/pin`、`/unpin`、`/reload`、`/compact`、`/refine`、`/distill`、`!sh`、`!py`、`/revert`、`/fork`、`/login`、`/logout`、`/auth use`、`/models`）会被拒绝并提示 `等待当前回合结束`，保留草稿待回合空闲后再执行。
 
 | 类别 | 命令 |

@@ -319,66 +319,252 @@ impl Command {
     }
 }
 
-pub const COMMANDS: &[(&str, &str)] = &[
-    ("/help", "显示命令"),
-    ("/doctor", "检查本机环境"),
-    ("/status", "Daemon 状态、资源与各时间窗口的用量"),
-    ("/login", "登录账号"),
-    ("/logout", "退出账号 · <provider>"),
+/// Every slash command: its name, the one-line description the menu and
+/// `/help` show, and the help paragraph typed arguments display below the
+/// menu. The paragraph is the single source for that text.
+pub const COMMANDS: &[(&str, &str, &str)] = &[
+    (
+        "/help",
+        "显示命令",
+        "列出按键、鼠标操作与全部斜杠命令。\nEsc 关闭。",
+    ),
+    (
+        "/doctor",
+        "检查本机环境",
+        "检查工作区、配置、项目信任、Daemon 与依赖工具。\n存在 FAIL 时退出码为 1；本机无 Daemon 时仍可运行。",
+    ),
+    (
+        "/status",
+        "Daemon 状态、资源与各时间窗口的用量",
+        "显示 Daemon 的进程资源、运行与忙碌时长、工作区与会话计数。\n以及 1h、2h、5h、24h、7d、31d 各窗口的用量；有当前会话时附上模型、模式、上下文用量与累计费用。",
+    ),
+    (
+        "/login",
+        "登录账号",
+        "`/login` 打开账户选择框，`/login <provider>` 登录指定账号，`/login custom` 交互录入自定义 provider。\n可加 `--account <name>` 保存为命名账户。",
+    ),
+    (
+        "/logout",
+        "退出账号 · <provider>",
+        "删除该 provider 的凭据 · `/logout <provider> [--account <name>]`。\n省略 `--account` 时删除默认账户。",
+    ),
     (
         "/auth",
         "切换或查看账号 · use <provider> [--account NAME] | status",
+        "`/auth use <provider> [--account <name>]` 切换该 provider 全局启用的账户，省略 `--account` 时切回默认账户。\n`/auth status` 列出各账户的登录状态。",
     ),
-    ("/model", "选择或设置模型"),
-    ("/models", "打开模型列表 · refresh 先刷新模型、上下文和价格"),
-    ("/effort", "查看或设置思考强度"),
-    ("/new", "在新标签页开始空会话"),
-    ("/close", "关闭当前标签页 · Alt+W"),
-    ("/board", "打开看板 · Ctrl+G"),
-    ("/sessions", "浏览会话"),
-    ("/name", "设置会话名字 · <名字>"),
-    ("/watches", "列出本会话的回调"),
-    ("/jobs", "查看后台进程与子会话"),
-    ("/todo", "编辑本会话的 Todo 列表"),
-    ("/plan", "切换 build / plan 模式"),
+    (
+        "/model",
+        "选择或设置模型",
+        "`/model` 打开模型列表，`/model <name>` 直接切到该模型。\n只影响本会话。",
+    ),
+    (
+        "/models",
+        "打开模型列表 · refresh 先刷新模型、上下文和价格",
+        "列出可用模型、协议与单价。\n带 `refresh` 时先同步远端目录、自定义 provider 的模型列表、上下文窗口与价格。",
+    ),
+    (
+        "/effort",
+        "查看或设置思考强度",
+        "`/effort` 显示当前强度，`/effort <level>` 设置本会话的强度。\n可用的级别名取决于所选模型。",
+    ),
+    (
+        "/new",
+        "在新标签页开始空会话",
+        "在新标签页开始一个空会话，不结束当前标签页。",
+    ),
+    (
+        "/close",
+        "关闭当前标签页 · Alt+W",
+        "关闭当前标签页 · 同 Alt+W。\n会话仍在后台运行，可再从会话选择器打开。",
+    ),
+    (
+        "/board",
+        "打开看板 · Ctrl+G",
+        "全屏展开同一 project 下的分组、父子缩进与最多四格同屏对比。\n看板内按键见文档：Enter 打开、m 排队、s 补充、x 取消、a 应答。",
+    ),
+    (
+        "/sessions",
+        "浏览会话",
+        "浏览本工作区的会话（别名 `/resume`），选中后在标签页中打开。",
+    ),
+    (
+        "/name",
+        "设置会话名字 · <名字>",
+        "设置会话名字 · `/name <名字>`。\n名字显示在标签栏，也是会话选择器与看板上的标签。",
+    ),
+    (
+        "/watches",
+        "列出本会话的回调",
+        "列出本会话设置的持久回调（watches），由模型通过 `praxis.session.watch` 登记。",
+    ),
+    (
+        "/jobs",
+        "查看后台进程与子会话",
+        "列出本会话的后台进程与子会话。\n存在运行中任务时每秒刷新耗时，Esc 或 q 关闭。",
+    ),
+    (
+        "/todo",
+        "编辑本会话的 Todo 列表",
+        "编辑本会话的 Todo 列表，`a` 新增、`e`/Enter 编辑、`d` 删除、Space 切换状态。\n回合进行中经 steer 队列由运行中的回合在下次模型请求前写入。",
+    ),
+    (
+        "/plan",
+        "切换 build / plan 模式",
+        "在 build 与 plan 模式之间切换。\nplan 模式下 sandbox 强制只读并禁用越权。",
+    ),
     (
         "/sandbox",
         "设置本会话的 sandbox · [workspace-write|read-only|off]",
+        "`/sandbox` 打开选择框，`/sandbox <mode>` 直接设置。\n`off` 关闭隔离，请谨慎使用。",
     ),
-    ("/schedule", "列出或新增本会话定时任务 · [<spec> <prompt>]"),
-    ("/fork", "从当前会话分叉 · [prompt] 作为分叉的第一条消息"),
-    ("/btw", "旁路提问，不进入对话 · <question>"),
-    ("/cancel", "取消当前回合"),
-    ("/quit", "退出"),
-    ("/image", "附加图片 · <path> · Ctrl+V 粘贴剪贴板图片"),
-    ("/steer", "补充给当前回合 · <text>"),
-    ("/redirect", "取消并按新方向开始 · <text>"),
-    ("/requeue", "把待交付消息放回队列 · <seq>"),
-    ("/copy", "复制最近一条答复"),
-    ("/diff", "查看相对 HEAD 的差异"),
-    ("/revert", "撤销最近一次变更"),
-    ("/context", "查看上下文"),
-    ("/usage", "查看用量"),
-    ("/fold", "折叠工具结果 · [seq]"),
-    ("/unfold", "展开工具结果"),
-    ("/pin", "固定消息 · <seq>"),
-    ("/unpin", "解除固定 · <seq>"),
-    ("/compact", "压缩上下文"),
-    ("/goal", "查看或设置目标 · [--check <CMD>] [<text>|clear]"),
+    (
+        "/schedule",
+        "列出或新增本会话定时任务 · [<spec> <prompt>]",
+        "`/schedule` 列出本会话的定时任务，`/schedule <spec> <prompt>` 新增。\n`<spec>` 支持 `10m`、`every:30m`、`\"cron:0 9 * * 1-5\"`；到期后按跨会话投递路径排队发送。",
+    ),
+    (
+        "/fork",
+        "从当前会话分叉 · [prompt] 作为分叉的第一条消息",
+        "从当前会话分叉 · `/fork [<prompt>]`。\n带 `<prompt>` 时切到分叉后立即把它作为分叉的第一条消息发送。",
+    ),
+    (
+        "/btw",
+        "旁路提问，不进入对话 · <question>",
+        "旁路提问，不进入对话 · `/btw <question>`。\n答复显示在可 Esc 关闭的浮层里，不影响运行中的回合；用量仍计入总费用与 /auto 预算。",
+    ),
+    (
+        "/cancel",
+        "取消当前回合",
+        "取消当前回合。\n回合运行中也可按 Esc 或 Ctrl+C 取消。",
+    ),
+    (
+        "/quit",
+        "退出",
+        "退出 TUI（别名 `/exit`）。\nCtrl+D / Ctrl+Q 同样退出，后台回合继续运行。",
+    ),
+    (
+        "/image",
+        "附加图片 · <path> · Ctrl+V 粘贴剪贴板图片",
+        "把图片附在输入框 · `/image <path>`，支持 png、jpeg、gif、webp。\n相对路径按工作区解析；图片随消息、排队消息与 `/steer`、`/redirect` 一并发送。",
+    ),
+    (
+        "/steer",
+        "补充给当前回合 · <text>",
+        "把补充内容并入正在运行的回合 · `/steer <text>`。\n在下次模型请求前交付，可带图片；回合空闲时排队为下一回合。",
+    ),
+    (
+        "/redirect",
+        "取消并按新方向开始 · <text>",
+        "取消当前回合并按新方向重新开始 · `/redirect <text>`。\n原有排队与未交付的补充会暂停，回合结算后按新方向开始新回合；可带图片。",
+    ),
+    (
+        "/requeue",
+        "把待交付消息放回队列 · <seq>",
+        "把一条待交付消息放回队列 · `/requeue <seq>`。\n`<seq>` 是待交付行显示的序号。",
+    ),
+    (
+        "/copy",
+        "复制最近一条答复",
+        "复制最近一条答复。\n本机 macOS 用 `pbcopy`，其余环境经 OSC 52 写入终端剪贴板。",
+    ),
+    (
+        "/diff",
+        "查看相对 HEAD 的差异",
+        "分页查看相对 `HEAD` 的差异，含未跟踪文件。",
+    ),
+    (
+        "/revert",
+        "撤销最近一次变更",
+        "撤销最近一次变更。\n打开确认框对照差异，同意后还原文件；回合运行中不可用。",
+    ),
+    (
+        "/context",
+        "查看上下文",
+        "查看上下文用量与构成：文档、折叠、固定项与压缩进度。",
+    ),
+    (
+        "/usage",
+        "查看用量",
+        "查看本会话的用量：请求数、输入/缓存/输出 Token、费用与逐次请求明细。",
+    ),
+    (
+        "/fold",
+        "折叠工具结果 · [seq]",
+        "折叠工具输出 · `/fold [<seq>]`，省略序号时折叠全部可折叠部分。\n折叠后进入后续模型请求的是摘要。",
+    ),
+    (
+        "/unfold",
+        "展开工具结果",
+        "恢复当前窗口中被折叠的工具输出。",
+    ),
+    (
+        "/pin",
+        "固定消息 · <seq>",
+        "固定一条消息 · `/pin <seq>`。\n固定内容每回合都进入模型输入。",
+    ),
+    ("/unpin", "解除固定 · <seq>", "解除固定 · `/unpin <seq>`。"),
+    (
+        "/compact",
+        "压缩上下文",
+        "把较早的对话压缩成检查点，释放上下文空间。",
+    ),
+    (
+        "/goal",
+        "查看或设置目标 · [--check <CMD>] [<text>|clear]",
+        "`/goal` 查看目标，`/goal <text>` 设置，`/goal clear` 清除。\n`/goal --check \"<COMMAND>\" <text>` 同时设置检查命令，供 /auto 判定目标是否完成。",
+    ),
     (
         "/auto",
         "开启或关闭自主模式，无检查命令时 Todo 全部完成即停 · [turns=20] [time=1h] [cost=<美元>] | off",
+        "`/auto [turns=20] [time=1h] [cost=<美元>]` 开启，`/auto off` 关闭。\n要求已有未完成目标且有效 sandbox 不为 off；有检查命令时按命令判定完成，没有时 Todo 全部完成即结束，仍受轮数、时间与费用预算限制。",
     ),
-    ("/reload", "重新加载入口"),
-    ("/refine", "整理记忆 · [global]"),
-    ("/distill", "提炼脚本或技能 · <goal>"),
-    ("/grill", "让模型调研后逐轮提问，问清方案 · <主题>"),
-    ("/config", "查看配置"),
-    ("/trust", "查看工作区信任"),
-    ("/skills", "列出技能"),
-    ("/mcp", "查看 MCP 服务"),
-    ("!sh", "在会话的 Bash 中运行 · <command>"),
-    ("!py", "在会话的 Python 中运行 · <code>"),
+    (
+        "/reload",
+        "重新加载入口",
+        "重新加载入口（AGENTS.md 等），让下一次模型请求看到最新内容。",
+    ),
+    (
+        "/refine",
+        "整理记忆 · [global]",
+        "整理记忆 · `/refine [global]`。\n默认整理当前项目，`global` 整理全局记忆。",
+    ),
+    (
+        "/distill",
+        "提炼脚本或技能 · <goal>",
+        "从当前会话提炼脚本或技能 · `/distill <goal>`。",
+    ),
+    (
+        "/grill",
+        "让模型调研后逐轮提问，问清方案 · <主题>",
+        "让模型先调研代码、再逐轮提问，直到问清方案 · `/grill <主题>`。\n每轮 1–4 个会实质改变结果的问题，最后输出共识摘要并单列未定条目。",
+    ),
+    (
+        "/config",
+        "查看配置",
+        "查看合并后的配置与各项来源，不含密钥。",
+    ),
+    (
+        "/trust",
+        "查看工作区信任",
+        "查看当前工作区的信任状态。\n信任只能由本机修改。",
+    ),
+    ("/skills", "列出技能", "列出发现的技能及其来源。"),
+    (
+        "/mcp",
+        "查看 MCP 服务",
+        "列出已配置的 MCP 服务器与传输方式。",
+    ),
+    (
+        "!sh",
+        "在会话的 Bash 中运行 · <command>",
+        "在会话的 Bash 中运行 · `!sh <command>`。\n前缀之后（可跨多行）的内容作为一个回合运行，不调用模型；与模型的 shell 调用共用解释器状态，可用 `/cancel` 取消。",
+    ),
+    (
+        "!py",
+        "在会话的 Python 中运行 · <code>",
+        "在会话的 Python 中运行 · `!py <code>`。\n前缀之后（可跨多行）的内容作为一个回合运行，不调用模型；与模型的 python 调用共用解释器状态，可用 `/cancel` 取消。",
+    ),
 ];
 
 /// The keys of the terminal, as `F1` shows them.
@@ -438,7 +624,7 @@ pub fn help(fullscreen: bool) -> Vec<Line<'static>> {
     }
     lines.push(Line::default());
     lines.push(Line::styled("命令", theme::bold()));
-    lines.extend(COMMANDS.iter().map(row));
+    lines.extend(COMMANDS.iter().map(|(key, text, _)| row(&(*key, *text))));
     lines
 }
 
@@ -472,9 +658,27 @@ pub fn takes_argument(name: &str) -> bool {
 pub fn matches(input: &str) -> Vec<(&'static str, &'static str)> {
     COMMANDS
         .iter()
-        .copied()
-        .filter(|(command, _)| command.starts_with(input))
+        .filter(|(command, ..)| command.starts_with(input))
+        .map(|(command, text, _)| (*command, *text))
         .collect()
+}
+
+/// The command whose arguments follow the input: its first word names one
+/// exactly, so the menu keeps its help while the user types those arguments.
+pub fn active(input: &str) -> Option<(&'static str, &'static str)> {
+    let (name, _) = input.split_once(char::is_whitespace)?;
+    COMMANDS
+        .iter()
+        .find(|(command, ..)| *command == name)
+        .map(|(command, text, _)| (*command, *text))
+}
+
+/// The help paragraph of a command, shown under the menu.
+pub fn help_text(name: &str) -> Option<&'static str> {
+    COMMANDS
+        .iter()
+        .find(|(command, ..)| *command == name)
+        .map(|(_, _, help)| *help)
 }
 
 #[cfg(test)]
@@ -554,6 +758,28 @@ mod tests {
             Command::Message(text) if text == crate::grill_prompt("缓存设计")
                 && text.contains("praxis.ask_user")
         ));
+    }
+
+    #[test]
+    fn every_command_documents_itself_and_arguments_keep_it_active() {
+        for (name, text, help) in COMMANDS {
+            assert!(!text.is_empty(), "{name}");
+            assert!(!help.is_empty(), "{name}");
+            assert!(help.lines().count() <= 4, "{name}: {help:?}");
+        }
+        assert_eq!(
+            matches("/st"),
+            vec![
+                ("/status", "Daemon 状态、资源与各时间窗口的用量"),
+                ("/steer", "补充给当前回合 · <text>"),
+            ]
+        );
+        assert_eq!(
+            active("/steer fix the test").map(|(name, _)| name),
+            Some("/steer")
+        );
+        assert!(help_text("/steer").is_some());
+        assert_eq!(active("/unknown word"), None);
     }
 
     #[test]

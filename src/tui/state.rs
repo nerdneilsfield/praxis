@@ -1245,10 +1245,28 @@ impl Tab {
     }
 
     fn menu(&self) -> Vec<(&'static str, &'static str)> {
-        match self.editor.single_line() {
-            Some(input) if input.starts_with('/') && !self.menu_off => commands::matches(input),
-            _ => Vec::new(),
+        let Some(input) = self.editor.single_line() else {
+            return Vec::new();
+        };
+        if !input.starts_with('/') || self.menu_off {
+            return Vec::new();
         }
+        let items = commands::matches(input);
+        if items.is_empty() {
+            // Arguments are being typed: keep the command's help on screen.
+            commands::active(input).into_iter().collect()
+        } else {
+            items
+        }
+    }
+
+    /// Whether the menu is completing a command name, so the keys act on it
+    /// rather than only showing the help of a command that already has
+    /// arguments.
+    pub fn menu_completing(&self) -> bool {
+        self.editor
+            .single_line()
+            .is_some_and(|input| !commands::matches(input).is_empty())
     }
 
     pub fn menu_items(&self) -> (Vec<(&'static str, &'static str)>, usize) {
@@ -1342,10 +1360,16 @@ impl Tab {
     }
 
     fn menu_key(&mut self, key: KeyEvent, link: &mut Link) -> Option<Vec<Effect>> {
-        let (items, index) = self.menu_items();
+        // Only a command name being completed takes the keys; the help shown
+        // while arguments are typed leaves Tab and Enter to the draft.
+        let items = match self.editor.single_line() {
+            Some(input) if input.starts_with('/') && !self.menu_off => commands::matches(input),
+            _ => Vec::new(),
+        };
         if items.is_empty() || !key.modifiers.is_empty() {
             return None;
         }
+        let index = self.menu_index.min(items.len() - 1);
         match key.code {
             KeyCode::Up => {
                 self.menu_index = index.checked_sub(1).unwrap_or(items.len() - 1);
@@ -1898,12 +1922,12 @@ impl Tab {
             Command::Help => {
                 let width = commands::COMMANDS
                     .iter()
-                    .map(|(name, _)| name.len())
+                    .map(|(name, ..)| name.len())
                     .max()
                     .unwrap_or(0);
                 let help = commands::COMMANDS
                     .iter()
-                    .map(|(name, text)| format!("{name:<width$}  {text}"))
+                    .map(|(name, text, _)| format!("{name:<width$}  {text}"))
                     .collect::<Vec<_>>()
                     .join("\n");
                 self.notice(help);

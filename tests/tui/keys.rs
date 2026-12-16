@@ -148,3 +148,39 @@ fn help_opens_with_f1_and_with_a_question_mark_in_an_empty_input() {
     ui.send("\x11");
     ui.wait_exit();
 }
+
+#[test]
+fn the_command_menu_shows_the_selected_command_help() {
+    let mut ui = Ui::new(90, 24);
+    ui.start();
+    ui.send("/st");
+    ui.wait("/status");
+    ui.send("\x1b[B");
+    let screen = ui.wait("把补充内容并入正在运行的回合");
+    assert!(screen.contains("/steer"), "{screen}");
+    ui.send("\x11");
+    ui.wait_exit();
+}
+
+#[test]
+fn typed_arguments_keep_the_command_help_visible() {
+    let mut ui = Ui::new(90, 24);
+    ui.start();
+    ui.send("/steer fix the test");
+    let screen = ui.wait("把补充内容并入正在运行的回合");
+    assert!(screen.contains("/steer fix the test"), "{screen}");
+    ui.send("\x11");
+    ui.wait_exit();
+}
+
+#[test]
+fn a_short_terminal_drops_the_command_help_before_the_menu() {
+    let mut ui = Ui::new(90, 12);
+    ui.start();
+    ui.send("/");
+    // Some menu rows fit and the help does not; the help is what goes first.
+    let screen = ui.wait("登录账号");
+    assert!(!screen.contains("列出按键"), "{screen}");
+    ui.send("\x11");
+    ui.wait_exit();
+}
