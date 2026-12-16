@@ -14,6 +14,37 @@ struct Skill {
     path: PathBuf,
     scope: &'static str,
     model_invocation: bool,
+    /// The text of a built-in skill; others are read from `path`.
+    text: Option<&'static str>,
+}
+
+/// Skills shipped in the binary, in the order they are listed.
+const BUILTIN: [&str; 5] = [
+    include_str!("skills/builtin/praxis-python/SKILL.md"),
+    include_str!("skills/builtin/praxis-agents/SKILL.md"),
+    include_str!("skills/builtin/praxis-host/SKILL.md"),
+    include_str!("skills/builtin/praxis-interpreters/SKILL.md"),
+    include_str!("skills/builtin/praxis-charts/SKILL.md"),
+];
+
+fn builtin() -> impl Iterator<Item = Skill> {
+    BUILTIN.into_iter().map(|text| {
+        let meta = metadata(text).expect("built-in skill front matter");
+        let name = meta.name.expect("built-in skill name");
+        Skill {
+            path: PathBuf::from(format!("builtin:{name}")),
+            name,
+            description: meta.description,
+            scope: "builtin",
+            model_invocation: true,
+            text: Some(text),
+        }
+    })
+}
+
+/// Whether `name` is a built-in skill, or a skill that took its place.
+pub(crate) fn is_builtin(name: &str) -> bool {
+    builtin().any(|skill| skill.name == name)
 }
 
 #[derive(Clone)]
@@ -41,7 +72,7 @@ impl Skills {
 
     pub(crate) fn report_json(&self) -> Value {
         json!({
-            "skills": self.find().into_values().map(|skill| json!({
+            "skills": self.find().into_iter().map(|skill| json!({
                 "name": skill.name,
                 "description": skill.description,
                 "scope": skill.scope,
@@ -54,7 +85,7 @@ impl Skills {
     pub(crate) fn list(&self) -> Value {
         Value::Array(
             self.find()
-                .into_values()
+                .into_iter()
                 .filter(|skill| skill.model_invocation)
                 .map(|skill| {
                     json!({
@@ -71,10 +102,13 @@ impl Skills {
     pub(crate) fn read(&self, name: &str) -> Result<Value> {
         let skill = self
             .find()
-            .remove(name)
-            .filter(|skill| skill.model_invocation)
+            .into_iter()
+            .find(|skill| skill.name == name && skill.model_invocation)
             .ok_or_else(|| format!("unknown skill {name:?}"))?;
-        let text = fs::read_to_string(&skill.path)?;
+        let text = match skill.text {
+            Some(text) => text.to_owned(),
+            None => fs::read_to_string(&skill.path)?,
+        };
         Ok(json!({
             "name": skill.name,
             "scope": skill.scope,
@@ -83,7 +117,9 @@ impl Skills {
         }))
     }
 
-    fn find(&self) -> BTreeMap<String, Skill> {
+    /// Built-in skills first in their fixed order (a skill of the same name
+    /// takes the slot), then the others by name.
+    fn find(&self) -> Vec<Skill> {
         let mut found = BTreeMap::new();
         for root in &self.global {
             discover(root, "global", true, &mut found);
@@ -91,7 +127,11 @@ impl Skills {
         if let Some(root) = &self.project {
             discover(root, "project", false, &mut found);
         }
-        found
+        let mut skills: Vec<Skill> = builtin()
+            .map(|skill| found.remove(&skill.name).unwrap_or(skill))
+            .collect();
+        skills.extend(found.into_values());
+        skills
     }
 }
 
@@ -155,6 +195,7 @@ fn discover(
                     path: skill_file,
                     scope,
                     model_invocation: !meta.disable_model_invocation.unwrap_or(false),
+                    text: None,
                 },
             );
         }
@@ -199,7 +240,7 @@ struct Metadata {
 
 #[cfg(test)]
 mod tests {
-    use super::{discover, metadata};
+    use super::{Skills, discover, metadata};
     use std::{collections::BTreeMap, fs};
 
     #[test]
@@ -251,5 +292,56 @@ mod tests {
         };
         assert_eq!(names(false), ["inner", "outer", "plain"]);
         assert_eq!(names(true), ["inner", "linked", "outer", "plain"]);
+    }
+
+    #[test]
+    fn builtin_skills_come_first_and_can_be_overridden() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["praxis-agents", "zeta", "alpha"] {
+            let dir = root.path().join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: mine\n---\nmine {name}"),
+            )
+            .unwrap();
+        }
+        let skills = Skills {
+            global: vec![root.path().to_owned()],
+            project: None,
+        };
+        let list = skills.list();
+        let seen: Vec<(&str, &str)> = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| (s["name"].as_str().unwrap(), s["scope"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("praxis-python", "builtin"),
+                ("praxis-agents", "global"),
+                ("praxis-host", "builtin"),
+                ("praxis-interpreters", "builtin"),
+                ("praxis-charts", "builtin"),
+                ("alpha", "global"),
+                ("zeta", "global"),
+            ]
+        );
+        let python = skills.read("praxis-python").unwrap();
+        assert_eq!(python["path"], "builtin:praxis-python");
+        assert!(
+            python["text"]
+                .as_str()
+                .unwrap()
+                .contains("# The `praxis` module")
+        );
+        assert!(
+            skills.read("praxis-agents").unwrap()["text"]
+                .as_str()
+                .unwrap()
+                .ends_with("mine praxis-agents")
+        );
     }
 }

@@ -1,0 +1,33 @@
+---
+name: praxis-host
+description: Read before calling the host from Bash with `praxis host ...` (outputs, history, background processes, skills, MCP, child agents, context control, schedules, web fetch).
+---
+
+# `praxis host` from Bash
+
+Works in both interpreters and in programs they start (Bash children inherit the host channel; a Python subprocess needs `pass_fds=[99]`). Every command prints JSON. It only works inside a running program. In Python prefer the `praxis` module (`praxis-python`, `praxis-agents`).
+
+```
+praxis host output lines ID [--offset BYTES] [--contains TEXT] [--limit N]
+praxis host history read [--after SEQ] [--limit N]
+praxis host process start COMMAND | read ID [--offset BYTES] [--limit N] | stop ID
+praxis host skills [list | read NAME]
+praxis host mcp list | tools SERVER | call SERVER TOOL [ARGS or - for stdin]
+praxis host agent spawn [--name NAME] [--model ID] [--effort LEVEL] [--detach] [--worktree] [--group NAME] PROMPT
+praxis host agent list | status ID | wait [--any] [--timeout MS] [ID...] | events ID [--after SEQ] | cancel ID
+praxis host agent send (ID|parent) TEXT --how queue|steer|redirect
+praxis host session context | fold [--through SEQ] | unfold | compact [--instructions TEXT] | pin SEQ | unpin SEQ
+praxis host schedule add (--at SPEC | --every DURATION | --cron EXPR) [--session ID] PROMPT | list | rm ID
+praxis host web fetch [--raw] URL
+```
+
+Examples:
+
+```bash
+praxis host output lines out-7 --contains "error" --limit 20     # read the rest of a truncated result
+id=$(praxis host process start "npm run dev" | jq -r .taskId); praxis host process read "$id"
+praxis host mcp call files read_file '{"path":"a.txt"}'
+praxis host agent spawn --name tests "run the tests and report failures"; praxis host agent wait
+```
+
+Background processes belong to the turn and are stopped when it ends.

@@ -98,23 +98,27 @@ pub(crate) fn assemble(config: &Config) -> Result<Snapshot> {
     base.push_str(&sandbox_note(&config.sandbox));
     let skills = crate::skills::Skills::from_config(config).list();
     let skills = skills.as_array().unwrap();
-    let catalog: String = skills
-        .iter()
-        .map(|skill| {
+    // The catalog may take at most 2% of the context window; beyond that only
+    // names are listed, except for the built-in skills.
+    let line = |skill: &Value, described: bool| {
+        let name = skill["name"].as_str().unwrap();
+        if described {
             format!(
-                "\nSkill {} — {}",
-                skill["name"].as_str().unwrap(),
+                "\nSkill {name} — {}",
                 skill["description"].as_str().unwrap()
             )
-        })
-        .collect();
-    // The catalog may take at most 2% of the context window; beyond that only names are listed.
-    if estimate_tokens(&catalog) * 50 <= config.context_window {
-        base.push_str(&catalog);
+        } else {
+            format!("\nSkill {name}")
+        }
+    };
+    let full: String = skills.iter().map(|skill| line(skill, true)).collect();
+    if estimate_tokens(&full) * 50 <= config.context_window {
+        base.push_str(&full);
     } else {
         base.push_str("\nSkill descriptions omitted to save context; `await praxis.skills.list()` returns them.");
         for skill in skills {
-            base.push_str(&format!("\nSkill {}", skill["name"].as_str().unwrap()));
+            let described = crate::skills::is_builtin(skill["name"].as_str().unwrap());
+            base.push_str(&line(skill, described));
         }
     }
     for (name, server) in &config.mcp.servers {

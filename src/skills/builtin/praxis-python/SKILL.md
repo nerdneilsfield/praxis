@@ -1,0 +1,119 @@
+---
+name: praxis-python
+description: Read before using todo lists, plan mode, goals, questions to the user, web fetch, schedules, history, context control, models or auto mode from Python (the `praxis` module).
+---
+
+# The `praxis` module
+
+Loaded in the python interpreter. Every function is async; use top-level `await`. Handles (`Agent`, `Session`, `Process`) keep only ids and work in later calls, but a call must finish inside the program that started it. Outside a running program calls raise `PraxisError`. Errors: `NotFound`, `Denied`, `Busy`, `LimitExceeded`, `AgentFailed`, `Cancelled`, `McpError`, `Declined`; bad arguments raise `ValueError`. `help(praxis)` lists everything.
+
+A Python subprocess does not inherit the host channel unless you pass `pass_fds=[99]`, for example `subprocess.run(["praxis", "host", "skills", "list"], pass_fds=[99])`. Bash children inherit it.
+
+## Code mode
+
+Write one program for the whole multi-step job and run independent steps together. Everything below runs as is in the python interpreter.
+
+```python
+import asyncio
+
+async def run(cmd):
+    p = await asyncio.create_subprocess_exec(
+        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    out, err = await p.communicate()
+    return p.returncode, out.decode(), err.decode()
+
+(test_code, test_out, test_err), (_, diff_out, _) = await asyncio.gather(
+    run(["cargo", "test", "-q"]), run(["git", "diff", "--stat"]))
+failed = [l for l in test_out.splitlines() if l.startswith("test ") and l.endswith("FAILED")]
+changed = diff_out.strip().splitlines()[-1] if diff_out.strip() else "no changes"
+print(f"tests exit {test_code}, {len(failed)} failed {failed[:5]}; {changed}")
+if test_code:
+    print(test_err[-500:])
+```
+
+A subprocess that itself calls `praxis host` needs `pass_fds=[99]` (pass it to `create_subprocess_exec` too). Use `create_subprocess_shell` for a command string.
+
+## Background processes
+
+`praxis.process.start(command)` runs the command with the session's shell as a background process of this turn and returns a `Process` (`taskId`, `outputId`). It keeps running across calls and is stopped when the turn ends (or with `stop()`). `read(offset=...)` returns a `Chunk` (`text`, `nextOffset`, `eof`, `exitCode`, `running`, `capped`; at most 64 KiB per read, `capped` is true when more is waiting). `wait(timeout=None)` polls until exit and returns the exit code (`TimeoutError` on timeout); `stop()` returns the exit code. From Bash: `praxis host process start|read|stop`.
+
+```python
+import asyncio
+job = await praxis.process.start("for i in 1 2 3; do echo step $i; sleep 1; done")
+# ... do other work here, in this call or later calls (the handle only holds ids) ...
+offset = 0
+while True:
+    chunk = await job.read(offset=offset)
+    print(chunk.text, end="")
+    offset = chunk.nextOffset
+    if not chunk.running:
+        break
+    await asyncio.sleep(0.5)
+print("exit code", chunk.exitCode)     # for a server that never exits: await job.stop()
+```
+
+An `asyncio.create_task(...)` is not a background process. The interpreter's event loop runs only while a call executes: a task still pending when the call returns makes no progress afterwards. It continues only if a later call runs the loop again, and then its `praxis` calls fail because the host connection exists only during a call. Finish with `await` in the same call, or use `praxis.process.start`.
+
+## Todo, goal, questions
+
+```python
+await praxis.todo.set(["read the tests", "fix the parser", "run cargo test"])   # replaces the list; items are str or {id?, text, status?}
+await praxis.todo.update(1, status="in_progress")                                # pending | in_progress | done
+print(await praxis.todo.get())                                                   # [Todo(id, text, status)]
+
+await praxis.goal.set("all tests pass")      # the check command can only come from the user
+print(await praxis.goal.get())               # {text, check, done, summary} or None
+await praxis.goal.done("fixed in parser.rs") # runs the check; {"done": True} or {"done": False, exitCode, output}
+
+answers = await praxis.ask_user([
+    {"question": "Which database?", "options": [{"label": "sqlite", "description": "local file"}, {"label": "postgres"}], "multi": False},
+    {"question": "Anything else to know?"},        # no options: a text box
+])   # [{"choices": [labels], "text": other_or_None}, ...]; raises praxis.Declined if refused or timed out
+```
+
+`ask_user` needs the daemon.
+
+## Plan mode
+
+`await praxis.mode()` returns `"build"` or `"plan"`; `await praxis.mode.set("plan")` enters plan mode. In plan mode programs run read-only. Write the steps with `todo.set`, then `await praxis.plan.propose(summary)`; the user approves (back to build mode) or answers otherwise (a dict with `choice` and `text`). Do not implement before approval.
+
+## Web, output, history
+
+```python
+page = await praxis.web.fetch("https://example.com/docs", raw=False)   # GET by the host, so the sandbox network rule does not apply
+print(page.text[:2000], page.truncated)                                # Markdown; the whole body via page.outputId
+
+page = await praxis.output.lines(output_id, offset=0, contains="error", limit=50)   # Page(lines, nextOffset, eof)
+events = await praxis.history.read(after=0, limit=20)  # [Event(seq, kind, text)]
+```
+
+## Context
+
+```python
+print((await praxis.context.usage()).meter)        # one-line usage summary
+await praxis.context.fold(through=None)            # fold the working view up to seq (default: now); unfold() undoes it
+await praxis.context.pin(seq)                      # pin a user_message so it survives compaction; unpin(seq)
+await praxis.context.compact(instructions="keep the failing test names")   # takes effect before the next model request
+```
+
+## Skills, MCP, models
+
+```python
+for s in await praxis.skills.list(): print(s.name, s.description)
+text = await praxis.skills.read("praxis-agents")
+tools = await praxis.mcp.tools("server"); result = await praxis.mcp.call("server", "tool", arg=1)   # raises McpError on isError
+for m in await praxis.models(): print(m.key, m.context_window, m.pricing, m.usable, m.current)
+await praxis.self.control("set_model", name=m.key)    # or "set_effort", effort="high"; applies from the next model request
+```
+
+## Schedules, session controls
+
+```python
+sid = await praxis.schedule.add("check the deploy", every="30m")     # exactly one of at= / every= / cron=; session= defaults to this one
+print(await praxis.schedule.list()); await praxis.schedule.remove(sid)
+await praxis.name("release-prep"); await praxis.reload()             # rename; re-read config, skills and project instructions
+await praxis.auto.start(goal="make CI green", check="cargo test", turns=20, time="2h", cost=5)   # the user must approve; auto.stop() needs no approval
+await praxis.refine(); await praxis.distill("a script for the release steps"); await praxis.revert()   # queued after this turn; the user accepts the diff
+```
+
+`fork`, `auto.start`, `refine`, `distill`, `revert` and `ask_user` need the daemon. Child agents and sessions: read `praxis-agents`.
