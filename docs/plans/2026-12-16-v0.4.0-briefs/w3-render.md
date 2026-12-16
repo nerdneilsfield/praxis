@@ -1,0 +1,10 @@
+# W3 — math and mermaid rendering, light/dark theme
+
+TUI: `src/tui/` (markdown.rs, view.rs, cell.rs, theme.rs, term.rs, driver.rs). Markdown via `tui-markdown` 0.3.15 + `pulldown-cmark` 0.13; ratatui 0.30. Inline mode writes history into terminal scrollback (`src/tui/term.rs:43`); fullscreen mode also exists. Output must be plain text so both modes work.
+
+Implement:
+1. Math: render `$...$`, `$$...$$` (and `\(..\)`, `\[..\]` if the pipeline surfaces them) as Unicode with `mdwright-latex` 0.1.3 (`render_unicode_math`; jcode uses it at `<refs>/jcode/crates/jcode-tui-markdown/src/markdown_latex_image.rs:340`). First evaluate on common formulas (fractions, sub/superscripts, Greek, sums/integrals with limits, matrices, \sqrt, \mathbb, aligned). If clearly poor, stop and report the evaluation instead of integrating. Never inside code spans/blocks. Unrenderable input → raw source.
+2. Mermaid: render ```mermaid blocks as Unicode box-drawing text. Evaluate `mermaid-text` (crates.io) — license, dependency weight, diagram types, output on a flowchart, a sequence diagram, a state diagram; if unusable evaluate `vt-mermaid` / `flowmaid`, pick the best or report none is good enough. Too wide for the terminal or parse failure → show the code block as today. Say whether the user can still see the source.
+3. Theme: detect the terminal background with `terminal-colorsaurus` 1.0.3 (OSC 11; confirm API via context7) once at TUI startup, before raw/alternate mode, with its timeout; choose a light or dark palette. `src/tui/theme.rs` is dark-only today (code block background at theme.rs:12). Add a light variant of only the background-dependent colors. Config in the existing `[tui]` table: `theme = "auto" | "dark" | "light"`, default `"auto"`; document in `docs/configuration.md` and `src/config/default-global.toml`. Detection failure → dark.
+
+Verify: extend snapshot tests (`src/tui/snapshots`) for one math and one mermaid sample if that is the established pattern; look at the rendered output for math, mermaid and both palettes. Theme detection reference only: `<refs>/jcode/crates/jcode-tui/src/tui/theme_detect.rs`.
