@@ -70,6 +70,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
+    io::AsyncReadExt,
     sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
     task::AbortHandle,
 };
@@ -2968,11 +2969,17 @@ pub(super) async fn changed_lines(workspace: &std::path::Path) -> Option<(u64, u
         .filter(|n| !n.is_empty())
     {
         let path = workspace.join(String::from_utf8_lossy(name).as_ref());
-        if let Ok(bytes) = tokio::fs::read(path).await {
-            let lines = bytes.iter().filter(|byte| **byte == b'\n').count()
-                + usize::from(bytes.last().is_some_and(|byte| *byte != b'\n'));
-            added += lines as u64;
+        // Read in chunks: an untracked file may be large.
+        let Ok(mut file) = tokio::fs::File::open(path).await else {
+            continue;
+        };
+        let mut buffer = vec![0u8; 64 * 1024];
+        let mut last = b'\n';
+        while let Ok(read @ 1..) = file.read(&mut buffer).await {
+            added += buffer[..read].iter().filter(|byte| **byte == b'\n').count() as u64;
+            last = buffer[read - 1];
         }
+        added += u64::from(last != b'\n');
     }
     Some((added, removed))
 }
