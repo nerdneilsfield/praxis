@@ -681,6 +681,7 @@ pub enum TrustStatusKind {
     Trusted,
     Untrusted,
     Unset,
+    Changed,
 }
 
 /// Parameters for `workspace/list`.
@@ -710,6 +711,8 @@ pub struct WorkspaceTrustParams {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct WorkspaceTrustResult {
     pub trust: TrustStatusKind,
+    /// The project root the decision is recorded for.
+    pub root: String,
 }
 
 /// Parameters for `workspace/diff`.

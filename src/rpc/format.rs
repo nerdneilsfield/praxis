@@ -28,6 +28,7 @@ pub fn trust_word(kind: TrustStatusKind) -> &'static str {
         TrustStatusKind::Trusted => "trusted",
         TrustStatusKind::Untrusted => "untrusted",
         TrustStatusKind::Unset => "unset",
+        TrustStatusKind::Changed => "changed",
     }
 }
 

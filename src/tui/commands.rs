@@ -13,7 +13,6 @@ pub enum Query {
     Context,
     Goal,
     Config,
-    Trust,
     Skills,
     Mcp,
     Doctor,
@@ -63,6 +62,8 @@ pub enum Command {
     Plan,
     /// `/sandbox`: choose the session sandbox mode.
     Sandbox,
+    /// `/trust [on|off]`: show the trust picker, or set the trust directly.
+    Trust(Option<bool>),
     /// `/schedule`
     Schedules,
     /// `/schedule <spec> <prompt>`
@@ -251,7 +252,10 @@ pub fn parse(input: &str) -> Result<Command> {
         "/goal" => goal_command(arg),
         "/auto" => auto_command(arg),
         "/config" => bare(Command::Query(Query::Config)),
-        "/trust" => bare(Command::Query(Query::Trust)),
+        "/trust" if arg.is_empty() => Ok(Command::Trust(None)),
+        "/trust" if arg == "on" => Ok(Command::Trust(Some(true))),
+        "/trust" if arg == "off" => Ok(Command::Trust(Some(false))),
+        "/trust" => Err("用法: /trust [on|off]".into()),
         "/skills" => bare(Command::Query(Query::Skills)),
         "/mcp" => bare(Command::Query(Query::Mcp)),
         "/models" if arg.is_empty() => Ok(Command::Models { refresh: false }),
@@ -315,6 +319,7 @@ impl Command {
                 )
                 | Self::Login
                 | Self::Models { .. }
+                | Self::Trust(_)
         )
     }
 }
@@ -547,8 +552,8 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "/trust",
-        "查看工作区信任",
-        "查看当前工作区的信任状态。\n信任只能由本机修改。",
+        "查看或设置工作区信任",
+        "`/trust` 打开选择框，`/trust on` 信任、`/trust off` 不信任当前项目。\n项目配置（project.toml、mcp.json、钩子、技能）变更后需要重新信任。\n信任只能由本机修改。",
     ),
     ("/skills", "列出技能", "列出发现的技能及其来源。"),
     (
@@ -707,6 +712,9 @@ mod tests {
             Command::Query(Query::Goal) => "goal",
             Command::Plan => "plan",
             Command::Sandbox => "sandbox",
+            Command::Trust(None) => "trust",
+            Command::Trust(Some(true)) => "trust on",
+            Command::Trust(Some(false)) => "trust off",
             Command::Control(ControlOp::SetSandbox(_)) => "set-sandbox",
             Command::Turn(TurnOp::Refine { global: true }) => "refine global",
             Command::Turn(TurnOp::Distill { .. }) => "distill",

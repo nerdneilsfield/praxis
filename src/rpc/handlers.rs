@@ -997,6 +997,7 @@ pub(super) fn workspace_trust(
             } else {
                 TrustStatusKind::Untrusted
             },
+            root: trust.root.to_string_lossy().into_owned(),
         });
     }
     check_origin(svc, params.origin.as_ref(), Permission::Read, Some(&ws))?;
@@ -1006,8 +1007,12 @@ pub(super) fn workspace_trust(
         TrustStatus::Trusted => TrustStatusKind::Trusted,
         TrustStatus::Untrusted => TrustStatusKind::Untrusted,
         TrustStatus::Unset => TrustStatusKind::Unset,
+        TrustStatus::Changed => TrustStatusKind::Changed,
     };
-    Ok(WorkspaceTrustResult { trust: status })
+    Ok(WorkspaceTrustResult {
+        trust: status,
+        root: trust.root.to_string_lossy().into_owned(),
+    })
 }
 
 pub(super) fn workspace_diff(

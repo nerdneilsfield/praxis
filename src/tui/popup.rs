@@ -403,6 +403,7 @@ pub enum PickerKind {
     Auth,
     Schedules,
     Sandbox,
+    Trust,
 }
 
 pub struct PickerRow {
@@ -732,6 +733,14 @@ pub fn model_row(key: &str, logged_in: bool, current: bool) -> PickerRow {
         id: key.to_owned(),
         search: key.to_owned(),
         line,
+    }
+}
+
+pub fn trust_row(id: &str, label: &str) -> PickerRow {
+    PickerRow {
+        id: id.to_owned(),
+        search: label.to_owned(),
+        line: Line::from(label.to_owned()),
     }
 }
 

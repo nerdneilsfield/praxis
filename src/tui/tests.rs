@@ -681,6 +681,18 @@ fn the_status_line_names_the_waker_and_the_board_groups_sessions() {
         effects.as_slice(),
         [(_, Effect::Watches(session))] if session == "s1"
     ));
+    for (input, set) in [
+        ("/trust off", Some(false)),
+        ("/trust on", Some(true)),
+        ("/trust", None),
+    ] {
+        app.editor.set(input);
+        let effects = app.key(key(KeyCode::Enter));
+        assert!(
+            matches!(effects.as_slice(), [(_, Effect::Trust(got))] if *got == set),
+            "{input}"
+        );
+    }
     app.editor.set("/schedule");
     let effects = app.key(key(KeyCode::Enter));
     assert!(matches!(

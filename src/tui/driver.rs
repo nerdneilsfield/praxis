@@ -28,10 +28,10 @@ use crate::{
             SessionForkResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
             SessionNameParams, SessionNameResult, SessionNotification, SessionRevertResult,
             SessionRunState, SessionSummary, SessionWatchesParams, SessionWatchesResult,
-            SessionsListParams, SessionsListResult, TurnCancelParams, TurnCancelResult,
-            TurnStartParams, TurnStartResult, WatchNotification, WorkspaceCompleteParams,
-            WorkspaceCompleteResult, WorkspaceConfigParams, WorkspaceDiffParams,
-            WorkspaceDiffResult, WorkspaceTrustParams, WorkspaceTrustResult,
+            SessionsListParams, SessionsListResult, TrustStatusKind, TurnCancelParams,
+            TurnCancelResult, TurnStartParams, TurnStartResult, WatchNotification,
+            WorkspaceCompleteParams, WorkspaceCompleteResult, WorkspaceConfigParams,
+            WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceTrustParams, WorkspaceTrustResult,
         },
     },
     schedule::format_local,
@@ -132,6 +132,8 @@ enum Msg {
         std::result::Result<(ControlOp, String, Option<(String, Option<String>)>), String>,
     ),
     QueryDone(u64, std::result::Result<String, String>),
+    /// The trust of the project, and whether it was just set.
+    TrustDone(u64, bool, std::result::Result<WorkspaceTrustResult, String>),
     #[allow(clippy::type_complexity)]
     SessionsDone(
         std::result::Result<(Vec<popup::PickerRow>, usize, Vec<(String, Option<String>)>), String>,
@@ -859,6 +861,51 @@ impl Driver {
                 }
                 Vec::new()
             }
+            Msg::TrustDone(tab, set, result) => {
+                let mut effects = Vec::new();
+                if let Some(tab_state) = self.app.find(tab) {
+                    match result {
+                        Ok(res) if set => {
+                            let word = rpc_format::trust_word(res.trust);
+                            match tab_state.session.clone() {
+                                Some(session) => {
+                                    tab_state.notice(format!("{}: {word}，重载会话配置", res.root));
+                                    effects.push((
+                                        tab,
+                                        Effect::Control {
+                                            op: ControlOp::Reload {},
+                                            session: Some(session),
+                                        },
+                                    ));
+                                }
+                                None => {
+                                    tab_state.notice(format!("{}: {word}，新会话生效", res.root))
+                                }
+                            }
+                        }
+                        Ok(res) => {
+                            let status = match res.trust {
+                                TrustStatusKind::Trusted => "已信任",
+                                TrustStatusKind::Untrusted => "不信任",
+                                TrustStatusKind::Unset => "未设置",
+                                TrustStatusKind::Changed => "项目配置自上次信任后已变更",
+                            };
+                            let rows = vec![
+                                popup::trust_row("on", "信任此项目"),
+                                popup::trust_row("off", "不信任此项目"),
+                            ];
+                            tab_state.show_picker(
+                                PickerKind::Trust,
+                                &format!("{} · {status}", res.root),
+                                rows,
+                                0,
+                            );
+                        }
+                        Err(error) => tab_state.hint = Some(error),
+                    }
+                }
+                effects
+            }
             Msg::SessionsDone(result) => {
                 let open = matches!(
                     self.app.popups.last(),
@@ -1502,6 +1549,26 @@ impl Driver {
                     }
                     .await;
                     let _ = tx.send(Msg::QueryDone(tab, result));
+                });
+            }
+            Effect::Trust(set) => {
+                tokio::spawn(async move {
+                    let result = async {
+                        let client = rpc_connect(&target, client).await?;
+                        client
+                            .request(
+                                "workspace/trust",
+                                WorkspaceTrustParams {
+                                    workspace: cfg.workspace.to_string_lossy().into_owned(),
+                                    set,
+                                    origin: None,
+                                },
+                            )
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())
+                    }
+                    .await;
+                    let _ = tx.send(Msg::TrustDone(tab, set.is_some(), result));
                 });
             }
             Effect::Query(query) => {
@@ -2472,20 +2539,6 @@ async fn run_query(
                 .await
                 .map_err(|e| rpc_error(e).to_string())?;
             Ok(rpc_format::config_summary(&val))
-        }
-        Query::Trust => {
-            let res: WorkspaceTrustResult = client
-                .request(
-                    "workspace/trust",
-                    WorkspaceTrustParams {
-                        workspace: ws,
-                        set: None,
-                        origin: None,
-                    },
-                )
-                .await
-                .map_err(|e| rpc_error(e).to_string())?;
-            Ok(rpc_format::trust_word(res.trust).to_owned())
         }
         Query::Skills => {
             let val: Value = client

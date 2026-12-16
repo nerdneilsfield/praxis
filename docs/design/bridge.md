@@ -45,7 +45,7 @@ allow = ["read", "message", "decide"]
 | `control` | `control/apply`、`turn/start`（`Compact`/`Refine`/`Distill`/`Execute`）、`session/name`、`session/unwatch`、`session/worktreeRemove`、`schedule/add`、`schedule/remove`、`group/get`、`group/add`、`group/send`、`group/cancel` |
 | `decide` | `decision/answer`（回答写入确认、撤销预览、自主模式开启、越权执行确认或结构化提问） |
 
-允许策略以项目信任作为唯一的硬边界。请求的工作区先规范化为 `project`（git 仓库主检出：git common dir 设了 `core.worktree` 时按它解析，否则取公共目录上级；非 git 目录为其自身），只有该 `project` 在 `projects.toml` 中处于受信任状态且目录仍存在时，请求才会被放行；这些项目即“已放行项目”，对每个 `[[remote]]` 都相同。信任状态只能由本机修改，带 `origin` 的 `workspace/trust` 传入 `set` 一律拒绝。Bridge 可调用 `workspace/list` 取得已放行项目的列表，让用户从中选择工作区。主检出与其下属 git worktree 共用同一个 `project` 与授权范围。远程组操作必须携带非空 `session_id`，调用方会话所属 `project` 须通过来源权限检查；对已存在组还要求组内**所有成员**所属 `project` 都通过检查。`group/list` 只返回全员可见的组（空组无成员隔离问题，可见；成员工作区已删除的组不列出）。
+允许策略以项目信任作为唯一的硬边界。请求的工作区先规范化为 `project`（git 仓库主检出：git common dir 设了 `core.worktree` 时按它解析，否则取公共目录上级；非 git 目录为其自身），只有该 `project` 在 `trust.toml` 中处于受信任状态且目录仍存在时，请求才会被放行；这些项目即“已放行项目”，对每个 `[[remote]]` 都相同。信任状态只能由本机修改，带 `origin` 的 `workspace/trust` 传入 `set` 一律拒绝。Bridge 可调用 `workspace/list` 取得已放行项目的列表，让用户从中选择工作区。主检出与其下属 git worktree 共用同一个 `project` 与授权范围。远程组操作必须携带非空 `session_id`，调用方会话所属 `project` 须通过来源权限检查；对已存在组还要求组内**所有成员**所属 `project` 都通过检查。`group/list` 只返回全员可见的组（空组无成员隔离问题，可见；成员工作区已删除的组不列出）。
 
 带 `origin` 的请求只能使用 Daemon 启动时的配置：传入 `config`、`base_url`、`env` 或 `state_dir_cli` 一律返回 `denied`，否则只读来源就能让 Daemon 加载任意配置并执行其中的 `!cmd` 或 `[execution].shell`。需要加载配置的查询（`models/list`、`config/show`、`skills/list`、`mcp/list`、`doctor/run`）带 `origin` 时必须传入已放行的 `workspace`。拒绝信息不含路径，路径不存在与未放行返回同一个 `denied`，`workspace/complete` 对不存在或越出工作区的目录都返回空列表，远程来源无法借此探测工作区外的文件。
 

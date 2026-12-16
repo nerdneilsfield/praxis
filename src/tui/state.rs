@@ -198,6 +198,8 @@ pub enum Effect {
         after: i64,
     },
     Query(Query),
+    /// `/trust`: `None` shows the picker, `Some` sets the decision.
+    Trust(Option<bool>),
     /// `/name`
     Name {
         session: String,
@@ -1782,6 +1784,7 @@ impl Tab {
                 vec![Effect::Login(command)]
             }
             PickerKind::Schedules => Vec::new(),
+            PickerKind::Trust => vec![Effect::Trust(Some(id == "on"))],
             PickerKind::Sandbox => match SandboxMode::parse(&id) {
                 Ok(mode) => vec![Effect::Control {
                     op: ControlOp::SetSandbox(mode),
@@ -1867,6 +1870,7 @@ impl Tab {
                 | Command::Todo
                 | Command::Plan
                 | Command::Sandbox
+                | Command::Trust(_)
         );
         if needs_daemon && !matches!(link, Link::Ready) {
             if matches!(link, Link::Offline(_)) {
@@ -1902,6 +1906,7 @@ impl Tab {
                 self.queue(text, Some(seq), Vec::new())?
             }
             Command::Query(query) => vec![Effect::Query(query)],
+            Command::Trust(set) => vec![Effect::Trust(set)],
             Command::Name(name) => {
                 let session = self.session.clone().ok_or("没有活动会话")?;
                 vec![Effect::Name { session, name }]

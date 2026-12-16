@@ -121,7 +121,7 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 | Todo | `/todo`：打开编辑弹窗（`a` 新增、`e`/`Enter` 编辑、`d` 删除、`Space` 切换状态、`Shift+↑/↓` 移动、`Esc` 关闭） |
 | 模式 | `/plan`：切换 build / plan 模式；信息栏在 plan 模式下显示 `plan` |
 | Sandbox | `/sandbox`：打开选择框选择 `read-only` / `workspace-write` / `off` 并标出当前值，`/sandbox <mode>` 直接设置；信息栏在有效模式为 `off` 时显示醒目的 `sandbox off`，为只读时显示 `read-only` |
-| 只读环境状态 | `/config`、`/trust`、`/skills`、`/mcp` |
+| 只读环境状态 | `/config`、`/skills`、`/mcp` |
 
 ## 代码分层与测试
 

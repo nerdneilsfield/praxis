@@ -11,6 +11,11 @@ use std::{
 };
 #[cfg(feature = "local")]
 use std::{collections::BTreeSet, path::Component, process::Command, sync::LazyLock};
+#[cfg(feature = "local")]
+use {
+    sha2::{Digest, Sha256},
+    walkdir::WalkDir,
+};
 
 pub const DEFAULT_CONTEXT_WINDOW: usize = 128_000;
 pub const DEFAULT_RESERVE_OUTPUT_TOKENS: usize = 16_384;
@@ -897,6 +902,8 @@ pub enum TrustStatus {
     Trusted,
     Untrusted,
     Unset,
+    /// Trusted before, but the project config changed since.
+    Changed,
 }
 
 impl TrustStatus {
@@ -905,6 +912,7 @@ impl TrustStatus {
             Self::Trusted => "trusted",
             Self::Untrusted => "untrusted",
             Self::Unset => "unset",
+            Self::Changed => "changed",
         }
     }
 
@@ -917,7 +925,18 @@ impl TrustStatus {
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 struct TrustFile {
-    projects: BTreeMap<PathBuf, bool>,
+    projects: BTreeMap<PathBuf, TrustEntry>,
+}
+
+/// The decision for one project. `digest` is the project config digest at the
+/// time it was trusted.
+#[cfg(feature = "local")]
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TrustEntry {
+    trusted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    digest: Option<String>,
 }
 
 #[derive(Debug)]
@@ -925,6 +944,36 @@ pub struct ProjectTrust {
     pub root: PathBuf,
     pub state_dir: PathBuf,
     pub status: TrustStatus,
+    #[cfg(feature = "local")]
+    digest: String,
+}
+
+/// SHA-256 over every file a trusted project loads as code or config, as
+/// (path relative to its base, bytes). The config files and hooks come from
+/// the workspace and the skills from the project root, as their loaders read
+/// them.
+#[cfg(feature = "local")]
+fn project_digest(workspace: &Path, root: &Path) -> Result<String> {
+    let mut hash = Sha256::new();
+    for (base, rel) in [
+        (workspace, ".praxis/project.toml"),
+        (workspace, ".praxis/mcp.json"),
+        (workspace, ".praxis/hooks"),
+        (root, ".agents/skills"),
+    ] {
+        let walk = WalkDir::new(base.join(rel))
+            .follow_links(true)
+            .sort_by_file_name();
+        for entry in walk.into_iter().flatten().filter(|e| e.path().is_file()) {
+            let name = entry.path().strip_prefix(base)?;
+            let bytes = fs::read(entry.path())?;
+            hash.update(name.as_os_str().as_encoded_bytes());
+            hash.update([0]);
+            hash.update(bytes.len().to_le_bytes());
+            hash.update(&bytes);
+        }
+    }
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 #[cfg(feature = "local")]
@@ -943,19 +992,32 @@ impl ProjectTrust {
 
     pub fn resolve(workspace: PathBuf, state_dir: PathBuf) -> Result<Self> {
         let root = project_root(&workspace)?;
-        let status = read_trust(&state_dir, &root)?;
+        let digest = project_digest(&workspace, &root)?;
+        let status = match read_trust_file(&state_dir)?.projects.get(&root) {
+            Some(TrustEntry { trusted: false, .. }) => TrustStatus::Untrusted,
+            Some(entry) if entry.digest.as_deref() == Some(&digest) => TrustStatus::Trusted,
+            Some(_) => TrustStatus::Changed,
+            None => TrustStatus::Unset,
+        };
         Ok(Self {
             root,
             state_dir,
             status,
+            digest,
         })
     }
 
     pub fn record(&self, trusted: bool) -> Result<()> {
         let mut data = read_trust_file(&self.state_dir)?;
-        data.projects.insert(self.root.clone(), trusted);
+        data.projects.insert(
+            self.root.clone(),
+            TrustEntry {
+                trusted,
+                digest: trusted.then(|| self.digest.clone()),
+            },
+        );
         write_atomic(
-            &self.state_dir.join("projects.toml"),
+            &self.state_dir.join("trust.toml"),
             toml::to_string(&data)?.as_bytes(),
         )
     }
@@ -965,7 +1027,7 @@ impl ProjectTrust {
         Ok(read_trust_file(state_dir)?
             .projects
             .into_iter()
-            .filter(|(root, trusted)| *trusted && root.is_dir())
+            .filter(|(root, entry)| entry.trusted && root.is_dir())
             .map(|(root, _)| root)
             .collect())
     }
@@ -1263,22 +1325,13 @@ fn resolved_config_path(config: Option<PathBuf>) -> Result<PathBuf> {
 
 #[cfg(feature = "local")]
 fn read_trust_file(state_dir: &Path) -> Result<TrustFile> {
-    let path = state_dir.join("projects.toml");
+    let path = state_dir.join("trust.toml");
     match fs::read_to_string(&path) {
         Ok(text) => Ok(toml::from_str::<TrustFile>(&text)
             .map_err(|e| format!("{}: {}", path.display(), e.message()))?),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(TrustFile::default()),
         Err(e) => Err(format!("{}: {e}", path.display()).into()),
     }
-}
-
-#[cfg(feature = "local")]
-fn read_trust(state_dir: &Path, root: &Path) -> Result<TrustStatus> {
-    Ok(match read_trust_file(state_dir)?.projects.get(root) {
-        Some(true) => TrustStatus::Trusted,
-        Some(false) => TrustStatus::Untrusted,
-        None => TrustStatus::Unset,
-    })
 }
 
 #[cfg(feature = "local")]

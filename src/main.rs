@@ -56,9 +56,14 @@ fn out_json(value: &Value) -> Result<()> {
 #[cfg(feature = "local")]
 fn prepare_trust_local(opts: &Options) -> Result<ProjectTrust> {
     let mut trust = ProjectTrust::from_options(opts)?;
-    if trust.status == TrustStatus::Unset && io::stdin().is_terminal() && io::stderr().is_terminal()
+    if matches!(trust.status, TrustStatus::Unset | TrustStatus::Changed)
+        && io::stdin().is_terminal()
+        && io::stderr().is_terminal()
     {
-        let accepted = prompt_trust(&trust.root.display().to_string())?;
+        let accepted = prompt_trust(
+            &trust.root.display().to_string(),
+            trust.status == TrustStatus::Changed,
+        )?;
         trust.record(accepted)?;
         trust.status = if accepted {
             TrustStatus::Trusted
@@ -88,11 +93,11 @@ async fn prepare_trust_rpc(client: &RpcClient, workspace: &str) -> Result<TrustS
         )
         .await
         .map_err(rpc_error)?;
-    if res.trust == TrustStatusKind::Unset
+    if matches!(res.trust, TrustStatusKind::Unset | TrustStatusKind::Changed)
         && io::stdin().is_terminal()
         && io::stderr().is_terminal()
     {
-        let accepted = prompt_trust(workspace)?;
+        let accepted = prompt_trust(workspace, res.trust == TrustStatusKind::Changed)?;
         res = client
             .request(
                 "workspace/trust",
@@ -114,8 +119,14 @@ async fn prepare_trust_rpc(client: &RpcClient, workspace: &str) -> Result<TrustS
     Ok(res.trust)
 }
 
-fn prompt_trust(workspace: &str) -> Result<bool> {
-    eprint!("Trust project {workspace}? Load project instructions, memory and skills. [y/N]: ");
+fn prompt_trust(workspace: &str, changed: bool) -> Result<bool> {
+    if changed {
+        eprint!(
+            "Project config of {workspace} changed since it was trusted (project.toml, mcp.json, hooks or skills). Trust it again? [y/N]: "
+        );
+    } else {
+        eprint!("Trust project {workspace}? Load project instructions, memory and skills. [y/N]: ");
+    }
     io::stderr().flush()?;
     let mut answer = String::new();
     match io::stdin().read_line(&mut answer) {

@@ -66,7 +66,7 @@ cargo bench --bench session_resume
 | `src/acp.rs` | 基于 `agent-client-protocol` 的 stdio ACP 客户端适配器 |
 | `src/agent.rs` | 单会话回合循环、`TurnOp`/`ControlOp` 执行与 `--foreground` 本地子会话运行 |
 | `src/exec.rs` | `praxis exec`、`attach`、`revert` 的 RPC 与前台事件格式化及退出码映射 |
-| `src/config.rs` / `src/config/catalog.rs` / `src/config/metadata.rs` / `src/builtin-models.json` | 全局 `config.toml`、`models.json`、`mcp.json`、远端 `catalog.cache`、模型元数据补全（`model-metadata.json`）与自定义模型同步、目录合并及 `projects.toml` 信任读写 |
+| `src/config.rs` / `src/config/catalog.rs` / `src/config/metadata.rs` / `src/builtin-models.json` | 全局 `config.toml`、`models.json`、`mcp.json`、远端 `catalog.cache`、模型元数据补全（`model-metadata.json`）与自定义模型同步、目录合并及 `trust.toml` 信任读写 |
 | `src/auth.rs` / `src/auth/{codex,minimax,zcode}.rs` | `auth.json` 与 `active-accounts.json` 读写、多账户切换、OAuth 授权刷新与 API key 管理 |
 | `src/provider.rs` / `src/provider/chat.rs` | 基于 `genai` 的多协议模型调用适配器、用量计量与错误处理 |
 | `src/context.rs` / `src/context_budget.rs` / `src/checkpoint.rs` | `AGENTS.md`/`MEMORY.md` 入口快照、技能目录阈值裁剪、工作视图预算裁剪与压缩检查点 |

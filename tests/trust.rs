@@ -82,7 +82,7 @@ fn cli_trust_status_is_independent_of_project_config() -> Result<()> {
     ] {
         assert!(shown.contains(expected), "{shown}");
     }
-    assert!(!state.join("projects.toml").exists());
+    assert!(!state.join("trust.toml").exists());
     assert_eq!(fs::read_to_string(&project)?, project_text);
 
     output(
@@ -103,7 +103,7 @@ fn cli_trust_status_is_independent_of_project_config() -> Result<()> {
         shown.contains("project.trust = trusted") && shown.contains("project.enabled = true"),
         "{shown}"
     );
-    assert!(state.join("projects.toml").exists());
+    assert!(state.join("trust.toml").exists());
     assert_eq!(fs::read_to_string(&project)?, project_text);
 
     output(
@@ -260,7 +260,7 @@ fn non_tty_run_skips_project_inputs_but_keeps_shell() -> Result<()> {
     assert_eq!(String::from_utf8(run.stdout)?.trim(), "done");
     assert!(String::from_utf8(run.stderr)?.contains("under the [sandbox] setting"));
     assert_eq!(fs::read_to_string(workspace.join("shell-ran"))?, "ran");
-    assert!(!state.join("projects.toml").exists());
+    assert!(!state.join("trust.toml").exists());
     gateway.join().unwrap();
     Ok(())
 }
@@ -435,5 +435,46 @@ fn project_skills_and_mcp_servers_load_only_while_the_workspace_is_trusted() -> 
         "{skills}"
     );
     assert!(listing(&["mcp"])?.contains("project-server"));
+    Ok(())
+}
+
+#[test]
+fn changed_project_config_must_be_trusted_again() -> Result<()> {
+    let dir = root("trust-changed");
+    let root = dir.path();
+    let home = root.join("home");
+    let workspace = root.join("work");
+    let state = root.join("state");
+    let config = home.join(".config/praxis/config.toml");
+    fs::create_dir_all(config.parent().unwrap())?;
+    fs::write(&config, "")?;
+    fs::create_dir_all(workspace.join(".praxis"))?;
+    let project = workspace.join(".praxis/project.toml");
+    fs::write(
+        &project,
+        "[[hooks]]\nevent='turn_end'\ncommand='true'\n",
+    )?;
+    let run = |args: &[&str]| -> Result<String> {
+        let out = output(&mut cli(&home, &workspace, &state, &config), args)?;
+        Ok(String::from_utf8(out.stdout)?)
+    };
+
+    run(&["trust", "allow"])?;
+    assert!(run(&["trust", "status"])?.starts_with("trusted:"));
+    assert!(run(&["config", "show"])?.contains("project.enabled = true"));
+
+    fs::write(
+        &project,
+        "[[hooks]]\nevent='turn_end'\ncommand='false'\n",
+    )?;
+    assert!(run(&["trust", "status"])?.starts_with("changed:"));
+    let shown = run(&["config", "show"])?;
+    assert!(
+        shown.contains("project.trust = changed") && shown.contains("project.enabled = false"),
+        "{shown}"
+    );
+
+    run(&["trust", "allow"])?;
+    assert!(run(&["trust", "status"])?.starts_with("trusted:"));
     Ok(())
 }

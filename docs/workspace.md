@@ -12,7 +12,7 @@ praxis trust deny
 
 > 警示：执行 `praxis trust allow` 后，Praxis 会在创建或重载会话时自动加载项目目录下的 `AGENTS.md`、`AGENTS.local.md`、记忆、`.agents/skills/`、`.praxis/hooks/` 下的钩子以及 `.praxis/mcp.json` 中配置的本地 `stdio` MCP 启动命令。模型调用的本地命令和钩子在 `[sandbox]` 设定的 sandbox 里以当前用户权限运行，MCP 启动命令不经过 sandbox，项目信任本身也不改变隔离程度，授权不可信仓库可能导致任意本地命令被执行；授权前先检查上述项目文件。
 
-信任状态按项目记录在状态目录的 `projects.toml` 中。Git 仓库的项目是主检出：git common dir 设了 `core.worktree`（submodule 就是这样）时按它解析，否则取 `git worktree list` 的第一项。工作区必须位于这个主检出或它列出的某个 worktree 之内，否则工作区自成一个项目，所以一个目录不能靠自己的 `.git` 文件或 `core.worktree` 冒充别的项目。主检出和它的所有 worktree 共用同一条记录；非 Git 目录的项目就是该目录。执行 `praxis trust deny` 撤销项目信任后，之前创建的会话在下一次打开、运行或重载之前需要重新执行 `praxis trust allow` 才能继续以受信任状态访问扩展配置。
+信任状态按项目记录在状态目录的 `trust.toml` 中，同时记录信任时项目配置的 SHA-256 摘要。摘要覆盖 `.praxis/project.toml`、`.praxis/mcp.json`、`.praxis/hooks/` 和 `.agents/skills/` 下的所有文件；这些文件改动后状态变为 `changed`，按未信任处理，直到重新执行 `praxis trust allow`、在启动提示中确认，或在 TUI 中输入 `/trust`。`AGENTS.md` 和记忆不参与摘要。旧的 `projects.toml` 不再读取，需要重新信任一次。Git 仓库的项目是主检出：git common dir 设了 `core.worktree`（submodule 就是这样）时按它解析，否则取 `git worktree list` 的第一项。工作区必须位于这个主检出或它列出的某个 worktree 之内，否则工作区自成一个项目，所以一个目录不能靠自己的 `.git` 文件或 `core.worktree` 冒充别的项目。主检出和它的所有 worktree 共用同一条记录；非 Git 目录的项目就是该目录。执行 `praxis trust deny` 撤销项目信任后，之前创建的会话在下一次打开、运行或重载之前需要重新执行 `praxis trust allow` 才能继续以受信任状态访问扩展配置。
 
 ## 指令文件与记忆
 
