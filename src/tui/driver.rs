@@ -513,6 +513,7 @@ impl Driver {
                     if is_active {
                         tab.unseen = None;
                     }
+                    effects.extend(self.app.finish_sub_state(id));
                 }
                 effects
             }

@@ -125,3 +125,39 @@ fn chat_runs_inline_without_restoring_tabs_and_takes_follow_up() {
     ui.send("\x04");
     ui.wait_exit();
 }
+
+#[test]
+fn session_flag_with_initial_message_sends_it_instead_of_prompting_login() {
+    let server = MockServer::start();
+    reply(
+        &server,
+        "first-turn",
+        &["second-prompt"],
+        "REPLY-FIRST",
+        Duration::ZERO,
+    );
+    reply(
+        &server,
+        "second-prompt",
+        &[],
+        "REPLY-SECOND",
+        Duration::ZERO,
+    );
+    let mut ui = Ui::new(100, 30);
+    local_model(&ui, &server);
+    ui.start();
+
+    ui.enter("first-turn");
+    ui.wait("REPLY-FIRST");
+    ui.wait_idle();
+    let session = ui.session();
+    ui.send("\x11");
+    ui.wait_exit();
+
+    ui.open_args(&["--session", &session, "second-prompt"]);
+    let screen = ui.wait("REPLY-SECOND");
+    assert!(!screen.contains("尚未选择模型"), "{screen}");
+    ui.wait_idle();
+    ui.send("\x11");
+    ui.wait_exit();
+}

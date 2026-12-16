@@ -284,6 +284,7 @@ pub struct Tab {
     /// and the turn ends with a report of its own.
     plain_turn: bool,
     pub initial: Option<String>,
+    pub state_loaded: bool,
     /// Effects of a submit that failed, such as asking the daemon again.
     side: Vec<Effect>,
 }
@@ -296,6 +297,7 @@ impl Tab {
         effort: Option<String>,
         initial: Option<String>,
     ) -> Self {
+        let state_loaded = session.is_none();
         Self {
             id,
             generation: 0,
@@ -340,6 +342,7 @@ impl Tab {
             last_assistant_turn: None,
             plain_result: false,
             plain_turn: false,
+            state_loaded,
             initial,
             side: Vec::new(),
         }

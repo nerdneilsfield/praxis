@@ -634,7 +634,11 @@ impl App {
             Ok(()) => {
                 self.link = Link::Ready;
                 self.tabs[self.active].hint = None;
-                match self.tabs.iter().position(|tab| tab.initial.is_some()) {
+                match self
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.initial.is_some() && tab.state_loaded)
+                {
                     Some(index) => {
                         let id = self.tabs[index].id;
                         tag(id, self.tabs[index].send_initial(&mut self.link))
@@ -646,6 +650,27 @@ impl App {
                 self.link = Link::Offline(error);
                 Vec::new()
             }
+        }
+    }
+
+    /// Mark an existing-session tab as loaded from `session/subscribe` and
+    /// dispatch its queued CLI initial prompt once the link is ready.
+    pub fn finish_sub_state(&mut self, id: u64) -> Effects {
+        let ready = matches!(self.link, Link::Ready);
+        let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .chain(self.peeks.iter_mut())
+            .find(|tab| tab.id == id)
+        else {
+            return Vec::new();
+        };
+        tab.state_loaded = true;
+        if ready {
+            let effects = tab.send_initial(&mut self.link);
+            self.absorb(id, effects)
+        } else {
+            Vec::new()
         }
     }
 
