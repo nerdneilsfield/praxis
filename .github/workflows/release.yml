@@ -36,8 +36,9 @@ jobs:
         with:
           version: 0.17.1
 
-      - name: Install cargo-zigbuild
-        run: cargo install cargo-zigbuild --version 0.25.0 --locked
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild@0.25.0
 
       - name: Build and package Linux
         if: runner.os == 'Linux'
