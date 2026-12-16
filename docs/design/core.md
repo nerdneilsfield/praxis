@@ -240,7 +240,7 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 | `process_exited` | 生命周期 | `id`、`exitCode`（整数或 `null`）、`ended_at`（Unix 毫秒时间戳），可选 `unknown`（崩溃恢复补写为 `true`）；后台进程退出、被停止或回合结束清理时写入（分叉时不复制） |
 | `user_message` | 对话内容 | `role`、`content`，可选 `source_seq`、`origin`、`from`、`from_name`、`depth`、`kind`、`question_id`、`images`（`[{sha256, mime, width, height, name?}]`，图片内容在 `<state_dir>/blobs/<sha256>.<扩展名>`，同一内容只存一份） |
 | `model_output` | 对话内容 | 模型输出项 JSON 数组 |
-| `model_usage` | 对话计量 | `purpose`、`input_tokens`、`cached_input_tokens`、`cache_creation_tokens`、`output_tokens`、`cost_usd`、`first_token_ms` |
+| `model_usage` | 对话计量 | `at`（写入时刻的 Unix 毫秒时间戳）、`purpose`、`input_tokens`、`cached_input_tokens`、`cache_creation_tokens`、`output_tokens`、`cost_usd`、`first_token_ms`。`at` 之前写入的旧记录没有该字段：按时间窗口统计时只计入带 `at` 的事件，全量统计计入所有记录 |
 | `execution_started` | 程序执行 | 模型调用为 `execution_id`、`call_id`；用户运行的程序（`Execute` 回合）以 `python`、`command` 代替 `call_id` |
 | `execution_finished` | 程序执行 | `call_id`、`output`，可选 `execution_id`、`operations`、`duration_ms`、`error`、`unknown`（执行前拒绝不含前三项；崩溃恢复沿用 `execution_started` 的字段并加 `unknown`、`output`）。带 `command` 的记录在恢复上下文时变为一条用户侧说明，内容为所运行的程序与结果 |
 | `context_fold` | 工作视图 | `through` |

@@ -2457,6 +2457,7 @@ impl Session {
             )
         });
         let payload = json!({
+            "at":crate::schedule::now_millis(),
             "model":self.fixed.model.name,
             "purpose":purpose,
             "input_tokens":usage.map(|u|u.input_tokens),

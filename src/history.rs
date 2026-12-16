@@ -1652,6 +1652,106 @@ pub(crate) fn get_schedule(state: &Path, id: &str) -> Result<Option<ScheduleRow>
         .optional()?)
 }
 
+/// Usage windows of `daemon/status`: name and length in seconds, `all` last.
+const USAGE_WINDOWS: [(&str, i64); 6] = [
+    ("1h", 3600),
+    ("2h", 2 * 3600),
+    ("5h", 5 * 3600),
+    ("24h", 24 * 3600),
+    ("7d", 7 * 24 * 3600),
+    ("31d", 31 * 24 * 3600),
+];
+
+/// Model usage of every session, or of the sessions of `projects`, over each
+/// window ending at `now_ms`, in one pass over `model_usage`. Events without
+/// `at` count only in `all`.
+pub(crate) fn usage_windows(
+    state: &Path,
+    projects: Option<&[String]>,
+    now_ms: i64,
+) -> Result<Vec<crate::rpc::types::UsageWindow>> {
+    let mut columns = String::new();
+    let mut cutoffs: Vec<i64> = Vec::new();
+    let conds = USAGE_WINDOWS
+        .iter()
+        .enumerate()
+        .map(|(i, (_, secs))| {
+            cutoffs.push(now_ms - secs * 1000);
+            format!("json_extract(payload,'$.at')>=?{}", i + 2)
+        })
+        .chain(["1".to_owned()]);
+    for cond in conds {
+        let sum = |field: &str| {
+            format!("COALESCE(sum(CASE WHEN {cond} THEN json_extract(payload,'$.{field}') END),0)")
+        };
+        let priced = format!("count(CASE WHEN {cond} THEN json_extract(payload,'$.cost_usd') END)");
+        columns.push_str(&format!(
+            "count(CASE WHEN {cond} THEN 1 END), {}, {}, {}, {}, \
+             CASE WHEN count(CASE WHEN {cond} THEN 1 END)={priced} THEN {} END,",
+            sum("input_tokens"),
+            sum("cached_input_tokens"),
+            sum("cache_creation_tokens"),
+            sum("output_tokens"),
+            sum("cost_usd"),
+        ));
+    }
+    let sql = format!(
+        "SELECT {} 0 FROM events JOIN sessions ON sessions.id=events.session_id
+         WHERE kind='model_usage' AND (?1 IS NULL OR sessions.project IN (SELECT value FROM json_each(?1)))",
+        columns
+    );
+    let names = USAGE_WINDOWS.iter().map(|(name, _)| *name).chain(["all"]);
+    if !state.join("history.db").exists() {
+        return Ok(names
+            .map(|window| crate::rpc::types::UsageWindow {
+                window: window.into(),
+                requests: 0,
+                input_tokens: 0,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 0,
+                cost_usd: None,
+            })
+            .collect());
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let projects = projects.map(serde_json::to_string).transpose()?;
+    let mut args: Vec<rusqlite::types::Value> = vec![projects.into()];
+    args.extend(cutoffs.into_iter().map(Into::into));
+    Ok(db.query_row(&sql, rusqlite::params_from_iter(args), |row| {
+        names
+            .enumerate()
+            .map(|(i, window)| {
+                let at = i * 6;
+                Ok(crate::rpc::types::UsageWindow {
+                    window: window.into(),
+                    requests: row.get(at)?,
+                    input_tokens: row.get(at + 1)?,
+                    cached_input_tokens: row.get(at + 2)?,
+                    cache_creation_tokens: row.get(at + 3)?,
+                    output_tokens: row.get(at + 4)?,
+                    cost_usd: row.get(at + 5)?,
+                })
+            })
+            .collect()
+    })?)
+}
+
+/// Schedules waiting to fire, for every session or the sessions of `projects`.
+pub(crate) fn schedules_pending(state: &Path, projects: Option<&[String]>) -> Result<usize> {
+    if !state.join("history.db").exists() {
+        return Ok(0);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let projects = projects.map(serde_json::to_string).transpose()?;
+    Ok(db.query_row(
+        "SELECT count(*) FROM schedules JOIN sessions ON sessions.id=schedules.session_id
+         WHERE ?1 IS NULL OR sessions.project IN (SELECT value FROM json_each(?1))",
+        [projects],
+        |row| row.get(0),
+    )?)
+}
+
 pub(crate) fn list_schedules(
     state: &Path,
     session_id: Option<&str>,
@@ -2980,6 +3080,47 @@ mod tests {
             history,
             _root: root,
         }
+    }
+
+    #[test]
+    fn usage_windows_count_events_by_their_time() {
+        let fx = fixture();
+        let session = fx.history.session.clone();
+        let now = 1_000_000_000_000_i64;
+        let min = 60_000;
+        let events = [
+            (Some(now - 30 * min), 100, Some(0.01)),
+            (Some(now - 90 * min), 200, Some(0.02)),
+            (Some(now - 180 * min), 400, None),
+            (Some(now - 3 * 24 * 60 * min), 800, Some(0.08)),
+            (None, 1600, Some(0.16)),
+        ];
+        for (at, input, cost) in events {
+            let payload = json!({"at": at, "input_tokens": input, "cost_usd": cost});
+            append(&fx.state, &session, "t1", "model_usage", &payload).unwrap();
+        }
+        let windows = usage_windows(&fx.state, None, now).unwrap();
+        let got: Vec<_> = windows
+            .iter()
+            .map(|w| (w.window.as_str(), w.requests, w.input_tokens, w.cost_usd))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("1h", 1, 100, Some(0.01)),
+                ("2h", 2, 300, Some(0.03)),
+                ("5h", 3, 700, None),
+                ("24h", 3, 700, None),
+                ("7d", 4, 1500, None),
+                ("31d", 4, 1500, None),
+                ("all", 5, 3100, None),
+            ]
+        );
+        let project = summaries(None, &fx.state, true).unwrap()[0].project.clone();
+        let own = usage_windows(&fx.state, Some(&[project]), now).unwrap();
+        assert_eq!(own.last().unwrap().requests, 5);
+        let none = usage_windows(&fx.state, Some(&[]), now).unwrap();
+        assert!(none.iter().all(|w| w.requests == 0));
     }
 
     #[test]

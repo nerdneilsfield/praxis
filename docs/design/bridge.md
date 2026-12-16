@@ -49,7 +49,7 @@ allow = ["read", "message", "decide"]
 
 带 `origin` 的请求只能使用 Daemon 启动时的配置：传入 `config`、`base_url`、`env` 或 `state_dir_cli` 一律返回 `denied`，否则只读来源就能让 Daemon 加载任意配置并执行其中的 `!cmd` 或 `[execution].shell`。需要加载配置的查询（`models/list`、`config/show`、`skills/list`、`mcp/list`、`doctor/run`）带 `origin` 时必须传入已放行的 `workspace`。拒绝信息不含路径，路径不存在与未放行返回同一个 `denied`，`workspace/complete` 对不存在或越出工作区的目录都返回空列表，远程来源无法借此探测工作区外的文件。
 
-下列操作对远程 `origin` 一律拒绝返回 `denied`：`daemon/status`、`daemon/stop`、`session/revert`、`session/fork`、`auth/status`、`workspace/trust`（带 `set` 变更信任状态时），以及 `workspace/complete` 中传入绝对路径。所有携带 `origin` 的写操作均会在产生的历史事件（`turn_started`、收件箱事件（含 `group/send` 投递）、`user_message`、`decision_resolved`）中持久化 `origin` 字段，确保在任意终端回看都能追溯某句输入或某次审批究竟来自何处。
+下列操作对远程 `origin` 一律拒绝返回 `denied`：`daemon/stop`、`session/revert`、`session/fork`、`auth/status`、`workspace/trust`（带 `set` 变更信任状态时），以及 `workspace/complete` 中传入绝对路径。`daemon/status` 需要 `read` 权限，返回的会话、计数与用量只覆盖该来源已放行的项目。所有携带 `origin` 的写操作均会在产生的历史事件（`turn_started`、收件箱事件（含 `group/send` 投递）、`user_message`、`decision_resolved`）中持久化 `origin` 字段，确保在任意终端回看都能追溯某句输入或某次审批究竟来自何处。
 
 ## Daemon 侧支撑能力
 

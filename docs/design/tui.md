@@ -109,7 +109,7 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 
 | 用途 | 命令 |
 | --- | --- |
-| 帮助、诊断与退出 | `/help`、`/doctor`（别名 `/status`）、`/version`、`/quit`（别名 `/exit`） |
+| 帮助、诊断与退出 | `/help`、`/doctor`、`/status`、`/version`、`/quit`（别名 `/exit`） |
 | 账户与模型参数 | `/login`（支持参数 `<provider> [--account <name>]` 或 `custom [<provider>]`）、`/logout <provider> [--account <name>]`、`/auth use <provider> [--account <name>]`、`/auth status`、`/models [refresh]`、`/model [名称]`、`/effort [级别]` |
 | 标签页、看板与会话 | `/new`、`/close`、`/board`、`/sessions`（别名 `/resume`）、`/name <名字>`、`/watches`、`/jobs`（列出本会话后台进程与子会话，每秒刷新耗时）、`/schedule [<spec> <prompt>]`、`/fork [<prompt>]`、`/btw <question>`（旁路提问，答复在 `Esc` 可关闭的浮层里，不进入对话） |
 | 运行中干预与恢复 | `/steer <text>`、`/redirect <text>`、`/requeue <seq>`、`/cancel` |

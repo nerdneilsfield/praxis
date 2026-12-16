@@ -29,7 +29,7 @@ use std::{
     process::{Child, Command as ProcessCommand, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -52,11 +52,26 @@ pub(crate) struct Turn {
     accepting_steer: AtomicBool,
     /// 0 for a user turn. A turn started by another session is one deeper.
     depth: u32,
+    started: Instant,
+}
+
+/// Wall time of every turn that has ended, and the latest turn start or end
+/// in unix milliseconds. A daemon is one process, so these are process-wide.
+static BUSY_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_ACTIVITY: AtomicI64 = AtomicI64::new(0);
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        BUSY_MS.fetch_add(self.started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        LAST_ACTIVITY.store(crate::schedule::now_millis(), Ordering::Relaxed);
+    }
 }
 
 impl Turn {
     fn new(id: String, steerable: bool, depth: u32) -> Arc<Self> {
+        LAST_ACTIVITY.store(crate::schedule::now_millis(), Ordering::Relaxed);
         Arc::new(Self {
+            started: Instant::now(),
             id,
             cancellation: Cancellation::new(),
             steerable,
@@ -186,6 +201,8 @@ pub(crate) struct Service {
     pub(crate) lifecycle: Arc<Mutex<()>>,
     pub(crate) stopping: Arc<AtomicBool>,
     spawned: Arc<Mutex<Vec<Spawned>>>,
+    started: Instant,
+    started_at: i64,
     /// Shut down to wake the accept loop; this works even when the socket
     /// file is gone.
     listener: Arc<UnixListener>,
@@ -484,6 +501,8 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
         lifecycle: Arc::new(Mutex::new(())),
         stopping: Arc::new(AtomicBool::new(false)),
         spawned: Arc::new(Mutex::new(Vec::new())),
+        started: Instant::now(),
+        started_at: crate::schedule::now_millis(),
         listener: Arc::clone(&listener),
     };
     // A signal ends the service the way `stop` does, bridges included. It is
@@ -727,6 +746,124 @@ pub(crate) fn admitted(svc: &Service) -> Vec<String> {
         .into_iter()
         .map(|root| root.to_string_lossy().into_owned())
         .collect()
+}
+
+/// The status `daemon/status` reports. `projects` limits the sessions, counts
+/// and usage to a remote origin's admitted projects.
+pub(crate) fn status(
+    svc: &Service,
+    build_match: bool,
+    projects: Option<&[String]>,
+) -> Result<crate::rpc::types::DaemonStatusResult> {
+    use crate::rpc::types::{ActiveSessionInfo, DaemonCounts, DaemonStatusResult};
+    let in_scope =
+        |project: &str| projects.is_none_or(|admitted| admitted.iter().any(|p| p == project));
+    let slots: Vec<SessionSlot> = svc.registry.lock().unwrap().values().cloned().collect();
+    let mut counts = DaemonCounts {
+        trusted_projects: projects.map_or_else(|| admitted(svc).len(), <[String]>::len),
+        schedules_pending: history::schedules_pending(&svc.state, projects)?,
+        ..Default::default()
+    };
+    let mut workspaces = HashSet::new();
+    let mut sessions = Vec::new();
+    for slot in slots.iter().filter(|slot| in_scope(&slot.project)) {
+        counts.sessions_loaded += 1;
+        workspaces.insert(slot.project.clone());
+        let entry = slot.entry.lock().unwrap();
+        let busy = entry.working || entry.undoing;
+        let subscribers = entry.subscriber_count();
+        counts.sessions_running += usize::from(busy);
+        counts.sessions_waiting += usize::from(!entry.decisions.is_empty());
+        counts.subscribers += subscribers;
+        let turn_id = entry.active.as_ref().map(|turn| turn.id.clone());
+        drop(entry);
+        if history::auto_state_at(&svc.state, &slot.id)?.is_some() {
+            counts.sessions_auto += 1;
+        }
+        if busy || subscribers > 0 {
+            let (parent, name) = history::identity(&svc.state, &slot.id)?.unwrap_or((None, None));
+            sessions.push(ActiveSessionInfo {
+                session_id: slot.id.clone(),
+                busy,
+                turn_id,
+                subscribers,
+                parent,
+                name,
+            });
+        }
+    }
+    counts.workspaces = workspaces.len();
+    let uptime = svc.started.elapsed();
+    let working = sessions.iter().any(|session| session.busy);
+    let last = LAST_ACTIVITY.load(Ordering::Relaxed);
+    let now = crate::schedule::now_millis();
+    Ok(DaemonStatusResult {
+        pid: std::process::id(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        build: crate::rpc::build_id().to_owned(),
+        build_match,
+        started_at: svc.started_at,
+        uptime_ms: uptime.as_millis() as u64,
+        busy_ms: BUSY_MS.load(Ordering::Relaxed),
+        last_activity_at: if working {
+            Some(now)
+        } else {
+            (last > 0).then_some(last)
+        },
+        process: process_stats(uptime)?,
+        counts,
+        usage: history::usage_windows(&svc.state, projects, now)?,
+        sessions,
+    })
+}
+
+/// Memory and CPU time of this process and of every process below it.
+fn process_stats(uptime: Duration) -> Result<crate::rpc::types::DaemonProcess> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let mut system = System::new()?;
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing()
+            .with_memory()
+            .with_cpu()
+            .without_tasks(),
+    );
+    let me = Pid::from_u32(std::process::id());
+    let mut owned = HashSet::from([me]);
+    // A process table is unordered, so repeat until no new child shows up.
+    loop {
+        let before = owned.len();
+        for (pid, process) in system.processes() {
+            if process
+                .parent()
+                .is_some_and(|parent| owned.contains(&parent))
+            {
+                owned.insert(*pid);
+            }
+        }
+        if owned.len() == before {
+            break;
+        }
+    }
+    let mut result = crate::rpc::types::DaemonProcess::default();
+    for pid in &owned {
+        let Some(process) = system.process(*pid) else {
+            continue;
+        };
+        if *pid == me {
+            result.resident_bytes = process.memory();
+            result.virtual_bytes = process.virtual_memory();
+            result.cpu_time_ms = process.accumulated_cpu_time();
+        } else {
+            result.children.count += 1;
+            result.children.resident_bytes += process.memory();
+            result.children.virtual_bytes += process.virtual_memory();
+            result.children.cpu_time_ms += process.accumulated_cpu_time();
+        }
+    }
+    result.cpu_percent = result.cpu_time_ms as f64 * 100.0 / (uptime.as_millis().max(1) as f64);
+    Ok(result)
 }
 
 pub(crate) struct OpError {
@@ -4927,6 +5064,8 @@ mod tests {
             lifecycle: Arc::new(Mutex::new(())),
             stopping: Arc::new(AtomicBool::new(false)),
             spawned: Arc::new(Mutex::new(Vec::new())),
+            started: Instant::now(),
+            started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
         };
         let slot = slot(&svc.registry, &svc.state, &sid).unwrap();

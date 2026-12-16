@@ -25,10 +25,13 @@ pub fn document() -> Value {
         .to_value();
     add("initialize", p, r);
 
+    let p = generator
+        .subschema_for::<types::DaemonStatusParams>()
+        .to_value();
     let r = generator
         .subschema_for::<types::DaemonStatusResult>()
         .to_value();
-    add("daemon/status", Value::Null, r);
+    add("daemon/status", p, r);
 
     let r = generator
         .subschema_for::<types::DaemonStopResult>()

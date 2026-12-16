@@ -17,6 +17,7 @@ pub enum Query {
     Skills,
     Mcp,
     Doctor,
+    Status,
 }
 
 pub enum Command {
@@ -213,7 +214,8 @@ pub fn parse(input: &str) -> Result<Command> {
                 .map(|command| command.map_or(Command::Login, Command::Auth))
         }
         "/help" => bare(Command::Help),
-        "/doctor" | "/status" => bare(Command::Query(Query::Doctor)),
+        "/doctor" => bare(Command::Query(Query::Doctor)),
+        "/status" => bare(Command::Query(Query::Status)),
         "/version" => bare(Command::Version),
         "/quit" | "/exit" => bare(Command::Quit),
         "/new" => bare(Command::New),
@@ -320,6 +322,7 @@ impl Command {
 pub const COMMANDS: &[(&str, &str)] = &[
     ("/help", "显示命令"),
     ("/doctor", "检查本机环境"),
+    ("/status", "Daemon 状态、资源与各时间窗口的用量"),
     ("/login", "登录账号"),
     ("/logout", "退出账号 · <provider>"),
     (

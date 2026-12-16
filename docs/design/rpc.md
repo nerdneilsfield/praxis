@@ -28,7 +28,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 
 ## 方法
 
-方法名按领域分组，参数与结果沿用 [Daemon](daemon.md)、[Bridge](bridge.md)、[Agents](agents.md) 和 [Orchestration](orchestration.md) 中的命名。对话、工作区、配置、事件查询与会话管理方法接受可选的 `origin` 并按 [Bridge 信任模型](bridge.md#信任模型) 校验（其中 `daemon/status`、`daemon/stop`、`session/revert`、`session/fork`、`auth/status` 与带 `set` 的 `workspace/trust` 对远程 `origin` 一律返回 `denied`）。带 `origin` 的请求一律使用 Daemon 启动时的配置，传入 `config`、`base_url`、`env` 或 `state_dir_cli` 返回 `denied`；`models/list`、`config/show`、`skills/list`、`mcp/list`、`doctor/run` 带 `origin` 时必须传入已放行的 `workspace`，否则返回 `invalid`。远程请求的拒绝信息不含路径，路径不存在与未放行返回同一个 `denied`；`turn/start`、`inbox/queue`、`inbox/steer`、`inbox/redirect` 接受可选的 `client_msg_id`；需要加载配置的方法接受可选的 `config?`。所有由宿主代会话发起的内部方法（`agent/*`、`session/peers`、`session/peerStatus`、`session/send`、`session/ask`、`session/questionReply`、`session/events`、`session/peerCancel`、`session/peerControl`、`session/watch`）均启用未知字段拒绝（`deny_unknown_fields`），传入 `origin` 等多余字段会报 `-32602` 参数错误，不会静默退化为本机调用。会话、快照、产物、回调、通知、问题与待决定事项编号均使用小写连字符 UUID（UUID v4）。
+方法名按领域分组，参数与结果沿用 [Daemon](daemon.md)、[Bridge](bridge.md)、[Agents](agents.md) 和 [Orchestration](orchestration.md) 中的命名。对话、工作区、配置、事件查询与会话管理方法接受可选的 `origin` 并按 [Bridge 信任模型](bridge.md#信任模型) 校验（其中 `daemon/stop`、`session/revert`、`session/fork`、`auth/status` 与带 `set` 的 `workspace/trust` 对远程 `origin` 一律返回 `denied`；`daemon/status` 需要 `read` 权限，带 `origin` 时只返回该来源已放行的项目）。带 `origin` 的请求一律使用 Daemon 启动时的配置，传入 `config`、`base_url`、`env` 或 `state_dir_cli` 返回 `denied`；`models/list`、`config/show`、`skills/list`、`mcp/list`、`doctor/run` 带 `origin` 时必须传入已放行的 `workspace`，否则返回 `invalid`。远程请求的拒绝信息不含路径，路径不存在与未放行返回同一个 `denied`；`turn/start`、`inbox/queue`、`inbox/steer`、`inbox/redirect` 接受可选的 `client_msg_id`；需要加载配置的方法接受可选的 `config?`。所有由宿主代会话发起的内部方法（`agent/*`、`session/peers`、`session/peerStatus`、`session/send`、`session/ask`、`session/questionReply`、`session/events`、`session/peerCancel`、`session/peerControl`、`session/watch`）均启用未知字段拒绝（`deny_unknown_fields`），传入 `origin` 等多余字段会报 `-32602` 参数错误，不会静默退化为本机调用。会话、快照、产物、回调、通知、问题与待决定事项编号均使用小写连字符 UUID（UUID v4）。
 
 | 方法 | 参数 | 结果 |
 | --- | --- | --- |
@@ -84,7 +84,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `mcp/list` | `workspace?`、`config?` | 与 `praxis mcp --json` 相同 |
 | `doctor/run` | `workspace?`、`config?`、`session_id?` | 与 `praxis doctor --json` 相同 |
 | `auth/status` | `config?` | `{providers: [{id, label, logged_in, account_id, accounts: [{name, active, account_id}]}]}` |
-| `daemon/status` | 无（拒绝远程 `origin`） | `{pid, version, build, build_match, sessions}` |
+| `daemon/status` | `origin?`（远程需 `read`） | `{pid, version, build, build_match, started_at, uptime_ms, busy_ms, last_activity_at, process, counts, usage, sessions}`；带 `origin` 时会话、计数与用量只覆盖已放行项目 |
 | `daemon/stop` | 无（拒绝远程 `origin`） | `{}`，有活动工作时返回 `busy` |
 
 只读查询由 Daemon 在 `spawn_blocking` 中通过只读 SQLite WAL 连接（带 `busy_timeout`）执行，不等待会话写锁，因此会话忙碌时仍立即返回。除 `praxis exec --foreground`、本机 `daemon status` 与无 Daemon 运行时的本机 `doctor` 外，客户端不直接打开状态库文件，本机与远程经过同一条协议路径。

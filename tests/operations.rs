@@ -44,13 +44,34 @@ fn version_and_local_diagnostics_without_a_model() {
 fn detached_daemon_lifecycle() {
     let cli = Cli(common::Scratch::new("praxis-ops-"));
     let daemon = |action| cli.run(&["daemon", action]);
-    assert!(daemon("start").contains("started"));
+    let started = daemon("start");
+    assert!(started.contains("started"));
+    let first_pid = started
+        .split("pid=")
+        .nth(1)
+        .unwrap()
+        .split(' ')
+        .next()
+        .unwrap()
+        .to_owned();
     let first = daemon("status");
-    assert!(first.contains("running pid="));
-    assert_eq!(daemon("start"), first);
-    assert!(cli.run(&["doctor"]).contains(first.trim()));
-    daemon("restart");
-    assert_ne!(daemon("status"), first);
+    assert!(
+        first.contains("daemon running") && first.contains(&first_pid),
+        "{first}"
+    );
+    // A second start reuses the daemon already running, so its pid is unchanged.
+    assert!(daemon("start").contains(&first_pid));
+    assert!(cli.run(&["doctor"]).contains(&first_pid));
+    let restarted = daemon("restart");
+    let restarted_pid = restarted
+        .split("pid=")
+        .nth(1)
+        .unwrap()
+        .split(' ')
+        .next()
+        .unwrap();
+    assert_ne!(restarted_pid, first_pid);
+    assert!(daemon("status").contains(restarted_pid));
     assert!(daemon("stop").contains("stopped"));
     assert!(daemon("status").contains("not running"));
 }
@@ -93,6 +114,24 @@ fn a_new_installation_replaces_the_idle_daemon() {
                         "version": "0.0.0-old",
                         "build": "old-build",
                         "build_match": false,
+                        "started_at": 0,
+                        "uptime_ms": 0,
+                        "busy_ms": 0,
+                        "last_activity_at": null,
+                        "process": {
+                            "resident_bytes": 0, "virtual_bytes": 0, "cpu_time_ms": 0,
+                            "cpu_percent": 0.0,
+                            "children": {
+                                "count": 0, "resident_bytes": 0, "virtual_bytes": 0,
+                                "cpu_time_ms": 0,
+                            },
+                        },
+                        "counts": {
+                            "workspaces": 0, "trusted_projects": 0, "sessions_loaded": 0,
+                            "sessions_running": 0, "sessions_auto": 0, "sessions_waiting": 0,
+                            "schedules_pending": 0, "subscribers": 0,
+                        },
+                        "usage": [],
                         "sessions": [],
                     }),
                     Some("doctor/run") => serde_json::json!({

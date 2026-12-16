@@ -79,6 +79,67 @@ pub struct ActiveSessionInfo {
     pub name: Option<String>,
 }
 
+/// Parameters for `daemon/status`. With an `origin` (a remote bridge) the
+/// request needs `read`, and sessions, counts and usage cover only the
+/// projects the origin is admitted to.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct DaemonStatusParams {
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Memory and CPU time of a set of processes.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ProcessStats {
+    pub count: usize,
+    pub resident_bytes: u64,
+    pub virtual_bytes: u64,
+    pub cpu_time_ms: u64,
+}
+
+/// The daemon process, and the descendants it owns: interpreters, background
+/// processes, bridges and MCP servers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct DaemonProcess {
+    pub resident_bytes: u64,
+    pub virtual_bytes: u64,
+    pub cpu_time_ms: u64,
+    /// CPU time over uptime, in percent of one core, averaged since start.
+    pub cpu_percent: f64,
+    pub children: ProcessStats,
+}
+
+/// What the daemon holds right now. For a remote origin the counts cover
+/// only the projects it is admitted to.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct DaemonCounts {
+    /// Distinct projects of the sessions loaded in the daemon.
+    pub workspaces: usize,
+    /// Projects trusted on this machine.
+    pub trusted_projects: usize,
+    pub sessions_loaded: usize,
+    pub sessions_running: usize,
+    pub sessions_auto: usize,
+    /// Sessions waiting on a user decision or question.
+    pub sessions_waiting: usize,
+    pub schedules_pending: usize,
+    pub subscribers: usize,
+}
+
+/// Model usage over one time window. `window` is `1h`, `2h`, `5h`, `24h`,
+/// `7d`, `31d` or `all`. Events written before `at` existed count only in
+/// `all`. `cost_usd` is null when any counted request has no price.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct UsageWindow {
+    pub window: String,
+    pub requests: u64,
+    pub input_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: Option<f64>,
+}
+
 /// Result for `daemon/status`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DaemonStatusResult {
@@ -86,6 +147,16 @@ pub struct DaemonStatusResult {
     pub version: String,
     pub build: String,
     pub build_match: bool,
+    /// Unix milliseconds.
+    pub started_at: i64,
+    pub uptime_ms: u64,
+    /// Wall time summed over every turn since the daemon started.
+    pub busy_ms: u64,
+    /// Unix milliseconds of the latest turn start or end; null before any.
+    pub last_activity_at: Option<i64>,
+    pub process: DaemonProcess,
+    pub counts: DaemonCounts,
+    pub usage: Vec<UsageWindow>,
     pub sessions: Vec<ActiveSessionInfo>,
 }
 

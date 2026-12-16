@@ -2208,6 +2208,35 @@ async fn run_query(
                 Ok(format!("{report}\n{session_line}"))
             }
         }
+        Query::Status => {
+            let status = client
+                .daemon_status()
+                .await
+                .map_err(|e| rpc_error(e).to_string())?;
+            let has_session = session.is_some();
+            let (show, usage) = match session {
+                Some(id) => {
+                    let params = SessionIdParams {
+                        session_id: id,
+                        workspace: Some(ws),
+                        config: cfg_file,
+                        origin: None,
+                    };
+                    let show: Value = client
+                        .request("session/show", params.clone())
+                        .await
+                        .map_err(|e| rpc_error(e).to_string())?;
+                    let usage: Value = client
+                        .request("session/usage", params)
+                        .await
+                        .map_err(|e| rpc_error(e).to_string())?;
+                    (show, usage)
+                }
+                None => (Value::Null, Value::Null),
+            };
+            let current = has_session.then_some((&show, &usage));
+            Ok(rpc_format::tui_status_report(&status, current))
+        }
         Query::Usage => {
             let id = session.ok_or("没有活动会话")?;
             let val: Value = client

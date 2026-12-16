@@ -32,7 +32,7 @@ praxis skills [--json]
 praxis mcp [--json]
 praxis trust status | allow | deny
 praxis config show [--sources] [--json]
-praxis daemon start | stop | restart | status | run | proxy | schema
+praxis daemon start | stop | restart | status [--json] | run | proxy | schema
 praxis schedule add (--at SPEC | --every DURATION | --cron EXPR) [--session ID] <PROMPT> | list [--session ID] [--json] | rm <ID>
 praxis doctor [--json]
 praxis init [--global]                      创建还没有的项目配置；--global 创建全局配置

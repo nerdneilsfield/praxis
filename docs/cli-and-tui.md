@@ -112,7 +112,7 @@ turn continues in background · praxis --session <id>
 | `praxis mcp [--json]` | 列出已配置的 MCP 服务器 |
 | `praxis trust status\|allow\|deny` | 查询、授权或撤销当前项目的信任状态 |
 | `praxis config show [--sources] [--json]` | 打印合并后的配置（不含密钥）及来源标注 |
-| `praxis daemon start\|stop\|restart\|status\|run\|proxy\|schema` | 启动、停止、重启、查看 Daemon，运行前台服务、启动 stdio 代理或输出 JSON Schema |
+| `praxis daemon start\|stop\|restart\|status [--json]\|run\|proxy\|schema` | 启动、停止、重启、运行前台服务、启动 stdio 代理或输出 JSON Schema；`status` 展示 Daemon 的进程资源、活动时长、工作区与会话计数及各时间窗口用量，`--json` 输出结构化结果 |
 | `praxis schedule add\|list\|rm` | 新增（`--at` / `--every` / `--cron`，可选 `--session`）、列出（可选 `--session` / `--json`）或删除定时任务 |
 | `praxis doctor [--json]` | 检查工作区、配置、项目信任、Daemon 与依赖工具，存在 `FAIL` 时退出码为 `1` |
 | `praxis init [--global]` | 创建当前项目还没有的 `.praxis/project.toml` 与根目录 `AGENTS.md`；`--global` 改为创建全局 `config.toml`、`AGENTS.md` 与空的 `skills/`。已有文件不覆盖，并逐个打印“已创建”或“已存在，未改动” |
@@ -201,11 +201,12 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 
 ### 斜杠命令
 
-斜杠命令只在 TUI 输入框内解析。会话有活动回合运行时，除 `/steer`、`/redirect`、`/requeue`、`/cancel`、`/copy`、`/diff`、`/help`、`/doctor`、`/version`、`/new`、`/close`、`/board`、`/sessions`、`/name`、`/watches`、`/jobs`、`/todo`、`/plan`、`/sandbox`、`/schedule`、`/btw`、`/auto`、`/grill`、`/auth status`、`/quit` 以及不带修改参数的查询命令（`/effort`、`/goal`、`/context`、`/usage`、`/config`、`/trust`、`/skills`、`/mcp`）外，其余会改变会话或认证状态的命令（`/model`、`/effort <level>`、`/goal <text>|clear`、`/fold`、`/unfold`、`/pin`、`/unpin`、`/reload`、`/compact`、`/refine`、`/distill`、`!sh`、`!py`、`/revert`、`/fork`、`/login`、`/logout`、`/auth use`、`/models`）会被拒绝并提示 `等待当前回合结束`，保留草稿待回合空闲后再执行。
+斜杠命令只在 TUI 输入框内解析。会话有活动回合运行时，除 `/steer`、`/redirect`、`/requeue`、`/cancel`、`/copy`、`/diff`、`/help`、`/doctor`、`/status`、`/version`、`/new`、`/close`、`/board`、`/sessions`、`/name`、`/watches`、`/jobs`、`/todo`、`/plan`、`/sandbox`、`/schedule`、`/btw`、`/auto`、`/grill`、`/auth status`、`/quit` 以及不带修改参数的查询命令（`/effort`、`/goal`、`/context`、`/usage`、`/config`、`/trust`、`/skills`、`/mcp`）外，其余会改变会话或认证状态的命令（`/model`、`/effort <level>`、`/goal <text>|clear`、`/fold`、`/unfold`、`/pin`、`/unpin`、`/reload`、`/compact`、`/refine`、`/distill`、`!sh`、`!py`、`/revert`、`/fork`、`/login`、`/logout`、`/auth use`、`/models`）会被拒绝并提示 `等待当前回合结束`，保留草稿待回合空闲后再执行。
 
 | 类别 | 命令 |
 | --- | --- |
-| 帮助与诊断 | `/help`、`/doctor`（别名 `/status`）、`/version`、`/quit`（别名 `/exit`） |
+| 帮助与诊断 | `/help`、`/doctor`、`/version`、`/quit`（别名 `/exit`） |
+| 状态 | `/status`：分页显示 Daemon 的进程资源、活动时长、工作区与会话计数与各时间窗口用量，并在有当前会话时附上模型、模式、上下文用量与累计费用；`--remote` 下显示远端 Daemon 的状态 |
 | 账户与模型 | `/login`（可选 `<provider> [--account <name>]` 或 `custom [<provider>] [--account <name>]`）、`/logout <provider> [--account <name>]`、`/auth use <provider> [--account <name>]`、`/auth status`、`/models [refresh]`、`/model [<name>]`、`/effort [<level>]` |
 | 多会话与标签页 | `/new`、`/close`、`/board`、`/sessions`（别名 `/resume`）、`/name <名字>`、`/watches`、`/jobs`、`/schedule [<spec> <prompt>]`（`<spec>` 支持 `10m`、`every:30m`、`"cron:0 9 * * 1-5"`）、`/fork [<prompt>]`（带 `<prompt>` 时切换到分叉后立即把它作为分叉的第一条消息发送）、`/btw <question>`（旁路提问，答复显示在可 `Esc` 关闭的浮层里，不进入对话、不影响运行中的回合，回合运行中也可用；用量记入 `model_usage`，`purpose` 为 `btw`，也计入 `/auto` 的费用预算） |
 | 回合与收件箱控制 | `/cancel`、`/steer <text>`、`/redirect <text>`、`/requeue <seq>` |

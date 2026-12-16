@@ -1759,6 +1759,17 @@ async fn watch_empty_admitted_denied_and_workspace_filter_persists_across_other_
         .await;
     assert!(denied.is_err(), "empty admitted workspaces must be denied");
 
+    // A read-only origin may ask for the status, which covers no project.
+    let remote: praxis::rpc::types::DaemonStatusResult = client
+        .request(
+            "daemon/status",
+            json!({"origin": {"channel": "feishu", "user": "u_empty"}}),
+        )
+        .await?;
+    assert_eq!(remote.counts.trusted_projects, 0);
+    assert!(remote.sessions.is_empty());
+    assert!(remote.usage.iter().all(|w| w.requests == 0));
+
     // 2. A local `events/watch` scoped to `ws-a` must NOT be dropped by `ws-b` events.
     let ws_a_str = ws_a.display().to_string();
     let ws_b_str = ws_b.display().to_string();

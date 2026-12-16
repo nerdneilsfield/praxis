@@ -240,6 +240,8 @@ fn conversation_tools_copy_revert_fork_and_resume() {
     ui.wait("model tui-local");
     ui.enter("/trust");
     ui.wait("trusted");
+    ui.enter("/status");
+    ui.wait("current session");
 
     ui.enter("/revert");
     ui.wait("delete created-by-tui.txt");

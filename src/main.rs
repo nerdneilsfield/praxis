@@ -391,8 +391,11 @@ enum DaemonAction {
     Stop,
     /// Replace an idle service
     Restart,
-    /// Show PID, build match and activity
-    Status,
+    /// Show process, activity, sessions and usage over time windows
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
     /// Serve in the foreground
     Run,
     /// Bridge stdio and the local daemon socket
@@ -1211,22 +1214,25 @@ fn cli() -> Result<ExitCode> {
             let state = praxis::config::resolve_state_dir(opts.state_dir.as_deref())?;
             praxis::rpc::proxy::run(&state, global.config.as_deref())?;
         }
+        Action::Daemon(DaemonAction::Status { json }) => {
+            let status: Option<DaemonStatusResult> = if target.is_remote() {
+                Some(runtime()?.block_on(async {
+                    let client = connect_required_rpc(&target, false).await?;
+                    client.daemon_status().await.map_err(rpc_error)
+                })?)
+            } else {
+                let state = praxis::config::resolve_state_dir(opts.state_dir.as_deref())?;
+                runtime()?.block_on(praxis::rpc::client::status_local(&state))?
+            };
+            match status {
+                Some(status) if json => out_json(&serde_json::to_value(&status)?)?,
+                Some(status) => out(rpc_format::daemon_status_report(&status))?,
+                None => out("daemon is not running")?,
+            }
+        }
         Action::Daemon(op) => {
             if target.is_remote() {
                 match op {
-                    DaemonAction::Status => {
-                        let status: DaemonStatusResult = runtime()?.block_on(async {
-                            let client = connect_required_rpc(&target, false).await?;
-                            client.daemon_status().await.map_err(rpc_error)
-                        })?;
-                        out(format!(
-                            "running pid={} version={} build_match={} active={}",
-                            status.pid,
-                            status.version,
-                            status.build_match,
-                            status.sessions.iter().filter(|s| s.busy).count()
-                        ))?;
-                    }
                     DaemonAction::Stop => {
                         runtime()?.block_on(async {
                             let client = connect_required_rpc(&target, false).await?;
@@ -1234,7 +1240,8 @@ fn cli() -> Result<ExitCode> {
                         })?;
                         out("daemon stopped")?;
                     }
-                    DaemonAction::Start
+                    DaemonAction::Status { .. }
+                    | DaemonAction::Start
                     | DaemonAction::Restart
                     | DaemonAction::Run
                     | DaemonAction::Proxy
@@ -1252,8 +1259,9 @@ fn cli() -> Result<ExitCode> {
                     DaemonAction::Start => "start",
                     DaemonAction::Stop => "stop",
                     DaemonAction::Restart => "restart",
-                    DaemonAction::Status => "status",
-                    DaemonAction::Proxy | DaemonAction::Schema => unreachable!(),
+                    DaemonAction::Status { .. } | DaemonAction::Proxy | DaemonAction::Schema => {
+                        unreachable!()
+                    }
                 };
                 out(daemon::manage(&state, op, global.config.as_deref())?)?;
             }

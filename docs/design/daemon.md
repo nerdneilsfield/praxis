@@ -36,7 +36,7 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以加 `--foreground` 在前台�
 | `session/revert` | 写入 `decision_opened`，等待授权客户端 `decision/answer` 或超时配置，校验并还原工作区文件后返回 `{text}` |
 | `session/worktreeRemove` | 会话有活动回合或撤销时拒绝并返回 `busy`；删除 worktree 目录后保留分支并将 `workspace` 指回父工作区，历史继续只读可查，再次发起回合或投递消息返回 `invalid` |
 | `schedule/add`、`schedule/list`、`schedule/remove` | 将定时任务持久化在状态库 `schedules` 表；后台线程每秒检查一次 `next_at`，到期时以 `from = "schedule:<id>"` 沿用跨会话投递路径排队投递（若目标会话此刻忙碌则跳过本次，保持原触发时间并在后续每秒继续重试；保留唤醒深度与无人值守唤醒计数；会话在 `user_paused` 或达上限时进入 `retained`，不自动解除暂停也不清零计数），消息标注 `origin: {"channel": "schedule:<id>"}`。`at` 任务触发后删除，`every` 与 `cron` 重新计算下一次触发时间；Daemon 停止期间错过的触发只补一次 |
-| `daemon/status`、`daemon/stop` | 查询进程、版本、构建匹配与活动会话；`daemon/stop` 在有活动工作时返回 `busy` |
+| `daemon/status`、`daemon/stop` | `daemon/status` 接受可选 `origin`（远程需 `read`，带 `origin` 时会话、计数与用量只覆盖该来源已放行的项目），返回进程、活动与用量统计；`daemon/stop` 拒绝远程 `origin`，在有活动工作时返回 `busy` |
 
 除 `praxis exec --foreground`、本机 `daemon status` 与无 Daemon 运行时的本机 `doctor` 外，只读查询也经 Daemon 在 `spawn_blocking` 中通过 SQLite WAL 只读连接（带 `busy_timeout`）直接执行，不等待会话写锁，使本机与经 SSH 远程访问得到一致视图且互不阻塞。协议与业务错误约定见 [RPC](rpc.md#错误)。
 
@@ -50,7 +50,7 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以加 `--foreground` 在前台�
 
 ### 安装更新与读写分离
 
-`daemon start` 启动或复用后台，`daemon run` 在前台运行服务，`daemon proxy` 把标准输入输出与本机 `daemon.sock` 双向转发，`daemon status` 展示 PID、版本、构建匹配与活动会话数；`sessions` 命令则通过 Daemon `sessions/list` 合并历史库与实时状态。
+`daemon start` 启动或复用后台，`daemon run` 在前台运行服务，`daemon proxy` 把标准输入输出与本机 `daemon.sock` 双向转发，`sessions` 命令则通过 Daemon `sessions/list` 合并历史库与实时状态。`daemon status`（以及 TUI `/status`）展示 Daemon 的详细状态：PID、版本与构建匹配；启动时刻、运行时长、累计回合忙碌时间与最近活动时刻；本进程与它拥有的子进程（解释器、后台进程、bridge、MCP）各自的常驻内存、虚拟内存与累计 CPU 时间；已加载会话所属的工作区数、受信任项目数、已加载与运行中会话数、处于 `/auto` 的会话数、等待用户决定或提问的会话数、待触发定时任务数与已订阅客户端数；以及全部会话在 1h、2h、5h、24h、7d、31d 与 all 各时间窗口的请求数、输入 / 缓存读取 / 缓存写入 / 输出 Token 与费用。忙碌时间不落盘，仅统计本次 Daemon 启动后的回合；费用在某窗口内任一请求缺少价格时为 `null`；`--json` 输出同一结构，远程来源经 `daemon/status` 取得受限视图。
 
 构建标识在编译期由源码信息生成，本机升级后若检测到旧 Daemon 空闲且 `build_match` 为 `false`，客户端会自动替换重启后台；跨机器经 SSH 连接时只要源码构建一致即匹配，远程版本不一致则只输出警告而不擅自重启远端服务。存在活动回合或撤销时，`daemon stop` 与 `daemon restart` 返回 `busy`。
 

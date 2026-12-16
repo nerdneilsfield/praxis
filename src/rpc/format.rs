@@ -1,6 +1,6 @@
 //! Text report formatters for JSON-RPC query results.
 
-use super::types::{AuthStatusResult, TrustStatusKind};
+use super::types::{AuthStatusResult, DaemonStatusResult, TrustStatusKind};
 use serde_json::Value;
 
 pub fn auth_report(status: &AuthStatusResult) -> String {
@@ -299,6 +299,121 @@ pub fn usage_report(usage: &Value) -> String {
             request["first_token_ms"]
                 .as_u64()
                 .map_or_else(|| "unknown".into(), format_latency),
+        ));
+    }
+    report
+}
+
+fn format_bytes(bytes: u64) -> String {
+    let mib = bytes as f64 / (1024.0 * 1024.0);
+    if mib >= 1024.0 {
+        format!("{:.2} GiB", mib / 1024.0)
+    } else {
+        format!("{mib:.1} MiB")
+    }
+}
+
+fn format_ms(ms: u64) -> String {
+    if ms < 1000 {
+        return format!("{ms}ms");
+    }
+    humantime::format_duration(std::time::Duration::from_secs(ms / 1000)).to_string()
+}
+
+/// The daemon status as `praxis daemon status` and `/status` show it.
+pub fn daemon_status_report(status: &DaemonStatusResult) -> String {
+    let process = &status.process;
+    let counts = &status.counts;
+    let mut report = format!(
+        "daemon running · pid {} · version {} · build_match {}\n\
+         started {} · uptime {} · busy {} · last activity {}\n\
+         process\n  \
+         memory {} resident · {} virtual · cpu {:.1}% avg ({})\n  \
+         children {} · {} resident · cpu {}\n\
+         sessions\n  \
+         workspaces {} · trusted projects {} · loaded {} · running {} · auto {} · waiting {} · schedules {} · subscribers {}",
+        status.pid,
+        status.version,
+        status.build_match,
+        crate::schedule::format_local(status.started_at),
+        format_ms(status.uptime_ms),
+        format_ms(status.busy_ms),
+        status
+            .last_activity_at
+            .map_or_else(|| "none".into(), crate::schedule::format_local),
+        format_bytes(process.resident_bytes),
+        format_bytes(process.virtual_bytes),
+        process.cpu_percent,
+        format_ms(process.cpu_time_ms),
+        process.children.count,
+        format_bytes(process.children.resident_bytes),
+        format_ms(process.children.cpu_time_ms),
+        counts.workspaces,
+        counts.trusted_projects,
+        counts.sessions_loaded,
+        counts.sessions_running,
+        counts.sessions_auto,
+        counts.sessions_waiting,
+        counts.schedules_pending,
+        counts.subscribers,
+    );
+    for session in &status.sessions {
+        report.push_str(&format!(
+            "\n  {}{} · {} · {} subscribers",
+            session.session_id,
+            session
+                .name
+                .as_ref()
+                .map_or_else(String::new, |name| format!(" ({name})")),
+            if session.busy { "running" } else { "idle" },
+            session.subscribers,
+        ));
+    }
+    report.push_str(
+        "\nusage\n  window  requests       input      cached  cache-write      output  cost",
+    );
+    for window in &status.usage {
+        report.push_str(&format!(
+            "\n  {:<6}  {:>8}  {:>10}  {:>10}  {:>11}  {:>10}  {}",
+            window.window,
+            window.requests,
+            window.input_tokens,
+            window.cached_input_tokens,
+            window.cache_creation_tokens,
+            window.output_tokens,
+            window
+                .cost_usd
+                .map_or_else(|| "unknown".into(), format_cost),
+        ));
+    }
+    report
+}
+
+/// The `/status` pager: the daemon, then the current session if there is one.
+pub fn tui_status_report(status: &DaemonStatusResult, session: Option<(&Value, &Value)>) -> String {
+    let mut report = daemon_status_report(status);
+    if let Some((show, usage)) = session {
+        let goal = match show["goal"].as_object() {
+            Some(goal) => format!(
+                "goal {}{}",
+                goal["text"].as_str().unwrap_or_default(),
+                if goal["done"].as_bool().unwrap_or(false) {
+                    " (done)"
+                } else {
+                    ""
+                }
+            ),
+            None => "goal none".into(),
+        };
+        report.push_str(&format!(
+            "\ncurrent session\n  {}\n  {goal} · auto {}\n  {}",
+            session_show_report(show).replace('\n', "\n  "),
+            if show["auto"].is_null() { "off" } else { "on" },
+            usage_report(usage)
+                .lines()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join("\n  "),
         ));
     }
     report

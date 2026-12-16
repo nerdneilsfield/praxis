@@ -3,10 +3,10 @@
 use super::{
     PROTOCOL_VERSION, build_id, handlers, rpc_error,
     types::{
-        ActiveSessionInfo, AgentWaitNotification, AgentWaitParams, ClientInfo, DaemonStatusResult,
-        EventsWatchParams, GroupWaitNotification, GroupWaitParams, InitializeParams,
-        InitializeResult, Origin, PeerEventsParams, RpcErrorCode, SessionAskNotification,
-        SessionAskParams, SessionNotification, SessionSubscribeParams, WatchNotification,
+        AgentWaitNotification, AgentWaitParams, ClientInfo, DaemonStatusParams, EventsWatchParams,
+        GroupWaitNotification, GroupWaitParams, InitializeParams, InitializeResult, Origin,
+        PeerEventsParams, RpcErrorCode, SessionAskNotification, SessionAskParams,
+        SessionNotification, SessionSubscribeParams, WatchNotification,
     },
 };
 use crate::{Result, config::Permission, daemon, history};
@@ -104,60 +104,19 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
 
     module
         .register_async_method("daemon/status", |params, ctx, ext| async move {
-            let parsed: OriginOnly = parse_default(params)?;
-            handlers::reject_remote(parsed.origin.as_ref(), "daemon/status")?;
+            let parsed: DaemonStatusParams = parse_default(params)?;
             let build_match = ext
                 .get::<Arc<ConnectionState>>()
                 .is_none_or(|conn| conn.build_match.load(Ordering::Acquire));
+            handlers::check_origin(&ctx.svc, parsed.origin.as_ref(), Permission::Read, None)?;
+            let projects = parsed.origin.as_ref().map(|_| daemon::admitted(&ctx.svc));
             let svc = ctx.svc.clone();
-            let sessions = tokio::task::spawn_blocking(move || {
-                let active: Vec<(String, bool, Option<String>, usize)> = svc
-                    .registry
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter_map(|(id, slot)| {
-                        let entry = slot.entry.lock().unwrap();
-                        let busy = entry.working || entry.undoing;
-                        let subscribers = entry.subscriber_count();
-                        if !busy && subscribers == 0 {
-                            return None;
-                        }
-                        Some((
-                            id.clone(),
-                            busy,
-                            entry.active.as_ref().map(|turn| turn.id.clone()),
-                            subscribers,
-                        ))
-                    })
-                    .collect();
-                active
-                    .into_iter()
-                    .map(|(session_id, busy, turn_id, subscribers)| {
-                        let (parent, name) = history::identity(&svc.state, &session_id)
-                            .ok()
-                            .flatten()
-                            .unwrap_or((None, None));
-                        ActiveSessionInfo {
-                            session_id,
-                            busy,
-                            turn_id,
-                            subscribers,
-                            parent,
-                            name,
-                        }
-                    })
-                    .collect()
+            tokio::task::spawn_blocking(move || {
+                daemon::status(&svc, build_match, projects.as_deref()).map_err(|e| e.to_string())
             })
             .await
-            .map_err(|e| rpc_error(RpcErrorCode::Failed, format!("task failed: {e}")))?;
-            Ok::<_, ErrorObjectOwned>(DaemonStatusResult {
-                pid: std::process::id(),
-                version: env!("CARGO_PKG_VERSION").to_owned(),
-                build: build_id().to_owned(),
-                build_match,
-                sessions,
-            })
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, format!("task failed: {e}")))?
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
         })
         .expect("register daemon/status");
 

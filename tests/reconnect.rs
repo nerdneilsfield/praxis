@@ -4028,3 +4028,68 @@ fn bridge_a_turn_that_fails_before_its_last_event_still_records_its_end() -> Res
 
     fx.daemon.stop()
 }
+
+fn daemon_status(home: &Path, state: &Path) -> Result<Value> {
+    let output = command(home)
+        .arg("--state-dir")
+        .arg(state)
+        .args(["daemon", "status", "--json"])
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+#[test]
+fn daemon_status_reports_activity_resources_and_usage() -> Result<()> {
+    let root = TempDir::new()?;
+    let home = root.path.join("home");
+    let workspace = root.path.join("work");
+    let state = root.path.join("state");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir_all(&state)?;
+
+    let mut gateway = Gateway::start()?;
+    let _daemon = Daemon::start(&home, &workspace, &state)?;
+    let run = run_client(&home, &workspace, &state, &gateway.base_url())?;
+    let (session, turn) = session_and_turn(run)?;
+    let timeout = Duration::from_secs(10);
+    gateway.request(timeout)?;
+    gateway.respond(function_call("true"))?;
+    gateway.request(timeout)?;
+
+    // The turn waits on the model; the shell it started is a child process.
+    let during = daemon_status(&home, &state)?;
+    assert!(during["uptime_ms"].as_u64().unwrap() > 0);
+    assert!(during["process"]["resident_bytes"].as_u64().unwrap() > 0);
+    assert!(during["process"]["children"]["count"].as_u64().unwrap() >= 1);
+    assert_eq!(during["counts"]["sessions_loaded"], 1);
+    assert_eq!(during["counts"]["sessions_running"], 1);
+    assert_eq!(during["counts"]["workspaces"], 1);
+    assert_eq!(during["usage"][0]["window"], "1h");
+    assert_eq!(during["usage"][0]["requests"], 1);
+
+    gateway.respond(final_answer("done"))?;
+    wait_for_event(&state, &session, &turn, "turn_finished")?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let after = loop {
+        let after = daemon_status(&home, &state)?;
+        if after["counts"]["sessions_running"] == 0 || Instant::now() >= deadline {
+            break after;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(after["counts"]["sessions_running"], 0);
+    assert!(after["last_activity_at"].as_i64().unwrap() >= after["started_at"].as_i64().unwrap());
+    for window in after["usage"].as_array().unwrap() {
+        assert_eq!(window["requests"], 2, "{window}");
+    }
+    let text = command(&home)
+        .arg("--state-dir")
+        .arg(&state)
+        .args(["daemon", "status"])
+        .output()?;
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("31d") && text.contains("process"), "{text}");
+    Ok(())
+}
