@@ -166,21 +166,62 @@ pub(crate) fn command(
         }
         // A worktree keeps its objects and refs in the main repository, and
         // `git commit` has to write there.
-        if let Ok(git) = Command::new("git")
-            .arg("-C")
-            .arg(workspace)
-            .args(["rev-parse", "--git-common-dir"])
-            .output()
-            && git.status.success()
-        {
-            let dir = String::from_utf8_lossy(&git.stdout);
-            command
-                .arg("--writable")
-                .arg(workspace.join(dir.trim_end()));
+        if let Some(common) = linked_common_dir(workspace) {
+            command.arg("--writable").arg(common);
         }
     }
     command.arg("--").arg(program);
     Ok(command)
+}
+
+/// The common directory of `workspace` when it is a linked worktree the
+/// repository lists: its git directory lies under the common directory's
+/// `worktrees/`, and the record there names this workspace's `.git`. The
+/// files inside the workspace say where to look, and the model can write
+/// them; a `.git` file of its own fails one of the two, so it cannot make
+/// another directory writable.
+fn linked_common_dir(workspace: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let output = Command::new("git")
+        .current_dir(workspace)
+        .args([
+            "rev-parse",
+            "--git-common-dir",
+            "--absolute-git-dir",
+            "--show-toplevel",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let existing = |path: &str| {
+        let path = Path::new(path);
+        let path = if path.is_absolute() {
+            path.to_owned()
+        } else {
+            workspace.join(path)
+        };
+        path.canonicalize().ok()
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut lines = stdout.lines();
+    let common = existing(lines.next()?)?;
+    let dir = existing(lines.next()?)?;
+    let git_file = existing(lines.next()?)?.join(".git");
+    let mut inside = dir
+        .strip_prefix(common.join("worktrees"))
+        .ok()?
+        .components();
+    if !matches!(
+        (inside.next(), inside.next()),
+        (Some(Component::Normal(_)), None)
+    ) {
+        return None;
+    }
+    let listed = std::fs::read_to_string(dir.join("gitdir")).ok()?;
+    (Path::new(listed.trim()).canonicalize().ok()? == git_file.canonicalize().ok()?)
+        .then_some(common)
 }
 
 /// The `praxis` executable. A test harness that links this library is not
@@ -196,4 +237,107 @@ fn launcher() -> Result<PathBuf> {
         .map(|dir| dir.join("praxis"))
         .find(|path| path.is_file())
         .unwrap_or(exe))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Sandbox, SandboxMode, command};
+    use std::{fs, path::Path, path::PathBuf, process::Command};
+
+    fn git(dir: &Path, args: &[&str]) {
+        assert!(
+            Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    /// A repository with one commit and a linked worktree at `root/wt`.
+    fn repository(root: &Path) -> PathBuf {
+        let repo = root.join("repo");
+        fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=a",
+                "-c",
+                "user.email=a@b",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "i",
+            ],
+        );
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt",
+                root.join("wt").to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        repo
+    }
+
+    /// The directories besides the output archive that the program may
+    /// write.
+    fn writable(workspace: &Path) -> Vec<PathBuf> {
+        let policy = Sandbox {
+            mode: SandboxMode::WorkspaceWrite,
+            ..Sandbox::default()
+        };
+        let program = command(&policy, workspace, Path::new("/nowhere"), "true").unwrap();
+        let mut roots = Vec::new();
+        let mut args = program.get_args().peekable();
+        while let Some(arg) = args.next() {
+            if arg == "--writable" {
+                roots.push(PathBuf::from(args.next().unwrap()));
+            }
+        }
+        roots
+    }
+
+    #[test]
+    fn only_a_worktree_the_repository_lists_makes_its_common_dir_writable() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repository(root.path());
+        let common = repo.join(".git").canonicalize().unwrap();
+        assert!(
+            writable(&root.path().join("wt")).contains(&common),
+            "a worktree writes its commits to the repository"
+        );
+
+        // A `.git` file of the workspace's own cannot point at the
+        // repository: neither through a git directory beside it, nor through
+        // the worktree the repository lists.
+        for (name, gitdir) in [
+            ("beside", "./fake".to_owned()),
+            ("listed", common.join("worktrees/wt").display().to_string()),
+        ] {
+            let workspace = root.path().join(name);
+            fs::create_dir_all(workspace.join("fake/objects")).unwrap();
+            fs::create_dir_all(workspace.join("fake/refs")).unwrap();
+            fs::write(workspace.join("fake/HEAD"), "ref: refs/heads/x\n").unwrap();
+            fs::write(
+                workspace.join("fake/commondir"),
+                common.display().to_string(),
+            )
+            .unwrap();
+            fs::write(workspace.join(".git"), format!("gitdir: {gitdir}\n")).unwrap();
+            assert!(
+                !writable(&workspace).contains(&common),
+                "{name} made the repository writable"
+            );
+        }
+    }
 }

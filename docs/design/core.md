@@ -98,7 +98,7 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 
 ### Sandbox 与越权
 
-常驻解释器、`praxis host process start` 启动的后台进程、用户的 `!sh`、`!py`、目标检查命令和钩子（命令钩子与 Python 钩子）都在 sandbox 里运行，策略来自全局配置的 `[sandbox]`（见 [配置参考](../configuration.md)）与会话级覆盖。默认 `workspace-write`：程序可以读任何文件，只能写工作区、`/tmp`、`$TMPDIR` 和 `writable_roots`；不能联网，也不能新建 Unix socket。工作区是 git worktree 时，`git rev-parse --git-common-dir` 指向的目录同样可写，这样子会话能直接 `git commit`。`read-only` 只保留 `/tmp` 和 `$TMPDIR` 可写。两种模式下，会话输出归档目录 `<state_dir>/artifacts` 都可写，因为程序的输出经这里落盘；状态目录的其余部分（会话历史、项目信任）不可写。
+常驻解释器、`praxis host process start` 启动的后台进程、用户的 `!sh`、`!py`、目标检查命令和钩子（命令钩子与 Python 钩子）都在 sandbox 里运行，策略来自全局配置的 `[sandbox]`（见 [配置参考](../configuration.md)）与会话级覆盖。默认 `workspace-write`：程序可以读任何文件，只能写工作区、`/tmp`、`$TMPDIR` 和 `writable_roots`；不能联网，也不能新建 Unix socket。工作区是主仓库登记过的链接 worktree 时，公共目录同样可写，这样子会话能直接 `git commit`：git 目录须位于公共目录的 `worktrees/` 之下，且那里的记录指回本工作区的 `.git`。只凭工作区里的 `.git` 文件不算，模型写得动它。`read-only` 只保留 `/tmp` 和 `$TMPDIR` 可写。两种模式下，会话输出归档目录 `<state_dir>/artifacts` 都可写，因为程序的输出经这里落盘；状态目录的其余部分（会话历史、项目信任）不可写。
 
 有效 sandbox 模式按以下顺序计算：plan 模式强制 `read-only` 并禁用越权（`approval = "never"`）；否则会话若通过 `ControlOp::SetSandbox` 设置了 `sandbox_changed` 事件就用它的模式；否则用配置里的 `[sandbox].mode`。会话级覆盖只影响 build 模式的 `mode`，`network`、`writable_roots` 与 `approval` 取配置；plan 模式的 `approval` 强制为 `never`。策略变化后（配置 reload、plan 模式切换或会话设置变化），下一次执行重建解释器，结果带 `stateReset`。fork 复制 `sandbox_changed`，派生子会话继承父会话的设置。用户设置 sandbox 后，下一次模型请求末尾追加一条说明当前有效模式的 note。allow 为 `control` 的带 `origin` 远程渠道请求一律拒绝 `SetSandbox`，本地 `--remote` 客户端与终端一样可以设置；模型自身通过 `session.control` / `session/peerControl` 也无法修改任何会话的 sandbox。自主模式检查的是会话的有效 sandbox，有效模式为 `off` 时拒绝开启。
 
