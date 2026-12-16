@@ -2059,7 +2059,11 @@ fn session_picker_groups_by_workspace_and_selection_skips_headings() {
     picker.step(true);
     picker.step(true);
     assert_eq!(picker.current().unwrap().id, "b1");
+    // Pages of two lines: [heading, a1] [a2, heading] [b1]. PgDn that lands
+    // on a heading at the end of a page stays on that page.
     picker.selected = 0;
+    picker.turn(true);
+    assert_eq!(picker.current().unwrap().id, "a2");
     picker.turn(true);
     assert_eq!(picker.current().unwrap().id, "b1");
     // PgUp that lands on a heading goes on backward, not forward again.

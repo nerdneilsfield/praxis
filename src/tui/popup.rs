@@ -716,14 +716,20 @@ impl Picker {
     pub fn turn(&mut self, down: bool) {
         let (entries, at) = self.entries();
         let to = list::turn(at, entries.len(), self.page.get(), down);
+        // The nearest row on the page `to` falls on, in the direction of
+        // travel first; a page of headings only goes on to the next row.
+        let page = list::page(to, entries.len(), self.page.get());
         let row = |entry: &&Entry| matches!(entry, Entry::Row(..));
-        let ahead = entries[to..].iter().find(row);
-        let behind = entries[..=to].iter().rev().find(row);
-        let found = if down {
-            ahead.or(behind)
-        } else {
-            behind.or(ahead)
+        let nearest = |range: std::ops::Range<usize>| {
+            let ahead = entries[to..range.end].iter().find(row);
+            let behind = entries[range.start..=to].iter().rev().find(row);
+            if down {
+                ahead.or(behind)
+            } else {
+                behind.or(ahead)
+            }
         };
+        let found = nearest(page).or_else(|| nearest(0..entries.len()));
         if let Some(Entry::Row(index, _)) = found {
             self.selected = *index;
         }
