@@ -6,14 +6,13 @@
 # target/ grow by tens of gigabytes.
 export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-line-tables-only}"
 locks="${TMPDIR:-/tmp}"
+# flock -o closes the lock fd before running cargo: a test daemon that outlives
+# its test would otherwise inherit the fd and hold the slot forever.
 while :; do
   for i in 1 2; do
-    exec 9>"$locks/praxis-cargo-slot-$i.lock"
-    if flock -n 9; then
-      nice -n 10 cargo "$@"
-      exit $?
-    fi
-    exec 9>&-
+    flock -n -o -E 75 "$locks/praxis-cargo-slot-$i.lock" nice -n 10 cargo "$@"
+    status=$?
+    [ "$status" -ne 75 ] && exit "$status"
   done
   sleep 5
 done
