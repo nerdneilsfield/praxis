@@ -1568,3 +1568,30 @@ fn restoring_a_queued_message_merges_its_images_before_the_draft_images() {
     assert_eq!(tab.editor.text(), "[image #1]");
     assert_eq!(tab.editor.attached().len(), 1);
 }
+
+#[test]
+fn restoring_images_without_markers_adds_their_markers() {
+    let image = |name: &str| crate::rpc::types::ImageInput {
+        mime: "image/png".into(),
+        data: name.into(),
+        name: None,
+    };
+    let mut app = app();
+    let id = app.tabs()[app.active()].id;
+    let tab = app.find(id).unwrap();
+    tab.editor.attach(image("draft-image"));
+    tab.editor.set("draft [image #1]");
+    tab.dismissed(1, "look".into(), Ok(vec![image("queued-image")]));
+    assert_eq!(tab.editor.text(), "look\n[image #1]\n\ndraft [image #2]");
+    let attached: Vec<_> = tab
+        .editor
+        .attached()
+        .into_iter()
+        .map(|image| image.data)
+        .collect();
+    assert_eq!(attached, ["queued-image", "draft-image"]);
+    assert_eq!(
+        tab.editor.expanded(),
+        "look\n[image #1]\n\ndraft [image #2]"
+    );
+}

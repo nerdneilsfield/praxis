@@ -524,7 +524,11 @@ impl Driver {
     }
 
     fn message(&mut self, msg: Msg) {
-        self.dirty = true;
+        // A failed image fetch clears the pending request but does not repaint,
+        // or every repaint would ask for the same missing blob again.
+        if !matches!(&msg, Msg::Image(_, file) if file.is_empty()) {
+            self.dirty = true;
+        }
         let effects = match msg {
             Msg::WatchReady(client, sessions) => {
                 self.client = Some(client);

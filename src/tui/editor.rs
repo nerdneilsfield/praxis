@@ -177,16 +177,17 @@ impl Editor {
         text
     }
 
-    /// Put text and its images back in front of what is being typed. The
-    /// restored markers stay as they are; the draft's markers move behind them.
+    /// Put text and its images back in front of what is being typed. Missing
+    /// markers are added for restored images; the draft's markers move behind them.
     pub fn prepend(&mut self, text: &str, images: Vec<ImageInput>) {
         let draft = self.text();
         let draft_images = std::mem::take(&mut self.images);
         let shift = images.len();
+        let restored = ensure_markers(text.to_owned(), images.len());
         let restored = if draft.trim().is_empty() {
-            text.to_owned()
+            restored
         } else {
-            format!("{text}\n\n{}", shift_markers(&draft, shift))
+            format!("{restored}\n\n{}", shift_markers(&draft, shift))
         };
         self.set(&restored);
         self.images = images;
@@ -358,6 +359,19 @@ impl Editor {
         self.area.set_placeholder_text(placeholder);
         (&self.area).render(area, buffer);
     }
+}
+
+fn ensure_markers(mut text: String, count: usize) -> String {
+    for index in 1..=count {
+        let marker = format!("[image #{index}]");
+        if !text.contains(&marker) {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&marker);
+        }
+    }
+    text
 }
 
 fn shift_markers(text: &str, offset: usize) -> String {
