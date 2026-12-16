@@ -124,6 +124,8 @@ pub struct App {
     pub show_reasoning: Thinking,
     /// The images the full-screen timeline draws.
     pub pictures: Pictures,
+    /// Ctrl+X was pressed: the next key picks a tab action.
+    leader: bool,
 }
 
 /// Which reasoning is open; Ctrl+R goes to the next one.
@@ -206,6 +208,7 @@ impl App {
             names: HashMap::new(),
             show_reasoning: Thinking::Folded,
             pictures,
+            leader: false,
         }
     }
 
@@ -398,6 +401,21 @@ impl App {
         if self.board.is_some() {
             return self.board_key(key);
         }
+        if self.leader {
+            return self.leader_key(key);
+        }
+        if ctrl && key.code == KeyCode::Char('x') && self.popups.is_empty() {
+            self.leader = true;
+            self.hint = Some(
+                "Ctrl+X · n 新建 · w 关闭 · 1-9 跳转 · h/l 切换 · e 编辑器 · p 会话 · Esc 取消"
+                    .into(),
+            );
+            return Vec::new();
+        }
+        if ctrl && matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+            self.step(key.code == KeyCode::Tab);
+            return Vec::new();
+        }
         // `?` in an empty input is the help key that survives SSH: F1 is an
         // escape sequence a slow link can split, and some terminals take it.
         let question = key.code == KeyCode::Char('?')
@@ -429,6 +447,28 @@ impl App {
         }
         let effects = self.tabs[self.active].key(key, &mut self.link);
         self.absorb(id, effects)
+    }
+
+    /// The key after Ctrl+X. Any key that is not one of these only cancels.
+    fn leader_key(&mut self, key: KeyEvent) -> Effects {
+        self.leader = false;
+        self.hint = None;
+        let id = self.tabs[self.active].id;
+        match key.code {
+            KeyCode::Char('n') => {
+                self.new_tab(None);
+            }
+            KeyCode::Char('w') => self.close(),
+            KeyCode::Char(digit @ '1'..='9') => self.switch(digit as usize - '1' as usize),
+            KeyCode::Char('h') | KeyCode::Left => self.step(false),
+            KeyCode::Char('l') | KeyCode::Right => self.step(true),
+            KeyCode::Char('e') => {
+                return vec![(id, Effect::Edit(self.tabs[self.active].editor.expanded()))];
+            }
+            KeyCode::Char('p') => return vec![(id, Effect::Sessions)],
+            _ => {}
+        }
+        Vec::new()
     }
 
     fn help(&mut self) {

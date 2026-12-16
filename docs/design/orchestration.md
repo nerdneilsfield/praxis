@@ -64,7 +64,7 @@ done = await team.wait(any=False)
 
 TUI 支持在同一窗口以多标签页并行开启多个会话，标签栏位于底部区首行（如 `1 mango-otter  2 release/cmp ●  3 sym ✓  4 builder ?`）。标签文字是会话绰号；没有绰号时用首条用户消息，再没有则是「新会话」，窄屏仍截短。每个标签各自维护未提交草稿、收件箱列表、弹窗栈与 `session/subscribe` 连接，切到后台的标签页持续接收事件。状态角标区分运行中（`●`）、等待人工决定（`?`）、有未读完成（`✓`）和失败（`!`），切换回该标签后清除 `✓` 与 `!`。
 
-因为终端原生回滚区一次只承载一个会话的历史文本，切换标签时 TUI 复用与窗口宽度重排相同的路径重绘屏幕与回滚区。按 `Alt+1`..`Alt+9`、`Alt+←`、`Alt+→` 切换标签页；`/new` 在新标签开启空会话；`/close` 或 `Alt+W` 关闭当前标签而不影响 Daemon 中运行的后台回合；在 `Ctrl+P` 会话选择器或 `Ctrl+G` 看板按 `Enter` 会切换到已有标签或打开新标签。已打开的标签页索引保存在 `<state_dir>/tui-tabs/` 下，按 `(remote_host, project)` 隔离保存，使 git 主检出与下属 worktree 共享同一组恢复标签。
+因为终端原生回滚区一次只承载一个会话的历史文本，切换标签时 TUI 复用与窗口宽度重排相同的路径重绘屏幕与回滚区。按 `Ctrl+X` 再按 `1`..`9`、`h`、`l` 切换标签页（也可用 `Ctrl+Tab` / `Ctrl+Shift+Tab` 与保留的 `Alt+1`..`Alt+9`、`Alt+←`、`Alt+→`）；`/new` 或 `Ctrl+X n` 在新标签开启空会话；`/close`、`Ctrl+X w` 或 `Alt+W` 关闭当前标签而不影响 Daemon 中运行的后台回合；在 `Ctrl+P` 会话选择器或 `Ctrl+G` 看板按 `Enter` 会切换到已有标签或打开新标签。已打开的标签页索引保存在 `<state_dir>/tui-tabs/` 下，按 `(remote_host, project)` 隔离保存，使 git 主检出与下属 worktree 共享同一组恢复标签。
 
 ## 看板
 

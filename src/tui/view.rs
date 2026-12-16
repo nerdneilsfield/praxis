@@ -527,7 +527,9 @@ fn hint_line(app: &App, width: u16) -> Line<'static> {
         None if !items.is_empty() => "Esc 关闭提示",
         None if app.editor.is_expanded() => "Enter 发送 · Ctrl+E 切换高度 · Esc 收起",
         None if app.busy => "Enter 排队 · Esc 取消回合 · Ctrl+O 执行详情 · Ctrl+T 记录",
-        None => "Enter 发送 · Shift+Enter 换行 · Ctrl+T 记录 · Ctrl+P 会话 · Ctrl+G 看板",
+        None => {
+            "Enter 发送 · Shift+Enter 换行 · Ctrl+T 记录 · Ctrl+P 会话 · Ctrl+G 看板 · Ctrl+X 标签页"
+        }
     };
     let mut spans = vec![
         Span::styled(HELP, theme::accent().add_modifier(Modifier::REVERSED)),

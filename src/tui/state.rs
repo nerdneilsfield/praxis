@@ -1309,7 +1309,6 @@ impl Tab {
             }
             KeyCode::Char('p') if ctrl => return vec![Effect::Sessions],
             KeyCode::Char('g') if ctrl => return vec![Effect::Board],
-            KeyCode::Char('x') if ctrl => return vec![Effect::Edit(self.editor.expanded())],
             KeyCode::Char('z') if ctrl => return self.take_back(),
             KeyCode::Char('v') if ctrl => return vec![Effect::PasteImage],
             KeyCode::Esc => return self.escape(),

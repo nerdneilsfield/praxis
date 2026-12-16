@@ -376,6 +376,55 @@ fn tabs_keep_their_own_draft_and_pending_messages() {
     assert_eq!(app.editor.text(), "draft one");
 }
 
+fn ctrl(ch: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)
+}
+
+#[test]
+fn the_leader_key_picks_a_tab_action_and_esc_cancels_it() {
+    let mut app = app();
+    app.editor.set("draft one");
+    // Ctrl+X n opens a tab.
+    app.key(ctrl('x'));
+    assert!(
+        app.hint
+            .as_deref()
+            .is_some_and(|hint| hint.contains("n 新建"))
+    );
+    app.key(key(KeyCode::Char('n')));
+    assert_eq!((app.tabs().len(), app.active()), (2, 1));
+    assert!(app.hint.is_none());
+    // Ctrl+X 1 jumps back, Ctrl+Tab and Ctrl+Shift+Tab step.
+    app.key(ctrl('x'));
+    app.key(key(KeyCode::Char('1')));
+    assert_eq!(app.active(), 0);
+    assert_eq!(app.editor.text(), "draft one");
+    app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::CONTROL));
+    assert_eq!(app.active(), 1);
+    app.key(KeyEvent::new(
+        KeyCode::BackTab,
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ));
+    assert_eq!(app.active(), 0);
+    // Ctrl+X e asks for the editor with the draft.
+    app.key(ctrl('x'));
+    let effects = app.key(key(KeyCode::Char('e')));
+    assert!(matches!(&effects[..], [(_, Effect::Edit(text))] if text == "draft one"));
+    // Esc cancels, and the key after it is typed as usual.
+    app.key(ctrl('x'));
+    app.key(key(KeyCode::Esc));
+    app.key(key(KeyCode::Char('x')));
+    assert_eq!(app.editor.text(), "draft onex");
+    // An unknown key cancels and is not typed.
+    app.key(ctrl('x'));
+    app.key(key(KeyCode::Char('z')));
+    assert_eq!(app.editor.text(), "draft onex");
+    // Ctrl+X w closes the shown tab.
+    app.key(ctrl('x'));
+    app.key(key(KeyCode::Char('w')));
+    assert_eq!(app.tabs().len(), 1);
+}
+
 #[test]
 fn switching_tabs_writes_only_the_records_of_the_target_session() {
     let mut app = app();
@@ -564,7 +613,8 @@ fn the_external_editor_gets_the_pasted_text_in_full() {
     let pasted = "line\n".repeat(30);
     app.editor.paste(&pasted);
     assert!(app.editor.text().starts_with("[粘贴 #1"));
-    let effects = app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+    app.key(ctrl('x'));
+    let effects = app.key(key(KeyCode::Char('e')));
     let [(_, Effect::Edit(text))] = effects.as_slice() else {
         panic!("expected an edit effect");
     };
