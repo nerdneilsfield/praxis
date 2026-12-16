@@ -168,6 +168,14 @@ pub fn document() -> Value {
     add("models/list", p, json!({ "type": "object" }));
 
     let p = generator
+        .subschema_for::<types::WorkspaceListParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::WorkspaceListResult>()
+        .to_value();
+    add("workspace/list", p, r);
+
+    let p = generator
         .subschema_for::<types::WorkspaceTrustParams>()
         .to_value();
     let r = generator

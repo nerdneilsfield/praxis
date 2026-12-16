@@ -65,12 +65,11 @@ on_timeout = "deny"
 # [workspaces."/absolute/path/to/repo"]
 # memory_dir = "notes"
 
-# 允许这个远程用户接入 daemon。不写表示不接受远程渠道。
+# 允许这个远程用户接入 daemon，可操作本机所有已信任（praxis trust allow）的项目。不写表示不接受远程渠道。
 # [[remote]]
 # channel = "feishu"
 # user = "ou_example"
 # allow = ["read", "message"]
-# workspaces = ["~/src/repo"]
 
 # daemon 启动时拉起、退出时停下的 bridge。不写表示不拉起。
 # [[bridge]]

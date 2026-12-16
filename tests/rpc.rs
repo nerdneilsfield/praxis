@@ -1349,9 +1349,8 @@ async fn watch_empty_admitted_denied_and_workspace_filter_persists_across_other_
     for dir in [&ws_a, &ws_b, &state] {
         fs::create_dir_all(dir)?;
     }
-    praxis::config::set_project_trust(&state, &ws_a, true)?;
-    praxis::config::set_project_trust(&state, &ws_b, true)?;
 
+    // Nothing is trusted, so the remote is admitted to no project.
     let config_path = root.path.join("config.toml");
     fs::write(
         &config_path,

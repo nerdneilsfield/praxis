@@ -533,8 +533,6 @@ pub struct Remote {
     pub user: String,
     #[serde(default)]
     pub allow: Vec<Permission>,
-    #[serde(default)]
-    pub workspaces: Vec<PathBuf>,
 }
 
 /// Something a hook is run for.
@@ -648,19 +646,6 @@ impl Daemon {
         // A configuration the user named must exist, as for every other command.
         let (named, _) = resolve(options.config, "PRAXIS_CONFIG", None, "");
         let global: Global = decode(&read(&path, named.is_none())?, &path)?;
-        let mut remote = global.remote;
-        for origin in &mut remote {
-            for workspace in &mut origin.workspaces {
-                *workspace = PathBuf::from(expand_config_value(
-                    workspace.to_str().ok_or("non UTF-8 workspace")?,
-                )?);
-                if !workspace.is_absolute() {
-                    return Err(
-                        format!("{}: remote workspaces must be absolute", path.display()).into(),
-                    );
-                }
-            }
-        }
         for bridge in &global.bridge {
             if bridge.name.is_empty() || bridge.name.contains('/') {
                 return Err(format!("{}: bridge name must be a file name", path.display()).into());
@@ -668,7 +653,7 @@ impl Daemon {
         }
         Ok(Self {
             config: config.map(Path::to_path_buf),
-            remote,
+            remote: global.remote,
             bridge: global.bridge,
             decisions: global.decisions,
             agents: global.agents,
@@ -886,15 +871,22 @@ impl ProjectTrust {
     }
 
     pub fn record(&self, trusted: bool) -> Result<()> {
-        let path = self.state_dir.join("projects.toml");
-        let mut data = match fs::read_to_string(&path) {
-            Ok(text) => toml::from_str::<TrustFile>(&text)
-                .map_err(|e| format!("{}: {}", path.display(), e.message()))?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => TrustFile::default(),
-            Err(e) => return Err(format!("{}: {e}", path.display()).into()),
-        };
+        let mut data = read_trust_file(&self.state_dir)?;
         data.projects.insert(self.root.clone(), trusted);
-        write_atomic(&path, toml::to_string(&data)?.as_bytes())
+        write_atomic(
+            &self.state_dir.join("projects.toml"),
+            toml::to_string(&data)?.as_bytes(),
+        )
+    }
+
+    /// The project roots recorded as trusted whose directories still exist.
+    pub fn trusted(state_dir: &Path) -> Result<Vec<PathBuf>> {
+        Ok(read_trust_file(state_dir)?
+            .projects
+            .into_iter()
+            .filter(|(root, trusted)| *trusted && root.is_dir())
+            .map(|(root, _)| root)
+            .collect())
     }
 }
 
@@ -1175,16 +1167,18 @@ fn resolved_config_path(config: Option<PathBuf>) -> Result<PathBuf> {
     })
 }
 
-fn read_trust(state_dir: &Path, root: &Path) -> Result<TrustStatus> {
+fn read_trust_file(state_dir: &Path) -> Result<TrustFile> {
     let path = state_dir.join("projects.toml");
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(TrustStatus::Unset),
-        Err(e) => return Err(format!("{}: {e}", path.display()).into()),
-    };
-    let data = toml::from_str::<TrustFile>(&text)
-        .map_err(|e| format!("{}: {}", path.display(), e.message()))?;
-    Ok(match data.projects.get(root) {
+    match fs::read_to_string(&path) {
+        Ok(text) => Ok(toml::from_str::<TrustFile>(&text)
+            .map_err(|e| format!("{}: {}", path.display(), e.message()))?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(TrustFile::default()),
+        Err(e) => Err(format!("{}: {e}", path.display()).into()),
+    }
+}
+
+fn read_trust(state_dir: &Path, root: &Path) -> Result<TrustStatus> {
+    Ok(match read_trust_file(state_dir)?.projects.get(root) {
         Some(true) => TrustStatus::Trusted,
         Some(false) => TrustStatus::Untrusted,
         None => TrustStatus::Unset,

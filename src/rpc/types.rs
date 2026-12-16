@@ -511,6 +511,19 @@ pub enum TrustStatusKind {
     Unset,
 }
 
+/// Parameters for `workspace/list`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceListParams {
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `workspace/list`: the trusted projects that still exist.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceListResult {
+    pub workspaces: Vec<String>,
+}
+
 /// Parameters for `workspace/trust`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct WorkspaceTrustParams {

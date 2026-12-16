@@ -23,8 +23,8 @@ use super::{
         SessionWorktreeRemoveParams, SessionsListParams, SessionsListResult, TrustStatusKind,
         TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
         WorkspaceCompleteParams, WorkspaceCompleteResult, WorkspaceConfigParams,
-        WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceDiffStatus, WorkspaceTrustParams,
-        WorkspaceTrustResult,
+        WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceDiffStatus, WorkspaceListParams,
+        WorkspaceListResult, WorkspaceTrustParams, WorkspaceTrustResult,
     },
 };
 use crate::{
@@ -80,7 +80,7 @@ pub(super) fn check_origin(
             .canonicalize()
             .ok()
             .and_then(|canon| config::project_root(&canon).ok());
-        let admitted = daemon::admitted(svc, remote);
+        let admitted = daemon::admitted(svc);
         if !project.is_some_and(|project| {
             admitted
                 .iter()
@@ -546,7 +546,7 @@ pub(super) fn sessions_list(
                 format!("remote {}/{} may not read", remote.channel, remote.user),
             ));
         }
-        Some(daemon::admitted(svc, remote))
+        Some(daemon::admitted(svc))
     } else {
         None
     };
@@ -820,6 +820,17 @@ pub(super) fn models_list(
         );
     }
     Ok(result)
+}
+
+/// The trusted projects of this machine. A remote needs `read` to see them.
+pub(super) fn workspace_list(
+    svc: &Service,
+    params: WorkspaceListParams,
+) -> std::result::Result<WorkspaceListResult, ErrorObjectOwned> {
+    check_origin(svc, params.origin.as_ref(), Permission::Read, None)?;
+    Ok(WorkspaceListResult {
+        workspaces: daemon::admitted(svc),
+    })
 }
 
 pub(super) fn workspace_trust(
@@ -1591,9 +1602,9 @@ pub(super) fn schedule_list(
         && session_filter.is_none()
     {
         let origin_val = json!({"channel": origin.channel, "user": origin.user});
-        let remote = daemon::remote(&svc.settings, &origin_val)
+        daemon::remote(&svc.settings, &origin_val)
             .map_err(|e| rpc_error(RpcErrorCode::Denied, e.to_string()))?;
-        let admitted = daemon::admitted(svc, remote);
+        let admitted = daemon::admitted(svc);
         rows.retain(|row| {
             history::project(&svc.state, &row.session_id)
                 .ok()

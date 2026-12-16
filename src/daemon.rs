@@ -716,16 +716,13 @@ pub(crate) fn remote<'a>(settings: &'a Settings, origin: &Value) -> Result<&'a R
         })
 }
 
-/// The projects of a remote that exist and are trusted. A configured path is
-/// resolved to its project before the trust check.
-pub(crate) fn admitted(svc: &Service, remote: &Remote) -> Vec<String> {
-    remote
-        .workspaces
-        .iter()
-        .filter_map(|path| path.canonicalize().ok())
-        .filter_map(|path| ProjectTrust::resolve(path, svc.state.clone()).ok())
-        .filter(|trust| trust.status.is_trusted())
-        .map(|trust| trust.root.to_string_lossy().into_owned())
+/// The projects a remote may reach: every project trusted on this machine
+/// whose directory still exists. A trust file that cannot be read admits none.
+pub(crate) fn admitted(svc: &Service) -> Vec<String> {
+    ProjectTrust::trusted(&svc.state)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|root| root.to_string_lossy().into_owned())
         .collect()
 }
 

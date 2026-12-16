@@ -29,24 +29,23 @@ Daemon 不内置 HTTP 服务端，避免把网络端口暴露与外部 OAuth/Web
 
 Bridge 负责“验证渠道上的这个人是谁”，通过渠道自身安全机制（如校验飞书 `open_id`、限制只接受私聊、拒绝群里转发的卡片操作等）确认发送者后，在转发给 Daemon 的请求参数中附上 `origin`（如 `{"channel": "feishu", "user": "ou_..."}`）。本地 Unix socket 限制只有同一操作系统用户进程能够连接，Daemon 信任连接其上的 bridge 进程，据此把 `origin` 作为审计与授权依据。
 
-Daemon 负责“决定这个人能做什么”。用户配置通过 `[[remote]]` 声明允许的 `origin`、权限集合及允许访问的工作区路径：
+Daemon 负责“决定这个人能做什么”。用户配置通过 `[[remote]]` 声明允许的 `origin` 与权限集合，可访问的工作区就是本机经 `praxis trust allow` 信任且目录仍存在的全部项目：
 
 ```toml
 [[remote]]
 channel = "feishu"
 user = "ou_xxx"
 allow = ["read", "message", "decide"]
-workspaces = ["~/src/praxis"]
 ```
 
 | 权限级别 | 允许调用的方法范围 |
 | --- | --- |
-| `read` | 会话与工作区只读查询、`sessions/list`、`session/subscribe`、`events/watch`、`session/watches`、`session/resolve`、`schedule/list`、`group/list`、`group/members`、`group/wait` |
+| `read` | 会话与工作区只读查询、`workspace/list`、`sessions/list`、`session/subscribe`、`events/watch`、`session/watches`、`session/resolve`、`schedule/list`、`group/list`、`group/members`、`group/wait` |
 | `message` | `turn/start`（仅消息回合）、`turn/cancel`、`inbox/queue`、`inbox/steer`、`inbox/redirect`、`inbox/dismiss` |
 | `control` | `control/apply`、`turn/start`（`Compact`/`Refine`/`Distill`/`Execute`）、`session/name`、`session/unwatch`、`session/worktreeRemove`、`schedule/add`、`schedule/remove`、`group/get`、`group/add`、`group/send`、`group/cancel` |
 | `decide` | `decision/answer`（回答写入确认、撤销预览、越权执行确认或结构化提问） |
 
-允许策略以 `project` 与项目信任同时作为硬边界。配置 `workspaces` 中的路径支持 `~` 与环境变量展开并规范化为 `project`（git 仓库主检出：git common dir 设了 `core.worktree` 时按它解析，否则取公共目录上级；非 git 目录为其自身）。只有当该 `project` 既出现在来源的 `workspaces` 中、又已在 `projects.toml` 处于受信任状态时，请求才会被放行。主检出与其下属 git worktree 共用同一个 `project` 与授权范围。远程组操作必须携带非空 `session_id`，调用方会话所属 `project` 须通过来源权限检查；对已存在组还要求组内**所有成员**所属 `project` 都通过检查。`group/list` 只返回全员可见的组（空组无成员隔离问题，可见；成员工作区已删除的组不列出）。
+允许策略以项目信任作为唯一的硬边界。请求的工作区先规范化为 `project`（git 仓库主检出：git common dir 设了 `core.worktree` 时按它解析，否则取公共目录上级；非 git 目录为其自身），只有该 `project` 在 `projects.toml` 中处于受信任状态且目录仍存在时，请求才会被放行；这些项目即“已放行项目”，对每个 `[[remote]]` 都相同。信任状态只能由本机修改，带 `origin` 的 `workspace/trust` 传入 `set` 一律拒绝。Bridge 可调用 `workspace/list` 取得已放行项目的列表，让用户从中选择工作区。主检出与其下属 git worktree 共用同一个 `project` 与授权范围。远程组操作必须携带非空 `session_id`，调用方会话所属 `project` 须通过来源权限检查；对已存在组还要求组内**所有成员**所属 `project` 都通过检查。`group/list` 只返回全员可见的组（空组无成员隔离问题，可见；成员工作区已删除的组不列出）。
 
 带 `origin` 的请求只能使用 Daemon 启动时的配置：传入 `config`、`base_url`、`env` 或 `state_dir_cli` 一律返回 `denied`，否则只读来源就能让 Daemon 加载任意配置并执行其中的 `!cmd` 或 `[execution].shell`。需要加载配置的查询（`models/list`、`config/show`、`skills/list`、`mcp/list`、`doctor/run`）带 `origin` 时必须传入已放行的 `workspace`。拒绝信息不含路径，路径不存在与未放行返回同一个 `denied`，`workspace/complete` 对不存在或越出工作区的目录都返回空列表，远程来源无法借此探测工作区外的文件。
 
@@ -69,7 +68,7 @@ Daemon 为跨终端及远程 bridge 提供四项基础设施，TUI 与其他长�
 
 每条通过 `events/notification` 送达的事件除了会话内 `seq`，都带有历史库全局递增序 `cursor` 以及 `session_id`、`workspace`、`project`。Bridge 只需在本地记录已处理的最大 `cursor`，断线重启后带 `after: cursor` 重新订阅，Daemon 即可先补读错过的事件并在衔接点发送 `state`（`caught_up: true`），之后继续实时转发；重连衔接处若出现相同 `cursor` 的重复事件，按 `cursor` 去重即可。
 
-带 `origin` 订阅 `events/watch` 时：若传入 `workspace`，该路径会先解析成 `project` 并核对是否在已放行列表中；若省略 `workspace`，Daemon 只转发来源于已放行且受信任 `project` 的事件。
+带 `origin` 订阅 `events/watch` 时：若传入 `workspace`，该路径会先解析成 `project` 并核对是否属于已放行项目；若省略 `workspace`，Daemon 只转发来源于已放行项目的事件，没有已放行项目时返回 `denied`。
 
 `turn_started` 在回合被 Daemon 登记执行时立即写入（包括用户直接开启的回合与派生的子会话回合，payload 含 `kind`、`depth`、`unattended` 及可选的 `origin`/`from`/`from_name`），成为新会话或新回合出现的第一信号。只有 `exec --foreground` 不经 Daemon 本地直跑，不会写出 `turn_started` 也不参与实时广播。即使遇到无可压缩内容、`compact` 结束时同样会写入 `turn_finished`（`payload.text` 为压缩报告），回合中途出错或被取消也会由 Daemon 补写 `turn_failed` 或 `turn_cancelled`，保证卡片与状态监听总有明确终点。
 

@@ -73,6 +73,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `group/send` | `name`、`to`、`text`、`how`、`notify?`、`session_id?` | `{sent: [{session_id, seq, duplicate?}]}`。`to` 取 `@all`、`@idle`、`@running` 或 `@<组名>`，跳过发送方自己；远程调用须非空 `session_id`，且调用方与全组成员 `project` 具备 `control` 权限；投递的收件箱事件记录 `origin` |
 | `group/cancel` | `name`、`session_id?` | `{cancelled}`。取消除调用方外所有成员的活动回合；远程调用须非空 `session_id`，且调用方与全组成员 `project` 具备 `control` 权限 |
 | `models/list` | `refresh?`、`workspace?`、`config?` | `{current, models, report}`，与 `praxis models --json` 兼容 |
+| `workspace/list` | 无 | `{workspaces: [...]}`，本机受信任且目录仍存在的项目根路径；远程 `origin` 要求 `read` 权限，与本机调用返回同一列表 |
 | `workspace/trust` | `workspace`、`set?`（`bool`） | `{trust}`（`"trusted"`、`"untrusted"` 或 `"unset"`），传入 `set` 时拒绝远程 `origin` |
 | `workspace/diff` | `workspace` | `{diff, status}`（相对 `HEAD` 含未跟踪文件；`status` 取 `"changes"`、`"clean"`、`"empty_repository"`） |
 | `workspace/complete` | `workspace`、`prefix` | `{entries: [...]}`；带 `origin` 时禁止绝对路径，目录不存在或解析到工作区外时都返回空列表 |

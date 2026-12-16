@@ -2015,11 +2015,9 @@ fn a_worktree_child_reopens_under_the_main_checkout_project() -> Result<()> {
         .arg(&layout.state)
         .args(["daemon", "stop"])
         .output()?;
-    let config = format!(
-        "[[remote]]\nchannel = \"feishu\"\nuser = \"ou_proj\"\nallow = [\"read\"]\nworkspaces = [\"{main_s}\"]\n"
-    );
+    let config = "[[remote]]\nchannel = \"feishu\"\nuser = \"ou_proj\"\nallow = [\"read\"]\n";
     let mut gateway = Gateway::start()?;
-    let daemon = Daemon::configured(&layout.home, &layout.workspace, &layout.state, &config)?;
+    let daemon = Daemon::configured(&layout.home, &layout.workspace, &layout.state, config)?;
     let parent = exec(&layout, &gateway.base_url(), false, "spawn a worktree")?;
     gateway.request(Duration::from_secs(10))?;
     gateway.respond(function_call(
@@ -2150,12 +2148,11 @@ fn a_remote_group_call_follows_member_projects() -> Result<()> {
     let main_s = main.to_str().ok_or("non UTF-8 workspace")?.to_owned();
     let other_s = other.to_str().ok_or("non UTF-8 workspace")?.to_owned();
     praxis::config::set_project_trust(&layout.state, &main, true)?;
-    praxis::config::set_project_trust(&layout.state, &other, true)?;
     let mut gateway = Gateway::start()?;
     let config = format!(
         "[model]\nname = \"reconnect-test\"\nbase_url = \"{}\"\n\
          [[remote]]\nchannel = \"feishu\"\nuser = \"ou_a\"\n\
-         allow = [\"read\", \"message\", \"control\"]\nworkspaces = [\"{main_s}\"]\n",
+         allow = [\"read\", \"message\", \"control\"]\n",
         gateway.base_url()
     );
     let daemon = Daemon::configured(&layout.home, &layout.workspace, &layout.state, &config)?;
@@ -2290,7 +2287,7 @@ fn a_remote_group_call_follows_member_projects() -> Result<()> {
 }
 
 #[test]
-fn a_remote_origin_stays_in_the_daemon_config_and_its_workspaces() -> Result<()> {
+fn a_remote_origin_stays_in_the_daemon_config_and_trusted_projects() -> Result<()> {
     let layout = Layout::new()?;
     let ws_b = layout.root.path.join("ws-b");
     fs::create_dir_all(&ws_b)?;
@@ -2299,7 +2296,6 @@ fn a_remote_origin_stays_in_the_daemon_config_and_its_workspaces() -> Result<()>
     let main_s = main.to_str().ok_or("non UTF-8 workspace")?.to_owned();
     let other_s = other.to_str().ok_or("non UTF-8 workspace")?.to_owned();
     praxis::config::set_project_trust(&layout.state, &main, true)?;
-    praxis::config::set_project_trust(&layout.state, &other, true)?;
     let marker = layout.root.path.join("ran");
     let shell = layout.root.path.join("shell.sh");
     fs::write(&shell, format!("#!/bin/sh\ntouch '{}'\n", marker.display()))?;
@@ -2309,12 +2305,10 @@ fn a_remote_origin_stays_in_the_daemon_config_and_its_workspaces() -> Result<()>
         &foreign,
         format!("[execution]\nshell = \"{}\"\n", shell.display()),
     )?;
-    let config = format!(
-        "[model]\nname = \"reconnect-test\"\nbase_url = \"http://127.0.0.1:9\"\n\
+    let config = "[model]\nname = \"reconnect-test\"\nbase_url = \"http://127.0.0.1:9\"\n\
          [[remote]]\nchannel = \"feishu\"\nuser = \"ou_r\"\n\
-         allow = [\"read\"]\nworkspaces = [\"{main_s}\"]\n"
-    );
-    let daemon = Daemon::configured(&layout.home, &layout.workspace, &layout.state, &config)?;
+         allow = [\"read\"]\n";
+    let daemon = Daemon::configured(&layout.home, &layout.workspace, &layout.state, config)?;
     let origin = json!({"channel": "feishu", "user": "ou_r"});
 
     let doctor = rpc_failure(
@@ -2373,7 +2367,7 @@ fn a_client_message_id_is_scoped_to_its_origin() -> Result<()> {
     for user in ["ou_a", "ou_b"] {
         config.push_str(&format!(
             "[[remote]]\nchannel = \"feishu\"\nuser = \"{user}\"\n\
-             allow = [\"read\", \"message\"]\nworkspaces = [\"{workspace}\"]\n"
+             allow = [\"read\", \"message\"]\n"
         ));
     }
     let daemon = Daemon::configured(&layout.home, &layout.workspace, &layout.state, &config)?;
@@ -3683,12 +3677,10 @@ fn remote_origin_and_model_cannot_change_the_sandbox() -> Result<()> {
     let workspace = layout.workspace.canonicalize()?;
     let ws = workspace.to_str().ok_or("non UTF-8 workspace")?.to_owned();
     praxis::config::set_project_trust(&layout.state, &workspace, true)?;
-    let config = format!(
-        "[model]\nname = \"reconnect-test\"\nbase_url = \"http://127.0.0.1:9\"\n\
+    let config = "[model]\nname = \"reconnect-test\"\nbase_url = \"http://127.0.0.1:9\"\n\
          [[remote]]\nchannel = \"feishu\"\nuser = \"ou_s\"\n\
-         allow = [\"read\", \"message\", \"control\"]\nworkspaces = [\"{ws}\"]\n"
-    );
-    let daemon = Daemon::configured(&layout.home, &layout.workspace, &layout.state, &config)?;
+         allow = [\"read\", \"message\", \"control\"]\n";
+    let daemon = Daemon::configured(&layout.home, &layout.workspace, &layout.state, config)?;
     let created: Value = rpc_request(&layout.state, "session/create", json!({"workspace": ws}))?;
     let session = created["session_id"]
         .as_str()

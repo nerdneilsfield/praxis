@@ -286,13 +286,10 @@ fn an_idle_terminal_sees_what_other_connections_do() {
     let third = reply(&server, "message-three", &[], "REPLY-THREE", Duration::ZERO);
     let mut ui = Ui::new(100, 30);
     local_model(&ui, &server);
-    // The daemon admits one user of one channel to this workspace.
+    // The daemon admits one user of one channel to the trusted workspace.
     fs::write(
         ui.root().join("config.toml"),
-        format!(
-            "[tui]\nfullscreen = false\n[model]\nname='tui-local'\n[[remote]]\nchannel = \"feishu\"\nuser = \"ou_1\"\nallow = [\"message\"]\nworkspaces = [\"{}\"]\n",
-            ui.workspace().canonicalize().unwrap().display()
-        ),
+        "[tui]\nfullscreen = false\n[model]\nname='tui-local'\n[[remote]]\nchannel = \"feishu\"\nuser = \"ou_1\"\nallow = [\"message\"]\n",
     )
     .unwrap();
     ui.start();

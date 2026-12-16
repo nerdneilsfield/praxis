@@ -188,6 +188,7 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
     register_blocking(&mut module, "session/pending", handlers::session_pending);
     register_blocking(&mut module, "session/history", handlers::session_history);
     register_blocking_default(&mut module, "models/list", handlers::models_list);
+    register_blocking_default(&mut module, "workspace/list", handlers::workspace_list);
     register_blocking(&mut module, "workspace/trust", handlers::workspace_trust);
     register_blocking(&mut module, "workspace/diff", handlers::workspace_diff);
     register_blocking(
@@ -983,7 +984,7 @@ fn prepare_watch(
                 format!("remote {}/{} may not read", remote.channel, remote.user),
             ));
         }
-        Some((remote, daemon::admitted(svc, remote)))
+        Some((remote, daemon::admitted(svc)))
     } else {
         None
     };
@@ -1061,7 +1062,7 @@ fn prepare_subscribe(
                     format!("unknown session {session_id}"),
                 )
             })?;
-        let admitted = daemon::admitted(svc, remote);
+        let admitted = daemon::admitted(svc);
         if !admitted.iter().any(|allowed| allowed == &project) {
             return Err(rpc_error(
                 RpcErrorCode::Denied,

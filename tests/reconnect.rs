@@ -3696,24 +3696,38 @@ fn bridge_a_request_from_an_origin_is_refused_unless_a_remote_allows_it() -> Res
     let root = TempDir::new()?;
     let home = root.path.join("home");
     let workspace = root.path.join("work");
+    let second = root.path.join("second");
+    let gone = root.path.join("gone");
     let other = root.path.join("other");
     let elsewhere = root.path.join("elsewhere");
     let state = root.path.join("state");
-    for dir in [&home, &workspace, &other, &elsewhere, &state] {
+    for dir in [
+        &home, &workspace, &second, &gone, &other, &elsewhere, &state,
+    ] {
         fs::create_dir_all(dir)?;
     }
-    let trusted = command(&home)
-        .arg("--workspace")
-        .arg(&workspace)
-        .arg("--state-dir")
-        .arg(&state)
-        .args(["trust", "allow"])
-        .output()?;
-    assert!(
-        trusted.status.success(),
-        "{}",
-        String::from_utf8_lossy(&trusted.stderr)
-    );
+    // `workspace` and `second` are trusted, `gone` was trusted and then
+    // removed, `other` is refused and `elsewhere` was never asked about.
+    for (dir, action) in [
+        (&workspace, "allow"),
+        (&second, "allow"),
+        (&gone, "allow"),
+        (&other, "deny"),
+    ] {
+        let trusted = command(&home)
+            .arg("--workspace")
+            .arg(dir)
+            .arg("--state-dir")
+            .arg(&state)
+            .args(["trust", action])
+            .output()?;
+        assert!(
+            trusted.status.success(),
+            "{}",
+            String::from_utf8_lossy(&trusted.stderr)
+        );
+    }
+    fs::remove_dir(&gone)?;
     let _ = command(&home)
         .arg("--state-dir")
         .arg(&state)
@@ -3724,15 +3738,13 @@ fn bridge_a_request_from_an_origin_is_refused_unless_a_remote_allows_it() -> Res
             path.canonicalize()?.to_string_lossy().into_owned(),
         )
     };
-    // `other` is listed but never trusted; `elsewhere` is not listed. A remote
-    // cannot pass a base_url, so the daemon's config names the gateway.
+    // A remote cannot pass a base_url, so the daemon's config names the gateway.
     let gateway = Gateway::start()?;
     let config = format!(
         "[model]\nname = \"reconnect-test\"\nbase_url = \"{}\"\n\
-         [[remote]]\nchannel = \"feishu\"\nuser = \"ou_xxx\"\nallow = [\"read\", \"message\", \"decide\"]\nworkspaces = [\"{}\", \"{}\"]\n",
+         [[remote]]\nchannel = \"feishu\"\nuser = \"ou_xxx\"\nallow = [\"read\", \"message\", \"decide\"]\n\
+         [[remote]]\nchannel = \"feishu\"\nuser = \"ou_writer\"\nallow = [\"message\"]\n",
         gateway.base_url(),
-        name(&workspace)?,
-        name(&other)?
     );
     let mut daemon = Daemon::configured(&home, &workspace, &state, &config)?;
     let socket = praxis::daemon::socket_path(&state);
@@ -3783,6 +3795,25 @@ fn bridge_a_request_from_an_origin_is_refused_unless_a_remote_allows_it() -> Res
     )?;
     refused("turn/start", turn(&elsewhere, &phone), "not admitted")?;
     refused("turn/start", turn(&other, &phone), "not admitted")?;
+    refused(
+        "sessions/list",
+        json!({"workspace": other.display().to_string(), "origin": phone}),
+        "not admitted",
+    )?;
+    refused(
+        "workspace/list",
+        json!({"origin": {"channel": "feishu", "user": "ou_writer"}}),
+        "lacks required permission",
+    )?;
+
+    // The remote, like the local user, sees every trusted project.
+    let mut trusted = vec![name(&workspace)?, name(&second)?];
+    trusted.sort();
+    let conn = TestConnection::connect(&socket)?;
+    for params in [json!({"origin": phone}), json!({})] {
+        let listed = conn.request("workspace/list", params)?;
+        assert_eq!(listed, json!({"workspaces": trusted}));
+    }
 
     // The admitted origin runs a message, and history says where it came from.
     let conn = TestConnection::connect(&socket)?;
