@@ -278,6 +278,7 @@ fn esc_in_a_popup_does_not_cancel_the_turn() {
         id: "local/model".into(),
         search: "local/model".into(),
         line: Line::raw("local/model"),
+        group: None,
     };
     app.show_picker(PickerKind::Models, "模型", vec![row], 0);
 
@@ -1971,7 +1972,101 @@ fn esc_closes_the_help_of_a_command_being_typed_before_it_cancels_the_turn() {
     ));
     let mut app = self::app();
     app.editor.set("/ver");
-    assert_eq!(app.menu_items().0, vec![("/version", "显示版本")]);
+    assert_eq!(app.menu_items().0[0], ("/version", "显示版本"));
+}
+
+#[test]
+fn model_picker_pages_and_ranks_the_search() {
+    let mut app = app();
+    let mut rows: Vec<PickerRow> = (0..35)
+        .map(|n| {
+            popup::model_row(
+                &format!("p/model-{n}"),
+                &format!("p/model-{n}"),
+                true,
+                n == 23,
+            )
+        })
+        .collect();
+    rows.push(popup::model_row(
+        "anthropic/claude-sonnet-4",
+        "anthropic/claude-sonnet-4 claude-sonnet-4 anthropic",
+        true,
+        false,
+    ));
+    rows.push(popup::model_row(
+        "anthropic/claude-opus-4",
+        "anthropic/claude-opus-4 claude-opus-4 anthropic",
+        true,
+        false,
+    ));
+    // 35 models and two more: the model picker opens on the current one.
+    app.show_picker(PickerKind::Models, "模型", rows, 23);
+    let Some(popup::Popup::Picker(picker)) = app.popups.last_mut() else {
+        panic!("no picker");
+    };
+    picker.page.set(10);
+    assert_eq!(super::list::page_of(23, 35, 10), (3, 4));
+    assert_eq!(super::list::page(23, 35, 10), 20..30);
+    picker.turn(true);
+    assert_eq!(picker.selected, 33);
+    picker.turn(true);
+    assert_eq!(picker.selected, 36);
+    picker.filter = "son 4".into();
+    assert_eq!(picker.visible()[0].id, "anthropic/claude-sonnet-4");
+}
+
+#[test]
+fn session_picker_groups_by_workspace_and_selection_skips_headings() {
+    let info = |id: &str, title: &str, workspace: &str| popup::SessionInfo {
+        id: id.into(),
+        title: title.into(),
+        name: None,
+        workspace: workspace.into(),
+        busy: false,
+        waiting: false,
+        failed: false,
+        pending: 0,
+        children: 0,
+    };
+    // The driver hands the rows over grouped: this workspace first.
+    let rows = vec![
+        popup::session_row(&info("a1", "fix parser", "/w/here")),
+        popup::session_row(&info("a2", "write docs", "/w/here")),
+        popup::session_row(&info("b1", "parser bench", "/w/other")),
+    ];
+    let mut app = app();
+    app.show_picker(PickerKind::Sessions, "会话", rows, 0);
+    let Some(popup::Popup::Picker(picker)) = app.popups.last_mut() else {
+        panic!("no picker");
+    };
+    let heads = |picker: &popup::Picker| -> Vec<String> {
+        picker
+            .entries()
+            .0
+            .iter()
+            .map(|entry| match entry {
+                popup::Entry::Heading(group, count) => format!("# {group} {count}"),
+                popup::Entry::Row(_, row) => row.id.clone(),
+            })
+            .collect()
+    };
+    assert_eq!(
+        heads(picker),
+        ["# /w/here 2", "a1", "a2", "# /w/other 1", "b1"]
+    );
+    picker.page.set(2);
+    picker.step(true);
+    picker.step(true);
+    assert_eq!(picker.current().unwrap().id, "b1");
+    picker.selected = 0;
+    picker.turn(true);
+    assert_eq!(picker.current().unwrap().id, "b1");
+    // A query keeps the groups that still have a match.
+    picker.filter = "other".into();
+    assert_eq!(heads(picker), ["# /w/other 1", "b1"]);
+    picker.filter = "parser".into();
+    assert_eq!(heads(picker), ["# /w/here 1", "a1", "# /w/other 1", "b1"]);
 }
 
 #[test]

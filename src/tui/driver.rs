@@ -2595,15 +2595,36 @@ async fn fetch_sessions(
         .sessions
         .retain(|s| s.parent.is_none() || s.waiting || waiting.contains(&s.session_id));
     listed.sessions.reverse();
+    // One group per workspace: this one first, the others by their newest
+    // session. The sort is stable, so each group keeps its order.
+    let mut groups: Vec<&String> = Vec::new();
+    for s in &listed.sessions {
+        if !groups.contains(&&s.workspace) {
+            groups.push(&s.workspace);
+        }
+    }
+    let here = cfg.workspace.to_string_lossy();
+    let rank: Vec<usize> = listed
+        .sessions
+        .iter()
+        .map(|s| {
+            if *s.workspace == *here {
+                0
+            } else {
+                1 + groups.iter().position(|g| **g == s.workspace).unwrap_or(0)
+            }
+        })
+        .collect();
+    let mut order: Vec<usize> = (0..rank.len()).collect();
+    order.sort_by_key(|&index| rank[index]);
+    listed.sessions = order
+        .into_iter()
+        .map(|index| listed.sessions[index].clone())
+        .collect();
     let rows: Vec<popup::PickerRow> = listed
         .sessions
         .iter()
         .map(|s| {
-            let ws_name = PathBuf::from(&s.workspace)
-                .file_name()
-                .map_or(s.workspace.clone(), |name| {
-                    name.to_string_lossy().into_owned()
-                });
             popup::session_row(&SessionInfo {
                 id: s.session_id.clone(),
                 name: s.name.clone(),
@@ -2612,7 +2633,7 @@ async fn fetch_sessions(
                 } else {
                     s.title.clone()
                 },
-                workspace: ws_name,
+                workspace: s.workspace.clone(),
                 busy: s.state == SessionRunState::Running,
                 waiting: s.waiting || waiting.contains(&s.session_id),
                 failed: s.failed,
@@ -2673,13 +2694,18 @@ async fn fetch_models(
         .filter(|p| p.logged_in)
         .map(|p| p.id)
         .collect();
-    let mut keys: Vec<String> = models_val["models"]
+    // The key, then what else names the model: its id and provider.
+    let mut found: Vec<(String, String)> = models_val["models"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|m| m["key"].as_str().map(str::to_owned))
+        .filter_map(|m| {
+            let key = m["key"].as_str()?;
+            let others = ["id", "provider"].map(|field| m[field].as_str().unwrap_or_default());
+            Some((key.to_owned(), format!("{key} {} {}", others[0], others[1])))
+        })
         .collect();
-    if keys.is_empty() {
+    if found.is_empty() {
         return Err("没有配置模型".into());
     }
     let current = current_model
@@ -2689,11 +2715,21 @@ async fn fetch_models(
         key.split_once('/')
             .map_or_else(|| key.to_owned(), |(p, _)| p.to_owned())
     };
-    keys.sort_by_key(|key| !logged_in.contains(&provider_of(key)));
-    let selected = keys.iter().position(|key| *key == current).unwrap_or(0);
-    let rows = keys
+    found.sort_by_key(|(key, _)| !logged_in.contains(&provider_of(key)));
+    let selected = found
         .iter()
-        .map(|key| popup::model_row(key, logged_in.contains(&provider_of(key)), *key == current))
+        .position(|(key, _)| *key == current)
+        .unwrap_or(0);
+    let rows = found
+        .iter()
+        .map(|(key, search)| {
+            popup::model_row(
+                key,
+                search,
+                logged_in.contains(&provider_of(key)),
+                *key == current,
+            )
+        })
         .collect();
     Ok((rows, selected))
 }

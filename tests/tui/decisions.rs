@@ -72,7 +72,7 @@ fn a_session_that_waits_for_a_decision_is_offered_and_asks_when_opened() {
     ui.open(None);
     ui.wait("等待决定 · Ctrl+P");
     ui.send("\x10");
-    let screen = ui.wait("个 · 过滤");
+    let screen = ui.wait("页 · ");
     assert!(screen.contains("等待决定"), "{screen}");
     assert!(screen.contains("› "), "{screen}");
     ui.send("\r");

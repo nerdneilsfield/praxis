@@ -2,7 +2,7 @@
 //! removes it. The confirmation and the two small pickers are drawn inside the
 //! bottom area; the session picker and the pagers fill the screen.
 
-use super::{editor::Editor, theme};
+use super::{editor::Editor, list, theme};
 use crate::todo::TodoItem;
 use crate::{config::SandboxMode, rpc::types::QuestionAnswer};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -412,6 +412,16 @@ pub struct PickerRow {
     /// What the filter matches.
     pub search: String,
     pub line: Line<'static>,
+    /// Rows with the same group are listed together under a heading; the
+    /// groups come in the order of their first row.
+    pub group: Option<String>,
+}
+
+/// One line of a picker: a group heading with the rows it has, or a row with
+/// its number among the rows that can be selected.
+pub enum Entry<'a> {
+    Heading(&'a str, usize),
+    Row(usize, &'a PickerRow),
 }
 
 pub struct Picker {
@@ -420,6 +430,8 @@ pub struct Picker {
     pub rows: Vec<PickerRow>,
     pub filter: String,
     pub selected: usize,
+    /// Rows per page, as the last drawing had room for.
+    pub page: Cell<usize>,
 }
 
 pub enum PagerSource {
@@ -639,12 +651,52 @@ impl Popup {
 }
 
 impl Picker {
+    /// The rows the search matches, best first; the rows of a group stay
+    /// together, and the groups keep the order they have in `rows`.
     pub fn visible(&self) -> Vec<&PickerRow> {
-        let filter = self.filter.to_lowercase();
-        self.rows
-            .iter()
-            .filter(|row| row.search.to_lowercase().contains(&filter))
-            .collect()
+        let mut groups: Vec<&str> = Vec::new();
+        for group in self.rows.iter().filter_map(|row| row.group.as_deref()) {
+            if !groups.contains(&group) {
+                groups.push(group);
+            }
+        }
+        let mut rows: Vec<&PickerRow> =
+            list::rank(&self.rows, &self.filter, |row| row.search.as_str())
+                .into_iter()
+                .map(|index| &self.rows[index])
+                .collect();
+        rows.sort_by_key(|row| {
+            row.group
+                .as_deref()
+                .and_then(|group| groups.iter().position(|g| *g == group))
+        });
+        rows
+    }
+
+    /// The lines to draw, and the line of the selected row.
+    pub fn entries(&self) -> (Vec<Entry<'_>>, usize) {
+        let rows = self.visible();
+        let selected = self.selected.min(rows.len().saturating_sub(1));
+        let mut entries = Vec::new();
+        let mut at = 0;
+        let mut last: Option<&str> = None;
+        for (index, row) in rows.iter().enumerate() {
+            if let Some(group) = row.group.as_deref()
+                && last != Some(group)
+            {
+                let count = rows
+                    .iter()
+                    .filter(|r| r.group.as_deref() == Some(group))
+                    .count();
+                entries.push(Entry::Heading(group, count));
+                last = Some(group);
+            }
+            if index == selected {
+                at = entries.len();
+            }
+            entries.push(Entry::Row(index, row));
+        }
+        (entries, at)
     }
 
     pub fn current(&self) -> Option<&PickerRow> {
@@ -658,6 +710,18 @@ impl Picker {
         } else {
             self.selected.saturating_sub(1)
         };
+    }
+
+    /// PgUp and PgDn: a page of lines, headings included, then the next row.
+    pub fn turn(&mut self, down: bool) {
+        let (entries, at) = self.entries();
+        let to = list::turn(at, entries.len(), self.page.get(), down);
+        if let Some(Entry::Row(index, _)) = entries[to..]
+            .iter()
+            .find(|entry| matches!(entry, Entry::Row(..)))
+        {
+            self.selected = *index;
+        }
     }
 
     /// Returns whether the key was an edit of the filter.
@@ -717,7 +781,7 @@ impl Pager {
     }
 }
 
-pub fn model_row(key: &str, logged_in: bool, current: bool) -> PickerRow {
+pub fn model_row(key: &str, search: &str, logged_in: bool, current: bool) -> PickerRow {
     let mut line = Line::from(vec![
         if logged_in {
             Span::styled("● ", theme::fg(theme::OK))
@@ -731,8 +795,9 @@ pub fn model_row(key: &str, logged_in: bool, current: bool) -> PickerRow {
     }
     PickerRow {
         id: key.to_owned(),
-        search: key.to_owned(),
+        search: search.to_owned(),
         line,
+        group: None,
     }
 }
 
@@ -762,6 +827,7 @@ pub fn sandbox_row(mode: SandboxMode, current: bool) -> PickerRow {
         id: mode.as_str().to_owned(),
         search: mode.as_str().to_owned(),
         line,
+        group: None,
     }
 }
 
@@ -785,6 +851,7 @@ pub fn provider_row(
             Span::styled(format!("{method:<7}"), theme::accent()),
             Span::raw(label.to_owned()),
         ]),
+        group: None,
     }
 }
 
@@ -793,6 +860,7 @@ pub struct SessionInfo {
     pub id: String,
     pub title: String,
     pub name: Option<String>,
+    /// The full path; the picker groups by it.
     pub workspace: String,
     pub busy: bool,
     /// The session waits for somebody to answer a question.
@@ -800,6 +868,14 @@ pub struct SessionInfo {
     pub failed: bool,
     pub pending: usize,
     pub children: usize,
+}
+
+/// A workspace as the info bar shows it: its directory name.
+pub fn workspace_label(workspace: &str) -> String {
+    std::path::Path::new(workspace).file_name().map_or_else(
+        || workspace.to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 pub fn session_row(info: &SessionInfo) -> PickerRow {
@@ -812,7 +888,6 @@ pub fn session_row(info: &SessionInfo) -> PickerRow {
         Span::styled(info.id.chars().take(8).collect::<String>(), theme::muted()),
         Span::raw("  "),
         Span::raw(shown.to_owned()),
-        Span::styled(format!("  {}", info.workspace), theme::muted()),
     ];
     if info.busy {
         spans.push(Span::styled("  运行中", theme::fg(theme::WARN)));
@@ -841,9 +916,10 @@ pub fn session_row(info: &SessionInfo) -> PickerRow {
             "{} {} {}",
             info.name.as_deref().unwrap_or(""),
             info.title,
-            info.workspace
+            workspace_label(&info.workspace)
         ),
         line: Line::from(spans),
+        group: Some(info.workspace.clone()),
     }
 }
 
@@ -865,5 +941,6 @@ pub fn schedule_row(id: &str, kind: &str, spec: &str, next_at: &str, prompt: &st
         id: id.to_owned(),
         search: format!("{spec_label} {preview}"),
         line,
+        group: None,
     }
 }

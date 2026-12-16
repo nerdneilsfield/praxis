@@ -194,7 +194,7 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 
 | 弹窗或视图 | 触发入口 | 操作按键与行为 |
 | --- | --- | --- |
-| 选择框 | `/login`、`/model`、`/schedule`、`/sandbox`、`Ctrl+P` | `↑` / `↓` 移动，`Enter` 选中，`Esc` 关闭，输入字符按关键字即时过滤列表；`/login` 列出已保存账户（选中即激活）、未认证 provider、`add named account` 与 `custom provider` 入口；`/schedule` 列出当前会话的定时任务并按 `d` 删除；`/sandbox` 列出 `read-only`、`workspace-write`、`off` 并标出当前有效值（选中即发 `control/apply`）；`Ctrl+P` 列出当前 `project` 顶层会话与等待决定的子会话，并标注运行状态、待决定事项、失败状态、待交付消息数及子会话折叠计数（`▸ N 个子会话`） |
+| 选择框 | `/login`、`/model`、`/schedule`、`/sandbox`、`Ctrl+P` | `↑` / `↓` 移动，`PgUp` / `PgDn` 翻页（标题显示 `第 n/m 页 · k 项`），`Enter` 选中，`Esc` 关闭，顶部搜索行按输入做模糊匹配并按得分排序（多个词须全部匹配；`/` 命令菜单同样模糊匹配，名称前缀匹配者在前）；`Ctrl+P` 会话按工作区分组，标题行不可选中；`/login` 列出已保存账户（选中即激活）、未认证 provider、`add named account` 与 `custom provider` 入口；`/schedule` 列出当前会话的定时任务并按 `d` 删除；`/sandbox` 列出 `read-only`、`workspace-write`、`off` 并标出当前有效值（选中即发 `control/apply`）；`Ctrl+P` 列出当前 `project` 顶层会话与等待决定的子会话，并标注运行状态、待决定事项、失败状态、待交付消息数及子会话折叠计数（`▸ N 个子会话`） |
 | 登录表单 | `/login` 选中 API key provider、`add named account` 或 `custom provider` | 在 TUI 内逐项填写 provider、账户名、base URL、API 格式与 API key，key 以圆点遮盖；`Tab` / `↑` / `↓` 切换字段，`Enter` 进入下一项，在最后一项按 `Enter` 提交，`Esc` 取消。OAuth 登录不离开 TUI：授权链接与验证码显示在对话中，后台等待浏览器完成，等待期间按 `Esc` 取消。登录成功后，没有模型的标签页改用该 provider 的默认模型；provider 没有默认模型时打开模型选择框 |
 | 分页器 | `Ctrl+T`、`/diff` | `q` / `Esc` 关闭；`↑` / `k`、`↓` / `j` 逐行滚动；`PageUp`、`PageDown` / `Space` 翻页；`Home` / `g`、`End` / `G` 跳到首尾；`←` / `h`、`→` / `l` 横向滚动长代码行 |
 | 确认框 | 写入、越权与撤销审批 | `y` / `Y` 同意，`n` / `N` 或 `Esc` 拒绝，`↑` / `↓` 与 `PageUp` / `PageDown` 滚动预览内容。越权审批的标题为“允许在 sandbox 外运行一次 · 理由”，正文是完整程序。在写入或越权确认时按 `Ctrl+C` 会拒绝并同时取消回合；在撤销确认时按 `Ctrl+C` 仅拒绝 |

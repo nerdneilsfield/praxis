@@ -4,8 +4,8 @@
 use super::{
     app::{App, JobStatus},
     cell::{self, Cell, Detail},
-    commands, markdown, pictures,
-    popup::{Ask, ConfirmKind, Pager, PagerSource, Picker, PickerKind, Popup},
+    commands, list, markdown, pictures,
+    popup::{self, Ask, ConfirmKind, Entry, Pager, PagerSource, Picker, PickerKind, Popup},
     state::{CatchUp, End, Link, Tab},
     term::Term,
     theme,
@@ -1160,46 +1160,75 @@ fn wrap(text: &str, width: u16) -> Vec<String> {
     rows
 }
 
-fn picker_lines(picker: &Picker, room: usize, _width: u16) -> Vec<Line<'static>> {
-    let rows = picker.visible();
-    let count = rows.len().min(room.saturating_sub(2).max(1));
-    let selected = picker.selected.min(rows.len().saturating_sub(1));
-    let start = selected.saturating_sub(count.saturating_sub(1));
-    let header_hint = if picker.kind == PickerKind::Schedules {
-        String::new()
-    } else if picker.filter.is_empty() {
-        "  输入以过滤".to_owned()
-    } else {
-        format!("  /{}", picker.filter)
-    };
-    let mut lines = vec![Line::from(vec![
-        Span::styled(picker.title.clone(), theme::fg(theme::VIOLET)),
-        Span::styled(
-            format!(
-                "  {}/{}",
-                if rows.is_empty() { 0 } else { selected + 1 },
-                rows.len()
-            ),
-            theme::muted(),
-        ),
-        Span::styled(header_hint, theme::muted()),
-    ])];
-    for (index, row) in rows.iter().enumerate().skip(start).take(count) {
-        let mut spans = vec![Span::raw(if index == selected { "› " } else { "  " })];
-        spans.extend(row.line.spans.clone());
-        let line = Line::from(spans);
-        lines.push(if index == selected {
-            line.style(theme::selected())
+/// The search line and the rows of the page that holds the selected one, for
+/// `size` rows. Both layouts draw this, so they page alike.
+fn picker_body(picker: &Picker, size: usize) -> Vec<Line<'static>> {
+    let size = size.max(1);
+    picker.page.set(size);
+    let (entries, at) = picker.entries();
+    let mut lines = Vec::new();
+    if picker.kind != PickerKind::Schedules {
+        lines.push(if picker.filter.is_empty() {
+            Line::styled("搜索: 输入即可搜索", theme::muted())
         } else {
-            line
+            Line::from(vec![
+                Span::styled("搜索: ", theme::muted()),
+                Span::raw(format!("{}▏", picker.filter)),
+            ])
         });
     }
-    let hint = if picker.kind == PickerKind::Schedules {
-        "↑↓ 选择 · d 删除 · Esc 关闭"
+    let shown = list::page(at, entries.len(), size);
+    for (index, entry) in entries.iter().enumerate().take(shown.end).skip(shown.start) {
+        match entry {
+            Entry::Heading(group, count) => lines.push(Line::styled(
+                format!("{} · {count}", popup::workspace_label(group)),
+                theme::bold(),
+            )),
+            Entry::Row(_, row) => {
+                let mut spans = vec![Span::raw(if index == at { "› " } else { "  " })];
+                spans.extend(row.line.spans.clone());
+                let line = Line::from(spans);
+                lines.push(if index == at {
+                    line.style(theme::selected())
+                } else {
+                    line
+                });
+            }
+        }
+    }
+    lines
+}
+
+/// `第 n/m 页 · k 项` for the header.
+fn picker_status(picker: &Picker) -> String {
+    let (entries, at) = picker.entries();
+    let count = entries
+        .iter()
+        .filter(|entry| matches!(entry, Entry::Row(..)))
+        .count();
+    let (page, pages) = list::page_of(at, entries.len(), picker.page.get().max(1));
+    format!("第 {page}/{pages} 页 · {count} 项")
+}
+
+fn picker_hint(picker: &Picker) -> &'static str {
+    if picker.kind == PickerKind::Schedules {
+        "↑↓ 选择 · PgUp/PgDn 翻页 · d 删除 · Esc 关闭"
     } else {
-        "↑↓ 选择 · Enter 确认 · Esc 关闭"
-    };
-    lines.push(Line::styled(hint, theme::muted()));
+        "↑↓ 选择 · PgUp/PgDn 翻页 · Enter 确认 · Esc 关闭"
+    }
+}
+
+fn picker_lines(picker: &Picker, room: usize, _width: u16) -> Vec<Line<'static>> {
+    let search = usize::from(picker.kind != PickerKind::Schedules);
+    let mut lines = picker_body(picker, room.saturating_sub(2 + search));
+    lines.insert(
+        0,
+        Line::from(vec![
+            Span::styled(picker.title.clone(), theme::fg(theme::VIOLET)),
+            Span::styled(format!("  {}", picker_status(picker)), theme::muted()),
+        ]),
+    );
+    lines.push(Line::styled(picker_hint(picker), theme::muted()));
     lines
 }
 
@@ -1243,41 +1272,18 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
             );
         }
         Some(Popup::Picker(picker)) => {
-            let rows = picker.visible();
-            let selected = picker.selected.min(rows.len().saturating_sub(1));
-            let start = selected.saturating_sub(usize::from(body.height).saturating_sub(1));
-            let lines: Vec<Line> = rows
-                .iter()
-                .enumerate()
-                .skip(start)
-                .take(usize::from(body.height))
-                .map(|(index, row)| {
-                    let mut spans = vec![Span::raw(if index == selected { "› " } else { "  " })];
-                    spans.extend(row.line.spans.clone());
-                    let line = Line::from(spans);
-                    if index == selected {
-                        line.style(theme::selected())
-                    } else {
-                        line
-                    }
-                })
-                .collect();
+            let lines = picker_body(
+                picker,
+                usize::from(body.height)
+                    .saturating_sub(usize::from(picker.kind != PickerKind::Schedules)),
+            );
             Paragraph::new(lines).render(body, buffer);
             header(
                 buffer,
                 area,
-                &format!(
-                    "{} · {} 个 · 过滤 {}",
-                    picker.title,
-                    rows.len(),
-                    if picker.filter.is_empty() {
-                        "—"
-                    } else {
-                        &picker.filter
-                    }
-                ),
+                &format!("{} · {}", picker.title, picker_status(picker)),
             );
-            footer(buffer, area, "输入过滤 · ↑↓ 选择 · Enter 打开 · Esc 关闭");
+            footer(buffer, area, picker_hint(picker));
         }
         _ => {}
     }

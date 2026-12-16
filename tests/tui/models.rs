@@ -60,7 +60,7 @@ fn minimax_cn_login_picker_resume_and_cancel() {
     ui.enter("/models");
     ui.wait("模型");
     ui.send("flash");
-    ui.wait("/flash");
+    ui.wait("搜索: flash");
     ui.send("\r");
     ui.wait("model minimax-cn/MiniMax-M3.1-Flash");
     let flash_session = ui.session();
@@ -76,14 +76,14 @@ fn minimax_cn_login_picker_resume_and_cancel() {
     reply.assert();
 
     ui.enter("/model");
-    ui.wait("输入以过滤");
+    ui.wait("输入即可搜索");
     ui.send("\u{1b}[B");
     ui.send("\r");
     ui.wait("model minimax-cn/MiniMax-M4");
     assert_eq!(selected_model(&ui), "minimax-cn/MiniMax-M4");
 
     ui.enter("/model");
-    ui.wait("输入以过滤");
+    ui.wait("输入即可搜索");
     ui.send("\u{1b}");
     ui.wait_idle();
     assert_eq!(selected_model(&ui), "minimax-cn/MiniMax-M4");

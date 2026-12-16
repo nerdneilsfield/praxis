@@ -269,7 +269,7 @@ fn conversation_tools_copy_revert_fork_and_resume() {
 
     // The picker shows the first line of the first message and a short id.
     ui.enter("/sessions");
-    let screen = ui.wait("个 · 过滤");
+    let screen = ui.wait("页 · ");
     assert!(
         screen.contains(&original[..8]) && screen.contains(&fork[..8]),
         "{screen}"
@@ -280,7 +280,7 @@ fn conversation_tools_copy_revert_fork_and_resume() {
     ui.wait_idle();
 
     ui.enter("/resume");
-    ui.wait("个 · 过滤");
+    ui.wait("页 · ");
     ui.send("\x1b[B\r");
     ui.wait_idle();
     ui.enter("/status");

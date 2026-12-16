@@ -225,11 +225,11 @@ fn switching_back_to_a_session_shows_its_pending_count() {
     assert!(screen.contains("● 空闲"), "{screen}");
 
     ui.send("\x10");
-    ui.wait("个 · 过滤");
+    ui.wait("页 · ");
     ui.send("\r");
     ui.wait("已暂停");
     let screen = ui.wait("1 待交付");
-    assert!(!screen.contains("个 · 过滤"), "{screen}");
+    assert!(!screen.contains("页 · "), "{screen}");
     next.assert_calls(0);
 }
 

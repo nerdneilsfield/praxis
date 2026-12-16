@@ -1684,6 +1684,10 @@ impl Tab {
                     picker.step(true);
                     Vec::new()
                 }
+                KeyCode::PageUp | KeyCode::PageDown => {
+                    picker.turn(key.code == KeyCode::PageDown);
+                    Vec::new()
+                }
                 KeyCode::Char('d')
                     if !key
                         .modifiers
@@ -1735,6 +1739,10 @@ impl Tab {
                 }
                 KeyCode::Down => {
                     picker.step(true);
+                    Vec::new()
+                }
+                KeyCode::PageUp | KeyCode::PageDown => {
+                    picker.turn(key.code == KeyCode::PageDown);
                     Vec::new()
                 }
                 KeyCode::Enter => {
@@ -1810,6 +1818,7 @@ impl Tab {
             rows,
             filter: String::new(),
             selected,
+            page: std::cell::Cell::new(10),
         }));
     }
 

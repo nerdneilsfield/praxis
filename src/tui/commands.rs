@@ -1,7 +1,7 @@
 //! Slash commands. The terminal parses them; the daemon only receives
 //! structured operations.
 
-use super::theme;
+use super::{list, theme};
 use crate::{
     ControlOp, Result, TurnOp, auth::AuthCommand, config::SandboxMode, schedule::ScheduleKind,
 };
@@ -679,11 +679,22 @@ pub fn takes_argument(name: &str) -> bool {
     )
 }
 
+/// The commands the input names so far: those whose name starts with it come
+/// first, then the ones whose name and description match it fuzzily. Once a
+/// space follows, arguments are being typed and nothing matches.
 pub fn matches(input: &str) -> Vec<(&'static str, &'static str)> {
-    COMMANDS
+    if input.contains(char::is_whitespace) {
+        return Vec::new();
+    }
+    let texts: Vec<String> = COMMANDS
         .iter()
-        .filter(|(command, ..)| command.starts_with(input))
-        .map(|(command, text, _)| (*command, *text))
+        .map(|(command, text, _)| format!("{command} {text}"))
+        .collect();
+    let mut order = list::rank(&texts, input.trim_start_matches('/'), |text| text);
+    order.sort_by_key(|&index| !COMMANDS[index].0.starts_with(input));
+    order
+        .into_iter()
+        .map(|index| (COMMANDS[index].0, COMMANDS[index].1))
         .collect()
 }
 
@@ -794,9 +805,10 @@ mod tests {
             assert!(!help.is_empty(), "{name}");
             assert!(help.lines().count() <= 4, "{name}: {help:?}");
         }
+        // Names that start with the input come first, fuzzy matches follow.
         assert_eq!(
-            matches("/st"),
-            vec![
+            matches("/st")[..2],
+            [
                 ("/status", "Daemon 状态、资源与各时间窗口的用量"),
                 ("/steer", "补充给当前回合 · <text>"),
             ]
