@@ -4327,6 +4327,33 @@ fn running_model_forks_count_toward_max_running() -> Result<()> {
 }
 
 #[test]
+fn sending_to_an_idle_model_fork_respects_max_running() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::configured(
+        &layout.home,
+        &layout.workspace,
+        &layout.state,
+        "[agents]\nmax_running = 1\n",
+    )?;
+    let _exec = exec(&layout, &gateway.base_url(), false, "wake idle fork")?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(python(
+        "idle = await praxis.fork()\nawait praxis.fork('busy fork')\ntry:\n    await idle.send('wake up')\n    print('WOKEN')\nexcept Exception as error:\n    print('WAKE_REFUSED', error)",
+    ))?;
+    let parent = gateway.request(Duration::from_secs(10))?;
+    let output = tool_blob(&parent);
+    assert!(output.contains("WAKE_REFUSED"), "{output}");
+    assert!(output.contains("max_running"), "{output}");
+    gateway.respond(final_answer("parent done"))?;
+    let child = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&child, "busy fork"), "{child}");
+    gateway.respond(final_answer("busy done"))?;
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
 fn a_child_cannot_fork_with_a_prompt() -> Result<()> {
     let layout = Layout::new()?;
     let mut gateway = Gateway::start()?;

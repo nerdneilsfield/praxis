@@ -893,6 +893,8 @@ impl OpError {
             || message.contains("no assistant reply")
         {
             RpcErrorCode::NotFound
+        } else if message.starts_with("max_running ") {
+            RpcErrorCode::Limit
         } else if message.contains("in progress") || message.contains("active work:") {
             RpcErrorCode::Busy
         } else if message.contains("already_resolved") || message.contains("already delivered") {
@@ -2170,6 +2172,12 @@ pub(crate) fn require_fork(
     if !starts_work {
         return Ok(());
     }
+    if svc.settings.agents.max_unattended_wakes == 0 {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Limit,
+            "max_unattended_wakes 0 forbids a fork with a prompt",
+        ));
+    }
     let max = svc.settings.agents.max_running;
     if running_children(svc)? >= max {
         return Err(OpError::new(
@@ -3149,6 +3157,10 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
     let depth = message_depth(send);
     let auto = send.from == "auto";
     let slot = slot(&svc.registry, &svc.state, id)?;
+    let child = slot.parent.is_some() || history::model_forks(&svc.state)?.iter().any(|f| f == id);
+    let full = !auto
+        && child
+        && running_children(svc).map_err(|e| e.message)? >= svc.settings.agents.max_running;
     {
         let _lifecycle = svc.lifecycle.lock().unwrap();
         if svc.stopping.load(Ordering::Relaxed) {
@@ -3193,6 +3205,9 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
         return queue_busy_send(svc, &slot, &mut guard, id, send, depth);
     }
     ensure_not_foreground(&svc.state, id, &guard)?;
+    if full {
+        return Err(format!("max_running {} reached", svc.settings.agents.max_running).into());
+    }
     let mut session = Session::resume(&config, id)?;
     if !auto && !admit_unattended(svc, &slot, &mut guard)? {
         return retain_send(svc, &slot, &mut guard, send, depth);

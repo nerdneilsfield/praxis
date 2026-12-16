@@ -3099,7 +3099,6 @@ pub(crate) struct Delegation {
     pub(crate) parent_session: String,
     fixed: SessionConfig,
     catalog: ModelCatalog,
-    snapshot: Value,
     project_trusted: bool,
     mcp_config: McpConfig,
     skills: Skills,
@@ -3114,7 +3113,6 @@ impl Delegation {
             parent_session: session.id().to_owned(),
             fixed: session.fixed.clone(),
             catalog: session.catalog.clone(),
-            snapshot: session.history.snapshot()?.to_value(),
             project_trusted: session.project_trusted,
             mcp_config: session.mcp.config().clone(),
             skills: session.skills.clone(),
@@ -3129,16 +3127,19 @@ impl Delegation {
         cancellation: &Cancellation,
     ) -> Result<Session> {
         cancellation.check()?;
+        let mut fixed = history::stored_config(&self.state, &self.parent_session)?;
+        fixed.mcp_env_references = self.fixed.mcp_env_references.clone();
+        let snapshot = history::snapshot_body(&self.state, &self.parent_session)?;
         let history = History::create(
             &self.workspace,
             &self.state,
-            &self.fixed,
-            &self.snapshot,
+            &fixed,
+            &snapshot,
             Some(&self.parent_session),
         )?;
         let mut session = Session::from_history(
             history,
-            self.fixed.clone(),
+            fixed,
             self.catalog.clone(),
             self.project_trusted,
             self.mcp_config.clone(),

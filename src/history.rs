@@ -1957,7 +1957,8 @@ pub(crate) fn read_auto_state(db: &Connection, session: &str) -> Result<Option<A
     let spent_usd: f64 = db.query_row(
         "SELECT COALESCE(SUM(json_extract(payload,'$.cost_usd')), 0.0) \
          FROM events \
-         WHERE (session_id=?1 OR session_id IN (SELECT id FROM sessions WHERE parent_session=?1)) \
+         WHERE (session_id=?1 OR session_id IN (SELECT id FROM sessions WHERE parent_session=?1) \
+                OR session_id IN (SELECT child FROM session_forks WHERE parent=?1)) \
            AND kind='model_usage' AND rowid > ?2",
         params![session, event.cursor],
         |row| row.get(0),
@@ -3324,6 +3325,33 @@ mod tests {
                 (queued, "queue".to_owned(), "queued".to_owned()),
                 (kept, "steer".to_owned(), "kept".to_owned()),
             ]
+        );
+    }
+
+    #[test]
+    fn the_cost_budget_includes_what_a_model_fork_spent() {
+        let fx = fixture();
+        let id = fx.history.session.clone();
+        append(
+            &fx.state,
+            &id,
+            "auto",
+            "auto_started",
+            &json!({"budget": {"turns": 5, "cost_usd": 1.0}, "started_at": 0}),
+        )
+        .unwrap();
+        let fork = fx.history.fork_from(Some(&id)).unwrap();
+        append(
+            &fx.state,
+            &fork,
+            "t1",
+            "model_usage",
+            &json!({"at": 1, "input_tokens": 10, "cost_usd": 0.25}),
+        )
+        .unwrap();
+        assert_eq!(
+            auto_state_at(&fx.state, &id).unwrap().unwrap().spent_usd,
+            0.25
         );
     }
 
