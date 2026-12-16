@@ -18,16 +18,40 @@ use std::{
 pub fn closed_prefix(text: &str) -> usize {
     let mut depth = 0usize;
     let mut last = 0;
+    // A table pulldown-cmark has already ended may still take body rows:
+    // while a lone `|` sits right after it, the parser reads that line as a
+    // new paragraph, but the finished text has it as the table's next row.
+    // Cutting there would commit a header-only table and leave the rows as
+    // one paragraph, so hold the boundary at the table instead.
+    let mut after_table = false;
     for (event, range) in Parser::new_ext(text, Options::all()).into_offset_iter() {
+        let continues = after_table && text[range.start..].trim_start().starts_with('|');
         match event {
-            Event::Start(_) => {
+            Event::Start(Tag::Table(..)) => {
                 if depth == 0 {
                     last = range.start;
+                    after_table = false;
                 }
                 depth += 1;
             }
+            Event::Start(_) => {
+                if depth == 0 && !continues {
+                    last = range.start;
+                    after_table = false;
+                }
+                depth += 1;
+            }
+            Event::End(TagEnd::Table) => {
+                depth -= 1;
+                if depth == 0 {
+                    after_table = true;
+                }
+            }
             Event::End(_) => depth -= 1,
-            _ if depth == 0 => last = range.start,
+            _ if depth == 0 && !continues => {
+                last = range.start;
+                after_table = false;
+            }
             _ => {}
         }
     }
@@ -189,6 +213,40 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn a_streaming_table_commits_only_after_it_closes() {
+        use super::closed_prefix;
+        let full = "说明\n\n| 名称 | 数量 |\n| --- | --- |\n| 10_9_77380393650 | 4 |\n| 11_10_77380393651 | 5 |\n\n结束\n";
+        let start = full.find('|').unwrap();
+        let end = full.find("结束").unwrap();
+        let mut committed = 0;
+        let mut chunks = Vec::new();
+        let mut ends: Vec<usize> = full.char_indices().map(|(at, _)| at).collect();
+        ends.push(full.len());
+        for n in ends {
+            let closed = closed_prefix(&full[committed..n]);
+            if closed > 0 {
+                let boundary = committed + closed;
+                // A boundary inside the table would render the header alone and
+                // leave the body rows as one paragraph.
+                assert!(
+                    boundary <= start || boundary >= end,
+                    "committed into the table: n={n} boundary={boundary}"
+                );
+                chunks.push(full[committed..boundary].to_owned());
+                committed = boundary;
+            }
+        }
+        assert!(committed >= end, "the table never committed whole");
+        let streamed = chunks
+            .iter()
+            .map(|chunk| text(chunk, 60))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(streamed.contains("└"), "{streamed}");
+        assert!(!streamed.contains("| 10_9_77380393650 | 4 |"), "{streamed}");
     }
 
     #[test]
