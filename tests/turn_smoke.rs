@@ -480,6 +480,26 @@ fn goal_done_runs_check_and_the_next_turn_gets_the_goal_note() -> Result<()> {
 }
 
 #[test]
+fn a_failed_goal_check_reports_the_end_of_its_output() {
+    let root = tempfile::tempdir().unwrap();
+    // Far more than `[execution].result_bytes`, the summary last.
+    let config = "[goal]\ncheck = 'seq 1 20000; echo SUMMARY >&2; exit 1'\n";
+    let requests = hooked_turn(
+        root.path(),
+        config,
+        vec![
+            json!({"output":[{"type":"function_call","name":"python","call_id":"g","arguments":json!({
+                "command":"await praxis.goal.set('g')\nr = await praxis.goal.done('x')\nprint(r['exitCode'], r['output'].startswith('[truncated]'), r['output'].split()[-1])"
+            }).to_string()}]}),
+            final_text("done"),
+        ],
+    );
+    let output: Value =
+        serde_json::from_str(last_input(&requests[1])["output"].as_str().unwrap()).unwrap();
+    assert_eq!(output["output"], "1 True SUMMARY\n");
+}
+
+#[test]
 fn fork_copies_the_current_goal() -> Result<()> {
     let root = tempfile::tempdir()?;
     let workspace = root.path().join("work");

@@ -73,86 +73,49 @@ struct GoalCheck {
     output: String,
 }
 
-/// Run the goal's check command with the session shell in the workspace,
-/// inside the session's sandbox.
-/// It has its own ten-minute limit and follows turn cancellation.
+/// Run the goal's check command like a command hook: with the session shell
+/// in the workspace, inside the session's sandbox. It has its own ten-minute
+/// limit and follows `cancel`, which ends with the execution's deadline.
 fn run_goal_check(
     history: &History,
     config: &crate::config::SessionConfig,
     command: &str,
     cancel: &Cancellation,
 ) -> Result<GoalCheck> {
-    let mut file = tempfile::tempfile()?;
-    let stdout = file.try_clone()?;
-    let stderr = file.try_clone()?;
-    let env_references = config.env_references();
-    let mut process = crate::sandbox::command(
-        &config.sandbox,
+    let ran = crate::hooks::command(
+        command,
         &history.workspace,
         &history.state.join("artifacts"),
-        &config.execution.shell,
-    )?;
-    config.execution.filter_env(&mut process, &env_references);
-    process
-        .arg("-c")
-        .arg(command)
-        .current_dir(&history.workspace)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout))
-        .stderr(Stdio::from(stderr))
-        .process_group(0);
-    set_pdeathsig(&mut process);
-    let mut child = process
-        .spawn()
-        .map_err(|error| host::failure("failed", format!("goal check failed to start: {error}")))?;
-    let group = match ProcessGroup::new(cancel, child.id() as i32) {
-        Ok(group) => group,
-        Err(error) => {
-            crate::cancel::kill_group(child.id() as i32);
-            let _ = child.wait();
-            return Err(error);
-        }
-    };
-    let deadline = Instant::now() + GOAL_CHECK_TIMEOUT;
-    let mut timed_out = false;
-    let mut cancelled = false;
-    let mut observed = None;
-    loop {
-        if cancel.is_cancelled() {
-            cancelled = true;
-            break;
-        }
-        if let Some(code) = group.observe_exit(&child)? {
-            observed = Some(code as i32);
-            break;
-        }
-        if Instant::now() >= deadline {
-            timed_out = true;
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    let status = group.stop(&mut child)?;
-    if cancelled {
+        config,
+    )
+    .and_then(|process| {
+        crate::hooks::run(
+            process,
+            "",
+            cancel,
+            config.execution.result_bytes,
+            GOAL_CHECK_TIMEOUT,
+        )
+    })
+    .map_err(|error| host::failure("failed", format!("goal check failed: {error}")))?;
+    if cancel.is_cancelled() {
         return Err("turn cancelled".into());
     }
-    let exit_code = if timed_out {
-        124
-    } else {
-        observed.unwrap_or_else(|| exit_code(status))
-    };
-    file.seek(SeekFrom::Start(0))?;
-    let mut bytes = Vec::new();
-    (&mut file)
-        .take(config.execution.result_bytes as u64)
-        .read_to_end(&mut bytes)?;
-    let mut output = String::from_utf8_lossy(&bytes).into_owned();
-    if timed_out {
-        if !output.is_empty() && !output.ends_with('\n') {
-            output.push('\n');
-        }
-        output.push_str("goal check timed out after 600 seconds\n");
+    let mut output = ran.stdout;
+    if !output.is_empty() && !output.ends_with('\n') && !ran.stderr.is_empty() {
+        output.push('\n');
     }
+    output.push_str(&ran.stderr);
+    let exit_code = match ran.code {
+        Some(code) => code as i32,
+        None => {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str("goal check timed out after 600 seconds\n");
+            124
+        }
+    };
     Ok(GoalCheck { exit_code, output })
 }
 

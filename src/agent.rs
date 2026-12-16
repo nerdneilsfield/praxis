@@ -2034,6 +2034,7 @@ impl Session {
                             program,
                             self.history.cancellation(),
                             config.execution.result_bytes,
+                            hooks::TIMEOUT,
                         )
                     },
                 );

@@ -165,13 +165,14 @@ pub(crate) struct Output {
     pub code: Option<i64>,
 }
 
-/// Run one hook process with `input` on its standard input, and wait for it
-/// for at most [`TIMEOUT`]. Cancelling the turn stops it.
+/// Run one process with `input` on its standard input, and wait for it for
+/// at most `timeout`. Cancelling the turn stops it.
 pub(crate) fn run(
     mut process: Command,
     input: &str,
     cancellation: &Cancellation,
     limit: usize,
+    timeout: Duration,
 ) -> Result<Output> {
     // Output goes to files, not pipes: a hook that leaves a process behind
     // would otherwise keep the pipes open for good.
@@ -189,7 +190,7 @@ pub(crate) fn run(
     thread::spawn(move || {
         let _ = stdin.write_all(input.as_bytes());
     });
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let code = loop {
         if let Some(code) = group.observe_exit(&child)? {
             break Some(code);
@@ -207,18 +208,18 @@ pub(crate) fn run(
     })
 }
 
-/// The file from its start as text, cut at `limit` bytes.
+/// The last `limit` bytes of the file as text: a summary usually comes last.
 fn read(mut file: std::fs::File, limit: usize) -> Result<String> {
-    file.seek(SeekFrom::Start(0))?;
+    let start = file.seek(SeekFrom::End(0))?.saturating_sub(limit as u64);
+    file.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();
-    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
-    let truncated = bytes.len() > limit;
-    bytes.truncate(limit);
-    let mut text = String::from_utf8_lossy(&bytes).into_owned();
-    if truncated {
-        text.push_str("\n[truncated]");
-    }
-    Ok(text)
+    file.take(limit as u64).read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(if start > 0 {
+        format!("[truncated]\n{text}")
+    } else {
+        text.into_owned()
+    })
 }
 
 /// The text of a stream that is not blank.
@@ -285,7 +286,9 @@ pub(crate) fn run_command(
             event.as_str()
         )))
     };
-    match process.and_then(|process| run(process, &payload.to_string(), cancellation, limit)) {
+    match process
+        .and_then(|process| run(process, &payload.to_string(), cancellation, limit, TIMEOUT))
+    {
         Ok(output) => output.verdict(event, hook),
         Err(error) => failed(error.to_string()),
     }
