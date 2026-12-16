@@ -3002,6 +3002,7 @@ dependencies = [
  "criterion",
  "croner",
  "crossterm",
+ "encoding_rs",
  "futures-util",
  "genai",
  "htmd",

@@ -721,7 +721,13 @@ impl Kernels {
                             let (tx, rx) = mpsc::channel();
                             scope.spawn(move || {
                                 let _ = tx.send(
-                                    fetch(&url, raw, &cancellation).map_err(|e| e.to_string()),
+                                    fetch(
+                                        &url,
+                                        raw,
+                                        options.result_bytes * FETCH_FACTOR,
+                                        &cancellation,
+                                    )
+                                    .map_err(|e| e.to_string()),
                                 );
                             });
                             fetches.push((stream, rx));
@@ -928,18 +934,25 @@ impl Kernels {
         )
     }
 }
+/// How many times `[execution].result_bytes` of a fetched page are kept at
+/// most: 4 MiB with the default.
+const FETCH_FACTOR: usize = 256;
+
 /// The response of `web.fetch`, before its body is archived.
 struct Fetched {
     url: String,
     status: u16,
-    content_type: Option<String>,
+    content_type: String,
     body: String,
+    /// The page had more than the bytes that were read.
+    cut: bool,
     raw: bool,
 }
 
 /// GET one http or https URL and follow its redirects. The host makes the
 /// request, so the network rules that bind the interpreter do not apply.
-fn fetch(url: &str, raw: bool, cancellation: &Cancellation) -> Result<Fetched> {
+/// The body is read up to `limit` bytes, and only when it is text.
+fn fetch(url: &str, raw: bool, limit: usize, cancellation: &Cancellation) -> Result<Fetched> {
     let target = url::Url::parse(url).map_err(|error| format!("web.fetch url: {error}"))?;
     if !matches!(target.scheme(), "http" | "https") {
         return Err(format!(
@@ -956,16 +969,37 @@ fn fetch(url: &str, raw: bool, cancellation: &Cancellation) -> Result<Fetched> {
             .timeout(Duration::from_secs(30))
             .build()?;
         let request = async {
-            let response = client.get(target).send().await?;
-            Ok::<_, reqwest::Error>(Fetched {
+            let mut response = client.get(target).send().await?;
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            if !content_type.as_deref().is_some_and(textual) {
+                return Err(format!(
+                    "web.fetch reads text, not {}",
+                    content_type
+                        .as_deref()
+                        .unwrap_or("a page without a Content-Type")
+                )
+                .into());
+            }
+            let content_type = content_type.unwrap_or_default();
+            let mut bytes = Vec::new();
+            while bytes.len() <= limit {
+                let Some(chunk) = response.chunk().await? else {
+                    break;
+                };
+                bytes.extend_from_slice(&chunk);
+            }
+            let cut = bytes.len() > limit;
+            bytes.truncate(limit);
+            Ok::<_, Box<dyn std::error::Error>>(Fetched {
                 url: response.url().to_string(),
                 status: response.status().as_u16(),
-                content_type: response
-                    .headers()
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_owned),
-                body: response.text().await?,
+                cut,
+                body: decode(&bytes, &content_type),
+                content_type,
                 raw,
             })
         };
@@ -980,13 +1014,41 @@ fn fetch(url: &str, raw: bool, cancellation: &Cancellation) -> Result<Fetched> {
     })
 }
 
+/// Whether a `Content-Type` says the body is text a program can read.
+fn textual(kind: &str) -> bool {
+    let kind = kind
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let (nature, subtype) = kind.split_once('/').unwrap_or((kind.as_str(), ""));
+    nature == "text"
+        || ["json", "xml", "javascript", "yaml"]
+            .iter()
+            .any(|known| subtype.ends_with(known))
+}
+
+/// The bytes of a page as text, decoded the way its `Content-Type` says and
+/// as UTF-8 otherwise.
+fn decode(bytes: &[u8], kind: &str) -> String {
+    let charset = kind.split(';').find_map(|part| {
+        let (name, label) = part.trim().split_once('=')?;
+        name.eq_ignore_ascii_case("charset")
+            .then(|| encoding_rs::Encoding::for_label(label.trim_matches('"').as_bytes()))
+            .flatten()
+    });
+    let encoding = encoding_rs::Encoding::for_bom(bytes)
+        .map_or(charset.unwrap_or(encoding_rs::UTF_8), |(encoding, _)| {
+            encoding
+        });
+    encoding.decode(bytes).0.into_owned()
+}
+
 /// Archive the body of a fetched page. The caller sees its first
 /// `result_bytes` bytes and reads the rest with `output.lines(outputId)`.
 fn store(history: &History, fetched: Fetched, result_bytes: usize) -> Result<Value> {
-    let html = fetched
-        .content_type
-        .as_deref()
-        .is_some_and(|kind| kind.contains("html"));
+    let html = fetched.content_type.contains("html");
     let (extension, body) = match (html, fetched.raw) {
         (true, false) => (
             "md",
@@ -1012,7 +1074,7 @@ fn store(history: &History, fetched: Fetched, result_bytes: usize) -> Result<Val
         "contentType": fetched.content_type,
         "text": &body[..cut],
         "outputId": output_id,
-        "truncated": cut < body.len(),
+        "truncated": fetched.cut || cut < body.len(),
     }))
 }
 /// Run one `agent.*` request. Waiting and event streams run on their own

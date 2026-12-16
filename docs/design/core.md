@@ -86,7 +86,7 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 
 内部请求枚举还包含用于跨会话协作与组编排的 `session.list`、`session.status`、`session.events`、`session.send`、`session.ask`、`session.reply`、`session.control`、`session.cancel`、`session.watch`、`session.unwatch` 与 `group.get`、`group.add`、`group.members`、`group.send`、`group.wait`、`group.cancel`，目标的 `goal.get`、`goal.set`、`goal.done`，Todo 的 `todo.get`、`todo.set`、`todo.update`，模式与计划审批的 `mode.get`、`plan.propose`，以及定时任务 `schedule.add`、`schedule.list`、`schedule.remove`，语义见 [Agents](agents.md)、[Orchestration](orchestration.md)、[Daemon](daemon.md) 与 [Python 库](python.md)。`user.ask {questions}` 向用户提结构化问题：Daemon 托管时打开 `kind="question"` 的待决定事项，在独立线程上等待回答，不阻塞同一执行的其他宿主请求；本地 foreground 回合返回 `denied`。`plan.propose` 用同一套问题机制提交计划：只在 plan 模式可用，三个选项为“批准并执行”“继续修改”“留在 plan”；选“批准并执行”时立即写入切回 build 的 `mode_changed` 并返回“已批准，开始执行”，同一回合继续执行，下一次执行按新 sandbox 策略重建解释器，其他选择返回用户选择与自由文本。
 
-网页抓取由宿主直接发出 HTTP 请求：只发 GET，跟随重定向，30 秒超时，只接受 http 和 https。请求不经过解释器所在的进程，所以不受解释器的网络限制。HTML 用 htmd 转成 Markdown，正文写入产物存储；返回值里的 `text` 只带前 `[execution].result_bytes` 字节，完整内容用 `output lines <outputId>` 读取。
+网页抓取由宿主直接发出 HTTP 请求：只发 GET，跟随重定向，30 秒超时，只接受 http 和 https。请求不经过解释器所在的进程，所以不受解释器的网络限制。正文最多读取 `[execution].result_bytes` 的 256 倍（默认 4 MiB），余下部分丢弃；`Content-Type` 不是文本类（`text/*`、JSON、XML、JavaScript、YAML）时返回 `invalid`，不做有损解码。HTML 用 htmd 转成 Markdown，正文写入产物存储；返回值里的 `text` 只带前 `[execution].result_bytes` 字节，完整内容用 `output lines <outputId>` 读取，页面被截断或被丢弃时 `truncated` 为真。
 
 `PRAXIS_HOST` 只提供回连通道，不改变 CLI 命令解析，回合内运行 `praxis exec` 与在终端中含义相同，见 [CLI 宿主命令](cli.md#宿主命令)；sandbox 开启时这类命令连不上 Daemon，见下文“Sandbox 与越权”。模型启动的程序继承会话和回合引用，外部终端仍显式指定会话。
 

@@ -679,12 +679,12 @@ fn unknown_function_returns_feedback_and_turn_recovers() -> Result<()> {
 
 /// Answer one request per page on a local port and return the base URL. The
 /// thread ends after the last page.
-fn serve_pages(pages: &[(&str, &str)]) -> String {
+fn serve_pages(pages: &[(&str, &[u8])]) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let pages: Vec<(String, String)> = pages
+    let pages: Vec<(String, Vec<u8>)> = pages
         .iter()
-        .map(|(kind, body)| (kind.to_string(), body.to_string()))
+        .map(|(kind, body)| (kind.to_string(), body.to_vec()))
         .collect();
     thread::spawn(move || {
         for (kind, body) in pages {
@@ -699,10 +699,11 @@ fn serve_pages(pages: &[(&str, &str)]) -> String {
             }
             write!(
                 stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             )
             .unwrap();
+            stream.write_all(&body).unwrap();
         }
     });
     base
@@ -712,11 +713,11 @@ fn serve_pages(pages: &[(&str, &str)]) -> String {
 fn web_fetch_converts_html_and_archives_the_whole_page() {
     let page = "<html><head><style>p{color:red}</style></head><body><h1>Hello</h1><p>world <a href=\"/x\">link</a></p><script>let x = 0;</script></body></html>";
     let base = serve_pages(&[
-        ("text/html; charset=utf-8", page),
-        ("text/html", page),
-        ("application/json", "{\"a\":1}"),
-        ("text/html", page),
-        ("text/html", page),
+        ("text/html; charset=utf-8", page.as_bytes()),
+        ("text/html", page.as_bytes()),
+        ("application/json", b"{\"a\":1}".as_slice()),
+        ("text/html", page.as_bytes()),
+        ("text/html", page.as_bytes()),
     ]);
     let dir = tempfile::tempdir().unwrap();
     let out = run_calls(
@@ -787,6 +788,41 @@ fn web_fetch_converts_html_and_archives_the_whole_page() {
         out[1]["output"].as_str().unwrap(),
         format!("{}\n", markdown.len())
     );
+}
+
+#[test]
+fn web_fetch_stops_at_a_limit_and_refuses_what_is_not_text() {
+    // `中文` in GBK.
+    let chinese = [0xd6, 0xd0, 0xce, 0xc4];
+    let big = vec![b'a'; 300 * 1024];
+    let base = serve_pages(&[
+        ("text/plain", &big),
+        ("application/octet-stream", b"abc".as_slice()),
+        ("image/png", b"abc".as_slice()),
+        ("text/plain; charset=gbk", &chinese),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let out = run_calls(
+        dir.path(),
+        "result_bytes=1024",
+        vec![
+            py(&format!(
+                "page = await praxis.web.fetch({base:?})\nprint(page.truncated, len(page.text))\nprint((await praxis.output.lines(page.outputId)).nextOffset)"
+            )),
+            py(&format!(
+                "for kind in ['application/octet-stream', 'image/png']:\n    try:\n        await praxis.web.fetch({base:?})\n    except ValueError as exc:\n        print('ValueError', exc)"
+            )),
+            py(&format!("print((await praxis.web.fetch({base:?})).text)")),
+        ],
+    );
+    // 256 times result_bytes are kept; the rest of the page is dropped.
+    assert_eq!(out[0]["output"].as_str().unwrap(), "True 1024\n262144\n");
+    let refused = out[1]["output"].as_str().unwrap();
+    assert!(
+        refused.matches("ValueError web.fetch").count() == 2,
+        "{refused}"
+    );
+    assert_eq!(out[2]["output"].as_str().unwrap(), "中文\n");
 }
 
 /// One turn in a session whose configuration, hooks directory and workspace

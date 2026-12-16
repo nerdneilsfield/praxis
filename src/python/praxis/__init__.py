@@ -539,8 +539,9 @@ class web:
     async def fetch(url, *, raw=False):
         """GET 一个 http 或 https 地址，跟随重定向，30 秒超时。
 
-        HTML 转成 Markdown，其余类型原样返回；raw 为真时不转换。url 是重定向
-        之后的最终地址。
+        HTML 转成 Markdown，其余文本类型原样返回；raw 为真时不转换。只接受
+        文本类的 Content-Type，其余抛 ValueError；正文最多读取 result_bytes 的
+        256 倍，余下丢弃并置 truncated。url 是重定向之后的最终地址。
         """
         return _take(Fetched, await _call("web.fetch", url=url, raw=raw or None))
 
