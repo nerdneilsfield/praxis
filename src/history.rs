@@ -2408,7 +2408,7 @@ impl History {
     /// to no turn.
     pub fn peek_turn(&self) -> Result<String> {
         let turns: i64 = self.db.query_row(
-            "SELECT COUNT(DISTINCT turn_id) FROM events WHERE session_id=?1 AND turn_id NOT IN ('context-fold','context-pin','inbox','undo','goal','auto','mode','sandbox') AND turn_id NOT LIKE 'compact-%' AND kind NOT IN ('inbox_steered','inbox_redirected','turn_started','group_changed','question_asked')",
+            "SELECT COUNT(DISTINCT turn_id) FROM events WHERE session_id=?1 AND turn_id NOT IN ('context-fold','context-pin','inbox','undo','goal','auto','mode','sandbox','btw') AND turn_id NOT LIKE 'compact-%' AND kind NOT IN ('inbox_steered','inbox_redirected','turn_started','group_changed','question_asked')",
             [&self.session],
             |r| r.get(0),
         )?;
@@ -2692,14 +2692,16 @@ impl History {
         .next())
     }
 
-    pub(crate) fn restore_events(&self, after: i64) -> Result<Vec<Event>> {
+    /// The events a turn replays. `open` also takes the turn that has not
+    /// ended yet.
+    pub(crate) fn restore_events(&self, after: i64, open: bool) -> Result<Vec<Event>> {
         query_events(
             &self.db,
             "SELECT rowid,seq,turn_id,kind,payload FROM events AS e WHERE e.session_id=?1 \
              AND e.seq>=?2 AND e.kind IN ('user_message','model_output','execution_finished','turn_failed','turn_cancelled') \
-             AND e.turn_id IN (SELECT turn_id FROM events WHERE session_id=?1 AND (kind IN ('turn_finished','turn_cancelled','turn_failed') OR (kind='execution_finished' AND json_extract(payload,'$.unknown')=1))) \
+             AND (?3 OR e.turn_id IN (SELECT turn_id FROM events WHERE session_id=?1 AND (kind IN ('turn_finished','turn_cancelled','turn_failed') OR (kind='execution_finished' AND json_extract(payload,'$.unknown')=1)))) \
              ORDER BY e.seq",
-            params![&self.session, after],
+            params![&self.session, after, open],
         )
     }
 

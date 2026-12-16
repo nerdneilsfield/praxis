@@ -198,13 +198,13 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 
 ### 斜杠命令
 
-斜杠命令只在 TUI 输入框内解析。会话有活动回合运行时，除 `/steer`、`/redirect`、`/requeue`、`/cancel`、`/copy`、`/diff`、`/help`、`/doctor`、`/version`、`/new`、`/close`、`/board`、`/sessions`、`/name`、`/watches`、`/jobs`、`/todo`、`/plan`、`/sandbox`、`/schedule`、`/auto`、`/grill`、`/auth status`、`/quit` 以及不带修改参数的查询命令（`/effort`、`/goal`、`/context`、`/usage`、`/config`、`/trust`、`/skills`、`/mcp`）外，其余会改变会话或认证状态的命令（`/model`、`/effort <level>`、`/goal <text>|clear`、`/fold`、`/unfold`、`/pin`、`/unpin`、`/reload`、`/compact`、`/refine`、`/distill`、`!sh`、`!py`、`/revert`、`/fork`、`/login`、`/logout`、`/auth use`、`/models`）会被拒绝并提示 `等待当前回合结束`，保留草稿待回合空闲后再执行。
+斜杠命令只在 TUI 输入框内解析。会话有活动回合运行时，除 `/steer`、`/redirect`、`/requeue`、`/cancel`、`/copy`、`/diff`、`/help`、`/doctor`、`/version`、`/new`、`/close`、`/board`、`/sessions`、`/name`、`/watches`、`/jobs`、`/todo`、`/plan`、`/sandbox`、`/schedule`、`/btw`、`/auto`、`/grill`、`/auth status`、`/quit` 以及不带修改参数的查询命令（`/effort`、`/goal`、`/context`、`/usage`、`/config`、`/trust`、`/skills`、`/mcp`）外，其余会改变会话或认证状态的命令（`/model`、`/effort <level>`、`/goal <text>|clear`、`/fold`、`/unfold`、`/pin`、`/unpin`、`/reload`、`/compact`、`/refine`、`/distill`、`!sh`、`!py`、`/revert`、`/fork`、`/login`、`/logout`、`/auth use`、`/models`）会被拒绝并提示 `等待当前回合结束`，保留草稿待回合空闲后再执行。
 
 | 类别 | 命令 |
 | --- | --- |
 | 帮助与诊断 | `/help`、`/doctor`（别名 `/status`）、`/version`、`/quit`（别名 `/exit`） |
 | 账户与模型 | `/login`（可选 `<provider> [--account <name>]` 或 `custom [<provider>] [--account <name>]`）、`/logout <provider> [--account <name>]`、`/auth use <provider> [--account <name>]`、`/auth status`、`/models [refresh]`、`/model [<name>]`、`/effort [<level>]` |
-| 多会话与标签页 | `/new`、`/close`、`/board`、`/sessions`（别名 `/resume`）、`/name <名字>`、`/watches`、`/jobs`、`/schedule [<spec> <prompt>]`（`<spec>` 支持 `10m`、`every:30m`、`"cron:0 9 * * 1-5"`）、`/fork` |
+| 多会话与标签页 | `/new`、`/close`、`/board`、`/sessions`（别名 `/resume`）、`/name <名字>`、`/watches`、`/jobs`、`/schedule [<spec> <prompt>]`（`<spec>` 支持 `10m`、`every:30m`、`"cron:0 9 * * 1-5"`）、`/fork [<prompt>]`（带 `<prompt>` 时切换到分叉后立即把它作为分叉的第一条消息发送）、`/btw <question>`（旁路提问，答复显示在可 `Esc` 关闭的浮层里，不进入对话、不影响运行中的回合，回合运行中也可用；用量记入 `model_usage`，`purpose` 为 `btw`） |
 | 回合与收件箱控制 | `/cancel`、`/steer <text>`、`/redirect <text>`、`/requeue <seq>` |
 | 结果与撤销 | `/copy`（本机 macOS 用 `pbcopy`，其余环境经 OSC 52 复制最后答复）、`/diff`（相对 `HEAD` 含未跟踪文件）、`/revert` |
 | 上下文与记忆 | `/context`、`/usage`、`/fold [<seq>]`、`/unfold`、`/pin <seq>`、`/unpin <seq>`、`/compact`、`/reload`、`/refine [global]`、`/distill <goal>` |

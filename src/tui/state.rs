@@ -185,7 +185,12 @@ pub enum Effect {
     /// A login form was filled in.
     Form(FormKind, Vec<String>),
     Copy(String),
-    Fork(String),
+    Fork(String, Option<String>),
+    /// `/btw`
+    Btw {
+        session: String,
+        question: String,
+    },
     /// Show a session in a tab of its own, or an empty new session.
     Open(Option<String>),
     /// Close the shown tab.
@@ -1614,6 +1619,17 @@ impl Tab {
         }));
     }
 
+    pub fn show_btw(&mut self, question: &str, answer: &str) {
+        let lines = answer
+            .lines()
+            .map(|l| ratatui::text::Line::from(l.to_owned()))
+            .collect();
+        self.popups.push(Popup::Pager(Pager::new(
+            &format!("/btw {question}"),
+            PagerSource::Lines(lines),
+        )));
+    }
+
     pub fn show_diff(&mut self, lines: Vec<ratatui::text::Line<'static>>) {
         self.popups
             .push(Popup::Pager(Pager::new("差异", PagerSource::Lines(lines))));
@@ -1774,7 +1790,14 @@ impl Tab {
             Command::Close => vec![Effect::Close],
             Command::Board => vec![Effect::Board],
             Command::Sessions => vec![Effect::Sessions],
-            Command::Fork => vec![Effect::Fork(self.session.clone().ok_or("没有活动会话")?)],
+            Command::Fork(prompt) => vec![Effect::Fork(
+                self.session.clone().ok_or("没有活动会话")?,
+                prompt,
+            )],
+            Command::Btw(question) => vec![Effect::Btw {
+                session: self.session.clone().ok_or("没有活动会话")?,
+                question,
+            }],
             Command::Cancel => {
                 if !self.busy {
                     return Err("没有活动回合".into());

@@ -13,18 +13,19 @@ use super::{
         InboxQueueParams, InboxQueueResult, InboxRedirectParams, InboxRedirectResult,
         InboxSteerParams, InboxSteerResult, ModelsListParams, Origin, RpcErrorCode, RpcErrorData,
         ScheduleAddParams, ScheduleInfo, ScheduleListParams, ScheduleListResult,
-        ScheduleRemoveParams, SessionCreateParams, SessionCreateResult, SessionEvent,
-        SessionForkResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
-        SessionNameParams, SessionNameResult, SessionPeerControlParams, SessionPeerStatusResult,
-        SessionPeersResult, SessionPendingResult, SessionQuestionReplyParams, SessionReplyResult,
-        SessionResolveParams, SessionResolveResult, SessionRevertResult, SessionRunState,
-        SessionSummary, SessionUnwatchParams, SessionWatchInfo, SessionWatchParams,
-        SessionWatchResult, SessionWatchesParams, SessionWatchesResult,
-        SessionWorktreeRemoveParams, SessionsListParams, SessionsListResult, TrustStatusKind,
-        TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
-        WorkspaceCompleteParams, WorkspaceCompleteResult, WorkspaceConfigParams,
-        WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceDiffStatus, WorkspaceListParams,
-        WorkspaceListResult, WorkspaceTrustParams, WorkspaceTrustResult,
+        ScheduleRemoveParams, SessionBtwParams, SessionBtwResult, SessionCreateParams,
+        SessionCreateResult, SessionEvent, SessionForkResult, SessionHistoryParams,
+        SessionHistoryResult, SessionIdParams, SessionNameParams, SessionNameResult,
+        SessionPeerControlParams, SessionPeerStatusResult, SessionPeersResult,
+        SessionPendingResult, SessionQuestionReplyParams, SessionReplyResult, SessionResolveParams,
+        SessionResolveResult, SessionRevertResult, SessionRunState, SessionSummary,
+        SessionUnwatchParams, SessionWatchInfo, SessionWatchParams, SessionWatchResult,
+        SessionWatchesParams, SessionWatchesResult, SessionWorktreeRemoveParams,
+        SessionsListParams, SessionsListResult, TrustStatusKind, TurnCancelParams,
+        TurnCancelResult, TurnStartParams, TurnStartResult, WorkspaceCompleteParams,
+        WorkspaceCompleteResult, WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult,
+        WorkspaceDiffStatus, WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams,
+        WorkspaceTrustResult,
     },
 };
 use crate::{
@@ -530,6 +531,28 @@ pub(super) fn session_fork(
         .fork()
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     Ok(SessionForkResult { session_id })
+}
+
+pub(super) fn session_btw(
+    svc: &Service,
+    params: SessionBtwParams,
+) -> std::result::Result<SessionBtwResult, ErrorObjectOwned> {
+    let ids = SessionIdParams {
+        session_id: params.session_id,
+        workspace: params.workspace,
+        config: params.config,
+        origin: params.origin,
+    };
+    let mut view = open_read_only(svc, &ids)?;
+    let ws = session_workspace(svc, &ids.session_id, ids.workspace.as_deref())?;
+    check_origin(svc, ids.origin.as_ref(), Permission::Message, Some(&ws))?;
+    let mut model = view
+        .model()
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    let text = view
+        .side_question(&mut model, &params.question)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    Ok(SessionBtwResult { text })
 }
 
 pub(super) fn sessions_list(

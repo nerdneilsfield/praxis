@@ -124,6 +124,14 @@ pub fn document() -> Value {
     add("session/fork", p, r);
 
     let p = generator
+        .subschema_for::<types::SessionBtwParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::SessionBtwResult>()
+        .to_value();
+    add("session/btw", p, r);
+
+    let p = generator
         .subschema_for::<types::SessionsListParams>()
         .to_value();
     let r = generator

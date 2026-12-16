@@ -103,6 +103,10 @@ pub(crate) struct Execute {
     pub operations: Vec<Value>,
 }
 
+/// What precedes a side question. The tools stay declared so that the request
+/// keeps the cached prefix of the turns.
+const SIDE_QUESTION: &str = "Side question from the user (`/btw`). Answer it briefly from the conversation above, in one reply and without calling tools: no tool call is run here. This exchange is not added to the conversation, and the main work, which may still be running, goes on without it.";
+
 /// The approver of a turn nobody can be asked in: it refuses everything.
 struct Refuse;
 
@@ -2508,6 +2512,12 @@ impl Session {
 
     /// Recover settled turns, pairing interrupted calls without replaying them.
     fn restore(&self) -> Result<Vec<PromptItem>> {
+        self.replay(false)
+    }
+
+    /// The conversation as the history has it. `open` also takes the turn
+    /// that is still running, whose calls without a result are still running.
+    fn replay(&self, open: bool) -> Result<Vec<PromptItem>> {
         let boundary = self.history.latest_context_compact()?;
         let replay_from = boundary
             .as_ref()
@@ -2541,7 +2551,7 @@ impl Session {
                 input.push(pinned_item(seq, &text));
             }
         }
-        let events = self.history.restore_events(replay_from)?;
+        let events = self.history.restore_events(replay_from, open)?;
         let mut pending = Vec::<(Value, i64, String)>::new();
         let mut skipped_calls: HashSet<String> = HashSet::new();
         let mut skipped_empty = 0usize;
@@ -2678,6 +2688,15 @@ impl Session {
                 _ => {}
             }
         }
+        if open {
+            for (id, seq, turn) in pending.drain(..) {
+                input.push(PromptItem::event(
+                    json!({"type":"function_call_output","call_id":id,"output":"still running: no result yet"}),
+                    seq,
+                    turn,
+                ));
+            }
+        }
         flush(&mut input, &mut pending, &mut deferred_notes);
         Ok(input)
     }
@@ -2686,6 +2705,37 @@ impl Session {
         for (id, seq, turn) in pending.drain(..) {
             input.push(PromptItem::event(json!({"type":"function_call_output","call_id":id,"output":"interrupted: result unknown"}),seq,turn));
         }
+    }
+
+    /// Answer a side question about the conversation as the history has it,
+    /// a running turn included, in one model response. The request keeps the
+    /// instructions, tools and tool choice of a turn so the provider's cache
+    /// serves its prefix. Only the usage is written: neither the question nor
+    /// the answer joins the conversation.
+    pub(crate) fn side_question(
+        &mut self,
+        model: &mut impl Provider,
+        question: &str,
+    ) -> Result<String> {
+        let input = self.replay(true)?;
+        let mut view = self.view(&input)?.into_owned();
+        view.push(note_item(
+            format!("{SIDE_QUESTION}\n\n{question}"),
+            self.history.last_seq(),
+            "btw",
+        ));
+        let snapshot = self.history.snapshot()?;
+        let response = model.respond(json!({
+            "input": context_budget::values(&view),
+            "instructions": snapshot.instructions(),
+            "tools": snapshot.tools(),
+            "tool_choice": "auto",
+            "turn_id": "btw",
+            "store": false,
+            "stream": true
+        }))?;
+        self.record_response_usage(&response, "btw", Some("btw"))?;
+        Ok(final_text(&response.output))
     }
 }
 

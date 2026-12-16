@@ -43,6 +43,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `session/create` | `workspace`、`model?`、`effort?`、`base_url?`、`config?` | `{session_id, model, effort, name}`。`name` 是创建时分配的绰号，没有则为 null |
 | `session/revert` | `session_id`、`workspace?`、`config?` | 写入 `decision_opened` 后挂起等待回答或超时，完成后返回 `{text}` |
 | `session/fork` | `session_id`、`workspace?`、`config?` | `{session_id}` |
+| `session/btw` | `session_id`、`question`、`workspace?`、`config?` | `{text}`。旁路提问：以会话已提交历史（含仍在运行的回合，没有结果的调用记为 `still running`）加上问题发起一次不允许调用工具的模型请求，请求沿用回合的 instructions、tools 与 tool_choice 以命中 prompt cache。只读打开会话，不占写锁，因此回合运行中也可调用；问题和答复都不写入历史，只写一条 `purpose` 为 `btw` 的 `model_usage`。需要 `message` 权限；答复在完成后一次返回，不推送增量 |
 | `sessions/list` | `workspace?`、`all?`、`config?` | `{sessions: [...]}`，含 `session_id`、`workspace`、`project`、`last_seq`、`state`、`turn_id`、`pending`、`parent`、`name`、`group`、`title`、`failed`、`children`、`waiting`、`depth`、`unattended`、`limited`。`all` 不为真且无 `origin` 时 `workspace` 必填；传入的 `workspace` 先解析成 `project` 再过滤，远程无 `workspace` 时按已放行项目过滤 |
 | `session/show`、`session/usage`、`session/context`、`session/reply`、`session/pending` | `session_id`、`workspace?`、`config?` | 与 CLI 同名查询的 `--json` 输出一致 |
 | `session/history` | `session_id`、`after`（`>= 0`）、`limit?` | `{events: [...]}`，每项含 `seq`、`cursor`、`turn_id`、`kind`、`payload` |

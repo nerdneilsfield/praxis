@@ -282,6 +282,18 @@ fn conversation_tools_copy_revert_fork_and_resume() {
     ui.enter("/status");
     ui.wait(&original);
     ui.wait(reply);
+
+    // A side question opens an overlay; Esc closes it. A fork with a prompt
+    // sends it as the fork's first message.
+    ui.enter("/btw SIDE-QUESTION");
+    ui.wait("/btw SIDE-QUESTION");
+    ui.send("\x1b");
+    ui.wait_idle();
+    ui.enter("/fork FORK-PROMPT");
+    ui.wait("已分叉");
+    ui.wait("FORK-PROMPT");
+    ui.wait_idle();
+    assert_ne!(ui.session(), original);
     ui.send("\u{11}");
     ui.wait_exit();
 }

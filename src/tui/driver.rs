@@ -24,14 +24,15 @@ use crate::{
             InboxDismissParams, InboxDismissResult, InboxQueueParams, InboxQueueResult,
             InboxRedirectParams, InboxRedirectResult, InboxSteerParams, InboxSteerResult,
             ModelsListParams, ScheduleAddParams, ScheduleInfo, ScheduleListParams,
-            ScheduleListResult, ScheduleRemoveParams, SessionCreateParams, SessionCreateResult,
-            SessionForkResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
-            SessionNameParams, SessionNameResult, SessionNotification, SessionRevertResult,
-            SessionRunState, SessionSummary, SessionWatchesParams, SessionWatchesResult,
-            SessionsListParams, SessionsListResult, TurnCancelParams, TurnCancelResult,
-            TurnStartParams, TurnStartResult, WatchNotification, WorkspaceCompleteParams,
-            WorkspaceCompleteResult, WorkspaceConfigParams, WorkspaceDiffParams,
-            WorkspaceDiffResult, WorkspaceTrustParams, WorkspaceTrustResult,
+            ScheduleListResult, ScheduleRemoveParams, SessionBtwParams, SessionBtwResult,
+            SessionCreateParams, SessionCreateResult, SessionForkResult, SessionHistoryParams,
+            SessionHistoryResult, SessionIdParams, SessionNameParams, SessionNameResult,
+            SessionNotification, SessionRevertResult, SessionRunState, SessionSummary,
+            SessionWatchesParams, SessionWatchesResult, SessionsListParams, SessionsListResult,
+            TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
+            WatchNotification, WorkspaceCompleteParams, WorkspaceCompleteResult,
+            WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceTrustParams,
+            WorkspaceTrustResult,
         },
     },
     schedule::format_local,
@@ -125,7 +126,8 @@ enum Msg {
     ),
     SchedulesDone(u64, std::result::Result<Vec<popup::PickerRow>, String>),
     ProvidersDone(std::result::Result<Vec<popup::PickerRow>, String>),
-    ForkDone(std::result::Result<String, String>),
+    ForkDone(std::result::Result<String, String>, Option<String>),
+    BtwDone(String, std::result::Result<String, String>),
     PeekDone(String, Selection, Vec<history::Event>, Option<String>),
     BoardDone(std::result::Result<BoardData, String>),
     DiffDone(std::result::Result<String, String>),
@@ -775,10 +777,20 @@ impl Driver {
                 }
                 Vec::new()
             }
-            Msg::ForkDone(result) => {
+            Msg::BtwDone(question, result) => {
+                match result {
+                    Ok(answer) => self.app.show_btw(&question, &answer),
+                    Err(error) => self.app.hint = Some(error),
+                }
+                Vec::new()
+            }
+            Msg::ForkDone(result, prompt) => {
                 match result {
                     Ok(fork) => {
                         self.open(Some(fork.clone()));
+                        if prompt.is_some() {
+                            self.app.initial = prompt;
+                        }
                         self.app.notice(format!(
                             "已分叉 · {}",
                             fork.chars().take(8).collect::<String>()
@@ -1359,7 +1371,7 @@ impl Driver {
                     self.app.hint = Some(error.to_string());
                 }
             }
-            Effect::Fork(id) => {
+            Effect::Fork(id, prompt) => {
                 tokio::spawn(async move {
                     let res = async {
                         let client = rpc_connect(&target, client).await?;
@@ -1378,7 +1390,31 @@ impl Driver {
                         Ok::<_, String>(forked.session_id)
                     }
                     .await;
-                    let _ = tx.send(Msg::ForkDone(res));
+                    let _ = tx.send(Msg::ForkDone(res, prompt));
+                });
+            }
+            Effect::Btw { session, question } => {
+                self.app.hint = Some("/btw …".into());
+                tokio::spawn(async move {
+                    let result = async {
+                        let client = rpc_connect(&target, client).await?;
+                        let answer: SessionBtwResult = client
+                            .request(
+                                "session/btw",
+                                SessionBtwParams {
+                                    session_id: session,
+                                    question: question.clone(),
+                                    workspace: Some(cfg.workspace.to_string_lossy().into_owned()),
+                                    config: cfg_path(&cfg),
+                                    origin: None,
+                                },
+                            )
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())?;
+                        Ok::<_, String>(answer.text)
+                    }
+                    .await;
+                    let _ = tx.send(Msg::BtwDone(question, result));
                 });
             }
             Effect::Open(session) => self.open(session),

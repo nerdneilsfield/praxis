@@ -9,10 +9,11 @@ use praxis::{
         client::RpcClient,
         types::{
             DecisionAnswerParams, DecisionAnswerResult, InboxQueueParams, InboxQueueResult, Origin,
-            ScheduleListParams, ScheduleListResult, SessionCreateParams, SessionCreateResult,
-            SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionNotification,
-            SessionRunState, SessionsListParams, TrustStatusKind, TurnStartParams, TurnStartResult,
-            WatchNotification, WorkspaceTrustParams, WorkspaceTrustResult,
+            ScheduleListParams, ScheduleListResult, SessionBtwParams, SessionBtwResult,
+            SessionCreateParams, SessionCreateResult, SessionHistoryParams, SessionHistoryResult,
+            SessionIdParams, SessionNotification, SessionRunState, SessionsListParams,
+            TrustStatusKind, TurnStartParams, TurnStartResult, WatchNotification,
+            WorkspaceTrustParams, WorkspaceTrustResult,
         },
     },
 };
@@ -527,6 +528,135 @@ async fn wait_turn_started(
             return Ok(turn_id);
         }
     }
+}
+
+#[tokio::test]
+async fn rpc_btw_answers_during_a_turn_without_touching_history() -> Result<()> {
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let ws_str = workspace.display().to_string();
+    let cfg_str = config_path.display().to_string();
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-rpc-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let _: WorkspaceTrustResult = client
+        .request(
+            "workspace/trust",
+            WorkspaceTrustParams {
+                workspace: ws_str.clone(),
+                set: Some(true),
+                origin: None,
+            },
+        )
+        .await?;
+    let turn: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: ws_str.clone(),
+                turn: TurnOp::Message("run the slow job".into()),
+                session_id: None,
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str.clone()),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    let mut sub = client.subscribe_session(&turn.session_id, 0).await?;
+    gateway.next_request().await?;
+    gateway.respond(json!([{
+        "type": "function_call",
+        "name": "shell",
+        "call_id": "slow",
+        "arguments": json!({"command": "sleep 3"}).to_string()
+    }]))?;
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), sub.next()).await? {
+            Some(Ok(SessionNotification::Event { kind, .. })) if kind == "execution_started" => {
+                break;
+            }
+            Some(Ok(_)) => {}
+            other => return Err(format!("expected execution_started, got {other:?}").into()),
+        }
+    }
+
+    let ask = client.request::<_, SessionBtwResult>(
+        "session/btw",
+        SessionBtwParams {
+            session_id: turn.session_id.clone(),
+            question: "what is running right now?".into(),
+            workspace: Some(ws_str.clone()),
+            config: Some(cfg_str.clone()),
+            origin: None,
+        },
+    );
+    let serve = async {
+        let request = gateway.next_request().await?;
+        gateway.respond(final_answer("a sleep"))?;
+        Result::Ok(request)
+    };
+    let (answer, request) = tokio::join!(ask, serve);
+    assert_eq!(answer?.text, "a sleep");
+    let request = request?;
+    let input = request["input"].as_array().ok_or("no input")?;
+    assert!(
+        input
+            .iter()
+            .any(|item| item["type"] == "function_call" && item["call_id"] == "slow"),
+        "{request}"
+    );
+    assert!(
+        input
+            .iter()
+            .any(|item| item["type"] == "function_call_output"
+                && item["output"]
+                    .as_str()
+                    .is_some_and(|o| o.contains("still running"))),
+        "{request}"
+    );
+    assert!(
+        input
+            .last()
+            .and_then(|item| item["content"].as_str())
+            .is_some_and(|text| text.contains("what is running right now?")),
+        "{request}"
+    );
+    assert!(request["tools"].as_array().is_some_and(|t| !t.is_empty()));
+
+    gateway.next_request().await?;
+    gateway.respond(final_answer("job done"))?;
+    wait_turn_finished(&mut sub, &turn.turn_id).await?;
+
+    let history: SessionHistoryResult = client
+        .request(
+            "session/history",
+            SessionHistoryParams {
+                session_id: turn.session_id,
+                after: 0,
+                limit: None,
+                origin: None,
+            },
+        )
+        .await?;
+    let dump = serde_json::to_string(&history.events)?;
+    assert!(!dump.contains("what is running right now?") && !dump.contains("a sleep"));
+    let usage = history
+        .events
+        .iter()
+        .filter(|event| event.kind == "model_usage")
+        .filter(|event| event.payload["purpose"] == "btw")
+        .count();
+    assert_eq!(usage, 1, "{dump}");
+    Ok(())
 }
 
 #[tokio::test]

@@ -44,7 +44,10 @@ pub enum Command {
     Close,
     Board,
     Sessions,
-    Fork,
+    /// `/fork [prompt]`
+    Fork(Option<String>),
+    /// `/btw <question>`
+    Btw(String),
     Cancel,
     Copy,
     Diff,
@@ -235,7 +238,8 @@ pub fn parse(input: &str) -> Result<Command> {
                     .into()
             }),
         "/jobs" => bare(Command::Jobs),
-        "/fork" => bare(Command::Fork),
+        "/fork" => Ok(Command::Fork((!arg.is_empty()).then(|| arg.to_owned()))),
+        "/btw" => Ok(Command::Btw(text_arg("/btw <question>")?)),
         "/cancel" => bare(Command::Cancel),
         "/copy" => bare(Command::Copy),
         "/diff" => bare(Command::Diff),
@@ -299,7 +303,7 @@ impl Command {
             Self::Turn(_)
                 | Self::Control(_)
                 | Self::Revert
-                | Self::Fork
+                | Self::Fork(_)
                 | Self::Auth(
                     AuthCommand::Login { .. }
                         | AuthCommand::LoginCustom { .. }
@@ -339,7 +343,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "设置本会话的 sandbox · [workspace-write|read-only|off]",
     ),
     ("/schedule", "列出或新增本会话定时任务 · [<spec> <prompt>]"),
-    ("/fork", "从当前会话分叉"),
+    ("/fork", "从当前会话分叉 · [prompt] 作为分叉的第一条消息"),
+    ("/btw", "旁路提问，不进入对话 · <question>"),
     ("/cancel", "取消当前回合"),
     ("/quit", "退出"),
     ("/steer", "补充给当前回合 · <text>"),

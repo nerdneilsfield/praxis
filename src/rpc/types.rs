@@ -442,6 +442,25 @@ pub struct SessionIdParams {
     pub origin: Option<Origin>,
 }
 
+/// Parameters for `session/btw`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionBtwParams {
+    pub session_id: String,
+    pub question: String,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub config: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `session/btw`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionBtwResult {
+    pub text: String,
+}
+
 /// Result for `session/revert`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionRevertResult {
