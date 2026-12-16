@@ -108,7 +108,7 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 
 解释器启动时绑定当时的策略。`/reload` 改变策略后，下一次执行会重建解释器，结果带 `stateReset`。子会话按父会话配置启动并继承相同的 `[sandbox]` 策略；父会话处于 `plan` 模式时，派生的子会话同样以 `plan` 模式启动。
 
-模型需要越出 sandbox 时（例如联网安装依赖、写工作区外的缓存），在 `shell` 或 `python` 调用里加 `escalate: true` 和一句 `justification`。`approval = "on-request"` 时，宿主打开一个 `kind = "escalate"` 的决定，摘要是理由，正文是完整程序；这个决定不受 `[decisions.*]` 超时规则影响，一直等到用户回答或回合取消。批准后，宿主用与常驻解释器相同的引导脚本起一个一次性进程，在 sandbox 外运行这段程序：Python 仍支持顶层 `await` 和 `praxis` 库，Bash 仍可调用 `praxis host`。这个进程不共享常驻解释器的变量、导入和当前目录，结束后即回收。拒绝时调用结果为 `{"error": "user denied escalation"}`；`approval = "never"` 时直接返回 `{"error": "escalation disabled by approval = never"}`。`mode = "off"` 时没有 sandbox，`escalate` 被忽略，程序照常在常驻解释器里运行。
+模型需要越出 sandbox 时（例如联网安装依赖、写工作区外的缓存），在 `shell` 或 `python` 调用里加 `escalate: true` 和一句 `justification`。`approval = "on-request"` 时，宿主打开一个 `kind = "escalate"` 的决定，摘要是理由，正文是完整程序；这个决定不受 `[decisions.*]` 超时规则影响，一直等到用户回答或回合取消。批准后，宿主用与常驻解释器相同的引导脚本起一个一次性进程，在 sandbox 外运行这段程序：Python 仍支持顶层 `await` 和 `praxis` 库，Bash 仍可调用 `praxis host`。这个进程不共享常驻解释器的变量、导入和当前目录，结束后即回收。它经 `process.start` 启动的后台进程仍按会话的 sandbox 策略运行：批准的只是这一个程序。拒绝时调用结果为 `{"error": "user denied escalation"}`；`approval = "never"` 时直接返回 `{"error": "escalation disabled by approval = never"}`。`mode = "off"` 时没有 sandbox，`escalate` 被忽略，程序照常在常驻解释器里运行。
 
 `praxis exec`（包括 `--foreground`）在终端上直接询问；标准输入不是终端时越权一律拒绝，模型收到上面的拒绝错误，回合照常继续。`--yes` 只接受写入和撤销确认，从不批准越权。本地派生的子会话等无人应答的场合同样按拒绝处理。
 

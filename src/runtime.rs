@@ -740,10 +740,11 @@ impl Kernels {
                                     ),
                                     Request::SkillsRead { name } => skills.read(&name)?,
                                     Request::SkillsList => skills.list(),
+                                    // The approval was for one program, not for what it starts.
                                     Request::ProcessStart { command } => history.processes().start(
                                         history,
                                         options,
-                                        sandbox,
+                                        &config.sandbox,
                                         env_references,
                                         &[json!(command)],
                                     )?,

@@ -2597,6 +2597,74 @@ async fn auto_mode_starts_a_turn_immediately_when_enabled_on_an_idle_session() -
 }
 
 #[tokio::test]
+async fn a_background_process_an_escalation_starts_stays_in_the_sandbox() -> Result<()> {
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    // Neither the workspace nor a temporary directory.
+    let outside = Path::new("/dev/shm").join(format!(
+        "background-{}",
+        root.path.file_name().unwrap().to_string_lossy()
+    ));
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-rpc-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let turn: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: workspace.display().to_string(),
+                turn: TurnOp::Message("start a background process".into()),
+                session_id: None,
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(config_path.display().to_string()),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    let mut sub = client.subscribe_session(&turn.session_id, 0).await?;
+    let call = |id: &str, args: Value| json!([{"type": "function_call", "name": "python", "call_id": id, "arguments": args.to_string()}]);
+    let program = format!(
+        "job = await praxis.process.start(\"touch '{}'\")\n\
+         print('exit', await job.wait(timeout=20))\n",
+        outside.display()
+    );
+    gateway.next_request().await?;
+    gateway.respond(call(
+        "approved",
+        json!({"code": program, "escalate": true, "justification": "run it"}),
+    ))?;
+    let opened = wait_decision(&mut sub, &turn.turn_id).await?;
+    let answer = DecisionAnswerParams {
+        session_id: turn.session_id.clone(),
+        decision_id: opened["decision_id"].as_str().unwrap().to_owned(),
+        accepted: true,
+        answers: None,
+        origin: None,
+    };
+    let _: DecisionAnswerResult = client.request("decision/answer", answer).await?;
+    let request = gateway.next_request().await?;
+    let output: Value = serde_json::from_str(&call_output(&request)?)?;
+    assert_eq!(output["exitCode"], 0, "{output}");
+    assert_eq!(output["output"], "exit 1\n", "{output}");
+    assert!(
+        !outside.exists(),
+        "the background process ran outside the sandbox"
+    );
+    gateway.respond(final_answer("done"))?;
+    wait_turn_finished(&mut sub, &turn.turn_id).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn auto_mode_requires_check_stops_on_budget_and_goal_done_and_skips_fork() -> Result<()> {
     let root = TempDir::new()?;
     let mut gateway = StubGateway::start()?;
