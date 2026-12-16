@@ -2,7 +2,7 @@
 //! removes it. The confirmation and the two small pickers are drawn inside the
 //! bottom area; the session picker and the pagers fill the screen.
 
-use super::theme;
+use super::{editor::Editor, theme};
 use crate::todo::TodoItem;
 use crate::{config::SandboxMode, rpc::types::QuestionAnswer};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -157,8 +157,10 @@ pub struct Ask {
     pub question: Question,
     pub page: usize,
     pub picks: Vec<Pick>,
-    /// The line of "other" takes the keys.
+    /// The line of "other", or the whole question when it has no options.
     pub typing: bool,
+    /// What is being typed. Newline and submit match the main input.
+    pub editor: Editor,
     /// The text of "other" before typing; Esc puts it back.
     saved: String,
     /// The first row drawn. Drawing keeps it in range.
@@ -185,6 +187,7 @@ impl Ask {
             page: 0,
             picks,
             typing: false,
+            editor: Editor::new(),
             saved: String::new(),
             top: Cell::new(0),
             follow: false,
@@ -205,33 +208,34 @@ impl Ask {
         let page = self.page;
         let multi = self.item().multi;
         if self.typing {
-            let pick = &mut self.picks[page];
             let text_only = self.question.items[page].text_only();
+            if self.editor.key(key) {
+                self.picks[page].text = self.editor.text();
+                return None;
+            }
             match key.code {
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    return Some(None);
+                }
                 // A text box has no list to go back to.
                 KeyCode::Esc if text_only => return Some(None),
                 KeyCode::Esc => {
                     self.typing = false;
-                    pick.text = std::mem::take(&mut self.saved);
+                    let saved = std::mem::take(&mut self.saved);
+                    self.picks[page].text = saved.clone();
+                    self.editor.set(&saved);
                 }
-                KeyCode::Enter if text_only && pick.text.trim().is_empty() => {}
-                KeyCode::Enter => {
+                KeyCode::Enter if key.modifiers.is_empty() && self.editor.is_blank() => {}
+                KeyCode::Enter if key.modifiers.is_empty() => {
+                    let text = self.editor.expanded();
+                    let pick = &mut self.picks[page];
+                    pick.text = text;
                     self.typing = false;
                     pick.other = !pick.text.trim().is_empty();
                     if pick.other && !multi {
                         pick.picked.fill(false);
                         return self.next();
                     }
-                }
-                KeyCode::Backspace => {
-                    pick.text.pop();
-                }
-                KeyCode::Char(ch)
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
-                    pick.text.push(ch);
                 }
                 _ => {}
             }
@@ -285,7 +289,8 @@ impl Ask {
 
     pub fn paste(&mut self, text: &str) {
         if self.typing {
-            self.picks[self.page].text.push_str(text.trim());
+            self.editor.paste(text);
+            self.picks[self.page].text = self.editor.text();
         }
     }
 
@@ -296,6 +301,9 @@ impl Ask {
     }
 
     fn show(&mut self, page: usize) {
+        if self.typing {
+            self.picks[self.page].text = self.editor.expanded();
+        }
         self.page = page;
         self.top.set(0);
         self.follow = false;
@@ -307,6 +315,7 @@ impl Ask {
 
     fn type_other(&mut self) {
         self.saved = self.picks[self.page].text.clone();
+        self.editor.set(&self.saved);
         self.typing = true;
         self.follow = true;
     }
@@ -561,6 +570,8 @@ impl TodoEdit {
     }
 }
 
+// Ask owns the text area, which is larger than the other popups.
+#[allow(clippy::large_enum_variant)]
 pub enum Popup {
     Confirm(Confirm),
     Ask(Ask),
@@ -726,6 +737,7 @@ pub fn provider_row(
 pub struct SessionInfo {
     pub id: String,
     pub title: String,
+    pub name: Option<String>,
     pub workspace: String,
     pub busy: bool,
     /// The session waits for somebody to answer a question.
@@ -736,10 +748,15 @@ pub struct SessionInfo {
 }
 
 pub fn session_row(info: &SessionInfo) -> PickerRow {
+    let shown = info
+        .name
+        .as_deref()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(info.title.as_str());
     let mut spans = vec![
         Span::styled(info.id.chars().take(8).collect::<String>(), theme::muted()),
         Span::raw("  "),
-        Span::raw(info.title.clone()),
+        Span::raw(shown.to_owned()),
         Span::styled(format!("  {}", info.workspace), theme::muted()),
     ];
     if info.busy {
@@ -765,7 +782,12 @@ pub fn session_row(info: &SessionInfo) -> PickerRow {
     }
     PickerRow {
         id: info.id.clone(),
-        search: format!("{} {}", info.title, info.workspace),
+        search: format!(
+            "{} {} {}",
+            info.name.as_deref().unwrap_or(""),
+            info.title,
+            info.workspace
+        ),
         line: Line::from(spans),
     }
 }

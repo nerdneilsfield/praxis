@@ -74,6 +74,8 @@ pub struct App {
     pub layout: Layout,
     /// The cells a left-button drag over the timeline went from and to.
     pub drag: Option<(Position, Position)>,
+    /// Nicknames learned from create, list, show and `/name`.
+    names: HashMap<String, String>,
 }
 
 impl Deref for App {
@@ -115,6 +117,7 @@ impl App {
             branch: None,
             layout: Layout::default(),
             drag: None,
+            names: HashMap::new(),
         }
     }
 
@@ -181,6 +184,9 @@ impl App {
         };
         let mut tab = Tab::new(id, session, model, effort, initial);
         tab.sandbox_default = self.cfg.sandbox;
+        if let Some(id) = tab.session.clone() {
+            tab.name = self.names.get(&id).cloned();
+        }
         tab
     }
 
@@ -299,13 +305,14 @@ impl App {
                 _ => {}
             }
         }
-        if key.modifiers.contains(KeyModifiers::ALT) {
+        // Alt+Enter is a newline in the input, the same as Shift+Enter.
+        if key.modifiers.contains(KeyModifiers::ALT) && key.code != KeyCode::Enter {
             match key.code {
                 KeyCode::Char(digit @ '1'..='9') => self.switch(digit as usize - '1' as usize),
                 KeyCode::Left => self.step(false),
                 KeyCode::Right => self.step(true),
                 KeyCode::Char('w' | 'W') => self.close(),
-                _ => return Vec::new(),
+                _ => {}
             }
             return Vec::new();
         }
@@ -712,11 +719,25 @@ impl App {
     }
 
     /// A session was created for a tab by a control operation.
-    pub fn created(&mut self, id: u64, session: String) {
+    pub fn created(&mut self, id: u64, session: String, name: Option<String>) {
         if let Some(tab) = self.find(id) {
-            tab.session = Some(session);
+            tab.session = Some(session.clone());
         }
+        self.note_name(&session, name);
         self.tabs_changed = true;
+    }
+
+    /// Remember a session nickname and put it on any tab that shows it.
+    pub fn note_name(&mut self, session: &str, name: Option<String>) {
+        let Some(name) = name.filter(|name| !name.is_empty()) else {
+            return;
+        };
+        self.names.insert(session.to_owned(), name.clone());
+        for tab in self.tabs.iter_mut().chain(self.peeks.iter_mut()) {
+            if tab.session.as_deref() == Some(session) {
+                tab.name = Some(name.clone());
+            }
+        }
     }
 
     pub fn tick(&mut self) {
@@ -842,8 +863,11 @@ impl App {
             .iter()
             .filter(|(id, _)| Some(id.as_str()) != self.tabs[self.active].session.as_deref())
             .map(|(id, title)| {
-                let title = title
-                    .as_deref()
+                let title = self
+                    .names
+                    .get(id)
+                    .map(String::as_str)
+                    .or(title.as_deref())
                     .filter(|title| !title.is_empty())
                     .unwrap_or(id);
                 (id.as_str(), title.chars().take(24).collect())

@@ -1,5 +1,13 @@
 use super::Ui;
 use super::turns::{local_model, reply};
+
+fn first_tab(screen: &str) -> &str {
+    screen
+        .lines()
+        .find(|line| line.contains("  2 "))
+        .and_then(|line| line.split("  2 ").next())
+        .unwrap_or("")
+}
 use httpmock::MockServer;
 use std::time::Duration;
 
@@ -25,17 +33,17 @@ fn a_background_tab_is_marked_when_its_turn_ends_and_cleared_when_shown() {
     ui.wait("2 新会话");
     ui.enter("quick-two");
     ui.wait("REPLY-QUICK");
-    ui.wait_for(|screen| screen.contains("1 slow-one ●"), "the running mark");
+    ui.wait_for(|screen| first_tab(screen).contains('●'), "the running mark");
     // The background tab ends its turn: the bar says so, and nothing of it
     // is written to the screen of the tab that is shown.
-    let screen = ui.wait_for(|screen| screen.contains("1 slow-one ✓"), "the done mark");
+    let screen = ui.wait_for(|screen| first_tab(screen).contains('✓'), "the done mark");
     assert!(!screen.contains("REPLY-SLOW"), "{screen}");
 
     ui.send("\x1b1");
     let screen = ui.wait("REPLY-SLOW");
     assert!(!screen.contains("REPLY-QUICK"), "{screen}");
     ui.wait_for(
-        |screen| screen.contains("1 slow-one") && !screen.contains('✓'),
+        |screen| first_tab(screen).starts_with("1 ") && !first_tab(screen).contains('✓'),
         "the mark cleared",
     );
 }
@@ -70,7 +78,16 @@ fn the_tabs_come_back_when_the_terminal_starts_again() {
     ui.open(None);
     let screen = ui.wait("REPLY-SECOND");
     assert!(
-        screen.contains("1 first-chat") && screen.contains("2 second-chat"),
+        screen.contains("second-chat")
+            && screen.lines().any(|line| {
+                line.contains("  2 ")
+                    && !line.contains("first-chat")
+                    && line.split("  ").all(|part| {
+                        part.split_whitespace()
+                            .nth(1)
+                            .is_some_and(|name| name.contains('-'))
+                    })
+            }),
         "{screen}"
     );
     assert!(!screen.contains("REPLY-FIRST"), "{screen}");

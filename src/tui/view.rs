@@ -41,6 +41,8 @@ pub struct Plan {
     popup: Vec<Line<'static>>,
     /// The option each popup row shows, when it shows one.
     options: Vec<Option<usize>>,
+    /// Rows of the ask text box drawn after `popup`. Zero when there is none.
+    ask_box: u16,
     status: Line<'static>,
     info: Line<'static>,
     input_height: u16,
@@ -54,11 +56,11 @@ pub fn plan(app: &App, size: Size) -> Plan {
     // The tab bar, the status line, the info bar and the hint line.
     let mut room = limit.saturating_sub(input_height + 4);
 
-    let (popup, options): (Vec<_>, Vec<_>) = match app.popups.last() {
-        Some(Popup::Ask(ask)) => ask_lines(ask, width, room).into_iter().unzip(),
-        _ => (inline_popup(app, width, room), Vec::new()),
+    let (popup, options, ask_box) = match app.popups.last() {
+        Some(Popup::Ask(ask)) => ask_lines(ask, width, room),
+        _ => (inline_popup(app, width, room), Vec::new(), 0),
     };
-    room = room.saturating_sub(popup.len() as u16);
+    room = room.saturating_sub(popup.len() as u16 + ask_box);
     let pending = pending_lines(app, width, usize::from(room));
     room = room.saturating_sub(pending.len() as u16);
 
@@ -77,7 +79,8 @@ pub fn plan(app: &App, size: Size) -> Plan {
         .map(|line| cell::height(line, width))
         .sum::<u16>()
         .min(MAX_LIVE.min(room));
-    let height = 1 + live_height + pending.len() as u16 + popup.len() as u16 + 3 + input_height;
+    let height =
+        1 + live_height + pending.len() as u16 + popup.len() as u16 + ask_box + 3 + input_height;
     let (tabs, tab_spots) = tab_bar(app, width);
     Plan {
         height,
@@ -88,6 +91,7 @@ pub fn plan(app: &App, size: Size) -> Plan {
         pending,
         popup,
         options,
+        ask_box,
         status: status_line(app, width),
         info: info_bar(app, width),
         input_height,
@@ -152,6 +156,21 @@ fn bottom(app: &mut App, plan: &Plan, area: Rect, mut y: u16, buffer: &mut Buffe
             y += 1;
         }
     }
+    if plan.ask_box > 0
+        && let Some(Popup::Ask(ask)) = app.popups.last_mut()
+    {
+        let placeholder = if ask.item().text_only() {
+            "输入答案"
+        } else {
+            "其他"
+        };
+        ask.editor.render(
+            Rect::new(area.x, y, area.width, plan.ask_box),
+            buffer,
+            placeholder,
+        );
+        y += plan.ask_box;
+    }
     for line in [&plan.status, &plan.info] {
         line.render(Rect::new(area.x, y, area.width, 1), buffer);
         y += 1;
@@ -187,7 +206,13 @@ fn tab_bar(app: &App, width: u16) -> (Line<'static>, Vec<(u16, u16)>) {
     let tabs = app.tabs();
     let names: Vec<String> = tabs
         .iter()
-        .map(|tab| tab.title.clone().unwrap_or_else(|| "新会话".to_owned()))
+        .map(|tab| {
+            tab.name
+                .clone()
+                .filter(|name| !name.is_empty())
+                .or_else(|| tab.title.clone())
+                .unwrap_or_else(|| "新会话".to_owned())
+        })
         .collect();
     let marks: Vec<Option<&str>> = tabs.iter().map(App::mark).collect();
     let fixed: usize = (0..tabs.len())
@@ -420,9 +445,11 @@ fn hint_line(app: &App, width: u16) -> Line<'static> {
     let keys = match app.popups.last() {
         Some(Popup::Confirm(_)) => "y 接受 · n/Esc 拒绝 · PgUp/PgDn 滚动",
         Some(Popup::Ask(ask)) if ask.typing && ask.item().text_only() => {
-            "输入答案 · Enter 确定 · Esc 拒绝回答"
+            "输入答案 · Enter 确定 · Shift+Enter 换行 · Esc 拒绝回答"
         }
-        Some(Popup::Ask(ask)) if ask.typing => "输入其他答案 · Enter 确定 · Esc 放弃输入",
+        Some(Popup::Ask(ask)) if ask.typing => {
+            "输入其他答案 · Enter 确定 · Shift+Enter 换行 · Esc 放弃输入"
+        }
         Some(Popup::Ask(ask)) if ask.item().multi => {
             "↑↓ 移动 · Space 勾选 · Enter 确认本题 · ←→ 换题 · PgUp/PgDn 滚动 · Esc 拒绝回答"
         }
@@ -688,8 +715,21 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
 
 /// The rows of the question on screen, each with the option it shows. The
 /// question may take the whole bottom area; what does not fit scrolls.
-fn ask_lines(ask: &Ask, width: u16, room: u16) -> Vec<(Line<'static>, Option<usize>)> {
-    let height = usize::from(room).max(3) - 1;
+fn ask_lines(ask: &Ask, width: u16, room: u16) -> (Vec<Line<'static>>, Vec<Option<usize>>, u16) {
+    // The box grows with the text up to ten rows and scrolls inside past that.
+    // The header and one question row stay on screen.
+    let box_height = if ask.typing {
+        let cap = room.saturating_sub(2).min(10);
+        if cap < 3 {
+            0
+        } else {
+            ask.editor.box_height(width, cap).min(cap)
+        }
+    } else {
+        0
+    };
+    let room = room.saturating_sub(box_height);
+    let height = usize::from(room).max(1).saturating_sub(1);
     let (item, pick) = (ask.item(), ask.pick());
     let mut body: Vec<(Line<'static>, Option<usize>)> = wrap(&item.question, width)
         .into_iter()
@@ -698,6 +738,10 @@ fn ask_lines(ask: &Ask, width: u16, room: u16) -> Vec<(Line<'static>, Option<usi
     // Option text is indented past the cursor and the mark.
     let inner = width.saturating_sub(6).max(1);
     for index in 0..=item.options.len() {
+        // The text box is drawn under these rows, not as one of them.
+        if box_height > 0 && index == item.options.len() {
+            continue;
+        }
         let checked = pick.picked.get(index).copied().unwrap_or(pick.other);
         let mark = match (item.multi, checked) {
             _ if item.text_only() => "",
@@ -752,11 +796,12 @@ fn ask_lines(ask: &Ask, width: u16, room: u16) -> Vec<(Line<'static>, Option<usi
         let rows: Vec<usize> = (0..body.len())
             .filter(|&row| body[row].1 == Some(pick.cursor))
             .collect();
-        let (first, last) = (rows[0], rows[rows.len() - 1]);
-        if last >= start + height {
-            start = last + 1 - height;
+        if let (Some(&first), Some(&last)) = (rows.first(), rows.last()) {
+            if last >= start + height {
+                start = last + 1 - height;
+            }
+            start = start.min(first);
         }
-        start = start.min(first);
     }
     ask.top.set(start);
 
@@ -775,7 +820,7 @@ fn ask_lines(ask: &Ask, width: u16, room: u16) -> Vec<(Line<'static>, Option<usi
         let done = ask.picks.iter().filter(|pick| pick.done).count();
         title.push(Span::styled(format!(" · 已答 {done}"), theme::muted()));
     }
-    if max > 0 {
+    if max > 0 && height > 0 {
         title.push(Span::styled(
             format!(
                 " · 第 {}–{} 行，共 {} 行",
@@ -794,7 +839,8 @@ fn ask_lines(ask: &Ask, width: u16, room: u16) -> Vec<(Line<'static>, Option<usi
     }
     let mut out = vec![(cut(Line::from(title), width), None)];
     out.extend(body.into_iter().skip(start).take(height));
-    out
+    let (lines, options) = out.into_iter().unzip();
+    (lines, options, box_height)
 }
 
 /// `text` broken into rows of at most `width` columns.

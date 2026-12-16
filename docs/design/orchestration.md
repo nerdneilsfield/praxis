@@ -17,7 +17,7 @@ Praxis 的 Daemon 持有所有会话，TUI 能够同时观测全部进度，模�
 
 ## Worktree
 
-`spawn(prompt, worktree=True)` 让子会话在独立的 git worktree 里修改文件，避免多个并行子会话彼此覆盖工作区改动。Daemon 先校验 `max_running`、`max_wake_depth` 与所属组，再在 `state/worktrees/<子会话 ID>` 基于父工作区当前 `HEAD` 创建分支 `praxis/<名字或 ID 前 8 位>`。Daemon 为 worktree 运行的 git 命令一律不执行仓库里的 hook 与 fsmonitor：仓库文件是模型可写的，不能借它们在 sandbox 外启动程序。未提交的父工作区改动不会带入新目录，父工作区非 git 仓库时返回 `invalid`。若派生过程中在首个回合启动前失败或被拒，系统在放弃子会话时一并清理新建 worktree 目录及其 Git 分支。
+`spawn(prompt, worktree=True)` 让子会话在独立的 git worktree 里修改文件，避免多个并行子会话彼此覆盖工作区改动。Daemon 先校验 `max_running`、`max_wake_depth` 与所属组，再在 `state/worktrees/<子会话 ID>` 基于父工作区当前 `HEAD` 创建分支 `praxis/<传入的名字、否则绰号、再否则 ID 前 8 位>`。Daemon 为 worktree 运行的 git 命令一律不执行仓库里的 hook 与 fsmonitor：仓库文件是模型可写的，不能借它们在 sandbox 外启动程序。未提交的父工作区改动不会带入新目录，父工作区非 git 仓库时返回 `invalid`。若派生过程中在首个回合启动前失败或被拒，系统在放弃子会话时一并清理新建 worktree 目录及其 Git 分支。
 
 子会话以该 worktree 为实际 `workspace`，同时与主检出共用同一个 `project`（git common dir 设了 `core.worktree` 时按它解析，否则取公共目录上级），因此自动沿用主检出的项目信任；模型、执行设置与显式 `--config` 路径均继承自父会话，撤销快照也只覆盖该 worktree。
 
@@ -62,7 +62,7 @@ done = await team.wait(any=False)
 
 ## 标签页
 
-TUI 支持在同一窗口以多标签页并行开启多个会话，标签栏位于底部区首行（如 `1 praxis  2 release/cmp ●  3 sym ✓  4 builder ?`），各自独立维护未提交草稿、收件箱列表、弹窗栈与 `session/subscribe` 连接，切到后台的标签页持续接收事件。状态角标区分运行中（`●`）、等待人工决定（`?`）、有未读完成（`✓`）和失败（`!`），切换回该标签后清除 `✓` 与 `!`。
+TUI 支持在同一窗口以多标签页并行开启多个会话，标签栏位于底部区首行（如 `1 mango-otter  2 release/cmp ●  3 sym ✓  4 builder ?`）。标签文字是会话绰号；没有绰号时用首条用户消息，再没有则是「新会话」，窄屏仍截短。每个标签各自维护未提交草稿、收件箱列表、弹窗栈与 `session/subscribe` 连接，切到后台的标签页持续接收事件。状态角标区分运行中（`●`）、等待人工决定（`?`）、有未读完成（`✓`）和失败（`!`），切换回该标签后清除 `✓` 与 `!`。
 
 因为终端原生回滚区一次只承载一个会话的历史文本，切换标签时 TUI 复用与窗口宽度重排相同的路径重绘屏幕与回滚区。按 `Alt+1`..`Alt+9`、`Alt+←`、`Alt+→` 切换标签页；`/new` 在新标签开启空会话；`/close` 或 `Alt+W` 关闭当前标签而不影响 Daemon 中运行的后台回合；在 `Ctrl+P` 会话选择器或 `Ctrl+G` 看板按 `Enter` 会切换到已有标签或打开新标签。已打开的标签页索引保存在 `<state_dir>/tui-tabs/` 下，按 `(remote_host, project)` 隔离保存，使 git 主检出与下属 worktree 共享同一组恢复标签。
 

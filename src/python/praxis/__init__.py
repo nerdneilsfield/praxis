@@ -771,7 +771,7 @@ async def ask_user(questions):
     {"question": str, "header": str（可选）, "options": [{"label": str,
     "description": str（可选）}]（可选）, "multi": bool（默认 False）}。
     有选项时界面总会多给一项“其他”，用户可以自由输入；省略 options
-    或给空列表时，这道题就是一个文本框。
+    或给空列表时，这道题就是一个可换行的文本框。
 
     返回同长度的列表，每项是 {"choices": [选中的 label], "text": str 或 None}，
     text 是“其他”里输入的内容。用户拒绝、超时或回合取消时抛出 Declined。

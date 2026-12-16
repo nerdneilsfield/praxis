@@ -70,7 +70,7 @@ fn a_session_that_waits_for_a_decision_is_offered_and_asks_when_opened() {
     ui.terminal.take();
     fs::remove_dir_all(ui.state().join("tui-tabs")).unwrap();
     ui.open(None);
-    ui.wait("hello 等待决定 · Ctrl+P");
+    ui.wait("等待决定 · Ctrl+P");
     ui.send("\x10");
     let screen = ui.wait("个 · 过滤");
     assert!(screen.contains("等待决定"), "{screen}");
@@ -204,7 +204,7 @@ fn a_program_asks_the_user_and_gets_the_answers_back() {
     ui.send("\x1b[B");
     ui.send("\r");
     ui.send("more");
-    ui.wait("其他：more");
+    ui.wait("more");
     ui.send("\r");
     ui.send("\r");
     ui.wait("ANSWERS-RECEIVED");

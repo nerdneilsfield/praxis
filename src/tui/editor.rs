@@ -252,6 +252,13 @@ impl Editor {
         }
     }
 
+    /// Rows of the bordered box, growing with the text and stopping at `max`.
+    pub fn box_height(&self, width: u16, max: u16) -> u16 {
+        let cap = max.max(1);
+        let rows = self.content_rows(width).saturating_add(2);
+        rows.clamp(3.min(cap), cap)
+    }
+
     fn content_rows(&self, width: u16) -> u16 {
         let width = usize::from(width.saturating_sub(2).max(1));
         self.area

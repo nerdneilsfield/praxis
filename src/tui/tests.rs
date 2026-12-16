@@ -866,7 +866,8 @@ fn a_question_is_answered_by_click_space_and_typed_text() {
     ] {
         assert!(app.key(key(code)).is_empty());
     }
-    assert!(draw(&mut app).contains("其他：ok▏"));
+    let screen = draw(&mut app);
+    assert!(screen.contains("ok"), "{screen}");
     let effects = app.key(key(KeyCode::Enter));
     let [
         (
@@ -1010,6 +1011,50 @@ fn a_question_without_options_is_a_text_box() {
         json!(answers),
         json!([{"choices": [], "text": "hi"}, {"choices": ["C"], "text": null}])
     );
+}
+
+#[test]
+fn a_text_question_keeps_a_newline() {
+    let mut app = app();
+    app.ask(super::popup::Question::opened(&json!({
+        "decision_id": "q1", "kind": "question", "summary": "Note?",
+        "questions": [{"question": "Note?"}],
+    })));
+    for key in [
+        key(KeyCode::Char('a')),
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+        key(KeyCode::Char('b')),
+    ] {
+        assert!(app.key(key).is_empty());
+    }
+    let mut screen = Screen::new(40, 16);
+    screen.paint(&mut app);
+    let text = screen.joined();
+    let rows: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains('a') || line.contains('b'))
+        .collect();
+    assert!(
+        rows.iter().any(|line| line.contains('a'))
+            && rows
+                .iter()
+                .any(|line| line.contains('b') && !line.contains('a')),
+        "{text}"
+    );
+    let effects = app.key(key(KeyCode::Enter));
+    let [
+        (
+            _,
+            Effect::Answer {
+                answers: Some(answers),
+                ..
+            },
+        ),
+    ] = effects.as_slice()
+    else {
+        panic!("no answer");
+    };
+    assert_eq!(json!(answers), json!([{"choices": [], "text": "a\nb"}]));
 }
 
 #[test]

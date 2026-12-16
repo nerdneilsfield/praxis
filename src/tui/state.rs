@@ -230,6 +230,8 @@ pub struct Tab {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub title: Option<String>,
+    /// The session nickname, when it has one.
+    pub name: Option<String>,
     pub editor: Editor,
     pub popups: Vec<Popup>,
     /// The records of the conversation; the first `printed` are in the scrollback.
@@ -306,6 +308,7 @@ impl Tab {
             model,
             effort,
             title: None,
+            name: None,
             editor: Editor::new(),
             popups: Vec::new(),
             cells: Vec::new(),
