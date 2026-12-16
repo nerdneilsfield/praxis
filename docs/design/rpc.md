@@ -93,7 +93,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 
 | 订阅方法 | 取消方法 | 参数 | 通知方法与 `params.result`（带 `type` 标签） |
 | --- | --- | --- | --- |
-| `session/subscribe` | `session/unsubscribe` | `session_id`、`after`（`>= 0`） | `session/notification`：`event`（`seq`、`cursor`、`turn_id`、`kind`、`payload`）、`delta`（`turn_id?`、`delta`）、`state`（`caught_up: true`、`busy`、`turn_id`、`model`、`effort`） |
+| `session/subscribe` | `session/unsubscribe` | `session_id`、`after`（`>= 0`） | `session/notification`：`event`（`seq`、`cursor`、`turn_id`、`kind`、`payload`）、`delta`（`turn_id?`、`delta`）、`reasoning_delta`（`turn_id?`、`delta`）、`state`（`caught_up: true`、`busy`、`turn_id`、`model`、`effort`） |
 | `events/watch` | `events/unwatch` | `after?`（默认 `0`）、`workspace?`、`origin?` | `events/notification`：`event`（`session_id`、`workspace`、`project`、`seq`、`cursor`、`turn_id`、`kind`、`payload`）、`state`（`caught_up: true`）。`workspace` 先解析成 `project` 后过滤 |
 | `agent/events` | `agent/events/unwatch` | `session_id`、`target`、`after?` | `agent/events/notification`：格式同 `session/notification` |
 | `session/events` | `session/events/unwatch` | `session_id`、`target`、`after?` | `session/events/notification`：格式同 `session/notification` |
@@ -102,6 +102,8 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `group/wait` | `group/wait/unwait` | `name`、`any?`、`timeout?`、`session_id?` | `group/wait/notification`：`done`（`sessions`、`timed_out`）。`any` 为假时等到除调用方外全员空闲，为真时等到在场运行者任一结束；等待不包括调用方自身，远程调用须非空 `session_id`，且调用方与全组成员 `project` 具备 `read` 权限 |
 
 `session/subscribe` 先在会话注册实时接收端，再在同锁下从 `after` 之后补读已提交事件，确保衔接点不遗漏且增量不乱序。补读完毕后，在同一条 FIFO 通道中发出 `state`（`caught_up: true`），会话在回合完全收尾转为空闲时也会发出 `busy: false` 的 `state`，确保 `busy` 与 `turn_id` 严格对齐补读边界，`delta` 也不会乱序到 `model_output` 或终结事件之后。订阅在回合结束后持续保持，TUI 每个标签页只需维持一条订阅。
+
+`delta` 是答复正文的增量，`reasoning_delta` 是模型思维链（reasoning）的增量，二者形状相同（`{"type":"reasoning_delta","turn_id":"t1","delta":"…"}`），分开推送，客户端可以单独渲染思维链。两者都只在实时回合中推送，补读时不回放；思维链是否有文本取决于 provider，没有时不推送。历史中只有带工具调用的回复在首个 `function_call` 条目的 `reasoning_content`（字符串数组）里保存思维链，供下一轮回放给模型；纯文本回复的思维链不写入历史。
 
 发起回合与观测回合分成两个独立调用：客户端先建立 `session/subscribe`（新会话在 `turn/start` 返回 `session_id` 后以 `after: 0` 订阅），再观测事件流直至出现对应 `turn_id` 的 `turn_finished`、`turn_failed` 或 `turn_cancelled`（`compact` 回合包括无可压缩内容的情形同样以 `turn_finished` 收尾）。`session/revert` 不产生回合事件，期间通过 `session/subscribe` 接收 `decision_opened` 并调用 `decision/answer`，最终结果由请求的 `{text}` 直接返回。`exec --foreground` 在本地进程直接写库，不经 Daemon 广播路径，因此已连接的 `events/watch` 不会实时收到事件，需在补读时从历史读取。
 
