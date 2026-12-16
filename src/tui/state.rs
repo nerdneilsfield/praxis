@@ -1369,7 +1369,16 @@ impl Tab {
 
     fn menu_key(&mut self, key: KeyEvent, link: &mut Link) -> Option<Vec<Effect>> {
         // Only a command name being completed takes the keys; the help shown
-        // while arguments are typed leaves Tab and Enter to the draft.
+        // while arguments are typed leaves Tab and Enter to the draft. Esc
+        // closes that help instead of cancelling the turn.
+        if key.code == KeyCode::Esc
+            && key.modifiers.is_empty()
+            && !self.menu().is_empty()
+            && !self.menu_completing()
+        {
+            self.menu_off = true;
+            return Some(Vec::new());
+        }
         let items = match self.editor.single_line() {
             Some(input) if input.starts_with('/') && !self.menu_off => commands::matches(input),
             _ => Vec::new(),

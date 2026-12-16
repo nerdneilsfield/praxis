@@ -326,12 +326,13 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "/help",
         "显示命令",
-        "列出按键、鼠标操作与全部斜杠命令。\nEsc 关闭。",
+        "把全部斜杠命令的摘要写进对话记录。\n完整的按键、鼠标与命令帮助用 F1。",
     ),
+    ("/version", "显示版本", "把 praxis 的版本号写进对话记录。"),
     (
         "/doctor",
         "检查本机环境",
-        "检查工作区、配置、项目信任、Daemon 与依赖工具。\n存在 FAIL 时退出码为 1；本机无 Daemon 时仍可运行。",
+        "向当前连接的 Daemon 查询诊断并展示：工作区、配置、项目信任、Daemon 与依赖工具。\n只在 TUI 里显示结果，没有退出码；需要已连上 Daemon。",
     ),
     (
         "/status",
@@ -391,7 +392,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "/name",
         "设置会话名字 · <名字>",
-        "设置会话名字 · `/name <名字>`。\n名字显示在标签栏，也是会话选择器与看板上的标签。",
+        "设置会话名字 · `/name <名字>`，例如 `/name 重构登录模块`。\n名字显示在标签栏，也是会话选择器与看板上的标签。",
     ),
     (
         "/watches",
@@ -426,7 +427,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "/fork",
         "从当前会话分叉 · [prompt] 作为分叉的第一条消息",
-        "从当前会话分叉 · `/fork [<prompt>]`。\n带 `<prompt>` 时切到分叉后立即把它作为分叉的第一条消息发送。",
+        "从当前会话分叉 · `/fork [<prompt>]`，例如 `/fork 只改测试，不动实现`。\n带 `<prompt>` 时切到分叉后立即把它作为分叉的第一条消息发送。",
     ),
     (
         "/btw",
@@ -446,12 +447,12 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "/image",
         "附加图片 · <path> · Ctrl+V 粘贴剪贴板图片",
-        "把图片附在输入框 · `/image <path>`，支持 png、jpeg、gif、webp。\n相对路径按工作区解析；图片随消息、排队消息与 `/steer`、`/redirect` 一并发送。",
+        "把图片附在输入框 · `/image <path>`，例如 `/image docs/shot.png`，支持 png、jpeg、gif、webp。\n相对路径按工作区解析；图片随消息、排队消息与 `/steer`、`/redirect` 一并发送。",
     ),
     (
         "/steer",
         "补充给当前回合 · <text>",
-        "把补充内容并入正在运行的回合 · `/steer <text>`。\n在下次模型请求前交付，可带图片；回合空闲时排队为下一回合。",
+        "把补充内容并入正在运行的回合 · `/steer <text>`，例如 `/steer 先别改配置文件`。\n在下次模型请求前交付，可带图片；只在有活动回合时可用，空闲时提示直接发消息。",
     ),
     (
         "/redirect",
@@ -491,7 +492,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "/fold",
         "折叠工具结果 · [seq]",
-        "折叠工具输出 · `/fold [<seq>]`，省略序号时折叠全部可折叠部分。\n折叠后进入后续模型请求的是摘要。",
+        "折叠工具输出 · `/fold [<seq>]`，省略序号时折叠全部可折叠部分。\n折叠后模型只看到结果引用（folded、seq、outputId），看不到摘要。",
     ),
     (
         "/unfold",
@@ -501,7 +502,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "/pin",
         "固定消息 · <seq>",
-        "固定一条消息 · `/pin <seq>`。\n固定内容每回合都进入模型输入。",
+        "固定本会话的一条用户消息 · `/pin <seq>`，例如 `/pin 12`。\n只能按用户消息的序号固定；固定内容每回合都进入模型输入。",
     ),
     ("/unpin", "解除固定 · <seq>", "解除固定 · `/unpin <seq>`。"),
     (
@@ -532,7 +533,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "/distill",
         "提炼脚本或技能 · <goal>",
-        "从当前会话提炼脚本或技能 · `/distill <goal>`。",
+        "从当前会话提炼脚本或技能 · `/distill <goal>`。\n例如 `/distill 部署脚本`。",
     ),
     (
         "/grill",

@@ -130,7 +130,7 @@ fn help_opens_with_f1_and_with_a_question_mark_in_an_empty_input() {
     let screen = ui.wait("本帮助");
     assert!(screen.contains("F1 / ?"), "{screen}");
     ui.send("\x1b[6~");
-    ui.wait("/jobs");
+    ui.wait("/watches");
     ui.send("q");
     ui.wait("F1 / ? 帮助");
 
@@ -179,8 +179,8 @@ fn a_short_terminal_drops_the_command_help_before_the_menu() {
     ui.start();
     ui.send("/");
     // Some menu rows fit and the help does not; the help is what goes first.
-    let screen = ui.wait("登录账号");
-    assert!(!screen.contains("列出按键"), "{screen}");
+    let screen = ui.wait("显示版本");
+    assert!(!screen.contains("摘要写进"), "{screen}");
     ui.send("\x11");
     ui.wait_exit();
 }

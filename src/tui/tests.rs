@@ -1720,3 +1720,22 @@ fn the_conversation_and_the_input_keep_to_max_width_and_a_margin() {
     assert_eq!(rows[30 - 4][2], "╭");
     assert_eq!(rows[30 - 4][37], "╮");
 }
+
+#[test]
+fn esc_closes_the_help_of_a_command_being_typed_before_it_cancels_the_turn() {
+    let mut app = app();
+    app.busy = true;
+    app.turn_id = Some("t1".into());
+    app.editor.set("/steer abc");
+    assert!(!app.menu_items().0.is_empty());
+    assert!(app.key(key(KeyCode::Esc)).is_empty());
+    assert!(app.menu_items().0.is_empty());
+    // With the help closed, Esc cancels the turn as before.
+    assert!(matches!(
+        app.key(key(KeyCode::Esc)).as_slice(),
+        [(_, Effect::Cancel { .. })]
+    ));
+    let mut app = self::app();
+    app.editor.set("/ver");
+    assert_eq!(app.menu_items().0, vec![("/version", "显示版本")]);
+}
