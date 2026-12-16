@@ -164,7 +164,7 @@ pub(crate) struct History {
     cancellation: Cancellation,
     processes: ProcessRegistry,
     /// Paths a program of this turn reverted, not yet synced to the undo baseline.
-    reverted: Vec<String>,
+    reverted: Vec<(String, Option<crate::undo::Version>)>,
     _lock: Option<SessionLock>,
 }
 
@@ -735,6 +735,19 @@ pub(crate) fn is_fork_of(state: &Path, parent: &str, child: &str) -> Result<bool
         params![parent, child],
         |row| row.get(0),
     )?)
+}
+
+/// Every session created by a model fork.
+pub(crate) fn model_forks(state: &Path) -> Result<Vec<String>> {
+    if !state.join("history.db").exists() {
+        return Ok(Vec::new());
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let mut stmt = db.prepare("SELECT child FROM session_forks")?;
+    let rows = stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 /// Sessions owned by `parent`, in creation order.
@@ -2393,11 +2406,11 @@ impl History {
         )?)
     }
 
-    pub(crate) fn note_reverted(&mut self, paths: &[String]) {
-        self.reverted.extend_from_slice(paths);
+    pub(crate) fn note_reverted(&mut self, paths: Vec<(String, Option<crate::undo::Version>)>) {
+        self.reverted.extend(paths);
     }
 
-    pub(crate) fn take_reverted(&mut self) -> Vec<String> {
+    pub(crate) fn take_reverted(&mut self) -> Vec<(String, Option<crate::undo::Version>)> {
         std::mem::take(&mut self.reverted)
     }
 

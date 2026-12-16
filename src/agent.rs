@@ -850,12 +850,13 @@ impl Session {
     /// handle before the next model request.
     fn sync_session_config(&mut self, model: &mut impl Provider) -> Result<()> {
         let stored: SessionConfig = serde_json::from_str(&self.history.stored_config()?)?;
+        let mut stored_model = stored.model;
+        self.catalog
+            .add_env_references(&mut stored_model.env_references);
         let model_changed =
-            serde_json::to_value(&stored.model)? != serde_json::to_value(&self.fixed.model)?;
+            serde_json::to_value(&stored_model)? != serde_json::to_value(&self.fixed.model)?;
         if model_changed {
-            self.fixed.model = stored.model;
-            self.catalog
-                .add_env_references(&mut self.fixed.model.env_references);
+            self.fixed.model = stored_model;
             let mut runtime = self.catalog.runtime(&self.fixed.model)?;
             let session_id = self.id();
             for value in runtime.headers.values_mut() {
@@ -2011,7 +2012,7 @@ impl Session {
             ),
         };
         let reverted = self.history.take_reverted();
-        self.undo.rebase(&self.history, &reverted)?;
+        self.undo.rebase(reverted);
         event["operations"] = Value::Array(std::mem::take(&mut program.operations));
         event["duration_ms"] =
             json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));

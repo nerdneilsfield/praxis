@@ -2013,13 +2013,17 @@ pub(crate) fn cancel_turn_op(
 
 const OWNER_ENDED: &str = "所有者回合已结束";
 
-fn running_children(svc: &Service) -> u32 {
-    svc.registry
+fn running_children(svc: &Service) -> std::result::Result<u32, OpError> {
+    let forks = history::model_forks(&svc.state).map_err(OpError::classify)?;
+    Ok(svc
+        .registry
         .lock()
         .unwrap()
-        .values()
-        .filter(|slot| slot.parent.is_some() && slot.entry.lock().unwrap().working)
-        .count() as u32
+        .iter()
+        .filter(|(id, slot)| {
+            (slot.parent.is_some() || forks.contains(id)) && slot.entry.lock().unwrap().working
+        })
+        .count() as u32)
 }
 
 fn child_running(svc: &Service, id: &str) -> bool {
@@ -2148,8 +2152,12 @@ pub(crate) fn worktree_remove_op(
     Ok(())
 }
 
-/// The limits `agent.spawn` applies, for a model fork that starts work.
-pub(crate) fn require_fork_prompt(svc: &Service, caller: &str) -> std::result::Result<(), OpError> {
+/// The limits `agent.spawn` applies to a model fork; `starts_work` is true when it has a prompt.
+pub(crate) fn require_fork(
+    svc: &Service,
+    caller: &str,
+    starts_work: bool,
+) -> std::result::Result<(), OpError> {
     if matches!(
         history::identity(&svc.state, caller).map_err(OpError::classify)?,
         Some((Some(_), _))
@@ -2159,8 +2167,11 @@ pub(crate) fn require_fork_prompt(svc: &Service, caller: &str) -> std::result::R
             "nested delegation is not allowed",
         ));
     }
+    if !starts_work {
+        return Ok(());
+    }
     let max = svc.settings.agents.max_running;
-    if running_children(svc) >= max {
+    if running_children(svc)? >= max {
         return Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Limit,
             format!("max_running {max} reached"),
@@ -2256,7 +2267,7 @@ pub(crate) fn agent_spawn_op(
         ));
     }
     let max = svc.settings.agents.max_running;
-    if running_children(svc) >= max {
+    if running_children(svc)? >= max {
         return Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Limit,
             format!("max_running {max} reached"),

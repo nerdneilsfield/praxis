@@ -557,8 +557,8 @@ pub(super) fn session_fork(
         Some(prompt) => Some(prompt),
         None => None,
     };
-    if params.by_model && prompt.is_some() {
-        daemon::require_fork_prompt(svc, &params.session_id).map_err(map_op_err)?;
+    if params.by_model {
+        daemon::require_fork(svc, &params.session_id, prompt.is_some()).map_err(map_op_err)?;
     }
     let options = build_options(
         svc,

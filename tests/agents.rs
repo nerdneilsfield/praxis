@@ -4192,6 +4192,132 @@ fn model_can_fork_with_context_and_queue_refine_and_distill() -> Result<()> {
 }
 
 #[test]
+fn a_write_after_revert_in_the_same_program_stays_undoable() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let base = gateway.base_url();
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let first = exec(&layout, &base, false, "create a file")?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(python(
+        "from pathlib import Path\nPath('made.txt').write_text('one\\n')",
+    ))?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(final_answer("made"))?;
+    finish(first)?;
+    let session = parent_id(&layout.state)?;
+    let revert_turn = |message: &str, code: &str, gateway: &mut Gateway| -> Result<Value> {
+        let (_sock, _) = Sock::start_turn(
+            &layout.state,
+            &session,
+            json!({
+                "workspace": layout.workspace,
+                "model": "reconnect-test",
+                "base_url": base,
+                "session_id": session,
+                "turn": {"message": message},
+            }),
+        )?;
+        gateway.request(Duration::from_secs(10))?;
+        gateway.respond(python(code))?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let seen = payloads(&layout.state, &session, "decision_opened")?.len();
+        let decision = loop {
+            let opened = payloads(&layout.state, &session, "decision_opened")?;
+            if opened.len() > seen {
+                break opened[seen].clone();
+            }
+            if Instant::now() >= deadline {
+                return Err("undo decision never opened".into());
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        rpc_request(
+            &layout.state,
+            "decision/answer",
+            json!({
+                "session_id": session,
+                "decision_id": decision["decision_id"],
+                "accepted": true,
+            }),
+        )?;
+        gateway.request(Duration::from_secs(10))?;
+        gateway.respond(final_answer("done"))?;
+        wait_idle(&layout.state, &session)?;
+        Ok(decision)
+    };
+    revert_turn(
+        "revert then rewrite",
+        "from pathlib import Path\nawait praxis.revert()\nPath('made.txt').write_text('two\\n')",
+        &mut gateway,
+    )?;
+    assert_eq!(
+        fs::read_to_string(layout.workspace.join("made.txt"))?,
+        "two\n"
+    );
+    let decision = revert_turn("revert again", "await praxis.revert()", &mut gateway)?;
+    assert_eq!(decision["paths"], json!(["made.txt"]), "{decision}");
+    assert!(!layout.workspace.join("made.txt").exists());
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn a_child_cannot_fork_without_a_prompt() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let _exec = exec(&layout, &gateway.base_url(), false, "nest fork")?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(function_call(
+        "raw=$(praxis host agent spawn 'try to fork')\n\
+         id=$(printf '%s\\n' \"$raw\" | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"session_id\"])')\n\
+         praxis host agent wait \"$id\"",
+    ))?;
+    let child = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(user_text(&child), "try to fork", "{child}");
+    gateway.respond(python(
+        "try:\n    await praxis.fork()\n    print('FORKED')\nexcept praxis.Denied as error:\n    print('FORK_DENIED', error)",
+    ))?;
+    let child = gateway.request(Duration::from_secs(10))?;
+    let output = tool_blob(&child);
+    assert!(output.contains("FORK_DENIED"), "{output}");
+    assert!(output.contains("not allowed"), "{output}");
+    gateway.respond(final_answer("child done"))?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(final_answer("parent done"))?;
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn running_model_forks_count_toward_max_running() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::configured(
+        &layout.home,
+        &layout.workspace,
+        &layout.state,
+        "[agents]\nmax_running = 1\n",
+    )?;
+    let _exec = exec(&layout, &gateway.base_url(), false, "two forks")?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(python(
+        "await praxis.fork('first fork')\ntry:\n    await praxis.fork('second fork')\n    print('SECOND_STARTED')\nexcept Exception as error:\n    print('SECOND_REFUSED', error)",
+    ))?;
+    let parent = gateway.request(Duration::from_secs(10))?;
+    let output = tool_blob(&parent);
+    assert!(output.contains("SECOND_REFUSED"), "{output}");
+    assert!(output.contains("max_running"), "{output}");
+    gateway.respond(final_answer("parent done"))?;
+    let child = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&child, "first fork"), "{child}");
+    gateway.respond(final_answer("first done"))?;
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
 fn a_child_cannot_fork_with_a_prompt() -> Result<()> {
     let layout = Layout::new()?;
     let mut gateway = Gateway::start()?;

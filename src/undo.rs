@@ -25,7 +25,7 @@ pub trait Approver {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct Version {
+pub(crate) struct Version {
     mode: u32,
     data: Vec<u8>,
 }
@@ -87,19 +87,19 @@ impl Workspace {
         }
     }
 
-    /// Record the reverted paths as they are now in the baseline, so the
-    /// revert itself does not count as a change of this turn.
-    pub(crate) fn rebase(&mut self, history: &History, paths: &[String]) -> Result<()> {
+    /// Record the reverted paths with the versions the revert restored in the
+    /// baseline, so the revert itself does not count as a change of this turn
+    /// and later writes in the same program still do.
+    pub(crate) fn rebase(&mut self, reverted: Vec<(String, Option<Version>)>) {
         let Some(baseline) = &mut self.baseline else {
-            return Ok(());
+            return;
         };
-        for path in paths {
-            match inspect(&history.workspace, Path::new(path))? {
-                Some(version) => baseline.included.insert(path.clone(), version),
-                None => baseline.included.remove(path),
+        for (path, version) in reverted {
+            match version {
+                Some(version) => baseline.included.insert(path, version),
+                None => baseline.included.remove(&path),
             };
         }
-        Ok(())
     }
 
     pub(crate) fn finish(&mut self, history: &mut History) -> Result<()> {
@@ -219,7 +219,13 @@ pub(crate) fn undo(history: &mut History, approver: &mut impl Approver) -> Resul
     }
     apply(&history.workspace, &prepared.changes)?;
     forget(history, &prepared.turn)?;
-    history.note_reverted(&prepared.paths);
+    history.note_reverted(
+        prepared
+            .changes
+            .iter()
+            .map(|change| (change.path.clone(), change.before.clone()))
+            .collect(),
+    );
     Ok(format!(
         "undid {} ({} file{})",
         prepared.turn,
