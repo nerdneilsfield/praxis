@@ -1,3 +1,3 @@
--- When each event was written, in Unix seconds; 0 for events written before.
-ALTER TABLE events ADD COLUMN at INTEGER NOT NULL DEFAULT 0;
+-- When each event was written, as RFC 3339 local time; '' for events written before.
+ALTER TABLE events ADD COLUMN at TEXT NOT NULL DEFAULT '';
 PRAGMA user_version=13;

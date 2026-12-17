@@ -263,7 +263,7 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 | `session_id` | 会话标识（连同快照、产物、回调、通知、问题与待决定事项编号均使用小写连字符 UUID v4） |
 | `turn_id` | 回合标识（顺序号 `t1`、`t2`…，或固定/专用回合 `inbox`、`undo`、`context-fold`、`context-pin`、`goal`、`auto`、`mode`、`sandbox`、`compact-...`） |
 | `seq`、`cursor` | 单会话内已提交事件的递增序号，以及跨全部会话的全局存储顺序号 |
-| `at` | 事件写入时间（Unix 秒）；迁移前写入的事件为 `0`。TUI 用它在用户消息和每轮回复的第一个「助手」标题后显示时间 |
+| `at` | 事件写入时间，RFC 3339 本地时间字符串（如 `2026-12-16T20:46:03-05:00`）；迁移前写入的事件为空串。TUI 用它在用户消息和每轮回复的第一个「助手」标题后显示时间 |
 | `call_id`、`execution_id` | 模型发出的调用标识与宿主生成的执行顺序标识（如 `e1`） |
 | `outputId` | 后续可经 `praxis host output lines` 重新分页读取的产物文件索引 |
 

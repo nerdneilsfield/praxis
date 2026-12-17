@@ -233,9 +233,10 @@ pub enum SessionNotification {
     Event {
         seq: i64,
         cursor: i64,
-        /// When the event was written, in Unix seconds; 0 when not recorded.
+        /// When the event was written, as RFC 3339 local time; empty when
+        /// not recorded.
         #[serde(default)]
-        at: i64,
+        at: String,
         turn_id: String,
         kind: String,
         payload: Value,
@@ -284,9 +285,10 @@ pub enum WatchNotification {
         project: String,
         seq: i64,
         cursor: i64,
-        /// When the event was written, in Unix seconds; 0 when not recorded.
+        /// When the event was written, as RFC 3339 local time; empty when
+        /// not recorded.
         #[serde(default)]
-        at: i64,
+        at: String,
         turn_id: String,
         kind: String,
         payload: Value,
@@ -638,9 +640,10 @@ pub struct SessionHistoryParams {
 pub struct SessionEvent {
     pub seq: i64,
     pub cursor: i64,
-    /// When the event was written, in Unix seconds; 0 when not recorded.
+    /// When the event was written, as RFC 3339 local time; empty when not
+    /// recorded.
     #[serde(default)]
-    pub at: i64,
+    pub at: String,
     pub turn_id: String,
     pub kind: String,
     pub payload: Value,

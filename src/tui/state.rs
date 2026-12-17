@@ -365,9 +365,9 @@ pub struct Tab {
     calls: HashMap<String, (&'static str, String)>,
     last_answer: Option<String>,
     last_assistant_turn: Option<String>,
-    /// The time of the latest event, in Unix seconds. A streamed answer
+    /// The time of the latest event, as RFC 3339. A streamed answer
     /// takes it too: it follows that event closely.
-    clock: i64,
+    clock: String,
     /// The result of the running operation is a report, not an answer.
     plain_result: bool,
     /// The running turn refines or distills: the model's output is a proposal
@@ -451,7 +451,7 @@ impl Tab {
             last_cursor: 0,
             log: Vec::new(),
             last_assistant_turn: None,
-            clock: 0,
+            clock: String::new(),
             plain_result: false,
             plain_turn: false,
             state_loaded,
@@ -488,7 +488,11 @@ impl Tab {
             .rev()
             .take_while(|cell| !matches!(cell, Cell::User { .. }))
             .any(|cell| matches!(cell, Cell::Assistant { head: true, .. }));
-        let at = if head && first { self.clock } else { 0 };
+        let at = if head && first {
+            self.clock.clone()
+        } else {
+            String::new()
+        };
         self.push(Cell::Assistant { text, head, at });
     }
 
@@ -628,7 +632,7 @@ impl Tab {
         }
         self.last_seq = self.last_seq.max(event.seq);
         self.last_cursor = self.last_cursor.max(event.cursor);
-        self.clock = event.at;
+        self.clock = event.at.clone();
         let note = match event.kind.as_str() {
             "turn_finished" => Some(Note::Done(
                 payload_text(&event.payload)
@@ -666,7 +670,7 @@ impl Tab {
                 self.push(Cell::User {
                     text: text.to_owned(),
                     seq: Some(event.seq),
-                    at: event.at,
+                    at: event.at.clone(),
                     origin: origin(payload),
                     images,
                 });

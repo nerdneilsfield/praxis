@@ -1773,7 +1773,7 @@ fn chinese_text_never_ends_in_the_last_column() {
         app.cells.push(Cell::Assistant {
             text: text.into(),
             head: true,
-            at: 0,
+            at: String::new(),
         });
         app.name = Some("会话名称很长很长很长很长很长很长".into());
         let mut terminal = Terminal::new(TestBackend::new(width, 40)).unwrap();
@@ -1885,7 +1885,7 @@ fn the_conversation_and_the_input_keep_to_max_width_and_a_margin() {
     app.cells.push(Cell::Assistant {
         text,
         head: true,
-        at: 0,
+        at: String::new(),
     });
 
     // A 300 column terminal: the column is 120 wide and centered. The tab bar
@@ -2090,7 +2090,7 @@ fn timeline_keys_jump_to_the_start_the_latest_reply_and_the_end() {
     let user = |text: &str| Cell::User {
         text: text.into(),
         seq: None,
-        at: 0,
+        at: String::new(),
         origin: None,
         images: Vec::new(),
     };
@@ -2102,7 +2102,7 @@ fn timeline_keys_jump_to_the_start_the_latest_reply_and_the_end() {
         app.cells.push(Cell::Assistant {
             text: text.join("\n\n"),
             head: true,
-            at: 0,
+            at: String::new(),
         });
     }
     let screen = |app: &mut App| {

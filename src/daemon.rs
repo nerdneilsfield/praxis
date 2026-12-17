@@ -5231,7 +5231,7 @@ mod tests {
         let event = |seq, kind: &str| crate::history::Event {
             seq,
             cursor: seq,
-            at: 0,
+            at: String::new(),
             turn: "t1".to_owned(),
             kind: kind.to_owned(),
             payload: json!({}),

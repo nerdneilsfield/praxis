@@ -1100,7 +1100,7 @@ fn frame_to_watch_notification(frame: &daemon::Frame) -> Option<WatchNotificatio
         project: value["project"].as_str()?.to_owned(),
         seq: value["seq"].as_i64()?,
         cursor: value["cursor"].as_i64().unwrap_or_default(),
-        at: value["at"].as_i64().unwrap_or_default(),
+        at: value["at"].as_str().unwrap_or_default().to_owned(),
         turn_id: value["turn_id"].as_str()?.to_owned(),
         kind: value["kind"].as_str()?.to_owned(),
         payload: value["payload"].clone(),
@@ -1114,7 +1114,7 @@ fn frame_to_notification(frame: &daemon::Frame) -> Option<SessionNotification> {
         "event" => Some(SessionNotification::Event {
             seq: value["seq"].as_i64()?,
             cursor: value["cursor"].as_i64().unwrap_or_default(),
-            at: value["at"].as_i64().unwrap_or_default(),
+            at: value["at"].as_str().unwrap_or_default().to_owned(),
             turn_id: value["turn_id"].as_str()?.to_owned(),
             kind: value["kind"].as_str()?.to_owned(),
             payload: value["payload"].clone(),

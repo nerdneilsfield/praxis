@@ -62,8 +62,8 @@ pub enum Cell {
     User {
         text: String,
         seq: Option<i64>,
-        /// When the message was written, in Unix seconds; 0 when unknown.
-        at: i64,
+        /// When the message was written, as RFC 3339; empty when unknown.
+        at: String,
         /// The channel the message came from, when not from a terminal.
         origin: Option<String>,
         /// The images of the message. The full-screen layout draws them below
@@ -76,8 +76,8 @@ pub enum Cell {
         text: String,
         head: bool,
         /// The time shown on the heading: set on the first heading of a
-        /// reply, 0 elsewhere.
-        at: i64,
+        /// reply, empty elsewhere.
+        at: String,
     },
     /// The model's reasoning before a reply, folded to one line unless the
     /// reasoning is shown.
@@ -401,7 +401,7 @@ impl Cell {
                         last.push_span(Span::styled(format!("  · {origin}"), theme::muted()));
                     }
                 }
-                if let (Some(time), Some(last)) = (stamp(*at), lines.last_mut()) {
+                if let (Some(time), Some(last)) = (stamp(at), lines.last_mut()) {
                     last.push_span(Span::styled(format!("  {time}"), theme::muted()));
                 }
                 lines.extend(images.iter().enumerate().map(|(index, image)| {
@@ -409,7 +409,7 @@ impl Cell {
                 }));
                 separated(card(lines, theme::palette().violet))
             }
-            Self::Assistant { text, head, at } => answer(text, width, *head, *at),
+            Self::Assistant { text, head, at } => answer(text, width, *head, at),
             Self::Reasoning(text) => reasoning(text, detail),
             Self::Changes(files) => changes(files, width, detail),
             Self::Exec(exec) if detail == Detail::Folded => exec.folded(width),
@@ -471,7 +471,7 @@ pub fn reasoning(text: &str, detail: Detail) -> Vec<Line<'static>> {
 
 /// A part of an answer as lines of the assistant's card. The first part
 /// starts the card with a blank line and the label; a later part continues it.
-pub fn answer(text: &str, width: u16, head: bool, at: i64) -> Vec<Line<'static>> {
+pub fn answer(text: &str, width: u16, head: bool, at: &str) -> Vec<Line<'static>> {
     let body = markdown::render(text.trim_end(), width.saturating_sub(BAR_WIDTH));
     if head {
         let mut label = Line::styled("助手", theme::accent().add_modifier(Modifier::BOLD));
@@ -489,12 +489,13 @@ pub fn answer(text: &str, width: u16, head: bool, at: i64) -> Vec<Line<'static>>
 }
 
 /// The local date and time of a message, if it is known.
-fn stamp(at: i64) -> Option<String> {
-    use chrono::TimeZone;
-    (at > 0)
-        .then(|| chrono::Local.timestamp_opt(at, 0).single())
-        .flatten()
-        .map(|time| time.format("%m-%d %H:%M").to_string())
+fn stamp(at: &str) -> Option<String> {
+    let time = chrono::DateTime::parse_from_rfc3339(at).ok()?;
+    Some(
+        time.with_timezone(&chrono::Local)
+            .format("%m-%d %H:%M")
+            .to_string(),
+    )
 }
 
 /// A card with the blank line that parts it from the record before.

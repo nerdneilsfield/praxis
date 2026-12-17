@@ -240,6 +240,11 @@ fn connect(state: &Path) -> Result<Connection> {
     Ok(db)
 }
 
+/// The time an event is written: RFC 3339 local time to the second.
+fn now() -> String {
+    chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
+}
+
 /// A new random id: a lowercase hyphenated UUID.
 pub(crate) fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
@@ -285,7 +290,7 @@ fn query_events(db: &Connection, sql: &str, params: impl rusqlite::Params) -> Re
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
-                r.get::<_, i64>(5)?,
+                r.get::<_, String>(5)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -395,7 +400,7 @@ pub(crate) fn lifecycle(state: &Path, after: i64) -> Result<Vec<Watched>> {
                 r.get::<_, String>(5)?,
                 r.get::<_, String>(6)?,
                 r.get::<_, String>(7)?,
-                r.get::<_, i64>(8)?,
+                r.get::<_, String>(8)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -488,7 +493,7 @@ fn append_db(
         [session],
         |r| r.get(0),
     )?;
-    let at = chrono::Utc::now().timestamp();
+    let at = now();
     tx.execute(
         "INSERT INTO events(session_id,seq,turn_id,kind,payload,at) VALUES (?1,?2,?3,?4,?5,?6)",
         params![session, seq, turn, kind, payload.to_string(), at],
@@ -498,7 +503,7 @@ fn append_db(
     Ok(Event {
         cursor,
         seq,
-        at,
+        at: at.clone(),
         turn: turn.to_owned(),
         kind: kind.to_owned(),
         payload: payload.clone(),
@@ -2080,7 +2085,7 @@ pub fn turn_outcome(state: &Path, session: &str) -> Result<Option<Event>> {
         return Ok(None);
     }
     let db = connect(&state.canonicalize()?)?;
-    let row: Option<(i64, i64, String, String, String, i64)> = db
+    let row: Option<(i64, i64, String, String, String, String)> = db
         .query_row(
             "SELECT rowid, seq, turn_id, kind, payload, at FROM events
              WHERE session_id=?1 AND kind IN ('turn_finished','turn_failed','turn_cancelled')
@@ -2189,16 +2194,16 @@ pub fn recover(state: &Path) -> Result<Vec<String>> {
         for (turn, payload) in unfinished_executions(&events) {
             seq += 1;
             db.execute(
-                "INSERT INTO events(session_id,seq,turn_id,kind,payload,at) VALUES (?1,?2,?3,?4,?5,unixepoch())",
-                params![id, seq, turn, "execution_finished", payload.to_string()],
+                "INSERT INTO events(session_id,seq,turn_id,kind,payload,at) VALUES (?1,?2,?3,?4,?5,?6)",
+                params![id, seq, turn, "execution_finished", payload.to_string(), now()],
             )?;
             touched = true;
         }
         for (turn, payload) in unfinished_processes(&events) {
             seq += 1;
             db.execute(
-                "INSERT INTO events(session_id,seq,turn_id,kind,payload,at) VALUES (?1,?2,?3,?4,?5,unixepoch())",
-                params![id, seq, turn, "process_exited", payload.to_string()],
+                "INSERT INTO events(session_id,seq,turn_id,kind,payload,at) VALUES (?1,?2,?3,?4,?5,?6)",
+                params![id, seq, turn, "process_exited", payload.to_string(), now()],
             )?;
             touched = true;
         }
