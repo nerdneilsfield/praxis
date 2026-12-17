@@ -122,7 +122,7 @@
 | 节与键 | 默认值 | 说明 |
 | --- | --- | --- |
 | `[model].name` | 无 | 默认模型名或 `<provider>/<id>` 标识 |
-| `[model].effort` | 无 | 推理强度：`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max` |
+| `[model].effort` | 无 | 推理强度：`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`、`persistent`（仅 `openai-codex`） |
 | `[model].base_url` | 无 | 直连或非 OAuth provider 接口根地址；传入非目录模型时使用 OpenAI Responses API |
 | `[model].api_key_env` | `"PRAXIS_API_KEY"` | 密钥环境变量名；直连无鉴权网关时设为空字符串 `""` |
 | `[model].context_window` | `128000` | 默认模型上下文窗口大小（须大于 `0` 且大于 `reserve_output_tokens`） |

@@ -183,6 +183,9 @@ pub(crate) fn select_effort_config(fixed: &mut SessionConfig, level: &str) -> Re
             REASONING_EFFORTS.join(", ")
         )
     })?;
+    if effort == "persistent" && fixed.model.api != crate::config::ModelApi::OpenaiCodexResponses {
+        return Err("effort persistent is only available for the openai-codex provider".into());
+    }
     fixed.model.effort = Some(effort.to_owned());
     Ok(format!("effort {effort}"))
 }

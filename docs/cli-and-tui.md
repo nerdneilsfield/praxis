@@ -42,7 +42,7 @@ turn continues in background · praxis --session <id>
 | 启动选项 | `--session <ID>` | 在当前工作区续接指定会话（与 `--last` 互斥） |
 | 启动选项 | `--last` | 续接当前 `project` 最近一次活动的会话 |
 | 启动选项 | `--model <NAME>` | 为新会话指定模型名或 `<provider>/<id>` 标识 |
-| 启动选项 | `--effort <LEVEL>` | 为新会话指定推理强度：`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max` |
+| 启动选项 | `--effort <LEVEL>` | 为新会话指定推理强度：`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`、`persistent`（仅 `openai-codex` 提供商，作为 `reasoning.effort: "disabled"` 发送，配合自主模式的 `praxis.sleep` 使用） |
 | 启动选项 | `--base-url <URL>` | 覆盖直连或非 OAuth provider 的模型接口地址；OAuth 账户保持内置官方地址 |
 
 ## 子命令

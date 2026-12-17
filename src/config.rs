@@ -21,8 +21,16 @@ pub const DEFAULT_CONTEXT_WINDOW: usize = 128_000;
 pub const DEFAULT_RESERVE_OUTPUT_TOKENS: usize = 16_384;
 /// The most output tokens a catalog model reserves; a value the user writes in `models.json` is kept.
 pub const MAX_CATALOG_OUTPUT_TOKENS: usize = 128_000;
-pub const REASONING_EFFORTS: &[&str] =
-    &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+pub const REASONING_EFFORTS: &[&str] = &[
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "persistent",
+];
 #[cfg(feature = "local")]
 const BUILTIN_MODELS: &str = include_str!("builtin-models.json");
 #[cfg(feature = "local")]

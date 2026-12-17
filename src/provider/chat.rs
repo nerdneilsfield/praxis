@@ -314,8 +314,16 @@ fn request_options(api: ModelApi, max_tokens: usize, effort: Option<&str>) -> Re
     if api != ModelApi::OpenaiCodexResponses {
         options = options.with_max_tokens(u32::try_from(max_tokens)?);
     }
-    if let Some(effort) = effort {
-        options = options.with_reasoning_effort(reasoning_effort(effort)?);
+    match effort {
+        // The Codex backend takes `disabled`, which genai's ReasoningEffort lacks.
+        Some("persistent") if api == ModelApi::OpenaiCodexResponses => {
+            options = options.with_extra_body(json!({"reasoning": {"effort": "disabled"}}));
+        }
+        Some("persistent") => {
+            return Err("effort persistent is only available for the openai-codex provider".into());
+        }
+        Some(effort) => options = options.with_reasoning_effort(reasoning_effort(effort)?),
+        None => {}
     }
     Ok(options)
 }
@@ -859,6 +867,10 @@ mod tests {
     /// The body of the one request a model endpoint gets for a message that
     /// carries an image.
     fn body_for_image(api: ModelApi) -> Value {
+        body_for_request(api, None)
+    }
+
+    fn body_for_request(api: ModelApi, effort: Option<&str>) -> Value {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -895,7 +907,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 oauth: None,
             },
-            None,
+            effort.map(str::to_owned),
         )
         .unwrap();
         let request = serde_json::json!({
@@ -945,6 +957,13 @@ mod tests {
             }),
             "{body}"
         );
+    }
+
+    #[test]
+    fn persistent_effort_is_sent_to_codex_as_disabled() {
+        let body = body_for_request(ModelApi::OpenaiCodexResponses, Some("persistent"));
+        assert_eq!(body["reasoning"]["effort"], "disabled", "{body}");
+        assert!(request_options(ModelApi::OpenaiResponses, 1024, Some("persistent")).is_err());
     }
 
     #[test]
