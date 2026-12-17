@@ -760,7 +760,7 @@ mod tests {
         );
         let glm = cached.model_spec("zai/glm-5.4").unwrap();
         assert_eq!(glm.context_window, 1_000_000);
-        assert_eq!(glm.reserve_output_tokens, 131_072);
+        assert_eq!(glm.reserve_output_tokens, 128_000);
         let shown = cached.show(true);
         assert!(
             shown.contains("model.base_url = https://api.z.ai/api/coding/paas/v4 (")

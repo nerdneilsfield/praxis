@@ -19,6 +19,8 @@ use {
 
 pub const DEFAULT_CONTEXT_WINDOW: usize = 128_000;
 pub const DEFAULT_RESERVE_OUTPUT_TOKENS: usize = 16_384;
+/// The most output tokens a catalog model reserves; a value the user writes in `models.json` is kept.
+pub const MAX_CATALOG_OUTPUT_TOKENS: usize = 128_000;
 pub const REASONING_EFFORTS: &[&str] =
     &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 #[cfg(feature = "local")]
@@ -1597,7 +1599,10 @@ impl ModelCatalog {
                 spec.context_window = context;
             }
             if self.unset_reserve.contains(key)
-                && let Some(output) = found.output.filter(|output| *output < spec.context_window)
+                && let Some(output) = found
+                    .output
+                    .map(|output| output.min(MAX_CATALOG_OUTPUT_TOKENS))
+                    .filter(|output| *output < spec.context_window)
             {
                 spec.reserve_output_tokens = output;
             }
@@ -1732,7 +1737,11 @@ impl ModelCatalog {
                     .map_or(DEFAULT_RESERVE_OUTPUT_TOKENS, |model| {
                         model.reserve_output_tokens
                     });
-                let requested_reserve = entry.max_tokens.unwrap_or(fallback_reserve);
+                let requested_reserve = match (mode, entry.max_tokens) {
+                    (MergeMode::User, Some(max)) => max,
+                    (_, Some(max)) => max.min(MAX_CATALOG_OUTPUT_TOKENS),
+                    (_, None) => fallback_reserve,
+                };
                 let reserve_output_tokens =
                     if mode == MergeMode::Remote && requested_reserve >= context_window {
                         fallback_reserve.min(context_window / 2)

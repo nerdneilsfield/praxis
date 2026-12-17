@@ -47,7 +47,7 @@
 
 其余内置 provider 及 `models.json` 中的自定义 provider 采用 API key 鉴权，凭据读取优先级为：1. `auth.json` 中当前启用账户（`<provider>` 或 `<provider>@<NAME>`）的密钥；2. `api_key_env` 指定的环境变量（未覆盖时使用下表默认环境变量）；3. `models.json` 中对应 provider 声明的 `apiKey`。
 
-账户标识与 pi.dev、models.dev 的 provider id 保持一致，这样下文的目录同步和上下文窗口、价格匹配都能按 provider 命中同一模型的数据。各模型的上下文窗口、最大输出与价格取自这两份数据；上游最大输出不小于上下文窗口时，按上下文窗口的一半预留输出。
+账户标识与 pi.dev、models.dev 的 provider id 保持一致，这样下文的目录同步和上下文窗口、价格匹配都能按 provider 命中同一模型的数据。各模型的上下文窗口、最大输出与价格取自这两份数据；预留输出最多 128000 token；上游最大输出不小于上下文窗口时，按上下文窗口的一半预留，同样不超过 128000。`models.json` 中手写的 `maxTokens` 不受这个上限限制。
 
 | 账户标识 | 显示名称 | 协议 | 默认模型 | 默认环境变量 |
 | --- | --- | --- | --- | --- |
