@@ -4572,3 +4572,36 @@ fn cancelling_the_turn_ends_the_sleep() -> Result<()> {
     drop(daemon);
     Ok(())
 }
+
+#[test]
+fn the_auto_prompt_states_the_deadline() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let id = settle(&layout, &mut gateway, "idle")?;
+    cli(
+        &layout,
+        &["session", &id, "goal", "--check", "false", "ship it"],
+    )?;
+    let proc = resume(&layout, &gateway.base_url(), &id, "go on")?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(final_answer("ok"))?;
+    finish(proc)?;
+    cli(
+        &layout,
+        &["session", &id, "auto", "--turns", "2", "--time", "1h"],
+    )?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    let prompt = request["input"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item["content"].as_str())
+        .find(|content| content.contains("继续推进目标"))
+        .unwrap_or_default();
+    assert!(prompt.contains("时间预算截止于"), "{request}");
+    assert!(prompt.contains("praxis.sleep"), "{request}");
+    gateway.respond(final_answer("ok"))?;
+    drop(daemon);
+    Ok(())
+}

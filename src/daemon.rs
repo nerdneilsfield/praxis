@@ -1171,21 +1171,42 @@ fn start_auto_on_idle(svc: &Service, session: &str) -> Result<()> {
         );
         return Ok(());
     }
-    let prompt = auto_continuation_prompt(
-        &goal.text,
-        auto.turns_used + 1,
-        auto.budget.turns,
-        until_todos,
-    );
+    let prompt = auto_continuation_prompt(&goal.text, auto.turns_used + 1, &auto, until_todos);
     continue_auto(svc, session, "", &prompt);
     Ok(())
 }
 
-fn auto_continuation_prompt(goal: &str, turn: u32, turns: u32, until_todos: bool) -> String {
-    let mut prompt = format!("继续推进目标（自主第 {turn}/{turns} 轮）。目标：{goal}");
+fn auto_continuation_prompt(
+    goal: &str,
+    turn: u32,
+    auto: &history::AutoState,
+    until_todos: bool,
+) -> String {
+    let mut prompt = format!(
+        "继续推进目标（自主第 {turn}/{} 轮）。目标：{goal}",
+        auto.budget.turns
+    );
+    if let Some(ms) = auto.budget.time_ms {
+        let deadline = auto.started_at.saturating_add(ms as i64);
+        let left =
+            Duration::from_secs((deadline - crate::schedule::now_millis()).max(0) as u64 / 1000);
+        let at = chrono::DateTime::from_timestamp_millis(deadline)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+        prompt.push_str(&format!(
+            "\n时间预算截止于 {at}，还剩 {}。",
+            humantime::format_duration(left)
+        ));
+    }
     if until_todos {
         prompt.push_str("\n目标没有检查命令：Todo 全部标为 done 后自主模式结束。");
     }
+    prompt.push_str(
+        "\n自主模式下持续推进，直到检查通过或预算用完。等待外部结果（CI、部署、长任务）时，\
+         调用 praxis.sleep（Bash 用 praxis host sleep 秒数），按预期进度决定等多久，不要结束回合。\
+         后续动作不超出用户给你的授权，不重复已经发过的消息；结果、阻塞和需要用户决定的事项要明确告诉用户。",
+    );
     prompt
 }
 
@@ -4847,7 +4868,7 @@ fn close(
                     auto_prompt = Some(auto_continuation_prompt(
                         &goal.unwrap().text,
                         next_turn,
-                        auto.budget.turns,
+                        &auto,
                         until_todos,
                     ));
                 }
