@@ -1773,6 +1773,7 @@ fn chinese_text_never_ends_in_the_last_column() {
         app.cells.push(Cell::Assistant {
             text: text.into(),
             head: true,
+            at: 0,
         });
         app.name = Some("会话名称很长很长很长很长很长很长".into());
         let mut terminal = Terminal::new(TestBackend::new(width, 40)).unwrap();
@@ -1881,7 +1882,11 @@ fn the_conversation_and_the_input_keep_to_max_width_and_a_margin() {
         "这是一段很长的中文段落，包含标点、English words 和数字 12345，用来填满每一行。".repeat(8);
     let mut app = app();
     app.cfg.fullscreen = true;
-    app.cells.push(Cell::Assistant { text, head: true });
+    app.cells.push(Cell::Assistant {
+        text,
+        head: true,
+        at: 0,
+    });
 
     // A 300 column terminal: the column is 120 wide and centered. The tab bar
     // and the status line still start at the left edge.
@@ -2085,6 +2090,7 @@ fn timeline_keys_jump_to_the_start_the_latest_reply_and_the_end() {
     let user = |text: &str| Cell::User {
         text: text.into(),
         seq: None,
+        at: 0,
         origin: None,
         images: Vec::new(),
     };
@@ -2096,6 +2102,7 @@ fn timeline_keys_jump_to_the_start_the_latest_reply_and_the_end() {
         app.cells.push(Cell::Assistant {
             text: text.join("\n\n"),
             head: true,
+            at: 0,
         });
     }
     let screen = |app: &mut App| {

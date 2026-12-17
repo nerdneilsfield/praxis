@@ -2450,6 +2450,7 @@ fn stream_daemon_events(
                     turn_id,
                     kind,
                     payload,
+                    ..
                 }) => {
                     let frame = json!({
                         "type": "event",

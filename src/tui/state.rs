@@ -365,6 +365,9 @@ pub struct Tab {
     calls: HashMap<String, (&'static str, String)>,
     last_answer: Option<String>,
     last_assistant_turn: Option<String>,
+    /// The time of the latest event, in Unix seconds. A streamed answer
+    /// takes it too: it follows that event closely.
+    clock: i64,
     /// The result of the running operation is a report, not an answer.
     plain_result: bool,
     /// The running turn refines or distills: the model's output is a proposal
@@ -448,6 +451,7 @@ impl Tab {
             last_cursor: 0,
             log: Vec::new(),
             last_assistant_turn: None,
+            clock: 0,
             plain_result: false,
             plain_turn: false,
             state_loaded,
@@ -474,10 +478,18 @@ impl Tab {
         self.cells.push(cell);
     }
 
-    /// A part of an answer. The first part after other records is headed.
+    /// A part of an answer. The first part after other records is headed;
+    /// the first heading after the user's message carries the time.
     fn answer(&mut self, text: String) {
         let head = !matches!(self.cells.last(), Some(Cell::Assistant { .. }));
-        self.push(Cell::Assistant { text, head });
+        let first = !self
+            .cells
+            .iter()
+            .rev()
+            .take_while(|cell| !matches!(cell, Cell::User { .. }))
+            .any(|cell| matches!(cell, Cell::Assistant { head: true, .. }));
+        let at = if head && first { self.clock } else { 0 };
+        self.push(Cell::Assistant { text, head, at });
     }
 
     pub fn notice(&mut self, text: impl Into<String>) {
@@ -616,6 +628,7 @@ impl Tab {
         }
         self.last_seq = self.last_seq.max(event.seq);
         self.last_cursor = self.last_cursor.max(event.cursor);
+        self.clock = event.at;
         let note = match event.kind.as_str() {
             "turn_finished" => Some(Note::Done(
                 payload_text(&event.payload)
@@ -653,6 +666,7 @@ impl Tab {
                 self.push(Cell::User {
                     text: text.to_owned(),
                     seq: Some(event.seq),
+                    at: event.at,
                     origin: origin(payload),
                     images,
                 });

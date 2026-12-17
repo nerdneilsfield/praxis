@@ -140,7 +140,7 @@ pub fn plan(app: &App, size: Size) -> Plan {
 /// The answer that is still being written, as the rest of its card.
 fn tail(tab: &Tab, width: u16) -> Vec<Line<'static>> {
     let head = !matches!(tab.cells.last(), Some(Cell::Assistant { .. }));
-    cell::answer(tab.tail(), width, head)
+    cell::answer(tab.tail(), width, head, 0)
 }
 
 /// Write the records that are not in the scrollback yet and paint the bottom

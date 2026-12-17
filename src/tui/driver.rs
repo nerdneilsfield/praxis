@@ -2197,6 +2197,7 @@ async fn subscribe_session_task(
             SessionNotification::Event {
                 seq,
                 cursor,
+                at,
                 turn_id,
                 kind,
                 payload,
@@ -2204,6 +2205,7 @@ async fn subscribe_session_task(
                 let event = history::Event {
                     seq,
                     cursor,
+                    at,
                     turn: turn_id,
                     kind,
                     payload,
@@ -2852,6 +2854,7 @@ async fn fetch_peek(
         .map(|e| history::Event {
             seq: e.seq,
             cursor: e.cursor,
+            at: e.at,
             turn: e.turn_id,
             kind: e.kind,
             payload: e.payload,

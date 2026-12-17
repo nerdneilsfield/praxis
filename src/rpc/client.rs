@@ -549,6 +549,7 @@ pub(crate) fn watch_to_event(notif: &WatchNotification) -> Option<(String, histo
             session_id,
             seq,
             cursor,
+            at,
             turn_id,
             kind,
             payload,
@@ -558,6 +559,7 @@ pub(crate) fn watch_to_event(notif: &WatchNotification) -> Option<(String, histo
             history::Event {
                 seq: *seq,
                 cursor: *cursor,
+                at: *at,
                 turn: turn_id.clone(),
                 kind: kind.clone(),
                 payload: payload.clone(),

@@ -895,6 +895,7 @@ pub(super) fn session_history(
             .map(|e| SessionEvent {
                 seq: e.seq,
                 cursor: e.cursor,
+                at: e.at,
                 turn_id: e.turn,
                 kind: e.kind,
                 payload: e.payload,

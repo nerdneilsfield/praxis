@@ -801,6 +801,7 @@ pub async fn attach_rpc(
                     turn_id,
                     kind,
                     payload,
+                    ..
                 } => {
                     if seq <= last_seq {
                         continue;

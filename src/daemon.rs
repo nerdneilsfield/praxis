@@ -5142,6 +5142,7 @@ pub(crate) fn event_frame(event: &Event) -> Value {
         "type": "event",
         "seq": event.seq,
         "cursor": event.cursor,
+        "at": event.at,
         "turn_id": event.turn,
         "kind": event.kind,
         "payload": event.payload,
@@ -5230,6 +5231,7 @@ mod tests {
         let event = |seq, kind: &str| crate::history::Event {
             seq,
             cursor: seq,
+            at: 0,
             turn: "t1".to_owned(),
             kind: kind.to_owned(),
             payload: json!({}),

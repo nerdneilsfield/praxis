@@ -7,6 +7,9 @@ pub(crate) struct Event {
     /// The row of the event in the history of every session, in write order.
     #[serde(default)]
     pub cursor: i64,
+    /// When the event was written, in Unix seconds; 0 when not recorded.
+    #[serde(default)]
+    pub at: i64,
     #[serde(rename = "turn_id")]
     pub turn: String,
     pub kind: String,

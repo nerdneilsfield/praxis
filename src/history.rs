@@ -201,7 +201,7 @@ fn backfill_projects(db: &Connection) -> Result<()> {
 }
 
 /// Schema steps in order: the first creates version 3, each later one adds one.
-const MIGRATIONS: [&str; 10] = [
+const MIGRATIONS: [&str; 11] = [
     include_str!("../migrations/001.sql"),
     include_str!("../migrations/002.sql"),
     include_str!("../migrations/003.sql"),
@@ -212,12 +212,13 @@ const MIGRATIONS: [&str; 10] = [
     include_str!("../migrations/008.sql"),
     include_str!("../migrations/009.sql"),
     include_str!("../migrations/010.sql"),
+    include_str!("../migrations/011.sql"),
 ];
 
 fn connect(state: &Path) -> Result<Connection> {
     let mut db = Connection::open(state.join("history.db"))?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
-    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 12 {
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 13 {
         let _guard = MIGRATE.lock().unwrap_or_else(|e| e.into_inner());
         // WAL cannot be turned on inside a transaction.
         db.execute_batch("PRAGMA journal_mode=WAL")?;
@@ -227,8 +228,8 @@ fn connect(state: &Path) -> Result<Connection> {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let step = match tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
                 0 => 0,
-                v @ 3..=11 => v - 2,
-                12 => break,
+                v @ 3..=12 => v - 2,
+                13 => break,
                 v => return Err(format!("unsupported history schema {v}").into()),
             };
             tx.execute_batch(MIGRATIONS[step as usize])?;
@@ -284,14 +285,16 @@ fn query_events(db: &Connection, sql: &str, params: impl rusqlite::Params) -> Re
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     rows.into_iter()
-        .map(|(cursor, seq, turn, kind, payload)| {
+        .map(|(cursor, seq, turn, kind, payload, at)| {
             Ok(Event {
                 cursor,
                 seq,
+                at,
                 turn,
                 kind,
                 payload: serde_json::from_str(&payload)?,
@@ -303,7 +306,7 @@ fn query_events(db: &Connection, sql: &str, params: impl rusqlite::Params) -> Re
 fn query(db: &Connection, session: &str, after: i64, limit: i64) -> Result<Vec<Event>> {
     query_events(
         db,
-        "SELECT rowid,seq,turn_id,kind,payload FROM events WHERE session_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
+        "SELECT rowid,seq,turn_id,kind,payload,at FROM events WHERE session_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
         params![session, after, limit],
     )
 }
@@ -376,7 +379,7 @@ pub(crate) fn lifecycle(state: &Path, after: i64) -> Result<Vec<Watched>> {
         .collect::<Vec<_>>()
         .join(",");
     let mut stmt = db.prepare(&format!(
-        "SELECT e.session_id, s.workspace, s.project, e.rowid, e.seq, e.turn_id, e.kind, e.payload
+        "SELECT e.session_id, s.workspace, s.project, e.rowid, e.seq, e.turn_id, e.kind, e.payload, e.at
          FROM events e JOIN sessions s ON s.id=e.session_id
          WHERE e.rowid>?1 AND e.kind IN ({kinds})
          ORDER BY e.rowid"
@@ -392,12 +395,13 @@ pub(crate) fn lifecycle(state: &Path, after: i64) -> Result<Vec<Watched>> {
                 r.get::<_, String>(5)?,
                 r.get::<_, String>(6)?,
                 r.get::<_, String>(7)?,
+                r.get::<_, i64>(8)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     rows.into_iter()
         .map(
-            |(session, workspace, project, cursor, seq, turn, kind, payload)| {
+            |(session, workspace, project, cursor, seq, turn, kind, payload, at)| {
                 Ok(Watched {
                     session,
                     workspace,
@@ -405,6 +409,7 @@ pub(crate) fn lifecycle(state: &Path, after: i64) -> Result<Vec<Watched>> {
                     event: Event {
                         cursor,
                         seq,
+                        at,
                         turn,
                         kind,
                         payload: serde_json::from_str(&payload)?,
@@ -483,15 +488,17 @@ fn append_db(
         [session],
         |r| r.get(0),
     )?;
+    let at = chrono::Utc::now().timestamp();
     tx.execute(
-        "INSERT INTO events(session_id,seq,turn_id,kind,payload) VALUES (?1,?2,?3,?4,?5)",
-        params![session, seq, turn, kind, payload.to_string()],
+        "INSERT INTO events(session_id,seq,turn_id,kind,payload,at) VALUES (?1,?2,?3,?4,?5,?6)",
+        params![session, seq, turn, kind, payload.to_string(), at],
     )?;
     let cursor = tx.last_insert_rowid();
     tx.commit()?;
     Ok(Event {
         cursor,
         seq,
+        at,
         turn: turn.to_owned(),
         kind: kind.to_owned(),
         payload: payload.clone(),
@@ -529,7 +536,7 @@ pub fn pending_inbox(state: &Path, session: &str) -> Result<Vec<InboxEntry>> {
     let db = connect(&state.canonicalize()?)?;
     let events = query_events(
         &db,
-        "SELECT rowid,seq,turn_id,kind,payload FROM events
+        "SELECT rowid,seq,turn_id,kind,payload,at FROM events
          WHERE session_id=?1
            AND kind IN ('inbox_queued','inbox_steered','inbox_redirected')
            AND seq NOT IN (
@@ -1873,7 +1880,7 @@ pub fn usage_value(state: &Path, session: &str) -> Result<Value> {
 pub(crate) fn read_goal_state(db: &Connection, session: &str) -> Result<Option<GoalState>> {
     let events = query_events(
         db,
-        "SELECT rowid,seq,turn_id,kind,payload FROM events WHERE session_id=?1 \
+        "SELECT rowid,seq,turn_id,kind,payload,at FROM events WHERE session_id=?1 \
          AND kind IN ('goal_set','goal_done','goal_cleared') ORDER BY seq",
         params![session],
     )?;
@@ -1935,7 +1942,7 @@ pub(crate) fn todo_items_at(state: &Path, session: &str) -> Result<Vec<TodoItem>
 pub(crate) fn read_auto_state(db: &Connection, session: &str) -> Result<Option<AutoState>> {
     let events = query_events(
         db,
-        "SELECT rowid,seq,turn_id,kind,payload FROM events WHERE session_id=?1 \
+        "SELECT rowid,seq,turn_id,kind,payload,at FROM events WHERE session_id=?1 \
          AND kind IN ('auto_started','auto_stopped') ORDER BY seq DESC LIMIT 1",
         params![session],
     )?;
@@ -2073,9 +2080,9 @@ pub fn turn_outcome(state: &Path, session: &str) -> Result<Option<Event>> {
         return Ok(None);
     }
     let db = connect(&state.canonicalize()?)?;
-    let row: Option<(i64, i64, String, String, String)> = db
+    let row: Option<(i64, i64, String, String, String, i64)> = db
         .query_row(
-            "SELECT rowid, seq, turn_id, kind, payload FROM events
+            "SELECT rowid, seq, turn_id, kind, payload, at FROM events
              WHERE session_id=?1 AND kind IN ('turn_finished','turn_failed','turn_cancelled')
              ORDER BY seq DESC LIMIT 1",
             [session],
@@ -2086,14 +2093,16 @@ pub fn turn_outcome(state: &Path, session: &str) -> Result<Option<Event>> {
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )
         .optional()?;
-    row.map(|(cursor, seq, turn, kind, payload)| {
+    row.map(|(cursor, seq, turn, kind, payload, at)| {
         Ok(Event {
             cursor,
             seq,
+            at,
             turn,
             kind,
             payload: serde_json::from_str(&payload)?,
@@ -2180,7 +2189,7 @@ pub fn recover(state: &Path) -> Result<Vec<String>> {
         for (turn, payload) in unfinished_executions(&events) {
             seq += 1;
             db.execute(
-                "INSERT INTO events(session_id,seq,turn_id,kind,payload) VALUES (?1,?2,?3,?4,?5)",
+                "INSERT INTO events(session_id,seq,turn_id,kind,payload,at) VALUES (?1,?2,?3,?4,?5,unixepoch())",
                 params![id, seq, turn, "execution_finished", payload.to_string()],
             )?;
             touched = true;
@@ -2188,7 +2197,7 @@ pub fn recover(state: &Path) -> Result<Vec<String>> {
         for (turn, payload) in unfinished_processes(&events) {
             seq += 1;
             db.execute(
-                "INSERT INTO events(session_id,seq,turn_id,kind,payload) VALUES (?1,?2,?3,?4,?5)",
+                "INSERT INTO events(session_id,seq,turn_id,kind,payload,at) VALUES (?1,?2,?3,?4,?5,unixepoch())",
                 params![id, seq, turn, "process_exited", payload.to_string()],
             )?;
             touched = true;
@@ -2337,8 +2346,8 @@ impl History {
             )?;
         }
         tx.execute(
-            "INSERT INTO events(session_id,seq,turn_id,kind,payload) \
-             SELECT ?1,seq,turn_id,kind,payload FROM events WHERE session_id=?2
+            "INSERT INTO events(session_id,seq,turn_id,kind,payload,at) \
+             SELECT ?1,seq,turn_id,kind,payload,at FROM events WHERE session_id=?2
              AND (kind IN ('context_fold','context_compact','goal_set','goal_done','goal_cleared','todo_updated','mode_changed','sandbox_changed') OR turn_id IN
                  (SELECT turn_id FROM events WHERE session_id=?2 AND (kind IN ('turn_finished','turn_cancelled','turn_failed') OR (kind='execution_finished' AND json_extract(payload,'$.unknown')=1))))
              AND kind NOT IN ('inbox_queued','inbox_steered','inbox_redirected','inbox_dismissed','model_usage','auto_started','auto_stopped','process_started','process_exited')",
@@ -2346,8 +2355,8 @@ impl History {
         )?;
         // Pins open no turn; keep those whose message the fork has.
         tx.execute(
-            "INSERT INTO events(session_id,seq,turn_id,kind,payload) \
-             SELECT ?1,seq,turn_id,kind,payload FROM events WHERE session_id=?2
+            "INSERT INTO events(session_id,seq,turn_id,kind,payload,at) \
+             SELECT ?1,seq,turn_id,kind,payload,at FROM events WHERE session_id=?2
              AND kind IN ('message_pinned','message_unpinned')
              AND json_extract(payload,'$.source_seq') IN (SELECT seq FROM events WHERE session_id=?1)",
             params![session, self.session],
@@ -2814,7 +2823,8 @@ impl History {
             "SELECT rowid,seq, turn_id, kind,
                 CASE WHEN kind='execution_finished'
                      THEN json_object('duration_ms', json_extract(payload,'$.duration_ms'))
-                     ELSE payload END
+                     ELSE payload END,
+                at
              FROM events WHERE (session_id=?1 OR session_id IN (SELECT id FROM sessions WHERE parent_session=?1)) AND kind IN ('model_usage','execution_finished')
              ORDER BY seq",
             params![&self.session],
@@ -2824,7 +2834,7 @@ impl History {
     pub(crate) fn execution_events(&self) -> Result<Vec<Event>> {
         query_events(
             &self.db,
-            "SELECT rowid,seq,turn_id,kind,payload FROM events WHERE session_id=?1 \
+            "SELECT rowid,seq,turn_id,kind,payload,at FROM events WHERE session_id=?1 \
              AND kind IN ('execution_started','execution_finished') ORDER BY seq",
             params![&self.session],
         )
@@ -2833,7 +2843,7 @@ impl History {
     pub(crate) fn process_events(&self) -> Result<Vec<Event>> {
         query_events(
             &self.db,
-            "SELECT rowid,seq,turn_id,kind,payload FROM events WHERE session_id=?1 \
+            "SELECT rowid,seq,turn_id,kind,payload,at FROM events WHERE session_id=?1 \
              AND kind IN ('process_started','process_exited') ORDER BY seq",
             params![&self.session],
         )
@@ -2842,7 +2852,7 @@ impl History {
     pub(crate) fn latest_context_compact(&self) -> Result<Option<Event>> {
         Ok(query_events(
             &self.db,
-            "SELECT rowid,seq,turn_id,kind,payload FROM events WHERE session_id=?1 \
+            "SELECT rowid,seq,turn_id,kind,payload,at FROM events WHERE session_id=?1 \
              AND kind='context_compact' ORDER BY seq DESC LIMIT 1",
             params![&self.session],
         )?
@@ -2855,7 +2865,7 @@ impl History {
     pub(crate) fn restore_events(&self, after: i64, open: bool) -> Result<Vec<Event>> {
         query_events(
             &self.db,
-            "SELECT rowid,seq,turn_id,kind,payload FROM events AS e WHERE e.session_id=?1 \
+            "SELECT rowid,seq,turn_id,kind,payload,at FROM events AS e WHERE e.session_id=?1 \
              AND e.seq>=?2 AND e.kind IN ('user_message','model_output','execution_finished','turn_failed','turn_cancelled') \
              AND (?3 OR e.turn_id IN (SELECT turn_id FROM events WHERE session_id=?1 AND (kind IN ('turn_finished','turn_cancelled','turn_failed') OR (kind='execution_finished' AND json_extract(payload,'$.unknown')=1)))) \
              ORDER BY e.seq",

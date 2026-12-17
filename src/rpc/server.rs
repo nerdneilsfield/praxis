@@ -727,6 +727,7 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                         project: watched.project,
                         seq: watched.event.seq,
                         cursor: watched.event.cursor,
+                        at: watched.event.at,
                         turn_id: watched.event.turn,
                         kind: watched.event.kind,
                         payload: watched.event.payload,
@@ -869,6 +870,7 @@ async fn accept_session_subscription(
         let notif = SessionNotification::Event {
             seq: event.seq,
             cursor: event.cursor,
+            at: event.at,
             turn_id: event.turn,
             kind: event.kind,
             payload: event.payload,
@@ -1098,6 +1100,7 @@ fn frame_to_watch_notification(frame: &daemon::Frame) -> Option<WatchNotificatio
         project: value["project"].as_str()?.to_owned(),
         seq: value["seq"].as_i64()?,
         cursor: value["cursor"].as_i64().unwrap_or_default(),
+        at: value["at"].as_i64().unwrap_or_default(),
         turn_id: value["turn_id"].as_str()?.to_owned(),
         kind: value["kind"].as_str()?.to_owned(),
         payload: value["payload"].clone(),
@@ -1111,6 +1114,7 @@ fn frame_to_notification(frame: &daemon::Frame) -> Option<SessionNotification> {
         "event" => Some(SessionNotification::Event {
             seq: value["seq"].as_i64()?,
             cursor: value["cursor"].as_i64().unwrap_or_default(),
+            at: value["at"].as_i64().unwrap_or_default(),
             turn_id: value["turn_id"].as_str()?.to_owned(),
             kind: value["kind"].as_str()?.to_owned(),
             payload: value["payload"].clone(),

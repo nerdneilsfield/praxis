@@ -1284,6 +1284,7 @@ impl Sock {
                         turn_id,
                         kind,
                         payload,
+                        ..
                     }))) if kind == wanted => {
                         return Ok(json!({
                             "type": "event",
