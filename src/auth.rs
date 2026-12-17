@@ -197,6 +197,7 @@ struct StoredCredential {
 pub struct AuthStore {
     path: PathBuf,
     active_path: PathBuf,
+    paste_stdin: bool,
 }
 
 #[cfg(feature = "local")]
@@ -206,7 +207,14 @@ impl AuthStore {
         Self {
             path: config_path.with_file_name("auth.json"),
             active_path: config_path.with_file_name("active-accounts.json"),
+            paste_stdin: false,
         }
+    }
+
+    /// Lets `login` also accept a redirect URL pasted on stdin; only the plain CLI owns stdin.
+    pub fn with_stdin_paste(mut self) -> Self {
+        self.paste_stdin = true;
+        self
     }
 
     /// Loads one OAuth credential, refreshing it when less than five minutes remain.
@@ -263,7 +271,7 @@ impl AuthStore {
             }
             OPENAI_CODEX => {
                 let http = oauth_http(OPENAI_CODEX)?;
-                codex::login(&http, show).await?
+                codex::login(&http, show, self.paste_stdin).await?
             }
             GITHUB_COPILOT => {
                 let http = oauth_http(GITHUB_COPILOT)?;

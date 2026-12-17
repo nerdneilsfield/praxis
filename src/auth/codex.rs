@@ -27,6 +27,7 @@ const EXTRA_AUTH_PARAMS: &[(&str, &str)] = &[
 pub(super) async fn login(
     http: &OAuthHttpClient,
     show: &(dyn Fn(&str) + Sync),
+    paste_stdin: bool,
 ) -> Result<StoredCredential> {
     let listener = bind_callback()?;
     let port = listener.local_addr()?.port();
@@ -49,12 +50,19 @@ pub(super) async fn login(
     }
     let (url, csrf) = request.url();
     show(&format!("Open this URL to log in:\n\n  {url}\n"));
+    if paste_stdin {
+        show("If the browser is on another machine, paste the final URL from its address bar here:");
+    }
     let _ = webbrowser::open(url.as_str());
 
-    let (code, state) = tokio::time::timeout(LOGIN_TIMEOUT, wait_for_callback(listener))
-        .await
-        .map_err(|_| "Callback error: timed out waiting for browser callback (120s)".to_owned())?
-        .map_err(|error| format!("IO error: {error}"))?;
+    let (code, state) = tokio::time::timeout(LOGIN_TIMEOUT, async {
+        tokio::select! {
+            callback = wait_for_callback(listener) => callback,
+            pasted = pasted_callback(paste_stdin) => pasted,
+        }
+    })
+    .await
+        .map_err(|_| "Callback error: timed out waiting for browser callback (120s)".to_owned())??;
     if state != csrf.secret().as_str() {
         return Err("State mismatch (possible CSRF): received unexpected state value".into());
     }
@@ -173,6 +181,26 @@ async fn wait_for_callback(
     }
 }
 
+/// Waits for one line on stdin holding the redirect URL copied from another machine's browser.
+/// A plain thread keeps a read that never completes from blocking runtime shutdown.
+async fn pasted_callback(enabled: bool) -> std::result::Result<(String, String), String> {
+    if !enabled {
+        return std::future::pending().await;
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = tx.send(std::io::stdin().read_line(&mut line).map(|_| line));
+    });
+    let line = rx
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| format!("IO error: {error}"))?;
+    let url = url::Url::parse(line.trim())
+        .map_err(|error| format!("Callback error: invalid URL: {error}"))?;
+    parse_query(url.query().unwrap_or("")).map_err(|error| error.to_string())
+}
+
 async fn read_headers(stream: &mut tokio::net::TcpStream) -> Result<String> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 512];
@@ -202,13 +230,17 @@ fn parse_callback(request: &str) -> Result<(String, String)> {
     if path.is_empty() {
         return Err("Callback error: malformed HTTP request".into());
     }
-    let query = path.split_once('?').map(|(_, query)| query).unwrap_or("");
+    parse_query(path.split_once('?').map(|(_, query)| query).unwrap_or(""))
+}
+
+fn parse_query(query: &str) -> Result<(String, String)> {
     let mut code = None;
     let mut state = None;
     for (key, value) in form_urlencoded::parse(query.as_bytes()) {
         match key.as_ref() {
             "code" => code = Some(value.into_owned()),
             "state" => state = Some(value.into_owned()),
+            "error" => return Err(format!("Callback error: {value}").into()),
             _ => {}
         }
     }
@@ -312,6 +344,16 @@ mod tests {
         });
         exchange.assert();
         refresh.assert();
+    }
+
+    #[test]
+    fn pasted_query_yields_code_and_state_or_the_provider_error() {
+        assert_eq!(
+            parse_query("code=C&state=S").unwrap(),
+            ("C".to_owned(), "S".to_owned())
+        );
+        let error = parse_query("error=access_denied&state=S").unwrap_err();
+        assert!(error.to_string().contains("access_denied"));
     }
 
     #[test]
