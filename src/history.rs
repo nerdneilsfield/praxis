@@ -1532,7 +1532,7 @@ pub(crate) fn duplicate_pending(
 pub(crate) fn mark_retained(state: &Path, session: &str, seq: i64) -> Result<()> {
     let db = open_state(state)?;
     db.execute(
-        "UPDATE events SET turn_id='inbox', payload=json_set(payload, '$.target_turn', 'inbox')
+        "UPDATE events SET turn_id='inbox', payload=json_set(payload, '$.target_turn', 'inbox', '$.paused', json('true'))
          WHERE session_id=?1 AND seq=?2",
         params![session, seq],
     )?;

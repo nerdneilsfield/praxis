@@ -344,7 +344,6 @@ fn command(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    crate::cancel::set_pdeathsig(&mut command);
     execution.filter_env(&mut command, env_references);
     let env = server
         .env

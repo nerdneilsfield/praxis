@@ -672,6 +672,13 @@ impl Tab {
         }
     }
 
+    pub fn accepts_delta(&self, turn_id: Option<&str>) -> bool {
+        self.busy
+            && turn_id.is_none_or(|t| {
+                !self.ended_turns.contains(t) && self.turn_id.as_deref().is_none_or(|own| own == t)
+            })
+    }
+
     pub fn delta(&mut self, delta: &str) {
         self.flush_reasoning();
         self.stream.text.push_str(delta);
@@ -823,6 +830,8 @@ impl Tab {
                     {
                         self.assistant_message(&combined);
                         self.last_assistant_turn = Some(event.turn.clone());
+                    } else {
+                        self.discard_stream();
                     }
                 }
             }
@@ -1203,7 +1212,9 @@ impl Tab {
                     from: payload["from"].as_str().map(str::to_owned),
                     turn: payload["target_turn"].as_str().map(str::to_owned),
                     delivered: false,
-                    paused: payload["paused"].as_bool().unwrap_or(false),
+                    paused: payload["paused"].as_bool().unwrap_or(false)
+                        || (payload["from"].is_string()
+                            && payload["target_turn"].as_str() == Some("inbox")),
                 });
                 self.inbox.sort_by_key(|item| (item.order_seq, item.seq));
                 self.sync_inbox_popup();
@@ -3070,15 +3081,16 @@ impl Tab {
                     && self.turn_id.is_some()
                     && item.turn == self.turn_id
                 {
+                    let images = self.editor.attached();
                     self.direct(
                         "steer",
-                        text,
+                        text.clone(),
                         Some(seq),
-                        self.editor.attached(),
+                        images.clone(),
                         false,
                         Reply::Steered {
                             replaces: Some(seq),
-                            restore: None,
+                            restore: Some((text, images)),
                         },
                     )?
                 } else {
@@ -3450,12 +3462,12 @@ impl Tab {
                 let reply = if steer {
                     Reply::Steered {
                         replaces: Some(seq),
-                        restore: None,
+                        restore: Some((text.clone(), images.clone())),
                     }
                 } else {
                     Reply::Redirected {
                         replaces: Some(seq),
-                        restore: None,
+                        restore: Some((text.clone(), images.clone())),
                     }
                 };
                 self.direct(op, text, Some(seq), images, false, reply)

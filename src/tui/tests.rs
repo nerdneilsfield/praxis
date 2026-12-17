@@ -3707,31 +3707,25 @@ fn tui_revert_on_blank_tab_late_queued_steer_restore_and_drop_paused_foreign() {
     assert_eq!(tab.editor.text(), "extra info [image #1]");
     assert_eq!(tab.editor.attached().len(), 1);
 
-    // 4. /drop #<seq> allows dropping a paused retained foreign item, but rejects active foreign item.
-    tab.inbox.push(super::state::InboxItem {
-        seq: 50,
-        order_seq: 50,
-        kind: super::state::InboxKind::Queue,
-        text: "from-other-active".into(),
-        images: Vec::new(),
-        origin: None,
-        from: Some("child".into()),
-        turn: None,
-        delivered: false,
-        paused: false,
-    });
-    tab.inbox.push(super::state::InboxItem {
-        seq: 51,
-        order_seq: 51,
-        kind: super::state::InboxKind::Queue,
-        text: "from-other-paused".into(),
-        images: Vec::new(),
-        origin: None,
-        from: Some("child".into()),
-        turn: None,
-        delivered: false,
-        paused: true,
-    });
+    // 4. /drop #<seq> allows dropping retained foreign items via real inbox events, rejects active foreign item.
+    tab.apply(event(
+        50,
+        "inbox",
+        "inbox_queued",
+        json!({"text": "from-other-active", "from": "child", "target_turn": "t10"}),
+    ));
+    tab.apply(event(
+        51,
+        "inbox",
+        "inbox_queued",
+        json!({"text": "from-other-paused", "from": "child", "target_turn": "inbox", "paused": true}),
+    ));
+    tab.apply(event(
+        52,
+        "inbox",
+        "inbox_queued",
+        json!({"text": "from-other-legacy", "from": "child", "target_turn": "inbox"}),
+    ));
     app.editor.set("/drop #50");
     assert!(app.key(key(KeyCode::Enter)).is_empty());
     app.editor.set("/drop #51");
@@ -3747,4 +3741,110 @@ fn tui_revert_on_blank_tab_late_queued_steer_restore_and_drop_paused_foreign() {
             }
         )]
     ));
+    app.editor.set("/drop #52");
+    let legacy_drop_effects = app.key(key(KeyCode::Enter));
+    assert!(matches!(
+        legacy_drop_effects.as_slice(),
+        [(
+            _,
+            Effect::Dismiss {
+                seq: 52,
+                restore: false,
+                ..
+            }
+        )]
+    ));
+
+    // 5. /steer #<seq> <text> and /redirect #<seq> <text> (InboxTarget::Replace) restore text and images on failure.
+    let tab = app.find(id).unwrap();
+    tab.apply(event(
+        60,
+        "inbox",
+        "inbox_queued",
+        json!({"text": "queued-60"}),
+    ));
+    tab.begin(Some("t11".into()));
+    tab.editor.attach(image("replace-steer-img"));
+    tab.editor.set("/steer #60 rewritten [image #1]");
+    let effects = tab.submit(&mut Link::Ready);
+    let [Effect::Send(_, reply)] = effects.as_slice() else {
+        panic!("expected Effect::Send for /steer #60");
+    };
+    let reply = match reply {
+        Reply::Steered { replaces, restore } => Reply::Steered {
+            replaces: *replaces,
+            restore: restore.clone(),
+        },
+        _ => unreachable!(),
+    };
+    assert!(tab.editor.is_blank());
+    tab.reply(reply, Err("turn ended".into()));
+    assert_eq!(tab.editor.text(), "rewritten [image #1]");
+    assert_eq!(tab.editor.attached().len(), 1);
+    tab.editor.clear();
+
+    tab.editor.attach(image("replace-redirect-img"));
+    tab.editor.set("/redirect #60 redirected [image #1]");
+    let effects = tab.submit(&mut Link::Ready);
+    let [Effect::Send(_, reply)] = effects.as_slice() else {
+        panic!("expected Effect::Send for /redirect #60");
+    };
+    let reply = match reply {
+        Reply::Redirected { replaces, restore } => Reply::Redirected {
+            replaces: *replaces,
+            restore: restore.clone(),
+        },
+        _ => unreachable!(),
+    };
+    assert!(tab.editor.is_blank());
+    tab.reply(reply, Err("turn ended".into()));
+    assert_eq!(tab.editor.text(), "redirected [image #1]");
+    assert_eq!(tab.editor.attached().len(), 1);
+}
+
+#[test]
+fn watch_turn_finished_rejects_late_delta_and_duplicate_model_output_discards_stream() {
+    let mut app = app();
+    let id = app.id;
+    let tab = app.find(id).unwrap();
+    tab.begin(Some("t1".into()));
+    assert!(tab.accepts_delta(Some("t1")));
+
+    // watch delivers turn_finished before late SubDelta / subscription model_output.
+    let effects = tab.watch(event(
+        2,
+        "t1",
+        "turn_finished",
+        json!({"text": "REPLY-RACE"}),
+    ));
+    assert!(effects.is_empty());
+    assert!(!tab.busy);
+    assert!(!tab.accepts_delta(Some("t1")));
+    assert!(!tab.accepts_delta(None));
+
+    // Even if a stale stream existed before duplicate model_output, model_output discards it.
+    tab.delta("REPLY-RACE");
+    tab.apply(event(
+        1,
+        "t1",
+        "model_output",
+        json!([{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "REPLY-RACE"}]}]),
+    ));
+    tab.apply(event(
+        2,
+        "t1",
+        "turn_finished",
+        json!({"text": "REPLY-RACE"}),
+    ));
+    tab.ended(None);
+
+    let answers: Vec<&str> = tab
+        .cells
+        .iter()
+        .filter_map(|cell| match cell {
+            Cell::Assistant { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answers, vec!["REPLY-RACE"]);
 }

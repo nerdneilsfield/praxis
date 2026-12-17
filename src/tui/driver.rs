@@ -900,7 +900,7 @@ impl Driver {
                 let is_active = self.app.id == id;
                 if let Some(tab) = self.app.find(id)
                     && tab.session.as_deref() == Some(&session)
-                    && turn_id.is_none_or(|t| tab.turn_id.as_ref().is_none_or(|own| *own == t))
+                    && tab.accepts_delta(turn_id.as_deref())
                 {
                     match kind {
                         DeltaKind::Text => tab.delta(&delta),

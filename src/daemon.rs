@@ -2248,6 +2248,7 @@ pub(crate) fn dismiss_op(
     ensure_not_foreground(&svc.state, id, &guard).map_err(OpError::classify)?;
     let in_memory = guard.queue.iter().any(|m| m.seq == seq)
         || guard.steers.iter().any(|m| m.seq == seq)
+        || guard.held.iter().any(|m| m.seq == seq)
         || guard.redirect.as_ref().is_some_and(|m| m.seq == seq);
     if in_memory
         && history::pending_inbox(&svc.state, id)
@@ -2380,9 +2381,14 @@ pub(crate) fn cancel_turn_op(
             let _events = slot.event_lock.lock().unwrap();
             let mut guard = slot.entry.lock().unwrap();
             turn.accepting_steer.store(false, Ordering::Release);
-            if guard.active.as_ref().is_some_and(|cur| cur.id == turn.id) {
+            if guard.active.as_ref().is_none_or(|cur| cur.id == turn.id) {
                 guard.user_paused = true;
                 retain_foreign(svc, slot, &mut guard);
+                if guard.active.is_none() {
+                    clear_queue_questions(svc, slot, &mut guard, "session was paused");
+                    guard.held.clear();
+                    guard.ops.clear();
+                }
             }
             return Ok(turn.id.clone());
         }
@@ -2440,10 +2446,11 @@ fn reap_owned(svc: &Service, parent: &str, turn: &str) {
         .collect();
     for child in children {
         let slot = svc.registry.lock().unwrap().get(&child).cloned();
-        if let Some(slot) = slot
-            && let Some(active) = slot.entry.lock().unwrap().active.clone()
-        {
-            active.cancellation.cancel_because(OWNER_ENDED);
+        if let Some(slot) = slot {
+            let active = slot.entry.lock().unwrap().active.clone();
+            if let Some(active) = active {
+                active.cancellation.cancel_because(OWNER_ENDED);
+            }
         }
     }
 }
@@ -3430,14 +3437,9 @@ fn retain_send(
     send: &AgentSend<'_>,
     depth: u32,
 ) -> Result<Posted> {
-    let Some(event) = claim_or_append_send(
-        svc,
-        slot,
-        guard,
-        send,
-        kind_of(send.how),
-        send_payload(send, depth, Some("inbox")),
-    )?
+    let mut payload = send_payload(send, depth, Some("inbox"));
+    payload["paused"] = json!(true);
+    let Some(event) = claim_or_append_send(svc, slot, guard, send, kind_of(send.how), payload)?
     else {
         return Ok(noop_posted());
     };
@@ -4056,6 +4058,24 @@ pub(crate) fn schedule_remove_op(
     Ok(())
 }
 
+fn schedule_error_is_transient(err: &impl std::fmt::Display) -> bool {
+    let classified = OpError::classify(err);
+    matches!(
+        classified.code,
+        crate::rpc::types::RpcErrorCode::Busy | crate::rpc::types::RpcErrorCode::Limit
+    ) || classified.message.contains("foreground")
+}
+
+fn schedule_error_is_permanent(err: &impl std::fmt::Display) -> bool {
+    !schedule_error_is_transient(err)
+        && matches!(
+            OpError::classify(err).code,
+            crate::rpc::types::RpcErrorCode::NotFound
+                | crate::rpc::types::RpcErrorCode::Invalid
+                | crate::rpc::types::RpcErrorCode::Denied
+        )
+}
+
 fn start_scheduler(svc: Service, stop_rx: std::sync::mpsc::Receiver<()>) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         loop {
@@ -4108,25 +4128,13 @@ fn start_scheduler(svc: Service, stop_rx: std::sync::mpsc::Receiver<()>) -> thre
                         },
                     ) {
                         Ok(_) => {}
-                        Err(err)
-                            if matches!(
-                                OpError::classify(&err).code,
-                                crate::rpc::types::RpcErrorCode::Busy
-                                    | crate::rpc::types::RpcErrorCode::Limit
-                            ) =>
-                        {
+                        Err(err) if schedule_error_is_transient(&err) => {
                             continue;
                         }
                         Err(_) if svc.stopping.load(Ordering::Acquire) => return,
                         Err(err) => {
                             tracing::warn!("schedule {} delivery failed: {err}", job.id);
-                            let permanent = matches!(
-                                OpError::classify(&err).code,
-                                crate::rpc::types::RpcErrorCode::NotFound
-                                    | crate::rpc::types::RpcErrorCode::Invalid
-                                    | crate::rpc::types::RpcErrorCode::Denied
-                            );
-                            if is_at && permanent {
+                            if is_at && schedule_error_is_permanent(&err) {
                                 let _ =
                                     history::delete_due_schedule(&svc.state, &job.id, job.next_at);
                             }
@@ -6032,9 +6040,9 @@ mod tests {
         let Frame::Line(line) = rx.try_recv().unwrap();
         assert_eq!(line, idle_state_line());
 
-        // 2. dismiss_op denies active foreign queue item, allows retained (non-in-memory) foreign item.
+        // 2. dismiss_op denies active foreign queue and held items, allows retained (non-in-memory) foreign item.
         let slot = slot(&svc.registry, &svc.state, &id).unwrap();
-        let (active_seq, retained_seq) = {
+        let (active_seq, held_seq, retained_seq) = {
             let _events = slot.event_lock.lock().unwrap();
             let mut guard = slot.entry.lock().unwrap();
             let active_ev = append_inbox(
@@ -6061,22 +6069,87 @@ mod tests {
                 mode: None,
                 sandbox: None,
             });
+            let held_ev = append_inbox(
+                &svc,
+                &slot,
+                &mut guard,
+                "inbox",
+                "inbox_steered",
+                json!({"text": "held-foreign", "from": "child", "target_turn": "t1", "order_seq": 2}),
+                None,
+                None,
+            )
+            .unwrap();
+            guard.held.push_back(InboxMessage {
+                seq: held_ev.seq,
+                images: Vec::new(),
+                text: "held-foreign".into(),
+                origin: None,
+                from: Some("child".into()),
+                from_name: None,
+                depth: 1,
+                how: "steer".into(),
+                todo: None,
+                mode: None,
+                sandbox: None,
+            });
             let retained_ev = append_inbox(
                 &svc,
                 &slot,
                 &mut guard,
                 "inbox",
                 "inbox_queued",
-                json!({"text": "retained-foreign", "from": "child", "retained_reason": "inbox", "order_seq": 2}),
+                json!({"text": "retained-foreign", "from": "child", "target_turn": "inbox", "paused": true, "order_seq": 3}),
                 None,
                 None,
             )
             .unwrap();
-            (active_ev.seq, retained_ev.seq)
+            (active_ev.seq, held_ev.seq, retained_ev.seq)
         };
 
         let active_err = dismiss_op(&svc, &id, active_seq, None, None).unwrap_err();
         assert_eq!(active_err.code, crate::rpc::types::RpcErrorCode::Denied);
+        let held_err = dismiss_op(&svc, &id, held_seq, None, None).unwrap_err();
+        assert_eq!(held_err.code, crate::rpc::types::RpcErrorCode::Denied);
         assert!(dismiss_op(&svc, &id, retained_seq, None, None).is_ok());
+    }
+
+    #[test]
+    fn schedule_foreground_error_is_transient_and_mark_retained_sets_paused() {
+        let fg = foreground_message("s1");
+        assert!(schedule_error_is_transient(&fg));
+        assert!(!schedule_error_is_permanent(&fg));
+
+        let missing = "unknown session s1";
+        assert!(!schedule_error_is_transient(&missing));
+        assert!(schedule_error_is_permanent(&missing));
+
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+        let ws = root.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let h = crate::history::History::create(
+            &ws,
+            &state,
+            &crate::config::SessionConfig::default(),
+            &json!({}),
+            None,
+        )
+        .unwrap();
+        let ev = crate::history::publish(
+            &state,
+            &h.session,
+            "inbox",
+            "inbox_queued",
+            &json!({"text": "child-msg", "from": "child", "target_turn": "t1"}),
+            |_| {},
+        )
+        .unwrap();
+        crate::history::mark_retained(&state, &h.session, ev.seq).unwrap();
+        let events = crate::history::read(&state, &h.session, 0).unwrap();
+        let updated = events.into_iter().find(|e| e.seq == ev.seq).unwrap();
+        assert_eq!(updated.payload["target_turn"], "inbox");
+        assert_eq!(updated.payload["paused"], true);
     }
 }
