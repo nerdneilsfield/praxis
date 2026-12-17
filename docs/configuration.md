@@ -47,6 +47,8 @@
 
 其余内置 provider 及 `models.json` 中的自定义 provider 采用 API key 鉴权，凭据读取优先级为：1. `auth.json` 中当前启用账户（`<provider>` 或 `<provider>@<NAME>`）的密钥；2. `api_key_env` 指定的环境变量（未覆盖时使用下表默认环境变量）；3. `models.json` 中对应 provider 声明的 `apiKey`。
 
+账户标识与 pi.dev、models.dev 的 provider id 保持一致，这样下文的目录同步和上下文窗口、价格匹配都能按 provider 命中同一模型的数据。各模型的上下文窗口、最大输出与价格取自这两份数据；上游最大输出不小于上下文窗口时，按上下文窗口的一半预留输出。
+
 | 账户标识 | 显示名称 | 协议 | 默认模型 | 默认环境变量 |
 | --- | --- | --- | --- | --- |
 | `clinepass` | ClinePass | `openai-completions` | `cline-pass/glm-5.3` | `CLINE_API_KEY` |
@@ -66,20 +68,28 @@
 | `opencode-go` | OpenCode Go | `openai-completions` | `glm-5.4` | `OPENCODE_API_KEY` |
 | `openrouter` | OpenRouter | `openai-completions` | `anthropic/claude-sonnet-5.5` | `OPENROUTER_API_KEY` |
 | `vercel-ai-gateway` | Vercel AI Gateway | `openai-completions` | `anthropic/claude-sonnet-5.5` | `AI_GATEWAY_API_KEY` |
-| `opencode-zen` | OpenCode Zen | `openai-completions` | `kimi-k3.1-pro` | `OPENCODE_API_KEY` |
+| `opencode` | OpenCode Zen | `openai-completions` | `kimi-k3.1-pro` | `OPENCODE_API_KEY` |
 | `groq` | Groq | `openai-completions` | `openai/gpt-oss-120b` | `GROQ_API_KEY` |
 | `cerebras` | Cerebras | `openai-completions` | `gpt-oss-120b` | `CEREBRAS_API_KEY` |
+| `together` | Together AI | `openai-completions` | `moonshotai/Kimi-K3.1-Pro` | `TOGETHER_API_KEY` |
+| `fireworks` | Fireworks AI | `openai-completions` | `accounts/fireworks/models/glm-5p3` | `FIREWORKS_API_KEY` |
+| `deepinfra` | DeepInfra | `openai-completions` | `moonshotai/Kimi-K3.1-Pro` | `DEEPINFRA_API_KEY` |
+| `siliconflow` | SiliconFlow | `openai-completions` | `zai-org/GLM-5.3` | `SILICONFLOW_API_KEY` |
+| `siliconflow-cn` | SiliconFlow CN | `openai-completions` | `zai-org/GLM-5.3` | `SILICONFLOW_CN_API_KEY` |
 | `deepseek` | DeepSeek | `openai-completions` | `deepseek-v4-pro` | `DEEPSEEK_API_KEY` |
-| `moonshot` | Moonshot Kimi | `openai-completions` | `kimi-k3` | `MOONSHOT_API_KEY` |
-| `moonshot-cn` | Moonshot Kimi CN | `openai-completions` | `kimi-k3` | `MOONSHOT_CN_API_KEY` |
+| `moonshotai` | Moonshot Kimi | `openai-completions` | `kimi-k3` | `MOONSHOT_API_KEY` |
+| `moonshotai-cn` | Moonshot Kimi CN | `openai-completions` | `kimi-k3` | `MOONSHOT_CN_API_KEY` |
 | `google` | Google Gemini API | `google-interactions` | `gemini-4-neon` | `GEMINI_API_KEY` |
-| `zhipu-bigmodel` | Zhipu BigModel | `openai-completions` | `glm-5.4` | `ZHIPU_API_KEY` |
-| `dashscope` | Alibaba DashScope | `openai-completions` | `qwen4-max` | `DASHSCOPE_API_KEY` |
-| `dashscope-cn` | Alibaba DashScope CN | `openai-completions` | `qwen4-max` | `DASHSCOPE_CN_API_KEY` |
+| `xai` | xAI | `openai-responses` | `grok-4.7` | `XAI_API_KEY` |
+| `mistral` | Mistral | `openai-completions` | `mistral-large-latest` | `MISTRAL_API_KEY` |
+| `xiaomi` | Xiaomi MiMo | `openai-completions` | `mimo-v2.6-pro` | `XIAOMI_API_KEY` |
+| `zhipuai` | Zhipu BigModel | `openai-completions` | `glm-5.4` | `ZHIPU_API_KEY` |
+| `alibaba` | Alibaba DashScope | `openai-completions` | `qwen4-max` | `DASHSCOPE_API_KEY` |
+| `alibaba-cn` | Alibaba DashScope CN | `openai-completions` | `qwen4-max` | `DASHSCOPE_CN_API_KEY` |
 | `alibaba-coding-plan` | Alibaba Coding Plan | `openai-completions` | `qwen3.7-plus` | `ALIBABA_CODING_PLAN_API_KEY` |
 | `alibaba-coding-plan-cn` | Alibaba Coding Plan CN | `openai-completions` | `qwen3.7-plus` | `ALIBABA_CODING_PLAN_CN_API_KEY` |
 | `volcengine-coding-plan` | Volcengine Ark Coding Plan | `openai-completions` | `ark-code-latest` | `VOLCENGINE_CODING_PLAN_API_KEY` |
-| `scnet` | SCNet Token Plan | `openai-completions` | `Kimi-K2.7-Code` | `SCNET_API_KEY` |
+| `scnet-token-plan` | SCNet Token Plan | `openai-completions` | `Kimi-K2.7-Code` | `SCNET_API_KEY` |
 
 ## 模型目录同步与缓存
 
