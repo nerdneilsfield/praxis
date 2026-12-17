@@ -4502,3 +4502,42 @@ fn partial_reasoning_before_watch_cancel_uses_complete_model_output_reasoning() 
     assert_eq!(reasonings, vec!["THINK"]);
     assert_eq!(answers, vec!["HELLO"]);
 }
+
+#[test]
+fn interleaved_reasoning_preserves_trailing_buffered_segment() {
+    let mut app = app();
+    let id = app.id;
+    let tab = app.find(id).unwrap();
+    tab.begin(Some("t1".into()));
+    tab.reasoning("R1");
+    tab.delta("A");
+    tab.reasoning("R2");
+
+    let _ = tab.sub_event(event(
+        1,
+        "t1",
+        "model_output",
+        json!([
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "A"}], "reasoning_content": ["R1", "R2"]}
+        ]),
+    ));
+
+    let reasonings: Vec<&str> = tab
+        .cells
+        .iter()
+        .filter_map(|cell| match cell {
+            Cell::Reasoning(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    let answers: Vec<&str> = tab
+        .cells
+        .iter()
+        .filter_map(|cell| match cell {
+            Cell::Assistant { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reasonings, vec!["R1", "R2"]);
+    assert_eq!(answers, vec!["A"]);
+}

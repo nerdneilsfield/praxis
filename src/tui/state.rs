@@ -755,15 +755,14 @@ impl Tab {
             matched_deferred
         };
         let reasoned = stream.as_ref().is_some_and(|s| s.reasoned);
-        if !reasoned {
-            let reasoning = if !stored_reasoning.trim().is_empty() {
-                stored_reasoning
-            } else {
-                stream.as_ref().map_or("", |s| s.reasoning.as_str())
-            };
-            if !reasoning.trim().is_empty() {
-                self.push(Cell::Reasoning(reasoning.to_owned()));
-            }
+        let buffered = stream.as_ref().map_or("", |s| s.reasoning.as_str());
+        let reasoning = if !reasoned && !stored_reasoning.trim().is_empty() {
+            stored_reasoning
+        } else {
+            buffered
+        };
+        if !reasoning.trim().is_empty() {
+            self.push(Cell::Reasoning(reasoning.to_owned()));
         }
         let from = stream
             .as_ref()
