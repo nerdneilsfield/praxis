@@ -24,6 +24,7 @@ pub const MAX_CATALOG_OUTPUT_TOKENS: usize = 128_000;
 
 /// The output a catalog model reserves: its maximum output, but at most half the window
 /// and at most [`MAX_CATALOG_OUTPUT_TOKENS`], so the input keeps at least half the window.
+#[cfg(feature = "local")]
 fn catalog_reserve(max_output: usize, context_window: usize) -> usize {
     max_output
         .min(context_window / 2)
