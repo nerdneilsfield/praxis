@@ -45,11 +45,11 @@ const MARGIN: u16 = 2;
 /// Where the conversation is in a terminal `total` columns wide: the first
 /// column and the width, at the left like the rows around it.
 fn column(app: &App, total: u16) -> (u16, u16) {
-    let width = app
-        .cfg
-        .max_width
-        .min(total.saturating_sub(2 * MARGIN))
-        .max(1);
+    let room = total.saturating_sub(2 * MARGIN).max(1);
+    let width = match app.cfg.max_width {
+        0 => room,
+        max => max.min(room),
+    };
     (MARGIN, width)
 }
 

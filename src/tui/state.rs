@@ -51,7 +51,7 @@ pub struct WorkerConfig {
     /// The whole session runs on the alternate screen with the mouse captured.
     pub fullscreen: bool,
     pub theme: crate::config::TuiTheme,
-    /// The widest the conversation and the input get, in columns.
+    /// The widest the conversation gets, in columns; 0 for no limit.
     pub max_width: u16,
 }
 

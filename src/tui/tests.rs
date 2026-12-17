@@ -1911,6 +1911,19 @@ fn the_conversation_and_the_input_keep_to_max_width_and_a_margin() {
     assert_eq!(rows[0][2], "1");
     assert_eq!(rows[30 - 6][2], "●");
 
+    // Without a limit the text runs to the right margin.
+    app.cfg.max_width = 0;
+    let rows = drawn(&mut app, 300, 30);
+    let widest = rows[1..30 - 6]
+        .iter()
+        .filter_map(column)
+        .map(|(_, last)| last)
+        .max();
+    assert!(
+        widest.is_some_and(|last| (290..298).contains(&last)),
+        "{widest:?}"
+    );
+
     // A 40 column terminal keeps two columns free on each side.
     let rows = drawn(&mut app, 40, 30);
     for y in (1..30 - 6).chain(30 - 4..30 - 1) {
