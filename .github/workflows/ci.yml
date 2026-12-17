@@ -2,6 +2,9 @@ name: CI
 
 on:
   push:
+    # A release tag points at a commit master already checked.
+    branches:
+      - "**"
   pull_request:
 
 permissions:
@@ -39,6 +42,9 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
 
   release-build:
+    strategy:
+      matrix:
+        variant: [full, remote]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -47,26 +53,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
+          key: ${{ matrix.variant }}
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
-      - name: Build release
-        run: cargo build --release --locked
-
-      - name: Package release
-        run: ./scripts/package-release.sh
-
-      - name: Build thin remote client
-        run: cargo build --release --locked --no-default-features
-
-      - name: Package thin remote client
-        run: ./scripts/package-release.sh --remote
+      - name: Build and package
+        run: |
+          if [ "${{ matrix.variant }}" = remote ]; then
+            cargo build --release --locked --no-default-features
+            ./scripts/package-release.sh --remote
+          else
+            cargo build --release --locked
+            ./scripts/package-release.sh
+          fi
 
       - uses: actions/upload-artifact@v7
         with:
-          name: praxis-release
-          path: |
-            praxis-*.tar.gz
-            praxis-remote-*.tar.gz
+          name: praxis-release-${{ matrix.variant }}
+          path: praxis-*.tar.gz
           if-no-files-found: error
 
   remote-windows:
