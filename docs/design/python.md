@@ -224,7 +224,7 @@ def after_execution(event):
     return f"formatted {len(files)} file(s): {' '.join(files)}"
 ```
 
-`sleep` 对应宿主请求 `sleep {duration}`（`duration` 为毫秒，命令行为 `praxis host sleep SECONDS`）：宿主订阅本会话事件，到时间或本会话收到 `queue`、`steer`、`redirect` 消息时返回已休息的秒数与是否被消息唤醒，休息期间不请求模型、不消耗 Token；回合被取消（用户取消、自主模式时间预算截止）时同样结束。上限 12 小时，超过返回 `invalid`；没有 Daemon 时返回 `not available without a daemon`。
+`sleep` 对应宿主请求 `sleep {duration}`（`duration` 为毫秒，命令行为 `praxis host sleep SECONDS`）：宿主从上一次模型请求时的事件位置订阅本会话事件，到时间或本会话收到 `queue`、`steer`、`redirect` 消息时返回（上一次模型请求之后到达、模型还没看到的消息会立即唤醒），返回已休息的秒数与是否被消息唤醒，休息期间不请求模型、不消耗 Token；回合被取消（用户取消、自主模式时间预算截止）时同样结束。上限 12 小时，超过返回 `invalid`；没有 Daemon 时返回 `not available without a daemon`。
 
 `event` 的字段：`event`、`session_id`、`turn_id`、`workspace`，执行类事件另有 `python`、`code` 与模型调用时的 `call_id`，`after_execution` 再带 `exitCode`、`output` 与 `error`。
 

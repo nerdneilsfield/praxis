@@ -4506,12 +4506,13 @@ print('LOCAL', praxis.self is not None, await praxis.mode.set('plan'), await pra
 fn sleeping_session(
     layout: &Layout,
     gateway: &mut Gateway,
+    before: &str,
     seconds: u32,
 ) -> Result<(Proc, String)> {
     let proc = exec(layout, &gateway.base_url(), false, "rest a while")?;
     gateway.request(Duration::from_secs(10))?;
     gateway.respond(python(&format!(
-        "print('RESULT', await praxis.sleep({seconds}))\n"
+        "{before}print('RESULT', await praxis.sleep({seconds}))\n"
     )))?;
     let deadline = Instant::now() + Duration::from_secs(10);
     while top_ids(&layout.state)?.is_empty()
@@ -4535,9 +4536,27 @@ fn sleep_ends_early_when_a_message_arrives() -> Result<()> {
     let layout = Layout::new()?;
     let mut gateway = Gateway::start()?;
     let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
-    let (proc, id) = sleeping_session(&layout, &mut gateway, 60)?;
+    let (proc, id) = sleeping_session(&layout, &mut gateway, "", 60)?;
     cli(&layout, &["session", &id, "steer", "wake up"])?;
     let followed = gateway.request(Duration::from_secs(10))?;
+    let output = tool_blob(&followed);
+    assert!(output.contains("'woken': True"), "{output}");
+    gateway.respond(final_answer("done"))?;
+    finish(proc)?;
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn sleep_wakes_at_once_for_a_message_the_model_has_not_seen() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    // The steer lands while the program works, before it starts to sleep.
+    let (proc, _) = sleeping_session(&layout, &mut gateway, "import time\ntime.sleep(3)\n", 60)?;
+    let id = top_ids(&layout.state)?.remove(0);
+    cli(&layout, &["session", &id, "steer", "wake up"])?;
+    let followed = gateway.request(Duration::from_secs(15))?;
     let output = tool_blob(&followed);
     assert!(output.contains("'woken': True"), "{output}");
     gateway.respond(final_answer("done"))?;
@@ -4551,7 +4570,7 @@ fn sleep_returns_after_the_duration() -> Result<()> {
     let layout = Layout::new()?;
     let mut gateway = Gateway::start()?;
     let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
-    let (proc, _) = sleeping_session(&layout, &mut gateway, 1)?;
+    let (proc, _) = sleeping_session(&layout, &mut gateway, "", 1)?;
     let followed = gateway.request(Duration::from_secs(10))?;
     let output = tool_blob(&followed);
     assert!(output.contains("'woken': False"), "{output}");
@@ -4566,7 +4585,7 @@ fn cancelling_the_turn_ends_the_sleep() -> Result<()> {
     let layout = Layout::new()?;
     let mut gateway = Gateway::start()?;
     let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
-    let (_proc, id) = sleeping_session(&layout, &mut gateway, 60)?;
+    let (_proc, id) = sleeping_session(&layout, &mut gateway, "", 60)?;
     cli(&layout, &["session", &id, "cancel"])?;
     wait_payload(&layout.state, &id, "turn_cancelled")?;
     drop(daemon);

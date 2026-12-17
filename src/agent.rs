@@ -172,6 +172,11 @@ fn select_model_spec(
     fixed.model.context_window = spec.context_window;
     fixed.model.reserve_output_tokens = spec.reserve_output_tokens;
     fixed.model.pricing = spec.pricing;
+    if fixed.model.effort.as_deref() == Some("persistent")
+        && fixed.model.api != crate::config::ModelApi::OpenaiCodexResponses
+    {
+        fixed.model.effort = None;
+    }
     Ok(format!("model {name}"))
 }
 
@@ -1740,6 +1745,7 @@ impl Session {
             let view = self.request_view(input)?;
             let meter = self.meter(context_budget::estimate(&instructions, &tools, &view))?;
             let request_input = self.request_values(&view);
+            self.history.mark_seen();
             let response = model.respond(json!({
                 "input": request_input,
                 "meter":meter,
@@ -3302,6 +3308,18 @@ mod tests {
     use super::*;
     use crate::config::Options;
     use std::collections::VecDeque;
+
+    #[test]
+    fn leaving_codex_drops_the_persistent_effort() {
+        let root = tempfile::tempdir().unwrap();
+        let (catalog, _) =
+            ModelCatalog::load(&root.path().join("models.json"), root.path()).unwrap();
+        let mut fixed = SessionConfig::default();
+        select_model_config(&mut fixed, &catalog, "openai-codex/gpt-6.2-sol").unwrap();
+        select_effort_config(&mut fixed, "persistent").unwrap();
+        select_model_config(&mut fixed, &catalog, "google/gemini-4-neon").unwrap();
+        assert_eq!(fixed.model.effort, None);
+    }
 
     #[test]
     fn permissions_override_applies_and_plan_mode_still_wins() {

@@ -367,6 +367,36 @@ fn parse_custom_page(value: &Value, seen: &mut HashSet<String>) -> Vec<ModelEntr
             ..ModelEntry::default()
         });
     }
+    // Google lists `models[]` named `models/<id>`, including embedding models.
+    for item in value["models"].as_array().into_iter().flatten() {
+        let Some(id) = item["name"]
+            .as_str()
+            .and_then(|name| name.strip_prefix("models/"))
+        else {
+            continue;
+        };
+        let chats = item["supportedGenerationMethods"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|method| method == "generateContent");
+        if !chats || !seen.insert(id.to_owned()) {
+            continue;
+        }
+        let limit = |field: &str| {
+            item[field]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| *n > 0)
+        };
+        out.push(ModelEntry {
+            id: id.to_owned(),
+            name: item["displayName"].as_str().map(str::to_owned),
+            context_window: limit("inputTokenLimit"),
+            max_tokens: limit("outputTokenLimit"),
+            ..ModelEntry::default()
+        });
+    }
     out
 }
 
@@ -389,6 +419,13 @@ async fn fetch_custom_models(
         let mut url = url::Url::parse(&endpoint)?;
         if let Some(cursor) = after_id.as_deref() {
             url.query_pairs_mut().append_pair("after_id", cursor);
+        }
+        if matches!(
+            api,
+            ModelApi::GoogleGenerativeAi | ModelApi::GoogleInteractions
+        ) {
+            // The default page holds 50 models; a missing model would be dropped from models.json.
+            url.query_pairs_mut().append_pair("pageSize", "1000");
         }
         let mut req = client.get(url).header("accept", "application/json");
         match api {
@@ -676,6 +713,21 @@ mod tests {
                 ("openai".to_owned(), None),
             ]
         );
+    }
+
+    #[test]
+    fn a_google_listing_keeps_its_chat_models() {
+        let page = json!({"models": [
+            {"name": "models/gemini-4-neon", "displayName": "Gemini 4 Neon",
+             "inputTokenLimit": 1048576, "outputTokenLimit": 65536,
+             "supportedGenerationMethods": ["generateContent", "countTokens"]},
+            {"name": "models/text-embedding-005", "supportedGenerationMethods": ["embedContent"]},
+        ]});
+        let models = parse_custom_page(&page, &mut HashSet::new());
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "gemini-4-neon");
+        assert_eq!(models[0].context_window, Some(1_048_576));
+        assert_eq!(models[0].max_tokens, Some(65_536));
     }
 
     #[test]

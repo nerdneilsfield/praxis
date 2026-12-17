@@ -1904,7 +1904,8 @@ fn serve_session(
         Request::Sleep { duration } => {
             let state = history.state.clone();
             let caller = history.session.clone();
-            let after = history.last_seq();
+            // Messages since the last model request are still undelivered and wake it at once.
+            let after = history.seen();
             let cancel = history.cancellation().clone();
             thread::spawn(move || {
                 stream_daemon_sleep(&state, &caller, after, duration, cancel, stream);

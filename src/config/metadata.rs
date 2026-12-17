@@ -525,7 +525,7 @@ mod tests {
         assert_eq!(filled.pricing.cached_input, Some(0.3));
         let explicit = &catalog.models["my-gw/openrouter/anthropic/claude-sonnet-4.5"];
         assert_eq!(explicit.context_window, 50_000);
-        assert_eq!(explicit.reserve_output_tokens, 16_384);
+        assert_eq!(explicit.reserve_output_tokens, 25_000);
         assert_eq!(explicit.pricing.input, Some(9.0));
         assert_eq!(explicit.pricing.output, Some(15.0));
         let unknown = &catalog.models["my-gw/unknown-model"];

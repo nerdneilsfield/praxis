@@ -165,6 +165,8 @@ pub(crate) struct History {
     processes: ProcessRegistry,
     /// Paths a program of this turn reverted, not yet synced to the undo baseline.
     reverted: Vec<(String, Option<crate::undo::Version>)>,
+    /// The last event the model could see: messages after it are still undelivered.
+    seen: Option<i64>,
     _lock: Option<SessionLock>,
 }
 
@@ -2274,6 +2276,7 @@ impl History {
             cancellation: Cancellation::new(),
             processes,
             reverted: Vec::new(),
+            seen: None,
             _lock: Some(lock),
         })
     }
@@ -2320,6 +2323,7 @@ impl History {
             cancellation: Cancellation::new(),
             processes,
             reverted: Vec::new(),
+            seen: None,
             _lock: lock,
         })
     }
@@ -2880,6 +2884,16 @@ impl History {
 
     pub(crate) fn written_seq(&self) -> i64 {
         self.seq
+    }
+
+    /// Marks every event so far as seen by the model, before a model request.
+    pub(crate) fn mark_seen(&mut self) {
+        self.seen = Some(self.last_seq());
+    }
+
+    /// The last event the model could see, or the latest event when no request was made.
+    pub(crate) fn seen(&self) -> i64 {
+        self.seen.unwrap_or_else(|| self.last_seq())
     }
 
     pub(crate) fn last_seq(&self) -> i64 {

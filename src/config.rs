@@ -21,6 +21,14 @@ pub const DEFAULT_CONTEXT_WINDOW: usize = 128_000;
 pub const DEFAULT_RESERVE_OUTPUT_TOKENS: usize = 16_384;
 /// The most output tokens a catalog model reserves; a value the user writes in `models.json` is kept.
 pub const MAX_CATALOG_OUTPUT_TOKENS: usize = 128_000;
+
+/// The output a catalog model reserves: its maximum output, but at most half the window
+/// and at most [`MAX_CATALOG_OUTPUT_TOKENS`], so the input keeps at least half the window.
+fn catalog_reserve(max_output: usize, context_window: usize) -> usize {
+    max_output
+        .min(context_window / 2)
+        .min(MAX_CATALOG_OUTPUT_TOKENS)
+}
 pub const REASONING_EFFORTS: &[&str] = &[
     "none",
     "minimal",
@@ -1567,7 +1575,7 @@ impl ModelCatalog {
             })
     }
 
-    fn load(path: &Path, state_dir: &Path) -> Result<(Self, bool)> {
+    pub(crate) fn load(path: &Path, state_dir: &Path) -> Result<(Self, bool)> {
         let mut catalog = builtin_catalog().clone();
         catalog.remote_catalog_path = Some(catalog::path(state_dir));
         if let Some(models) = catalog::cached_models(state_dir) {
@@ -1609,8 +1617,7 @@ impl ModelCatalog {
             if self.unset_reserve.contains(key)
                 && let Some(output) = found
                     .output
-                    .map(|output| output.min(MAX_CATALOG_OUTPUT_TOKENS))
-                    .filter(|output| *output < spec.context_window)
+                    .map(|output| catalog_reserve(output, spec.context_window))
             {
                 spec.reserve_output_tokens = output;
             }
@@ -1747,7 +1754,7 @@ impl ModelCatalog {
                     });
                 let requested_reserve = match (mode, entry.max_tokens) {
                     (MergeMode::User, Some(max)) => max,
-                    (_, Some(max)) => max.min(MAX_CATALOG_OUTPUT_TOKENS),
+                    (_, Some(max)) => catalog_reserve(max, context_window),
                     (_, None) => fallback_reserve,
                 };
                 let reserve_output_tokens =
@@ -1865,6 +1872,19 @@ impl ModelCatalog {
                     },
                 );
                 model_count += 1;
+            }
+            if mode == MergeMode::User
+                && let Some(url) = &provider_base_url
+            {
+                // A provider the user points elsewhere takes the models it did not list
+                // along, so a built-in model never sends the user's key to the built-in host.
+                for spec in self.models.values_mut().filter(|spec| {
+                    spec.provider.as_deref() == Some(provider_id.as_str())
+                        && !seen.contains(&spec.key)
+                }) {
+                    spec.base_url = Some(url.clone());
+                    self.user_base_urls.insert(spec.key.clone());
+                }
             }
             let existing = self
                 .providers
@@ -3186,6 +3206,26 @@ mod tests {
         catalog.add_env_references(&mut references);
         assert!(references.contains(&"OVERRIDE_KEY".to_owned()));
         assert!(references.contains(&"OTHER_TOKEN".to_owned()));
+    }
+
+    #[test]
+    fn a_user_provider_base_url_takes_the_builtin_models_along() {
+        let root = tempfile::tempdir().unwrap();
+        let models_path = root.path().join("models.json");
+        fs::write(
+            &models_path,
+            r#"{"providers": {"openrouter": {"baseUrl": "https://gateway.invalid/v1",
+                "api": "openai-completions", "models": [{"id": "corp"}]}}}"#,
+        )
+        .unwrap();
+        let (catalog, _) = ModelCatalog::load(&models_path, root.path()).unwrap();
+        for key in ["openrouter/corp", "openrouter/anthropic/claude-sonnet-5.5"] {
+            assert_eq!(
+                catalog.models[key].base_url.as_deref(),
+                Some("https://gateway.invalid/v1"),
+                "{key}"
+            );
+        }
     }
 
     #[test]

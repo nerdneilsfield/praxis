@@ -198,6 +198,10 @@ async fn pasted_callback(enabled: bool) -> std::result::Result<(String, String),
         .await
         .map_err(|error| error.to_string())?
         .map_err(|error| format!("IO error: {error}"))?;
+    if line.is_empty() {
+        // Closed stdin: only the browser callback can finish the login.
+        return std::future::pending().await;
+    }
     let url = url::Url::parse(line.trim())
         .map_err(|error| format!("Callback error: invalid URL: {error}"))?;
     parse_query(url.query().unwrap_or("")).map_err(|error| error.to_string())

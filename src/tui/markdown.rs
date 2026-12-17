@@ -387,7 +387,12 @@ fn dollars(text: &str) -> Cow<'_, str> {
             ("\\)", "$")
         };
         let end = text[open + 2..].find(close).map(|found| open + 2 + found);
-        let Some(end) = end.filter(|_| !kept.iter().any(|range| range.contains(&open))) else {
+        // Neither delimiter may sit in code or math, nor may the span cross it.
+        let Some(end) = end.filter(|end| {
+            !kept
+                .iter()
+                .any(|range| range.start < end + 2 && open < range.end)
+        }) else {
             out.push_str(&text[at..open + 2]);
             at = open + 2;
             continue;
@@ -516,6 +521,12 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn a_katex_delimiter_never_reaches_into_code() {
+        let source = "open \\( here\n\n```\nlet re = r\"a\\)b\";\n```\n";
+        assert_eq!(super::dollars(source), source);
     }
 
     #[test]
