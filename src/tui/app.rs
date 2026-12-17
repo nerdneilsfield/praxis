@@ -910,10 +910,19 @@ impl App {
     }
 
     /// The worker that followed a tab is done.
-    pub fn ended(&mut self, id: u64, generation: u64, error: Option<String>) {
+    pub fn ended(
+        &mut self,
+        id: u64,
+        generation: u64,
+        error: Option<String>,
+        restore: Option<(String, Vec<super::editor::EditorImage>)>,
+    ) {
         let active = self.tabs[self.active].id;
         if let Some(tab) = self.find(id).filter(|tab| tab.generation == generation) {
             tab.ended(error);
+            if let Some((text, images)) = restore {
+                tab.editor.prepend(&text, images);
+            }
             if id == active {
                 tab.unseen = None;
             }

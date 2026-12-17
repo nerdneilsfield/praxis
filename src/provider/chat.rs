@@ -38,6 +38,8 @@ const RETRIES: usize = 5;
 const RETRIES_WITH_FALLBACK: usize = 3;
 /// The longest the retries of one request wait in all before failing over or parking.
 const RETRY_WAIT: Duration = Duration::from_secs(120);
+/// Total wall-clock budget for retries of a single candidate (attempts + backoff).
+const MAX_RETRY_ELAPSED: Duration = Duration::from_secs(180);
 const PARK_GRACE: Duration = Duration::from_secs(10);
 const MAX_PARK_WAIT: Duration = Duration::from_secs(86_400);
 const MAX_RESET_WINDOW: Duration = Duration::from_secs(7 * 86_400);
@@ -490,6 +492,7 @@ impl Provider for Chat {
                     .build();
                 let mut waited = Duration::ZERO;
                 let mut attempt = 0usize;
+                let candidate_started = Instant::now();
                 let mut auth_refreshed = false;
                 let mut force_refresh = false;
                 loop {
@@ -744,17 +747,18 @@ impl Provider for Chat {
                                 last_error = Some(error);
                                 break;
                             }
-                            let Some(backoff_delay) = backoff.next() else {
+                            let sleep_for = (candidate_started.elapsed() < MAX_RETRY_ELAPSED)
+                                .then(|| {
+                                    let backoff_delay = backoff.next()?;
+                                    let d = delay.unwrap_or(backoff_delay);
+                                    (waited + d <= RETRY_WAIT).then_some(d)
+                                })
+                                .flatten();
+                            let Some(sleep_for) = sleep_for else {
                                 cooldown::mark(cd_key, *delay, delay.is_some(), reason.clone());
                                 last_error = Some(error);
                                 break;
                             };
-                            let sleep_for = delay.unwrap_or(backoff_delay);
-                            if waited + sleep_for > RETRY_WAIT {
-                                cooldown::mark(cd_key, *delay, delay.is_some(), reason.clone());
-                                last_error = Some(error);
-                                break;
-                            }
                             waited += sleep_for;
                             attempt += 1;
                             emit_retry_event(
@@ -779,10 +783,13 @@ impl Provider for Chat {
                             if *http2 {
                                 *force_http1 = true;
                             }
-                            let sleep_for = backoff.next().and_then(|backoff_delay| {
-                                let d = delay.unwrap_or(backoff_delay);
-                                (waited + d <= RETRY_WAIT).then_some(d)
-                            });
+                            let sleep_for = (candidate_started.elapsed() < MAX_RETRY_ELAPSED)
+                                .then(|| {
+                                    let backoff_delay = backoff.next()?;
+                                    let d = delay.unwrap_or(backoff_delay);
+                                    (waited + d <= RETRY_WAIT).then_some(d)
+                                })
+                                .flatten();
                             let Some(sleep_for) = sleep_for else {
                                 cooldown::mark(&cand.route_cd_key, None, false, reason.clone());
                                 if let Some(next) = next_healthy_candidate(&healthy, idx + 1) {

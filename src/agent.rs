@@ -649,16 +649,11 @@ impl Session {
     ) -> Result<String> {
         op.check()?;
         match op {
-            TurnOp::Message(text) => self.run_turn(
-                &mut make_model(self)?,
-                &text,
-                &[],
-                None,
-                None,
-                None,
-                true,
-                approver,
-            ),
+            TurnOp::Message(text) => {
+                self.run_turn(&text, &[], None, None, None, true, approver, |session| {
+                    make_model(session)
+                })
+            }
             TurnOp::Compact {} => self.compact_report(&mut make_model(self)?),
             TurnOp::Refine { global } => {
                 self.refine(config, &mut make_model(self)?, global, approver)
@@ -820,10 +815,7 @@ impl Session {
         let result = self
             .turn_started(&turn, "message", None, 0, from.map(|id| (id, None)), 0)
             .and_then(|()| {
-                let mut model = self.model()?;
-                model.set_cancellation(self.cancellation.clone());
                 self.turn_inner(
-                    &mut model,
                     prompt,
                     &[],
                     None,
@@ -831,6 +823,11 @@ impl Session {
                     source.as_ref(),
                     false,
                     &mut Refuse,
+                    |session| {
+                        let mut model = session.model()?;
+                        model.set_cancellation(session.cancellation.clone());
+                        Ok(model)
+                    },
                 )
             });
         self.finish_turn(result)
@@ -1616,9 +1613,12 @@ impl Session {
 
     /// Answer one message. Nobody is asked, so no program leaves the sandbox.
     pub fn turn(&mut self, model: &mut impl Provider, prompt: &str) -> Result<String> {
-        self.run_turn(model, prompt, &[], None, None, None, true, &mut Refuse)
+        self.run_turn(prompt, &[], None, None, None, true, &mut Refuse, |_| {
+            Ok(model)
+        })
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn turn_from(
         &mut self,
@@ -1632,7 +1632,6 @@ impl Session {
         approver: &mut dyn Approver,
     ) -> Result<String> {
         self.run_turn(
-            model,
             prompt,
             images,
             source_seq,
@@ -1640,13 +1639,14 @@ impl Session {
             source,
             allow_delegation,
             approver,
+            |_| Ok(model),
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_turn(
+    pub(crate) fn turn_from_with<P: Provider>(
         &mut self,
-        model: &mut impl Provider,
+        make_model: impl FnOnce(&mut Self) -> Result<P>,
         prompt: &str,
         images: &[ImageRef],
         source_seq: Option<i64>,
@@ -1655,10 +1655,7 @@ impl Session {
         allow_delegation: bool,
         approver: &mut dyn Approver,
     ) -> Result<String> {
-        self.prepare_turn();
-        self.history.begin_turn()?;
-        let result = self.turn_inner(
-            model,
+        self.run_turn(
             prompt,
             images,
             source_seq,
@@ -1666,14 +1663,13 @@ impl Session {
             source,
             allow_delegation,
             approver,
-        );
-        self.finish_turn(result)
+            make_model,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn turn_inner(
+    fn run_turn<P: Provider>(
         &mut self,
-        model: &mut impl Provider,
         prompt: &str,
         images: &[ImageRef],
         source_seq: Option<i64>,
@@ -1681,6 +1677,34 @@ impl Session {
         source: Option<&AgentSource>,
         allow_delegation: bool,
         approver: &mut dyn Approver,
+        make_model: impl FnOnce(&mut Self) -> Result<P>,
+    ) -> Result<String> {
+        self.prepare_turn();
+        self.history.begin_turn()?;
+        let result = self.turn_inner(
+            prompt,
+            images,
+            source_seq,
+            origin,
+            source,
+            allow_delegation,
+            approver,
+            make_model,
+        );
+        self.finish_turn(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn turn_inner<P: Provider>(
+        &mut self,
+        prompt: &str,
+        images: &[ImageRef],
+        source_seq: Option<i64>,
+        origin: Option<&Value>,
+        source: Option<&AgentSource>,
+        allow_delegation: bool,
+        approver: &mut dyn Approver,
+        make_model: impl FnOnce(&mut Self) -> Result<P>,
     ) -> Result<String> {
         self.mark_unknown()?;
         self.cancellation.check()?;
@@ -1722,7 +1746,8 @@ impl Session {
                 self.history.turn_id(),
             ));
         }
-        let out = self.converse(model, &mut input, allow_delegation, approver)?;
+        let mut model = make_model(self)?;
+        let out = self.converse(&mut model, &mut input, allow_delegation, approver)?;
         self.cancellation.check()?;
         let cleanup = self.history.processes().cleanup();
         self.save_changes()?;

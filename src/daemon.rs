@@ -2246,11 +2246,15 @@ pub(crate) fn dismiss_op(
     let _event_guard = session_slot.event_lock.lock().unwrap();
     let mut guard = session_slot.entry.lock().unwrap();
     ensure_not_foreground(&svc.state, id, &guard).map_err(OpError::classify)?;
-    if history::pending_inbox(&svc.state, id)
-        .map_err(OpError::classify)?
-        .into_iter()
-        .find(|entry| entry.seq == seq)
-        .is_some_and(|entry| entry.from.is_some())
+    let in_memory = guard.queue.iter().any(|m| m.seq == seq)
+        || guard.steers.iter().any(|m| m.seq == seq)
+        || guard.redirect.as_ref().is_some_and(|m| m.seq == seq);
+    if in_memory
+        && history::pending_inbox(&svc.state, id)
+            .map_err(OpError::classify)?
+            .into_iter()
+            .find(|entry| entry.seq == seq)
+            .is_some_and(|entry| entry.from.is_some())
     {
         return Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Denied,
@@ -2317,7 +2321,11 @@ pub(crate) struct UndoFlag {
 
 impl Drop for UndoFlag {
     fn drop(&mut self) {
-        self.entry.lock().unwrap().undoing = false;
+        let mut guard = self.entry.lock().unwrap();
+        guard.undoing = false;
+        if !guard.working {
+            send_all(&mut guard, Frame::Line(idle_state_line()));
+        }
     }
 }
 
@@ -2359,15 +2367,23 @@ pub(crate) fn cancel_turn_op(
 ) -> std::result::Result<String, OpError> {
     let session_slot = svc.registry.lock().unwrap().get(session_id).cloned();
     if let Some(slot) = &session_slot {
-        let _events = slot.event_lock.lock().unwrap();
-        let mut guard = slot.entry.lock().unwrap();
-        if let Some(turn) = guard.active.clone()
-            && turn_id.is_none_or(|id| id == turn.id)
+        let target = {
+            let guard = slot.entry.lock().unwrap();
+            guard
+                .active
+                .clone()
+                .filter(|turn| turn_id.is_none_or(|id| id == turn.id))
+        };
+        if let Some(turn) = target
             && turn.cancellation.cancel()
         {
+            let _events = slot.event_lock.lock().unwrap();
+            let mut guard = slot.entry.lock().unwrap();
             turn.accepting_steer.store(false, Ordering::Release);
-            guard.user_paused = true;
-            retain_foreign(svc, slot, &mut guard);
+            if guard.active.as_ref().is_some_and(|cur| cur.id == turn.id) {
+                guard.user_paused = true;
+                retain_foreign(svc, slot, &mut guard);
+            }
             return Ok(turn.id.clone());
         }
     }
@@ -3231,6 +3247,13 @@ pub(crate) fn agent_cancel_op(
 }
 
 /// One agent-originated send. The daemon fills `from` and the depth; the model cannot.
+#[derive(Clone, Copy)]
+struct DueSchedule<'a> {
+    id: &'a str,
+    next_at: i64,
+    quota_park: bool,
+}
+
 struct AgentSend<'a> {
     text: &'a str,
     how: &'a str,
@@ -3249,8 +3272,8 @@ struct AgentSend<'a> {
     question_id: Option<&'a str>,
     /// The remote origin a group send came from.
     origin: Option<&'a Value>,
-    /// Quota-park due schedule to claim atomically inside `post_message`.
-    claim_due_schedule: Option<(&'a str, i64)>,
+    /// One-shot due schedule to claim atomically inside `post_message`.
+    claim_due_schedule: Option<DueSchedule<'a>>,
 }
 
 pub(crate) struct Posted {
@@ -3368,11 +3391,11 @@ fn claim_or_append_send(
     kind: &str,
     payload: Value,
 ) -> Result<Option<history::Event>> {
-    if let Some((sched_id, next_at)) = send.claim_due_schedule {
+    if let Some(due) = send.claim_due_schedule {
         let Some(event) = history::claim_schedule_and_publish(
             &svc.state,
-            sched_id,
-            next_at,
+            due.id,
+            due.next_at,
             &slot.id,
             "inbox",
             kind,
@@ -3551,16 +3574,17 @@ fn queue_busy_send(
     send: &AgentSend<'_>,
     depth: u32,
 ) -> Result<Posted> {
-    let event = append_inbox(
+    let Some(event) = claim_or_append_send(
         svc,
         slot,
         guard,
-        "inbox",
+        send,
         "inbox_queued",
         send_payload(send, depth, None),
-        None,
-        None,
-    )?;
+    )?
+    else {
+        return Ok(noop_posted());
+    };
     guard.queue.push_back(inbox_message(event.seq, send, depth));
     publish_question_asked(svc, slot, guard, send, "inbox");
     arm_notify(svc, id, send, event.seq, None);
@@ -3586,7 +3610,7 @@ fn noop_posted() -> Posted {
 fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
     let depth = message_depth(send);
     let auto = send.from == "auto";
-    let is_quota_park = send.claim_due_schedule.is_some();
+    let is_quota_park = send.claim_due_schedule.is_some_and(|due| due.quota_park);
     let slot = slot(&svc.registry, &svc.state, id)?;
     let child = slot.parent.is_some() || history::model_forks(&svc.state)?.iter().any(|f| f == id);
     let full = !auto
@@ -3603,8 +3627,8 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
             return Err(format!("session {id} has an undo in progress").into());
         }
         if is_quota_park && guard.working {
-            if let Some((sched_id, next_at)) = send.claim_due_schedule {
-                let _ = history::delete_due_schedule(&svc.state, sched_id, next_at)?;
+            if let Some(due) = send.claim_due_schedule {
+                let _ = history::delete_due_schedule(&svc.state, due.id, due.next_at)?;
             }
             return Ok(noop_posted());
         }
@@ -3636,8 +3660,8 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
         return Err(format!("session {id} has an undo in progress").into());
     }
     if is_quota_park && guard.working {
-        if let Some((sched_id, next_at)) = send.claim_due_schedule {
-            let _ = history::delete_due_schedule(&svc.state, sched_id, next_at)?;
+        if let Some(due) = send.claim_due_schedule {
+            let _ = history::delete_due_schedule(&svc.state, due.id, due.next_at)?;
         }
         return Ok(noop_posted());
     }
@@ -4060,6 +4084,7 @@ fn start_scheduler(svc: Service, stop_rx: std::sync::mpsc::Receiver<()>) -> thre
                             .created_by
                             .as_deref()
                             .is_none_or(|creator| creator == job.session_id);
+                    let is_at = matches!(job.kind, crate::schedule::ScheduleKind::At);
                     match post_message(
                         &svc,
                         &job.session_id,
@@ -4075,39 +4100,48 @@ fn start_scheduler(svc: Service, stop_rx: std::sync::mpsc::Receiver<()>) -> thre
                             notify: false,
                             question_id: None,
                             origin: Some(&origin),
-                            claim_due_schedule: is_quota_park
-                                .then_some((job.id.as_str(), job.next_at)),
+                            claim_due_schedule: is_at.then_some(DueSchedule {
+                                id: job.id.as_str(),
+                                next_at: job.next_at,
+                                quota_park: is_quota_park,
+                            }),
                         },
                     ) {
                         Ok(_) => {}
                         Err(err)
-                            if OpError::classify(&err).code
-                                == crate::rpc::types::RpcErrorCode::Busy =>
+                            if matches!(
+                                OpError::classify(&err).code,
+                                crate::rpc::types::RpcErrorCode::Busy
+                                    | crate::rpc::types::RpcErrorCode::Limit
+                            ) =>
                         {
                             continue;
                         }
                         Err(_) if svc.stopping.load(Ordering::Acquire) => return,
                         Err(err) => {
                             tracing::warn!("schedule {} delivery failed: {err}", job.id);
-                        }
-                    }
-                    match job.kind {
-                        crate::schedule::ScheduleKind::At => {
-                            if !is_quota_park {
+                            let permanent = matches!(
+                                OpError::classify(&err).code,
+                                crate::rpc::types::RpcErrorCode::NotFound
+                                    | crate::rpc::types::RpcErrorCode::Invalid
+                                    | crate::rpc::types::RpcErrorCode::Denied
+                            );
+                            if is_at && permanent {
                                 let _ =
                                     history::delete_due_schedule(&svc.state, &job.id, job.next_at);
                             }
+                            continue;
                         }
-                        kind => {
-                            let after = crate::schedule::now_millis().max(now);
-                            if let Ok(next_at) = crate::schedule::next_run(kind, &job.spec, after) {
-                                let _ = history::advance_schedule(
-                                    &svc.state,
-                                    &job.id,
-                                    job.next_at,
-                                    next_at,
-                                );
-                            }
+                    }
+                    if !is_at {
+                        let after = crate::schedule::now_millis().max(now);
+                        if let Ok(next_at) = crate::schedule::next_run(job.kind, &job.spec, after) {
+                            let _ = history::advance_schedule(
+                                &svc.state,
+                                &job.id,
+                                job.next_at,
+                                next_at,
+                            );
                         }
                     }
                 }
@@ -4783,18 +4817,18 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
                             depth: turn.depth,
                             question_id: question_id.as_deref(),
                         });
-                        model(active, Arc::clone(&slot.entry), &turn.id).and_then(|mut chat| {
-                            active.turn_from(
-                                &mut chat,
-                                &text,
-                                &images,
-                                source_seq,
-                                origin.as_ref(),
-                                source.as_ref(),
-                                allow_delegation,
-                                &mut decider,
-                            )
-                        })
+                        let entry = Arc::clone(&slot.entry);
+                        let model_turn = turn.id.clone();
+                        active.turn_from_with(
+                            |session| model(session, entry, &model_turn),
+                            &text,
+                            &images,
+                            source_seq,
+                            origin.as_ref(),
+                            source.as_ref(),
+                            allow_delegation,
+                            &mut decider,
+                        )
                     }
                     op => {
                         let res = active.run_turn_op(&config, op, &mut decider, |session| {
@@ -5947,5 +5981,102 @@ mod tests {
 
         drop(guard2);
         assert!(!cancel_btw(&svc, "s1", None));
+    }
+
+    #[test]
+    fn undo_flag_drop_broadcasts_idle_and_dismiss_allows_retained_foreign_item() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+        let ws = root.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let h = crate::history::History::create(
+            &ws,
+            &state,
+            &crate::config::SessionConfig::default(),
+            &json!({}),
+            None,
+        )
+        .unwrap();
+        let id = h.session.clone();
+        drop(h);
+
+        let svc = Service {
+            state: state.clone(),
+            settings: Arc::new(Settings::default()),
+            registry: Arc::new(Mutex::new(HashMap::new())),
+            watchers: Arc::new(Mutex::new(Vec::new())),
+            lifecycle: Arc::new(Mutex::new(())),
+            stopping: Arc::new(AtomicBool::new(false)),
+            spawned: Arc::new(Mutex::new(Vec::new())),
+            bridges: Arc::new(Mutex::new(Vec::new())),
+            btw_cancels: Arc::new(Mutex::new(HashMap::new())),
+            started: Instant::now(),
+            started_at: 0,
+            listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
+        };
+
+        // 1. UndoFlag::drop sends idle_state_line when !working.
+        let slot_entry = Arc::new(Mutex::new(Entry {
+            undoing: true,
+            ..Default::default()
+        }));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _sub = {
+            let mut guard = slot_entry.lock().unwrap();
+            Subscription::push(&slot_entry, &mut guard, tx)
+        };
+        drop(UndoFlag {
+            entry: Arc::clone(&slot_entry),
+        });
+        let Frame::Line(line) = rx.try_recv().unwrap();
+        assert_eq!(line, idle_state_line());
+
+        // 2. dismiss_op denies active foreign queue item, allows retained (non-in-memory) foreign item.
+        let slot = slot(&svc.registry, &svc.state, &id).unwrap();
+        let (active_seq, retained_seq) = {
+            let _events = slot.event_lock.lock().unwrap();
+            let mut guard = slot.entry.lock().unwrap();
+            let active_ev = append_inbox(
+                &svc,
+                &slot,
+                &mut guard,
+                "inbox",
+                "inbox_queued",
+                json!({"text": "active-foreign", "from": "child", "order_seq": 1}),
+                None,
+                None,
+            )
+            .unwrap();
+            guard.queue.push_back(InboxMessage {
+                seq: active_ev.seq,
+                images: Vec::new(),
+                text: "active-foreign".into(),
+                origin: None,
+                from: Some("child".into()),
+                from_name: None,
+                depth: 1,
+                how: "queue".into(),
+                todo: None,
+                mode: None,
+                sandbox: None,
+            });
+            let retained_ev = append_inbox(
+                &svc,
+                &slot,
+                &mut guard,
+                "inbox",
+                "inbox_queued",
+                json!({"text": "retained-foreign", "from": "child", "retained_reason": "inbox", "order_seq": 2}),
+                None,
+                None,
+            )
+            .unwrap();
+            (active_ev.seq, retained_ev.seq)
+        };
+
+        let active_err = dismiss_op(&svc, &id, active_seq, None, None).unwrap_err();
+        assert_eq!(active_err.code, crate::rpc::types::RpcErrorCode::Denied);
+        assert!(dismiss_op(&svc, &id, retained_seq, None, None).is_ok());
     }
 }

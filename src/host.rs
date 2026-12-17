@@ -835,6 +835,7 @@ pub(crate) fn respond(mut stream: UnixStream, result: Result<Value>) {
             json!({"error": {"code": code, "message": error.to_string()}})
         }
     };
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
     let _ = writeln!(stream, "{value}");
 }
 

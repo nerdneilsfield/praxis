@@ -339,6 +339,12 @@ fn command(
     command
         .args(&server.args)
         .current_dir(server.cwd.as_deref().unwrap_or(workspace));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    crate::cancel::set_pdeathsig(&mut command);
     execution.filter_env(&mut command, env_references);
     let env = server
         .env

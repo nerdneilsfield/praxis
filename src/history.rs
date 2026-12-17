@@ -2287,28 +2287,38 @@ pub fn recover(state: &Path) -> Result<Vec<String>> {
         let Some(_lock) = try_lock(&state, &id)? else {
             continue;
         };
-        let events = query(&db, &id, 0, i64::MAX)?;
-        let mut seq = events.last().map_or(0, |event| event.seq);
-        let mut touched = false;
-        for (turn, payload) in unfinished_executions(&events) {
+        let events = query_events(
+            &db,
+            "SELECT rowid,seq,turn_id,kind,payload,at FROM events \
+             WHERE session_id=?1 AND kind IN ('execution_started','execution_finished','process_started','process_exited') \
+             ORDER BY seq",
+            [&id],
+        )?;
+        let execs = unfinished_executions(&events);
+        let procs = unfinished_processes(&events);
+        if execs.is_empty() && procs.is_empty() {
+            continue;
+        }
+        let mut seq: i64 = db.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id=?1",
+            [&id],
+            |r| r.get(0),
+        )?;
+        for (turn, payload) in execs {
             seq += 1;
             db.execute(
                 "INSERT INTO events(session_id,seq,turn_id,kind,payload,at) VALUES (?1,?2,?3,?4,?5,?6)",
                 params![id, seq, turn, "execution_finished", payload.to_string(), now()],
             )?;
-            touched = true;
         }
-        for (turn, payload) in unfinished_processes(&events) {
+        for (turn, payload) in procs {
             seq += 1;
             db.execute(
                 "INSERT INTO events(session_id,seq,turn_id,kind,payload,at) VALUES (?1,?2,?3,?4,?5,?6)",
                 params![id, seq, turn, "process_exited", payload.to_string(), now()],
             )?;
-            touched = true;
         }
-        if touched {
-            marked.push(id);
-        }
+        marked.push(id);
     }
     Ok(marked)
 }

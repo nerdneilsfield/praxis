@@ -195,7 +195,11 @@ for line in control:
         if inspect.isawaitable(result):
             loop.run_until_complete(result)
     except SystemExit as exc:
-        status = exc.code if isinstance(exc.code, int) else int(exc.code is not None)
+        if isinstance(exc.code, int):
+            code = int(exc.code)
+            status = code if -2147483648 <= code <= 2147483647 else 1
+        else:
+            status = int(exc.code is not None)
         if isinstance(exc.code, str):
             print(exc.code, file=sys.stderr)
     except BaseException:
@@ -2785,6 +2789,59 @@ mod tests {
         assert_eq!(
             exit_code(ExitStatus::from_raw(libc::SIGTERM)),
             128 + libc::SIGTERM
+        );
+    }
+
+    #[test]
+    fn python_bool_exit_codes_are_numeric_not_true_or_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let exec_dir = dir.path().join("exec");
+        let rep_true = dir.path().join("r1");
+        let rep_false = dir.path().join("r2");
+        let run_true = exec_dir.join("r1");
+        let run_false = exec_dir.join("r2");
+        for d in [&exec_dir, &rep_true, &rep_false, &run_true, &run_false] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(run_true.join("input"), "import sys\nsys.exit(True)\n").unwrap();
+        std::fs::write(run_false.join("input"), "import sys\nsys.exit(False)\n").unwrap();
+
+        let mut child = std::process::Command::new("python3")
+            .args(["-u", "-c", super::PYTHON])
+            .env(
+                "PRAXIS_PYTHON",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/src/python"),
+            )
+            .env("PRAXIS_EXEC_DIR", &exec_dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            writeln!(stdin, "{} h t", rep_true.display()).unwrap();
+            writeln!(stdin, "{} h t", rep_false.display()).unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(rep_true.join("status"))
+                .unwrap()
+                .lines()
+                .next(),
+            Some("1")
+        );
+        assert_eq!(
+            std::fs::read_to_string(rep_false.join("status"))
+                .unwrap()
+                .lines()
+                .next(),
+            Some("0")
         );
     }
 }

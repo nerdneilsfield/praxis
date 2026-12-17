@@ -105,3 +105,17 @@ pub trait Provider {
     /// Configure ordered failover models tried when the active model hits cooldown or retries exhaust.
     fn set_fallbacks(&mut self, _fallbacks: Vec<RuntimeModel>) {}
 }
+
+impl<P: Provider + ?Sized> Provider for &mut P {
+    fn respond(&mut self, request: Value) -> Result<ProviderResponse> {
+        (**self).respond(request)
+    }
+
+    fn reconfigure(&mut self, config: RuntimeModel, effort: Option<String>) -> Result<()> {
+        (**self).reconfigure(config, effort)
+    }
+
+    fn set_fallbacks(&mut self, fallbacks: Vec<RuntimeModel>) {
+        (**self).set_fallbacks(fallbacks)
+    }
+}

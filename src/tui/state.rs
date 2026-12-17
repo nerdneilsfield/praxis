@@ -117,9 +117,11 @@ pub enum Reply {
     },
     Steered {
         replaces: Option<i64>,
+        restore: Option<(String, Vec<EditorImage>)>,
     },
     Redirected {
         replaces: Option<i64>,
+        restore: Option<(String, Vec<EditorImage>)>,
     },
     Edited {
         seq: i64,
@@ -401,6 +403,7 @@ pub struct Tab {
     replay: bool,
     pub ended_turns: HashSet<String>,
     pub busy: bool,
+    pub submitting: bool,
     pub turn_id: Option<String>,
     pub turn_started: Option<Instant>,
     /// Who started this turn, when it was another session.
@@ -499,6 +502,7 @@ impl Tab {
             replay: false,
             ended_turns: HashSet::new(),
             busy: false,
+            submitting: false,
             turn_id: None,
             turn_started: None,
             woke: None,
@@ -813,8 +817,13 @@ impl Tab {
                 if texts.is_empty() {
                     self.flush_stream();
                 } else {
-                    self.assistant_message(&texts.join("\n\n"));
-                    self.last_assistant_turn = Some(event.turn.clone());
+                    let combined = texts.join("\n\n");
+                    if self.last_assistant_turn.as_deref() != Some(event.turn.as_str())
+                        || self.last_answer.as_deref() != Some(combined.as_str())
+                    {
+                        self.assistant_message(&combined);
+                        self.last_assistant_turn = Some(event.turn.clone());
+                    }
                 }
             }
             "execution_started" => {
@@ -898,23 +907,23 @@ impl Tab {
             "turn_finished" => {
                 self.woke = None;
                 self.unseen = Some(Unseen::Done);
-                self.flush_stream();
                 let text = payload["text"].as_str().unwrap_or_default();
-                // What the model said in this turn is on screen already,
-                // unless the turn ends with a report of its own.
-                let shown = !self.plain_turn
-                    && self.last_assistant_turn.as_deref() == Some(event.turn.as_str());
-                if !text.is_empty() && !shown {
-                    if self.plain_turn {
+                if self.plain_turn {
+                    self.flush_stream();
+                    if !text.is_empty() {
                         // The `result` frame of the terminal that ran the turn
                         // repeats the report, and a terminal that follows the
                         // turn gets it from here.
                         self.notice(text);
                         self.plain_result = false;
-                    } else {
-                        self.answer(text.to_owned());
-                        self.last_answer = Some(text.to_owned());
                     }
+                } else if self.last_assistant_turn.as_deref() != Some(event.turn.as_str()) {
+                    if !text.is_empty() {
+                        self.assistant_message(text);
+                    } else {
+                        self.flush_stream();
+                    }
+                    self.last_assistant_turn = Some(event.turn.clone());
                 }
                 self.plain_turn = false;
                 self.end = None;
@@ -1129,13 +1138,21 @@ impl Tab {
     /// started elsewhere is followed from here. The events before it come
     /// from the subscription, so it does not move `last_seq` past them.
     pub fn watch(&mut self, event: Event) -> Vec<Effect> {
-        let started = event.kind == "turn_started";
+        let kind = event.kind.clone();
         let turn = event.turn.clone();
         let last_seq = self.last_seq;
         let fresh = self.apply(event);
         self.last_seq = last_seq;
+        if matches!(
+            kind.as_str(),
+            "turn_finished" | "turn_failed" | "turn_cancelled"
+        ) && self.busy
+            && self.turn_id.as_deref().is_none_or(|id| id == turn)
+        {
+            self.ended(None);
+        }
         match &self.session {
-            Some(session) if fresh && started && !self.busy => {
+            Some(session) if fresh && kind == "turn_started" && !self.busy => {
                 let session = session.clone();
                 self.begin(Some(turn));
                 vec![Effect::Attach {
@@ -1370,6 +1387,9 @@ impl Tab {
         if !self.busy {
             self.turn_started = Some(Instant::now());
         }
+        if turn.is_some() {
+            self.submitting = false;
+        }
         self.busy = true;
         self.end = None;
         self.turn_id = turn.or(self.turn_id.take());
@@ -1397,6 +1417,7 @@ impl Tab {
         self.flush_stream();
         self.running = None;
         self.busy = false;
+        self.submitting = false;
         self.turn_id = None;
         self.turn_started = None;
         self.woke = None;
@@ -1434,6 +1455,20 @@ impl Tab {
                         }
                         return Vec::new();
                     }
+                    Reply::Steered {
+                        restore: Some((text, images)),
+                        ..
+                    }
+                    | Reply::Redirected {
+                        restore: Some((text, images)),
+                        ..
+                    } => {
+                        if let Some(edit) = self.queue_edit.as_mut() {
+                            edit.draft.prepend(&text, images);
+                        } else {
+                            self.editor.prepend(&text, images);
+                        }
+                    }
                     _ => {}
                 }
                 self.hint = Some(error);
@@ -1446,7 +1481,10 @@ impl Tab {
                 if let Some(replaces) = replaces {
                     self.inbox.retain(|item| item.seq != replaces);
                 }
-                if let Some(turn_id) = frame["turn_id"].as_str() {
+                if let Some(turn_id) = frame["turn_id"].as_str()
+                    && !self.ended_turns.contains(turn_id)
+                    && self.turn_id.as_deref().is_none_or(|cur| cur == turn_id)
+                {
                     // The session was idle: the daemon started the turn at once.
                     self.begin(Some(turn_id.to_owned()));
                     if let Some(session) = self.session.clone() {
@@ -1458,7 +1496,7 @@ impl Tab {
                 }
                 self.hint = Some(format!("已排队 · #{seq}"));
             }
-            Reply::Steered { replaces } => {
+            Reply::Steered { replaces, .. } => {
                 if let Some(replaces) = replaces {
                     self.inbox.retain(|item| item.seq != replaces);
                 }
@@ -1468,7 +1506,7 @@ impl Tab {
                     format!("补充 #{seq} 已发送")
                 });
             }
-            Reply::Redirected { replaces } => {
+            Reply::Redirected { replaces, .. } => {
                 if let Some(replaces) = replaces {
                     self.inbox.retain(|item| item.seq != replaces);
                 }
@@ -2197,6 +2235,7 @@ impl Tab {
                     false,
                     Reply::Steered {
                         replaces: Some(seq),
+                        restore: None,
                     },
                 ) {
                     Ok(effects) => {
@@ -2224,6 +2263,7 @@ impl Tab {
                     false,
                     Reply::Redirected {
                         replaces: Some(seq),
+                        restore: None,
                     },
                 ) {
                     Ok(effects) => {
@@ -3038,6 +3078,7 @@ impl Tab {
                         false,
                         Reply::Steered {
                             replaces: Some(seq),
+                            restore: None,
                         },
                     )?
                 } else {
@@ -3174,10 +3215,12 @@ impl Tab {
             }
             Command::Diff => vec![Effect::Diff],
             Command::Revert => {
+                let session = self.session.clone().ok_or("没有活动会话")?;
                 self.plain_result = true;
                 self.busy = true;
+                self.submitting = true;
                 self.turn_started = Some(Instant::now());
-                vec![Effect::Undo(self.session.clone().ok_or("没有活动会话")?)]
+                vec![Effect::Undo(session)]
             }
         })
     }
@@ -3194,6 +3237,7 @@ impl Tab {
 
     fn start_with(&mut self, op: TurnOp, images: Vec<EditorImage>) -> Vec<Effect> {
         self.busy = true;
+        self.submitting = true;
         self.turn_started = Some(Instant::now());
         self.turn_id = None;
         self.end = None;
@@ -3321,7 +3365,7 @@ impl Tab {
                     .find(|item| item.seq == seq && !item.delivered)
                     .ok_or_else(|| format!("没有待交付消息 #{seq}"))?
                     .clone();
-                if item.from.is_some() {
+                if item.from.is_some() && !item.paused {
                     return Err("跨会话/定时消息不支持直接删除".into());
                 }
                 Ok(vec![Effect::Dismiss {
@@ -3354,22 +3398,22 @@ impl Tab {
 
     fn direct_target(&mut self, steer: bool, target: InboxTarget) -> Result<Vec<Effect>, String> {
         let op = if steer { "steer" } else { "redirect" };
-        let make_reply = |replaces| {
-            if steer {
-                Reply::Steered { replaces }
-            } else {
-                Reply::Redirected { replaces }
-            }
-        };
         match target {
-            InboxTarget::Text(text) => self.direct(
-                op,
-                text,
-                None,
-                self.editor.attached(),
-                false,
-                make_reply(None),
-            ),
+            InboxTarget::Text(text) => {
+                let images = self.editor.attached();
+                let reply = if steer {
+                    Reply::Steered {
+                        replaces: None,
+                        restore: Some((text.clone(), images.clone())),
+                    }
+                } else {
+                    Reply::Redirected {
+                        replaces: None,
+                        restore: Some((text.clone(), images.clone())),
+                    }
+                };
+                self.direct(op, text, None, images, false, reply)
+            }
             InboxTarget::Seq(seq) => {
                 let item = self
                     .inbox
@@ -3380,14 +3424,18 @@ impl Tab {
                     return Err("跨会话/定时消息不支持直接修改或改向".into());
                 }
                 let text = item.text.clone();
-                self.direct(
-                    op,
-                    text,
-                    Some(seq),
-                    Vec::new(),
-                    false,
-                    make_reply(Some(seq)),
-                )
+                let reply = if steer {
+                    Reply::Steered {
+                        replaces: Some(seq),
+                        restore: None,
+                    }
+                } else {
+                    Reply::Redirected {
+                        replaces: Some(seq),
+                        restore: None,
+                    }
+                };
+                self.direct(op, text, Some(seq), Vec::new(), false, reply)
             }
             InboxTarget::Replace { seq, text } => {
                 let item = self
@@ -3398,14 +3446,19 @@ impl Tab {
                 if !item.is_editable() {
                     return Err("跨会话/定时消息不支持直接修改或改向".into());
                 }
-                self.direct(
-                    op,
-                    text,
-                    Some(seq),
-                    self.editor.attached(),
-                    false,
-                    make_reply(Some(seq)),
-                )
+                let images = self.editor.attached();
+                let reply = if steer {
+                    Reply::Steered {
+                        replaces: Some(seq),
+                        restore: None,
+                    }
+                } else {
+                    Reply::Redirected {
+                        replaces: Some(seq),
+                        restore: None,
+                    }
+                };
+                self.direct(op, text, Some(seq), images, false, reply)
             }
         }
     }

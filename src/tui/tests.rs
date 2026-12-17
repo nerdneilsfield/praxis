@@ -1916,7 +1916,10 @@ fn dequeue_and_steer_by_seq_operate_on_pending_inbox_items() {
     assert_eq!(*replaces, Some(2));
     assert!(matches!(
         reply,
-        super::state::Reply::Steered { replaces: Some(2) }
+        super::state::Reply::Steered {
+            replaces: Some(2),
+            ..
+        }
     ));
 
     app.editor.set("/steer #3 rewritten");
@@ -1931,8 +1934,9 @@ fn dequeue_and_steer_by_seq_operate_on_pending_inbox_items() {
     let tab = app.find(id).unwrap();
     tab.reply(
         match reply {
-            super::state::Reply::Steered { replaces } => super::state::Reply::Steered {
+            super::state::Reply::Steered { replaces, .. } => super::state::Reply::Steered {
                 replaces: *replaces,
+                restore: None,
             },
             _ => unreachable!(),
         },
@@ -1952,7 +1956,10 @@ fn dequeue_and_steer_by_seq_operate_on_pending_inbox_items() {
     assert_eq!(*replaces, Some(2));
     assert!(matches!(
         reply,
-        super::state::Reply::Redirected { replaces: Some(2) }
+        super::state::Reply::Redirected {
+            replaces: Some(2),
+            ..
+        }
     ));
 
     app.editor.set("/interrupt #2 redirected");
@@ -1967,8 +1974,9 @@ fn dequeue_and_steer_by_seq_operate_on_pending_inbox_items() {
     let tab = app.find(id).unwrap();
     tab.reply(
         match reply {
-            super::state::Reply::Redirected { replaces } => super::state::Reply::Redirected {
+            super::state::Reply::Redirected { replaces, .. } => super::state::Reply::Redirected {
                 replaces: *replaces,
+                restore: None,
             },
             _ => unreachable!(),
         },
@@ -3599,5 +3607,144 @@ fn btw_promotes_conversation_to_new_tab_via_ctrl_t_and_commands() {
     assert!(matches!(
         alt_w_effects.as_slice(),
         [(id, Effect::CancelBtw)] if *id == tab2
+    ));
+}
+
+#[test]
+fn interleaved_watch_turn_finished_before_model_output_renders_answer_once() {
+    let mut app = app();
+    let id = app.id;
+    let tab = app.find(id).unwrap();
+    tab.begin(Some("t1".into()));
+    tab.delta("REPLY-ONE");
+    // Workspace watch delivers turn_finished before session subscription delivers model_output.
+    let effects = tab.watch(event(
+        2,
+        "t1",
+        "turn_finished",
+        json!({"text": "REPLY-ONE"}),
+    ));
+    assert!(effects.is_empty());
+    assert!(!tab.busy);
+
+    // Later model_output and turn_finished from session subscription must not duplicate the answer.
+    tab.apply(event(
+        1,
+        "t1",
+        "model_output",
+        json!([{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "REPLY-ONE"}]}]),
+    ));
+    tab.apply(event(
+        2,
+        "t1",
+        "turn_finished",
+        json!({"text": "REPLY-ONE"}),
+    ));
+
+    let answers: Vec<&str> = tab
+        .cells
+        .iter()
+        .filter_map(|cell| match cell {
+            Cell::Assistant { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answers, vec!["REPLY-ONE"]);
+}
+
+#[test]
+fn tui_revert_on_blank_tab_late_queued_steer_restore_and_drop_paused_foreign() {
+    // 1. Blank tab /revert fails cleanly without leaving tab.busy = true.
+    let mut blank = app();
+    blank.session = None;
+    blank.editor.set("/revert");
+    let effects = blank.key(key(KeyCode::Enter));
+    assert!(effects.is_empty());
+    assert!(!blank.tabs()[blank.active()].busy);
+    assert_eq!(
+        blank.tabs()[blank.active()].hint.as_deref(),
+        Some("没有活动会话")
+    );
+
+    // 2. Late Reply::Queued with an already ended turn_id must not re-mark busy.
+    let mut app = app();
+    let id = app.id;
+    let tab = app.find(id).unwrap();
+    tab.apply(event(10, "t9", "turn_finished", json!({"text": "done"})));
+    let follow = tab.reply(
+        Reply::Queued {
+            text: "hi".into(),
+            images: Vec::new(),
+            replaces: None,
+        },
+        Ok(json!({"seq": 11, "turn_id": "t9"})),
+    );
+    assert!(follow.is_empty());
+    assert!(!tab.busy);
+
+    // 3. Failed /steer restores text and attached images.
+    let image = |name: &str| crate::rpc::types::ImageInput {
+        mime: "image/png".into(),
+        data: name.into(),
+        name: None,
+    };
+    tab.begin(Some("t10".into()));
+    tab.editor.attach(image("steer-img"));
+    tab.editor.set("/steer extra info [image #1]");
+    let effects = tab.submit(&mut Link::Ready);
+    let [Effect::Send(_, reply)] = effects.as_slice() else {
+        panic!("expected Effect::Send for /steer");
+    };
+    let reply = match reply {
+        Reply::Steered { replaces, restore } => Reply::Steered {
+            replaces: *replaces,
+            restore: restore.clone(),
+        },
+        _ => unreachable!(),
+    };
+    assert!(tab.editor.is_blank());
+    tab.reply(reply, Err("turn ended".into()));
+    assert_eq!(tab.editor.text(), "extra info [image #1]");
+    assert_eq!(tab.editor.attached().len(), 1);
+
+    // 4. /drop #<seq> allows dropping a paused retained foreign item, but rejects active foreign item.
+    tab.inbox.push(super::state::InboxItem {
+        seq: 50,
+        order_seq: 50,
+        kind: super::state::InboxKind::Queue,
+        text: "from-other-active".into(),
+        images: Vec::new(),
+        origin: None,
+        from: Some("child".into()),
+        turn: None,
+        delivered: false,
+        paused: false,
+    });
+    tab.inbox.push(super::state::InboxItem {
+        seq: 51,
+        order_seq: 51,
+        kind: super::state::InboxKind::Queue,
+        text: "from-other-paused".into(),
+        images: Vec::new(),
+        origin: None,
+        from: Some("child".into()),
+        turn: None,
+        delivered: false,
+        paused: true,
+    });
+    app.editor.set("/drop #50");
+    assert!(app.key(key(KeyCode::Enter)).is_empty());
+    app.editor.set("/drop #51");
+    let drop_effects = app.key(key(KeyCode::Enter));
+    assert!(matches!(
+        drop_effects.as_slice(),
+        [(
+            _,
+            Effect::Dismiss {
+                seq: 51,
+                restore: false,
+                ..
+            }
+        )]
     ));
 }

@@ -14,7 +14,7 @@ use super::{
     theme, view,
 };
 use crate::{
-    ControlOp, Result,
+    ControlOp, Result, TurnOp,
     config::Permissions,
     history, images,
     rpc::{
@@ -131,9 +131,10 @@ enum Msg {
     /// A live piece of the reply.
     SubDelta(u64, String, Option<String>, String, DeltaKind),
     SubClosed(u64, String),
+    Resubscribe(u64, String),
     TurnAccepted(u64, u64, TurnStartResult),
     UndoDone(u64, u64, std::result::Result<String, String>),
-    Ended(u64, u64, Option<String>),
+    Ended(u64, u64, Option<String>, Option<(String, Vec<EditorImage>)>),
     Watched {
         session: String,
         title: Option<String>,
@@ -819,8 +820,15 @@ impl Driver {
                     // A turn this terminal started and the daemon has not
                     // acknowledged yet is not over.
                     if busy {
-                        tab.begin(turn_id);
-                    } else if tab.busy && tab.turn_id.is_some() {
+                        if turn_id
+                            .as_deref()
+                            .is_none_or(|turn| !tab.ended_turns.contains(turn))
+                        {
+                            tab.begin(turn_id);
+                        } else if tab.busy && tab.turn_id == turn_id {
+                            tab.ended(None);
+                        }
+                    } else if tab.busy && (tab.turn_id.is_some() || !tab.submitting) {
                         tab.ended(None);
                     }
                     if is_active {
@@ -908,6 +916,22 @@ impl Driver {
             Msg::SubClosed(id, session) => {
                 if self.tab_subs.get(&id).is_some_and(|(s, _)| s == &session) {
                     self.tab_subs.remove(&id);
+                    let tx = self.tx.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        let _ = tx.send(Msg::Resubscribe(id, session));
+                    });
+                }
+                Vec::new()
+            }
+            Msg::Resubscribe(id, session) => {
+                let after = self
+                    .app
+                    .find(id)
+                    .filter(|t| t.session.as_deref() == Some(&session))
+                    .map(|t| t.last_seq);
+                if let Some(after) = after {
+                    self.ensure_subscribed(id, &session, after);
                 }
                 Vec::new()
             }
@@ -918,7 +942,15 @@ impl Driver {
                 if let Some(tab) = self.app.find(id).filter(|t| t.generation == generation) {
                     let prev = tab.session.clone();
                     tab.session = Some(session_id.clone());
-                    tab.begin(Some(started.turn_id));
+                    tab.submitting = false;
+                    if !tab.ended_turns.contains(&started.turn_id)
+                        && tab
+                            .turn_id
+                            .as_deref()
+                            .is_none_or(|cur| cur == started.turn_id)
+                    {
+                        tab.begin(Some(started.turn_id));
+                    }
                     tab.select_model(started.model, started.effort);
                     if is_active {
                         tab.unseen = None;
@@ -991,8 +1023,8 @@ impl Driver {
                 self.app.moot(&decision);
                 Vec::new()
             }
-            Msg::Ended(tab, generation, error) => {
-                self.app.ended(tab, generation, error);
+            Msg::Ended(tab, generation, error, restore) => {
+                self.app.ended(tab, generation, error, restore);
                 Vec::new()
             }
             Msg::Reply(tab, reply, result) => self.app.reply(tab, reply, result),
@@ -1476,6 +1508,10 @@ impl Driver {
                     let after = self.app.find(tab).map(|t| t.last_seq).unwrap_or_default();
                     self.ensure_subscribed(tab, sid, after);
                 }
+                let restore = match &op {
+                    TurnOp::Message(text) => Some((text.clone(), images.clone())),
+                    _ => None,
+                };
                 tokio::spawn(async move {
                     let res = async {
                         let client = rpc_connect(&target, client).await?;
@@ -1543,7 +1579,7 @@ impl Driver {
                             let _ = tx.send(Msg::TurnAccepted(tab, generation, started));
                         }
                         Err(err) => {
-                            let _ = tx.send(Msg::Ended(tab, generation, Some(err)));
+                            let _ = tx.send(Msg::Ended(tab, generation, Some(err), restore));
                         }
                     }
                 });
