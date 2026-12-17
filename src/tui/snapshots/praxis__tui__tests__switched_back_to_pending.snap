@@ -1,16 +1,16 @@
 ---
 source: src/tui/tests.rs
-assertion_line: 307
+assertion_line: 341
 expression: "text.join(\"\\n\")"
 ---
 
   ┃ 你 › first  #1
-1 新会话  2 first
+  1 新会话  2 first
   待交付 · 1   Ctrl+Z 取回最近一条排队消息 · /requeue <seq>
   #2    排队          from another terminal
-● 空闲 · 1 待交付 · first
-work · local/model · 默认 · 上下文 ░░░░░░░░ 0/100.0k
+  ● 空闲 · 1 待交付 · first
+  work · local/model · 默认 · 上下文 0/100.0k
   ╭──────────────────────────────────────────────────────────────────────────╮
   │ 输入消息，/ 查看命令                                                     │
   ╰──────────────────────────────────────────────────────────────────────────╯
-F1 / ? 帮助 · Enter 发送 · Shift+Enter 换行 · Ctrl+T 记录 · Ctrl+P 会话 · Ctrl+G
+  F1 / ? 帮助 · Enter 发送 · Shift+Enter 换行 · Ctrl+T 记录 · Ctrl+P 会话 · Ct

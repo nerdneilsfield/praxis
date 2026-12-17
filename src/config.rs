@@ -460,7 +460,7 @@ impl Default for Tui {
         Self {
             fullscreen: true,
             theme: TuiTheme::Auto,
-            max_width: 120,
+            max_width: 160,
         }
     }
 }

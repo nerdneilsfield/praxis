@@ -1,9 +1,9 @@
 ---
 source: src/tui/tests.rs
-assertion_line: 995
+assertion_line: 1042
 expression: draw(&mut app)
 ---
-"1 run it  2 other                                           "
+"  1 run it  2 other                                         "
 "                                                            "
 "  ┃ 你 › run it  #1                                         " Hidden by multi-width symbols: [(5, " ")]
 "                                                            "
@@ -21,9 +21,9 @@ expression: draw(&mut app)
 "                                                            "
 "                                                            "
 "                                                            "
-"● 空闲 · run it · ↑30.0k ↓100                               " Hidden by multi-width symbols: [(3, " "), (5, " ")]
-"work · local/model · 默认 · 上下文 30.0k/100.0k · $0.250    " Hidden by multi-width symbols: [(22, " "), (24, " "), (29, " "), (31, " "), (33, " ")]
+"  ● 空闲 · run it · ↑30.0k ↓100                             " Hidden by multi-width symbols: [(5, " "), (7, " ")]
+"  work · local/model · 默认 · 上下文 30.0k/100.0k · $0.250  " Hidden by multi-width symbols: [(24, " "), (26, " "), (31, " "), (33, " "), (35, " ")]
 "  ╭──────────────────────────────────────────────────────╮  "
 "  │ 输入消息，/ 查看命令                                 │  " Hidden by multi-width symbols: [(5, " "), (7, " "), (9, " "), (11, " "), (13, " "), (17, " "), (19, " "), (21, " "), (23, " ")]
 "  ╰──────────────────────────────────────────────────────╯  "
-"F1 / ? 帮助 · Enter 发送 · Shift+Enter 换行 · Ctrl+T 记录 · " Hidden by multi-width symbols: [(8, " "), (10, " "), (21, " "), (23, " "), (40, " "), (42, " "), (54, " "), (56, " ")]
+"  F1 / ? 帮助 · Enter 发送 · Shift+Enter 换行 · Ctrl+T 记   " Hidden by multi-width symbols: [(10, " "), (12, " "), (23, " "), (25, " "), (42, " "), (44, " "), (56, " ")]

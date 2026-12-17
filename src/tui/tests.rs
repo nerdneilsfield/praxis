@@ -1888,8 +1888,8 @@ fn the_conversation_and_the_input_keep_to_max_width_and_a_margin() {
         at: String::new(),
     });
 
-    // A 300 column terminal: the column is 120 wide and centered. The tab bar
-    // and the status line still start at the left edge.
+    // A 300 column terminal: the column is 120 wide and centered. The tab
+    // bar, the status line and the input span the screen inside the margin.
     let rows = drawn(&mut app, 300, 30);
     let column = |row: &Vec<String>| {
         let first = row.iter().position(|s| s != " ");
@@ -1906,10 +1906,10 @@ fn the_conversation_and_the_input_keep_to_max_width_and_a_margin() {
         .find(|row| row.contains(&"┃".to_owned()))
         .unwrap();
     assert_eq!(bar.iter().position(|s| s == "┃"), Some(90));
-    assert_eq!(rows[30 - 4][90], "╭");
-    assert_eq!(rows[30 - 4][209], "╮");
-    assert_eq!(rows[0][0], "1");
-    assert_eq!(rows[30 - 6][0], "●");
+    assert_eq!(rows[30 - 4][2], "╭");
+    assert_eq!(rows[30 - 4][297], "╮");
+    assert_eq!(rows[0][2], "1");
+    assert_eq!(rows[30 - 6][2], "●");
 
     // A 40 column terminal keeps two columns free on each side.
     let rows = drawn(&mut app, 40, 30);

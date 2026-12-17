@@ -59,11 +59,21 @@ fn column(app: &App, total: u16) -> (u16, u16) {
     (x, width)
 }
 
+/// The first column and the width of the rows that span the screen: the
+/// tab bar and everything below the conversation.
+fn row(total: u16) -> (u16, u16) {
+    (MARGIN, total.saturating_sub(2 * MARGIN).max(1))
+}
+
 pub struct Plan {
     pub height: u16,
-    /// First column and width of the conversation and the input.
+    /// First column and width of the conversation.
     x: u16,
     inner: u16,
+    /// First column and width of the tab bar and the rows below the
+    /// conversation.
+    bx: u16,
+    bw: u16,
     tabs: Line<'static>,
     /// Where each tab's name is on the tab bar: its column and width.
     tab_spots: Vec<(u16, u16)>,
@@ -84,17 +94,18 @@ pub struct Plan {
 pub fn plan(app: &App, size: Size) -> Plan {
     let full = size.width.max(1);
     let (x, width) = column(app, full);
+    let (bx, bw) = row(full);
     let limit = size.height.saturating_sub(1).max(3);
-    let input_height = app.editor.height(width, size.height);
+    let input_height = app.editor.height(bw, size.height);
     // The tab bar, the status line, the info bar and the hint line.
     let mut room = limit.saturating_sub(input_height + 4);
 
     let (popup, options, ask_box) = match app.popups.last() {
-        Some(Popup::Ask(ask)) => ask_lines(ask, width, room, size.height),
-        _ => (inline_popup(app, width, room), Vec::new(), 0),
+        Some(Popup::Ask(ask)) => ask_lines(ask, bw, room, size.height),
+        _ => (inline_popup(app, bw, room), Vec::new(), 0),
     };
     room = room.saturating_sub(popup.len() as u16 + ask_box);
-    let pending = pending_lines(app, width, usize::from(room));
+    let pending = pending_lines(app, bw, usize::from(room));
     room = room.saturating_sub(pending.len() as u16);
 
     // The full-screen layout shows the live records in the timeline.
@@ -117,11 +128,13 @@ pub fn plan(app: &App, size: Size) -> Plan {
         .min(MAX_LIVE.min(room));
     let height =
         1 + live_height + pending.len() as u16 + popup.len() as u16 + ask_box + 3 + input_height;
-    let (tabs, tab_spots) = tab_bar(app, full);
+    let (tabs, tab_spots) = tab_bar(app, bw);
     Plan {
         height,
         x,
         inner: width,
+        bx,
+        bw,
         tabs,
         tab_spots,
         live,
@@ -130,10 +143,10 @@ pub fn plan(app: &App, size: Size) -> Plan {
         popup,
         options,
         ask_box,
-        status: status_line(app, full),
-        info: info_bar(app, full),
+        status: status_line(app, bw),
+        info: info_bar(app, bw),
         input_height,
-        hint: hint_line(app, full),
+        hint: hint_line(app, bw),
     }
 }
 
@@ -175,7 +188,7 @@ fn inset(rows: &Buffer, x: u16, width: u16) -> Buffer {
 
 pub fn render(app: &mut App, plan: &Plan, area: Rect, buffer: &mut Buffer) {
     let mut y = area.y;
-    (&plan.tabs).render(Rect::new(area.x, y, area.width, 1), buffer);
+    (&plan.tabs).render(Rect::new(area.x + plan.bx, y, plan.bw, 1), buffer);
     y += 1;
     if plan.live_height > 0 {
         let rect = Rect::new(area.x + plan.x, y, plan.inner, plan.live_height);
@@ -203,7 +216,7 @@ fn bottom(app: &mut App, plan: &Plan, area: Rect, mut y: u16, buffer: &mut Buffe
         .collect();
     for lines in [&plan.pending, &plan.popup] {
         for line in lines {
-            line.render(Rect::new(area.x + plan.x, y, plan.inner, 1), buffer);
+            line.render(Rect::new(area.x + plan.bx, y, plan.bw, 1), buffer);
             y += 1;
         }
     }
@@ -216,14 +229,14 @@ fn bottom(app: &mut App, plan: &Plan, area: Rect, mut y: u16, buffer: &mut Buffe
             "其他"
         };
         ask.editor.render(
-            Rect::new(area.x + plan.x, y, plan.inner, plan.ask_box),
+            Rect::new(area.x + plan.bx, y, plan.bw, plan.ask_box),
             buffer,
             placeholder,
         );
         y += plan.ask_box;
     }
     for line in [&plan.status, &plan.info] {
-        line.render(Rect::new(area.x, y, area.width, 1), buffer);
+        line.render(Rect::new(area.x + plan.bx, y, plan.bw, 1), buffer);
         y += 1;
     }
     let placeholder = if area.width >= 42 {
@@ -232,13 +245,13 @@ fn bottom(app: &mut App, plan: &Plan, area: Rect, mut y: u16, buffer: &mut Buffe
         "输入消息"
     };
     app.editor.render(
-        Rect::new(area.x + plan.x, y, plan.inner, plan.input_height),
+        Rect::new(area.x + plan.bx, y, plan.bw, plan.input_height),
         buffer,
         placeholder,
     );
     y += plan.input_height;
-    (&plan.hint).render(Rect::new(area.x, y, area.width, 1), buffer);
-    app.layout.help = Rect::new(area.x, y, Span::raw(HELP).width() as u16, 1);
+    (&plan.hint).render(Rect::new(area.x + plan.bx, y, plan.bw, 1), buffer);
+    app.layout.help = Rect::new(area.x + plan.bx, y, Span::raw(HELP).width() as u16, 1);
 }
 
 /// Copy the rows of `rows` from row `skip` on into `area`.
@@ -1379,12 +1392,12 @@ fn todo_panel(app: &App, area: Rect, buffer: &mut Buffer) -> Vec<(Rect, String)>
 fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
     let plan = plan(app, area.as_size());
     let below = plan.height - 1;
-    (&plan.tabs).render(Rect::new(area.x, area.y, area.width, 1), buffer);
+    (&plan.tabs).render(Rect::new(area.x + plan.bx, area.y, plan.bw, 1), buffer);
     app.layout.tabs = plan
         .tab_spots
         .iter()
         .enumerate()
-        .map(|(index, &(x, width))| (Rect::new(area.x + x, area.y, width, 1), index))
+        .map(|(index, &(x, width))| (Rect::new(area.x + plan.bx + x, area.y, width, 1), index))
         .collect();
     let height = area.height.saturating_sub(1 + below);
     let show_todo = !app.todo.is_empty() && area.width >= TODO_PANEL_MIN;
@@ -1392,7 +1405,7 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
         let width = TODO_PANEL_WIDTH;
         (
             Rect::new(
-                area.x + area.width.saturating_sub(width + 1),
+                area.x + area.width.saturating_sub(width + MARGIN),
                 area.y + 1,
                 width,
                 height,
@@ -1400,7 +1413,7 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
             Rect::new(
                 area.x,
                 area.y + 1,
-                area.width.saturating_sub(width + 2),
+                area.width.saturating_sub(width + MARGIN + 1),
                 height,
             ),
         )
@@ -1447,7 +1460,7 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
     } else {
         app.layout.todo_heads.clear();
     }
-    overview(app, body, left.right(), buffer);
+    overview(app, body, left.right().saturating_sub(MARGIN), buffer);
     bottom(app, &plan, area, body.bottom(), buffer);
 }
 

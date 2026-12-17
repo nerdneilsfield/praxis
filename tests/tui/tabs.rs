@@ -5,7 +5,7 @@ fn first_tab(screen: &str) -> &str {
     screen
         .lines()
         .find(|line| line.contains("  2 "))
-        .and_then(|line| line.split("  2 ").next())
+        .and_then(|line| line.trim_start().split("  2 ").next())
         .unwrap_or("")
 }
 use httpmock::MockServer;
@@ -82,7 +82,7 @@ fn the_tabs_come_back_when_the_terminal_starts_again() {
             && screen.lines().any(|line| {
                 line.contains("  2 ")
                     && !line.contains("first-chat")
-                    && line.split("  ").all(|part| {
+                    && line.trim_start().split("  ").all(|part| {
                         part.split_whitespace()
                             .nth(1)
                             .is_some_and(|name| name.contains('-'))
