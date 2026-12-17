@@ -4264,3 +4264,60 @@ fn late_normal_turn_finished_does_not_clobber_active_plain_turn() {
     assert_eq!(answers, vec!["T1-ANSWER"]);
     assert_eq!(notices, vec!["REFINE-REPORT"]);
 }
+
+#[test]
+fn partial_delta_before_watch_turn_cancelled_and_turn_failed_does_not_duplicate() {
+    let mut app = app();
+    let id = app.id;
+    let tab = app.find(id).unwrap();
+    tab.begin(Some("t1".into()));
+    tab.delta("HEL");
+
+    // watch delivers turn_cancelled ahead of persisted model_output("HELLO") + tool execution.
+    let _ = tab.watch(event(
+        3,
+        "t1",
+        "turn_cancelled",
+        json!({"reason": "cancelled"}),
+    ));
+    assert!(!tab.busy);
+
+    let _ = tab.sub_event(event(
+        1,
+        "t1",
+        "model_output",
+        json!([
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "HELLO"}]},
+            {"type": "function_call", "call_id": "c1", "name": "execute", "arguments": "{\"command\":\"sleep 1\"}"}
+        ]),
+    ));
+    let _ = tab.sub_event(event(
+        2,
+        "t1",
+        "execution_started",
+        json!({"call_id": "c1", "command": "sleep 1"}),
+    ));
+    let _ = tab.sub_event(event(
+        3,
+        "t1",
+        "turn_cancelled",
+        json!({"reason": "cancelled"}),
+    ));
+
+    // t2 fails mid-stream with no model_output persisted: partial delta must flush once before the error.
+    tab.begin(Some("t2".into()));
+    tab.delta("PARTIAL");
+    let _ = tab.watch(event(5, "t2", "turn_failed", json!({"reason": "boom"})));
+    assert!(!tab.busy);
+    let _ = tab.sub_event(event(5, "t2", "turn_failed", json!({"reason": "boom"})));
+
+    let answers: Vec<&str> = tab
+        .cells
+        .iter()
+        .filter_map(|cell| match cell {
+            Cell::Assistant { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answers, vec!["HELLO", "PARTIAL"]);
+}

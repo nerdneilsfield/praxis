@@ -432,7 +432,7 @@ pub struct Tab {
     calls: HashMap<String, (&'static str, String)>,
     last_answer: Option<String>,
     turn_answers: HashMap<String, String>,
-    committed_prefixes: HashMap<String, String>,
+    deferred_streams: HashMap<String, Stream>,
     /// The time of the latest event, as RFC 3339. A streamed answer
     /// takes it too: it follows that event closely.
     clock: String,
@@ -525,7 +525,7 @@ impl Tab {
             last_cursor: 0,
             log: Vec::new(),
             turn_answers: HashMap::new(),
-            committed_prefixes: HashMap::new(),
+            deferred_streams: HashMap::new(),
             clock: String::new(),
             plain_result: false,
             plain_turns: HashSet::new(),
@@ -701,17 +701,18 @@ impl Tab {
         }
     }
 
-    fn flush_stream(&mut self) -> bool {
-        self.flush_reasoning();
-        let stream = std::mem::take(&mut self.stream);
+    fn flush_one_stream(&mut self, stream: Stream, turn: Option<&str>) -> bool {
+        if !stream.reasoning.trim().is_empty() {
+            self.push(Cell::Reasoning(stream.reasoning));
+        }
         let rest = &stream.text[stream.committed..];
         if !rest.trim().is_empty() {
             self.answer(rest.to_owned());
         }
         if !stream.text.trim().is_empty() {
             self.last_answer = Some(stream.text.clone());
-            if let Some(turn) = &self.turn_id {
-                self.turn_answers.insert(turn.clone(), stream.text);
+            if let Some(turn) = turn {
+                self.turn_answers.insert(turn.to_owned(), stream.text);
             }
             true
         } else {
@@ -719,23 +720,42 @@ impl Tab {
         }
     }
 
+    fn flush_stream(&mut self) -> bool {
+        self.flush_reasoning();
+        let stream = std::mem::take(&mut self.stream);
+        let turn = self.turn_id.clone();
+        self.flush_one_stream(stream, turn.as_deref())
+    }
+
     /// An assistant message that is complete. What the deltas already wrote
     /// is not written again.
     fn assistant_message(&mut self, turn: &str, text: &str) {
         let same_stream = self.turn_id.as_deref().is_none_or(|cur| cur == turn);
-        let saved_prefix = self.committed_prefixes.remove(turn);
-        let stream_prefix = if same_stream {
-            self.flush_reasoning();
-            let stream = std::mem::take(&mut self.stream);
-            (stream.committed > 0).then(|| stream.text[..stream.committed].to_owned())
-        } else {
-            None
-        };
-        let prefix = stream_prefix.or(saved_prefix);
-        let from = prefix
-            .as_deref()
-            .filter(|p| text.starts_with(p))
-            .map_or(0, str::len);
+        let matched_deferred = self
+            .deferred_streams
+            .get(turn)
+            .is_some_and(|stream| {
+                (!stream.text.is_empty() && text.starts_with(&stream.text))
+                    || (stream.committed > 0 && text.starts_with(&stream.text[..stream.committed]))
+            })
+            .then(|| self.deferred_streams.remove(turn))
+            .flatten();
+        let stream =
+            if same_stream && (!self.stream.text.is_empty() || !self.stream.reasoning.is_empty()) {
+                self.flush_reasoning();
+                Some(std::mem::take(&mut self.stream))
+            } else if let Some(stream) = matched_deferred {
+                if !stream.reasoning.trim().is_empty() {
+                    self.push(Cell::Reasoning(stream.reasoning.clone()));
+                }
+                Some(stream)
+            } else {
+                None
+            };
+        let from = stream
+            .as_ref()
+            .filter(|s| s.committed > 0 && text.starts_with(&s.text[..s.committed]))
+            .map_or(0, |s| s.committed);
         if !text[from..].trim().is_empty() {
             self.answer(text[from..].to_owned());
         }
@@ -844,6 +864,8 @@ impl Tab {
                 if texts.is_empty() {
                     if same_stream {
                         self.flush_stream();
+                    } else if let Some(stream) = self.deferred_streams.remove(&event.turn) {
+                        self.flush_one_stream(stream, Some(&event.turn));
                     }
                 } else {
                     let combined = texts.join("\n\n");
@@ -853,7 +875,7 @@ impl Tab {
                         self.assistant_message(&event.turn, &combined);
                         self.turn_answers.insert(event.turn.clone(), combined);
                     } else {
-                        self.committed_prefixes.remove(&event.turn);
+                        self.deferred_streams.remove(&event.turn);
                         if same_stream {
                             self.discard_stream();
                         }
@@ -954,6 +976,8 @@ impl Tab {
                 if self.plain_turns.remove(&event.turn) {
                     if same_stream {
                         self.flush_stream();
+                    } else if let Some(stream) = self.deferred_streams.remove(&event.turn) {
+                        self.flush_one_stream(stream, Some(&event.turn));
                     }
                     if !text.is_empty() {
                         // The `result` frame of the terminal that ran the turn
@@ -969,16 +993,18 @@ impl Tab {
                         self.assistant_message(&event.turn, text);
                         self.turn_answers
                             .insert(event.turn.clone(), text.to_owned());
-                    } else {
-                        self.committed_prefixes.remove(&event.turn);
-                        if same_stream {
-                            self.discard_stream();
-                        }
+                    } else if same_stream {
+                        self.discard_stream();
                     }
-                } else if same_stream && !self.turn_answers.contains_key(&event.turn) {
-                    self.flush_stream();
+                    self.deferred_streams.remove(&event.turn);
+                } else if !self.turn_answers.contains_key(&event.turn) {
+                    if same_stream {
+                        self.flush_stream();
+                    } else if let Some(stream) = self.deferred_streams.remove(&event.turn) {
+                        self.flush_one_stream(stream, Some(&event.turn));
+                    }
                 } else {
-                    self.committed_prefixes.remove(&event.turn);
+                    self.deferred_streams.remove(&event.turn);
                 }
                 if same_stream {
                     self.end = None;
@@ -987,7 +1013,9 @@ impl Tab {
             "turn_cancelled" => {
                 let same_stream = self.turn_id.as_deref().is_none_or(|cur| cur == event.turn);
                 self.plain_turns.remove(&event.turn);
-                self.committed_prefixes.remove(&event.turn);
+                if let Some(stream) = self.deferred_streams.remove(&event.turn) {
+                    self.flush_one_stream(stream, Some(&event.turn));
+                }
                 if same_stream {
                     self.woke = None;
                     self.flush_stream();
@@ -999,8 +1027,10 @@ impl Tab {
             "turn_failed" => {
                 let same_stream = self.turn_id.as_deref().is_none_or(|cur| cur == event.turn);
                 self.plain_turns.remove(&event.turn);
-                self.committed_prefixes.remove(&event.turn);
                 self.unseen = Some(Unseen::Failed);
+                if let Some(stream) = self.deferred_streams.remove(&event.turn) {
+                    self.flush_one_stream(stream, Some(&event.turn));
+                }
                 if same_stream {
                     self.woke = None;
                     self.flush_stream();
@@ -1216,22 +1246,18 @@ impl Tab {
                 Unseen::Done
             });
             if self.busy && self.turn_id.as_deref().is_none_or(|id| id == turn) {
-                if kind == "turn_finished" {
-                    if self
+                if kind == "turn_finished"
+                    && self
                         .stream
                         .cells_start
                         .is_none_or(|start| start >= self.printed)
-                    {
-                        self.discard_stream();
-                    } else {
-                        let stream = std::mem::take(&mut self.stream);
-                        if stream.committed > 0 {
-                            self.committed_prefixes
-                                .insert(turn.clone(), stream.text[..stream.committed].to_owned());
-                        }
-                    }
+                {
+                    self.discard_stream();
                 } else {
-                    self.flush_stream();
+                    let stream = std::mem::take(&mut self.stream);
+                    if !stream.text.is_empty() || !stream.reasoning.is_empty() {
+                        self.deferred_streams.insert(turn.clone(), stream);
+                    }
                 }
                 self.end_state();
             }
