@@ -432,14 +432,15 @@ pub struct Tab {
     calls: HashMap<String, (&'static str, String)>,
     last_answer: Option<String>,
     turn_answers: HashMap<String, String>,
+    committed_prefixes: HashMap<String, String>,
     /// The time of the latest event, as RFC 3339. A streamed answer
     /// takes it too: it follows that event closely.
     clock: String,
     /// The result of the running operation is a report, not an answer.
     plain_result: bool,
-    /// The running turn refines or distills: the model's output is a proposal
+    /// Turns that refine or distill: the model's output is a proposal
     /// and the turn ends with a report of its own.
-    plain_turn: bool,
+    plain_turns: HashSet<String>,
     pub initial: Option<String>,
     /// `initial` is a message to send as it is, not a line to parse.
     pub initial_literal: bool,
@@ -524,9 +525,10 @@ impl Tab {
             last_cursor: 0,
             log: Vec::new(),
             turn_answers: HashMap::new(),
+            committed_prefixes: HashMap::new(),
             clock: String::new(),
             plain_result: false,
-            plain_turn: false,
+            plain_turns: HashSet::new(),
             state_loaded,
             initial,
             initial_literal: false,
@@ -721,17 +723,19 @@ impl Tab {
     /// is not written again.
     fn assistant_message(&mut self, turn: &str, text: &str) {
         let same_stream = self.turn_id.as_deref().is_none_or(|cur| cur == turn);
-        let from = if same_stream {
+        let saved_prefix = self.committed_prefixes.remove(turn);
+        let stream_prefix = if same_stream {
             self.flush_reasoning();
             let stream = std::mem::take(&mut self.stream);
-            if text.starts_with(&stream.text[..stream.committed]) {
-                stream.committed
-            } else {
-                0
-            }
+            (stream.committed > 0).then(|| stream.text[..stream.committed].to_owned())
         } else {
-            0
+            None
         };
+        let prefix = stream_prefix.or(saved_prefix);
+        let from = prefix
+            .as_deref()
+            .filter(|p| text.starts_with(p))
+            .map_or(0, str::len);
         if !text[from..].trim().is_empty() {
             self.answer(text[from..].to_owned());
         }
@@ -848,8 +852,11 @@ impl Tab {
                     {
                         self.assistant_message(&event.turn, &combined);
                         self.turn_answers.insert(event.turn.clone(), combined);
-                    } else if same_stream {
-                        self.discard_stream();
+                    } else {
+                        self.committed_prefixes.remove(&event.turn);
+                        if same_stream {
+                            self.discard_stream();
+                        }
                     }
                 }
             }
@@ -917,14 +924,20 @@ impl Tab {
             "turn_started" => {
                 self.parked_until = None;
                 self.park_schedule_id = None;
-                self.plain_turn = payload["kind"] != "message";
-                self.woke = payload["from"].as_str().map(|id| {
-                    payload["from_name"]
-                        .as_str()
-                        .filter(|name| !name.is_empty())
-                        .unwrap_or(id)
-                        .to_owned()
-                });
+                if payload["kind"] != "message" {
+                    self.plain_turns.insert(event.turn.clone());
+                } else {
+                    self.plain_turns.remove(&event.turn);
+                }
+                if self.turn_id.as_deref().is_none_or(|cur| cur == event.turn) {
+                    self.woke = payload["from"].as_str().map(|id| {
+                        payload["from_name"]
+                            .as_str()
+                            .filter(|name| !name.is_empty())
+                            .unwrap_or(id)
+                            .to_owned()
+                    });
+                }
                 if let Some((used, _)) = &mut self.auto
                     && !event.turn.starts_with("compact-")
                 {
@@ -932,11 +945,13 @@ impl Tab {
                 }
             }
             "turn_finished" => {
-                self.woke = None;
+                let same_stream = self.turn_id.as_deref().is_none_or(|cur| cur == event.turn);
+                if same_stream {
+                    self.woke = None;
+                }
                 self.unseen = Some(Unseen::Done);
                 let text = payload["text"].as_str().unwrap_or_default();
-                let same_stream = self.turn_id.as_deref().is_none_or(|cur| cur == event.turn);
-                if self.plain_turn {
+                if self.plain_turns.remove(&event.turn) {
                     if same_stream {
                         self.flush_stream();
                     }
@@ -945,36 +960,53 @@ impl Tab {
                         // repeats the report, and a terminal that follows the
                         // turn gets it from here.
                         self.notice(text);
-                        self.plain_result = false;
+                        if same_stream {
+                            self.plain_result = false;
+                        }
                     }
                 } else if !text.is_empty() {
                     if self.turn_answers.get(&event.turn).map(String::as_str) != Some(text) {
                         self.assistant_message(&event.turn, text);
                         self.turn_answers
                             .insert(event.turn.clone(), text.to_owned());
-                    } else if same_stream {
-                        self.discard_stream();
+                    } else {
+                        self.committed_prefixes.remove(&event.turn);
+                        if same_stream {
+                            self.discard_stream();
+                        }
                     }
                 } else if same_stream && !self.turn_answers.contains_key(&event.turn) {
                     self.flush_stream();
+                } else {
+                    self.committed_prefixes.remove(&event.turn);
                 }
-                self.plain_turn = false;
-                self.end = None;
+                if same_stream {
+                    self.end = None;
+                }
             }
             "turn_cancelled" => {
-                self.woke = None;
-                self.flush_stream();
-                self.running = None;
-                self.plain_turn = false;
+                let same_stream = self.turn_id.as_deref().is_none_or(|cur| cur == event.turn);
+                self.plain_turns.remove(&event.turn);
+                self.committed_prefixes.remove(&event.turn);
+                if same_stream {
+                    self.woke = None;
+                    self.flush_stream();
+                    self.running = None;
+                    self.end = Some(End::Cancelled);
+                }
                 self.notice("回合已取消");
-                self.end = Some(End::Cancelled);
             }
             "turn_failed" => {
-                self.woke = None;
+                let same_stream = self.turn_id.as_deref().is_none_or(|cur| cur == event.turn);
+                self.plain_turns.remove(&event.turn);
+                self.committed_prefixes.remove(&event.turn);
                 self.unseen = Some(Unseen::Failed);
-                self.flush_stream();
-                self.running = None;
-                self.plain_turn = false;
+                if same_stream {
+                    self.woke = None;
+                    self.flush_stream();
+                    self.running = None;
+                    self.end = Some(End::Failed);
+                }
                 let reason = payload["reason"].as_str().unwrap_or("turn failed");
                 let text = if reason == "output_limit" {
                     "模型输出达到上限".to_owned()
@@ -982,7 +1014,6 @@ impl Tab {
                     reason.to_owned()
                 };
                 self.error(text);
-                self.end = Some(End::Failed);
             }
             "context_compact" => {
                 if let Some(after) = payload["estimated_after"].as_u64() {
@@ -1193,8 +1224,14 @@ impl Tab {
                     {
                         self.discard_stream();
                     } else {
-                        self.stream.text.truncate(self.stream.committed);
+                        let stream = std::mem::take(&mut self.stream);
+                        if stream.committed > 0 {
+                            self.committed_prefixes
+                                .insert(turn.clone(), stream.text[..stream.committed].to_owned());
+                        }
                     }
+                } else {
+                    self.flush_stream();
                 }
                 self.end_state();
             }

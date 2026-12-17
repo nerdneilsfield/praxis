@@ -4144,3 +4144,123 @@ fn late_sub_turn_finished_for_previous_turn_does_not_end_active_next_turn() {
         .collect();
     assert_eq!(answers, vec!["T1-DONE", "T2-LIVE"]);
 }
+
+#[test]
+fn printed_stream_prefix_does_not_duplicate_across_turn_boundary() {
+    let mut app = app();
+    let id = app.id;
+    let tab = app.find(id).unwrap();
+    tab.begin(Some("t1".into()));
+    tab.delta("P1\n\nHEL");
+    // Simulate inline scrollback flush of the already committed P1 paragraph.
+    tab.printed = tab.cells.len();
+
+    let _ = tab.watch(event(
+        2,
+        "t1",
+        "turn_finished",
+        json!({"text": "P1\n\nHELLO"}),
+    ));
+    assert!(!tab.busy);
+
+    // t2 begins cleanly with no leaked stream from t1.
+    let _ = tab.watch(event(3, "t2", "turn_started", json!({"kind": "message"})));
+    assert!(tab.busy);
+    assert_eq!(tab.turn_id.as_deref(), Some("t2"));
+    tab.delta("T2");
+
+    // Late t1 model_output and turn_finished must emit only the uncommitted "HELLO" suffix once.
+    let _ = tab.sub_event(event(
+        1,
+        "t1",
+        "model_output",
+        json!([{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "P1\n\nHELLO"}]}]),
+    ));
+    let _ = tab.sub_event(event(
+        2,
+        "t1",
+        "turn_finished",
+        json!({"text": "P1\n\nHELLO"}),
+    ));
+    let _ = tab.sub_event(event(3, "t2", "turn_started", json!({"kind": "message"})));
+    let _ = tab.sub_event(event(
+        4,
+        "t2",
+        "model_output",
+        json!([{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "T2"}]}]),
+    ));
+    let _ = tab.sub_event(event(5, "t2", "turn_finished", json!({"text": "T2"})));
+
+    let answers: Vec<&str> = tab
+        .cells
+        .iter()
+        .filter_map(|cell| match cell {
+            Cell::Assistant { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answers, vec!["P1\n\n", "HELLO", "T2"]);
+}
+
+#[test]
+fn late_normal_turn_finished_does_not_clobber_active_plain_turn() {
+    let mut app = app();
+    let id = app.id;
+    let tab = app.find(id).unwrap();
+    tab.begin(Some("t1".into()));
+    let _ = tab.watch(event(
+        2,
+        "t1",
+        "turn_finished",
+        json!({"text": "T1-ANSWER"}),
+    ));
+
+    // Next turn t2 is a non-message (plain_turn) turn.
+    let _ = tab.watch(event(3, "t2", "turn_started", json!({"kind": "refine"})));
+    assert!(tab.busy);
+    assert_eq!(tab.turn_id.as_deref(), Some("t2"));
+
+    // Late subscription events for t1 must render t1 as an Assistant answer (not Notice) and preserve t2's plain_turns entry.
+    let _ = tab.sub_event(event(
+        1,
+        "t1",
+        "model_output",
+        json!([{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "T1-ANSWER"}]}]),
+    ));
+    let _ = tab.sub_event(event(
+        2,
+        "t1",
+        "turn_finished",
+        json!({"text": "T1-ANSWER"}),
+    ));
+    assert!(tab.busy);
+
+    // When t2 completes, it must still emit its report as Notice.
+    let _ = tab.sub_event(event(3, "t2", "turn_started", json!({"kind": "refine"})));
+    let _ = tab.sub_event(event(
+        4,
+        "t2",
+        "turn_finished",
+        json!({"text": "REFINE-REPORT"}),
+    ));
+    assert!(!tab.busy);
+
+    let answers: Vec<&str> = tab
+        .cells
+        .iter()
+        .filter_map(|cell| match cell {
+            Cell::Assistant { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    let notices: Vec<&str> = tab
+        .cells
+        .iter()
+        .filter_map(|cell| match cell {
+            Cell::Notice(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answers, vec!["T1-ANSWER"]);
+    assert_eq!(notices, vec!["REFINE-REPORT"]);
+}
