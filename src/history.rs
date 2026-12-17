@@ -2532,6 +2532,23 @@ impl History {
         Ok(())
     }
 
+    /// Remove the session if it never got a user message, with the settings
+    /// it recorded. Returns whether it was removed.
+    pub(crate) fn discard_unused(self) -> Result<bool> {
+        let used: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND kind='user_message')",
+            [&self.session],
+            |row| row.get(0),
+        )?;
+        if used {
+            return Ok(false);
+        }
+        self.db
+            .execute("DELETE FROM events WHERE session_id=?1", [&self.session])?;
+        self.discard()?;
+        Ok(true)
+    }
+
     pub fn begin_turn(&mut self) -> Result<()> {
         self.turn = self.peek_turn()?;
         Ok(())

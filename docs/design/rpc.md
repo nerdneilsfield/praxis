@@ -50,6 +50,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `session/history` | `session_id`、`after`（`>= 0`）、`limit?` | `{events: [...]}`，每项含 `seq`、`cursor`、`turn_id`、`kind`、`payload` |
 | `session/resolve` | `reference` | `{session_id}` |
 | `session/name` | `session_id`、`name` | `{name}`，需对该会话所在 `project` 具备 `control` 权限 |
+| `session/discard` | `session_id` | `{discarded}`：会话从没收到过用户消息且没在运行时删除它及其记录，否则不做任何事；远端来源不可用 |
 | `session/watches` | `session_id` | `{watches: [{id, target, on_kinds, wake, once}]}` |
 | `session/watch` | `session_id`、`target`、`on`、`wake?`、`once?` | `{watch_id}`，供宿主跨会话登记回调 |
 | `session/unwatch` | `session_id`、`watch?`、`target?` | `{}` |

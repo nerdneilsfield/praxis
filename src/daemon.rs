@@ -5018,6 +5018,26 @@ pub(crate) fn slot(registry: &Registry, state: &Path, id: &str) -> Result<Sessio
         .clone())
 }
 
+/// Remove a session that never got a user message and is not running, with
+/// its registry entry. Returns whether it was removed.
+pub(crate) fn discard_unused(svc: &Service, id: &str) -> Result<bool> {
+    let mut registry = svc.registry.lock().unwrap();
+    if registry
+        .get(id)
+        .is_some_and(|slot| slot.entry.lock().unwrap().working)
+    {
+        return Ok(false);
+    }
+    let workspace =
+        history::workspace(&svc.state, id)?.ok_or_else(|| format!("unknown session {id}"))?;
+    let removed =
+        history::History::open(Path::new(&workspace), &svc.state, id, true)?.discard_unused()?;
+    if removed {
+        registry.remove(id);
+    }
+    Ok(removed)
+}
+
 pub(crate) fn foreground_message(id: &str) -> String {
     format!("session {id} is held by a foreground process; its inbox and cancel are not available")
 }

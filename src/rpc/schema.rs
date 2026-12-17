@@ -275,6 +275,14 @@ pub fn document() -> Value {
     add("session/name", p, r);
 
     let p = generator
+        .subschema_for::<types::SessionIdParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::SessionDiscardResult>()
+        .to_value();
+    add("session/discard", p, r);
+
+    let p = generator
         .subschema_for::<types::SessionWatchesParams>()
         .to_value();
     let r = generator

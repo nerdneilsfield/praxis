@@ -16,9 +16,10 @@
 
 | ACP | praxis |
 | --- | --- |
-| `initialize` | 声明支持 `loadSession`；提示词支持文本、图片、资源链接和嵌入文本资源，不支持音频 |
+| `initialize` | 声明支持 `loadSession` 与 `sessionCapabilities.close`；提示词支持文本、图片、资源链接和嵌入文本资源，不支持音频 |
 | `session/new` | 以 `cwd` 为工作区调用 Daemon `session/create`，记录并返回生成的 `session_id` |
 | `session/load` | 先调 `session/show` 核对 `cwd` 与会话工作区一致，再调用 `session/subscribe`（`after = 0`）补读已提交事件并回放为 `session/update`，收到 `state`（`caught_up: true`）后结束订阅并返回 |
+| `session/close` | 编辑器不再使用这个会话：`acp` 丢掉它的本地状态，再调 `session/discard`。会话里的工作照常在 Daemon 里继续；从没收到过消息的会话（例如编辑器只为读取配置项而打开的那个）被删除，不会留在会话列表里 |
 | `session/prompt` | 拒绝同一会话上的并发请求；先调 `session/show` 读取 `last_seq` 并从该序号订阅 `session/subscribe`，再将文本块与资源内容拼成消息、图片块（`image` 能力为 true）以 `[image #n]` 标记写入文本并随 `images` 一起调用 `turn/start`，持续接收推送直到收到对应 `turn_id` 的终结事件 |
 | `session/cancel` | 用 `turn/start` 返回的 `turn_id` 调 `turn/cancel`；在 `turn_id` 尚未到达前收到的取消先记下状态，收到后再发出 |
 

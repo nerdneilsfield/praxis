@@ -14,10 +14,10 @@ use super::{
         InboxSteerParams, InboxSteerResult, ModelsListParams, Origin, RpcErrorCode, RpcErrorData,
         ScheduleAddParams, ScheduleInfo, ScheduleListParams, ScheduleListResult,
         ScheduleRemoveParams, SessionBlobParams, SessionBlobResult, SessionBtwParams,
-        SessionBtwResult, SessionCreateParams, SessionCreateResult, SessionEnqueueParams,
-        SessionEvent, SessionForkParams, SessionForkResult, SessionHistoryParams,
-        SessionHistoryResult, SessionIdParams, SessionNameParams, SessionNameResult,
-        SessionPeerControlParams, SessionPeerStatusResult, SessionPeersResult,
+        SessionBtwResult, SessionCreateParams, SessionCreateResult, SessionDiscardResult,
+        SessionEnqueueParams, SessionEvent, SessionForkParams, SessionForkResult,
+        SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionNameParams,
+        SessionNameResult, SessionPeerControlParams, SessionPeerStatusResult, SessionPeersResult,
         SessionPendingResult, SessionQuestionReplyParams, SessionReplyResult, SessionResolveParams,
         SessionResolveResult, SessionRevertResult, SessionRunState, SessionSummary,
         SessionUnwatchParams, SessionWatchInfo, SessionWatchParams, SessionWatchResult,
@@ -1271,6 +1271,18 @@ pub(super) fn session_name(
     history::rename_session(&svc.state, &params.session_id, &params.name)
         .map_err(|e| map_op_err(OpError::classify(e)))?;
     Ok(SessionNameResult { name: params.name })
+}
+
+/// Remove a session that never got a user message, such as one an editor
+/// opened over ACP and closed unused.
+pub(super) fn session_discard(
+    svc: &Service,
+    params: SessionIdParams,
+) -> std::result::Result<SessionDiscardResult, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "session/discard")?;
+    let discarded = daemon::discard_unused(svc, &params.session_id)
+        .map_err(|e| map_op_err(OpError::classify(e)))?;
+    Ok(SessionDiscardResult { discarded })
 }
 
 pub(super) fn session_watches(

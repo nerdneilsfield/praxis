@@ -167,6 +167,7 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
 
     register_blocking(&mut module, "session/resolve", handlers::session_resolve);
     register_blocking(&mut module, "session/name", handlers::session_name);
+    register_blocking(&mut module, "session/discard", handlers::session_discard);
     register_blocking(&mut module, "session/watches", handlers::session_watches);
     register_blocking(&mut module, "session/unwatch", handlers::session_unwatch);
     register_blocking(&mut module, "agent/spawn", handlers::agent_spawn);

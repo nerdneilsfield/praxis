@@ -5,9 +5,10 @@ use agent_client_protocol::{
     AcpAgent, Client,
     schema::ProtocolVersion,
     v1::schema::{
-        CancelNotification, ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest,
-        SessionConfigKind, SessionConfigOption, SessionId, SessionNotification, SessionUpdate,
-        SetSessionConfigOptionRequest, StopReason, ToolCallStatus, ToolKind,
+        CancelNotification, CloseSessionRequest, ContentBlock, InitializeRequest,
+        NewSessionRequest, PromptRequest, SessionConfigKind, SessionConfigOption, SessionId,
+        SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason,
+        ToolCallStatus, ToolKind,
     },
 };
 use serde_json::{Value, json};
@@ -240,6 +241,7 @@ where
                         .await?;
                     assert!(init.agent_capabilities.load_session);
                     assert!(init.agent_capabilities.prompt_capabilities.image);
+                    assert!(init.agent_capabilities.session_capabilities.close.is_some());
                     let created = cx
                         .send_request(NewSessionRequest::new(workspace))
                         .block_task()
@@ -340,6 +342,38 @@ fn session_options_show_and_switch_the_mode() -> Result<()> {
         assert_eq!(current(&cleared.config_options, "effort"), "default");
         Ok(())
     })?;
+    Ok(())
+}
+
+/// An editor that opens a session only to read the options leaves nothing
+/// behind; a session that ran a prompt stays when the editor closes it.
+#[test]
+fn closing_removes_only_an_unused_session() -> Result<()> {
+    let fixture = Fixture::start("close", vec![answer("done")])?;
+    let workspace = fixture.workspace.clone();
+    let ids = Arc::new(Mutex::new((String::new(), String::new())));
+    let seen = Arc::clone(&ids);
+    drive(&fixture, async move |cx, used, _| {
+        cx.send_request(PromptRequest::new(used.clone(), vec!["go".into()]))
+            .block_task()
+            .await?;
+        let unused = cx
+            .send_request(NewSessionRequest::new(workspace))
+            .block_task()
+            .await?
+            .session_id;
+        *seen.lock().unwrap() = (used.0.to_string(), unused.0.to_string());
+        for id in [used, unused] {
+            cx.send_request(CloseSessionRequest::new(id))
+                .block_task()
+                .await?;
+        }
+        Ok(())
+    })?;
+    let (used, unused) = ids.lock().unwrap().clone();
+    let listed = fixture.cli(&["sessions", "--json"]);
+    assert!(listed.contains(&used), "{listed}");
+    assert!(!listed.contains(&unused), "{listed}");
     Ok(())
 }
 

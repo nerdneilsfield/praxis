@@ -871,6 +871,13 @@ pub struct SessionNameResult {
     pub name: String,
 }
 
+/// Result for `session/discard`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionDiscardResult {
+    /// False when the session got a user message or is running, and stays.
+    pub discarded: bool,
+}
+
 /// Parameters for `session/watches`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionWatchesParams {

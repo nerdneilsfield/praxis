@@ -11,8 +11,8 @@ use crate::{
         types::{
             ControlApplyParams, ControlApplyResult, DecisionAnswerParams, DecisionAnswerResult,
             ImageInput, ModelsListParams, SessionCreateParams, SessionCreateResult,
-            SessionIdParams, SessionNotification, TurnCancelParams, TurnCancelResult,
-            TurnStartParams, TurnStartResult,
+            SessionDiscardResult, SessionIdParams, SessionNotification, TurnCancelParams,
+            TurnCancelResult, TurnStartParams, TurnStartResult,
         },
     },
 };
@@ -21,16 +21,18 @@ use agent_client_protocol::{
     v1::{
         ConnectionTo, Responder,
         schema::{
-            AgentCapabilities, CancelNotification, ConfigOptionUpdate, ContentBlock, ContentChunk,
-            EmbeddedResourceResource, Implementation, InitializeRequest, InitializeResponse,
-            LoadSessionRequest, LoadSessionResponse, NewSessionRequest, NewSessionResponse,
-            PermissionOption, PermissionOptionKind, PromptCapabilities, PromptRequest,
-            PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
-            SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
-            SessionConfigSelectOption, SessionId, SessionNotification as AcpSessionNotification,
-            SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
-            StopReason, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate,
-            ToolCallUpdateFields, ToolKind, UsageUpdate,
+            AgentCapabilities, CancelNotification, CloseSessionRequest, CloseSessionResponse,
+            ConfigOptionUpdate, ContentBlock, ContentChunk, EmbeddedResourceResource,
+            Implementation, InitializeRequest, InitializeResponse, LoadSessionRequest,
+            LoadSessionResponse, NewSessionRequest, NewSessionResponse, PermissionOption,
+            PermissionOptionKind, PromptCapabilities, PromptRequest, PromptResponse,
+            RequestPermissionOutcome, RequestPermissionRequest, SessionCapabilities,
+            SessionCloseCapabilities, SessionConfigOption, SessionConfigOptionCategory,
+            SessionConfigOptionValue, SessionConfigSelectOption, SessionId,
+            SessionNotification as AcpSessionNotification, SessionUpdate,
+            SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason, ToolCall,
+            ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+            UsageUpdate,
         },
     },
 };
@@ -100,7 +102,8 @@ pub fn run(target: RpcTarget, opts: Options) -> Result<()> {
         warned: AtomicBool::new(false),
         sessions: Mutex::default(),
     });
-    let (new, load, prompt, cancel, set) = (
+    let (new, load, prompt, cancel, set, close) = (
+        Arc::clone(&state),
         Arc::clone(&state),
         Arc::clone(&state),
         Arc::clone(&state),
@@ -120,6 +123,10 @@ pub fn run(target: RpcTarget, opts: Options) -> Result<()> {
                             .agent_capabilities(
                                 AgentCapabilities::new()
                                     .load_session(true)
+                                    .session_capabilities(
+                                        SessionCapabilities::new()
+                                            .close(SessionCloseCapabilities::new()),
+                                    )
                                     .prompt_capabilities(
                                         PromptCapabilities::new()
                                             .embedded_context(true)
@@ -180,6 +187,18 @@ pub fn run(target: RpcTarget, opts: Options) -> Result<()> {
                     tokio::spawn(async move {
                         let _ =
                             responder.respond_with_result(set_config_option(&state, request).await);
+                    });
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |request: CloseSessionRequest,
+                            responder: Responder<CloseSessionResponse>,
+                            _cx| {
+                    let state = Arc::clone(&close);
+                    tokio::spawn(async move {
+                        let _ = responder.respond_with_result(close_session(&state, request).await);
                     });
                     Ok(())
                 },
@@ -714,6 +733,34 @@ async fn confirm(
         )),
     )?;
     Ok(accepted)
+}
+
+/// The editor is done with the session. Its work goes on in the daemon; a
+/// session that never got a prompt, such as the one an editor opens to read
+/// the config options, is removed.
+async fn close_session(
+    state: &State,
+    request: CloseSessionRequest,
+) -> AcpResult<CloseSessionResponse> {
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .remove(&*request.session_id.0);
+    let client = rpc(state).await?;
+    let _: SessionDiscardResult = client
+        .request(
+            "session/discard",
+            SessionIdParams {
+                session_id: (*request.session_id.0).to_owned(),
+                workspace: None,
+                config: None,
+                origin: None,
+            },
+        )
+        .await
+        .map_err(|e| internal(rpc_error(e)))?;
+    Ok(CloseSessionResponse::new())
 }
 
 fn cancel_turn(state: &Arc<State>, id: &SessionId) {
