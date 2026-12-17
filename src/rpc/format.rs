@@ -1,6 +1,6 @@
 //! Text report formatters for JSON-RPC query results.
 
-use super::types::{AuthStatusResult, DaemonStatusResult, TrustStatusKind};
+use super::types::{AuthStatusResult, BridgeState, DaemonStatusResult, TrustStatusKind};
 use serde_json::Value;
 
 pub fn auth_report(status: &AuthStatusResult) -> String {
@@ -371,6 +371,68 @@ pub fn daemon_status_report(status: &DaemonStatusResult) -> String {
             session.subscribers,
         ));
     }
+    report.push_str("\nbridges");
+    if status.bridges.is_empty() {
+        report.push_str("\n  none");
+    } else {
+        let running = status
+            .bridges
+            .iter()
+            .filter(|b| b.state == BridgeState::Running)
+            .count();
+        report.push_str(&format!(
+            "\n  total {} · running {}",
+            status.bridges.len(),
+            running
+        ));
+        for b in &status.bridges {
+            let state_word = match b.state {
+                BridgeState::Running => b
+                    .pid
+                    .map_or_else(|| "running".into(), |pid| format!("running · pid {pid}")),
+                BridgeState::Exited => match &b.detail {
+                    Some(detail) => format!("exited ({detail})"),
+                    None => "exited".into(),
+                },
+                BridgeState::Failed => match &b.detail {
+                    Some(detail) => format!("failed ({detail})"),
+                    None => "failed".into(),
+                },
+            };
+            report.push_str(&format!(
+                "\n  {} · {state_word} · log {} · cmd {}",
+                b.name,
+                format_bytes(b.log_bytes),
+                b.command,
+            ));
+        }
+    }
+    let logs = &status.logs;
+    let latest_part = logs.latest_file.as_deref().map_or_else(
+        || "none".into(),
+        |path| format!("{path} ({})", format_bytes(logs.latest_bytes)),
+    );
+    report.push_str(&format!(
+        "\nlogs\n  \
+         file {} · rotation {} (keep {}) · levels file={} stderr={} stdout={}\n  \
+         files {} · total {} · latest {} · daemon.stderr {}\n  \
+         events error={} warn={} info={} debug={} trace={}",
+        logs.file,
+        logs.rotation,
+        logs.max_files,
+        logs.file_level,
+        logs.stderr_level,
+        logs.stdout_level,
+        logs.files,
+        format_bytes(logs.total_bytes),
+        latest_part,
+        format_bytes(logs.daemon_stderr_bytes),
+        logs.counts.error,
+        logs.counts.warn,
+        logs.counts.info,
+        logs.counts.debug,
+        logs.counts.trace,
+    ));
     report.push_str(
         "\nusage\n  window  requests       input      cached  cache-write      output  cost",
     );

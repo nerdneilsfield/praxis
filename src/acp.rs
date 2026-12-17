@@ -253,7 +253,7 @@ async fn rpc(state: &State) -> AcpResult<Arc<RpcClient>> {
 
 fn open(workspace: String, mcp_servers: usize) -> Arc<Live> {
     if mcp_servers > 0 {
-        eprintln!("praxis acp: ignoring {mcp_servers} MCP server(s) sent by the client");
+        tracing::warn!("ignoring {mcp_servers} MCP server(s) sent by the ACP client");
     }
     Arc::new(Live {
         workspace,
@@ -647,9 +647,11 @@ async fn follow_turn(
                             SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(options)),
                         )?;
                     }
-                    // The input of the last call is what the context holds now.
+                    // The input of the last turn call is what the context holds now.
                     "model_usage" => {
-                        if let Some(used) = payload["input_tokens"].as_u64() {
+                        if payload["purpose"].as_str().is_none_or(|p| p == "turn")
+                            && let Some(used) = payload["input_tokens"].as_u64()
+                        {
                             notify(
                                 cx,
                                 id,
@@ -790,7 +792,7 @@ fn cancel_in_background(state: &Arc<State>, id: &SessionId, turn: String) {
             )
             .await
         {
-            eprintln!("praxis acp: cancel {session}/{turn}: {}", rpc_error(error));
+            tracing::warn!("acp cancel {session}/{turn}: {}", rpc_error(error));
         }
     });
 }

@@ -84,7 +84,7 @@ impl Registry {
         };
         let turn_id = history.turn_id().to_owned();
         let started_at = crate::schedule::now_millis();
-        let (output_id, log, (mut child, group)) = history.archive("log", |stdout| {
+        let (output_id, log, (child, group)) = history.archive("log", |stdout| {
             let stderr = stdout.try_clone()?;
             let mut command = crate::sandbox::command(
                 sandbox,
@@ -123,7 +123,7 @@ impl Registry {
             }),
             None,
         ) {
-            let _ = group.stop(&mut child);
+            let _ = group.stop(child);
             return Err(error);
         }
         let mut state = self.inner.state.lock().unwrap();
@@ -353,12 +353,12 @@ impl Task {
     }
 
     fn finish(&mut self) -> Result<()> {
-        let (Some(mut child), Some(group)) = (self.child.take(), self.group.take()) else {
+        let (Some(child), Some(group)) = (self.child.take(), self.group.take()) else {
             return Ok(());
         };
-        let status = group.stop(&mut child)?;
+        let status = group.stop(child)?;
         self.exit_code
-            .get_or_insert_with(|| i64::from(exit_code(status)));
+            .get_or_insert_with(|| status.map_or(-1, |status| i64::from(exit_code(status))));
         Ok(())
     }
 

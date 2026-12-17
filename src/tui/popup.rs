@@ -633,7 +633,45 @@ pub struct JobsView {
     pub count: Cell<usize>,
 }
 
-// Ask owns the text area, which is larger than the other popups.
+pub struct BtwView {
+    pub editor: Editor,
+    pub scroll: usize,
+    pub stick_bottom: bool,
+    pub page: Cell<usize>,
+    pub total: Cell<usize>,
+}
+
+impl BtwView {
+    pub fn new() -> Self {
+        Self {
+            editor: Editor::new(),
+            scroll: 0,
+            stick_bottom: true,
+            page: Cell::new(10),
+            total: Cell::new(0),
+        }
+    }
+
+    pub fn scroll_by(&mut self, rows: isize) {
+        let max_scroll = self.total.get().saturating_sub(self.page.get());
+        let base = if self.stick_bottom {
+            max_scroll
+        } else {
+            self.scroll.min(max_scroll)
+        };
+        let next = base.saturating_add_signed(rows).min(max_scroll);
+        self.scroll = next;
+        self.stick_bottom = next >= max_scroll;
+    }
+}
+
+impl Default for BtwView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// Ask and BtwView own the text area, which is larger than the other popups.
 #[allow(clippy::large_enum_variant)]
 pub enum Popup {
     Confirm(Confirm),
@@ -645,13 +683,14 @@ pub enum Popup {
     Todo(TodoEdit),
     Inbox(InboxView),
     Jobs(JobsView),
+    Btw(BtwView),
 }
 
 impl Popup {
     /// Whether the popup takes the whole screen.
     pub fn fullscreen(&self) -> bool {
         match self {
-            Self::Pager(_) => true,
+            Self::Pager(_) | Self::Btw(_) => true,
             Self::Picker(picker) => {
                 matches!(picker.kind, PickerKind::Sessions | PickerKind::Remote)
             }

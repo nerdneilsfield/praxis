@@ -952,6 +952,56 @@ fn the_status_line_shows_cache_hits_and_their_rate() {
 }
 
 #[test]
+fn usage_persists_across_turns_guards_context_tokens_and_computes_cache_rate() {
+    let mut app = app();
+    app.apply(event(
+        1,
+        "t1",
+        "model_usage",
+        json!({"purpose": "turn", "input_tokens": 1000, "cached_input_tokens": null, "output_tokens": 10}),
+    ));
+    assert_eq!(app.context_tokens, 1000);
+
+    // Starting a new turn does not reset session-cumulative token usage.
+    app.begin(Some("t2".into()));
+    assert_eq!(app.usage.input, 1000);
+
+    // Non-turn calls accumulate into session usage without overwriting context_tokens.
+    app.apply(event(
+        2,
+        "t2",
+        "model_usage",
+        json!({"purpose": "btw", "input_tokens": 200, "cached_input_tokens": null, "output_tokens": 20}),
+    ));
+    assert_eq!(app.context_tokens, 1000);
+    assert_eq!(app.usage.input, 1200);
+    assert_eq!(app.usage.output, 30);
+
+    // Mixed cache-reporting and non-reporting requests only divide by reporting inputs.
+    app.apply(event(
+        3,
+        "t2",
+        "model_usage",
+        json!({"purpose": "turn", "input_tokens": 1000, "cached_input_tokens": 800, "output_tokens": 5}),
+    ));
+    assert_eq!(app.usage.cached, Some(800));
+    assert_eq!(app.usage.cached_input, 1000);
+    let mut screen = Screen::new(100, 24);
+    screen.paint(&mut app);
+    let text = screen.joined();
+    assert!(text.contains("⚡800 80%"), "{text}");
+
+    // Compaction updates context_tokens to the post-compaction estimate.
+    app.apply(event(
+        4,
+        "t2",
+        "context_compact",
+        json!({"auto": false, "estimated_after": 350}),
+    ));
+    assert_eq!(app.context_tokens, 350);
+}
+
+#[test]
 fn auth_status_runs_during_a_turn() {
     let mut app = app();
     app.busy = true;
@@ -1391,6 +1441,57 @@ fn up_and_down_follow_screen_rows_before_history() {
     assert_eq!(app.editor.text(), "draft");
     screen.paint(&mut app);
     assert!(screen.joined().contains("draft"));
+}
+
+#[test]
+fn up_and_down_do_not_get_trapped_in_slash_menu_when_browsing_history() {
+    let mut app = app();
+    app.editor.remember("hello");
+    app.editor.remember("/status");
+
+    app.key(key(KeyCode::Up));
+    assert_eq!(app.editor.text(), "/status");
+    assert!(app.editor.browsing_history());
+    assert!(!app.menu_completing());
+
+    // Pressing Up again continues to older history rather than cycling the menu.
+    app.key(key(KeyCode::Up));
+    assert_eq!(app.editor.text(), "hello");
+
+    app.key(key(KeyCode::Down));
+    assert_eq!(app.editor.text(), "/status");
+
+    // Any non-navigation edit leaves history browsing and re-enables the slash menu.
+    app.key(key(KeyCode::Backspace));
+    assert_eq!(app.editor.text(), "/statu");
+    assert!(!app.editor.browsing_history());
+    assert!(app.menu_completing());
+}
+
+#[test]
+fn status_bar_distinguishes_thinking_and_tool_calling_from_waiting() {
+    let mut app = app();
+    let id = app.tabs()[app.active()].id;
+    app.find(id).unwrap().begin(Some("t1".into()));
+
+    let mut screen = Screen::new(100, 24);
+    screen.paint(&mut app);
+    assert!(screen.joined().contains("等待模型"), "{}", screen.joined());
+
+    app.find(id).unwrap().reasoning("checking files");
+    screen.paint(&mut app);
+    assert!(screen.joined().contains("思考"), "{}", screen.joined());
+
+    app.find(id).unwrap().tool_call_started();
+    screen.paint(&mut app);
+    assert!(
+        screen.joined().contains("生成工具调用"),
+        "{}",
+        screen.joined()
+    );
+
+    app.find(id).unwrap().ended(None);
+    assert!(!app.find(id).unwrap().tool_calling());
 }
 
 #[test]
@@ -2753,6 +2854,37 @@ fn compact_bar_stays_within_two_lines_and_status_overview_renders_sections() {
                 cost_usd: Some(0.123),
             }],
             sessions: vec![],
+            bridges: vec![crate::rpc::types::BridgeStatusInfo {
+                name: "feishu".into(),
+                command: "praxis-feishu".into(),
+                state: crate::rpc::types::BridgeState::Running,
+                pid: Some(1234),
+                started_at: Some(0),
+                exited_at: None,
+                detail: None,
+                log_path: "/tmp/bridge-feishu.log".into(),
+                log_bytes: 512,
+            }],
+            logs: crate::rpc::types::DaemonLogStats {
+                file: "/tmp/logs/praxis.log".into(),
+                file_level: "info".into(),
+                stderr_level: "warn".into(),
+                stdout_level: "off".into(),
+                rotation: "daily".into(),
+                max_files: 7,
+                files: 2,
+                total_bytes: 2048,
+                latest_file: Some("/tmp/logs/praxis.2026-12-17.log".into()),
+                latest_bytes: 1024,
+                daemon_stderr_bytes: 128,
+                counts: crate::rpc::types::LogLevelCounts {
+                    error: 1,
+                    warn: 2,
+                    info: 5,
+                    debug: 0,
+                    trace: 0,
+                },
+            },
         },
         show: Some(json!({
             "session_id": "s1",
@@ -2800,7 +2932,12 @@ fn compact_bar_stays_within_two_lines_and_status_overview_renders_sections() {
         "check bar",
         "cargo test",
         "magpie [stdio, enabled]",
+        "Bridge 服务",
+        "feishu · running · pid 1234",
         "daemon running · pid 42",
+        "日志统计",
+        "files 2 (0.0 MiB)",
+        "events error=1 · warn=2 · info=5",
         "process:",
         "31d",
     ] {
@@ -3190,4 +3327,223 @@ fn permissions_command_sets_a_preset_and_the_info_bar_shows_it() {
         popup::permissions_label(app.effective_permissions()),
         "自动"
     );
+}
+
+#[test]
+fn btw_overlay_supports_follow_ups_reopen_cancel_and_clear() {
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    let session_id = app.session.clone().unwrap();
+
+    // Bare `/btw` opens the interactive overlay without sending an RPC.
+    app.editor.set("/btw");
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(effects.is_empty());
+    assert!(matches!(app.popups.last(), Some(popup::Popup::Btw(_))));
+
+    // Ask the first question from inside the overlay.
+    for ch in "first question".chars() {
+        assert!(app.key(key(KeyCode::Char(ch))).is_empty());
+    }
+    let effects = app.key(key(KeyCode::Enter));
+    let [
+        (
+            tab_id,
+            Effect::Btw {
+                session,
+                req_id,
+                question,
+                history,
+            },
+        ),
+    ] = effects.as_slice()
+    else {
+        panic!("expected Effect::Btw, got {} effects", effects.len());
+    };
+    assert_eq!(session, &session_id);
+    assert_eq!(question, "first question");
+    assert!(history.is_empty());
+    assert_eq!(app.btw.pending.as_deref(), Some("first question"));
+
+    let rendered = drawn(&mut app, 100, 30)
+        .into_iter()
+        .map(|row| row.concat())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("/btw first question"), "{rendered}");
+    assert!(rendered.replace(' ', "").contains("思考中"), "{rendered}");
+
+    // Deliver answer, close overlay with Esc, then reopen with `/btw` and ask a follow-up.
+    let req_1 = *req_id;
+    let tab_id = *tab_id;
+    app.find(tab_id)
+        .unwrap()
+        .finish_btw(req_1, Ok("**first** answer".into()));
+    let rendered = drawn(&mut app, 100, 30)
+        .into_iter()
+        .map(|row| row.concat())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("first answer"), "{rendered}");
+
+    app.key(key(KeyCode::Esc));
+    assert!(app.popups.is_empty());
+    assert_eq!(app.btw.turns.len(), 1);
+
+    app.editor.set("/btw");
+    app.key(key(KeyCode::Enter));
+    assert!(matches!(app.popups.last(), Some(popup::Popup::Btw(_))));
+    for ch in "follow up".chars() {
+        app.key(key(KeyCode::Char(ch)));
+    }
+    let effects = app.key(key(KeyCode::Enter));
+    let [
+        (
+            _,
+            Effect::Btw {
+                req_id: req_2,
+                question: q2,
+                history: h2,
+                ..
+            },
+        ),
+    ] = effects.as_slice()
+    else {
+        panic!("expected second Effect::Btw, got {} effects", effects.len());
+    };
+    assert_eq!(q2, "follow up");
+    assert_eq!(h2.len(), 1);
+    assert_eq!(h2[0].question, "first question");
+    assert_eq!(h2[0].answer, "**first** answer");
+
+    // Ctrl+C cancels the in-flight request and restores the question into the overlay editor.
+    let req_2 = *req_2;
+    let cancel_effects = app.key(ctrl('c'));
+    assert!(matches!(
+        cancel_effects.as_slice(),
+        [(_, Effect::CancelBtw)]
+    ));
+    assert!(app.btw.pending.is_none());
+    let Some(popup::Popup::Btw(view)) = app.popups.last() else {
+        panic!("overlay should stay open after cancelling pending request");
+    };
+    assert_eq!(view.editor.text(), "follow up");
+
+    // Late completion for cancelled req_2 is ignored.
+    app.find(tab_id)
+        .unwrap()
+        .finish_btw(req_2, Ok("stale".into()));
+    assert_eq!(app.btw.turns.len(), 1);
+
+    // Ctrl+N clears conversation and editor.
+    app.key(ctrl('n'));
+    assert!(app.btw.turns.is_empty());
+    let Some(popup::Popup::Btw(view)) = app.popups.last() else {
+        panic!("overlay should stay open after Ctrl+N");
+    };
+    assert!(view.editor.is_blank());
+}
+
+#[test]
+fn btw_promotes_conversation_to_new_tab_via_ctrl_t_and_commands() {
+    let mut app = app();
+    let session_id = app.session.clone().unwrap();
+    let tab_id = app.id;
+
+    // Seed one completed btw turn and a pending question.
+    app.editor.set("/btw side-q1");
+    let effects = app.key(key(KeyCode::Enter));
+    let [(_, Effect::Btw { req_id, .. })] = effects.as_slice() else {
+        panic!("expected Effect::Btw");
+    };
+    let req_1 = *req_id;
+    app.find(tab_id)
+        .unwrap()
+        .finish_btw(req_1, Ok("side-a1".into()));
+
+    // Pending question blocks promotion with a hint.
+    for ch in "in-flight".chars() {
+        app.key(key(KeyCode::Char(ch)));
+    }
+    app.key(key(KeyCode::Enter));
+    assert!(app.key(ctrl('t')).is_empty());
+    assert!(
+        app.hint
+            .as_deref()
+            .is_some_and(|h| h.contains("等待当前旁路答复"))
+    );
+    assert!(matches!(app.popups.last(), Some(popup::Popup::Btw(_))));
+
+    // Cancel in-flight request (which restores "in-flight" into the editor), then Ctrl+T promotes with draft.
+    app.key(ctrl('c'));
+    let effects = app.key(ctrl('t'));
+    assert!(app.popups.is_empty());
+    let [
+        (
+            _,
+            Effect::Fork {
+                session,
+                prompt,
+                btw_turns,
+                draft,
+                from_btw,
+            },
+        ),
+    ] = effects.as_slice()
+    else {
+        panic!("expected Effect::Fork, got {} effects", effects.len());
+    };
+    assert_eq!(session, &session_id);
+    assert_eq!(*prompt, None);
+    assert_eq!(btw_turns.len(), 1);
+    assert_eq!(btw_turns[0].question, "side-q1");
+    assert_eq!(btw_turns[0].answer, "side-a1");
+    assert_eq!(draft.as_deref(), Some("in-flight"));
+    assert!(*from_btw);
+
+    // Inside the overlay, `/tab <prompt>` promotes and forwards the initial prompt.
+    app.editor.set("/btw");
+    app.key(key(KeyCode::Enter));
+    for ch in "/tab expand this".chars() {
+        app.key(key(KeyCode::Char(ch)));
+    }
+    let effects = app.key(key(KeyCode::Enter));
+    let [
+        (
+            _,
+            Effect::Fork {
+                prompt,
+                btw_turns,
+                draft,
+                from_btw,
+                ..
+            },
+        ),
+    ] = effects.as_slice()
+    else {
+        panic!(
+            "expected Effect::Fork from /tab, got {} effects",
+            effects.len()
+        );
+    };
+    assert_eq!(prompt.as_deref(), Some("expand this"));
+    assert_eq!(btw_turns.len(), 1);
+    assert_eq!(*draft, None);
+    assert!(*from_btw);
+
+    // Main editor `/btw tab` works even when the overlay is closed.
+    assert!(app.popups.is_empty());
+    app.editor.set("/btw tab");
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(matches!(
+        effects.as_slice(),
+        [(
+            _,
+            Effect::Fork {
+                prompt: None,
+                from_btw: true,
+                ..
+            }
+        )]
+    ));
 }

@@ -28,11 +28,11 @@ use crate::{
             InboxSteerResult, ModelsListParams, ScheduleAddParams, ScheduleInfo,
             ScheduleListParams, ScheduleListResult, ScheduleRemoveParams, SessionBlobParams,
             SessionBlobResult, SessionBtwParams, SessionBtwResult, SessionCreateParams,
-            SessionCreateResult, SessionForkResult, SessionHistoryParams, SessionHistoryResult,
-            SessionIdParams, SessionNameParams, SessionNameResult, SessionNotification,
-            SessionRevertResult, SessionRunState, SessionSummary, SessionWatchesParams,
-            SessionWatchesResult, SessionsListParams, SessionsListResult, TrustStatusKind,
-            TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
+            SessionCreateResult, SessionForkParams, SessionForkResult, SessionHistoryParams,
+            SessionHistoryResult, SessionIdParams, SessionNameParams, SessionNameResult,
+            SessionNotification, SessionRevertResult, SessionRunState, SessionSummary,
+            SessionWatchesParams, SessionWatchesResult, SessionsListParams, SessionsListResult,
+            TrustStatusKind, TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
             WatchNotification, WorkspaceCompleteParams, WorkspaceCompleteResult,
             WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceTrustParams,
             WorkspaceTrustResult,
@@ -98,6 +98,13 @@ pub(super) struct StatusOverview {
     pub mcp: Option<Value>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DeltaKind {
+    Text,
+    Reasoning,
+    ToolCall,
+}
+
 enum Msg {
     /// An image file of the full-screen timeline; empty when it could not be had.
     Image(String, Vec<u8>),
@@ -121,8 +128,8 @@ enum Msg {
         Option<usize>,
         Option<Permissions>,
     ),
-    /// A live piece of the reply; the last field says it is reasoning.
-    SubDelta(u64, String, Option<String>, String, bool),
+    /// A live piece of the reply.
+    SubDelta(u64, String, Option<String>, String, DeltaKind),
     SubClosed(u64, String),
     TurnAccepted(u64, u64, TurnStartResult),
     UndoDone(u64, u64, std::result::Result<String, String>),
@@ -167,8 +174,14 @@ enum Msg {
     ScheduleRemoved(u64, String, std::result::Result<(), String>),
     #[cfg(feature = "local")]
     ProvidersDone(std::result::Result<Vec<popup::PickerRow>, String>),
-    ForkDone(std::result::Result<String, String>, Option<String>),
-    BtwDone(u64, String, std::result::Result<String, String>),
+    ForkDone {
+        source_tab: u64,
+        result: std::result::Result<String, String>,
+        prompt: Option<String>,
+        draft: Option<String>,
+        from_btw: bool,
+    },
+    BtwDone(u64, u64, std::result::Result<String, String>),
     PeekDone(String, Selection, Vec<history::Event>, Option<String>),
     BoardDone(std::result::Result<BoardData, String>),
     DiffDone(std::result::Result<String, String>),
@@ -191,6 +204,7 @@ struct Driver {
     target: RpcTarget,
     client: Option<Arc<RpcClient>>,
     tab_subs: HashMap<u64, (String, AbortHandle)>,
+    btw_tasks: HashMap<u64, AbortHandle>,
     tabs_restored: bool,
     inbox_tx: UnboundedSender<InboxWork>,
     term: Term<BufWriter<Stdout>>,
@@ -417,6 +431,7 @@ pub fn run(
         target,
         client,
         tab_subs: HashMap::new(),
+        btw_tasks: HashMap::new(),
         tabs_restored,
         inbox_tx,
         term: Term::new(
@@ -865,16 +880,16 @@ impl Driver {
                 }
                 Vec::new()
             }
-            Msg::SubDelta(id, session, turn_id, delta, reasoning) => {
+            Msg::SubDelta(id, session, turn_id, delta, kind) => {
                 let is_active = self.app.id == id;
                 if let Some(tab) = self.app.find(id)
                     && tab.session.as_deref() == Some(&session)
                     && turn_id.is_none_or(|t| tab.turn_id.as_ref().is_none_or(|own| *own == t))
                 {
-                    if reasoning {
-                        tab.reasoning(&delta);
-                    } else {
-                        tab.delta(&delta);
+                    match kind {
+                        DeltaKind::Text => tab.delta(&delta),
+                        DeltaKind::Reasoning => tab.reasoning(&delta),
+                        DeltaKind::ToolCall => tab.tool_call_started(),
                     }
                     if is_active {
                         tab.unseen = None;
@@ -1168,27 +1183,38 @@ impl Driver {
                 }
                 Vec::new()
             }
-            Msg::BtwDone(tab, question, result) => {
+            Msg::BtwDone(tab, req_id, result) => {
+                self.btw_tasks.remove(&tab);
                 if let Some(tab) = self.app.find(tab) {
-                    match result {
-                        Ok(answer) => tab.show_btw(&question, &answer),
-                        Err(error) => tab.hint = Some(error),
-                    }
+                    tab.finish_btw(req_id, result);
                 }
                 Vec::new()
             }
-            Msg::ForkDone(result, prompt) => {
+            Msg::ForkDone {
+                source_tab,
+                result,
+                prompt,
+                draft,
+                from_btw,
+            } => {
                 match result {
                     Ok(fork) => {
+                        if from_btw && let Some(source) = self.app.find(source_tab) {
+                            let _ = source.clear_btw();
+                        }
                         self.open(Some(fork.clone()));
                         if prompt.is_some() {
                             self.app.initial = prompt;
                             self.app.initial_literal = true;
+                        } else if let Some(draft) = draft {
+                            self.app.editor.set(&draft);
                         }
-                        self.app.notice(format!(
-                            "已分叉 · {}",
-                            fork.chars().take(8).collect::<String>()
-                        ));
+                        let short: String = fork.chars().take(8).collect();
+                        self.app.notice(if from_btw {
+                            format!("已从 /btw 派生新标签页 · {short}")
+                        } else {
+                            format!("已分叉 · {short}")
+                        });
                     }
                     Err(error) => self.app.hint = Some(error),
                 }
@@ -1955,18 +1981,28 @@ impl Driver {
                     self.app.hint = Some(error.to_string());
                 }
             }
-            Effect::Fork(id, prompt) => {
+            Effect::Fork {
+                session,
+                prompt,
+                btw_turns,
+                draft,
+                from_btw,
+            } => {
                 tokio::spawn(async move {
                     let res = async {
                         let client = rpc_connect(&target, client).await?;
                         let forked: SessionForkResult = client
                             .request(
                                 "session/fork",
-                                SessionIdParams {
-                                    session_id: id,
+                                SessionForkParams {
+                                    session_id: session,
                                     workspace: Some(cfg.workspace.to_string_lossy().into_owned()),
                                     config: cfg_path(&cfg),
                                     origin: None,
+                                    prompt: None,
+                                    name: None,
+                                    by_model: false,
+                                    btw_turns,
                                 },
                             )
                             .await
@@ -1974,12 +2010,25 @@ impl Driver {
                         Ok::<_, String>(forked.session_id)
                     }
                     .await;
-                    let _ = tx.send(Msg::ForkDone(res, prompt));
+                    let _ = tx.send(Msg::ForkDone {
+                        source_tab: tab,
+                        result: res,
+                        prompt,
+                        draft,
+                        from_btw,
+                    });
                 });
             }
-            Effect::Btw { session, question } => {
-                self.app.hint = Some("/btw …".into());
-                tokio::spawn(async move {
+            Effect::Btw {
+                session,
+                req_id,
+                question,
+                history,
+            } => {
+                if let Some(handle) = self.btw_tasks.remove(&tab) {
+                    handle.abort();
+                }
+                let handle = tokio::spawn(async move {
                     let result = async {
                         let client = rpc_connect(&target, client).await?;
                         let answer: SessionBtwResult = client
@@ -1987,7 +2036,8 @@ impl Driver {
                                 "session/btw",
                                 SessionBtwParams {
                                     session_id: session,
-                                    question: question.clone(),
+                                    question,
+                                    history,
                                     workspace: Some(cfg.workspace.to_string_lossy().into_owned()),
                                     config: cfg_path(&cfg),
                                     origin: None,
@@ -1998,8 +2048,15 @@ impl Driver {
                         Ok::<_, String>(answer.text)
                     }
                     .await;
-                    let _ = tx.send(Msg::BtwDone(tab, question, result));
-                });
+                    let _ = tx.send(Msg::BtwDone(tab, req_id, result));
+                })
+                .abort_handle();
+                self.btw_tasks.insert(tab, handle);
+            }
+            Effect::CancelBtw => {
+                if let Some(handle) = self.btw_tasks.remove(&tab) {
+                    handle.abort();
+                }
             }
             Effect::Open(session) => self.open(session),
             Effect::Peek(session) => {
@@ -2017,8 +2074,13 @@ impl Driver {
                     let _ = tx.send(Msg::BoardDone(res));
                 });
             }
+            Effect::Close => {
+                if let Some(handle) = self.btw_tasks.remove(&tab) {
+                    handle.abort();
+                }
+            }
             // The app handles these itself.
-            Effect::Close | Effect::Board => {}
+            Effect::Board => {}
             Effect::Diff => {
                 tokio::spawn(async move {
                     let res = async {
@@ -2452,7 +2514,13 @@ async fn subscribe_session_task(
             }
             SessionNotification::Delta { turn_id, delta } if caught_up => {
                 if tx
-                    .send(Msg::SubDelta(tab, session.clone(), turn_id, delta, false))
+                    .send(Msg::SubDelta(
+                        tab,
+                        session.clone(),
+                        turn_id,
+                        delta,
+                        DeltaKind::Text,
+                    ))
                     .is_err()
                 {
                     return;
@@ -2460,7 +2528,13 @@ async fn subscribe_session_task(
             }
             SessionNotification::ReasoningDelta { turn_id, delta } if caught_up => {
                 if tx
-                    .send(Msg::SubDelta(tab, session.clone(), turn_id, delta, true))
+                    .send(Msg::SubDelta(
+                        tab,
+                        session.clone(),
+                        turn_id,
+                        delta,
+                        DeltaKind::Reasoning,
+                    ))
                     .is_err()
                 {
                     return;
@@ -2474,7 +2548,7 @@ async fn subscribe_session_task(
                         session.clone(),
                         turn_id,
                         String::new(),
-                        false,
+                        DeltaKind::ToolCall,
                     ))
                     .is_err()
                 {

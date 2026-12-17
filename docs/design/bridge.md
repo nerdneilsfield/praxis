@@ -16,7 +16,7 @@ Daemon 可以随服务代管 bridge。用户配置中每条 `[[bridge]]` 给出 
 [[bridge]]
 name = "feishu"
 command = "praxis-feishu"
-args = ["--config", "~/.config/praxis-feishu.toml"]
+args = ["--env-file", "/path/to/praxis-feishu.env"]
 ```
 
 Daemon 在监听就绪后启动全部受管 bridge，把标准输出与标准错误重定向到 `<state_dir>/bridge-<name>.log`（每次 Daemon 启动清空）。Bridge 退出时，Daemon 仅在自身标准错误记录退出状态而不自动重启；收到停机信号时先向各 bridge 发送 `SIGTERM`，5 秒后强制结束仍存活的进程。用户也可改由 `systemd` 等进程管理器独立启动 bridge，行为完全一致。`[[bridge]]`、`[[remote]]`、`[decisions]` 与 `[agents]` 均只从启动 Daemon 的用户配置文件加载，修改后需重启 Daemon 生效。

@@ -458,8 +458,97 @@ struct Global {
     bridge: Vec<Bridge>,
     agents: Agents,
     tui: Tui,
+    log: Log,
     hooks: Vec<Hook>,
     sandbox: Sandbox,
+}
+
+/// How Praxis rotates log files, set by the user.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogRotation {
+    #[default]
+    Daily,
+    Hourly,
+    Never,
+}
+
+impl LogRotation {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Daily => "daily",
+            Self::Hourly => "hourly",
+            Self::Never => "never",
+        }
+    }
+}
+
+/// How Praxis emits diagnostic logs, set by the user.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Log {
+    /// Minimum level for the log file (`off`, `error`, `warn`, `info`, `debug`,
+    /// `trace`) or an `EnvFilter` directive.
+    pub file_level: String,
+    /// Minimum level for `stderr`; `None` lets the run mode pick (`warn` for
+    /// daemon/proxy/acp, `off` for TUI and CLI commands).
+    pub stderr_level: Option<String>,
+    /// Minimum level for `stdout` (defaults to `off`).
+    pub stdout_level: String,
+    /// Optional path to write rotated logs to (supports `~` and env vars).
+    /// Defaults to `<state_dir>/logs/praxis.log`.
+    pub file: Option<PathBuf>,
+    /// How log files rotate (`daily`, `hourly`, `never`).
+    pub rotation: LogRotation,
+    /// Number of rotated log files to keep (`0` disables pruning).
+    pub max_files: usize,
+}
+
+impl Default for Log {
+    fn default() -> Self {
+        Self {
+            file_level: "info".into(),
+            stderr_level: None,
+            stdout_level: "off".into(),
+            file: None,
+            rotation: LogRotation::Daily,
+            max_files: 7,
+        }
+    }
+}
+
+fn validate_log(log: &Log, path: &Path) -> Result<()> {
+    crate::logging::validate_filter(&log.file_level)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if let Some(level) = log.stderr_level.as_deref() {
+        crate::logging::validate_filter(level)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+    }
+    crate::logging::validate_filter(&log.stdout_level)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if let Some(file) = log.file.as_deref() {
+        let raw = file
+            .to_str()
+            .ok_or_else(|| format!("{}: non UTF-8 log.file", path.display()))?;
+        crate::logging::expand_log_path(raw)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
+impl Log {
+    /// Read the `[log]` section of the user configuration on this machine.
+    pub fn load(config: Option<&Path>) -> Result<Self> {
+        let options = Options {
+            config: config.map(Path::to_path_buf),
+            ..Default::default()
+        };
+        let path = Config::path(&options)?;
+        let (named, _) = resolve(options.config, "PRAXIS_CONFIG", None, "");
+        let global: Global = decode(&read(&path, named.is_none())?, &path)?;
+        validate_log(&global.log, &path)?;
+        Ok(global.log)
+    }
 }
 
 /// How the terminal front end draws itself, set by the user.
@@ -844,6 +933,7 @@ impl Daemon {
         // A configuration the user named must exist, as for every other command.
         let (named, _) = resolve(options.config, "PRAXIS_CONFIG", None, "");
         let global: Global = decode(&read(&path, named.is_none())?, &path)?;
+        validate_log(&global.log, &path)?;
         for bridge in &global.bridge {
             if bridge.name.is_empty() || bridge.name.contains('/') {
                 return Err(format!("{}: bridge name must be a file name", path.display()).into());
@@ -1206,6 +1296,7 @@ pub struct Config {
     pub project_root: PathBuf,
     pub project_trusted: bool,
     pub agents: Agents,
+    pub log: Log,
     /// The `[[hooks]]` of the user's configuration, then those of the
     /// project's when it is trusted.
     pub hooks: Vec<Hook>,
@@ -1501,6 +1592,12 @@ pub struct ConfigEnv {
     pub state_dir: Option<String>,
     pub model: Option<String>,
     pub base_url: Option<String>,
+    pub log: Option<String>,
+    pub rust_log: Option<String>,
+    pub log_file: Option<String>,
+    pub log_file_level: Option<String>,
+    pub log_stderr: Option<String>,
+    pub log_stdout: Option<String>,
     pub state_dir_cli: Option<bool>,
 }
 
@@ -1511,6 +1608,12 @@ impl ConfigEnv {
             "PRAXIS_STATE_DIR" => self.state_dir.as_deref(),
             "PRAXIS_MODEL" => self.model.as_deref(),
             "PRAXIS_BASE_URL" => self.base_url.as_deref(),
+            "PRAXIS_LOG" => self.log.as_deref(),
+            "RUST_LOG" => self.rust_log.as_deref(),
+            "PRAXIS_LOG_FILE" => self.log_file.as_deref(),
+            "PRAXIS_LOG_FILE_LEVEL" => self.log_file_level.as_deref(),
+            "PRAXIS_LOG_STDERR" => self.log_stderr.as_deref(),
+            "PRAXIS_LOG_STDOUT" => self.log_stdout.as_deref(),
             _ => None,
         }
     }
@@ -2502,6 +2605,110 @@ impl Config {
                 "default"
             }
         };
+        validate_log(&g.log, &path)?;
+        let (
+            praxis_file_level,
+            praxis_log,
+            rust_log,
+            praxis_log_file,
+            praxis_stderr,
+            praxis_stdout,
+        ) = match env_override {
+            Some(overrides) => (
+                overrides.log_file_level.clone(),
+                overrides.log.clone(),
+                overrides.rust_log.clone(),
+                overrides.log_file.clone(),
+                overrides.log_stderr.clone(),
+                overrides.log_stdout.clone(),
+            ),
+            None => (
+                env::var("PRAXIS_LOG_FILE_LEVEL").ok(),
+                env::var("PRAXIS_LOG").ok(),
+                env::var("RUST_LOG").ok(),
+                env::var("PRAXIS_LOG_FILE").ok(),
+                env::var("PRAXIS_LOG_STDERR").ok(),
+                env::var("PRAXIS_LOG_STDOUT").ok(),
+            ),
+        };
+        let (file_level, file_level_source) = crate::logging::resolve_file_level_from(
+            praxis_file_level.as_deref(),
+            praxis_log.as_deref(),
+            rust_log.as_deref(),
+            &g.log.file_level,
+            origin("log", "file_level"),
+        );
+        crate::logging::validate_filter(&file_level)
+            .map_err(|error| format!("{file_level_source}: {error}"))?;
+        add("log.file_level", file_level.clone(), file_level_source);
+        let (stderr_level, stderr_source, stderr_configured) = match praxis_stderr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(level) => (Some(level.to_owned()), "PRAXIS_LOG_STDERR", true),
+            None => match g.log.stderr_level.as_deref() {
+                Some(level) => (
+                    Some(level.trim().to_owned()),
+                    origin("log", "stderr_level"),
+                    true,
+                ),
+                None => (None, "default", false),
+            },
+        };
+        if let Some(ref level) = stderr_level {
+            crate::logging::validate_filter(level)
+                .map_err(|error| format!("{stderr_source}: {error}"))?;
+        }
+        add(
+            "log.stderr_level",
+            if stderr_configured {
+                stderr_level.clone().unwrap_or_default()
+            } else {
+                "auto".into()
+            },
+            stderr_source,
+        );
+        let (stdout_level, stdout_source) = crate::logging::resolve_stream_level_from(
+            praxis_stdout.as_deref(),
+            "PRAXIS_LOG_STDOUT",
+            Some(&g.log.stdout_level),
+            origin("log", "stdout_level"),
+            "off",
+        );
+        crate::logging::validate_filter(&stdout_level)
+            .map_err(|error| format!("{stdout_source}: {error}"))?;
+        add("log.stdout_level", stdout_level.clone(), stdout_source);
+        let (explicit_file, log_file_source) = crate::logging::resolve_file_from(
+            praxis_log_file.as_deref(),
+            g.log.file.as_deref(),
+            origin("log", "file"),
+        )?;
+        let default_file = crate::logging::default_log_file(&state_dir);
+        let display_file = explicit_file.as_deref().unwrap_or(&default_file);
+        add(
+            "log.file",
+            display_file.display().to_string(),
+            log_file_source,
+        );
+        add(
+            "log.rotation",
+            g.log.rotation.as_str().into(),
+            origin("log", "rotation"),
+        );
+        add(
+            "log.max_files",
+            g.log.max_files.to_string(),
+            origin("log", "max_files"),
+        );
+        let log = Log {
+            file_level,
+            stderr_level,
+            stdout_level,
+            file: explicit_file,
+            rotation: g.log.rotation,
+            max_files: g.log.max_files,
+        };
         let (model, s) = resolve_with(
             opts.model,
             "PRAXIS_MODEL",
@@ -2909,6 +3116,7 @@ impl Config {
             project_root: trust.root,
             project_trusted: project_enabled,
             agents: g.agents,
+            log,
             hooks,
             fields,
         })
@@ -3133,6 +3341,7 @@ mod tests {
             filled.agents.max_unattended_wakes
         );
         assert!(plain.hooks.is_empty() && filled.hooks.is_empty());
+        assert_eq!(plain.log, filled.log);
         let source = |config: &Config, key: &str| -> String {
             config
                 .fields
@@ -3165,6 +3374,10 @@ mod tests {
         assert_eq!(
             super::Tui::load(Some(&bare)).unwrap().fullscreen,
             super::Tui::load(Some(&generated)).unwrap().fullscreen
+        );
+        assert_eq!(
+            super::Log::load(Some(&bare)).unwrap(),
+            super::Log::load(Some(&generated)).unwrap()
         );
         let plain_daemon = super::Daemon::load(Some(&bare)).unwrap();
         let filled_daemon = super::Daemon::load(Some(&generated)).unwrap();
@@ -3770,5 +3983,73 @@ mod tests {
             std::env::remove_var("PRAXIS_TEST_PART_2");
         }
         assert_eq!(runtime.unwrap().api_key.as_deref(), Some("alpha:beta"));
+    }
+
+    #[test]
+    fn log_section_validates_level_expands_file_and_reports_sources() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("work");
+        fs::create_dir(&workspace).unwrap();
+        let state = root.path().join("state");
+        let path = config(root.path());
+
+        fs::write(&path, "[log]\nfile_level = \"verbose\"\n").unwrap();
+        let error = super::Log::load(Some(&path)).unwrap_err().to_string();
+        assert!(error.contains("invalid log level"), "{error}");
+
+        fs::write(&path, "[log]\nstderr_level = \"bogus\"\n").unwrap();
+        let error = super::Log::load(Some(&path)).unwrap_err().to_string();
+        assert!(error.contains("invalid log level"), "{error}");
+
+        fs::write(&path, "[log]\nstdout_level = \"bogus\"\n").unwrap();
+        let error = super::Log::load(Some(&path)).unwrap_err().to_string();
+        assert!(error.contains("invalid log level"), "{error}");
+
+        let target_log = root.path().join("logs/app.log");
+        fs::write(
+            &path,
+            format!(
+                "[log]\nfile_level = \"debug\"\nstderr_level = \"info\"\nstdout_level = \"warn\"\nfile = {:?}\nrotation = \"hourly\"\nmax_files = 14\n",
+                target_log.display().to_string()
+            ),
+        )
+        .unwrap();
+        let loaded = super::Log::load(Some(&path)).unwrap();
+        assert_eq!(loaded.file_level, "debug");
+        assert_eq!(loaded.stderr_level.as_deref(), Some("info"));
+        assert_eq!(loaded.stdout_level, "warn");
+        assert_eq!(loaded.file.as_deref(), Some(target_log.as_path()));
+        assert_eq!(loaded.rotation, super::LogRotation::Hourly);
+        assert_eq!(loaded.max_files, 14);
+
+        let cfg = Config::load_for_env(
+            Options {
+                workspace: Some(workspace),
+                config: Some(path.clone()),
+                state_dir: Some(state),
+                ..Options::default()
+            },
+            None,
+            Some(&super::ConfigEnv::default()),
+        )
+        .unwrap();
+        assert_eq!(cfg.log.file_level, "debug");
+        assert_eq!(cfg.log.stderr_level.as_deref(), Some("info"));
+        assert_eq!(cfg.log.stdout_level, "warn");
+        assert_eq!(cfg.log.file.as_deref(), Some(target_log.as_path()));
+        assert_eq!(cfg.log.rotation, super::LogRotation::Hourly);
+        assert_eq!(cfg.log.max_files, 14);
+        let report = cfg.show(true);
+        let cfg_display = path.display().to_string();
+        for expected in [
+            format!("log.file_level = debug ({cfg_display})"),
+            format!("log.stderr_level = info ({cfg_display})"),
+            format!("log.stdout_level = warn ({cfg_display})"),
+            format!("log.file = {} ({cfg_display})", target_log.display()),
+            format!("log.rotation = hourly ({cfg_display})"),
+            format!("log.max_files = 14 ({cfg_display})"),
+        ] {
+            assert!(report.contains(&expected), "{expected}\n{report}");
+        }
     }
 }

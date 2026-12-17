@@ -99,6 +99,10 @@ impl Editor {
         self.area.lines().iter().all(|line| line.trim().is_empty())
     }
 
+    pub fn browsing_history(&self) -> bool {
+        self.browsing.is_some()
+    }
+
     /// The single line of the box, if it has just one.
     pub fn single_line(&self) -> Option<&str> {
         match self.area.lines() {

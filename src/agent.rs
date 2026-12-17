@@ -121,7 +121,7 @@ pub(crate) struct Execute {
 
 /// What precedes a side question. The tools stay declared so that the request
 /// keeps the cached prefix of the turns.
-const SIDE_QUESTION: &str = "Side question from the user (`/btw`). Answer it briefly from the conversation above, in one reply and without calling tools: no tool call is run here. This exchange is not added to the conversation, and the main work, which may still be running, goes on without it.";
+const SIDE_QUESTION: &str = "Side conversation from the user (`/btw`). Answer briefly from the conversation above without calling tools: no tool call is run here. This ephemeral exchange and any follow-ups are not added to the main conversation, and the main work, which may still be running, goes on without them.";
 
 /// The approver of a turn nobody can be asked in: it refuses everything.
 struct Refuse;
@@ -1123,6 +1123,14 @@ impl Session {
         self.history.fork_from(parent)
     }
 
+    pub fn fork_with_btw(
+        &self,
+        parent: Option<&str>,
+        btw_turns: &[crate::rpc::types::BtwTurn],
+    ) -> Result<String> {
+        self.history.fork_with_btw(parent, btw_turns)
+    }
+
     pub fn last_reply(&self) -> Result<String> {
         self.history.db.query_row(
             "SELECT json_extract(payload,'$.text') FROM events WHERE session_id=?1 AND kind='turn_finished' AND turn_id NOT LIKE 'compact-%' ORDER BY seq DESC LIMIT 1",
@@ -1512,6 +1520,7 @@ impl Session {
         payload["to_seq"] = compacted.source_to_seq.into();
         payload["summary"] = compacted.summary.clone().into();
         payload["tail_start_seq"] = compacted.tail_start_seq.into();
+        payload["estimated_after"] = compacted.estimated_after.into();
         self.history.event_in(turn, "context_compact", &payload)
     }
 
@@ -2971,6 +2980,7 @@ impl Session {
         &mut self,
         model: &mut impl Provider,
         question: &str,
+        history: &[crate::rpc::types::BtwTurn],
     ) -> Result<String> {
         let input = self.replay(true)?;
         let mut view = self.view(&input)?.into_owned();
@@ -2981,11 +2991,41 @@ impl Session {
         if self.history.mode()? == Mode::Plan {
             view.push(note_item(mode::PLAN_RULES, seq, "btw"));
         }
-        view.push(note_item(
-            format!("{SIDE_QUESTION}\n\n{question}"),
-            seq,
-            "btw",
-        ));
+        if let Some((first, rest)) = history.split_first() {
+            view.push(note_item(
+                format!("{SIDE_QUESTION}\n\n{}", first.question),
+                seq,
+                "btw",
+            ));
+            view.push(PromptItem::event(
+                json!({
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": first.answer}],
+                }),
+                seq,
+                "btw".into(),
+            ));
+            for turn in rest {
+                view.push(note_item(turn.question.clone(), seq, "btw"));
+                view.push(PromptItem::event(
+                    json!({
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": turn.answer}],
+                    }),
+                    seq,
+                    "btw".into(),
+                ));
+            }
+            view.push(note_item(question.to_owned(), seq, "btw"));
+        } else {
+            view.push(note_item(
+                format!("{SIDE_QUESTION}\n\n{question}"),
+                seq,
+                "btw",
+            ));
+        }
         let snapshot = self.history.snapshot()?;
         let response = model.respond(json!({
             "input": context_budget::values(&view),
@@ -3929,5 +3969,102 @@ mod tests {
                     .as_str()
                     .is_some_and(|s| s.contains("missing or empty call_id"))
         }));
+    }
+
+    #[test]
+    fn side_question_forwards_multi_turn_history_without_polluting_session() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = session(root.path());
+        let mut main_model = script([vec![text("main-reply")]]);
+        assert_eq!(
+            session.turn(&mut main_model, "hello").unwrap(),
+            "main-reply"
+        );
+
+        let mut btw_model = script([vec![text("btw-2")]]);
+        let history = vec![crate::rpc::types::BtwTurn {
+            question: "q1".into(),
+            answer: "a1".into(),
+        }];
+        let ans = session
+            .side_question(&mut btw_model, "q2", &history)
+            .unwrap();
+        assert_eq!(ans, "btw-2");
+        assert_eq!(btw_model.requests[0]["tool_choice"], "none");
+        let sent = btw_model.requests[0]["input"].as_array().unwrap();
+        let summary = shape(&btw_model.requests[0]);
+        assert_eq!(summary[..2], ["user hello", "assistant"]);
+        assert!(
+            sent.iter().any(|item| item["role"] == "user"
+                && item["content"].as_str().is_some_and(|s| s.contains("q1"))),
+            "{summary:?}"
+        );
+        assert!(
+            sent.iter().any(|item| {
+                item["role"] == "assistant" && item["content"][0]["text"].as_str() == Some("a1")
+            }),
+            "{summary:?}"
+        );
+        assert_eq!(sent.last().unwrap()["content"].as_str(), Some("q2"));
+        assert_eq!(
+            session
+                .history
+                .events(0, 100)
+                .unwrap()
+                .iter()
+                .filter(|e| e.kind == "user_message")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn fork_with_btw_promotes_side_turns_into_new_session() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = session(root.path());
+        let mut main_model = script([vec![text("main-reply")]]);
+        assert_eq!(
+            session.turn(&mut main_model, "hello").unwrap(),
+            "main-reply"
+        );
+
+        let btw_turns = vec![crate::rpc::types::BtwTurn {
+            question: "side-q1".into(),
+            answer: "side-a1".into(),
+        }];
+        let forked_id = session.fork_with_btw(None, &btw_turns).unwrap();
+        let cfg = Config::load(Options {
+            workspace: Some(root.path().join("work")),
+            config: Some(root.path().join("config.toml")),
+            state_dir: Some(root.path().join("state")),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut forked = Session::open(&cfg, &forked_id, true).unwrap();
+        let mut fork_model = script([vec![text("fork-next-reply")]]);
+        assert_eq!(
+            forked.turn(&mut fork_model, "continue").unwrap(),
+            "fork-next-reply"
+        );
+        assert_eq!(
+            shape(&fork_model.requests[0]),
+            [
+                "user hello",
+                "assistant",
+                "user side-q1",
+                "assistant",
+                "user continue",
+            ]
+        );
+        assert_eq!(
+            session
+                .history
+                .events(0, 100)
+                .unwrap()
+                .iter()
+                .filter(|e| e.kind == "user_message")
+                .count(),
+            1
+        );
     }
 }

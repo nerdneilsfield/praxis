@@ -39,6 +39,14 @@ pub fn document() -> Value {
     add("daemon/stop", Value::Null, r);
 
     let p = generator
+        .subschema_for::<types::DaemonLogsParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::DaemonLogsResult>()
+        .to_value();
+    add("daemon/logs", p, r);
+
+    let p = generator
         .subschema_for::<types::TurnStartParams>()
         .to_value();
     let r = generator

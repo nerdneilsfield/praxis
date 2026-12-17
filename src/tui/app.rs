@@ -1130,7 +1130,9 @@ impl App {
     /// Something is worth redrawing every tick: a turn runs in the shown tab,
     /// or the board shows elapsed times.
     pub fn animated(&self) -> bool {
-        self.tabs[self.active].busy || (self.board.is_some() && !self.live.is_empty())
+        self.tabs[self.active].busy
+            || self.tabs[self.active].btw.pending.is_some()
+            || (self.board.is_some() && !self.live.is_empty())
     }
 
     /// Whether a popup shows a 1-second timer or elapsed job duration.

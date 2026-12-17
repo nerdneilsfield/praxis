@@ -36,6 +36,14 @@ pub enum DropTarget {
     All,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BtwCommand {
+    Open,
+    Clear,
+    Fork(Option<String>),
+    Ask(String),
+}
+
 pub enum Command {
     /// Text for the model.
     Message(String),
@@ -76,8 +84,8 @@ pub enum Command {
     Sessions,
     /// `/fork [prompt]`
     Fork(Option<String>),
-    /// `/btw <question>`
-    Btw(String),
+    /// `/btw [clear|new|<question>]`
+    Btw(BtwCommand),
     Cancel,
     Copy,
     Diff,
@@ -301,7 +309,20 @@ pub fn parse(input: &str) -> Result<Command> {
             }),
         "/jobs" => bare(Command::Jobs),
         "/fork" => Ok(Command::Fork((!arg.is_empty()).then(|| arg.to_owned()))),
-        "/btw" => Ok(Command::Btw(text_arg("/btw <question>")?)),
+        "/btw" if arg.is_empty() => Ok(Command::Btw(BtwCommand::Open)),
+        "/btw" if matches!(arg, "clear" | "new") => Ok(Command::Btw(BtwCommand::Clear)),
+        "/btw" if matches!(arg, "tab" | "fork") => Ok(Command::Btw(BtwCommand::Fork(None))),
+        "/btw" => {
+            if let Some((sub, rest)) = arg.split_once(char::is_whitespace)
+                && matches!(sub, "tab" | "fork")
+            {
+                let prompt = rest.trim();
+                return Ok(Command::Btw(BtwCommand::Fork(
+                    (!prompt.is_empty()).then(|| prompt.to_owned()),
+                )));
+            }
+            Ok(Command::Btw(BtwCommand::Ask(arg.to_owned())))
+        }
         "/cancel" => bare(Command::Cancel),
         "/copy" => bare(Command::Copy),
         "/diff" => bare(Command::Diff),
@@ -534,8 +555,8 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "/btw",
-        "旁路提问，不进入对话 · <question>",
-        "旁路提问，不进入对话 · `/btw <question>`。\n答复显示在可 Esc 关闭的浮层里，不影响运行中的回合；用量仍计入总费用与 /auto 预算。",
+        "打开旁路多轮对话 · [<question>|tab [prompt]|clear]",
+        "旁路多轮对话，不写入主历史 · `/btw` 打开或恢复，`/btw <question>` 直接提问，`/btw tab [prompt]` 派生为新标签页，`/btw clear` 清空。\n浮层内可继续追问或按 Ctrl+T / 输入 `/tab` 派生为新标签页（Enter 发送 · Shift+Enter 换行 · PgUp/PgDn 滚动 · Ctrl+Y 复制 · Ctrl+N 新话题 · Ctrl+C 取消 · Esc 关闭）；用量仍计入总费用与 /auto 预算。",
     ),
     (
         "/cancel",
@@ -797,7 +818,6 @@ pub fn takes_argument(name: &str) -> bool {
             | "/grill"
             | "/logout"
             | "/name"
-            | "/btw"
     )
 }
 

@@ -6,27 +6,27 @@ use super::{
         AgentCallerParams, AgentListResult, AgentSendParams, AgentSendResult, AgentSpawnParams,
         AgentSpawnResult, AgentStatusResult, AgentTargetParams, AuthAccountStatus,
         AuthProviderStatus, AuthStatusParams, AuthStatusResult, ConfigShowParams,
-        ControlApplyParams, ControlApplyResult, DaemonStopResult, DecisionAnswerParams,
-        DecisionAnswerResult, DoctorRunParams, EmptyResult, GroupAddParams, GroupCancelResult,
-        GroupGetResult, GroupListParams, GroupListResult, GroupMembersResult, GroupNameParams,
-        GroupSendParams, GroupSendResult, GroupSent, InboxDismissParams, InboxDismissResult,
-        InboxQueueParams, InboxQueueResult, InboxRedirectParams, InboxRedirectResult,
-        InboxSteerParams, InboxSteerResult, ModelsListParams, Origin, RpcErrorCode, RpcErrorData,
-        ScheduleAddParams, ScheduleInfo, ScheduleListParams, ScheduleListResult,
-        ScheduleRemoveParams, SessionBlobParams, SessionBlobResult, SessionBtwParams,
-        SessionBtwResult, SessionCreateParams, SessionCreateResult, SessionDiscardResult,
-        SessionEnqueueParams, SessionEvent, SessionForkParams, SessionForkResult,
-        SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionNameParams,
-        SessionNameResult, SessionPeerControlParams, SessionPeerStatusResult, SessionPeersResult,
-        SessionPendingResult, SessionQuestionReplyParams, SessionReplyResult, SessionResolveParams,
-        SessionResolveResult, SessionRevertResult, SessionRunState, SessionSummary,
-        SessionUnwatchParams, SessionWatchInfo, SessionWatchParams, SessionWatchResult,
-        SessionWatchesParams, SessionWatchesResult, SessionWorktreeRemoveParams,
-        SessionsListParams, SessionsListResult, TrustStatusKind, TurnCancelParams,
-        TurnCancelResult, TurnStartParams, TurnStartResult, WorkspaceCompleteParams,
-        WorkspaceCompleteResult, WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult,
-        WorkspaceDiffStatus, WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams,
-        WorkspaceTrustResult,
+        ControlApplyParams, ControlApplyResult, DaemonLogsParams, DaemonLogsResult,
+        DaemonStopResult, DecisionAnswerParams, DecisionAnswerResult, DoctorRunParams, EmptyResult,
+        GroupAddParams, GroupCancelResult, GroupGetResult, GroupListParams, GroupListResult,
+        GroupMembersResult, GroupNameParams, GroupSendParams, GroupSendResult, GroupSent,
+        InboxDismissParams, InboxDismissResult, InboxQueueParams, InboxQueueResult,
+        InboxRedirectParams, InboxRedirectResult, InboxSteerParams, InboxSteerResult,
+        ModelsListParams, Origin, RpcErrorCode, RpcErrorData, ScheduleAddParams, ScheduleInfo,
+        ScheduleListParams, ScheduleListResult, ScheduleRemoveParams, SessionBlobParams,
+        SessionBlobResult, SessionBtwParams, SessionBtwResult, SessionCreateParams,
+        SessionCreateResult, SessionDiscardResult, SessionEnqueueParams, SessionEvent,
+        SessionForkParams, SessionForkResult, SessionHistoryParams, SessionHistoryResult,
+        SessionIdParams, SessionNameParams, SessionNameResult, SessionPeerControlParams,
+        SessionPeerStatusResult, SessionPeersResult, SessionPendingResult,
+        SessionQuestionReplyParams, SessionReplyResult, SessionResolveParams, SessionResolveResult,
+        SessionRevertResult, SessionRunState, SessionSummary, SessionUnwatchParams,
+        SessionWatchInfo, SessionWatchParams, SessionWatchResult, SessionWatchesParams,
+        SessionWatchesResult, SessionWorktreeRemoveParams, SessionsListParams, SessionsListResult,
+        TrustStatusKind, TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
+        WorkspaceCompleteParams, WorkspaceCompleteResult, WorkspaceConfigParams,
+        WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceDiffStatus, WorkspaceListParams,
+        WorkspaceListResult, WorkspaceTrustParams, WorkspaceTrustResult,
     },
 };
 use crate::{
@@ -225,6 +225,43 @@ pub(super) fn daemon_stop(
 ) -> std::result::Result<DaemonStopResult, ErrorObjectOwned> {
     daemon::begin_stop(svc).map_err(map_op_err)?;
     Ok(DaemonStopResult {})
+}
+
+pub(super) fn daemon_logs(
+    svc: &Service,
+    params: DaemonLogsParams,
+) -> std::result::Result<DaemonLogsResult, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "daemon/logs")?;
+    let min_level = params
+        .level
+        .as_deref()
+        .map(crate::logging::parse_min_level)
+        .transpose()
+        .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
+    let log_cfg = match crate::logging::active_config() {
+        Some(active) => config::Log {
+            file: active.file.clone(),
+            rotation: active.rotation,
+            ..Default::default()
+        },
+        None => config::Log::load(svc.settings.config.as_deref()).unwrap_or_default(),
+    };
+    let (display_path, files) = crate::logging::resolve_target_files(
+        &svc.state,
+        &log_cfg,
+        params.bridge.as_deref(),
+        params.stderr.unwrap_or(false),
+    )
+    .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
+    let max_lines = params.lines.unwrap_or(100).min(10_000);
+    let exists = !files.is_empty();
+    let lines = crate::logging::read_tail_lines(&files, max_lines, min_level)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    Ok(DaemonLogsResult {
+        path: display_path.display().to_string(),
+        exists,
+        lines,
+    })
 }
 
 fn store_images(
@@ -581,7 +618,10 @@ pub(super) fn session_fork(
     let view = Session::read_only(&config, &params.session_id)
         .map_err(|e| rpc_error(RpcErrorCode::NotFound, e.to_string()))?;
     let session_id = view
-        .fork_from(params.by_model.then_some(params.session_id.as_str()))
+        .fork_with_btw(
+            params.by_model.then_some(params.session_id.as_str()),
+            &params.btw_turns,
+        )
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     if let Some(name) = name {
         history::rename_session(&svc.state, &session_id, &name)
@@ -652,7 +692,7 @@ pub(super) fn session_btw(
         .model()
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     let text = view
-        .side_question(&mut model, &params.question)
+        .side_question(&mut model, &params.question, &params.history)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     Ok(SessionBtwResult { text })
 }
@@ -1129,6 +1169,12 @@ pub(super) fn config_show(
             state_dir: env.and_then(|e| e.state_dir.clone()),
             model: env.and_then(|e| e.model.clone()),
             base_url: env.and_then(|e| e.base_url.clone()),
+            log: env.and_then(|e| e.log.clone()),
+            rust_log: env.and_then(|e| e.rust_log.clone()),
+            log_file: env.and_then(|e| e.log_file.clone()),
+            log_file_level: env.and_then(|e| e.log_file_level.clone()),
+            log_stderr: env.and_then(|e| e.log_stderr.clone()),
+            log_stdout: env.and_then(|e| e.log_stdout.clone()),
             state_dir_cli: params.state_dir_cli,
         }
     });

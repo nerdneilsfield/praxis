@@ -28,6 +28,7 @@ pub mod host;
 pub mod images;
 #[cfg(feature = "local")]
 pub mod inspect;
+pub mod logging;
 #[cfg(feature = "local")]
 mod mcp;
 pub mod mode;

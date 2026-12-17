@@ -31,11 +31,11 @@ use praxis::{
         client::{RpcClient, RpcTarget, SendResult, rpc_error, warn_remote_mismatch},
         format as rpc_format,
         types::{
-            ConfigShowParams, ControlApplyParams, ControlApplyResult, DaemonStatusResult,
-            SessionCreateParams, SessionCreateResult, SessionIdParams, SessionResolveParams,
-            SessionResolveResult, SessionSummary, SessionsListParams, SessionsListResult,
-            TrustStatusKind, WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams,
-            WorkspaceTrustResult,
+            ConfigShowParams, ControlApplyParams, ControlApplyResult, DaemonLogsParams,
+            DaemonLogsResult, DaemonStatusResult, SessionCreateParams, SessionCreateResult,
+            SessionIdParams, SessionResolveParams, SessionResolveResult, SessionSummary,
+            SessionsListParams, SessionsListResult, TrustStatusKind, WorkspaceListParams,
+            WorkspaceListResult, WorkspaceTrustParams, WorkspaceTrustResult,
         },
     },
     tui::{RemoteChoice, WorkerConfig, pick_remote_target, run as run_tui},
@@ -328,6 +328,27 @@ enum Action {
     )]
     #[command(subcommand)]
     Daemon(DaemonAction),
+    /// Show recent log entries
+    Logs {
+        /// Number of lines to show from the end
+        #[arg(short = 'n', long, default_value_t = 100)]
+        lines: usize,
+        /// Follow new log lines (local only)
+        #[arg(short = 'f', long)]
+        follow: bool,
+        /// Filter lines by minimum level (error, warn, info, debug, trace)
+        #[arg(long, value_name = "LEVEL")]
+        level: Option<String>,
+        /// Show a bridge's log (`bridge-<NAME>.log`) instead of the main log
+        #[arg(long, value_name = "NAME", conflicts_with = "stderr")]
+        bridge: Option<String>,
+        /// Show `daemon.stderr` instead of the main log
+        #[arg(long, conflicts_with = "bridge")]
+        stderr: bool,
+        /// Print the resolved log file path and exit
+        #[arg(long, conflicts_with_all = ["follow", "level"])]
+        path: bool,
+    },
     /// Check the workspace, the configuration and the tools Praxis needs
     #[cfg(feature = "local")]
     Doctor {
@@ -1084,6 +1105,37 @@ fn cli() -> Result<ExitCode> {
     if let Some(Action::Init { global: for_global }) = &action {
         return init_files(&global, *for_global);
     }
+    #[cfg(feature = "local")]
+    let is_host = matches!(action, Some(Action::Host(_)));
+    #[cfg(not(feature = "local"))]
+    let is_host = false;
+    if !is_host && std::env::var_os("PRAXIS_HOST").is_none() {
+        let local_cfg = global.config.as_deref().filter(|_| !target.is_remote());
+        let log_cfg = praxis::config::Log::load(local_cfg).unwrap_or_default();
+        #[cfg(feature = "local")]
+        let default_stderr_level = if matches!(
+            action,
+            Some(Action::Daemon(DaemonAction::Run | DaemonAction::Proxy)) | Some(Action::Acp)
+        ) {
+            "warn"
+        } else {
+            "off"
+        };
+        #[cfg(not(feature = "local"))]
+        let default_stderr_level = if matches!(action, Some(Action::Acp)) {
+            "warn"
+        } else {
+            "off"
+        };
+        #[cfg(feature = "local")]
+        let state_cli = global.state_dir.as_deref();
+        #[cfg(not(feature = "local"))]
+        let state_cli = None;
+        let default_file = praxis::config::resolve_state_dir(state_cli)
+            .ok()
+            .map(|dir| praxis::logging::default_log_file(&dir));
+        praxis::logging::init(&log_cfg, default_file, default_stderr_level)?;
+    }
     // One local startup creates the global files. `--remote` leaves that to
     // the daemon on the other machine. A turn's `praxis host` inherits
     // `PRAXIS_HOST` and runs in the sandbox, which cannot write the home
@@ -1452,11 +1504,19 @@ fn cli() -> Result<ExitCode> {
                         absolutize(Path::new(&p)).map(|abs| abs.to_string_lossy().into_owned())
                     })
                     .transpose()?;
+                let env_non_empty =
+                    |var: &str| std::env::var(var).ok().filter(|s| !s.trim().is_empty());
                 Some(ConfigEnvParams {
                     config: env_cfg,
                     state_dir: std::env::var("PRAXIS_STATE_DIR").ok(),
                     model: std::env::var("PRAXIS_MODEL").ok(),
                     base_url: std::env::var("PRAXIS_BASE_URL").ok(),
+                    log: env_non_empty("PRAXIS_LOG"),
+                    rust_log: env_non_empty("RUST_LOG"),
+                    log_file: env_non_empty("PRAXIS_LOG_FILE"),
+                    log_file_level: env_non_empty("PRAXIS_LOG_FILE_LEVEL"),
+                    log_stderr: env_non_empty("PRAXIS_LOG_STDERR"),
+                    log_stdout: env_non_empty("PRAXIS_LOG_STDOUT"),
                 })
             };
             #[cfg(feature = "local")]
@@ -1568,6 +1628,25 @@ fn cli() -> Result<ExitCode> {
                 #[cfg(not(feature = "local"))]
                 unreachable!("non-local build requires --remote");
             }
+        }
+        Action::Logs {
+            lines,
+            follow,
+            level,
+            bridge,
+            stderr,
+            path,
+        } => {
+            logs_command(
+                &global,
+                &target,
+                lines,
+                follow,
+                level.as_deref(),
+                bridge.as_deref(),
+                stderr,
+                path,
+            )?;
         }
         #[cfg(feature = "local")]
         Action::Init { .. } => unreachable!("init returns before the command match"),
@@ -1779,6 +1858,129 @@ fn list_workspaces_cmd(global: &Global, target: &RpcTarget) -> Result<()> {
         out(format!("{path}\t{count} sessions"))?;
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn logs_command(
+    global: &Global,
+    target: &RpcTarget,
+    lines: usize,
+    follow: bool,
+    level: Option<&str>,
+    bridge: Option<&str>,
+    stderr: bool,
+    path_only: bool,
+) -> Result<()> {
+    let min_level = level.map(praxis::logging::parse_min_level).transpose()?;
+    if target.is_remote() {
+        if follow {
+            usage_error("--follow is not supported with --remote");
+        }
+        let res: DaemonLogsResult = runtime()?.block_on(async {
+            let client = connect_required_rpc(target, false).await?;
+            client
+                .request(
+                    "daemon/logs",
+                    DaemonLogsParams {
+                        lines: (!path_only).then_some(lines),
+                        level: level.map(str::to_owned),
+                        bridge: bridge.map(str::to_owned),
+                        stderr: stderr.then_some(true),
+                        origin: None,
+                    },
+                )
+                .await
+                .map_err(rpc_error)
+        })?;
+        if path_only {
+            out(res.path)?;
+            return Ok(());
+        }
+        if !res.exists {
+            out(format!("no log file at {}", res.path))?;
+            return Ok(());
+        }
+        for line in res.lines {
+            out(line)?;
+        }
+        return Ok(());
+    }
+    #[cfg(feature = "local")]
+    {
+        use std::io::{Seek, SeekFrom};
+        let state_dir = praxis::config::resolve_state_dir(global.state_dir.as_deref())?;
+        let log_cfg = praxis::config::Log::load(global.config.as_deref()).unwrap_or_default();
+        let (display_path, files) =
+            praxis::logging::resolve_target_files(&state_dir, &log_cfg, bridge, stderr)?;
+        if path_only {
+            out(display_path.display())?;
+            return Ok(());
+        }
+        if files.is_empty() && !follow {
+            out(format!("no log file at {}", display_path.display()))?;
+            return Ok(());
+        }
+        let initial = praxis::logging::read_tail_lines(&files, lines, min_level)?;
+        for line in initial {
+            out(line)?;
+        }
+        if !follow {
+            return Ok(());
+        }
+        let mut current_path = files.last().cloned();
+        let mut offset = current_path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+            .unwrap_or(0);
+        let mut pending = String::new();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let (_, latest_files) =
+                praxis::logging::resolve_target_files(&state_dir, &log_cfg, bridge, stderr)?;
+            let next_path = latest_files.last().cloned();
+            if next_path != current_path {
+                current_path = next_path;
+                offset = 0;
+                pending.clear();
+            }
+            let Some(ref path) = current_path else {
+                continue;
+            };
+            let Ok(meta) = std::fs::metadata(path) else {
+                continue;
+            };
+            if meta.len() < offset {
+                offset = 0;
+                pending.clear();
+            }
+            if meta.len() > offset {
+                let mut file = std::fs::File::open(path)?;
+                file.seek(SeekFrom::Start(offset))?;
+                let mut buf = Vec::new();
+                file.read_to_end(&mut buf)?;
+                offset += buf.len() as u64;
+                pending.push_str(&String::from_utf8_lossy(&buf));
+                if let Some(last_nl) = pending.rfind('\n') {
+                    let complete = pending[..last_nl].to_owned();
+                    pending.drain(..=last_nl);
+                    let raw: Vec<String> = complete.lines().map(str::to_owned).collect();
+                    let filtered = match min_level {
+                        Some(lvl) => praxis::logging::filter_lines_by_level(&raw, lvl),
+                        None => raw,
+                    };
+                    for line in filtered {
+                        out(line)?;
+                    }
+                    io::stdout().flush()?;
+                }
+            }
+        }
+    }
+    #[cfg(not(feature = "local"))]
+    {
+        let _ = (global, lines, follow, min_level, bridge, stderr, path_only);
+        unreachable!("non-local build requires --remote");
+    }
 }
 
 fn sessions(global: &Global, target: &RpcTarget, all: bool, json: bool) -> Result<()> {

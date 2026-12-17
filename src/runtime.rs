@@ -139,7 +139,7 @@ pub(crate) struct Kernels {
 }
 
 struct Kernel {
-    child: std::process::Child,
+    child: Option<std::process::Child>,
     group: Option<ProcessGroup>,
     /// The host's end of the channel the interpreter's programs send their
     /// requests over.
@@ -148,8 +148,8 @@ struct Kernel {
 
 impl Drop for Kernel {
     fn drop(&mut self) {
-        if let Some(group) = self.group.take() {
-            let _ = group.stop(&mut self.child);
+        if let (Some(group), Some(child)) = (self.group.take(), self.child.take()) {
+            let _ = group.stop(child);
         }
     }
 }
@@ -324,7 +324,7 @@ impl Kernel {
         drop(inherited);
         let group = ProcessGroup::new(&crate::cancel::Cancellation::new(), child.id() as i32)?;
         Ok(Self {
-            child,
+            child: Some(child),
             group: Some(group),
             channel,
         })
@@ -453,7 +453,7 @@ impl Kernels {
                             .group
                             .as_ref()
                             .unwrap()
-                            .observe_exit(&kernel.child)?
+                            .observe_exit(kernel.child.as_ref().unwrap())?
                             .is_none() =>
                 {
                     kernel
@@ -462,7 +462,7 @@ impl Kernels {
             }
         };
         writeln!(
-            kernel.child.stdin.as_mut().unwrap(),
+            kernel.child.as_mut().unwrap().stdin.as_mut().unwrap(),
             "{} fd:{} {}",
             files.status.path().display(),
             host::CHANNEL_FD,
@@ -485,7 +485,11 @@ impl Kernels {
             loop {
                 if cancel.is_cancelled() {
                     cancel.cancel();
-                    kernel.group.take().unwrap().stop(&mut kernel.child)?;
+                    kernel
+                        .group
+                        .take()
+                        .unwrap()
+                        .stop(kernel.child.take().unwrap())?;
                     break Ok((130, true, true, None));
                 }
                 if let Ok(text) = std::fs::read_to_string(&status_path)
@@ -495,7 +499,12 @@ impl Kernels {
                 {
                     break Ok((code, false, false, Some(cwd.to_owned())));
                 }
-                if let Some(code) = kernel.group.as_ref().unwrap().observe_exit(&kernel.child)? {
+                if let Some(code) = kernel
+                    .group
+                    .as_ref()
+                    .unwrap()
+                    .observe_exit(kernel.child.as_ref().unwrap())?
+                {
                     break Ok((code as i32, false, true, None));
                 }
                 pending.extend(
@@ -709,6 +718,7 @@ impl Kernels {
                                             prompt,
                                             name,
                                             by_model: true,
+                                            btw_turns: Vec::new(),
                                         },
                                     )
                                     .map(|res| json!({"session_id": res.session_id}))

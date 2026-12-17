@@ -193,6 +193,19 @@ type Shared = Arc<Mutex<Entry>>;
 type Registry = Arc<Mutex<HashMap<String, SessionSlot>>>;
 type Watchers = Arc<Mutex<Vec<Watcher>>>;
 
+/// Runtime record for one supervised bridge process.
+#[derive(Clone)]
+pub(crate) struct BridgeRuntime {
+    name: String,
+    command: String,
+    state: crate::rpc::types::BridgeState,
+    pid: Option<u32>,
+    started_at: Option<i64>,
+    exited_at: Option<i64>,
+    detail: Option<String>,
+    log_path: PathBuf,
+}
+
 /// What every connection and every writer thread of one daemon shares.
 #[derive(Clone)]
 pub(crate) struct Service {
@@ -203,6 +216,7 @@ pub(crate) struct Service {
     pub(crate) lifecycle: Arc<Mutex<()>>,
     pub(crate) stopping: Arc<AtomicBool>,
     spawned: Arc<Mutex<Vec<Spawned>>>,
+    bridges: Arc<Mutex<Vec<BridgeRuntime>>>,
     started: Instant,
     started_at: i64,
     /// Shut down to wake the accept loop; this works even when the socket
@@ -484,7 +498,7 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
     // Recovery runs before the socket exists, so a client that sees the
     // socket sees a history that is already closed.
     for id in history::recover(&state)? {
-        eprintln!("praxis: session {id} has an execution whose result is unknown");
+        tracing::warn!("session {id} has an execution whose result is unknown");
     }
     history::release_unanswered(&state)?;
     crate::runtime::remove_stale_dirs(Path::new("/tmp"));
@@ -494,7 +508,7 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
     let bound_id = fs::symlink_metadata(&path)
         .ok()
         .map(|meta| (meta.dev(), meta.ino()));
-    eprintln!("praxis: listening on {}", path.display());
+    tracing::info!("listening on {}", path.display());
     let svc = Service {
         state,
         settings,
@@ -503,6 +517,7 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
         lifecycle: Arc::new(Mutex::new(())),
         stopping: Arc::new(AtomicBool::new(false)),
         spawned: Arc::new(Mutex::new(Vec::new())),
+        bridges: Arc::new(Mutex::new(Vec::new())),
         started: Instant::now(),
         started_at: crate::schedule::now_millis(),
         listener: Arc::clone(&listener),
@@ -524,7 +539,12 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
         .enable_all()
         .build()?;
     let rpc_ctx = crate::rpc::server::RpcContext::new(svc.clone());
-    let bridges = supervise(&svc.settings.bridge, &svc.state, Arc::clone(&svc.stopping));
+    let bridges = supervise(
+        &svc.settings.bridge,
+        &svc.state,
+        Arc::clone(&svc.stopping),
+        Arc::clone(&svc.bridges),
+    );
     let (sched_stop_tx, sched_stop_rx) = std::sync::mpsc::channel::<()>();
     let scheduler = start_scheduler(svc.clone(), sched_stop_rx);
     let outcome = listen(&listener, &svc, &rpc_ctx, rpc_rt.handle());
@@ -607,7 +627,7 @@ fn listen(
         let rpc_ctx = rpc_ctx.clone();
         rpc_rt.spawn(async move {
             if let Err(error) = crate::rpc::server::serve_unix(stream, rpc_ctx).await {
-                eprintln!("praxis: rpc: {error}");
+                tracing::warn!("rpc: {error}");
             }
         });
     }
@@ -616,7 +636,9 @@ fn listen(
 
 /// End the service: the connection that wakes the accept loop is dropped there.
 fn halt(svc: &Service) {
-    svc.stopping.store(true, Ordering::Release);
+    if !svc.stopping.swap(true, Ordering::AcqRel) {
+        tracing::info!("daemon stopping");
+    }
     wake_accept(svc);
 }
 
@@ -637,43 +659,79 @@ fn supervise(
     config: &[Bridge],
     state: &Path,
     stopping: Arc<AtomicBool>,
+    bridge_states: Arc<Mutex<Vec<BridgeRuntime>>>,
 ) -> Option<thread::JoinHandle<()>> {
-    let bridges: Vec<(String, Child)> = config
-        .iter()
-        .filter_map(|bridge| {
-            let child = fs::File::create(state.join(format!("bridge-{}.log", bridge.name)))
-                .and_then(|log| {
-                    let mut command = ProcessCommand::new(&bridge.command);
-                    command
-                        .args(&bridge.args)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::from(log.try_clone()?))
-                        .stderr(Stdio::from(log));
-                    // `serve()` runs `supervise` on the daemon's long-lived main thread,
-                    // so `PR_SET_PDEATHSIG` tracks the daemon's lifetime across SIGKILL.
-                    crate::cancel::set_pdeathsig(&mut command);
-                    command.spawn()
+    use crate::rpc::types::BridgeState;
+    let mut states = Vec::with_capacity(config.len());
+    let mut children = Vec::new();
+    for bridge in config {
+        let log_path = state.join(format!("bridge-{}.log", bridge.name));
+        let child = fs::File::create(&log_path).and_then(|log| {
+            let mut command = ProcessCommand::new(&bridge.command);
+            command
+                .args(&bridge.args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(log.try_clone()?))
+                .stderr(Stdio::from(log));
+            // `serve()` runs `supervise` on the daemon's long-lived main thread,
+            // so `PR_SET_PDEATHSIG` tracks the daemon's lifetime across SIGKILL.
+            crate::cancel::set_pdeathsig(&mut command);
+            command.spawn()
+        });
+        let idx = states.len();
+        match child {
+            Ok(child) => {
+                let pid = child.id();
+                states.push(BridgeRuntime {
+                    name: bridge.name.clone(),
+                    command: bridge.command.clone(),
+                    state: BridgeState::Running,
+                    pid: Some(pid),
+                    started_at: Some(crate::schedule::now_millis()),
+                    exited_at: None,
+                    detail: None,
+                    log_path,
                 });
-            match child {
-                Ok(child) => Some((bridge.name.clone(), child)),
-                Err(error) => {
-                    eprintln!("praxis: bridge {} did not start: {error}", bridge.name);
-                    None
-                }
+                children.push((idx, bridge.name.clone(), child));
             }
-        })
-        .collect();
-    (!bridges.is_empty()).then(|| thread::spawn(move || watch_bridges(bridges, stopping)))
+            Err(error) => {
+                tracing::warn!("bridge {} did not start: {error}", bridge.name);
+                states.push(BridgeRuntime {
+                    name: bridge.name.clone(),
+                    command: bridge.command.clone(),
+                    state: BridgeState::Failed,
+                    pid: None,
+                    started_at: None,
+                    exited_at: Some(crate::schedule::now_millis()),
+                    detail: Some(error.to_string()),
+                    log_path,
+                });
+            }
+        }
+    }
+    *bridge_states.lock().unwrap() = states;
+    (!children.is_empty())
+        .then(|| thread::spawn(move || watch_bridges(children, stopping, bridge_states)))
 }
 
-fn watch_bridges(mut bridges: Vec<(String, Child)>, stopping: Arc<AtomicBool>) {
+fn watch_bridges(
+    mut bridges: Vec<(usize, String, Child)>,
+    stopping: Arc<AtomicBool>,
+    bridge_states: Arc<Mutex<Vec<BridgeRuntime>>>,
+) {
     let mut deadline = None;
     while !bridges.is_empty() {
         let mut index = 0;
         while index < bridges.len() {
-            if let Ok(Some(status)) = bridges[index].1.try_wait() {
-                let (name, _) = bridges.swap_remove(index);
-                eprintln!("praxis: bridge {name} exited with {status}");
+            if let Ok(Some(status)) = bridges[index].2.try_wait() {
+                let (state_idx, name, _) = bridges.swap_remove(index);
+                tracing::warn!("bridge {name} exited with {status}");
+                let mut guard = bridge_states.lock().unwrap();
+                if let Some(entry) = guard.get_mut(state_idx) {
+                    entry.state = crate::rpc::types::BridgeState::Exited;
+                    entry.exited_at = Some(crate::schedule::now_millis());
+                    entry.detail = Some(status.to_string());
+                }
             } else {
                 index += 1;
             }
@@ -683,14 +741,14 @@ fn watch_bridges(mut bridges: Vec<(String, Child)>, stopping: Arc<AtomicBool>) {
         }
         if stopping.load(Ordering::Acquire) {
             let end = *deadline.get_or_insert_with(|| {
-                for (_, child) in &bridges {
+                for (_, _, child) in &bridges {
                     // The child is unreaped, so its id is still its own.
                     unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
                 }
                 Instant::now() + Duration::from_secs(5)
             });
             if Instant::now() >= end {
-                for (_, child) in &mut bridges {
+                for (_, _, child) in &mut bridges {
                     let _ = child.kill();
                 }
             }
@@ -806,6 +864,24 @@ pub(crate) fn status(
     let uptime = svc.started.elapsed();
     let last = LAST_ACTIVITY.load(Ordering::Relaxed);
     let now = crate::schedule::now_millis();
+    let bridges = svc
+        .bridges
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|b| crate::rpc::types::BridgeStatusInfo {
+            name: b.name.clone(),
+            command: b.command.clone(),
+            state: b.state,
+            pid: b.pid,
+            started_at: b.started_at,
+            exited_at: b.exited_at,
+            detail: b.detail.clone(),
+            log_path: b.log_path.display().to_string(),
+            log_bytes: fs::metadata(&b.log_path).map(|m| m.len()).unwrap_or(0),
+        })
+        .collect();
+    let logs = daemon_log_stats(&svc.state);
     Ok(DaemonStatusResult {
         pid: std::process::id(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -819,7 +895,52 @@ pub(crate) fn status(
         counts,
         usage: history::usage_windows(&svc.state, projects, now)?,
         sessions,
+        bridges,
+        logs,
     })
+}
+
+fn daemon_log_stats(state: &Path) -> crate::rpc::types::DaemonLogStats {
+    let active = crate::logging::active_config();
+    let default_cfg = crate::config::Log::default();
+    let base_file = active
+        .and_then(|c| c.file.clone())
+        .unwrap_or_else(|| crate::logging::default_log_file(state));
+    let rotation = active.map_or(default_cfg.rotation, |c| c.rotation);
+    let max_files = active.map_or(default_cfg.max_files, |c| c.max_files);
+    let file_level = active.map_or(default_cfg.file_level, |c| c.file_level.clone());
+    let stderr_level = active.map_or_else(|| "warn".into(), |c| c.stderr_level.clone());
+    let stdout_level = active.map_or(default_cfg.stdout_level, |c| c.stdout_level.clone());
+
+    let entries = crate::logging::list_log_files(&base_file, rotation);
+    let files = entries.len();
+    let total_bytes: u64 = entries.iter().map(|e| e.bytes).sum();
+    let latest_file = entries.last().map(|e| e.path.display().to_string());
+    let latest_bytes = entries.last().map_or(0, |e| e.bytes);
+    let daemon_stderr_bytes = fs::metadata(state.join("daemon.stderr"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let [error, warn, info, debug, trace] = crate::logging::level_counts();
+    crate::rpc::types::DaemonLogStats {
+        file: base_file.display().to_string(),
+        file_level,
+        stderr_level,
+        stdout_level,
+        rotation: rotation.as_str().to_owned(),
+        max_files,
+        files,
+        total_bytes,
+        latest_file,
+        latest_bytes,
+        daemon_stderr_bytes,
+        counts: crate::rpc::types::LogLevelCounts {
+            error,
+            warn,
+            info,
+            debug,
+            trace,
+        },
+    }
 }
 
 /// Memory and CPU time of this process and of every process below it.
@@ -3906,7 +4027,7 @@ fn start_scheduler(svc: Service, stop_rx: std::sync::mpsc::Receiver<()>) -> thre
                         }
                         Err(_) if svc.stopping.load(Ordering::Acquire) => return,
                         Err(err) => {
-                            eprintln!("praxis: schedule {} delivery failed: {err}", job.id);
+                            tracing::warn!("schedule {} delivery failed: {err}", job.id);
                         }
                     }
                     match job.kind {
@@ -5618,6 +5739,7 @@ mod tests {
             lifecycle: Arc::new(Mutex::new(())),
             stopping: Arc::new(AtomicBool::new(false)),
             spawned: Arc::new(Mutex::new(Vec::new())),
+            bridges: Arc::new(Mutex::new(Vec::new())),
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
@@ -5718,6 +5840,7 @@ mod tests {
             lifecycle: Arc::new(Mutex::new(())),
             stopping: Arc::new(AtomicBool::new(false)),
             spawned: Arc::new(Mutex::new(Vec::new())),
+            bridges: Arc::new(Mutex::new(Vec::new())),
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),

@@ -299,15 +299,36 @@ impl ProcessGroup {
         }))
     }
 
+    const STOP_WAIT: Duration = Duration::from_secs(2);
+    const STOP_POLL: Duration = Duration::from_millis(10);
+
     /// Kill the whole group before reaping its leader. Keeping the leader
     /// unreaped until the signal is sent prevents its group id from being
-    /// reused by an unrelated process.
-    pub(crate) fn stop(mut self, child: &mut Child) -> io::Result<ExitStatus> {
+    /// reused by an unrelated process. If the process does not exit promptly
+    /// after SIGKILL (e.g. kernel uninterruptible sleep), detach a reaper
+    /// thread instead of blocking the turn indefinitely.
+    pub(crate) fn stop(mut self, mut child: Child) -> io::Result<Option<ExitStatus>> {
         self.cancellation.unregister(self.group);
-        kill_group(self.group);
-        let status = child.wait()?;
         self.finished = true;
-        Ok(status)
+        kill_group(self.group);
+        let deadline = Instant::now() + Self::STOP_WAIT;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(Some(status));
+            }
+            if Instant::now() >= deadline {
+                tracing::warn!(
+                    group = self.group,
+                    pid = child.id(),
+                    "process did not exit after SIGKILL; detaching reaper"
+                );
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Ok(None);
+            }
+            std::thread::sleep(Self::STOP_POLL);
+        }
     }
 }
 
@@ -423,14 +444,17 @@ mod tests {
             .unwrap();
         let mut line = String::new();
         std::io::BufRead::read_line(
-            &mut std::io::BufReader::new(leader.stdout.take().unwrap()),
+            &mut std::io::BufReader::new(leader.stdout.as_mut().unwrap()),
             &mut line,
         )
         .unwrap();
         let background: i32 = line.trim().parse().unwrap();
         let group = ProcessGroup::new(&turn, leader.id() as i32).unwrap();
         assert_eq!(group.observe_exit(&leader).unwrap(), None);
-        let status = group.stop(&mut leader).unwrap();
+        let status = group
+            .stop(leader)
+            .unwrap()
+            .expect("killed leader should exit");
         assert_eq!(status.signal(), Some(libc::SIGKILL));
         // Killed members may linger as zombies until init reaps them.
         let dead = || {

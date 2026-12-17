@@ -200,7 +200,7 @@ pub(crate) fn run(
         }
     };
     // Reaps the hook and kills anything it left in its group.
-    group.stop(&mut child)?;
+    group.stop(child)?;
     Ok(Output {
         stdout: read(stdout, limit)?,
         stderr: read(stderr, limit)?,

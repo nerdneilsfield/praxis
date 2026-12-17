@@ -302,8 +302,17 @@ impl Mcp {
                     }
                 }
             },
-        ))?;
-        let client = Arc::new(client);
+        ));
+        let client = match client {
+            Ok(client) => {
+                tracing::debug!(server = %name, "connected MCP server");
+                Arc::new(client)
+            }
+            Err(error) => {
+                tracing::warn!(server = %name, "MCP server connection failed: {error}");
+                return Err(error);
+            }
+        };
         let mut servers = self.servers.lock().unwrap();
         if let Some(existing) = servers
             .get(name)

@@ -335,9 +335,12 @@ impl RpcClient {
     }
 }
 
-/// Remote command run over SSH so the remote user's default login shell
-/// loads its profile (including `PATH`) without starting an interactive shell.
-const REMOTE_PROXY_COMMAND: &str = "exec \"$SHELL\" -l -c 'exec praxis daemon proxy'";
+/// Remote command run over SSH so user environment files (`~/.profile`,
+/// `~/.local/bin/env`, `~/.cargo/env`), standard user/Homebrew bin directories,
+/// and the remote default login shell profile are loaded before invoking
+/// `praxis daemon proxy`, with an interactive fallback for `bash`/`zsh` when
+/// `praxis` is only configured in `~/.bashrc` or `~/.zshrc`.
+const REMOTE_PROXY_COMMAND: &str = r#"exec sh -c 'for f in "$HOME/.profile" "$HOME/.local/bin/env" "$HOME/.cargo/env"; do [ -r "$f" ] && . "$f" >/dev/null 2>&1; done; for d in "$HOME/.local/bin" "$HOME/.cargo/bin" /opt/homebrew/bin /home/linuxbrew/.linuxbrew/bin "$HOME/.linuxbrew/bin" /usr/local/bin; do case ":$PATH:" in *":$d:"*) ;; *) [ -d "$d" ] && PATH="$PATH:$d" ;; esac; done; export PATH; s="${SHELL:-/bin/sh}"; export SHELL="$s"; case "${s##*/}" in bash|zsh) exec "$s" -l -c "command -v praxis >/dev/null 2>&1 || exec \"\$SHELL\" -i -c \"exec praxis daemon proxy\"; exec praxis daemon proxy" ;; *) exec "$s" -l -c "exec praxis daemon proxy" ;; esac'"#;
 
 /// Where a client sends JSON-RPC requests: local `daemon.sock` or `ssh -T -- HOST`
 /// running `praxis daemon proxy` inside the remote default login shell.
@@ -378,6 +381,7 @@ impl RpcTarget {
                 connect_local_rpc(state_dir, config.as_deref(), auto_start, client_name).await
             }
             Self::Remote { host } => {
+                tracing::debug!(host = %host, "connecting remote daemon over ssh");
                 let mut cmd = Command::new("ssh");
                 // `--` keeps a host that starts with `-` from being read as an option.
                 cmd.args(["-T", "--", host, REMOTE_PROXY_COMMAND]);
@@ -536,6 +540,7 @@ async fn connect_local_rpc(
     } else if !auto_start {
         return Ok(None);
     }
+    tracing::debug!(state_dir = %state.display(), "starting local daemon");
     start_fresh_local(state, config).await?;
     try_connect_local(state, client_name).await
 }
@@ -607,5 +612,69 @@ mod tests {
         ));
         let second = receiver.receive().await.unwrap();
         assert!(matches!(second, ReceivedMessage::Text(ref s) if s == "next line"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_proxy_command_loads_user_env_files() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Stdio;
+
+        let base = std::env::temp_dir().join(format!("px-remote-cmd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let custom_bin = base.join("custom-bin");
+        let local_bin = home.join(".local/bin");
+        std::fs::create_dir_all(&custom_bin).unwrap();
+        std::fs::create_dir_all(&local_bin).unwrap();
+
+        let stub = custom_bin.join("praxis");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\nIFS= read -r line\nprintf 'ARGS:%s|STDIN:%s\\n' \"$*\" \"$line\"\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&stub, perms).unwrap();
+
+        std::fs::write(
+            local_bin.join("env"),
+            format!("export PATH=\"{}:$PATH\"\n", custom_bin.display()),
+        )
+        .unwrap();
+
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(REMOTE_PROXY_COMMAND)
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("SHELL", "/bin/sh")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            let mut stdin = child.stdin.take().unwrap();
+            stdin
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n")
+                .unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            stdout.trim(),
+            "ARGS:daemon proxy|STDIN:{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}"
+        );
     }
 }

@@ -341,10 +341,10 @@ pub(crate) fn refresh_background(state_dir: PathBuf, config_path: PathBuf) {
             if stale(&state_dir)
                 && let Err(error) = refresh(&state_dir)
             {
-                eprintln!("praxis: could not refresh model metadata: {error}");
+                tracing::warn!("could not refresh model metadata: {error}");
             }
             if let Err(error) = super::catalog::refresh(&state_dir, false) {
-                eprintln!("praxis: could not refresh the model catalogs: {error}");
+                tracing::warn!("could not refresh the model catalogs: {error}");
             }
             if custom_synced.is_none_or(|at| at.elapsed() >= MAX_AGE) {
                 custom_synced = Some(std::time::Instant::now());
@@ -353,7 +353,7 @@ pub(crate) fn refresh_background(state_dir: PathBuf, config_path: PathBuf) {
                     Err(error) => Some(error.to_string()),
                 };
                 if let Some(error) = error {
-                    eprintln!("praxis: could not sync a custom provider: {error}");
+                    tracing::warn!("could not sync a custom provider: {error}");
                 }
             }
         }

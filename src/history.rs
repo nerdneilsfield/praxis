@@ -2438,6 +2438,14 @@ impl History {
     }
 
     pub(crate) fn fork_from(&self, parent: Option<&str>) -> Result<String> {
+        self.fork_with_btw(parent, &[])
+    }
+
+    pub(crate) fn fork_with_btw(
+        &self,
+        parent: Option<&str>,
+        btw_turns: &[crate::rpc::types::BtwTurn],
+    ) -> Result<String> {
         let tx = self.db.unchecked_transaction()?;
         let session = new_id();
         tx.execute(
@@ -2471,6 +2479,41 @@ impl History {
             "INSERT INTO artifacts(id,session_id,path,size) SELECT id,?1,path,size FROM artifacts WHERE session_id=?2",
             params![session, self.session],
         )?;
+        for turn in btw_turns {
+            let turn_id = new_id();
+            insert_event_db(
+                &tx,
+                &session,
+                &turn_id,
+                "turn_started",
+                &json!({"kind": "message"}),
+            )?;
+            insert_event_db(
+                &tx,
+                &session,
+                &turn_id,
+                "user_message",
+                &json!({"role": "user", "content": turn.question}),
+            )?;
+            insert_event_db(
+                &tx,
+                &session,
+                &turn_id,
+                "model_output",
+                &json!([{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": turn.answer}],
+                }]),
+            )?;
+            insert_event_db(
+                &tx,
+                &session,
+                &turn_id,
+                "turn_finished",
+                &json!({"text": turn.answer}),
+            )?;
+        }
         tx.commit()?;
         Ok(session)
     }

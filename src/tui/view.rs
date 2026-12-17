@@ -25,7 +25,7 @@ use ratatui::{
     layout::{Rect, Size},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Paragraph, Widget},
+    widgets::{Block, BorderType, Clear, Paragraph, Widget},
 };
 use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
@@ -425,6 +425,8 @@ fn status_bar(app: &App, width: u16) -> Line<'static> {
             ),
             None if app.turn_id.is_none() => format!("提交中 · {seconds}s"),
             None if app.streaming() => format!("生成 · {seconds}s"),
+            None if app.tool_calling() => format!("生成工具调用 · {seconds}s"),
+            None if !app.thinking().is_empty() => format!("思考 · {seconds}s"),
             None => format!("等待模型 · {seconds}s"),
         };
         (spinner, action, theme::palette().warn)
@@ -493,10 +495,10 @@ fn status_bar(app: &App, width: u16) -> Line<'static> {
             compact(app.usage.output)
         );
         match app.usage.cached {
-            Some(cached) if app.usage.input > 0 => format!(
+            Some(cached) if app.usage.cached_input > 0 => format!(
                 "{base} ⚡{} {}",
                 compact(cached),
-                rpc_format::hit_rate(cached, app.usage.input)
+                rpc_format::hit_rate(cached, app.usage.cached_input)
             ),
             _ => base,
         }
@@ -1383,6 +1385,14 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
         screen(app, area, frame.buffer_mut());
         return;
     }
+    let buffer = frame.buffer_mut();
+    if matches!(app.popups.last(), Some(Popup::Btw(_))) {
+        if app.cfg.fullscreen {
+            screen(app, area, buffer);
+        }
+        draw_btw(app, area, buffer);
+        return;
+    }
     let body = Rect::new(
         area.x,
         area.y + 1,
@@ -1391,7 +1401,6 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
     );
     let (x, width) = column(app, area.width);
     let page = Rect::new(area.x + x, body.y, width, body.height);
-    let buffer = frame.buffer_mut();
     let lines = match app.popups.last() {
         Some(Popup::Pager(pager)) => match &pager.source {
             PagerSource::Transcript => Some(transcript(app, width)),
@@ -1415,6 +1424,173 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
         }
         _ => {}
     }
+}
+
+fn draw_btw(app: &mut App, area: Rect, buffer: &mut Buffer) {
+    let width = area
+        .width
+        .saturating_sub(4)
+        .min(104)
+        .max(area.width.min(36));
+    let height = area.height.saturating_sub(2).max(area.height.min(10));
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let box_area = Rect::new(x, y, width, height);
+    Clear.render(box_area, buffer);
+
+    let frame_idx = app.frame;
+    let tab: &Tab = app;
+    let spinner = ["⠋", "⠙", "⠸", "⠴"][frame_idx % 4];
+    let topic_raw = tab
+        .btw
+        .pending
+        .as_deref()
+        .or_else(|| tab.btw.turns.last().map(|t| t.question.as_str()));
+    let title = match topic_raw {
+        Some(q) => {
+            let first = visible(q.lines().next().unwrap_or_default().trim());
+            let topic = truncate_job_label(&first, usize::from(width).saturating_sub(22).max(16));
+            if tab.btw.turns.len() > 1 {
+                format!(" /btw {topic} · {} 轮 ", tab.btw.turns.len())
+            } else {
+                format!(" /btw {topic} ")
+            }
+        }
+        None => " /btw 旁路对话 ".to_owned(),
+    };
+    let badge = if tab.btw.pending.is_some() {
+        Some(format!(" {spinner} 思考中… "))
+    } else if tab.busy {
+        Some(" 主回合运行中 ".to_owned())
+    } else {
+        None
+    };
+    let footer_text = if tab.btw.pending.is_some() {
+        " Ctrl+C 取消 · PgUp/PgDn 滚动 · Esc 关闭 "
+    } else {
+        " Enter 发送 · Shift+Enter 换行 · Ctrl+T 派生新标签 · Ctrl+Y 复制 · Ctrl+N 新话题 · Esc 关闭 "
+    };
+    let footer_clipped =
+        truncate_job_label(footer_text, usize::from(width).saturating_sub(4).max(12));
+
+    let mut block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme::accent())
+        .title(Line::from(Span::styled(
+            title,
+            theme::accent().add_modifier(Modifier::BOLD),
+        )))
+        .title_bottom(Line::from(Span::styled(footer_clipped, theme::muted())));
+    if let Some(badge) = badge {
+        block = block.title_top(Line::from(Span::styled(badge, theme::muted())).right_aligned());
+    }
+    let inner = block.inner(box_area);
+    block.render(box_area, buffer);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let max_input = (inner.height / 3)
+        .max(3)
+        .min(inner.height.saturating_sub(2).max(1));
+    let editor_height = tab
+        .popups
+        .last()
+        .and_then(|popup| match popup {
+            Popup::Btw(view) => Some(view.editor.height(inner.width, max_input)),
+            _ => None,
+        })
+        .unwrap_or(3)
+        .min(max_input);
+    let has_sep = inner.height > editor_height;
+    let chat_height = inner
+        .height
+        .saturating_sub(editor_height + u16::from(has_sep));
+
+    let chat_rows = if chat_height > 0 {
+        let mut chat_lines: Vec<Line<'static>> = Vec::new();
+        let push_question = |lines: &mut Vec<Line<'static>>, q: &str| {
+            let mut q_lines = q.lines();
+            let first = q_lines.next().unwrap_or_default();
+            lines.push(Line::from(vec![
+                Span::styled("❯ ", theme::accent().add_modifier(Modifier::BOLD)),
+                Span::styled(visible(first), theme::bold()),
+            ]));
+            for rest in q_lines {
+                lines.push(Line::styled(format!("  {}", visible(rest)), theme::bold()));
+            }
+        };
+        if tab.btw.turns.is_empty() && tab.btw.pending.is_none() && tab.btw.error.is_none() {
+            chat_lines.push(Line::styled(
+                "基于当前会话上下文的临时旁路对话：不调用工具、不写入主历史，可连续追问。",
+                theme::muted(),
+            ));
+            chat_lines.push(Line::styled(
+                "Esc 关闭后状态保留，再次输入 /btw 可继续；主回合仍在后台运行。",
+                theme::muted(),
+            ));
+        } else {
+            for (idx, turn) in tab.btw.turns.iter().enumerate() {
+                if idx > 0 {
+                    chat_lines.push(Line::raw(""));
+                }
+                push_question(&mut chat_lines, &turn.question);
+                chat_lines.push(Line::raw(""));
+                chat_lines.extend(cell::answer(&turn.answer, inner.width, true, ""));
+            }
+            if let Some(pending) = &tab.btw.pending {
+                if !tab.btw.turns.is_empty() {
+                    chat_lines.push(Line::raw(""));
+                }
+                push_question(&mut chat_lines, pending);
+                chat_lines.push(Line::styled(format!("  {spinner} 思考中…"), theme::muted()));
+            }
+            if let Some(error) = &tab.btw.error {
+                if !tab.btw.turns.is_empty() || tab.btw.pending.is_some() {
+                    chat_lines.push(Line::raw(""));
+                }
+                chat_lines.push(Line::styled(
+                    format!("  错误：{}", visible(error)),
+                    theme::fg(theme::palette().error),
+                ));
+            }
+        }
+        Some(cell::rows(&chat_lines, inner.width))
+    } else {
+        None
+    };
+
+    let tab_mut: &mut Tab = app;
+    let Some(Popup::Btw(view)) = tab_mut.popups.last_mut() else {
+        return;
+    };
+    if let Some(rows) = chat_rows {
+        let chat_area = Rect::new(inner.x, inner.y, inner.width, chat_height);
+        let total = usize::from(rows.area.height);
+        let page = usize::from(chat_height);
+        view.total.set(total);
+        view.page.set(page);
+        let max_scroll = total.saturating_sub(page);
+        let top = if view.stick_bottom {
+            view.scroll = max_scroll;
+            max_scroll
+        } else {
+            view.scroll.min(max_scroll)
+        };
+        blit(&rows, top as u16, chat_area, buffer);
+    } else {
+        view.total.set(0);
+        view.page.set(0);
+    }
+    if has_sep {
+        let sep_y = inner.y + chat_height;
+        let sep = "─".repeat(usize::from(inner.width));
+        Line::styled(sep, theme::muted()).render(Rect::new(inner.x, sep_y, inner.width, 1), buffer);
+    }
+    let editor_y = inner.y + chat_height + u16::from(has_sep);
+    let editor_area = Rect::new(inner.x, editor_y, inner.width, editor_height);
+    view.editor
+        .render(editor_area, buffer, "输入旁路问题或继续追问…");
 }
 
 pub(super) fn draw_picker(
@@ -1575,6 +1751,8 @@ fn session_state_label(app: &App) -> (String, ratatui::style::Color) {
             Some(running) => format!("执行 {}", cell::language_name(running.language)),
             None if app.turn_id.is_none() => "提交中".to_owned(),
             None if app.streaming() => "生成".to_owned(),
+            None if app.tool_calling() => "生成工具调用".to_owned(),
+            None if !app.thinking().is_empty() => "思考".to_owned(),
             None => "等待模型".to_owned(),
         };
         return (action, theme::palette().warn);
@@ -1692,13 +1870,13 @@ fn sidebar_panel(app: &App, area: Rect, buffer: &mut Buffer) -> Vec<(Rect, Strin
         theme::muted(),
     )];
     if let Some(cached) = app.usage.cached
-        && app.usage.input > 0
+        && app.usage.cached_input > 0
     {
         usage_spans.push(Span::styled(
             format!(
                 " ⚡{} {}",
                 compact(cached),
-                rpc_format::hit_rate(cached, app.usage.input)
+                rpc_format::hit_rate(cached, app.usage.cached_input)
             ),
             theme::muted(),
         ));
@@ -2145,6 +2323,49 @@ pub(super) fn status_overview_lines(
         }
     }
 
+    // 6.5. Bridges
+    section(&mut lines, "Bridge 服务");
+    if data.daemon.bridges.is_empty() {
+        lines.push(Line::styled("  （无已配置的 Bridge）", theme::muted()));
+    } else {
+        for b in &data.daemon.bridges {
+            let (bullet, color, state_text) = match b.state {
+                crate::rpc::types::BridgeState::Running => (
+                    "  ● ",
+                    theme::fg(theme::palette().ok),
+                    b.pid
+                        .map_or_else(|| "running".into(), |pid| format!("running · pid {pid}")),
+                ),
+                crate::rpc::types::BridgeState::Exited => (
+                    "  ○ ",
+                    theme::fg(theme::palette().warn),
+                    b.detail
+                        .as_deref()
+                        .map_or_else(|| "exited".into(), |d| format!("exited ({d})")),
+                ),
+                crate::rpc::types::BridgeState::Failed => (
+                    "  ○ ",
+                    theme::fg(theme::palette().error),
+                    b.detail
+                        .as_deref()
+                        .map_or_else(|| "failed".into(), |d| format!("failed ({d})")),
+                ),
+            };
+            lines.push(Line::from(vec![
+                Span::styled(bullet, color),
+                Span::raw(b.name.clone()),
+                Span::styled(
+                    format!(
+                        " · {state_text} · log {} · {}",
+                        rpc_format::format_bytes(b.log_bytes),
+                        b.command
+                    ),
+                    theme::muted(),
+                ),
+            ]));
+        }
+    }
+
     // 7. Daemon
     let status = &data.daemon;
     let process = &status.process;
@@ -2212,6 +2433,42 @@ pub(super) fn status_overview_lines(
             },
         ));
     }
+
+    // 7.5. Logs
+    let logs = &status.logs;
+    section(&mut lines, "日志统计");
+    lines.push(Line::raw(format!(
+        "  {} · rotation {} (keep {})",
+        logs.file, logs.rotation, logs.max_files,
+    )));
+    lines.push(Line::styled(
+        format!(
+            "  levels file={} · stderr={} · stdout={}",
+            logs.file_level, logs.stderr_level, logs.stdout_level,
+        ),
+        theme::muted(),
+    ));
+    let latest_part = logs.latest_file.as_deref().map_or_else(
+        || "none".into(),
+        |path| format!("{path} ({})", rpc_format::format_bytes(logs.latest_bytes)),
+    );
+    lines.push(Line::raw(format!(
+        "  files {} ({}) · latest {latest_part} · daemon.stderr {}",
+        logs.files,
+        rpc_format::format_bytes(logs.total_bytes),
+        rpc_format::format_bytes(logs.daemon_stderr_bytes),
+    )));
+    lines.push(Line::styled(
+        format!(
+            "  events error={} · warn={} · info={} · debug={} · trace={}",
+            logs.counts.error,
+            logs.counts.warn,
+            logs.counts.info,
+            logs.counts.debug,
+            logs.counts.trace,
+        ),
+        theme::muted(),
+    ));
 
     // 8. Usage windows
     section(&mut lines, "全局用量统计");

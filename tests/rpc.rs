@@ -596,6 +596,7 @@ async fn rpc_btw_answers_during_a_turn_without_touching_history() -> Result<()> 
         SessionBtwParams {
             session_id: turn.session_id.clone(),
             question: "what is running right now?".into(),
+            history: Vec::new(),
             workspace: Some(ws_str.clone()),
             config: Some(cfg_str.clone()),
             origin: None,
@@ -639,6 +640,33 @@ async fn rpc_btw_answers_during_a_turn_without_touching_history() -> Result<()> 
     gateway.respond(final_answer("job done"))?;
     wait_turn_finished(&mut sub, &turn.turn_id).await?;
 
+    let follow_ask = client.request::<_, SessionBtwResult>(
+        "session/btw",
+        SessionBtwParams {
+            session_id: turn.session_id.clone(),
+            question: "tell me more".into(),
+            history: vec![praxis::rpc::types::BtwTurn {
+                question: "what is running right now?".into(),
+                answer: "a sleep".into(),
+            }],
+            workspace: Some(ws_str.clone()),
+            config: Some(cfg_str.clone()),
+            origin: None,
+        },
+    );
+    let follow_serve = async {
+        let request = gateway.next_request().await?;
+        gateway.respond(final_answer("more details"))?;
+        Result::Ok(request)
+    };
+    let (follow_ans, follow_req) = tokio::join!(follow_ask, follow_serve);
+    assert_eq!(follow_ans?.text, "more details");
+    let follow_req = follow_req?;
+    let follow_dump = serde_json::to_string(&follow_req["input"])?;
+    assert!(follow_dump.contains("what is running right now?"));
+    assert!(follow_dump.contains("a sleep"));
+    assert!(follow_dump.contains("tell me more"));
+
     let history: SessionHistoryResult = client
         .request(
             "session/history",
@@ -652,6 +680,7 @@ async fn rpc_btw_answers_during_a_turn_without_touching_history() -> Result<()> 
         .await?;
     let dump = serde_json::to_string(&history.events)?;
     assert!(!dump.contains("what is running right now?") && !dump.contains("a sleep"));
+    assert!(!dump.contains("tell me more") && !dump.contains("more details"));
     let usage = history
         .events
         .iter()

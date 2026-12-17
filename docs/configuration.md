@@ -9,7 +9,7 @@
 配置值按以下优先级由高到低生效：
 
 1. 命令行选项：`--workspace`、`--config`、`--state-dir`、`--model`、`--effort`、`--base-url`
-2. 环境变量：`PRAXIS_CONFIG`、`PRAXIS_STATE_DIR`、`PRAXIS_MODEL`、`PRAXIS_BASE_URL`
+2. 环境变量：`PRAXIS_CONFIG`、`PRAXIS_STATE_DIR`、`PRAXIS_MODEL`、`PRAXIS_BASE_URL`、`PRAXIS_LOG`、`PRAXIS_LOG_FILE_LEVEL`、`PRAXIS_LOG_STDERR`、`PRAXIS_LOG_STDOUT`、`PRAXIS_LOG_FILE`、`RUST_LOG`
 3. 配置文件：`models.json` 与 `config.toml`
 4. 状态目录缓存：`catalog.cache`
 5. 内置模型目录
@@ -143,6 +143,12 @@
 | `[tui].fullscreen` | `true` | TUI 启动即进入备用屏幕并在整个会话期间捕获鼠标；设为 `false` 使用 inline 模式，把记录写入终端回滚区并保留终端原生选择，见 [TUI 交互](cli-and-tui.md#tui-交互) |
 | `[tui].theme` | `"auto"` | TUI 配色：`"auto"` 在启动时（进入原始模式前）用 OSC 11 查询终端背景色，终端不应答或无法判断时用深色；`"dark"` / `"light"` 强制指定。文字配色取自日本传统色，深色终端用浅色调（白群、藤紫、若竹、芥子、今様色），浅色终端用深色调（納戸、菫、常磐、琥珀、臙脂）；代码块底色和语法高亮主题（`src/tui/theme/*.tmTheme`）同样分两套 |
 | `[tui].max_width` | `0` | 对话记录（正文、代码块、表格、图、工具调用详情）的最大宽度，单位列。`0` 不限制，对话占满终端；其他取值允许 40–200，超出范围时加载配置报错。对话列靠左，从第 3 列开始，左右各至少留 2 列空白。顶部标签栏，以及底部的状态行、信息栏、输入框和提示行不受它限制，占满终端宽度并在两侧各留 2 列；Overview 浮在对话列右侧的空白里，放不下时盖在对话列右上角 |
+| `[log].file_level` | `"info"` | 日志文件级别：支持 `off`、`error`、`warn`、`info`、`debug`、`trace`（不区分大小写）或 `EnvFilter` 指令（含 `=` 或 `,`，如 `"praxis=debug,reqwest=info,warn"`）。单独指定 `info`、`debug`、`trace` 时仅开启 `praxis` 的对应级别并将第三方依赖保持在 `warn`。优先级：`PRAXIS_LOG_FILE_LEVEL` > `PRAXIS_LOG` > `RUST_LOG` > `[log].file_level` |
+| `[log].stderr_level` | 按运行模式 | `stderr` 日志级别；未设置时 `daemon run`、`daemon proxy` 与 `acp` 为 `"warn"`，其余 TUI 与 CLI 命令为 `"off"`。优先级：`PRAXIS_LOG_STDERR` > `[log].stderr_level` |
+| `[log].stdout_level` | `"off"` | `stdout` 日志级别。优先级：`PRAXIS_LOG_STDOUT` > `[log].stdout_level` |
+| `[log].file` | `<state_dir>/logs/praxis.log` | 日志输出文件基础路径，支持 `~` 与环境变量展开；可由 `PRAXIS_LOG_FILE` 覆盖。文件级别为 `off` 时不创建文件 |
+| `[log].rotation` | `"daily"` | 日志轮转策略：`"daily"`（按天，生成如 `praxis.2026-12-17.log`）、`"hourly"`（按小时，生成如 `praxis.2026-12-17-21.log`）或 `"never"`（直接写入目标文件名） |
+| `[log].max_files` | `7` | 保留的轮转日志文件数量；`0` 表示不自动清理旧文件 |
 | `[agents].max_running` | `4` | 全局同时运行中的子会话数量上限 |
 | `[agents].max_wake_depth` | `3` | 由用户回合触发的跨会话连锁唤醒深度上限 |
 | `[agents].max_unattended_wakes` | `20` | 自上次用户消息后，允许由其他会话自动唤醒开启回合的最大次数 |
@@ -196,7 +202,7 @@ max_unattended_wakes = 20
 [[bridge]]
 name = "feishu"
 command = "praxis-feishu"
-args = ["--config", "~/.config/praxis-feishu.toml"]
+args = ["--env-file", "/path/to/praxis-feishu.env"]
 
 [[remote]]
 channel = "feishu"

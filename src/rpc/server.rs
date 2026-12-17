@@ -160,6 +160,7 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
         handlers::workspace_complete,
     );
     register_blocking_default(&mut module, "config/show", handlers::config_show);
+    register_blocking_default(&mut module, "daemon/logs", handlers::daemon_logs);
     register_blocking_default(&mut module, "skills/list", handlers::skills_list);
     register_blocking_default(&mut module, "mcp/list", handlers::mcp_list);
     register_blocking_default(&mut module, "doctor/run", handlers::doctor_run);

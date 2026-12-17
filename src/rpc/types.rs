@@ -140,6 +140,79 @@ pub struct UsageWindow {
     pub cost_usd: Option<f64>,
 }
 
+/// Execution state of a supervised bridge process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BridgeState {
+    Running,
+    Exited,
+    Failed,
+}
+
+/// Runtime status of a configured bridge reported by `daemon/status`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct BridgeStatusInfo {
+    pub name: String,
+    pub command: String,
+    pub state: BridgeState,
+    pub pid: Option<u32>,
+    pub started_at: Option<i64>,
+    pub exited_at: Option<i64>,
+    pub detail: Option<String>,
+    pub log_path: String,
+    pub log_bytes: u64,
+}
+
+/// Event counts per log level since daemon start.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct LogLevelCounts {
+    pub error: u64,
+    pub warn: u64,
+    pub info: u64,
+    pub debug: u64,
+    pub trace: u64,
+}
+
+/// Log configuration, disk footprint, and event counts reported by `daemon/status`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct DaemonLogStats {
+    pub file: String,
+    pub file_level: String,
+    pub stderr_level: String,
+    pub stdout_level: String,
+    pub rotation: String,
+    pub max_files: usize,
+    pub files: usize,
+    pub total_bytes: u64,
+    pub latest_file: Option<String>,
+    pub latest_bytes: u64,
+    pub daemon_stderr_bytes: u64,
+    pub counts: LogLevelCounts,
+}
+
+/// Parameters for `daemon/logs`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct DaemonLogsParams {
+    #[serde(default)]
+    pub lines: Option<usize>,
+    #[serde(default)]
+    pub level: Option<String>,
+    #[serde(default)]
+    pub bridge: Option<String>,
+    #[serde(default)]
+    pub stderr: Option<bool>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `daemon/logs`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DaemonLogsResult {
+    pub path: String,
+    pub exists: bool,
+    pub lines: Vec<String>,
+}
+
 /// Result for `daemon/status`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DaemonStatusResult {
@@ -158,6 +231,10 @@ pub struct DaemonStatusResult {
     pub counts: DaemonCounts,
     pub usage: Vec<UsageWindow>,
     pub sessions: Vec<ActiveSessionInfo>,
+    #[serde(default)]
+    pub bridges: Vec<BridgeStatusInfo>,
+    #[serde(default)]
+    pub logs: DaemonLogStats,
 }
 
 /// Empty result object for `daemon/stop`.
@@ -580,6 +657,9 @@ pub struct SessionForkParams {
     /// it and a prompt is delivered as an agent message.
     #[serde(default)]
     pub by_model: bool,
+    /// Optional completed `/btw` turns to promote into the forked session's history.
+    #[serde(default)]
+    pub btw_turns: Vec<BtwTurn>,
 }
 
 /// Parameters for `session/enqueue`: queue a refine or distill turn behind
@@ -591,11 +671,20 @@ pub struct SessionEnqueueParams {
     pub op: crate::TurnOp,
 }
 
+/// One prior Q&A pair of an ephemeral `/btw` side conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BtwTurn {
+    pub question: String,
+    pub answer: String,
+}
+
 /// Parameters for `session/btw`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionBtwParams {
     pub session_id: String,
     pub question: String,
+    #[serde(default)]
+    pub history: Vec<BtwTurn>,
     #[serde(default)]
     pub workspace: Option<String>,
     #[serde(default)]
@@ -789,6 +878,18 @@ pub struct ConfigEnvParams {
     pub model: Option<String>,
     #[serde(default)]
     pub base_url: Option<String>,
+    #[serde(default)]
+    pub log: Option<String>,
+    #[serde(default)]
+    pub rust_log: Option<String>,
+    #[serde(default)]
+    pub log_file: Option<String>,
+    #[serde(default)]
+    pub log_file_level: Option<String>,
+    #[serde(default)]
+    pub log_stderr: Option<String>,
+    #[serde(default)]
+    pub log_stdout: Option<String>,
 }
 
 /// Parameters for `config/show`.

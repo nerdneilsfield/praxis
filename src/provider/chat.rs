@@ -296,6 +296,14 @@ fn emit_retry_event(
     turn_id: Option<&str>,
     payload: Value,
 ) -> Result<()> {
+    tracing::warn!(
+        turn_id = turn_id.unwrap_or(""),
+        attempt = payload["attempt"].as_u64().unwrap_or(0),
+        delay_ms = payload["delay_ms"].as_u64().unwrap_or(0),
+        failover = payload["failover"].as_str().unwrap_or(""),
+        error = payload["error"].as_str().unwrap_or(""),
+        "model request retry"
+    );
     if let Some(sink) = retry.as_mut() {
         sink(turn_id.unwrap_or_default(), &payload)?;
     }
@@ -494,6 +502,12 @@ impl Provider for Chat {
                     };
                     let active_client = retry_client.as_ref().unwrap_or(client);
                     let refresh_now = std::mem::take(&mut force_refresh);
+                    tracing::debug!(
+                        model = %route.key,
+                        api = route.api.as_str(),
+                        attempt,
+                        "sending model request"
+                    );
                     let result = exchange(
                         active_client,
                         route.target.clone(),
@@ -516,6 +530,15 @@ impl Provider for Chat {
                                 response.model = Some(route.key.clone());
                                 response.pricing = route.pricing;
                             }
+                            let (in_tok, out_tok) = response
+                                .usage
+                                .map_or((0, 0), |u| (u.input_tokens, u.output_tokens));
+                            tracing::debug!(
+                                model = %route.key,
+                                input_tokens = in_tok,
+                                output_tokens = out_tok,
+                                "model request succeeded"
+                            );
                             return Ok(response);
                         }
                         Err(error) => error,
@@ -897,8 +920,17 @@ async fn exchange(
     .map_err(|error| Box::new(classify(&error, is_oauth)) as Box<dyn std::error::Error>)?;
     let mut first_token_ms = None;
     let mut calling = false;
+    let mut last_activity = Instant::now();
     loop {
-        let next = tokio::time::timeout(STREAM_IDLE_TIMEOUT, response.stream.next())
+        let Some(remaining) = remaining_stream_idle(last_activity, Instant::now()) else {
+            return Err(Box::new(Failure::Transient {
+                reason: "stream idle timeout".into(),
+                delay: None,
+                message: "model stream timed out waiting for data".into(),
+                http2: false,
+            }));
+        };
+        let next = tokio::time::timeout(remaining, response.stream.next())
             .await
             .map_err(|_| Failure::Transient {
                 reason: "stream idle timeout".into(),
@@ -913,12 +945,14 @@ async fn exchange(
             .map_err(|error| Box::new(classify(&error, is_oauth)) as Box<dyn std::error::Error>)?
         {
             ChatStreamEvent::Chunk(chunk) => {
+                last_activity = Instant::now();
                 if let Some(sink) = delta.as_deref_mut() {
                     sink(Delta::Text(&chunk.content));
                 }
                 first_token_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
             }
             ChatStreamEvent::ReasoningChunk(chunk) => {
+                last_activity = Instant::now();
                 if let Some(sink) = delta.as_deref_mut() {
                     sink(Delta::Reasoning(&chunk.content));
                 }
@@ -929,6 +963,7 @@ async fn exchange(
                 return output(end, first_token_ms, reported);
             }
             ChatStreamEvent::ToolCallChunk(_) => {
+                last_activity = Instant::now();
                 if !calling && let Some(sink) = delta.as_deref_mut() {
                     sink(Delta::ToolCall);
                 }
@@ -936,8 +971,10 @@ async fn exchange(
                 first_token_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
             }
             ChatStreamEvent::ThoughtSignatureChunk(_) => {
+                last_activity = Instant::now();
                 first_token_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
             }
+            // Start/Heartbeat frames are keepalives and must not reset the idle timeout.
             ChatStreamEvent::Start | ChatStreamEvent::Heartbeat => {}
         }
     }
@@ -947,6 +984,12 @@ async fn exchange(
         message: "model stream ended before completion".into(),
         http2: false,
     }))
+}
+
+fn remaining_stream_idle(last_activity: Instant, now: Instant) -> Option<Duration> {
+    STREAM_IDLE_TIMEOUT
+        .checked_sub(now.saturating_duration_since(last_activity))
+        .filter(|remaining| !remaining.is_zero())
 }
 
 fn request_options(api: ModelApi, max_tokens: usize, effort: Option<&str>) -> Result<ChatOptions> {
@@ -1236,25 +1279,32 @@ struct ReportedCache {
 
 impl ReportedCache {
     fn scan(&mut self, frame: &Value) {
-        let Some(usage) = ["/usage", "/message/usage", "/response/usage"]
-            .into_iter()
-            .find_map(|path| frame.pointer(path))
-        else {
+        let Some(usage) = [
+            "/usage",
+            "/message/usage",
+            "/response/usage",
+            "/usageMetadata",
+        ]
+        .into_iter()
+        .find_map(|path| frame.pointer(path)) else {
             return;
         };
-        let count = |paths: [&str; 3]| {
+        let count = |paths: &[&str]| {
             paths
-                .into_iter()
+                .iter()
                 .find_map(|path| usage.pointer(path))
                 .and_then(Value::as_u64)
         };
-        self.read = count([
+        self.read = count(&[
             "/cache_read_input_tokens",
             "/prompt_tokens_details/cached_tokens",
             "/input_tokens_details/cached_tokens",
+            "/prompt_cache_hit_tokens",
+            "/cached_tokens",
+            "/cachedContentTokenCount",
         ])
         .or(self.read);
-        self.creation = count([
+        self.creation = count(&[
             "/cache_creation_input_tokens",
             "/prompt_tokens_details/cache_write_tokens",
             "/input_tokens_details/cache_write_tokens",
@@ -1349,12 +1399,14 @@ fn map_usage(usage: &GenaiUsage, reported: ReportedCache) -> Option<Usage> {
         .as_ref()
         .and_then(|details| details.cached_tokens)
         .and_then(|tokens| u64::try_from(tokens).ok())
+        .filter(|&n| n > 0)
         .or(reported.read);
     let cache_creation_tokens = usage
         .prompt_tokens_details
         .as_ref()
         .and_then(|details| details.cache_creation_tokens)
         .and_then(|tokens| u64::try_from(tokens).ok())
+        .filter(|&n| n > 0)
         .or(reported.creation);
     Some(Usage {
         input_tokens,
@@ -2309,5 +2361,62 @@ mod tests {
         cooldown::clear(&cd_key);
         server.join().unwrap();
         assert!(err.downcast_ref::<QuotaParked>().is_none(), "{err}");
+    }
+
+    #[test]
+    fn reported_cache_extracts_deepseek_gemini_and_zero_counts() {
+        let mut deepseek = ReportedCache::default();
+        deepseek.scan(&json!({"usage": {"prompt_cache_hit_tokens": 420}}));
+        let genai_zero = GenaiUsage {
+            prompt_tokens: Some(1000),
+            completion_tokens: Some(20),
+            prompt_tokens_details: Some(genai::chat::PromptTokensDetails {
+                cached_tokens: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mapped_ds = map_usage(&genai_zero, deepseek).unwrap();
+        assert_eq!(mapped_ds.cached_input_tokens, Some(420));
+
+        let mut gemini = ReportedCache::default();
+        gemini.scan(&json!({"usageMetadata": {"cachedContentTokenCount": 300}}));
+        let genai_empty = GenaiUsage {
+            prompt_tokens: Some(500),
+            completion_tokens: Some(10),
+            ..Default::default()
+        };
+        let mapped_gem = map_usage(&genai_empty, gemini).unwrap();
+        assert_eq!(mapped_gem.cached_input_tokens, Some(300));
+
+        let mut zero_wire = ReportedCache::default();
+        zero_wire.scan(&json!({"usage": {"prompt_tokens_details": {"cached_tokens": 0}}}));
+        assert_eq!(
+            map_usage(&genai_empty, zero_wire)
+                .unwrap()
+                .cached_input_tokens,
+            Some(0)
+        );
+
+        let absent = ReportedCache::default();
+        assert_eq!(
+            map_usage(&genai_empty, absent).unwrap().cached_input_tokens,
+            None
+        );
+    }
+
+    #[test]
+    fn remaining_stream_idle_ignores_elapsed_beyond_limit() {
+        let start = Instant::now();
+        let active = remaining_stream_idle(start, start + Duration::from_secs(30));
+        assert_eq!(active, Some(STREAM_IDLE_TIMEOUT - Duration::from_secs(30)));
+        assert_eq!(
+            remaining_stream_idle(start, start + STREAM_IDLE_TIMEOUT),
+            None
+        );
+        assert_eq!(
+            remaining_stream_idle(start, start + STREAM_IDLE_TIMEOUT + Duration::from_secs(5)),
+            None
+        );
     }
 }

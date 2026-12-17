@@ -1,7 +1,7 @@
 [memory]
 dir = ".praxis/memories"
 
-# 项目受信任后，排在全局钩子之后运行。字段与全局 [[hooks]] 相同。
+# 项目受信任后，排在全局钩子之后运行。支持事件：before_execution、after_execution、turn_end。
 # [[hooks]]
 # event = "after_execution"
 # command = "cargo fmt --check"

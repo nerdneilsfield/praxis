@@ -29,6 +29,20 @@ theme = "auto"
 # 对话的最大宽度（列，40-200）；0 不限制，对话占满终端，左右各留 2 列。
 max_width = 0
 
+[log]
+# 日志文件级别：off、error、warn、info、debug、trace，或 EnvFilter 指令；可由 PRAXIS_LOG_FILE_LEVEL / PRAXIS_LOG / RUST_LOG 覆盖。
+file_level = "info"
+# stderr 日志级别；不设置时 daemon/proxy/acp 默认 warn，TUI 与其他 CLI 命令默认 off；可由 PRAXIS_LOG_STDERR 覆盖。
+# stderr_level = "warn"
+# stdout 日志级别；可由 PRAXIS_LOG_STDOUT 覆盖。
+stdout_level = "off"
+# 日志文件路径，支持 ~ 与环境变量；可由 PRAXIS_LOG_FILE 覆盖。不设置时写 <state_dir>/logs/praxis.log。
+# file = "~/.local/state/praxis/logs/praxis.log"
+# 轮转策略：daily（按天，如 praxis.2026-12-17.log）、hourly、never。
+rotation = "daily"
+# 保留的轮转日志文件数量；0 表示不自动清理旧文件。
+max_files = 7
+
 [agents]
 max_running = 4
 max_wake_depth = 3
@@ -46,6 +60,12 @@ on_timeout = "deny"
 # 撤销确认等待应答的时长。不设置表示一直等到有人回答。
 # timeout = "20m"
 
+[decisions.auto]
+on_timeout = "deny"
+
+# 自主模式开启请求等待用户批准的时长。不设置表示一直等到有人回答。
+# timeout = "20m"
+
 # praxis.ask_user 等待回答的时长。不设置表示一直等到用户回答或回合取消；超时按拒绝结案。这一节没有 on_timeout。
 # [decisions.question]
 # timeout = "20m"
@@ -57,7 +77,7 @@ on_timeout = "deny"
 # 主模型限流或不可用时按顺序切换的备用模型列表。
 # fallback = ["anthropic/claude-sonnet-4-6"]
 
-# 推理强度：none、minimal、low、medium、high、xhigh、max。不设置表示用模型自己的默认。
+# 推理强度：none、minimal、low、medium、high、xhigh、max、persistent（仅 openai-codex）。不设置表示用模型自己的默认。
 # effort = "medium"
 
 # 直连或非 OAuth 接口根地址。写出后不再按已登录账户自动选择模型。
@@ -86,7 +106,7 @@ on_timeout = "deny"
 # [[bridge]]
 # name = "feishu"
 # command = "praxis-feishu"
-# args = ["--config", "~/.config/praxis-feishu.toml"]
+# args = ["--env-file", "/path/to/praxis-feishu.env"]
 
 # 全局钩子，经 execution.shell 在工作区运行，事件 JSON 从标准输入读入。
 # [[hooks]]
