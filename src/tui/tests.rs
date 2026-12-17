@@ -1896,7 +1896,7 @@ fn the_conversation_and_the_input_keep_to_max_width_and_a_margin() {
         let last = row.iter().rposition(|s| s != " ");
         first.zip(last)
     };
-    for (y, row) in rows.iter().enumerate().take(30 - 6).skip(1) {
+    for (y, row) in rows.iter().enumerate().take(30 - 8).skip(1) {
         if let Some((first, last)) = column(row) {
             assert!(first >= 2 && last < 122, "row {y}: {first}..{last}");
         }
@@ -1906,15 +1906,15 @@ fn the_conversation_and_the_input_keep_to_max_width_and_a_margin() {
         .find(|row| row.contains(&"┃".to_owned()))
         .unwrap();
     assert_eq!(bar.iter().position(|s| s == "┃"), Some(2));
-    assert_eq!(rows[30 - 4][2], "╭");
-    assert_eq!(rows[30 - 4][297], "╮");
+    assert_eq!(rows[30 - 6][2], "╭");
+    assert_eq!(rows[30 - 6][297], "╮");
     assert_eq!(rows[0][2], "1");
-    assert_eq!(rows[30 - 6][2], "●");
+    assert_eq!(rows[30 - 8][2], "●");
 
     // Without a limit the text runs to the right margin.
     app.cfg.max_width = 0;
     let rows = drawn(&mut app, 300, 30);
-    let widest = rows[1..30 - 6]
+    let widest = rows[1..30 - 8]
         .iter()
         .filter_map(column)
         .map(|(_, last)| last)
@@ -1926,14 +1926,14 @@ fn the_conversation_and_the_input_keep_to_max_width_and_a_margin() {
 
     // A 40 column terminal keeps two columns free on each side.
     let rows = drawn(&mut app, 40, 30);
-    for y in (1..30 - 6).chain(30 - 4..30 - 1) {
+    for y in (1..30 - 8).chain(30 - 6..30 - 1) {
         for x in [0, 1, 38, 39] {
             assert_eq!(rows[y][x], " ", "row {y}, column {x}: {:?}", rows[y]);
         }
     }
-    assert!(rows[1..30 - 6].iter().any(|row| row[2] == "┃"));
-    assert_eq!(rows[30 - 4][2], "╭");
-    assert_eq!(rows[30 - 4][37], "╮");
+    assert!(rows[1..30 - 8].iter().any(|row| row[2] == "┃"));
+    assert_eq!(rows[30 - 6][2], "╭");
+    assert_eq!(rows[30 - 6][37], "╮");
 }
 
 #[test]

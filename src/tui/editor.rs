@@ -14,6 +14,9 @@ use ratatui::{
 use ratatui_textarea::{CursorMove, TextArea, WrapMode};
 
 const AUTO_MAX_HEIGHT: u16 = 10;
+/// An empty input shows three rows of text inside its border, but takes at
+/// most a quarter of a short screen.
+const MIN_HEIGHT: u16 = 5;
 const PASTE_LINES: usize = 10;
 const PASTE_CHARS: usize = 1000;
 
@@ -323,7 +326,9 @@ impl Editor {
             Size::Auto => self
                 .content_rows(width)
                 .saturating_add(2)
-                .clamp(3, AUTO_MAX_HEIGHT.min(room)),
+                .max(MIN_HEIGHT.min(screen / 4).max(3))
+                .min(AUTO_MAX_HEIGHT)
+                .min(room),
             Size::Half => (screen / 2).clamp(3, room),
             Size::Full => room,
         }
@@ -417,7 +422,7 @@ mod tests {
     #[test]
     fn cjk_rows_count_by_display_width() {
         let mut editor = Editor::new();
-        editor.insert("你好世界");
-        assert_eq!(editor.height(6, 24), 4);
+        editor.insert("你好世界你好世界");
+        assert_eq!(editor.height(6, 24), 6);
     }
 }
