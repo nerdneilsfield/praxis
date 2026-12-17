@@ -27,15 +27,15 @@ use crate::{
             InboxQueueResult, InboxRedirectParams, InboxRedirectResult, InboxSteerParams,
             InboxSteerResult, ModelsListParams, ScheduleAddParams, ScheduleInfo,
             ScheduleListParams, ScheduleListResult, ScheduleRemoveParams, SessionBlobParams,
-            SessionBlobResult, SessionBtwParams, SessionBtwResult, SessionCreateParams,
-            SessionCreateResult, SessionForkParams, SessionForkResult, SessionHistoryParams,
-            SessionHistoryResult, SessionIdParams, SessionNameParams, SessionNameResult,
-            SessionNotification, SessionRevertResult, SessionRunState, SessionSummary,
-            SessionWatchesParams, SessionWatchesResult, SessionsListParams, SessionsListResult,
-            TrustStatusKind, TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
-            WatchNotification, WorkspaceCompleteParams, WorkspaceCompleteResult,
-            WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceTrustParams,
-            WorkspaceTrustResult,
+            SessionBlobResult, SessionBtwCancelParams, SessionBtwParams, SessionBtwResult,
+            SessionCreateParams, SessionCreateResult, SessionForkParams, SessionForkResult,
+            SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionNameParams,
+            SessionNameResult, SessionNotification, SessionRevertResult, SessionRunState,
+            SessionSummary, SessionWatchesParams, SessionWatchesResult, SessionsListParams,
+            SessionsListResult, TrustStatusKind, TurnCancelParams, TurnCancelResult,
+            TurnStartParams, TurnStartResult, WatchNotification, WorkspaceCompleteParams,
+            WorkspaceCompleteResult, WorkspaceConfigParams, WorkspaceDiffParams,
+            WorkspaceDiffResult, WorkspaceTrustParams, WorkspaceTrustResult,
         },
     },
     schedule::format_local,
@@ -200,12 +200,19 @@ enum Msg {
     Quit,
 }
 
+struct BtwTask {
+    req_id: u64,
+    session_id: String,
+    request_id: String,
+    handle: AbortHandle,
+}
+
 struct Driver {
     app: App,
     target: RpcTarget,
     client: Option<Arc<RpcClient>>,
     tab_subs: HashMap<u64, (String, AbortHandle)>,
-    btw_tasks: HashMap<u64, AbortHandle>,
+    btw_tasks: HashMap<u64, BtwTask>,
     tabs_restored: bool,
     inbox_tx: UnboundedSender<InboxWork>,
     term: Term<BufWriter<Stdout>>,
@@ -1185,7 +1192,9 @@ impl Driver {
                 Vec::new()
             }
             Msg::BtwDone(tab, req_id, result) => {
-                self.btw_tasks.remove(&tab);
+                if self.btw_tasks.get(&tab).is_some_and(|t| t.req_id == req_id) {
+                    self.btw_tasks.remove(&tab);
+                }
                 if let Some(tab) = self.app.find(tab) {
                     tab.finish_btw(req_id, result);
                 }
@@ -2041,9 +2050,12 @@ impl Driver {
                 question,
                 history,
             } => {
-                if let Some(handle) = self.btw_tasks.remove(&tab) {
-                    handle.abort();
+                if let Some(task) = self.btw_tasks.remove(&tab) {
+                    task.handle.abort();
                 }
+                let request_id = format!("tui-{}-{tab}-{req_id}", std::process::id());
+                let task_session = session.clone();
+                let rpc_request_id = request_id.clone();
                 let handle = tokio::spawn(async move {
                     let result = async {
                         let client = rpc_connect(&target, client).await?;
@@ -2054,6 +2066,7 @@ impl Driver {
                                     session_id: session,
                                     question,
                                     history,
+                                    request_id: Some(rpc_request_id),
                                     workspace: Some(cfg.workspace.to_string_lossy().into_owned()),
                                     config: cfg_path(&cfg),
                                     origin: None,
@@ -2067,31 +2080,37 @@ impl Driver {
                     let _ = tx.send(Msg::BtwDone(tab, req_id, result));
                 })
                 .abort_handle();
-                self.btw_tasks.insert(tab, handle);
+                self.btw_tasks.insert(
+                    tab,
+                    BtwTask {
+                        req_id,
+                        session_id: task_session,
+                        request_id,
+                        handle,
+                    },
+                );
             }
             Effect::CancelBtw => {
-                if let Some(handle) = self.btw_tasks.remove(&tab) {
-                    handle.abort();
-                    if let Some(session_id) = self.app.find(tab).and_then(|t| t.session.clone()) {
-                        tokio::spawn(async move {
-                            if let Ok(client) = rpc_connect(&target, client).await {
-                                let _: std::result::Result<crate::rpc::types::EmptyResult, _> =
-                                    client
-                                        .request(
-                                            "session/btwCancel",
-                                            SessionIdParams {
-                                                session_id,
-                                                workspace: Some(
-                                                    cfg.workspace.to_string_lossy().into_owned(),
-                                                ),
-                                                config: cfg_path(&cfg),
-                                                origin: None,
-                                            },
-                                        )
-                                        .await;
-                            }
-                        });
-                    }
+                if let Some(task) = self.btw_tasks.remove(&tab) {
+                    task.handle.abort();
+                    tokio::spawn(async move {
+                        if let Ok(client) = rpc_connect(&target, client).await {
+                            let _: std::result::Result<crate::rpc::types::EmptyResult, _> = client
+                                .request(
+                                    "session/btwCancel",
+                                    SessionBtwCancelParams {
+                                        session_id: task.session_id,
+                                        request_id: Some(task.request_id),
+                                        workspace: Some(
+                                            cfg.workspace.to_string_lossy().into_owned(),
+                                        ),
+                                        config: cfg_path(&cfg),
+                                        origin: None,
+                                    },
+                                )
+                                .await;
+                        }
+                    });
                 }
             }
             Effect::Open(session) => self.open(session),
@@ -2110,33 +2129,8 @@ impl Driver {
                     let _ = tx.send(Msg::BoardDone(res));
                 });
             }
-            Effect::Close => {
-                if let Some(handle) = self.btw_tasks.remove(&tab) {
-                    handle.abort();
-                    if let Some(session_id) = self.app.find(tab).and_then(|t| t.session.clone()) {
-                        tokio::spawn(async move {
-                            if let Ok(client) = rpc_connect(&target, client).await {
-                                let _: std::result::Result<crate::rpc::types::EmptyResult, _> =
-                                    client
-                                        .request(
-                                            "session/btwCancel",
-                                            SessionIdParams {
-                                                session_id,
-                                                workspace: Some(
-                                                    cfg.workspace.to_string_lossy().into_owned(),
-                                                ),
-                                                config: cfg_path(&cfg),
-                                                origin: None,
-                                            },
-                                        )
-                                        .await;
-                            }
-                        });
-                    }
-                }
-            }
             // The app handles these itself.
-            Effect::Board => {}
+            Effect::Close | Effect::Board => {}
             Effect::Diff => {
                 tokio::spawn(async move {
                     let res = async {

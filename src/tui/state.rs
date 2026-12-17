@@ -2706,10 +2706,15 @@ impl Tab {
     pub fn restore_btw_draft(&mut self, draft: String, error: String) {
         self.btw.error = Some(error);
         self.open_btw();
-        if let Some(Popup::Btw(view)) = self.popups.last_mut()
-            && view.editor.is_blank()
-        {
-            view.editor.set(&draft);
+        if let Some(Popup::Btw(view)) = self.popups.last_mut() {
+            if view.editor.is_blank() {
+                view.editor.set(&draft);
+            } else {
+                let existing = view.editor.text();
+                if existing.trim() != draft.trim() {
+                    view.editor.set(&format!("{draft}\n\n{existing}"));
+                }
+            }
         }
     }
 

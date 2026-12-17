@@ -252,7 +252,7 @@ impl App {
                 self.cfg
                     .model
                     .clone()
-                    .or(self.tabs[self.active].model.clone()),
+                    .or_else(|| self.tabs.get(self.active).and_then(|t| t.model.clone())),
                 None,
             ),
         };
@@ -338,7 +338,9 @@ impl App {
     }
 
     /// The shown tab goes away; its session carries on in the daemon.
-    pub fn close(&mut self) {
+    pub fn close(&mut self) -> Effects {
+        let closed_id = self.tabs[self.active].id;
+        let cancel_btw = self.tabs[self.active].btw.pending.is_some();
         self.leave();
         self.tabs.remove(self.active);
         if self.tabs.is_empty() {
@@ -347,6 +349,11 @@ impl App {
         }
         self.active = self.active.min(self.tabs.len() - 1);
         self.shown();
+        if cancel_btw {
+            vec![(closed_id, Effect::CancelBtw)]
+        } else {
+            Vec::new()
+        }
     }
 
     /// A tab to look at a session of the board with.
@@ -420,7 +427,7 @@ impl App {
                 KeyCode::Char(digit @ '1'..='9') => self.switch(digit as usize - '1' as usize),
                 KeyCode::Left => self.step(false),
                 KeyCode::Right => self.step(true),
-                KeyCode::Char('w' | 'W') => self.close(),
+                KeyCode::Char('w' | 'W') => return self.close(),
                 _ => {}
             }
             return Vec::new();
@@ -436,7 +443,7 @@ impl App {
             KeyCode::Char('n') => {
                 self.new_tab(None);
             }
-            KeyCode::Char('w') => self.close(),
+            KeyCode::Char('w') => return self.close(),
             KeyCode::Char(digit @ '1'..='9') => self.switch(digit as usize - '1' as usize),
             KeyCode::Char('h') | KeyCode::Left => self.step(false),
             KeyCode::Char('l') | KeyCode::Right => self.step(true),
@@ -578,7 +585,7 @@ impl App {
                     Some(index) => self.switch(index),
                     None => out.push((id, Effect::Open(Some(session)))),
                 },
-                Effect::Close => self.close(),
+                Effect::Close => out.extend(self.close()),
                 Effect::Board => out.extend(self.open_board()),
                 effect => out.push((id, effect)),
             }

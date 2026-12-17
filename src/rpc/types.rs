@@ -686,6 +686,22 @@ pub struct SessionBtwParams {
     #[serde(default)]
     pub history: Vec<BtwTurn>,
     #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub config: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Parameters for `session/btwCancel`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionBtwCancelParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
     pub workspace: Option<String>,
     #[serde(default)]
     pub config: Option<String>,

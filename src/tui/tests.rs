@@ -3557,7 +3557,8 @@ fn btw_promotes_conversation_to_new_tab_via_ctrl_t_and_commands() {
     assert!(matches!(next_effects.as_slice(), [Effect::Btw { .. }]));
     assert_ne!(tab.btw.req_id, old_req_id);
 
-    // Restoring an unsent draft on fork failure reopens the /btw overlay with the draft.
+    // Restoring an unsent draft on fork failure reopens the /btw overlay with the draft,
+    // and preserves both drafts if another draft was typed while the fork was in flight.
     tab.popups.clear();
     tab.btw.pending = None;
     tab.restore_btw_draft("unsent follow-up".into(), "rpc offline".into());
@@ -3566,4 +3567,37 @@ fn btw_promotes_conversation_to_new_tab_via_ctrl_t_and_commands() {
         Some(popup::Popup::Btw(view)) => assert_eq!(view.editor.text(), "unsent follow-up"),
         _ => panic!("expected Popup::Btw after restore_btw_draft"),
     }
+    if let Some(popup::Popup::Btw(view)) = tab.popups.last_mut() {
+        view.editor.set("draft B");
+    }
+    tab.restore_btw_draft("draft A".into(), "rpc offline".into());
+    match tab.popups.last() {
+        Some(popup::Popup::Btw(view)) => {
+            assert_eq!(view.editor.text(), "draft A\n\ndraft B");
+        }
+        _ => panic!("expected Popup::Btw with both drafts"),
+    }
+
+    // Closing a tab (via /close or Alt+w) while /btw is running emits (tab_id, Effect::CancelBtw).
+    tab.popups.clear();
+    tab.open_btw();
+    let _ = tab.submit_btw("background question".into()).unwrap();
+    tab.popups.clear();
+    app.editor.set("/close");
+    let close_effects = app.key(key(KeyCode::Enter));
+    assert!(matches!(
+        close_effects.as_slice(),
+        [(id, Effect::CancelBtw)] if *id == tab_id
+    ));
+
+    let tab2 = app.tabs()[app.active()].id;
+    let t2 = app.find(tab2).unwrap();
+    t2.session = Some("sess-2".into());
+    t2.open_btw();
+    let _ = t2.submit_btw("another background question".into()).unwrap();
+    let alt_w_effects = app.key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT));
+    assert!(matches!(
+        alt_w_effects.as_slice(),
+        [(id, Effect::CancelBtw)] if *id == tab2
+    ));
 }

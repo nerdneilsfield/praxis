@@ -14,19 +14,20 @@ use super::{
         InboxRedirectParams, InboxRedirectResult, InboxSteerParams, InboxSteerResult,
         ModelsListParams, Origin, RpcErrorCode, RpcErrorData, ScheduleAddParams, ScheduleInfo,
         ScheduleListParams, ScheduleListResult, ScheduleRemoveParams, SessionBlobParams,
-        SessionBlobResult, SessionBtwParams, SessionBtwResult, SessionCreateParams,
-        SessionCreateResult, SessionDiscardResult, SessionEnqueueParams, SessionEvent,
-        SessionForkParams, SessionForkResult, SessionHistoryParams, SessionHistoryResult,
-        SessionIdParams, SessionNameParams, SessionNameResult, SessionPeerControlParams,
-        SessionPeerStatusResult, SessionPeersResult, SessionPendingResult,
-        SessionQuestionReplyParams, SessionReplyResult, SessionResolveParams, SessionResolveResult,
-        SessionRevertResult, SessionRunState, SessionSummary, SessionUnwatchParams,
-        SessionWatchInfo, SessionWatchParams, SessionWatchResult, SessionWatchesParams,
-        SessionWatchesResult, SessionWorktreeRemoveParams, SessionsListParams, SessionsListResult,
-        TrustStatusKind, TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
-        WorkspaceCompleteParams, WorkspaceCompleteResult, WorkspaceConfigParams,
-        WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceDiffStatus, WorkspaceListParams,
-        WorkspaceListResult, WorkspaceTrustParams, WorkspaceTrustResult,
+        SessionBlobResult, SessionBtwCancelParams, SessionBtwParams, SessionBtwResult,
+        SessionCreateParams, SessionCreateResult, SessionDiscardResult, SessionEnqueueParams,
+        SessionEvent, SessionForkParams, SessionForkResult, SessionHistoryParams,
+        SessionHistoryResult, SessionIdParams, SessionNameParams, SessionNameResult,
+        SessionPeerControlParams, SessionPeerStatusResult, SessionPeersResult,
+        SessionPendingResult, SessionQuestionReplyParams, SessionReplyResult, SessionResolveParams,
+        SessionResolveResult, SessionRevertResult, SessionRunState, SessionSummary,
+        SessionUnwatchParams, SessionWatchInfo, SessionWatchParams, SessionWatchResult,
+        SessionWatchesParams, SessionWatchesResult, SessionWorktreeRemoveParams,
+        SessionsListParams, SessionsListResult, TrustStatusKind, TurnCancelParams,
+        TurnCancelResult, TurnStartParams, TurnStartResult, WorkspaceCompleteParams,
+        WorkspaceCompleteResult, WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult,
+        WorkspaceDiffStatus, WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams,
+        WorkspaceTrustResult,
     },
 };
 use crate::{
@@ -688,7 +689,7 @@ pub(super) fn session_btw(
     check_origin(svc, ids.origin.as_ref(), Permission::Message, Some(&ws))?;
     daemon::observe_reader(svc, &mut view)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
-    let (cancel, _guard) = daemon::register_btw_cancel(svc, &ids.session_id);
+    let (cancel, _guard) = daemon::register_btw_cancel(svc, &ids.session_id, params.request_id);
     view.set_cancellation(cancel.clone());
     let mut model = view
         .model()
@@ -702,12 +703,18 @@ pub(super) fn session_btw(
 
 pub(super) fn session_btw_cancel(
     svc: &Service,
-    params: SessionIdParams,
+    params: SessionBtwCancelParams,
 ) -> std::result::Result<EmptyResult, ErrorObjectOwned> {
-    let _view = open_read_only(svc, &params)?;
-    let ws = session_workspace(svc, &params.session_id, params.workspace.as_deref())?;
-    check_origin(svc, params.origin.as_ref(), Permission::Message, Some(&ws))?;
-    daemon::cancel_btw(svc, &params.session_id);
+    let ids = SessionIdParams {
+        session_id: params.session_id,
+        workspace: params.workspace,
+        config: params.config,
+        origin: params.origin,
+    };
+    let _view = open_read_only(svc, &ids)?;
+    let ws = session_workspace(svc, &ids.session_id, ids.workspace.as_deref())?;
+    check_origin(svc, ids.origin.as_ref(), Permission::Message, Some(&ws))?;
+    daemon::cancel_btw(svc, &ids.session_id, params.request_id.as_deref());
     Ok(EmptyResult {})
 }
 
