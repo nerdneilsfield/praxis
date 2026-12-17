@@ -19,6 +19,7 @@ struct State {
     closed: bool,
     groups: Vec<i32>,
     reason: String,
+    user_cancelled: bool,
 }
 
 struct Inner {
@@ -69,6 +70,7 @@ impl Cancellation {
                 closed: false,
                 groups: Vec::new(),
                 reason: "cancelled".into(),
+                user_cancelled: false,
             }),
             wake: Condvar::new(),
         })
@@ -131,16 +133,29 @@ impl Cancellation {
     /// Move an active turn to cancelled and kill the process groups it has
     /// registered. A turn that has already completed cannot be cancelled.
     pub(crate) fn cancel(&self) -> bool {
-        self.cancel_because("cancelled")
+        self.cancel_with("cancelled", false)
+    }
+
+    pub(crate) fn cancel_by_user(&self) -> bool {
+        self.cancel_with("cancelled", true)
+    }
+
+    pub(crate) fn is_user_cancelled(&self) -> bool {
+        self.state().user_cancelled
     }
 
     /// Cancel for a stated reason. The reason is what `turn_cancelled` records.
     pub(crate) fn cancel_because(&self, reason: &str) -> bool {
+        self.cancel_with(reason, false)
+    }
+
+    fn cancel_with(&self, reason: &str, user: bool) -> bool {
         let mut state = self.state();
         if state.phase != Phase::Running {
             return false;
         }
         state.reason = reason.to_owned();
+        state.user_cancelled = user;
         state.phase = Phase::Cancelled;
         for group in &state.groups {
             kill_group(*group);

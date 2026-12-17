@@ -2376,19 +2376,14 @@ pub(crate) fn cancel_turn_op(
                 .filter(|turn| turn_id.is_none_or(|id| id == turn.id))
         };
         if let Some(turn) = target
-            && turn.cancellation.cancel()
+            && turn.cancellation.cancel_by_user()
         {
             let _events = slot.event_lock.lock().unwrap();
             let mut guard = slot.entry.lock().unwrap();
             turn.accepting_steer.store(false, Ordering::Release);
-            if guard.active.as_ref().is_none_or(|cur| cur.id == turn.id) {
+            if guard.active.as_ref().is_some_and(|cur| cur.id == turn.id) && !guard.user_paused {
                 guard.user_paused = true;
                 retain_foreign(svc, slot, &mut guard);
-                if guard.active.is_none() {
-                    clear_queue_questions(svc, slot, &mut guard, "session was paused");
-                    guard.held.clear();
-                    guard.ops.clear();
-                }
             }
             return Ok(turn.id.clone());
         }
@@ -3757,6 +3752,9 @@ fn post_steer(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
     if !active.steerable && summary.is_none() {
         return Err(format!("active turn {} does not accept steer", active.id).into());
     }
+    if summary.is_none() && !active.accepting_steer.load(Ordering::Acquire) {
+        return retain_send(svc, &slot, &mut guard, send, depth);
+    }
     let target_turn = active.id.clone();
     let event = append_inbox(
         svc,
@@ -3774,6 +3772,7 @@ fn post_steer(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
     } else if active.accepting_steer.load(Ordering::Acquire) {
         guard.steers.push_back(message);
     } else {
+        let _ = history::mark_retained(&svc.state, &slot.id, event.seq);
         return Ok(Posted {
             seq: event.seq,
             duplicate: false,
@@ -5249,6 +5248,10 @@ fn close(
     }
     let cancelled = turn.cancellation.is_cancelled();
     let cancel_reason = turn.cancellation.reason();
+    if cancelled && turn.cancellation.is_user_cancelled() && !guard.user_paused {
+        guard.user_paused = true;
+        retain_foreign(svc, slot, &mut guard);
+    }
     // Undelivered steers stay in SQLite. Flush any in-memory todo/mode
     // edits so they survive cancellation or failure; a user cancel already
     // moved other sessions' messages to retained.
@@ -6151,5 +6154,130 @@ mod tests {
         let updated = events.into_iter().find(|e| e.seq == ev.seq).unwrap();
         assert_eq!(updated.payload["target_turn"], "inbox");
         assert_eq!(updated.payload["paused"], true);
+    }
+
+    #[test]
+    fn close_after_user_cancel_pauses_session_and_post_steer_retains_when_unsteerable() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+        let ws = root.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let h = crate::history::History::create(
+            &ws,
+            &state,
+            &crate::config::SessionConfig::default(),
+            &json!({}),
+            None,
+        )
+        .unwrap();
+        let id = h.session.clone();
+        drop(h);
+
+        let svc = Service {
+            state: state.clone(),
+            settings: Arc::new(Settings::default()),
+            registry: Arc::new(Mutex::new(HashMap::new())),
+            watchers: Arc::new(Mutex::new(Vec::new())),
+            lifecycle: Arc::new(Mutex::new(())),
+            stopping: Arc::new(AtomicBool::new(false)),
+            spawned: Arc::new(Mutex::new(Vec::new())),
+            bridges: Arc::new(Mutex::new(Vec::new())),
+            btw_cancels: Arc::new(Mutex::new(HashMap::new())),
+            started: Instant::now(),
+            started_at: 0,
+            listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
+        };
+
+        // 1. User cancel beats close() or close() beats cancel_turn_op re-locking: close() still pauses and retains foreign queue.
+        let slot = slot(&svc.registry, &svc.state, &id).unwrap();
+        let turn1 = Turn::new("t1".into(), true, 0);
+        let q_seq = {
+            let _events = slot.event_lock.lock().unwrap();
+            let mut guard = slot.entry.lock().unwrap();
+            guard.active = Some(Arc::clone(&turn1));
+            guard.working = true;
+            let ev = append_inbox(
+                &svc,
+                &slot,
+                &mut guard,
+                "inbox",
+                "inbox_queued",
+                json!({"text": "foreign-q", "from": "child", "order_seq": 1}),
+                None,
+                None,
+            )
+            .unwrap();
+            guard.queue.push_back(InboxMessage {
+                seq: ev.seq,
+                images: Vec::new(),
+                text: "foreign-q".into(),
+                origin: None,
+                from: Some("child".into()),
+                from_name: None,
+                depth: 1,
+                how: "queue".into(),
+                todo: None,
+                mode: None,
+                sandbox: None,
+            });
+            ev.seq
+        };
+        assert!(turn1.cancellation.cancel_by_user());
+        let mut session = None;
+        let (next, auto) = close(
+            &svc,
+            &slot,
+            &turn1,
+            Err("turn cancelled".into()),
+            None,
+            &mut session,
+        );
+        assert!(next.is_none());
+        assert!(auto.is_none());
+        {
+            let guard = slot.entry.lock().unwrap();
+            assert!(guard.user_paused);
+            assert!(guard.active.is_none());
+        }
+        let events = crate::history::read(&svc.state, &id, 0).unwrap();
+        let retained_ev = events.into_iter().find(|e| e.seq == q_seq).unwrap();
+        assert_eq!(retained_ev.payload["target_turn"], "inbox");
+        assert_eq!(retained_ev.payload["paused"], true);
+
+        // 2. post_steer after accepting_steer=false writes paused/retained event that dismiss_op accepts.
+        let turn2 = Turn::new("t2".into(), true, 0);
+        turn2.accepting_steer.store(false, Ordering::Release);
+        {
+            let mut guard = slot.entry.lock().unwrap();
+            guard.user_paused = false;
+            guard.active = Some(Arc::clone(&turn2));
+            guard.working = true;
+        }
+        let posted = post_steer(
+            &svc,
+            &id,
+            &AgentSend {
+                text: "late-steer",
+                how: "steer",
+                from: "child",
+                from_name: None,
+                sender_depth: 0,
+                sender_turn: "c1",
+                callback: false,
+                retain_when_idle: false,
+                notify: false,
+                question_id: None,
+                origin: None,
+                claim_due_schedule: None,
+            },
+        )
+        .unwrap();
+        assert!(posted.retained);
+        let events = crate::history::read(&svc.state, &id, 0).unwrap();
+        let steer_ev = events.into_iter().find(|e| e.seq == posted.seq).unwrap();
+        assert_eq!(steer_ev.payload["target_turn"], "inbox");
+        assert_eq!(steer_ev.payload["paused"], true);
+        assert!(dismiss_op(&svc, &id, posted.seq, None, None).is_ok());
     }
 }

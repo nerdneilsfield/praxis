@@ -926,12 +926,17 @@ impl Tab {
                         self.notice(text);
                         self.plain_result = false;
                     }
-                } else if self.last_assistant_turn.as_deref() != Some(event.turn.as_str()) {
-                    if !text.is_empty() {
+                } else if !text.is_empty() {
+                    if self.last_assistant_turn.as_deref() != Some(event.turn.as_str())
+                        || self.last_answer.as_deref() != Some(text)
+                    {
                         self.assistant_message(text);
+                        self.last_assistant_turn = Some(event.turn.clone());
                     } else {
-                        self.flush_stream();
+                        self.discard_stream();
                     }
+                } else if self.last_assistant_turn.as_deref() != Some(event.turn.as_str()) {
+                    self.flush_stream();
                     self.last_assistant_turn = Some(event.turn.clone());
                 }
                 self.plain_turn = false;
@@ -1242,6 +1247,13 @@ impl Tab {
             "turn_finished" | "turn_cancelled" | "turn_failed" => {
                 if event.kind != "turn_finished" {
                     self.pause_queue();
+                }
+                if event.kind == "turn_cancelled" {
+                    for item in &mut self.inbox {
+                        if item.from.is_some() && !item.delivered {
+                            item.paused = true;
+                        }
+                    }
                 }
                 self.inbox
                     .retain(|item| !(item.delivered && item.turn.as_deref() == Some(&event.turn)));
@@ -3377,7 +3389,12 @@ impl Tab {
                     .find(|item| item.seq == seq && !item.delivered)
                     .ok_or_else(|| format!("没有待交付消息 #{seq}"))?
                     .clone();
-                if item.from.is_some() && !item.paused {
+                let retained_steer = item.kind == InboxKind::Steer
+                    && item
+                        .turn
+                        .as_deref()
+                        .is_some_and(|turn| self.ended_turns.contains(turn));
+                if item.from.is_some() && !item.paused && !retained_steer {
                     return Err("跨会话/定时消息不支持直接删除".into());
                 }
                 Ok(vec![Effect::Dismiss {

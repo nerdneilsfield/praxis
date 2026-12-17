@@ -3848,3 +3848,98 @@ fn watch_turn_finished_rejects_late_delta_and_duplicate_model_output_discards_st
         .collect();
     assert_eq!(answers, vec!["REPLY-RACE"]);
 }
+
+#[test]
+fn multi_round_tool_call_watch_turn_finished_before_final_model_output_renders_once() {
+    let mut app = app();
+    let id = app.id;
+    let tab = app.find(id).unwrap();
+    tab.begin(Some("t1".into()));
+
+    // Round 1: assistant text A followed by a tool call.
+    tab.apply(event(
+        1,
+        "t1",
+        "model_output",
+        json!([
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "STEP-A"}]},
+            {"type": "function_call", "call_id": "c1", "name": "execute", "arguments": "{\"command\":\"echo ok\"}"}
+        ]),
+    ));
+    tab.apply(event(
+        2,
+        "t1",
+        "execution_started",
+        json!({"call_id": "c1", "command": "echo ok"}),
+    ));
+    tab.apply(event(
+        3,
+        "t1",
+        "execution_finished",
+        json!({"call_id": "c1", "exit_code": 0}),
+    ));
+
+    // Round 2 streams B, then watch delivers turn_finished before round-2 model_output arrives.
+    tab.delta("FINAL-B");
+    let _ = tab.watch(event(5, "t1", "turn_finished", json!({"text": "FINAL-B"})));
+    assert!(!tab.busy);
+
+    // Late subscription events for round 2 must not render FINAL-B again.
+    tab.apply(event(
+        4,
+        "t1",
+        "model_output",
+        json!([{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "FINAL-B"}]}]),
+    ));
+    tab.apply(event(5, "t1", "turn_finished", json!({"text": "FINAL-B"})));
+
+    let answers: Vec<&str> = tab
+        .cells
+        .iter()
+        .filter_map(|cell| match cell {
+            Cell::Assistant { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answers, vec!["STEP-A", "FINAL-B"]);
+}
+
+#[test]
+fn cancelled_turn_allows_live_tui_drop_of_foreign_steer() {
+    let mut app = app();
+    let id = app.id;
+    let tab = app.find(id).unwrap();
+    tab.begin(Some("t1".into()));
+    tab.apply(event(
+        20,
+        "t1",
+        "inbox_steered",
+        json!({"text": "foreign-steer", "from": "child", "target_turn": "t1"}),
+    ));
+
+    app.editor.set("/drop #20");
+    assert!(app.key(key(KeyCode::Enter)).is_empty());
+
+    let tab = app.find(id).unwrap();
+    tab.apply(event(
+        21,
+        "t1",
+        "turn_cancelled",
+        json!({"reason": "cancelled"}),
+    ));
+    tab.ended(None);
+
+    app.editor.set("/drop #20");
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(matches!(
+        effects.as_slice(),
+        [(
+            _,
+            Effect::Dismiss {
+                seq: 20,
+                restore: false,
+                ..
+            }
+        )]
+    ));
+}
