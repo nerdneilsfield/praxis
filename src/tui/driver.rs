@@ -847,24 +847,7 @@ impl Driver {
                 if let Some(tab) = self.app.find(id)
                     && tab.session.as_deref() == Some(&session)
                 {
-                    let kind = event.kind.clone();
-                    let turn = event.turn.clone();
-                    let fresh = tab.apply(event);
-                    let over = matches!(
-                        kind.as_str(),
-                        "turn_finished" | "turn_failed" | "turn_cancelled"
-                    );
-                    let ended =
-                        over && tab.busy && tab.turn_id.as_deref().is_none_or(|id| id == turn);
-                    if fresh || ended {
-                        match kind.as_str() {
-                            "turn_started" if !tab.busy => tab.begin(Some(turn)),
-                            "turn_finished" | "turn_failed" | "turn_cancelled" => {
-                                tab.ended(None);
-                            }
-                            _ => {}
-                        }
-                    }
+                    let (fresh, over) = tab.sub_event(event);
                     if is_active {
                         tab.unseen = None;
                     }

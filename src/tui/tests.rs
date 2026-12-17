@@ -4059,3 +4059,88 @@ fn retained_foreign_steer_and_redirect_show_retained_inbox_state() {
     assert_eq!(tab.inbox_state(steer), "补充 保留");
     assert_eq!(tab.inbox_state(redirect), "改向 保留");
 }
+
+#[test]
+fn partial_delta_before_watch_turn_finished_does_not_duplicate() {
+    let mut app = app();
+    let id = app.id;
+    let tab = app.find(id).unwrap();
+    tab.begin(Some("t1".into()));
+    tab.delta("HEL");
+
+    // watch arrives ahead of model_output(seq=1) when only partial delta "HEL" has arrived.
+    let _ = tab.watch(event(2, "t1", "turn_finished", json!({"text": "HELLO"})));
+    assert!(!tab.busy);
+    assert!(!tab.accepts_delta(Some("t1")));
+
+    // Subscription then replays complete model_output("HELLO") and turn_finished("HELLO").
+    let _ = tab.sub_event(event(
+        1,
+        "t1",
+        "model_output",
+        json!([{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "HELLO"}]}]),
+    ));
+    let _ = tab.sub_event(event(2, "t1", "turn_finished", json!({"text": "HELLO"})));
+
+    let answers: Vec<&str> = tab
+        .cells
+        .iter()
+        .filter_map(|cell| match cell {
+            Cell::Assistant { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answers, vec!["HELLO"]);
+}
+
+#[test]
+fn late_sub_turn_finished_for_previous_turn_does_not_end_active_next_turn() {
+    let mut app = app();
+    let id = app.id;
+    let tab = app.find(id).unwrap();
+    tab.begin(Some("t1".into()));
+    let _ = tab.watch(event(2, "t1", "turn_finished", json!({"text": "T1-DONE"})));
+    assert!(!tab.busy);
+
+    // Next turn t2 starts before t1's subscription events finish arriving.
+    let attach = tab.watch(event(3, "t2", "turn_started", json!({"kind": "message"})));
+    assert_eq!(attach.len(), 1);
+    assert!(tab.busy);
+    assert_eq!(tab.turn_id.as_deref(), Some("t2"));
+    tab.delta("T2-LIVE");
+
+    // Subscription delivers t1's model_output and turn_finished: must not end t2 or clobber t2's stream.
+    let _ = tab.sub_event(event(
+        1,
+        "t1",
+        "model_output",
+        json!([{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "T1-DONE"}]}]),
+    ));
+    let (fresh, over) = tab.sub_event(event(2, "t1", "turn_finished", json!({"text": "T1-DONE"})));
+    assert!(fresh);
+    assert!(over);
+    assert!(tab.busy);
+    assert_eq!(tab.turn_id.as_deref(), Some("t2"));
+    assert!(tab.accepts_delta(Some("t2")));
+
+    // t2 completes cleanly and renders both T1-DONE and T2-LIVE once.
+    let _ = tab.sub_event(event(3, "t2", "turn_started", json!({"kind": "message"})));
+    let _ = tab.sub_event(event(
+        4,
+        "t2",
+        "model_output",
+        json!([{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "T2-LIVE"}]}]),
+    ));
+    let _ = tab.sub_event(event(5, "t2", "turn_finished", json!({"text": "T2-LIVE"})));
+    assert!(!tab.busy);
+
+    let answers: Vec<&str> = tab
+        .cells
+        .iter()
+        .filter_map(|cell| match cell {
+            Cell::Assistant { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answers, vec!["T1-DONE", "T2-LIVE"]);
+}

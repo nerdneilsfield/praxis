@@ -719,11 +719,16 @@ impl Tab {
 
     /// An assistant message that is complete. What the deltas already wrote
     /// is not written again.
-    fn assistant_message(&mut self, text: &str) {
-        self.flush_reasoning();
-        let stream = std::mem::take(&mut self.stream);
-        let from = if text.starts_with(&stream.text[..stream.committed]) {
-            stream.committed
+    fn assistant_message(&mut self, turn: &str, text: &str) {
+        let same_stream = self.turn_id.as_deref().is_none_or(|cur| cur == turn);
+        let from = if same_stream {
+            self.flush_reasoning();
+            let stream = std::mem::take(&mut self.stream);
+            if text.starts_with(&stream.text[..stream.committed]) {
+                stream.committed
+            } else {
+                0
+            }
         } else {
             0
         };
@@ -788,7 +793,8 @@ impl Tab {
                 // The reasoning the history keeps; a reply that streamed its
                 // own is not shown twice, and one whose answer is already on
                 // screen has no place left above it.
-                if !self.stream.reasoned
+                if self.turn_id.as_deref().is_none_or(|cur| cur == event.turn)
+                    && !self.stream.reasoned
                     && self.stream.reasoning.is_empty()
                     && self.stream.text.is_empty()
                 {
@@ -830,16 +836,19 @@ impl Tab {
                         }
                     }
                 }
+                let same_stream = self.turn_id.as_deref().is_none_or(|cur| cur == event.turn);
                 if texts.is_empty() {
-                    self.flush_stream();
+                    if same_stream {
+                        self.flush_stream();
+                    }
                 } else {
                     let combined = texts.join("\n\n");
                     if self.turn_answers.get(&event.turn).map(String::as_str)
                         != Some(combined.as_str())
                     {
-                        self.assistant_message(&combined);
+                        self.assistant_message(&event.turn, &combined);
                         self.turn_answers.insert(event.turn.clone(), combined);
-                    } else {
+                    } else if same_stream {
                         self.discard_stream();
                     }
                 }
@@ -926,8 +935,11 @@ impl Tab {
                 self.woke = None;
                 self.unseen = Some(Unseen::Done);
                 let text = payload["text"].as_str().unwrap_or_default();
+                let same_stream = self.turn_id.as_deref().is_none_or(|cur| cur == event.turn);
                 if self.plain_turn {
-                    self.flush_stream();
+                    if same_stream {
+                        self.flush_stream();
+                    }
                     if !text.is_empty() {
                         // The `result` frame of the terminal that ran the turn
                         // repeats the report, and a terminal that follows the
@@ -937,13 +949,13 @@ impl Tab {
                     }
                 } else if !text.is_empty() {
                     if self.turn_answers.get(&event.turn).map(String::as_str) != Some(text) {
-                        self.assistant_message(text);
+                        self.assistant_message(&event.turn, text);
                         self.turn_answers
                             .insert(event.turn.clone(), text.to_owned());
-                    } else {
+                    } else if same_stream {
                         self.discard_stream();
                     }
-                } else if !self.turn_answers.contains_key(&event.turn) {
+                } else if same_stream && !self.turn_answers.contains_key(&event.turn) {
                     self.flush_stream();
                 }
                 self.plain_turn = false;
@@ -1173,7 +1185,18 @@ impl Tab {
                 Unseen::Done
             });
             if self.busy && self.turn_id.as_deref().is_none_or(|id| id == turn) {
-                self.ended(None);
+                if kind == "turn_finished" {
+                    if self
+                        .stream
+                        .cells_start
+                        .is_none_or(|start| start >= self.printed)
+                    {
+                        self.discard_stream();
+                    } else {
+                        self.stream.text.truncate(self.stream.committed);
+                    }
+                }
+                self.end_state();
             }
             return Vec::new();
         }
@@ -1454,10 +1477,30 @@ impl Tab {
         self.plain_result = false;
     }
 
-    /// The worker that followed the daemon is done. A question the session
-    /// still waits for stays on screen: it ends with its `decision_resolved`.
-    pub fn ended(&mut self, error: Option<String>) {
-        self.flush_stream();
+    /// Apply one event arriving from this tab's session subscription.
+    /// Returns `(fresh, over)` where `over` is whether a turn ended.
+    pub fn sub_event(&mut self, event: Event) -> (bool, bool) {
+        let kind = event.kind.clone();
+        let turn = event.turn.clone();
+        let fresh = self.apply(event);
+        let over = matches!(
+            kind.as_str(),
+            "turn_finished" | "turn_failed" | "turn_cancelled"
+        );
+        let ended = over && self.busy && self.turn_id.as_deref().is_none_or(|id| id == turn);
+        match kind.as_str() {
+            "turn_started" if fresh && !self.busy && !self.ended_turns.contains(&turn) => {
+                self.begin(Some(turn));
+            }
+            "turn_finished" | "turn_failed" | "turn_cancelled" if ended => {
+                self.ended(None);
+            }
+            _ => {}
+        }
+        (fresh, over)
+    }
+
+    fn end_state(&mut self) {
         self.running = None;
         self.busy = false;
         self.submitting = false;
@@ -1466,6 +1509,13 @@ impl Tab {
         self.woke = None;
         self.plain_result = false;
         self.hint = None;
+    }
+
+    /// The worker that followed the daemon is done. A question the session
+    /// still waits for stays on screen: it ends with its `decision_resolved`.
+    pub fn ended(&mut self, error: Option<String>) {
+        self.flush_stream();
+        self.end_state();
         if let Some(error) = error {
             self.unseen = Some(Unseen::Failed);
             self.error(error);
