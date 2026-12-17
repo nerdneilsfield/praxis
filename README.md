@@ -11,7 +11,7 @@ Praxis 用 Rust 编写，支持 Linux 与 macOS 的 `x86_64`、`aarch64` 架构�
 
 模型拿到的系统提示很短，只说明两个常驻解释器（Bash 与 Python），并建议优先使用 code mode：用一段异步 Python 程序完成整个多步任务，并发、循环和后处理都写在程序里，只打印下一步决策需要的内容。`praxis` 库的各项能力不放在提示里，而是写成随二进制发布的内置技能（`praxis-python`、`praxis-agents`、`praxis-host`、`praxis-interpreters`、`praxis-charts`），模型按需读取；同名的全局或项目技能会覆盖内置技能。
 
-用户可以在同一个会话里按任务需要调整协作方式：通过 `praxis grill` 或 `/grill` 让模型先调研代码再发起结构化提问澄清方案，通过 `/plan` 进入只读的 `plan` 模式拟定分阶段的 Todo 步骤并等待批准后再切换到 `build` 模式执行，也可以在设置目标与检查命令后开启自主模式 `/auto` 或由 `praxis schedule` 按日程唤醒会话。模型执行的命令、钩子和后台进程运行在 `[sandbox]` 隔离环境中；用 `read-only`、`default`、`auto`、`full-access` 四个权限预设（`/permissions` 或 `--permissions`）可以按会话调整隔离与审批方式，模型本人和远程渠道都不能改动它们。需要越出隔离时，模型通过 `escalate` 向用户申请单次放行。会话还可以借助内置 `web.fetch`、历史查询与子会话编排完成调研和修改，回答里的 vega-lite 与 mermaid `pie` / `xychart` 代码块会在 TUI 中画成图表。
+用户可以在同一个会话里按任务需要调整协作方式：通过 `praxis grill` 或 `/grill` 让模型先调研代码再发起结构化提问澄清方案，通过 `/plan` 进入只读的 `plan` 模式拟定分阶段的 Todo 步骤并等待批准后再切换到 `build` 模式执行，也可以在设置目标与检查命令后开启自主模式 `/auto`（模型看得到时间预算的截止时间，等待 CI、部署等外部进度时用 `praxis.sleep` 休息而不消耗 Token，有新消息立即醒来；`openai-codex` 还可用 `persistent` 推理强度）或由 `praxis schedule` 按日程唤醒会话。模型执行的命令、钩子和后台进程运行在 `[sandbox]` 隔离环境中；用 `read-only`、`default`、`auto`、`full-access` 四个权限预设（`/permissions` 或 `--permissions`）可以按会话调整隔离与审批方式，模型本人和远程渠道都不能改动它们。需要越出隔离时，模型通过 `escalate` 向用户申请单次放行。会话还可以借助内置 `web.fetch`、历史查询与子会话编排完成调研和修改，回答里的 vega-lite 与 mermaid `pie` / `xychart` 代码块会在 TUI 中画成图表。
 
 离开电脑之后，会话仍由 Daemon 持有：编辑器通过 `praxis acp`（模型、模式与推理强度作为会话配置项暴露给编辑器）接入同一个会话，[Paseo](https://paseo.sh) 经 [paseo-praxis](https://github.com/nerdneilsfield/paseo-praxis) 插件走同一条 ACP 通道；飞书通过独立的 Bridge 进程 [praxis-feishu](https://github.com/nerdneilsfield/praxis-feishu) 接入，只能操作本机已信任的项目；[magpie-praxis](https://github.com/nerdneilsfield/magpie-praxis) 则把 magpie 的模型、指令、MCP 服务与技能写进 Praxis 的全局配置。
 
@@ -63,7 +63,7 @@ praxis --help
 
 1. 配置模型认证（二选一）
 
-   登录订阅或内置账户时，运行以下命令完成 OAuth 授权或录入 API key，凭据保存在 `$HOME/.config/praxis/auth.json`（Unix 权限 `0600`）。支持 OAuth 的账户包括 `openai-codex`、`github-copilot`、`kimi-coding`、`zcode`、`minimax-code` 与 `minimax-code-global`。传入 `--account <名称>` 可为同一 provider 保存多个账户并用 `praxis auth use` 切换，接入兼容网关可直接运行 `praxis auth login --custom`；未显式设置默认模型与 `base_url` 时，Praxis 按内置顺序选用首个已登录启用账户的默认模型。
+   登录订阅或内置账户时，运行以下命令完成 OAuth 授权或录入 API key，凭据保存在 `$HOME/.config/praxis/auth.json`（Unix 权限 `0600`）。支持 OAuth 的账户包括 `openai-codex`、`github-copilot`、`kimi-coding`、`zcode`、`minimax-code` 与 `minimax-code-global`；Praxis 在远程机器上时，把浏览器地址栏里的最终回调 URL 粘贴回终端即可完成 `openai-codex` 登录。API key 账户覆盖 OpenRouter、Vercel AI Gateway、OpenCode Zen 等路由商，DeepSeek、Moonshot、Google Gemini、xAI、Mistral、智谱、阿里百炼、小米 MiMo 等直连 API，阿里云百炼、火山方舟、曙光 SCNet 等 Coding Plan，以及 Groq、Together、Fireworks、DeepInfra、Cerebras、SiliconFlow 等推理平台，完整列表见[配置参考](docs/configuration.md#api-key-账户与内置订阅)。传入 `--account <名称>` 可为同一 provider 保存多个账户并用 `praxis auth use` 切换，接入兼容网关可直接运行 `praxis auth login --custom`；未显式设置默认模型与 `base_url` 时，Praxis 按内置顺序选用首个已登录启用账户的默认模型。
 
    ```bash
    praxis auth login openai-codex
