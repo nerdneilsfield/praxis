@@ -795,14 +795,14 @@ impl Pager {
 pub fn model_row(key: &str, search: &str, logged_in: bool, current: bool) -> PickerRow {
     let mut line = Line::from(vec![
         if logged_in {
-            Span::styled("● ", theme::fg(theme::OK))
+            Span::styled("● ", theme::fg(theme::palette().ok))
         } else {
             Span::styled("○ ", theme::muted())
         },
         Span::raw(key.to_owned()),
     ]);
     if current {
-        line.push_span(Span::styled("  当前", theme::fg(theme::VIOLET)));
+        line.push_span(Span::styled("  当前", theme::fg(theme::palette().violet)));
     }
     PickerRow {
         id: key.to_owned(),
@@ -866,7 +866,7 @@ pub fn permissions_row(name: &str, current: bool) -> PickerRow {
         .expect("a preset name");
     let mark = if current { "● " } else { "○ " };
     let style = if current {
-        theme::fg(theme::OK)
+        theme::fg(theme::palette().ok)
     } else {
         theme::muted()
     };
@@ -876,7 +876,7 @@ pub fn permissions_row(name: &str, current: bool) -> PickerRow {
         Span::styled((*text).to_owned(), theme::muted()),
     ]);
     if current {
-        line.push_span(Span::styled("  当前", theme::fg(theme::VIOLET)));
+        line.push_span(Span::styled("  当前", theme::fg(theme::palette().violet)));
     }
     PickerRow {
         id: name.to_owned(),
@@ -899,7 +899,7 @@ pub fn provider_row(
         search: search.to_owned(),
         line: Line::from(vec![
             if logged_in {
-                Span::styled("● ", theme::fg(theme::OK))
+                Span::styled("● ", theme::fg(theme::palette().ok))
             } else {
                 Span::styled("○ ", theme::muted())
             },
@@ -945,18 +945,18 @@ pub fn session_row(info: &SessionInfo) -> PickerRow {
         Span::raw(shown.to_owned()),
     ];
     if info.busy {
-        spans.push(Span::styled("  运行中", theme::fg(theme::WARN)));
+        spans.push(Span::styled("  运行中", theme::fg(theme::palette().warn)));
     }
     if info.waiting {
-        spans.push(Span::styled("  等待决定", theme::fg(theme::WARN)));
+        spans.push(Span::styled("  等待决定", theme::fg(theme::palette().warn)));
     }
     if info.failed {
-        spans.push(Span::styled("  失败", theme::fg(theme::ERROR)));
+        spans.push(Span::styled("  失败", theme::fg(theme::palette().error)));
     }
     if info.pending > 0 {
         spans.push(Span::styled(
             format!("  {} 待交付", info.pending),
-            theme::fg(theme::VIOLET),
+            theme::fg(theme::palette().violet),
         ));
     }
     if info.children > 0 {

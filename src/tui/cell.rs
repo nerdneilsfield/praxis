@@ -136,7 +136,7 @@ fn changes(files: &[Change], width: u16, detail: Detail) -> Vec<Line<'static>> {
         let room = usize::from(width).saturating_sub(usize::from(BAR_WIDTH));
         return separated(card(
             vec![Line::styled(truncate(&head, room), theme::muted())],
-            theme::ACCENT,
+            theme::palette().accent,
         ));
     }
     let mut lines = vec![Line::styled(head, theme::muted())];
@@ -166,7 +166,7 @@ fn changes(files: &[Change], width: u16, detail: Detail) -> Vec<Line<'static>> {
             lines.push(omitted(rows.len() - keep));
         }
     }
-    separated(card(lines, theme::ACCENT))
+    separated(card(lines, theme::palette().accent))
 }
 
 /// An execution that has started and not finished.
@@ -224,7 +224,11 @@ impl Exec {
     }
 
     fn color(&self) -> Color {
-        if self.failed { theme::ERROR } else { theme::OK }
+        if self.failed {
+            theme::palette().error
+        } else {
+            theme::palette().ok
+        }
     }
 
     /// The mark, the language, the first line of the code and the badges of
@@ -330,7 +334,10 @@ impl Running {
         let room = usize::from(width)
             .saturating_sub(usize::from(BAR_WIDTH) + name.len() + elapsed.len() + 4);
         let mut lines = vec![Line::from(vec![
-            Span::styled(SPINNER[frame % SPINNER.len()], theme::fg(theme::WARN)),
+            Span::styled(
+                SPINNER[frame % SPINNER.len()],
+                theme::fg(theme::palette().warn),
+            ),
             Span::raw(" "),
             Span::styled(name, theme::bold()),
             Span::raw("  "),
@@ -352,7 +359,7 @@ impl Running {
                 lines.push(omitted(source.len() - keep));
             }
         }
-        separated(card(lines, theme::WARN))
+        separated(card(lines, theme::palette().warn))
     }
 }
 
@@ -366,7 +373,7 @@ impl Cell {
                 origin,
                 images,
             } => {
-                let label = theme::fg(theme::VIOLET).add_modifier(Modifier::BOLD);
+                let label = theme::fg(theme::palette().violet).add_modifier(Modifier::BOLD);
                 let mut lines: Vec<Line<'static>> = text
                     .lines()
                     .enumerate()
@@ -391,7 +398,7 @@ impl Cell {
                 lines.extend(images.iter().enumerate().map(|(index, image)| {
                     Line::styled(format!("     {}", image.label(index + 1)), theme::muted())
                 }));
-                separated(card(lines, theme::VIOLET))
+                separated(card(lines, theme::palette().violet))
             }
             Self::Assistant { text, head } => answer(text, width, *head),
             Self::Reasoning(text) => reasoning(text, detail),
@@ -414,7 +421,7 @@ impl Cell {
                 .map(|(index, line)| {
                     Line::styled(
                         format!("{}{line}", if index == 0 { "✗ " } else { "  " }),
-                        theme::fg(theme::ERROR),
+                        theme::fg(theme::palette().error),
                     )
                 })
                 .collect(),
@@ -463,11 +470,11 @@ pub fn answer(text: &str, width: u16, head: bool) -> Vec<Line<'static>> {
             theme::accent().add_modifier(Modifier::BOLD),
         )];
         lines.extend(body);
-        separated(card(lines, theme::ACCENT))
+        separated(card(lines, theme::palette().accent))
     } else {
         let mut lines = vec![Line::default()];
         lines.extend(body);
-        card(lines, theme::ACCENT)
+        card(lines, theme::palette().accent)
     }
 }
 

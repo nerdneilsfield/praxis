@@ -5,16 +5,46 @@
 use crate::config::TuiTheme;
 use ratatui::style::{Color, Modifier, Style};
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        LazyLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
-use tui_markdown::BuiltinCodeTheme;
+use tui_markdown::CodeTheme;
 
-pub const ACCENT: Color = Color::Rgb(60, 190, 170);
-pub const VIOLET: Color = Color::Rgb(160, 140, 230);
-pub const OK: Color = Color::Rgb(90, 180, 90);
-pub const WARN: Color = Color::Rgb(220, 160, 60);
-pub const ERROR: Color = Color::Rgb(230, 90, 110);
+/// The colors of text, from the traditional Japanese palette. Each has a
+/// pale shade for dark terminals and a deep one for light terminals.
+pub struct Palette {
+    pub accent: Color,
+    pub violet: Color,
+    pub ok: Color,
+    pub warn: Color,
+    pub error: Color,
+}
+
+/// 白群, 藤紫, 若竹, 芥子 and 今様色.
+const ON_DARK: Palette = Palette {
+    accent: Color::Rgb(131, 204, 210),
+    violet: Color::Rgb(165, 154, 202),
+    ok: Color::Rgb(104, 190, 141),
+    warn: Color::Rgb(208, 175, 76),
+    error: Color::Rgb(208, 87, 107),
+};
+
+/// 納戸色, 菫色, 常磐色, 琥珀色 and 臙脂.
+const ON_LIGHT: Palette = Palette {
+    accent: Color::Rgb(0, 136, 153),
+    violet: Color::Rgb(112, 88, 163),
+    ok: Color::Rgb(0, 123, 67),
+    warn: Color::Rgb(191, 120, 62),
+    error: Color::Rgb(185, 64, 71),
+};
+
+static DARK_CODE: LazyLock<CodeTheme> =
+    LazyLock::new(|| CodeTheme::from_textmate(include_str!("theme/dark.tmTheme")).unwrap());
+static LIGHT_CODE: LazyLock<CodeTheme> =
+    LazyLock::new(|| CodeTheme::from_textmate(include_str!("theme/light.tmTheme")).unwrap());
 
 static LIGHT: AtomicBool = AtomicBool::new(false);
 
@@ -39,20 +69,24 @@ fn light() -> bool {
     LIGHT.load(Ordering::Relaxed)
 }
 
+pub fn palette() -> &'static Palette {
+    if light() { &ON_LIGHT } else { &ON_DARK }
+}
+
 pub fn code_bg() -> Color {
     if light() {
-        Color::Rgb(232, 235, 242)
+        Color::Rgb(242, 239, 230)
     } else {
-        Color::Rgb(40, 44, 56)
+        Color::Rgb(34, 39, 51)
     }
 }
 
 /// The syntax highlighting theme of code blocks, readable on `code_bg`.
-pub fn code_theme() -> BuiltinCodeTheme {
+pub fn code_theme() -> CodeTheme {
     if light() {
-        BuiltinCodeTheme::InspiredGitHub
+        LIGHT_CODE.clone()
     } else {
-        BuiltinCodeTheme::Base16OceanDark
+        DARK_CODE.clone()
     }
 }
 
@@ -61,7 +95,7 @@ pub fn muted() -> Style {
 }
 
 pub fn accent() -> Style {
-    Style::default().fg(ACCENT)
+    Style::default().fg(palette().accent)
 }
 
 pub fn bold() -> Style {
@@ -78,9 +112,18 @@ pub fn selected() -> Style {
 
 pub fn diff_color(line: &str) -> Style {
     match line.as_bytes().first() {
-        Some(b'+') => fg(OK),
-        Some(b'-') => fg(ERROR),
-        Some(b'@') => fg(VIOLET),
+        Some(b'+') => fg(palette().ok),
+        Some(b'-') => fg(palette().error),
+        Some(b'@') => fg(palette().violet),
         _ => Style::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bundled_code_themes_parse() {
+        std::sync::LazyLock::force(&super::DARK_CODE);
+        std::sync::LazyLock::force(&super::LIGHT_CODE);
     }
 }
