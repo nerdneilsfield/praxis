@@ -8,7 +8,9 @@ use ratatui::{
     text::{Line, Span},
 };
 use std::{
+    borrow::Cow,
     collections::HashMap,
+    ops::Range,
     sync::{LazyLock, Mutex},
 };
 
@@ -65,38 +67,39 @@ pub fn is_code(line: &Line<'_>) -> bool {
 }
 
 /// Replace math and mermaid diagrams by Unicode text, so that the markdown
-/// renderer below only sees plain text and code blocks. Inline math becomes
-/// text when it fits on one row; display math and diagrams become code blocks.
-/// Anything that does not render, or is wider than `width`, stays as written.
+/// renderer below only sees plain text and code blocks. Math is written
+/// `$…$`, `$$…$$`, `\(…\)`, `\[…\]` or in a `math` or `katex` block.
+/// Inline math becomes text on one row; display math becomes a code block
+/// at the top level and one row in a list or a quote. A diagram that does not render, or is wider
+/// than `width`, stays as written.
 fn typeset(text: &str, width: u16) -> (String, Vec<Vec<Line<'static>>>) {
+    let text = &*dollars(text);
     let room = usize::from(width).saturating_sub(2);
-    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     let mut diagram: Option<(String, String)> = None;
+    let mut fence: Option<String> = None;
     let mut charts = Vec::new();
-    // Replacements are fenced blocks without the `>` or list indent, so they
-    // are only made at the top level.
+    // Replacements are fenced blocks without the `>` prefix or the list
+    // indent, so they are only made at the top level.
     let mut depth = 0usize;
     for (event, range) in Parser::new_ext(text, Options::all()).into_offset_iter() {
         match event {
             Event::Start(Tag::BlockQuote(..) | Tag::List(_)) => depth += 1,
             Event::End(TagEnd::BlockQuote(..) | TagEnd::List(_)) => depth -= 1,
-            Event::InlineMath(source) => {
-                if let Some(row) = math(&source).filter(|math| !math.contains('\n')) {
-                    let escaped = row
-                        .chars()
-                        .flat_map(|c| {
-                            c.is_ascii_punctuation()
-                                .then_some('\\')
-                                .into_iter()
-                                .chain([c])
-                        })
-                        .collect();
-                    edits.push((range, escaped));
-                }
-            }
+            Event::InlineMath(source) => edits.push((range, escaped(&math(&source, true)))),
             Event::DisplayMath(source) if depth == 0 => {
-                if let Some(math) = math(&source) {
-                    edits.push((range, fenced(math.lines(), "\n\n")));
+                edits.push((range, fenced(math(&source, false).lines(), "\n\n")));
+            }
+            Event::DisplayMath(source) => edits.push((range, escaped(&math(&source, true)))),
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info)))
+                if matches!(info.split_whitespace().next(), Some("math" | "katex")) =>
+            {
+                fence = Some(String::new());
+            }
+            Event::Text(code) if let Some(source) = &mut fence => source.push_str(&code),
+            Event::End(TagEnd::CodeBlock) if let Some(source) = fence.take() => {
+                if depth == 0 {
+                    edits.push((range, fenced(math(&source, false).lines(), "")));
                 }
             }
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info)))
@@ -172,15 +175,243 @@ fn remembered(key: Key, render: impl FnOnce() -> Option<Rendered>) -> Option<Ren
     done
 }
 
-fn math(source: &str) -> Option<String> {
-    let Rendered::Text(math) = remembered((Kind::Math, source.to_owned(), 0), || {
-        let math = mdwright_latex::render_unicode_math(source).ok()?;
-        Some(Rendered::Text(math.lines().join("\n")))
-    })?
-    else {
-        return None;
+/// Math as Unicode text. mdwright lays it out, with font commands it does
+/// not take turned into Unicode letters first when it refuses them; what it
+/// still cannot lay out, and laid-out math asked for on one row, becomes one
+/// row with each command replaced by its symbol (unicodeit).
+fn math(source: &str, inline: bool) -> String {
+    let key = (Kind::Math, source.to_owned(), usize::from(inline));
+    let rendered = remembered(key, || {
+        let source = tidy(source);
+        let laid = mdwright_latex::render_unicode_math(&source)
+            .or_else(|_| mdwright_latex::render_unicode_math(&letters(&source)))
+            .ok()
+            .map(|math| math.lines().join("\n"))
+            .filter(|math| !inline || !math.contains('\n'));
+        let row = || {
+            let words: Vec<&str> = source.split_whitespace().collect();
+            unicodeit::replace(&letters(&flat(&words.join(" ")))).replace("\\ ", " ")
+        };
+        Some(Rendered::Text(laid.unwrap_or_else(row)))
+    });
+    match rendered {
+        Some(Rendered::Text(math)) => math,
+        _ => source.to_owned(),
+    }
+}
+
+/// Font commands as what they stand for: Unicode letters for `\mathbb` and
+/// its kin, the bare argument for `\text`, `\mathrm` and `\operatorname`.
+fn letters(source: &str) -> String {
+    const STYLED: [&str; 8] = [
+        "mathbb", "mathcal", "mathscr", "mathfrak", "mathbf", "mathsf", "mathtt", "mathit",
+    ];
+    const BOLD: [&str; 2] = ["boldsymbol", "bm"];
+    const PLAIN: [&str; 8] = [
+        "text",
+        "textrm",
+        "textit",
+        "textbf",
+        "textsf",
+        "mathrm",
+        "operatorname",
+        "mbox",
+    ];
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let name = &after[..after
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(after.len())];
+        let tail = &after[name.len()..];
+        let argument = group(tail);
+        match argument {
+            Some((argument, _)) if STYLED.contains(&name) || BOLD.contains(&name) => {
+                let style = if BOLD.contains(&name) { "mathbf" } else { name };
+                for c in argument.chars().filter(|c| !c.is_whitespace()) {
+                    out.push_str(&unicodeit::replace(&format!("\\{style}{{{c}}}")));
+                }
+            }
+            Some((argument, _)) if PLAIN.contains(&name) => {
+                out.push_str(&argument.replace(' ', "\\ "));
+            }
+            _ => {
+                out.push('\\');
+                out.push_str(name);
+                rest = tail;
+                continue;
+            }
+        }
+        rest = argument.map_or(tail, |(_, after)| after);
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Math laid out on one row: fractions as `a/b`, roots as `√x` and
+/// operators such as `\lim` as their names, which unicodeit would misread.
+fn flat(source: &str) -> String {
+    const OPERATORS: [&str; 26] = [
+        "lim", "liminf", "limsup", "log", "ln", "lg", "exp", "sin", "cos", "tan", "sinh", "cosh",
+        "tanh", "arcsin", "arccos", "arctan", "max", "min", "sup", "inf", "det", "arg", "deg",
+        "gcd", "dim", "ker",
+    ];
+    let bracket = |part: &str| {
+        let part = flat(part);
+        if part.chars().count() > 1 {
+            format!("({part})")
+        } else {
+            part
+        }
     };
-    Some(math)
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let name = &after[..after
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(after.len())];
+        let tail = &after[name.len()..];
+        rest = match name {
+            "frac" | "dfrac" | "tfrac"
+                if let Some((top, after)) = group(tail)
+                    && let Some((bottom, after)) = group(after) =>
+            {
+                out.push_str(&format!("{}/{}", bracket(top), bracket(bottom)));
+                after
+            }
+            "sqrt" if let Some((body, after)) = group(tail) => {
+                out.push_str(&format!("√{}", bracket(body)));
+                after
+            }
+            _ if OPERATORS.contains(&name) => {
+                out.push_str(name);
+                if !tail.starts_with(['_', '^']) {
+                    out.push(' ');
+                }
+                tail
+            }
+            _ => {
+                out.push('\\');
+                out.push_str(name);
+                tail
+            }
+        };
+    }
+    out.push_str(rest);
+    out
+}
+
+/// What mdwright misreads, written the way it reads it: spacing commands as
+/// the space it keeps (`\,` would print as a comma, `\quad` not at all) and
+/// a root over more than one symbol with brackets, as it draws no bar.
+fn tidy(source: &str) -> String {
+    let source = [
+        ("\\qquad", "\\ \\ "),
+        ("\\quad", "\\ "),
+        ("\\,", " "),
+        ("\\;", " "),
+        ("\\:", " "),
+        ("\\!", ""),
+    ]
+    .iter()
+    .fold(source.to_owned(), |source, (from, to)| {
+        source.replace(from, to)
+    });
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source.as_str();
+    while let Some(at) = rest.find("\\sqrt{") {
+        let Some((body, after)) = group(&rest[at + 5..]) else {
+            break;
+        };
+        out.push_str(&rest[..at + 5]);
+        if body.chars().filter(|c| !c.is_whitespace()).count() > 1 {
+            out.push_str(&format!("{{({})}}", tidy(body)));
+        } else {
+            out.push_str(&format!("{{{body}}}"));
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The braced group `text` starts with, and the text after it.
+fn group(text: &str) -> Option<(&str, &str)> {
+    let body = text.strip_prefix('{')?;
+    let mut depth = 0usize;
+    for (at, c) in body.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' if depth == 0 => return Some((&body[..at], &body[at + 1..])),
+            '}' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `\[…\]` and `\(…\)`, the delimiters KaTeX also takes, written as `$$…$$`
+/// and `$…$` so that the parser sees math. Code and math are left alone.
+fn dollars(text: &str) -> Cow<'_, str> {
+    if !text.contains("\\[") && !text.contains("\\(") {
+        return Cow::Borrowed(text);
+    }
+    let kept: Vec<Range<usize>> = Parser::new_ext(text, Options::all())
+        .into_offset_iter()
+        .filter(|(event, _)| {
+            matches!(
+                event,
+                Event::Code(_)
+                    | Event::Start(Tag::CodeBlock(_))
+                    | Event::InlineMath(_)
+                    | Event::DisplayMath(_)
+            )
+        })
+        .map(|(_, range)| range)
+        .collect();
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(open) = ["\\[", "\\("]
+        .iter()
+        .filter_map(|open| text[at..].find(open))
+        .min()
+        .map(|found| at + found)
+    {
+        let (close, mark) = if text[open..].starts_with("\\[") {
+            ("\\]", "$$")
+        } else {
+            ("\\)", "$")
+        };
+        let end = text[open + 2..].find(close).map(|found| open + 2 + found);
+        let Some(end) = end.filter(|_| !kept.iter().any(|range| range.contains(&open))) else {
+            out.push_str(&text[at..open + 2]);
+            at = open + 2;
+            continue;
+        };
+        out.push_str(&text[at..open]);
+        out.push_str(mark);
+        out.push_str(text[open + 2..end].trim());
+        out.push_str(mark);
+        at = end + 2;
+    }
+    out.push_str(&text[at..]);
+    Cow::Owned(out)
+}
+
+/// Text that the markdown parser shows as written.
+fn escaped(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| {
+            c.is_ascii_punctuation()
+                .then_some('\\')
+                .into_iter()
+                .chain([c])
+        })
+        .collect()
 }
 
 fn diagram_art(source: &str, room: usize) -> Option<String> {
@@ -332,6 +563,19 @@ mod tests {
     fn math_and_mermaid_become_unicode_text() {
         let markdown = "Inline: $x^2 + \\alpha_1 * 2$ and $\\mathbb{R}$, `$x^2$`.\n\n$$\n\\sum_{i=1}^{n} i = \\frac{n(n+1)}{2}\n$$\n\n```mermaid\ngraph LR\n  A[Start] --> B[End]\n```\n";
         insta::assert_snapshot!("math_and_mermaid", text(markdown, 60));
+        let notations = r#"Inline \(x_i \in \mathbb{R}\), $\text{if } x > 0$, $\frac{a+b}{2}$ and `\(code\)`.
+
+\[
+\mathrm{softmax}\left(\frac{QK^T}{\sqrt{d_k}}\right)
+\]
+
+```katex
+\int_0^1 x^2\,dx = \frac{1}{3}
+```
+
+- in a list: $$\lim_{n\to\infty} a_n = 0$$
+"#;
+        insta::assert_snapshot!("math_notations", text(notations, 60));
         // Too narrow for the diagram: the source block stays.
         assert!(text(markdown, 12).contains("graph LR"));
     }

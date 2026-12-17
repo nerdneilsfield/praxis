@@ -1,8 +1,9 @@
 ---
 source: src/tui/markdown.rs
+assertion_line: 565
 expression: "text(markdown, 60)"
 ---
-Inline: x²+α₁*2 and $\mathbb{R}$, $x^2$.
+Inline: x²+α₁*2 and ℝ, $x^2$.
 
          n(n+1)
   ∑ⁿᵢ₌₁i=──────

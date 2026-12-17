@@ -1,0 +1,16 @@
+---
+source: src/tui/markdown.rs
+assertion_line: 578
+expression: "text(notations, 60)"
+---
+Inline xᵢ∈ℝ, if x>0, (a+b)/2 and \(code\).
+
+           QKᵀ
+  softmax(─────)
+          √(dₖ)
+
+          1
+  ∫¹₀x²dx=─
+          3
+
+- in a list: lim_{n→∞} aₙ = 0
