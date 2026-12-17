@@ -1888,7 +1888,7 @@ fn the_conversation_and_the_input_keep_to_max_width_and_a_margin() {
         at: String::new(),
     });
 
-    // A 300 column terminal: the column is 120 wide and centered. The tab
+    // A 300 column terminal: the column is 120 wide and starts at the left margin. The tab
     // bar, the status line and the input span the screen inside the margin.
     let rows = drawn(&mut app, 300, 30);
     let column = |row: &Vec<String>| {
@@ -1898,14 +1898,14 @@ fn the_conversation_and_the_input_keep_to_max_width_and_a_margin() {
     };
     for (y, row) in rows.iter().enumerate().take(30 - 6).skip(1) {
         if let Some((first, last)) = column(row) {
-            assert!(first >= 90 && last < 210, "row {y}: {first}..{last}");
+            assert!(first >= 2 && last < 122, "row {y}: {first}..{last}");
         }
     }
     let bar = rows
         .iter()
         .find(|row| row.contains(&"┃".to_owned()))
         .unwrap();
-    assert_eq!(bar.iter().position(|s| s == "┃"), Some(90));
+    assert_eq!(bar.iter().position(|s| s == "┃"), Some(2));
     assert_eq!(rows[30 - 4][2], "╭");
     assert_eq!(rows[30 - 4][297], "╮");
     assert_eq!(rows[0][2], "1");
@@ -1946,10 +1946,10 @@ fn the_overview_shows_running_jobs_beside_the_column_or_over_its_corner() {
         "process_started",
         json!({"id": "p1", "command": "sleep 5", "started_at": crate::schedule::now_millis()}),
     ));
-    // A wide terminal: the panel is right of the 90..210 column, not over it.
+    // A wide terminal: the panel is right of the 2..122 column, not over it.
     let rows = drawn(&mut app, 300, 30);
     let x = overview_at(&rows).expect("panel");
-    assert!(x >= 211, "{x}");
+    assert!(x >= 123, "{x}");
     assert!(rows.iter().any(|row| row.concat().contains("sleep 5")));
     assert!(rows.iter().any(|row| row.concat().contains("+12")));
 

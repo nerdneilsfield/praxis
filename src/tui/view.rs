@@ -42,21 +42,15 @@ const HELP: &str = "F1 / ? 帮助";
 /// Columns kept empty on each side of the conversation and the input.
 const MARGIN: u16 = 2;
 
-/// Where the conversation and the input are in a terminal `total` columns
-/// wide: the first column and the width. The full-screen layout centers them;
-/// inline mode keeps them at the left.
+/// Where the conversation is in a terminal `total` columns wide: the first
+/// column and the width, at the left like the rows around it.
 fn column(app: &App, total: u16) -> (u16, u16) {
     let width = app
         .cfg
         .max_width
         .min(total.saturating_sub(2 * MARGIN))
         .max(1);
-    let x = if app.cfg.fullscreen {
-        total.saturating_sub(width) / 2
-    } else {
-        MARGIN
-    };
-    (x, width)
+    (MARGIN, width)
 }
 
 /// The first column and the width of the rows that span the screen: the
