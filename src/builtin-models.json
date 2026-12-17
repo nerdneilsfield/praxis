@@ -458,6 +458,493 @@
           }
         }
       ]
+    },
+    "openrouter": {
+      "name": "OpenRouter",
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "defaultModel": "anthropic/claude-sonnet-5.5",
+      "api": "openai-completions",
+      "apiKeyEnv": "OPENROUTER_API_KEY",
+      "models": [
+        {
+          "id": "anthropic/claude-sonnet-5.5",
+          "name": "Claude Sonnet 5.5",
+          "contextWindow": 1000000,
+          "maxTokens": 128000,
+          "cost": {
+            "input": 2,
+            "cacheRead": 0.1,
+            "output": 10
+          }
+        },
+        {
+          "id": "openai/gpt-6.2-astra",
+          "name": "GPT-6.2 Astra",
+          "contextWindow": 1050000,
+          "maxTokens": 128000,
+          "cost": {
+            "input": 8,
+            "cacheRead": 0.4,
+            "output": 40
+          }
+        }
+      ]
+    },
+    "vercel-ai-gateway": {
+      "name": "Vercel AI Gateway",
+      "baseUrl": "https://ai-gateway.vercel.sh/v1",
+      "defaultModel": "anthropic/claude-sonnet-5.5",
+      "api": "openai-completions",
+      "apiKeyEnv": "AI_GATEWAY_API_KEY",
+      "models": [
+        {
+          "id": "anthropic/claude-sonnet-5.5",
+          "name": "Claude Sonnet 5.5",
+          "contextWindow": 1000000,
+          "maxTokens": 128000,
+          "cost": {
+            "input": 2,
+            "cacheRead": 0.1,
+            "output": 10
+          }
+        },
+        {
+          "id": "anthropic/claude-opus-5.5",
+          "name": "Claude Opus 5.5",
+          "contextWindow": 1000000,
+          "maxTokens": 128000,
+          "cost": {
+            "input": 4,
+            "cacheRead": 0.2,
+            "output": 20
+          }
+        },
+        {
+          "id": "openai/gpt-6.2-astra",
+          "name": "GPT-6.2 Astra",
+          "contextWindow": 1050000,
+          "maxTokens": 128000,
+          "cost": {
+            "input": 8,
+            "cacheRead": 0.4,
+            "output": 40
+          }
+        }
+      ]
+    },
+    "opencode-zen": {
+      "name": "OpenCode Zen",
+      "baseUrl": "https://opencode.ai/inference/openai/v1",
+      "defaultModel": "kimi-k3.1-pro",
+      "api": "openai-completions",
+      "apiKeyEnv": "OPENCODE_API_KEY",
+      "models": [
+        {
+          "id": "kimi-k3.1-pro",
+          "name": "Kimi K3.1 Pro",
+          "contextWindow": 1048576,
+          "maxTokens": 131072,
+          "cost": {
+            "input": 2,
+            "cacheRead": 0.2,
+            "output": 10
+          }
+        },
+        {
+          "id": "claude-sonnet-5-5",
+          "name": "Claude Sonnet 5.5",
+          "baseUrl": "https://opencode.ai/inference/anthropic/v1",
+          "api": "anthropic-messages",
+          "contextWindow": 1000000,
+          "maxTokens": 128000,
+          "cost": {
+            "input": 2,
+            "cacheRead": 0.1,
+            "output": 10
+          }
+        },
+        {
+          "id": "claude-opus-5-5",
+          "name": "Claude Opus 5.5",
+          "baseUrl": "https://opencode.ai/inference/anthropic/v1",
+          "api": "anthropic-messages",
+          "contextWindow": 1000000,
+          "maxTokens": 128000,
+          "cost": {
+            "input": 4,
+            "cacheRead": 0.2,
+            "output": 20
+          }
+        },
+        {
+          "id": "gpt-6.2-sol",
+          "name": "GPT-6.2 Sol",
+          "api": "openai-responses",
+          "contextWindow": 1050000,
+          "maxTokens": 128000,
+          "cost": {
+            "input": 2,
+            "cacheRead": 0.1,
+            "output": 10
+          }
+        }
+      ]
+    },
+    "groq": {
+      "name": "Groq",
+      "baseUrl": "https://api.groq.com/openai/v1",
+      "defaultModel": "openai/gpt-oss-120b",
+      "api": "openai-completions",
+      "apiKeyEnv": "GROQ_API_KEY",
+      "models": [
+        {
+          "id": "openai/gpt-oss-120b",
+          "name": "GPT-OSS 120B",
+          "contextWindow": 131072,
+          "maxTokens": 65536,
+          "cost": {
+            "input": 0.33,
+            "output": 0.71
+          }
+        },
+        {
+          "id": "openai/gpt-oss-20b",
+          "name": "GPT-OSS 20B",
+          "contextWindow": 131072,
+          "maxTokens": 65536,
+          "cost": {
+            "input": 0.17,
+            "output": 0.36
+          }
+        }
+      ]
+    },
+    "cerebras": {
+      "name": "Cerebras",
+      "baseUrl": "https://api.cerebras.ai/v1",
+      "defaultModel": "gpt-oss-120b",
+      "api": "openai-completions",
+      "apiKeyEnv": "CEREBRAS_API_KEY",
+      "models": [
+        {
+          "id": "gpt-oss-120b",
+          "name": "GPT-OSS 120B",
+          "contextWindow": 131000,
+          "maxTokens": 40000,
+          "cost": {
+            "input": 0.35,
+            "output": 0.75
+          }
+        },
+        {
+          "id": "qwen-3.8-27b",
+          "name": "Qwen 3.8 27B",
+          "contextWindow": 131072,
+          "maxTokens": 40960,
+          "cost": {
+            "input": 0.99,
+            "output": 1.49
+          }
+        }
+      ]
+    },
+    "deepseek": {
+      "name": "DeepSeek",
+      "baseUrl": "https://api.deepseek.com",
+      "defaultModel": "deepseek-v4-pro",
+      "api": "openai-completions",
+      "apiKeyEnv": "DEEPSEEK_API_KEY",
+      "models": [
+        {
+          "id": "deepseek-v4-pro",
+          "name": "DeepSeek V4 Pro",
+          "contextWindow": 1000000,
+          "maxTokens": 384000,
+          "cost": {
+            "input": 0.66,
+            "cacheRead": 0.022,
+            "output": 1.98
+          }
+        },
+        {
+          "id": "deepseek-flash",
+          "name": "DeepSeek V4.1 Flash",
+          "contextWindow": 1000000,
+          "maxTokens": 384000,
+          "cost": {
+            "input": 0.15,
+            "cacheRead": 0.003,
+            "output": 0.6
+          }
+        }
+      ]
+    },
+    "moonshot": {
+      "name": "Moonshot Kimi",
+      "baseUrl": "https://api.moonshot.ai/v1",
+      "defaultModel": "kimi-k3",
+      "api": "openai-completions",
+      "apiKeyEnv": "MOONSHOT_API_KEY",
+      "models": [
+        {
+          "id": "kimi-k3",
+          "name": "Kimi K3",
+          "contextWindow": 1048576,
+          "maxTokens": 131072
+        },
+        {
+          "id": "kimi-k3.1-pro",
+          "name": "Kimi K3.1 Pro",
+          "contextWindow": 1048576,
+          "maxTokens": 131072
+        }
+      ]
+    },
+    "moonshot-cn": {
+      "name": "Moonshot Kimi CN",
+      "baseUrl": "https://api.moonshot.cn/v1",
+      "defaultModel": "kimi-k3",
+      "api": "openai-completions",
+      "apiKeyEnv": "MOONSHOT_CN_API_KEY",
+      "models": [
+        {
+          "id": "kimi-k3",
+          "name": "Kimi K3",
+          "contextWindow": 1048576,
+          "maxTokens": 131072
+        },
+        {
+          "id": "kimi-k3.1-pro",
+          "name": "Kimi K3.1 Pro",
+          "contextWindow": 1048576,
+          "maxTokens": 131072
+        }
+      ]
+    },
+    "google": {
+      "name": "Google Gemini API",
+      "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+      "defaultModel": "gemini-4-neon",
+      "api": "google-interactions",
+      "apiKeyEnv": "GEMINI_API_KEY",
+      "models": [
+        {
+          "id": "gemini-4-carbon",
+          "name": "Gemini 4 Carbon",
+          "contextWindow": 1048576,
+          "maxTokens": 65536,
+          "cost": {
+            "input": 4,
+            "cacheRead": 0.2,
+            "output": 20
+          }
+        },
+        {
+          "id": "gemini-4-neon",
+          "name": "Gemini 4 Neon",
+          "contextWindow": 1048576,
+          "maxTokens": 65536,
+          "cost": {
+            "input": 3,
+            "cacheRead": 0.15,
+            "output": 15
+          }
+        },
+        {
+          "id": "gemini-4-hydrogen",
+          "name": "Gemini 4 Hydrogen",
+          "contextWindow": 1048576,
+          "maxTokens": 65536,
+          "cost": {
+            "input": 1.5,
+            "cacheRead": 0.075,
+            "output": 7.5
+          }
+        }
+      ]
+    },
+    "zhipu-bigmodel": {
+      "name": "Zhipu BigModel",
+      "baseUrl": "https://open.bigmodel.cn/api/paas/v4",
+      "defaultModel": "glm-5.4",
+      "api": "openai-completions",
+      "apiKeyEnv": "ZHIPU_API_KEY",
+      "models": [
+        {
+          "id": "glm-5.4",
+          "name": "GLM-5.4",
+          "contextWindow": 1000000,
+          "maxTokens": 128000
+        },
+        {
+          "id": "glm-5.3",
+          "name": "GLM-5.3",
+          "contextWindow": 1000000,
+          "maxTokens": 128000
+        }
+      ]
+    },
+    "dashscope": {
+      "name": "Alibaba DashScope",
+      "baseUrl": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+      "defaultModel": "qwen4-max",
+      "api": "openai-completions",
+      "apiKeyEnv": "DASHSCOPE_API_KEY",
+      "models": [
+        {
+          "id": "qwen4-max",
+          "name": "Qwen4 Max",
+          "contextWindow": 1000000,
+          "maxTokens": 131072,
+          "cost": {
+            "input": 1.5,
+            "output": 4.5
+          }
+        },
+        {
+          "id": "qwen3.7-plus",
+          "name": "Qwen3.7 Plus",
+          "contextWindow": 1000000,
+          "maxTokens": 131072,
+          "cost": {
+            "input": 0.4,
+            "output": 1.6
+          }
+        }
+      ]
+    },
+    "dashscope-cn": {
+      "name": "Alibaba DashScope CN",
+      "baseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      "defaultModel": "qwen4-max",
+      "api": "openai-completions",
+      "apiKeyEnv": "DASHSCOPE_CN_API_KEY",
+      "models": [
+        {
+          "id": "qwen4-max",
+          "name": "Qwen4 Max",
+          "contextWindow": 1000000,
+          "maxTokens": 131072
+        },
+        {
+          "id": "qwen3.7-plus",
+          "name": "Qwen3.7 Plus",
+          "contextWindow": 1000000,
+          "maxTokens": 131072
+        }
+      ]
+    },
+    "alibaba-coding-plan": {
+      "name": "Alibaba Coding Plan",
+      "baseUrl": "https://coding-intl.dashscope.aliyuncs.com/v1",
+      "defaultModel": "qwen3.7-plus",
+      "api": "openai-completions",
+      "apiKeyEnv": "ALIBABA_CODING_PLAN_API_KEY",
+      "models": [
+        {
+          "id": "qwen3.7-plus",
+          "name": "Qwen3.7 Plus",
+          "contextWindow": 1000000,
+          "maxTokens": 65536
+        },
+        {
+          "id": "kimi-k2.5",
+          "name": "Kimi K2.5",
+          "contextWindow": 262144,
+          "maxTokens": 98304
+        },
+        {
+          "id": "glm-5",
+          "name": "GLM-5",
+          "contextWindow": 202752,
+          "maxTokens": 16384
+        }
+      ]
+    },
+    "alibaba-coding-plan-cn": {
+      "name": "Alibaba Coding Plan CN",
+      "baseUrl": "https://coding.dashscope.aliyuncs.com/v1",
+      "defaultModel": "qwen3.7-plus",
+      "api": "openai-completions",
+      "apiKeyEnv": "ALIBABA_CODING_PLAN_CN_API_KEY",
+      "models": [
+        {
+          "id": "qwen3.7-plus",
+          "name": "Qwen3.7 Plus",
+          "contextWindow": 1000000,
+          "maxTokens": 65536
+        },
+        {
+          "id": "kimi-k2.5",
+          "name": "Kimi K2.5",
+          "contextWindow": 262144,
+          "maxTokens": 98304
+        },
+        {
+          "id": "glm-5",
+          "name": "GLM-5",
+          "contextWindow": 202752,
+          "maxTokens": 16384
+        }
+      ]
+    },
+    "volcengine-coding-plan": {
+      "name": "Volcengine Ark Coding Plan",
+      "baseUrl": "https://ark.cn-beijing.volces.com/api/coding/v3",
+      "defaultModel": "ark-code-latest",
+      "api": "openai-completions",
+      "apiKeyEnv": "VOLCENGINE_CODING_PLAN_API_KEY",
+      "models": [
+        {
+          "id": "ark-code-latest",
+          "name": "Ark Code Latest",
+          "contextWindow": 256000,
+          "maxTokens": 65536
+        },
+        {
+          "id": "glm-5.4",
+          "name": "GLM-5.4",
+          "contextWindow": 1024000,
+          "maxTokens": 65536
+        },
+        {
+          "id": "deepseek-v4-pro",
+          "name": "DeepSeek V4 Pro",
+          "contextWindow": 1024000,
+          "maxTokens": 65536
+        },
+        {
+          "id": "kimi-k3.1-pro",
+          "name": "Kimi K3.1 Pro",
+          "contextWindow": 1024000,
+          "maxTokens": 65536
+        }
+      ]
+    },
+    "scnet": {
+      "name": "SCNet Token Plan",
+      "baseUrl": "https://api.scnet.cn/api/llm/v1",
+      "defaultModel": "Kimi-K2.7-Code",
+      "api": "openai-completions",
+      "apiKeyEnv": "SCNET_API_KEY",
+      "models": [
+        {
+          "id": "Kimi-K2.7-Code",
+          "name": "Kimi-K2.7-Code"
+        },
+        {
+          "id": "GLM-5.3",
+          "name": "GLM-5.3"
+        },
+        {
+          "id": "DeepSeek-V4-Pro-0813",
+          "name": "DeepSeek-V4-Pro-0813"
+        },
+        {
+          "id": "MiniMax-M2.7",
+          "name": "MiniMax-M2.7"
+        }
+      ]
     }
   }
 }

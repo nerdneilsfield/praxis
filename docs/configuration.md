@@ -64,6 +64,22 @@
 | `xiaomi-token-plan-cn` | Xiaomi Token Plan CN | `openai-completions` | `mimo-v2.6-flash` | `XIAOMI_TOKEN_PLAN_CN_API_KEY` |
 | `xiaomi-token-plan-sgp` | Xiaomi Token Plan SGP | `openai-completions` | `mimo-v2.6-flash` | `XIAOMI_TOKEN_PLAN_SGP_API_KEY` |
 | `opencode-go` | OpenCode Go | `openai-completions` | `glm-5.4` | `OPENCODE_API_KEY` |
+| `openrouter` | OpenRouter | `openai-completions` | `anthropic/claude-sonnet-5.5` | `OPENROUTER_API_KEY` |
+| `vercel-ai-gateway` | Vercel AI Gateway | `openai-completions` | `anthropic/claude-sonnet-5.5` | `AI_GATEWAY_API_KEY` |
+| `opencode-zen` | OpenCode Zen | `openai-completions` | `kimi-k3.1-pro` | `OPENCODE_API_KEY` |
+| `groq` | Groq | `openai-completions` | `openai/gpt-oss-120b` | `GROQ_API_KEY` |
+| `cerebras` | Cerebras | `openai-completions` | `gpt-oss-120b` | `CEREBRAS_API_KEY` |
+| `deepseek` | DeepSeek | `openai-completions` | `deepseek-v4-pro` | `DEEPSEEK_API_KEY` |
+| `moonshot` | Moonshot Kimi | `openai-completions` | `kimi-k3` | `MOONSHOT_API_KEY` |
+| `moonshot-cn` | Moonshot Kimi CN | `openai-completions` | `kimi-k3` | `MOONSHOT_CN_API_KEY` |
+| `google` | Google Gemini API | `google-interactions` | `gemini-4-neon` | `GEMINI_API_KEY` |
+| `zhipu-bigmodel` | Zhipu BigModel | `openai-completions` | `glm-5.4` | `ZHIPU_API_KEY` |
+| `dashscope` | Alibaba DashScope | `openai-completions` | `qwen4-max` | `DASHSCOPE_API_KEY` |
+| `dashscope-cn` | Alibaba DashScope CN | `openai-completions` | `qwen4-max` | `DASHSCOPE_CN_API_KEY` |
+| `alibaba-coding-plan` | Alibaba Coding Plan | `openai-completions` | `qwen3.7-plus` | `ALIBABA_CODING_PLAN_API_KEY` |
+| `alibaba-coding-plan-cn` | Alibaba Coding Plan CN | `openai-completions` | `qwen3.7-plus` | `ALIBABA_CODING_PLAN_CN_API_KEY` |
+| `volcengine-coding-plan` | Volcengine Ark Coding Plan | `openai-completions` | `ark-code-latest` | `VOLCENGINE_CODING_PLAN_API_KEY` |
+| `scnet` | SCNet Token Plan | `openai-completions` | `Kimi-K2.7-Code` | `SCNET_API_KEY` |
 
 ## 模型目录同步与缓存
 
