@@ -699,13 +699,14 @@ impl Tab {
         }
     }
 
-    fn flush_stream(&mut self) {
+    fn flush_stream(&mut self) -> bool {
         self.flush_reasoning();
         let stream = std::mem::take(&mut self.stream);
         let rest = &stream.text[stream.committed..];
         if !rest.trim().is_empty() {
             self.answer(rest.to_owned());
         }
+        !stream.text.trim().is_empty()
     }
 
     /// An assistant message that is complete. What the deltas already wrote
@@ -825,8 +826,11 @@ impl Tab {
                     self.flush_stream();
                 } else {
                     let combined = texts.join("\n\n");
-                    if self.last_assistant_turn.as_deref() != Some(event.turn.as_str())
-                        || self.last_answer.as_deref() != Some(combined.as_str())
+                    let already_finished = self.ended_turns.contains(&event.turn)
+                        && self.last_assistant_turn.as_deref() == Some(event.turn.as_str());
+                    if !already_finished
+                        && (self.last_assistant_turn.as_deref() != Some(event.turn.as_str())
+                            || self.last_answer.as_deref() != Some(combined.as_str()))
                     {
                         self.assistant_message(&combined);
                         self.last_assistant_turn = Some(event.turn.clone());
@@ -935,8 +939,9 @@ impl Tab {
                     } else {
                         self.discard_stream();
                     }
-                } else if self.last_assistant_turn.as_deref() != Some(event.turn.as_str()) {
-                    self.flush_stream();
+                } else if self.last_assistant_turn.as_deref() != Some(event.turn.as_str())
+                    && self.flush_stream()
+                {
                     self.last_assistant_turn = Some(event.turn.clone());
                 }
                 self.plain_turn = false;
@@ -1369,13 +1374,15 @@ impl Tab {
         match item.kind {
             InboxKind::Queue if item.paused => "已暂停",
             InboxKind::Queue => "排队",
+            InboxKind::Redirect if item.paused => "改向 保留",
             InboxKind::Redirect => "改向待交付",
             InboxKind::Steer if item.delivered => "补充 已进入",
             InboxKind::Steer
-                if item
-                    .turn
-                    .as_ref()
-                    .is_some_and(|turn| self.ended_turns.contains(turn)) =>
+                if item.paused
+                    || item
+                        .turn
+                        .as_ref()
+                        .is_some_and(|turn| self.ended_turns.contains(turn)) =>
             {
                 "补充 保留"
             }

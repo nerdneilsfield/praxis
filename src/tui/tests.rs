@@ -3943,3 +3943,78 @@ fn cancelled_turn_allows_live_tui_drop_of_foreign_steer() {
         )]
     ));
 }
+
+#[test]
+fn watch_turn_finished_before_all_multi_round_model_outputs_does_not_duplicate() {
+    let mut app = app();
+    let id = app.id;
+    let tab = app.find(id).unwrap();
+    tab.begin(Some("t1".into()));
+
+    // watch delivers turn_finished(FINAL-B) before subscription delivers either model_output(A) or model_output(B).
+    let _ = tab.watch(event(5, "t1", "turn_finished", json!({"text": "FINAL-B"})));
+    assert!(!tab.busy);
+
+    tab.apply(event(
+        1,
+        "t1",
+        "model_output",
+        json!([
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "STEP-A"}]},
+            {"type": "function_call", "call_id": "c1", "name": "execute", "arguments": "{\"command\":\"echo ok\"}"}
+        ]),
+    ));
+    tab.apply(event(
+        2,
+        "t1",
+        "execution_started",
+        json!({"call_id": "c1", "command": "echo ok"}),
+    ));
+    tab.apply(event(
+        3,
+        "t1",
+        "execution_finished",
+        json!({"call_id": "c1", "exit_code": 0}),
+    ));
+    tab.apply(event(
+        4,
+        "t1",
+        "model_output",
+        json!([{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "FINAL-B"}]}]),
+    ));
+    tab.apply(event(5, "t1", "turn_finished", json!({"text": "FINAL-B"})));
+
+    let answers: Vec<&str> = tab
+        .cells
+        .iter()
+        .filter_map(|cell| match cell {
+            Cell::Assistant { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answers, vec!["FINAL-B"]);
+}
+
+#[test]
+fn retained_foreign_steer_and_redirect_show_retained_inbox_state() {
+    let mut app = app();
+    let id = app.id;
+    let tab = app.find(id).unwrap();
+    tab.apply(event(
+        30,
+        "inbox",
+        "inbox_steered",
+        json!({"text": "retained-steer", "from": "child", "target_turn": "inbox", "paused": true}),
+    ));
+    tab.apply(event(
+        31,
+        "inbox",
+        "inbox_redirected",
+        json!({"text": "retained-redirect", "from": "child", "target_turn": "inbox", "paused": true}),
+    ));
+
+    let steer = tab.inbox.iter().find(|item| item.seq == 30).unwrap();
+    let redirect = tab.inbox.iter().find(|item| item.seq == 31).unwrap();
+    assert_eq!(tab.inbox_state(steer), "补充 保留");
+    assert_eq!(tab.inbox_state(redirect), "改向 保留");
+}
