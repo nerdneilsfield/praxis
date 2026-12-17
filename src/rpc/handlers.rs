@@ -688,13 +688,27 @@ pub(super) fn session_btw(
     check_origin(svc, ids.origin.as_ref(), Permission::Message, Some(&ws))?;
     daemon::observe_reader(svc, &mut view)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    let (cancel, _guard) = daemon::register_btw_cancel(svc, &ids.session_id);
+    view.set_cancellation(cancel.clone());
     let mut model = view
         .model()
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    model.set_cancellation(cancel);
     let text = view
         .side_question(&mut model, &params.question, &params.history)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     Ok(SessionBtwResult { text })
+}
+
+pub(super) fn session_btw_cancel(
+    svc: &Service,
+    params: SessionIdParams,
+) -> std::result::Result<EmptyResult, ErrorObjectOwned> {
+    let _view = open_read_only(svc, &params)?;
+    let ws = session_workspace(svc, &params.session_id, params.workspace.as_deref())?;
+    check_origin(svc, params.origin.as_ref(), Permission::Message, Some(&ws))?;
+    daemon::cancel_btw(svc, &params.session_id);
+    Ok(EmptyResult {})
 }
 
 pub(super) fn sessions_list(

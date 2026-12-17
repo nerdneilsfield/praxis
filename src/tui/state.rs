@@ -269,6 +269,7 @@ pub enum Effect {
         btw_turns: Vec<BtwTurn>,
         draft: Option<String>,
         from_btw: bool,
+        btw_req_id: Option<u64>,
     },
     /// `/btw`
     Btw {
@@ -2698,7 +2699,18 @@ impl Tab {
             btw_turns,
             draft,
             from_btw: true,
+            btw_req_id: Some(self.btw.req_id),
         }])
+    }
+
+    pub fn restore_btw_draft(&mut self, draft: String, error: String) {
+        self.btw.error = Some(error);
+        self.open_btw();
+        if let Some(Popup::Btw(view)) = self.popups.last_mut()
+            && view.editor.is_blank()
+        {
+            view.editor.set(&draft);
+        }
     }
 
     fn btw_popup_key(&mut self, key: KeyEvent) -> Vec<Effect> {
@@ -3130,6 +3142,7 @@ impl Tab {
                 btw_turns: Vec::new(),
                 draft: None,
                 from_btw: false,
+                btw_req_id: None,
             }],
             Command::Btw(cmd) => match cmd {
                 BtwCommand::Open => {

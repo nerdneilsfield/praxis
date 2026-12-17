@@ -464,13 +464,21 @@ fn line_level(line: &str) -> Option<u8> {
 }
 
 pub fn filter_lines_by_level(lines: &[String], min_level: u8) -> Vec<String> {
-    let mut out = Vec::with_capacity(lines.len());
     let mut keep = false;
+    filter_lines_by_level_stateful(lines, min_level, &mut keep)
+}
+
+pub fn filter_lines_by_level_stateful(
+    lines: &[String],
+    min_level: u8,
+    keep: &mut bool,
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(lines.len());
     for line in lines {
         if let Some(level) = line_level(line) {
-            keep = level <= min_level;
+            *keep = level <= min_level;
         }
-        if keep {
+        if *keep {
             out.push(line.clone());
         }
     }
@@ -482,12 +490,37 @@ pub fn read_tail_lines(
     max_lines: usize,
     min_level: Option<u8>,
 ) -> Result<Vec<String>> {
-    if max_lines == 0 || files.is_empty() {
-        return Ok(Vec::new());
+    read_tail_lines_with_state(files, max_lines, min_level).map(|(lines, _, _)| lines)
+}
+
+pub fn read_tail_lines_with_state(
+    files: &[PathBuf],
+    max_lines: usize,
+    min_level: Option<u8>,
+) -> Result<(Vec<String>, u64, bool)> {
+    let Some(latest) = files.last() else {
+        return Ok((Vec::new(), 0, false));
+    };
+    if max_lines == 0 {
+        let bytes = match fs::read(latest) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), 0, false)),
+            Err(err) => return Err(format!("{}: {err}", latest.display()).into()),
+        };
+        let offset = bytes.len() as u64;
+        let mut latest_keep = false;
+        if let Some(lvl) = min_level {
+            let text = String::from_utf8_lossy(&bytes);
+            let raw_lines: Vec<String> = text.lines().map(str::to_owned).collect();
+            let _ = filter_lines_by_level_stateful(&raw_lines, lvl, &mut latest_keep);
+        }
+        return Ok((Vec::new(), offset, latest_keep));
     }
     let mut chunks = Vec::new();
     let mut total = 0usize;
-    for path in files.iter().rev() {
+    let mut latest_offset = 0u64;
+    let mut latest_keep = false;
+    for (idx, path) in files.iter().rev().enumerate() {
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
@@ -495,10 +528,15 @@ pub fn read_tail_lines(
         };
         let text = String::from_utf8_lossy(&bytes);
         let raw_lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        let mut keep = false;
         let filtered = match min_level {
-            Some(lvl) => filter_lines_by_level(&raw_lines, lvl),
+            Some(lvl) => filter_lines_by_level_stateful(&raw_lines, lvl, &mut keep),
             None => raw_lines,
         };
+        if idx == 0 {
+            latest_offset = bytes.len() as u64;
+            latest_keep = keep;
+        }
         total += filtered.len();
         chunks.push(filtered);
         if total >= max_lines {
@@ -513,7 +551,7 @@ pub fn read_tail_lines(
         let drop_n = combined.len() - max_lines;
         combined.drain(..drop_n);
     }
-    Ok(combined)
+    Ok((combined, latest_offset, latest_keep))
 }
 
 pub fn read_single_file_tail(
@@ -565,8 +603,9 @@ pub fn resolve_target_files(
 #[cfg(test)]
 mod tests {
     use super::{
-        build_file_appender, filter_lines_by_level, list_log_files, parse_filter, read_tail_lines,
-        resolve_file_level_from, resolve_stream_level_from,
+        build_file_appender, filter_lines_by_level, filter_lines_by_level_stateful, list_log_files,
+        parse_filter, read_tail_lines, read_tail_lines_with_state, resolve_file_level_from,
+        resolve_stream_level_from,
     };
     use crate::config::LogRotation;
     use std::{fs, io::Write};
@@ -728,6 +767,30 @@ mod tests {
         assert_eq!(
             filter_lines_by_level(&lines, 1),
             vec!["2026-12-17T10:00:01Z  WARN praxis: keep", "  detail-kept"]
+        );
+
+        let mut keep = false;
+        assert_eq!(
+            filter_lines_by_level_stateful(&lines[..3], 1, &mut keep),
+            vec!["2026-12-17T10:00:01Z  WARN praxis: keep"]
+        );
+        assert!(keep);
+        assert_eq!(
+            filter_lines_by_level_stateful(&lines[3..], 1, &mut keep),
+            vec!["  detail-kept"]
+        );
+
+        let (tail_state, offset, final_keep) =
+            read_tail_lines_with_state(&paths, 10, Some(0)).unwrap();
+        assert_eq!(
+            offset,
+            fs::metadata(&f2).unwrap().len(),
+            "offset must match latest file bytes"
+        );
+        assert!(final_keep);
+        assert_eq!(
+            tail_state,
+            vec!["2026-12-17T10:01:00Z ERROR praxis::daemon: err-1"]
         );
     }
 }

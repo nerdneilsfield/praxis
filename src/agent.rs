@@ -3036,6 +3036,7 @@ impl Session {
             "store": false,
             "stream": true
         }))?;
+        self.cancellation.check()?;
         self.record_response_usage(&response, "btw", Some("btw"))?;
         Ok(final_text(&response.output))
     }

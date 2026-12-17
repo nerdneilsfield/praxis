@@ -1920,7 +1920,8 @@ fn logs_command(
             out(format!("no log file at {}", display_path.display()))?;
             return Ok(());
         }
-        let initial = praxis::logging::read_tail_lines(&files, lines, min_level)?;
+        let (initial, mut offset, mut level_keep) =
+            praxis::logging::read_tail_lines_with_state(&files, lines, min_level)?;
         for line in initial {
             out(line)?;
         }
@@ -1928,10 +1929,6 @@ fn logs_command(
             return Ok(());
         }
         let mut current_path = files.last().cloned();
-        let mut offset = current_path
-            .as_ref()
-            .and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()))
-            .unwrap_or(0);
         let mut pending = String::new();
         loop {
             std::thread::sleep(std::time::Duration::from_millis(250));
@@ -1941,6 +1938,7 @@ fn logs_command(
             if next_path != current_path {
                 current_path = next_path;
                 offset = 0;
+                level_keep = false;
                 pending.clear();
             }
             let Some(ref path) = current_path else {
@@ -1951,6 +1949,7 @@ fn logs_command(
             };
             if meta.len() < offset {
                 offset = 0;
+                level_keep = false;
                 pending.clear();
             }
             if meta.len() > offset {
@@ -1965,7 +1964,11 @@ fn logs_command(
                     pending.drain(..=last_nl);
                     let raw: Vec<String> = complete.lines().map(str::to_owned).collect();
                     let filtered = match min_level {
-                        Some(lvl) => praxis::logging::filter_lines_by_level(&raw, lvl),
+                        Some(lvl) => praxis::logging::filter_lines_by_level_stateful(
+                            &raw,
+                            lvl,
+                            &mut level_keep,
+                        ),
                         None => raw,
                     };
                     for line in filtered {

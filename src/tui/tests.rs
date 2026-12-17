@@ -3487,6 +3487,7 @@ fn btw_promotes_conversation_to_new_tab_via_ctrl_t_and_commands() {
                 btw_turns,
                 draft,
                 from_btw,
+                ..
             },
         ),
     ] = effects.as_slice()
@@ -3542,8 +3543,27 @@ fn btw_promotes_conversation_to_new_tab_via_ctrl_t_and_commands() {
             Effect::Fork {
                 prompt: None,
                 from_btw: true,
+                btw_req_id: Some(_),
                 ..
             }
         )]
     ));
+
+    // If a newer /btw starts while an older fork is in flight, its req_id changes.
+    let tab = app.find(tab_id).unwrap();
+    let old_req_id = tab.btw.req_id;
+    tab.open_btw();
+    let next_effects = tab.submit_btw("newer question".into()).unwrap();
+    assert!(matches!(next_effects.as_slice(), [Effect::Btw { .. }]));
+    assert_ne!(tab.btw.req_id, old_req_id);
+
+    // Restoring an unsent draft on fork failure reopens the /btw overlay with the draft.
+    tab.popups.clear();
+    tab.btw.pending = None;
+    tab.restore_btw_draft("unsent follow-up".into(), "rpc offline".into());
+    assert_eq!(tab.btw.error.as_deref(), Some("rpc offline"));
+    match tab.popups.last() {
+        Some(popup::Popup::Btw(view)) => assert_eq!(view.editor.text(), "unsent follow-up"),
+        _ => panic!("expected Popup::Btw after restore_btw_draft"),
+    }
 }

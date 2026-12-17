@@ -335,12 +335,12 @@ impl RpcClient {
     }
 }
 
-/// Remote command run over SSH so user environment files (`~/.profile`,
-/// `~/.local/bin/env`, `~/.cargo/env`), standard user/Homebrew bin directories,
-/// and the remote default login shell profile are loaded before invoking
-/// `praxis daemon proxy`, with an interactive fallback for `bash`/`zsh` when
-/// `praxis` is only configured in `~/.bashrc` or `~/.zshrc`.
-const REMOTE_PROXY_COMMAND: &str = r#"exec sh -c 'for f in "$HOME/.profile" "$HOME/.local/bin/env" "$HOME/.cargo/env"; do [ -r "$f" ] && . "$f" >/dev/null 2>&1; done; for d in "$HOME/.local/bin" "$HOME/.cargo/bin" /opt/homebrew/bin /home/linuxbrew/.linuxbrew/bin "$HOME/.linuxbrew/bin" /usr/local/bin; do case ":$PATH:" in *":$d:"*) ;; *) [ -d "$d" ] && PATH="$PATH:$d" ;; esac; done; export PATH; s="${SHELL:-/bin/sh}"; export SHELL="$s"; case "${s##*/}" in bash|zsh) exec "$s" -l -c "command -v praxis >/dev/null 2>&1 || exec \"\$SHELL\" -i -c \"exec praxis daemon proxy\"; exec praxis daemon proxy" ;; *) exec "$s" -l -c "exec praxis daemon proxy" ;; esac'"#;
+/// Remote command run over SSH so POSIX env files (`~/.local/bin/env`,
+/// `~/.cargo/env`), standard user/Homebrew bin directories, and the remote
+/// default login shell profile (which reads `~/.profile` in `$SHELL`) are
+/// loaded before invoking `praxis daemon proxy`, with an interactive fallback
+/// for `bash`/`zsh` when `praxis` is only configured in `~/.bashrc` or `~/.zshrc`.
+const REMOTE_PROXY_COMMAND: &str = r#"exec sh -c 'for f in "$HOME/.local/bin/env" "$HOME/.cargo/env"; do [ -r "$f" ] && . "$f" >/dev/null 2>&1; done; for d in "$HOME/.local/bin" "$HOME/.cargo/bin" /opt/homebrew/bin /home/linuxbrew/.linuxbrew/bin "$HOME/.linuxbrew/bin" /usr/local/bin; do case ":$PATH:" in *":$d:"*) ;; *) [ -d "$d" ] && PATH="$PATH:$d" ;; esac; done; export PATH; s="${SHELL:-/bin/sh}"; export SHELL="$s"; case "${s##*/}" in bash|zsh) exec "$s" -l -c "command -v praxis >/dev/null 2>&1 || exec \"\$SHELL\" -i -c \"exec praxis daemon proxy\"; exec praxis daemon proxy" ;; *) exec "$s" -l -c "exec praxis daemon proxy" ;; esac'"#;
 
 /// Where a client sends JSON-RPC requests: local `daemon.sock` or `ssh -T -- HOST`
 /// running `praxis daemon proxy` inside the remote default login shell.

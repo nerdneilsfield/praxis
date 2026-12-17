@@ -180,6 +180,7 @@ enum Msg {
         prompt: Option<String>,
         draft: Option<String>,
         from_btw: bool,
+        btw_req_id: Option<u64>,
     },
     BtwDone(u64, u64, std::result::Result<String, String>),
     PeekDone(String, Selection, Vec<history::Event>, Option<String>),
@@ -1196,10 +1197,15 @@ impl Driver {
                 prompt,
                 draft,
                 from_btw,
+                btw_req_id,
             } => {
                 match result {
                     Ok(fork) => {
-                        if from_btw && let Some(source) = self.app.find(source_tab) {
+                        if from_btw
+                            && let Some(source) = self.app.find(source_tab)
+                            && source.btw.pending.is_none()
+                            && btw_req_id.is_some_and(|id| source.btw.req_id == id)
+                        {
                             let _ = source.clear_btw();
                         }
                         self.open(Some(fork.clone()));
@@ -1216,7 +1222,15 @@ impl Driver {
                             format!("已分叉 · {short}")
                         });
                     }
-                    Err(error) => self.app.hint = Some(error),
+                    Err(error) => {
+                        self.app.hint = Some(error.clone());
+                        if from_btw
+                            && let Some(draft) = draft
+                            && let Some(source) = self.app.find(source_tab)
+                        {
+                            source.restore_btw_draft(draft, error);
+                        }
+                    }
                 }
                 Vec::new()
             }
@@ -1987,6 +2001,7 @@ impl Driver {
                 btw_turns,
                 draft,
                 from_btw,
+                btw_req_id,
             } => {
                 tokio::spawn(async move {
                     let res = async {
@@ -2016,6 +2031,7 @@ impl Driver {
                         prompt,
                         draft,
                         from_btw,
+                        btw_req_id,
                     });
                 });
             }
@@ -2056,6 +2072,26 @@ impl Driver {
             Effect::CancelBtw => {
                 if let Some(handle) = self.btw_tasks.remove(&tab) {
                     handle.abort();
+                    if let Some(session_id) = self.app.find(tab).and_then(|t| t.session.clone()) {
+                        tokio::spawn(async move {
+                            if let Ok(client) = rpc_connect(&target, client).await {
+                                let _: std::result::Result<crate::rpc::types::EmptyResult, _> =
+                                    client
+                                        .request(
+                                            "session/btwCancel",
+                                            SessionIdParams {
+                                                session_id,
+                                                workspace: Some(
+                                                    cfg.workspace.to_string_lossy().into_owned(),
+                                                ),
+                                                config: cfg_path(&cfg),
+                                                origin: None,
+                                            },
+                                        )
+                                        .await;
+                            }
+                        });
+                    }
                 }
             }
             Effect::Open(session) => self.open(session),
@@ -2077,6 +2113,26 @@ impl Driver {
             Effect::Close => {
                 if let Some(handle) = self.btw_tasks.remove(&tab) {
                     handle.abort();
+                    if let Some(session_id) = self.app.find(tab).and_then(|t| t.session.clone()) {
+                        tokio::spawn(async move {
+                            if let Ok(client) = rpc_connect(&target, client).await {
+                                let _: std::result::Result<crate::rpc::types::EmptyResult, _> =
+                                    client
+                                        .request(
+                                            "session/btwCancel",
+                                            SessionIdParams {
+                                                session_id,
+                                                workspace: Some(
+                                                    cfg.workspace.to_string_lossy().into_owned(),
+                                                ),
+                                                config: cfg_path(&cfg),
+                                                origin: None,
+                                            },
+                                        )
+                                        .await;
+                            }
+                        });
+                    }
                 }
             }
             // The app handles these itself.

@@ -207,6 +207,8 @@ pub(crate) struct BridgeRuntime {
 }
 
 /// What every connection and every writer thread of one daemon shares.
+type BtwCancels = Arc<Mutex<HashMap<String, (u64, Cancellation)>>>;
+
 #[derive(Clone)]
 pub(crate) struct Service {
     pub(crate) state: PathBuf,
@@ -217,11 +219,62 @@ pub(crate) struct Service {
     pub(crate) stopping: Arc<AtomicBool>,
     spawned: Arc<Mutex<Vec<Spawned>>>,
     bridges: Arc<Mutex<Vec<BridgeRuntime>>>,
+    btw_cancels: BtwCancels,
     started: Instant,
     started_at: i64,
     /// Shut down to wake the accept loop; this works even when the socket
     /// file is gone.
     listener: Arc<UnixListener>,
+}
+
+pub(crate) struct BtwCancelGuard {
+    cancels: BtwCancels,
+    session: String,
+    token_id: u64,
+}
+
+impl Drop for BtwCancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.cancels.lock()
+            && map
+                .get(&self.session)
+                .is_some_and(|(id, _)| *id == self.token_id)
+        {
+            map.remove(&self.session);
+        }
+    }
+}
+
+pub(crate) fn register_btw_cancel(
+    svc: &Service,
+    session_id: &str,
+) -> (Cancellation, BtwCancelGuard) {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let token_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let cancel = Cancellation::new();
+    let prev = {
+        let mut map = svc.btw_cancels.lock().unwrap();
+        map.insert(session_id.to_owned(), (token_id, cancel.clone()))
+    };
+    if let Some((_, old)) = prev {
+        old.cancel();
+    }
+    let guard = BtwCancelGuard {
+        cancels: Arc::clone(&svc.btw_cancels),
+        session: session_id.to_owned(),
+        token_id,
+    };
+    (cancel, guard)
+}
+
+pub(crate) fn cancel_btw(svc: &Service, session_id: &str) -> bool {
+    let cancel = svc
+        .btw_cancels
+        .lock()
+        .unwrap()
+        .get(session_id)
+        .map(|(_, c)| c.clone());
+    cancel.is_some_and(|c| c.cancel())
 }
 
 /// A connection that follows the lifecycle of every session, or of the
@@ -518,6 +571,7 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
         stopping: Arc::new(AtomicBool::new(false)),
         spawned: Arc::new(Mutex::new(Vec::new())),
         bridges: Arc::new(Mutex::new(Vec::new())),
+        btw_cancels: Arc::new(Mutex::new(HashMap::new())),
         started: Instant::now(),
         started_at: crate::schedule::now_millis(),
         listener: Arc::clone(&listener),
@@ -5740,6 +5794,7 @@ mod tests {
             stopping: Arc::new(AtomicBool::new(false)),
             spawned: Arc::new(Mutex::new(Vec::new())),
             bridges: Arc::new(Mutex::new(Vec::new())),
+            btw_cancels: Arc::new(Mutex::new(HashMap::new())),
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
@@ -5841,11 +5896,46 @@ mod tests {
             stopping: Arc::new(AtomicBool::new(false)),
             spawned: Arc::new(Mutex::new(Vec::new())),
             bridges: Arc::new(Mutex::new(Vec::new())),
+            btw_cancels: Arc::new(Mutex::new(HashMap::new())),
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
         };
         let result = status(&svc, true, None).unwrap();
         assert_eq!(result.counts.workspaces, 2);
+    }
+
+    #[test]
+    fn register_btw_cancel_cancels_overlapping_token_and_guards_newer_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+        let svc = Service {
+            state: state.clone(),
+            settings: Arc::new(Settings::default()),
+            registry: Arc::new(Mutex::new(HashMap::new())),
+            watchers: Arc::new(Mutex::new(Vec::new())),
+            lifecycle: Arc::new(Mutex::new(())),
+            stopping: Arc::new(AtomicBool::new(false)),
+            spawned: Arc::new(Mutex::new(Vec::new())),
+            bridges: Arc::new(Mutex::new(Vec::new())),
+            btw_cancels: Arc::new(Mutex::new(HashMap::new())),
+            started: Instant::now(),
+            started_at: 0,
+            listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
+        };
+
+        let (first, guard1) = register_btw_cancel(&svc, "s1");
+        let (second, guard2) = register_btw_cancel(&svc, "s1");
+        assert!(first.is_cancelled());
+        assert!(!second.is_cancelled());
+
+        // Dropping the superseded guard must not remove the active second token.
+        drop(guard1);
+        assert!(cancel_btw(&svc, "s1"));
+        assert!(second.is_cancelled());
+
+        drop(guard2);
+        assert!(!cancel_btw(&svc, "s1"));
     }
 }

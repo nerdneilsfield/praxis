@@ -155,6 +155,12 @@ pub fn document() -> Value {
     add("session/btw", p, r);
 
     let p = generator
+        .subschema_for::<types::SessionIdParams>()
+        .to_value();
+    let r = generator.subschema_for::<types::EmptyResult>().to_value();
+    add("session/btwCancel", p, r);
+
+    let p = generator
         .subschema_for::<types::SessionsListParams>()
         .to_value();
     let r = generator
