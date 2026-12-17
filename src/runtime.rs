@@ -592,7 +592,8 @@ impl Kernels {
                         | Request::GroupMembers { .. }
                         | Request::GroupSend { .. }
                         | Request::GroupWait { .. }
-                        | Request::GroupCancel { .. } => {
+                        | Request::GroupCancel { .. }
+                        | Request::Sleep { .. } => {
                             serve_session(stream, req, history, hosted, agents)?;
                         }
                         Request::UserAsk { questions } => {
@@ -968,6 +969,7 @@ impl Kernels {
                                     | Request::GroupSend { .. }
                                     | Request::GroupWait { .. }
                                     | Request::GroupCancel { .. }
+                                    | Request::Sleep { .. }
                                     | Request::McpServers
                                     | Request::McpTools { .. }
                                     | Request::McpCall { .. }
@@ -1895,6 +1897,19 @@ fn serve_session(
                 stream_daemon_group_wait(&state, &caller, &name, any, timeout, cancel, stream);
             });
         }
+        Request::Sleep { duration } if duration > MAX_SLEEP_MS => host::respond(
+            stream,
+            Err(host::failure("invalid", "sleep is limited to 12 hours")),
+        ),
+        Request::Sleep { duration } => {
+            let state = history.state.clone();
+            let caller = history.session.clone();
+            let after = history.last_seq();
+            let cancel = history.cancellation().clone();
+            thread::spawn(move || {
+                stream_daemon_sleep(&state, &caller, after, duration, cancel, stream);
+            });
+        }
         Request::GroupCancel { name } => {
             let result = daemon_call::<_, GroupCancelResult>(
                 &history.state,
@@ -1956,7 +1971,8 @@ fn serve_local_session(
         | Request::GroupMembers { .. }
         | Request::GroupSend { .. }
         | Request::GroupWait { .. }
-        | Request::GroupCancel { .. } => host::respond(
+        | Request::GroupCancel { .. }
+        | Request::Sleep { .. } => host::respond(
             stream,
             Err(host::failure("invalid", "not available without a daemon")),
         ),
@@ -2271,6 +2287,85 @@ fn stream_daemon_ask(
                     "session.ask ended without an answer",
                 )),
             ),
+        }
+    });
+}
+
+const MAX_SLEEP_MS: u64 = 12 * 60 * 60 * 1000;
+
+/// Rest until `duration` milliseconds pass or a message reaches this session.
+/// Nothing is sent to the model meanwhile.
+fn stream_daemon_sleep(
+    state: &Path,
+    caller: &str,
+    after: i64,
+    duration: u64,
+    cancel: Cancellation,
+    stream: UnixStream,
+) {
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return;
+    };
+    rt.block_on(async {
+        let client = match connect_host_rpc(state).await {
+            Ok(client) => client,
+            Err(error) => {
+                host::respond(stream, Err(error));
+                return;
+            }
+        };
+        let mut sub = match client
+            .subscribe::<_, SessionNotification>(
+                "session/events",
+                PeerEventsParams {
+                    session_id: caller.to_owned(),
+                    target: caller.to_owned(),
+                    after: Some(after),
+                },
+                "session/events/unwatch",
+            )
+            .await
+        {
+            Ok(sub) => sub,
+            Err(error) => {
+                host::respond(stream, Err(rpc_failure(error)));
+                return;
+            }
+        };
+        let started = Instant::now();
+        let woken = tokio::time::timeout(Duration::from_millis(duration), async {
+            loop {
+                match next_sub_item(&mut sub, &cancel, &stream).await {
+                    Some(Ok(SessionNotification::Event { kind, .. }))
+                        if matches!(
+                            kind.as_str(),
+                            "inbox_queued" | "inbox_steered" | "inbox_redirected"
+                        ) =>
+                    {
+                        return Some(Ok(()));
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => return Some(Err(error)),
+                    None => return None,
+                }
+            }
+        })
+        .await;
+        let elapsed = started.elapsed().as_secs_f64();
+        match woken {
+            Ok(Some(Ok(()))) => {
+                host::respond(stream, Ok(json!({"elapsed": elapsed, "woken": true})))
+            }
+            Ok(Some(Err(error))) => host::respond(stream, Err(error.into())),
+            Ok(None) if cancel.is_cancelled() || peer_closed(&stream) => {}
+            Ok(None) => host::respond(
+                stream,
+                Err(host::failure("failed", "sleep lost its event stream")),
+            ),
+            Err(_) => host::respond(stream, Ok(json!({"elapsed": elapsed, "woken": false}))),
         }
     });
 }

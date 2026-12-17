@@ -19,6 +19,7 @@ praxis host agent send (ID|parent) TEXT --how queue|steer|redirect
 praxis host session context | fold [--through SEQ] | unfold | compact [--instructions TEXT] | pin SEQ | unpin SEQ
 praxis host schedule add (--at SPEC | --every DURATION | --cron EXPR) [--session ID] PROMPT | list | rm ID
 praxis host web fetch [--raw] URL
+praxis host sleep SECONDS      # rest without using tokens, at most 12 h; a new message for this session ends it early (needs the daemon)
 ```
 
 Examples:

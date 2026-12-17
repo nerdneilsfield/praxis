@@ -167,6 +167,10 @@ pub(crate) enum Request {
     },
     #[serde(rename = "group.cancel")]
     GroupCancel { name: String },
+    /// Rest without using the model until `duration` milliseconds pass or a
+    /// message arrives for this session.
+    #[serde(rename = "sleep")]
+    Sleep { duration: u64 },
     #[serde(rename = "session.cancel")]
     SessionCancel { session: String },
     #[serde(rename = "session.control")]
@@ -351,6 +355,8 @@ pub enum Action {
     /// Fetch a web page
     #[command(subcommand)]
     Web(Web),
+    /// Rest for up to SECONDS (at most 12 hours); a new message for this session ends it early
+    Sleep { seconds: f64 },
 }
 #[derive(Subcommand)]
 pub enum Output {
@@ -777,6 +783,9 @@ fn to_request(action: Action) -> Result<Request> {
         Action::Schedule(Schedule::List) => Request::ScheduleList,
         Action::Schedule(Schedule::Rm { id }) => Request::ScheduleRemove { id },
         Action::Web(Web::Fetch { url, raw }) => Request::WebFetch { url, raw },
+        Action::Sleep { seconds } => Request::Sleep {
+            duration: (seconds * 1000.0) as u64,
+        },
     })
 }
 

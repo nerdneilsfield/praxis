@@ -83,6 +83,7 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 | `agent spawn \| list \| status \| wait \| events \| send \| cancel` | 派生、等待、流式观测、投递与取消当前回合派生的子会话 | Daemon 子会话 |
 | `session context \| fold \| unfold \| compact \| pin \| unpin` | 上下文占用估算与工作视图调整结果 | 会话写入者 |
 | `schedule add \| list \| rm` | 定时任务增删查（仅 Daemon 托管可用） | Daemon SQLite |
+| `sleep <SECONDS>` | 休息至多 12 小时，期间不消耗模型 Token；本会话收到新消息时提前返回，结果含 `elapsed` 与 `woken`（仅 Daemon 托管可用） | Daemon 会话事件 |
 | `web fetch <URL> [--raw]` | 状态码、最终地址、转换后的正文与产物 `outputId` | 宿主发起的 HTTP 请求 |
 
 内部请求枚举还包含用于跨会话协作与组编排的 `session.list`、`session.status`、`session.events`、`session.send`、`session.ask`、`session.reply`、`session.control`、`session.cancel`、`session.watch`、`session.unwatch` 与 `group.get`、`group.add`、`group.members`、`group.send`、`group.wait`、`group.cancel`，目标的 `goal.get`、`goal.set`、`goal.done`，Todo 的 `todo.get`、`todo.set`、`todo.update`，模式与计划审批的 `mode.get`、`plan.propose`，以及定时任务 `schedule.add`、`schedule.list`、`schedule.remove`，语义见 [Agents](agents.md)、[Orchestration](orchestration.md)、[Daemon](daemon.md) 与 [Python 库](python.md)。`user.ask {questions}` 向用户提结构化问题：Daemon 托管时打开 `kind="question"` 的待决定事项，在独立线程上等待回答，不阻塞同一执行的其他宿主请求；本地 foreground 回合返回 `denied`。`plan.propose` 用同一套问题机制提交计划：只在 plan 模式可用，三个选项为“批准并执行”“继续修改”“留在 plan”；选“批准并执行”时立即写入切回 build 的 `mode_changed` 并返回“已批准，开始执行”，同一回合继续执行，下一次执行按新 sandbox 策略重建解释器，其他选择返回用户选择与自由文本。

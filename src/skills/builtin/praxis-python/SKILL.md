@@ -121,4 +121,6 @@ await praxis.refine(); await praxis.distill("a script for the release steps")   
 await praxis.revert()                                                # runs now, after the user approves the revert; not queued
 ```
 
+`await praxis.sleep(600)` rests without using tokens (at most 12 h) and returns `{"elapsed": seconds, "woken": bool}`; a new message for this session (queue, steer, redirect) ends it early with `woken=True`. Use it to wait for CI, a deploy or a long job instead of ending the turn.
+
 `fork`, `auto.start`, `refine`, `distill`, `revert` and `ask_user` need the daemon. Child agents and sessions: read `praxis-agents`.

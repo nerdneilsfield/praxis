@@ -975,6 +975,15 @@ async def wait(agents, *, any=False, timeout=None):
     return done
 
 
+async def sleep(seconds):
+    """休息至多 seconds 秒（上限 12 小时），期间不消耗模型 token。
+
+    时间到了，或这个会话收到新消息（queue、steer、redirect）时返回
+    {"elapsed": 实际秒数, "woken": 是否被消息唤醒}。
+    """
+    return await _call("sleep", duration=int(seconds * 1000))
+
+
 async def agents():
     """当前会话派生的子智能体。"""
     rows = await _call("agent.list")
