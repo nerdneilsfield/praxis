@@ -8,6 +8,12 @@ use std::{
 };
 use walkdir::WalkDir;
 
+pub(crate) struct ExpandedSkill {
+    pub name: String,
+    pub path: String,
+    pub text: String,
+}
+
 struct Skill {
     name: String,
     description: String,
@@ -117,6 +123,64 @@ impl Skills {
         }))
     }
 
+    /// Expand `$skill-name` mentions in a message. Only direct user messages
+    /// (`allow_manual == true`) expand `disable-model-invocation` skills; unknown
+    /// tokens like `$PATH` are ignored.
+    pub(crate) fn expand_mentions(&self, text: &str, allow_manual: bool) -> Vec<ExpandedSkill> {
+        let mut by_name: BTreeMap<String, Skill> = self
+            .find()
+            .into_iter()
+            .filter(|skill| allow_manual || skill.model_invocation)
+            .map(|skill| (skill.name.clone(), skill))
+            .collect();
+        let mut out = Vec::new();
+        let mut prev_char: Option<char> = None;
+        let mut iter = text.char_indices().peekable();
+        while let Some((idx, ch)) = iter.next() {
+            if ch == '$' {
+                let boundary_before = prev_char.is_none_or(|p| !is_skill_token_char(p) && p != '$');
+                if boundary_before {
+                    let start = idx + ch.len_utf8();
+                    let mut end = start;
+                    while let Some(&(next_idx, next_ch)) = iter.peek() {
+                        if !is_skill_token_char(next_ch) {
+                            break;
+                        }
+                        end = next_idx + next_ch.len_utf8();
+                        prev_char = Some(next_ch);
+                        iter.next();
+                    }
+                    if end > start {
+                        let raw = &text[start..end];
+                        let matched = by_name.remove(raw).or_else(|| {
+                            raw.ends_with('.')
+                                .then(|| raw.trim_end_matches('.'))
+                                .and_then(|trimmed| by_name.remove(trimmed))
+                        });
+                        if let Some(skill) = matched {
+                            let body = match skill.text {
+                                Some(s) => Some(s.to_owned()),
+                                None => fs::read_to_string(&skill.path).ok(),
+                            };
+                            if let Some(body) = body {
+                                out.push(ExpandedSkill {
+                                    name: skill.name,
+                                    path: skill.path.display().to_string(),
+                                    text: body,
+                                });
+                            }
+                        }
+                    } else {
+                        prev_char = Some(ch);
+                    }
+                    continue;
+                }
+            }
+            prev_char = Some(ch);
+        }
+        out
+    }
+
     /// Built-in skills first in their fixed order (a skill of the same name
     /// takes the slot), then the others by name.
     fn find(&self) -> Vec<Skill> {
@@ -201,6 +265,38 @@ fn discover(
         }
         walk.skip_current_dir();
     }
+}
+
+fn is_skill_token_char(ch: char) -> bool {
+    !ch.is_whitespace()
+        && !matches!(
+            ch,
+            ',' | ';'
+                | ':'
+                | '!'
+                | '?'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | '"'
+                | '\''
+                | '`'
+                | '$'
+                | '，'
+                | '。'
+                | '；'
+                | '：'
+                | '！'
+                | '？'
+                | '（'
+                | '）'
+                | '、'
+        )
 }
 
 fn metadata(text: &str) -> Option<Metadata> {
@@ -343,5 +439,47 @@ mod tests {
                 .unwrap()
                 .ends_with("mine praxis-agents")
         );
+    }
+
+    #[test]
+    fn expand_mentions_resolves_builtin_and_manual_skills_and_skips_unknowns() {
+        let root = tempfile::tempdir().unwrap();
+        for (dir_name, content) in [
+            (
+                "manual-only",
+                "---\nname: manual-only\ndescription: manual\ndisable-model-invocation: true\n---\nmanual instructions",
+            ),
+            (
+                "review.v2",
+                "---\nname: review.v2\ndescription: dotted\n---\ndotted review",
+            ),
+            (
+                "代码审查",
+                "---\nname: 代码审查\ndescription: cjk\n---\ncjk instructions",
+            ),
+        ] {
+            let dir = root.path().join(dir_name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("SKILL.md"), content).unwrap();
+        }
+        let skills = Skills {
+            global: vec![root.path().to_owned()],
+            project: None,
+        };
+        let prompt = "check $PATH and $100 and foo$praxis-python then use $manual-only, $review.v2, $代码审查 and $praxis-python.";
+        let expanded = skills.expand_mentions(prompt, true);
+        let names: Vec<&str> = expanded.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["manual-only", "review.v2", "代码审查", "praxis-python"]
+        );
+        assert!(expanded[0].text.contains("manual instructions"));
+        assert!(expanded[1].text.contains("dotted review"));
+        assert!(expanded[2].text.contains("cjk instructions"));
+        assert!(expanded[3].text.contains("# The `praxis` module"));
+
+        let agent_expanded = skills.expand_mentions(prompt, false);
+        let agent_names: Vec<&str> = agent_expanded.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(agent_names, ["review.v2", "代码审查", "praxis-python"]);
     }
 }

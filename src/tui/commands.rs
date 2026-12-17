@@ -19,14 +19,44 @@ pub enum Query {
     Status,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum InboxTarget {
+    /// `<text>`
+    Text(String),
+    /// `<seq>` or `#<seq>`: operate on a pending message by seq.
+    Seq(i64),
+    /// `#<seq> <text>`: replace a pending message with new text.
+    Replace { seq: i64, text: String },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DropTarget {
+    Latest,
+    Seq(i64),
+    All,
+}
+
 pub enum Command {
     /// Text for the model.
     Message(String),
     Turn(TurnOp),
     Control(ControlOp),
-    Steer(String),
-    Redirect(String),
-    Requeue(i64),
+    Steer(InboxTarget),
+    Redirect(InboxTarget),
+    /// `/queue` with no args opens the queue panel.
+    QueueOpen,
+    /// `/queue #<seq> <text>`: edit a pending item in-place.
+    QueueEdit {
+        seq: i64,
+        text: String,
+    },
+    /// `/requeue <seq> [text]`
+    Requeue {
+        seq: i64,
+        text: Option<String>,
+    },
+    Dequeue(Option<i64>),
+    Drop(DropTarget),
     Query(Query),
     Auth(AuthCommand),
     /// `/login` without a provider: choose one.
@@ -192,17 +222,42 @@ pub fn parse(input: &str) -> Result<Command> {
             Err(format!("用法: {name}").into())
         }
     };
-    let seq = |usage: &str| {
-        arg.parse::<i64>()
+    let parse_seq = |raw: &str| {
+        raw.strip_prefix('#')
+            .unwrap_or(raw)
+            .parse::<i64>()
             .ok()
             .filter(|seq| *seq >= 0)
-            .ok_or_else(|| format!("用法: {usage}"))
     };
+    let seq = |usage: &str| parse_seq(arg).ok_or_else(|| format!("用法: {usage}"));
     let text_arg = |usage: &str| {
         if arg.is_empty() {
             Err(format!("用法: {usage}"))
         } else {
             Ok(arg.to_owned())
+        }
+    };
+    let parse_inbox_target = |usage: &str| -> Result<InboxTarget> {
+        if arg.is_empty() {
+            return Err(format!("用法: {usage}").into());
+        }
+        let (first, rest) = arg
+            .split_once(char::is_whitespace)
+            .map_or((arg, ""), |(first, rest)| (first, rest.trim()));
+        if rest.is_empty() {
+            Ok(match parse_seq(first) {
+                Some(seq) => InboxTarget::Seq(seq),
+                None => InboxTarget::Text(arg.to_owned()),
+            })
+        } else if let Some(num) = first.strip_prefix('#')
+            && let Some(seq) = parse_seq(num)
+        {
+            Ok(InboxTarget::Replace {
+                seq,
+                text: rest.to_owned(),
+            })
+        } else {
+            Ok(InboxTarget::Text(arg.to_owned()))
         }
     };
     match name {
@@ -278,9 +333,46 @@ pub fn parse(input: &str) -> Result<Command> {
         })),
         "/pin" => Ok(Command::Control(ControlOp::Pin(seq("/pin <seq>")?))),
         "/unpin" => Ok(Command::Control(ControlOp::Unpin(seq("/unpin <seq>")?))),
-        "/steer" => Ok(Command::Steer(text_arg("/steer <text>")?)),
-        "/redirect" => Ok(Command::Redirect(text_arg("/redirect <text>")?)),
-        "/requeue" => Ok(Command::Requeue(seq("/requeue <seq>")?)),
+        "/steer" => Ok(Command::Steer(parse_inbox_target("/steer <text | #seq>")?)),
+        "/redirect" => Ok(Command::Redirect(parse_inbox_target(
+            "/redirect <text | #seq>",
+        )?)),
+        "/interrupt" if arg.is_empty() => Ok(Command::Cancel),
+        "/interrupt" => Ok(Command::Redirect(parse_inbox_target(
+            "/interrupt [text | #seq]",
+        )?)),
+        "/queue" if arg.is_empty() => Ok(Command::QueueOpen),
+        "/queue" => match parse_inbox_target("/queue [#seq <新内容> | <消息>]")? {
+            InboxTarget::Replace { seq, text } => Ok(Command::QueueEdit { seq, text }),
+            InboxTarget::Seq(_) if arg.starts_with('#') => {
+                Err("用法: /queue [#seq <新内容> | <消息>]".into())
+            }
+            _ => Ok(Command::Message(arg.to_owned())),
+        },
+        "/requeue" => {
+            if arg.is_empty() {
+                return Err("用法: /requeue <seq> [新内容]".into());
+            }
+            let (first, rest) = arg
+                .split_once(char::is_whitespace)
+                .map_or((arg, ""), |(first, rest)| (first, rest.trim()));
+            let target = parse_seq(first).ok_or("用法: /requeue <seq> [新内容]")?;
+            Ok(Command::Requeue {
+                seq: target,
+                text: (!rest.is_empty()).then(|| rest.to_owned()),
+            })
+        }
+        "/dequeue" if arg.is_empty() => Ok(Command::Dequeue(None)),
+        "/dequeue" => Ok(Command::Dequeue(Some(seq("/dequeue [seq]")?))),
+        "/drop" | "/delete" => {
+            if arg.is_empty() {
+                Ok(Command::Drop(DropTarget::Latest))
+            } else if arg.eq_ignore_ascii_case("all") {
+                Ok(Command::Drop(DropTarget::All))
+            } else {
+                Ok(Command::Drop(DropTarget::Seq(seq("/drop [seq | all]")?)))
+            }
+        }
         "/grill" => Ok(Command::Message(crate::grill_prompt(&text_arg(
             "/grill <主题>",
         )?))),
@@ -347,8 +439,8 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "/status",
-        "Daemon 状态、资源与各时间窗口的用量",
-        "显示 Daemon 的进程资源、运行与忙碌时长、工作区与会话计数。\n以及 1h、2h、5h、24h、7d、31d 各窗口的用量；有当前会话时附上模型、模式、上下文用量与累计费用。",
+        "打开全屏 Overview（会话、上下文、任务与 Daemon 状态）",
+        "在全屏页面查看当前会话、上下文与用量、改动文件、Todo、后台任务、MCP 服务、Daemon 资源及各时间窗口统计。\n按 q 或 Esc 关闭。",
     ),
     (
         "/login",
@@ -462,18 +554,38 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "/steer",
-        "补充给当前回合 · <text>",
-        "把补充内容并入正在运行的回合 · `/steer <text>`，例如 `/steer 先别改配置文件`。\n在下次模型请求前交付，可带图片；只在有活动回合时可用，空闲时提示直接发消息。",
+        "补充给当前回合 · <text | #seq>",
+        "把补充内容或待交付消息并入正在运行的回合 · `/steer <text>`、`/steer #seq` 或 `/steer #seq <text>`。\n在下次模型请求前交付，可带图片；只在有活动回合时可用。",
     ),
     (
         "/redirect",
-        "取消并按新方向开始 · <text>",
-        "取消当前回合并按新方向重新开始 · `/redirect <text>`。\n原有排队与未交付的补充会暂停，回合结算后按新方向开始新回合；可带图片。",
+        "取消并按新方向开始 · <text | #seq>",
+        "取消当前回合并按新方向重新开始 · `/redirect <text>`、`/redirect #seq` 或 `/redirect #seq <text>`。\n原有排队与未交付的补充会暂停，回合结算后按新方向开始新回合；可带图片。",
+    ),
+    (
+        "/interrupt",
+        "打断当前回合 · [text | #seq]",
+        "打断正在运行的回合 · `/interrupt` 直接取消（同 `/cancel`），或 `/interrupt <text | #seq | #seq text>` 取消并立即改向（同 `/redirect`）。",
+    ),
+    (
+        "/queue",
+        "管理或排队发送消息 · [#seq <新内容> | <text>]",
+        "`/queue` 打开待交付队列面板（也可 `Ctrl+X q`），`/queue <text>` 把消息排在当前回合之后，`/queue #<seq> <新内容>` 原位修改指定排队消息。\n运行中直接输入并回车也会自动排队。",
     ),
     (
         "/requeue",
-        "把待交付消息放回队列 · <seq>",
-        "把一条待交付消息放回队列 · `/requeue <seq>`。\n`<seq>` 是待交付行显示的序号。",
+        "把待交付消息放回队列 · <seq> [新内容]",
+        "把一条待交付（或已暂停）消息放回队列 · `/requeue <seq> [新内容]` 或 `/requeue #<seq> [新内容]`。\n`<seq>` 是待交付行显示的序号；带上新内容会原位修改文案。",
+    ),
+    (
+        "/dequeue",
+        "取回待交付消息到草稿 · [seq]",
+        "把待交付消息从队列取回输入框草稿 · `/dequeue [seq]`，例如 `/dequeue 5` 或 `/dequeue #5`。\n省略序号时取回最近一条排队消息，保留文字与图片；若只想无损编辑请用 `Alt+↑` 或 `Ctrl+Z`。",
+    ),
+    (
+        "/drop",
+        "直接删除待交付消息（不放回草稿） · [seq | all]",
+        "直接取消并丢弃待交付消息 · `/drop` 删除最近一条，`/drop #5` 删除指定序号，`/drop all` 清空全部用户排队消息；别名 `/delete`。\n与 `/dequeue` 不同，删除不会把内容塞回输入框草稿。",
     ),
     (
         "/copy",
@@ -588,13 +700,17 @@ const KEYS: &[(&str, &str)] = &[
     ("Ctrl+_ / Ctrl+7", "撤销编辑"),
     ("↑ / ↓", "补全菜单中移动；空草稿或首末屏幕行翻阅历史输入"),
     ("Tab", "补全斜杠命令或工作区路径"),
-    ("Ctrl+Z", "取回最近一条排队消息"),
-    ("Esc", "逐层退出：弹窗 → 输入框高度 → 取消回合"),
+    (
+        "Alt+↑ / Alt+↓",
+        "在主输入框内逐条浏览并原位编辑待交付队列消息",
+    ),
+    ("Ctrl+Z", "无损编辑最近一条待交付消息（Esc 放弃并还原草稿）"),
+    ("Esc", "逐层退出：弹窗 → 队列编辑 → 输入框高度 → 取消回合"),
     ("Ctrl+C", "取消回合；清空草稿；空闲时连按两次退出"),
     ("Ctrl+D / Ctrl+Q", "退出，后台回合继续运行"),
     (
         "Ctrl+X 前缀键",
-        "n 新建 w 关闭 1-9 跳转 h/l 切换 e 编辑 p 会话",
+        "n 新建 w 关闭 1-9 跳转 h/l 切换 e 编辑 p 会话 q 队列",
     ),
     (
         "Ctrl+Tab / Ctrl+Shift+Tab",
@@ -751,8 +867,26 @@ mod tests {
             Command::Turn(TurnOp::Execute { python: false, .. }) => "sh",
             Command::Models { .. } => "models",
             Command::Effort => "effort",
-            Command::Steer(_) => "steer",
-            Command::Requeue(5) => "requeue",
+            Command::Cancel => "cancel",
+            Command::Redirect(InboxTarget::Text(_)) => "redirect",
+            Command::Redirect(InboxTarget::Seq(_)) => "redirect-seq",
+            Command::Redirect(InboxTarget::Replace { .. }) => "redirect-replace",
+            Command::Message(ref text) if text == "later" => "message",
+            Command::Steer(InboxTarget::Text(_)) => "steer",
+            Command::Steer(InboxTarget::Seq(_)) => "steer-seq",
+            Command::Steer(InboxTarget::Replace { .. }) => "steer-replace",
+            Command::QueueOpen => "queue-open",
+            Command::QueueEdit { .. } => "queue-edit",
+            Command::Requeue { seq: 5, text: None } => "requeue",
+            Command::Requeue {
+                seq: 5,
+                text: Some(_),
+            } => "requeue-text",
+            Command::Dequeue(None) => "dequeue",
+            Command::Dequeue(Some(5)) => "dequeue-seq",
+            Command::Drop(DropTarget::Latest) => "drop",
+            Command::Drop(DropTarget::Seq(5)) => "drop-seq",
+            Command::Drop(DropTarget::All) => "drop-all",
             _ => "other",
         };
         assert_eq!(kind("/fold"), "fold");
@@ -793,7 +927,42 @@ mod tests {
         assert!(parse("/auto").unwrap().runs_during_turn());
         assert!(parse("/auto off").unwrap().runs_during_turn());
         assert_eq!(kind("/steer more"), "steer");
+        assert_eq!(kind("/steer 5"), "steer-seq");
+        assert_eq!(kind("/steer #5"), "steer-seq");
+        assert_eq!(kind("/steer 5 items stay prose"), "steer");
+        assert_eq!(kind("/steer #5 updated prompt"), "steer-replace");
         assert_eq!(kind("/requeue 5"), "requeue");
+        assert_eq!(kind("/requeue #5"), "requeue");
+        assert_eq!(kind("/requeue #5 updated"), "requeue-text");
+        assert_eq!(kind("/dequeue"), "dequeue");
+        assert_eq!(kind("/dequeue 5"), "dequeue-seq");
+        assert_eq!(kind("/dequeue #5"), "dequeue-seq");
+        assert_eq!(kind("/queue"), "queue-open");
+        assert_eq!(kind("/queue #5 edited"), "queue-edit");
+        assert_eq!(kind("/queue later"), "message");
+        assert_eq!(kind("/drop"), "drop");
+        assert_eq!(kind("/drop 5"), "drop-seq");
+        assert_eq!(kind("/drop #5"), "drop-seq");
+        assert_eq!(kind("/delete all"), "drop-all");
+        assert!(parse("/queue").unwrap().runs_during_turn());
+        assert!(parse("/queue #5 edited").unwrap().runs_during_turn());
+        assert!(parse("/drop all").unwrap().runs_during_turn());
+        assert_eq!(kind("/interrupt"), "cancel");
+        assert_eq!(kind("/interrupt pivot now"), "redirect");
+        assert_eq!(kind("/redirect 5"), "redirect-seq");
+        assert_eq!(kind("/redirect #5"), "redirect-seq");
+        assert_eq!(kind("/redirect 5 items stay prose"), "redirect");
+        assert_eq!(kind("/redirect #5 updated direction"), "redirect-replace");
+        assert_eq!(kind("/interrupt 5"), "redirect-seq");
+        assert_eq!(kind("/interrupt #5"), "redirect-seq");
+        assert_eq!(kind("/interrupt 5 items stay prose"), "redirect");
+        assert_eq!(kind("/interrupt #5 updated direction"), "redirect-replace");
+        assert!(parse("/queue later").unwrap().runs_during_turn());
+        assert!(parse("/dequeue").unwrap().runs_during_turn());
+        assert!(parse("/steer 5").unwrap().runs_during_turn());
+        assert!(parse("/redirect #5").unwrap().runs_during_turn());
+        assert!(parse("/interrupt").unwrap().runs_during_turn());
+        assert!(parse("/interrupt #5").unwrap().runs_during_turn());
         assert_eq!(kind("!sh ls -a"), "sh");
         assert_eq!(kind("!py\nx = 1\nprint(x)"), "py");
         assert_eq!(kind("!shell"), "other");
@@ -815,8 +984,11 @@ mod tests {
         assert_eq!(
             matches("/st")[..2],
             [
-                ("/status", "Daemon 状态、资源与各时间窗口的用量"),
-                ("/steer", "补充给当前回合 · <text>"),
+                (
+                    "/status",
+                    "打开全屏 Overview（会话、上下文、任务与 Daemon 状态）"
+                ),
+                ("/steer", "补充给当前回合 · <text | #seq>"),
             ]
         );
         assert_eq!(
@@ -852,7 +1024,11 @@ mod tests {
             "/usage now",
             "/refine local",
             "/steer ",
+            "/redirect ",
+            "/queue #3",
             "/requeue x",
+            "/dequeue x",
+            "/drop x",
         ] {
             let error = parse(text).err().unwrap_or_else(|| panic!("{text}"));
             assert!(error.to_string().starts_with("用法: /"), "{text}: {error}");

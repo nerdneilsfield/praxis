@@ -333,6 +333,8 @@ pub(super) fn inbox_queue(
         &params.text,
         store_images(svc, &params.images)?,
         replaces,
+        params.preserve_paused,
+        params.replace_images,
         options,
         origin_json(params.origin.as_ref()),
         claim,
@@ -369,6 +371,7 @@ pub(super) fn inbox_steer(
         store_images(svc, &params.images)?,
         params.turn_id.as_deref(),
         replaces,
+        params.replace_images,
         origin_json(params.origin.as_ref()),
         claim,
         |turn_id, seq, retained| {
@@ -391,9 +394,11 @@ pub(super) fn inbox_redirect(
         return decode_cached(cached);
     }
 
+    let replaces = params.replaces;
     let to_result = |turn_id: &str, seq: i64| InboxRedirectResult {
         seq,
         turn_id: turn_id.to_owned(),
+        replaces,
         duplicate: None,
     };
     let (turn_id, seq) = daemon::redirect_op(
@@ -402,6 +407,8 @@ pub(super) fn inbox_redirect(
         &params.text,
         store_images(svc, &params.images)?,
         params.turn_id.as_deref(),
+        replaces,
+        params.replace_images,
         origin_json(params.origin.as_ref()),
         claim,
         |turn_id, seq| serde_json::to_value(to_result(turn_id, seq)).unwrap_or(Value::Null),

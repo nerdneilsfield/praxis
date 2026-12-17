@@ -772,6 +772,10 @@ fn the_status_line_names_the_waker_and_the_board_groups_sessions() {
         effects.as_slice(),
         [(_, Effect::ScheduleRemove(id))] if id == "sched-1"
     ));
+    let tab_id = app.tabs()[app.active()].id;
+    app.find(tab_id)
+        .unwrap()
+        .schedule_removed("sched-1", Ok(()));
     assert!(app.popups.is_empty());
 
     app.apply(event(
@@ -1645,7 +1649,15 @@ fn image_markers_drop_deleted_images_and_number_the_rest_from_one() {
     }
     assert_eq!(app.editor.text(), "[image #1][image #2][image #3]");
     app.editor.set("[image #1] and [image #3]");
-    let attached: Vec<_> = app.editor.attached().into_iter().map(|i| i.data).collect();
+    let attached: Vec<_> = app
+        .editor
+        .attached()
+        .into_iter()
+        .map(|i| match i {
+            super::editor::EditorImage::Inline(img) => img.data,
+            super::editor::EditorImage::Stored(img) => img.sha256,
+        })
+        .collect();
     assert_eq!(attached, ["a", "c"]);
     assert_eq!(app.editor.expanded(), "[image #1] and [image #2]");
 
@@ -1710,7 +1722,7 @@ fn restoring_a_queued_message_merges_its_images_before_the_draft_images() {
     let effects = tab.reply(
         Reply::Queued {
             text: "[image #1] queued".into(),
-            images: vec![image("queued-image")],
+            images: vec![super::editor::EditorImage::Inline(image("queued-image"))],
             replaces: None,
         },
         Err("connection lost".into()),
@@ -1721,7 +1733,10 @@ fn restoring_a_queued_message_merges_its_images_before_the_draft_images() {
         .editor
         .attached()
         .into_iter()
-        .map(|image| image.data)
+        .map(|image| match image {
+            super::editor::EditorImage::Inline(img) => img.data,
+            super::editor::EditorImage::Stored(img) => img.sha256,
+        })
         .collect();
     assert_eq!(attached, ["queued-image", "draft-image"]);
     assert_eq!(
@@ -1729,7 +1744,10 @@ fn restoring_a_queued_message_merges_its_images_before_the_draft_images() {
         "[image #1] queued\n\ndraft [image #2]"
     );
     tab.editor.clear();
-    tab.editor.prepend("[image #1]", vec![image("only")]);
+    tab.editor.prepend(
+        "[image #1]",
+        vec![super::editor::EditorImage::Inline(image("only"))],
+    );
     assert_eq!(tab.editor.text(), "[image #1]");
     assert_eq!(tab.editor.attached().len(), 1);
 }
@@ -1746,19 +1764,706 @@ fn restoring_images_without_markers_adds_their_markers() {
     let tab = app.find(id).unwrap();
     tab.editor.attach(image("draft-image"));
     tab.editor.set("draft [image #1]");
-    tab.dismissed(1, "look".into(), Ok(vec![image("queued-image")]));
+    tab.dismissed(1, "look".into(), true, Ok(vec![image("queued-image")]));
     assert_eq!(tab.editor.text(), "look\n[image #1]\n\ndraft [image #2]");
     let attached: Vec<_> = tab
         .editor
         .attached()
         .into_iter()
-        .map(|image| image.data)
+        .map(|image| match image {
+            super::editor::EditorImage::Inline(img) => img.data,
+            super::editor::EditorImage::Stored(img) => img.sha256,
+        })
         .collect();
     assert_eq!(attached, ["queued-image", "draft-image"]);
     assert_eq!(
         tab.editor.expanded(),
         "look\n[image #1]\n\ndraft [image #2]"
     );
+}
+
+#[test]
+fn dequeue_and_steer_by_seq_operate_on_pending_inbox_items() {
+    let mut app = app();
+    let id = app.tabs()[app.active()].id;
+    app.begin(Some("t1".into()));
+    app.apply(event(2, "inbox", "inbox_queued", json!({"text": "first"})));
+    app.apply(event(3, "inbox", "inbox_queued", json!({"text": "second"})));
+
+    app.editor.set("/dequeue 2");
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(matches!(
+        effects.as_slice(),
+        [(_, Effect::Dismiss { seq: 2, text, restore: true, .. })] if text == "first"
+    ));
+
+    app.editor.set("/dequeue");
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(matches!(
+        effects.as_slice(),
+        [(_, Effect::Dismiss { seq: 3, text, restore: true, .. })] if text == "second"
+    ));
+
+    app.editor.set("/steer 2");
+    let effects = app.key(key(KeyCode::Enter));
+    let [(_, Effect::Send(super::state::InboxAction::Steer { text, replaces, .. }, reply))] =
+        effects.as_slice()
+    else {
+        panic!("expected steer effect");
+    };
+    assert_eq!(text, "first");
+    assert_eq!(*replaces, Some(2));
+    assert!(matches!(
+        reply,
+        super::state::Reply::Steered { replaces: Some(2) }
+    ));
+
+    app.editor.set("/steer #3 rewritten");
+    let effects = app.key(key(KeyCode::Enter));
+    let [(_, Effect::Send(super::state::InboxAction::Steer { text, replaces, .. }, reply))] =
+        effects.as_slice()
+    else {
+        panic!("expected steer replace effect");
+    };
+    assert_eq!(text, "rewritten");
+    assert_eq!(*replaces, Some(3));
+    let tab = app.find(id).unwrap();
+    tab.reply(
+        match reply {
+            super::state::Reply::Steered { replaces } => super::state::Reply::Steered {
+                replaces: *replaces,
+            },
+            _ => unreachable!(),
+        },
+        Ok(json!({"seq": 4, "retained": false})),
+    );
+    assert_eq!(tab.inbox.len(), 1);
+    assert_eq!(tab.inbox[0].seq, 2);
+
+    app.editor.set("/redirect 2");
+    let effects = app.key(key(KeyCode::Enter));
+    let [(_, Effect::Send(super::state::InboxAction::Redirect { text, replaces, .. }, reply))] =
+        effects.as_slice()
+    else {
+        panic!("expected redirect seq effect");
+    };
+    assert_eq!(text, "first");
+    assert_eq!(*replaces, Some(2));
+    assert!(matches!(
+        reply,
+        super::state::Reply::Redirected { replaces: Some(2) }
+    ));
+
+    app.editor.set("/interrupt #2 redirected");
+    let effects = app.key(key(KeyCode::Enter));
+    let [(_, Effect::Send(super::state::InboxAction::Redirect { text, replaces, .. }, reply))] =
+        effects.as_slice()
+    else {
+        panic!("expected interrupt replace effect");
+    };
+    assert_eq!(text, "redirected");
+    assert_eq!(*replaces, Some(2));
+    let tab = app.find(id).unwrap();
+    tab.reply(
+        match reply {
+            super::state::Reply::Redirected { replaces } => super::state::Reply::Redirected {
+                replaces: *replaces,
+            },
+            _ => unreachable!(),
+        },
+        Ok(json!({"seq": 5})),
+    );
+    assert!(tab.inbox.is_empty());
+}
+
+#[test]
+fn model_retry_rolls_back_partial_stream_and_shows_attempt_fraction() {
+    let mut app = app();
+    let id = app.tabs()[app.active()].id;
+    let tab = app.find(id).unwrap();
+    tab.begin(Some("t1".into()));
+    tab.reasoning("partial thought");
+    tab.delta("partial paragraph\n\n");
+    assert!(!tab.cells.is_empty());
+
+    tab.apply(event(
+        1,
+        "t1",
+        "model_retry",
+        json!({"attempt": 2, "max_attempts": 5, "delay_ms": 1500, "error": "stream error"}),
+    ));
+    assert_eq!(tab.cells.len(), 1);
+    assert!(matches!(
+        &tab.cells[0],
+        Cell::Notice(msg) if msg.contains("第 2/5 次重试")
+    ));
+    assert!(tab.tail().is_empty());
+    assert!(tab.thinking().is_empty());
+
+    tab.apply(event(
+        2,
+        "t1",
+        "model_output",
+        json!([{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "clean answer"}]}]),
+    ));
+    assert_eq!(tab.cells.len(), 2);
+    assert!(matches!(
+        &tab.cells[1],
+        Cell::Assistant { text, .. } if text == "clean answer"
+    ));
+}
+
+#[test]
+fn quota_parked_and_failover_events_update_notices_and_countdown() {
+    let mut app = app();
+    let id = app.tabs()[app.active()].id;
+    let tab = app.find(id).unwrap();
+    tab.begin(Some("t1".into()));
+
+    tab.apply(event(
+        1,
+        "t1",
+        "model_retry",
+        json!({"attempt": 1, "max_attempts": 5, "delay_ms": 1000, "error": "http2 error", "http1": true}),
+    ));
+    tab.apply(event(
+        2,
+        "t1",
+        "model_retry",
+        json!({"attempt": 1, "max_attempts": 0, "delay_ms": 0, "error": "HTTP 429", "failover": "切换账号 local@backup"}),
+    ));
+    tab.apply(event(
+        3,
+        "t1",
+        "context_fold",
+        json!({"through": 2, "auto": true}),
+    ));
+    let resume_at = crate::schedule::now_millis() + 90_000;
+    tab.apply(event(
+        4,
+        "t1",
+        "quota_parked",
+        json!({"resume_at": resume_at, "reason": "HTTP 429", "schedule_id": "sched-park", "park_count": 1}),
+    ));
+
+    assert!(tab.counting_down());
+    assert_eq!(tab.park_schedule_id.as_deref(), Some("sched-park"));
+    assert!(matches!(&tab.cells[0], Cell::Notice(msg) if msg.contains("降级 HTTP/1.1")));
+    assert!(matches!(&tab.cells[1], Cell::Notice(msg) if msg.contains("切换账号 local@backup")));
+    assert!(matches!(&tab.cells[2], Cell::Notice(msg) if msg.contains("已自动折叠工具输出")));
+    assert!(matches!(&tab.cells[3], Cell::Notice(msg) if msg.contains("模型限流冷却中")));
+
+    app.cfg.fullscreen = true;
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| view::fullscreen(&mut app, frame))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let rendered: String = (0..buffer.area.height)
+        .map(|y| {
+            let mut line = String::new();
+            let mut x = 0;
+            while x < buffer.area.width {
+                let sym = buffer[(x, y)].symbol();
+                line.push_str(sym);
+                x += ratatui::text::Span::raw(sym).width().max(1) as u16;
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("限流冷却"), "{rendered}");
+
+    let tab = app.find(id).unwrap();
+    tab.apply(event(5, "t2", "turn_started", json!({"kind": "message"})));
+    assert!(!tab.counting_down());
+    assert!(tab.parked_until.is_none());
+}
+
+#[test]
+fn inline_queue_browse_edit_popup_and_drop_preserve_draft_and_order() {
+    let mut app = app();
+    let id = app.tabs()[app.active()].id;
+    app.begin(Some("t1".into()));
+    app.apply(event(2, "inbox", "inbox_queued", json!({"text": "first"})));
+    app.apply(event(3, "inbox", "inbox_queued", json!({"text": "second"})));
+    app.apply(event(
+        4,
+        "inbox",
+        "inbox_queued",
+        json!({"text": "from-agent", "from": "child-1"}),
+    ));
+    app.apply(event(
+        5,
+        "t1",
+        "inbox_steered",
+        json!({"text": "steer-one", "target_turn": "t1"}),
+    ));
+
+    // User has an unsent draft in the editor.
+    app.editor.set("unsent draft");
+
+    // Alt+Up browses editable pending items without touching the daemon.
+    let alt_up = KeyEvent::new(KeyCode::Up, KeyModifiers::ALT);
+    let alt_down = KeyEvent::new(KeyCode::Down, KeyModifiers::ALT);
+    assert!(app.key(alt_up).is_empty());
+    assert_eq!(app.editor.text(), "second");
+    assert_eq!(
+        app.find(id).unwrap().queue_edit.as_ref().map(|e| e.seq),
+        Some(3)
+    );
+    assert!(app.key(alt_up).is_empty());
+    assert_eq!(app.editor.text(), "first");
+
+    // Steer is first in pending_inbox display order (steer-one, first, second, from-agent).
+    assert!(app.key(alt_up).is_empty());
+    assert_eq!(app.editor.text(), "steer-one");
+    assert!(app.key(alt_up).is_empty());
+    assert_eq!(app.editor.text(), "steer-one");
+
+    // Dirty guard blocks navigating away silently.
+    app.key(key(KeyCode::Char('!')));
+    assert!(app.key(alt_down).is_empty());
+    assert_eq!(app.editor.text(), "steer-one!");
+    assert!(
+        app.find(id)
+            .unwrap()
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("未保存"))
+    );
+
+    // Esc exits queue editing and restores the original draft without cancelling turn.
+    assert!(app.key(key(KeyCode::Esc)).is_empty());
+    assert_eq!(app.editor.text(), "unsent draft");
+    assert!(app.find(id).unwrap().queue_edit.is_none());
+
+    // Ctrl+Z edits latest queued item (#3), blank Enter refuses silent deletion,
+    // typing replacement + Enter submits Reply::Edited and restores draft.
+    assert!(app.key(ctrl('z')).is_empty());
+    assert_eq!(app.editor.text(), "second");
+    app.editor.set("   ");
+    assert!(app.key(key(KeyCode::Enter)).is_empty());
+    assert!(
+        app.find(id)
+            .unwrap()
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("/drop #3"))
+    );
+
+    app.editor.set("second-edited");
+    let effects = app.key(key(KeyCode::Enter));
+    assert_eq!(app.editor.text(), "unsent draft");
+    let [(_, Effect::Send(super::state::InboxAction::Queue { text, replaces, .. }, reply))] =
+        effects.as_slice()
+    else {
+        panic!("expected queue edit send");
+    };
+    assert_eq!(text, "second-edited");
+    assert_eq!(*replaces, Some(3));
+    assert!(matches!(reply, super::state::Reply::Edited { seq: 3, .. }));
+
+    // Simulate in-place replacement event with preserved order_seq: #2 remains before #6 (order_seq 3).
+    app.apply(event(
+        30,
+        "inbox",
+        "inbox_dismissed",
+        json!({"source_seq": 3}),
+    ));
+    app.apply(event(
+        6,
+        "inbox",
+        "inbox_queued",
+        json!({"text": "second-edited", "order_seq": 3}),
+    ));
+    let tab = app.find(id).unwrap();
+    let seqs: Vec<i64> = tab.pending_inbox().iter().map(|i| i.seq).collect();
+    assert_eq!(seqs, vec![5, 2, 6, 4]);
+
+    // /queue opens Popup::Inbox; read-only agent message refuses 'd', editable allows 'd' without restoring draft.
+    app.editor.set("/queue");
+    assert!(app.key(key(KeyCode::Enter)).is_empty());
+    assert!(matches!(
+        app.popups.last(),
+        Some(super::popup::Popup::Inbox(_))
+    ));
+    // Move down to #4 (from-agent, index 3)
+    app.key(key(KeyCode::Down));
+    app.key(key(KeyCode::Down));
+    app.key(key(KeyCode::Down));
+    assert!(app.key(key(KeyCode::Char('d'))).is_empty());
+    assert!(
+        app.find(id)
+            .unwrap()
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("只读") || h.contains("不支持"))
+    );
+
+    // Move up to #6 (index 2) and press 'd' -> Effect::Dismiss { restore: false }
+    app.key(key(KeyCode::Up));
+    let effects = app.key(key(KeyCode::Char('d')));
+    assert!(matches!(
+        effects.as_slice(),
+        [(
+            _,
+            Effect::Dismiss {
+                seq: 6,
+                restore: false,
+                ..
+            }
+        )]
+    ));
+    app.find(id)
+        .unwrap()
+        .dismissed(6, "second-edited".into(), false, Ok(Vec::new()));
+    assert_eq!(app.editor.text(), "");
+}
+
+#[test]
+fn queue_edit_keeps_stored_and_new_images_and_recovers_draft_on_loss() {
+    use super::editor::EditorImage;
+    use crate::images::ImageRef;
+
+    let stored = ImageRef {
+        sha256: "abc123".into(),
+        mime: "image/png".into(),
+        width: 8,
+        height: 8,
+        name: Some("old.png".into()),
+    };
+    let inline_img = |name: &str| crate::rpc::types::ImageInput {
+        mime: "image/png".into(),
+        data: name.into(),
+        name: Some(format!("{name}.png")),
+    };
+
+    let mut app = app();
+    let id = app.tabs()[app.active()].id;
+    app.begin(Some("t1".into()));
+    app.apply(event(
+        2,
+        "inbox",
+        "inbox_queued",
+        json!({"text": "queued [image #1]", "images": [stored]}),
+    ));
+    app.apply(event(
+        3,
+        "inbox",
+        "inbox_queued",
+        json!({"text": "from-agent", "from": "child-1"}),
+    ));
+
+    // /steer #3 and /redirect #3 reject read-only cross-session messages.
+    app.editor.set("/steer #3 hijack");
+    assert!(app.key(key(KeyCode::Enter)).is_empty());
+    assert!(
+        app.find(id)
+            .unwrap()
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("不支持"))
+    );
+    app.editor.set("/redirect #3 hijack");
+    assert!(app.key(key(KeyCode::Enter)).is_empty());
+    assert!(
+        app.find(id)
+            .unwrap()
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("不支持"))
+    );
+
+    // Editing item with stored image preserves it alongside newly pasted image,
+    // and losing the target while modified merges modified edit + original draft A.
+    app.editor.set("draft-A");
+    assert!(app.key(ctrl('z')).is_empty());
+    assert_eq!(app.editor.text(), "queued [image #1]");
+    app.find(id).unwrap().editor.insert(" ");
+    app.find(id).unwrap().editor.attach(inline_img("new"));
+    assert_eq!(app.editor.text(), "queued [image #1] [image #2]");
+    assert_eq!(app.find(id).unwrap().editor.attached().len(), 2);
+
+    // Target #2 starts delivering while user edited it -> preserves BOTH edit and draft-A.
+    app.apply(event(
+        10,
+        "t1",
+        "user_message",
+        json!({"source_seq": 2, "text": "queued [image #1]"}),
+    ));
+    assert!(app.editor.text().contains("queued [image #1] [image #2]"));
+    assert!(app.editor.text().contains("draft-A"));
+    assert_eq!(app.find(id).unwrap().editor.attached().len(), 2);
+
+    // Editing a stored-image item and deleting all markers emits replace_images: true + empty images.
+    app.apply(event(
+        11,
+        "inbox",
+        "inbox_queued",
+        json!({"text": "with-img [image #1]", "images": [stored]}),
+    ));
+    app.editor.clear();
+    assert!(app.key(ctrl('z')).is_empty());
+    app.editor.set("text-only-now");
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(matches!(
+        effects.as_slice(),
+        [(
+            _,
+            Effect::Send(
+                super::state::InboxAction::Queue {
+                    replaces: Some(11),
+                    preserve_paused: true,
+                    replace_images: true,
+                    images,
+                    ..
+                },
+                _,
+            )
+        )] if images.is_empty()
+    ));
+    let _ = EditorImage::Stored(stored);
+}
+
+#[test]
+fn queue_edit_guards_dirty_switch_async_error_stale_steer_and_schedule_remove() {
+    use super::editor::EditorImage;
+    use super::popup::{PickerKind, PickerRow, Popup};
+
+    let mut app = app();
+    let id = app.tabs()[app.active()].id;
+    app.begin(Some("t1".into()));
+    app.apply(event(
+        2,
+        "inbox",
+        "inbox_queued",
+        json!({"text": "item-two"}),
+    ));
+    app.apply(event(
+        3,
+        "inbox",
+        "inbox_queued",
+        json!({"text": "item-three"}),
+    ));
+    app.apply(event(
+        4,
+        "t1",
+        "inbox_steered",
+        json!({"text": "steer-from-t1", "target_turn": "t1"}),
+    ));
+
+    // Dirty inline edit blocks switching to another item via Popup::Inbox.
+    app.editor.set("draft-orig");
+    assert!(app.key(ctrl('z')).is_empty());
+    assert_eq!(app.editor.text(), "item-three");
+    app.key(key(KeyCode::Char('!')));
+    app.find(id).unwrap().open_inbox();
+    assert!(matches!(app.popups.last(), Some(Popup::Inbox(_))));
+    app.key(key(KeyCode::Enter));
+    assert!(matches!(app.popups.last(), Some(Popup::Inbox(_))));
+    assert!(
+        app.find(id)
+            .unwrap()
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("未保存"))
+    );
+    app.key(key(KeyCode::Esc));
+
+    // Discard dirty edit, start editing #2, then simulate an async Reply::Edited error
+    // for another seq (#3): failed edit must go into edit.draft, not pollute #2's editor.
+    assert!(app.key(key(KeyCode::Esc)).is_empty());
+    assert_eq!(app.editor.text(), "draft-orig");
+    app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)); // #3
+    app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)); // #2
+    assert_eq!(app.editor.text(), "item-two");
+    let tab = app.find(id).unwrap();
+    tab.reply(
+        Reply::Edited {
+            seq: 3,
+            text: "lost-edit-3".into(),
+            images: Vec::<EditorImage>::new(),
+        },
+        Err("already delivered".into()),
+    );
+    assert_eq!(tab.editor.text(), "item-two");
+    assert!(tab.key(key(KeyCode::Esc), &mut Link::Ready).is_empty());
+    assert!(tab.editor.text().contains("lost-edit-3"));
+    assert!(tab.editor.text().contains("draft-orig"));
+
+    // Turn t2 starts while #4 (steer from t1) stayed retained. Editing #4 and saving
+    // must save as paused Queue rather than injecting into active turn t2.
+    app.apply(event(5, "t1", "turn_finished", json!({})));
+    app.begin(Some("t2".into()));
+    app.editor.clear();
+    app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)); // #3
+    app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)); // #2
+    app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)); // #4 (steer from t1)
+    assert_eq!(app.editor.text(), "steer-from-t1");
+    app.editor.set("edited-old-steer");
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(matches!(
+        effects.as_slice(),
+        [(
+            _,
+            Effect::Send(
+                super::state::InboxAction::Queue {
+                    text,
+                    replaces: Some(4),
+                    preserve_paused: true,
+                    ..
+                },
+                _,
+            )
+        )] if text == "edited-old-steer"
+    ));
+
+    // ScheduleRemove only clears countdown/row after RPC succeeds.
+    let tab = app.find(id).unwrap();
+    let resume_at = crate::schedule::now_millis() + 60_000;
+    tab.parked_until = Some(resume_at);
+    tab.park_schedule_id = Some("sched-park".into());
+    tab.show_picker(
+        PickerKind::Schedules,
+        "定时任务",
+        vec![PickerRow {
+            id: "sched-park".into(),
+            line: ratatui::text::Line::from("resume"),
+            search: "resume".into(),
+            group: None,
+        }],
+        0,
+    );
+    let effects = tab.key(key(KeyCode::Char('d')), &mut Link::Ready);
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::ScheduleRemove(id)] if id == "sched-park"
+    ));
+    assert_eq!(tab.parked_until, Some(resume_at));
+    assert_eq!(tab.park_schedule_id.as_deref(), Some("sched-park"));
+
+    tab.schedule_removed("sched-park", Err("timeout".into()));
+    assert_eq!(tab.parked_until, Some(resume_at));
+    assert!(matches!(tab.popups.last(), Some(Popup::Picker(_))));
+
+    tab.schedule_removed("sched-park", Ok(()));
+    assert!(tab.parked_until.is_none());
+    assert!(tab.park_schedule_id.is_none());
+    assert!(tab.popups.is_empty());
+
+    // Dismissed restore during an active queue edit merges into edit.draft, leaving
+    // the currently edited item untouched; and /requeue preserves attached images.
+    app.apply(event(
+        20,
+        "inbox",
+        "inbox_queued",
+        json!({"text": "withdrawn-A"}),
+    ));
+    app.apply(event(
+        21,
+        "inbox",
+        "inbox_queued",
+        json!({"text": "editing-B"}),
+    ));
+    app.editor.set("orig-draft");
+    assert!(app.key(ctrl('z')).is_empty());
+    assert_eq!(app.editor.text(), "editing-B");
+    let tab = app.find(id).unwrap();
+    tab.dismissed(20, "withdrawn-A".into(), true, Ok(Vec::new()));
+    assert_eq!(tab.editor.text(), "editing-B");
+    assert!(tab.key(key(KeyCode::Esc), &mut Link::Ready).is_empty());
+    assert!(tab.editor.text().contains("withdrawn-A"));
+    assert!(tab.editor.text().contains("orig-draft"));
+
+    let requeue_img = crate::rpc::types::ImageInput {
+        mime: "image/png".into(),
+        data: "rq-data".into(),
+        name: Some("rq.png".into()),
+    };
+    app.editor.clear();
+    app.editor.set("/requeue 21 updated ");
+    app.find(id).unwrap().editor.attach(requeue_img);
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(matches!(
+        effects.as_slice(),
+        [(
+            _,
+            Effect::Send(
+                super::state::InboxAction::Queue {
+                    replaces: Some(21),
+                    preserve_paused: false,
+                    images,
+                    ..
+                },
+                _,
+            )
+        )] if images.len() == 1
+    ));
+
+    // Inbox popup keeps selected item by seq even when earlier items disappear, and
+    // withdrawing the dirty currently-edited item merges once without duplicating raw text.
+    let mut app2 = self::app();
+    let id = app2.tabs()[app2.active()].id;
+    app2.begin(Some("t1".into()));
+    app2.apply(event(2, "inbox", "inbox_queued", json!({"text": "item-A"})));
+    app2.apply(event(3, "inbox", "inbox_queued", json!({"text": "item-B"})));
+    app2.apply(event(4, "inbox", "inbox_queued", json!({"text": "item-C"})));
+    app2.find(id).unwrap().open_inbox();
+    app2.key(key(KeyCode::Down)); // select item-B (#3)
+    app2.apply(event(
+        10,
+        "inbox",
+        "inbox_dismissed",
+        json!({"source_seq": 2}),
+    ));
+    let effects = app2.key(key(KeyCode::Char('d')));
+    assert!(matches!(
+        effects.as_slice(),
+        [(
+            _,
+            Effect::Dismiss {
+                seq: 3,
+                restore: false,
+                ..
+            }
+        )]
+    ));
+    app2.key(key(KeyCode::Esc));
+
+    app2.editor.set("orig-draft");
+    assert!(app2.key(ctrl('z')).is_empty()); // edits item-C (#4)
+    app2.editor.set("item-C-dirty");
+    app2.find(id).unwrap().open_inbox();
+    app2.key(key(KeyCode::Down)); // #3 -> #4 (item-C)
+    let effects = app2.key(key(KeyCode::Char('w')));
+    assert!(matches!(
+        effects.as_slice(),
+        [(
+            _,
+            Effect::Dismiss {
+                seq: 4,
+                restore: false,
+                ..
+            }
+        )]
+    ));
+    // Pressing Esc while the Dismiss RPC is in flight cancels the turn cleanly without
+    // losing the merged draft (`queue_edit` was already folded back on 'w').
+    assert!(matches!(
+        app2.key(key(KeyCode::Esc)).as_slice(),
+        [(_, Effect::Cancel { .. })]
+    ));
+    app2.apply(event(
+        11,
+        "inbox",
+        "inbox_dismissed",
+        json!({"source_seq": 4}),
+    ));
+    app2.find(id)
+        .unwrap()
+        .dismissed(4, "item-C".into(), false, Ok(Vec::new()));
+    assert_eq!(app2.editor.text(), "item-C-dirty\n\norig-draft");
 }
 
 /// A wide character in the last column is wrapped onto the next row by the
@@ -1889,15 +2594,16 @@ fn the_conversation_and_the_input_keep_to_max_width_and_a_margin() {
     });
 
     // A 300 column terminal: the column is 120 wide and starts at the left margin. The tab
-    // bar, the status line and the input span the screen inside the margin.
+    // bar, the status/info bar and the input span the screen inside the margin.
     let rows = drawn(&mut app, 300, 30);
     let column = |row: &Vec<String>| {
         let first = row.iter().position(|s| s != " ");
         let last = row.iter().rposition(|s| s != " ");
         first.zip(last)
     };
-    for (y, row) in rows.iter().enumerate().take(30 - 8).skip(1) {
-        if let Some((first, last)) = column(row) {
+    for (y, row) in rows.iter().enumerate().take(30 - 7).skip(1) {
+        let body = &row[..123];
+        if let Some((first, last)) = column(&body.to_vec()) {
             assert!(first >= 2 && last < 122, "row {y}: {first}..{last}");
         }
     }
@@ -1909,29 +2615,41 @@ fn the_conversation_and_the_input_keep_to_max_width_and_a_margin() {
     assert_eq!(rows[30 - 6][2], "╭");
     assert_eq!(rows[30 - 6][297], "╮");
     assert_eq!(rows[0][2], "1");
-    assert_eq!(rows[30 - 8][2], "●");
+    assert_eq!(rows[30 - 7][2], "●");
 
-    // Without a limit the text runs to the right margin.
+    // Without a limit on a wide terminal, the text stops before the right sidebar divider.
     app.cfg.max_width = 0;
     let rows = drawn(&mut app, 300, 30);
-    let widest = rows[1..30 - 8]
+    let widest = rows[1..30 - 7]
+        .iter()
+        .filter_map(|row| column(&row[..262].to_vec()))
+        .map(|(_, last)| last)
+        .max();
+    assert!(
+        widest.is_some_and(|last| (250..262).contains(&last)),
+        "{widest:?}"
+    );
+
+    // On a terminal narrower than the sidebar threshold, the text runs to the right margin.
+    let rows = drawn(&mut app, 100, 30);
+    let widest = rows[1..30 - 7]
         .iter()
         .filter_map(column)
         .map(|(_, last)| last)
         .max();
     assert!(
-        widest.is_some_and(|last| (290..298).contains(&last)),
+        widest.is_some_and(|last| (90..98).contains(&last)),
         "{widest:?}"
     );
 
     // A 40 column terminal keeps two columns free on each side.
     let rows = drawn(&mut app, 40, 30);
-    for y in (1..30 - 8).chain(30 - 6..30 - 1) {
+    for y in (1..30 - 7).chain(30 - 6..30 - 1) {
         for x in [0, 1, 38, 39] {
             assert_eq!(rows[y][x], " ", "row {y}, column {x}: {:?}", rows[y]);
         }
     }
-    assert!(rows[1..30 - 8].iter().any(|row| row[2] == "┃"));
+    assert!(rows[1..30 - 7].iter().any(|row| row[2] == "┃"));
     assert_eq!(rows[30 - 6][2], "╭");
     assert_eq!(rows[30 - 6][37], "╮");
 }
@@ -1941,37 +2659,156 @@ fn the_overview_shows_running_jobs_beside_the_column_or_over_its_corner() {
     let mut app = app();
     app.cfg.fullscreen = true;
     app.changes = Some((12, 3));
-    let overview_at = |rows: &[Vec<String>]| {
-        rows.iter().skip(1).find_map(|row| {
-            let text = row.concat();
-            text.find("Overview").map(|at| row[..at].len())
-        })
-    };
-
-    // Nothing running and no changes: no panel.
-    app.changes = None;
-    assert_eq!(overview_at(&drawn(&mut app, 300, 30)), None);
-
-    app.changes = Some((12, 3));
+    app.context_tokens = 25_000;
     app.apply(event(
         1,
         "t1",
         "process_started",
         json!({"id": "p1", "command": "sleep 5", "started_at": crate::schedule::now_millis()}),
     ));
-    // A wide terminal: the panel is right of the 2..122 column, not over it.
-    let rows = drawn(&mut app, 300, 30);
-    let x = overview_at(&rows).expect("panel");
-    assert!(x >= 123, "{x}");
-    assert!(rows.iter().any(|row| row.concat().contains("sleep 5")));
-    assert!(rows.iter().any(|row| row.concat().contains("+12")));
+    let overview_at = |rows: &[Vec<String>]| {
+        rows.iter().skip(1).find_map(|row| {
+            row.windows(8)
+                .position(|w| w.iter().map(String::as_str).collect::<String>() == "Overview")
+        })
+    };
 
-    // A narrow one: it floats inside the column's top right corner.
-    let rows = drawn(&mut app, 100, 30);
-    assert!(overview_at(&rows).expect("panel") >= 66);
+    // Wide terminal (>= 120): split right sidebar with divider, Overview, context, jobs, and changes.
+    let rows = drawn(&mut app, 140, 30);
+    let x = overview_at(&rows).expect("sidebar");
+    assert!(x >= 104, "{x}");
+    assert_eq!(rows[1][x - 2], "│");
+    let joined: String = rows.iter().map(|r| r.concat().replace(' ', "")).collect();
+    assert!(joined.contains("sleep5"), "{joined}");
+    assert!(joined.contains("+12"), "{joined}");
+    assert!(joined.contains("25%"), "{joined}");
 
-    // Too narrow to float without hiding the conversation: no panel.
+    // Narrow terminal (< 120): sidebar closes cleanly instead of overlapping conversation.
+    assert_eq!(overview_at(&drawn(&mut app, 100, 30)), None);
     assert_eq!(overview_at(&drawn(&mut app, 40, 30)), None);
+}
+
+#[test]
+fn compact_bar_stays_within_two_lines_and_status_overview_renders_sections() {
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    app.branch = Some("main".into());
+    app.changes = Some((5, 2));
+    app.context_tokens = 12_000;
+    app.spent = Some(0.123);
+    app.apply(event(
+        1,
+        "t1",
+        "model_usage",
+        json!({"input_tokens": 1000, "cached_input_tokens": 600, "output_tokens": 50}),
+    ));
+    app.apply(event(
+        2,
+        "t1",
+        "todo_updated",
+        json!({"items": [{"id": 1, "text": "check bar", "status": "in_progress"}]}),
+    ));
+
+    // Quiet: only 1 bar row between timeline and input box (row 22 = bar, row 23 = input top).
+    let rows = drawn(&mut app, 100, 30);
+    assert_eq!(rows[30 - 7][2], "●");
+    assert_eq!(rows[30 - 6][2], "╭");
+
+    // Dynamic items (hint + job + queued message): at most 2 rows above input box.
+    app.hint = Some("已保存".into());
+    app.apply(event(
+        3,
+        "t1",
+        "process_started",
+        json!({"id": "p1", "command": "cargo test", "started_at": crate::schedule::now_millis()}),
+    ));
+    app.apply(event(4, "t1", "inbox_queued", json!({"text": "follow up"})));
+    let rows = drawn(&mut app, 100, 30);
+    let dyn_row = rows[30 - 8].concat().replace(' ', "");
+    assert!(dyn_row.contains("后台1"), "{dyn_row}");
+    assert!(dyn_row.contains("待交付·1"), "{dyn_row}");
+    assert_eq!(rows[30 - 7][2], "●");
+    assert_eq!(rows[30 - 6][2], "╭");
+
+    // Fullscreen /status Overview includes session, context, todo, jobs, mcp, daemon, and usage windows.
+    let overview = super::driver::StatusOverview {
+        daemon: crate::rpc::types::DaemonStatusResult {
+            pid: 42,
+            version: "0.4.2".into(),
+            build: "b1".into(),
+            build_match: true,
+            started_at: 0,
+            uptime_ms: 5_000,
+            busy_ms: 1_000,
+            last_activity_at: None,
+            process: Default::default(),
+            counts: Default::default(),
+            usage: vec![crate::rpc::types::UsageWindow {
+                window: "31d".into(),
+                requests: 3,
+                input_tokens: 1000,
+                cached_input_tokens: 600,
+                cache_creation_tokens: 0,
+                output_tokens: 50,
+                cost_usd: Some(0.123),
+            }],
+            sessions: vec![],
+        },
+        show: Some(json!({
+            "session_id": "s1",
+            "model": "local/model",
+            "effort": "high",
+            "mode": "build",
+            "sandbox": "workspace-write",
+            "last_seq": 4,
+            "pending": 1,
+            "goal": null,
+            "auto": null,
+        })),
+        usage: Some(json!({
+            "requests": [{}],
+            "compactions": 0,
+            "input_tokens": 1000,
+            "cached_input_tokens": 600,
+            "output_tokens": 50,
+            "cost_usd": 0.123,
+            "unpriced_requests": 0,
+            "first_token_ms": 120,
+            "tool_calls": 1,
+            "tool_ms": 40,
+        })),
+        context: Some(json!({
+            "estimated_tokens": 12000,
+            "input_budget": 90000,
+            "context_window": 100000,
+            "reserve_output_tokens": 10000,
+            "compacted_through_seq": null,
+            "folded_through_seq": 0,
+            "documents": [],
+            "pinned": [],
+        })),
+        mcp: Some(json!({"servers": [{"name": "magpie", "transport": "stdio", "enabled": true}]})),
+    };
+    let rendered: String = view::status_overview_lines(&app, &app.tabs()[app.active()], &overview)
+        .into_iter()
+        .map(|l| l.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for needle in [
+        "current session",
+        "~12000 / 90000",
+        "check bar",
+        "cargo test",
+        "magpie [stdio, enabled]",
+        "daemon running · pid 42",
+        "process:",
+        "31d",
+    ] {
+        assert!(
+            rendered.contains(needle),
+            "missing {needle} in:\n{rendered}"
+        );
+    }
 }
 
 #[test]
@@ -1990,7 +2827,49 @@ fn esc_closes_the_help_of_a_command_being_typed_before_it_cancels_the_turn() {
     ));
     let mut app = self::app();
     app.editor.set("/ver");
-    assert_eq!(app.menu_items().0[0], ("/version", "显示版本"));
+    assert_eq!(
+        app.menu_items().0[0],
+        ("/version".to_owned(), "显示版本".to_owned())
+    );
+}
+
+#[test]
+fn dollar_skill_completion_inserts_skill_without_submitting() {
+    let mut app = app();
+    app.set_skills(vec![
+        (
+            "praxis-python".into(),
+            "Use the embedded praxis module".into(),
+        ),
+        ("counterweight".into(), "Proportional edits".into()),
+    ]);
+    app.editor.set("use $prax");
+    let (items, _) = app.menu_items();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].0, "$praxis-python");
+
+    assert!(app.key(key(KeyCode::Enter)).is_empty());
+    assert_eq!(app.editor.text(), "use $praxis-python ");
+    assert!(app.menu_items().0.is_empty());
+
+    app.editor.set("check $");
+    assert_eq!(app.menu_items().0.len(), 2);
+    assert!(app.key(key(KeyCode::Esc)).is_empty());
+    assert!(app.menu_items().0.is_empty());
+
+    app.set_skills(vec![
+        ("review.v2".into(), "Dotted skill".into()),
+        ("代码审查".into(), "CJK skill".into()),
+    ]);
+    app.editor.set("run $re");
+    app.key(key(KeyCode::Char('v')));
+    assert_eq!(app.menu_items().0.len(), 1);
+    assert_eq!(app.menu_items().0[0].0, "$review.v2");
+    assert!(
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT))
+            .is_empty()
+    );
+    assert_eq!(app.editor.text(), "run $rev\n");
 }
 
 #[test]

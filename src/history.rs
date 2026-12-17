@@ -482,14 +482,13 @@ pub(crate) fn release_unanswered(state: &Path) -> Result<()> {
     Ok(())
 }
 
-fn append_db(
-    db: &mut Connection,
+fn insert_event_db(
+    tx: &rusqlite::Transaction<'_>,
     session: &str,
     turn: &str,
     kind: &str,
     payload: &Value,
 ) -> Result<Event> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let seq: i64 = tx.query_row(
         "SELECT COALESCE(MAX(seq),0)+1 FROM events WHERE session_id=?1",
         [session],
@@ -501,15 +500,52 @@ fn append_db(
         params![session, seq, turn, kind, payload.to_string(), at],
     )?;
     let cursor = tx.last_insert_rowid();
-    tx.commit()?;
     Ok(Event {
         cursor,
         seq,
-        at: at.clone(),
+        at,
         turn: turn.to_owned(),
         kind: kind.to_owned(),
         payload: payload.clone(),
     })
+}
+
+fn append_db(
+    db: &mut Connection,
+    session: &str,
+    turn: &str,
+    kind: &str,
+    payload: &Value,
+) -> Result<Event> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let event = insert_event_db(&tx, session, turn, kind, payload)?;
+    tx.commit()?;
+    Ok(event)
+}
+
+/// Write an `inbox_dismissed` event and its replacement inbox event in a
+/// single SQLite transaction so a crash cannot lose the replaced message.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn replace_inbox(
+    state: &Path,
+    session: &str,
+    source_seq: i64,
+    dismiss_payload: &Value,
+    turn: &str,
+    kind: &str,
+    payload: &Value,
+    mut notify: impl FnMut(&Event),
+) -> Result<(Event, Event)> {
+    let _ = source_seq;
+    let _order = (watched("inbox_dismissed") || watched(kind)).then(|| ORDER.lock().unwrap());
+    let mut db = connect(&state.canonicalize()?)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let dismissed = insert_event_db(&tx, session, "inbox", "inbox_dismissed", dismiss_payload)?;
+    let inserted = insert_event_db(&tx, session, turn, kind, payload)?;
+    tx.commit()?;
+    notify(&dismissed);
+    notify(&inserted);
+    Ok((dismissed, inserted))
 }
 
 /// Write an event and hand it to `notify`. A lifecycle event is written under
@@ -553,7 +589,7 @@ pub fn pending_inbox(state: &Path, session: &str) -> Result<Vec<InboxEntry>> {
                AND kind IN ('user_message','inbox_dismissed')
                AND json_extract(payload,'$.source_seq') IS NOT NULL
            )
-         ORDER BY seq",
+         ORDER BY COALESCE(CAST(json_extract(payload,'$.order_seq') AS INTEGER), seq), seq",
         params![session],
     )?;
     Ok(events
@@ -570,12 +606,14 @@ pub fn pending_inbox(state: &Path, session: &str) -> Result<Vec<InboxEntry>> {
                 serde_json::from_value(event.payload["images"].clone()).unwrap_or_default();
             InboxEntry {
                 seq: event.seq,
+                order_seq: event.payload["order_seq"].as_i64().unwrap_or(event.seq),
                 kind,
                 text: event.payload["text"]
                     .as_str()
                     .unwrap_or_default()
                     .to_owned(),
                 target_turn: event.payload["target_turn"].as_str().map(str::to_owned),
+                from: event.payload["from"].as_str().map(str::to_owned),
                 images,
             }
         })
@@ -1841,13 +1879,72 @@ pub(crate) fn advance_schedule(
     Ok(())
 }
 
-pub(crate) fn delete_due_schedule(state: &Path, id: &str, expected_next_at: i64) -> Result<()> {
+pub(crate) const QUOTA_PARK_CREATOR: &str = "quota-park";
+
+pub(crate) fn delete_quota_park_schedules(state: &Path, session_id: &str) -> Result<()> {
+    if !state.join("history.db").exists() {
+        return Ok(());
+    }
     let db = open_state(state)?;
     db.execute(
+        "DELETE FROM schedules WHERE session_id=?1 AND created_by=?2",
+        params![session_id, QUOTA_PARK_CREATOR],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn consecutive_quota_parks(state: &Path, session_id: &str) -> Result<u32> {
+    if !state.join("history.db").exists() {
+        return Ok(0);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let count: i64 = db.query_row(
+        "SELECT count(*) FROM events
+         WHERE session_id=?1 AND kind='quota_parked'
+           AND seq > COALESCE((SELECT max(seq) FROM events WHERE session_id=?1 AND kind='turn_finished'), 0)",
+        [session_id],
+        |row| row.get(0),
+    )?;
+    Ok(u32::try_from(count.max(0)).unwrap_or(u32::MAX))
+}
+
+pub(crate) fn delete_due_schedule(state: &Path, id: &str, expected_next_at: i64) -> Result<bool> {
+    let db = open_state(state)?;
+    let rows = db.execute(
         "DELETE FROM schedules WHERE id=?1 AND next_at=?2",
         params![id, expected_next_at],
     )?;
-    Ok(())
+    Ok(rows > 0)
+}
+
+/// Atomically claim a due schedule and insert its delivery event in one
+/// SQLite transaction. Returns `Ok(None)` when another path already removed
+/// or fired the schedule.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn claim_schedule_and_publish(
+    state: &Path,
+    sched_id: &str,
+    expected_next_at: i64,
+    session: &str,
+    turn: &str,
+    kind: &str,
+    payload: &Value,
+    notify: impl FnOnce(&Event),
+) -> Result<Option<Event>> {
+    let _order = watched(kind).then(|| ORDER.lock().unwrap());
+    let mut db = open_state(state)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let rows = tx.execute(
+        "DELETE FROM schedules WHERE id=?1 AND next_at=?2",
+        params![sched_id, expected_next_at],
+    )?;
+    if rows == 0 {
+        return Ok(None);
+    }
+    let event = insert_event_db(&tx, session, turn, kind, payload)?;
+    tx.commit()?;
+    notify(&event);
+    Ok(Some(event))
 }
 
 /// The body of the session's current snapshot.

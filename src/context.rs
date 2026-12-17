@@ -18,7 +18,7 @@ You have two persistent interpreters: shell (Bash) and python (Python 3, top-lev
 
 Prefer code mode: write one Python program that does the whole multi-step job (run the commands, read and search files, edit, check the results) instead of one command per call with a read-back in between. Write it async: run independent steps together with `asyncio.gather`, run commands with `asyncio.create_subprocess_exec` (or `create_subprocess_shell`), and print only what you need for your next decision. Use shell when a single existing tool or a short pipeline is all you need. Both interpreters keep variables, functions and working directory between calls; long output is truncated and its outputId lets you read the rest.
 
-For long-running work (builds, test suites, servers, crawls), start it as a background process with `await praxis.process.start(command)` (Bash: `praxis host process start COMMAND`), keep working, and read its output when you need it; it belongs to the turn and is stopped when the turn ends. Shell is fine whenever it is simply the more convenient tool.
+For long-running work (builds, test suites, servers, crawls), start it as a background process with `await praxis.process.start(command)` (Bash: `praxis host process start COMMAND`), keep working, and read its output when you need it; it belongs to the turn and is stopped when the turn ends. Similarly, run long or heavy subagents in the background (`detach=True, notify=True`), and when waiting on subagents size timeouts to task complexity (or omit them) rather than using short fixed caps. Shell is fine whenever it is simply the more convenient tool.
 
 In Python the `praxis` module is loaded: todo lists, plan mode, goals, child agents and forks, web fetch, schedules, questions to the user, history and context control, skills and MCP. For how to call any of these, read the built-in skill first (`print(await praxis.skills.read("praxis-python"))`; the catalog below lists all skills); from Bash use `praxis host skills read NAME`.
 
@@ -95,6 +95,11 @@ pub(crate) fn assemble(config: &Config) -> Result<Snapshot> {
     base.push_str(&sandbox_note(&config.sandbox));
     let skills = crate::skills::Skills::from_config(config).list();
     let skills = skills.as_array().unwrap();
+    if !skills.is_empty() {
+        base.push_str(
+            "\nWhen a task matches a skill below (or the user names one), read it with `await praxis.skills.read(\"NAME\")` (Bash: `praxis host skills read NAME`) instead of searching the filesystem for `SKILL.md`. Skills explicitly referenced as `$NAME` by the user are already expanded inline in the conversation.",
+        );
+    }
     // The catalog may take at most 2% of the context window; beyond that only
     // names are listed, except for the built-in skills.
     let line = |skill: &Value, described: bool| {
@@ -118,8 +123,18 @@ pub(crate) fn assemble(config: &Config) -> Result<Snapshot> {
             base.push_str(&line(skill, described));
         }
     }
-    for (name, server) in &config.mcp.servers {
-        if server.enabled.unwrap_or(true) {
+    let mcp_servers: Vec<&String> = config
+        .mcp
+        .servers
+        .iter()
+        .filter(|(_, server)| server.enabled.unwrap_or(true))
+        .map(|(name, _)| name)
+        .collect();
+    if !mcp_servers.is_empty() {
+        base.push_str(
+            "\nTo use an MCP server below, inspect its tools with `await praxis.mcp.tools(\"SERVER\")` and call them with `await praxis.mcp.call(\"SERVER\", \"TOOL\", ...)` (Bash: `praxis host mcp tools SERVER` / `praxis host mcp call SERVER TOOL JSON`).",
+        );
+        for name in mcp_servers {
             base.push_str(&format!("\nMCP {name}"));
         }
     }
@@ -194,7 +209,7 @@ fn tools() -> Vec<Value> {
     [("shell","command","Run Bash in this session."),("python","code","Run Python in this session.")].into_iter().map(|(name,arg,description)|json!({
         "type":"function","name":name,"description":description,
         "parameters":{"type":"object","properties":{
-            (arg):{"type":"string"},"timeout_ms":{"type":"integer","description":"Stop this call after this many milliseconds."},"reset":{"type":"boolean","description":"Restart this interpreter first, dropping its variables and working directory."},
+            (arg):{"type":"string"},"timeout_ms":{"type":"integer","description":"Optional hard limit in milliseconds. Omit when no cap is needed; size to task complexity and avoid short timeouts when waiting on subagents."},"reset":{"type":"boolean","description":"Restart this interpreter first, dropping its variables and working directory."},
             "escalate":{"type":"boolean","description":"Run this once outside the sandbox after the user approves. It runs in a fresh process that does not share variables, imports or working directory with the persistent interpreter."},
             "justification":{"type":"string","description":"With escalate: why this program needs to leave the sandbox, shown to the user."}
         },"required":[arg],"additionalProperties":false}

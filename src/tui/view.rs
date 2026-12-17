@@ -4,7 +4,9 @@
 use super::{
     app::{App, JobStatus},
     cell::{self, Cell, Detail},
-    commands, list, markdown, pictures,
+    commands,
+    driver::StatusOverview,
+    list, markdown, pictures,
     popup::{self, Ask, ConfirmKind, Entry, Pager, PagerSource, Picker, PickerKind, Popup},
     state::{CatchUp, End, Link, Tab},
     term::Term,
@@ -13,6 +15,8 @@ use super::{
 use crate::{
     images::ImageRef,
     refine::visible,
+    rpc::format as rpc_format,
+    schedule::format_local,
     todo::{self, TodoItem},
 };
 use ratatui::{
@@ -21,20 +25,20 @@ use ratatui::{
     layout::{Rect, Size},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Clear, Paragraph, Widget},
+    widgets::{Paragraph, Widget},
 };
 use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
 
 const MAX_LIVE: u16 = 12;
-const TODO_PANEL_MIN: u16 = 96;
-const TODO_PANEL_WIDTH: u16 = 30;
+const SIDEBAR_MIN: u16 = 108;
+const SIDEBAR_WIDTH: u16 = 34;
+const SIDEBAR_GAP: u16 = 3;
 /// Columns the todo strip may take in the info bar.
 const TODO_STRIP_INLINE: usize = 32;
 const MAX_POPUP: u16 = 14;
-const OVERVIEW_WIDTH: u16 = 32;
-const OVERVIEW_JOBS: usize = 4;
-const MAX_PENDING: usize = 5;
+const SIDEBAR_JOBS: usize = 4;
+const SIDEBAR_FILES: usize = 6;
 
 /// What the help button says. It starts the hint line.
 const HELP: &str = "F1 / ? 帮助";
@@ -42,21 +46,27 @@ const HELP: &str = "F1 / ? 帮助";
 /// Columns kept empty on each side of the conversation and the input.
 const MARGIN: u16 = 2;
 
+fn margin(total: u16) -> u16 {
+    if total > 2 * MARGIN { MARGIN } else { 0 }
+}
+
 /// Where the conversation is in a terminal `total` columns wide: the first
 /// column and the width, at the left like the rows around it.
 fn column(app: &App, total: u16) -> (u16, u16) {
-    let room = total.saturating_sub(2 * MARGIN).max(1);
+    let m = margin(total);
+    let room = total.saturating_sub(2 * m).max(1);
     let width = match app.cfg.max_width {
         0 => room,
         max => max.min(room),
     };
-    (MARGIN, width)
+    (m, width)
 }
 
 /// The first column and the width of the rows that span the screen: the
 /// tab bar and everything below the conversation.
 fn row(total: u16) -> (u16, u16) {
-    (MARGIN, total.saturating_sub(2 * MARGIN).max(1))
+    let m = margin(total);
+    (m, total.saturating_sub(2 * m).max(1))
 }
 
 pub struct Plan {
@@ -73,14 +83,13 @@ pub struct Plan {
     tab_spots: Vec<(u16, u16)>,
     live: Vec<Line<'static>>,
     live_height: u16,
-    pending: Vec<Line<'static>>,
     popup: Vec<Line<'static>>,
     /// The option each popup row shows, when it shows one.
     options: Vec<Option<usize>>,
     /// Rows of the ask text box drawn after `popup`. Zero when there is none.
     ask_box: u16,
-    status: Line<'static>,
-    info: Line<'static>,
+    dynamic: Option<Line<'static>>,
+    bar: Line<'static>,
     input_height: u16,
     hint: Line<'static>,
 }
@@ -91,16 +100,16 @@ pub fn plan(app: &App, size: Size) -> Plan {
     let (bx, bw) = row(full);
     let limit = size.height.saturating_sub(1).max(3);
     let input_height = app.editor.height(bw, size.height);
-    // The tab bar, the status line, the info bar and the hint line.
-    let mut room = limit.saturating_sub(input_height + 4);
+    let dynamic = dynamic_line(app, bw);
+    let dyn_rows = u16::from(dynamic.is_some());
+    // The tab bar, optional dynamic line, status/info bar, and hint line.
+    let mut room = limit.saturating_sub(input_height + 3 + dyn_rows);
 
     let (popup, options, ask_box) = match app.popups.last() {
         Some(Popup::Ask(ask)) => ask_lines(ask, bw, room, size.height),
         _ => (inline_popup(app, bw, room), Vec::new(), 0),
     };
     room = room.saturating_sub(popup.len() as u16 + ask_box);
-    let pending = pending_lines(app, bw, usize::from(room));
-    room = room.saturating_sub(pending.len() as u16);
 
     // The full-screen layout shows the live records in the timeline.
     let mut live = Vec::new();
@@ -120,8 +129,7 @@ pub fn plan(app: &App, size: Size) -> Plan {
         .map(|line| cell::height(line, width))
         .sum::<u16>()
         .min(MAX_LIVE.min(room));
-    let height =
-        1 + live_height + pending.len() as u16 + popup.len() as u16 + ask_box + 3 + input_height;
+    let height = 1 + live_height + popup.len() as u16 + ask_box + dyn_rows + 2 + input_height;
     let (tabs, tab_spots) = tab_bar(app, bw);
     Plan {
         height,
@@ -133,12 +141,11 @@ pub fn plan(app: &App, size: Size) -> Plan {
         tab_spots,
         live,
         live_height,
-        pending,
         popup,
         options,
         ask_box,
-        status: status_line(app, bw),
-        info: info_bar(app, bw),
+        dynamic,
+        bar: status_bar(app, bw),
         input_height,
         hint: hint_line(app, bw),
     }
@@ -198,21 +205,18 @@ pub fn render(app: &mut App, plan: &Plan, area: Rect, buffer: &mut Buffer) {
     bottom(app, plan, area, y, buffer);
 }
 
-/// Everything below the conversation, from row `y` on: pending messages,
-/// the inline popup, the status line, the info bar, the input and the hints.
+/// Everything below the conversation, from row `y` on: the inline popup,
+/// optional dynamic bar, status/info bar, the input and the hints.
 fn bottom(app: &mut App, plan: &Plan, area: Rect, mut y: u16, buffer: &mut Buffer) {
-    let popup = y + plan.pending.len() as u16;
     app.layout.options = plan
         .options
         .iter()
         .enumerate()
-        .filter_map(|(row, option)| option.map(|option| (popup + row as u16, option)))
+        .filter_map(|(row, option)| option.map(|option| (y + row as u16, option)))
         .collect();
-    for lines in [&plan.pending, &plan.popup] {
-        for line in lines {
-            line.render(Rect::new(area.x + plan.bx, y, plan.bw, 1), buffer);
-            y += 1;
-        }
+    for line in &plan.popup {
+        line.render(Rect::new(area.x + plan.bx, y, plan.bw, 1), buffer);
+        y += 1;
     }
     if plan.ask_box > 0
         && let Some(Popup::Ask(ask)) = app.popups.last_mut()
@@ -229,10 +233,12 @@ fn bottom(app: &mut App, plan: &Plan, area: Rect, mut y: u16, buffer: &mut Buffe
         );
         y += plan.ask_box;
     }
-    for line in [&plan.status, &plan.info] {
+    if let Some(line) = &plan.dynamic {
         line.render(Rect::new(area.x + plan.bx, y, plan.bw, 1), buffer);
         y += 1;
     }
+    (&plan.bar).render(Rect::new(area.x + plan.bx, y, plan.bw, 1), buffer);
+    y += 1;
     let placeholder = if area.width >= 42 {
         "输入消息，/ 查看命令"
     } else {
@@ -407,7 +413,8 @@ fn todo_strip(items: &[TodoItem], width: usize) -> Vec<Span<'static>> {
     if fits(&spans) { spans } else { vec![count] }
 }
 
-fn status_line(app: &App, width: u16) -> Line<'static> {
+/// Compact single-line status, model, context, tokens, permissions and workspace bar.
+fn status_bar(app: &App, width: u16) -> Line<'static> {
     let seconds = app.turn_started.map_or(0, |at| at.elapsed().as_secs());
     let (mark, state, color) = if app.busy {
         let spinner = ["⠋", "⠙", "⠸", "⠴"][app.frame % 4];
@@ -434,30 +441,6 @@ fn status_line(app: &App, width: u16) -> Line<'static> {
         Span::styled(format!("{mark} "), theme::fg(color)),
         Span::styled(state, theme::fg(color)),
     ];
-    if app.busy
-        && let Some(who) = &app.woke
-    {
-        head.push(Span::styled(format!(" · 由 {who} 唤醒"), theme::muted()));
-    }
-    if let Some(hint) = &app.hint {
-        head.push(Span::styled(
-            format!(" · {hint}"),
-            theme::fg(theme::palette().warn),
-        ));
-    }
-    if app.leader {
-        head.push(Span::styled(
-            " · ^X: n新建 w关闭 1-9 h/l切换 e编辑 p会话",
-            theme::fg(theme::palette().warn),
-        ));
-    }
-    let jobs = app.active_jobs_count();
-    if jobs > 0 {
-        head.push(Span::styled(
-            format!(" · 后台 {jobs}"),
-            theme::fg(theme::palette().accent),
-        ));
-    }
     let pending = app.pending_count();
     if pending > 0 {
         head.push(Span::styled(
@@ -465,43 +448,212 @@ fn status_line(app: &App, width: u16) -> Line<'static> {
             theme::fg(theme::palette().violet),
         ));
     }
-    if let Some((_, title)) = app.waiting() {
-        head.push(Span::styled(
-            format!(" · {title} 等待决定 · Ctrl+P"),
-            theme::fg(theme::palette().warn),
-        ));
-    }
-    let mut tail = vec![
-        part(app.title.clone(), theme::muted(), 1),
+
+    let model = match (&app.model, &app.effort) {
+        (Some(model), Some(effort)) => format!("{model}·{effort}"),
+        (Some(model), None) => model.clone(),
+        _ => "未选择模型".to_owned(),
+    };
+    let permissions = app.effective_permissions();
+    let (perm_sym, perm_style) = match permissions.preset() {
+        Some("read-only") => ("RO", theme::fg(theme::palette().warn)),
+        Some("default") => ("RW", theme::muted()),
+        Some("auto") => ("AUTO", theme::fg(theme::palette().violet)),
+        Some("full-access") => (
+            "FULL",
+            theme::fg(theme::palette().error).add_modifier(Modifier::BOLD),
+        ),
+        _ => ("SBX", theme::muted()),
+    };
+    let plan = (app.mode == crate::mode::Mode::Plan).then(|| "plan".to_owned());
+    let auto = app.auto.map(|(used, max)| format!("↻{used}/{max}"));
+
+    let window = app.context_window.unwrap_or(app.cfg.context_window) as u64;
+    let context = (window > 0).then(|| {
+        let used = app.context_tokens.min(window);
+        let numbers = format!("{}/{}", compact(app.context_tokens), compact(window));
+        if width >= 90 {
+            let filled = (used * 8 / window) as usize;
+            format!("{}{} {numbers}", "█".repeat(filled), "░".repeat(8 - filled))
+        } else {
+            format!("◧{numbers}")
+        }
+    });
+    let ratio = app.context_tokens * 100 / window.max(1);
+    let context_color = match ratio {
+        0..60 => theme::palette().ok,
+        60..85 => theme::palette().warn,
+        _ => theme::palette().error,
+    };
+
+    let tokens = (app.usage.input + app.usage.output > 0).then(|| {
+        let base = format!(
+            "↑{} ↓{}",
+            compact(app.usage.input),
+            compact(app.usage.output)
+        );
+        match app.usage.cached {
+            Some(cached) if app.usage.input > 0 => format!(
+                "{base} ⚡{} {}",
+                compact(cached),
+                rpc_format::hit_rate(cached, app.usage.input)
+            ),
+            _ => base,
+        }
+    });
+    let strip = if app.cfg.fullscreen || app.todo.is_empty() {
+        Vec::new()
+    } else {
+        todo_strip(&app.todo, TODO_STRIP_INLINE)
+    };
+
+    let directory = popup::workspace_label(&app.cfg.workspace.to_string_lossy());
+    let ws = match (&app.cfg.remote, &app.branch) {
+        (Some(host), Some(branch)) => format!("{host}:{directory} ⎇ {branch}"),
+        (Some(host), None) => format!("{host}:{directory}"),
+        (None, Some(branch)) => format!("{directory} ⎇ {branch}"),
+        (None, None) => directory,
+    };
+
+    let mut parts = vec![
+        part(Some(model), Style::default(), 0),
+        part(Some(perm_sym.to_owned()), perm_style, 0),
+        part(plan, theme::fg(theme::palette().warn), 1),
+        part(auto, theme::fg(theme::palette().violet), 1),
+        part(context, theme::fg(context_color), 1),
+        part(tokens, theme::muted(), 1),
         part(
-            (app.usage.input + app.usage.output > 0).then(|| {
-                let tokens = format!(
-                    "↑{} ↓{}",
-                    compact(app.usage.input),
-                    compact(app.usage.output)
-                );
-                match app.usage.cached {
-                    Some(cached) if app.usage.input > 0 => format!(
-                        "{tokens} ⚡{} {}",
-                        compact(cached),
-                        crate::rpc::format::hit_rate(cached, app.usage.input)
-                    ),
-                    _ => tokens,
-                }
-            }),
+            app.spent.map(|cost| format!("${cost:.3}")),
             theme::muted(),
             2,
         ),
+        ((!strip.is_empty()).then_some(strip), 2),
+        part(Some(ws), theme::muted(), 3),
     ];
-    // A narrow screen drops the tokens, then the title.
-    fit(&mut tail, Line::from(head.clone()).width(), width);
-    for (spans, _) in tail {
+    fit(&mut parts, Line::from(head.clone()).width(), width);
+    for (spans, _) in parts {
         if let Some(spans) = spans {
             head.push(Span::styled(" · ", theme::muted()));
             head.extend(spans);
         }
     }
-    Line::from(head)
+    cut(Line::from(head), width)
+}
+
+/// Optional single dynamic line above `status_bar` for transient / active
+/// items: leader hints, wakeups, hints, waiting decisions, active jobs, or
+/// queued inbox entries. Returns `None` when quiet so the bar stays 1 line.
+fn dynamic_line(app: &App, width: u16) -> Option<Line<'static>> {
+    let mut segments: Vec<Vec<Span<'static>>> = Vec::new();
+    if app.leader {
+        segments.push(vec![Span::styled(
+            "^X: n新建 w关闭 1-9 h/l切换 e编辑 p会话 q队列",
+            theme::fg(theme::palette().warn),
+        )]);
+    }
+    if app.busy
+        && let Some(who) = &app.woke
+    {
+        segments.push(vec![Span::styled(format!("由 {who} 唤醒"), theme::muted())]);
+    }
+    if let Some(hint) = &app.hint {
+        segments.push(vec![Span::styled(
+            hint.clone(),
+            theme::fg(theme::palette().warn),
+        )]);
+    }
+    if let Some(until) = app.parked_until {
+        let rem_ms = until - crate::schedule::now_millis();
+        if rem_ms > 0 {
+            segments.push(vec![Span::styled(
+                format!("限流冷却 · {} 后自动继续", format_countdown_ms(rem_ms)),
+                theme::fg(theme::palette().warn),
+            )]);
+        }
+    }
+    if let Some((_, title)) = app.waiting() {
+        segments.push(vec![Span::styled(
+            format!("{title} 等待决定 · Ctrl+P"),
+            theme::fg(theme::palette().warn),
+        )]);
+    }
+    let jobs = app.active_jobs_count();
+    if jobs > 0 {
+        segments.push(vec![Span::styled(
+            format!("后台 {jobs}"),
+            theme::fg(theme::palette().accent),
+        )]);
+    }
+    if let Some(edit) = &app.queue_edit {
+        let pos = app
+            .queue_edit_position()
+            .map(|(i, n)| format!(" {i}/{n}"))
+            .unwrap_or_default();
+        segments.push(vec![Span::styled(
+            format!("编辑队列{pos} · #{} · Enter 保存 · Esc 返回", edit.seq),
+            theme::fg(theme::palette().accent),
+        )]);
+    } else if !app.inbox.is_empty() {
+        let pending = app.pending_inbox();
+        let shown = if pending.is_empty() {
+            &app.inbox[0]
+        } else {
+            pending[0]
+        };
+        let total = app.inbox.len();
+        let mut inbox_spans = vec![Span::styled(
+            format!("待交付 · {total} "),
+            theme::fg(theme::palette().violet),
+        )];
+        let preview_cap = if total == 1 { 40 } else { 24 };
+        let preview = truncate_job_label(
+            &visible(shown.text.lines().next().unwrap_or_default()),
+            preview_cap,
+        );
+        inbox_spans.push(Span::raw(format!(
+            "#{} {} ",
+            shown.seq,
+            app.inbox_state(shown)
+        )));
+        if let Some(origin) = &shown.origin {
+            inbox_spans.push(Span::styled(format!("· {origin} "), theme::muted()));
+        }
+        inbox_spans.push(Span::raw(preview));
+        if total == 1 {
+            inbox_spans.push(Span::styled(" · ^Z编辑", theme::muted()));
+        } else {
+            inbox_spans.push(Span::styled(
+                format!(" · 另 {} 条 · Alt+↑编辑 /queue管理", total - 1),
+                theme::muted(),
+            ));
+        }
+        segments.push(inbox_spans);
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    let mut spans = Vec::new();
+    for (idx, seg) in segments.into_iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::styled(" · ", theme::muted()));
+        }
+        spans.extend(seg);
+    }
+    Some(cut(Line::from(spans), width))
+}
+
+fn format_countdown_ms(ms: i64) -> String {
+    let secs = (ms.max(0) as u64).div_ceil(1000);
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}h{m:02}m")
+    } else if m > 0 {
+        format!("{m}m{s:02}s")
+    } else {
+        format!("{s}s")
+    }
 }
 
 /// One part of a line: its spans, or none when it is absent, and its rank.
@@ -534,88 +686,6 @@ fn fit(parts: &mut [Part], used: usize, width: u16) {
     }
 }
 
-/// The line above the input: the workspace and its branch, the model and
-/// effort, how full the context is and what the session has cost.
-fn info_bar(app: &App, width: u16) -> Line<'static> {
-    let workspace = &app.cfg.workspace;
-    let directory = workspace.file_name().map_or_else(
-        || workspace.display().to_string(),
-        |name| name.to_string_lossy().into_owned(),
-    );
-    let model = match (&app.model, &app.effort) {
-        (Some(model), Some(effort)) => format!("{model} · {effort}"),
-        (Some(model), None) => model.clone(),
-        _ => "未选择模型".to_owned(),
-    };
-    let window = app.context_window.unwrap_or(app.cfg.context_window) as u64;
-    let context = (window > 0).then(|| {
-        let used = app.context_tokens.min(window);
-        let numbers = format!("{}/{}", compact(app.context_tokens), compact(window));
-        if width >= 80 {
-            let filled = (used * 8 / window) as usize;
-            format!(
-                "上下文 {}{} {numbers}",
-                "█".repeat(filled),
-                "░".repeat(8 - filled)
-            )
-        } else {
-            format!("上下文 {numbers}")
-        }
-    });
-    let ratio = app.context_tokens * 100 / window.max(1);
-    let context_color = match ratio {
-        0..60 => theme::palette().ok,
-        60..85 => theme::palette().warn,
-        _ => theme::palette().error,
-    };
-    let permissions = app.effective_permissions();
-    let sandbox = Some(popup::permissions_label(permissions));
-    let sandbox_style = match permissions.preset() {
-        Some("read-only") => theme::fg(theme::palette().warn),
-        Some("auto") => theme::fg(theme::palette().violet),
-        Some("full-access") => theme::fg(theme::palette().error).add_modifier(Modifier::BOLD),
-        _ => theme::muted(),
-    };
-    let plan = (app.mode == crate::mode::Mode::Plan).then(|| "plan".to_owned());
-    // The full-screen layout shows the strip on the tab bar.
-    let strip = if app.cfg.fullscreen || app.todo.is_empty() {
-        Vec::new()
-    } else {
-        todo_strip(&app.todo, TODO_STRIP_INLINE)
-    };
-    let auto = app.auto.map(|(used, max)| format!("auto {used}/{max}"));
-    let mut parts = vec![
-        part(
-            app.branch.as_ref().map(|branch| format!("⎇ {branch}")),
-            theme::fg(theme::palette().violet),
-            2,
-        ),
-        part(Some(model), Style::default(), 0),
-        part(sandbox, sandbox_style, 0),
-        part(plan, theme::fg(theme::palette().warn), 1),
-        part(context, theme::fg(context_color), 1),
-        ((!strip.is_empty()).then_some(strip), 1),
-        part(auto, theme::fg(theme::palette().violet), 1),
-        part(
-            app.spent.map(|cost| format!("${cost:.3}")),
-            theme::muted(),
-            1,
-        ),
-    ];
-    let head = Span::styled(directory, theme::bold());
-    fit(&mut parts, head.width(), width);
-    let mut spans = vec![head];
-    for (index, (part, _)) in parts.into_iter().enumerate() {
-        if let Some(part) = part {
-            // The branch follows the directory without a dot.
-            let gap = if index == 0 { " " } else { " · " };
-            spans.push(Span::styled(gap, theme::muted()));
-            spans.extend(part);
-        }
-    }
-    cut(Line::from(spans), width)
-}
-
 /// The keys that matter now. It starts with the help button.
 fn hint_line(app: &App, width: u16) -> Line<'static> {
     let (items, _) = app.menu_items();
@@ -634,6 +704,9 @@ fn hint_line(app: &App, width: u16) -> Line<'static> {
         Some(Popup::Todo(todo)) if todo.editing.is_some() => "输入文本 · Enter 保存 · Esc 取消",
         Some(Popup::Todo(_)) => {
             "a 新增 · e/Enter 编辑 · p 阶段 · d 删除 · Space 切换状态 · Shift+↑↓ 移动 · Esc 关闭"
+        }
+        Some(Popup::Inbox(_)) => {
+            "↑↓ 选择 · e/Enter 编辑 · d 删除 · w 取回 · s 补充 · r 改向 · R 恢复 · Esc/q 关闭"
         }
         Some(Popup::Jobs(_)) => "↑↓ 选择 · Esc/q 关闭",
         Some(_) => "↑↓ 选择 · Enter 确认 · Esc 关闭",
@@ -663,36 +736,6 @@ fn compact(tokens: u64) -> String {
     } else {
         tokens.to_string()
     }
-}
-
-fn pending_lines(app: &App, width: u16, room: usize) -> Vec<Line<'static>> {
-    if app.inbox.is_empty() || room < 3 {
-        return Vec::new();
-    }
-    let shown = app.inbox.len().min(MAX_PENDING).min(room - 1);
-    let mut lines = vec![Line::styled(
-        format!(
-            "待交付 · {}   Ctrl+Z 取回最近一条排队消息 · /requeue <seq>",
-            app.inbox.len()
-        ),
-        theme::muted(),
-    )];
-    let skipped = app.inbox.len() - shown;
-    for item in &app.inbox[skipped..] {
-        let mut spans = vec![Span::raw(format!(
-            "#{:<5}{:<12}",
-            item.seq,
-            app.inbox_state(item)
-        ))];
-        if let Some(origin) = &item.origin {
-            spans.push(Span::styled(format!("· {origin}  "), theme::muted()));
-        }
-        spans.push(Span::raw(
-            item.text.lines().next().unwrap_or_default().to_owned(),
-        ));
-        lines.push(cut(Line::from(spans), width));
-    }
-    lines
 }
 
 fn truncate_job_label(text: &str, max_chars: usize) -> String {
@@ -909,6 +952,68 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
             ));
             lines
         }
+        Some(Popup::Inbox(view)) => {
+            let items = app.pending_inbox();
+            let mut lines = vec![Line::styled(
+                format!("待交付队列 · {} 条", items.len()),
+                theme::fg(theme::palette().violet).add_modifier(Modifier::BOLD),
+            )];
+            let body = room.saturating_sub(2).max(1);
+            let total = items.len();
+            let selected = view.selected.min(total.saturating_sub(1));
+            let mut rows = Vec::new();
+            let mut selected_row = 0;
+            let mut last_group: Option<&'static str> = None;
+            for (index, item) in items.iter().enumerate() {
+                let group = if item.paused {
+                    "已暂停"
+                } else if item.kind == super::state::InboxKind::Steer {
+                    "当前回合"
+                } else {
+                    "后续回合"
+                };
+                if last_group != Some(group) {
+                    last_group = Some(group);
+                    rows.push(Line::styled(format!("▾ {group}"), theme::muted()));
+                }
+                if index == selected {
+                    selected_row = rows.len();
+                }
+                let preview =
+                    truncate_job_label(&visible(item.text.lines().next().unwrap_or_default()), 48);
+                let mut spans = vec![
+                    Span::raw(if index == selected { "› " } else { "  " }),
+                    Span::styled(format!("#{} ", item.seq), theme::accent()),
+                    Span::styled(format!("{} ", app.inbox_state(item)), theme::muted()),
+                ];
+                if let Some(origin) = &item.origin {
+                    spans.push(Span::styled(format!("· {origin} "), theme::muted()));
+                }
+                if !item.images.is_empty() {
+                    spans.push(Span::styled(
+                        format!("[{}图] ", item.images.len()),
+                        theme::muted(),
+                    ));
+                }
+                spans.push(Span::raw(preview));
+                if !item.is_editable() {
+                    spans.push(Span::styled("  只读", theme::muted()));
+                }
+                let line = cut(Line::from(spans), width);
+                rows.push(if index == selected {
+                    line.style(theme::selected())
+                } else {
+                    line
+                });
+            }
+            let start = selected_row.saturating_sub(body.saturating_sub(1));
+            lines.extend(rows.into_iter().skip(start).take(body));
+            lines.push(Line::styled(
+                "e/Enter 编辑 · d 删除 · w 取回 · s 补充 · r 改向 · R 恢复 · Esc 关闭",
+                theme::muted(),
+            ));
+            lines
+        }
         Some(Popup::Jobs(jobs)) => {
             let rows = app.job_rows();
             let active = rows
@@ -980,7 +1085,7 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
                 return Vec::new();
             }
             let shown = items.len().min(8);
-            let help: Vec<Line<'static>> = commands::help_text(items[selected].0)
+            let help: Vec<Line<'static>> = commands::help_text(&items[selected].0)
                 .map(|text| wrap(text, width.saturating_sub(2).max(1)))
                 .unwrap_or_default()
                 .into_iter()
@@ -994,16 +1099,28 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
             };
             let count = shown.min(room);
             let start = (selected + 1).saturating_sub(count);
+            let name_col = items
+                .iter()
+                .skip(start)
+                .take(count)
+                .map(|(name, _)| UnicodeWidthStr::width(name.as_str()) + 2)
+                .max()
+                .unwrap_or(14)
+                .clamp(14, 28);
             let mut lines: Vec<Line<'static>> = items
                 .iter()
                 .enumerate()
                 .skip(start)
                 .take(count)
                 .map(|(index, (name, text))| {
-                    let line = Line::from(vec![
-                        Span::styled(format!("{name:<14}"), theme::accent()),
-                        Span::styled((*text).to_owned(), theme::muted()),
-                    ]);
+                    let pad = name_col.saturating_sub(UnicodeWidthStr::width(name.as_str()));
+                    let line = cut(
+                        Line::from(vec![
+                            Span::styled(format!("{name}{}", " ".repeat(pad)), theme::accent()),
+                            Span::styled(text.clone(), theme::muted()),
+                        ]),
+                        width,
+                    );
                     if index == selected {
                         line.style(theme::selected())
                     } else {
@@ -1186,6 +1303,19 @@ fn picker_body(picker: &Picker, size: usize) -> Vec<Line<'static>> {
             ])
         });
     }
+    if picker.visible().is_empty() && picker.kind == PickerKind::Remote {
+        let raw = picker.filter.trim();
+        let line = if raw.starts_with('/') || raw.starts_with('~') {
+            Line::styled(format!("  按 Enter 打开远端路径: {raw}"), theme::accent())
+        } else {
+            Line::styled(
+                "  无匹配项 · 输入远端路径（以 / 或 ~ 开头）按 Enter 打开",
+                theme::muted(),
+            )
+        };
+        lines.push(line);
+        return lines;
+    }
     let shown = list::page(at, entries.len(), size);
     for (index, entry) in entries.iter().enumerate().take(shown.end).skip(shown.start) {
         match entry {
@@ -1281,21 +1411,40 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
             );
         }
         Some(Popup::Picker(picker)) => {
-            let lines = picker_body(
-                picker,
-                usize::from(body.height)
-                    .saturating_sub(usize::from(picker.kind != PickerKind::Schedules)),
-            );
-            Paragraph::new(lines).render(body, buffer);
-            header(
-                buffer,
-                area,
-                &format!("{} · {}", picker.title, picker_status(picker)),
-            );
-            footer(buffer, area, picker_hint(picker));
+            draw_picker(picker, area, buffer, None);
         }
         _ => {}
     }
+}
+
+pub(super) fn draw_picker(
+    picker: &Picker,
+    area: Rect,
+    buffer: &mut Buffer,
+    custom_hint: Option<&str>,
+) {
+    let m = margin(area.width);
+    let body = Rect::new(
+        area.x + m,
+        area.y + 1,
+        area.width.saturating_sub(2 * m).max(1),
+        area.height.saturating_sub(2),
+    );
+    let lines = picker_body(
+        picker,
+        usize::from(body.height).saturating_sub(usize::from(picker.kind != PickerKind::Schedules)),
+    );
+    Paragraph::new(lines).render(body, buffer);
+    header(
+        buffer,
+        area,
+        &format!("{} · {}", picker.title, picker_status(picker)),
+    );
+    footer(
+        buffer,
+        area,
+        custom_hint.unwrap_or_else(|| picker_hint(picker)),
+    );
 }
 
 fn todo_icon(status: &str) -> &'static str {
@@ -1314,19 +1463,48 @@ fn todo_color(status: &str) -> ratatui::style::Style {
     }
 }
 
-/// The todo list beside the timeline in the full-screen layout. With phases
-/// each phase is a heading line that opens or closes its items. Returns the
-/// rows of the headings.
-fn todo_panel(app: &App, area: Rect, buffer: &mut Buffer) -> Vec<(Rect, String)> {
-    let done = app.todo.iter().filter(|item| item.status == "done").count();
-    let mut lines = vec![Line::from(vec![
-        Span::styled("Todo", theme::bold()),
-        Span::styled(format!(" · {done}/{}", app.todo.len()), theme::muted()),
-    ])];
-    lines.push(Line::styled(
-        "─".repeat(usize::from(area.width)),
-        theme::muted(),
-    ));
+struct FileSummary {
+    path: String,
+    status: String,
+    added: u64,
+    removed: u64,
+    binary: bool,
+}
+
+fn session_changed_files(tab: &Tab) -> Vec<FileSummary> {
+    let mut out: Vec<FileSummary> = Vec::new();
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for cell in &tab.cells {
+        if let Cell::Changes(files) = cell {
+            for file in files {
+                if let Some(&at) = index.get(&file.path) {
+                    out[at].status = file.status.clone();
+                    out[at].added += file.added;
+                    out[at].removed += file.removed;
+                    out[at].binary |= file.binary;
+                } else {
+                    let at = out.len();
+                    index.insert(file.path.clone(), at);
+                    out.push(FileSummary {
+                        path: file.path.clone(),
+                        status: file.status.clone(),
+                        added: file.added,
+                        removed: file.removed,
+                        binary: file.binary,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn append_todo_items(
+    tab: &Tab,
+    width: u16,
+    collapsible: bool,
+    lines: &mut Vec<Line<'static>>,
+) -> Vec<(usize, String)> {
     let item_line = |item: &TodoItem, indent: &'static str| {
         cut(
             Line::from(vec![
@@ -1335,54 +1513,732 @@ fn todo_panel(app: &App, area: Rect, buffer: &mut Buffer) -> Vec<(Rect, String)>
                 Span::styled(format!("{} ", item.id), theme::muted()),
                 Span::raw(item.text.clone()),
             ]),
-            area.width,
+            width,
         )
     };
     let mut heads = Vec::new();
-    if app.todo.iter().all(|item| item.phase.is_none()) {
-        lines.extend(app.todo.iter().map(|item| item_line(item, "")));
-    } else {
-        let phases = todo::phases(&app.todo);
-        let current = todo::current_phase(&phases);
-        for (at, phase) in phases.iter().enumerate() {
-            let open = app.todo_expanded(phase.name);
-            let style = if current == Some(at) {
-                theme::bold()
-            } else {
-                Style::default()
-            };
-            let row = area.y + lines.len() as u16;
-            if row < area.bottom() {
-                heads.push((Rect::new(area.x, row, area.width, 1), phase.name.to_owned()));
-            }
-            lines.push(cut(
-                Line::styled(
-                    format!(
-                        "{} {} {}/{}",
-                        if open { "▾" } else { "▸" },
-                        if phase.name.is_empty() {
-                            "其他"
-                        } else {
-                            phase.name
-                        },
-                        phase.done(),
-                        phase.items.len()
-                    ),
-                    style,
+    if tab.todo.iter().all(|item| item.phase.is_none()) {
+        lines.extend(tab.todo.iter().map(|item| item_line(item, "")));
+        return heads;
+    }
+    let phases = todo::phases(&tab.todo);
+    let current = todo::current_phase(&phases);
+    for (at, phase) in phases.iter().enumerate() {
+        let open = !collapsible || tab.todo_expanded(phase.name);
+        let style = if current == Some(at) {
+            theme::bold()
+        } else {
+            Style::default()
+        };
+        heads.push((lines.len(), phase.name.to_owned()));
+        lines.push(cut(
+            Line::styled(
+                format!(
+                    "{} {} {}/{}",
+                    if open { "▾" } else { "▸" },
+                    phase_label(phase),
+                    phase.done(),
+                    phase.items.len()
                 ),
-                area.width,
-            ));
-            if open {
-                lines.extend(phase.items.iter().map(|item| item_line(item, "  ")));
-            }
+                style,
+            ),
+            width,
+        ));
+        if open {
+            lines.extend(phase.items.iter().map(|item| item_line(item, "  ")));
         }
     }
-    Paragraph::new(lines).render(area, buffer);
     heads
 }
 
+fn job_status_label(status: JobStatus) -> (String, ratatui::style::Color) {
+    match status {
+        JobStatus::Running => ("运行中".to_owned(), theme::palette().warn),
+        JobStatus::Exited(Some(code)) => (
+            format!("已退出 ({code})"),
+            if code == 0 {
+                theme::palette().ok
+            } else {
+                theme::palette().error
+            },
+        ),
+        JobStatus::Exited(None) => ("已退出 (未知)".to_owned(), theme::palette().error),
+        JobStatus::Failed => ("已退出 (失败)".to_owned(), theme::palette().error),
+        JobStatus::Cancelled => ("已取消".to_owned(), theme::palette().warn),
+        JobStatus::Done => ("已退出".to_owned(), theme::palette().ok),
+    }
+}
+
+fn session_state_label(app: &App) -> (String, ratatui::style::Color) {
+    if app.busy {
+        let action = match &app.running {
+            Some(running) => format!("执行 {}", cell::language_name(running.language)),
+            None if app.turn_id.is_none() => "提交中".to_owned(),
+            None if app.streaming() => "生成".to_owned(),
+            None => "等待模型".to_owned(),
+        };
+        return (action, theme::palette().warn);
+    }
+    if app.waiting().is_some() {
+        return ("等待决定".to_owned(), theme::palette().warn);
+    }
+    match (&app.link, app.end) {
+        (Link::Connecting, _) => ("连接中".to_owned(), theme::palette().warn),
+        (Link::Offline(_), _) => ("离线".to_owned(), theme::palette().error),
+        (_, Some(End::Cancelled)) => ("已取消".to_owned(), theme::palette().warn),
+        (_, Some(End::Failed)) => ("失败".to_owned(), theme::palette().error),
+        _ => ("空闲".to_owned(), theme::palette().ok),
+    }
+}
+
+/// The OpenCode-style right sidebar: Overview, session & context, workspace &
+/// changed files, Todo, and background jobs. Shown when the terminal is wide
+/// enough (`>= SIDEBAR_MIN`) and hidden automatically when narrow.
+fn sidebar_panel(app: &App, area: Rect, buffer: &mut Buffer) -> Vec<(Rect, String)> {
+    let mut head = vec![Span::styled("Overview", theme::bold())];
+    if let Some(host) = &app.cfg.remote {
+        head.push(Span::styled(format!(" · {host}"), theme::accent()));
+    } else {
+        head.push(Span::styled(
+            format!(
+                " · {}",
+                popup::workspace_label(&app.cfg.workspace.to_string_lossy())
+            ),
+            theme::muted(),
+        ));
+    }
+    let mut lines = vec![
+        cut(Line::from(head), area.width),
+        Line::styled("─".repeat(usize::from(area.width)), theme::muted()),
+    ];
+
+    // Session & Context
+    let (state_text, state_color) = session_state_label(app);
+    let session_title = app
+        .name
+        .as_deref()
+        .filter(|n| !n.is_empty())
+        .or(app.title.as_deref())
+        .unwrap_or("新会话");
+    let mut session_line = vec![
+        Span::styled("● ", theme::fg(state_color)),
+        Span::styled(state_text, theme::fg(state_color)),
+    ];
+    if let Some(id) = &app.session {
+        session_line.push(Span::styled(
+            format!(" · {}", &id[..id.len().min(8)]),
+            theme::muted(),
+        ));
+    }
+    lines.push(cut(Line::from(session_line), area.width));
+    lines.push(cut(
+        Line::styled(visible(session_title), theme::bold()),
+        area.width,
+    ));
+
+    let model = match (&app.model, &app.effort) {
+        (Some(m), Some(e)) => format!("{m} · {e}"),
+        (Some(m), None) => m.clone(),
+        _ => "未选择模型".to_owned(),
+    };
+    lines.push(cut(Line::raw(model), area.width));
+
+    let mut meta = vec![Span::styled(
+        popup::permissions_label(app.effective_permissions()),
+        theme::muted(),
+    )];
+    if app.mode == crate::mode::Mode::Plan {
+        meta.push(Span::styled(" · plan", theme::fg(theme::palette().warn)));
+    }
+    if let Some((used, max)) = app.auto {
+        meta.push(Span::styled(
+            format!(" · auto {used}/{max}"),
+            theme::fg(theme::palette().violet),
+        ));
+    }
+    lines.push(cut(Line::from(meta), area.width));
+
+    let window = app.context_window.unwrap_or(app.cfg.context_window) as u64;
+    if window > 0 {
+        let used = app.context_tokens.min(window);
+        let pct = used.saturating_mul(100) / window.max(1);
+        let filled = (used * 8 / window) as usize;
+        let color = match pct {
+            0..60 => theme::palette().ok,
+            60..85 => theme::palette().warn,
+            _ => theme::palette().error,
+        };
+        lines.push(cut(
+            Line::styled(
+                format!(
+                    "上下文 {}{} {pct}% · {}/{}",
+                    "█".repeat(filled),
+                    "░".repeat(8 - filled),
+                    compact(app.context_tokens),
+                    compact(window)
+                ),
+                theme::fg(color),
+            ),
+            area.width,
+        ));
+    }
+
+    let mut usage_spans = vec![Span::styled(
+        format!(
+            "↑{} ↓{}",
+            compact(app.usage.input),
+            compact(app.usage.output)
+        ),
+        theme::muted(),
+    )];
+    if let Some(cached) = app.usage.cached
+        && app.usage.input > 0
+    {
+        usage_spans.push(Span::styled(
+            format!(
+                " ⚡{} {}",
+                compact(cached),
+                rpc_format::hit_rate(cached, app.usage.input)
+            ),
+            theme::muted(),
+        ));
+    }
+    if let Some(spent) = app.spent {
+        usage_spans.push(Span::styled(
+            format!(" · {}", rpc_format::format_cost(spent)),
+            theme::muted(),
+        ));
+    }
+    lines.push(cut(Line::from(usage_spans), area.width));
+
+    // Workspace & Changed Files
+    let files = session_changed_files(app);
+    let (added, removed) = app.changes.unwrap_or_default();
+    if app.branch.is_some() || added + removed > 0 || !files.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled("工作区", theme::bold()));
+        let mut ws_spans = Vec::new();
+        if let Some(branch) = &app.branch {
+            ws_spans.push(Span::styled(
+                format!("⎇ {branch}"),
+                theme::fg(theme::palette().violet),
+            ));
+        }
+        if added + removed > 0 {
+            if !ws_spans.is_empty() {
+                ws_spans.push(Span::styled(" · ", theme::muted()));
+            }
+            ws_spans.push(Span::styled(
+                format!("+{added}"),
+                theme::fg(theme::palette().ok),
+            ));
+            ws_spans.push(Span::raw(" "));
+            ws_spans.push(Span::styled(
+                format!("-{removed}"),
+                theme::fg(theme::palette().error),
+            ));
+        }
+        if !ws_spans.is_empty() {
+            lines.push(cut(Line::from(ws_spans), area.width));
+        }
+        for file in files.iter().take(SIDEBAR_FILES) {
+            let mut spans = if file.binary {
+                vec![Span::styled("bin ", theme::muted())]
+            } else {
+                vec![
+                    Span::styled(format!("+{} ", file.added), theme::fg(theme::palette().ok)),
+                    Span::styled(
+                        format!("-{} ", file.removed),
+                        theme::fg(theme::palette().error),
+                    ),
+                ]
+            };
+            spans.push(Span::raw(visible(&file.path)));
+            lines.push(cut(Line::from(spans), area.width));
+        }
+        if files.len() > SIDEBAR_FILES {
+            lines.push(Line::styled(
+                format!("… 另有 {} 个文件", files.len() - SIDEBAR_FILES),
+                theme::muted(),
+            ));
+        }
+    }
+
+    // Todo
+    let mut head_rows = Vec::new();
+    if !app.todo.is_empty() {
+        let done = app.todo.iter().filter(|item| item.status == "done").count();
+        lines.push(Line::raw(""));
+        lines.push(Line::from(vec![
+            Span::styled("Todo", theme::bold()),
+            Span::styled(format!(" · {done}/{}", app.todo.len()), theme::muted()),
+        ]));
+        head_rows = append_todo_items(app, area.width, true, &mut lines);
+    }
+
+    // Background Jobs
+    let mut jobs = app.job_rows();
+    if !jobs.is_empty() {
+        jobs.sort_by_key(|row| row.status != JobStatus::Running);
+        let active = jobs
+            .iter()
+            .filter(|row| row.status == JobStatus::Running)
+            .count();
+        lines.push(Line::raw(""));
+        let mut job_head = vec![
+            Span::styled("后台任务", theme::bold()),
+            Span::styled(format!(" · {}", jobs.len()), theme::muted()),
+        ];
+        if active > 0 {
+            job_head.push(Span::styled(
+                format!(" · {active} 运行中"),
+                theme::fg(theme::palette().warn),
+            ));
+        }
+        lines.push(cut(Line::from(job_head), area.width));
+        for job in jobs.iter().take(SIDEBAR_JOBS) {
+            let (icon, color) = match job.status {
+                JobStatus::Running => ("● ", theme::palette().warn),
+                JobStatus::Done | JobStatus::Exited(Some(0)) => ("✓ ", theme::palette().ok),
+                JobStatus::Cancelled => ("○ ", theme::palette().warn),
+                _ => ("✗ ", theme::palette().error),
+            };
+            let mut spans = vec![
+                Span::styled(icon, theme::fg(color)),
+                Span::styled(format!("[{}] ", job.kind), theme::muted()),
+                Span::raw(truncate_job_label(
+                    &visible(&job.label.replace(['\n', '\r'], " ")),
+                    18,
+                )),
+            ];
+            if let Some(elapsed) = job.elapsed {
+                spans.push(Span::styled(
+                    format!(" · {}", countdown(elapsed)),
+                    theme::muted(),
+                ));
+            }
+            lines.push(cut(Line::from(spans), area.width));
+        }
+        if jobs.len() > SIDEBAR_JOBS {
+            lines.push(Line::styled(
+                format!("… 另有 {} 个", jobs.len() - SIDEBAR_JOBS),
+                theme::muted(),
+            ));
+        }
+    }
+
+    if lines.len() + 2 <= usize::from(area.height) {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled("/status 全屏概览", theme::muted()));
+    }
+
+    let visible_rows: Vec<Line<'static>> =
+        lines.into_iter().take(usize::from(area.height)).collect();
+    Paragraph::new(visible_rows).render(area, buffer);
+
+    head_rows
+        .into_iter()
+        .filter_map(|(row, name)| {
+            let y = area.y.checked_add(u16::try_from(row).ok()?)?;
+            (y < area.bottom()).then_some((Rect::new(area.x, y, area.width, 1), name))
+        })
+        .collect()
+}
+
+/// Full-screen Overview opened by `/status`: current session, context & usage,
+/// changed files, todo, jobs, MCP servers, daemon resources and usage windows.
+pub(super) fn status_overview_lines(
+    app: &App,
+    tab: &Tab,
+    data: &StatusOverview,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let section = |lines: &mut Vec<Line<'static>>, title: &str| {
+        if !lines.is_empty() {
+            lines.push(Line::raw(""));
+        }
+        lines.push(Line::styled(
+            title.to_owned(),
+            theme::accent().add_modifier(Modifier::BOLD),
+        ));
+        lines.push(Line::styled("─".repeat(48), theme::muted()));
+    };
+    let kv = |label: &str, value: String| {
+        Line::from(vec![
+            Span::styled(format!("  {label:<12}"), theme::muted()),
+            Span::raw(value),
+        ])
+    };
+
+    // 1. Current session
+    section(&mut lines, "当前会话 · current session");
+    let conn = match &app.cfg.remote {
+        Some(host) => format!("远端 · {host}"),
+        None => "本地".to_owned(),
+    };
+    lines.push(kv("连接", conn));
+    lines.push(kv("工作区", app.cfg.workspace.display().to_string()));
+    if app.branch.is_some() || app.changes.is_some() {
+        let mut spans = vec![Span::styled(format!("  {:<12}", "Git"), theme::muted())];
+        if let Some(branch) = &app.branch {
+            spans.push(Span::styled(
+                format!("⎇ {branch}"),
+                theme::fg(theme::palette().violet),
+            ));
+        }
+        if let Some((added, removed)) = app.changes {
+            if app.branch.is_some() {
+                spans.push(Span::styled(" · ", theme::muted()));
+            }
+            spans.push(Span::styled(
+                format!("+{added}"),
+                theme::fg(theme::palette().ok),
+            ));
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(
+                format!("-{removed}"),
+                theme::fg(theme::palette().error),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
+    if let Some(show) = &data.show {
+        let id = show["session_id"].as_str().unwrap_or_default();
+        let name = show["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or(tab.title.as_deref());
+        let id_str = match name {
+            Some(n) => format!("{id} ({n})"),
+            None => id.to_owned(),
+        };
+        lines.push(kv("会话", id_str));
+        lines.push(kv(
+            "模型",
+            format!(
+                "{} · effort {} · mode {} · sandbox {}",
+                show["model"].as_str().unwrap_or("not configured"),
+                show["effort"].as_str().unwrap_or("default"),
+                show["mode"].as_str().unwrap_or("build"),
+                show["sandbox"].as_str().unwrap_or("workspace-write"),
+            ),
+        ));
+        let last_turn = match show["last_turn"].as_object() {
+            Some(turn) => format!(
+                "{} ({})",
+                turn["turn_id"].as_str().unwrap_or_default(),
+                turn["state"].as_str().unwrap_or_default()
+            ),
+            None => "none".to_owned(),
+        };
+        lines.push(kv(
+            "进度",
+            format!(
+                "seq {} · pending {} · last turn {last_turn}",
+                show["last_seq"], show["pending"]
+            ),
+        ));
+        let goal = match show["goal"].as_object() {
+            Some(goal) => format!(
+                "{}{}",
+                goal["text"].as_str().unwrap_or_default(),
+                if goal["done"].as_bool().unwrap_or(false) {
+                    " (done)"
+                } else {
+                    ""
+                }
+            ),
+            None => "none".to_owned(),
+        };
+        lines.push(kv(
+            "自主模式",
+            format!(
+                "goal {goal} · auto {}",
+                if show["auto"].is_null() { "off" } else { "on" }
+            ),
+        ));
+    } else {
+        lines.push(kv("会话", "（尚未创建会话）".to_owned()));
+        lines.push(kv(
+            "模型",
+            format!(
+                "{} · {}",
+                tab.model.as_deref().unwrap_or("未选择模型"),
+                popup::permissions_label(tab.effective_permissions())
+            ),
+        ));
+    }
+
+    // 2. Context & Usage
+    if data.context.is_some() || data.usage.is_some() {
+        section(&mut lines, "上下文与用量");
+        if let Some(ctx) = &data.context {
+            let est = ctx["estimated_tokens"].as_u64().unwrap_or_default();
+            let budget = ctx["input_budget"].as_u64().unwrap_or_default();
+            let window = ctx["context_window"].as_u64().unwrap_or_default();
+            let reserve = ctx["reserve_output_tokens"].as_u64().unwrap_or_default();
+            let compacted = ctx["compacted_through_seq"]
+                .as_i64()
+                .map_or_else(|| "none".to_owned(), |s| s.to_string());
+            let folded = ctx["folded_through_seq"].as_i64().unwrap_or_default();
+            lines.push(kv(
+                "上下文",
+                format!(
+                    "~{est} / {budget} input tokens (window {window} minus reserve {reserve}) · compacted {compacted} · folded {folded}"
+                ),
+            ));
+            for doc in ctx["documents"].as_array().into_iter().flatten() {
+                lines.push(Line::styled(
+                    format!(
+                        "  doc [{} {}] {} · {} lines · ~{} tokens",
+                        doc["scope"].as_str().unwrap_or_default(),
+                        doc["kind"].as_str().unwrap_or_default(),
+                        doc["path"].as_str().unwrap_or_default(),
+                        doc["lines"],
+                        doc["tokens"],
+                    ),
+                    theme::muted(),
+                ));
+            }
+            for entry in ctx["pinned"].as_array().into_iter().flatten() {
+                let seq = entry["seq"].as_i64().unwrap_or_default();
+                let first = entry["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .lines()
+                    .next()
+                    .unwrap_or_default();
+                lines.push(Line::styled(
+                    format!("  pinned seq {seq}: {first}"),
+                    theme::muted(),
+                ));
+            }
+        }
+        if let Some(usage) = &data.usage {
+            let reqs = usage["requests"].as_array().map_or(0, Vec::len);
+            let compactions = usage["compactions"].as_u64().unwrap_or_default();
+            let input = usage["input_tokens"].as_u64();
+            let cached = usage["cached_input_tokens"].as_u64();
+            let output = usage["output_tokens"].as_u64();
+            let cache_str = match (input, cached) {
+                (Some(i), Some(c)) => format!(
+                    "cached {c} ({}) · uncached {}",
+                    rpc_format::hit_rate(c, i),
+                    i.saturating_sub(c)
+                ),
+                _ => "cached unknown".to_owned(),
+            };
+            let unpriced = usage["unpriced_requests"].as_u64().unwrap_or_default();
+            let cost = match usage["cost_usd"].as_f64() {
+                None => "unknown".to_owned(),
+                Some(c) if unpriced == 0 => rpc_format::format_cost(c),
+                Some(c) => format!("{} + {unpriced} unpriced", rpc_format::format_cost(c)),
+            };
+            lines.push(kv(
+                "本会话用量",
+                format!(
+                    "{reqs} requests · {compactions} compact · input {} · {cache_str} · output {} · cost {cost}",
+                    input.map_or_else(|| "unknown".to_owned(), |n| n.to_string()),
+                    output.map_or_else(|| "unknown".to_owned(), |n| n.to_string()),
+                ),
+            ));
+            lines.push(kv(
+                "延迟与工具",
+                format!(
+                    "first token {} · tools {} calls / {}",
+                    usage["first_token_ms"]
+                        .as_u64()
+                        .map_or_else(|| "unknown".to_owned(), rpc_format::format_latency),
+                    usage["tool_calls"].as_u64().unwrap_or_default(),
+                    rpc_format::format_latency(usage["tool_ms"].as_u64().unwrap_or_default()),
+                ),
+            ));
+        }
+    }
+
+    // 3. Changed Files
+    let files = session_changed_files(tab);
+    if !files.is_empty() {
+        section(&mut lines, &format!("文件变更 · {} 个文件", files.len()));
+        for file in &files {
+            let mut spans = vec![Span::raw("  ")];
+            if file.binary {
+                spans.push(Span::styled("binary  ", theme::muted()));
+            } else {
+                spans.push(Span::styled(
+                    format!("+{:<4} ", file.added),
+                    theme::fg(theme::palette().ok),
+                ));
+                spans.push(Span::styled(
+                    format!("-{:<4} ", file.removed),
+                    theme::fg(theme::palette().error),
+                ));
+            }
+            if !file.status.is_empty() && file.status != "modified" {
+                spans.push(Span::styled(format!("[{}] ", file.status), theme::muted()));
+            }
+            spans.push(Span::raw(visible(&file.path)));
+            lines.push(Line::from(spans));
+        }
+    }
+
+    // 4. Todo
+    if !tab.todo.is_empty() {
+        let done = tab.todo.iter().filter(|item| item.status == "done").count();
+        section(&mut lines, &format!("Todo · {done}/{}", tab.todo.len()));
+        append_todo_items(tab, 200, false, &mut lines);
+    }
+
+    // 5. Jobs
+    let jobs = app.job_rows_for(tab);
+    if !jobs.is_empty() {
+        section(&mut lines, &format!("后台任务 · {}", jobs.len()));
+        for row in jobs {
+            let (status_text, status_color) = job_status_label(row.status);
+            let mut spans = vec![
+                Span::styled(format!("  [{}] ", row.kind), theme::muted()),
+                Span::raw(visible(&row.label.replace(['\n', '\r'], " "))),
+                Span::styled(format!("  {status_text}"), theme::fg(status_color)),
+            ];
+            if let Some(elapsed) = row.elapsed {
+                spans.push(Span::styled(
+                    format!(" · {}", countdown(elapsed)),
+                    theme::muted(),
+                ));
+            }
+            lines.push(Line::from(spans));
+        }
+    }
+
+    // 6. MCP
+    section(&mut lines, "MCP 服务");
+    let servers = data
+        .mcp
+        .as_ref()
+        .and_then(|v| v["servers"].as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if servers.is_empty() {
+        lines.push(Line::styled("  （无已配置的 MCP 服务）", theme::muted()));
+    } else {
+        for server in servers {
+            let enabled = server["enabled"].as_bool().unwrap_or(false);
+            lines.push(Line::from(vec![
+                Span::styled(
+                    if enabled { "  ● " } else { "  ○ " },
+                    if enabled {
+                        theme::fg(theme::palette().ok)
+                    } else {
+                        theme::muted()
+                    },
+                ),
+                Span::raw(server["name"].as_str().unwrap_or_default().to_owned()),
+                Span::styled(
+                    format!(
+                        " [{}, {}]",
+                        server["transport"].as_str().unwrap_or_default(),
+                        if enabled { "enabled" } else { "disabled" }
+                    ),
+                    theme::muted(),
+                ),
+            ]));
+        }
+    }
+
+    // 7. Daemon
+    let status = &data.daemon;
+    let process = &status.process;
+    let counts = &status.counts;
+    section(&mut lines, "Daemon 状态");
+    lines.push(Line::raw(format!(
+        "  daemon running · pid {} · version {} · build_match {}",
+        status.pid, status.version, status.build_match
+    )));
+    lines.push(Line::styled(
+        format!(
+            "  started {} · uptime {} · busy {} · last activity {}",
+            format_local(status.started_at),
+            rpc_format::format_ms(status.uptime_ms),
+            rpc_format::format_ms(status.busy_ms),
+            status
+                .last_activity_at
+                .map_or_else(|| "none".into(), format_local),
+        ),
+        theme::muted(),
+    ));
+    lines.push(Line::raw(format!(
+        "  process: memory {} resident · {} virtual · cpu {:.1}% avg ({})",
+        rpc_format::format_bytes(process.resident_bytes),
+        rpc_format::format_bytes(process.virtual_bytes),
+        process.cpu_percent,
+        rpc_format::format_ms(process.cpu_time_ms),
+    )));
+    lines.push(Line::styled(
+        format!(
+            "  children {} · {} resident · {} virtual · cpu {}",
+            process.children.count,
+            rpc_format::format_bytes(process.children.resident_bytes),
+            rpc_format::format_bytes(process.children.virtual_bytes),
+            rpc_format::format_ms(process.children.cpu_time_ms),
+        ),
+        theme::muted(),
+    ));
+    lines.push(Line::raw(format!(
+        "  workspaces {} · trusted {} · loaded {} · running {} · auto {} · waiting {} · schedules {} · subscribers {}",
+        counts.workspaces,
+        counts.trusted_projects,
+        counts.sessions_loaded,
+        counts.sessions_running,
+        counts.sessions_auto,
+        counts.sessions_waiting,
+        counts.schedules_pending,
+        counts.subscribers,
+    )));
+    for s in &status.sessions {
+        lines.push(Line::styled(
+            format!(
+                "  {}{} · {} · {} subscribers",
+                s.session_id,
+                s.name
+                    .as_ref()
+                    .map_or_else(String::new, |name| format!(" ({name})")),
+                if s.busy { "running" } else { "idle" },
+                s.subscribers,
+            ),
+            if s.busy {
+                theme::fg(theme::palette().warn)
+            } else {
+                theme::muted()
+            },
+        ));
+    }
+
+    // 8. Usage windows
+    section(&mut lines, "全局用量统计");
+    lines.push(Line::styled(
+        "  window  requests       input      cached  cache-write      output  cost",
+        theme::bold(),
+    ));
+    for w in &status.usage {
+        lines.push(Line::raw(format!(
+            "  {:<6}  {:>8}  {:>10}  {:>10}  {:>11}  {:>10}  {}",
+            w.window,
+            w.requests,
+            w.input_tokens,
+            w.cached_input_tokens,
+            w.cache_creation_tokens,
+            w.output_tokens,
+            w.cost_usd
+                .map_or_else(|| "unknown".into(), rpc_format::format_cost),
+        )));
+    }
+
+    lines
+}
+
 /// The full-screen layout: the tab bar, the conversation as a timeline that
-/// scrolls, and below it what the inline mode has at the bottom.
+/// scrolls (plus the right Overview sidebar on wide terminals), and below it
+/// what the inline mode has at the bottom.
 fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
     let plan = plan(app, area.as_size());
     let below = plan.height - 1;
@@ -1394,31 +2250,33 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
         .map(|(index, &(x, width))| (Rect::new(area.x + plan.bx + x, area.y, width, 1), index))
         .collect();
     let height = area.height.saturating_sub(1 + below);
-    let show_todo = !app.todo.is_empty() && area.width >= TODO_PANEL_MIN;
-    let todo_area = show_todo.then(|| {
-        let width = TODO_PANEL_WIDTH;
+    let m = margin(area.width);
+    let show_sidebar = area.width >= SIDEBAR_MIN;
+    let (body, sidebar) = if show_sidebar {
+        let sidebar = Rect::new(
+            area.x + area.width - m - SIDEBAR_WIDTH,
+            area.y + 1,
+            SIDEBAR_WIDTH,
+            height,
+        );
+        let left_room = area
+            .width
+            .saturating_sub(2 * m + SIDEBAR_WIDTH + SIDEBAR_GAP)
+            .max(1);
+        let conv_width = match app.cfg.max_width {
+            0 => left_room,
+            max => max.min(left_room),
+        };
         (
-            Rect::new(
-                area.x + area.width.saturating_sub(width + MARGIN),
-                area.y + 1,
-                width,
-                height,
-            ),
-            Rect::new(
-                area.x,
-                area.y + 1,
-                area.width.saturating_sub(width + MARGIN + 1),
-                height,
-            ),
+            Rect::new(area.x + m, area.y + 1, conv_width, height),
+            Some(sidebar),
         )
-    });
-    let left = todo_area.map_or(
-        Rect::new(area.x, area.y + 1, area.width, height),
-        |(_, left)| left,
-    );
-    let first = (area.x + plan.x).max(left.x);
-    let last = (area.x + plan.x + plan.inner).min(left.right().saturating_sub(MARGIN));
-    let body = Rect::new(first, left.y, last.saturating_sub(first), height);
+    } else {
+        (
+            Rect::new(area.x + plan.x, area.y + 1, plan.inner, height),
+            None,
+        )
+    };
     let mut slots = Vec::new();
     let mut reply = None;
     let lines = records(
@@ -1444,89 +2302,16 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
         }
     }
     draw_images(app, &lines, &slots, body, buffer);
-    if let Some((panel, _)) = todo_area {
-        let divider = panel.x.saturating_sub(1);
+    if let Some(panel) = sidebar {
+        let divider = panel.x.saturating_sub(2);
         for y in panel.y..panel.bottom() {
             Line::styled("│", theme::muted()).render(Rect::new(divider, y, 1, 1), buffer);
         }
-        let heads = todo_panel(app, panel, buffer);
-        app.layout.todo_heads = heads;
+        app.layout.todo_heads = sidebar_panel(app, panel, buffer);
     } else {
         app.layout.todo_heads.clear();
     }
-    overview(app, body, left.right().saturating_sub(MARGIN), buffer);
     bottom(app, &plan, area, body.bottom(), buffer);
-}
-
-/// The floating Overview: running background work, the tokens used and the
-/// changed lines. It sits in the free space right of the conversation when
-/// there is room (up to `limit`), else over the top right of the conversation.
-fn overview(app: &App, body: Rect, limit: u16, buffer: &mut Buffer) {
-    let jobs: Vec<_> = app
-        .job_rows()
-        .into_iter()
-        .filter(|job| job.status == JobStatus::Running)
-        .collect();
-    let (added, removed) = app.changes.unwrap_or_default();
-    if jobs.is_empty() && added + removed == 0 {
-        return;
-    }
-    let beside = limit > body.right() + OVERVIEW_WIDTH;
-    if !beside && body.width < 2 * OVERVIEW_WIDTH {
-        return;
-    }
-    let width = OVERVIEW_WIDTH.min(body.width);
-    let inner = width.saturating_sub(2);
-    let mut lines = Vec::new();
-    for job in jobs.iter().take(OVERVIEW_JOBS) {
-        lines.push(cut(
-            Line::from(vec![
-                Span::styled("● ", theme::fg(theme::palette().accent)),
-                Span::raw(format!(
-                    "{} {}",
-                    job.kind,
-                    visible(&job.label.replace(['\n', '\r'], " "))
-                )),
-            ]),
-            inner,
-        ));
-    }
-    if jobs.len() > OVERVIEW_JOBS {
-        lines.push(Line::styled(
-            format!("… 另有 {} 个", jobs.len() - OVERVIEW_JOBS),
-            theme::muted(),
-        ));
-    }
-    lines.push(Line::styled(
-        format!(
-            "↑{} ↓{}",
-            compact(app.usage.input),
-            compact(app.usage.output)
-        ),
-        theme::muted(),
-    ));
-    if added + removed > 0 {
-        lines.push(Line::from(vec![
-            Span::styled(format!("+{added}"), theme::fg(theme::palette().ok)),
-            Span::raw(" "),
-            Span::styled(format!("-{removed}"), theme::fg(theme::palette().error)),
-        ]));
-    }
-    let height = (lines.len() as u16 + 2).min(body.height);
-    let x = if beside {
-        limit - width
-    } else {
-        body.right() - width
-    };
-    let rect = Rect::new(x, body.y, width, height);
-    Clear.render(rect, buffer);
-    Paragraph::new(lines)
-        .block(
-            Block::bordered()
-                .border_style(theme::muted())
-                .title(Span::styled("Overview", theme::bold())),
-        )
-        .render(rect, buffer);
 }
 
 /// The symbols of `area`, row by row, for copying. The cell behind a wide
@@ -1558,13 +2343,17 @@ fn symbols(buffer: &Buffer, area: Rect) -> Vec<Vec<String>> {
 }
 
 fn header(buffer: &mut Buffer, area: Rect, text: &str) {
-    Line::styled(text.to_owned(), theme::bold())
-        .render(Rect::new(area.x, area.y, area.width, 1), buffer);
+    let m = margin(area.width);
+    let width = area.width.saturating_sub(2 * m).max(1);
+    cut(Line::styled(text.to_owned(), theme::bold()), width)
+        .render(Rect::new(area.x + m, area.y, width, 1), buffer);
 }
 
 fn footer(buffer: &mut Buffer, area: Rect, text: &str) {
-    Line::styled(text.to_owned(), theme::muted())
-        .render(Rect::new(area.x, area.bottom() - 1, area.width, 1), buffer);
+    let m = margin(area.width);
+    let width = area.width.saturating_sub(2 * m).max(1);
+    cut(Line::styled(text.to_owned(), theme::muted()), width)
+        .render(Rect::new(area.x + m, area.bottom() - 1, width, 1), buffer);
 }
 
 /// Everything of the conversation, in full.

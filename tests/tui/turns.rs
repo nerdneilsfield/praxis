@@ -79,10 +79,9 @@ fn queued_messages_belong_to_the_daemon_and_ctrl_z_takes_one_back() {
     let session = ui.session();
     let queued = ui.wait_events(&session, "inbox_queued", 2);
     assert_eq!(queued[1].1["text"], "message-three");
-    for (seq, _) in &queued {
-        assert!(screen.contains(&format!("#{seq}")), "{screen}");
-    }
-    ui.send("\x1a");
+    assert!(screen.contains(&format!("#{}", queued[0].0)), "{screen}");
+    assert!(screen.contains("另 1 条"), "{screen}");
+    ui.enter("/dequeue");
     ui.wait("已取回草稿");
     let dismissed = ui.wait_events(&session, "inbox_dismissed", 1);
     assert_eq!(dismissed[0].1["source_seq"], queued[1].0);

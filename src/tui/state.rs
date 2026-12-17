@@ -4,12 +4,12 @@
 
 use super::{
     cell::{self, Cell, Exec, Running},
-    commands::{self, Command, Query},
-    editor::Editor,
+    commands::{self, Command, DropTarget, InboxTarget, Query},
+    editor::{Editor, EditorImage, EditorSnapshot},
     markdown,
     popup::{
-        Answered, Ask, Confirm, ConfirmKind, FormKind, JobsView, Pager, PagerSource, Picker,
-        PickerKind, PickerRow, Popup, Question, TodoEdit,
+        Answered, Ask, Confirm, ConfirmKind, FormKind, InboxView, JobsView, Pager, PagerSource,
+        Picker, PickerKind, PickerRow, Popup, Question, TodoEdit,
     },
 };
 use crate::{
@@ -79,10 +79,12 @@ pub enum InboxKind {
 #[derive(Clone)]
 pub struct InboxItem {
     pub seq: i64,
+    pub order_seq: i64,
     pub kind: InboxKind,
     pub text: String,
     pub images: Vec<ImageRef>,
     pub origin: Option<String>,
+    pub from: Option<String>,
     /// The turn a steer or redirect was sent to.
     pub turn: Option<String>,
     /// A steer that entered its turn. It leaves when that turn ends.
@@ -91,15 +93,39 @@ pub struct InboxItem {
     pub paused: bool,
 }
 
+impl InboxItem {
+    pub fn is_editable(&self) -> bool {
+        !self.delivered && self.from.is_none() && self.kind != InboxKind::Redirect
+    }
+}
+
+pub struct QueueEditState {
+    pub seq: i64,
+    pub kind: InboxKind,
+    pub turn: Option<String>,
+    pub original: String,
+    pub original_images: Vec<EditorImage>,
+    pub draft: EditorSnapshot,
+}
+
 /// What a quick request to the daemon was for.
 pub enum Reply {
     Queued {
         text: String,
-        images: Vec<ImageInput>,
+        images: Vec<EditorImage>,
         replaces: Option<i64>,
     },
-    Steered,
-    Redirected,
+    Steered {
+        replaces: Option<i64>,
+    },
+    Redirected {
+        replaces: Option<i64>,
+    },
+    Edited {
+        seq: i64,
+        text: String,
+        images: Vec<EditorImage>,
+    },
     /// A message the board sent to a session; the board shows the outcome.
     Told,
 }
@@ -109,21 +135,26 @@ pub enum InboxAction {
     Queue {
         session: String,
         text: String,
-        images: Vec<ImageInput>,
+        images: Vec<EditorImage>,
         replaces: Option<i64>,
+        preserve_paused: bool,
+        replace_images: bool,
     },
     Steer {
         session: String,
         text: String,
-        images: Vec<ImageInput>,
+        images: Vec<EditorImage>,
         turn: String,
         replaces: Option<i64>,
+        replace_images: bool,
     },
     Redirect {
         session: String,
         text: String,
-        images: Vec<ImageInput>,
+        images: Vec<EditorImage>,
         turn: String,
+        replaces: Option<i64>,
+        replace_images: bool,
     },
 }
 
@@ -161,18 +192,19 @@ pub enum Effect {
         session: Option<String>,
         model: Option<String>,
         /// The images of a message.
-        images: Vec<ImageInput>,
+        images: Vec<EditorImage>,
     },
     /// Ctrl+V: attach the image on the clipboard, if there is one.
     PasteImage,
     /// `/image <path>`: attach an image file.
     AttachImage(String),
-    /// Ctrl+Z: take a queued message, with its images, back into the draft.
+    /// Ctrl+Z / /dequeue / /drop: remove or withdraw a queued message from the daemon.
     Dismiss {
         session: String,
         seq: i64,
         text: String,
         images: Vec<ImageRef>,
+        restore: bool,
     },
     Undo(String),
     Send(InboxAction, Reply),
@@ -270,6 +302,8 @@ struct Stream {
     reasoning: String,
     /// The reasoning of the reply is a record already.
     reasoned: bool,
+    /// First cell index emitted by this in-flight stream attempt (for retry rollback).
+    cells_start: Option<usize>,
 }
 
 /// How a background tab ended its last turn, until somebody looks at it.
@@ -316,6 +350,7 @@ pub struct Tab {
     stream: Stream,
     pub running: Option<Running>,
     pub inbox: Vec<InboxItem>,
+    pub queue_edit: Option<QueueEditState>,
     /// The questions of the session that nobody has answered yet, oldest first.
     pub questions: Vec<Question>,
     /// The session's todo list from `todo_updated` events.
@@ -327,6 +362,9 @@ pub struct Tab {
     pub jobs: Vec<ProcessJob>,
     /// Active autonomous mode progress `(turns_used, max_turns)` from `auto_*` events.
     pub auto: Option<(u32, u32)>,
+    /// Next auto-resume wall-clock timestamp (epoch ms) and schedule ID while quota-parked.
+    pub parked_until: Option<i64>,
+    pub park_schedule_id: Option<String>,
     /// The session's build or plan mode from `mode_changed` events.
     pub mode: Mode,
     /// The session's override from `sandbox_changed` events.
@@ -355,6 +393,7 @@ pub struct Tab {
     pub hint: Option<String>,
     pub menu_index: usize,
     menu_off: bool,
+    pub skills: Vec<(String, String)>,
     quit_armed: Option<Instant>,
     seen: HashSet<i64>,
     pub last_seq: i64,
@@ -420,11 +459,14 @@ impl Tab {
             stream: Stream::default(),
             running: None,
             inbox: Vec::new(),
+            queue_edit: None,
             questions: Vec::new(),
             todo: Vec::new(),
             todo_open: HashMap::new(),
             jobs: Vec::new(),
             auto: None,
+            parked_until: None,
+            park_schedule_id: None,
             mode: Mode::Build,
             permissions: None,
             permissions_default: Permissions::default(),
@@ -443,6 +485,7 @@ impl Tab {
             hint: None,
             menu_index: 0,
             menu_off: false,
+            skills: Vec::new(),
             quit_armed: None,
             seen: HashSet::new(),
             last_seq: 0,
@@ -574,6 +617,7 @@ impl Tab {
         if self.streaming() {
             let rest = self.stream.text[self.stream.committed..].to_owned();
             self.stream.committed = self.stream.text.len();
+            self.stream.cells_start.get_or_insert(self.cells.len());
             self.answer(rest);
         }
         self.stream.reasoning.push_str(delta);
@@ -583,6 +627,7 @@ impl Tab {
     fn flush_reasoning(&mut self) {
         let text = std::mem::take(&mut self.stream.reasoning);
         if !text.trim().is_empty() {
+            self.stream.cells_start.get_or_insert(self.cells.len());
             self.push(Cell::Reasoning(text));
             self.stream.reasoned = true;
         }
@@ -596,7 +641,15 @@ impl Tab {
         if closed > 0 {
             let chunk = rest[..closed].to_owned();
             self.stream.committed += closed;
+            self.stream.cells_start.get_or_insert(self.cells.len());
             self.answer(chunk);
+        }
+    }
+
+    fn discard_stream(&mut self) {
+        let stream = std::mem::take(&mut self.stream);
+        if let Some(start) = stream.cells_start {
+            self.cells.truncate(start.max(self.printed));
         }
     }
 
@@ -788,6 +841,8 @@ impl Tab {
                 self.context_tokens = input;
             }
             "turn_started" => {
+                self.parked_until = None;
+                self.park_schedule_id = None;
                 self.plain_turn = payload["kind"] != "message";
                 self.woke = payload["from"].as_str().map(|id| {
                     payload["from_name"]
@@ -851,13 +906,45 @@ impl Tab {
             }
             "context_compact" if payload["auto"] == true => self.notice("上下文已自动压缩"),
             "context_compact" => self.notice("上下文已压缩"),
-            "model_retry" => {
-                let error = payload["error"].as_str().unwrap_or_default();
-                let seconds = payload["delay_ms"].as_u64().unwrap_or_default() as f64 / 1000.0;
-                let attempt = payload["attempt"].as_u64().unwrap_or_default();
+            "context_fold" if payload["auto"] == true => {
+                self.notice("上下文过长，已自动折叠工具输出")
+            }
+            "quota_parked" => {
+                let resume_at = payload["resume_at"].as_i64();
+                self.parked_until = resume_at;
+                self.park_schedule_id = payload["schedule_id"].as_str().map(str::to_owned);
+                let reason = payload["reason"].as_str().unwrap_or("rate limit");
+                let at = resume_at
+                    .map(crate::schedule::format_local)
+                    .unwrap_or_else(|| "冷却结束".into());
                 self.notice(format!(
-                    "模型请求失败 · {error} · {seconds:.1} 秒后第 {attempt} 次重试"
+                    "模型限流冷却中 · {reason} · 将于 {at} 自动恢复（发送消息或 /schedule 可取消）"
                 ));
+            }
+            "model_retry" => {
+                self.discard_stream();
+                let error = payload["error"].as_str().unwrap_or_default();
+                if let Some(failover) = payload["failover"].as_str().filter(|s| !s.is_empty()) {
+                    self.notice(format!("模型请求失败 · {error} · {failover}"));
+                } else {
+                    let seconds = payload["delay_ms"].as_u64().unwrap_or_default() as f64 / 1000.0;
+                    let attempt = payload["attempt"].as_u64().unwrap_or_default();
+                    let max = payload["max_attempts"].as_u64().unwrap_or_default();
+                    let http1 = if payload["http1"] == true {
+                        " · 降级 HTTP/1.1"
+                    } else {
+                        ""
+                    };
+                    if max > 0 {
+                        self.notice(format!(
+                            "模型请求失败 · {error} · {seconds:.1} 秒后第 {attempt}/{max} 次重试{http1}"
+                        ));
+                    } else {
+                        self.notice(format!(
+                            "模型请求失败 · {error} · {seconds:.1} 秒后第 {attempt} 次重试{http1}"
+                        ));
+                    }
+                }
             }
             "workspace_snapshot_unavailable" => {
                 let error = payload["error"].as_str().unwrap_or_default();
@@ -1014,8 +1101,14 @@ impl Tab {
         }
     }
 
-    /// A confirmation shows the time the daemon has left.
+    /// A confirmation or quota-park countdown shows the time left.
     pub fn counting_down(&self) -> bool {
+        if self
+            .parked_until
+            .is_some_and(|until| until > crate::schedule::now_millis())
+        {
+            return true;
+        }
         match self.popups.last() {
             Some(Popup::Confirm(Confirm { question, .. }) | Popup::Ask(Ask { question, .. })) => {
                 question.deadline.is_some()
@@ -1039,18 +1132,26 @@ impl Tab {
                 }
                 self.inbox.push(InboxItem {
                     seq: event.seq,
+                    order_seq: payload["order_seq"].as_i64().unwrap_or(event.seq),
                     kind,
                     text: payload["text"].as_str().unwrap_or_default().to_owned(),
                     images: serde_json::from_value(payload["images"].clone()).unwrap_or_default(),
                     origin: origin(payload),
+                    from: payload["from"].as_str().map(str::to_owned),
                     turn: payload["target_turn"].as_str().map(str::to_owned),
                     delivered: false,
-                    paused: false,
+                    paused: payload["paused"].as_bool().unwrap_or(false),
                 });
+                self.inbox.sort_by_key(|item| (item.order_seq, item.seq));
+                self.sync_inbox_popup();
             }
             "inbox_dismissed" => {
-                let seq = payload["source_seq"].as_i64();
-                self.inbox.retain(|item| Some(item.seq) != seq);
+                let Some(seq) = payload["source_seq"].as_i64() else {
+                    return;
+                };
+                self.inbox.retain(|item| item.seq != seq);
+                self.resolve_lost_queue_edit(seq);
+                self.sync_inbox_popup();
             }
             "user_message" => {
                 let Some(source) = payload["source_seq"].as_i64() else {
@@ -1061,6 +1162,8 @@ impl Tab {
                 }
                 self.inbox
                     .retain(|item| item.seq != source || item.kind == InboxKind::Steer);
+                self.resolve_lost_queue_edit(source);
+                self.sync_inbox_popup();
             }
             "turn_finished" | "turn_cancelled" | "turn_failed" => {
                 if event.kind != "turn_finished" {
@@ -1069,8 +1172,102 @@ impl Tab {
                 self.inbox
                     .retain(|item| !(item.delivered && item.turn.as_deref() == Some(&event.turn)));
                 self.ended_turns.insert(event.turn.clone());
+                self.sync_inbox_popup();
             }
             _ => {}
+        }
+    }
+
+    fn resolve_lost_queue_edit(&mut self, seq: i64) {
+        if self.queue_edit.as_ref().is_some_and(|edit| edit.seq == seq) {
+            let edit = self.queue_edit.take().unwrap();
+            let unchanged = self.editor.expanded() == edit.original
+                && self.editor.attached() == edit.original_images;
+            if unchanged {
+                self.editor.restore_snapshot(edit.draft);
+                self.hint = Some(format!("#{seq} 已开始交付"));
+            } else {
+                let text = self.editor.expanded();
+                let images = self.editor.attached();
+                self.editor.restore_snapshot(edit.draft);
+                self.editor.prepend(&text, images);
+                self.hint = Some(format!("#{seq} 已开始交付，当前修改与原草稿已合并保留"));
+            }
+        }
+    }
+
+    fn sync_inbox_popup(&mut self) {
+        let items = self.pending_inbox();
+        let len = items.len();
+        let seqs: Vec<i64> = items.iter().map(|item| item.seq).collect();
+        if let Some(index) = self
+            .popups
+            .iter()
+            .position(|popup| matches!(popup, Popup::Inbox(_)))
+        {
+            if len == 0 {
+                self.popups.remove(index);
+            } else if let Some(Popup::Inbox(view)) = self.popups.get_mut(index) {
+                if let Some(seq) = view.selected_seq
+                    && let Some(pos) = seqs.iter().position(|&s| s == seq)
+                {
+                    view.selected = pos;
+                } else {
+                    view.selected = view.selected.min(len - 1);
+                    view.selected_seq = seqs.get(view.selected).copied();
+                }
+            }
+        }
+    }
+
+    pub fn pending_inbox(&self) -> Vec<&InboxItem> {
+        let mut out = Vec::new();
+        for item in &self.inbox {
+            if !item.delivered && item.kind == InboxKind::Steer && !item.paused {
+                out.push(item);
+            }
+        }
+        for item in &self.inbox {
+            if !item.delivered
+                && matches!(item.kind, InboxKind::Queue | InboxKind::Redirect)
+                && !item.paused
+            {
+                out.push(item);
+            }
+        }
+        for item in &self.inbox {
+            if !item.delivered && item.paused {
+                out.push(item);
+            }
+        }
+        out
+    }
+
+    pub fn editable_inbox(&self) -> Vec<&InboxItem> {
+        self.pending_inbox()
+            .into_iter()
+            .filter(|item| item.is_editable())
+            .collect()
+    }
+
+    pub fn queue_edit_position(&self) -> Option<(usize, usize)> {
+        let edit = self.queue_edit.as_ref()?;
+        let items = self.editable_inbox();
+        let pos = items.iter().position(|item| item.seq == edit.seq)?;
+        Some((pos + 1, items.len()))
+    }
+
+    pub fn open_inbox(&mut self) {
+        let first_seq = self.pending_inbox().first().map(|item| item.seq);
+        if first_seq.is_none() {
+            self.hint = Some("当前没有待交付消息".into());
+            return;
+        }
+        if !matches!(self.popups.last(), Some(Popup::Inbox(_))) {
+            self.popups.push(Popup::Inbox(InboxView {
+                selected: 0,
+                selected_seq: first_seq,
+            }));
         }
     }
 
@@ -1171,8 +1368,28 @@ impl Tab {
         let frame = match result {
             Ok(frame) => frame,
             Err(error) => {
-                if let Reply::Queued { text, images, .. } = reply {
-                    self.editor.prepend(&text, images);
+                match reply {
+                    Reply::Queued { text, images, .. } => {
+                        if let Some(edit) = self.queue_edit.as_mut() {
+                            edit.draft.prepend(&text, images);
+                        } else {
+                            self.editor.prepend(&text, images);
+                        }
+                    }
+                    Reply::Edited { seq, text, images } => {
+                        if let Some(edit) = self.queue_edit.as_mut() {
+                            edit.draft.prepend(&text, images);
+                            self.hint =
+                                Some(format!("#{seq} 保存失败，修改已存回原草稿 · {error}"));
+                        } else {
+                            self.editor.prepend(&text, images);
+                            self.hint = Some(format!(
+                                "#{seq} 保存失败（可能已开始交付），修改已保留在草稿 · {error}"
+                            ));
+                        }
+                        return Vec::new();
+                    }
+                    _ => {}
                 }
                 self.hint = Some(error);
                 return Vec::new();
@@ -1196,27 +1413,62 @@ impl Tab {
                 }
                 self.hint = Some(format!("已排队 · #{seq}"));
             }
-            Reply::Steered => {
+            Reply::Steered { replaces } => {
+                if let Some(replaces) = replaces {
+                    self.inbox.retain(|item| item.seq != replaces);
+                }
                 self.hint = Some(if frame["retained"] == true {
-                    format!("补充 #{seq} 已保留 · 该回合已不再接收")
+                    format!("#{seq} 未能进入当前回合，已保留 · /requeue {seq} 重新排队")
                 } else {
                     format!("补充 #{seq} 已发送")
                 });
             }
-            Reply::Redirected => self.hint = Some(format!("正在改向 · #{seq}")),
+            Reply::Redirected { replaces } => {
+                if let Some(replaces) = replaces {
+                    self.inbox.retain(|item| item.seq != replaces);
+                }
+                self.hint = Some(format!("正在改向 · #{seq}"));
+            }
+            Reply::Edited { seq: old_seq, .. } => {
+                self.inbox.retain(|item| item.seq != old_seq);
+                self.sync_inbox_popup();
+                self.hint = Some(if frame["retained"] == true {
+                    format!("#{seq} 未能进入当前回合，已保留 · /requeue {seq} 重新排队")
+                } else {
+                    format!("已更新 #{old_seq} → #{seq}")
+                });
+            }
             Reply::Told => {}
         }
         Vec::new()
     }
 
     /// The daemon answered a withdrawn queued message; put its text and images
-    /// back in front of the draft.
-    pub fn dismissed(&mut self, seq: i64, text: String, result: Result<Vec<ImageInput>, String>) {
+    /// back in front of the draft when `restore` is true.
+    pub fn dismissed(
+        &mut self,
+        seq: i64,
+        text: String,
+        restore: bool,
+        result: Result<Vec<ImageInput>, String>,
+    ) {
         match result {
             Ok(images) => {
                 self.inbox.retain(|item| item.seq != seq);
-                self.editor.prepend(&text, images);
-                self.hint = Some(format!("#{seq} 已取回草稿"));
+                self.resolve_lost_queue_edit(seq);
+                self.sync_inbox_popup();
+                if restore {
+                    let images = images.into_iter().map(EditorImage::Inline).collect();
+                    if let Some(edit) = self.queue_edit.as_mut() {
+                        edit.draft.prepend(&text, images);
+                        self.hint = Some(format!("#{seq} 已取回原草稿"));
+                    } else {
+                        self.editor.prepend(&text, images);
+                        self.hint = Some(format!("#{seq} 已取回草稿"));
+                    }
+                } else {
+                    self.hint = Some(format!("已删除 #{seq}"));
+                }
             }
             Err(error) if error.contains("already delivered") => {
                 self.hint = Some(format!("#{seq} 已交付 · 模型已收到"));
@@ -1247,6 +1499,8 @@ impl Tab {
             MouseEventKind::ScrollDown => 3,
             _ => return,
         };
+        let inbox_seqs: Vec<i64> = self.pending_inbox().iter().map(|item| item.seq).collect();
+        let inbox_max = inbox_seqs.len().saturating_sub(1);
         match self.popups.last_mut() {
             Some(Popup::Pager(pager)) if rows < 0 => pager.up(3),
             Some(Popup::Pager(pager)) => pager.down(3),
@@ -1262,6 +1516,14 @@ impl Tab {
                     let max = jobs.count.get().saturating_sub(1);
                     jobs.selected = (jobs.selected + 1).min(max);
                 }
+            }
+            Some(Popup::Inbox(view)) => {
+                if rows < 0 {
+                    view.selected = view.selected.saturating_sub(1);
+                } else {
+                    view.selected = (view.selected + 1).min(inbox_max);
+                }
+                view.selected_seq = inbox_seqs.get(view.selected).copied();
             }
             Some(Popup::Form(_)) | Some(Popup::Todo(_)) | None => {}
         }
@@ -1299,32 +1561,130 @@ impl Tab {
         }]
     }
 
-    fn menu(&self) -> Vec<(&'static str, &'static str)> {
-        let Some(input) = self.editor.single_line() else {
-            return Vec::new();
+    fn skill_token_at_cursor(&self) -> Option<(usize, String)> {
+        let (row, col) = self.editor.cursor();
+        let lines = self.editor.lines();
+        let line = lines.get(row)?;
+        if row == 0 && line.starts_with('/') {
+            return None;
+        }
+        let is_token_char = |ch: char| {
+            !ch.is_whitespace()
+                && !matches!(
+                    ch,
+                    ',' | ';'
+                        | ':'
+                        | '!'
+                        | '?'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '<'
+                        | '>'
+                        | '"'
+                        | '\''
+                        | '`'
+                        | '$'
+                        | '，'
+                        | '。'
+                        | '；'
+                        | '：'
+                        | '！'
+                        | '？'
+                        | '（'
+                        | '）'
+                        | '、'
+                )
         };
-        if !input.starts_with('/') || self.menu_off {
+        let chars: Vec<char> = line.chars().take(col).collect();
+        let mut start = chars.len();
+        while start > 0 {
+            let ch = chars[start - 1];
+            if is_token_char(ch) {
+                start -= 1;
+            } else {
+                break;
+            }
+        }
+        if start == 0 || chars[start - 1] != '$' {
+            return None;
+        }
+        let dollar = start - 1;
+        if dollar > 0 && (is_token_char(chars[dollar - 1]) || chars[dollar - 1] == '$') {
+            return None;
+        }
+        let prefix: String = chars[start..].iter().collect();
+        Some((chars.len() - dollar, prefix))
+    }
+
+    fn skill_matches(&self, prefix: &str) -> Vec<(String, String)> {
+        if self.skills.is_empty() {
             return Vec::new();
         }
-        let items = commands::matches(input);
-        if items.is_empty() {
-            // Arguments are being typed: keep the command's help on screen.
-            commands::active(input).into_iter().collect()
-        } else {
-            items
+        let needle = prefix.to_ascii_lowercase();
+        let mut starts = Vec::new();
+        let mut contains = Vec::new();
+        for (name, desc) in &self.skills {
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with(&needle) {
+                starts.push((format!("${name}"), desc.clone()));
+            } else if lower.contains(&needle) || desc.to_ascii_lowercase().contains(&needle) {
+                contains.push((format!("${name}"), desc.clone()));
+            }
         }
+        starts.extend(contains);
+        starts
     }
 
-    /// Whether the menu is completing a command name, so the keys act on it
-    /// rather than only showing the help of a command that already has
-    /// arguments.
+    fn menu(&self) -> Vec<(String, String)> {
+        if self.menu_off {
+            return Vec::new();
+        }
+        if self.queue_edit.is_none()
+            && let Some(input) = self.editor.single_line()
+            && input.starts_with('/')
+        {
+            let items = commands::matches(input);
+            let list: Vec<(&'static str, &'static str)> = if items.is_empty() {
+                // Arguments are being typed: keep the command's help on screen.
+                commands::active(input).into_iter().collect()
+            } else {
+                items
+            };
+            return list
+                .into_iter()
+                .map(|(name, desc)| (name.to_owned(), desc.to_owned()))
+                .collect();
+        }
+        if let Some((_, prefix)) = self.skill_token_at_cursor() {
+            return self.skill_matches(&prefix);
+        }
+        Vec::new()
+    }
+
+    /// Whether the menu is completing a command name or `$skill`, so the keys
+    /// act on it rather than only showing the help of a command that already
+    /// has arguments.
     pub fn menu_completing(&self) -> bool {
-        self.editor
-            .single_line()
-            .is_some_and(|input| !commands::matches(input).is_empty())
+        if self.menu_off {
+            return false;
+        }
+        if self.queue_edit.is_none()
+            && self
+                .editor
+                .single_line()
+                .is_some_and(|input| input.starts_with('/') && !commands::matches(input).is_empty())
+        {
+            return true;
+        }
+        self.skill_token_at_cursor()
+            .is_some_and(|(_, prefix)| !self.skill_matches(&prefix).is_empty())
     }
 
-    pub fn menu_items(&self) -> (Vec<(&'static str, &'static str)>, usize) {
+    pub fn menu_items(&self) -> (Vec<(String, String)>, usize) {
         let items = self.menu();
         let index = self.menu_index.min(items.len().saturating_sub(1));
         (items, index)
@@ -1345,6 +1705,19 @@ impl Tab {
         if let Some(effects) = self.menu_key(key, link) {
             return effects;
         }
+        if key.modifiers == KeyModifiers::ALT {
+            match key.code {
+                KeyCode::Up => {
+                    self.step_queue_edit(true);
+                    return Vec::new();
+                }
+                KeyCode::Down => {
+                    self.step_queue_edit(false);
+                    return Vec::new();
+                }
+                _ => {}
+            }
+        }
         match key.code {
             KeyCode::Char('c') if ctrl => return self.ctrl_c(),
             KeyCode::Char('t') if ctrl => {
@@ -1355,7 +1728,10 @@ impl Tab {
             }
             KeyCode::Char('p') if ctrl => return vec![Effect::Sessions],
             KeyCode::Char('g') if ctrl => return vec![Effect::Board],
-            KeyCode::Char('z') if ctrl => return self.take_back(),
+            KeyCode::Char('z') if ctrl => {
+                self.toggle_latest_queue_edit();
+                return Vec::new();
+            }
             KeyCode::Char('v') if ctrl => return vec![Effect::PasteImage],
             KeyCode::Esc => return self.escape(),
             KeyCode::Enter if key.modifiers.is_empty() => return self.submit(link),
@@ -1369,10 +1745,9 @@ impl Tab {
         Vec::new()
     }
 
-    /// Esc leaves one layer: the expanded editor, and then the turn.
+    /// Esc leaves one layer: the expanded editor, queue editing, and then the turn.
     fn escape(&mut self) -> Vec<Effect> {
-        if self.editor.shrink() {
-        } else if self.busy {
+        if !self.editor.shrink() && !self.cancel_queue_edit() && self.busy {
             return self.cancel();
         }
         Vec::new()
@@ -1410,9 +1785,9 @@ impl Tab {
     }
 
     fn menu_key(&mut self, key: KeyEvent, link: &mut Link) -> Option<Vec<Effect>> {
-        // Only a command name being completed takes the keys; the help shown
-        // while arguments are typed leaves Tab and Enter to the draft. Esc
-        // closes that help instead of cancelling the turn.
+        // Only a command name or `$skill` being completed takes the keys; the help
+        // shown while command arguments are typed leaves Tab and Enter to the draft.
+        // Esc closes that help instead of cancelling the turn.
         if key.code == KeyCode::Esc
             && key.modifiers.is_empty()
             && !self.menu().is_empty()
@@ -1421,11 +1796,48 @@ impl Tab {
             self.menu_off = true;
             return Some(Vec::new());
         }
-        let items = match self.editor.single_line() {
-            Some(input) if input.starts_with('/') && !self.menu_off => commands::matches(input),
-            _ => Vec::new(),
-        };
-        if items.is_empty() || !key.modifiers.is_empty() {
+        if !key.modifiers.is_empty() || self.menu_off {
+            return None;
+        }
+        if self.queue_edit.is_none()
+            && let Some(input) = self.editor.single_line()
+            && input.starts_with('/')
+        {
+            let items = commands::matches(input);
+            if items.is_empty() {
+                return None;
+            }
+            let index = self.menu_index.min(items.len() - 1);
+            match key.code {
+                KeyCode::Up => {
+                    self.menu_index = index.checked_sub(1).unwrap_or(items.len() - 1);
+                }
+                KeyCode::Down => self.menu_index = (index + 1) % items.len(),
+                KeyCode::Esc => self.menu_off = true,
+                KeyCode::Tab | KeyCode::Enter
+                    if key.code == KeyCode::Tab || key.modifiers.is_empty() =>
+                {
+                    let name = items[index].0;
+                    self.menu_index = 0;
+                    if commands::takes_argument(name) {
+                        self.editor.set(&format!("{name} "));
+                    } else {
+                        self.editor.set(name);
+                        if key.code == KeyCode::Enter {
+                            return Some(self.submit(link));
+                        }
+                    }
+                }
+                _ => {
+                    self.menu_index = 0;
+                    return None;
+                }
+            }
+            return Some(Vec::new());
+        }
+        let (back, prefix) = self.skill_token_at_cursor()?;
+        let items = self.skill_matches(&prefix);
+        if items.is_empty() {
             return None;
         }
         let index = self.menu_index.min(items.len() - 1);
@@ -1435,17 +1847,13 @@ impl Tab {
             }
             KeyCode::Down => self.menu_index = (index + 1) % items.len(),
             KeyCode::Esc => self.menu_off = true,
-            KeyCode::Tab | KeyCode::Enter => {
-                let name = items[index].0;
+            KeyCode::Tab | KeyCode::Enter
+                if key.code == KeyCode::Tab || key.modifiers.is_empty() =>
+            {
+                let picked = &items[index].0;
                 self.menu_index = 0;
-                if commands::takes_argument(name) {
-                    self.editor.set(&format!("{name} "));
-                } else {
-                    self.editor.set(name);
-                    if key.code == KeyCode::Enter {
-                        return Some(self.submit(link));
-                    }
-                }
+                self.editor
+                    .replace_before_cursor(back, &format!("{picked} "));
             }
             _ => {
                 self.menu_index = 0;
@@ -1497,31 +1905,316 @@ impl Tab {
         }
     }
 
-    fn take_back(&mut self) -> Vec<Effect> {
+    fn queue_edit_dirty(&self) -> bool {
+        self.queue_edit.as_ref().is_some_and(|edit| {
+            self.editor.expanded() != edit.original
+                || self.editor.attached() != edit.original_images
+        })
+    }
+
+    fn start_queue_edit(&mut self, seq: i64) -> bool {
+        if self.queue_edit_dirty() {
+            self.hint = Some("当前修改未保存 · Enter 保存或 Esc 放弃".into());
+            return false;
+        }
         let Some(item) = self
             .inbox
             .iter()
-            .rev()
-            .find(|item| item.kind == InboxKind::Queue)
+            .find(|item| item.seq == seq && item.is_editable())
             .cloned()
         else {
-            self.hint = Some("没有可取回的排队消息".into());
-            return Vec::new();
+            self.hint = Some("该消息不支持编辑".into());
+            return false;
         };
-        let Some(session) = self.session.clone() else {
-            return Vec::new();
+        let draft = match self.queue_edit.take() {
+            Some(existing) => existing.draft,
+            None => self.editor.snapshot(),
         };
-        vec![Effect::Dismiss {
-            session,
+        let existing_images = item.images.clone();
+        self.editor
+            .load_for_edit(&item.text, existing_images.clone());
+        let original = self.editor.expanded();
+        let original_images = existing_images
+            .into_iter()
+            .map(EditorImage::Stored)
+            .collect();
+        self.queue_edit = Some(QueueEditState {
             seq: item.seq,
-            text: item.text,
-            images: item.images,
-        }]
+            kind: item.kind,
+            turn: item.turn,
+            original,
+            original_images,
+            draft,
+        });
+        self.menu_off = true;
+        true
+    }
+
+    fn cancel_queue_edit(&mut self) -> bool {
+        let Some(edit) = self.queue_edit.take() else {
+            return false;
+        };
+        self.editor.restore_snapshot(edit.draft);
+        self.hint = Some("已取消队列编辑".into());
+        true
+    }
+
+    fn toggle_latest_queue_edit(&mut self) {
+        if self.cancel_queue_edit() {
+            return;
+        }
+        let items = self.editable_inbox();
+        let Some(item) = items
+            .iter()
+            .rev()
+            .find(|item| item.kind == InboxKind::Queue)
+            .or_else(|| items.last())
+            .copied()
+        else {
+            self.hint = Some("没有可编辑的待交付消息".into());
+            return;
+        };
+        let seq = item.seq;
+        self.start_queue_edit(seq);
+    }
+
+    fn step_queue_edit(&mut self, older: bool) {
+        let items = self.editable_inbox();
+        if let Some(edit) = &self.queue_edit {
+            if self.queue_edit_dirty() {
+                self.hint = Some("当前修改未保存 · Enter 保存或 Esc 放弃".into());
+                return;
+            }
+            let seqs: Vec<i64> = items.iter().map(|item| item.seq).collect();
+            let Some(pos) = seqs.iter().position(|&seq| seq == edit.seq) else {
+                self.cancel_queue_edit();
+                return;
+            };
+            if older {
+                if pos == 0 {
+                    self.hint = Some("已是第一条待交付消息".into());
+                } else {
+                    self.start_queue_edit(seqs[pos - 1]);
+                }
+            } else if pos + 1 >= seqs.len() {
+                self.cancel_queue_edit();
+            } else {
+                self.start_queue_edit(seqs[pos + 1]);
+            }
+        } else if older {
+            let Some(seq) = items.last().map(|item| item.seq) else {
+                self.hint = Some("没有可编辑的待交付消息".into());
+                return;
+            };
+            self.start_queue_edit(seq);
+        }
     }
 
     // ---- popups -----------------------------------------------------------
 
+    fn inbox_popup_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let items = self
+            .pending_inbox()
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        if items.is_empty() {
+            self.popups.pop();
+            return Vec::new();
+        }
+        let selected = match self.popups.last_mut() {
+            Some(Popup::Inbox(view)) => {
+                if let Some(seq) = view.selected_seq
+                    && let Some(pos) = items.iter().position(|item| item.seq == seq)
+                {
+                    view.selected = pos;
+                } else {
+                    view.selected = view.selected.min(items.len() - 1);
+                    view.selected_seq = Some(items[view.selected].seq);
+                }
+                view.selected
+            }
+            _ => return Vec::new(),
+        };
+        let item = &items[selected];
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q')
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.popups.pop();
+                Vec::new()
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(Popup::Inbox(view)) = self.popups.last_mut() {
+                    let next = selected.saturating_sub(1);
+                    view.selected = next;
+                    view.selected_seq = Some(items[next].seq);
+                }
+                Vec::new()
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some(Popup::Inbox(view)) = self.popups.last_mut() {
+                    let next = (selected + 1).min(items.len() - 1);
+                    view.selected = next;
+                    view.selected_seq = Some(items[next].seq);
+                }
+                Vec::new()
+            }
+            KeyCode::Char('e') | KeyCode::Enter => {
+                if !item.is_editable() {
+                    self.hint = Some("跨会话/定时消息为只读".into());
+                    return Vec::new();
+                }
+                if self.queue_edit_dirty() {
+                    self.hint = Some("当前修改未保存 · Enter 保存或 Esc 放弃".into());
+                    return Vec::new();
+                }
+                let seq = item.seq;
+                self.popups.pop();
+                self.start_queue_edit(seq);
+                Vec::new()
+            }
+            KeyCode::Char('d') | KeyCode::Backspace | KeyCode::Delete => {
+                if !item.is_editable() {
+                    self.hint = Some("跨会话/定时消息不支持直接删除".into());
+                    return Vec::new();
+                }
+                let Some(session) = self.session.clone() else {
+                    return Vec::new();
+                };
+                let seq = item.seq;
+                let text = item.text.clone();
+                let images = item.images.clone();
+                if items.len() <= 1 {
+                    self.popups.pop();
+                }
+                vec![Effect::Dismiss {
+                    session,
+                    seq,
+                    text,
+                    images,
+                    restore: false,
+                }]
+            }
+            KeyCode::Char('w') => {
+                if !item.is_editable() {
+                    self.hint = Some("跨会话/定时消息不支持取回草稿".into());
+                    return Vec::new();
+                }
+                let Some(session) = self.session.clone() else {
+                    return Vec::new();
+                };
+                let seq = item.seq;
+                let text = item.text.clone();
+                let images = item.images.clone();
+                let editing_this = self.queue_edit.as_ref().is_some_and(|e| e.seq == seq);
+                let restore = if editing_this && self.queue_edit_dirty() {
+                    // Merge the edited text/images into the original draft immediately so
+                    // pressing Esc before the RPC finishes cannot drop the user's edits.
+                    let edit = self.queue_edit.take().unwrap();
+                    let edited_text = self.editor.expanded();
+                    let edited_images = self.editor.attached();
+                    self.editor.restore_snapshot(edit.draft);
+                    self.editor.prepend(&edited_text, edited_images);
+                    self.hint = Some(format!("#{seq} 正在取回并保留已修改内容"));
+                    false
+                } else {
+                    if editing_this {
+                        self.cancel_queue_edit();
+                    }
+                    true
+                };
+                self.popups.pop();
+                vec![Effect::Dismiss {
+                    session,
+                    seq,
+                    text,
+                    images,
+                    restore,
+                }]
+            }
+            KeyCode::Char('s') => {
+                if !item.is_editable() {
+                    self.hint = Some("跨会话/定时消息不支持直接转补充".into());
+                    return Vec::new();
+                }
+                let seq = item.seq;
+                let text = item.text.clone();
+                match self.direct(
+                    "steer",
+                    text,
+                    Some(seq),
+                    Vec::new(),
+                    false,
+                    Reply::Steered {
+                        replaces: Some(seq),
+                    },
+                ) {
+                    Ok(effects) => {
+                        self.popups.pop();
+                        effects
+                    }
+                    Err(err) => {
+                        self.hint = Some(err);
+                        Vec::new()
+                    }
+                }
+            }
+            KeyCode::Char('r') => {
+                if !item.is_editable() {
+                    self.hint = Some("跨会话/定时消息不支持直接改向".into());
+                    return Vec::new();
+                }
+                let seq = item.seq;
+                let text = item.text.clone();
+                match self.direct(
+                    "redirect",
+                    text,
+                    Some(seq),
+                    Vec::new(),
+                    false,
+                    Reply::Redirected {
+                        replaces: Some(seq),
+                    },
+                ) {
+                    Ok(effects) => {
+                        self.popups.pop();
+                        effects
+                    }
+                    Err(err) => {
+                        self.hint = Some(err);
+                        Vec::new()
+                    }
+                }
+            }
+            KeyCode::Char('R') => {
+                if !item.is_editable() || !item.paused {
+                    self.hint = Some("只有已暂停的用户排队消息可恢复".into());
+                    return Vec::new();
+                }
+                let seq = item.seq;
+                let text = item.text.clone();
+                match self.queue(text, Some(seq), Vec::new()) {
+                    Ok(effects) => {
+                        self.popups.pop();
+                        effects
+                    }
+                    Err(err) => {
+                        self.hint = Some(err);
+                        Vec::new()
+                    }
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
     fn popup_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        if matches!(self.popups.last(), Some(Popup::Inbox(_))) {
+            return self.inbox_popup_key(key);
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let Some(popup) = self.popups.last_mut() else {
             return Vec::new();
@@ -1718,18 +2411,12 @@ impl Tab {
                     let Some(id) = picker.current().map(|row| row.id.clone()) else {
                         return Vec::new();
                     };
-                    picker.rows.retain(|row| row.id != id);
-                    picker.selected = picker.selected.min(picker.rows.len().saturating_sub(1));
-                    if picker.rows.is_empty() {
-                        self.popups.pop();
-                        self.hint = Some("已删除定时任务（当前无定时任务）".into());
-                    } else {
-                        self.hint = Some("已删除定时任务".into());
-                    }
+                    self.hint = Some("正在删除定时任务…".into());
                     vec![Effect::ScheduleRemove(id)]
                 }
                 _ => Vec::new(),
             },
+            Popup::Inbox(_) => unreachable!(),
             Popup::Jobs(jobs) => match key.code {
                 KeyCode::Esc | KeyCode::Char('q')
                     if !key
@@ -1786,6 +2473,7 @@ impl Tab {
     fn pick(&mut self, kind: PickerKind, id: String) -> Vec<Effect> {
         match kind {
             PickerKind::Sessions => vec![Effect::Open(Some(id))],
+            PickerKind::Remote | PickerKind::Schedules => Vec::new(),
             PickerKind::Models => vec![Effect::Control {
                 op: ControlOp::SetModel(id),
                 session: self.session.clone(),
@@ -1815,7 +2503,6 @@ impl Tab {
                 };
                 vec![Effect::Login(command)]
             }
-            PickerKind::Schedules => Vec::new(),
             PickerKind::Trust => vec![Effect::Trust(Some(id == "on"))],
             PickerKind::Permissions => match Permissions::parse(&id) {
                 Ok(permissions) => vec![Effect::Control {
@@ -1863,6 +2550,60 @@ impl Tab {
     // ---- submitting -------------------------------------------------------
 
     pub fn submit(&mut self, link: &mut Link) -> Vec<Effect> {
+        if let Some(edit) = self.queue_edit.as_ref() {
+            if self.editor.is_blank() {
+                self.hint = Some(format!(
+                    "内容为空 · 删除请用 /drop #{} 或 /queue 按 d，取消请按 Esc",
+                    edit.seq
+                ));
+                return Vec::new();
+            }
+            if !matches!(link, Link::Ready) {
+                if matches!(link, Link::Offline(_)) {
+                    *link = Link::Connecting;
+                    self.side.push(Effect::Connect);
+                }
+                self.hint = Some("连接中 · 编辑内容已保留".into());
+                return std::mem::take(&mut self.side);
+            }
+            let Some(session) = self.session.clone() else {
+                self.hint = Some("等待会话编号".into());
+                return Vec::new();
+            };
+            let text = self.editor.expanded();
+            let images = self.editor.attached();
+            let edit = self.queue_edit.take().unwrap();
+            self.editor.restore_snapshot(edit.draft);
+            let reply = Reply::Edited {
+                seq: edit.seq,
+                text: text.clone(),
+                images: images.clone(),
+            };
+            let action = if edit.kind == InboxKind::Steer
+                && self.busy
+                && self.turn_id.is_some()
+                && edit.turn == self.turn_id
+            {
+                InboxAction::Steer {
+                    session,
+                    text,
+                    images,
+                    turn: self.turn_id.clone().unwrap(),
+                    replaces: Some(edit.seq),
+                    replace_images: true,
+                }
+            } else {
+                InboxAction::Queue {
+                    session,
+                    text,
+                    images,
+                    replaces: Some(edit.seq),
+                    preserve_paused: true,
+                    replace_images: true,
+                }
+            };
+            return vec![Effect::Send(action, reply)];
+        }
         let text = self.editor.expanded();
         if text.trim().is_empty() {
             return Vec::new();
@@ -1898,7 +2639,10 @@ impl Tab {
                 | Command::Control(_)
                 | Command::Steer(_)
                 | Command::Redirect(_)
-                | Command::Requeue(_)
+                | Command::QueueEdit { .. }
+                | Command::Requeue { .. }
+                | Command::Dequeue(_)
+                | Command::Drop(_)
                 | Command::Revert
                 | Command::Todo
                 | Command::Plan
@@ -1927,17 +2671,54 @@ impl Tab {
                 op,
                 session: self.session.clone(),
             }],
-            Command::Steer(text) => self.direct("steer", text, Reply::Steered)?,
-            Command::Redirect(text) => self.direct("redirect", text, Reply::Redirected)?,
-            Command::Requeue(seq) => {
+            Command::Steer(target) => self.direct_target(true, target)?,
+            Command::Redirect(target) => self.direct_target(false, target)?,
+            Command::QueueOpen => {
+                self.open_inbox();
+                Vec::new()
+            }
+            Command::QueueEdit { seq, text } => {
                 let item = self
                     .inbox
                     .iter()
                     .find(|item| item.seq == seq && !item.delivered)
                     .ok_or_else(|| format!("没有待交付消息 #{seq}"))?;
-                let text = item.text.clone();
-                self.queue(text, Some(seq), Vec::new())?
+                if !item.is_editable() {
+                    return Err("跨会话/定时消息不支持直接修改".into());
+                }
+                if item.kind == InboxKind::Steer
+                    && self.busy
+                    && self.turn_id.is_some()
+                    && item.turn == self.turn_id
+                {
+                    self.direct(
+                        "steer",
+                        text,
+                        Some(seq),
+                        self.editor.attached(),
+                        false,
+                        Reply::Steered {
+                            replaces: Some(seq),
+                        },
+                    )?
+                } else {
+                    self.queue_replace(text, seq, self.editor.attached(), true, false)?
+                }
             }
+            Command::Requeue { seq, text } => {
+                let item = self
+                    .inbox
+                    .iter()
+                    .find(|item| item.seq == seq && !item.delivered)
+                    .ok_or_else(|| format!("没有待交付消息 #{seq}"))?;
+                if !item.is_editable() {
+                    return Err("跨会话/定时消息不支持直接修改或重新排队".into());
+                }
+                let text = text.unwrap_or_else(|| item.text.clone());
+                self.queue_replace(text, seq, self.editor.attached(), false, false)?
+            }
+            Command::Dequeue(seq) => self.dequeue(seq)?,
+            Command::Drop(target) => self.drop_inbox(target)?,
             Command::Query(query) => vec![Effect::Query(query)],
             Command::Trust(set) => vec![Effect::Trust(set)],
             Command::Name(name) => {
@@ -2060,7 +2841,7 @@ impl Tab {
         self.start_with(op, Vec::new())
     }
 
-    fn start_with(&mut self, op: TurnOp, images: Vec<ImageInput>) -> Vec<Effect> {
+    fn start_with(&mut self, op: TurnOp, images: Vec<EditorImage>) -> Vec<Effect> {
         self.busy = true;
         self.turn_started = Some(Instant::now());
         self.turn_id = None;
@@ -2084,11 +2865,37 @@ impl Tab {
         }
     }
 
+    fn queue_replace(
+        &mut self,
+        text: String,
+        seq: i64,
+        images: Vec<EditorImage>,
+        preserve_paused: bool,
+        replace_images: bool,
+    ) -> Result<Vec<Effect>, String> {
+        let session = self.session.clone().ok_or("等待会话编号")?;
+        Ok(vec![Effect::Send(
+            InboxAction::Queue {
+                session,
+                text: text.clone(),
+                images: images.clone(),
+                replaces: Some(seq),
+                preserve_paused,
+                replace_images,
+            },
+            Reply::Queued {
+                text,
+                images,
+                replaces: Some(seq),
+            },
+        )])
+    }
+
     fn queue(
         &mut self,
         text: String,
         replaces: Option<i64>,
-        images: Vec<ImageInput>,
+        images: Vec<EditorImage>,
     ) -> Result<Vec<Effect>, String> {
         let session = self.session.clone().ok_or("等待会话编号")?;
         Ok(vec![Effect::Send(
@@ -2097,6 +2904,8 @@ impl Tab {
                 text: text.clone(),
                 images: images.clone(),
                 replaces,
+                preserve_paused: false,
+                replace_images: false,
             },
             Reply::Queued {
                 text,
@@ -2106,31 +2915,216 @@ impl Tab {
         )])
     }
 
+    fn dequeue(&self, seq: Option<i64>) -> Result<Vec<Effect>, String> {
+        let item = match seq {
+            Some(seq) => self
+                .inbox
+                .iter()
+                .find(|item| item.seq == seq && !item.delivered)
+                .ok_or_else(|| format!("没有待交付消息 #{seq}"))?
+                .clone(),
+            None => self
+                .inbox
+                .iter()
+                .rev()
+                .find(|item| item.is_editable() && item.kind == InboxKind::Queue)
+                .or_else(|| self.inbox.iter().rev().find(|item| item.is_editable()))
+                .ok_or("没有可取回的待交付消息")?
+                .clone(),
+        };
+        if item.from.is_some() {
+            return Err("跨会话/定时消息不支持取回草稿".into());
+        }
+        let session = self.session.clone().ok_or("没有活动会话")?;
+        Ok(vec![Effect::Dismiss {
+            session,
+            seq: item.seq,
+            text: item.text,
+            images: item.images,
+            restore: true,
+        }])
+    }
+
+    fn drop_inbox(&self, target: DropTarget) -> Result<Vec<Effect>, String> {
+        let session = self.session.clone().ok_or("没有活动会话")?;
+        match target {
+            DropTarget::All => {
+                let items: Vec<InboxItem> = self.editable_inbox().into_iter().cloned().collect();
+                if items.is_empty() {
+                    return Err("没有可删除的待交付消息".into());
+                }
+                Ok(items
+                    .into_iter()
+                    .map(|item| Effect::Dismiss {
+                        session: session.clone(),
+                        seq: item.seq,
+                        text: item.text,
+                        images: item.images,
+                        restore: false,
+                    })
+                    .collect())
+            }
+            DropTarget::Seq(seq) => {
+                let item = self
+                    .inbox
+                    .iter()
+                    .find(|item| item.seq == seq && !item.delivered)
+                    .ok_or_else(|| format!("没有待交付消息 #{seq}"))?
+                    .clone();
+                if item.from.is_some() {
+                    return Err("跨会话/定时消息不支持直接删除".into());
+                }
+                Ok(vec![Effect::Dismiss {
+                    session,
+                    seq: item.seq,
+                    text: item.text,
+                    images: item.images,
+                    restore: false,
+                }])
+            }
+            DropTarget::Latest => {
+                let item = self
+                    .inbox
+                    .iter()
+                    .rev()
+                    .find(|item| item.is_editable() && item.kind == InboxKind::Queue)
+                    .or_else(|| self.inbox.iter().rev().find(|item| item.is_editable()))
+                    .ok_or("没有可删除的待交付消息")?
+                    .clone();
+                Ok(vec![Effect::Dismiss {
+                    session,
+                    seq: item.seq,
+                    text: item.text,
+                    images: item.images,
+                    restore: false,
+                }])
+            }
+        }
+    }
+
+    fn direct_target(&mut self, steer: bool, target: InboxTarget) -> Result<Vec<Effect>, String> {
+        let op = if steer { "steer" } else { "redirect" };
+        let make_reply = |replaces| {
+            if steer {
+                Reply::Steered { replaces }
+            } else {
+                Reply::Redirected { replaces }
+            }
+        };
+        match target {
+            InboxTarget::Text(text) => self.direct(
+                op,
+                text,
+                None,
+                self.editor.attached(),
+                false,
+                make_reply(None),
+            ),
+            InboxTarget::Seq(seq) => {
+                let item = self
+                    .inbox
+                    .iter()
+                    .find(|item| item.seq == seq && !item.delivered)
+                    .ok_or_else(|| format!("没有待交付消息 #{seq}"))?;
+                if !item.is_editable() {
+                    return Err("跨会话/定时消息不支持直接修改或改向".into());
+                }
+                let text = item.text.clone();
+                self.direct(
+                    op,
+                    text,
+                    Some(seq),
+                    Vec::new(),
+                    false,
+                    make_reply(Some(seq)),
+                )
+            }
+            InboxTarget::Replace { seq, text } => {
+                let item = self
+                    .inbox
+                    .iter()
+                    .find(|item| item.seq == seq && !item.delivered)
+                    .ok_or_else(|| format!("没有待交付消息 #{seq}"))?;
+                if !item.is_editable() {
+                    return Err("跨会话/定时消息不支持直接修改或改向".into());
+                }
+                self.direct(
+                    op,
+                    text,
+                    Some(seq),
+                    self.editor.attached(),
+                    false,
+                    make_reply(Some(seq)),
+                )
+            }
+        }
+    }
+
     /// `/steer` adds to the active turn, `/redirect` replaces it.
-    fn direct(&mut self, op: &str, text: String, reply: Reply) -> Result<Vec<Effect>, String> {
+    fn direct(
+        &mut self,
+        op: &str,
+        text: String,
+        replaces: Option<i64>,
+        images: Vec<EditorImage>,
+        replace_images: bool,
+        reply: Reply,
+    ) -> Result<Vec<Effect>, String> {
         let (session, turn) = self
             .session
             .clone()
             .zip(self.turn_id.clone())
             .filter(|_| self.busy)
             .ok_or("没有活动回合 · 直接发送消息")?;
-        let images = self.editor.attached();
         let action = match op {
             "steer" => InboxAction::Steer {
                 session,
                 text,
                 images,
                 turn,
-                replaces: None,
+                replaces,
+                replace_images,
             },
             _ => InboxAction::Redirect {
                 session,
                 text,
                 images,
                 turn,
+                replaces,
+                replace_images,
             },
         };
         Ok(vec![Effect::Send(action, reply)])
+    }
+
+    /// Handle completion of `schedule/remove`: clear countdown and picker row
+    /// only after the daemon confirms deletion succeeded.
+    pub fn schedule_removed(&mut self, id: &str, result: Result<(), String>) {
+        match result {
+            Ok(()) => {
+                if self.park_schedule_id.as_deref() == Some(id) {
+                    self.parked_until = None;
+                    self.park_schedule_id = None;
+                }
+                let mut emptied = false;
+                if let Some(Popup::Picker(picker)) = self.popups.last_mut()
+                    && picker.kind == PickerKind::Schedules
+                {
+                    picker.rows.retain(|row| row.id != id);
+                    picker.selected = picker.selected.min(picker.rows.len().saturating_sub(1));
+                    emptied = picker.rows.is_empty();
+                }
+                if emptied {
+                    self.popups.pop();
+                    self.hint = Some("已删除定时任务（当前无定时任务）".into());
+                } else {
+                    self.hint = Some("已删除定时任务".into());
+                }
+            }
+            Err(error) => {
+                self.hint = Some(format!("删除失败: {error}"));
+            }
+        }
     }
 }
 

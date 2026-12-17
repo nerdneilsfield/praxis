@@ -217,11 +217,34 @@ impl AuthStore {
         self
     }
 
+    pub(crate) fn path_key(&self) -> String {
+        self.path.to_string_lossy().into_owned()
+    }
+
     /// Loads one OAuth credential, refreshing it when less than five minutes remain.
     pub async fn credentials(&self, provider: &str) -> Result<Credentials> {
+        let active = self.active_account(provider)?;
+        self.credentials_for(provider, active.as_deref(), false)
+            .await
+    }
+
+    /// Loads one OAuth credential and unconditionally refreshes it (used once after HTTP 401).
+    pub async fn refresh_credentials(&self, provider: &str) -> Result<Credentials> {
+        let active = self.active_account(provider)?;
+        self.credentials_for(provider, active.as_deref(), true)
+            .await
+    }
+
+    /// Loads one OAuth credential for `account` (`None` = default), optionally forcing a refresh.
+    pub async fn credentials_for(
+        &self,
+        provider: &str,
+        account: Option<&str>,
+        force_refresh: bool,
+    ) -> Result<Credentials> {
         let info = oauth_provider(provider)
             .ok_or_else(|| format!("unknown OAuth provider {provider:?}"))?;
-        let key = self.resolve_key(provider)?;
+        let key = account_key(provider, account)?;
         let mut current = self.read_oauth(&key)?.ok_or_else(|| {
             format!(
                 "{} is not logged in; run `praxis auth login {provider}`",
@@ -231,7 +254,7 @@ impl AuthStore {
         if provider == "zcode" {
             return zcode::credentials(&account_http()?, &current).await;
         }
-        if current.expires <= now_ms() + REFRESH_MARGIN_MS {
+        if force_refresh || current.expires <= now_ms() + REFRESH_MARGIN_MS {
             current = self.refresh(provider, &current).await.map_err(|error| {
                 format!(
                     "{} credential refresh failed; run `praxis auth login {provider}`: {error}",
@@ -402,6 +425,36 @@ impl AuthStore {
             .any(|key| split_account_key(key).0 == provider))
     }
 
+    /// Saved logged-in account names for `provider`, with the active account first.
+    pub fn ordered_accounts(&self, provider: &str) -> Result<Vec<Option<String>>> {
+        let provider = validate_provider_id(provider)?;
+        let data = self.read_map()?;
+        let active = self.active_account(provider)?;
+        let mut accounts = Vec::new();
+        for (key, value) in &data {
+            let (key_provider, name) = split_account_key(key);
+            if key_provider != provider {
+                continue;
+            }
+            if matches!(
+                credential_status(provider, Some(value.clone()))?,
+                Status::LoggedIn { .. }
+            ) {
+                accounts.push(name.map(str::to_owned));
+            }
+        }
+        accounts.sort();
+        if let Some(pos) = accounts
+            .iter()
+            .position(|entry| entry.as_deref() == active.as_deref())
+            && pos > 0
+        {
+            let active_entry = accounts.remove(pos);
+            accounts.insert(0, active_entry);
+        }
+        Ok(accounts)
+    }
+
     fn resolve_key(&self, provider: &str) -> Result<String> {
         let active = self.active_account(provider)?;
         account_key(provider, active.as_deref())
@@ -448,7 +501,12 @@ impl AuthStore {
     }
 
     pub fn api_key(&self, provider: &str) -> Result<Option<String>> {
-        let key_name = self.resolve_key(provider)?;
+        let active = self.active_account(provider)?;
+        self.api_key_for(provider, active.as_deref())
+    }
+
+    pub fn api_key_for(&self, provider: &str, account: Option<&str>) -> Result<Option<String>> {
+        let key_name = account_key(provider, account)?;
         let Some(value) = self.read_map()?.remove(&key_name) else {
             return Ok(None);
         };

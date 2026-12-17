@@ -28,6 +28,16 @@ Wait inside the same program that needs the answer: a coroutine unfinished at th
 
 `worktree=True` gives the child its own git worktree and branch (`praxis/<name>`) from the current `HEAD`, so parallel children do not overwrite each other. Uncommitted changes are not carried over. The completion note names the branch and commit count; merging is up to you or the user.
 
+## Timeouts and background subagents
+
+Do not use short fixed timeouts (such as 30s or 60s) when waiting on a subagent. Size `wait(timeout=...)` (seconds) and the outer `python`/`shell` call's `timeout_ms` (milliseconds) to the task's complexity, or omit them (`timeout=None`, no `timeout_ms`) when no artificial cap is needed:
+
+- Quick lookup or single-file inspection: ~120–180s (or `None`).
+- Multi-file investigation, editing, or test verification: ~300–600s (or `None`).
+- Heavy, multi-minute work (large refactors, full builds/test suites, deep research): launch a **background subagent** with `detach=True, notify=True` instead of blocking synchronously in one tool call. Its final reply is delivered back automatically when finished, and you can check progress anytime with `await agent.status()` or `agent.events()`.
+
+Note the units: `wait(timeout=...)` and `ask(..., timeout=...)` take **seconds**, whereas tool `timeout_ms` and `praxis host agent wait --timeout` take **milliseconds**. An outer `timeout_ms` kill restarts the interpreter, and ending the turn cancels any child without `detach=True`.
+
 ## Messaging and other sessions
 
 ```python

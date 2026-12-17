@@ -125,6 +125,8 @@ pub struct App {
     pub drag: Option<(Position, Position)>,
     /// Nicknames learned from create, list, show and `/name`.
     names: HashMap<String, String>,
+    /// Discovered skills `(name, description)` for `$` completion.
+    skills: Vec<(String, String)>,
     /// Ctrl+O: how much of executions and reasoning is shown.
     pub detail: Detail,
     /// The images the full-screen timeline draws.
@@ -179,6 +181,7 @@ impl App {
             layout: Layout::default(),
             drag: None,
             names: HashMap::new(),
+            skills: Vec::new(),
             detail: Detail::Folded,
             pictures,
             leader: false,
@@ -217,6 +220,13 @@ impl App {
             .position(|tab| tab.session.as_deref() == Some(session))
     }
 
+    pub fn set_skills(&mut self, skills: Vec<(String, String)>) {
+        self.skills = skills.clone();
+        for tab in self.tabs.iter_mut().chain(self.peeks.iter_mut()) {
+            tab.skills = skills.clone();
+        }
+    }
+
     /// The sessions of the tabs and which one is shown, for the next start.
     pub fn open_sessions(&self) -> (Vec<String>, Option<String>) {
         (
@@ -248,6 +258,7 @@ impl App {
         };
         let mut tab = Tab::new(id, session, model, effort, initial);
         tab.permissions_default = self.cfg.permissions;
+        tab.skills = self.skills.clone();
         if let Some(id) = tab.session.clone() {
             tab.name = self.names.get(&id).cloned();
         }
@@ -401,8 +412,10 @@ impl App {
                 _ => {}
             }
         }
-        // Alt+Enter is a newline in the input, the same as Shift+Enter.
-        if key.modifiers.contains(KeyModifiers::ALT) && key.code != KeyCode::Enter {
+        // Alt+Enter is a newline in the input, and Alt+Up/Down browse queued items.
+        if key.modifiers.contains(KeyModifiers::ALT)
+            && !matches!(key.code, KeyCode::Enter | KeyCode::Up | KeyCode::Down)
+        {
             match key.code {
                 KeyCode::Char(digit @ '1'..='9') => self.switch(digit as usize - '1' as usize),
                 KeyCode::Left => self.step(false),
@@ -431,6 +444,7 @@ impl App {
                 return vec![(id, Effect::Edit(self.tabs[self.active].editor.expanded()))];
             }
             KeyCode::Char('p') => return vec![(id, Effect::Sessions)],
+            KeyCode::Char('q') => self.tabs[self.active].open_inbox(),
             KeyCode::Char('g') if self.cfg.fullscreen => self.tabs[self.active].timeline.scroll = 0,
             KeyCode::Char('G') if self.cfg.fullscreen => {
                 self.tabs[self.active].timeline.scroll = usize::MAX;
@@ -811,6 +825,8 @@ impl App {
                 text,
                 images: Vec::new(),
                 replaces: None,
+                preserve_paused: false,
+                replace_images: false,
             },
             Tell::Steer => {
                 let Some(turn) = self.live.get(&session).and_then(|live| live.turn.clone()) else {
@@ -825,6 +841,7 @@ impl App {
                     images: Vec::new(),
                     turn,
                     replaces: None,
+                    replace_images: false,
                 }
             }
         };
@@ -1039,7 +1056,10 @@ impl App {
 
     /// Background processes and child sessions of the active tab, for `/jobs`.
     pub fn job_rows(&self) -> Vec<JobRow> {
-        let tab = &self.tabs[self.active];
+        self.job_rows_for(&self.tabs[self.active])
+    }
+
+    pub fn job_rows_for(&self, tab: &Tab) -> Vec<JobRow> {
         let now = crate::schedule::now_millis();
         let mut rows: Vec<JobRow> = tab
             .jobs

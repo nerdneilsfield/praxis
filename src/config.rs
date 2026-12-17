@@ -302,6 +302,8 @@ pub struct SessionModel {
     pub context_window: usize,
     pub reserve_output_tokens: usize,
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback: Vec<String>,
     pub pricing: ModelPrices,
 }
 impl Default for SessionModel {
@@ -319,6 +321,7 @@ impl Default for SessionModel {
             context_window: DEFAULT_CONTEXT_WINDOW,
             reserve_output_tokens: DEFAULT_RESERVE_OUTPUT_TOKENS,
             effort: None,
+            fallback: Vec::new(),
             pricing: ModelPrices::default(),
         }
     }
@@ -430,13 +433,15 @@ struct CatalogProvider {
 
 #[cfg(feature = "local")]
 pub struct RuntimeModel {
+    pub key: String,
     pub id: String,
     pub api: ModelApi,
     pub base_url: Option<String>,
     pub api_key: Option<String>,
     pub max_tokens: usize,
     pub headers: BTreeMap<String, String>,
-    pub oauth: Option<(AuthStore, String)>,
+    pub auth: Option<(AuthStore, String, auth::AuthMethod)>,
+    pub pricing: Option<ModelPrices>,
 }
 
 #[derive(Default, Deserialize)]
@@ -920,6 +925,7 @@ struct Model {
     api_key_env: Option<String>,
     context_window: Option<usize>,
     reserve_output_tokens: Option<usize>,
+    fallback: Vec<String>,
 }
 
 #[cfg(feature = "local")]
@@ -1188,6 +1194,7 @@ pub struct Config {
     pub context_window: usize,
     pub reserve_output_tokens: usize,
     pub effort: Option<String>,
+    pub model_fallback: Vec<String>,
     pub pricing: ModelPrices,
     pub model_catalog: ModelCatalog,
     pub execution: Execution,
@@ -1959,13 +1966,15 @@ impl ModelCatalog {
                 api_key
             };
             return Ok(RuntimeModel {
+                key: model.id.clone(),
                 id: model.id.clone(),
                 api: model.api,
                 base_url: model.base_url.clone(),
                 api_key,
                 max_tokens: model.reserve_output_tokens,
                 headers: BTreeMap::new(),
-                oauth: None,
+                auth: None,
+                pricing: Some(model.pricing),
             });
         };
         let spec = self
@@ -1973,21 +1982,31 @@ impl ModelCatalog {
             .get(&model.key)
             .ok_or_else(|| format!("unknown model {:?}", model.key))?;
         let provider = &self.providers[provider_id];
-        let oauth = auth::oauth_provider(provider_id)
+        let mut auth = auth::oauth_provider(provider_id)
             .map(|_| {
                 self.config_path
                     .as_deref()
-                    .map(|path| (AuthStore::new(path), provider_id.to_owned()))
+                    .map(|path| {
+                        (
+                            AuthStore::new(path),
+                            provider_id.to_owned(),
+                            auth::AuthMethod::OAuth,
+                        )
+                    })
                     .ok_or("OAuth model catalog has no config path")
             })
             .transpose()?;
         let mut api_key = None;
-        if oauth.is_none() {
+        if auth.is_none() {
             let path = self
                 .config_path
                 .as_deref()
                 .ok_or("model catalog has no config path")?;
-            api_key = AuthStore::new(path).api_key(provider_id)?;
+            let store = AuthStore::new(path);
+            api_key = store.api_key(provider_id)?;
+            if store.has_saved_provider(provider_id)? {
+                auth = Some((store, provider_id.to_owned(), auth::AuthMethod::ApiKey));
+            }
         }
         if api_key.is_none() && !model.api_key_env.is_empty() {
             api_key = env::var(&model.api_key_env)
@@ -2010,6 +2029,12 @@ impl ModelCatalog {
                 .filter(|value| !value.is_empty());
         }
         if api_key.is_none()
+            && auth.as_ref().is_none_or(|(store, provider_id, _)| {
+                store
+                    .ordered_accounts(provider_id)
+                    .unwrap_or_default()
+                    .is_empty()
+            })
             && auth::builtin_provider(provider_id)
                 .is_some_and(|provider| provider.method == auth::AuthMethod::ApiKey)
         {
@@ -2029,14 +2054,63 @@ impl ModelCatalog {
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
         Ok(RuntimeModel {
+            key: model.key.clone(),
             id: spec.id.clone(),
             api: spec.api,
             base_url: model.base_url.clone(),
             api_key,
             max_tokens: spec.reserve_output_tokens,
             headers,
-            oauth,
+            auth,
+            pricing: Some(spec.pricing),
         })
+    }
+
+    pub fn failover_models(&self, current: &SessionModel) -> Vec<RuntimeModel> {
+        let mut seen = BTreeSet::new();
+        if !current.key.is_empty() {
+            seen.insert(current.key.clone());
+        }
+        let mut out = Vec::new();
+        let mut try_push = |spec: &ModelSpec| {
+            if !seen.insert(spec.key.clone()) {
+                return;
+            }
+            let candidate = SessionModel {
+                name: Some(spec.key.clone()),
+                key: spec.key.clone(),
+                id: spec.id.clone(),
+                provider: spec.provider.clone(),
+                api: spec.api,
+                base_url: spec.base_url.clone(),
+                api_key_env: spec.api_key_env.clone(),
+                api_key_env_explicit: spec.api_key_env_explicit,
+                env_references: spec.env_references.clone(),
+                context_window: spec.context_window,
+                reserve_output_tokens: spec.reserve_output_tokens,
+                effort: current.effort.clone(),
+                fallback: Vec::new(),
+                pricing: spec.pricing,
+            };
+            if let Ok(rt) = self.runtime(&candidate)
+                && has_usable_credentials(&rt, spec)
+            {
+                out.push(rt);
+            }
+        };
+        for query in &current.fallback {
+            if let Ok((_, spec)) = self.resolve(query) {
+                try_push(&spec);
+            }
+        }
+        if !current.id.is_empty() {
+            for spec in self.models.values() {
+                if spec.id == current.id && spec.provider != current.provider {
+                    try_push(spec);
+                }
+            }
+        }
+        out
     }
 
     fn pricing_json(pricing: &ModelPrices) -> serde_json::Value {
@@ -2235,6 +2309,22 @@ fn collect_env_references(value: &str, references: &mut BTreeSet<String>) {
         references.insert(name.to_owned());
         Some("")
     });
+}
+
+#[cfg(feature = "local")]
+fn has_usable_credentials(runtime: &RuntimeModel, spec: &ModelSpec) -> bool {
+    if let Some((store, provider, _)) = &runtime.auth
+        && !store
+            .ordered_accounts(provider)
+            .unwrap_or_default()
+            .is_empty()
+    {
+        return true;
+    }
+    if runtime.api_key.is_some() {
+        return true;
+    }
+    spec.api_key_env.is_empty() && runtime.auth.is_none()
 }
 
 #[cfg(feature = "local")]
@@ -2807,6 +2897,7 @@ impl Config {
             context_window,
             reserve_output_tokens,
             effort,
+            model_fallback: g.model.fallback,
             pricing,
             model_catalog,
             execution,
@@ -2837,6 +2928,7 @@ impl Config {
                 context_window: self.context_window,
                 reserve_output_tokens: self.reserve_output_tokens,
                 effort: self.effort.clone(),
+                fallback: self.model_fallback.clone(),
                 pricing: self.pricing,
             },
             execution: self.execution.clone(),
@@ -3671,6 +3763,7 @@ mod tests {
             pricing: spec.pricing,
             name: None,
             effort: None,
+            fallback: Vec::new(),
         });
         unsafe {
             std::env::remove_var("PRAXIS_TEST_PART_1");

@@ -34,7 +34,7 @@ mod view;
 #[cfg(test)]
 mod tests;
 
-pub use driver::run;
+pub use driver::{RemoteChoice, pick_remote_target, run};
 pub use state::WorkerConfig;
 
 /// Copy text to the clipboard: `pbcopy` on a local Mac, OSC 52 elsewhere.

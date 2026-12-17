@@ -1,39 +1,44 @@
-use clap::{ArgGroup, Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
+#[cfg(feature = "local")]
+use clap::ArgGroup;
+use clap::{Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
+#[cfg(feature = "local")]
 use praxis::{
-    ControlOp, Result, TurnOp,
-    config::{Config, Options, Permissions, SandboxMode},
-    exec::{self, Confirmer, Interrupt, Outcome, Printer},
+    ControlOp, Session,
+    auth::{AuthCommand, AuthStore},
+    config::{CatalogUse, Config, ProjectTrust, TrustStatus},
+    daemon,
     mode::Mode,
+    rpc::types::{
+        AuthStatusParams, AuthStatusResult, ConfigEnvParams, DoctorRunParams, EmptyResult,
+        GroupCancelResult, GroupGetResult, GroupListParams, GroupListResult, GroupMembersResult,
+        GroupNameParams, GroupSendParams, GroupSendResult, InboxDismissParams, InboxDismissResult,
+        InboxQueueParams, InboxQueueResult, InboxRedirectParams, InboxRedirectResult,
+        InboxSteerParams, InboxSteerResult, ModelsListParams, ScheduleAddParams, ScheduleInfo,
+        ScheduleListParams, ScheduleListResult, ScheduleRemoveParams, SessionForkResult,
+        SessionHistoryParams, SessionHistoryResult, SessionNameParams, SessionNameResult,
+        SessionPendingResult, SessionReplyResult, SessionUnwatchParams, SessionWatchesParams,
+        SessionWatchesResult, SessionWorktreeRemoveParams, TurnCancelParams, TurnCancelResult,
+        WorkspaceConfigParams,
+    },
+    schedule::{ScheduleKind, format_local},
+    todo::{TodoInput, TodoItem},
+};
+use praxis::{
+    Result, TurnOp,
+    config::{Options, Permissions, SandboxMode},
+    exec::{self, Confirmer, Interrupt, Outcome, Printer},
     rpc::{
         client::{RpcClient, RpcTarget, SendResult, rpc_error, warn_remote_mismatch},
         format as rpc_format,
         types::{
-            AuthStatusParams, AuthStatusResult, ConfigEnvParams, ConfigShowParams,
-            ControlApplyParams, ControlApplyResult, DaemonStatusResult, DoctorRunParams,
-            EmptyResult, GroupCancelResult, GroupGetResult, GroupListParams, GroupListResult,
-            GroupMembersResult, GroupNameParams, GroupSendParams, GroupSendResult,
-            InboxDismissParams, InboxDismissResult, InboxQueueParams, InboxQueueResult,
-            InboxRedirectParams, InboxRedirectResult, InboxSteerParams, InboxSteerResult,
-            ModelsListParams, ScheduleAddParams, ScheduleInfo, ScheduleListParams,
-            ScheduleListResult, ScheduleRemoveParams, SessionCreateParams, SessionCreateResult,
-            SessionForkResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
-            SessionNameParams, SessionNameResult, SessionPendingResult, SessionReplyResult,
-            SessionResolveParams, SessionResolveResult, SessionUnwatchParams, SessionWatchesParams,
-            SessionWatchesResult, SessionWorktreeRemoveParams, SessionsListParams,
-            SessionsListResult, TrustStatusKind, TurnCancelParams, TurnCancelResult,
-            WorkspaceConfigParams, WorkspaceTrustParams, WorkspaceTrustResult,
+            ConfigShowParams, ControlApplyParams, ControlApplyResult, DaemonStatusResult,
+            SessionCreateParams, SessionCreateResult, SessionIdParams, SessionResolveParams,
+            SessionResolveResult, SessionSummary, SessionsListParams, SessionsListResult,
+            TrustStatusKind, WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams,
+            WorkspaceTrustResult,
         },
     },
-    schedule::{ScheduleKind, format_local},
-    todo::{TodoInput, TodoItem},
-    tui::{WorkerConfig, run as run_tui},
-};
-#[cfg(feature = "local")]
-use praxis::{
-    Session,
-    auth::{AuthCommand, AuthStore},
-    config::{CatalogUse, ProjectTrust, TrustStatus},
-    daemon,
+    tui::{RemoteChoice, WorkerConfig, pick_remote_target, run as run_tui},
 };
 use serde_json::{Value, json};
 use std::{
@@ -166,17 +171,29 @@ fn main() -> ExitCode {
 }
 
 #[derive(Parser)]
-#[cfg_attr(not(feature = "local"), command(name = "praxis-remote"))]
 #[command(
     version,
     about = "Praxis · a programmable coding agent. Run without a command to open the TUI.",
     args_conflicts_with_subcommands = false
+)]
+#[cfg_attr(
+    not(feature = "local"),
+    command(
+        name = "praxis-remote",
+        about = "Praxis remote thin client (SSH). Run without a command to open the TUI."
+    )
 )]
 struct Cli {
     #[command(flatten)]
     global: Global,
     #[command(flatten)]
     start: Start,
+    /// List sessions (across all workspaces unless --workspace is given) and exit
+    #[arg(long, conflicts_with_all = ["list_workspaces", "session", "last", "prompt"])]
+    list_sessions: bool,
+    /// List workspaces known to the daemon and exit
+    #[arg(long, conflicts_with_all = ["list_sessions", "session", "last", "prompt"])]
+    list_workspaces: bool,
     /// First message of the TUI
     prompt: Option<String>,
     #[command(subcommand)]
@@ -196,8 +213,8 @@ struct Global {
     #[cfg(feature = "local")]
     #[arg(long, global = true, value_name = "DIR")]
     state_dir: Option<PathBuf>,
-    /// Connect to a remote daemon over SSH (`ssh -T HOST praxis daemon proxy`;
-    /// also read from `PRAXIS_REMOTE`)
+    /// Connect to a remote daemon over SSH via the remote default login shell
+    /// (also read from `PRAXIS_REMOTE`)
     #[arg(long, global = true, value_name = "HOST")]
     remote: Option<String>,
     /// Permissions for sessions this command creates: read-only, default,
@@ -230,6 +247,7 @@ struct Start {
     base_url: Option<String>,
 }
 
+#[cfg(feature = "local")]
 impl Start {
     fn merge(self, other: Self) -> Self {
         Self {
@@ -247,8 +265,10 @@ enum Action {
     /// Send a message, wait for the turn and print the answer
     Exec(Exec),
     /// List session groups
+    #[cfg(feature = "local")]
     Groups,
     /// Create, show, message or cancel one session group
+    #[cfg(feature = "local")]
     Group {
         name: String,
         #[command(subcommand)]
@@ -263,12 +283,14 @@ enum Action {
         json: bool,
     },
     /// Read, follow or change one session
+    #[cfg(feature = "local")]
     Session {
         id: String,
         #[command(subcommand)]
         op: SessionOp,
     },
     /// List available models
+    #[cfg(feature = "local")]
     Models {
         #[arg(long)]
         refresh: bool,
@@ -276,26 +298,27 @@ enum Action {
         json: bool,
     },
     /// Sign in, sign out or check provider accounts
-    #[cfg_attr(
-        not(feature = "local"),
-        command(about = "Check provider account status on the remote daemon")
-    )]
+    #[cfg(feature = "local")]
     #[command(subcommand)]
     Auth(AuthAction),
     /// List available skills
+    #[cfg(feature = "local")]
     Skills {
         #[arg(long)]
         json: bool,
     },
     /// List MCP servers
+    #[cfg(feature = "local")]
     Mcp {
         #[arg(long)]
         json: bool,
     },
     /// Show or decide the trust of this project
+    #[cfg(feature = "local")]
     #[command(subcommand)]
     Trust(TrustAction),
     /// Show the effective configuration
+    #[cfg(feature = "local")]
     #[command(subcommand)]
     Config(ConfigAction),
     /// Manage the local background service
@@ -306,6 +329,7 @@ enum Action {
     #[command(subcommand)]
     Daemon(DaemonAction),
     /// Check the workspace, the configuration and the tools Praxis needs
+    #[cfg(feature = "local")]
     Doctor {
         #[arg(long)]
         json: bool,
@@ -324,6 +348,7 @@ enum Action {
     #[command(subcommand)]
     Host(praxis::host::Action),
     /// Open the TUI and have the model research, then question you on a topic
+    #[cfg(feature = "local")]
     Grill {
         #[command(flatten)]
         start: Start,
@@ -331,12 +356,14 @@ enum Action {
         topic: Vec<String>,
     },
     /// Open an inline quick-chat session in the terminal scrollback
+    #[cfg(feature = "local")]
     Chat {
         #[command(flatten)]
         start: Start,
         question: Vec<String>,
     },
     /// Manage scheduled prompts delivered to sessions
+    #[cfg(feature = "local")]
     #[command(subcommand)]
     Schedule(ScheduleAction),
     /// Run a program in the sandbox the interpreters use
@@ -363,6 +390,7 @@ struct Exec {
     prompt: String,
 }
 
+#[cfg(feature = "local")]
 #[derive(Subcommand)]
 enum AuthAction {
     /// Sign in, save a provider key, or connect a custom provider
@@ -405,6 +433,7 @@ enum AuthAction {
     },
 }
 
+#[cfg(feature = "local")]
 #[derive(Subcommand)]
 enum TrustAction {
     /// Show whether this project is trusted
@@ -415,6 +444,7 @@ enum TrustAction {
     Deny,
 }
 
+#[cfg(feature = "local")]
 #[derive(Subcommand)]
 enum ConfigAction {
     /// Print configuration and optionally its sources
@@ -452,6 +482,7 @@ enum DaemonAction {
     Schema,
 }
 
+#[cfg(feature = "local")]
 #[derive(Subcommand)]
 enum GroupOp {
     /// Create the group. The creator is the local user
@@ -472,6 +503,7 @@ enum GroupOp {
     Cancel,
 }
 
+#[cfg(feature = "local")]
 #[derive(Subcommand)]
 enum SessionOp {
     /// Show the session
@@ -635,6 +667,7 @@ enum SessionOp {
     Plan { mode: Option<String> },
 }
 
+#[cfg(feature = "local")]
 #[derive(Subcommand)]
 enum TodoAction {
     /// Show the todo list
@@ -654,6 +687,7 @@ enum TodoAction {
     },
 }
 
+#[cfg(feature = "local")]
 #[derive(Subcommand)]
 enum WorktreeOp {
     /// Delete the worktree directory. Refuses uncommitted or unmerged work
@@ -663,6 +697,7 @@ enum WorktreeOp {
     },
 }
 
+#[cfg(feature = "local")]
 #[derive(Subcommand)]
 enum ScheduleAction {
     /// Schedule a prompt with `--at`, `--every`, or `--cron`
@@ -695,6 +730,7 @@ enum ScheduleAction {
     Rm { id: String },
 }
 
+#[cfg(feature = "local")]
 fn user_mutation() -> Result<()> {
     if std::env::var_os("PRAXIS_HOST").is_some() {
         return Err("a turn cannot change session names".into());
@@ -790,6 +826,7 @@ fn config_arg(global: &Global, target: &RpcTarget) -> Result<Option<String>> {
     }
 }
 
+#[cfg(feature = "local")]
 fn explicit_config_arg(global: &Global, target: &RpcTarget) -> Result<Option<String>> {
     match (global.config.as_deref(), target.is_remote()) {
         (Some(p), true) => Ok(Some(p.to_string_lossy().into_owned())),
@@ -818,6 +855,7 @@ fn workspace_arg(
     }
 }
 
+#[cfg(feature = "local")]
 async fn connect_rpc(target: &RpcTarget, auto_start: bool) -> SendResult<Option<Arc<RpcClient>>> {
     let Some(client) = target.connect(auto_start, "praxis").await? else {
         return Ok(None);
@@ -890,6 +928,107 @@ async fn rpc_continued_session(
     }
 }
 
+async fn collect_workspaces(
+    client: &RpcClient,
+    cfg_arg: Option<&str>,
+) -> Result<(Vec<(String, usize)>, Vec<SessionSummary>)> {
+    let ws_list: WorkspaceListResult = client
+        .request("workspace/list", WorkspaceListParams { origin: None })
+        .await
+        .map_err(rpc_error)?;
+    let listed: SessionsListResult = client
+        .sessions_list(SessionsListParams {
+            workspace: None,
+            all: Some(true),
+            config: cfg_arg.map(str::to_owned),
+            origin: None,
+        })
+        .await
+        .map_err(rpc_error)?;
+    let mut workspaces: Vec<(String, usize)> = Vec::new();
+    let mut index_by_path: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for s in listed.sessions.iter().rev() {
+        if let Some(&idx) = index_by_path.get(&s.workspace) {
+            workspaces[idx].1 += 1;
+        } else {
+            let idx = workspaces.len();
+            index_by_path.insert(s.workspace.clone(), idx);
+            workspaces.push((s.workspace.clone(), 1));
+        }
+    }
+    let mut trusted = ws_list.workspaces;
+    trusted.sort();
+    for path in trusted {
+        if !index_by_path.contains_key(&path) {
+            index_by_path.insert(path.clone(), workspaces.len());
+            workspaces.push((path, 0));
+        }
+    }
+    Ok((workspaces, listed.sessions))
+}
+
+async fn resolve_target_workspace_and_session(
+    client: &RpcClient,
+    global: &Global,
+    target: &RpcTarget,
+    start: &Start,
+    cfg_arg: Option<&str>,
+) -> Result<(String, Option<String>)> {
+    if global.workspace.is_none() {
+        if let Some(reference) = start.session.as_deref() {
+            let resolved: SessionResolveResult = client
+                .request(
+                    "session/resolve",
+                    SessionResolveParams {
+                        reference: reference.to_owned(),
+                        origin: None,
+                    },
+                )
+                .await
+                .map_err(rpc_error)?;
+            let shown: Value = client
+                .request(
+                    "session/show",
+                    SessionIdParams {
+                        session_id: resolved.session_id.clone(),
+                        workspace: None,
+                        config: cfg_arg.map(str::to_owned),
+                        origin: None,
+                    },
+                )
+                .await
+                .map_err(rpc_error)?;
+            let ws = shown["workspace"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or("session has no workspace")?
+                .to_owned();
+            return Ok((ws, Some(resolved.session_id)));
+        }
+        if start.last && target.is_remote() {
+            let listed: SessionsListResult = client
+                .sessions_list(SessionsListParams {
+                    workspace: None,
+                    all: Some(true),
+                    config: cfg_arg.map(str::to_owned),
+                    origin: None,
+                })
+                .await
+                .map_err(rpc_error)?;
+            let last = listed
+                .sessions
+                .into_iter()
+                .rfind(|s| s.parent.is_none())
+                .ok_or("no sessions on remote daemon")?;
+            return Ok((last.workspace, Some(last.session_id)));
+        }
+    }
+    let ws = workspace_arg(global, target, true)?.unwrap();
+    let session = rpc_continued_session(client, &ws, start).await?;
+    Ok((ws, session))
+}
+
 fn usage_error(message: &str) -> ! {
     Cli::command()
         .error(ErrorKind::InvalidValue, message)
@@ -900,6 +1039,8 @@ fn cli() -> Result<ExitCode> {
     let Cli {
         global,
         start,
+        list_sessions,
+        list_workspaces,
         prompt,
         action,
     } = Cli::parse();
@@ -909,8 +1050,12 @@ fn cli() -> Result<ExitCode> {
         praxis::sandbox::run(args)?;
         return Ok(ExitCode::FAILURE);
     }
+    if (list_sessions || list_workspaces) && action.is_some() {
+        usage_error("--list-sessions and --list-workspaces cannot be used with a subcommand");
+    }
     // `grill` and `chat` both open the TUI with their own start options merged
     // over the root command's.
+    #[cfg(feature = "local")]
     let (start, prompt, inline, action) = match action {
         Some(Action::Grill { start: own, topic }) => (
             own.merge(start),
@@ -929,6 +1074,8 @@ fn cli() -> Result<ExitCode> {
         ),
         action => (start, prompt, false, action),
     };
+    #[cfg(not(feature = "local"))]
+    let inline = false;
     if start.session.is_some() && start.last {
         usage_error("--session and --last cannot be used together");
     }
@@ -947,6 +1094,14 @@ fn cli() -> Result<ExitCode> {
         && let Err(error) = praxis::config::create_global_files(global.config.as_deref())
     {
         eprintln!("praxis: warning: {error}");
+    }
+    if list_sessions {
+        sessions(&global, &target, global.workspace.is_none(), false)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if list_workspaces {
+        list_workspaces_cmd(&global, &target)?;
+        return Ok(ExitCode::SUCCESS);
     }
     let Some(action) = action else {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
@@ -978,15 +1133,53 @@ fn cli() -> Result<ExitCode> {
             run_tui(target, worker_cfg, None, None, prompt)?;
             return Ok(ExitCode::SUCCESS);
         }
-        let ws = workspace_arg(&global, &target, true)?.unwrap();
         let cfg_arg = config_arg(&global, &target)?;
+        // A remote `--config` names a file over there; this one is local.
+        let tui =
+            praxis::config::Tui::load(global.config.as_deref().filter(|_| !target.is_remote()))?;
         let rt = runtime()?;
         #[cfg(feature = "local")]
         let state_dir_cli = (!target.is_remote()).then_some(global.state_dir.is_some());
         #[cfg(not(feature = "local"))]
         let state_dir_cli = None;
-        let (client, session, show_cfg, tabs_dir) = rt.block_on(async {
-            let client = connect_required_rpc(&target, true).await?;
+        let (client, ws, session) = if target.is_remote()
+            && global.workspace.is_none()
+            && start.session.is_none()
+            && !start.last
+        {
+            let host = target.remote_host().unwrap_or_default().to_owned();
+            let (client, workspaces, all_sessions) = rt.block_on(async {
+                let client = connect_required_rpc(&target, true).await?;
+                let (workspaces, all_sessions) =
+                    collect_workspaces(&client, cfg_arg.as_deref()).await?;
+                Ok::<_, Box<dyn std::error::Error>>((client, workspaces, all_sessions))
+            })?;
+            let Some(choice) = pick_remote_target(&host, &workspaces, &all_sessions, tui.theme)?
+            else {
+                return Ok(ExitCode::SUCCESS);
+            };
+            match choice {
+                RemoteChoice::Workspace(ws) => (client, ws, None),
+                RemoteChoice::Session {
+                    workspace,
+                    session_id,
+                } => (client, workspace, Some(session_id)),
+            }
+        } else {
+            rt.block_on(async {
+                let client = connect_required_rpc(&target, true).await?;
+                let (ws, session) = resolve_target_workspace_and_session(
+                    &client,
+                    &global,
+                    &target,
+                    &start,
+                    cfg_arg.as_deref(),
+                )
+                .await?;
+                Ok::<_, Box<dyn std::error::Error>>((client, ws, session))
+            })?
+        };
+        let (show_cfg, tabs_dir) = rt.block_on(async {
             prepare_trust_rpc(&client, &ws).await?;
             let show_cfg: Value = client
                 .request(
@@ -1003,8 +1196,9 @@ fn cli() -> Result<ExitCode> {
                 .await
                 .map_err(rpc_error)?;
             let resolved_ws = rpc_format::config_field(&show_cfg, "workspace");
-            let session = rpc_continued_session(&client, resolved_ws, &start).await?;
-            if let Some(id) = &session {
+            if global.workspace.is_some()
+                && let Some(id) = &session
+            {
                 let _shown: Value = client
                     .request(
                         "session/show",
@@ -1025,7 +1219,7 @@ fn cli() -> Result<ExitCode> {
                     praxis::config::resolve_state_dir(None)?.join("tui-tabs")
                 }
             };
-            Ok::<_, Box<dyn std::error::Error>>((client, session, show_cfg, tabs_dir))
+            Ok::<_, Box<dyn std::error::Error>>((show_cfg, tabs_dir))
         })?;
         let default_model = match rpc_format::config_field(&show_cfg, "model.name") {
             "" => None,
@@ -1043,9 +1237,6 @@ fn cli() -> Result<ExitCode> {
         let resolved_cfg = rpc_format::config_field(&show_cfg, "config");
         let model = start.model.or(default_model);
         let effort = start.effort.or(default_effort);
-        // A remote `--config` names a file over there; this one is local.
-        let tui =
-            praxis::config::Tui::load(global.config.as_deref().filter(|_| !target.is_remote()))?;
         let worker_cfg = WorkerConfig {
             workspace: PathBuf::from(resolved_ws),
             state_dir: PathBuf::from(resolved_state),
@@ -1075,13 +1266,18 @@ fn cli() -> Result<ExitCode> {
     };
 
     let opts = options(&global, None);
+    #[cfg(feature = "local")]
     let cfg_arg = config_arg(&global, &target)?;
     match action {
         Action::Exec(args) => return exec_command(&global, &target, args),
+        #[cfg(feature = "local")]
         Action::Session { id, op } => return session_command(&global, &target, &id, op),
         Action::Sessions { all, json } => sessions(&global, &target, all, json)?,
+        #[cfg(feature = "local")]
         Action::Groups => groups(&global, &target)?,
+        #[cfg(feature = "local")]
         Action::Group { name, op } => return group_command(&global, &target, &name, op),
+        #[cfg(feature = "local")]
         Action::Models { refresh, json } => {
             let ws = workspace_arg(&global, &target, false)?;
             let mut res: Value = runtime()?.block_on(async {
@@ -1151,6 +1347,7 @@ fn cli() -> Result<ExitCode> {
             }
             auth_action(opts, AuthCommand::Logout { provider, account })?;
         }
+        #[cfg(feature = "local")]
         Action::Auth(AuthAction::Status { json }) => {
             let res: AuthStatusResult = runtime()?.block_on(async {
                 let client = connect_required_rpc(&target, true).await?;
@@ -1171,6 +1368,7 @@ fn cli() -> Result<ExitCode> {
                 out(rpc_format::auth_report(&res))?;
             }
         }
+        #[cfg(feature = "local")]
         Action::Skills { json } => {
             let ws = workspace_arg(&global, &target, false)?;
             let res: Value = runtime()?.block_on(async {
@@ -1193,6 +1391,7 @@ fn cli() -> Result<ExitCode> {
                 out(rpc_format::skills_report(&res))?;
             }
         }
+        #[cfg(feature = "local")]
         Action::Mcp { json } => {
             let ws = workspace_arg(&global, &target, false)?;
             let res: Value = runtime()?.block_on(async {
@@ -1215,6 +1414,7 @@ fn cli() -> Result<ExitCode> {
                 out(rpc_format::mcp_report(&res))?;
             }
         }
+        #[cfg(feature = "local")]
         Action::Trust(action) => {
             let ws = workspace_arg(&global, &target, true)?.unwrap();
             let set = match action {
@@ -1238,6 +1438,7 @@ fn cli() -> Result<ExitCode> {
             })?;
             out(format!("{}: {ws}", rpc_format::trust_word(res.trust)))?;
         }
+        #[cfg(feature = "local")]
         Action::Config(ConfigAction::Show { sources, json }) => {
             let ws = workspace_arg(&global, &target, false)?;
             let explicit_cfg = explicit_config_arg(&global, &target)?;
@@ -1370,6 +1571,7 @@ fn cli() -> Result<ExitCode> {
         }
         #[cfg(feature = "local")]
         Action::Init { .. } => unreachable!("init returns before the command match"),
+        #[cfg(feature = "local")]
         Action::Doctor { json } => {
             let ws = workspace_arg(&global, &target, false)?;
             let remote = target.is_remote();
@@ -1424,7 +1626,9 @@ fn cli() -> Result<ExitCode> {
         Action::Acp => praxis::acp::run(target, opts)?,
         #[cfg(feature = "local")]
         Action::Host(action) => praxis::host::run(action)?,
+        #[cfg(feature = "local")]
         Action::Grill { .. } | Action::Chat { .. } => unreachable!(),
+        #[cfg(feature = "local")]
         Action::Schedule(op) => schedule_command(&global, &target, op)?,
         #[cfg(feature = "local")]
         Action::Sandbox(_) => unreachable!("handled before the target"),
@@ -1493,14 +1697,20 @@ fn exec_command(global: &Global, target: &RpcTarget, args: Exec) -> Result<ExitC
         #[cfg(not(feature = "local"))]
         unreachable!()
     } else {
-        let ws = workspace_arg(global, target, true)?.unwrap();
         let cfg_path = config_arg(global, target)?;
         let cfg_ref = cfg_path.as_deref().map(Path::new);
         let rt = runtime()?;
         rt.block_on(async {
             let client = connect_required_rpc(target, true).await?;
+            let (ws, mut session) = resolve_target_workspace_and_session(
+                &client,
+                global,
+                target,
+                &args.start,
+                cfg_path.as_deref(),
+            )
+            .await?;
             prepare_trust_rpc(&client, &ws).await?;
-            let mut session = rpc_continued_session(&client, &ws, &args.start).await?;
             if session.is_none()
                 && let Some(permissions) = global.permissions
             {
@@ -1559,7 +1769,20 @@ fn exec_command(global: &Global, target: &RpcTarget, args: Exec) -> Result<ExitC
     Ok(exit_code(printer.finish()?))
 }
 
+fn list_workspaces_cmd(global: &Global, target: &RpcTarget) -> Result<()> {
+    let cfg_arg = config_arg(global, target)?;
+    let (workspaces, _) = runtime()?.block_on(async {
+        let client = connect_required_rpc(target, true).await?;
+        collect_workspaces(&client, cfg_arg.as_deref()).await
+    })?;
+    for (path, count) in workspaces {
+        out(format!("{path}\t{count} sessions"))?;
+    }
+    Ok(())
+}
+
 fn sessions(global: &Global, target: &RpcTarget, all: bool, json: bool) -> Result<()> {
+    let all = all || (target.is_remote() && global.workspace.is_none());
     let ws = workspace_arg(global, target, !all)?;
     let cfg_arg = config_arg(global, target)?;
     let res: SessionsListResult = runtime()?.block_on(async {
@@ -1632,6 +1855,7 @@ fn sessions(global: &Global, target: &RpcTarget, all: bool, json: bool) -> Resul
 }
 
 /// Print a query as JSON or as the text `report` makes.
+#[cfg(feature = "local")]
 fn query(json: bool, value: Value, text: impl FnOnce(&Value) -> String) -> Result<()> {
     if json {
         out_json(&value)
@@ -1640,6 +1864,7 @@ fn query(json: bool, value: Value, text: impl FnOnce(&Value) -> String) -> Resul
     }
 }
 
+#[cfg(feature = "local")]
 fn groups(_global: &Global, target: &RpcTarget) -> Result<()> {
     let listed: Result<()> = runtime()?.block_on(async {
         let client = connect_required_rpc(target, true).await?;
@@ -1662,6 +1887,7 @@ fn groups(_global: &Global, target: &RpcTarget) -> Result<()> {
     listed
 }
 
+#[cfg(feature = "local")]
 fn group_command(
     _global: &Global,
     target: &RpcTarget,
@@ -1755,6 +1981,7 @@ fn group_command(
     ran
 }
 
+#[cfg(feature = "local")]
 fn session_command(
     global: &Global,
     target: &RpcTarget,
@@ -2047,6 +2274,8 @@ fn session_command(
                             session_id: id.to_owned(),
                             text,
                             replaces: replace,
+                            preserve_paused: false,
+                            replace_images: false,
                             workspace: ws,
                             model: None,
                             base_url: None,
@@ -2077,6 +2306,7 @@ fn session_command(
                             text,
                             turn_id: turn,
                             replaces: replace,
+                            replace_images: false,
                             origin: None,
                             client_msg_id: None,
                         },
@@ -2104,6 +2334,8 @@ fn session_command(
                             session_id: id.to_owned(),
                             text,
                             turn_id: turn,
+                            replaces: None,
+                            replace_images: false,
                             origin: None,
                             client_msg_id: None,
                         },
@@ -2289,6 +2521,7 @@ fn session_command(
     })
 }
 
+#[cfg(feature = "local")]
 fn schedule_command(global: &Global, target: &RpcTarget, op: ScheduleAction) -> Result<()> {
     match op {
         ScheduleAction::Add {

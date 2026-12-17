@@ -1,4 +1,5 @@
 pub mod chat;
+pub(crate) mod cooldown;
 use crate::{Result, config::RuntimeModel};
 use serde_json::Value;
 use url::Url;
@@ -77,6 +78,10 @@ pub struct ProviderResponse {
     pub first_token_ms: Option<u64>,
     /// The model stopped because it reached its output limit.
     pub output_limit: bool,
+    /// Actual model name that answered (may differ from primary on fallback).
+    pub model: Option<String>,
+    /// Actual pricing of the model that answered.
+    pub pricing: Option<crate::config::ModelPrices>,
 }
 
 impl From<Vec<Value>> for ProviderResponse {
@@ -96,4 +101,7 @@ pub trait Provider {
     fn reconfigure(&mut self, _config: RuntimeModel, _effort: Option<String>) -> Result<()> {
         Ok(())
     }
+
+    /// Configure ordered failover models tried when the active model hits cooldown or retries exhaust.
+    fn set_fallbacks(&mut self, _fallbacks: Vec<RuntimeModel>) {}
 }

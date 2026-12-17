@@ -62,6 +62,7 @@ where
 
 struct LineReceiver<R> {
     reader: BufReader<R>,
+    started: bool,
 }
 
 impl<R> TransportReceiverT for LineReceiver<R>
@@ -84,6 +85,16 @@ where
             let trimmed = line.trim_end_matches(['\r', '\n']);
             if trimmed.is_empty() {
                 continue;
+            }
+            // Ignore any greeting/motd written to stdout by the remote login shell
+            // before `exec praxis daemon proxy` emits the first JSON-RPC frame,
+            // including prefixes without a trailing newline (e.g. `printf 'hi'`).
+            if !self.started {
+                let Some(pos) = trimmed.find("{\"jsonrpc\"") else {
+                    continue;
+                };
+                self.started = true;
+                return Ok(ReceivedMessage::Text(trimmed[pos..].to_owned()));
             }
             return Ok(ReceivedMessage::Text(trimmed.to_owned()));
         }
@@ -171,7 +182,7 @@ impl RpcClient {
         Self::connect_streams(reader, writer, None, client_name, client_version, build).await
     }
 
-    /// Spawn a stdio transport child (such as `praxis daemon proxy` or `ssh -T HOST praxis daemon proxy`)
+    /// Spawn a stdio transport child (such as `praxis daemon proxy` or `ssh -T -- HOST ...`)
     /// and perform `initialize` over its stdin/stdout.
     pub async fn connect_stdio_command(
         command: &mut Command,
@@ -216,6 +227,7 @@ impl RpcClient {
                 LineSender { writer },
                 LineReceiver {
                     reader: BufReader::new(reader),
+                    started: false,
                 },
             );
         let params = InitializeParams {
@@ -323,7 +335,12 @@ impl RpcClient {
     }
 }
 
-/// Where a client sends JSON-RPC requests: local `daemon.sock` or `ssh -T HOST praxis daemon proxy`.
+/// Remote command run over SSH so the remote user's default login shell
+/// loads its profile (including `PATH`) without starting an interactive shell.
+const REMOTE_PROXY_COMMAND: &str = "exec \"$SHELL\" -l -c 'exec praxis daemon proxy'";
+
+/// Where a client sends JSON-RPC requests: local `daemon.sock` or `ssh -T -- HOST`
+/// running `praxis daemon proxy` inside the remote default login shell.
 #[derive(Clone, Debug)]
 pub enum RpcTarget {
     #[cfg(feature = "local")]
@@ -363,7 +380,7 @@ impl RpcTarget {
             Self::Remote { host } => {
                 let mut cmd = Command::new("ssh");
                 // `--` keeps a host that starts with `-` from being read as an option.
-                cmd.args(["-T", "--", host, "praxis", "daemon", "proxy"]);
+                cmd.args(["-T", "--", host, REMOTE_PROXY_COMMAND]);
                 let client = RpcClient::connect_stdio_command(
                     &mut cmd,
                     client_name,
@@ -566,5 +583,29 @@ pub(crate) fn watch_to_event(notif: &WatchNotification) -> Option<(String, histo
             },
         )),
         WatchNotification::State { .. } => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn line_receiver_skips_login_shell_banners_before_jsonrpc() {
+        let stream = io::Cursor::new(
+            b"\nWelcome to Ubuntu\nMOTD line {not rpc}\nbanner-no-newline{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\nnext line\n"
+                .as_slice(),
+        );
+        let mut receiver = LineReceiver {
+            reader: BufReader::new(stream),
+            started: false,
+        };
+        let first = receiver.receive().await.unwrap();
+        assert!(matches!(
+            first,
+            ReceivedMessage::Text(ref s) if s == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}"
+        ));
+        let second = receiver.receive().await.unwrap();
+        assert!(matches!(second, ReceivedMessage::Text(ref s) if s == "next line"));
     }
 }

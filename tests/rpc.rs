@@ -724,6 +724,8 @@ async fn rpc_full_turn_queue_decision_and_history() -> Result<()> {
                 text: "queued rpc follow-up".into(),
                 images: Vec::new(),
                 replaces: None,
+                preserve_paused: false,
+                replace_images: false,
                 workspace: Some(ws_str.clone()),
                 model: Some("rpc-test".into()),
                 base_url: Some(gateway.base_url()),
@@ -1025,6 +1027,8 @@ async fn a_queued_image_is_pending_and_reaches_the_next_model_request() -> Resul
                 text: "queued [image #1]".into(),
                 images: vec![image.clone()],
                 replaces: None,
+                preserve_paused: false,
+                replace_images: false,
                 workspace: Some(ws_str),
                 model: Some("rpc-test".into()),
                 base_url: Some(gateway.base_url()),
@@ -1652,7 +1656,7 @@ async fn exec_remote_runs_turn_via_fake_ssh_proxy() -> Result<()> {
     fs::write(
         &ssh_script,
         format!(
-            "#!/bin/sh\nset -eu\n[ \"$1\" = \"-T\" ]\n[ \"$2\" = \"--\" ]\n[ \"$3\" = \"mock-remote\" ]\nshift 3\n[ \"$*\" = \"praxis daemon proxy\" ]\nexec \"{}\" --state-dir \"{}\" --config \"{}\" daemon proxy\n",
+            "#!/bin/sh\nset -eu\n[ \"$1\" = \"-T\" ]\n[ \"$2\" = \"--\" ]\n[ \"$3\" = \"mock-remote\" ]\nshift 3\n[ \"$*\" = 'exec \"$SHELL\" -l -c '\\''exec praxis daemon proxy'\\''' ]\nexec \"{}\" --state-dir \"{}\" --config \"{}\" daemon proxy\n",
             env!("CARGO_BIN_EXE_praxis"),
             remote_state.display(),
             remote_cfg.display(),
@@ -1698,6 +1702,66 @@ async fn exec_remote_runs_turn_via_fake_ssh_proxy() -> Result<()> {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("REMOTE-SSH-REPLY"), "{stdout}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let session_id = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("session "))
+        .expect("session id on stderr")
+        .trim()
+        .to_owned();
+
+    // `--list-workspaces` and `--list-sessions` work remotely without `--workspace`.
+    let workspaces_out = Command::new(env!("CARGO_BIN_EXE_praxis"))
+        .env_clear()
+        .env("HOME", &local_home)
+        .env("PATH", &path_env)
+        .args(["--remote", "mock-remote", "--list-workspaces"])
+        .output()?;
+    assert!(workspaces_out.status.success());
+    let ws_stdout = String::from_utf8_lossy(&workspaces_out.stdout);
+    assert!(
+        ws_stdout.contains(&remote_ws.display().to_string()),
+        "{ws_stdout}"
+    );
+
+    let sessions_out = Command::new(env!("CARGO_BIN_EXE_praxis"))
+        .env_clear()
+        .env("HOME", &local_home)
+        .env("PATH", &path_env)
+        .args(["--remote", "mock-remote", "--list-sessions"])
+        .output()?;
+    assert!(sessions_out.status.success());
+    let sess_stdout = String::from_utf8_lossy(&sessions_out.stdout);
+    assert!(sess_stdout.contains(&session_id), "{sess_stdout}");
+
+    // `--remote HOST exec --session <id>` works without `--workspace`.
+    let mut cmd2 = Command::new(env!("CARGO_BIN_EXE_praxis"));
+    cmd2.env_clear()
+        .env("HOME", &local_home)
+        .env("PATH", &path_env)
+        .args([
+            "--remote",
+            "mock-remote",
+            "exec",
+            "--session",
+            &session_id,
+            "--model",
+            "rpc-test",
+            "--base-url",
+            &gateway.base_url(),
+            "follow up by session",
+        ]);
+    let child2 = thread::spawn(move || cmd2.output());
+    gateway.next_request().await?;
+    gateway.respond(final_answer("REMOTE-SESSION-FOLLOWUP"))?;
+    let output2 = child2.join().map_err(|_| "exec --session panicked")??;
+    assert!(
+        output2.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output2.stderr)
+    );
+    let stdout2 = String::from_utf8_lossy(&output2.stdout);
+    assert!(stdout2.contains("REMOTE-SESSION-FOLLOWUP"), "{stdout2}");
 
     // `--remote` and `--foreground` together must exit with usage code 2.
     let bad = Command::new(env!("CARGO_BIN_EXE_praxis"))

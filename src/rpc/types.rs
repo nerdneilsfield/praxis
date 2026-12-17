@@ -361,6 +361,10 @@ pub struct InboxQueueParams {
     #[serde(default)]
     pub replaces: Option<i64>,
     #[serde(default)]
+    pub preserve_paused: bool,
+    #[serde(default)]
+    pub replace_images: bool,
+    #[serde(default)]
     pub workspace: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
@@ -398,6 +402,8 @@ pub struct InboxSteerParams {
     #[serde(default)]
     pub replaces: Option<i64>,
     #[serde(default)]
+    pub replace_images: bool,
+    #[serde(default)]
     pub origin: Option<Origin>,
     #[serde(default)]
     pub client_msg_id: Option<String>,
@@ -426,6 +432,10 @@ pub struct InboxRedirectParams {
     #[serde(default)]
     pub turn_id: Option<String>,
     #[serde(default)]
+    pub replaces: Option<i64>,
+    #[serde(default)]
+    pub replace_images: bool,
+    #[serde(default)]
     pub origin: Option<Origin>,
     #[serde(default)]
     pub client_msg_id: Option<String>,
@@ -439,6 +449,8 @@ pub struct InboxRedirectParams {
 pub struct InboxRedirectResult {
     pub seq: i64,
     pub turn_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duplicate: Option<bool>,
 }

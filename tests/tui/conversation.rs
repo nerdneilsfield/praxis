@@ -248,6 +248,8 @@ fn conversation_tools_copy_revert_fork_and_resume() {
     ui.wait("重载会话配置");
     ui.enter("/status");
     ui.wait("current session");
+    ui.send("q");
+    ui.wait_idle();
 
     ui.enter("/revert");
     ui.wait("delete created-by-tui.txt");
@@ -289,6 +291,7 @@ fn conversation_tools_copy_revert_fork_and_resume() {
     ui.wait_idle();
     ui.enter("/status");
     ui.wait(&original);
+    ui.send("q");
     ui.wait(reply);
 
     // A side question opens an overlay; Esc closes it. A fork with a prompt

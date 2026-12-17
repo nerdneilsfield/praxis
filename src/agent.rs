@@ -74,6 +74,18 @@ pub(crate) trait Inbox: Send {
     fn close_or_drain(&mut self) -> Vec<InboxMessage>;
 }
 
+fn prepare_runtime(
+    mut runtime: crate::config::RuntimeModel,
+    session_id: &str,
+) -> crate::config::RuntimeModel {
+    for value in runtime.headers.values_mut() {
+        if value.contains("{session_id}") {
+            *value = value.replace("{session_id}", session_id);
+        }
+    }
+    runtime
+}
+
 /// The final text of a response, taken from its assistant messages.
 fn final_text(items: &[Value]) -> String {
     items
@@ -418,6 +430,46 @@ fn note_item(text: impl Into<String>, seq: i64, turn_id: &str) -> PromptItem {
         seq,
         turn_id.to_owned(),
     )
+}
+
+fn attach_expanded_skills(skills: &Skills, prompt: &str, allow_manual: bool, user: &mut Value) {
+    let expanded = skills.expand_mentions(prompt, allow_manual);
+    if !expanded.is_empty() {
+        user["skills"] = Value::Array(
+            expanded
+                .into_iter()
+                .map(|skill| {
+                    json!({
+                        "name": skill.name,
+                        "path": skill.path,
+                        "text": skill.text,
+                    })
+                })
+                .collect(),
+        );
+    }
+}
+
+fn push_user_message(input: &mut Vec<PromptItem>, mut user: Value, seq: i64, turn_id: String) {
+    let skills = user.as_object_mut().and_then(|obj| obj.remove("skills"));
+    input.push(PromptItem::event(user, seq, turn_id.clone()));
+    let Some(items) = skills.as_ref().and_then(Value::as_array) else {
+        return;
+    };
+    let blocks: Vec<String> = items
+        .iter()
+        .filter_map(|skill| {
+            let name = skill["name"].as_str()?;
+            let path = skill["path"].as_str().unwrap_or_default();
+            let text = skill["text"].as_str()?;
+            Some(format!(
+                "<skill name=\"{name}\" path=\"{path}\">\n{text}\n</skill>"
+            ))
+        })
+        .collect();
+    if !blocks.is_empty() {
+        input.push(note_item(blocks.join("\n\n"), seq, &turn_id));
+    }
 }
 
 fn pinned_item(seq: i64, text: &str) -> PromptItem {
@@ -865,14 +917,16 @@ impl Session {
     }
 
     pub fn model(&self) -> Result<Chat> {
-        let mut config = self.catalog.runtime(&self.fixed.model)?;
         let session_id = self.id();
-        for value in config.headers.values_mut() {
-            if value.contains("{session_id}") {
-                *value = value.replace("{session_id}", session_id);
-            }
-        }
+        let config = prepare_runtime(self.catalog.runtime(&self.fixed.model)?, session_id);
         let mut model = Chat::new(config, self.fixed.model.effort.clone())?;
+        let fallbacks = self
+            .catalog
+            .failover_models(&self.fixed.model)
+            .into_iter()
+            .map(|rt| prepare_runtime(rt, session_id))
+            .collect();
+        model.set_fallbacks(fallbacks);
         let emitter = self.history.emitter();
         model.set_retry_sink(Box::new(move |turn, payload| {
             emitter.emit(turn, "model_retry", payload, None)
@@ -891,14 +945,16 @@ impl Session {
             serde_json::to_value(&stored_model)? != serde_json::to_value(&self.fixed.model)?;
         if model_changed {
             self.fixed.model = stored_model;
-            let mut runtime = self.catalog.runtime(&self.fixed.model)?;
-            let session_id = self.id();
-            for value in runtime.headers.values_mut() {
-                if value.contains("{session_id}") {
-                    *value = value.replace("{session_id}", session_id);
-                }
-            }
+            let session_id = self.id().to_owned();
+            let runtime = prepare_runtime(self.catalog.runtime(&self.fixed.model)?, &session_id);
             model.reconfigure(runtime, self.fixed.model.effort.clone())?;
+            let fallbacks = self
+                .catalog
+                .failover_models(&self.fixed.model)
+                .into_iter()
+                .map(|rt| prepare_runtime(rt, &session_id))
+                .collect();
+            model.set_fallbacks(fallbacks);
         }
         self.fixed.sandbox = stored.sandbox;
         Ok(())
@@ -1091,14 +1147,80 @@ impl Session {
         )?)
     }
 
-    fn set_fold(&mut self, through: i64) -> Result<()> {
+    fn set_fold(&mut self, through: i64, auto: bool) -> Result<()> {
         let through = through.clamp(0, self.history.last_seq());
+        let mut payload = json!({"through": through});
+        if auto {
+            payload["auto"] = json!(true);
+        }
         self.history
-            .event_in("context-fold", "context_fold", &json!({"through":through}))
+            .event_in("context-fold", "context_fold", &payload)
+    }
+
+    fn compact_or_fold_on_overflow(
+        &mut self,
+        model: &mut impl Provider,
+        input: &mut Vec<PromptItem>,
+        request: Option<&str>,
+        auto_compact: &mut bool,
+        auto: bool,
+    ) -> Result<()> {
+        match self.compact_in_turn(model, input, request, auto) {
+            Ok(false) => {
+                *auto_compact = false;
+                Ok(())
+            }
+            Ok(true) => Ok(()),
+            Err(err)
+                if err
+                    .downcast_ref::<crate::provider::chat::ContextOverflow>()
+                    .is_some() =>
+            {
+                if self.fold_unfolded_outputs(input)? {
+                    match self.compact_in_turn(model, input, request, auto) {
+                        Ok(false) => {
+                            *auto_compact = false;
+                            Ok(())
+                        }
+                        Ok(true) => Ok(()),
+                        Err(retry_err)
+                            if auto
+                                && retry_err
+                                    .downcast_ref::<crate::provider::chat::ContextOverflow>()
+                                    .is_some() =>
+                        {
+                            *auto_compact = false;
+                            Ok(())
+                        }
+                        Err(other) => Err(other),
+                    }
+                } else if auto {
+                    *auto_compact = false;
+                    Ok(())
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn fold_unfolded_outputs(&mut self, input: &[PromptItem]) -> Result<bool> {
+        let folded = self.folded_through()?;
+        let Some(max_seq) = input
+            .iter()
+            .filter(|item| item.seq > folded && item.value["type"] == "function_call_output")
+            .map(|item| item.seq)
+            .max()
+        else {
+            return Ok(false);
+        };
+        self.set_fold(max_seq, true)?;
+        Ok(true)
     }
 
     pub fn fold(&mut self, through: Option<i64>) -> Result<String> {
-        self.set_fold(through.unwrap_or(self.history.last_seq()))?;
+        self.set_fold(through.unwrap_or(self.history.last_seq()), false)?;
         self.context_report()
     }
 
@@ -1323,6 +1445,7 @@ impl Session {
         let mut input = context_budget::compaction_input(&self.view(settled)?, request);
         // A reply that is not a usable summary goes back to the model with
         // what was wrong, as in a turn.
+        let mut attempts = 0usize;
         let summary = loop {
             let response = model.respond(json!({
                 "input": input,
@@ -1350,6 +1473,10 @@ impl Session {
                 }
                 "Your reply had no text. Reply with the handoff summary as text."
             };
+            attempts += 1;
+            if attempts >= 3 {
+                return Err("compaction model failed to produce a text summary".into());
+            }
             input.push(json!({"role": "user", "content": note}));
         };
 
@@ -1571,12 +1698,14 @@ impl Session {
                 user["question_id"] = json!(id);
             }
         }
+        attach_expanded_skills(&self.skills, prompt, source.is_none(), &mut user);
         self.history.event("user_message", &user)?;
-        input.push(PromptItem::event(
+        push_user_message(
+            &mut input,
             user,
             self.history.written_seq(),
             self.history.turn_id().to_owned(),
-        ));
+        );
         if let Some(text) = self.goal_note()? {
             input.push(note_item(
                 text,
@@ -1684,6 +1813,7 @@ impl Session {
             if let Some(origin) = message.origin {
                 user["origin"] = origin;
             }
+            let from_user = message.from.is_none();
             if let Some(from) = message.from {
                 user["from"] = json!(from);
                 if let Some(name) = message.from_name {
@@ -1691,12 +1821,14 @@ impl Session {
                 }
                 user["depth"] = json!(message.depth);
             }
+            attach_expanded_skills(&self.skills, &message.text, from_user, &mut user);
             self.history.event("user_message", &user)?;
-            input.push(PromptItem::event(
+            push_user_message(
+                input,
                 user,
                 self.history.written_seq(),
                 self.history.turn_id().to_owned(),
-            ));
+            );
         }
         Ok(())
     }
@@ -1716,6 +1848,8 @@ impl Session {
             .transpose()?;
         // Automatic compaction stops for the turn once it no longer helps.
         let mut auto_compact = self.fixed.context.auto_compact > 0.0;
+        let mut overflow_stage: u8 = 0;
+        let mut empty_replies: u8 = 0;
         loop {
             self.cancellation.check()?;
             self.sync_session_config(model)?;
@@ -1732,21 +1866,21 @@ impl Session {
                 estimate as f64
                     > self.context_budget() as f64 * (1.0 - self.fixed.context.auto_compact)
             };
-            if (request.is_some() || full)
-                && !self.compact_in_turn(
+            if request.is_some() || full {
+                self.compact_or_fold_on_overflow(
                     model,
                     input,
                     request.as_deref().filter(|text| !text.is_empty()),
+                    &mut auto_compact,
                     request.is_none(),
-                )?
-            {
-                auto_compact = false;
+                )?;
             }
             let view = self.request_view(input)?;
-            let meter = self.meter(context_budget::estimate(&instructions, &tools, &view))?;
+            let last_estimate = context_budget::estimate(&instructions, &tools, &view);
+            let meter = self.meter(last_estimate)?;
             let request_input = self.request_values(&view);
             self.history.mark_seen();
-            let response = model.respond(json!({
+            let response = match model.respond(json!({
                 "input": request_input,
                 "meter":meter,
                 "instructions": instructions,
@@ -1755,7 +1889,51 @@ impl Session {
                 "turn_id": self.history.turn_id(),
                 "store": false,
                 "stream": true
-            }))?;
+            })) {
+                Ok(response) => {
+                    overflow_stage = 0;
+                    response
+                }
+                Err(error)
+                    if error
+                        .downcast_ref::<crate::provider::chat::ContextOverflow>()
+                        .is_some()
+                        && overflow_stage < 2 =>
+                {
+                    overflow_stage += 1;
+                    let mut recovered = false;
+                    if overflow_stage == 1 {
+                        match self.compact_in_turn(model, input, None, true) {
+                            Ok(true) => recovered = true,
+                            Ok(false) => {}
+                            Err(compact_err)
+                                if compact_err
+                                    .downcast_ref::<crate::provider::chat::ContextOverflow>()
+                                    .is_some() => {}
+                            Err(other) => return Err(other),
+                        }
+                    }
+                    if !recovered {
+                        overflow_stage = 2;
+                        if self.fold_unfolded_outputs(input)? {
+                            recovered = true;
+                            match self.compact_in_turn(model, input, None, true) {
+                                Ok(_) => {}
+                                Err(compact_err)
+                                    if compact_err
+                                        .downcast_ref::<crate::provider::chat::ContextOverflow>()
+                                        .is_some() => {}
+                                Err(other) => return Err(other),
+                            }
+                        }
+                    }
+                    if recovered {
+                        continue;
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            };
             self.record_response_usage(&response, "turn", None)?;
             self.cancellation.check()?;
             let items = response.output;
@@ -1894,7 +2072,17 @@ impl Session {
                     self.history.turn_id(),
                 ));
             }
+            let text = final_text(&items);
+            let has_text = !text.trim().is_empty();
             if had_calls || output_limit {
+                if !had_calls && !has_text {
+                    empty_replies += 1;
+                    if empty_replies >= 3 {
+                        return Err("model returned empty responses repeatedly".into());
+                    }
+                } else {
+                    empty_replies = 0;
+                }
                 self.cancellation.check()?;
                 if let Some(inbox) = &mut self.inbox {
                     let steers = inbox.drain_steers();
@@ -1909,8 +2097,14 @@ impl Session {
                 }
                 continue;
             }
-            let text = final_text(&items);
-            if text.trim().is_empty() {
+            if !has_text {
+                empty_replies += 1;
+                if empty_replies >= 3 {
+                    return Err("model returned empty responses repeatedly".into());
+                }
+                if auto_compact && last_estimate > self.context_budget() / 2 {
+                    self.compact_or_fold_on_overflow(model, input, None, &mut auto_compact, true)?;
+                }
                 if let Some(inbox) = &mut self.inbox {
                     let steers = inbox.drain_steers();
                     self.append_steers(input, steers)?;
@@ -1922,6 +2116,7 @@ impl Session {
                 ));
                 continue;
             }
+            empty_replies = 0;
             // The hooks of the turn's end may send the model on with their
             // reason. Anything else they say is shown to the user.
             let plan = self.hooks.plan(HookEvent::TurnEnd);
@@ -2469,8 +2664,13 @@ impl Session {
         turn: Option<&str>,
     ) -> Result<()> {
         let usage = response.usage;
+        let pricing = response.pricing.unwrap_or(self.fixed.model.pricing);
+        let model_name = response
+            .model
+            .as_deref()
+            .or(self.fixed.model.name.as_deref());
         let cost = usage.and_then(|u| {
-            self.fixed.model.pricing.cost(
+            pricing.cost(
                 u.input_tokens,
                 u.cached_input_tokens,
                 u.cache_creation_tokens.unwrap_or(0),
@@ -2479,7 +2679,7 @@ impl Session {
         });
         let payload = json!({
             "at":crate::schedule::now_millis(),
-            "model":self.fixed.model.name,
+            "model":model_name,
             "purpose":purpose,
             "input_tokens":usage.map(|u|u.input_tokens),
             "cached_input_tokens":usage.and_then(|u|u.cached_input_tokens),
@@ -2617,7 +2817,7 @@ impl Session {
             match event.kind.as_str() {
                 "user_message" => {
                     flush(&mut input, &mut pending, &mut deferred_notes);
-                    input.push(PromptItem::event(event.payload, event.seq, event.turn));
+                    push_user_message(&mut input, event.payload, event.seq, event.turn);
                 }
                 "model_output" => {
                     flush(&mut input, &mut pending, &mut deferred_notes);

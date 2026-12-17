@@ -94,6 +94,8 @@ fn diagnostics_are_local_without_credentials() {
         screen.contains("daemon running") && screen.contains("process"),
         "{screen}"
     );
+    ui.send("q");
+    ui.wait("F1 / ? 帮助");
     ui.enter("/doctor");
     let screen = ui.wait("trust:");
     assert!(screen.contains("daemon: running"));
@@ -130,7 +132,7 @@ fn help_opens_with_f1_and_with_a_question_mark_in_an_empty_input() {
     let screen = ui.wait("本帮助");
     assert!(screen.contains("F1 / ?"), "{screen}");
     ui.send("\x1b[6~");
-    ui.wait("/watches");
+    ui.wait("/sessions");
     ui.send("q");
     ui.wait("F1 / ? 帮助");
 
@@ -156,7 +158,7 @@ fn the_command_menu_shows_the_selected_command_help() {
     ui.send("/st");
     ui.wait("/status");
     ui.send("\x1b[B");
-    let screen = ui.wait("把补充内容并入正在运行的回合");
+    let screen = ui.wait("把补充内容或待交付消息并入正在运行的回合");
     assert!(screen.contains("/steer"), "{screen}");
     ui.send("\x11");
     ui.wait_exit();
@@ -167,7 +169,7 @@ fn typed_arguments_keep_the_command_help_visible() {
     let mut ui = Ui::new(90, 24);
     ui.start();
     ui.send("/steer fix the test");
-    let screen = ui.wait("把补充内容并入正在运行的回合");
+    let screen = ui.wait("把补充内容或待交付消息并入正在运行的回合");
     assert!(screen.contains("/steer fix the test"), "{screen}");
     ui.send("\x11");
     ui.wait_exit();

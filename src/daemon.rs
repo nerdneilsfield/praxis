@@ -1071,6 +1071,7 @@ pub(crate) fn run_control_op(
     op: ControlOp,
     options: Options,
 ) -> std::result::Result<String, OpError> {
+    let is_set_model = matches!(&op, ControlOp::SetModel(_));
     let start_auto = matches!(&op, ControlOp::StartAuto { .. });
     let wanted = match &op {
         ControlOp::SetModel(name) => CatalogUse::Model(name),
@@ -1144,6 +1145,9 @@ pub(crate) fn run_control_op(
     })();
     drop(flag);
     let report = result.map_err(OpError::classify)?;
+    if is_set_model {
+        let _ = history::delete_quota_park_schedules(&svc.state, id);
+    }
     if start_auto {
         start_auto_on_idle(svc, id).map_err(OpError::classify)?;
     }
@@ -1509,36 +1513,60 @@ fn finish_queued_op(
     text: &str,
     images: Vec<ImageRef>,
     replaced: Option<i64>,
+    preserve_paused: bool,
+    replace_images: bool,
     origin: Option<Value>,
     claim: Option<Claim>,
     make_claim: impl FnOnce(i64, Option<&str>) -> Value,
 ) -> std::result::Result<(i64, Option<String>), OpError> {
+    let replace_idx = replaced.and_then(|seq| guard.queue.iter().position(|msg| msg.seq == seq));
+    let (images, orig_order_seq) =
+        replaced_info(svc, id, replaced, images, replace_images).map_err(OpError::classify)?;
+    let keep_paused =
+        preserve_paused && replaced.is_some() && (guard.user_paused || replace_idx.is_none());
+    let order_seq = if keep_paused {
+        orig_order_seq
+    } else {
+        replace_idx.and(orig_order_seq)
+    };
+    let mut payload = with_images_and_order(json!({"text": text}), &images, order_seq);
+    if keep_paused {
+        payload["paused"] = json!(true);
+    }
     let event = append_inbox(
         svc,
         session_slot,
         &mut guard,
         "inbox",
         "inbox_queued",
-        with_images(json!({"text": text}), &images),
+        payload,
         replaced,
         origin.as_ref(),
     )
     .map_err(OpError::classify)?;
-    guard.queue.push_back(InboxMessage {
-        seq: event.seq,
-        images,
-        text: text.to_owned(),
-        origin,
-        from: None,
-        from_name: None,
-        depth: 0,
-        how: "queue".into(),
-        todo: None,
-        mode: None,
-        sandbox: None,
-    });
-    guard.user_paused = false;
-    let _ = history::set_unattended(&svc.state, id, 0);
+    if !keep_paused {
+        let msg = InboxMessage {
+            seq: event.seq,
+            images,
+            text: text.to_owned(),
+            origin,
+            from: None,
+            from_name: None,
+            depth: 0,
+            how: "queue".into(),
+            todo: None,
+            mode: None,
+            sandbox: None,
+        };
+        if let Some(idx) = replace_idx {
+            let pos = idx.min(guard.queue.len());
+            guard.queue.insert(pos, msg);
+        } else {
+            guard.queue.push_back(msg);
+        }
+        guard.user_paused = false;
+        let _ = history::set_unattended(&svc.state, id, 0);
+    }
     drop(guard);
     drop(event_guard);
     drop(lifecycle);
@@ -1554,6 +1582,8 @@ pub(crate) fn queue_op(
     text: &str,
     images: Vec<ImageRef>,
     replaced: Option<i64>,
+    preserve_paused: bool,
+    replace_images: bool,
     mut options: Options,
     origin: Option<Value>,
     claim: Option<Claim>,
@@ -1588,7 +1618,7 @@ pub(crate) fn queue_op(
             ));
         }
         let _event_guard = session_slot.event_lock.lock().unwrap();
-        let guard = session_slot.entry.lock().unwrap();
+        let mut guard = session_slot.entry.lock().unwrap();
         if guard.undoing {
             return Err(OpError::new(
                 crate::rpc::types::RpcErrorCode::Busy,
@@ -1606,12 +1636,37 @@ pub(crate) fn queue_op(
                 text,
                 images,
                 replaced,
+                preserve_paused,
+                replace_images,
                 origin,
                 claim,
                 make_claim,
             );
         }
         ensure_not_foreground(&svc.state, id, &guard).map_err(OpError::classify)?;
+        if preserve_paused && replaced.is_some() {
+            let (images, order_seq) = replaced_info(svc, id, replaced, images, replace_images)
+                .map_err(OpError::classify)?;
+            let mut payload = with_images_and_order(json!({"text": text}), &images, order_seq);
+            payload["paused"] = json!(true);
+            let event = append_inbox(
+                svc,
+                &session_slot,
+                &mut guard,
+                "inbox",
+                "inbox_queued",
+                payload,
+                replaced,
+                origin.as_ref(),
+            )
+            .map_err(OpError::classify)?;
+            drop(guard);
+            drop(_event_guard);
+            drop(lifecycle);
+            let claim_val = make_claim(event.seq, None);
+            answered(claim, &claim_val).map_err(OpError::classify)?;
+            return Ok((event.seq, None));
+        }
     }
     if options.config.is_none() {
         options.config = history::stored_config(&svc.state, id)
@@ -1645,12 +1700,16 @@ pub(crate) fn queue_op(
             text,
             images,
             replaced,
+            preserve_paused,
+            replace_images,
             origin,
             claim,
             make_claim,
         );
     }
     ensure_not_foreground(&svc.state, id, &guard).map_err(OpError::classify)?;
+    let (images, _) =
+        replaced_info(svc, id, replaced, images, replace_images).map_err(OpError::classify)?;
     let mut session = Session::resume(&config, id).map_err(OpError::classify)?;
     let event = append_inbox(
         svc,
@@ -1699,6 +1758,51 @@ fn with_images(mut payload: Value, images: &[ImageRef]) -> Value {
     payload
 }
 
+fn with_images_and_order(mut payload: Value, images: &[ImageRef], order_seq: Option<i64>) -> Value {
+    payload = with_images(payload, images);
+    if let Some(order_seq) = order_seq {
+        payload["order_seq"] = json!(order_seq);
+    }
+    payload
+}
+
+fn replaced_info(
+    svc: &Service,
+    session_id: &str,
+    replaced: Option<i64>,
+    images: Vec<ImageRef>,
+    replace_images: bool,
+) -> Result<(Vec<ImageRef>, Option<i64>)> {
+    let Some(seq) = replaced else {
+        return Ok((images, None));
+    };
+    let entry = history::pending_inbox(&svc.state, session_id)?
+        .into_iter()
+        .find(|entry| entry.seq == seq);
+    if entry.as_ref().is_some_and(|e| e.from.is_some()) {
+        return Err("cannot modify a cross-session or scheduled message".into());
+    }
+    let inherited = if replace_images || !images.is_empty() {
+        images
+    } else {
+        entry.as_ref().map(|e| e.images.clone()).unwrap_or_default()
+    };
+    let order_seq = entry.map(|e| e.order_seq);
+    Ok((inherited, order_seq))
+}
+
+/// Inherit image refs from the replaced pending message when the replacement
+/// carries no new images (e.g. `/requeue #seq`, `/steer #seq`, `/interrupt #seq`).
+fn inherit_replaced_images(
+    svc: &Service,
+    session_id: &str,
+    replaced: Option<i64>,
+    images: Vec<ImageRef>,
+    replace_images: bool,
+) -> Result<Vec<ImageRef>> {
+    replaced_info(svc, session_id, replaced, images, replace_images).map(|(images, _)| images)
+}
+
 /// Write a new queued or steered message. When it replaces a pending one, that
 /// one is dismissed first, under the same locks.
 #[allow(clippy::too_many_arguments)]
@@ -1712,23 +1816,58 @@ fn append_inbox(
     replaced: Option<i64>,
     origin: Option<&Value>,
 ) -> Result<Event> {
-    if let Some(seq) = replaced {
-        abandon(svc, slot, guard, seq, origin)?;
-        payload["replaces"] = json!(seq);
-    }
     if let Some(origin) = origin {
         payload["origin"] = origin.clone();
     }
-    let event = history::publish(&svc.state, &slot.id, turn, kind, &payload, |event| {
-        notify_watchers(
+    let event = if let Some(seq) = replaced {
+        guard.ensure_undelivered(&slot.id, seq)?;
+        if !history::pending_inbox(&svc.state, &slot.id)?
+            .iter()
+            .any(|entry| entry.seq == seq)
+        {
+            return Err(format!("session {} has no pending message seq {seq}", slot.id).into());
+        }
+        payload["replaces"] = json!(seq);
+        let mut dismiss_payload = json!({"source_seq": seq});
+        if let Some(origin) = origin {
+            dismiss_payload["origin"] = origin.clone();
+        }
+        let (dismissed, event) = history::replace_inbox(
+            &svc.state,
             &slot.id,
-            &slot.workspace,
-            &slot.project,
-            &svc.watchers,
-            event,
-        )
-    })?;
-    send_all(guard, Frame::Line(event_line(&event)));
+            seq,
+            &dismiss_payload,
+            turn,
+            kind,
+            &payload,
+            |event| {
+                notify_watchers(
+                    &slot.id,
+                    &slot.workspace,
+                    &slot.project,
+                    &svc.watchers,
+                    event,
+                )
+            },
+        )?;
+        send_all(guard, Frame::Line(event_line(&dismissed)));
+        send_all(guard, Frame::Line(event_line(&event)));
+        guard.forget(seq);
+        resolve_dropped_question(svc, slot, guard, seq, "question was dismissed");
+        event
+    } else {
+        let event = history::publish(&svc.state, &slot.id, turn, kind, &payload, |event| {
+            notify_watchers(
+                &slot.id,
+                &slot.workspace,
+                &slot.project,
+                &svc.watchers,
+                event,
+            )
+        })?;
+        send_all(guard, Frame::Line(event_line(&event)));
+        event
+    };
     Ok(event)
 }
 
@@ -1740,6 +1879,7 @@ pub(crate) fn steer_op(
     images: Vec<ImageRef>,
     turn_id: Option<&str>,
     replaced: Option<i64>,
+    replace_images: bool,
     origin: Option<Value>,
     claim: Option<Claim>,
     make_claim: impl FnOnce(&str, i64, bool) -> Value,
@@ -1771,13 +1911,21 @@ pub(crate) fn steer_op(
         ));
     }
     let target_turn = active.id.clone();
+    let replace_idx = replaced.and_then(|seq| guard.steers.iter().position(|msg| msg.seq == seq));
+    let (images, orig_order_seq) =
+        replaced_info(svc, id, replaced, images, replace_images).map_err(OpError::classify)?;
+    let order_seq = replace_idx.and(orig_order_seq);
     let event = append_inbox(
         svc,
         &session_slot,
         &mut guard,
         &target_turn,
         "inbox_steered",
-        with_images(json!({"text": text, "target_turn": target_turn}), &images),
+        with_images_and_order(
+            json!({"text": text, "target_turn": target_turn}),
+            &images,
+            order_seq,
+        ),
         replaced,
         origin.as_ref(),
     )
@@ -1785,7 +1933,7 @@ pub(crate) fn steer_op(
     guard.user_paused = false;
     let _ = history::set_unattended(&svc.state, id, 0);
     let retained = if active.accepting_steer.load(Ordering::Acquire) {
-        guard.steers.push_back(InboxMessage {
+        let msg = InboxMessage {
             seq: event.seq,
             images,
             text: text.to_owned(),
@@ -1797,7 +1945,13 @@ pub(crate) fn steer_op(
             todo: None,
             mode: None,
             sandbox: None,
-        });
+        };
+        if let Some(idx) = replace_idx {
+            let pos = idx.min(guard.steers.len());
+            guard.steers.insert(pos, msg);
+        } else {
+            guard.steers.push_back(msg);
+        }
         false
     } else {
         true
@@ -1816,6 +1970,8 @@ pub(crate) fn redirect_op(
     text: &str,
     images: Vec<ImageRef>,
     turn_id: Option<&str>,
+    replaced: Option<i64>,
+    replace_images: bool,
     origin: Option<Value>,
     claim: Option<Claim>,
     make_claim: impl FnOnce(&str, i64) -> Value,
@@ -1842,28 +1998,19 @@ pub(crate) fn redirect_op(
             ));
         }
         let target_turn = active.id.clone();
-        let mut payload = with_images(json!({"text": text, "target_turn": target_turn}), &images);
-        if let Some(origin) = &origin {
-            payload["origin"] = origin.clone();
-        }
-        let event = history::publish(
-            &svc.state,
-            &session_slot.id,
+        let images = inherit_replaced_images(svc, id, replaced, images, replace_images)
+            .map_err(OpError::classify)?;
+        let event = append_inbox(
+            svc,
+            &session_slot,
+            &mut guard,
             &target_turn,
             "inbox_redirected",
-            &payload,
-            |event| {
-                notify_watchers(
-                    &session_slot.id,
-                    &session_slot.workspace,
-                    &session_slot.project,
-                    &svc.watchers,
-                    event,
-                )
-            },
+            with_images(json!({"text": text, "target_turn": target_turn}), &images),
+            replaced,
+            origin.as_ref(),
         )
         .map_err(OpError::classify)?;
-        send_all(&mut guard, Frame::Line(event_line(&event)));
         // Pause existing queued items and undelivered steers: they remain
         // persisted in SQLite as undelivered and will not auto-run.
         clear_queue_questions(svc, &session_slot, &mut guard, "session was redirected");
@@ -1917,6 +2064,17 @@ pub(crate) fn dismiss_op(
     let _event_guard = session_slot.event_lock.lock().unwrap();
     let mut guard = session_slot.entry.lock().unwrap();
     ensure_not_foreground(&svc.state, id, &guard).map_err(OpError::classify)?;
+    if history::pending_inbox(&svc.state, id)
+        .map_err(OpError::classify)?
+        .into_iter()
+        .find(|entry| entry.seq == seq)
+        .is_some_and(|entry| entry.from.is_some())
+    {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Denied,
+            "cannot dismiss a cross-session or scheduled message",
+        ));
+    }
     abandon(svc, &session_slot, &mut guard, seq, origin.as_ref()).map_err(OpError::classify)?;
     Ok(())
 }
@@ -2632,6 +2790,8 @@ fn user_deliver(
                 text,
                 Vec::new(),
                 None,
+                false,
+                false,
                 Options {
                     workspace: Some(PathBuf::from(workspace)),
                     state_dir: Some(svc.state.clone()),
@@ -2652,6 +2812,7 @@ fn user_deliver(
                 Vec::new(),
                 None,
                 None,
+                false,
                 None,
                 None,
                 |_, _, _| Value::Null,
@@ -2659,9 +2820,18 @@ fn user_deliver(
             Ok((seq, false))
         }
         "redirect" => {
-            let (_, seq) = redirect_op(svc, target, text, Vec::new(), None, None, None, |_, _| {
-                Value::Null
-            })?;
+            let (_, seq) = redirect_op(
+                svc,
+                target,
+                text,
+                Vec::new(),
+                None,
+                None,
+                false,
+                None,
+                None,
+                |_, _| Value::Null,
+            )?;
             Ok((seq, false))
         }
         _ => Err(OpError::new(
@@ -2840,6 +3010,7 @@ pub(crate) fn agent_send_op(
             notify,
             question_id: None,
             origin: None,
+            claim_due_schedule: None,
         },
     )
     .map_err(OpError::classify)
@@ -2896,6 +3067,8 @@ struct AgentSend<'a> {
     question_id: Option<&'a str>,
     /// The remote origin a group send came from.
     origin: Option<&'a Value>,
+    /// Quota-park due schedule to claim atomically inside `post_message`.
+    claim_due_schedule: Option<(&'a str, i64)>,
 }
 
 pub(crate) struct Posted {
@@ -3005,44 +3178,23 @@ fn depth_blocked(svc: &Service, send: &AgentSend<'_>) -> bool {
     send.sender_depth >= svc.settings.agents.max_wake_depth
 }
 
-/// Keep a message for the user without starting or queueing a turn.
-fn retain_send(
+fn claim_or_append_send(
     svc: &Service,
     slot: &SessionSlot,
     guard: &mut Entry,
     send: &AgentSend<'_>,
-    depth: u32,
-) -> Result<Posted> {
-    let event = append_inbox(
-        svc,
-        slot,
-        guard,
-        "inbox",
-        kind_of(send.how),
-        send_payload(send, depth, Some("inbox")),
-        None,
-        None,
-    )?;
-    Ok(Posted {
-        seq: event.seq,
-        duplicate: false,
-        retained: true,
-        turn_id: None,
-        poke: None,
-    })
-}
-
-/// `true` when another session may start one more turn here. At the cap, record the marker.
-fn admit_unattended(svc: &Service, slot: &SessionSlot, guard: &mut Entry) -> Result<bool> {
-    let max = svc.settings.agents.max_unattended_wakes;
-    let count = history::unattended_wakes(&svc.state, &slot.id)?;
-    if count >= max {
-        let event = history::publish(
+    kind: &str,
+    payload: Value,
+) -> Result<Option<history::Event>> {
+    if let Some((sched_id, next_at)) = send.claim_due_schedule {
+        let Some(event) = history::claim_schedule_and_publish(
             &svc.state,
+            sched_id,
+            next_at,
             &slot.id,
             "inbox",
-            "unattended_limit",
-            &json!({"text": "已达无人值守上限"}),
+            kind,
+            &payload,
             |event| {
                 notify_watchers(
                     &slot.id,
@@ -3052,19 +3204,48 @@ fn admit_unattended(svc: &Service, slot: &SessionSlot, guard: &mut Entry) -> Res
                     event,
                 )
             },
-        )?;
+        )?
+        else {
+            return Ok(None);
+        };
         send_all(guard, Frame::Line(event_line(&event)));
-        return Ok(false);
+        Ok(Some(event))
+    } else {
+        Ok(Some(append_inbox(
+            svc, slot, guard, "inbox", kind, payload, None, None,
+        )?))
     }
-    history::set_unattended(&svc.state, &slot.id, count + 1)?;
-    Ok(true)
 }
 
-fn over_unattended(svc: &Service, slot: &SessionSlot, guard: &mut Entry) -> Result<bool> {
-    let count = history::unattended_wakes(&svc.state, &slot.id)?;
-    if count < svc.settings.agents.max_unattended_wakes {
-        return Ok(false);
-    }
+/// Keep a message for the user without starting or queueing a turn.
+fn retain_send(
+    svc: &Service,
+    slot: &SessionSlot,
+    guard: &mut Entry,
+    send: &AgentSend<'_>,
+    depth: u32,
+) -> Result<Posted> {
+    let Some(event) = claim_or_append_send(
+        svc,
+        slot,
+        guard,
+        send,
+        kind_of(send.how),
+        send_payload(send, depth, Some("inbox")),
+    )?
+    else {
+        return Ok(noop_posted());
+    };
+    Ok(Posted {
+        seq: event.seq,
+        duplicate: false,
+        retained: true,
+        turn_id: None,
+        poke: None,
+    })
+}
+
+fn publish_unattended_limit(svc: &Service, slot: &SessionSlot, guard: &mut Entry) -> Result<()> {
     let event = history::publish(
         &svc.state,
         &slot.id,
@@ -3082,6 +3263,27 @@ fn over_unattended(svc: &Service, slot: &SessionSlot, guard: &mut Entry) -> Resu
         },
     )?;
     send_all(guard, Frame::Line(event_line(&event)));
+    Ok(())
+}
+
+/// `true` when another session may start one more turn here. At the cap, record the marker.
+fn admit_unattended(svc: &Service, slot: &SessionSlot, guard: &mut Entry) -> Result<bool> {
+    let max = svc.settings.agents.max_unattended_wakes;
+    let count = history::unattended_wakes(&svc.state, &slot.id)?;
+    if count >= max {
+        publish_unattended_limit(svc, slot, guard)?;
+        return Ok(false);
+    }
+    history::set_unattended(&svc.state, &slot.id, count + 1)?;
+    Ok(true)
+}
+
+fn over_unattended(svc: &Service, slot: &SessionSlot, guard: &mut Entry) -> Result<bool> {
+    let count = history::unattended_wakes(&svc.state, &slot.id)?;
+    if count < svc.settings.agents.max_unattended_wakes {
+        return Ok(false);
+    }
+    publish_unattended_limit(svc, slot, guard)?;
     Ok(true)
 }
 
@@ -3189,9 +3391,20 @@ fn queue_busy_send(
     })
 }
 
+fn noop_posted() -> Posted {
+    Posted {
+        seq: 0,
+        duplicate: false,
+        retained: false,
+        turn_id: None,
+        poke: None,
+    }
+}
+
 fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
     let depth = message_depth(send);
     let auto = send.from == "auto";
+    let is_quota_park = send.claim_due_schedule.is_some();
     let slot = slot(&svc.registry, &svc.state, id)?;
     let child = slot.parent.is_some() || history::model_forks(&svc.state)?.iter().any(|f| f == id);
     let full = !auto
@@ -3207,7 +3420,13 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
         if guard.undoing {
             return Err(format!("session {id} has an undo in progress").into());
         }
-        if guard.user_paused || (!auto && depth_blocked(svc, send)) {
+        if is_quota_park && guard.working {
+            if let Some((sched_id, next_at)) = send.claim_due_schedule {
+                let _ = history::delete_due_schedule(&svc.state, sched_id, next_at)?;
+            }
+            return Ok(noop_posted());
+        }
+        if (!is_quota_park && guard.user_paused) || (!auto && depth_blocked(svc, send)) {
             return retain_send(svc, &slot, &mut guard, send, depth);
         }
         if guard.working {
@@ -3234,7 +3453,13 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
     if guard.undoing {
         return Err(format!("session {id} has an undo in progress").into());
     }
-    if guard.user_paused || (!auto && depth_blocked(svc, send)) {
+    if is_quota_park && guard.working {
+        if let Some((sched_id, next_at)) = send.claim_due_schedule {
+            let _ = history::delete_due_schedule(&svc.state, sched_id, next_at)?;
+        }
+        return Ok(noop_posted());
+    }
+    if (!is_quota_park && guard.user_paused) || (!auto && depth_blocked(svc, send)) {
         return retain_send(svc, &slot, &mut guard, send, depth);
     }
     if guard.working {
@@ -3245,20 +3470,33 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
         return Err(format!("max_running {} reached", svc.settings.agents.max_running).into());
     }
     let mut session = Session::resume(&config, id)?;
-    if !auto && !admit_unattended(svc, &slot, &mut guard)? {
-        return retain_send(svc, &slot, &mut guard, send, depth);
+    let unattended = if !auto {
+        Some(history::unattended_wakes(&svc.state, &slot.id)?)
+    } else {
+        None
+    };
+    if unattended.is_some_and(|count| count >= svc.settings.agents.max_unattended_wakes) {
+        let posted = retain_send(svc, &slot, &mut guard, send, depth)?;
+        if posted.seq > 0 {
+            publish_unattended_limit(svc, &slot, &mut guard)?;
+        }
+        return Ok(posted);
     }
     let next_id = session.next_turn()?;
-    let event = append_inbox(
+    let Some(event) = claim_or_append_send(
         svc,
         &slot,
         &mut guard,
-        "inbox",
+        send,
         "inbox_queued",
         send_payload(send, depth, None),
-        None,
-        None,
-    )?;
+    )?
+    else {
+        return Ok(noop_posted());
+    };
+    if let Some(count) = unattended {
+        history::set_unattended(&svc.state, &slot.id, count + 1)?;
+    }
     guard.delivering.insert(event.seq);
     let turn = Turn::new(next_id, true, depth);
     let turn_id = turn.id.clone();
@@ -3426,6 +3664,7 @@ fn fire_watches(svc: &Service, target: &str, kind: &str, body: &str) {
                 notify: false,
                 question_id: None,
                 origin: None,
+                claim_due_schedule: None,
             },
         );
         if delivered.is_ok() && watch.once {
@@ -3456,6 +3695,7 @@ fn fire_notifies(svc: &Service, target: &str, turn_id: &str, body: &str) {
                 notify: false,
                 question_id: None,
                 origin: None,
+                claim_due_schedule: None,
             },
         );
     }
@@ -3624,14 +3864,20 @@ fn start_scheduler(svc: Service, stop_rx: std::sync::mpsc::Receiver<()>) -> thre
                     }
                     let from = format!("schedule:{}", job.id);
                     let origin = json!({"channel": &from});
-                    let depth = job
-                        .created_by
-                        .as_deref()
-                        .map_or(0, |creator| sender_depth(&svc, creator));
-                    let callback = job
-                        .created_by
-                        .as_deref()
-                        .is_none_or(|creator| creator == job.session_id);
+                    let is_quota_park =
+                        job.created_by.as_deref() == Some(history::QUOTA_PARK_CREATOR);
+                    let depth = if is_quota_park {
+                        0
+                    } else {
+                        job.created_by
+                            .as_deref()
+                            .map_or(0, |creator| sender_depth(&svc, creator))
+                    };
+                    let callback = is_quota_park
+                        || job
+                            .created_by
+                            .as_deref()
+                            .is_none_or(|creator| creator == job.session_id);
                     match post_message(
                         &svc,
                         &job.session_id,
@@ -3647,6 +3893,8 @@ fn start_scheduler(svc: Service, stop_rx: std::sync::mpsc::Receiver<()>) -> thre
                             notify: false,
                             question_id: None,
                             origin: Some(&origin),
+                            claim_due_schedule: is_quota_park
+                                .then_some((job.id.as_str(), job.next_at)),
                         },
                     ) {
                         Ok(_) => {}
@@ -3663,7 +3911,10 @@ fn start_scheduler(svc: Service, stop_rx: std::sync::mpsc::Receiver<()>) -> thre
                     }
                     match job.kind {
                         crate::schedule::ScheduleKind::At => {
-                            let _ = history::delete_due_schedule(&svc.state, &job.id, job.next_at);
+                            if !is_quota_park {
+                                let _ =
+                                    history::delete_due_schedule(&svc.state, &job.id, job.next_at);
+                            }
                         }
                         kind => {
                             let after = crate::schedule::now_millis().max(now);
@@ -3795,6 +4046,7 @@ pub(crate) fn session_send_op(
             notify,
             question_id: None,
             origin,
+            claim_due_schedule: None,
         },
     )
     .map_err(OpError::classify)
@@ -3840,6 +4092,7 @@ pub(crate) fn session_ask_op(
             notify: false,
             question_id: Some(&id),
             origin: None,
+            claim_due_schedule: None,
         },
     ) {
         Ok(posted) => posted,
@@ -3957,6 +4210,7 @@ fn queue_answer(svc: &Service, asker: &str, depth: u32, target: &str, text: &str
             notify: false,
             question_id: None,
             origin: None,
+            claim_due_schedule: None,
         },
     );
 }
@@ -4098,6 +4352,7 @@ pub(crate) fn session_peer_control_op(
     raw_target: &str,
     op: ControlOp,
 ) -> std::result::Result<String, OpError> {
+    let is_set_model = matches!(&op, ControlOp::SetModel(_));
     if matches!(op, ControlOp::SetPermissions { .. }) {
         return Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Denied,
@@ -4149,7 +4404,11 @@ pub(crate) fn session_peer_control_op(
         session.run_control(&config, op)
     })();
     drop(flag);
-    result.map_err(OpError::classify)
+    let report = result.map_err(OpError::classify)?;
+    if is_set_model {
+        let _ = history::delete_quota_park_schedules(&svc.state, &target);
+    }
+    Ok(report)
 }
 
 pub(crate) fn session_watch_op(
@@ -4278,6 +4537,8 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
             turn,
         } = work;
         let is_compact = matches!(op, TurnOp::Compact {});
+        let is_message = matches!(op, TurnOp::Message(_));
+        let _ = history::delete_quota_park_schedules(&svc.state, &slot.id);
         let active = session.as_mut().unwrap();
         active.set_cancellation(turn.cancellation.clone());
         active.set_ask(asker(&svc, &slot, &turn.id, &turn.cancellation));
@@ -4373,6 +4634,15 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
         if let Err(error) = &outcome {
             let _ = active.fail_turn(&turn.id, &error.to_string());
         }
+        let quota_park = if is_message
+            && !turn.cancellation.is_cancelled()
+            && let Err(error) = &outcome
+            && let Some(parked) = error.downcast_ref::<crate::provider::chat::QuotaParked>()
+        {
+            Some((parked.wait, parked.reason.clone()))
+        } else {
+            None
+        };
         let parent_id = active.id().to_owned();
         let turn_id = turn.id.clone();
         let watch = match &outcome {
@@ -4397,7 +4667,7 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
             Ok(text) => deliver_answers(&svc, &slot.id, &turn_id, text),
             Err(error) => deliver_answers(&svc, &slot.id, &turn_id, &error.to_string()),
         }
-        let (next, auto_prompt) = close(&svc, &slot, &turn, outcome, &mut session);
+        let (next, auto_prompt) = close(&svc, &slot, &turn, outcome, quota_park, &mut session);
         if let Some((kind, body)) = watch {
             fire_watches(&svc, &slot.id, kind, &body);
             fire_notifies(&svc, &slot.id, &turn_id, &body);
@@ -4740,6 +5010,7 @@ fn close(
     slot: &SessionSlot,
     turn: &Arc<Turn>,
     outcome: Result<String>,
+    quota_park: Option<(std::time::Duration, String)>,
     session: &mut Option<Session>,
 ) -> (Option<Work>, Option<String>) {
     let _events = slot.event_lock.lock().unwrap();
@@ -4938,6 +5209,45 @@ fn close(
     guard.active = None;
     guard.working = false;
     guard.delivering.clear();
+    if let Some((wait, reason)) = quota_park
+        && !svc.stopping.load(Ordering::Acquire)
+    {
+        const MAX_CONSECUTIVE_PARKS: u32 = 8;
+        const QUOTA_RESUME_PROMPT: &str = "<quota_resumed>\n模型额度或限流冷却已结束，这是自动恢复。请从中断处继续完成之前的任务。\n</quota_resumed>";
+        let parks_used = history::consecutive_quota_parks(&svc.state, &slot.id).unwrap_or(0);
+        if parks_used < MAX_CONSECUTIVE_PARKS {
+            let now = crate::schedule::now_millis();
+            let resume_at = now.saturating_add(i64::try_from(wait.as_millis()).unwrap_or(i64::MAX));
+            let spec = chrono::DateTime::from_timestamp_millis(resume_at)
+                .map(|dt| dt.to_rfc3339())
+                .unwrap_or_else(|| format!("{}s", wait.as_secs().max(1)));
+            let _ = history::delete_quota_park_schedules(&svc.state, &slot.id);
+            if let Ok(row) = history::insert_schedule(
+                &svc.state,
+                &slot.id,
+                QUOTA_RESUME_PROMPT,
+                crate::schedule::ScheduleKind::At,
+                &spec,
+                resume_at,
+                Some(history::QUOTA_PARK_CREATOR),
+                now,
+            ) {
+                publish_on_locked(
+                    svc,
+                    slot,
+                    &mut guard,
+                    &turn.id,
+                    "quota_parked",
+                    &json!({
+                        "resume_at": resume_at,
+                        "reason": reason,
+                        "schedule_id": row.id,
+                        "park_count": parks_used + 1,
+                    }),
+                );
+            }
+        }
+    }
     send_all(&mut guard, Frame::Line(idle_state_line()));
     session.take();
     (None, auto_prompt)
@@ -4991,6 +5301,7 @@ fn continue_auto(svc: &Service, session_id: &str, turn_id: &str, prompt: &str) {
             notify: false,
             question_id: None,
             origin: Some(&origin),
+            claim_due_schedule: None,
         },
     ) {
         Ok(posted) if posted.retained => {

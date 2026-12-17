@@ -45,7 +45,7 @@ fn cancel_keeps_pending_messages_with_the_daemon_and_ctrl_z_takes_one_back() {
     let session = ui.session();
     let queued = ui.wait_events(&session, "inbox_queued", 1);
 
-    ui.send("\x1a");
+    ui.enter("/dequeue");
     ui.wait("已取回草稿");
     let screen = ui.screen();
     assert!(!screen.contains("已暂停"), "{screen}");
@@ -413,7 +413,9 @@ fn ctrl_z_takes_back_a_queued_image_message_and_merges_the_draft_images() {
     ui.send("/image blue.png\r");
     ui.send(" draft");
     ui.wait("draft");
-    ui.send("\x1a");
+    ui.send("\x18q");
+    ui.wait("待交付队列");
+    ui.send("w");
     ui.wait("已取回草稿");
     ui.wait_events(&session, "inbox_dismissed", 1);
 
@@ -424,4 +426,192 @@ fn ctrl_z_takes_back_a_queued_image_message_and_merges_the_draft_images() {
     assert_eq!(last["images"][0]["name"], "red.png");
     assert_eq!(last["images"][1]["name"], "blue.png");
     slow.assert_calls(1);
+}
+
+#[test]
+fn dequeue_and_steer_seq_handle_queued_messages() {
+    let server = MockServer::start();
+    let first = reply(
+        &server,
+        "message-one",
+        &["queued-two"],
+        "REPLY-ONE",
+        Duration::from_millis(2500),
+    );
+    let steered = reply(&server, "queued-two", &[], "REPLY-STEER", Duration::ZERO);
+    let mut ui = Ui::new(90, 30);
+    local_model(&ui, &server);
+    ui.start();
+
+    ui.enter("message-one");
+    ui.wait_busy();
+    wait_called(&first);
+    ui.enter("queued-one");
+    ui.enter("queued-two");
+    ui.wait("待交付 · 2");
+    let session = ui.session();
+    let queued = ui.wait_events(&session, "inbox_queued", 2);
+    let seq1 = queued[0].0;
+    let seq2 = queued[1].0;
+
+    ui.enter(&format!("/dequeue {seq1}"));
+    ui.wait(&format!("#{seq1} 已取回草稿"));
+    assert!(ui.screen().contains("queued-one"), "{}", ui.screen());
+    let dismissed = ui.wait_events(&session, "inbox_dismissed", 1);
+    assert_eq!(dismissed[0].1["source_seq"], seq1);
+
+    ui.send("\x15");
+    ui.enter(&format!("/steer {seq2}"));
+    ui.wait("REPLY-STEER");
+    ui.wait_idle();
+    let steers = ui.wait_events(&session, "inbox_steered", 1);
+    assert_eq!(steers[0].1["text"], "queued-two");
+    assert_eq!(steers[0].1["replaces"], seq2);
+    let dismissed = ui.wait_events(&session, "inbox_dismissed", 2);
+    assert_eq!(dismissed[1].1["source_seq"], seq2);
+    first.assert();
+    steered.assert();
+}
+
+#[test]
+fn queue_edit_preserves_order_and_drop_deletes_without_restoring_draft() {
+    let server = MockServer::start();
+    let first = reply(
+        &server,
+        "message-one",
+        &["first-edited", "third"],
+        "REPLY-ONE",
+        Duration::from_millis(2000),
+    );
+    let edited = reply(
+        &server,
+        "first-edited",
+        &["third"],
+        "REPLY-EDITED",
+        Duration::ZERO,
+    );
+    let dropped = reply(&server, "second-drop", &[], "NEVER", Duration::ZERO);
+    let third = reply(&server, "third", &[], "REPLY-THIRD", Duration::ZERO);
+    let mut ui = Ui::new(90, 30);
+    local_model(&ui, &server);
+    ui.start();
+
+    ui.enter("message-one");
+    ui.wait_busy();
+    wait_called(&first);
+    ui.enter("first");
+    ui.enter("second-drop");
+    ui.enter("third");
+    ui.wait("待交付 · 3");
+    let session = ui.session();
+    let queued = ui.wait_events(&session, "inbox_queued", 3);
+    let seq1 = queued[0].0;
+    let seq2 = queued[1].0;
+
+    ui.enter(&format!("/queue #{seq1} first-edited"));
+    ui.wait("first-edited");
+    ui.enter(&format!("/drop {seq2}"));
+    ui.wait(&format!("已删除 #{seq2}"));
+    assert!(!ui.screen().contains("second-drop"), "{}", ui.screen());
+
+    ui.wait("REPLY-EDITED");
+    ui.wait("REPLY-THIRD");
+    let screen = ui.wait_idle();
+    let pos_edited = screen.find("REPLY-EDITED").expect("edited reply");
+    let pos_third = screen.find("REPLY-THIRD").expect("third reply");
+    assert!(pos_edited < pos_third, "{screen}");
+    first.assert();
+    edited.assert();
+    dropped.assert_calls(0);
+    third.assert();
+}
+
+#[test]
+fn interrupt_seq_redirects_active_turn_using_queued_message() {
+    let server = MockServer::start();
+    let slow = reply(
+        &server,
+        "message-one",
+        &["queued-target"],
+        "REPLY-ONE",
+        Duration::from_secs(30),
+    );
+    let target = reply(
+        &server,
+        "queued-target",
+        &[],
+        "REPLY-TARGET",
+        Duration::ZERO,
+    );
+    let mut ui = Ui::new(90, 30);
+    local_model(&ui, &server);
+    ui.start();
+
+    ui.enter("message-one");
+    ui.wait_busy();
+    wait_called(&slow);
+    ui.enter("queued-target");
+    ui.wait("待交付 · 1");
+    let session = ui.session();
+    let queued = ui.wait_events(&session, "inbox_queued", 1);
+    let seq = queued[0].0;
+
+    ui.enter(&format!("/interrupt #{seq}"));
+    ui.wait("REPLY-TARGET");
+    ui.wait_idle();
+    let redirected = ui.wait_events(&session, "inbox_redirected", 1);
+    assert_eq!(redirected[0].1["text"], "queued-target");
+    assert_eq!(redirected[0].1["replaces"], seq);
+    let dismissed = ui.wait_events(&session, "inbox_dismissed", 1);
+    assert_eq!(dismissed[0].1["source_seq"], seq);
+    slow.assert_calls(1);
+    target.assert();
+}
+
+#[test]
+fn editing_a_paused_queued_message_keeps_it_paused_without_starting_a_turn() {
+    let server = MockServer::start();
+    let slow = reply(
+        &server,
+        "message-one",
+        &["paused-edited"],
+        "REPLY-ONE",
+        Duration::from_secs(30),
+    );
+    let edited = reply(
+        &server,
+        "paused-edited",
+        &[],
+        "REPLY-EDITED",
+        Duration::ZERO,
+    );
+    let mut ui = Ui::new(90, 30);
+    local_model(&ui, &server);
+    ui.start();
+
+    ui.enter("message-one");
+    ui.wait_busy();
+    wait_called(&slow);
+    ui.enter("paused-orig");
+    ui.wait("待交付 · 1");
+    ui.send("\x1b");
+    ui.wait("已暂停");
+    let session = ui.session();
+    let queued = ui.wait_events(&session, "inbox_queued", 1);
+    let seq = queued[0].0;
+
+    ui.enter(&format!("/queue #{seq} paused-edited"));
+    let screen = ui.wait("paused-edited");
+    assert!(screen.contains("已暂停"), "{screen}");
+    edited.assert_calls(0);
+
+    let updated = ui.wait_events(&session, "inbox_queued", 2);
+    let new_seq = updated[1].0;
+    assert_eq!(updated[1].1["paused"], true);
+
+    ui.enter(&format!("/requeue {new_seq}"));
+    ui.wait("REPLY-EDITED");
+    ui.wait_idle();
+    slow.assert_calls(1);
+    edited.assert();
 }

@@ -31,4 +31,4 @@ praxis host mcp call files read_file '{"path":"a.txt"}'
 id=$(praxis host agent spawn --name tests "run the tests and report failures" | jq -r .session_id); praxis host agent wait "$id"
 ```
 
-Background processes belong to the turn and are stopped when it ends.
+Background processes belong to the turn and are stopped when it ends. `praxis host agent wait --timeout` takes **milliseconds** — size it to task complexity or omit it rather than using short caps; for long-running subagents pass `--detach` so they run in the background and report back when finished.

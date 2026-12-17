@@ -398,6 +398,7 @@ impl Ask {
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum PickerKind {
     Sessions,
+    Remote,
     Models,
     #[cfg_attr(not(feature = "local"), allow(dead_code))]
     Auth,
@@ -406,6 +407,7 @@ pub enum PickerKind {
     Trust,
 }
 
+#[derive(Clone)]
 pub struct PickerRow {
     /// What a pick returns: a session id, a model key or a provider id.
     pub id: String,
@@ -617,6 +619,13 @@ impl TodoEdit {
     }
 }
 
+/// Viewing and managing the session's pending inbox queue with `/queue` or `Ctrl+X q`.
+#[derive(Default)]
+pub struct InboxView {
+    pub selected: usize,
+    pub selected_seq: Option<i64>,
+}
+
 /// Viewing the session's background processes and child sessions with `/jobs`.
 #[derive(Default)]
 pub struct JobsView {
@@ -634,6 +643,7 @@ pub enum Popup {
     #[cfg_attr(not(feature = "local"), allow(dead_code))]
     Form(Form),
     Todo(TodoEdit),
+    Inbox(InboxView),
     Jobs(JobsView),
 }
 
@@ -642,10 +652,15 @@ impl Popup {
     pub fn fullscreen(&self) -> bool {
         match self {
             Self::Pager(_) => true,
-            Self::Picker(picker) => picker.kind == PickerKind::Sessions,
-            Self::Confirm(_) | Self::Ask(_) | Self::Form(_) | Self::Todo(_) | Self::Jobs(_) => {
-                false
+            Self::Picker(picker) => {
+                matches!(picker.kind, PickerKind::Sessions | PickerKind::Remote)
             }
+            Self::Confirm(_)
+            | Self::Ask(_)
+            | Self::Form(_)
+            | Self::Todo(_)
+            | Self::Inbox(_)
+            | Self::Jobs(_) => false,
         }
     }
 }
@@ -931,6 +946,36 @@ pub fn workspace_label(workspace: &str) -> String {
         || workspace.to_owned(),
         |name| name.to_string_lossy().into_owned(),
     )
+}
+
+pub fn workspace_row(path: &str, sessions: usize) -> PickerRow {
+    let label = workspace_label(path);
+    let mut spans = vec![
+        Span::styled(label.clone(), theme::bold()),
+        Span::raw("  "),
+        Span::styled(path.to_owned(), theme::muted()),
+    ];
+    if sessions > 0 {
+        spans.push(Span::styled(format!("  {sessions} 会话"), theme::accent()));
+    }
+    PickerRow {
+        id: format!("workspace:{path}"),
+        search: format!("{label} {path}"),
+        line: Line::from(spans),
+        group: Some("工作区".to_owned()),
+    }
+}
+
+pub fn remote_path_row(path: &str) -> PickerRow {
+    PickerRow {
+        id: format!("workspace:{path}"),
+        search: path.to_owned(),
+        line: Line::from(vec![
+            Span::styled(path.to_owned(), theme::bold()),
+            Span::styled("  直接打开此远端路径", theme::muted()),
+        ]),
+        group: Some("打开路径".to_owned()),
+    }
 }
 
 pub fn session_row(info: &SessionInfo) -> PickerRow {

@@ -2,7 +2,7 @@
 //! placeholders and three sizes.
 
 use super::theme;
-use crate::rpc::types::ImageInput;
+use crate::{images::ImageRef, rpc::types::ImageInput};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     buffer::Buffer,
@@ -28,6 +28,31 @@ enum Size {
     Full,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EditorImage {
+    Inline(ImageInput),
+    Stored(ImageRef),
+}
+
+#[derive(Clone)]
+pub struct EditorSnapshot {
+    pub text: String,
+    pub pastes: Vec<String>,
+    pub images: Vec<EditorImage>,
+    pub cursor: (usize, usize),
+}
+
+impl EditorSnapshot {
+    pub fn prepend(&mut self, text: &str, images: Vec<EditorImage>) {
+        let draft = std::mem::take(&mut self.text);
+        let draft_images = std::mem::take(&mut self.images);
+        let (restored, merged) = prepend_parts(&draft, draft_images, text, images);
+        self.text = restored;
+        self.images = merged;
+        self.cursor = (0, 0);
+    }
+}
+
 pub struct Editor {
     area: TextArea<'static>,
     size: Size,
@@ -35,12 +60,12 @@ pub struct Editor {
     pastes: Vec<String>,
     /// The images behind the `[image #n]` markers, in the order they were
     /// attached. A marker that was deleted from the text drops its image.
-    images: Vec<ImageInput>,
+    images: Vec<EditorImage>,
     sent: Vec<String>,
     browsing: Option<usize>,
     draft: String,
     /// The attachments of the draft while an older message is shown.
-    draft_images: Vec<ImageInput>,
+    draft_images: Vec<EditorImage>,
     /// The rect last drawn, so replacing the text keeps the wrap width.
     last_area: Rect,
 }
@@ -114,16 +139,42 @@ impl Editor {
         self.images.clear();
     }
 
+    pub fn snapshot(&self) -> EditorSnapshot {
+        EditorSnapshot {
+            text: self.text(),
+            pastes: self.pastes.clone(),
+            images: self.images.clone(),
+            cursor: self.cursor(),
+        }
+    }
+
+    pub fn restore_snapshot(&mut self, snap: EditorSnapshot) {
+        self.set(&snap.text);
+        self.pastes = snap.pastes;
+        self.images = snap.images;
+        self.area.move_cursor(CursorMove::Jump(
+            u16::try_from(snap.cursor.0).unwrap_or(u16::MAX),
+            u16::try_from(snap.cursor.1).unwrap_or(u16::MAX),
+        ));
+    }
+
+    pub fn load_for_edit(&mut self, text: &str, existing: Vec<ImageRef>) {
+        let restored = ensure_markers(text.to_owned(), existing.len());
+        self.set(&restored);
+        self.pastes.clear();
+        self.images = existing.into_iter().map(EditorImage::Stored).collect();
+    }
+
     /// Attach an image and put its marker at the cursor.
     pub fn attach(&mut self, image: ImageInput) {
-        self.images.push(image);
+        self.images.push(EditorImage::Inline(image));
         let marker = format!("[image #{}]", self.images.len());
         self.insert(&marker);
     }
 
     /// The images whose markers are still in the text, in text order of
     /// attachment.
-    pub fn attached(&self) -> Vec<ImageInput> {
+    pub fn attached(&self) -> Vec<EditorImage> {
         let text = self.text();
         self.images
             .iter()
@@ -134,6 +185,15 @@ impl Editor {
     }
 
     pub fn insert(&mut self, text: &str) {
+        self.area.insert_str(text);
+        self.browsing = None;
+    }
+
+    /// Replace `back_chars` characters immediately before the cursor with `text`.
+    pub fn replace_before_cursor(&mut self, back_chars: usize, text: &str) {
+        for _ in 0..back_chars {
+            self.area.delete_char();
+        }
         self.area.insert_str(text);
         self.browsing = None;
     }
@@ -182,19 +242,12 @@ impl Editor {
 
     /// Put text and its images back in front of what is being typed. Missing
     /// markers are added for restored images; the draft's markers move behind them.
-    pub fn prepend(&mut self, text: &str, images: Vec<ImageInput>) {
+    pub fn prepend(&mut self, text: &str, images: Vec<EditorImage>) {
         let draft = self.text();
         let draft_images = std::mem::take(&mut self.images);
-        let shift = images.len();
-        let restored = ensure_markers(text.to_owned(), images.len());
-        let restored = if draft.trim().is_empty() {
-            restored
-        } else {
-            format!("{restored}\n\n{}", shift_markers(&draft, shift))
-        };
+        let (restored, merged) = prepend_parts(&draft, draft_images, text, images);
         self.set(&restored);
-        self.images = images;
-        self.images.extend(draft_images);
+        self.images = merged;
     }
 
     /// Remember a message that was sent from somewhere else.
@@ -364,6 +417,23 @@ impl Editor {
         self.area.set_placeholder_text(placeholder);
         (&self.area).render(area, buffer);
     }
+}
+
+fn prepend_parts(
+    draft: &str,
+    draft_images: Vec<EditorImage>,
+    text: &str,
+    mut images: Vec<EditorImage>,
+) -> (String, Vec<EditorImage>) {
+    let shift = images.len();
+    let restored = ensure_markers(text.to_owned(), shift);
+    let restored = if draft.trim().is_empty() {
+        restored
+    } else {
+        format!("{restored}\n\n{}", shift_markers(draft, shift))
+    };
+    images.extend(draft_images);
+    (restored, images)
 }
 
 fn ensure_markers(mut text: String, count: usize) -> String {

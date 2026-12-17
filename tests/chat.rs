@@ -1004,7 +1004,7 @@ fn a_rejected_request_is_not_sent_again() {
 }
 
 #[test]
-fn a_stream_that_breaks_after_text_is_not_sent_again() {
+fn a_stream_that_breaks_mid_reply_is_retried_and_succeeds() {
     let chunk = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"par\"}}]}\n\n";
     let cut = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{chunk}",
@@ -1016,7 +1016,603 @@ fn a_stream_that_breaks_after_text_is_not_sent_again() {
     );
     let mut session = scripted::session(&g);
     let mut model = session.model().unwrap();
-    assert!(session.turn(&mut model, "hi").is_err());
-    assert_eq!(g.bodies.lock().unwrap().len(), 1);
+    assert_eq!(session.turn(&mut model, "hi").unwrap(), "ok");
+    assert_eq!(g.bodies.lock().unwrap().len(), 2);
+    assert_eq!(events_of(&g.root, "model_retry").len(), 1);
+}
+
+#[test]
+fn premature_stream_eof_is_retried_and_succeeds() {
+    let empty_ok = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let g = scripted::gateway(
+        "openai-completions",
+        vec![empty_ok.to_owned(), text_reply("openai-completions", "ok")],
+    );
+    let mut session = scripted::session(&g);
+    let mut model = session.model().unwrap();
+    assert_eq!(session.turn(&mut model, "hi").unwrap(), "ok");
+    assert_eq!(g.bodies.lock().unwrap().len(), 2);
+    let retries = events_of(&g.root, "model_retry");
+    assert_eq!(retries.len(), 1);
+    assert_eq!(retries[0]["error"], "stream ended before completion");
+}
+
+#[test]
+fn cloudflare_522_and_408_are_retried_while_quota_429_is_not() {
+    let err_522 =
+        "HTTP/1.1 522 Origin Connection Time-out\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let err_408 = "HTTP/1.1 408 Request Timeout\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let g = scripted::gateway(
+        "openai-completions",
+        vec![
+            err_522.to_owned(),
+            err_408.to_owned(),
+            text_reply("openai-completions", "ok"),
+        ],
+    );
+    let mut session = scripted::session(&g);
+    let mut model = session.model().unwrap();
+    assert_eq!(session.turn(&mut model, "hi").unwrap(), "ok");
+    assert_eq!(g.bodies.lock().unwrap().len(), 3);
+    assert_eq!(events_of(&g.root, "model_retry").len(), 2);
+
+    let quota_body = r#"{"error":{"message":"insufficient_quota","type":"insufficient_quota"}}"#;
+    let quota_429 = format!(
+        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{quota_body}",
+        quota_body.len()
+    );
+    let g2 = scripted::gateway(
+        "openai-completions",
+        vec![quota_429, text_reply("openai-completions", "ok")],
+    );
+    let mut s2 = scripted::session(&g2);
+    let mut m2 = s2.model().unwrap();
+    assert!(s2.turn(&mut m2, "hi").is_err());
+    assert_eq!(g2.bodies.lock().unwrap().len(), 1);
+    assert!(events_of(&g2.root, "model_retry").is_empty());
+}
+
+#[test]
+fn multi_account_failover_switches_and_skips_cooled_account() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let seen_auth = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_clone = Arc::clone(&seen_auth);
+    let replies = vec![
+        ("429", "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 300\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()),
+        ("200", text_reply("openai-completions", "from-backup-1")),
+        ("200", text_reply("openai-completions", "from-backup-2")),
+    ];
+    let server = thread::spawn(move || {
+        for (kind, body) in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0usize;
+            let mut auth = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                let lower = line.to_ascii_lowercase();
+                if let Some(n) = lower.strip_prefix("content-length: ") {
+                    length = n.trim().parse().unwrap();
+                } else if let Some(val) = lower.strip_prefix("authorization: ") {
+                    auth = val.trim().to_owned();
+                }
+            }
+            let mut buf = vec![0; length];
+            reader.read_exact(&mut buf).unwrap();
+            seen_clone.lock().unwrap().push(auth);
+            if kind == "429" {
+                stream.write_all(body.as_bytes()).unwrap();
+            } else {
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        }
+    });
+
+    let dir = tempfile::Builder::new()
+        .prefix("praxis-acct-")
+        .tempdir()
+        .unwrap();
+    let root = dir.path();
+    fs::write(root.join("config.toml"), "[model]\nname='local-chat'\n").unwrap();
+    fs::write(
+        root.join("auth.json"),
+        json!({
+            "local": {"type": "api_key", "key": "sk-primary"},
+            "local@backup": {"type": "api_key", "key": "sk-backup"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("models.json"),
+        json!({"providers": {"local": {
+            "baseUrl": url, "api": "openai-completions",
+            "models": [{"id": "local-chat", "contextWindow": 128000, "maxTokens": 16384}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+
+    let cfg = praxis::config::Config::load(praxis::config::Options {
+        workspace: Some(root.to_path_buf()),
+        config: Some(root.join("config.toml")),
+        state_dir: Some(root.to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut session = praxis::Session::create(&cfg).unwrap();
+    let mut model = session.model().unwrap();
+    assert_eq!(session.turn(&mut model, "first").unwrap(), "from-backup-1");
+    assert_eq!(session.turn(&mut model, "second").unwrap(), "from-backup-2");
+    server.join().unwrap();
+
+    assert_eq!(
+        *seen_auth.lock().unwrap(),
+        vec!["bearer sk-primary", "bearer sk-backup", "bearer sk-backup",]
+    );
+    let retries = events_of(root, "model_retry");
+    assert_eq!(retries.len(), 1);
+    assert_eq!(retries[0]["failover"], "切换账号 local@backup");
+}
+
+#[test]
+fn fallback_model_failover_switches_when_primary_hits_cooldown() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    let primary = TcpListener::bind("127.0.0.1:0").unwrap();
+    let primary_url = format!("http://{}/v1", primary.local_addr().unwrap());
+    let backup = TcpListener::bind("127.0.0.1:0").unwrap();
+    let backup_url = format!("http://{}/v1", backup.local_addr().unwrap());
+
+    let p_thread = thread::spawn(move || {
+        let (mut stream, _) = primary.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut length = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                length = n.trim().parse().unwrap();
+            }
+        }
+        let mut buf = vec![0; length];
+        reader.read_exact(&mut buf).unwrap();
+        stream
+            .write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 300\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .unwrap();
+    });
+    let b_body = text_reply("openai-completions", "from-fallback");
+    let b_thread = thread::spawn(move || {
+        let (mut stream, _) = backup.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut length = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                length = n.trim().parse().unwrap();
+            }
+        }
+        let mut buf = vec![0; length];
+        reader.read_exact(&mut buf).unwrap();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b_body}",
+            b_body.len()
+        )
+        .unwrap();
+    });
+
+    let dir = tempfile::Builder::new()
+        .prefix("praxis-fb-")
+        .tempdir()
+        .unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("config.toml"),
+        "[model]\nname = 'primary/m'\nfallback = ['backup/m']\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("models.json"),
+        json!({"providers": {
+            "primary": {
+                "baseUrl": primary_url, "api": "openai-completions", "apiKey": "k1",
+                "models": [{"id": "m", "contextWindow": 128000, "maxTokens": 16384}]
+            },
+            "backup": {
+                "baseUrl": backup_url, "api": "openai-completions", "apiKey": "k2",
+                "models": [{"id": "m", "contextWindow": 128000, "maxTokens": 16384}]
+            }
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    let cfg = praxis::config::Config::load(praxis::config::Options {
+        workspace: Some(root.to_path_buf()),
+        config: Some(root.join("config.toml")),
+        state_dir: Some(root.to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut session = praxis::Session::create(&cfg).unwrap();
+    let mut model = session.model().unwrap();
+    assert_eq!(session.turn(&mut model, "hi").unwrap(), "from-fallback");
+    p_thread.join().unwrap();
+    b_thread.join().unwrap();
+    let retries = events_of(root, "model_retry");
+    assert_eq!(retries.len(), 1);
+    assert_eq!(retries[0]["failover"], "切换备用模型 backup/m");
+    let usages = events_of(root, "model_usage");
+    assert_eq!(usages.len(), 1);
+    assert_eq!(usages[0]["model"], "backup/m");
+}
+
+#[test]
+fn long_rate_limit_parks_immediately_without_sleeping_retry_budget() {
+    let long_429 = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 300\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let g = scripted::gateway("openai-completions", vec![long_429.to_owned()]);
+    let mut session = scripted::session(&g);
+    let mut model = session.model().unwrap();
+    let started = std::time::Instant::now();
+    let err = session.turn(&mut model, "hi").unwrap_err();
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert!(err.to_string().contains("resumes in"), "{err}");
     assert!(events_of(&g.root, "model_retry").is_empty());
+}
+
+#[test]
+fn context_overflow_auto_compacts_and_retries() {
+    let overflow_body = r#"{"error":{"code":"context_length_exceeded","message":"maximum context length exceeded"}}"#;
+    let overflow_400 = format!(
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{overflow_body}",
+        overflow_body.len()
+    );
+    let g = scripted::gateway(
+        "openai-completions",
+        vec![
+            scripted::completions_calls(
+                &[(
+                    "call_big",
+                    &json!({"command": "printf big-tool-output"}).to_string(),
+                )],
+                "tool_calls",
+            ),
+            text_reply("openai-completions", "turn1-done"),
+            overflow_400,
+            text_reply("openai-completions", "handoff summary"),
+            text_reply("openai-completions", "recovered-after-overflow"),
+        ],
+    );
+    let mut session = scripted::session(&g);
+    let mut model = session.model().unwrap();
+    assert_eq!(session.turn(&mut model, "turn1").unwrap(), "turn1-done");
+    assert_eq!(
+        session.turn(&mut model, "turn2").unwrap(),
+        "recovered-after-overflow"
+    );
+    let compacts = events_of(&g.root, "context_compact");
+    assert_eq!(compacts.len(), 1);
+    assert_eq!(compacts[0]["auto"], true);
+    let bodies = g.bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 5);
+    assert!(bodies[4].to_string().contains("handoff summary"));
+}
+
+#[test]
+fn repeated_empty_replies_stop_after_three_attempts() {
+    let empty_stream = openai(&[
+        json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+        json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":0}}),
+    ]);
+    let g = scripted::gateway(
+        "openai-completions",
+        vec![empty_stream.clone(), empty_stream.clone(), empty_stream],
+    );
+    let mut session = scripted::session(&g);
+    let mut model = session.model().unwrap();
+    let err = session.turn(&mut model, "hi").unwrap_err();
+    assert!(
+        err.to_string().contains("empty responses repeatedly"),
+        "{err}"
+    );
+    assert_eq!(g.bodies.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn repeated_empty_output_limit_replies_stop_after_three_attempts() {
+    let empty_cut = openai(&[
+        json!({"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}),
+        json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":0}}),
+    ]);
+    let g = scripted::gateway(
+        "openai-completions",
+        vec![empty_cut.clone(), empty_cut.clone(), empty_cut],
+    );
+    let mut session = scripted::session(&g);
+    let mut model = session.model().unwrap();
+    let err = session.turn(&mut model, "hi").unwrap_err();
+    assert!(
+        err.to_string().contains("empty responses repeatedly"),
+        "{err}"
+    );
+    assert_eq!(g.bodies.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn earliest_park_survives_auth_error_on_later_candidate() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        for status in [
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 300\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                    length = n.trim().parse().unwrap();
+                }
+            }
+            let mut buf = vec![0; length];
+            reader.read_exact(&mut buf).unwrap();
+            stream.write_all(status.as_bytes()).unwrap();
+        }
+    });
+
+    let dir = tempfile::Builder::new()
+        .prefix("praxis-park-auth-")
+        .tempdir()
+        .unwrap();
+    let root = dir.path();
+    fs::write(root.join("config.toml"), "[model]\nname = 'local/m'\n").unwrap();
+    fs::write(
+        root.join("models.json"),
+        json!({"providers": {"local": {
+            "baseUrl": url,
+            "api": "openai-completions",
+            "models": [{"id": "m", "contextWindow": 128000, "maxTokens": 16384}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("auth.json"),
+        json!({
+            "local": {"type": "api_key", "key": "sk-primary"},
+            "local@backup": {"type": "api_key", "key": "sk-backup"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let cfg = praxis::config::Config::load(praxis::config::Options {
+        workspace: Some(root.to_path_buf()),
+        config: Some(root.join("config.toml")),
+        state_dir: Some(root.to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut session = praxis::Session::create(&cfg).unwrap();
+    let mut model = session.model().unwrap();
+    let err = session.turn(&mut model, "hi").unwrap_err();
+    server.join().unwrap();
+    assert!(err.to_string().contains("resumes in"), "{err}");
+}
+
+#[test]
+fn over_24h_rate_limit_cooldown_does_not_auto_park_on_retry() {
+    let two_days_429 = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 172800\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let g = scripted::gateway(
+        "openai-completions",
+        vec![two_days_429.to_owned(), two_days_429.to_owned()],
+    );
+    let mut session = scripted::session(&g);
+    let mut model = session.model().unwrap();
+    let err1 = session.turn(&mut model, "hi").unwrap_err();
+    assert!(err1.to_string().contains("> 24h max auto-park"), "{err1}");
+    let err2 = session.turn(&mut model, "retry").unwrap_err();
+    assert!(err2.to_string().contains("> 24h max auto-park"), "{err2}");
+    assert_eq!(g.bodies.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn pre_cooled_candidate_a_still_parks_when_healthy_candidate_b_hits_401() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let ok_body = text_reply("openai-completions", "ok-from-b");
+    let server = thread::spawn(move || {
+        let ok_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_body}",
+            ok_body.len()
+        );
+        let responses = [
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 300\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+            ok_resp,
+            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+        ];
+        for resp in responses {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                    length = n.trim().parse().unwrap();
+                }
+            }
+            let mut buf = vec![0; length];
+            reader.read_exact(&mut buf).unwrap();
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    let dir = tempfile::Builder::new()
+        .prefix("praxis-precooled-")
+        .tempdir()
+        .unwrap();
+    let root = dir.path();
+    fs::write(root.join("config.toml"), "[model]\nname = 'local/m'\n").unwrap();
+    fs::write(
+        root.join("models.json"),
+        json!({"providers": {"local": {
+            "baseUrl": url,
+            "api": "openai-completions",
+            "models": [{"id": "m", "contextWindow": 128000, "maxTokens": 16384}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("auth.json"),
+        json!({
+            "local": {"type": "api_key", "key": "sk-primary"},
+            "local@backup": {"type": "api_key", "key": "sk-backup"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let cfg = praxis::config::Config::load(praxis::config::Options {
+        workspace: Some(root.to_path_buf()),
+        config: Some(root.join("config.toml")),
+        state_dir: Some(root.to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut session = praxis::Session::create(&cfg).unwrap();
+    let mut model = session.model().unwrap();
+    assert_eq!(session.turn(&mut model, "t1").unwrap(), "ok-from-b");
+    let err = session.turn(&mut model, "t2").unwrap_err();
+    server.join().unwrap();
+    assert!(err.to_string().contains("resumes in"), "{err}");
+}
+
+#[test]
+fn waited_short_cooldown_does_not_turn_subsequent_401_into_quota_parked() {
+    let body_429 = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let body_401 = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let g = scripted::gateway(
+        "openai-completions",
+        vec![body_429.to_owned(), body_401.to_owned()],
+    );
+    let mut session = scripted::session(&g);
+    let mut model = session.model().unwrap();
+    let err = session.turn(&mut model, "hi").unwrap_err();
+    assert!(!err.to_string().contains("resumes in"), "{err}");
+}
+
+#[test]
+fn short_rate_limit_failover_still_parks_when_next_account_hits_401() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        for status in [
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                    length = n.trim().parse().unwrap();
+                }
+            }
+            let mut buf = vec![0; length];
+            reader.read_exact(&mut buf).unwrap();
+            stream.write_all(status.as_bytes()).unwrap();
+        }
+    });
+
+    let dir = tempfile::Builder::new()
+        .prefix("praxis-short-rl-park-")
+        .tempdir()
+        .unwrap();
+    let root = dir.path();
+    fs::write(root.join("config.toml"), "[model]\nname = 'local/m'\n").unwrap();
+    fs::write(
+        root.join("models.json"),
+        json!({"providers": {"local": {
+            "baseUrl": url,
+            "api": "openai-completions",
+            "models": [{"id": "m", "contextWindow": 128000, "maxTokens": 16384}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("auth.json"),
+        json!({
+            "local": {"type": "api_key", "key": "sk-primary"},
+            "local@backup": {"type": "api_key", "key": "sk-backup"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let cfg = praxis::config::Config::load(praxis::config::Options {
+        workspace: Some(root.to_path_buf()),
+        config: Some(root.join("config.toml")),
+        state_dir: Some(root.to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut session = praxis::Session::create(&cfg).unwrap();
+    let mut model = session.model().unwrap();
+    let err = session.turn(&mut model, "hi").unwrap_err();
+    server.join().unwrap();
+    assert!(err.to_string().contains("resumes in"), "{err}");
 }

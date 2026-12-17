@@ -232,7 +232,7 @@ pub(crate) fn format_cost(cost: f64) -> String {
     }
 }
 
-fn format_latency(ms: u64) -> String {
+pub(crate) fn format_latency(ms: u64) -> String {
     if ms < 1_000 {
         format!("{ms}ms")
     } else {
@@ -305,7 +305,7 @@ pub fn usage_report(usage: &Value) -> String {
     report
 }
 
-fn format_bytes(bytes: u64) -> String {
+pub(crate) fn format_bytes(bytes: u64) -> String {
     let mib = bytes as f64 / (1024.0 * 1024.0);
     if mib >= 1024.0 {
         format!("{:.2} GiB", mib / 1024.0)
@@ -314,7 +314,7 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn format_ms(ms: u64) -> String {
+pub(crate) fn format_ms(ms: u64) -> String {
     if ms < 1000 {
         return format!("{ms}ms");
     }
@@ -386,36 +386,6 @@ pub fn daemon_status_report(status: &DaemonStatusResult) -> String {
             window
                 .cost_usd
                 .map_or_else(|| "unknown".into(), format_cost),
-        ));
-    }
-    report
-}
-
-/// The `/status` pager: the daemon, then the current session if there is one.
-pub fn tui_status_report(status: &DaemonStatusResult, session: Option<(&Value, &Value)>) -> String {
-    let mut report = daemon_status_report(status);
-    if let Some((show, usage)) = session {
-        let goal = match show["goal"].as_object() {
-            Some(goal) => format!(
-                "goal {}{}",
-                goal["text"].as_str().unwrap_or_default(),
-                if goal["done"].as_bool().unwrap_or(false) {
-                    " (done)"
-                } else {
-                    ""
-                }
-            ),
-            None => "goal none".into(),
-        };
-        report.push_str(&format!(
-            "\ncurrent session\n  {}\n  {goal} · auto {}\n  {}",
-            session_show_report(show).replace('\n', "\n  "),
-            if show["auto"].is_null() { "off" } else { "on" },
-            usage_report(usage)
-                .lines()
-                .take(2)
-                .collect::<Vec<_>>()
-                .join("\n  "),
         ));
     }
     report

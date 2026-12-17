@@ -7,6 +7,7 @@ use super::popup::{Field, Form, FormKind};
 use super::{
     app::{App, Effects, Selection},
     commands::Query,
+    editor::EditorImage,
     popup::{self, PickerKind, Popup, SessionInfo},
     state::{Effect, InboxAction, Reply, WorkerConfig},
     term::Term,
@@ -21,19 +22,20 @@ use crate::{
         format as rpc_format,
         types::{
             AuthStatusParams, AuthStatusResult, ConfigShowParams, ControlApplyParams,
-            ControlApplyResult, DecisionAnswerParams, DecisionAnswerResult, DoctorRunParams,
-            ImageInput, InboxDismissParams, InboxDismissResult, InboxQueueParams, InboxQueueResult,
-            InboxRedirectParams, InboxRedirectResult, InboxSteerParams, InboxSteerResult,
-            ModelsListParams, ScheduleAddParams, ScheduleInfo, ScheduleListParams,
-            ScheduleListResult, ScheduleRemoveParams, SessionBlobParams, SessionBlobResult,
-            SessionBtwParams, SessionBtwResult, SessionCreateParams, SessionCreateResult,
-            SessionForkResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
-            SessionNameParams, SessionNameResult, SessionNotification, SessionRevertResult,
-            SessionRunState, SessionSummary, SessionWatchesParams, SessionWatchesResult,
-            SessionsListParams, SessionsListResult, TrustStatusKind, TurnCancelParams,
-            TurnCancelResult, TurnStartParams, TurnStartResult, WatchNotification,
-            WorkspaceCompleteParams, WorkspaceCompleteResult, WorkspaceConfigParams,
-            WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceTrustParams, WorkspaceTrustResult,
+            ControlApplyResult, DaemonStatusResult, DecisionAnswerParams, DecisionAnswerResult,
+            DoctorRunParams, ImageInput, InboxDismissParams, InboxDismissResult, InboxQueueParams,
+            InboxQueueResult, InboxRedirectParams, InboxRedirectResult, InboxSteerParams,
+            InboxSteerResult, ModelsListParams, ScheduleAddParams, ScheduleInfo,
+            ScheduleListParams, ScheduleListResult, ScheduleRemoveParams, SessionBlobParams,
+            SessionBlobResult, SessionBtwParams, SessionBtwResult, SessionCreateParams,
+            SessionCreateResult, SessionForkResult, SessionHistoryParams, SessionHistoryResult,
+            SessionIdParams, SessionNameParams, SessionNameResult, SessionNotification,
+            SessionRevertResult, SessionRunState, SessionSummary, SessionWatchesParams,
+            SessionWatchesResult, SessionsListParams, SessionsListResult, TrustStatusKind,
+            TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
+            WatchNotification, WorkspaceCompleteParams, WorkspaceCompleteResult,
+            WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceTrustParams,
+            WorkspaceTrustResult,
         },
     },
     schedule::format_local,
@@ -48,7 +50,7 @@ use crossterm::{
     cursor::{Hide, Show},
     event::{
         DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, EventStream, KeyCode, KeyEventKind, KeyboardEnhancementFlags,
+        Event, EventStream, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
         PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
@@ -87,6 +89,14 @@ const RETRY: Duration = Duration::from_millis(500);
 type BoardData = (Vec<history::BoardSession>, Vec<(String, Option<String>)>);
 
 type InboxWork = (u64, RpcTarget, Option<Arc<RpcClient>>, InboxAction, Reply);
+
+pub(super) struct StatusOverview {
+    pub daemon: DaemonStatusResult,
+    pub show: Option<Value>,
+    pub usage: Option<Value>,
+    pub context: Option<Value>,
+    pub mcp: Option<Value>,
+}
 
 enum Msg {
     /// An image file of the full-screen timeline; empty when it could not be had.
@@ -132,6 +142,7 @@ enum Msg {
         tab: u64,
         seq: i64,
         text: String,
+        restore: bool,
         images: std::result::Result<Vec<crate::rpc::types::ImageInput>, String>,
     },
     Ready(std::result::Result<(), String>),
@@ -141,6 +152,7 @@ enum Msg {
         std::result::Result<(ControlOp, String, Option<(String, Option<String>)>), String>,
     ),
     QueryDone(u64, std::result::Result<String, String>),
+    StatusDone(u64, std::result::Result<Box<StatusOverview>, String>),
     /// The trust of the project, and whether it was just set.
     TrustDone(u64, bool, std::result::Result<WorkspaceTrustResult, String>),
     #[allow(clippy::type_complexity)]
@@ -152,6 +164,7 @@ enum Msg {
         std::result::Result<(Vec<popup::PickerRow>, usize), String>,
     ),
     SchedulesDone(u64, std::result::Result<Vec<popup::PickerRow>, String>),
+    ScheduleRemoved(u64, String, std::result::Result<(), String>),
     #[cfg(feature = "local")]
     ProvidersDone(std::result::Result<Vec<popup::PickerRow>, String>),
     ForkDone(std::result::Result<String, String>, Option<String>),
@@ -169,6 +182,7 @@ enum Msg {
     Hint(String),
     /// The git branch of the workspace.
     Branch(Option<String>, Option<(u64, u64)>),
+    SkillsLoaded(Vec<(String, String)>),
     Quit,
 }
 
@@ -193,6 +207,126 @@ struct Driver {
     deferred_reflow: bool,
     /// The draft to edit in an external editor, once the event loop is idle.
     editing: Option<String>,
+}
+
+pub enum RemoteChoice {
+    Workspace(String),
+    Session {
+        workspace: String,
+        session_id: String,
+    },
+}
+
+/// Ask which remote workspace or session to open when `--remote` starts the TUI
+/// without `--workspace` or `--session`.
+pub fn pick_remote_target(
+    host: &str,
+    workspaces: &[(String, usize)],
+    sessions: &[SessionSummary],
+    theme_mode: crate::config::TuiTheme,
+) -> Result<Option<RemoteChoice>> {
+    theme::init(theme_mode);
+    let mut session_workspaces = HashMap::new();
+    let mut rows: Vec<popup::PickerRow> = workspaces
+        .iter()
+        .map(|(path, count)| popup::workspace_row(path, *count))
+        .collect();
+    for s in sessions.iter().rev() {
+        if s.parent.is_some() && !s.waiting {
+            continue;
+        }
+        session_workspaces.insert(s.session_id.clone(), s.workspace.clone());
+        rows.push(popup::session_row(&SessionInfo {
+            id: s.session_id.clone(),
+            name: s.name.clone(),
+            title: if s.title.is_empty() {
+                "（空会话）".into()
+            } else {
+                s.title.clone()
+            },
+            workspace: s.workspace.clone(),
+            busy: s.state == SessionRunState::Running,
+            waiting: s.waiting,
+            failed: s.failed,
+            pending: s.pending,
+            children: s.children,
+        }));
+    }
+    let base_rows = rows;
+    let mut picker = popup::Picker {
+        kind: PickerKind::Remote,
+        title: format!("远端 · {host}"),
+        rows: base_rows.clone(),
+        filter: String::new(),
+        selected: 0,
+        page: std::cell::Cell::new(10),
+    };
+    struct PickerGuard;
+    impl Drop for PickerGuard {
+        fn drop(&mut self) {
+            let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
+            let _ = disable_raw_mode();
+        }
+    }
+    enable_raw_mode()?;
+    let _guard = PickerGuard;
+    execute!(io::stdout(), EnterAlternateScreen)?;
+    let mut terminal = ratatui::Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    loop {
+        terminal.draw(|frame| {
+            view::draw_picker(
+                &picker,
+                frame.area(),
+                frame.buffer_mut(),
+                Some(
+                    "↑↓ 选择 · PgUp/PgDn 翻页 · 输入过滤或远端路径 (/ 或 ~) · Enter 确认 · Esc 取消",
+                ),
+            );
+        })?;
+        let Event::Key(key) = crossterm::event::read()? else {
+            continue;
+        };
+        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            continue;
+        }
+        match key.code {
+            KeyCode::Esc => return Ok(None),
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return Ok(None);
+            }
+            KeyCode::Up => picker.step(false),
+            KeyCode::Down => picker.step(true),
+            KeyCode::PageUp | KeyCode::PageDown => picker.turn(key.code == KeyCode::PageDown),
+            KeyCode::Enter => {
+                if let Some(row) = picker.current() {
+                    if let Some(ws) = row.id.strip_prefix("workspace:") {
+                        return Ok(Some(RemoteChoice::Workspace(ws.to_owned())));
+                    }
+                    if let Some(ws) = session_workspaces.get(&row.id) {
+                        return Ok(Some(RemoteChoice::Session {
+                            workspace: ws.clone(),
+                            session_id: row.id.clone(),
+                        }));
+                    }
+                }
+            }
+            _ => {
+                if picker.filter_key(key) {
+                    let raw = picker.filter.trim();
+                    let target_id = format!("workspace:{raw}");
+                    if (raw.starts_with('/') || raw.starts_with('~'))
+                        && !base_rows.iter().any(|r| r.id == target_id)
+                    {
+                        picker.rows = std::iter::once(popup::remote_path_row(raw))
+                            .chain(base_rows.iter().cloned())
+                            .collect();
+                    } else {
+                        picker.rows = base_rows.clone();
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Run the interactive terminal front end.
@@ -344,6 +478,7 @@ pub fn run(
 /// Whether the keyboard protocol was pushed, and whether a full-screen view
 /// holds the alternate screen. `restore` undoes both, also from the panic hook.
 static KITTY: AtomicBool = AtomicBool::new(false);
+static ALT_KITTY: AtomicBool = AtomicBool::new(false);
 static ALT: AtomicBool = AtomicBool::new(false);
 
 /// Raw mode, bracketed paste and, where the terminal has it, the keyboard
@@ -372,12 +507,27 @@ fn setup() -> Result<(u16, u16, u16)> {
 
 fn enter_alt() -> io::Result<()> {
     ALT.store(true, Ordering::Relaxed);
-    execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)
+    let mut out = io::stdout();
+    execute!(out, EnterAlternateScreen, EnableMouseCapture)?;
+    // Kitty keyboard stacks are per screen, so the alternate screen must push
+    // disambiguation itself.
+    if KITTY.load(Ordering::Relaxed) {
+        execute!(
+            out,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )?;
+        ALT_KITTY.store(true, Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 fn leave_alt() {
     if ALT.swap(false, Ordering::Relaxed) {
-        let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
+        let mut out = io::stdout();
+        if ALT_KITTY.swap(false, Ordering::Relaxed) {
+            let _ = execute!(out, PopKeyboardEnhancementFlags);
+        }
+        let _ = execute!(out, DisableMouseCapture, LeaveAlternateScreen);
     }
 }
 
@@ -616,6 +766,7 @@ impl Driver {
                 for (tab_id, session, after) in reconnect {
                     self.ensure_subscribed(tab_id, &session, after);
                 }
+                self.refresh_skills();
                 effects
             }
             Msg::SubState {
@@ -826,10 +977,11 @@ impl Driver {
                 tab,
                 seq,
                 text,
+                restore,
                 images,
             } => {
                 if let Some(tab) = self.app.find(tab) {
-                    tab.dismissed(seq, text, images);
+                    tab.dismissed(seq, text, restore, images);
                 }
                 Vec::new()
             }
@@ -848,13 +1000,22 @@ impl Driver {
                             | ControlOp::SetPermissions { .. }
                             | ControlOp::StopAuto {}
                     );
+                    let mut reload_skills = false;
                     match op {
-                        ControlOp::SetModel(model) => tab.model = Some(model),
+                        ControlOp::SetModel(model) => {
+                            tab.model = Some(model);
+                            tab.parked_until = None;
+                            tab.park_schedule_id = None;
+                        }
                         ControlOp::SetEffort(effort) => tab.effort = Some(effort),
+                        ControlOp::Reload {} => reload_skills = true,
                         _ => {}
                     }
                     if !quiet {
                         tab.notice(report);
+                    }
+                    if reload_skills {
+                        self.refresh_skills();
                     }
                 }
                 Vec::new()
@@ -874,11 +1035,36 @@ impl Driver {
                 }
                 Vec::new()
             }
+            Msg::StatusDone(tab, result) => {
+                match result {
+                    Ok(data) => {
+                        if let Some(target_tab) = self.app.tabs().iter().find(|t| t.id == tab) {
+                            let lines = view::status_overview_lines(&self.app, target_tab, &data);
+                            if let Some(target_tab) = self.app.find(tab) {
+                                let mut pager = popup::Pager::new(
+                                    "Overview · /status",
+                                    popup::PagerSource::Lines(lines),
+                                );
+                                pager.scroll = 0;
+                                target_tab.popups.push(Popup::Pager(pager));
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(tab) = self.app.find(tab) {
+                            tab.hint = Some(error);
+                        }
+                    }
+                }
+                Vec::new()
+            }
             Msg::TrustDone(tab, set, result) => {
                 let mut effects = Vec::new();
+                let mut reload_skills = false;
                 if let Some(tab_state) = self.app.find(tab) {
                     match result {
                         Ok(res) if set => {
+                            reload_skills = true;
                             let word = rpc_format::trust_word(res.trust);
                             match tab_state.session.clone() {
                                 Some(session) => {
@@ -916,6 +1102,9 @@ impl Driver {
                         }
                         Err(error) => tab_state.hint = Some(error),
                     }
+                }
+                if reload_skills {
+                    self.refresh_skills();
                 }
                 effects
             }
@@ -962,6 +1151,12 @@ impl Driver {
                         }
                         Err(error) => tab.hint = Some(error),
                     }
+                }
+                Vec::new()
+            }
+            Msg::ScheduleRemoved(tab, id, result) => {
+                if let Some(tab) = self.app.find(tab) {
+                    tab.schedule_removed(&id, result);
                 }
                 Vec::new()
             }
@@ -1057,6 +1252,10 @@ impl Driver {
             Msg::Branch(branch, changes) => {
                 self.app.branch = branch;
                 self.app.changes = changes;
+                Vec::new()
+            }
+            Msg::SkillsLoaded(skills) => {
+                self.app.set_skills(skills);
                 Vec::new()
             }
             Msg::Quit => vec![(self.app.id, Effect::Quit)],
@@ -1268,6 +1467,8 @@ impl Driver {
                                 .map_err(|e| rpc_error(e).to_string())?;
                             session = Some(id);
                         }
+                        let images =
+                            resolve_editor_images(&client, session.as_deref(), images).await?;
                         client
                             .request::<_, TurnStartResult>(
                                 "turn/start",
@@ -1331,28 +1532,17 @@ impl Driver {
                 seq,
                 text,
                 images,
+                restore,
             } => {
                 tokio::spawn(async move {
                     let result = async {
                         let client = rpc_connect(&target, client).await?;
-                        let mut loaded = Vec::with_capacity(images.len());
-                        for image in images {
-                            let blob: SessionBlobResult = client
-                                .request(
-                                    "session/blob",
-                                    SessionBlobParams {
-                                        session_id: session.clone(),
-                                        sha256: image.sha256,
-                                        origin: None,
-                                    },
-                                )
-                                .await
-                                .map_err(|e| rpc_error(e).to_string())?;
-                            loaded.push(ImageInput {
-                                mime: blob.mime,
-                                data: blob.data,
-                                name: image.name,
-                            });
+                        let mut loaded = Vec::new();
+                        if restore {
+                            loaded.reserve(images.len());
+                            for image in images {
+                                loaded.push(fetch_blob(&client, &session, image).await?);
+                            }
                         }
                         let _: InboxDismissResult = client
                             .request(
@@ -1373,6 +1563,7 @@ impl Driver {
                         tab,
                         seq,
                         text,
+                        restore,
                         images: result,
                     });
                 });
@@ -1588,8 +1779,15 @@ impl Driver {
             Effect::Query(query) => {
                 let session = self.app.find(tab).and_then(|t| t.session.clone());
                 tokio::spawn(async move {
-                    let result = run_query(&target, client, &cfg, session, query).await;
-                    let _ = tx.send(Msg::QueryDone(tab, result));
+                    if matches!(query, Query::Status) {
+                        let result = fetch_status(&target, client, &cfg, session)
+                            .await
+                            .map(Box::new);
+                        let _ = tx.send(Msg::StatusDone(tab, result));
+                    } else {
+                        let result = run_query(&target, client, &cfg, session, query).await;
+                        let _ = tx.send(Msg::QueryDone(tab, result));
+                    }
                 });
             }
             Effect::Schedules(session) => {
@@ -1662,13 +1860,14 @@ impl Driver {
             }
             Effect::ScheduleRemove(id) => {
                 tokio::spawn(async move {
+                    let id_sent = id.clone();
                     let res = async {
                         let client = rpc_connect(&target, client).await?;
                         let _: crate::rpc::types::EmptyResult = client
                             .request(
                                 "schedule/remove",
                                 ScheduleRemoveParams {
-                                    id,
+                                    id: id_sent,
                                     caller: None,
                                     origin: None,
                                 },
@@ -1678,9 +1877,7 @@ impl Driver {
                         Ok::<_, String>(())
                     }
                     .await;
-                    if let Err(error) = res {
-                        let _ = tx.send(Msg::Hint(format!("删除失败: {error}")));
-                    }
+                    let _ = tx.send(Msg::ScheduleRemoved(tab, id, res));
                 });
             }
             Effect::Sessions => {
@@ -1867,6 +2064,41 @@ impl Driver {
                 .filter(|branch| !branch.is_empty());
             let changes = changed_lines(&workspace).await;
             let _ = tx.send(Msg::Branch(branch, changes));
+        });
+    }
+
+    fn refresh_skills(&self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let ws = self.app.cfg.workspace.to_string_lossy().into_owned();
+        let cfg_file = cfg_path(&self.app.cfg);
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let Ok(val) = client
+                .request::<_, Value>(
+                    "skills/list",
+                    WorkspaceConfigParams {
+                        workspace: Some(ws),
+                        config: cfg_file,
+                        origin: None,
+                    },
+                )
+                .await
+            else {
+                return;
+            };
+            let skills: Vec<(String, String)> = val["skills"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|skill| {
+                    let name = skill["name"].as_str()?.to_owned();
+                    let desc = skill["description"].as_str().unwrap_or_default().to_owned();
+                    Some((name, desc))
+                })
+                .collect();
+            let _ = tx.send(Msg::SkillsLoaded(skills));
         });
     }
 
@@ -2282,6 +2514,47 @@ async fn subscribe_session_task(
     let _ = tx.send(Msg::SubClosed(tab, session));
 }
 
+async fn fetch_blob(
+    client: &RpcClient,
+    session: &str,
+    image: crate::images::ImageRef,
+) -> std::result::Result<ImageInput, String> {
+    let blob: SessionBlobResult = client
+        .request(
+            "session/blob",
+            SessionBlobParams {
+                session_id: session.to_owned(),
+                sha256: image.sha256,
+                origin: None,
+            },
+        )
+        .await
+        .map_err(|e| rpc_error(e).to_string())?;
+    Ok(ImageInput {
+        mime: blob.mime,
+        data: blob.data,
+        name: image.name,
+    })
+}
+
+async fn resolve_editor_images(
+    client: &RpcClient,
+    session: Option<&str>,
+    images: Vec<EditorImage>,
+) -> std::result::Result<Vec<ImageInput>, String> {
+    let mut resolved = Vec::with_capacity(images.len());
+    for image in images {
+        match image {
+            EditorImage::Inline(input) => resolved.push(input),
+            EditorImage::Stored(img_ref) => {
+                let sid = session.ok_or("缺少会话编号，无法加载图片附件")?;
+                resolved.push(fetch_blob(client, sid, img_ref).await?);
+            }
+        }
+    }
+    Ok(resolved)
+}
+
 async fn send_inbox(
     target: &RpcTarget,
     existing: Option<Arc<RpcClient>>,
@@ -2295,7 +2568,10 @@ async fn send_inbox(
             text,
             images,
             replaces,
+            preserve_paused,
+            replace_images,
         } => {
+            let images = resolve_editor_images(&client, Some(&session), images).await?;
             let res: InboxQueueResult = client
                 .request(
                     "inbox/queue",
@@ -2304,6 +2580,8 @@ async fn send_inbox(
                         text,
                         images,
                         replaces,
+                        preserve_paused,
+                        replace_images,
                         workspace: Some(cfg.workspace.to_string_lossy().into_owned()),
                         model: cfg.model.clone(),
                         base_url: cfg.base_url.clone(),
@@ -2322,7 +2600,9 @@ async fn send_inbox(
             images,
             turn,
             replaces,
+            replace_images,
         } => {
+            let images = resolve_editor_images(&client, Some(&session), images).await?;
             let res: InboxSteerResult = client
                 .request(
                     "inbox/steer",
@@ -2332,6 +2612,7 @@ async fn send_inbox(
                         images,
                         turn_id: Some(turn),
                         replaces,
+                        replace_images,
                         origin: None,
                         client_msg_id: None,
                     },
@@ -2345,7 +2626,10 @@ async fn send_inbox(
             text,
             images,
             turn,
+            replaces,
+            replace_images,
         } => {
+            let images = resolve_editor_images(&client, Some(&session), images).await?;
             let res: InboxRedirectResult = client
                 .request(
                     "inbox/redirect",
@@ -2354,6 +2638,8 @@ async fn send_inbox(
                         text,
                         images,
                         turn_id: Some(turn),
+                        replaces,
+                        replace_images,
                         origin: None,
                         client_msg_id: None,
                     },
@@ -2462,35 +2748,7 @@ async fn run_query(
                 Ok(format!("{report}\n{session_line}"))
             }
         }
-        Query::Status => {
-            let status = client
-                .daemon_status()
-                .await
-                .map_err(|e| rpc_error(e).to_string())?;
-            let has_session = session.is_some();
-            let (show, usage) = match session {
-                Some(id) => {
-                    let params = SessionIdParams {
-                        session_id: id,
-                        workspace: Some(ws),
-                        config: cfg_file,
-                        origin: None,
-                    };
-                    let show: Value = client
-                        .request("session/show", params.clone())
-                        .await
-                        .map_err(|e| rpc_error(e).to_string())?;
-                    let usage: Value = client
-                        .request("session/usage", params)
-                        .await
-                        .map_err(|e| rpc_error(e).to_string())?;
-                    (show, usage)
-                }
-                None => (Value::Null, Value::Null),
-            };
-            let current = has_session.then_some((&show, &usage));
-            Ok(rpc_format::tui_status_report(&status, current))
-        }
+        Query::Status => unreachable!("handled by fetch_status"),
         Query::Usage => {
             let id = session.ok_or("没有活动会话")?;
             let val: Value = client
@@ -2585,6 +2843,63 @@ async fn run_query(
             Ok(rpc_format::mcp_report(&val))
         }
     }
+}
+
+async fn fetch_status(
+    target: &RpcTarget,
+    existing: Option<Arc<RpcClient>>,
+    cfg: &WorkerConfig,
+    session: Option<String>,
+) -> std::result::Result<StatusOverview, String> {
+    let client = rpc_connect(target, existing).await?;
+    let ws = cfg.workspace.to_string_lossy().into_owned();
+    let cfg_file = cfg_path(cfg);
+    let daemon = client
+        .daemon_status()
+        .await
+        .map_err(|e| rpc_error(e).to_string())?;
+    let mcp = client
+        .request::<_, Value>(
+            "mcp/list",
+            WorkspaceConfigParams {
+                workspace: Some(ws.clone()),
+                config: cfg_file.clone(),
+                origin: None,
+            },
+        )
+        .await
+        .ok();
+    let (show, usage, context) = match session {
+        Some(id) => {
+            let params = SessionIdParams {
+                session_id: id,
+                workspace: Some(ws),
+                config: cfg_file,
+                origin: None,
+            };
+            let show: Value = client
+                .request("session/show", params.clone())
+                .await
+                .map_err(|e| rpc_error(e).to_string())?;
+            let usage: Value = client
+                .request("session/usage", params.clone())
+                .await
+                .map_err(|e| rpc_error(e).to_string())?;
+            let context: Value = client
+                .request("session/context", params)
+                .await
+                .map_err(|e| rpc_error(e).to_string())?;
+            (Some(show), Some(usage), Some(context))
+        }
+        None => (None, None, None),
+    };
+    Ok(StatusOverview {
+        daemon,
+        show,
+        usage,
+        context,
+        mcp,
+    })
 }
 
 async fn fetch_sessions(

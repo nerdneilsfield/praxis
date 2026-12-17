@@ -1,9 +1,9 @@
 use crate::{
     Provider, ProviderResponse, Result,
-    auth::AuthStore,
+    auth::{AuthMethod, AuthStore},
     cancel::Cancellation,
-    config::{ModelApi, RuntimeModel},
-    provider::{Delta, DeltaSink, RetrySink, Usage, runtime_model_url},
+    config::{ModelApi, ModelPrices, RuntimeModel},
+    provider::{Delta, DeltaSink, RetrySink, Usage, cooldown, runtime_model_url},
 };
 use backon::{BackoffBuilder, ExponentialBuilder};
 use futures_util::StreamExt;
@@ -22,25 +22,114 @@ use std::{
     collections::BTreeMap,
     fmt,
     sync::{Arc, Mutex},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::runtime::Runtime;
 
 const CANCEL_POLL: Duration = Duration::from_millis(25);
-/// How often one request is sent again after a transient failure.
-const RETRIES: usize = 4;
-/// The longest the retries of one request wait in all. A server that asks
-/// for more is not waited for.
-const RETRY_WAIT: Duration = Duration::from_secs(60);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// How often one request is sent again after a transient failure when no fallback exists.
+const RETRIES: usize = 5;
+/// Per-candidate retries when additional accounts or fallback models are available.
+const RETRIES_WITH_FALLBACK: usize = 3;
+/// The longest the retries of one request wait in all before failing over or parking.
+const RETRY_WAIT: Duration = Duration::from_secs(120);
+const PARK_GRACE: Duration = Duration::from_secs(10);
+const MAX_PARK_WAIT: Duration = Duration::from_secs(86_400);
+const MAX_RESET_WINDOW: Duration = Duration::from_secs(7 * 86_400);
+
+#[derive(Debug)]
+pub(crate) struct ContextOverflow(pub String);
+
+impl fmt::Display for ContextOverflow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ContextOverflow {}
+
+#[derive(Debug)]
+pub(crate) struct QuotaParked {
+    pub wait: Duration,
+    pub reason: String,
+}
+
+impl fmt::Display for QuotaParked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "model rate limit / quota exhausted ({}) · resumes in {}s",
+            self.reason,
+            self.wait.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for QuotaParked {}
+
+#[derive(Clone)]
+struct Route {
+    key: String,
+    base_url: Option<String>,
+    target: ServiceTarget,
+    api: ModelApi,
+    max_tokens: usize,
+    headers: BTreeMap<String, String>,
+    auth: Option<(AuthStore, String, AuthMethod)>,
+    pricing: Option<ModelPrices>,
+}
+
+impl Route {
+    fn from_runtime(mut config: RuntimeModel) -> Result<Self> {
+        let key = config.key.clone();
+        let base_url = config.base_url.clone();
+        let api = config.api;
+        let max_tokens = config.max_tokens;
+        let auth = config.auth.take();
+        let pricing = config.pricing;
+        let target = destination(&mut config)?;
+        Ok(Self {
+            key,
+            base_url,
+            target,
+            api,
+            max_tokens,
+            headers: config.headers,
+            auth,
+            pricing,
+        })
+    }
+
+    fn cooldown_key(&self) -> String {
+        format!(
+            "route:{}:{}",
+            self.key,
+            self.base_url.as_deref().unwrap_or_default()
+        )
+    }
+
+    fn account_cooldown_key(&self, account: Option<&str>) -> Option<String> {
+        let (store, provider, _) = self.auth.as_ref()?;
+        let key = crate::auth::account_key(provider, account).unwrap_or_else(|_| provider.clone());
+        Some(format!("acct:{}:{key}", store.path_key()))
+    }
+
+    fn is_oauth(&self) -> bool {
+        matches!(self.auth.as_ref(), Some((_, _, AuthMethod::OAuth)))
+    }
+}
 
 pub struct Chat {
     client: Client,
-    target: ServiceTarget,
+    primary: Route,
+    fallbacks: Vec<Route>,
     effort: Option<String>,
-    max_tokens: usize,
-    headers: BTreeMap<String, String>,
-    api: ModelApi,
-    oauth: Option<(AuthStore, String)>,
+    force_http1: bool,
     cancellation: Cancellation,
     delta: Option<DeltaSink>,
     retry: Option<RetrySink>,
@@ -48,19 +137,14 @@ pub struct Chat {
 }
 
 impl Chat {
-    pub fn new(mut config: RuntimeModel, effort: Option<String>) -> Result<Self> {
-        let target = destination(&mut config)?;
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+    pub fn new(config: RuntimeModel, effort: Option<String>) -> Result<Self> {
+        let primary = Route::from_runtime(config)?;
         Ok(Self {
-            client: Client::builder().with_reqwest(http).build()?,
-            target,
+            client: build_client(true, false)?,
+            primary,
+            fallbacks: Vec::new(),
             effort,
-            max_tokens: config.max_tokens,
-            headers: config.headers,
-            api: config.api,
-            oauth: config.oauth,
+            force_http1: false,
             cancellation: Cancellation::new(),
             delta: None,
             retry: None,
@@ -82,16 +166,31 @@ impl Chat {
         self.retry = Some(sink);
     }
 
-    fn apply_model(&mut self, mut config: RuntimeModel, effort: Option<String>) -> Result<()> {
-        let target = destination(&mut config)?;
-        self.target = target;
+    fn apply_model(&mut self, config: RuntimeModel, effort: Option<String>) -> Result<()> {
+        self.primary = Route::from_runtime(config)?;
         self.effort = effort;
-        self.max_tokens = config.max_tokens;
-        self.headers = config.headers;
-        self.api = config.api;
-        self.oauth = config.oauth;
+        self.force_http1 = false;
         Ok(())
     }
+}
+
+fn build_client(pooled: bool, http1_only: bool) -> Result<Client> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .tcp_keepalive(Some(TCP_KEEPALIVE));
+    if http1_only {
+        builder = builder.http1_only();
+    }
+    builder = if pooled {
+        builder.pool_idle_timeout(POOL_IDLE_TIMEOUT)
+    } else {
+        // Retries bypass the shared pool so a dead keepalive or poisoned TLS
+        // socket opens a fresh TCP+TLS connection.
+        builder.pool_max_idle_per_host(0)
+    };
+    let http = builder.build()?;
+    Ok(Client::builder().with_reqwest(http).build()?)
 }
 
 fn destination(config: &mut RuntimeModel) -> Result<ServiceTarget> {
@@ -116,9 +215,145 @@ fn destination(config: &mut RuntimeModel) -> Result<ServiceTarget> {
     })
 }
 
+#[derive(Clone)]
+struct Candidate {
+    route_idx: usize,
+    account: Option<String>,
+    route_cd_key: String,
+    acct_cd_key: Option<String>,
+}
+
+impl Candidate {
+    fn is_cooled(&self) -> bool {
+        cooldown::active(&self.route_cd_key).is_some()
+            || self
+                .acct_cd_key
+                .as_deref()
+                .and_then(cooldown::active)
+                .is_some()
+    }
+
+    fn cooldown_info(&self) -> Option<cooldown::ActiveCooldown> {
+        let route = cooldown::active(&self.route_cd_key);
+        let acct = self.acct_cd_key.as_deref().and_then(cooldown::active);
+        match (route, acct) {
+            (Some(r), Some(a)) => Some(if a.remaining > r.remaining { a } else { r }),
+            (Some(c), None) | (None, Some(c)) => Some(c),
+            (None, None) => None,
+        }
+    }
+}
+
+fn expand_candidates(routes: &[Route]) -> Vec<Candidate> {
+    let mut out = Vec::new();
+    for (route_idx, route) in routes.iter().enumerate() {
+        let route_cd_key = route.cooldown_key();
+        let accounts = match &route.auth {
+            Some((store, provider, _)) => store
+                .ordered_accounts(provider)
+                .ok()
+                .filter(|items| !items.is_empty())
+                .unwrap_or_else(|| vec![None]),
+            None => vec![None],
+        };
+        for account in accounts {
+            let acct_cd_key = route.account_cooldown_key(account.as_deref());
+            out.push(Candidate {
+                route_idx,
+                account,
+                route_cd_key: route_cd_key.clone(),
+                acct_cd_key,
+            });
+        }
+    }
+    out
+}
+
+fn failover_label(current: &Candidate, next: &Candidate, routes: &[Route]) -> String {
+    if next.route_idx == current.route_idx {
+        let provider = routes[next.route_idx]
+            .auth
+            .as_ref()
+            .map_or("account", |(_, provider, _)| provider.as_str());
+        match next.account.as_deref() {
+            Some(name) => format!("切换账号 {provider}@{name}"),
+            None => format!("切换账号 {provider}"),
+        }
+    } else {
+        format!("切换备用模型 {}", routes[next.route_idx].key)
+    }
+}
+
+fn next_healthy_candidate(candidates: &[Candidate], from: usize) -> Option<&Candidate> {
+    candidates
+        .get(from..)?
+        .iter()
+        .find(|cand| !cand.is_cooled())
+}
+
+fn emit_retry_event(
+    retry: &mut Option<RetrySink>,
+    turn_id: Option<&str>,
+    payload: Value,
+) -> Result<()> {
+    if let Some(sink) = retry.as_mut() {
+        sink(turn_id.unwrap_or_default(), &payload)?;
+    }
+    Ok(())
+}
+
+fn record_earliest_park(
+    slot: &mut Option<(Instant, Duration, String)>,
+    wait: Duration,
+    reason: &str,
+) {
+    let resume_at = Instant::now() + wait.min(MAX_PARK_WAIT);
+    let take = slot.as_ref().is_none_or(|(existing_at, existing_wait, _)| {
+        match (wait > MAX_PARK_WAIT, *existing_wait > MAX_PARK_WAIT) {
+            (false, true) => true,
+            (true, false) => false,
+            (false, false) => resume_at < *existing_at,
+            (true, true) => wait < *existing_wait,
+        }
+    });
+    if take {
+        *slot = Some((resume_at, wait, reason.to_owned()));
+    }
+}
+
+fn park_or_error(
+    earliest_park: Option<(Instant, Duration, String)>,
+    fallback: Option<Box<dyn std::error::Error>>,
+) -> Box<dyn std::error::Error> {
+    if let Some((resume_at, orig_wait, reason)) = earliest_park {
+        if orig_wait <= MAX_PARK_WAIT {
+            let remaining = resume_at.saturating_duration_since(Instant::now());
+            let wait = if remaining.is_zero() {
+                Duration::ZERO
+            } else {
+                remaining.saturating_add(PARK_GRACE).min(MAX_PARK_WAIT)
+            };
+            return Box::new(QuotaParked { wait, reason });
+        }
+        let hours = orig_wait.as_secs() / 3600;
+        return format!(
+            "model rate limit / quota exhausted ({reason}) · reset in {hours}h (> 24h max auto-park)"
+        )
+        .into();
+    }
+    fallback.unwrap_or_else(|| "model request failed".into())
+}
+
 impl Provider for Chat {
     fn reconfigure(&mut self, config: RuntimeModel, effort: Option<String>) -> Result<()> {
         self.apply_model(config, effort)
+    }
+
+    fn set_fallbacks(&mut self, fallbacks: Vec<RuntimeModel>) {
+        self.fallbacks = fallbacks
+            .into_iter()
+            .filter_map(|model| Route::from_runtime(model).ok())
+            .collect();
     }
 
     fn respond(&mut self, request: Value) -> Result<ProviderResponse> {
@@ -126,75 +361,447 @@ impl Provider for Chat {
         // A request with `"stream": false` (compaction) is not the assistant's answer: nothing streams.
         let quiet = request["stream"] == false;
         let (request, tool_choice) = request_from(request)?;
-        let mut options = request_options(self.api, self.max_tokens, self.effort.as_deref())?;
-        if let Some(tool_choice) = tool_choice {
-            options = options.with_tool_choice(tool_choice);
-        }
         let Self {
             client,
-            target,
-            effort: _,
-            max_tokens: _,
-            headers,
-            api: _,
-            oauth,
+            primary,
+            fallbacks,
+            effort,
+            force_http1,
             cancellation,
             delta,
             retry,
             runtime,
         } = self;
-        let headers = expand_turn_headers(headers, turn_id.as_deref());
-        let mut exchange = Box::pin(async {
-            let mut backoff = ExponentialBuilder::default()
-                .with_jitter()
-                .with_max_times(RETRIES)
-                .build();
-            let mut waited = Duration::ZERO;
-            let mut attempt = 0;
-            loop {
-                cancellation.check()?;
-                let error = match exchange(
-                    client,
-                    target.clone(),
-                    request.clone(),
-                    options.clone(),
-                    headers.clone(),
-                    oauth.as_ref(),
-                    delta.as_mut().filter(|_| !quiet),
-                )
-                .await
-                {
-                    Ok(response) => return Ok(response),
-                    Err(error) => error,
-                };
-                let Some(transient) = error.downcast_ref::<Transient>() else {
-                    return Err(error);
-                };
-                let Some(delay) = backoff.next().map(|delay| transient.delay.unwrap_or(delay))
-                else {
-                    return Err(error);
-                };
-                if waited + delay > RETRY_WAIT {
-                    return Err(error);
+        let mut routes = Vec::with_capacity(1 + fallbacks.len());
+        routes.push(primary.clone());
+        routes.extend(fallbacks.iter().cloned());
+        let mut candidates = expand_candidates(&routes);
+        let mut healthy: Vec<Candidate> = candidates
+            .iter()
+            .filter(|cand| !cand.is_cooled())
+            .cloned()
+            .collect();
+        let mut cooled_wait: Option<(Candidate, cooldown::ActiveCooldown)> = None;
+        if healthy.is_empty() {
+            let mut best_parkable: Option<(Candidate, cooldown::ActiveCooldown)> = None;
+            let mut best_any: Option<(Candidate, cooldown::ActiveCooldown)> = None;
+            for cand in &candidates {
+                if let Some(cd) = cand.cooldown_info() {
+                    if cd.parkable
+                        && best_parkable
+                            .as_ref()
+                            .is_none_or(|(_, prev)| cd.remaining < prev.remaining)
+                    {
+                        best_parkable = Some((cand.clone(), cd.clone()));
+                    }
+                    if best_any
+                        .as_ref()
+                        .is_none_or(|(_, prev)| cd.remaining < prev.remaining)
+                    {
+                        best_any = Some((cand.clone(), cd));
+                    }
                 }
-                waited += delay;
-                attempt += 1;
-                if let Some(sink) = retry.as_mut() {
-                    sink(
-                        turn_id.as_deref().unwrap_or_default(),
-                        &json!({
-                            "attempt": attempt,
-                            "delay_ms": delay.as_millis() as u64,
-                            "error": transient.reason,
-                        }),
-                    )?;
-                }
-                tokio::time::sleep(delay).await;
             }
+            if let Some((cand, cd)) = best_any {
+                if cd.remaining <= RETRY_WAIT {
+                    cooled_wait = Some((cand.clone(), cd));
+                    healthy.push(cand);
+                } else if let Some((_, park_cd)) = best_parkable {
+                    return Err(park_or_error(
+                        Some((
+                            Instant::now() + park_cd.remaining.min(MAX_PARK_WAIT),
+                            park_cd.remaining,
+                            park_cd.reason,
+                        )),
+                        None,
+                    ));
+                } else {
+                    healthy.push(cand);
+                }
+            } else if let Some(first) = candidates.drain(..).next() {
+                healthy.push(first);
+            }
+        }
+        let total_candidates = healthy.len();
+        let mut exchange_fut = Box::pin(async {
+            let mut waited_cand_id = None;
+            if let Some((cand, cd)) = cooled_wait {
+                waited_cand_id = Some((cand.route_idx, cand.account));
+                emit_retry_event(
+                    retry,
+                    turn_id.as_deref(),
+                    json!({
+                        "attempt": 1,
+                        "max_attempts": 1,
+                        "delay_ms": cd.remaining.as_millis() as u64,
+                        "error": format!("{} · 等待冷却结束", cd.reason),
+                    }),
+                )?;
+                tokio::time::sleep(cd.remaining).await;
+            }
+            let per_route_retries = if total_candidates > 1 {
+                RETRIES_WITH_FALLBACK
+            } else {
+                RETRIES
+            };
+            let mut earliest_park: Option<(Instant, Duration, String)> = None;
+            for cand in &candidates {
+                if waited_cand_id.as_ref().is_some_and(|(r, a)| {
+                    *r == cand.route_idx && a.as_deref() == cand.account.as_deref()
+                }) {
+                    continue;
+                }
+                if let Some(cd) = cand.cooldown_info()
+                    && cd.parkable
+                {
+                    record_earliest_park(&mut earliest_park, cd.remaining, &cd.reason);
+                }
+            }
+            let mut last_error: Option<Box<dyn std::error::Error>> = None;
+            for idx in 0..healthy.len() {
+                let cand = &healthy[idx];
+                if idx > 0 && cand.is_cooled() {
+                    if let Some(cd) = cand.cooldown_info()
+                        && cd.parkable
+                    {
+                        record_earliest_park(&mut earliest_park, cd.remaining, &cd.reason);
+                    }
+                    continue;
+                }
+                let route = &routes[cand.route_idx];
+                let mut options = request_options(route.api, route.max_tokens, effort.as_deref())?;
+                if let Some(choice) = tool_choice.clone() {
+                    options = options.with_tool_choice(choice);
+                }
+                let headers = expand_turn_headers(&route.headers, turn_id.as_deref());
+                let mut backoff = ExponentialBuilder::default()
+                    .with_min_delay(Duration::from_secs(1))
+                    .with_max_delay(Duration::from_secs(16))
+                    .with_jitter()
+                    .with_max_times(per_route_retries)
+                    .build();
+                let mut waited = Duration::ZERO;
+                let mut attempt = 0usize;
+                let mut auth_refreshed = false;
+                let mut force_refresh = false;
+                loop {
+                    cancellation.check()?;
+                    let unpooled = attempt > 0 || force_refresh || *force_http1;
+                    let retry_client = if unpooled {
+                        build_client(false, *force_http1).ok()
+                    } else {
+                        None
+                    };
+                    let active_client = retry_client.as_ref().unwrap_or(client);
+                    let refresh_now = std::mem::take(&mut force_refresh);
+                    let result = exchange(
+                        active_client,
+                        route.target.clone(),
+                        request.clone(),
+                        options.clone(),
+                        headers.clone(),
+                        route.auth.as_ref(),
+                        cand.account.as_deref(),
+                        refresh_now,
+                        delta.as_mut().filter(|_| !quiet),
+                    )
+                    .await;
+                    let error = match result {
+                        Ok(mut response) => {
+                            cooldown::clear(&cand.route_cd_key);
+                            if let Some(acct_key) = cand.acct_cd_key.as_deref() {
+                                cooldown::clear(acct_key);
+                            }
+                            if cand.route_idx > 0 {
+                                response.model = Some(route.key.clone());
+                                response.pricing = route.pricing;
+                            }
+                            return Ok(response);
+                        }
+                        Err(error) => error,
+                    };
+                    let Some(failure) = error.downcast_ref::<Failure>() else {
+                        if let Some(acct_key) = cand.acct_cd_key.as_deref()
+                            && let Some(next) = next_healthy_candidate(&healthy, idx + 1)
+                        {
+                            cooldown::mark(
+                                acct_key,
+                                Some(Duration::from_secs(600)),
+                                false,
+                                error.to_string(),
+                            );
+                            emit_retry_event(
+                                retry,
+                                turn_id.as_deref(),
+                                json!({
+                                    "attempt": 1,
+                                    "max_attempts": 0,
+                                    "delay_ms": 0,
+                                    "error": error.to_string(),
+                                    "failover": failover_label(cand, next, &routes),
+                                }),
+                            )?;
+                            last_error = Some(error);
+                            break;
+                        }
+                        last_error = Some(error);
+                        break;
+                    };
+                    match failure {
+                        Failure::ContextOverflow(msg) => {
+                            return Err(Box::new(ContextOverflow(msg.clone()))
+                                as Box<dyn std::error::Error>);
+                        }
+                        Failure::Permanent(_) => {
+                            last_error = Some(error);
+                            break;
+                        }
+                        Failure::AuthRefresh { reason, .. } => {
+                            if route.is_oauth() && !auth_refreshed {
+                                auth_refreshed = true;
+                                force_refresh = true;
+                                emit_retry_event(
+                                    retry,
+                                    turn_id.as_deref(),
+                                    json!({
+                                        "attempt": 1,
+                                        "max_attempts": 1,
+                                        "delay_ms": 0,
+                                        "error": reason,
+                                    }),
+                                )?;
+                                continue;
+                            }
+                            let cd_key = cand.acct_cd_key.as_deref().unwrap_or(&cand.route_cd_key);
+                            if let Some(next) = next_healthy_candidate(&healthy, idx + 1) {
+                                cooldown::mark(
+                                    cd_key,
+                                    Some(Duration::from_secs(600)),
+                                    false,
+                                    reason.clone(),
+                                );
+                                emit_retry_event(
+                                    retry,
+                                    turn_id.as_deref(),
+                                    json!({
+                                        "attempt": 1,
+                                        "max_attempts": 0,
+                                        "delay_ms": 0,
+                                        "error": reason,
+                                        "failover": failover_label(cand, next, &routes),
+                                    }),
+                                )?;
+                            }
+                            last_error = Some(error);
+                            break;
+                        }
+                        Failure::AccountAuth { reason, .. } => {
+                            let cd_key = cand.acct_cd_key.as_deref().unwrap_or(&cand.route_cd_key);
+                            if let Some(next) = next_healthy_candidate(&healthy, idx + 1) {
+                                cooldown::mark(
+                                    cd_key,
+                                    Some(Duration::from_secs(600)),
+                                    false,
+                                    reason.clone(),
+                                );
+                                emit_retry_event(
+                                    retry,
+                                    turn_id.as_deref(),
+                                    json!({
+                                        "attempt": 1,
+                                        "max_attempts": 0,
+                                        "delay_ms": 0,
+                                        "error": reason,
+                                        "failover": failover_label(cand, next, &routes),
+                                    }),
+                                )?;
+                            }
+                            last_error = Some(error);
+                            break;
+                        }
+                        Failure::QuotaLimit {
+                            reason,
+                            delay,
+                            parkable,
+                            ..
+                        } => {
+                            let cd_key = cand.acct_cd_key.as_deref().unwrap_or(&cand.route_cd_key);
+                            if *parkable && let Some(wait) = *delay {
+                                cooldown::mark(
+                                    cd_key,
+                                    Some(wait),
+                                    wait <= MAX_PARK_WAIT,
+                                    reason.clone(),
+                                );
+                                record_earliest_park(&mut earliest_park, wait, reason);
+                            } else if next_healthy_candidate(&healthy, idx + 1).is_some() {
+                                cooldown::mark(
+                                    cd_key,
+                                    Some(Duration::from_secs(900)),
+                                    false,
+                                    reason.clone(),
+                                );
+                            }
+                            if let Some(next) = next_healthy_candidate(&healthy, idx + 1) {
+                                emit_retry_event(
+                                    retry,
+                                    turn_id.as_deref(),
+                                    json!({
+                                        "attempt": 1,
+                                        "max_attempts": 0,
+                                        "delay_ms": 0,
+                                        "error": reason,
+                                        "failover": failover_label(cand, next, &routes),
+                                    }),
+                                )?;
+                                last_error = Some(error);
+                                break;
+                            }
+                            return Err(park_or_error(earliest_park.take(), Some(error)));
+                        }
+                        Failure::RateLimit {
+                            reason,
+                            delay,
+                            no_quick_retry,
+                            ..
+                        } => {
+                            let cd_key = cand.acct_cd_key.as_deref().unwrap_or(&cand.route_cd_key);
+                            if let Some(wait) = *delay
+                                && wait > RETRY_WAIT
+                            {
+                                cooldown::mark(
+                                    cd_key,
+                                    Some(wait),
+                                    wait <= MAX_PARK_WAIT,
+                                    reason.clone(),
+                                );
+                                record_earliest_park(&mut earliest_park, wait, reason);
+                                if let Some(next) = next_healthy_candidate(&healthy, idx + 1) {
+                                    emit_retry_event(
+                                        retry,
+                                        turn_id.as_deref(),
+                                        json!({
+                                            "attempt": 1,
+                                            "max_attempts": 0,
+                                            "delay_ms": 0,
+                                            "error": reason,
+                                            "failover": failover_label(cand, next, &routes),
+                                        }),
+                                    )?;
+                                    last_error = Some(error);
+                                    break;
+                                }
+                                return Err(park_or_error(earliest_park.take(), Some(error)));
+                            }
+                            if let Some(next) = next_healthy_candidate(&healthy, idx + 1) {
+                                cooldown::mark(
+                                    cd_key,
+                                    delay.or(Some(Duration::from_secs(60))),
+                                    delay.is_some(),
+                                    reason.clone(),
+                                );
+                                if let Some(wait) = *delay {
+                                    record_earliest_park(&mut earliest_park, wait, reason);
+                                }
+                                emit_retry_event(
+                                    retry,
+                                    turn_id.as_deref(),
+                                    json!({
+                                        "attempt": 1,
+                                        "max_attempts": 0,
+                                        "delay_ms": 0,
+                                        "error": reason,
+                                        "failover": failover_label(cand, next, &routes),
+                                    }),
+                                )?;
+                                last_error = Some(error);
+                                break;
+                            }
+                            if *no_quick_retry {
+                                last_error = Some(error);
+                                break;
+                            }
+                            let Some(backoff_delay) = backoff.next() else {
+                                cooldown::mark(cd_key, *delay, delay.is_some(), reason.clone());
+                                last_error = Some(error);
+                                break;
+                            };
+                            let sleep_for = delay.unwrap_or(backoff_delay);
+                            if waited + sleep_for > RETRY_WAIT {
+                                cooldown::mark(cd_key, *delay, delay.is_some(), reason.clone());
+                                last_error = Some(error);
+                                break;
+                            }
+                            waited += sleep_for;
+                            attempt += 1;
+                            emit_retry_event(
+                                retry,
+                                turn_id.as_deref(),
+                                json!({
+                                    "attempt": attempt,
+                                    "max_attempts": per_route_retries,
+                                    "delay_ms": sleep_for.as_millis() as u64,
+                                    "error": reason,
+                                }),
+                            )?;
+                            tokio::time::sleep(sleep_for).await;
+                        }
+                        Failure::Transient {
+                            reason,
+                            delay,
+                            http2,
+                            ..
+                        } => {
+                            let downgraded = *http2 && !*force_http1;
+                            if *http2 {
+                                *force_http1 = true;
+                            }
+                            let sleep_for = backoff.next().and_then(|backoff_delay| {
+                                let d = delay.unwrap_or(backoff_delay);
+                                (waited + d <= RETRY_WAIT).then_some(d)
+                            });
+                            let Some(sleep_for) = sleep_for else {
+                                cooldown::mark(&cand.route_cd_key, None, false, reason.clone());
+                                if let Some(next) = next_healthy_candidate(&healthy, idx + 1) {
+                                    emit_retry_event(
+                                        retry,
+                                        turn_id.as_deref(),
+                                        json!({
+                                            "attempt": 1,
+                                            "max_attempts": 0,
+                                            "delay_ms": 0,
+                                            "error": reason,
+                                            "failover": failover_label(cand, next, &routes),
+                                        }),
+                                    )?;
+                                    last_error = Some(error);
+                                    break;
+                                }
+                                cooldown::clear(&cand.route_cd_key);
+                                return Err(park_or_error(earliest_park.take(), Some(error)));
+                            };
+                            waited += sleep_for;
+                            attempt += 1;
+                            let mut payload = json!({
+                                "attempt": attempt,
+                                "max_attempts": per_route_retries,
+                                "delay_ms": sleep_for.as_millis() as u64,
+                                "error": reason,
+                            });
+                            if downgraded {
+                                payload["http1"] = json!(true);
+                            }
+                            emit_retry_event(retry, turn_id.as_deref(), payload)?;
+                            tokio::time::sleep(sleep_for).await;
+                        }
+                    }
+                }
+            }
+            Err(park_or_error(earliest_park, last_error))
         });
         runtime.block_on(async {
             loop {
-                match tokio::time::timeout(CANCEL_POLL, &mut exchange).await {
+                match tokio::time::timeout(CANCEL_POLL, &mut exchange_fut).await {
                     Ok(result) => return result,
                     Err(_) if cancellation.is_cancelled() => {
                         return Err("turn cancelled".into());
@@ -222,29 +829,45 @@ fn expand_turn_headers(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn exchange(
     client: &Client,
     mut target: ServiceTarget,
     request: ChatRequest,
     mut options: ChatOptions,
     mut headers: BTreeMap<String, String>,
-    oauth: Option<&(AuthStore, String)>,
+    auth: Option<&(AuthStore, String, AuthMethod)>,
+    account: Option<&str>,
+    force_refresh: bool,
     mut delta: Option<&mut DeltaSink>,
 ) -> Result<ProviderResponse> {
-    if let Some((auth, provider)) = oauth {
-        let credentials = auth.credentials(provider).await?;
-        if matches!(provider.as_str(), "minimax-code" | "minimax-code-global") {
-            headers.insert(
-                "authorization".into(),
-                format!("Bearer {}", credentials.access_token),
-            );
-            headers.insert("x-mavis-agent-id".into(), "main".into());
-            target.auth = AuthData::from_single("praxis");
-        } else {
-            target.auth = AuthData::from_single(credentials.access_token);
-        }
-        if let Some(account_id) = credentials.account_id {
-            codex_headers(&mut headers, account_id);
+    let mut is_oauth = false;
+    if let Some((store, provider, method)) = auth {
+        match method {
+            AuthMethod::OAuth => {
+                is_oauth = true;
+                let credentials = store
+                    .credentials_for(provider, account, force_refresh)
+                    .await?;
+                if matches!(provider.as_str(), "minimax-code" | "minimax-code-global") {
+                    headers.insert(
+                        "authorization".into(),
+                        format!("Bearer {}", credentials.access_token),
+                    );
+                    headers.insert("x-mavis-agent-id".into(), "main".into());
+                    target.auth = AuthData::from_single("praxis");
+                } else {
+                    target.auth = AuthData::from_single(credentials.access_token);
+                }
+                if let Some(account_id) = credentials.account_id {
+                    codex_headers(&mut headers, account_id);
+                }
+            }
+            AuthMethod::ApiKey => {
+                if let Some(key) = store.api_key_for(provider, account)? {
+                    target.auth = AuthData::from_single(key);
+                }
+            }
         }
     }
     if !headers.is_empty() {
@@ -260,29 +883,45 @@ async fn exchange(
         }
     });
     let started = Instant::now();
-    let mut response = client
-        .exec_chat_stream(target, request, Some(&options))
-        .await
-        .map_err(|error| failed(error, false))?;
+    let mut response = tokio::time::timeout(
+        RESPONSE_TIMEOUT,
+        client.exec_chat_stream(target, request, Some(&options)),
+    )
+    .await
+    .map_err(|_| Failure::Transient {
+        reason: "response timeout".into(),
+        delay: None,
+        message: "model endpoint timed out before responding".into(),
+        http2: false,
+    })?
+    .map_err(|error| Box::new(classify(&error, is_oauth)) as Box<dyn std::error::Error>)?;
     let mut first_token_ms = None;
-    // Once a piece of the reply has been shown, sending the request again
-    // would show it twice.
-    let mut streamed = false;
     let mut calling = false;
-    while let Some(event) = response.stream.next().await {
-        match event.map_err(|error| failed(error, streamed))? {
+    loop {
+        let next = tokio::time::timeout(STREAM_IDLE_TIMEOUT, response.stream.next())
+            .await
+            .map_err(|_| Failure::Transient {
+                reason: "stream idle timeout".into(),
+                delay: None,
+                message: "model stream timed out waiting for data".into(),
+                http2: false,
+            })?;
+        let Some(event) = next else {
+            break;
+        };
+        match event
+            .map_err(|error| Box::new(classify(&error, is_oauth)) as Box<dyn std::error::Error>)?
+        {
             ChatStreamEvent::Chunk(chunk) => {
                 if let Some(sink) = delta.as_deref_mut() {
                     sink(Delta::Text(&chunk.content));
                 }
-                streamed = true;
                 first_token_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
             }
             ChatStreamEvent::ReasoningChunk(chunk) => {
                 if let Some(sink) = delta.as_deref_mut() {
                     sink(Delta::Reasoning(&chunk.content));
                 }
-                streamed = true;
                 first_token_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
             }
             ChatStreamEvent::End(end) => {
@@ -302,7 +941,12 @@ async fn exchange(
             ChatStreamEvent::Start | ChatStreamEvent::Heartbeat => {}
         }
     }
-    Err("model stream ended before completion".into())
+    Err(Box::new(Failure::Transient {
+        reason: "stream ended before completion".into(),
+        delay: None,
+        message: "model stream ended before completion".into(),
+        http2: false,
+    }))
 }
 
 fn request_options(api: ModelApi, max_tokens: usize, effort: Option<&str>) -> Result<ChatOptions> {
@@ -693,6 +1337,7 @@ fn output(
         usage,
         first_token_ms,
         output_limit,
+        ..Default::default()
     })
 }
 
@@ -719,128 +1364,558 @@ fn map_usage(usage: &GenaiUsage, reported: ReportedCache) -> Option<Usage> {
     })
 }
 
-/// A failure that may pass when the same request is sent again, before any
-/// of the reply was streamed.
 #[derive(Debug)]
-struct Transient {
-    /// What went wrong, in one line.
-    reason: String,
-    /// The wait the server asked for.
-    delay: Option<Duration>,
-    /// The error the request fails with when it is not sent again.
-    message: String,
+enum Failure {
+    ContextOverflow(String),
+    AuthRefresh {
+        reason: String,
+        message: String,
+    },
+    AccountAuth {
+        reason: String,
+        message: String,
+    },
+    QuotaLimit {
+        reason: String,
+        delay: Option<Duration>,
+        message: String,
+        parkable: bool,
+    },
+    RateLimit {
+        reason: String,
+        delay: Option<Duration>,
+        message: String,
+        no_quick_retry: bool,
+    },
+    Transient {
+        reason: String,
+        delay: Option<Duration>,
+        message: String,
+        http2: bool,
+    },
+    Permanent(String),
 }
 
-impl fmt::Display for Transient {
+impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
+        match self {
+            Self::ContextOverflow(msg) | Self::Permanent(msg) => f.write_str(msg),
+            Self::AuthRefresh { message, .. }
+            | Self::AccountAuth { message, .. }
+            | Self::QuotaLimit { message, .. }
+            | Self::RateLimit { message, .. }
+            | Self::Transient { message, .. } => f.write_str(message),
+        }
     }
 }
 
-impl std::error::Error for Transient {}
+impl std::error::Error for Failure {}
 
-fn failed(error: genai::Error, streamed: bool) -> Box<dyn std::error::Error> {
-    match transient(&error).filter(|_| !streamed) {
-        Some((reason, delay)) => Box::new(Transient {
-            reason,
-            delay,
-            message: model_error(error).to_string(),
-        }),
-        None => model_error(error),
-    }
+const CONTEXT_OVERFLOW_MARKERS: &[&str] = &[
+    "context_length_exceeded",
+    "context_window_exceeded",
+    "prompt is too long",
+    "maximum context length",
+    "exceeds the context window",
+    "exceeds context window",
+    "input is too long",
+    "input token count",
+    "token limit exceeded",
+    "too many tokens",
+    "reduce the length of the messages",
+    "request too large",
+    "request_too_large",
+];
+
+const QUOTA_EXHAUSTED_MARKERS: &[&str] = &[
+    "insufficient_quota",
+    "insufficient_balance",
+    "credit balance",
+    "payment_required",
+    "billing",
+];
+
+const PERMANENT_MARKERS: &[&str] = &["invalid_request_error"];
+
+const RATE_LIMIT_BODY_TYPES: &[&str] = &[
+    "rate_limit_error",
+    "rate_limit_exceeded",
+    "resource_exhausted",
+];
+
+const TRANSIENT_BODY_TYPES: &[&str] = &[
+    "overloaded_error",
+    "overloaded",
+    "api_error",
+    "server_error",
+    "internal_error",
+    "internal",
+    "unavailable",
+    "deadline_exceeded",
+    "aborted",
+    "engine_overloaded_error",
+];
+
+const HTTP2_MARKERS: &[&str] = &[
+    "http2",
+    "goaway",
+    "go away",
+    "refused_stream",
+    "refused stream",
+    "enhance_your_calm",
+    "stream error",
+    "protocol error",
+    "stream closed",
+    "session closed",
+];
+
+const TRANSIENT_TRANSPORT_MARKERS: &[&str] = &[
+    "connection reset",
+    "connection closed",
+    "connection aborted",
+    "broken pipe",
+    "timed out",
+    "timeout",
+    "unexpected eof",
+    "close_notify",
+    "peer closed connection",
+    "tls handshake eof",
+    "incomplete message",
+    "badrecordmac",
+    "bad_record_mac",
+    "http2",
+    "goaway",
+    "go away",
+    "refused_stream",
+    "refused stream",
+    "enhance_your_calm",
+    "protocol error",
+    "stream_read_error",
+    "stream closed",
+    "session closed",
+    "stream error",
+    "sendrequest",
+    "client error (connect)",
+    "connection error",
+    "error decoding",
+    "error reading",
+    "dns error",
+    "temporary failure in name resolution",
+    "failed to lookup address information",
+];
+
+fn is_context_overflow_text(lower: &str) -> bool {
+    CONTEXT_OVERFLOW_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+fn is_http2_error(lower: &str) -> bool {
+    HTTP2_MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
+fn context_overflow_message() -> String {
+    "model endpoint: the model context window is full (context_length_exceeded); use /fold first, then /compact".into()
 }
 
 /// Why the request may pass when sent again, and the wait the server asked
-/// for: 429, a 5xx, Anthropic's in-stream overload, or a connection that
-/// failed before the reply.
-fn refused(error: &reqwest::Error) -> bool {
-    let mut source = std::error::Error::source(error);
-    while let Some(error) = source {
-        if let Some(io) = error.downcast_ref::<std::io::Error>()
+/// for: 408/425/429/5xx, OAuth 401 refresh, SSE overload/rate-limit errors,
+/// or a transient transport/socket fault anywhere in the source chain.
+fn refused(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(current) = source {
+        if let Some(io) = current.downcast_ref::<std::io::Error>()
             && io.kind() == std::io::ErrorKind::ConnectionRefused
         {
             return true;
         }
-        source = error.source();
+        source = current.source();
     }
     false
 }
 
-fn transient(error: &genai::Error) -> Option<(String, Option<Duration>)> {
+fn transient_transport_chain(root: &(dyn std::error::Error + 'static)) -> Option<String> {
+    if refused(root) {
+        return None;
+    }
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(root);
+    while let Some(current) = source {
+        if let Some(req) = current.downcast_ref::<reqwest::Error>()
+            && (req.is_connect() || req.is_timeout() || req.is_request() || req.is_body())
+        {
+            return Some(req.to_string());
+        }
+        if let Some(io) = current.downcast_ref::<std::io::Error>()
+            && matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::Interrupted
+            )
+        {
+            return Some(io.to_string());
+        }
+        source = current.source();
+    }
+    None
+}
+
+fn transient_text(lower: &str) -> bool {
+    !lower.contains("connection refused")
+        && TRANSIENT_TRANSPORT_MARKERS
+            .iter()
+            .any(|marker| lower.contains(marker))
+}
+
+fn reset_timestamp_delay(value: &Value, now: SystemTime) -> Option<Duration> {
+    let target = if let Some(num) = value.as_f64()
+        && num.is_finite()
+        && num >= 0.0
+    {
+        let secs = if num > 1_000_000_000_000.0 {
+            num / 1000.0
+        } else {
+            num
+        };
+        UNIX_EPOCH.checked_add(Duration::try_from_secs_f64(secs).ok()?)?
+    } else {
+        let trimmed = value.as_str()?.trim();
+        if let Ok(num) = trimmed.parse::<f64>()
+            && num.is_finite()
+            && num >= 0.0
+        {
+            let secs = if num > 1_000_000_000_000.0 {
+                num / 1000.0
+            } else {
+                num
+            };
+            UNIX_EPOCH.checked_add(Duration::try_from_secs_f64(secs).ok()?)?
+        } else if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+            SystemTime::from(dt)
+        } else {
+            return None;
+        }
+    };
+    let delta = target.duration_since(now).unwrap_or_default();
+    (delta <= MAX_RESET_WINDOW).then_some(delta)
+}
+
+fn body_retry_delay_at(value: &Value, now: SystemTime) -> Option<Duration> {
+    match value {
+        Value::Object(map) => {
+            for key in ["retry_after_ms", "retryAfterMs"] {
+                if let Some(ms) = map.get(key).and_then(Value::as_f64)
+                    && ms.is_finite()
+                    && ms >= 0.0
+                {
+                    return Duration::try_from_secs_f64(ms / 1000.0).ok();
+                }
+            }
+            for key in [
+                "retry_after_seconds",
+                "retry_after",
+                "resets_in_seconds",
+                "reset_after_seconds",
+            ] {
+                if let Some(seconds) = map.get(key).and_then(Value::as_f64)
+                    && seconds.is_finite()
+                    && seconds >= 0.0
+                {
+                    return Duration::try_from_secs_f64(seconds).ok();
+                }
+            }
+            for key in ["resets_at", "reset_at"] {
+                if let Some(val) = map.get(key)
+                    && let Some(delay) = reset_timestamp_delay(val, now)
+                {
+                    return Some(delay);
+                }
+            }
+            map.values().find_map(|v| body_retry_delay_at(v, now))
+        }
+        Value::Array(items) => items.iter().find_map(|v| body_retry_delay_at(v, now)),
+        _ => None,
+    }
+}
+
+fn body_retry_delay(value: &Value) -> Option<Duration> {
+    body_retry_delay_at(value, SystemTime::now())
+}
+
+fn extract_json_retry_delay(raw: &str) -> Option<Duration> {
+    for (idx, _) in raw.match_indices('{') {
+        if let Some(Ok(value)) = serde_json::Deserializer::from_str(&raw[idx..])
+            .into_iter::<Value>()
+            .next()
+            && let Some(delay) = body_retry_delay(&value)
+        {
+            return Some(delay);
+        }
+    }
+    None
+}
+
+fn classify_chat_response(body: &Value, raw_message: &str) -> Failure {
+    let body_lower = body.to_string().to_ascii_lowercase();
+    if is_context_overflow_text(&body_lower) {
+        return Failure::ContextOverflow(context_overflow_message());
+    }
+    let delay = body_retry_delay(body);
+    if body_lower.contains("usage_limit_reached") {
+        return Failure::QuotaLimit {
+            reason: "usage_limit_reached".into(),
+            delay,
+            message: raw_message.to_owned(),
+            parkable: delay.is_some(),
+        };
+    }
+    if QUOTA_EXHAUSTED_MARKERS
+        .iter()
+        .any(|marker| body_lower.contains(marker))
+    {
+        return Failure::QuotaLimit {
+            reason: "quota_exhausted".into(),
+            delay,
+            message: raw_message.to_owned(),
+            parkable: delay.is_some(),
+        };
+    }
+    if PERMANENT_MARKERS
+        .iter()
+        .any(|marker| body_lower.contains(marker))
+    {
+        return Failure::Permanent(format!("model stream failed: {raw_message}"));
+    }
+    let kind = ["/error/type", "/error/code", "/error/status"]
+        .into_iter()
+        .filter_map(|ptr| body.pointer(ptr)?.as_str())
+        .map(str::to_ascii_lowercase);
+    for k in kind {
+        if RATE_LIMIT_BODY_TYPES.contains(&k.as_str()) {
+            return Failure::RateLimit {
+                reason: k,
+                delay,
+                message: raw_message.to_owned(),
+                no_quick_retry: false,
+            };
+        }
+        if TRANSIENT_BODY_TYPES.contains(&k.as_str()) {
+            return Failure::Transient {
+                reason: k,
+                delay,
+                message: raw_message.to_owned(),
+                http2: false,
+            };
+        }
+    }
+    Failure::Permanent(format!("model stream failed: {raw_message}"))
+}
+
+fn classify(error: &genai::Error, is_oauth: bool) -> Failure {
+    let raw_message = error.to_string();
+    let raw_lower = raw_message.to_ascii_lowercase();
+    if is_context_overflow_text(&raw_lower) {
+        return Failure::ContextOverflow(context_overflow_message());
+    }
     // The streaming path reports a failed status or connection inside
     // `WebStream`.
-    let error = match error {
-        genai::Error::WebStream { error, .. } => match error.downcast_ref::<genai::Error>() {
-            Some(error) => error,
-            None => {
-                let error = error.downcast_ref::<reqwest::Error>()?;
-                // Nothing listening at the address is a wrong `base_url` or a
-                // stopped gateway; waiting a minute would only delay the error.
-                if refused(error) {
-                    return None;
+    let unwrapped = match error {
+        genai::Error::WebStream { error: inner, .. } => {
+            match inner.downcast_ref::<genai::Error>() {
+                Some(inner_genai) => inner_genai,
+                None => {
+                    let inner_lower = inner.to_string().to_ascii_lowercase();
+                    if is_context_overflow_text(&inner_lower) {
+                        return Failure::ContextOverflow(context_overflow_message());
+                    }
+                    if let Some(reason) = transient_transport_chain(inner.as_ref())
+                        .or_else(|| transient_text(&inner_lower).then(|| inner.to_string()))
+                    {
+                        return Failure::Transient {
+                            reason,
+                            delay: None,
+                            message: raw_message,
+                            http2: is_http2_error(&inner_lower) || is_http2_error(&raw_lower),
+                        };
+                    }
+                    return Failure::Permanent(format!("model stream failed: {raw_message}"));
                 }
-                return (error.is_connect()
-                    || error.is_timeout()
-                    || error.is_request()
-                    || error.is_body())
-                .then(|| (error.to_string(), None));
             }
-        },
-        genai::Error::ChatResponse { body, .. } => {
-            return (body.pointer("/error/type") == Some(&json!("overloaded_error")))
-                .then(|| ("overloaded_error".to_owned(), None));
         }
-        error => error,
+        other => other,
     };
-    let status = error.status()?;
-    if !matches!(status.as_u16(), 429 | 500 | 502..=504 | 529) {
-        return None;
+    if let genai::Error::ChatResponse { body, .. } = unwrapped {
+        return classify_chat_response(body, &raw_message);
     }
-    let headers = error.headers();
-    let header = |name| headers?.get(name)?.to_str().ok();
-    // A spent quota answers 429 too, and stays spent.
-    let text = error.to_string();
-    if header("x-should-retry") == Some("false")
-        || [
-            "insufficient_quota",
-            "usage_limit_reached",
-            "context_length_exceeded",
-            "invalid_request_error",
-        ]
-        .iter()
-        .any(|code| text.contains(code))
+    if let Some(status) = unwrapped.status() {
+        let code = status.as_u16();
+        if code == 413 {
+            return Failure::ContextOverflow(context_overflow_message());
+        }
+        if code == 401 {
+            if is_oauth {
+                return Failure::AuthRefresh {
+                    reason: "HTTP 401 · refreshing credential".into(),
+                    message: raw_message,
+                };
+            }
+            return Failure::AccountAuth {
+                reason: "HTTP 401".into(),
+                message: raw_message,
+            };
+        }
+        if code == 403 {
+            return Failure::AccountAuth {
+                reason: "HTTP 403".into(),
+                message: raw_message,
+            };
+        }
+        let headers = unwrapped.headers();
+        let header = |name| headers?.get(name)?.to_str().ok();
+        let body_delay = extract_json_retry_delay(&raw_message);
+        let delay = headers.and_then(|h| server_delay(h, code)).or(body_delay);
+        if code == 402
+            || raw_lower.contains("usage_limit_reached")
+            || QUOTA_EXHAUSTED_MARKERS
+                .iter()
+                .any(|marker| raw_lower.contains(marker))
+        {
+            return Failure::QuotaLimit {
+                reason: format!("HTTP {status}"),
+                delay,
+                message: raw_message,
+                parkable: delay.is_some(),
+            };
+        }
+        if code == 429 {
+            return Failure::RateLimit {
+                reason: format!("HTTP {status}"),
+                delay,
+                message: raw_message,
+                no_quick_retry: header("x-should-retry") == Some("false"),
+            };
+        }
+        if matches!(code, 408 | 425 | 500..=599) {
+            if header("x-should-retry") == Some("false")
+                || PERMANENT_MARKERS
+                    .iter()
+                    .any(|marker| raw_lower.contains(marker))
+            {
+                return Failure::Permanent(format!("model stream failed: {raw_message}"));
+            }
+            return Failure::Transient {
+                reason: format!("HTTP {status}"),
+                delay,
+                message: raw_message,
+                http2: is_http2_error(&raw_lower),
+            };
+        }
+        return Failure::Permanent(format!("model stream failed: {raw_message}"));
+    }
+    if let Some(reason) = transient_transport_chain(unwrapped)
+        .or_else(|| transient_text(&raw_lower).then(|| raw_message.clone()))
     {
-        return None;
+        return Failure::Transient {
+            reason,
+            delay: None,
+            message: raw_message,
+            http2: is_http2_error(&raw_lower),
+        };
     }
-    Some((format!("HTTP {status}"), headers.and_then(server_delay)))
+    Failure::Permanent(format!("model stream failed: {raw_message}"))
 }
 
-/// The wait asked by `retry-after-ms`, or `retry-after` in seconds or as a date.
-fn server_delay(headers: &HeaderMap) -> Option<Duration> {
+fn parse_reset_header_at(raw: &str, now: SystemTime) -> Option<Duration> {
+    let trimmed = raw.trim();
+    if let Ok(num) = trimmed.parse::<f64>()
+        && num.is_finite()
+        && num >= 0.0
+    {
+        let secs = if num > 1_000_000_000_000.0 {
+            num / 1000.0
+        } else {
+            num
+        };
+        if num > 1_000_000_000.0 {
+            let target = UNIX_EPOCH.checked_add(Duration::try_from_secs_f64(secs).ok()?)?;
+            let delta = target.duration_since(now).unwrap_or_default();
+            return (delta <= MAX_RESET_WINDOW).then_some(delta);
+        }
+        return Duration::try_from_secs_f64(secs).ok();
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        let delta = SystemTime::from(dt).duration_since(now).unwrap_or_default();
+        return (delta <= MAX_RESET_WINDOW).then_some(delta);
+    }
+    None
+}
+
+/// The wait asked by `retry-after-ms`, `retry-after`, or rate-limit reset headers.
+fn server_delay(headers: &HeaderMap, status: u16) -> Option<Duration> {
+    server_delay_at(headers, status, SystemTime::now())
+}
+
+fn server_delay_at(headers: &HeaderMap, status: u16, now: SystemTime) -> Option<Duration> {
     let header = |name| headers.get(name)?.to_str().ok();
-    if let Some(ms) = header("retry-after-ms").and_then(|ms| ms.trim().parse::<f64>().ok()) {
+    if let Some(ms) = header("retry-after-ms").and_then(|ms| ms.trim().parse::<f64>().ok())
+        && ms.is_finite()
+        && ms >= 0.0
+    {
         return Duration::try_from_secs_f64(ms / 1000.0).ok();
     }
-    let after = header("retry-after")?.trim();
-    match after.parse() {
-        Ok(seconds) => Some(Duration::from_secs(seconds)),
-        Err(_) => Some(
-            httpdate::parse_http_date(after)
-                .ok()?
-                .duration_since(SystemTime::now())
-                .unwrap_or_default(),
-        ),
+    if let Some(after) = header("retry-after").map(str::trim) {
+        if let Ok(seconds) = after.parse::<f64>()
+            && seconds.is_finite()
+            && seconds >= 0.0
+        {
+            return Duration::try_from_secs_f64(seconds).ok();
+        }
+        if let Ok(at) = httpdate::parse_http_date(after) {
+            return Some(at.duration_since(now).unwrap_or_default());
+        }
     }
-}
-
-fn model_error(error: genai::Error) -> Box<dyn std::error::Error> {
-    let error = error.to_string();
-    if error.contains("context_length_exceeded") {
-        "model endpoint: the model context window is full (context_length_exceeded); use /fold first, then /compact"
-            .into()
-    } else {
-        format!("model stream failed: {error}").into()
+    if status == 429 {
+        let mut exhausted_max: Option<Duration> = None;
+        let mut any_max: Option<Duration> = None;
+        for (remaining_name, reset_name) in [
+            (
+                "x-ratelimit-remaining-requests",
+                "x-ratelimit-reset-requests",
+            ),
+            ("x-ratelimit-remaining-tokens", "x-ratelimit-reset-tokens"),
+        ] {
+            if let Some(raw) = header(reset_name)
+                && let Ok(dur) = humantime::parse_duration(raw.trim())
+            {
+                any_max = Some(any_max.map_or(dur, |prev| prev.max(dur)));
+                let exhausted = header(remaining_name)
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .is_none_or(|rem| rem == 0);
+                if exhausted {
+                    exhausted_max = Some(exhausted_max.map_or(dur, |prev| prev.max(dur)));
+                }
+            }
+        }
+        if let Some(dur) = exhausted_max.or(any_max) {
+            return Some(dur);
+        }
+        let reset_at_max = [
+            "anthropic-ratelimit-unified-reset",
+            "x-codex-primary-reset-at",
+            "x-codex-secondary-reset-at",
+            "x-ratelimit-reset",
+        ]
+        .into_iter()
+        .filter_map(|name| header(name).and_then(|raw| parse_reset_header_at(raw, now)))
+        .max();
+        if let Some(dur) = reset_at_max {
+            return Some(dur);
+        }
     }
+    None
 }
 
 #[cfg(test)]
@@ -899,13 +1974,15 @@ mod tests {
         });
         let mut chat = Chat::new(
             RuntimeModel {
+                key: "m".into(),
                 id: "m".into(),
                 api,
                 base_url: Some(url),
                 api_key: Some("key".into()),
                 max_tokens: 1024,
                 headers: BTreeMap::new(),
-                oauth: None,
+                auth: None,
+                pricing: None,
             },
             effort.map(str::to_owned),
         )
@@ -984,5 +2061,253 @@ mod tests {
         codex_headers(&mut headers, "acct-test".into());
         assert_eq!(headers["chatgpt-account-id"], "acct-test");
         assert_eq!(headers["originator"], "praxis");
+    }
+
+    #[test]
+    fn retry_classification_covers_body_errors_transport_and_delay() {
+        assert_eq!(
+            body_retry_delay(&json!({"error": {"retry_after_seconds": 3.2}})),
+            Some(Duration::from_secs_f64(3.2))
+        );
+        assert_eq!(
+            body_retry_delay(&json!({"error": {"retry_after_seconds": 999}})),
+            Some(Duration::from_secs(999))
+        );
+        assert!(transient_text(
+            "peer closed connection without sending tls close_notify"
+        ));
+        assert!(!transient_text("tcp connect error: connection refused"));
+
+        let overload = classify_chat_response(
+            &json!({"error": {"type": "rate_limit_error", "retry_after_seconds": 2}}),
+            "raw",
+        );
+        assert!(matches!(
+            overload,
+            Failure::RateLimit {
+                ref reason,
+                delay: Some(d),
+                ..
+            } if reason == "rate_limit_error" && d == Duration::from_secs(2)
+        ));
+
+        let quota = classify_chat_response(
+            &json!({"error": {"type": "rate_limit_error", "message": "insufficient_quota"}}),
+            "raw",
+        );
+        assert!(matches!(
+            quota,
+            Failure::QuotaLimit {
+                parkable: false,
+                delay: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn parses_reset_headers_timestamps_http2_and_overflow() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        assert_eq!(
+            body_retry_delay_at(&json!({"error": {"resets_in_seconds": 42}}), now),
+            Some(Duration::from_secs(42))
+        );
+        assert_eq!(
+            body_retry_delay_at(&json!({"error": {"resets_at": 1_700_000_120}}), now),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(
+            body_retry_delay_at(&json!({"error": {"resets_at": 1_700_000_090_000.0}}), now),
+            Some(Duration::from_secs(90))
+        );
+        assert_eq!(
+            body_retry_delay_at(
+                &json!({"error": {"resets_at": "2023-11-14T22:18:20Z"}}),
+                now
+            ),
+            Some(Duration::from_secs(300))
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-ratelimit-reset-requests", "2m30s".parse().unwrap());
+        assert_eq!(
+            server_delay_at(&headers, 429, now),
+            Some(Duration::from_secs(150))
+        );
+
+        let mut headers2 = HeaderMap::new();
+        headers2.insert(
+            "anthropic-ratelimit-unified-reset",
+            "1700000240".parse().unwrap(),
+        );
+        assert_eq!(
+            server_delay_at(&headers2, 429, now),
+            Some(Duration::from_secs(240))
+        );
+
+        let mut split_headers = HeaderMap::new();
+        split_headers.insert("x-ratelimit-remaining-requests", "100".parse().unwrap());
+        split_headers.insert("x-ratelimit-reset-requests", "1s".parse().unwrap());
+        split_headers.insert("x-ratelimit-remaining-tokens", "0".parse().unwrap());
+        split_headers.insert("x-ratelimit-reset-tokens", "10m".parse().unwrap());
+        assert_eq!(
+            server_delay_at(&split_headers, 429, now),
+            Some(Duration::from_secs(600))
+        );
+
+        let mut codex_headers = HeaderMap::new();
+        codex_headers.insert("x-codex-primary-reset-at", "1700000030".parse().unwrap());
+        codex_headers.insert("x-codex-secondary-reset-at", "1700000300".parse().unwrap());
+        assert_eq!(
+            server_delay_at(&codex_headers, 429, now),
+            Some(Duration::from_secs(300))
+        );
+
+        assert!(
+            park_or_error(
+                Some((
+                    Instant::now() + Duration::from_secs(300),
+                    Duration::from_secs(300),
+                    "429".into(),
+                )),
+                None,
+            )
+            .downcast_ref::<QuotaParked>()
+            .is_some()
+        );
+        let elapsed = park_or_error(
+            Some((
+                Instant::now() - Duration::from_secs(1),
+                Duration::from_secs(60),
+                "429".into(),
+            )),
+            None,
+        );
+        let parked = elapsed.downcast_ref::<QuotaParked>().unwrap();
+        assert_eq!(parked.wait, Duration::ZERO);
+        let over_24h = park_or_error(
+            Some((
+                Instant::now() + MAX_PARK_WAIT,
+                Duration::from_secs(10 * 86_400),
+                "monthly cap".into(),
+            )),
+            None,
+        );
+        assert!(over_24h.downcast_ref::<QuotaParked>().is_none());
+        assert!(over_24h.to_string().contains("> 24h max auto-park"));
+
+        let mut huge_slot = None;
+        record_earliest_park(
+            &mut huge_slot,
+            Duration::from_secs(10_000_000_000_000_000_000),
+            "huge",
+        );
+        let huge_err = park_or_error(huge_slot, None);
+        assert!(huge_err.downcast_ref::<QuotaParked>().is_none());
+        assert!(huge_err.to_string().contains("> 24h max auto-park"));
+
+        let mut parkable_wins_slot = None;
+        record_earliest_park(
+            &mut parkable_wins_slot,
+            Duration::from_secs(48 * 3600),
+            "48h",
+        );
+        record_earliest_park(
+            &mut parkable_wins_slot,
+            Duration::from_secs(24 * 3600),
+            "24h",
+        );
+        let parkable_err = park_or_error(parkable_wins_slot, None);
+        assert!(parkable_err.downcast_ref::<QuotaParked>().is_some());
+
+        let mut shorter_unparkable_slot = None;
+        record_earliest_park(
+            &mut shorter_unparkable_slot,
+            Duration::from_secs(48 * 3600),
+            "48h",
+        );
+        record_earliest_park(
+            &mut shorter_unparkable_slot,
+            Duration::from_secs(36 * 3600),
+            "36h",
+        );
+        let shorter_err = park_or_error(shorter_unparkable_slot, None);
+        assert!(shorter_err.downcast_ref::<QuotaParked>().is_none());
+        assert!(shorter_err.to_string().contains("reset in 36h"));
+
+        assert_eq!(
+            extract_json_retry_delay(
+                r#"HTTP 429 Too Many Requests: {"error":{"code":"usage_limit_reached","resets_in_seconds":180}}"#
+            ),
+            Some(Duration::from_secs(180))
+        );
+        assert!(is_http2_error(
+            "client error (sendrequest): http2 error: stream error received"
+        ));
+        assert!(is_context_overflow_text(
+            "prompt is too long: 210000 tokens"
+        ));
+
+        let usage_limit = classify_chat_response(
+            &json!({"error": {"code": "usage_limit_reached", "resets_at": 1_900_000_000}}),
+            "raw",
+        );
+        assert!(matches!(usage_limit, Failure::QuotaLimit { .. }));
+        let billing =
+            classify_chat_response(&json!({"error": {"code": "insufficient_balance"}}), "raw");
+        assert!(matches!(
+            billing,
+            Failure::QuotaLimit {
+                parkable: false,
+                delay: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn waited_cooled_candidate_does_not_park_on_subsequent_401() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            stream
+                .write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+        });
+        let mut chat = Chat::new(
+            RuntimeModel {
+                key: "cooled-wait-test".into(),
+                id: "m".into(),
+                api: ModelApi::OpenaiCompletions,
+                base_url: Some(url),
+                api_key: Some("k".into()),
+                max_tokens: 1024,
+                headers: BTreeMap::new(),
+                auth: None,
+                pricing: None,
+            },
+            None,
+        )
+        .unwrap();
+        let cd_key = chat.primary.cooldown_key();
+        cooldown::mark(&cd_key, Some(Duration::from_secs(1)), true, "429".into());
+        let err = chat
+            .respond(json!({
+                "instructions": "hi",
+                "input": [{"role": "user", "content": "hi"}],
+                "tools": []
+            }))
+            .unwrap_err();
+        cooldown::clear(&cd_key);
+        server.join().unwrap();
+        assert!(err.downcast_ref::<QuotaParked>().is_none(), "{err}");
     }
 }

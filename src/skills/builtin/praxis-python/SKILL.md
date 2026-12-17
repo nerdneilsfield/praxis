@@ -33,6 +33,12 @@ if test_code:
 
 A subprocess that itself calls `praxis host` needs `pass_fds=[99]` (pass it to `create_subprocess_exec` too). Use `create_subprocess_shell` for a command string.
 
+## Third-party packages
+
+The persistent `python` interpreter runs the configured or system `python3` with only the standard library and `praxis` (no managed venv). When a task needs third-party packages, invoke a subprocess using the workspace's existing environment if present (for example `.venv/bin/python`, `uv run ...`, `conda`, or `pixi`), or run one-off packages with `uv run --with <pkg> python -c ...` (or `uv run --with <pkg> script.py`, repeating `--with` for multiple packages).
+
+If downloading uncached packages or reading caches outside the sandbox is blocked, re-run with `escalate: true` and a one-line `justification` (an escalated call runs once in a fresh process).
+
 ## Background processes
 
 `praxis.process.start(command)` runs the command with the session's shell as a background process of this turn and returns a `Process` (`taskId`, `outputId`). It keeps running across calls and is stopped when the turn ends (or with `stop()`). `read(offset=...)` returns a `Chunk` (`text`, `nextOffset`, `eof`, `exitCode`, `running`, `capped`; 8 KiB per read by default; `limit` above 64 KiB is cut to 64 KiB and `capped` is then true; `eof` means the read reached the end of the log so far). `wait(timeout=None)` polls until exit and returns the exit code (`TimeoutError` on timeout); `stop()` returns the exit code. From Bash: `praxis host process start|read|stop`.
