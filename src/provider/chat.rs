@@ -100,6 +100,8 @@ fn destination(config: &mut RuntimeModel) -> Result<ServiceTarget> {
         ModelApi::OpenaiCompletions => AdapterKind::OpenAI,
         ModelApi::AnthropicMessages => AdapterKind::Anthropic,
         ModelApi::OpenaiCodexResponses => AdapterKind::OpenAIResp,
+        ModelApi::GoogleGenerativeAi => AdapterKind::Gemini,
+        ModelApi::GoogleInteractions => AdapterKind::GeminiIx,
     };
     let (model, mut url) = runtime_model_url(config)?;
     let api_key = take_auth_headers(&mut config.headers)

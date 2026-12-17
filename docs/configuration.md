@@ -26,7 +26,7 @@
 
 同一 provider 支持保存多个账户。传入 `--account <NAME>`（非空且不含 `@` 与空白字符）会把凭据写入 `auth.json` 的 `<provider>@<NAME>` 键，省略时写入 `<provider>` 键。为保持 `auth.json` 与 Pi 凭据格式兼容，全局启用账户选择单独保存在同目录的 `active-accounts.json`（Unix 下同样设为 `0600`，未指定时默认使用 `<provider>` 键）。`praxis auth login` 完成后自动激活该账户，`praxis auth use <provider> [--account <NAME>]` 用于切换启用账户，OAuth 令牌刷新也会写回当时读取的账户条目。
 
-自定义 provider 可运行 `praxis auth login --custom [ID] [--base-url URL] [--api FORMAT]` 接入（`ID` 非空且不含 `/`、`@` 与空白字符，可与 `--account` 同用），或在 TUI 的 `/login` 选择框中选择 `custom provider`。未提供的参数会在终端交互提示输入；`--api` 支持 `openai-responses`、`openai-completions` 与 `anthropic-messages`。先请求 `GET <baseUrl>/models`（读取 `data[].id`、`display_name`，以及 provider 报告的上下文窗口 `context_length`、`context_window`、`max_model_len`、`max_input_tokens` 或 `max_context_length`）同步模型列表，成功后再将密钥按 API key 账户写入 `auth.json` 并激活，`baseUrl`、`api` 与模型列表写入 `models.json`。运行 `praxis models --refresh` 会重新同步自定义 provider 的模型列表，并保留已有条目中手动填写的名称、上下文窗口、输出上限与价格字段。
+自定义 provider 可运行 `praxis auth login --custom [ID] [--base-url URL] [--api FORMAT]` 接入（`ID` 非空且不含 `/`、`@` 与空白字符，可与 `--account` 同用），或在 TUI 的 `/login` 选择框中选择 `custom provider`。未提供的参数会在终端交互提示输入；`--api` 支持 `openai-responses`、`openai-completions`、`anthropic-messages`、`google-generative-ai` 与 `google-interactions`（后两者的 `/models` 响应格式不同，无法自动同步模型列表，请直接在 `models.json` 中配置）。先请求 `GET <baseUrl>/models`（读取 `data[].id`、`display_name`，以及 provider 报告的上下文窗口 `context_length`、`context_window`、`max_model_len`、`max_input_tokens` 或 `max_context_length`）同步模型列表，成功后再将密钥按 API key 账户写入 `auth.json` 并激活，`baseUrl`、`api` 与模型列表写入 `models.json`。运行 `praxis models --refresh` 会重新同步自定义 provider 的模型列表，并保留已有条目中手动填写的名称、上下文窗口、输出上限与价格字段。
 
 ### OAuth 账户
 
@@ -213,7 +213,7 @@ command = "if ! git diff --quiet --check; then echo 'whitespace errors: run carg
 }
 ```
 
-目录中的模型统一以 `<provider>/<id>` 注册；通过 `[model].name`、`--model`、`PRAXIS_MODEL` 或 `/model` 选择时可传入 `<provider>/<id>`，当某个 `id` 在目录中唯一时可直接传 `<id>`。每个 provider 支持配置 `name`、`baseUrl`、`defaultModel`、`api`、`apiKey`、`apiKeyEnv` 与 `headers`，单个模型条目可覆盖 `baseUrl` 与 `api`，并配置 `name`、`contextWindow`、`maxTokens` 与 `cost`；未配置时先按[模型元数据](#上下文窗口与价格的默认来源)补齐，仍无数据时 `contextWindow` 取 `128000`、`maxTokens` 取 `16384`、价格为未知；`api` 可取 `"openai-responses"`、`"openai-completions"`、`"anthropic-messages"` 或 `"openai-codex-responses"`。
+目录中的模型统一以 `<provider>/<id>` 注册；通过 `[model].name`、`--model`、`PRAXIS_MODEL` 或 `/model` 选择时可传入 `<provider>/<id>`，当某个 `id` 在目录中唯一时可直接传 `<id>`。每个 provider 支持配置 `name`、`baseUrl`、`defaultModel`、`api`、`apiKey`、`apiKeyEnv` 与 `headers`，单个模型条目可覆盖 `baseUrl` 与 `api`，并配置 `name`、`contextWindow`、`maxTokens` 与 `cost`；未配置时先按[模型元数据](#上下文窗口与价格的默认来源)补齐，仍无数据时 `contextWindow` 取 `128000`、`maxTokens` 取 `16384`、价格为未知；`api` 可取 `"openai-responses"`、`"openai-completions"`、`"anthropic-messages"`、`"google-generative-ai"`（Gemini `generateContent`）、`"google-interactions"`（Gemini Interactions API）或 `"openai-codex-responses"`。
 
 `apiKey` 与 `headers` 字段值支持 `$VAR` / `${VAR}` 与 `~` 展开，也支持以 `!` 开头通过 `/bin/sh -c <cmd>` 取值（如 `"!pass show api/openai"`，取标准输出并去除首尾空白）。`models.json` 引用到的环境变量名会自动加入子进程环境变量过滤清单，防止模型执行的命令或本地 MCP 服务读取用户密钥，展开后的凭据与请求头值也不会写入 `history.db`。`cost` 下的 `input`、`cacheRead`、`cacheWrite` 与 `output` 单位均为美元 / 百万 token。
 

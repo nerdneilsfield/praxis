@@ -316,6 +316,10 @@ pub enum ModelApi {
     AnthropicMessages,
     #[serde(rename = "openai-codex-responses")]
     OpenaiCodexResponses,
+    #[serde(rename = "google-generative-ai")]
+    GoogleGenerativeAi,
+    #[serde(rename = "google-interactions")]
+    GoogleInteractions,
 }
 
 impl ModelApi {
@@ -325,6 +329,8 @@ impl ModelApi {
             Self::OpenaiCompletions => "openai-completions",
             Self::AnthropicMessages => "anthropic-messages",
             Self::OpenaiCodexResponses => "openai-codex-responses",
+            Self::GoogleGenerativeAi => "google-generative-ai",
+            Self::GoogleInteractions => "google-interactions",
         }
     }
 }
@@ -334,8 +340,10 @@ pub fn parse_custom_api(raw: &str) -> Result<ModelApi> {
         "openai-responses" => Ok(ModelApi::OpenaiResponses),
         "openai-completions" => Ok(ModelApi::OpenaiCompletions),
         "anthropic-messages" => Ok(ModelApi::AnthropicMessages),
+        "google-generative-ai" => Ok(ModelApi::GoogleGenerativeAi),
+        "google-interactions" => Ok(ModelApi::GoogleInteractions),
         other => Err(format!(
-            "unsupported API format {other:?}; expected openai-responses, openai-completions, or anthropic-messages"
+            "unsupported API format {other:?}; expected openai-responses, openai-completions, anthropic-messages, google-generative-ai, or google-interactions"
         )
         .into()),
     }

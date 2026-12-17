@@ -380,7 +380,7 @@ enum AuthAction {
         /// Provider endpoint base URL
         #[arg(long, requires = "custom")]
         base_url: Option<String>,
-        /// API format: openai-responses, openai-completions, or anthropic-messages
+        /// API format: openai-responses, openai-completions, anthropic-messages, google-generative-ai, or google-interactions
         #[arg(long, requires = "custom")]
         api: Option<String>,
     },

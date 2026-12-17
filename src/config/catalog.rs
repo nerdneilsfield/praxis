@@ -403,6 +403,11 @@ async fn fetch_custom_models(
                     req = req.header("authorization", format!("Bearer {key}"));
                 }
             }
+            ModelApi::GoogleGenerativeAi | ModelApi::GoogleInteractions => {
+                if let Some(key) = api_key {
+                    req = req.header("x-goog-api-key", key);
+                }
+            }
             ModelApi::OpenaiCodexResponses => unreachable!(),
         }
         for (name, value) in headers {
