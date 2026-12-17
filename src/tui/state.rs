@@ -431,7 +431,7 @@ pub struct Tab {
     log: Vec<(i64, Note)>,
     calls: HashMap<String, (&'static str, String)>,
     last_answer: Option<String>,
-    last_assistant_turn: Option<String>,
+    turn_answers: HashMap<String, String>,
     /// The time of the latest event, as RFC 3339. A streamed answer
     /// takes it too: it follows that event closely.
     clock: String,
@@ -523,7 +523,7 @@ impl Tab {
             last_answer: None,
             last_cursor: 0,
             log: Vec::new(),
-            last_assistant_turn: None,
+            turn_answers: HashMap::new(),
             clock: String::new(),
             plain_result: false,
             plain_turn: false,
@@ -706,7 +706,15 @@ impl Tab {
         if !rest.trim().is_empty() {
             self.answer(rest.to_owned());
         }
-        !stream.text.trim().is_empty()
+        if !stream.text.trim().is_empty() {
+            self.last_answer = Some(stream.text.clone());
+            if let Some(turn) = &self.turn_id {
+                self.turn_answers.insert(turn.clone(), stream.text);
+            }
+            true
+        } else {
+            false
+        }
     }
 
     /// An assistant message that is complete. What the deltas already wrote
@@ -826,14 +834,11 @@ impl Tab {
                     self.flush_stream();
                 } else {
                     let combined = texts.join("\n\n");
-                    let already_finished = self.ended_turns.contains(&event.turn)
-                        && self.last_assistant_turn.as_deref() == Some(event.turn.as_str());
-                    if !already_finished
-                        && (self.last_assistant_turn.as_deref() != Some(event.turn.as_str())
-                            || self.last_answer.as_deref() != Some(combined.as_str()))
+                    if self.turn_answers.get(&event.turn).map(String::as_str)
+                        != Some(combined.as_str())
                     {
                         self.assistant_message(&combined);
-                        self.last_assistant_turn = Some(event.turn.clone());
+                        self.turn_answers.insert(event.turn.clone(), combined);
                     } else {
                         self.discard_stream();
                     }
@@ -931,18 +936,15 @@ impl Tab {
                         self.plain_result = false;
                     }
                 } else if !text.is_empty() {
-                    if self.last_assistant_turn.as_deref() != Some(event.turn.as_str())
-                        || self.last_answer.as_deref() != Some(text)
-                    {
+                    if self.turn_answers.get(&event.turn).map(String::as_str) != Some(text) {
                         self.assistant_message(text);
-                        self.last_assistant_turn = Some(event.turn.clone());
+                        self.turn_answers
+                            .insert(event.turn.clone(), text.to_owned());
                     } else {
                         self.discard_stream();
                     }
-                } else if self.last_assistant_turn.as_deref() != Some(event.turn.as_str())
-                    && self.flush_stream()
-                {
-                    self.last_assistant_turn = Some(event.turn.clone());
+                } else if !self.turn_answers.contains_key(&event.turn) {
+                    self.flush_stream();
                 }
                 self.plain_turn = false;
                 self.end = None;
@@ -1159,15 +1161,26 @@ impl Tab {
     pub fn watch(&mut self, event: Event) -> Vec<Effect> {
         let kind = event.kind.clone();
         let turn = event.turn.clone();
+        let terminal = matches!(
+            kind.as_str(),
+            "turn_finished" | "turn_failed" | "turn_cancelled"
+        );
+        if terminal && event.seq > self.last_seq + 1 {
+            self.ended_turns.insert(turn.clone());
+            self.unseen = Some(if kind == "turn_failed" {
+                Unseen::Failed
+            } else {
+                Unseen::Done
+            });
+            if self.busy && self.turn_id.as_deref().is_none_or(|id| id == turn) {
+                self.ended(None);
+            }
+            return Vec::new();
+        }
         let last_seq = self.last_seq;
         let fresh = self.apply(event);
         self.last_seq = last_seq;
-        if matches!(
-            kind.as_str(),
-            "turn_finished" | "turn_failed" | "turn_cancelled"
-        ) && self.busy
-            && self.turn_id.as_deref().is_none_or(|id| id == turn)
-        {
+        if terminal && self.busy && self.turn_id.as_deref().is_none_or(|id| id == turn) {
             self.ended(None);
         }
         match &self.session {

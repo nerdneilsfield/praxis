@@ -3984,6 +3984,47 @@ fn watch_turn_finished_before_all_multi_round_model_outputs_does_not_duplicate()
     ));
     tab.apply(event(5, "t1", "turn_finished", json!({"text": "FINAL-B"})));
 
+    let timeline: Vec<String> = tab
+        .cells
+        .iter()
+        .filter_map(|cell| match cell {
+            Cell::Assistant { text, .. } => Some(format!("A:{text}")),
+            Cell::Exec(_) => Some("EXEC".into()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(timeline, vec!["A:STEP-A", "EXEC", "A:FINAL-B"]);
+}
+
+#[test]
+fn consecutive_watch_turn_finished_before_model_outputs_does_not_duplicate() {
+    let mut app = app();
+    let id = app.id;
+    let tab = app.find(id).unwrap();
+    tab.begin(Some("t1".into()));
+    tab.delta("A");
+    let _ = tab.watch(event(2, "t1", "turn_finished", json!({"text": "A"})));
+    assert!(!tab.busy);
+
+    tab.begin(Some("t2".into()));
+    let _ = tab.watch(event(4, "t2", "turn_finished", json!({"text": "B"})));
+    assert!(!tab.busy);
+
+    tab.apply(event(
+        1,
+        "t1",
+        "model_output",
+        json!([{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "A"}]}]),
+    ));
+    tab.apply(event(2, "t1", "turn_finished", json!({"text": "A"})));
+    tab.apply(event(
+        3,
+        "t2",
+        "model_output",
+        json!([{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "B"}]}]),
+    ));
+    tab.apply(event(4, "t2", "turn_finished", json!({"text": "B"})));
+
     let answers: Vec<&str> = tab
         .cells
         .iter()
@@ -3992,7 +4033,7 @@ fn watch_turn_finished_before_all_multi_round_model_outputs_does_not_duplicate()
             _ => None,
         })
         .collect();
-    assert_eq!(answers, vec!["FINAL-B"]);
+    assert_eq!(answers, vec!["A", "B"]);
 }
 
 #[test]
