@@ -51,7 +51,9 @@ pub(super) async fn login(
     let (url, csrf) = request.url();
     show(&format!("Open this URL to log in:\n\n  {url}\n"));
     if paste_stdin {
-        show("If the browser is on another machine, paste the final URL from its address bar here:");
+        show(
+            "If the browser is on another machine, paste the final URL from its address bar here:",
+        );
     }
     let _ = webbrowser::open(url.as_str());
 
@@ -62,7 +64,7 @@ pub(super) async fn login(
         }
     })
     .await
-        .map_err(|_| "Callback error: timed out waiting for browser callback (120s)".to_owned())??;
+    .map_err(|_| "Callback error: timed out waiting for browser callback (120s)".to_owned())??;
     if state != csrf.secret().as_str() {
         return Err("State mismatch (possible CSRF): received unexpected state value".into());
     }
