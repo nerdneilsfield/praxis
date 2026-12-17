@@ -4321,3 +4321,79 @@ fn partial_delta_before_watch_turn_cancelled_and_turn_failed_does_not_duplicate(
         .collect();
     assert_eq!(answers, vec!["HELLO", "PARTIAL"]);
 }
+
+#[test]
+fn early_watch_turn_cancelled_does_not_duplicate_reasoning() {
+    let mut app = app();
+    let id = app.id;
+    let tab = app.find(id).unwrap();
+    tab.begin(Some("t1".into()));
+    tab.reasoning("THINK");
+
+    let _ = tab.watch(event(
+        3,
+        "t1",
+        "turn_cancelled",
+        json!({"reason": "cancelled"}),
+    ));
+    assert!(!tab.busy);
+
+    let _ = tab.sub_event(event(
+        1,
+        "t1",
+        "model_output",
+        json!([{"type": "function_call", "call_id": "c1", "name": "execute", "arguments": "{\"command\":\"ls\"}", "reasoning_content": ["THINK"]}]),
+    ));
+    let _ = tab.sub_event(event(
+        2,
+        "t1",
+        "execution_started",
+        json!({"call_id": "c1", "command": "ls"}),
+    ));
+    let _ = tab.sub_event(event(
+        3,
+        "t1",
+        "turn_cancelled",
+        json!({"reason": "cancelled"}),
+    ));
+
+    let reasonings: Vec<&str> = tab
+        .cells
+        .iter()
+        .filter_map(|cell| match cell {
+            Cell::Reasoning(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reasonings, vec!["THINK"]);
+}
+
+#[test]
+fn early_watch_turn_failed_after_model_retry_does_not_resurface_discarded_stream() {
+    let mut app = app();
+    let id = app.id;
+    let tab = app.find(id).unwrap();
+    tab.begin(Some("t1".into()));
+    tab.delta("OLD");
+
+    let _ = tab.watch(event(3, "t1", "turn_failed", json!({"reason": "boom"})));
+    assert!(!tab.busy);
+
+    let _ = tab.sub_event(event(
+        1,
+        "t1",
+        "model_retry",
+        json!({"error": "timeout", "attempt": 1, "max_attempts": 3, "delay_ms": 1000}),
+    ));
+    let _ = tab.sub_event(event(3, "t1", "turn_failed", json!({"reason": "boom"})));
+
+    let answers: Vec<&str> = tab
+        .cells
+        .iter()
+        .filter_map(|cell| match cell {
+            Cell::Assistant { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(answers.is_empty(), "{answers:?}");
+}

@@ -694,11 +694,15 @@ impl Tab {
         }
     }
 
-    fn discard_stream(&mut self) {
-        let stream = std::mem::take(&mut self.stream);
+    fn discard_one_stream(&mut self, stream: Stream) {
         if let Some(start) = stream.cells_start {
             self.cells.truncate(start.max(self.printed));
         }
+    }
+
+    fn discard_stream(&mut self) {
+        let stream = std::mem::take(&mut self.stream);
+        self.discard_one_stream(stream);
     }
 
     fn flush_one_stream(&mut self, stream: Stream, turn: Option<&str>) -> bool {
@@ -736,6 +740,7 @@ impl Tab {
             .get(turn)
             .is_some_and(|stream| {
                 (!stream.text.is_empty() && text.starts_with(&stream.text))
+                    || (stream.text.is_empty() && !stream.reasoning.is_empty())
                     || (stream.committed > 0 && text.starts_with(&stream.text[..stream.committed]))
             })
             .then(|| self.deferred_streams.remove(turn))
@@ -813,23 +818,26 @@ impl Tab {
                 });
             }
             "model_output" => {
+                let same_stream = self.turn_id.as_deref().is_none_or(|cur| cur == event.turn);
                 let mut texts = Vec::new();
+                let stored: Vec<&str> = payload
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|item| item["reasoning_content"].as_array().into_iter().flatten())
+                    .filter_map(Value::as_str)
+                    .collect();
+                let stored_reasoning = stored.join("\n\n");
                 // The reasoning the history keeps; a reply that streamed its
                 // own is not shown twice, and one whose answer is already on
                 // screen has no place left above it.
-                if self.turn_id.as_deref().is_none_or(|cur| cur == event.turn)
+                if same_stream
                     && !self.stream.reasoned
                     && self.stream.reasoning.is_empty()
                     && self.stream.text.is_empty()
+                    && !self.deferred_streams.contains_key(&event.turn)
                 {
-                    let stored: Vec<&str> = payload
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .flat_map(|item| item["reasoning_content"].as_array().into_iter().flatten())
-                        .filter_map(Value::as_str)
-                        .collect();
-                    self.stream.reasoning = stored.join("\n\n");
+                    self.stream.reasoning = stored_reasoning.clone();
                 }
                 for item in payload.as_array().into_iter().flatten() {
                     if item["type"] == "function_call" {
@@ -860,12 +868,19 @@ impl Tab {
                         }
                     }
                 }
-                let same_stream = self.turn_id.as_deref().is_none_or(|cur| cur == event.turn);
                 if texts.is_empty() {
+                    if let Some(stream) = self.deferred_streams.remove(&event.turn) {
+                        if stream.text.is_empty()
+                            && !stream.reasoned
+                            && !stored_reasoning.is_empty()
+                        {
+                            self.push(Cell::Reasoning(stored_reasoning));
+                        } else {
+                            self.flush_one_stream(stream, Some(&event.turn));
+                        }
+                    }
                     if same_stream {
                         self.flush_stream();
-                    } else if let Some(stream) = self.deferred_streams.remove(&event.turn) {
-                        self.flush_one_stream(stream, Some(&event.turn));
                     }
                 } else {
                     let combined = texts.join("\n\n");
@@ -1071,7 +1086,12 @@ impl Tab {
                 ));
             }
             "model_retry" => {
-                self.discard_stream();
+                if let Some(stream) = self.deferred_streams.remove(&event.turn) {
+                    self.discard_one_stream(stream);
+                }
+                if self.turn_id.as_deref().is_none_or(|cur| cur == event.turn) {
+                    self.discard_stream();
+                }
                 let error = payload["error"].as_str().unwrap_or_default();
                 if let Some(failover) = payload["failover"].as_str().filter(|s| !s.is_empty()) {
                     self.notice(format!("模型请求失败 · {error} · {failover}"));
