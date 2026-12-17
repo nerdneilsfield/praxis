@@ -733,30 +733,38 @@ impl Tab {
 
     /// An assistant message that is complete. What the deltas already wrote
     /// is not written again.
-    fn assistant_message(&mut self, turn: &str, text: &str) {
+    fn assistant_message(&mut self, turn: &str, text: &str, stored_reasoning: &str) {
         let same_stream = self.turn_id.as_deref().is_none_or(|cur| cur == turn);
         let matched_deferred = self
             .deferred_streams
             .get(turn)
             .is_some_and(|stream| {
                 (!stream.text.is_empty() && text.starts_with(&stream.text))
-                    || (stream.text.is_empty() && !stream.reasoning.is_empty())
+                    || (stream.text.is_empty() && (!stream.reasoning.is_empty() || stream.reasoned))
                     || (stream.committed > 0 && text.starts_with(&stream.text[..stream.committed]))
             })
             .then(|| self.deferred_streams.remove(turn))
             .flatten();
-        let stream =
-            if same_stream && (!self.stream.text.is_empty() || !self.stream.reasoning.is_empty()) {
-                self.flush_reasoning();
-                Some(std::mem::take(&mut self.stream))
-            } else if let Some(stream) = matched_deferred {
-                if !stream.reasoning.trim().is_empty() {
-                    self.push(Cell::Reasoning(stream.reasoning.clone()));
-                }
-                Some(stream)
+        let stream = if same_stream
+            && (!self.stream.text.is_empty()
+                || !self.stream.reasoning.is_empty()
+                || self.stream.reasoned)
+        {
+            Some(std::mem::take(&mut self.stream))
+        } else {
+            matched_deferred
+        };
+        let reasoned = stream.as_ref().is_some_and(|s| s.reasoned);
+        if !reasoned {
+            let reasoning = if !stored_reasoning.trim().is_empty() {
+                stored_reasoning
             } else {
-                None
+                stream.as_ref().map_or("", |s| s.reasoning.as_str())
             };
+            if !reasoning.trim().is_empty() {
+                self.push(Cell::Reasoning(reasoning.to_owned()));
+            }
+        }
         let from = stream
             .as_ref()
             .filter(|s| s.committed > 0 && text.starts_with(&s.text[..s.committed]))
@@ -828,17 +836,6 @@ impl Tab {
                     .filter_map(Value::as_str)
                     .collect();
                 let stored_reasoning = stored.join("\n\n");
-                // The reasoning the history keeps; a reply that streamed its
-                // own is not shown twice, and one whose answer is already on
-                // screen has no place left above it.
-                if same_stream
-                    && !self.stream.reasoned
-                    && self.stream.reasoning.is_empty()
-                    && self.stream.text.is_empty()
-                    && !self.deferred_streams.contains_key(&event.turn)
-                {
-                    self.stream.reasoning = stored_reasoning.clone();
-                }
                 for item in payload.as_array().into_iter().flatten() {
                     if item["type"] == "function_call" {
                         let language = if item["name"] == "python" {
@@ -869,25 +866,25 @@ impl Tab {
                     }
                 }
                 if texts.is_empty() {
-                    if let Some(stream) = self.deferred_streams.remove(&event.turn) {
-                        if stream.text.is_empty()
-                            && !stream.reasoned
-                            && !stored_reasoning.is_empty()
-                        {
-                            self.push(Cell::Reasoning(stored_reasoning));
-                        } else {
-                            self.flush_one_stream(stream, Some(&event.turn));
+                    if let Some(mut stream) = self.deferred_streams.remove(&event.turn) {
+                        if !stream.reasoned && !stored_reasoning.trim().is_empty() {
+                            stream.reasoning = stored_reasoning;
                         }
-                    }
-                    if same_stream {
+                        self.flush_one_stream(stream, Some(&event.turn));
+                    } else if same_stream {
+                        if !self.stream.reasoned && !stored_reasoning.trim().is_empty() {
+                            self.stream.reasoning = stored_reasoning;
+                        }
                         self.flush_stream();
+                    } else if !stored_reasoning.trim().is_empty() {
+                        self.push(Cell::Reasoning(stored_reasoning));
                     }
                 } else {
                     let combined = texts.join("\n\n");
                     if self.turn_answers.get(&event.turn).map(String::as_str)
                         != Some(combined.as_str())
                     {
-                        self.assistant_message(&event.turn, &combined);
+                        self.assistant_message(&event.turn, &combined, &stored_reasoning);
                         self.turn_answers.insert(event.turn.clone(), combined);
                     } else {
                         self.deferred_streams.remove(&event.turn);
@@ -1005,7 +1002,7 @@ impl Tab {
                     }
                 } else if !text.is_empty() {
                     if self.turn_answers.get(&event.turn).map(String::as_str) != Some(text) {
-                        self.assistant_message(&event.turn, text);
+                        self.assistant_message(&event.turn, text, "");
                         self.turn_answers
                             .insert(event.turn.clone(), text.to_owned());
                     } else if same_stream {
@@ -1275,7 +1272,7 @@ impl Tab {
                     self.discard_stream();
                 } else {
                     let stream = std::mem::take(&mut self.stream);
-                    if !stream.text.is_empty() || !stream.reasoning.is_empty() {
+                    if !stream.text.is_empty() || !stream.reasoning.is_empty() || stream.reasoned {
                         self.deferred_streams.insert(turn.clone(), stream);
                     }
                 }

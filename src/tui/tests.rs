@@ -4397,3 +4397,108 @@ fn early_watch_turn_failed_after_model_retry_does_not_resurface_discarded_stream
         .collect();
     assert!(answers.is_empty(), "{answers:?}");
 }
+
+#[test]
+fn tool_call_started_reasoning_before_watch_cancel_does_not_duplicate() {
+    let mut app = app();
+    let id = app.id;
+    let tab = app.find(id).unwrap();
+    tab.begin(Some("t1".into()));
+    tab.reasoning("THINK");
+    tab.tool_call_started();
+
+    let _ = tab.watch(event(
+        3,
+        "t1",
+        "turn_cancelled",
+        json!({"reason": "cancelled"}),
+    ));
+    assert!(!tab.busy);
+
+    let _ = tab.sub_event(event(
+        1,
+        "t1",
+        "model_output",
+        json!([{"type": "function_call", "call_id": "c1", "name": "execute", "arguments": "{\"command\":\"ls\"}", "reasoning_content": ["THINK"]}]),
+    ));
+    let _ = tab.sub_event(event(
+        2,
+        "t1",
+        "execution_started",
+        json!({"call_id": "c1", "command": "ls"}),
+    ));
+    let _ = tab.sub_event(event(
+        3,
+        "t1",
+        "turn_cancelled",
+        json!({"reason": "cancelled"}),
+    ));
+
+    let reasonings: Vec<&str> = tab
+        .cells
+        .iter()
+        .filter_map(|cell| match cell {
+            Cell::Reasoning(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reasonings, vec!["THINK"]);
+}
+
+#[test]
+fn partial_reasoning_before_watch_cancel_uses_complete_model_output_reasoning() {
+    let mut app = app();
+    let id = app.id;
+    let tab = app.find(id).unwrap();
+    tab.begin(Some("t1".into()));
+    tab.reasoning("TH");
+
+    let _ = tab.watch(event(
+        3,
+        "t1",
+        "turn_cancelled",
+        json!({"reason": "cancelled"}),
+    ));
+    assert!(!tab.busy);
+
+    let _ = tab.sub_event(event(
+        1,
+        "t1",
+        "model_output",
+        json!([
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "HELLO"}]},
+            {"type": "function_call", "call_id": "c1", "name": "execute", "arguments": "{\"command\":\"ls\"}", "reasoning_content": ["THINK"]}
+        ]),
+    ));
+    let _ = tab.sub_event(event(
+        2,
+        "t1",
+        "execution_started",
+        json!({"call_id": "c1", "command": "ls"}),
+    ));
+    let _ = tab.sub_event(event(
+        3,
+        "t1",
+        "turn_cancelled",
+        json!({"reason": "cancelled"}),
+    ));
+
+    let reasonings: Vec<&str> = tab
+        .cells
+        .iter()
+        .filter_map(|cell| match cell {
+            Cell::Reasoning(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    let answers: Vec<&str> = tab
+        .cells
+        .iter()
+        .filter_map(|cell| match cell {
+            Cell::Assistant { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reasonings, vec!["THINK"]);
+    assert_eq!(answers, vec!["HELLO"]);
+}
