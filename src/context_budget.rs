@@ -110,7 +110,7 @@ pub(crate) fn compacted_summary(
     (source_from_seq, source_to_seq): (i64, i64),
     instructions: &str,
     tools: &Value,
-) -> Option<CompactedSummary> {
+) -> CompactedSummary {
     let mut compacted = vec![checkpoint::summary_item(
         summary.clone(),
         0,
@@ -121,17 +121,14 @@ pub(crate) fn compacted_summary(
     compacted.extend(tail.items.iter().cloned());
     let estimated_before = estimate(instructions, tools, items);
     let estimated_after = estimate(instructions, tools, &compacted);
-    if estimated_after >= estimated_before {
-        return None;
-    }
-    Some(CompactedSummary {
+    CompactedSummary {
         summary,
         source_from_seq,
         source_to_seq,
         tail_start_seq: tail.first_seq(),
         estimated_before,
         estimated_after,
-    })
+    }
 }
 
 fn find_output_id(value: &Value) -> Option<String> {

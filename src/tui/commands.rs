@@ -7,9 +7,11 @@ use crate::{
 };
 use ratatui::text::{Line, Span};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Query {
     Usage,
+    Recap(String),
+    Compactions,
     Context,
     Goal,
     Config,
@@ -55,6 +57,8 @@ pub enum Command {
     Redirect(InboxTarget),
     Outline,
     Rewind,
+    Timeline,
+    Source(i64),
     Jump(usize),
     Find(String),
     Search(crate::rpc::types::SearchScope, String),
@@ -422,6 +426,13 @@ pub fn parse(input: &str) -> Result<Command> {
         "/diff" => Ok(Command::Diff((!arg.is_empty()).then(|| arg.to_owned()))),
         "/revert" => bare(Command::Revert),
         "/usage" => bare(Command::Query(Query::Usage)),
+        "/recap" if arg == "deep" => Ok(Command::Btw(BtwCommand::Ask(
+            "深度回顾当前任务、进展、阻塞与验证，注明来源，区分事实和推断。".into(),
+        ))),
+        "/recap" => Ok(Command::Query(Query::Recap(arg.into()))),
+        "/timeline" => bare(Command::Timeline),
+        "/source" => Ok(Command::Source(arg.parse().map_err(|_| "/source <seq>")?)),
+        "/context" if arg == "history" => Ok(Command::Query(Query::Compactions)),
         "/context" => bare(Command::Query(Query::Context)),
         "/goal" => goal_command(arg),
         "/auto" => auto_command(arg),
@@ -682,6 +693,21 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "从当前会话分叉 · `/fork [<prompt>]`，例如 `/fork 只改测试，不动实现`。\n带 `<prompt>` 时切到分叉后立即把它作为分叉的第一条消息发送。",
     ),
     (
+        "/recap",
+        "快速回顾 · [会话 ID|deep]",
+        "默认只读。deep 使用计费的 /btw 旁路并标注来源。",
+    ),
+    (
+        "/timeline",
+        "会话时间轴",
+        "选择回合、变更、错误或压缩跳到原文。",
+    ),
+    (
+        "/source",
+        "跳回原文 · <seq>",
+        "用 /context history 中的起始序号定位原回合。",
+    ),
+    (
         "/btw",
         "打开旁路多轮对话 · [<question>|tab [prompt]|clear]",
         "旁路多轮对话，不写入主历史 · `/btw` 打开或恢复，`/btw <question>` 直接提问，`/btw tab [prompt]` 派生为新标签页，`/btw clear` 清空。\n浮层内可继续追问或按 Ctrl+T / 输入 `/tab` 派生为新标签页（Enter 发送 · Shift+Enter 换行 · PgUp/PgDn 滚动 · Ctrl+Y 复制 · Ctrl+N 新话题 · Ctrl+C 取消 · Esc 关闭）；用量仍计入总费用与 /auto 预算。",
@@ -779,7 +805,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "/context",
         "查看上下文",
-        "查看上下文用量与构成：文档、折叠、固定项与压缩进度。",
+        "查看上下文用量与构成。使用 `/context history` 展开压缩档案。",
     ),
     (
         "/usage",

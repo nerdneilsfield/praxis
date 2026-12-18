@@ -2241,6 +2241,7 @@ fn serve_session(
             host::respond(stream, result);
         }
         Request::SessionHistory {
+            view,
             session,
             after,
             before,
@@ -2254,6 +2255,7 @@ fn serve_session(
                 &history.state,
                 "session/peerHistory",
                 crate::rpc::types::PeerHistoryParams {
+                    view,
                     session_id: history.session.clone(),
                     target: session,
                     after,
@@ -2657,6 +2659,7 @@ fn serve_local_session(
             host::respond(stream, agents.list(&history.state, &history.session))
         }
         Request::SessionHistory {
+            view,
             session,
             after,
             before,
@@ -2666,7 +2669,19 @@ fn serve_local_session(
             turn_id,
             full,
         } => {
-            let result = agents.status(&history.state, &session).and_then(|_| {
+            let result = (|| {
+                if session != history.session {
+                    agents.status(&history.state, &session)?;
+                }
+                if let Some(view) = view {
+                    return history::recap::read(
+                        &history::open_state(&history.state)?,
+                        &session,
+                        &view,
+                        before,
+                        limit,
+                    );
+                }
                 peer_history(
                     &history.state,
                     &session,
@@ -2678,7 +2693,7 @@ fn serve_local_session(
                     turn_id.as_deref(),
                     full,
                 )
-            });
+            })();
             host::respond(stream, result.map(|rows| json!(rows)));
         }
         Request::SessionCallOutput(params) => {

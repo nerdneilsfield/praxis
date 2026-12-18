@@ -1050,6 +1050,24 @@ pub(super) fn session_usage(
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
 }
 
+pub(super) fn session_recap(
+    svc: &Service,
+    params: SessionIdParams,
+) -> std::result::Result<Value, ErrorObjectOwned> {
+    open_read_only(svc, &params)?
+        .archive("recap")
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
+}
+
+pub(super) fn session_compactions(
+    svc: &Service,
+    params: SessionIdParams,
+) -> std::result::Result<Value, ErrorObjectOwned> {
+    open_read_only(svc, &params)?
+        .archive("compactions")
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
+}
+
 pub(super) fn session_context(
     svc: &Service,
     params: SessionIdParams,
@@ -2176,7 +2194,7 @@ pub(super) fn session_peer_history(
     params: crate::rpc::types::PeerHistoryParams,
 ) -> std::result::Result<Vec<serde_json::Value>, ErrorObjectOwned> {
     if params.origin.is_some() {
-        if !params.calls || params.full {
+        if !params.calls || params.full || params.view.is_some() {
             return Err(rpc_error(
                 RpcErrorCode::Denied,
                 "remote peer history requires call previews",
@@ -2194,6 +2212,13 @@ pub(super) fn session_peer_history(
         daemon::caller_target_op(svc, &params.session_id, &params.target).map_err(map_op_err)?;
     if params.origin.is_some() {
         authorize_session(svc, params.origin.as_ref(), Permission::Read, &id, None)?;
+    }
+    if let Some(view) = params.view {
+        return crate::history::open_state(&svc.state)
+            .and_then(|db| {
+                crate::history::recap::read(&db, &id, &view, params.before, params.limit)
+            })
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()));
     }
     let rows = crate::runtime::peer_history(
         &svc.state,

@@ -1102,7 +1102,20 @@ impl Tab {
                 };
                 self.error(text);
             }
+            "compact_started" => self.hint = Some("正在压缩上下文".into()),
+            "compact_failed" | "compact_skipped" => {
+                self.hint = None;
+                self.push(Cell::Compaction(
+                    if event.kind == "compact_failed" {
+                        "压缩失败"
+                    } else {
+                        "压缩未缩短上下文"
+                    }
+                    .into(),
+                ));
+            }
             "context_compact" => {
+                self.hint = None;
                 use crate::rpc::format::compact;
                 let mut message = if payload["emergency"] == true {
                     "上下文溢出 · 已本地应急压缩，完整记录仍可查".to_owned()
@@ -3677,6 +3690,21 @@ impl Tab {
             }],
             Command::Steer(target) => self.direct_target(true, target)?,
             Command::Redirect(target) => self.direct_target(false, target)?,
+            Command::Source(seq) => {
+                self.jump_cell = Some(
+                    self.cells
+                        .iter()
+                        .rposition(|cell| matches!(cell,Cell::User{seq:Some(n),..} if *n<=seq))
+                        .ok_or("未载入该回合")?,
+                );
+                Vec::new()
+            }
+            Command::Timeline => {
+                let rows = super::archive::timeline(&self.cells, self.running.as_ref());
+                let last = rows.len().saturating_sub(1);
+                self.show_picker(PickerKind::Outline, "会话时间轴", rows, last);
+                Vec::new()
+            }
             Command::Jump(number) => {
                 let rows = self.outline_rows();
                 let row = rows

@@ -1430,6 +1430,16 @@ impl Session {
         Ok(line)
     }
 
+    pub(crate) fn archive(&self, view: &str) -> Result<Value> {
+        Ok(json!(crate::history::recap::read(
+            &self.history.db,
+            self.id(),
+            view,
+            None,
+            20
+        )?))
+    }
+
     pub fn context_json(&self) -> Result<Value> {
         let stats = self.context_stats()?;
         let snapshot = self.history.snapshot()?;
@@ -1530,23 +1540,7 @@ impl Session {
             self.cancellation.check()?;
             return self.context_stats();
         };
-        let budget = self.context_budget();
-        let Some(compacted) =
-            self.summarize(Some(model), &history, &units, &tail, None, &history)?
-        else {
-            return self.context_stats();
-        };
-        if compacted.estimated_after > budget {
-            return Err(format!(
-                "context still needs about {} tokens after compaction, exceeding the \
-                 {}-token input budget",
-                crate::rpc::format::compact(compacted.estimated_after as u64),
-                crate::rpc::format::compact(budget as u64)
-            )
-            .into());
-        }
-        let cancellation = self.cancellation.clone();
-        cancellation.while_running(|| self.record_compact(&tail.turn, &compacted, json!({})))?;
+        self.summarize(Some(model), &history, &units, &tail, None, None)?;
         self.context_stats()
     }
 
@@ -1560,8 +1554,75 @@ impl Session {
         before: &[checkpoint::PromptUnit],
         tail: &checkpoint::PromptUnit,
         request: Option<&str>,
-        settled: &[PromptItem],
+        in_turn: Option<(bool, &[PromptItem])>,
     ) -> Result<Option<context_budget::CompactedSummary>> {
+        let started = Instant::now();
+        let (auto, settled) = in_turn.unwrap_or((false, history));
+        let reason = if model.is_none() {
+            "应急"
+        } else if in_turn.is_some() && !auto {
+            "模型请求"
+        } else if auto {
+            "自动"
+        } else {
+            "手动"
+        };
+        let mut payload = json!({
+            "reason":reason, "auto":auto, "emergency":model.is_none()
+        });
+        self.history
+            .event_in(&tail.turn, "compact_started", &payload)?;
+        payload["start_seq"] = self.history.written_seq().into();
+        let result = (|| -> Result<_> {
+            let mut compacted =
+                self.build_summary(model, history, before, tail, request, settled)?;
+            payload["estimated_before"] = compacted.estimated_before.into();
+            payload["estimated_after"] = compacted.estimated_after.into();
+            if compacted.estimated_after >= compacted.estimated_before {
+                return Ok(None);
+            };
+            if in_turn.is_some() {
+                compacted.tail_start_seq = tail.items[0].seq;
+            } else {
+                let budget = self.context_budget();
+                if compacted.estimated_after > budget {
+                    return Err(format!(
+                        "context still needs about {} tokens after compaction, exceeding the \
+                 {}-token input budget",
+                        crate::rpc::format::compact(compacted.estimated_after as u64),
+                        crate::rpc::format::compact(budget as u64)
+                    )
+                    .into());
+                }
+            }
+            let cancellation = self.cancellation.clone();
+            payload["duration_ms"] = json!(started.elapsed().as_millis());
+            cancellation
+                .while_running(|| self.record_compact(&tail.turn, &compacted, payload.clone()))?;
+            Ok(Some(compacted))
+        })();
+        if !matches!(result, Ok(Some(_))) {
+            payload["duration_ms"] = json!(started.elapsed().as_millis());
+            let kind = if let Err(error) = &result {
+                payload["error"] = error.to_string().into();
+                "compact_failed"
+            } else {
+                "compact_skipped"
+            };
+            self.history.event_in(&tail.turn, kind, &payload)?;
+        }
+        result
+    }
+
+    fn build_summary(
+        &mut self,
+        model: Option<&mut dyn Provider>,
+        history: &[PromptItem],
+        before: &[checkpoint::PromptUnit],
+        tail: &checkpoint::PromptUnit,
+        request: Option<&str>,
+        settled: &[PromptItem],
+    ) -> Result<context_budget::CompactedSummary> {
         let snapshot = self.history.snapshot()?;
         let tools = snapshot.tools();
         let instructions = snapshot.instructions();
@@ -1643,8 +1704,6 @@ impl Session {
         payload["to_seq"] = compacted.source_to_seq.into();
         payload["summary"] = compacted.summary.clone().into();
         payload["tail_start_seq"] = compacted.tail_start_seq.into();
-        payload["estimated_before"] = compacted.estimated_before.into();
-        payload["estimated_after"] = compacted.estimated_after.into();
         self.history.event_in(turn, "context_compact", &payload)
     }
 
@@ -1670,21 +1729,17 @@ impl Session {
             turn: turn.clone(),
             items: input[split..].to_vec(),
         };
-        let emergency = model.is_none();
-        let Some(mut compacted) =
-            self.summarize(model, input, &before, &tail, request, &input[..split])?
+        let Some(compacted) = self.summarize(
+            model,
+            input,
+            &before,
+            &tail,
+            request,
+            Some((auto, &input[..split])),
+        )?
         else {
             return Ok(false);
         };
-        // Notes of the open turn may carry the seq of an earlier event; the
-        // turn itself starts at its user message.
-        compacted.tail_start_seq = input[split].seq;
-        self.cancellation.check()?;
-        let mut payload = json!({"auto":auto});
-        if emergency {
-            payload["emergency"] = true.into();
-        }
-        self.record_compact(&turn, &compacted, payload)?;
         let mut next = vec![checkpoint::summary_item(
             compacted.summary,
             self.history.written_seq(),

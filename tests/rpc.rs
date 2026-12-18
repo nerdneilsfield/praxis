@@ -614,6 +614,16 @@ async fn rpc_btw_answers_during_a_turn_without_touching_history() -> Result<()> 
     assert_eq!(progress.calls, 1);
     live.unsubscribe().await?;
 
+    let recap: Vec<Value> = client
+        .request(
+            "session/recap",
+            json!({"session_id":turn.session_id,"workspace":ws_str,"config":cfg_str}),
+        )
+        .await?;
+    assert!(
+        recap[0]["text"].as_str().unwrap().contains("sleep 3"),
+        "{recap:?}"
+    );
     let ask = client.request::<_, SessionBtwResult>(
         "session/btw",
         SessionBtwParams {

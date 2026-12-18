@@ -156,6 +156,8 @@ await praxis.revert()                                                # runs now,
 
 Use `peer = praxis.session("name-or-id")` in Python. `await peer.summary()` returns the latest turn's status, call count, seq and final answer. Use `await peer.summary("folded")` for a tool list, `"light"` for commands and previews, or `"full"` for stored payloads. Scope any level with `turn_id=` and an exclusive `after=` seq. Spawned agents and `praxis.parent` have the same API.
 
+Use `await peer.recap()` for a read-only progress report that preserves unread results. `await peer.compactions(before=None, limit=20)` returns attempts in ascending seq order. Only `context_compact` records a checkpoint. Its `payload` contains the saved summary and inclusive source range. To retrieve original commands for that range, use `await peer.calls(after=p["from_seq"]-1, before=p["to_seq"]+1)` with that payload as `p`. Use `praxis.self` for the current session.
+
 The daemon sends a short reminder for unread results. Successful `praxis host agent wait`, Python agent waits and reading the terminal answer through summary/history consume that reminder. A timeout or progress check preserves it. Python `spawn`, session and group `send` accept `notify="auto"` (default), `True` (always send full reply) or `False` (silent). See `praxis-agents` for background examples.
 
 ## Show an image

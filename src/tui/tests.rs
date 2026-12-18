@@ -5365,3 +5365,28 @@ fn historical_fork_preview_keeps_source_draft() {
         matches!(app.key(key(KeyCode::Enter)).as_slice(),[(_,Effect::Fork{target:Some((turn,ForkBoundary::Before)),prompt:None,..})] if turn=="t1")
     );
 }
+
+#[test]
+fn recap_routes_only_deep_to_the_side_conversation() {
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    app.load(history("task", "answer"));
+    for command in ["/recap", "/recap s1", "/context history"] {
+        app.editor.set(command);
+        assert!(matches!(
+            app.key(key(KeyCode::Enter)).as_slice(),
+            [(_, Effect::Query(_))]
+        ));
+    }
+    app.editor.set("/source 1");
+    app.key(key(KeyCode::Enter));
+    assert_eq!(app.jump_cell, Some(0));
+    app.editor.set("/timeline");
+    app.key(key(KeyCode::Enter));
+    assert!(matches!(app.popups.last(), Some(popup::Popup::Picker(_))));
+    app.key(key(KeyCode::Esc));
+    app.editor.set("/recap deep");
+    assert!(
+        matches!(app.key(key(KeyCode::Enter)).as_slice(), [(_, Effect::Btw{question,..})] if question.contains("来源"))
+    );
+}

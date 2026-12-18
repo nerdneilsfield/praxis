@@ -1566,6 +1566,7 @@ pub struct PeerHistoryParams {
     pub before: Option<i64>,
     pub limit: i64,
     pub calls: bool,
+    pub view: Option<String>,
     /// Only completed calls with this outcome, before pagination.
     pub failed: Option<bool>,
     pub turn_id: Option<String>,

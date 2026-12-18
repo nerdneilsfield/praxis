@@ -860,6 +860,20 @@ class Session:
         rows = await self._page(after, before, limit, False, turn_id)
         return [_event_from(row) for row in rows]
 
+    async def _archive(self, view, before=None, limit=20):
+        if not 1 <= limit <= 100:
+            raise ValueError("limit must be between 1 and 100")
+        return await _call("session.history", session=self._wire_id, view=view,
+                           before=before, limit=limit, calls=False)
+
+    async def recap(self):
+        """只读回顾，不领取结果或请求模型。"""
+        return (await self._archive("recap"))[0]["text"]
+
+    async def compactions(self, before=None, limit=20):
+        """按 seq 升序返回压缩结局。用 history(after=from_seq-1) 查原文。"""
+        return await self._archive("compactions", before, limit)
+
     async def report(self, *, turn_id=None):
         """读取指定或最近回合的报告。未提交的字段为 None，文件来自工作区快照。"""
         turn = turn_id or (await self.inspect()).turn_id
