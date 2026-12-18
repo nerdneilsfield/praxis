@@ -310,10 +310,8 @@ fn capture_tui_frame(
     state: &Path,
     config_path: &Path,
     session_id: &str,
-    cols: u16,
-    rows: u16,
-    slash: &str,
-    expect: &str,
+    (cols, rows): (u16, u16),
+    (slash, expect): (&str, &str),
 ) -> Result<String> {
     let pair = native_pty_system().openpty(PtySize {
         rows,
@@ -589,10 +587,8 @@ async fn final_acceptance_mainline_and_stop_branch() -> Result<()> {
         &state,
         &config_path,
         &parent_id,
-        80,
-        24,
-        "/jobs",
-        "accept-job",
+        (80, 24),
+        ("/jobs", "accept-job"),
     )?;
 
     // 2. Bridge client inspects the SAME running job, opens history without interruption, checks auth boundary.
@@ -925,10 +921,8 @@ async fn final_acceptance_mainline_and_stop_branch() -> Result<()> {
         &state,
         &config_path,
         &parent_id,
-        180,
-        40,
-        "/artifacts",
-        "metrics.csv",
+        (180, 40),
+        ("/artifacts", "metrics.csv"),
     )?;
 
     // Portable R2 export + preview check of the accepted session.
