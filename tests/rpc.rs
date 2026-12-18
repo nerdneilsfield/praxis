@@ -9,12 +9,13 @@ use praxis::{
         client::RpcClient,
         types::{
             DecisionAnswerParams, DecisionAnswerResult, InboxQueueParams, InboxQueueResult, Origin,
-            ScheduleListParams, ScheduleListResult, SessionBlobParams, SessionBlobResult,
-            SessionBtwParams, SessionBtwResult, SessionCreateParams, SessionCreateResult,
-            SessionHistoryPageParams, SessionHistoryPageResult, SessionHistoryParams,
-            SessionHistoryResult, SessionIdParams, SessionNotification, SessionPendingResult,
-            SessionRunState, SessionsListParams, TrustStatusKind, TurnStartParams, TurnStartResult,
-            WatchNotification, WorkspaceTrustParams, WorkspaceTrustResult,
+            ScheduleListParams, ScheduleListResult, ScheduleRunsParams, ScheduleRunsResult,
+            SessionBlobParams, SessionBlobResult, SessionBtwParams, SessionBtwResult,
+            SessionCreateParams, SessionCreateResult, SessionHistoryPageParams,
+            SessionHistoryPageResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
+            SessionNotification, SessionPendingResult, SessionRunState, SessionsListParams,
+            TrustStatusKind, TurnStartParams, TurnStartResult, WatchNotification,
+            WorkspaceTrustParams, WorkspaceTrustResult,
         },
     },
 };
@@ -387,6 +388,14 @@ fn serve_stub_gateway(
     let req: Value = serde_json::from_slice(&body)?;
     let _ = requests.send(req);
     let output = responses.recv()?;
+    if output.is_null() {
+        write!(
+            stream,
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: 8\r\nConnection: close\r\n\r\nrejected"
+        )?;
+        stream.flush()?;
+        return Ok(());
+    }
 
     let mut sse = String::new();
     let text = common::text(&output);
@@ -2678,6 +2687,7 @@ async fn schedule_at_delivers_prompt_and_supports_cli_python_and_foreground_deni
         "temp = await praxis.schedule.add('temp', every='10m')\n",
         "rows = await praxis.schedule.list()\n",
         "assert any(r.id == temp for r in rows), rows\n",
+        "assert (await praxis.schedule.runs(temp))['items'] == []\n",
         "await praxis.schedule.remove(temp)\n",
         "rows = await praxis.schedule.list()\n",
         "assert all(r.id != temp for r in rows), rows\n",
@@ -2767,6 +2777,20 @@ async fn schedule_at_delivers_prompt_and_supports_cli_python_and_foreground_deni
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(scheduled_finished, "scheduled turn did not complete");
+    let page: ScheduleRunsResult = client
+        .request(
+            "schedule/runs",
+            ScheduleRunsParams {
+                schedule_id: Some(at_id.clone()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(page.items.len(), 1);
+    let run = &page.items[0];
+    assert_eq!(run.status, "finished");
+    assert_eq!(run.result.as_deref(), Some("scheduled run complete"));
+    assert!(run.turn_id.is_some() && run.delivered_at.is_some());
 
     let listed_after: ScheduleListResult = client
         .request(
@@ -2833,6 +2857,28 @@ async fn schedule_at_delivers_prompt_and_supports_cli_python_and_foreground_deni
     let fg_status = fg_child.await??;
     assert!(fg_status.status.success());
 
+    // A gateway rejection must remain distinguishable from successful delivery.
+    let failed: Value = client
+        .request(
+            "schedule/add",
+            json!({"session_id":session,"prompt":"fail this run","kind":"at","spec":"100ms"}),
+        )
+        .await?;
+    gateway.next_request().await?;
+    gateway.respond(Value::Null)?;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let page: ScheduleRunsResult = client
+            .request("schedule/runs", json!({"schedule_id":failed["id"]}))
+            .await?;
+        if page.items[0].status == "failed" {
+            assert!(page.items[0].result.is_some());
+            break;
+        }
+        assert!(Instant::now() < deadline, "{page:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
     // A scheduled trigger on a `user_paused` session must retain the message
     // instead of unpausing or starting a new turn.
     let cancel_turn: TurnStartResult = client
@@ -2855,6 +2901,25 @@ async fn schedule_at_delivers_prompt_and_supports_cli_python_and_foreground_deni
             },
         )
         .await?;
+    let queued: Value = client
+        .request(
+            "schedule/add",
+            json!({"session_id":session,"prompt":"wait behind sleep","kind":"at","spec":"100ms"}),
+        )
+        .await?;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let page: ScheduleRunsResult = client
+            .request("schedule/runs", json!({"schedule_id":queued["id"]}))
+            .await?;
+        if let Some(run) = page.items.first() {
+            assert_eq!(run.status, "queued");
+            assert!(run.turn_id.is_none() && run.result.is_none());
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let _: Value = client
         .request(
             "turn/cancel",

@@ -16,20 +16,20 @@ use super::{
         InboxSteerResult, JobInfo, JobsGetParams, JobsListParams, JobsListResult, JobsReadParams,
         JobsReadResult, JobsStartParams, JobsStopParams, ModelsListParams, Origin, RpcErrorCode,
         RpcErrorData, ScheduleAddParams, ScheduleInfo, ScheduleListParams, ScheduleListResult,
-        ScheduleRemoveParams, SessionBlobParams, SessionBlobResult, SessionBtwCancelParams,
-        SessionBtwParams, SessionBtwResult, SessionCreateParams, SessionCreateResult,
-        SessionDiscardResult, SessionEnqueueParams, SessionEvent, SessionForkParams,
-        SessionForkResult, SessionHistoryPageParams, SessionHistoryPageResult,
-        SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionNameParams,
-        SessionNameResult, SessionPeerControlParams, SessionPeerStatusResult, SessionPeersResult,
-        SessionPendingResult, SessionQuestionReplyParams, SessionReplyResult, SessionResolveParams,
-        SessionResolveResult, SessionRevertResult, SessionRunState, SessionSummary,
-        SessionUnwatchParams, SessionWatchInfo, SessionWatchParams, SessionWatchResult,
-        SessionWatchesParams, SessionWatchesResult, SessionWorktreeRemoveParams,
-        SessionsListParams, SessionsListResult, TrustStatusKind, TurnCancelParams,
-        TurnCancelResult, TurnStartParams, TurnStartResult, UiPanelInfo, UiPanelsParams,
-        UiPanelsResult, WorkspaceCompleteParams, WorkspaceCompleteResult, WorkspaceConfigParams,
-        WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceGitResult,
+        ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult, SessionBlobParams,
+        SessionBlobResult, SessionBtwCancelParams, SessionBtwParams, SessionBtwResult,
+        SessionCreateParams, SessionCreateResult, SessionDiscardResult, SessionEnqueueParams,
+        SessionEvent, SessionForkParams, SessionForkResult, SessionHistoryPageParams,
+        SessionHistoryPageResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
+        SessionNameParams, SessionNameResult, SessionPeerControlParams, SessionPeerStatusResult,
+        SessionPeersResult, SessionPendingResult, SessionQuestionReplyParams, SessionReplyResult,
+        SessionResolveParams, SessionResolveResult, SessionRevertResult, SessionRunState,
+        SessionSummary, SessionUnwatchParams, SessionWatchInfo, SessionWatchParams,
+        SessionWatchResult, SessionWatchesParams, SessionWatchesResult,
+        SessionWorktreeRemoveParams, SessionsListParams, SessionsListResult, TrustStatusKind,
+        TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult, UiPanelInfo,
+        UiPanelsParams, UiPanelsResult, WorkspaceCompleteParams, WorkspaceCompleteResult,
+        WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceGitResult,
         WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams, WorkspaceTrustResult,
     },
 };
@@ -970,7 +970,15 @@ pub(super) fn sessions_list(
             .get(&summary.id)
             .cloned()
             .unwrap_or((false, None, false));
+        // A channel identity does not share the daemon owner's reading position.
+        let (first_unread_seq, unread_count) = if params.origin.is_none() {
+            brief.unread
+        } else {
+            (None, 0)
+        };
         sessions.push(SessionSummary {
+            first_unread_seq,
+            unread_count,
             session_id: summary.id,
             workspace: summary.workspace,
             project: summary.project,
@@ -1760,6 +1768,20 @@ pub(super) fn auth_status(
     Ok(AuthStatusResult { providers })
 }
 
+pub(super) fn mark_read(
+    svc: &Service,
+    params: super::types::MarkReadParams,
+) -> std::result::Result<super::types::UnreadStatus, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "session/markRead")?;
+    let (first_unread_seq, unread_count) =
+        history::mark_read(&svc.state, &params.session_id, params.through_seq)
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    Ok(super::types::UnreadStatus {
+        first_unread_seq,
+        unread_count,
+    })
+}
+
 pub(super) fn session_resolve(
     svc: &Service,
     params: SessionResolveParams,
@@ -2392,6 +2414,15 @@ pub(super) fn schedule_add(
     )
     .map_err(map_op_err)?;
     Ok(schedule_info(row))
+}
+
+pub(super) fn schedule_runs(
+    svc: &Service,
+    params: ScheduleRunsParams,
+) -> std::result::Result<ScheduleRunsResult, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "schedule/runs")?;
+    history::schedule_runs(&svc.state, &params)
+        .map_err(|e| map_op_err(daemon::OpError::classify(e)))
 }
 
 pub(super) fn schedule_list(

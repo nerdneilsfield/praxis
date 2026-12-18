@@ -224,6 +224,13 @@ pub fn document() -> Value {
         .subschema_for::<types::SessionDiffParams>()
         .to_value();
     add("session/diff", p, json!({"type":"object"}));
+
+    let p = generator
+        .subschema_for::<types::MarkReadParams>()
+        .to_value();
+    let r = generator.subschema_for::<types::UnreadStatus>().to_value();
+    add("session/markRead", p, r);
+
     for query in ["session/recap", "session/compactions"] {
         let p = generator
             .subschema_for::<types::SessionIdParams>()
@@ -562,6 +569,13 @@ pub fn document() -> Value {
         .subschema_for::<types::ScheduleListResult>()
         .to_value();
     add("schedule/list", p, r);
+    let p = generator
+        .subschema_for::<types::ScheduleRunsParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::ScheduleRunsResult>()
+        .to_value();
+    add("schedule/runs", p, r);
 
     let p = generator
         .subschema_for::<types::ScheduleRemoveParams>()

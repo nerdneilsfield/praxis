@@ -1252,6 +1252,7 @@ pub fn provider_row(
 
 /// What the session picker shows of one session.
 pub struct SessionInfo {
+    pub unread_count: usize,
     pub id: String,
     pub title: String,
     pub name: Option<String>,
@@ -1314,6 +1315,12 @@ pub fn session_row(info: &SessionInfo) -> PickerRow {
         Span::raw("  "),
         Span::raw(shown.to_owned()),
     ];
+    if info.unread_count > 0 {
+        spans.push(Span::styled(
+            format!("  {} 未读", info.unread_count),
+            theme::fg(theme::palette().violet),
+        ));
+    }
     if info.busy {
         spans.push(Span::styled("  运行中", theme::fg(theme::palette().warn)));
     }
@@ -1345,6 +1352,27 @@ pub fn session_row(info: &SessionInfo) -> PickerRow {
         ),
         line: Line::from(spans),
         group: Some(info.workspace.clone()),
+    }
+}
+
+pub fn run_row(run: &crate::rpc::types::ScheduleRun) -> PickerRow {
+    let line = format!(
+        "#{} {} {} · seq {} · {} · {}",
+        run.id,
+        run.status,
+        crate::schedule::format_local(run.scheduled_at),
+        run.seq,
+        run.turn_id.as_deref().unwrap_or("—"),
+        run.result
+            .as_deref()
+            .unwrap_or(&run.prompt)
+            .replace('\n', " ")
+    );
+    PickerRow {
+        id: format!("#{}", run.id),
+        search: line.clone(),
+        line: Line::raw(line),
+        group: Some("最近运行".into()),
     }
 }
 

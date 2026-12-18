@@ -387,6 +387,7 @@ pub struct Tab {
     pub name: Option<String>,
     pub editor: Editor,
     pub popups: Vec<Popup>,
+    pub schedule_runs: Vec<crate::rpc::types::ScheduleRun>,
     pub btw: BtwState,
     question_turns: HashMap<i64, String>,
     /// The records of the conversation; the first `printed` are in the scrollback.
@@ -449,6 +450,7 @@ pub struct Tab {
     pub mention_sessions: Vec<(String, String, String)>,
     quit_armed: Option<Instant>,
     seen: HashSet<i64>,
+    pub pending_read: i64,
     pub last_seq: i64,
     /// The cursor of the newest event applied.
     pub last_cursor: i64,
@@ -508,6 +510,7 @@ impl Tab {
             name: None,
             editor: Editor::bare(),
             popups: Vec::new(),
+            schedule_runs: Vec::new(),
             btw: BtwState::default(),
             question_turns: HashMap::new(),
             cells: Vec::new(),
@@ -552,6 +555,7 @@ impl Tab {
             mention_sessions: Vec::new(),
             quit_armed: None,
             seen: HashSet::new(),
+            pending_read: 0,
             last_seq: 0,
             calls: HashMap::new(),
             last_answer: None,
@@ -812,6 +816,13 @@ impl Tab {
     pub fn apply(&mut self, event: Event) -> bool {
         if !self.seen.insert(event.seq) {
             return false;
+        }
+        if matches!(
+            event.kind.as_str(),
+            "turn_finished" | "turn_failed" | "turn_cancelled"
+        ) && !event.turn.starts_with("compact-")
+        {
+            self.pending_read = self.pending_read.max(event.seq);
         }
         self.last_seq = self.last_seq.max(event.seq);
         self.last_cursor = self.last_cursor.max(event.cursor);
@@ -3079,8 +3090,74 @@ impl Tab {
                     let Some(id) = picker.current().map(|row| row.id.clone()) else {
                         return Vec::new();
                     };
+                    if id.starts_with('#') {
+                        return Vec::new();
+                    }
                     self.hint = Some("正在删除定时任务…".into());
                     vec![Effect::ScheduleRemove(id)]
+                }
+                KeyCode::Char('r' | 'b') | KeyCode::Enter if key.modifiers.is_empty() => {
+                    let Some(run) = picker
+                        .current()
+                        .and_then(|row| row.id.strip_prefix('#'))
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .and_then(|id| self.schedule_runs.iter().find(|r| r.id == id))
+                    else {
+                        return Vec::new();
+                    };
+                    if key.code == KeyCode::Char('r') {
+                        let effect = Effect::ScheduleAdd {
+                            session: run.session_id.clone(),
+                            kind: crate::schedule::ScheduleKind::At,
+                            spec: "1s".into(),
+                            prompt: run.prompt.clone(),
+                        };
+                        self.popups.pop();
+                        return vec![effect];
+                    }
+                    let evidence = format!(
+                        "运行 #{} · 计划 {} · 会话 {} · seq {} · turn {}",
+                        run.id,
+                        run.schedule_id,
+                        run.session_id,
+                        run.seq,
+                        run.turn_id.as_deref().unwrap_or("—")
+                    );
+                    let result = run.result.as_deref().unwrap_or("");
+                    if key.code == KeyCode::Enter {
+                        let mut details = format!(
+                            "{evidence}\n{} · 触发 {} · 入队 {} · 投递 {}\n{}\n{}",
+                            run.status,
+                            crate::schedule::format_local(run.scheduled_at),
+                            crate::schedule::format_local(run.queued_at),
+                            run.delivered_at.as_deref().unwrap_or("—"),
+                            run.prompt,
+                            result
+                        );
+                        if let Some(seconds) = run.elapsed_seconds {
+                            details.push_str(&format!(" · {seconds}s"));
+                        }
+                        if let Some(tokens) = run.tokens {
+                            details.push_str(&format!(" · {tokens} tokens"));
+                        }
+                        if let Some(cost) = run.cost_usd {
+                            details.push_str(&format!(" · ${cost:.4}"));
+                        }
+                        self.popups.pop();
+                        self.notice(details);
+                    } else if run.status == "failed" {
+                        let tail =
+                            &result[result.char_indices().rev().nth(999).map_or(0, |(i, _)| i)..];
+                        let draft = format!(
+                            "请诊断失败原因，不要重跑。证据：{evidence}\n原指令：{}\n错误尾部：{tail}",
+                            run.prompt
+                        );
+                        self.open_btw();
+                        if let Some(Popup::Btw(view)) = self.popups.last_mut() {
+                            view.editor.paste(&draft);
+                        }
+                    }
+                    Vec::new()
                 }
                 _ => Vec::new(),
             },

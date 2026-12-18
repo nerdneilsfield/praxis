@@ -3716,13 +3716,6 @@ pub(crate) fn agent_cancel_op(
 }
 
 /// One agent-originated send. The daemon fills `from` and the depth; the model cannot.
-#[derive(Clone, Copy)]
-struct DueSchedule<'a> {
-    id: &'a str,
-    next_at: i64,
-    quota_park: bool,
-}
-
 struct AgentSend<'a> {
     text: &'a str,
     how: &'a str,
@@ -3741,8 +3734,8 @@ struct AgentSend<'a> {
     question_id: Option<&'a str>,
     /// The remote origin a group send came from.
     origin: Option<&'a Value>,
-    /// One-shot due schedule to claim atomically inside `post_message`.
-    claim_due_schedule: Option<DueSchedule<'a>>,
+    /// Due schedule to claim atomically inside `post_message`.
+    claim_due_schedule: Option<&'a history::ScheduleRow>,
 }
 
 pub(crate) struct Posted {
@@ -3871,15 +3864,8 @@ fn claim_or_append_send(
     payload: Value,
 ) -> Result<Option<history::Event>> {
     if let Some(due) = send.claim_due_schedule {
-        let Some(event) = history::claim_schedule_and_publish(
-            &svc.state,
-            due.id,
-            due.next_at,
-            &slot.id,
-            "inbox",
-            kind,
-            &payload,
-            |event| {
+        let Some(event) =
+            history::claim_schedule_and_publish(&svc.state, due, kind, &payload, |event| {
                 notify_watchers(
                     &slot.id,
                     &slot.workspace,
@@ -3887,8 +3873,7 @@ fn claim_or_append_send(
                     &svc.watchers,
                     event,
                 )
-            },
-        )?
+            })?
         else {
             return Ok(None);
         };
@@ -4112,7 +4097,9 @@ fn noop_posted() -> Posted {
 fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
     let depth = message_depth(send);
     let auto = send.from == "auto";
-    let is_quota_park = send.claim_due_schedule.is_some_and(|due| due.quota_park);
+    let is_quota_park = send
+        .claim_due_schedule
+        .is_some_and(|due| due.created_by.as_deref() == Some(history::QUOTA_PARK_CREATOR));
     let slot = slot(&svc.registry, &svc.state, id)?;
     let child = slot.parent.is_some() || history::model_forks(&svc.state)?.iter().any(|f| f == id);
     let full = !auto
@@ -4130,7 +4117,7 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
         }
         if is_quota_park && guard.working {
             if let Some(due) = send.claim_due_schedule {
-                let _ = history::delete_due_schedule(&svc.state, due.id, due.next_at)?;
+                let _ = history::delete_due_schedule(&svc.state, &due.id, due.next_at)?;
             }
             return Ok(noop_posted());
         }
@@ -4163,7 +4150,7 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
     }
     if is_quota_park && guard.working {
         if let Some(due) = send.claim_due_schedule {
-            let _ = history::delete_due_schedule(&svc.state, due.id, due.next_at)?;
+            let _ = history::delete_due_schedule(&svc.state, &due.id, due.next_at)?;
         }
         return Ok(noop_posted());
     }
@@ -5518,11 +5505,7 @@ fn start_scheduler(svc: Service, stop_rx: std::sync::mpsc::Receiver<()>) -> thre
                             notify: Some(false),
                             question_id: None,
                             origin: Some(&origin),
-                            claim_due_schedule: is_at.then_some(DueSchedule {
-                                id: job.id.as_str(),
-                                next_at: job.next_at,
-                                quota_park: is_quota_park,
-                            }),
+                            claim_due_schedule: Some(&job),
                         },
                     ) {
                         Ok(_) => {}
@@ -5537,17 +5520,6 @@ fn start_scheduler(svc: Service, stop_rx: std::sync::mpsc::Receiver<()>) -> thre
                                     history::delete_due_schedule(&svc.state, &job.id, job.next_at);
                             }
                             continue;
-                        }
-                    }
-                    if !is_at {
-                        let after = crate::schedule::now_millis().max(now);
-                        if let Ok(next_at) = crate::schedule::next_run(job.kind, &job.spec, after) {
-                            let _ = history::advance_schedule(
-                                &svc.state,
-                                &job.id,
-                                job.next_at,
-                                next_at,
-                            );
                         }
                     }
                 }

@@ -649,6 +649,9 @@ fn switching_tabs_writes_only_the_records_of_the_target_session() {
         history("beta question", "beta answer"),
     );
     show(&mut screen, &mut app);
+    let read = app.visible_read().unwrap();
+    assert_eq!((read.session_id.as_str(), read.through_seq), ("s2", 3));
+    assert!(app.visible_read().is_none());
     let text = screen.joined();
     assert!(
         text.contains("beta answer") && !text.contains("alpha answer"),
@@ -661,6 +664,12 @@ fn switching_tabs_writes_only_the_records_of_the_target_session() {
 
     app.key(alt('1'));
     show(&mut screen, &mut app);
+    app.cfg.fullscreen = true;
+    app.timeline.max = 1;
+    app.timeline.scroll = 0;
+    assert!(app.visible_read().is_none());
+    app.timeline.scroll = 1;
+    assert_eq!(app.visible_read().unwrap().session_id, "s1");
     let text = screen.joined();
     assert!(
         text.contains("alpha answer") && !text.contains("beta answer"),
@@ -830,6 +839,27 @@ fn the_external_editor_gets_the_pasted_text_in_full() {
         panic!("expected an edit effect");
     };
     assert_eq!(text, &pasted);
+}
+
+#[test]
+fn schedule_diagnosis_only_drafts_and_rerun_is_a_new_one_shot() {
+    let mut app = app();
+    let run=serde_json::from_value(json!({"id":7,"schedule_id":"plan","session_id":"s1","prompt":"check","scheduled_at":100,"queued_at":110,"seq":5,"turn_id":"t2","status":"failed","result":"boom"})).unwrap();
+    let row = popup::run_row(&run);
+    app.schedule_runs.push(run);
+    app.show_picker(PickerKind::Schedules, "定时任务", vec![row], 0);
+    assert!(app.key(key(KeyCode::Char('b'))).is_empty());
+    let Some(popup::Popup::Btw(view)) = app.popups.last() else {
+        panic!("expected draft")
+    };
+    let text = view.editor.text();
+    for part in ["check", "boom", "#7", "seq 5", "t2"] {
+        assert!(text.contains(part), "{text}");
+    }
+    app.popups.pop();
+    assert!(
+        matches!(app.key(key(KeyCode::Char('r'))).as_slice(),[(_,Effect::ScheduleAdd{kind:crate::schedule::ScheduleKind::At,prompt,..})] if prompt=="check")
+    );
 }
 
 #[test]
@@ -1632,6 +1662,8 @@ fn at_mention_completes_files_and_history_sessions() {
         "src/tui/state.rs".into(),
     ]);
     let summary = |id: &str, name: Option<&str>, title: &str| crate::rpc::types::SessionSummary {
+        first_unread_seq: None,
+        unread_count: 0,
         session_id: id.into(),
         workspace: "/tmp/work".into(),
         project: "/tmp/work".into(),
@@ -3576,6 +3608,7 @@ fn model_picker_pages_and_ranks_the_search() {
 #[test]
 fn session_picker_groups_by_workspace_and_selection_skips_headings() {
     let info = |id: &str, title: &str, workspace: &str| popup::SessionInfo {
+        unread_count: 0,
         id: id.into(),
         title: title.into(),
         name: None,
@@ -5608,6 +5641,7 @@ fn session_picker_preview_is_read_only_and_follows_selection() {
         ["B", "C"]
             .map(|id| {
                 popup::session_row(&popup::SessionInfo {
+                    unread_count: 1,
                     id: id.into(),
                     title: id.into(),
                     workspace: "/project".into(),
@@ -5621,9 +5655,12 @@ fn session_picker_preview_is_read_only_and_follows_selection() {
             })
             .to_vec()
     };
+    app.pending_read = 3;
     app.show_picker(PickerKind::Sessions, "会话", rows(), 0);
     app.key(key(KeyCode::Char('p')));
     let (_, b) = app.sync_session_preview().unwrap();
+    assert!(app.visible_read().is_none());
+    assert_eq!(app.pending_read, 3);
     app.key(key(KeyCode::Down));
     let (id, c) = app.sync_session_preview().unwrap();
     assert_eq!(id, "C");

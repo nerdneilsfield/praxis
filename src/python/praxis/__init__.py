@@ -385,6 +385,11 @@ class schedule:
         return [_take(Schedule, row) for row in rows]
 
     @staticmethod
+    async def runs(schedule_id, *, before=None, limit=20):
+        """按新到旧返回运行记录 items 和翻页游标 next_before。"""
+        return await _call("schedule.runs", schedule_id=schedule_id, before=before, limit=limit)
+
+    @staticmethod
     async def remove(id):
         """删除定时任务。"""
         await _call("schedule.remove", id=id)

@@ -27,17 +27,17 @@ use crate::{
             InboxQueueResult, InboxRedirectParams, InboxRedirectResult, InboxSteerParams,
             InboxSteerResult, JobsGetParams, JobsListParams, JobsListResult, JobsStopParams,
             ModelsListParams, ScheduleAddParams, ScheduleInfo, ScheduleListParams,
-            ScheduleListResult, ScheduleRemoveParams, SessionBlobParams, SessionBlobResult,
-            SessionBtwCancelParams, SessionBtwParams, SessionBtwResult, SessionCreateParams,
-            SessionCreateResult, SessionForkParams, SessionForkResult, SessionHistoryPageParams,
-            SessionHistoryPageResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
-            SessionNameParams, SessionNameResult, SessionNotification, SessionRevertResult,
-            SessionRunState, SessionSummary, SessionWatchesParams, SessionWatchesResult,
-            SessionsListParams, SessionsListResult, TrustStatusKind, TurnCancelParams,
-            TurnCancelResult, TurnStartParams, TurnStartResult, WatchNotification,
-            WorkspaceCompleteParams, WorkspaceCompleteResult, WorkspaceConfigParams,
-            WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceGitResult, WorkspaceTrustParams,
-            WorkspaceTrustResult,
+            ScheduleListResult, ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult,
+            SessionBlobParams, SessionBlobResult, SessionBtwCancelParams, SessionBtwParams,
+            SessionBtwResult, SessionCreateParams, SessionCreateResult, SessionForkParams,
+            SessionForkResult, SessionHistoryPageParams, SessionHistoryPageResult,
+            SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionNameParams,
+            SessionNameResult, SessionNotification, SessionRevertResult, SessionRunState,
+            SessionSummary, SessionWatchesParams, SessionWatchesResult, SessionsListParams,
+            SessionsListResult, TrustStatusKind, TurnCancelParams, TurnCancelResult,
+            TurnStartParams, TurnStartResult, WatchNotification, WorkspaceCompleteParams,
+            WorkspaceCompleteResult, WorkspaceConfigParams, WorkspaceDiffParams,
+            WorkspaceDiffResult, WorkspaceGitResult, WorkspaceTrustParams, WorkspaceTrustResult,
         },
     },
     schedule::format_local,
@@ -186,7 +186,10 @@ enum Msg {
         bool,
         std::result::Result<(Vec<popup::PickerRow>, usize), String>,
     ),
-    SchedulesDone(u64, std::result::Result<Vec<popup::PickerRow>, String>),
+    SchedulesDone(
+        u64,
+        std::result::Result<(Vec<ScheduleInfo>, ScheduleRunsResult), String>,
+    ),
     ScheduleRemoved(u64, String, std::result::Result<(), String>),
     #[cfg(feature = "local")]
     ProvidersDone(std::result::Result<Vec<popup::PickerRow>, String>),
@@ -281,7 +284,7 @@ pub fn pick_remote_target(
         .map(|(path, count)| popup::workspace_row(path, *count))
         .collect();
     for s in sessions.iter().rev() {
-        if s.parent.is_some() && !s.waiting {
+        if s.parent.is_some() && !s.waiting && s.unread_count == 0 {
             continue;
         }
         session_workspaces.insert(s.session_id.clone(), s.workspace.clone());
@@ -297,6 +300,7 @@ pub fn pick_remote_target(
             busy: s.state == SessionRunState::Running,
             waiting: s.waiting,
             failed: s.failed,
+            unread_count: s.unread_count,
             pending: s.pending,
             children: s.children,
         }));
@@ -1287,8 +1291,33 @@ impl Driver {
             Msg::SchedulesDone(tab, result) => {
                 if let Some(tab) = self.app.find(tab) {
                     match result {
-                        Ok(rows) if rows.is_empty() => tab.notice("无定时任务"),
-                        Ok(rows) => {
+                        Ok((plans, runs)) if plans.is_empty() && runs.items.is_empty() => {
+                            tab.notice("无定时任务")
+                        }
+                        Ok((plans, runs)) => {
+                            tab.schedule_runs = runs.items;
+                            let rows = plans
+                                .into_iter()
+                                .map(|row| {
+                                    let mut item = popup::schedule_row(
+                                        &row.id,
+                                        row.kind.as_str(),
+                                        &row.spec,
+                                        &format_local(row.next_at),
+                                        &row.prompt,
+                                    );
+                                    item.group = Some(
+                                        if row.created_by.as_deref() == Some("quota-park") {
+                                            "限流恢复"
+                                        } else {
+                                            "下次触发"
+                                        }
+                                        .into(),
+                                    );
+                                    item
+                                })
+                                .chain(tab.schedule_runs.iter().map(popup::run_row))
+                                .collect();
                             tab.show_picker(PickerKind::Schedules, "定时任务", rows, 0);
                         }
                         Err(error) => tab.hint = Some(error),
@@ -1499,6 +1528,7 @@ impl Driver {
         if let Some(alt) = &mut self.alt {
             alt.draw(|frame| view::fullscreen(&mut self.app, frame))?;
             self.fetch_images();
+            self.mark_visible_read();
             return Ok(());
         }
         if self.deferred_reflow && !self.app.streaming() {
@@ -1512,7 +1542,22 @@ impl Driver {
             self.app.printed = 0;
         }
         view::paint(&mut self.app, &mut self.term)?;
+        self.mark_visible_read();
         Ok(())
+    }
+
+    fn mark_visible_read(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(params) = self.app.visible_read() else {
+            return;
+        };
+        tokio::spawn(async move {
+            let _ = client
+                .request::<_, crate::rpc::types::UnreadStatus>("session/markRead", params)
+                .await;
+        });
     }
 
     /// Full-screen views use the alternate screen and the mouse; in the inline
@@ -2039,28 +2084,24 @@ impl Driver {
                             .request(
                                 "schedule/list",
                                 ScheduleListParams {
-                                    session_id: Some(session),
+                                    session_id: Some(session.clone()),
                                     caller: None,
                                     origin: None,
                                 },
                             )
                             .await
                             .map_err(|e| rpc_error(e).to_string())?;
-                        Ok::<_, String>(
-                            listed
-                                .schedules
-                                .into_iter()
-                                .map(|row| {
-                                    popup::schedule_row(
-                                        &row.id,
-                                        row.kind.as_str(),
-                                        &row.spec,
-                                        &format_local(row.next_at),
-                                        &row.prompt,
-                                    )
-                                })
-                                .collect(),
-                        )
+                        let runs: ScheduleRunsResult = client
+                            .request(
+                                "schedule/runs",
+                                ScheduleRunsParams {
+                                    session_id: Some(session),
+                                    ..Default::default()
+                                },
+                            )
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())?;
+                        Ok::<_, String>((listed.schedules, runs))
                     }
                     .await;
                     let _ = tx.send(Msg::SchedulesDone(tab, result));
@@ -3561,11 +3602,10 @@ async fn fetch_sessions(
         })
         .await
         .map_err(|e| rpc_error(e).to_string())?;
-    // Child sessions stay folded unless they wait for a decision: the status
-    // line sends the user here to answer it.
-    listed
-        .sessions
-        .retain(|s| s.parent.is_none() || s.waiting || waiting.contains(&s.session_id));
+    // Surface children with pending decisions or unread results.
+    listed.sessions.retain(|s| {
+        s.parent.is_none() || s.unread_count > 0 || s.waiting || waiting.contains(&s.session_id)
+    });
     listed.sessions.reverse();
     // One group per workspace: this one first, the others by their newest
     // session. The sort is stable, so each group keeps its order.
@@ -3609,6 +3649,7 @@ async fn fetch_sessions(
                 busy: s.state == SessionRunState::Running,
                 waiting: s.waiting || waiting.contains(&s.session_id),
                 failed: s.failed,
+                unread_count: s.unread_count,
                 pending: s.pending,
                 children: s.children,
             });

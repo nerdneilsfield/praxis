@@ -157,6 +157,7 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
         "session/btwCancel",
         handlers::session_btw_cancel,
     );
+    register_blocking(&mut module, "session/markRead", handlers::mark_read);
     register_blocking_default(&mut module, "sessions/list", handlers::sessions_list);
     register_blocking(&mut module, "session/show", handlers::session_show);
     register_blocking(&mut module, "session/usage", handlers::session_usage);
@@ -251,6 +252,7 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
     register_blocking(&mut module, "session/watch", handlers::session_watch);
     register_blocking(&mut module, "schedule/add", handlers::schedule_add);
     register_blocking_default(&mut module, "schedule/list", handlers::schedule_list);
+    register_blocking_default(&mut module, "schedule/runs", handlers::schedule_runs);
     register_blocking(&mut module, "schedule/remove", handlers::schedule_remove);
     register_blocking(&mut module, "jobs/start", handlers::jobs_start);
     register_blocking_default(&mut module, "jobs/list", handlers::jobs_list);

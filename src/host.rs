@@ -481,6 +481,12 @@ pub(crate) enum Request {
     },
     #[serde(rename = "schedule.list")]
     ScheduleList,
+    #[serde(rename = "schedule.runs")]
+    ScheduleRuns {
+        schedule_id: String,
+        before: Option<i64>,
+        limit: Option<usize>,
+    },
     #[serde(rename = "schedule.remove")]
     ScheduleRemove { id: String },
     /// Fetch a page over HTTP. The host makes the request, so a network

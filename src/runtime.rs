@@ -17,11 +17,11 @@ use crate::{
             GroupCancelResult, GroupGetResult, GroupMembersResult, GroupNameParams,
             GroupSendParams, GroupSendResult, GroupWaitNotification, GroupWaitParams, OutputPage,
             PeerEventsParams, ScheduleAddParams, ScheduleInfo, ScheduleListParams,
-            ScheduleListResult, ScheduleRemoveParams, SessionAskNotification, SessionAskParams,
-            SessionEnqueueParams, SessionForkParams, SessionForkResult, SessionIdParams,
-            SessionNotification, SessionPeerControlParams, SessionPeerStatusResult,
-            SessionPeersResult, SessionQuestionReplyParams, SessionUnwatchParams,
-            SessionWatchParams, SessionWatchResult,
+            ScheduleListResult, ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult,
+            SessionAskNotification, SessionAskParams, SessionEnqueueParams, SessionForkParams,
+            SessionForkResult, SessionIdParams, SessionNotification, SessionPeerControlParams,
+            SessionPeerStatusResult, SessionPeersResult, SessionQuestionReplyParams,
+            SessionUnwatchParams, SessionWatchParams, SessionWatchResult,
         },
     },
     schedule::ScheduleKind,
@@ -761,6 +761,7 @@ impl Kernels {
                         }
                         Request::McpServers => host::respond(stream, Ok(servers.clone())),
                         Request::ScheduleAdd { .. }
+                        | Request::ScheduleRuns { .. }
                         | Request::ScheduleList
                         | Request::ScheduleRemove { .. } => {
                             serve_schedule(stream, req, history, hosted)?;
@@ -1132,7 +1133,7 @@ impl Kernels {
                                     | Request::SessionName { .. }
                                     | Request::SessionReload
                                     | Request::ScheduleAdd { .. }
-                                    | Request::ScheduleList
+                                    | Request::ScheduleRuns { .. } | Request::ScheduleList
                                     | Request::ScheduleRemove { .. }
                                     | Request::JobsStart { .. }
                                     | Request::JobsList { .. }
@@ -1789,6 +1790,22 @@ fn serve_schedule(stream: UnixStream, req: Request, history: &History, hosted: b
                 .and_then(|info| Ok(serde_json::to_value(info)?))
             })
         }
+        Request::ScheduleRuns {
+            schedule_id,
+            before,
+            limit,
+        } => daemon_call::<_, ScheduleRunsResult>(
+            &history.state,
+            "schedule/runs",
+            ScheduleRunsParams {
+                schedule_id: Some(schedule_id),
+                caller: Some(history.session.clone()),
+                before,
+                limit,
+                ..Default::default()
+            },
+        )
+        .and_then(|res| Ok(serde_json::to_value(res)?)),
         Request::ScheduleList => daemon_call::<_, ScheduleListResult>(
             &history.state,
             "schedule/list",

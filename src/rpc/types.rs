@@ -262,9 +262,24 @@ pub enum SessionRunState {
     Idle,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct MarkReadParams {
+    pub session_id: String,
+    pub through_seq: i64,
+    pub origin: Option<Origin>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct UnreadStatus {
+    pub first_unread_seq: Option<i64>,
+    pub unread_count: usize,
+}
+
 /// Summary row for a session in `sessions/list`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionSummary {
+    pub first_unread_seq: Option<i64>,
+    pub unread_count: usize,
     pub session_id: String,
     pub workspace: String,
     /// The project this session belongs to. A git worktree shares the main checkout.
@@ -1702,6 +1717,40 @@ pub struct ScheduleListParams {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ScheduleListResult {
     pub schedules: Vec<ScheduleInfo>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ScheduleRunsParams {
+    pub schedule_id: Option<String>,
+    pub session_id: Option<String>,
+    pub caller: Option<String>,
+    pub before: Option<i64>,
+    pub limit: Option<usize>,
+    pub origin: Option<Origin>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ScheduleRun {
+    pub id: i64,
+    pub schedule_id: String,
+    pub session_id: String,
+    pub prompt: String,
+    pub scheduled_at: i64,
+    pub queued_at: i64,
+    pub seq: i64,
+    pub delivered_at: Option<String>,
+    pub turn_id: Option<String>,
+    pub status: String,
+    pub result: Option<String>,
+    pub elapsed_seconds: Option<i64>,
+    pub tokens: Option<i64>,
+    pub cost_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ScheduleRunsResult {
+    pub items: Vec<ScheduleRun>,
+    pub next_before: Option<i64>,
 }
 
 /// Parameters for `schedule/remove`.

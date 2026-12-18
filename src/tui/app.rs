@@ -1600,6 +1600,22 @@ impl App {
         self.live.get(session)
     }
 
+    pub fn visible_read(&mut self) -> Option<crate::rpc::types::MarkReadParams> {
+        if self.pending_read == 0
+            || self.pictures.preview.is_some()
+            || self.board.is_some()
+            || !self.popups.is_empty()
+            || (self.cfg.fullscreen && self.timeline.scroll < self.timeline.max)
+        {
+            return None;
+        }
+        Some(crate::rpc::types::MarkReadParams {
+            session_id: self.session.clone()?,
+            through_seq: std::mem::take(&mut self.pending_read),
+            origin: None,
+        })
+    }
+
     /// The mark of a tab on the tab bar.
     pub fn mark(tab: &Tab) -> Option<&'static str> {
         if !tab.questions.is_empty() {

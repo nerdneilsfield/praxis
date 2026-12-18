@@ -1394,6 +1394,25 @@ fn reading_peer_summary_consumes_only_the_queued_auto_reply() -> Result<()> {
     let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
     let sender = settle(&layout, &mut gateway, "sender")?;
     let target = settle(&layout, &mut gateway, "target")?;
+    let listed = || -> Result<Value> {
+        let list = rpc_request(&layout.state, "sessions/list", json!({"all":true}))?;
+        Ok(list["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["session_id"] == target)
+            .unwrap()
+            .clone())
+    };
+    let mark = |seq: i64| {
+        rpc_request(
+            &layout.state,
+            "session/markRead",
+            json!({"session_id": target, "through_seq": seq}),
+        )
+    };
+    let initial = listed()?["last_seq"].as_i64().unwrap();
+    assert_eq!(mark(initial)?["unread_count"], 0);
     let _sender = resume(&layout, &gateway.base_url(), &sender, "ask peer")?;
     gateway.request(Duration::from_secs(10))?;
     gateway.respond(python(&format!(
@@ -1422,6 +1441,26 @@ print(await peer.summary())"#
     );
     gateway.respond(final_answer("ok"))?;
     wait_idle(&layout.state, &sender)?;
+    let row = listed()?;
+    assert_eq!(row["unread_count"], 1);
+    let seq = row["first_unread_seq"].as_i64().unwrap();
+    assert_eq!(listed()?["unread_count"], 1);
+    assert_eq!(mark(seq)?["unread_count"], 0);
+    assert_eq!(mark(seq - 1)?["unread_count"], 0);
+    let _next = resume(&layout, &gateway.base_url(), &target, "again")?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(final_answer("next"))?;
+    wait_idle(&layout.state, &target)?;
+    assert_eq!(listed()?["unread_count"], 1);
+    let fork = rpc_request(&layout.state, "session/fork", json!({"session_id": target}))?;
+    let list = rpc_request(&layout.state, "sessions/list", json!({"all":true}))?;
+    let copy = list["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["session_id"] == fork["session_id"])
+        .unwrap();
+    assert_eq!(copy["unread_count"], 0);
     drop(daemon);
     Ok(())
 }
