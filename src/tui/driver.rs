@@ -27,16 +27,17 @@ use crate::{
             InboxQueueResult, InboxRedirectParams, InboxRedirectResult, InboxSteerParams,
             InboxSteerResult, JobsGetParams, JobsListParams, JobsListResult, JobsStopParams,
             ModelsListParams, ScheduleAddParams, ScheduleInfo, ScheduleListParams,
-            ScheduleListResult, ScheduleRemoveParams, SessionBlobParams, SessionBlobResult,
-            SessionBtwCancelParams, SessionBtwParams, SessionBtwResult, SessionCreateParams,
-            SessionCreateResult, SessionForkParams, SessionForkResult, SessionHistoryParams,
-            SessionHistoryResult, SessionIdParams, SessionNameParams, SessionNameResult,
-            SessionNotification, SessionRevertResult, SessionRunState, SessionSummary,
-            SessionWatchesParams, SessionWatchesResult, SessionsListParams, SessionsListResult,
-            TrustStatusKind, TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
-            WatchNotification, WorkspaceCompleteParams, WorkspaceCompleteResult,
-            WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceGitResult,
-            WorkspaceTrustParams, WorkspaceTrustResult,
+            ScheduleListResult, ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult,
+            SessionBlobParams, SessionBlobResult, SessionBtwCancelParams, SessionBtwParams,
+            SessionBtwResult, SessionCreateParams, SessionCreateResult, SessionForkParams,
+            SessionForkResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
+            SessionNameParams, SessionNameResult, SessionNotification, SessionRevertResult,
+            SessionRunState, SessionSummary, SessionWatchesParams, SessionWatchesResult,
+            SessionsListParams, SessionsListResult, TrustStatusKind, TurnCancelParams,
+            TurnCancelResult, TurnStartParams, TurnStartResult, WatchNotification,
+            WorkspaceCompleteParams, WorkspaceCompleteResult, WorkspaceConfigParams,
+            WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceGitResult, WorkspaceTrustParams,
+            WorkspaceTrustResult,
         },
     },
     schedule::format_local,
@@ -183,7 +184,10 @@ enum Msg {
         bool,
         std::result::Result<(Vec<popup::PickerRow>, usize), String>,
     ),
-    SchedulesDone(u64, std::result::Result<Vec<popup::PickerRow>, String>),
+    SchedulesDone(
+        u64,
+        std::result::Result<(Vec<ScheduleInfo>, ScheduleRunsResult), String>,
+    ),
     ScheduleRemoved(u64, String, std::result::Result<(), String>),
     #[cfg(feature = "local")]
     ProvidersDone(std::result::Result<Vec<popup::PickerRow>, String>),
@@ -1272,8 +1276,33 @@ impl Driver {
             Msg::SchedulesDone(tab, result) => {
                 if let Some(tab) = self.app.find(tab) {
                     match result {
-                        Ok(rows) if rows.is_empty() => tab.notice("无定时任务"),
-                        Ok(rows) => {
+                        Ok((plans, runs)) if plans.is_empty() && runs.items.is_empty() => {
+                            tab.notice("无定时任务")
+                        }
+                        Ok((plans, runs)) => {
+                            tab.schedule_runs = runs.items;
+                            let rows = plans
+                                .into_iter()
+                                .map(|row| {
+                                    let mut item = popup::schedule_row(
+                                        &row.id,
+                                        row.kind.as_str(),
+                                        &row.spec,
+                                        &format_local(row.next_at),
+                                        &row.prompt,
+                                    );
+                                    item.group = Some(
+                                        if row.created_by.as_deref() == Some("quota-park") {
+                                            "限流恢复"
+                                        } else {
+                                            "下次触发"
+                                        }
+                                        .into(),
+                                    );
+                                    item
+                                })
+                                .chain(tab.schedule_runs.iter().map(popup::run_row))
+                                .collect();
                             tab.show_picker(PickerKind::Schedules, "定时任务", rows, 0);
                         }
                         Err(error) => tab.hint = Some(error),
@@ -2015,28 +2044,24 @@ impl Driver {
                             .request(
                                 "schedule/list",
                                 ScheduleListParams {
-                                    session_id: Some(session),
+                                    session_id: Some(session.clone()),
                                     caller: None,
                                     origin: None,
                                 },
                             )
                             .await
                             .map_err(|e| rpc_error(e).to_string())?;
-                        Ok::<_, String>(
-                            listed
-                                .schedules
-                                .into_iter()
-                                .map(|row| {
-                                    popup::schedule_row(
-                                        &row.id,
-                                        row.kind.as_str(),
-                                        &row.spec,
-                                        &format_local(row.next_at),
-                                        &row.prompt,
-                                    )
-                                })
-                                .collect(),
-                        )
+                        let runs: ScheduleRunsResult = client
+                            .request(
+                                "schedule/runs",
+                                ScheduleRunsParams {
+                                    session_id: Some(session),
+                                    ..Default::default()
+                                },
+                            )
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())?;
+                        Ok::<_, String>((listed.schedules, runs))
                     }
                     .await;
                     let _ = tx.send(Msg::SchedulesDone(tab, result));

@@ -1558,7 +1558,7 @@ fn picker_status(picker: &Picker) -> String {
 
 fn picker_hint(picker: &Picker) -> &'static str {
     if picker.kind == PickerKind::Schedules {
-        "↑↓ 选择 · PgUp/PgDn 翻页 · d 删除 · Esc 关闭"
+        "Enter 证据 · b 诊断草稿 · r 重跑一次 · d 删除计划 · Esc 关闭"
     } else {
         "↑↓ 选择 · PgUp/PgDn 翻页 · Enter 确认 · Esc 关闭"
     }
@@ -2583,6 +2583,40 @@ pub(super) fn status_overview_lines(
             ),
             None => "none".to_owned(),
         };
+        let auto = &show["auto"];
+        if !auto.is_null() {
+            let budget = &auto["budget"];
+            let mut usage = format!(
+                "{} 回合 · ${:.4}",
+                auto["turns_used"],
+                auto["spent_usd"].as_f64().unwrap_or_default()
+            );
+            if let Some(start) = auto["started_at"].as_i64() {
+                usage.push_str(&format!(
+                    " · {}s",
+                    (crate::schedule::now_millis() - start) / 1000
+                ));
+            }
+            let mut limits = Vec::new();
+            if let Some(n) = budget["turns"].as_u64() {
+                limits.push(format!("{n} 回合"));
+            }
+            if let Some(ms) = budget["time_ms"].as_u64() {
+                limits.push(format!("{}s", ms / 1000));
+            }
+            if let Some(cost) = budget["cost_usd"].as_f64() {
+                limits.push(format!("${cost}"));
+            }
+            lines.push(kv("已用", usage));
+            lines.push(kv(
+                "预算",
+                if limits.is_empty() {
+                    "无限制".to_owned()
+                } else {
+                    limits.join(" · ")
+                },
+            ));
+        }
         lines.push(kv(
             "自主模式",
             format!(

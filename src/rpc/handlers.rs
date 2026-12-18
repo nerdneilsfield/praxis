@@ -16,21 +16,21 @@ use super::{
         InboxSteerResult, JobInfo, JobsGetParams, JobsListParams, JobsListResult, JobsReadParams,
         JobsReadResult, JobsStartParams, JobsStopParams, ModelsListParams, Origin, RpcErrorCode,
         RpcErrorData, ScheduleAddParams, ScheduleInfo, ScheduleListParams, ScheduleListResult,
-        ScheduleRemoveParams, SessionBlobParams, SessionBlobResult, SessionBtwCancelParams,
-        SessionBtwParams, SessionBtwResult, SessionCreateParams, SessionCreateResult,
-        SessionDiscardResult, SessionEnqueueParams, SessionEvent, SessionForkParams,
-        SessionForkResult, SessionHistoryPageParams, SessionHistoryPageResult,
-        SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionNameParams,
-        SessionNameResult, SessionPeerControlParams, SessionPeerStatusResult, SessionPeersResult,
-        SessionPendingResult, SessionQuestionReplyParams, SessionReplyResult, SessionResolveParams,
-        SessionResolveResult, SessionRevertResult, SessionRunState, SessionSummary,
-        SessionUnwatchParams, SessionWatchInfo, SessionWatchParams, SessionWatchResult,
-        SessionWatchesParams, SessionWatchesResult, SessionWorktreeRemoveParams,
-        SessionsListParams, SessionsListResult, TrustStatusKind, TurnCancelParams,
-        TurnCancelResult, TurnStartParams, TurnStartResult, WorkspaceCompleteParams,
-        WorkspaceCompleteResult, WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult,
-        WorkspaceGitResult, WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams,
-        WorkspaceTrustResult,
+        ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult, SessionBlobParams,
+        SessionBlobResult, SessionBtwCancelParams, SessionBtwParams, SessionBtwResult,
+        SessionCreateParams, SessionCreateResult, SessionDiscardResult, SessionEnqueueParams,
+        SessionEvent, SessionForkParams, SessionForkResult, SessionHistoryPageParams,
+        SessionHistoryPageResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
+        SessionNameParams, SessionNameResult, SessionPeerControlParams, SessionPeerStatusResult,
+        SessionPeersResult, SessionPendingResult, SessionQuestionReplyParams, SessionReplyResult,
+        SessionResolveParams, SessionResolveResult, SessionRevertResult, SessionRunState,
+        SessionSummary, SessionUnwatchParams, SessionWatchInfo, SessionWatchParams,
+        SessionWatchResult, SessionWatchesParams, SessionWatchesResult,
+        SessionWorktreeRemoveParams, SessionsListParams, SessionsListResult, TrustStatusKind,
+        TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
+        WorkspaceCompleteParams, WorkspaceCompleteResult, WorkspaceConfigParams,
+        WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceGitResult, WorkspaceListParams,
+        WorkspaceListResult, WorkspaceTrustParams, WorkspaceTrustResult,
     },
 };
 use crate::{
@@ -2400,6 +2400,15 @@ pub(super) fn schedule_add(
     )
     .map_err(map_op_err)?;
     Ok(schedule_info(row))
+}
+
+pub(super) fn schedule_runs(
+    svc: &Service,
+    params: ScheduleRunsParams,
+) -> std::result::Result<ScheduleRunsResult, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "schedule/runs")?;
+    history::schedule_runs(&svc.state, &params)
+        .map_err(|e| map_op_err(daemon::OpError::classify(e)))
 }
 
 pub(super) fn schedule_list(

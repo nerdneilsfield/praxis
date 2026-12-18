@@ -1328,6 +1328,27 @@ pub fn session_row(info: &SessionInfo) -> PickerRow {
     }
 }
 
+pub fn run_row(run: &crate::rpc::types::ScheduleRun) -> PickerRow {
+    let line = format!(
+        "#{} {} {} · seq {} · {} · {}",
+        run.id,
+        run.status,
+        crate::schedule::format_local(run.scheduled_at),
+        run.seq,
+        run.turn_id.as_deref().unwrap_or("—"),
+        run.result
+            .as_deref()
+            .unwrap_or(&run.prompt)
+            .replace('\n', " ")
+    );
+    PickerRow {
+        id: format!("#{}", run.id),
+        search: line.clone(),
+        line: Line::raw(line),
+        group: Some("最近运行".into()),
+    }
+}
+
 pub fn schedule_row(id: &str, kind: &str, spec: &str, next_at: &str, prompt: &str) -> PickerRow {
     let short_id: String = id.chars().take(8).collect();
     let preview: String = prompt.replace('\n', " ");

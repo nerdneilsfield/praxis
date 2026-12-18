@@ -1700,6 +1700,40 @@ pub struct ScheduleListResult {
     pub schedules: Vec<ScheduleInfo>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ScheduleRunsParams {
+    pub schedule_id: Option<String>,
+    pub session_id: Option<String>,
+    pub caller: Option<String>,
+    pub before: Option<i64>,
+    pub limit: Option<usize>,
+    pub origin: Option<Origin>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ScheduleRun {
+    pub id: i64,
+    pub schedule_id: String,
+    pub session_id: String,
+    pub prompt: String,
+    pub scheduled_at: i64,
+    pub queued_at: i64,
+    pub seq: i64,
+    pub delivered_at: Option<String>,
+    pub turn_id: Option<String>,
+    pub status: String,
+    pub result: Option<String>,
+    pub elapsed_seconds: Option<i64>,
+    pub tokens: Option<i64>,
+    pub cost_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ScheduleRunsResult {
+    pub items: Vec<ScheduleRun>,
+    pub next_before: Option<i64>,
+}
+
 /// Parameters for `schedule/remove`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ScheduleRemoveParams {
