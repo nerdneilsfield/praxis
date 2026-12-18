@@ -4,17 +4,18 @@ use super::{
     rpc_error,
     types::{
         AgentCallerParams, AgentListResult, AgentSendParams, AgentSendResult, AgentSpawnParams,
-        AgentSpawnResult, AgentStatusResult, AgentTargetParams, AuthAccountStatus,
-        AuthProviderStatus, AuthStatusParams, AuthStatusResult, ConfigShowParams,
-        ControlApplyParams, ControlApplyResult, DaemonLogsParams, DaemonLogsResult,
-        DaemonStopResult, DecisionAnswerParams, DecisionAnswerResult, DoctorRunParams, EmptyResult,
-        GroupAddParams, GroupCancelResult, GroupGetResult, GroupListParams, GroupListResult,
-        GroupMembersResult, GroupNameParams, GroupSendParams, GroupSendResult, GroupSent,
-        InboxDismissParams, InboxDismissResult, InboxQueueParams, InboxQueueResult,
-        InboxRedirectParams, InboxRedirectResult, InboxSteerParams, InboxSteerResult, JobInfo,
-        JobsGetParams, JobsListParams, JobsListResult, JobsReadParams, JobsReadResult,
-        JobsStartParams, JobsStopParams, ModelsListParams, Origin, RpcErrorCode, RpcErrorData,
-        ScheduleAddParams, ScheduleInfo, ScheduleListParams, ScheduleListResult,
+        AgentSpawnResult, AgentStatusResult, AgentTargetParams, ArtifactInfo, ArtifactReadResult,
+        ArtifactsGetParams, ArtifactsListParams, ArtifactsListResult, ArtifactsReadParams,
+        AuthAccountStatus, AuthProviderStatus, AuthStatusParams, AuthStatusResult,
+        ConfigShowParams, ControlApplyParams, ControlApplyResult, DaemonLogsParams,
+        DaemonLogsResult, DaemonStopResult, DecisionAnswerParams, DecisionAnswerResult,
+        DoctorRunParams, EmptyResult, GroupAddParams, GroupCancelResult, GroupGetResult,
+        GroupListParams, GroupListResult, GroupMembersResult, GroupNameParams, GroupSendParams,
+        GroupSendResult, GroupSent, InboxDismissParams, InboxDismissResult, InboxQueueParams,
+        InboxQueueResult, InboxRedirectParams, InboxRedirectResult, InboxSteerParams,
+        InboxSteerResult, JobInfo, JobsGetParams, JobsListParams, JobsListResult, JobsReadParams,
+        JobsReadResult, JobsStartParams, JobsStopParams, ModelsListParams, Origin, RpcErrorCode,
+        RpcErrorData, ScheduleAddParams, ScheduleInfo, ScheduleListParams, ScheduleListResult,
         ScheduleRemoveParams, SessionBlobParams, SessionBlobResult, SessionBtwCancelParams,
         SessionBtwParams, SessionBtwResult, SessionCreateParams, SessionCreateResult,
         SessionDiscardResult, SessionEnqueueParams, SessionEvent, SessionForkParams,
@@ -2405,6 +2406,95 @@ pub(super) fn jobs_stop(
     });
     let updated = daemon::job_stop_op(svc, &row.id, &stopped_by).map_err(map_op_err)?;
     Ok(job_info(updated))
+}
+
+fn artifact_info(row: history::ArtifactRow) -> ArtifactInfo {
+    ArtifactInfo {
+        id: row.id,
+        session_id: row.session_id,
+        turn_id: row.turn_id,
+        name: row.name,
+        mime: row.mime,
+        size: row.size,
+        sha256: row.sha256,
+        created_at: row.created_at,
+    }
+}
+
+pub(super) fn artifacts_list(
+    svc: &Service,
+    params: ArtifactsListParams,
+) -> std::result::Result<ArtifactsListResult, ErrorObjectOwned> {
+    reject_remote_caller(params.origin.as_ref(), params.caller.as_deref())?;
+    check_origin(svc, params.origin.as_ref(), Permission::Read, None)?;
+    let caller = params.caller.as_deref().unwrap_or("");
+    let target = daemon::caller_target_op(svc, caller, &params.session_id).map_err(map_op_err)?;
+    if params.origin.is_some() {
+        authorize_session(svc, params.origin.as_ref(), Permission::Read, &target, None)?;
+    }
+    let rows = daemon::artifact_list_op(
+        svc,
+        &target,
+        params.turn_id.as_deref().filter(|s| !s.is_empty()),
+    )
+    .map_err(map_op_err)?;
+    Ok(ArtifactsListResult {
+        artifacts: rows.into_iter().map(artifact_info).collect(),
+    })
+}
+
+fn resolve_authorized_artifact(
+    svc: &Service,
+    origin: Option<&Origin>,
+    caller: Option<&str>,
+    session_id: Option<&str>,
+    reference: &str,
+) -> std::result::Result<history::ArtifactRow, ErrorObjectOwned> {
+    reject_remote_caller(origin, caller)?;
+    check_origin(svc, origin, Permission::Read, None)?;
+    let scope = match session_id.filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            Some(daemon::caller_target_op(svc, caller.unwrap_or(""), raw).map_err(map_op_err)?)
+        }
+        None => None,
+    };
+    if let (Some(origin), Some(target)) = (origin, scope.as_deref()) {
+        authorize_session(svc, Some(origin), Permission::Read, target, None)?;
+    }
+    let row = daemon::artifact_get_op(svc, reference, scope.as_deref(), caller, origin.is_some())
+        .map_err(map_op_err)?;
+    if let Some(origin) = origin {
+        authorize_session(svc, Some(origin), Permission::Read, &row.session_id, None)?;
+    }
+    Ok(row)
+}
+
+pub(super) fn artifacts_get(
+    svc: &Service,
+    params: ArtifactsGetParams,
+) -> std::result::Result<ArtifactInfo, ErrorObjectOwned> {
+    let row = resolve_authorized_artifact(
+        svc,
+        params.origin.as_ref(),
+        params.caller.as_deref(),
+        params.session_id.as_deref(),
+        &params.reference,
+    )?;
+    Ok(artifact_info(row))
+}
+
+pub(super) fn artifacts_read(
+    svc: &Service,
+    params: ArtifactsReadParams,
+) -> std::result::Result<ArtifactReadResult, ErrorObjectOwned> {
+    let row = resolve_authorized_artifact(
+        svc,
+        params.origin.as_ref(),
+        params.caller.as_deref(),
+        params.session_id.as_deref(),
+        &params.reference,
+    )?;
+    daemon::artifact_read_op(svc, row, params.offset, params.limit).map_err(map_op_err)
 }
 
 #[cfg(test)]

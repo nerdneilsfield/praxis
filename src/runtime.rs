@@ -767,6 +767,11 @@ impl Kernels {
                         | Request::JobsStop { .. } => {
                             serve_jobs(stream, req, history, hosted)?;
                         }
+                        Request::ArtifactsList { .. }
+                        | Request::ArtifactsGet { .. }
+                        | Request::ArtifactsRead { .. } => {
+                            serve_artifacts(stream, req, history, hosted)?;
+                        }
                         Request::McpTools { server } => {
                             scope.spawn(move || {
                                 let result = mcp
@@ -1017,6 +1022,17 @@ impl Kernels {
                                         history.event("session_notice", &payload)?;
                                         payload
                                     }
+                                    Request::ArtifactsAdd { data, name, mime } => {
+                                        serde_json::to_value(store_artifact_bytes(
+                                            history,
+                                            &data,
+                                            name.as_deref(),
+                                            mime.as_deref(),
+                                        )?)?
+                                    }
+                                    Request::Publish { title, text, files } => {
+                                        publish_result(history, &title, text.as_deref(), files)?
+                                    }
                                     Request::ImageShow { image } => {
                                         let stored=crate::images::store(&history.state,&image)?;
                                         history.event("tool_images",&json!({"images":[stored]}))?;
@@ -1080,6 +1096,9 @@ impl Kernels {
                                     | Request::JobsGet { .. }
                                     | Request::JobsRead { .. }
                                     | Request::JobsStop { .. }
+                                    | Request::ArtifactsList { .. }
+                                    | Request::ArtifactsGet { .. }
+                                    | Request::ArtifactsRead { .. }
                                     | Request::WebFetch { .. } => unreachable!(),
                                 })
                             })();
@@ -1817,6 +1836,335 @@ fn serve_jobs(stream: UnixStream, req: Request, history: &History, hosted: bool)
         )
         .and_then(|info| Ok(serde_json::to_value(info)?)),
         _ => Err(host::failure("invalid", "not a jobs request")),
+    };
+    host::respond(stream, result);
+    Ok(())
+}
+
+const MAX_ARTIFACT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ARTIFACT_READ_BYTES: u64 = 64 * 1024;
+
+fn sanitize_artifact_name(raw: Option<&str>, fallback_ext: &str) -> String {
+    let cleaned = raw
+        .and_then(|value| std::path::Path::new(value.trim()).file_name())
+        .and_then(|name| name.to_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && *name != "." && *name != "..");
+    match cleaned {
+        Some(name) => name.to_owned(),
+        None => format!("artifact.{fallback_ext}"),
+    }
+}
+
+fn infer_artifact_mime(name: Option<&str>, bytes: &[u8], explicit: Option<&str>) -> String {
+    if let Some(mime) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return mime.to_owned();
+    }
+    if let Some(ext) = name
+        .and_then(|n| std::path::Path::new(n).extension())
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+    {
+        match ext.as_str() {
+            "md" | "markdown" => return "text/markdown".into(),
+            "csv" => return "text/csv".into(),
+            "png" => return "image/png".into(),
+            "jpg" | "jpeg" => return "image/jpeg".into(),
+            "gif" => return "image/gif".into(),
+            "webp" => return "image/webp".into(),
+            "json" => return "application/json".into(),
+            "txt" | "log" => return "text/plain".into(),
+            _ => {}
+        }
+    }
+    if let Ok(format) = image::guess_format(bytes) {
+        return format.to_mime_type().to_owned();
+    }
+    "application/octet-stream".into()
+}
+
+fn artifact_extension(mime: &str, name: Option<&str>) -> &'static str {
+    match mime.to_ascii_lowercase().as_str() {
+        "text/markdown" => "md",
+        "text/csv" => "csv",
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "application/json" => "json",
+        "text/plain" => "txt",
+        _ => match name
+            .and_then(|n| std::path::Path::new(n).extension())
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("md" | "markdown") => "md",
+            Some("csv") => "csv",
+            Some("png") => "png",
+            Some("jpg" | "jpeg") => "jpg",
+            Some("gif") => "gif",
+            Some("webp") => "webp",
+            Some("json") => "json",
+            Some("txt" | "log") => "txt",
+            _ => "bin",
+        },
+    }
+}
+
+fn artifact_info_from_row(row: crate::history::ArtifactRow) -> crate::rpc::types::ArtifactInfo {
+    crate::rpc::types::ArtifactInfo {
+        id: row.id,
+        session_id: row.session_id,
+        turn_id: row.turn_id,
+        name: row.name,
+        mime: row.mime,
+        size: row.size,
+        sha256: row.sha256,
+        created_at: row.created_at,
+    }
+}
+
+fn store_artifact_bytes(
+    history: &mut History,
+    data_b64: &str,
+    raw_name: Option<&str>,
+    explicit_mime: Option<&str>,
+) -> Result<crate::rpc::types::ArtifactInfo> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let bytes = STANDARD.decode(data_b64.trim()).map_err(|err| {
+        host::failure(
+            "invalid",
+            format!("artifacts data is invalid base64: {err}"),
+        )
+    })?;
+    if bytes.len() > MAX_ARTIFACT_BYTES {
+        return Err(host::failure(
+            "invalid",
+            format!("artifacts file exceeds {MAX_ARTIFACT_BYTES} bytes limit"),
+        ));
+    }
+    let mime = infer_artifact_mime(raw_name, &bytes, explicit_mime);
+    let ext = artifact_extension(&mime, raw_name);
+    let name = sanitize_artifact_name(raw_name, ext);
+    let row = history.archive_artifact(ext, &name, &mime, &bytes)?;
+    let info = artifact_info_from_row(row);
+    history.event("artifact_added", &serde_json::to_value(&info)?)?;
+    Ok(info)
+}
+
+fn publish_result(
+    history: &mut History,
+    title: &str,
+    text: Option<&str>,
+    files: Vec<host::PublishFileInput>,
+) -> Result<Value> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(host::failure("invalid", "publish title must not be empty"));
+    }
+    let mut artifacts = Vec::with_capacity(files.len());
+    for file in files {
+        let info = match (file.reference, file.data) {
+            (Some(reference), None) => {
+                let row =
+                    crate::history::get_artifact(&history.state, &history.session, &reference)?
+                        .ok_or_else(|| {
+                            host::failure("not_found", format!("unknown artifact {reference}"))
+                        })?;
+                artifact_info_from_row(row)
+            }
+            (None, Some(data)) => {
+                store_artifact_bytes(history, &data, file.name.as_deref(), file.mime.as_deref())?
+            }
+            _ => {
+                return Err(host::failure(
+                    "invalid",
+                    "publish file entry must supply exactly one of ref or data",
+                ));
+            }
+        };
+        artifacts.push(info);
+    }
+    let id = crate::history::new_job_id();
+    let created_at = crate::schedule::now_millis();
+    let turn_id = history.turn_id().to_owned();
+    let text = text.unwrap_or_default().to_owned();
+    let files_json = serde_json::to_string(&artifacts)?;
+    crate::history::insert_published_result(
+        &history.state,
+        &id,
+        &history.session,
+        &turn_id,
+        title,
+        &text,
+        &files_json,
+        created_at,
+    )?;
+    let payload = json!({
+        "id": id,
+        "session_id": history.session,
+        "turn_id": turn_id,
+        "title": title,
+        "text": text,
+        "artifacts": artifacts,
+        "created_at": created_at,
+    });
+    history.event("result_published", &payload)?;
+    Ok(payload)
+}
+
+fn serve_artifacts(
+    stream: UnixStream,
+    req: Request,
+    history: &History,
+    hosted: bool,
+) -> Result<()> {
+    let result = if hosted {
+        match req {
+            Request::ArtifactsList { session, turn_id } => {
+                let target = session.unwrap_or_else(|| history.session.clone());
+                daemon_call::<_, crate::rpc::types::ArtifactsListResult>(
+                    &history.state,
+                    "artifacts/list",
+                    crate::rpc::types::ArtifactsListParams {
+                        session_id: target,
+                        turn_id,
+                        caller: Some(history.session.clone()),
+                        origin: None,
+                    },
+                )
+                .and_then(|res| Ok(serde_json::to_value(res.artifacts)?))
+            }
+            Request::ArtifactsGet { reference, session } => {
+                daemon_call::<_, crate::rpc::types::ArtifactInfo>(
+                    &history.state,
+                    "artifacts/get",
+                    crate::rpc::types::ArtifactsGetParams {
+                        session_id: session,
+                        reference,
+                        caller: Some(history.session.clone()),
+                        origin: None,
+                    },
+                )
+                .and_then(|res| Ok(serde_json::to_value(res)?))
+            }
+            Request::ArtifactsRead {
+                reference,
+                session,
+                offset,
+                limit,
+            } => daemon_call::<_, crate::rpc::types::ArtifactReadResult>(
+                &history.state,
+                "artifacts/read",
+                crate::rpc::types::ArtifactsReadParams {
+                    session_id: session,
+                    reference,
+                    offset,
+                    limit,
+                    caller: Some(history.session.clone()),
+                    origin: None,
+                },
+            )
+            .and_then(|res| Ok(serde_json::to_value(res)?)),
+            _ => Err(host::failure("invalid", "not an artifacts request")),
+        }
+    } else {
+        match req {
+            Request::ArtifactsList { session, turn_id } => {
+                if let Some(target) = session.as_deref()
+                    && target != history.session
+                {
+                    Err(host::failure(
+                        "denied",
+                        "cross-session artifacts require a daemon",
+                    ))
+                } else {
+                    let rows = crate::history::list_artifacts(
+                        &history.state,
+                        &history.session,
+                        turn_id.as_deref(),
+                    )?;
+                    let infos: Vec<_> = rows.into_iter().map(artifact_info_from_row).collect();
+                    Ok(serde_json::to_value(infos)?)
+                }
+            }
+            Request::ArtifactsGet { reference, session } => {
+                if let Some(target) = session.as_deref()
+                    && target != history.session
+                {
+                    Err(host::failure(
+                        "denied",
+                        "cross-session artifacts require a daemon",
+                    ))
+                } else {
+                    let row =
+                        crate::history::get_artifact(&history.state, &history.session, &reference)?
+                            .ok_or_else(|| {
+                                host::failure("not_found", format!("unknown artifact {reference}"))
+                            })?;
+                    Ok(serde_json::to_value(artifact_info_from_row(row))?)
+                }
+            }
+            Request::ArtifactsRead {
+                reference,
+                session,
+                offset,
+                limit,
+            } => {
+                use base64::{Engine, engine::general_purpose::STANDARD};
+                use std::io::{Read, Seek, SeekFrom};
+                if let Some(target) = session.as_deref()
+                    && target != history.session
+                {
+                    Err(host::failure(
+                        "denied",
+                        "cross-session artifacts require a daemon",
+                    ))
+                } else {
+                    let requested = limit.unwrap_or(MAX_ARTIFACT_READ_BYTES);
+                    if requested == 0 {
+                        Err(host::failure(
+                            "invalid",
+                            "artifacts.read limit must be positive",
+                        ))
+                    } else {
+                        let capped = requested > MAX_ARTIFACT_READ_BYTES;
+                        let max_bytes = requested.min(MAX_ARTIFACT_READ_BYTES);
+                        let row = crate::history::get_artifact(
+                            &history.state,
+                            &history.session,
+                            &reference,
+                        )?
+                        .ok_or_else(|| {
+                            host::failure("not_found", format!("unknown artifact {reference}"))
+                        })?;
+                        let mut file = File::open(history.state.join(&row.path))?;
+                        let size = file.metadata()?.len();
+                        let start = offset.min(size);
+                        file.seek(SeekFrom::Start(start))?;
+                        let mut bytes = Vec::new();
+                        (&mut file).take(max_bytes).read_to_end(&mut bytes)?;
+                        let next_offset = start + bytes.len() as u64;
+                        Ok(serde_json::to_value(
+                            crate::rpc::types::ArtifactReadResult {
+                                id: row.id,
+                                session_id: row.session_id,
+                                name: row.name,
+                                mime: row.mime,
+                                size,
+                                sha256: row.sha256,
+                                data: STANDARD.encode(&bytes),
+                                next_offset,
+                                eof: next_offset >= size,
+                                capped,
+                            },
+                        )?)
+                    }
+                }
+            }
+            _ => Err(host::failure("invalid", "not an artifacts request")),
+        }
     };
     host::respond(stream, result);
     Ok(())

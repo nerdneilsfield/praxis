@@ -1653,3 +1653,88 @@ pub struct JobsStopParams {
     #[serde(default)]
     pub origin: Option<Origin>,
 }
+
+/// Metadata for a registered session artifact (no file bytes included).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ArtifactInfo {
+    pub id: String,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
+}
+
+/// Parameters for `artifacts/list`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ArtifactsListParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub turn_id: Option<String>,
+    #[serde(default)]
+    pub caller: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `artifacts/list`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ArtifactsListResult {
+    pub artifacts: Vec<ArtifactInfo>,
+}
+
+/// Parameters for `artifacts/get`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ArtifactsGetParams {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(rename = "ref")]
+    pub reference: String,
+    #[serde(default)]
+    pub caller: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Parameters for `artifacts/read`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ArtifactsReadParams {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(rename = "ref")]
+    pub reference: String,
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default)]
+    pub limit: Option<u64>,
+    #[serde(default)]
+    pub caller: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Chunk of raw artifact bytes (base64-encoded for byte-exact transfer).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ArtifactReadResult {
+    pub id: String,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    pub data: String,
+    #[serde(rename = "nextOffset")]
+    pub next_offset: u64,
+    pub eof: bool,
+    pub capped: bool,
+}

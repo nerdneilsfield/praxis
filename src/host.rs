@@ -25,6 +25,18 @@ use std::{
 /// One host request. The `op` tag is the protocol. `praxis host` converts CLI
 /// arguments into this enum; the Python library sends it directly.
 #[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct PublishFileInput {
+    #[serde(rename = "ref", default)]
+    pub reference: Option<String>,
+    #[serde(default)]
+    pub data: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub mime: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op")]
 pub(crate) enum Request {
     #[serde(rename = "output.lines")]
@@ -346,6 +358,47 @@ pub(crate) enum Request {
         text: String,
         #[serde(default)]
         level: Option<String>,
+    },
+    #[serde(rename = "artifacts.add")]
+    ArtifactsAdd {
+        data: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        mime: Option<String>,
+    },
+    #[serde(rename = "artifacts.list")]
+    ArtifactsList {
+        #[serde(default)]
+        session: Option<String>,
+        #[serde(default)]
+        turn_id: Option<String>,
+    },
+    #[serde(rename = "artifacts.get")]
+    ArtifactsGet {
+        #[serde(rename = "ref")]
+        reference: String,
+        #[serde(default)]
+        session: Option<String>,
+    },
+    #[serde(rename = "artifacts.read")]
+    ArtifactsRead {
+        #[serde(rename = "ref")]
+        reference: String,
+        #[serde(default)]
+        session: Option<String>,
+        #[serde(default)]
+        offset: u64,
+        #[serde(default)]
+        limit: Option<u64>,
+    },
+    #[serde(rename = "publish")]
+    Publish {
+        title: String,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        files: Vec<PublishFileInput>,
     },
     #[serde(rename = "image.show")]
     ImageShow {
@@ -722,6 +775,7 @@ pub(crate) fn code_of(message: &str) -> &'static str {
     if message.starts_with("unknown skill ")
         || message.starts_with("unknown process task ")
         || message.starts_with("unknown job ")
+        || message.starts_with("unknown artifact ")
         || message.starts_with("unknown MCP server ")
         || message.starts_with("unknown todo id ")
         || message == "Query returned no rows"
@@ -735,6 +789,10 @@ pub(crate) fn code_of(message: &str) -> &'static str {
         || message == "jobs.read limit must be positive"
         || message.starts_with("jobs.read tail_bytes ")
         || message.starts_with("jobs.start requires ")
+        || message.starts_with("artifacts.read ")
+        || message.starts_with("artifacts ")
+        || message.starts_with("publish ")
+        || message.starts_with("ambiguous artifact id ")
         || message.starts_with("progress ")
         || message.starts_with("notify ")
         || message.starts_with("ambiguous job name ")

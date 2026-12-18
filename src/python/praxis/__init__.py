@@ -1199,6 +1199,136 @@ async def notify(text, *, level="info"):
     return await _call("notify", text=text, level=level)
 
 
+def _artifact_payload(source, *, name=None, mime=None):
+    """在当前解释器沙箱内读取源文件字节，避免宿主直接读取任意路径。"""
+    if isinstance(source, (str, os.PathLike)):
+        path = os.fspath(source)
+        name = name or os.path.basename(path)
+        with open(path, "rb") as stream:
+            raw = stream.read()
+    elif isinstance(source, (bytes, bytearray, memoryview)):
+        raw = bytes(source)
+    else:
+        raise ValueError("artifact source must be a path or bytes")
+    item = {"data": base64.b64encode(raw).decode("ascii")}
+    if name is not None:
+        item["name"] = name
+    if mime is not None:
+        item["mime"] = mime
+    return item
+
+
+@dataclass
+class ArtifactChunk:
+    """一次 artifacts.read 返回的原始字节分片。"""
+
+    id: str
+    data: bytes
+    nextOffset: int
+    eof: bool
+    size: int
+    session_id: str | None = None
+    name: str | None = None
+    mime: str | None = None
+    sha256: str | None = None
+    capped: bool = False
+
+    def text(self, encoding="utf-8"):
+        return self.data.decode(encoding)
+
+
+@dataclass
+class Artifact:
+    """已归档的不可变产物引用。"""
+
+    id: str
+    session_id: str
+    size: int
+    turn_id: str | None = None
+    name: str | None = None
+    mime: str | None = None
+    sha256: str | None = None
+    created_at: int | None = None
+
+    async def read(self, *, offset=0, limit=None):
+        """按字节范围读取产物分片，返回 ArtifactChunk（data 为 bytes）。"""
+        row = await _call(
+            "artifacts.read",
+            ref=self.id,
+            session=self.session_id,
+            offset=offset,
+            limit=limit,
+        )
+        return ArtifactChunk(
+            id=row["id"],
+            data=base64.b64decode(row["data"]),
+            nextOffset=row["nextOffset"],
+            eof=row["eof"],
+            size=row["size"],
+            session_id=row.get("session_id"),
+            name=row.get("name"),
+            mime=row.get("mime"),
+            sha256=row.get("sha256"),
+            capped=row.get("capped", False),
+        )
+
+
+@dataclass
+class PublishedResult:
+    """praxis.publish 发布的不可变结果记录。"""
+
+    id: str
+    session_id: str
+    turn_id: str
+    title: str
+    text: str
+    artifacts: list
+    created_at: int
+
+
+class artifacts:
+    """会话产物的不可变归档、列表和按引用读取。"""
+
+    @staticmethod
+    async def add(source, *, name=None, mime=None):
+        """归档路径或字节（路径在沙箱内由 Python 读取），返回 Artifact。"""
+        payload = _artifact_payload(source, name=name, mime=mime)
+        return _take(Artifact, await _call("artifacts.add", **payload))
+
+    @staticmethod
+    async def list(*, session=None, turn_id=None):
+        """仅列元数据（不加载文件内容）。"""
+        rows = await _call("artifacts.list", session=session, turn_id=turn_id)
+        return [_take(Artifact, row) for row in rows]
+
+    @staticmethod
+    async def get(ref, *, session=None):
+        """按产物 ID 获取元数据，返回 Artifact。"""
+        return _take(Artifact, await _call("artifacts.get", ref=ref, session=session))
+
+
+async def publish(title, *, text="", files=()):
+    """发布结果并归档附件。files 支持 Artifact、路径、bytes 或 (source, name)。"""
+    entries = []
+    for item in files:
+        if isinstance(item, Artifact):
+            entries.append({"ref": item.id})
+        elif isinstance(item, tuple) and len(item) == 2:
+            entries.append(_artifact_payload(item[0], name=item[1]))
+        else:
+            entries.append(_artifact_payload(item))
+    row = await _call("publish", title=title, text=text, files=entries)
+    return PublishedResult(
+        id=row["id"],
+        session_id=row["session_id"],
+        turn_id=row["turn_id"],
+        title=row["title"],
+        text=row["text"],
+        artifacts=[_take(Artifact, a) for a in row.get("artifacts") or []],
+        created_at=row["created_at"],
+    )
+
+
 async def sleep(seconds):
     """休息至多 seconds 秒（上限 12 小时），期间不消耗模型 token。
 

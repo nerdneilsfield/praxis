@@ -4780,3 +4780,246 @@ async fn progress_updates_reconnect_snapshot_and_notify_does_not_trigger_turn() 
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn artifacts_publish_roundtrip_immutable_and_origin_denied() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use praxis::rpc::types::{
+        ArtifactInfo, ArtifactReadResult, ArtifactsGetParams, ArtifactsListParams,
+        ArtifactsListResult, ArtifactsReadParams, Origin,
+    };
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-j5-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+
+    let md_bytes = b"# Summary\n\nAll checks passed.\n".to_vec();
+    let csv_bytes = "指标,数值\nacc,0.98\n".as_bytes().to_vec();
+    // Minimal valid 1x1 PNG (67 bytes).
+    let png_bytes: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let md_path = workspace.join("report.md");
+    let csv_path = workspace.join("实验结果.csv");
+    let png_path = workspace.join("chart.png");
+    fs::write(&md_path, &md_bytes)?;
+    fs::write(&csv_path, &csv_bytes)?;
+    fs::write(&png_path, &png_bytes)?;
+
+    let call = |id: &str, code: String| json!([{"type": "function_call", "name": "python", "call_id": id, "arguments": json!({"code": code}).to_string()}]);
+    let turn: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: workspace.display().to_string(),
+                turn: TurnOp::Message("publish md csv png".into()),
+                session_id: None,
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(config_path.display().to_string()),
+                client_msg_id: None,
+                origin: None,
+                images: Vec::new(),
+            },
+        )
+        .await?;
+    let session = turn.session_id.clone();
+    let mut sub = client.subscribe_session(&session, 0).await?;
+    gateway.next_request().await?;
+
+    let py = format!(
+        "rejected = False\n\
+         try:\n\
+         \x20   await praxis._call('artifacts.add', path='/etc/passwd')\n\
+         except ValueError:\n\
+         \x20   rejected = True\n\
+         md = await praxis.artifacts.add({:?})\n\
+         pub = await praxis.publish('实验报告', text='已生成三份产物', files=[md, {:?}, {:?}])\n\
+         open({:?}, 'w').write('OVERWRITTEN\\n')\n\
+         print(rejected, pub.id, len(pub.artifacts))\n",
+        md_path.display(),
+        csv_path.display(),
+        png_path.display(),
+        csv_path.display(),
+    );
+    gateway.respond(call("pub", py))?;
+    let req = gateway.next_request().await?;
+    let out_json: Value = serde_json::from_str(&call_output(&req)?)?;
+    let out_line = out_json["output"].as_str().unwrap().trim();
+    assert!(
+        out_line.starts_with("True ") && out_line.ends_with(" 3"),
+        "{out_line}"
+    );
+    gateway.respond(final_answer("published"))?;
+    wait_turn_finished(&mut sub, &turn.turn_id).await?;
+
+    // Reconnect on a second client; list returns metadata only (no data field).
+    let client2 = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-j5-reconnect",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let raw_list: Value = client2
+        .request(
+            "artifacts/list",
+            ArtifactsListParams {
+                session_id: session.clone(),
+                turn_id: Some(turn.turn_id.clone()),
+                caller: None,
+                origin: None,
+            },
+        )
+        .await?;
+    for entry in raw_list["artifacts"].as_array().unwrap() {
+        assert!(
+            entry.get("data").is_none(),
+            "list must not include bytes: {entry}"
+        );
+    }
+    let listed: ArtifactsListResult = serde_json::from_value(raw_list)?;
+    assert_eq!(listed.artifacts.len(), 3);
+
+    let find = |name: &str| {
+        listed
+            .artifacts
+            .iter()
+            .find(|a| a.name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("missing artifact {name} in {:?}", listed.artifacts))
+            .clone()
+    };
+    let md_info = find("report.md");
+    let csv_info = find("实验结果.csv");
+    let png_info = find("chart.png");
+    assert_eq!(md_info.mime.as_deref(), Some("text/markdown"));
+    assert_eq!(csv_info.mime.as_deref(), Some("text/csv"));
+    assert_eq!(png_info.mime.as_deref(), Some("image/png"));
+
+    for (info, expected) in [
+        (&md_info, md_bytes.as_slice()),
+        (&csv_info, csv_bytes.as_slice()),
+        (&png_info, png_bytes.as_slice()),
+    ] {
+        let chunk: ArtifactReadResult = client2
+            .request(
+                "artifacts/read",
+                ArtifactsReadParams {
+                    session_id: Some(session.clone()),
+                    reference: info.id.clone(),
+                    offset: 0,
+                    limit: None,
+                    caller: None,
+                    origin: None,
+                },
+            )
+            .await?;
+        assert!(chunk.eof);
+        assert!(!chunk.capped);
+        assert_eq!(chunk.next_offset, expected.len() as u64);
+        assert_eq!(STANDARD.decode(&chunk.data)?, expected);
+    }
+
+    // Overwritten CSV must not alter archived copy, and limit=0 must fail.
+    let zero_err = client2
+        .request::<_, ArtifactReadResult>(
+            "artifacts/read",
+            ArtifactsReadParams {
+                session_id: Some(session.clone()),
+                reference: csv_info.id.clone(),
+                offset: 0,
+                limit: Some(0),
+                caller: None,
+                origin: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(zero_err.to_string().contains("positive"), "{zero_err}");
+
+    // Another unauthorized origin cannot list, get, or read even with known ID.
+    let unauthorized = Some(Origin {
+        channel: "feishu".into(),
+        user: "intruder".into(),
+    });
+    assert!(
+        client2
+            .request::<_, ArtifactsListResult>(
+                "artifacts/list",
+                ArtifactsListParams {
+                    session_id: session.clone(),
+                    turn_id: None,
+                    caller: None,
+                    origin: unauthorized.clone(),
+                },
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        client2
+            .request::<_, ArtifactInfo>(
+                "artifacts/get",
+                ArtifactsGetParams {
+                    session_id: None,
+                    reference: csv_info.id.clone(),
+                    caller: None,
+                    origin: unauthorized.clone(),
+                },
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        client2
+            .request::<_, ArtifactReadResult>(
+                "artifacts/read",
+                ArtifactsReadParams {
+                    session_id: None,
+                    reference: csv_info.id.clone(),
+                    offset: 0,
+                    limit: None,
+                    caller: None,
+                    origin: unauthorized,
+                },
+            )
+            .await
+            .is_err()
+    );
+
+    let hist: SessionHistoryResult = client2
+        .request(
+            "session/history",
+            SessionHistoryParams {
+                session_id: session,
+                after: 0,
+                limit: None,
+                origin: None,
+            },
+        )
+        .await?;
+    let published: Vec<_> = hist
+        .events
+        .iter()
+        .filter(|e| e.kind == "result_published")
+        .collect();
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].payload["title"], "实验报告");
+    assert_eq!(
+        published[0].payload["artifacts"].as_array().unwrap().len(),
+        3
+    );
+    Ok(())
+}

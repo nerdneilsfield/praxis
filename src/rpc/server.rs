@@ -234,6 +234,9 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
     register_blocking(&mut module, "jobs/get", handlers::jobs_get);
     register_blocking(&mut module, "jobs/read", handlers::jobs_read);
     register_blocking(&mut module, "jobs/stop", handlers::jobs_stop);
+    register_blocking(&mut module, "artifacts/list", handlers::artifacts_list);
+    register_blocking(&mut module, "artifacts/get", handlers::artifacts_get);
+    register_blocking(&mut module, "artifacts/read", handlers::artifacts_read);
 
     module
         .register_subscription(

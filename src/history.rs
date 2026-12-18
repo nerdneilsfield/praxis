@@ -87,6 +87,7 @@ pub(crate) const LIFECYCLE: &[&str] = &[
     "job_started",
     "job_exited",
     "session_notice",
+    "result_published",
 ];
 
 /// An event of the lifecycle, with the session it belongs to.
@@ -208,7 +209,7 @@ fn backfill_projects(db: &Connection) -> Result<()> {
 }
 
 /// Schema steps in order: the first creates version 3, each later one adds one.
-const MIGRATIONS: [&str; 13] = [
+const MIGRATIONS: [&str; 14] = [
     include_str!("../migrations/001.sql"),
     include_str!("../migrations/002.sql"),
     include_str!("../migrations/003.sql"),
@@ -222,12 +223,13 @@ const MIGRATIONS: [&str; 13] = [
     include_str!("../migrations/011.sql"),
     include_str!("../migrations/012.sql"),
     include_str!("../migrations/013.sql"),
+    include_str!("../migrations/014.sql"),
 ];
 
 fn connect(state: &Path) -> Result<Connection> {
     let mut db = Connection::open(state.join("history.db"))?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
-    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 15 {
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 16 {
         let _guard = MIGRATE.lock().unwrap_or_else(|e| e.into_inner());
         // WAL cannot be turned on inside a transaction.
         db.execute_batch("PRAGMA journal_mode=WAL")?;
@@ -237,8 +239,8 @@ fn connect(state: &Path) -> Result<Connection> {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let step = match tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
                 0 => 0,
-                v @ 3..=14 => v - 2,
-                15 => break,
+                v @ 3..=15 => v - 2,
+                16 => break,
                 v => return Err(format!("unsupported history schema {v}").into()),
             };
             tx.execute_batch(MIGRATIONS[step as usize])?;
@@ -3224,6 +3226,12 @@ pub(crate) fn text_of(kind: &str, payload: &Value) -> String {
         "goal_done" => payload["summary"].as_str().unwrap_or_default().to_owned(),
         "goal_cleared" => "goal cleared".into(),
         "session_notice" => payload["text"].as_str().unwrap_or_default().to_owned(),
+        "artifact_added" => format!(
+            "artifact {} ({})",
+            payload["name"].as_str().unwrap_or_default(),
+            payload["id"].as_str().unwrap_or_default()
+        ),
+        "result_published" => payload["title"].as_str().unwrap_or_default().to_owned(),
         "progress_updated" => match (payload["current"].as_u64(), payload["total"].as_u64()) {
             (Some(current), Some(total)) => format!(
                 "{} ({current}/{total})",
@@ -3723,6 +3731,136 @@ pub(crate) fn find_job_wake_event(
         .optional()?)
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ArtifactRow {
+    pub id: String,
+    pub session_id: String,
+    pub path: String,
+    pub size: u64,
+    pub name: Option<String>,
+    pub mime: Option<String>,
+    pub turn_id: Option<String>,
+    pub sha256: Option<String>,
+    pub created_at: Option<i64>,
+}
+
+const ARTIFACT_COLUMNS: &str =
+    "id, session_id, path, size, name, mime, turn_id, sha256, created_at";
+
+fn artifact_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArtifactRow> {
+    let size: i64 = row.get(3)?;
+    Ok(ArtifactRow {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        path: row.get(2)?,
+        size: size.max(0) as u64,
+        name: row.get(4)?,
+        mime: row.get(5)?,
+        turn_id: row.get(6)?,
+        sha256: row.get(7)?,
+        created_at: row.get(8)?,
+    })
+}
+
+pub(crate) fn list_artifacts(
+    state: &Path,
+    session_id: &str,
+    turn_id: Option<&str>,
+) -> Result<Vec<ArtifactRow>> {
+    if !state.join("history.db").exists() {
+        return Ok(Vec::new());
+    }
+    let db = connect(&state.canonicalize()?)?;
+    if let Some(turn_id) = turn_id {
+        let mut stmt = db.prepare(&format!(
+            "SELECT {ARTIFACT_COLUMNS} FROM artifacts
+             WHERE session_id=?1 AND turn_id=?2 AND name IS NOT NULL
+             ORDER BY COALESCE(created_at, 0) ASC, id ASC"
+        ))?;
+        Ok(stmt
+            .query_map(params![session_id, turn_id], artifact_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    } else {
+        let mut stmt = db.prepare(&format!(
+            "SELECT {ARTIFACT_COLUMNS} FROM artifacts
+             WHERE session_id=?1 AND name IS NOT NULL
+             ORDER BY COALESCE(created_at, 0) ASC, id ASC"
+        ))?;
+        Ok(stmt
+            .query_map([session_id], artifact_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+}
+
+pub(crate) fn get_artifact(
+    state: &Path,
+    session_id: &str,
+    id: &str,
+) -> Result<Option<ArtifactRow>> {
+    if !state.join("history.db").exists() {
+        return Ok(None);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    Ok(db
+        .query_row(
+            &format!("SELECT {ARTIFACT_COLUMNS} FROM artifacts WHERE session_id=?1 AND id=?2"),
+            params![session_id, id],
+            artifact_from_row,
+        )
+        .optional()?)
+}
+
+pub(crate) fn find_artifact(
+    state: &Path,
+    id: &str,
+    session_scope: Option<&str>,
+) -> Result<Option<ArtifactRow>> {
+    if !state.join("history.db").exists() {
+        return Ok(None);
+    }
+    if let Some(session_id) = session_scope {
+        return get_artifact(state, session_id, id);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let mut stmt = db.prepare(&format!(
+        "SELECT {ARTIFACT_COLUMNS} FROM artifacts WHERE id=?1 ORDER BY COALESCE(created_at, 0) ASC"
+    ))?;
+    let rows = stmt
+        .query_map([id], artifact_from_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    match rows.len() {
+        0 => Ok(None),
+        1 => Ok(rows.into_iter().next()),
+        _ => {
+            let candidates = rows
+                .iter()
+                .map(|row| row.session_id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(format!("ambiguous artifact id '{id}' across sessions: {candidates}").into())
+        }
+    }
+}
+
+pub(crate) fn insert_published_result(
+    state: &Path,
+    id: &str,
+    session_id: &str,
+    turn_id: &str,
+    title: &str,
+    text: &str,
+    files_json: &str,
+    created_at: i64,
+) -> Result<()> {
+    let db = connect(&state.canonicalize()?)?;
+    db.execute(
+        "INSERT INTO published_results(id, session_id, turn_id, title, text, files_json, created_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![id, session_id, turn_id, title, text, files_json, created_at],
+    )?;
+    Ok(())
+}
+
 impl History {
     pub(crate) fn archive<T>(
         &self,
@@ -3740,6 +3878,50 @@ impl History {
         self.cancellation
             .while_running(|| self.register(&id, &relative, size))?;
         Ok((id, path, value))
+    }
+
+    pub(crate) fn archive_artifact(
+        &self,
+        extension: &str,
+        name: &str,
+        mime: &str,
+        bytes: &[u8],
+    ) -> Result<ArtifactRow> {
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+        let sha256 = format!("{:x}", Sha256::digest(bytes));
+        let created_at = crate::schedule::now_millis();
+        let turn_id = self.turn_id().to_owned();
+        let (id, _path, ()) = self.archive(extension, |mut file| {
+            file.write_all(bytes)?;
+            file.flush()?;
+            Ok(())
+        })?;
+        let relative = format!("artifacts/{id}.{extension}");
+        self.db.execute(
+            "UPDATE artifacts SET name=?3, mime=?4, turn_id=?5, sha256=?6, created_at=?7
+             WHERE session_id=?1 AND id=?2",
+            params![
+                &self.session,
+                &id,
+                name,
+                mime,
+                &turn_id,
+                &sha256,
+                created_at
+            ],
+        )?;
+        Ok(ArtifactRow {
+            id,
+            session_id: self.session.clone(),
+            path: relative,
+            size: bytes.len() as u64,
+            name: Some(name.to_owned()),
+            mime: Some(mime.to_owned()),
+            turn_id: Some(turn_id),
+            sha256: Some(sha256),
+            created_at: Some(created_at),
+        })
     }
 }
 

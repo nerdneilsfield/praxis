@@ -524,6 +524,28 @@ pub fn document() -> Value {
     let r = generator.subschema_for::<types::JobInfo>().to_value();
     add("jobs/stop", p, r);
 
+    let p = generator
+        .subschema_for::<types::ArtifactsListParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::ArtifactsListResult>()
+        .to_value();
+    add("artifacts/list", p, r);
+
+    let p = generator
+        .subschema_for::<types::ArtifactsGetParams>()
+        .to_value();
+    let r = generator.subschema_for::<types::ArtifactInfo>().to_value();
+    add("artifacts/get", p, r);
+
+    let p = generator
+        .subschema_for::<types::ArtifactsReadParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::ArtifactReadResult>()
+        .to_value();
+    add("artifacts/read", p, r);
+
     let subscriptions = json!({
         "session/subscribe": {
             "unsubscribe": "session/unsubscribe",
