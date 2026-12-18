@@ -402,6 +402,8 @@ impl Ask {
 pub enum PickerKind {
     Search(Box<super::search::Search>),
     Outline,
+    Rewind,
+    Fork(String, crate::rpc::types::ForkBoundary),
     Sessions,
     Remote,
     Models,

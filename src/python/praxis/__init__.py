@@ -1165,13 +1165,21 @@ async def models():
     return [_take(Model, row) for row in result["models"]]
 
 
-async def fork(prompt=None, *, name=None):
+async def fork(prompt=None, *, name=None, turn_id=None, boundary=None):
     """按已提交上下文分叉当前会话并返回 Agent。需要 Daemon。
 
     prompt 非 None 时作为分叉会话的第一条消息发送；name 给分叉命名。
+    turn_id 默认取该轮之后，运行中退至该轮之前。boundary="before"
+    将原问题和图片放入 Agent.draft。实际位置见 boundary 和 through_seq。
     """
-    result = await _call("session.fork", prompt=prompt, name=name)
-    return Agent(result["session_id"], name=name)
+    result = await _call("session.fork", prompt=prompt, name=name,
+                         turn_id=turn_id, boundary=boundary)
+    agent = Agent(result["session_id"], name=name)
+    agent.turn_id = result["turn_id"]
+    agent.boundary = result["boundary"]
+    agent.through_seq = result["through_seq"]
+    agent.draft = result["draft"]
+    return agent
 
 
 class auto:

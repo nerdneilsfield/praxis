@@ -1228,6 +1228,16 @@ impl Session {
         self.history.fork_from(parent)
     }
 
+    pub(crate) fn fork_at(
+        &self,
+        parent: Option<&str>,
+        btw_turns: &[crate::rpc::types::BtwTurn],
+        turn: Option<String>,
+        boundary: Option<crate::rpc::types::ForkBoundary>,
+    ) -> Result<crate::rpc::types::SessionForkResult> {
+        self.history.fork_at(parent, btw_turns, turn, boundary)
+    }
+
     pub fn fork_with_btw(
         &self,
         parent: Option<&str>,

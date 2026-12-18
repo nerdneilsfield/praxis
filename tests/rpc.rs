@@ -1064,6 +1064,30 @@ async fn an_image_is_stored_once_sent_to_the_model_and_sent_again_on_replay() ->
             },
         )
         .await?;
+    let first = history
+        .events
+        .iter()
+        .find(|e| e.kind == "user_message")
+        .unwrap();
+    let fork: praxis::rpc::types::SessionForkResult = client
+        .request(
+            "session/fork",
+            json!({
+                "session_id":session_id,"turn_id":first.turn_id,"boundary":"before"
+            }),
+        )
+        .await?;
+    let draft = fork.draft.unwrap();
+    assert_eq!(draft.content, "first [image #1]");
+    assert_eq!(json!(draft.images), first.payload["images"]);
+    assert_eq!(fs::read(draft.images[0].path(&state))?, png);
+    let branch: SessionHistoryResult = client
+        .request(
+            "session/history",
+            json!({"session_id":fork.session_id,"after":0}),
+        )
+        .await?;
+    assert!(branch.events.iter().all(|e| e.kind != "user_message"));
     let refs: Vec<&Value> = history
         .events
         .iter()

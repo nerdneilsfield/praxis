@@ -54,6 +54,7 @@ pub enum Command {
     Steer(InboxTarget),
     Redirect(InboxTarget),
     Outline,
+    Rewind,
     Jump(usize),
     Find(String),
     Search(crate::rpc::types::SearchScope, String),
@@ -477,6 +478,7 @@ pub fn parse(input: &str) -> Result<Command> {
             Ok(Command::Search(scope, query.to_owned()))
         }
         "/jump" => Ok(Command::Jump(seq("/jump <回复编号>")? as usize)),
+        "/rewind" if arg.is_empty() => Ok(Command::Rewind),
         "/outline" if arg.is_empty() => Ok(Command::Outline),
         "/queue" if arg.is_empty() => Ok(Command::QueueOpen),
         "/queue" => match parse_inbox_target("/queue [#seq <新内容> | <消息>]")? {
@@ -730,9 +732,14 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "用 /outline 中的回复编号跳转，例如 /jump #3。编号与事件序号不同。",
     ),
     (
+        "/rewind",
+        "从旧问题重新提问",
+        "选择回复，确认后在新会话编辑原问题和图片，文件不回退。",
+    ),
+    (
         "/outline",
         "按提问或回答搜索并跳转到历史回复 · Ctrl+X o",
-        "按时间倒序列出助手回复。输入关键词筛选，PgUp/PgDn 翻页，Enter 跳转，Esc 关闭。",
+        "按时间倒序列出助手回复。输入关键词筛选，PgUp/PgDn 翻页，Enter 跳转，Ctrl+F 分叉，Ctrl+R 重新提问，Esc 关闭。",
     ),
     (
         "/queue",
@@ -1057,6 +1064,7 @@ mod tests {
             Command::Steer(InboxTarget::Seq(_)) => "steer-seq",
             Command::Steer(InboxTarget::Replace { .. }) => "steer-replace",
             Command::Outline => "outline",
+            Command::Rewind => "rewind",
             Command::QueueOpen => "queue-open",
             Command::QueueEdit { .. } => "queue-edit",
             Command::Requeue { seq: 5, text: None } => "requeue",

@@ -5196,3 +5196,27 @@ fn sidebar_resize_keeps_the_editor_and_status_visible() {
         );
     }
 }
+
+#[test]
+fn historical_fork_preview_keeps_source_draft() {
+    use crate::rpc::types::ForkBoundary;
+    let mut app = app();
+    app.load(history("original", "reply"));
+    app.editor.set("unsent");
+    app.open_outline();
+    assert!(app.key(ctrl('f')).is_empty());
+    let Some(popup::Popup::Picker(p)) = app.popups.last() else {
+        panic!()
+    };
+    assert!(p.title.contains("新会话，文件不回退"));
+    assert!(
+        matches!(app.key(key(KeyCode::Enter)).as_slice(),[(_,Effect::Fork{target:Some((turn,ForkBoundary::After)),..})] if turn=="t1")
+    );
+    assert_eq!(app.editor.expanded(), "unsent");
+    app.editor.set("/rewind");
+    assert!(app.key(key(KeyCode::Enter)).is_empty());
+    assert!(app.key(key(KeyCode::Enter)).is_empty());
+    assert!(
+        matches!(app.key(key(KeyCode::Enter)).as_slice(),[(_,Effect::Fork{target:Some((turn,ForkBoundary::Before)),prompt:None,..})] if turn=="t1")
+    );
+}
