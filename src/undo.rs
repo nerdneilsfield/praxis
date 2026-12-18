@@ -51,18 +51,15 @@ struct Prepared {
 #[derive(Default)]
 struct Scan {
     included: BTreeMap<String, Version>,
-    excluded: BTreeSet<String>,
+    excluded: BTreeSet<PathBuf>,
 }
 
 impl Scan {
     fn excludes(&self, path: &str) -> bool {
-        self.excluded.iter().any(|excluded| {
-            path == excluded
-                || Path::new(path).starts_with(excluded)
-                || path
-                    .strip_prefix(excluded)
-                    .is_some_and(|rest| rest.starts_with('/'))
-        })
+        !self.included.contains_key(path)
+            && Path::new(path)
+                .ancestors()
+                .any(|p| self.excluded.contains(p))
     }
 }
 
@@ -693,9 +690,9 @@ fn scan(root: &Path, state: &Path) -> Result<Scan> {
         );
     }
     let state = state.strip_prefix(root).ok().map(Path::to_path_buf);
-    let (paths, ignored) = match repository_paths(root)? {
-        Some(paths) => (paths.paths, paths.ignored),
-        None => (walk_paths(root, state.as_deref())?, BTreeSet::new()),
+    let RepositoryPaths { paths, ignored } = match repository_paths(root)? {
+        Some(paths) => paths,
+        None => walk_paths(root, state.as_deref())?,
     };
     let mut scan = Scan::default();
     let mut total = 0usize;
@@ -718,12 +715,8 @@ fn scan(root: &Path, state: &Path) -> Result<Scan> {
         if scan.included.len() + scan.excluded.len() == MAX_FILES {
             return Err(format!("undo snapshot has more than {MAX_FILES} files").into());
         }
-        if ignored.contains(Path::new(relative)) {
-            scan.excluded.insert(relative.to_owned());
-            continue;
-        }
         let Some(version) = read_candidate(root, Path::new(relative))? else {
-            scan.excluded.insert(relative.to_owned());
+            scan.excluded.insert(relative.into());
             continue;
         };
         total = total.saturating_add(version.data.len());
@@ -735,6 +728,7 @@ fn scan(root: &Path, state: &Path) -> Result<Scan> {
         }
         scan.included.insert(relative.to_owned(), version);
     }
+    scan.excluded.extend(ignored);
     Ok(scan)
 }
 
@@ -804,7 +798,8 @@ fn parent_is_safe(root: &Path, relative: &Path) -> Result<bool> {
     Ok(true)
 }
 
-fn walk_paths(root: &Path, state: Option<&Path>) -> Result<Vec<PathBuf>> {
+fn walk_paths(root: &Path, state: Option<&Path>) -> Result<RepositoryPaths> {
+    let mut ignored = BTreeSet::new();
     let mut pending = vec![root.to_path_buf()];
     let mut paths = Vec::new();
     while let Some(directory) = pending.pop() {
@@ -827,7 +822,14 @@ fn walk_paths(root: &Path, state: Option<&Path>) -> Result<Vec<PathBuf>> {
                 Err(_) => continue,
             };
             if metadata.file_type().is_dir() {
-                pending.push(path);
+                if path.join(".git").exists()
+                    && let Some(repo) = repository_paths(&path)?
+                {
+                    paths.extend(repo.paths.into_iter().map(|p| relative.join(p)));
+                    ignored.extend(repo.ignored.into_iter().map(|p| relative.join(p)));
+                } else {
+                    pending.push(path);
+                }
             } else {
                 paths.push(relative.to_path_buf());
                 if paths.len() > MAX_FILES {
@@ -836,7 +838,7 @@ fn walk_paths(root: &Path, state: Option<&Path>) -> Result<Vec<PathBuf>> {
             }
         }
     }
-    Ok(paths)
+    Ok(RepositoryPaths { paths, ignored })
 }
 
 struct RepositoryPaths {
@@ -880,25 +882,17 @@ fn repository_paths(root: &Path) -> Result<Option<RepositoryPaths>> {
         ],
     )?
     .ok_or("Git ignored-path listing disappeared")?;
-    let mut ignored: BTreeSet<PathBuf> = hidden.iter().cloned().collect();
-    let mut safe = Vec::new();
-    for path in &normal {
-        if parent_is_safe(root, path)? {
-            safe.push(path.as_path());
+    // --exclude-standard already filters untracked files. A tracked file
+    // matching an ignore rule still belongs to the snapshot.
+    let mut ignored: BTreeSet<PathBuf> = hidden.into_iter().collect();
+    let mut paths = BTreeSet::new();
+    for path in normal {
+        if parent_is_safe(root, &path)? {
+            paths.insert(path);
         } else {
-            ignored.insert(path.clone());
+            ignored.insert(path);
         }
     }
-    let normal_ignored = ignored_paths(
-        root,
-        safe.iter()
-            .filter_map(|path| path.to_str())
-            .collect::<Vec<_>>()
-            .into_iter(),
-    )?;
-    ignored.extend(normal_ignored);
-    let mut paths: BTreeSet<PathBuf> = normal.into_iter().collect();
-    paths.extend(hidden);
     Ok(Some(RepositoryPaths {
         paths: paths.into_iter().collect(),
         ignored,
@@ -942,7 +936,6 @@ fn ignored_paths<'a>(
             "-c",
             "core.fsmonitor=false",
             "check-ignore",
-            "--no-index",
             "-z",
             "--stdin",
         ],
@@ -1082,7 +1075,7 @@ mod tests {
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
         let scan = super::scan(root.path(), &root.path().join("state")).unwrap();
         assert!(scan.included.contains_key("kept"));
-        assert!(scan.excluded.contains("locked"));
+        assert!(scan.excluded.contains(Path::new("locked")));
     }
 }
 

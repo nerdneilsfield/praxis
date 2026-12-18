@@ -947,3 +947,33 @@ fn turn_diff_compares_endpoints_and_reports_external_edits() -> Result<()> {
     assert_eq!(forgotten["files"], json!([]));
     Ok(())
 }
+
+#[test]
+fn nested_git_snapshot_counts_tracked_source_but_not_ignored_outputs() -> Result<()> {
+    let dir = root("nested-ignored")?;
+    let workspace = dir.path().join("work");
+    let repo = workspace.join("nested");
+    fs::create_dir_all(&repo)?;
+    git(&repo, &["init", "-q"])?;
+    fs::write(repo.join(".gitignore"), "*.gen\nsrc.rs\n")?;
+    fs::write(repo.join("src.rs"), "base\n")?;
+    git(&repo, &["add", "-f", "src.rs"])?;
+    for i in 0..4097 {
+        fs::write(repo.join(format!("{i}.gen")), "")?;
+    }
+    let mut session = Session::create(&config(&workspace, dir.path())?)?;
+    let mut model = Fixture {
+        replies: VecDeque::from([call("echo edited > nested/src.rs"), reply("done")]),
+    };
+    session.turn(&mut model, "edit")?;
+    let result = session.diff(&praxis::rpc::types::TurnRange {
+        from_turn: "t1".into(),
+        to_turn: None,
+        path: None,
+    })?;
+    assert_eq!(result["files"][0]["path"], "nested/src.rs", "{result}");
+    assert_eq!(result["can_revert"], true);
+    session.undo(&mut Script::new(&[true]))?;
+    assert_eq!(fs::read_to_string(repo.join("src.rs"))?, "base\n");
+    Ok(())
+}
