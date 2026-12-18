@@ -293,8 +293,12 @@ fn conversation_tools_copy_revert_fork_and_resume() {
     ui.send("\x1b[B\r");
     ui.wait_idle();
     ui.enter("/status");
-    ui.wait(&original);
+    ui.wait_for(
+        |screen| screen.contains(&original) && screen.contains("q/Esc 关闭"),
+        "resumed status overview",
+    );
     ui.send("q");
+    ui.wait_idle();
     ui.wait(reply);
 
     // A side question opens an overlay; Esc closes it. A fork with a prompt

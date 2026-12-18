@@ -309,13 +309,16 @@ impl Ui {
         let rows: Vec<&str> = screen.lines().collect();
         rows[rows.len().saturating_sub(self.size.rows as usize)..].join("\n")
     }
+    #[track_caller]
     fn wait(&mut self, needle: &str) -> String {
         self.wait_for(|screen| screen.contains(needle), needle)
     }
     /// Wait for the status line to say the session is idle.
+    #[track_caller]
     fn wait_idle(&mut self) -> String {
         self.wait_for(|screen| screen.contains("● 空闲"), "● 空闲")
     }
+    #[track_caller]
     fn wait_for(&mut self, found: impl Fn(&str) -> bool, what: &str) -> String {
         let deadline = Instant::now() + TIMEOUT;
         loop {
@@ -327,7 +330,11 @@ impl Ui {
             let buf = t
                 .output
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .unwrap_or_else(|_| panic!("expected {what:?}\n{screen}"));
+                .unwrap_or_else(|err| {
+                    let status = t.child.try_wait().ok().flatten();
+                    let alt = t.parser.screen().alternate_screen();
+                    panic!("expected {what:?} ({err:?}, alt={alt}, child={status:?})\n{screen}")
+                });
             t.feed(&buf);
         }
     }
