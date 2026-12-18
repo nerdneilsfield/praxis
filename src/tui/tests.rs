@@ -200,10 +200,7 @@ fn summary_groups_calls_across_thoughts_but_keeps_failures() {
     });
     screen.paint(&mut app);
     let live = screen.joined();
-    assert!(
-        live.contains("3 次调用 · 正在执行 Shell third-command"),
-        "{live}"
-    );
+    assert!(live.contains("3 次调用 · 正在执行 Shell"), "{live}");
     assert!(
         !live.contains("first-command")
             && !live.contains("second-command")
@@ -227,10 +224,10 @@ fn summary_groups_calls_across_thoughts_but_keeps_failures() {
         let text = text.replace(' ', "");
         assert_eq!(text.matches("次调用").count(), 2, "{text}");
         for part in [
-            "2次调用·Shellsecond-command",
+            "2次调用·最近Shell",
             "third-command",
             "failure-tail",
-            "1次调用·Shelllast-command",
+            "1次调用·最近Shell",
         ] {
             assert!(text.contains(part), "{text}");
         }
@@ -328,13 +325,25 @@ fn a_failed_execution_keeps_the_tail_of_its_output_when_folded() {
     let mut screen = Screen::new(70, 30);
     screen.paint(&mut app);
     let text = screen.joined();
+    // The summary level shows a failure in two lines: its header and the
+    // reason, which is the last line of the output.
+    assert!(text.contains("exit 2") && text.contains("line 6"), "{text}");
     assert!(
-        text.contains("exit 2") && text.contains("line 6") && text.contains("line 4"),
+        !text.contains("line 3") && !text.contains("line 4") && !text.contains("make test"),
         "{text}"
     );
+    // Folded shows the tail of the output again, in the full-screen layout
+    // that can redraw a record it already wrote.
+    app.cfg.fullscreen = true;
+    app.detail = Detail::Folded;
+    let full = drawn(&mut app, 70, 30)
+        .into_iter()
+        .map(|row| row.concat())
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
-        !text.contains("line 3") && !text.contains("make test"),
-        "{text}"
+        full.contains("line 6") && full.contains("line 4") && !full.contains("line 3"),
+        "{full}"
     );
 }
 
@@ -3779,7 +3788,7 @@ fn exec_rows(output: &str, detail: Detail) -> Vec<String> {
         "output": json!({"exitCode": 0, "output": output}).to_string(),
     });
     let cell = Cell::Exec(Exec::finished("python", code, &payload));
-    cell.lines(80, None, detail)
+    cell.lines(80, None, detail, false)
         .iter()
         .map(|line| {
             line.spans
@@ -3788,6 +3797,309 @@ fn exec_rows(output: &str, detail: Detail) -> Vec<String> {
                 .collect()
         })
         .collect()
+}
+
+/// The fixed input of §2.7: a question, two successful shells, a thought,
+/// a successful python, a failed test and a reply, applied as events.
+fn four_level_app() -> App {
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    app.apply(event(
+        1,
+        "t1",
+        "user_message",
+        json!({"content": "查一下重连后为什么会重复收到回复"}),
+    ));
+    for (seq, call, command, exit, output) in [
+        (2, "c1", "rg -n turn_finished src/tui/state.rs", 0, ""),
+        (4, "c2", "sed -n 850,950p src/tui/state.rs", 0, ""),
+        (7, "c3", "check_events()", 0, ""),
+        (8, "c4", "cargo test --test tui", 1, "expected 1, got 3"),
+    ] {
+        app.apply(event(
+            seq,
+            "t1",
+            "execution_started",
+            json!({"call_id": call, "command": command}),
+        ));
+        app.apply(event(
+            seq + 10,
+            "t1",
+            "execution_finished",
+            json!({
+                "call_id": call,
+                "duration_ms": 1200,
+                "output": json!({"exitCode": exit, "output": output}).to_string(),
+            }),
+        ));
+    }
+    app
+}
+
+fn timeline_text(app: &mut App, width: u16, height: u16) -> (Vec<String>, usize) {
+    let rows = drawn(app, width, height);
+    let text = rows.iter().map(|row| row.concat()).collect::<Vec<_>>();
+    let used = text
+        .iter()
+        .position(|row| row[2..].starts_with("●"))
+        .unwrap_or(text.len());
+    (text, used - 1)
+}
+
+/// The rows without the placeholder spaces behind wide characters.
+fn dense(rows: &[String]) -> String {
+    rows.join("\n").replace(' ', "")
+}
+
+/// The rows of the timeline that hold something.
+fn inked(rows: &[String]) -> usize {
+    rows.iter().filter(|row| !row.trim().is_empty()).count()
+}
+
+#[test]
+fn one_call_opens_on_its_own_and_stays_open_after_the_level_changes() {
+    let mut app = four_level_app();
+    // Summary: one group of three, the failure on its own with its reason.
+    let (text, used) = timeline_text(&mut app, 80, 30);
+    let (raw, body) = (text[1..used].join("\n"), dense(&text[1..used]));
+    assert_eq!(body.matches("次调用").count(), 1, "{raw}");
+    assert!(body.contains("3次调用·最近Shell"), "{raw}");
+    assert!(raw.contains("! Shell"), "{raw}");
+    assert!(raw.contains("expected 1, got 3"), "{raw}");
+    assert!(!raw.contains("rg -n"), "{raw}");
+    let summary_rows = inked(&text[1..used]);
+
+    // Ctrl+X v selects a call on screen; Enter opens it.
+    app.key(ctrl('x'));
+    app.key(key(KeyCode::Char('v')));
+    let selected = app.body.expect("a call is selected");
+    assert!(
+        matches!(app.cells.get(selected), Some(Cell::Exec(_))),
+        "{selected}"
+    );
+    app.key(key(KeyCode::Enter));
+    let (text, used) = timeline_text(&mut app, 80, 30);
+    let (raw, body) = (text[1..used].join("\n"), dense(&text[1..used]));
+    // The open call shows its code; the success group is still one line.
+    assert!(raw.contains("cargo test --test tui"), "{raw}");
+    assert_eq!(body.matches("次调用").count(), 1, "{raw}");
+    assert!(inked(&text[1..used]) > summary_rows, "{raw}");
+    assert!(body.contains("结果"), "{raw}");
+    // The selected record's bar is a `›` on every row it takes.
+    assert!(
+        raw.lines().filter(|line| line.starts_with("  ›")).count() >= 4,
+        "{raw}"
+    );
+    // It stays open after the call is finished again and the level cycles.
+    app.key(key(KeyCode::Esc));
+    assert_eq!(app.body, None);
+    for _ in 0..4 {
+        app.key(ctrl('o'));
+    }
+    assert_eq!(app.detail, Detail::Summary);
+    // Ctrl+O clears the local override, so the group is whole again.
+    let (text, used) = timeline_text(&mut app, 80, 30);
+    assert_eq!(inked(&text[1..used]), summary_rows, "{:?}", &text[1..used]);
+}
+
+#[test]
+fn body_selection_without_calls_keeps_the_input_and_says_so() {
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    app.editor.set("typing");
+    app.key(ctrl('x'));
+    app.key(key(KeyCode::Char('v')));
+    assert_eq!(app.body, None);
+    assert_eq!(
+        app.tabs()[app.active()].hint.as_deref(),
+        Some("没有可展开的记录")
+    );
+    // The keys keep going to the input.
+    app.key(key(KeyCode::Char('!')));
+    assert_eq!(app.editor.text(), "typing!");
+    // Body selection never reaches the editor: Esc leaves the turn alone.
+    let mut app = four_level_app();
+    app.busy = true;
+    app.turn_id = Some("t1".into());
+    app.key(ctrl('x'));
+    app.key(key(KeyCode::Char('v')));
+    let first = app.body.expect("a call is selected");
+    app.key(key(KeyCode::Up));
+    let moved = app.body.expect("still selected");
+    assert!(moved < first, "{first} -> {moved}");
+    assert!(matches!(app.cells.get(moved), Some(Cell::Exec(_))));
+    app.key(key(KeyCode::Esc));
+    assert!(app.busy, "Esc left the turn running");
+    assert_eq!(app.body, None);
+}
+
+#[test]
+fn a_click_opens_the_call_under_it_and_a_drag_does_not() {
+    let mut app = four_level_app();
+    let (text, _) = timeline_text(&mut app, 80, 30);
+    let row = text
+        .iter()
+        .position(|row| dense(std::slice::from_ref(row)).contains("3次调用"))
+        .unwrap();
+    let area = app.layout.timeline;
+    // A click (down and up at the same cell) on the group opens its last call.
+    let at = Position::new(area.x + 4, row as u16);
+    click(&mut app, MouseEventKind::Down(MouseButton::Left), at);
+    click(&mut app, MouseEventKind::Up(MouseButton::Left), at);
+    let (text, _) = timeline_text(&mut app, 80, 30);
+    assert!(
+        text.iter().any(|row| row.contains("check_events()")),
+        "{text:#?}"
+    );
+    // A drag from the group to the right edge copies instead.
+    let row = text
+        .iter()
+        .position(|row| dense(std::slice::from_ref(row)).contains("3次调用"))
+        .unwrap();
+    let from = Position::new(area.x + 2, row as u16);
+    let to = Position::new(area.right() - 1, row as u16);
+    click(&mut app, MouseEventKind::Down(MouseButton::Left), from);
+    click(&mut app, MouseEventKind::Drag(MouseButton::Left), to);
+    let effects = click(&mut app, MouseEventKind::Up(MouseButton::Left), to);
+    assert!(
+        effects
+            .iter()
+            .any(|(_, effect)| matches!(effect, Effect::Copy(_))),
+        "{:#?}",
+        effects
+            .iter()
+            .map(|(id, effect)| (*id, matches!(effect, Effect::Copy(_))))
+            .collect::<Vec<_>>()
+    );
+    // Still exactly one call open.
+    assert_eq!(app.tabs()[app.active()].exec_open.len(), 1);
+}
+
+#[test]
+fn scrolling_away_keeps_the_view_and_counts_what_arrives_until_the_end() {
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    let user = |text: &str| Cell::User {
+        text: text.into(),
+        seq: None,
+        at: String::new(),
+        origin: None,
+        images: Vec::new(),
+    };
+    for turn in 0..6 {
+        app.cells.push(user(&format!("question {turn}")));
+        app.cells.push(Cell::Assistant {
+            text: (0..8)
+                .map(|n| format!("line {turn}-{n}"))
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+            head: true,
+            at: String::new(),
+        });
+    }
+    // Away from the end: one page up from the last page.
+    drawn(&mut app, 80, 20);
+    app.key(key(KeyCode::PageUp));
+    let before = app.timeline.scroll;
+    assert_ne!(before, usize::MAX);
+    // Two replies and three calls finish: the view does not move, the count is five.
+    for n in 6..8 {
+        app.apply(event(
+            i64::from(n) * 100,
+            &format!("t{n}"),
+            "model_output",
+            json!([{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": format!("reply {n}")}]}]),
+        ));
+    }
+    for n in 0..3 {
+        app.apply(event(
+            900 + n,
+            "t6",
+            "execution_finished",
+            json!({"call_id": format!("c{n}"), "output": json!({"exitCode": 0}).to_string()}),
+        ));
+    }
+    let (text, _) = timeline_text(&mut app, 80, 20);
+    assert_eq!(app.timeline.scroll, before);
+    assert_eq!(app.tabs()[app.active()].unread, 5, "{text:#?}");
+    assert!(dense(&text).contains("5条新内容"), "{text:#?}");
+    // Resize: the same record stays at the top of the view.
+    drawn(&mut app, 50, 20);
+    assert!(
+        timeline_text(&mut app, 50, 20)
+            .0
+            .iter()
+            .any(|row| row.contains("line 4-7")),
+        "{:?}",
+        app.timeline.scroll
+    );
+    // Back to the end settles the count and shows what arrived.
+    app.key(ctrl('x'));
+    app.key(key(KeyCode::Char('G')));
+    let (text, _) = timeline_text(&mut app, 80, 20);
+    assert_eq!(app.timeline.scroll, usize::MAX);
+    assert_eq!(app.tabs()[app.active()].unread, 0);
+    assert!(text.iter().any(|row| row.contains("reply 7")), "{text:#?}");
+    assert!(!dense(&text).contains("条新内容"));
+}
+
+#[test]
+fn a_draft_with_images_and_cursor_comes_back_when_the_session_is_reopened() {
+    let mut app = app();
+    app.editor.set("first line\nsecond");
+    app.editor.attach(crate::rpc::types::ImageInput {
+        mime: "image/png".into(),
+        data: "AAAA".into(),
+        name: Some("a.png".into()),
+    });
+    let id = app.tabs()[app.active()].id;
+    let tab = app.find(id).unwrap();
+    let mut snapshot = tab.editor.snapshot();
+    snapshot.cursor = (1, 4);
+    tab.editor.restore_snapshot(snapshot);
+    let cursor = tab.editor.cursor();
+    app.key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT));
+    assert_eq!(app.tabs().len(), 1);
+    assert!(app.tabs()[app.active()].editor.is_blank());
+    app.open_tab("s1".into(), (None, None), Vec::new());
+    let tab = &app.tabs()[app.active()];
+    assert_eq!(tab.session.as_deref(), Some("s1"));
+    assert!(
+        tab.editor.text().contains("[image #1]"),
+        "{}",
+        tab.editor.text()
+    );
+    assert_eq!(tab.editor.attached().len(), 1);
+    assert_eq!(tab.editor.cursor(), cursor, "{cursor:?}");
+}
+
+#[test]
+fn inline_expand_shows_the_latest_call_in_a_pager_and_keeps_the_draft() {
+    let mut app = four_level_app();
+    app.cfg.fullscreen = false;
+    app.key(key(KeyCode::Char('/')));
+    for ch in "expand".chars() {
+        app.key(key(KeyCode::Char(ch)));
+    }
+    app.key(key(KeyCode::Enter));
+    let text = |app: &mut App| {
+        drawn(app, 80, 24)
+            .iter()
+            .map(|row| row.concat())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let shown = text(&mut app);
+    assert!(dense(&[shown.clone()]).contains("执行记录"), "{shown}");
+    assert!(shown.contains("cargo test"), "{shown}");
+    assert!(shown.contains("expected 1, got 3"), "{shown}");
+    assert!(app.editor.text().is_empty(), "the command was consumed");
+    // A draft that arrives while the pager is open is left alone by Esc.
+    app.editor.set("draft stays");
+    app.key(key(KeyCode::Esc));
+    assert!(app.tabs()[app.active()].popups.is_empty());
+    assert_eq!(app.editor.text(), "draft stays");
+    assert!(!app.busy, "Esc closed the pager only");
 }
 
 #[test]
@@ -3902,12 +4214,12 @@ fn light_and_dark_themes_pair_every_surface_with_a_readable_foreground() {
 
         // A failure keeps its exit code in the error colour; its time is secondary.
         let head = exec
-            .lines(80, None, Detail::Folded)
+            .lines(80, None, Detail::Folded, false)
             .into_iter()
             .find(|line| line.to_string().contains("cargo test"))
             .unwrap();
         let spans: Vec<_> = head.spans.iter().skip(1).collect();
-        assert_eq!(spans[0].content.trim(), "✗", "{theme:?}");
+        assert_eq!(spans[0].content.trim(), "!", "{theme:?}");
         assert_eq!(spans[0].style.fg, Some(error), "{theme:?}");
         assert!(
             head.spans
@@ -3937,7 +4249,8 @@ fn light_detail_keeps_the_head_of_a_diff_in_diff_colours() {
         "duration_ms": 5,
         "output": json!({"exitCode": 0, "output": diff.join("\n")}).to_string(),
     });
-    let lines = Cell::Exec(Exec::finished("shell", code, &payload)).lines(80, None, Detail::Light);
+    let lines =
+        Cell::Exec(Exec::finished("shell", code, &payload)).lines(80, None, Detail::Light, false);
     let text: Vec<String> = lines
         .iter()
         .map(|line| {
@@ -3972,7 +4285,7 @@ fn changed_files_show_a_line_folded_and_a_capped_diff_when_light() {
     app.apply(event(1, "t1", "workspace_changed", payload));
     let rows = |detail| -> Vec<String> {
         app.cells[0]
-            .lines(80, None, detail)
+            .lines(80, None, detail, false)
             .iter()
             .map(|line| {
                 line.spans

@@ -101,6 +101,8 @@ pub enum Command {
     Btw(BtwCommand),
     Cancel,
     Copy,
+    /// `/expand [n]`: the light view of the nth latest execution.
+    Expand(usize),
     Diff(Option<String>),
     Revert,
     /// `/name <名字>`
@@ -425,6 +427,7 @@ pub fn parse(input: &str) -> Result<Command> {
         }
         "/cancel" => bare(Command::Cancel),
         "/copy" => bare(Command::Copy),
+        "/expand" => Ok(Command::Expand(arg.trim().parse().unwrap_or(1).max(1))),
         "/diff" if arg.starts_with("turn ") => Ok(Command::Query(Query::TurnDiff(arg[5..].into()))),
         "/diff" => Ok(Command::Diff((!arg.is_empty()).then(|| arg.to_owned()))),
         "/revert" => bare(Command::Revert),
@@ -797,6 +800,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "直接取消并丢弃待交付消息 · `/drop` 删除最近一条，`/drop #5` 删除指定序号，`/drop all` 清空全部用户排队消息；别名 `/delete`。\n与 `/dequeue` 不同，删除不会把内容塞回输入框草稿。",
     ),
     (
+        "/expand",
+        "查看最近一次执行的代码与输出",
+        "在分页里查看最近一次执行的前 12 行代码和末尾 20 行输出，`/expand 3` 看倒数第三次。\nPgUp/PgDn 滚动，Esc 返回，输入框里的草稿不变。",
+    ),
+    (
         "/copy",
         "复制最近一条答复",
         "复制最近一条答复。\n本机 Windows 用系统剪贴板，macOS 用 `pbcopy`，其余环境经 OSC 52 写入终端剪贴板。",
@@ -927,7 +935,7 @@ const KEYS: &[(&str, &str)] = &[
     ("Ctrl+D（空输入）/ Ctrl+Q", "退出，后台回合继续运行"),
     (
         "Ctrl+X 前缀键",
-        "n新建 w关闭 1-9 h/l切换 e编辑 z高度 p会话 q队列",
+        "n新建 w关闭 1-9 h/l切换 e编辑 z高度 p会话 q队列 v展开",
     ),
     (
         "Ctrl+Tab / Ctrl+Shift+Tab",
@@ -952,12 +960,20 @@ const TIMELINE: &[(&str, &str)] = &[
         "最近一条回复置顶（没有回复则为最后一条用户消息）",
     ),
     ("Ctrl+X G / Ctrl+End", "跳到底部并继续跟随新输出"),
+    (
+        "Ctrl+X v",
+        "在正文选择执行记录：↑↓ 移动，Enter 单独展开或收起，Esc 回到输入",
+    ),
 ];
 
 /// What the mouse does in the full-screen layout.
 const MOUSE: &[(&str, &str)] = &[
     ("滚轮 / PgUp / PgDn", "滚动对话记录"),
     ("点击标签", "切换标签页"),
+    (
+        "点击执行记录",
+        "单独展开或收起这一次调用（拖动选择时不触发）",
+    ),
     ("点击 F1 帮助", "打开本帮助"),
     ("点击提问选项", "单选时选中并进入下一题，多选时勾选"),
     ("拖动选择", "松开后复制所选文字"),

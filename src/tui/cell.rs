@@ -116,6 +116,10 @@ pub struct Exec {
     pub exit: Option<i64>,
     pub failed: bool,
     pub millis: u64,
+    /// The call_id of the execution, when the event had one.
+    pub id: Option<String>,
+    /// The seq of the `execution_finished` event; the identity when there is no call_id.
+    pub seq: i64,
 }
 
 /// One file of a `workspace_changed` event.
@@ -211,34 +215,44 @@ pub fn activity_len(cells: &[Cell]) -> usize {
         .count()
 }
 
+/// The group header of the summary level: the number of calls, the language
+/// of the last one and the time all of them took; while one runs, its
+/// language and the time since it started.
 pub fn activity(cells: &[Cell], running: Option<&Running>, width: u16) -> Option<Line<'static>> {
     let mut count = 0;
+    let mut millis = 0;
     let mut last = None;
     for cell in cells {
         if let Cell::Exec(exec) = cell {
             count += 1;
+            millis += exec.millis;
             last = Some(exec);
         }
     }
-    let (prefix, code, color) = if let Some(run) = running {
-        let name = language_name(run.language);
+    let (head, time, color) = if let Some(run) = running {
         (
-            format!("▸ {} 次调用 · 正在执行 {name} ", count + 1),
-            &run.code,
+            format!(
+                "▸ {} 次调用 · 正在执行 {} ",
+                count + 1,
+                language_name(run.language)
+            ),
+            format!(" {}s ", run.started.elapsed().as_secs()),
             theme::palette().warn,
         )
     } else {
         let exec = last?;
         (
-            format!("▸ {count} 次调用 · {} ", language_name(exec.language)),
-            &exec.code,
+            format!("▸ {count} 次调用 · 最近 {} ", language_name(exec.language)),
+            format!(" {} ", duration(millis)),
             theme::palette().accent,
         )
     };
-    let room = usize::from(width).saturating_sub(prefix.width());
+    let room = usize::from(width).saturating_sub(usize::from(BAR_WIDTH));
+    let space = room.saturating_sub(head.width() + time.width());
     Some(Line::from(vec![
-        Span::styled(truncate(&prefix, width.into()), theme::fg(color)),
-        Span::styled(truncate(first_line(code), room), theme::muted()),
+        Span::styled(truncate(&head, room), theme::fg(color)),
+        Span::raw(" ".repeat(space)),
+        Span::styled(time, theme::muted()),
     ]))
 }
 
@@ -293,7 +307,40 @@ impl Exec {
                 || exit.is_some_and(|code| code != 0),
             exit,
             millis: payload["duration_ms"].as_u64().unwrap_or_default(),
+            id: None,
+            seq: 0,
         }
+    }
+
+    /// The short reason of a failed execution: a structured error, the last
+    /// exception of a traceback, a panic with its location, an HTTP status,
+    /// or else the last line of the output. `None` when it did not fail.
+    pub fn reason(&self) -> Option<String> {
+        if !self.failed {
+            return None;
+        }
+        let rows: Vec<&str> = self
+            .output
+            .lines()
+            .map(str::trim_end)
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        // A structured error wins over anything else in the output.
+        if let Ok(value) = serde_json::from_str::<Value>(&self.output)
+            && let Some(error) = value["error"].as_str()
+        {
+            let text = error
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .unwrap_or(error);
+            return Some(truncate(text, 200));
+        }
+        let found = traceback(&rows)
+            .or_else(|| rust_panic(&rows))
+            .or_else(|| http(&rows))
+            .or_else(|| rows.last().map(|line| line.trim_start().to_owned()))?;
+        Some(truncate(&found, 200))
     }
 
     fn color(&self) -> Color {
@@ -318,7 +365,7 @@ impl Exec {
         let room = usize::from(width)
             .saturating_sub(usize::from(BAR_WIDTH) + name.len() + exit.len() + time.len() + 6);
         let mut spans = vec![
-            Span::styled(if self.failed { "✗ " } else { "✓ " }, theme::fg(color)),
+            Span::styled(if self.failed { "! " } else { "✓ " }, theme::fg(color)),
             Span::styled(name, theme::muted()),
             Span::raw("  "),
             Span::raw(truncate(first_line(&self.code), room)),
@@ -329,6 +376,27 @@ impl Exec {
         }
         spans.push(Span::styled(time, theme::muted()));
         Line::from(spans)
+    }
+
+    /// The one line the summary level shows for this execution when it is not
+    /// inside a success group: a failure, or one the user opened. The caller
+    /// adds the reason of a failure below it.
+    pub fn summary(&self, width: u16) -> Line<'static> {
+        self.header(width)
+    }
+
+    /// The header, and for a failure its reason: the summary level shows a
+    /// failure in at most two lines.
+    fn summary_lines(&self, width: u16) -> Vec<Line<'static>> {
+        let mut lines = vec![self.summary(width)];
+        if let Some(reason) = self.reason() {
+            let room = usize::from(width).saturating_sub(usize::from(BAR_WIDTH) + 2);
+            lines.push(Line::styled(
+                format!("  {}", truncate(&reason, room)),
+                theme::fg(self.color()),
+            ));
+        }
+        separated(card(lines, self.color()))
     }
 
     /// The header, and for a failure the last lines of its result.
@@ -439,8 +507,16 @@ impl Running {
 }
 
 impl Cell {
-    /// The lines of the record at the level of `detail`.
-    pub fn lines(&self, width: u16, height: Option<u16>, detail: Detail) -> Vec<Line<'static>> {
+    /// The lines of the record at the level of `detail`. An execution with
+    /// `open` is drawn at the light level whatever `detail` is, as one item
+    /// the user opened on its own; every other record ignores `open`.
+    pub fn lines(
+        &self,
+        width: u16,
+        height: Option<u16>,
+        detail: Detail,
+        open: bool,
+    ) -> Vec<Line<'static>> {
         match self {
             Self::Pictures(images) => images
                 .iter()
@@ -487,9 +563,9 @@ impl Cell {
             Self::Assistant { text, head, at } => answer(text, width, height, *head, at),
             Self::Reasoning(text) => reasoning(text, detail),
             Self::Changes(files) => changes(files, width, detail),
-            Self::Exec(exec) if matches!(detail, Detail::Summary | Detail::Folded) => {
-                exec.folded(width)
-            }
+            Self::Exec(exec) if open => exec.expanded(width, Detail::Light),
+            Self::Exec(exec) if detail == Detail::Summary => exec.summary_lines(width),
+            Self::Exec(exec) if detail == Detail::Folded => exec.folded(width),
             Self::Exec(exec) => exec.expanded(width, detail),
             Self::Compaction(text) => vec![Line::styled(
                 format!("◈ {text}"),
@@ -699,6 +775,120 @@ fn first_line(code: &str) -> &str {
     code.lines()
         .find(|line| !line.trim().is_empty())
         .unwrap_or_default()
+}
+
+/// The last line of a Python traceback that names an exception, as
+/// `module.Type: message`. The line starts at the left margin, the part
+/// before the colon is a dotted identifier whose last part ends in `Error`
+/// or `Exception` (or any dotted name, as `builtins.ValueError:`), and the
+/// message is whatever follows the colon.
+fn traceback(rows: &[&str]) -> Option<String> {
+    fn exception(line: &str) -> Option<(&str, &str)> {
+        let (name, message) = line.trim_end().split_once(':')?;
+        let name = name.trim();
+        let parts: Vec<&str> = name.split('.').collect();
+        let identifier = |part: &str| {
+            let mut chars = part.chars();
+            chars
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        };
+        let named = parts.last().is_some_and(|last| {
+            last.ends_with("Error") || last.ends_with("Exception") || parts.len() > 1
+        });
+        (line.starts_with(|c: char| !c.is_whitespace())
+            && parts.iter().all(|part| identifier(part))
+            && named)
+            .then_some((name, message.trim_start()))
+    }
+    rows.iter().rev().find_map(|line| {
+        let (name, message) = exception(line)?;
+        Some(if message.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{name}: {message}")
+        })
+    })
+}
+
+/// `panicked at file:line:col:` with the message on that line or the next
+/// non-empty line, when the output holds a Rust panic.
+fn rust_panic(rows: &[&str]) -> Option<String> {
+    let index = rows.iter().position(|line| line.contains("panicked at"))?;
+    let head = rows[index];
+    let rest = head
+        .split_once("panicked at ")
+        .map_or(head, |(_, rest)| rest);
+    let (place, message) = rest.split_once(':').unwrap_or((rest, ""));
+    let message = message.trim();
+    let message = if message.is_empty() {
+        rows[index + 1..]
+            .iter()
+            .map(|line| line.trim())
+            .find(|line| !line.is_empty())
+            .unwrap_or("")
+    } else {
+        message
+    };
+    Some(if message.is_empty() {
+        format!("panicked at {place}")
+    } else {
+        format!("panicked at {place}: {message}")
+    })
+}
+
+/// The status code and the reason phrase of a line like `HTTP 503`,
+/// `HTTP/1.1 503 Service Unavailable`, `status 503:` or `503 Service
+/// Unavailable`, when the code is a client or server error.
+fn http_status(line: &str) -> Option<(u16, Option<String>)> {
+    let line = line.trim();
+    let after = ["HTTP/1.1 ", "HTTP/2 ", "HTTP ", "status "]
+        .iter()
+        .find_map(|prefix| line.strip_prefix(prefix))
+        .unwrap_or(line);
+    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+    if digits.len() != 3 {
+        return None;
+    }
+    let code: u16 = digits.parse().ok()?;
+    if !(400..600).contains(&code) {
+        return None;
+    }
+    let reason = after
+        .trim_start_matches(&digits)
+        .trim_start_matches([' ', ':', '-'])
+        .trim();
+    // The reason phrase ends at punctuation that starts a body or a list.
+    let reason = reason
+        .split(['{', '(', ';', ','])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(['.', ':'])
+        .trim();
+    let reason = (reason.starts_with(|c: char| c.is_ascii_alphabetic())).then(|| reason.to_owned());
+    Some((code, reason))
+}
+
+/// `HTTP <code> <reason>` for the last status line of the output, followed
+/// by the next line when it looks like a server message.
+fn http(rows: &[&str]) -> Option<String> {
+    let index = rows.iter().rposition(|line| http_status(line).is_some())?;
+    let (code, reason) = http_status(rows[index])?;
+    let mut text = match reason {
+        Some(reason) => format!("HTTP {code} {reason}"),
+        None => format!("HTTP {code}"),
+    };
+    if let Some(next) = rows.get(index + 1) {
+        let next = next.trim();
+        if (next.starts_with('{') || next.starts_with(|c: char| c.is_ascii_alphabetic()))
+            && next.width() < 120
+        {
+            text.push(' ');
+            text.push_str(next);
+        }
+    }
+    Some(text)
 }
 
 fn truncate(text: &str, room: usize) -> String {

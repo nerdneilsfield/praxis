@@ -236,7 +236,7 @@ pub fn paint<W: std::io::Write>(app: &mut App, term: &mut Term<W>) -> std::io::R
                     }),
                 _ => term.size().height,
             };
-            pending[0].lines(width, Some(height), app.detail)
+            pending[0].lines(width, Some(height), app.detail, false)
         };
         for chunk in lines.chunks(256) {
             term.insert(&inset(&cell::rows(chunk, width), x, full))?;
@@ -697,7 +697,19 @@ fn dynamic_line(app: &App, width: u16) -> Option<Line<'static>> {
     let mut segments: Vec<Vec<Span<'static>>> = Vec::new();
     if app.leader {
         segments.push(vec![Span::styled(
-            "^X: n新建 w关闭 1-9 h/l切换 e编辑 p会话 q队列",
+            "^X: n新建 w关闭 1-9 h/l切换 e编辑 p会话 q队列 v展开",
+            theme::fg(theme::palette().warn),
+        )]);
+    }
+    if app.body.is_some() {
+        segments.push(vec![Span::styled(
+            "正文选择：↑↓ 选择 · Enter 展开/收起 · Esc 返回输入",
+            theme::fg(theme::palette().warn),
+        )]);
+    }
+    if app.unread > 0 {
+        segments.push(vec![Span::styled(
+            format!("{} 条新内容 · ^X G 回到底部", app.unread),
             theme::fg(theme::palette().warn),
         )]);
     }
@@ -1753,7 +1765,7 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
         app.cells
             .iter()
             .take(idx)
-            .map(|c| c.lines(width, None, Detail::Full).len())
+            .map(|c| c.lines(width, None, Detail::Full, false).len())
             .sum()
     });
     let lines = match app.popups.last() {
@@ -3242,6 +3254,11 @@ pub(super) fn status_overview_lines(
 /// scrolls (plus the right Overview sidebar on wide terminals), and below it
 /// what the inline mode has at the bottom.
 fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
+    // Back at the end: the count of what arrived while away is settled,
+    // before the dynamic line is drawn.
+    if app.timeline.scroll == usize::MAX {
+        app.unread = 0;
+    }
     let plan = {
         let density = match app.density {
             Density::Compact => editor::Density::Compact,
@@ -3291,7 +3308,13 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
     };
     app.pictures.viewport_rows = body.height;
     let mut rendered = std::mem::take(&mut app.rendered);
-    let key = (body.width, body.height, app.detail, app.pictures.revision);
+    let key = (
+        body.width,
+        body.height,
+        app.detail,
+        app.pictures.revision,
+        app.exec_open_rev,
+    );
     let scroll = app.timeline.scroll;
     let anchor = if rendered.key != key {
         let anchor = rendered.anchor(scroll);
@@ -3335,18 +3358,46 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
         Some(&rendered.heights),
         buffer,
     );
+    let top = app.timeline.scroll.min(app.timeline.max);
     app.layout.timeline = body;
     app.layout.cells = symbols(buffer, body);
     if let Some((from, to)) = app.selection() {
         for y in from.y..=to.y {
             let start = if y == from.y { from.x } else { body.left() };
-            let end = if y == to.y { to.x + 1 } else { body.right() };
+            let end = if y == to.y { to.x } else { body.right() };
             for x in start..end {
                 buffer[(x, y)].set_style(Style::new().add_modifier(Modifier::REVERSED));
             }
         }
     }
     draw_images(app, &rendered.slots, body, buffer);
+    // The record the keyboard selects: its bar becomes a `›` on every row
+    // it has on screen, so the selection shows without colour too.
+    if let Some(index) = app.body {
+        let start = rendered.starts.get(index).copied().unwrap_or(0);
+        let end = rendered
+            .starts
+            .get(index + 1)
+            .copied()
+            .unwrap_or(rendered.rows);
+        let mut row = start;
+        for (line, &height) in rendered.lines[start..end]
+            .iter()
+            .zip(&rendered.heights[start..end])
+        {
+            for _ in 0..usize::from(height) {
+                if row >= top
+                    && row < top + usize::from(body.height)
+                    && line.spans.first().is_some_and(|span| span.content == "┃ ")
+                {
+                    buffer[(body.x, body.y + u16::try_from(row - top).unwrap_or(0))]
+                        .set_symbol("›")
+                        .set_style(theme::accent().add_modifier(Modifier::BOLD));
+                }
+                row += 1;
+            }
+        }
+    }
     app.rendered = rendered;
     if let Some(panel) = sidebar {
         let divider = panel.x.saturating_sub(2);
@@ -3407,7 +3458,7 @@ fn transcript(app: &App, width: u16) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = app
         .cells
         .iter()
-        .flat_map(|cell: &Cell| cell.lines(width, None, Detail::Full))
+        .flat_map(|cell: &Cell| cell.lines(width, None, Detail::Full, false))
         .collect();
     if !app.thinking().is_empty() {
         lines.extend(cell::reasoning(app.thinking(), Detail::Full));
@@ -3836,7 +3887,7 @@ fn progress(
     let mut lines = match app.showing(session) {
         Some(tab) => {
             let mut timeline = Timeline {
-                key: (rest.width, rest.height, app.detail, 0),
+                key: (rest.width, rest.height, app.detail, 0, 0),
                 ..Default::default()
             };
             timeline.prepare(tab, app.frame, None);
@@ -3894,7 +3945,7 @@ fn catch_up_lines(catch_up: &CatchUp) -> Vec<Line<'static>> {
 /// activity group and streaming tail are rebuilt each frame.
 #[derive(Default)]
 pub struct Timeline {
-    key: (u16, u16, Detail, usize),
+    key: (u16, u16, Detail, usize, u64),
     lines: Vec<Line<'static>>,
     heights: Vec<u16>,
     pub starts: Vec<usize>,
@@ -3915,7 +3966,7 @@ impl Timeline {
     }
 
     fn prepare(&mut self, tab: &Tab, frame: usize, pics: Option<&pictures::Pictures>) {
-        let (width, height, detail, _) = self.key;
+        let (width, height, detail, _, _) = self.key;
         let height = pics.map(|_| height);
         self.lines.truncate(self.stable);
         self.heights.truncate(self.stable);
@@ -3933,9 +3984,23 @@ impl Timeline {
             if group > 0 {
                 self.lines
                     .extend(cell::activity(&pending[..group], None, width));
+                // A call the user opened shows on its own under the group.
+                for cell in &pending[..group] {
+                    if let Cell::Exec(exec) = cell
+                        && tab.exec_is_open(exec)
+                    {
+                        self.lines
+                            .extend(cell.lines(width, height, Detail::Light, true));
+                    }
+                }
                 pending = &pending[group..];
+            } else if let Cell::Exec(exec) = cell {
+                let open = tab.exec_is_open(exec);
+                self.lines
+                    .extend(cell.lines(width, height, detail_of(detail, open), open));
+                pending = rest;
             } else {
-                self.lines.extend(cell.lines(width, height, detail));
+                self.lines.extend(cell.lines(width, height, detail, false));
                 pending = rest;
             }
             self.starts
@@ -3968,6 +4033,15 @@ impl Timeline {
         }
         self.heights
             .extend(line_heights(&self.lines[self.stable..], width));
+    }
+}
+
+/// The level an execution is drawn at: a call opened on its own shows the
+/// light part whatever the global level; full stays full.
+fn detail_of(detail: Detail, open: bool) -> Detail {
+    match (detail, open) {
+        (Detail::Full, _) | (_, false) => detail,
+        (_, true) => Detail::Light,
     }
 }
 
