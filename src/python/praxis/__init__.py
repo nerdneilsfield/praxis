@@ -1002,7 +1002,7 @@ async def group(name):
 
 
 async def ask_user(questions):
-    """向用户提结构化问题，等用户在 TUI 里回答。需要 daemon。
+    """向用户提结构化问题（含单/多选 select 与 form），等用户在 TUI 或授权端回答。需要 daemon。
 
     questions 是列表，也可以只传一个 dict。每项是
     {"question": str, "header": str（可选）, "options": [{"label": str,
@@ -1327,6 +1327,116 @@ async def publish(title, *, text="", files=()):
         artifacts=[_take(Artifact, a) for a in row.get("artifacts") or []],
         created_at=row["created_at"],
     )
+
+
+@dataclass
+class Panel:
+    """可持久化更新的交互面板句柄。"""
+
+    id: str
+    session_id: str
+    turn_id: str
+    title: str
+    body: str
+    actions: list
+    revision: int
+    updated_at: int
+    key: str | None = None
+
+    async def update(self, *, title=None, body=None, actions=None):
+        """按面板 ID 增量更新并递增 revision；省略字段保持原值。"""
+        row = await _call(
+            "ui.panel",
+            id=self.id,
+            title=title,
+            body=body,
+            actions=None if actions is None else list(actions),
+        )
+        return _take(Panel, row)
+
+
+def _normalize_options(options):
+    normalized = []
+    by_label = {}
+    for item in options:
+        if isinstance(item, str):
+            opt = {"label": item, "value": item}
+        elif isinstance(item, dict):
+            label = item.get("label") or item.get("value")
+            value = item.get("value") if item.get("value") is not None else label
+            if not label:
+                raise ValueError("select option requires a label or value")
+            opt = {"label": str(label), "value": value}
+            if item.get("description") is not None:
+                opt["description"] = str(item["description"])
+        else:
+            raise ValueError("select option must be a string or dict")
+        by_label[opt["label"]] = opt["value"]
+        normalized.append(opt)
+    if not normalized:
+        raise ValueError("select requires at least one option")
+    return normalized, by_label
+
+
+class ui:
+    """结构化选择、表单、表格与可更新面板。"""
+
+    @staticmethod
+    async def select(title, options, *, multi=False, header=None):
+        """单选或多选，复用 user.ask / decision 结算，返回稳定的选项 value。"""
+        normalized, by_label = _normalize_options(options)
+        question = {
+            "type": "select",
+            "question": title,
+            "options": normalized,
+            "multi": bool(multi),
+        }
+        if header is not None:
+            question["header"] = header
+        answers = await ask_user([question])
+        first = answers[0] if answers else {}
+        choices = first.get("choices") or []
+        mapped = [by_label.get(choice, choice) for choice in choices]
+        if multi:
+            return mapped
+        if mapped:
+            return mapped[0]
+        return first.get("text")
+
+    @staticmethod
+    async def form(title, fields, *, header=None):
+        """组合表单（字段 type: text / number / select），返回按 name 组织的 dict。"""
+        fields = list(fields)
+        if not fields:
+            raise ValueError("form requires at least one field")
+        question = {"type": "form", "question": title, "fields": fields}
+        if header is not None:
+            question["header"] = header
+        answers = await ask_user([question])
+        first = answers[0] if answers else {}
+        return dict(first.get("values") or {})
+
+    @staticmethod
+    async def table(columns, rows, *, title=None):
+        """展示只读表格，不等待用户回答。"""
+        return await _call(
+            "ui.table",
+            title=title,
+            columns=list(columns),
+            rows=[list(row) for row in rows],
+        )
+
+    @staticmethod
+    async def panel(title, *, body="", actions=(), key=None):
+        """创建可按 ID 更新的持久面板，返回 Panel。"""
+        row = await _call(
+            "ui.panel",
+            title=title,
+            body=body,
+            actions=list(actions),
+            key=key,
+        )
+        return _take(Panel, row)
 
 
 async def sleep(seconds):

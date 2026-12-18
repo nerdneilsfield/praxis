@@ -5023,3 +5023,363 @@ async fn artifacts_publish_roundtrip_immutable_and_origin_denied() -> Result<()>
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn artifacts_authorized_origin_can_list_get_and_read() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use praxis::rpc::types::{
+        ArtifactInfo, ArtifactReadResult, ArtifactsGetParams, ArtifactsListParams,
+        ArtifactsListResult, ArtifactsReadParams, Origin,
+    };
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let extra = "\n[[remote]]\nchannel = \"feishu\"\nuser = \"alice\"\nallow = [\"read\"]\n";
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon_with(&root.path, &gateway.base_url(), extra)?;
+    praxis::config::set_project_trust(&state, &workspace, true)?;
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-j5-auth-origin",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let csv_bytes = "项,值\nloss,0.12\n".as_bytes().to_vec();
+    let csv_path = workspace.join("授权产物.csv");
+    fs::write(&csv_path, &csv_bytes)?;
+    let call = |id: &str, code: String| json!([{"type": "function_call", "name": "python", "call_id": id, "arguments": json!({"code": code}).to_string()}]);
+    let turn: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: workspace.display().to_string(),
+                turn: TurnOp::Message("add artifact for authorized origin".into()),
+                session_id: None,
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(config_path.display().to_string()),
+                client_msg_id: None,
+                origin: None,
+                images: Vec::new(),
+            },
+        )
+        .await?;
+    let session = turn.session_id.clone();
+    let mut sub = client.subscribe_session(&session, 0).await?;
+    gateway.next_request().await?;
+    gateway.respond(call(
+        "add",
+        format!(
+            "a = await praxis.artifacts.add({:?})\nprint(a.id)\n",
+            csv_path.display()
+        ),
+    ))?;
+    let req = gateway.next_request().await?;
+    let out_json: Value = serde_json::from_str(&call_output(&req)?)?;
+    let art_id = out_json["output"].as_str().unwrap().trim().to_owned();
+    gateway.respond(final_answer("ok"))?;
+    wait_turn_finished(&mut sub, &turn.turn_id).await?;
+
+    let alice = Some(Origin {
+        channel: "feishu".into(),
+        user: "alice".into(),
+    });
+    let listed: ArtifactsListResult = client
+        .request(
+            "artifacts/list",
+            ArtifactsListParams {
+                session_id: session.clone(),
+                turn_id: None,
+                caller: None,
+                origin: alice.clone(),
+            },
+        )
+        .await?;
+    assert_eq!(listed.artifacts.len(), 1);
+    assert_eq!(listed.artifacts[0].id, art_id);
+    let info: ArtifactInfo = client
+        .request(
+            "artifacts/get",
+            ArtifactsGetParams {
+                session_id: None,
+                reference: art_id.clone(),
+                caller: None,
+                origin: alice.clone(),
+            },
+        )
+        .await?;
+    assert_eq!(info.name.as_deref(), Some("授权产物.csv"));
+    let chunk: ArtifactReadResult = client
+        .request(
+            "artifacts/read",
+            ArtifactsReadParams {
+                session_id: None,
+                reference: art_id.clone(),
+                offset: 0,
+                limit: None,
+                caller: None,
+                origin: alice,
+            },
+        )
+        .await?;
+    assert_eq!(STANDARD.decode(&chunk.data)?, csv_bytes);
+    assert!(chunk.eof);
+
+    let bob = Some(Origin {
+        channel: "feishu".into(),
+        user: "bob".into(),
+    });
+    assert!(
+        client
+            .request::<_, ArtifactReadResult>(
+                "artifacts/read",
+                ArtifactsReadParams {
+                    session_id: None,
+                    reference: art_id,
+                    offset: 0,
+                    limit: None,
+                    caller: None,
+                    origin: bob,
+                },
+            )
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn ui_select_form_table_panel_and_legacy_ask_user() -> Result<()> {
+    use praxis::rpc::types::{QuestionAnswer, UiPanelsParams, UiPanelsResult};
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-i1-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let call = |id: &str, code: String| json!([{"type": "function_call", "name": "python", "call_id": id, "arguments": json!({"code": code}).to_string()}]);
+    let turn: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: workspace.display().to_string(),
+                turn: TurnOp::Message("exercise i1 ui".into()),
+                session_id: None,
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(config_path.display().to_string()),
+                client_msg_id: None,
+                origin: None,
+                images: Vec::new(),
+            },
+        )
+        .await?;
+    let session = turn.session_id.clone();
+    let mut sub = client.subscribe_session(&session, 0).await?;
+    gateway.next_request().await?;
+
+    // 1. table + panel create & update (persists revision 2, preserves omitted fields).
+    gateway.respond(call(
+        "tbl_panel",
+        "await praxis.ui.table(['方案', '得分'], [['A', 0.91], ['B', 0.96]], title='对比')\n\
+         p = await praxis.ui.panel('实验面板', body='v1', actions=[{'name': 'pick', 'label': '采用'}])\n\
+         p2 = await p.update(body='v2')\n\
+         print(p2.id, p2.revision)\n"
+            .into(),
+    ))?;
+    let req = gateway.next_request().await?;
+    let out: Value = serde_json::from_str(&call_output(&req)?)?;
+    assert!(
+        out["output"].as_str().unwrap().trim().ends_with(" 2"),
+        "{out}"
+    );
+
+    let panels: UiPanelsResult = client
+        .request(
+            "ui/panels",
+            UiPanelsParams {
+                session_id: session.clone(),
+                caller: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert_eq!(panels.panels.len(), 1);
+    assert_eq!(panels.panels[0].title, "实验面板");
+    assert_eq!(panels.panels[0].body, "v2");
+    assert_eq!(panels.panels[0].revision, 2);
+    assert_eq!(panels.panels[0].actions[0].name, "pick");
+
+    // 2. select maps label -> stable value and settles once.
+    gateway.respond(call(
+        "sel",
+        "v = await praxis.ui.select('选方案', [{'value': 'opt_b', 'label': '方案 B'}, {'value': 'opt_a', 'label': '方案 A'}])\n\
+         print('SELECTED=' + str(v))\n"
+            .into(),
+    ))?;
+    let opened = wait_decision(&mut sub, &turn.turn_id).await?;
+    let sel_id = opened["decision_id"].as_str().unwrap().to_owned();
+    let _: DecisionAnswerResult = client
+        .request(
+            "decision/answer",
+            DecisionAnswerParams {
+                session_id: session.clone(),
+                decision_id: sel_id.clone(),
+                accepted: true,
+                answers: Some(vec![QuestionAnswer {
+                    choices: vec!["方案 B".into()],
+                    text: None,
+                    values: None,
+                }]),
+                origin: None,
+            },
+        )
+        .await?;
+    let dup_err = client
+        .request::<_, DecisionAnswerResult>(
+            "decision/answer",
+            DecisionAnswerParams {
+                session_id: session.clone(),
+                decision_id: sel_id,
+                accepted: true,
+                answers: Some(vec![QuestionAnswer {
+                    choices: vec!["方案 A".into()],
+                    text: None,
+                    values: None,
+                }]),
+                origin: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        dup_err.to_string().contains("already_resolved"),
+        "{dup_err}"
+    );
+    let req = gateway.next_request().await?;
+    assert!(call_output(&req)?.contains("SELECTED=opt_b"), "{req}");
+
+    // 3. form validates types before consuming decision, accepts values without choices.
+    gateway.respond(call(
+        "frm",
+        "vals = await praxis.ui.form('参数', [{'name': 'epochs', 'label': '轮数', 'type': 'number', 'required': True}, {'name': 'note', 'label': '备注', 'type': 'text'}])\n\
+         print('FORM=' + str(vals['epochs']) + ':' + str(vals['note']))\n"
+            .into(),
+    ))?;
+    let opened_form = wait_decision(&mut sub, &turn.turn_id).await?;
+    let form_id = opened_form["decision_id"].as_str().unwrap().to_owned();
+    let mut bad = serde_json::Map::new();
+    bad.insert("epochs".into(), json!("not-a-number"));
+    let bad_err = client
+        .request::<_, DecisionAnswerResult>(
+            "decision/answer",
+            DecisionAnswerParams {
+                session_id: session.clone(),
+                decision_id: form_id.clone(),
+                accepted: true,
+                answers: Some(vec![QuestionAnswer {
+                    choices: Vec::new(),
+                    text: None,
+                    values: Some(bad),
+                }]),
+                origin: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(bad_err.to_string().contains("number"), "{bad_err}");
+
+    let mut good = serde_json::Map::new();
+    good.insert("epochs".into(), json!(60));
+    good.insert("note".into(), json!("ok"));
+    let _: DecisionAnswerResult = client
+        .request(
+            "decision/answer",
+            DecisionAnswerParams {
+                session_id: session.clone(),
+                decision_id: form_id,
+                accepted: true,
+                answers: Some(vec![QuestionAnswer {
+                    choices: Vec::new(),
+                    text: None,
+                    values: Some(good),
+                }]),
+                origin: None,
+            },
+        )
+        .await?;
+    let req = gateway.next_request().await?;
+    assert!(call_output(&req)?.contains("FORM=60:ok"), "{req}");
+
+    // 4. Legacy ask_user stays compatible.
+    gateway.respond(call(
+        "legacy",
+        "ans = await praxis.ask_user({'question': '继续？', 'options': [{'label': '是'}]})\n\
+         print('LEGACY=' + ans[0]['choices'][0])\n"
+            .into(),
+    ))?;
+    let opened_legacy = wait_decision(&mut sub, &turn.turn_id).await?;
+    let legacy_id = opened_legacy["decision_id"].as_str().unwrap().to_owned();
+    let _: DecisionAnswerResult = client
+        .request(
+            "decision/answer",
+            DecisionAnswerParams {
+                session_id: session.clone(),
+                decision_id: legacy_id,
+                accepted: true,
+                answers: Some(vec![QuestionAnswer {
+                    choices: vec!["是".into()],
+                    text: None,
+                    values: None,
+                }]),
+                origin: None,
+            },
+        )
+        .await?;
+    let req = gateway.next_request().await?;
+    assert!(call_output(&req)?.contains("LEGACY=是"), "{req}");
+
+    gateway.respond(final_answer("i1 done"))?;
+    wait_turn_finished(&mut sub, &turn.turn_id).await?;
+    let hist: SessionHistoryResult = client
+        .request(
+            "session/history",
+            SessionHistoryParams {
+                session_id: session,
+                after: 0,
+                limit: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert_eq!(
+        hist.events
+            .iter()
+            .filter(|e| e.kind == "turn_started")
+            .count(),
+        1
+    );
+    assert_eq!(
+        hist.events
+            .iter()
+            .filter(|e| e.kind == "user_message")
+            .count(),
+        1
+    );
+    assert_eq!(
+        hist.events.iter().filter(|e| e.kind == "ui_table").count(),
+        1
+    );
+    assert_eq!(
+        hist.events.iter().filter(|e| e.kind == "ui_panel").count(),
+        2
+    );
+    Ok(())
+}

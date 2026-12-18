@@ -984,6 +984,161 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(result.artifacts[0], praxis.Artifact)
         self.assertEqual(result.artifacts[0].id, "art-1")
 
+    async def test_ui_select_maps_labels_to_values(self):
+        options = [{"value": "b", "label": "方案 B"}, "a"]
+        expected_options = [
+            {"label": "方案 B", "value": "b"},
+            {"label": "a", "value": "a"},
+        ]
+        replies = [
+            {"result": [{"choices": ["方案 B"], "text": None}]},
+            {"result": [{"choices": ["方案 B", "a"], "text": None}]},
+        ]
+
+        def reply(_request):
+            return replies.pop(0)
+
+        async with FakeHost(reply) as host:
+            picked = await praxis.ui.select("选方案", options, header="方案")
+            picked_many = await praxis.ui.select("选方案", options, multi=True)
+
+        self.assertEqual(picked, "b")
+        self.assertEqual(picked_many, ["b", "a"])
+        self.assertEqual(
+            host.requests[0][1],
+            {
+                "op": "user.ask",
+                "questions": [
+                    {
+                        "type": "select",
+                        "question": "选方案",
+                        "header": "方案",
+                        "options": expected_options,
+                        "multi": False,
+                    }
+                ],
+            },
+        )
+        self.assertEqual(
+            host.requests[1][1],
+            {
+                "op": "user.ask",
+                "questions": [
+                    {
+                        "type": "select",
+                        "question": "选方案",
+                        "options": expected_options,
+                        "multi": True,
+                    }
+                ],
+            },
+        )
+
+    async def test_ui_form_and_empty_fields_error(self):
+        fields = [
+            {"name": "env", "label": "环境", "type": "select", "options": ["dev", "prod"]},
+            {"name": "replicas", "label": "副本数", "type": "number"},
+        ]
+        answer = [{"values": {"env": "prod", "replicas": 3}}]
+        async with FakeHost({"result": answer}) as host:
+            values = await praxis.ui.form("部署配置", fields, header="配置")
+
+        self.assertEqual(values, {"env": "prod", "replicas": 3})
+        self.assertEqual(
+            host.requests[0][1],
+            {
+                "op": "user.ask",
+                "questions": [
+                    {
+                        "type": "form",
+                        "question": "部署配置",
+                        "header": "配置",
+                        "fields": fields,
+                    }
+                ],
+            },
+        )
+
+        with self.assertRaises(ValueError) as caught:
+            await praxis.ui.form("空表单", [])
+        self.assertEqual(str(caught.exception), "form requires at least one field")
+
+    async def test_ui_table_preserves_title_columns_and_rows(self):
+        columns = ["模块", "状态"]
+        rows = [["core", "ok"], ["ui", "pending"]]
+        async with FakeHost({"result": {"id": "tbl-1"}}) as host:
+            result = await praxis.ui.table(columns, rows, title="检查结果")
+
+        self.assertEqual(result, {"id": "tbl-1"})
+        self.assertEqual(
+            host.requests[0][1],
+            {
+                "op": "ui.table",
+                "title": "检查结果",
+                "columns": columns,
+                "rows": rows,
+            },
+        )
+
+    async def test_ui_panel_create_and_update(self):
+        created_row = {
+            "id": "panel-1",
+            "session_id": "s1",
+            "turn_id": "t1",
+            "title": "部署面板",
+            "body": "准备中",
+            "actions": [{"label": "开始", "value": "start"}],
+            "revision": 1,
+            "updated_at": 1700000000000,
+            "key": "deploy",
+        }
+        updated_row = {
+            **created_row,
+            "body": "运行中",
+            "revision": 2,
+            "updated_at": 1700000000001,
+        }
+
+        def reply(request):
+            payload = request[1]
+            if payload["op"] == "ui.panel":
+                return {"result": updated_row if "id" in payload else created_row}
+            raise AssertionError(payload["op"])
+
+        async with FakeHost(reply) as host:
+            panel = await praxis.ui.panel(
+                "部署面板",
+                body="准备中",
+                actions=[{"label": "开始", "value": "start"}],
+                key="deploy",
+            )
+            updated = await panel.update(body="运行中")
+
+        self.assertIsInstance(panel, praxis.Panel)
+        self.assertIsInstance(updated, praxis.Panel)
+        self.assertEqual(
+            (panel.id, panel.revision, panel.body, panel.key),
+            ("panel-1", 1, "准备中", "deploy"),
+        )
+        self.assertEqual(
+            (updated.id, updated.revision, updated.title, updated.body),
+            ("panel-1", 2, "部署面板", "运行中"),
+        )
+        self.assertEqual(
+            host.requests[0][1],
+            {
+                "op": "ui.panel",
+                "title": "部署面板",
+                "body": "准备中",
+                "actions": [{"label": "开始", "value": "start"}],
+                "key": "deploy",
+            },
+        )
+        self.assertEqual(
+            host.requests[1][1],
+            {"op": "ui.panel", "id": "panel-1", "body": "运行中"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

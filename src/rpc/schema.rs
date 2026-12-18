@@ -546,6 +546,14 @@ pub fn document() -> Value {
         .to_value();
     add("artifacts/read", p, r);
 
+    let p = generator
+        .subschema_for::<types::UiPanelsParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::UiPanelsResult>()
+        .to_value();
+    add("ui/panels", p, r);
+
     let subscriptions = json!({
         "session/subscribe": {
             "unsubscribe": "session/unsubscribe",

@@ -58,6 +58,13 @@ For work that must outlive the current turn, use `praxis.jobs.start(command, *, 
 - `await praxis.artifacts.list(session=None, turn_id=None)` returns metadata only (no file bytes). `await praxis.artifacts.get(ref, session=None)` returns one `Artifact`. `await artifact.read(offset=0, limit=None)` returns an `ArtifactChunk` (`data` as `bytes`, `nextOffset`, `eof`, `size`, `mime`, `name`, `sha256`, `capped`, `.text()`). Single reads are capped at 64 KiB.
 - `await praxis.publish(title, *, text="", files=())` archives any file entries (`Artifact`, path, `bytes`, or `(source, name)`) and records a `PublishedResult` with a `result_published` lifecycle event.
 
+## Structured UI (select, form, table, panel)
+
+- `await praxis.ui.select(title, options, *, multi=False, header=None)` reuses `user.ask` and single-shot decision settlement; options accept strings or `{value, label, description}` dicts and return stable option `value`(s).
+- `await praxis.ui.form(title, fields, *, header=None)` reuses `user.ask` for `fields` (`name`, `label`, `type` in `"text" | "number" | "select"`, optional `required`/`options`/`default`). Returns a `dict` keyed by `name`; invalid field values return an error without consuming the decision.
+- `await praxis.ui.table(columns, rows, *, title=None)` emits a display-only `ui_table` event without waiting for user input.
+- `await praxis.ui.panel(title, *, body="", actions=(), key=None)` creates a persistent `Panel` (`ui_panel` event, `revision = 1`); `await panel.update(title=None, body=None, actions=None)` preserves omitted fields and increments `revision`. Action entries carry stable `name`, display `label`, and optional `kind` (`"view" | "answer" | "action"`).
+
 ```python
 import asyncio
 job = await praxis.process.start("for i in 1 2 3; do echo step $i; sleep 1; done")

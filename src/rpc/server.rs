@@ -237,6 +237,7 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
     register_blocking(&mut module, "artifacts/list", handlers::artifacts_list);
     register_blocking(&mut module, "artifacts/get", handlers::artifacts_get);
     register_blocking(&mut module, "artifacts/read", handlers::artifacts_read);
+    register_blocking(&mut module, "ui/panels", handlers::ui_panels);
 
     module
         .register_subscription(

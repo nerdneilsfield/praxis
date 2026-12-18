@@ -400,6 +400,26 @@ pub(crate) enum Request {
         #[serde(default)]
         files: Vec<PublishFileInput>,
     },
+    #[serde(rename = "ui.table")]
+    UiTable {
+        #[serde(default)]
+        title: Option<String>,
+        columns: Vec<String>,
+        rows: Vec<Vec<Value>>,
+    },
+    #[serde(rename = "ui.panel")]
+    UiPanel {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        key: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        body: Option<String>,
+        #[serde(default)]
+        actions: Option<Vec<crate::rpc::types::UiAction>>,
+    },
     #[serde(rename = "image.show")]
     ImageShow {
         image: crate::rpc::types::ImageInput,
@@ -776,6 +796,7 @@ pub(crate) fn code_of(message: &str) -> &'static str {
         || message.starts_with("unknown process task ")
         || message.starts_with("unknown job ")
         || message.starts_with("unknown artifact ")
+        || message.starts_with("unknown panel ")
         || message.starts_with("unknown MCP server ")
         || message.starts_with("unknown todo id ")
         || message == "Query returned no rows"
@@ -792,6 +813,8 @@ pub(crate) fn code_of(message: &str) -> &'static str {
         || message.starts_with("artifacts.read ")
         || message.starts_with("artifacts ")
         || message.starts_with("publish ")
+        || message.starts_with("ui ")
+        || message.starts_with("invalid form ")
         || message.starts_with("ambiguous artifact id ")
         || message.starts_with("progress ")
         || message.starts_with("notify ")

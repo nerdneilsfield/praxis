@@ -611,14 +611,8 @@ impl Kernels {
                             serve_session(stream, req, history, hosted, agents)?;
                         }
                         Request::UserAsk { questions } => {
-                            if questions.as_array().is_none_or(Vec::is_empty) {
-                                host::respond(
-                                    stream,
-                                    Err(host::failure(
-                                        "invalid",
-                                        "user.ask needs a list of questions",
-                                    )),
-                                );
+                            if let Err(err) = validate_ask_questions(&questions) {
+                                host::respond(stream, Err(host::failure("invalid", err)));
                             } else {
                                 spawn_ask(
                                     ask,
@@ -1033,6 +1027,25 @@ impl Kernels {
                                     Request::Publish { title, text, files } => {
                                         publish_result(history, &title, text.as_deref(), files)?
                                     }
+                                    Request::UiTable {
+                                        title,
+                                        columns,
+                                        rows,
+                                    } => emit_ui_table(history, title.as_deref(), columns, rows)?,
+                                    Request::UiPanel {
+                                        id,
+                                        key,
+                                        title,
+                                        body,
+                                        actions,
+                                    } => upsert_ui_panel(
+                                        history,
+                                        id.as_deref(),
+                                        key.as_deref(),
+                                        title.as_deref(),
+                                        body.as_deref(),
+                                        actions,
+                                    )?,
                                     Request::ImageShow { image } => {
                                         let stored=crate::images::store(&history.state,&image)?;
                                         history.event("tool_images",&json!({"images":[stored]}))?;
@@ -1993,13 +2006,15 @@ fn publish_result(
     let files_json = serde_json::to_string(&artifacts)?;
     crate::history::insert_published_result(
         &history.state,
-        &id,
-        &history.session,
-        &turn_id,
-        title,
-        &text,
-        &files_json,
-        created_at,
+        &crate::history::PublishedResultRow {
+            id: &id,
+            session_id: &history.session,
+            turn_id: &turn_id,
+            title,
+            text: &text,
+            files_json: &files_json,
+            created_at,
+        },
     )?;
     let payload = json!({
         "id": id,
@@ -2011,6 +2026,152 @@ fn publish_result(
         "created_at": created_at,
     });
     history.event("result_published", &payload)?;
+    Ok(payload)
+}
+
+fn validate_ask_questions(questions: &Value) -> std::result::Result<(), String> {
+    let Some(list) = questions.as_array() else {
+        return Err("user.ask needs a list of questions".into());
+    };
+    if list.is_empty() {
+        return Err("user.ask needs a list of questions".into());
+    }
+    for q in list {
+        if q["type"].as_str() == Some("form") {
+            let Some(fields) = q["fields"].as_array() else {
+                return Err("invalid form question: fields must be a non-empty list".into());
+            };
+            if fields.is_empty() {
+                return Err("invalid form question: fields must be a non-empty list".into());
+            }
+            let mut seen = std::collections::HashSet::new();
+            for field in fields {
+                let name = field["name"].as_str().map(str::trim).unwrap_or("");
+                if name.is_empty() || !seen.insert(name) {
+                    return Err(format!("invalid form field name '{name}'"));
+                }
+                let kind = field["type"].as_str().unwrap_or("text");
+                if !matches!(kind, "text" | "number" | "select") {
+                    return Err(format!("invalid form field type '{kind}'"));
+                }
+                if kind == "select" && field["options"].as_array().is_none_or(Vec::is_empty) {
+                    return Err(format!("invalid form select field '{name}': needs options"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn emit_ui_table(
+    history: &mut History,
+    title: Option<&str>,
+    columns: Vec<String>,
+    rows: Vec<Vec<Value>>,
+) -> Result<Value> {
+    if columns.is_empty() {
+        return Err(host::failure(
+            "invalid",
+            "ui table requires at least one column",
+        ));
+    }
+    let payload = json!({
+        "id": crate::history::new_job_id(),
+        "session_id": history.session,
+        "turn_id": history.turn_id(),
+        "title": title.map(str::trim).filter(|s| !s.is_empty()),
+        "columns": columns,
+        "rows": rows,
+        "execution_id": history.current_execution(),
+        "created_at": crate::schedule::now_millis(),
+    });
+    history.event("ui_table", &payload)?;
+    Ok(payload)
+}
+
+fn upsert_ui_panel(
+    history: &mut History,
+    id: Option<&str>,
+    key: Option<&str>,
+    title: Option<&str>,
+    body: Option<&str>,
+    actions: Option<Vec<crate::rpc::types::UiAction>>,
+) -> Result<Value> {
+    if let Some(actions) = &actions {
+        let mut seen = std::collections::HashSet::new();
+        for action in actions {
+            if action.name.trim().is_empty() || !seen.insert(action.name.trim()) {
+                return Err(host::failure(
+                    "invalid",
+                    "ui panel action names must be non-empty and unique",
+                ));
+            }
+            if let Some(kind) = action.kind.as_deref()
+                && !matches!(kind, "view" | "answer" | "action")
+            {
+                return Err(host::failure(
+                    "invalid",
+                    "ui panel action kind must be view, answer or action",
+                ));
+            }
+        }
+    }
+    let (panel_id, prev) = match id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(existing) => {
+            let prev = crate::history::latest_panel(&history.state, &history.session, existing)?
+                .ok_or_else(|| host::failure("not_found", format!("unknown panel {existing}")))?;
+            (existing.to_owned(), Some(prev))
+        }
+        None => (crate::history::new_job_id(), None),
+    };
+    let final_title = title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            prev.as_ref()
+                .and_then(|p| p["title"].as_str().map(str::to_owned))
+        })
+        .ok_or_else(|| host::failure("invalid", "ui panel requires a non-empty title"))?;
+    let final_body = body
+        .map(str::to_owned)
+        .or_else(|| {
+            prev.as_ref()
+                .and_then(|p| p["body"].as_str().map(str::to_owned))
+        })
+        .unwrap_or_default();
+    let final_key = key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            prev.as_ref()
+                .and_then(|p| p["key"].as_str().map(str::to_owned))
+        });
+    let final_actions = match actions {
+        Some(actions) => serde_json::to_value(actions)?,
+        None => prev
+            .as_ref()
+            .and_then(|p| p.get("actions").cloned())
+            .unwrap_or_else(|| json!([])),
+    };
+    let revision = prev
+        .as_ref()
+        .and_then(|p| p["revision"].as_u64())
+        .unwrap_or(0)
+        + 1;
+    let payload = json!({
+        "id": panel_id,
+        "session_id": history.session,
+        "turn_id": history.turn_id(),
+        "key": final_key,
+        "title": final_title,
+        "body": final_body,
+        "actions": final_actions,
+        "revision": revision,
+        "updated_at": crate::schedule::now_millis(),
+    });
+    history.event("ui_panel", &payload)?;
     Ok(payload)
 }
 
