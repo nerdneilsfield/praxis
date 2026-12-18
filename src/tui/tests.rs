@@ -287,8 +287,10 @@ fn a_running_execution_is_visible_and_its_summary_names_the_output() {
     ));
     screen.paint(&mut app);
     let text = screen.text();
-    let summary = text.iter().position(|row| row.contains("exit 0")).unwrap();
+    let summary = text.iter().position(|row| row.contains("1.2s")).unwrap();
     assert!(text[summary].contains("Python"), "{text:#?}");
+    // A success does not repeat its exit code; a failure keeps it.
+    assert!(!text.iter().any(|row| row.contains("exit 0")), "{text:#?}");
     assert!(!text.iter().any(|row| row.contains("row ")), "{text:#?}");
     assert!(
         !text.iter().any(|row| row.contains("执行 Python")),
@@ -3174,13 +3176,14 @@ fn the_conversation_and_the_input_keep_to_max_width_and_a_margin() {
 
     // A 300 column terminal: the column is 120 wide and starts at the left margin. The tab
     // bar, the status/info bar and the input span the screen inside the margin.
+    // Of 30 rows: 0 tabs, 1..24 conversation, 25 status, 26..28 input, 29 hints.
     let rows = drawn(&mut app, 300, 30);
     let column = |row: &Vec<String>| {
         let first = row.iter().position(|s| s != " ");
         let last = row.iter().rposition(|s| s != " ");
         first.zip(last)
     };
-    for (y, row) in rows.iter().enumerate().take(30 - 7).skip(1) {
+    for (y, row) in rows.iter().enumerate().take(25).skip(1) {
         let body = &row[..123];
         if let Some((first, last)) = column(&body.to_vec()) {
             assert!(first >= 2 && last < 122, "row {y}: {first}..{last}");
@@ -3191,15 +3194,16 @@ fn the_conversation_and_the_input_keep_to_max_width_and_a_margin() {
         .find(|row| row.contains(&"┃".to_owned()))
         .unwrap();
     assert_eq!(bar.iter().position(|s| s == "┃"), Some(2));
-    assert_eq!(rows[30 - 6][2], "╭");
-    assert_eq!(rows[30 - 6][297], "╮");
+    // The input has no border: its prompt sits in the first two columns of
+    // its first row, and the row above it is the status bar.
+    assert_eq!(rows[27][2], "›");
     assert_eq!(rows[0][2], "1");
-    assert_eq!(rows[30 - 7][2], "●");
+    assert_eq!(rows[25][2], "●");
 
     // Without a limit on a wide terminal, the text stops before the right sidebar divider.
     app.cfg.max_width = 0;
     let rows = drawn(&mut app, 300, 30);
-    let widest = rows[1..30 - 7]
+    let widest = rows[1..25]
         .iter()
         .filter_map(|row| column(&row[..258].to_vec()))
         .map(|(_, last)| last)
@@ -3211,7 +3215,7 @@ fn the_conversation_and_the_input_keep_to_max_width_and_a_margin() {
 
     // On a terminal narrower than the sidebar threshold, the text runs to the right margin.
     let rows = drawn(&mut app, 100, 30);
-    let widest = rows[1..30 - 7]
+    let widest = rows[1..25]
         .iter()
         .filter_map(column)
         .map(|(_, last)| last)
@@ -3223,14 +3227,13 @@ fn the_conversation_and_the_input_keep_to_max_width_and_a_margin() {
 
     // A 40 column terminal keeps two columns free on each side.
     let rows = drawn(&mut app, 40, 30);
-    for y in (1..30 - 7).chain(30 - 6..30 - 1) {
+    for y in (1..25).chain(25..29) {
         for x in [0, 1, 38, 39] {
             assert_eq!(rows[y][x], " ", "row {y}, column {x}: {:?}", rows[y]);
         }
     }
-    assert!(rows[1..30 - 7].iter().any(|row| row[2] == "┃"));
-    assert_eq!(rows[30 - 6][2], "╭");
-    assert_eq!(rows[30 - 6][37], "╮");
+    assert!(rows[1..25].iter().any(|row| row[2] == "┃"));
+    assert_eq!(rows[27][2], "›");
 }
 
 #[test]
@@ -3288,10 +3291,10 @@ fn compact_bar_stays_within_two_lines_and_status_overview_renders_sections() {
         json!({"items": [{"id": 1, "text": "check bar", "status": "in_progress"}]}),
     ));
 
-    // Quiet: only 1 bar row between timeline and input box (row 22 = bar, row 23 = input top).
+    // Quiet: only 1 bar row between timeline and input (row 25 = bar, row 26 = input).
     let rows = drawn(&mut app, 100, 30);
-    assert_eq!(rows[30 - 7][2], "●");
-    assert_eq!(rows[30 - 6][2], "╭");
+    assert_eq!(rows[25][2], "●");
+    assert_eq!(rows[27][2], "›");
 
     // Dynamic items (hint + job + queued message): at most 2 rows above input box.
     app.hint = Some("已保存".into());
@@ -3303,11 +3306,11 @@ fn compact_bar_stays_within_two_lines_and_status_overview_renders_sections() {
     ));
     app.apply(event(4, "t1", "inbox_queued", json!({"text": "follow up"})));
     let rows = drawn(&mut app, 100, 30);
-    let dyn_row = rows[30 - 8].concat().replace(' ', "");
+    let dyn_row = rows[24].concat().replace(' ', "");
     assert!(dyn_row.contains("后台1"), "{dyn_row}");
     assert!(dyn_row.contains("待交付·1"), "{dyn_row}");
-    assert_eq!(rows[30 - 7][2], "●");
-    assert_eq!(rows[30 - 6][2], "╭");
+    assert_eq!(rows[25][2], "●");
+    assert_eq!(rows[27][2], "›");
 
     // Fullscreen /status Overview includes session, context, todo, jobs, mcp, daemon, and usage windows.
     let overview = super::driver::StatusOverview {
@@ -3776,6 +3779,113 @@ fn execution_detail_levels_cut_code_and_output() {
     assert_eq!(count(&full, "code "), 31);
     assert_eq!(count(&full, "out "), 50);
     assert_eq!(count(&full, "省略"), 0);
+}
+
+#[test]
+fn light_and_dark_themes_pair_every_surface_with_a_readable_foreground() {
+    use crate::config::TuiTheme;
+    use ratatui::style::Color;
+    let answer = "看 `src/tui/state.rs` 和 [文档](docs/cli-and-tui.md)。\n\n## 重连时序\n\n1. 订阅端读取已保存的回复。\n\n```rust\nfn append_delta(&mut self, turn: &str, text: &str) {}\n```\n\n```mermaid\nflowchart LR\nA[开始] --> B[结束]\n```\n\n| 验证项 | 修复前 | 修复后 |\n|---|---|---|\n| 同一回复出现次数 | 3 | 1 |\n\n路径 `~/Source/langs/rust/praxis/src/tui/state.rs` 很长。";
+    let failed = json!({
+        "duration_ms": 2600,
+        "output": json!({"exitCode": 1, "output": "expected 1, got 3"}).to_string(),
+    });
+    let exec = Cell::Exec(Exec::finished(
+        "shell",
+        "cargo test --test tui".into(),
+        &failed,
+    ));
+    // (theme, secondary, identifier, accent, ok, error, body on surface)
+    for (theme, secondary, identifier, accent, ok, error, body, surface, selected) in [
+        (
+            TuiTheme::Dark,
+            Color::Rgb(0xA2, 0xAD, 0xBD),
+            Color::Rgb(0xC3, 0xAF, 0xFC),
+            Color::Rgb(0x70, 0xD8, 0xDC),
+            Color::Rgb(0x7A, 0xDA, 0xA4),
+            Color::Rgb(0xFF, 0x94, 0x9A),
+            Color::Rgb(0xE3, 0xE8, 0xEF),
+            Color::Rgb(0x20, 0x26, 0x30),
+            Color::Rgb(0x19, 0x3B, 0x43),
+        ),
+        (
+            TuiTheme::Light,
+            Color::Rgb(0x56, 0x62, 0x73),
+            Color::Rgb(0x64, 0x44, 0x9D),
+            Color::Rgb(0x00, 0x68, 0x73),
+            Color::Rgb(0x14, 0x68, 0x39),
+            Color::Rgb(0xAC, 0x30, 0x39),
+            Color::Rgb(0x20, 0x28, 0x32),
+            Color::Rgb(0xEE, 0xF2, 0xF6),
+            Color::Rgb(0xE2, 0xF1, 0xF2),
+        ),
+    ] {
+        super::theme::init(theme);
+        let palette = super::theme::palette();
+        assert_eq!(palette.accent, accent, "{theme:?}");
+        assert_eq!(palette.violet, identifier, "{theme:?}");
+        assert_eq!(palette.ok, ok, "{theme:?}");
+        assert_eq!(palette.error, error, "{theme:?}");
+        assert_eq!(super::theme::muted().fg, Some(secondary), "{theme:?}");
+        assert_eq!(super::theme::selected().bg, Some(selected), "{theme:?}");
+        assert_eq!(super::theme::selected().fg, Some(body), "{theme:?}");
+
+        let rows = super::markdown::render(answer, 80);
+        let code = rows
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content.contains("state.rs"))
+            .unwrap();
+        // Inline code: identifier colour on the terminal background.
+        assert_eq!(code.style.fg, Some(identifier), "{theme:?}");
+        assert_eq!(code.style.bg, None, "{theme:?}");
+        let fenced = rows
+            .iter()
+            .find(|line| line.to_string().contains("fn append_delta"))
+            .unwrap();
+        // Fenced code: the surface under the whole row, syntax colours on it.
+        assert_eq!(fenced.style.bg, Some(super::theme::code_bg()), "{theme:?}");
+        let mermaid = rows
+            .iter()
+            .find(|line| line.spans.iter().any(|s| s.content.contains("开始")))
+            .unwrap();
+        assert_eq!(mermaid.style.bg, None, "{theme:?}");
+        assert!(
+            mermaid.spans.iter().all(|s| s.style.bg.is_none()),
+            "{theme:?}"
+        );
+        let table = rows
+            .iter()
+            .find(|line| line.spans.iter().any(|s| s.content.contains("修复前")))
+            .unwrap();
+        assert!(
+            table.spans.iter().all(|s| s.style.bg.is_none()),
+            "{theme:?}"
+        );
+
+        // A failure keeps its exit code in the error colour; its time is secondary.
+        let head = exec
+            .lines(80, Detail::Folded)
+            .into_iter()
+            .find(|line| line.to_string().contains("cargo test"))
+            .unwrap();
+        let spans: Vec<_> = head.spans.iter().skip(1).collect();
+        assert_eq!(spans[0].content.trim(), "✗", "{theme:?}");
+        assert_eq!(spans[0].style.fg, Some(error), "{theme:?}");
+        assert!(
+            head.spans
+                .iter()
+                .any(|s| s.content.contains("exit 1") && s.style.fg == Some(error)),
+            "{theme:?}: {head:?}"
+        );
+        let time = head.spans.last().unwrap();
+        assert!(
+            time.content.contains("2.6s") && time.style.fg == Some(secondary),
+            "{theme:?}"
+        );
+        assert!(spans.iter().all(|s| s.style.bg.is_none()), "{theme:?}");
+    }
+    super::theme::init(TuiTheme::Dark);
 }
 
 #[test]
@@ -5216,6 +5326,91 @@ fn sidebar_details_and_bottom_bar_follow_actual_visibility() {
     assert!(inline.contains("unique-model"), "{inline}");
 }
 
+/// The body's first column and the sidebar divider's column, read from
+/// where the first assistant card's bar and the divider are.
+fn geometry(rows: &[Vec<String>]) -> (usize, Option<usize>) {
+    let body_x = rows[1..6]
+        .iter()
+        .find_map(|row| row.iter().position(|s| s == "┃"))
+        .unwrap_or(0);
+    let divider = rows[1..6]
+        .iter()
+        .find_map(|row| row.iter().position(|s| s == "│"));
+    (body_x, divider)
+}
+
+#[test]
+fn the_layout_matrix_gives_the_body_the_rows_the_status_bar_and_the_input_leave() {
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    app.cfg.max_width = 0;
+    app.cells.push(Cell::Assistant {
+        text: "正文".into(),
+        head: true,
+        at: String::new(),
+    });
+    // (width, height, sidebar x or hidden, body rows, body rows with a
+    // dynamic line)
+    for (width, height, sidebar, rows, rows_dyn) in [
+        (80, 24, None, 20, 19),
+        (110, 28, None, 22, 21),
+        (131, 32, None, 26, 25),
+        (132, 32, Some(104), 26, 25),
+        (179, 40, Some(151), 34, 33),
+        (180, 40, Some(140), 34, 33),
+    ] {
+        let drawn_rows = drawn(&mut app, width, height);
+        let (x, divider) = geometry(&drawn_rows);
+        assert_eq!(x, 2, "{width}x{height}");
+        assert_eq!(divider.map(|d| d + 2), sidebar, "{width}x{height}: sidebar");
+        // The body's last row is the one above the status bar.
+        let status = drawn_rows.iter().position(|row| row[2] == "●").unwrap();
+        assert_eq!(status - 1, rows, "{width}x{height}: body rows");
+        assert!(
+            drawn_rows[usize::from(height) - 1][2] == "F",
+            "{width}x{height}: hint row"
+        );
+        // A dynamic line takes one of the body's rows.
+        app.hint = Some("已保存".into());
+        let drawn_rows = drawn(&mut app, width, height);
+        let status = drawn_rows.iter().position(|row| row[2] == "●").unwrap();
+        assert_eq!(
+            status - 2,
+            rows_dyn,
+            "{width}x{height}: body rows with dynamic line"
+        );
+        app.hint = None;
+    }
+}
+
+#[test]
+fn the_input_is_one_row_when_compact_and_three_when_normal() {
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    // 24 rows: auto picks compact, the empty input is one row with the prompt.
+    let rows = drawn(&mut app, 80, 24);
+    assert_eq!(rows[22][2], "›", "{rows:#?}");
+    assert_eq!(rows[21][2], "●");
+    // 25 rows: normal, three rows with the prompt and the text on the
+    // middle one, then the hint line.
+    let rows = drawn(&mut app, 80, 25);
+    assert_eq!(rows[21][2], " ");
+    assert_eq!(rows[22][2], "›", "{rows:#?}");
+    assert_eq!(rows[23][2], " ");
+    assert_eq!(rows[20][2], "●");
+    // A typed line that wraps grows the input; the cap stays at 10 rows.
+    app.editor.set(&"字".repeat(800));
+    let rows = drawn(&mut app, 80, 25);
+    let status = rows.iter().position(|row| row[2] == "●").unwrap();
+    assert_eq!(status, 25 - 1 - 10 - 1, "{rows:#?}");
+    // Half and full screen keep a border so they can be told apart.
+    app.editor.set("");
+    app.key(alt('e'));
+    let rows = drawn(&mut app, 80, 25);
+    assert_eq!(rows[12][2], "╭", "{rows:#?}");
+    assert_eq!(rows[23][2], "╰", "{rows:#?}");
+}
+
 #[test]
 fn sidebar_resize_keeps_the_editor_and_status_visible() {
     let mut app = app();
@@ -5232,13 +5427,16 @@ fn sidebar_resize_keeps_the_editor_and_status_visible() {
             joined.contains("sidebar-resize-draft"),
             "{width}x{height}: {joined}"
         );
+        // The last row is the hint line, the input is one row above it at
+        // 20 rows (compact) or three at 40 (normal, prompt on the middle
+        // row), and the status bar sits right above the input.
+        let normal = usize::from(height > 24);
+        let input = usize::from(height) - 2 - normal * 2;
         assert!(
-            rows[usize::from(height) - 7]
-                .concat()
-                .replace(' ', "")
-                .contains("空闲"),
+            rows[input - 1].concat().replace(' ', "").contains("空闲"),
             "{width}x{height}: {joined}"
         );
+        assert_eq!(rows[input + normal][2], "›", "{width}x{height}: {joined}");
     }
 }
 

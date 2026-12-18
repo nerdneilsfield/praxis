@@ -297,24 +297,26 @@ impl Exec {
     fn header(&self, width: u16) -> Line<'static> {
         let color = self.color();
         let exit = match self.exit {
-            Some(code) => format!(" exit {code} "),
+            Some(code) if self.failed => format!(" exit {code} "),
             None if self.failed => " 失败 ".to_owned(),
-            None => String::new(),
+            _ => String::new(),
         };
         let time = format!(" {} ", duration(self.millis));
         let name = language_name(self.language);
         let room = usize::from(width)
             .saturating_sub(usize::from(BAR_WIDTH) + name.len() + exit.len() + time.len() + 6);
-        Line::from(vec![
+        let mut spans = vec![
             Span::styled(if self.failed { "✗ " } else { "✓ " }, theme::fg(color)),
-            Span::styled(name, theme::bold()),
+            Span::styled(name, theme::muted()),
             Span::raw("  "),
             Span::raw(truncate(first_line(&self.code), room)),
             Span::raw("  "),
-            Span::styled(exit, theme::fg(color)),
-            Span::raw(" "),
-            Span::styled(time, theme::muted()),
-        ])
+        ];
+        if !exit.is_empty() {
+            spans.push(Span::styled(exit, theme::fg(color)));
+        }
+        spans.push(Span::styled(time, theme::muted()));
+        Line::from(spans)
     }
 
     /// The header, and for a failure the last lines of its result.
@@ -342,7 +344,7 @@ impl Exec {
     fn expanded(&self, width: u16, detail: Detail) -> Vec<Line<'static>> {
         let light = detail == Detail::Light;
         let mut lines = vec![self.header(width)];
-        let code = Style::default().bg(theme::code_bg());
+        let code = theme::surface();
         let source: Vec<&str> = self.code.lines().collect();
         let keep = if light {
             LIGHT_CODE.min(source.len())
@@ -400,7 +402,7 @@ impl Running {
                 theme::fg(theme::palette().warn),
             ),
             Span::raw(" "),
-            Span::styled(name, theme::bold()),
+            Span::styled(name, theme::muted()),
             Span::raw("  "),
             Span::raw(truncate(first_line(&self.code), room)),
             Span::styled(elapsed, theme::muted()),
@@ -414,7 +416,7 @@ impl Running {
             lines.extend(
                 source[..keep]
                     .iter()
-                    .map(|line| Line::styled(format!("  {line}"), theme::muted())),
+                    .map(|line| Line::styled(format!("  {line}"), Style::default())),
             );
             if keep < source.len() {
                 lines.push(omitted(source.len() - keep));

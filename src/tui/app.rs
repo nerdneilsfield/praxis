@@ -87,6 +87,9 @@ pub struct JobRow {
 
 pub struct App {
     pub cfg: WorkerConfig,
+    /// How much room the input and the messages leave around text, from
+    /// `[tui].density`.
+    pub density: crate::config::Density,
     pub link: Link,
     tabs: Vec<Tab>,
     active: usize,
@@ -164,8 +167,14 @@ impl App {
         let mut first = Tab::new(0, None, model, effort, None);
         first.permissions_default = cfg.permissions.clone();
         let pictures = Pictures::new();
+        // `[tui].density` is read here rather than carried by `WorkerConfig`,
+        // which the CLI builds for every command, TUI or not.
+        let density = crate::config::Tui::load(Some(&cfg.config_path))
+            .map(|tui| tui.density)
+            .unwrap_or_default();
         Self {
             cfg,
+            density,
             link: Link::Connecting,
             tabs: vec![first],
             active: 0,
