@@ -2,6 +2,7 @@
 //! thread per session, and a registry that keeps the subscribers and the
 //! control handle of every session.
 
+mod queue;
 use crate::{
     ControlOp, Result, TurnOp, UndoApprover,
     agent::{AgentSource, Inbox, InboxMessage, Session},
@@ -17,6 +18,7 @@ use crate::{
     rpc::types::{AgentSendResult, RpcErrorCode, TurnProgress},
     runtime::{Ask, Confirm},
 };
+pub(crate) use queue::{QueueAction, queue_control};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -238,6 +240,8 @@ pub(crate) struct Entry {
     redirect: Option<InboxMessage>,
     /// Steer and redirect that arrived while a decision was unanswered.
     held: VecDeque<InboxMessage>,
+    /// Explicit queue pause leaves runnable messages in place.
+    queue_paused: bool,
     /// A user cancel converted other sessions' undelivered messages to retained.
     user_paused: bool,
     /// Summary of the decision the active turn is waiting on.
@@ -2152,7 +2156,8 @@ pub(crate) fn queue_op(
                 format!("session {id} has an undo in progress"),
             ));
         }
-        if guard.working {
+        ensure_not_foreground(&svc.state, id, &guard).map_err(OpError::classify)?;
+        if guard.working || guard.queue_paused {
             return finish_queued_op(
                 svc,
                 &session_slot,
@@ -2170,7 +2175,6 @@ pub(crate) fn queue_op(
                 make_claim,
             );
         }
-        ensure_not_foreground(&svc.state, id, &guard).map_err(OpError::classify)?;
         if preserve_paused && replaced.is_some() {
             let (images, order_seq) = replaced_info(svc, id, replaced, images, replace_images)
                 .map_err(OpError::classify)?;
@@ -2216,7 +2220,8 @@ pub(crate) fn queue_op(
             format!("session {id} has an undo in progress"),
         ));
     }
-    if guard.working {
+    ensure_not_foreground(&svc.state, id, &guard).map_err(OpError::classify)?;
+    if guard.working || guard.queue_paused {
         return finish_queued_op(
             svc,
             &session_slot,
@@ -2234,7 +2239,6 @@ pub(crate) fn queue_op(
             make_claim,
         );
     }
-    ensure_not_foreground(&svc.state, id, &guard).map_err(OpError::classify)?;
     let (images, _) =
         replaced_info(svc, id, replaced, images, replace_images).map_err(OpError::classify)?;
     let mut session = Session::resume(&config, id).map_err(OpError::classify)?;
@@ -2607,6 +2611,9 @@ pub(crate) fn delivery_op(
             ensure_not_foreground(&svc.state, id, &guard).map_err(OpError::classify)?;
             abandon(svc, &slot, &mut guard, seq, None, None).map_err(OpError::classify)?;
             ("cancelled", None, None)
+        }
+        None if guard.queue_paused && guard.queue.iter().any(|m| m.seq == seq) => {
+            ("paused", None, None)
         }
         None if guard.pending(seq) => ("queued", None, None),
         None => ("retained", None, None),
@@ -3755,6 +3762,13 @@ fn send_payload(send: &AgentSend<'_>, depth: u32, target_turn: Option<&str>) -> 
         "depth": depth,
         "sender_turn": send.sender_turn,
     });
+    if !send.callback
+        && send.question_id.is_none()
+        && !send.from.starts_with("schedule:")
+        && send.from != "auto"
+    {
+        payload["sender_managed"] = json!(true);
+    }
     if send.callback && send.from != "auto" && !send.sender_turn.is_empty() {
         payload["reminder_turn"] = json!(send.sender_turn);
     }
@@ -4082,10 +4096,10 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
         if (!is_quota_park && guard.user_paused) || (!auto && depth_blocked(svc, send)) {
             return retain_send(svc, &slot, &mut guard, send, depth);
         }
-        if guard.working {
+        ensure_not_foreground(&svc.state, id, &guard)?;
+        if guard.working || guard.queue_paused {
             return queue_busy_send(svc, &slot, &mut guard, id, send, depth);
         }
-        ensure_not_foreground(&svc.state, id, &guard)?;
     }
     let stored = history::stored_config(&svc.state, id)?;
     let config = Config::load_for(
@@ -4115,10 +4129,10 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
     if (!is_quota_park && guard.user_paused) || (!auto && depth_blocked(svc, send)) {
         return retain_send(svc, &slot, &mut guard, send, depth);
     }
-    if guard.working {
+    ensure_not_foreground(&svc.state, id, &guard)?;
+    if guard.working || guard.queue_paused {
         return queue_busy_send(svc, &slot, &mut guard, id, send, depth);
     }
-    ensure_not_foreground(&svc.state, id, &guard)?;
     if full {
         return Err(format!("max_running {} reached", svc.settings.agents.max_running).into());
     }
@@ -6473,6 +6487,9 @@ fn close(
         let message = if let Some(redirect) = first.take() {
             Some(redirect)
         } else if !guard.user_paused && outcome.is_ok() && !cancelled {
+            if guard.queue_paused {
+                break None;
+            }
             guard.take_queued()
         } else {
             clear_queue_questions(
@@ -6783,10 +6800,14 @@ pub(crate) fn slot(registry: &Registry, state: &Path, id: &str) -> Result<Sessio
         history::workspace(state, id)?.ok_or_else(|| format!("unknown session {id}"))?;
     let project = history::project(state, id)?.unwrap_or_else(|| workspace.clone());
     let parent = history::identity(state, id)?.and_then(|(parent, _)| parent);
+    let queue_paused = history::queue_paused(state, id)?;
     Ok(guard
         .entry(id.to_owned())
         .or_insert_with(|| SessionSlot {
-            entry: Arc::new(Mutex::new(Entry::default())),
+            entry: Arc::new(Mutex::new(Entry {
+                queue_paused,
+                ..Default::default()
+            })),
             id: id.to_owned(),
             workspace,
             project,

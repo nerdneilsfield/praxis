@@ -130,6 +130,10 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
 
     register_blocking(&mut module, "turn/start", handlers::turn_start);
     register_blocking(&mut module, "turn/cancel", handlers::turn_cancel);
+    register_blocking(&mut module, "inbox/pause", handlers::inbox_pause);
+    register_blocking(&mut module, "inbox/resume", handlers::inbox_resume);
+    register_blocking(&mut module, "inbox/move", handlers::inbox_move);
+    register_blocking(&mut module, "session/inbox", handlers::sender_inbox);
     register_blocking(&mut module, "inbox/queue", handlers::inbox_queue);
     register_blocking(&mut module, "inbox/steer", handlers::inbox_steer);
     register_blocking(&mut module, "inbox/redirect", handlers::inbox_redirect);

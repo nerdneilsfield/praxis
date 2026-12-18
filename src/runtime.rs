@@ -597,6 +597,7 @@ impl Kernels {
                         | Request::SessionCallOutput(_)
                         | Request::SessionEvents { .. }
                         | Request::SessionSend { .. }
+                        | Request::SessionInbox { .. }
                         | Request::SessionDelivery { .. }
                         | Request::SessionCancel { .. }
                         | Request::SessionControl { .. }
@@ -1012,7 +1013,7 @@ impl Kernels {
                                     | Request::SessionCallOutput(_)
                                     | Request::SessionEvents { .. }
                                     | Request::SessionSend { .. }
-                                    | Request::SessionDelivery { .. }
+                                    | Request::SessionInbox { .. } | Request::SessionDelivery { .. }
                                     | Request::SessionCancel { .. }
                                     | Request::SessionControl { .. }
                                     | Request::SessionWatch { .. }
@@ -1901,6 +1902,18 @@ fn serve_session(
             .map(|res| json!(res));
             host::respond(stream, result);
         }
+        Request::SessionInbox { session, operation } => {
+            let result = daemon_call::<_, crate::rpc::types::SessionPendingResult>(
+                &history.state,
+                "session/inbox",
+                crate::rpc::types::SenderInboxParams {
+                    session_id: history.session.clone(),
+                    target: session,
+                    operation,
+                },
+            );
+            host::respond(stream, result.map(|res| json!(res)));
+        }
         Request::SessionDelivery {
             session,
             seq,
@@ -2223,6 +2236,7 @@ fn serve_local_session(
         | Request::SessionCancel {
             turn_id: Some(_), ..
         }
+        | Request::SessionInbox { .. }
         | Request::SessionDelivery { .. } => host::respond(
             stream,
             Err(host::failure("invalid", "not available without a daemon")),

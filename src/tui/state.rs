@@ -81,6 +81,7 @@ pub enum InboxKind {
 pub struct InboxItem {
     pub seq: i64,
     pub order_seq: i64,
+    pub sender_managed: bool,
     pub kind: InboxKind,
     pub text: String,
     pub images: Vec<ImageRef>,
@@ -111,6 +112,7 @@ pub struct QueueEditState {
 
 /// What a quick request to the daemon was for.
 pub enum Reply {
+    Control,
     Queued {
         text: String,
         images: Vec<EditorImage>,
@@ -135,6 +137,12 @@ pub enum Reply {
 
 /// Typed inbox mutation sent over JSON-RPC.
 pub enum InboxAction {
+    Control {
+        session: String,
+        action: &'static str,
+        seq: Option<i64>,
+        before: Option<i64>,
+    },
     Queue {
         session: String,
         text: String,
@@ -384,6 +392,7 @@ pub struct Tab {
     stream: Stream,
     pub running: Option<Running>,
     pub inbox: Vec<InboxItem>,
+    pub queue_paused: bool,
     pub queue_edit: Option<QueueEditState>,
     /// The questions of the session that nobody has answered yet, oldest first.
     pub questions: Vec<Question>,
@@ -501,6 +510,7 @@ impl Tab {
             stream: Stream::default(),
             running: None,
             inbox: Vec::new(),
+            queue_paused: false,
             queue_edit: None,
             questions: Vec::new(),
             todo: Vec::new(),
@@ -1351,6 +1361,16 @@ impl Tab {
     fn track_inbox(&mut self, event: &Event) {
         let payload = &event.payload;
         match event.kind.as_str() {
+            "inbox_pause" => self.queue_paused = payload["paused"] == true,
+            "inbox_order" => {
+                for item in &mut self.inbox {
+                    if let Some(rank) = payload[item.seq.to_string()].as_i64() {
+                        item.order_seq = rank;
+                    }
+                }
+                self.inbox.sort_by_key(|m| (m.order_seq, m.seq));
+                self.sync_inbox_popup();
+            }
             "inbox_queued" | "inbox_steered" | "inbox_redirected" => {
                 let kind = match event.kind.as_str() {
                     "inbox_queued" => InboxKind::Queue,
@@ -1362,6 +1382,7 @@ impl Tab {
                 }
                 self.inbox.push(InboxItem {
                     seq: event.seq,
+                    sender_managed: payload["sender_managed"] == true,
                     order_seq: payload["order_seq"].as_i64().unwrap_or(event.seq),
                     kind,
                     text: payload["text"].as_str().unwrap_or_default().to_owned(),
@@ -1498,7 +1519,7 @@ impl Tab {
 
     pub fn open_inbox(&mut self) {
         let first_seq = self.pending_inbox().first().map(|item| item.seq);
-        if first_seq.is_none() {
+        if first_seq.is_none() && self.session.is_none() {
             self.hint = Some("当前没有待交付消息".into());
             return;
         }
@@ -1520,6 +1541,7 @@ impl Tab {
 
     pub fn inbox_state(&self, item: &InboxItem) -> &'static str {
         match item.kind {
+            InboxKind::Queue if self.queue_paused && !item.paused => "整队暂停",
             InboxKind::Queue if item.paused => "已暂停",
             InboxKind::Queue => "排队",
             InboxKind::Redirect if item.paused => "改向 保留",
@@ -1726,7 +1748,7 @@ impl Tab {
                     format!("已更新 #{old_seq} → #{seq}")
                 });
             }
-            Reply::Told => {}
+            Reply::Control | Reply::Told => {}
         }
         Vec::new()
     }
@@ -2148,6 +2170,12 @@ impl Tab {
         {
             return vec![Effect::Quit];
         }
+        if key.modifiers == (KeyModifiers::ALT | KeyModifiers::SHIFT)
+            && matches!(key.code, KeyCode::Up | KeyCode::Down)
+            && (self.popups.is_empty() || matches!(self.popups.last(), Some(Popup::Inbox(_))))
+        {
+            return self.move_queue(key.code == KeyCode::Up);
+        }
         if !self.popups.is_empty() {
             return self.popup_key(key);
         }
@@ -2493,7 +2521,78 @@ impl Tab {
 
     // ---- popups -----------------------------------------------------------
 
+    fn move_queue(&mut self, up: bool) -> Vec<Effect> {
+        let Some(session) = self.session.clone() else {
+            return vec![];
+        };
+        let items = self
+            .pending_inbox()
+            .into_iter()
+            .filter(|m| m.kind == InboxKind::Queue)
+            .collect::<Vec<_>>();
+        let selected = match self.popups.last() {
+            Some(Popup::Inbox(view)) => view.selected_seq,
+            _ => self
+                .queue_edit
+                .as_ref()
+                .map(|e| e.seq)
+                .or_else(|| items.iter().rev().find(|m| m.is_editable()).map(|m| m.seq)),
+        };
+        let Some(i) = items
+            .iter()
+            .position(|m| Some(m.seq) == selected && m.is_editable())
+        else {
+            return vec![];
+        };
+        let Some(other) = items.get(if up { i.wrapping_sub(1) } else { i + 1 }) else {
+            return vec![];
+        };
+        if other.paused != items[i].paused {
+            return vec![];
+        }
+        let before = if up {
+            Some(other.seq)
+        } else {
+            items.get(i + 2).map(|m| m.seq)
+        };
+        vec![Effect::Send(
+            InboxAction::Control {
+                session,
+                action: "inbox/move",
+                seq: selected,
+                before,
+            },
+            Reply::Control,
+        )]
+    }
+
     fn inbox_popup_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        match key.code {
+            KeyCode::Char('p') => {
+                return self
+                    .session
+                    .clone()
+                    .map(|session| {
+                        Effect::Send(
+                            InboxAction::Control {
+                                session,
+                                action: if self.queue_paused {
+                                    "inbox/resume"
+                                } else {
+                                    "inbox/pause"
+                                },
+                                seq: None,
+                                before: None,
+                            },
+                            Reply::Control,
+                        )
+                    })
+                    .into_iter()
+                    .collect();
+            }
+            KeyCode::Char('K' | 'J') => return self.move_queue(key.code == KeyCode::Char('K')),
+            _ => {}
+        }
         let items = self
             .pending_inbox()
             .into_iter()
@@ -3763,7 +3862,7 @@ impl Tab {
 
     fn message(&mut self, text: String) -> Result<Vec<Effect>, String> {
         let images = self.editor.attached();
-        if !self.busy {
+        if !self.busy && !self.queue_paused {
             Ok(self.start_with(TurnOp::Message(text), images))
         } else {
             self.queue(text, None, images)

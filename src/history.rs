@@ -65,6 +65,8 @@ pub(crate) const LIFECYCLE: &[&str] = &[
     "turn_cancelled",
     "question_asked",
     "question_answered",
+    "inbox_order",
+    "inbox_pause",
     "inbox_queued",
     "inbox_steered",
     "inbox_redirected",
@@ -583,8 +585,20 @@ fn watched(kind: &str) -> bool {
     LIFECYCLE.contains(&kind)
 }
 
-/// Undelivered and undismissed queue/steer/redirect messages of a session, in
-/// arrival order. Reads via SQLite WAL without waiting for the session writer.
+pub(crate) fn queue_paused(state: &Path, session: &str) -> Result<bool> {
+    let db = connect(&state.canonicalize()?)?;
+    Ok(db
+        .query_row(
+            "SELECT json_extract(payload,'$.paused') FROM events
+         WHERE session_id=?1 AND kind='inbox_pause' ORDER BY seq DESC LIMIT 1",
+            params![session],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
+/// Undelivered and undismissed messages in the latest queue order.
 pub fn pending_inbox(state: &Path, session: &str) -> Result<Vec<InboxEntry>> {
     if !state.join("history.db").exists() {
         return Ok(Vec::new());
@@ -605,7 +619,17 @@ pub fn pending_inbox(state: &Path, session: &str) -> Result<Vec<InboxEntry>> {
          ORDER BY COALESCE(CAST(json_extract(payload,'$.order_seq') AS INTEGER), seq), seq",
         params![session],
     )?;
-    Ok(events
+    let order: Option<String> = db
+        .query_row(
+            "SELECT payload FROM events WHERE session_id=?1 AND kind='inbox_order'
+         ORDER BY seq DESC LIMIT 1",
+            params![session],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let ranks: std::collections::HashMap<i64, i64> =
+        serde_json::from_str(order.as_deref().unwrap_or("{}"))?;
+    let mut pending = events
         .into_iter()
         .map(|event| {
             let kind = match event.kind.as_str() {
@@ -619,7 +643,12 @@ pub fn pending_inbox(state: &Path, session: &str) -> Result<Vec<InboxEntry>> {
                 serde_json::from_value(event.payload["images"].clone()).unwrap_or_default();
             InboxEntry {
                 seq: event.seq,
-                order_seq: event.payload["order_seq"].as_i64().unwrap_or(event.seq),
+                sender_managed: event.payload["sender_managed"] == true,
+                order_seq: ranks
+                    .get(&event.seq)
+                    .copied()
+                    .or_else(|| event.payload["order_seq"].as_i64())
+                    .unwrap_or(event.seq),
                 kind,
                 text: event.payload["text"]
                     .as_str()
@@ -630,7 +659,9 @@ pub fn pending_inbox(state: &Path, session: &str) -> Result<Vec<InboxEntry>> {
                 images,
             }
         })
-        .collect())
+        .collect::<Vec<_>>();
+    pending.sort_by_key(|m| (m.order_seq, m.seq));
+    Ok(pending)
 }
 
 /// The image of the given hash that an event of the session refers to: a

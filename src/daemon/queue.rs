@@ -1,0 +1,202 @@
+use super::*;
+use crate::rpc::types::SessionPendingResult;
+
+pub(crate) enum QueueAction {
+    List,
+    Pause(bool),
+    Move(i64, Option<i64>),
+    Edit(i64, String),
+    Remove(i64),
+}
+
+pub(crate) fn queue_control(
+    svc: &Service,
+    id: &str,
+    sender: Option<&str>,
+    action: QueueAction,
+) -> Result<SessionPendingResult> {
+    let slot = slot(&svc.registry, &svc.state, id)?;
+    let _life = svc.lifecycle.lock().unwrap();
+    let _events = slot.event_lock.lock().unwrap();
+    let mut guard = slot.entry.lock().unwrap();
+    if !matches!(action, QueueAction::List) {
+        if guard.undoing || svc.stopping.load(Ordering::Relaxed) {
+            return Err("session unavailable".into());
+        }
+        ensure_not_foreground(&svc.state, id, &guard)?;
+    }
+    let mut pending = history::pending_inbox(&svc.state, id)?;
+    let owned = |item: &history::InboxEntry| {
+        item.kind == "queue"
+            && item.from.as_deref() == sender
+            && (sender.is_none() || item.sender_managed)
+    };
+    match action {
+        QueueAction::List => {}
+        QueueAction::Pause(paused) => {
+            if sender.is_some() {
+                return Err("only the user may pause the queue".into());
+            }
+            if guard.queue_paused != paused {
+                let start =
+                    if !paused && !guard.working && !guard.user_paused && !guard.queue.is_empty() {
+                        let config = Config::load_for(
+                            Options {
+                                workspace: Some(PathBuf::from(&slot.workspace)),
+                                state_dir: Some(svc.state.clone()),
+                                config: history::stored_config(&svc.state, id)?.config_path,
+                                ..Default::default()
+                            },
+                            Some(CatalogUse::Turn),
+                        )?;
+                        let session = Session::resume(&config, id)?;
+                        let next = session.next_turn()?;
+                        Some((config, session, next))
+                    } else {
+                        None
+                    };
+                publish_session_event(
+                    svc,
+                    &slot,
+                    &mut guard,
+                    "inbox",
+                    "inbox_pause",
+                    &json!({"paused":paused}),
+                )?;
+                guard.queue_paused = paused;
+                if let Some((config, mut session, next)) = start {
+                    while let Some(message) = guard.take_queued() {
+                        if message.from.as_deref().is_some_and(|s| s != "auto")
+                            && !admit_unattended(svc, &slot, &mut guard)?
+                        {
+                            guard.delivering.remove(&message.seq);
+                            history::mark_retained(&svc.state, id, message.seq)?;
+                            resolve_dropped_question(
+                                svc,
+                                &slot,
+                                &mut guard,
+                                message.seq,
+                                "unattended wake limit reached",
+                            );
+                            continue;
+                        }
+                        let _ = history::bind_notify(&svc.state, id, message.seq, &next);
+                        let turn = Turn::new(next, true, message.depth);
+                        guard.active = Some(turn.clone());
+                        guard.working = true;
+                        session.set_event_lock(slot.event_lock.clone());
+                        observe(&mut session, &slot, &svc.watchers);
+                        let work = Work {
+                            op: TurnOp::Message(message.text),
+                            images: message.images,
+                            source_seq: Some(message.seq),
+                            origin: message.origin,
+                            from: message.from,
+                            from_name: message.from_name,
+                            turn,
+                        };
+                        let svc = svc.clone();
+                        let slot = slot.clone();
+                        thread::spawn(move || drive(session, config, slot, work, svc));
+                        break;
+                    }
+                }
+            }
+        }
+        QueueAction::Move(seq, _) | QueueAction::Edit(seq, _) | QueueAction::Remove(seq) => {
+            guard.ensure_undelivered(id, seq)?;
+            let pos = pending
+                .iter()
+                .position(|m| m.seq == seq)
+                .ok_or("message already delivered or removed")?;
+            if !owned(&pending[pos]) {
+                return Err("you may not modify another sender's message".into());
+            }
+            match action {
+                QueueAction::Move(_, before) => {
+                    let ranks = pending.iter().map(|m| m.order_seq).collect::<Vec<_>>();
+                    let item = pending.remove(pos);
+                    let index = if let Some(target) = before {
+                        guard.ensure_undelivered(id, target)?;
+                        pending
+                            .iter()
+                            .position(|m| {
+                                m.seq == target
+                                    && m.kind == "queue"
+                                    && (sender.is_none() || owned(m))
+                            })
+                            .ok_or("destination already delivered or removed")?
+                    } else {
+                        pending.len()
+                    };
+                    pending.insert(index, item);
+                    let order = pending
+                        .iter_mut()
+                        .zip(ranks)
+                        .map(|(m, r)| {
+                            m.order_seq = r;
+                            (m.seq, r)
+                        })
+                        .collect::<HashMap<_, _>>();
+                    publish_session_event(
+                        svc,
+                        &slot,
+                        &mut guard,
+                        "inbox",
+                        "inbox_order",
+                        &json!(order),
+                    )?;
+                    guard
+                        .queue
+                        .make_contiguous()
+                        .sort_by_key(|m| order.get(&m.seq).copied().unwrap_or(m.seq));
+                }
+                QueueAction::Edit(_, text) => {
+                    if text.trim().is_empty() {
+                        return Err("empty message".into());
+                    }
+                    let original = guard
+                        .queue
+                        .iter()
+                        .enumerate()
+                        .find(|(_, m)| m.seq == seq)
+                        .map(|(i, m)| (i, m.clone()));
+                    let mut payload = history::delivery_events(&svc.state, id, seq)?
+                        .remove(0)
+                        .payload;
+                    payload["text"] = json!(text);
+                    payload["order_seq"] = json!(pending[pos].order_seq);
+                    let event = append_inbox(
+                        svc,
+                        &slot,
+                        &mut guard,
+                        "inbox",
+                        "inbox_queued",
+                        payload,
+                        Some(seq),
+                        None,
+                    )?;
+                    if let Some((index, mut message)) = original {
+                        message.seq = event.seq;
+                        message.text = text;
+                        guard.queue.insert(index, message);
+                    }
+                    pending = history::pending_inbox(&svc.state, id)?;
+                }
+                QueueAction::Remove(_) => {
+                    abandon(svc, &slot, &mut guard, seq, None, None)?;
+                    pending.remove(pos);
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+    if sender.is_some() {
+        pending.retain(owned)
+    }
+    Ok(SessionPendingResult {
+        session_id: id.to_owned(),
+        pending,
+        paused: guard.queue_paused,
+    })
+}

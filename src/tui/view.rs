@@ -117,6 +117,7 @@ pub fn plan(app: &App, size: Size) -> Plan {
 
     let (popup, options, ask_box) = match app.popups.last() {
         Some(Popup::Ask(ask)) => ask_lines(ask, bw, room, size.height),
+        Some(Popup::Inbox(_)) => (inline_popup(app, bw, room), vec![Some(bx as usize)], 0),
         _ => (inline_popup(app, bw, room), Vec::new(), 0),
     };
     room = room.saturating_sub(popup.len() as u16 + ask_box);
@@ -789,9 +790,7 @@ fn hint_line(app: &App, width: u16) -> Line<'static> {
         Some(Popup::Todo(_)) => {
             "a 新增 · e/Enter 编辑 · p 阶段 · d 删除 · Space 切换状态 · Shift+↑↓ 移动 · Esc 关闭"
         }
-        Some(Popup::Inbox(_)) => {
-            "↑↓ 选择 · e/Enter 编辑 · d 删除 · w 取回 · s 补充 · r 改向 · R 恢复 · Esc/q 关闭"
-        }
+        Some(Popup::Inbox(_)) => "↑↓ 选择 · p 暂停/恢复 · Esc/q 关闭",
         Some(Popup::Jobs(jobs)) => jobs_help(jobs),
         Some(Popup::Permissions(edit)) if edit.focus == 2 => {
             "输入绝对路径(逗号分隔) · ↑↓/Tab 切换 · Enter 应用 · Esc 取消"
@@ -1111,7 +1110,20 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
         Some(Popup::Inbox(view)) => {
             let items = app.pending_inbox();
             let mut lines = vec![Line::styled(
-                format!("待交付队列 · {} 条", items.len()),
+                format!(
+                        "[{}]{} 待交付队列 · 人工 {} · Agent {} · 通知 {}",
+                        if app.queue_paused { "恢复" } else { "暂停" },
+                        if items.get(view.selected).is_some_and(
+                            |m| m.is_editable() && m.kind == super::state::InboxKind::Queue
+                        ) {
+                            " [上移] [下移]"
+                        } else {
+                            ""
+                        },
+                        items.iter().filter(|m| m.from.is_none()).count(),
+                        items.iter().filter(|m|m.sender_managed).count(),
+                        items.iter().filter(|m| m.from.is_some() && !m.sender_managed).count()
+                    ),
                 theme::fg(theme::palette().violet).add_modifier(Modifier::BOLD),
             )];
             let body = room.saturating_sub(2).max(1);
@@ -1139,7 +1151,7 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
                     truncate_job_label(&visible(item.text.lines().next().unwrap_or_default()), 48);
                 let mut spans = vec![
                     Span::raw(if index == selected { "› " } else { "  " }),
-                    Span::styled(format!("#{} ", item.seq), theme::accent()),
+                    Span::styled(format!("{} #{} ", index + 1, item.seq), theme::accent()),
                     Span::styled(format!("{} ", app.inbox_state(item)), theme::muted()),
                 ];
                 if let Some(origin) = &item.origin {
@@ -1153,7 +1165,13 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
                 }
                 spans.push(Span::raw(preview));
                 if !item.is_editable() {
-                    spans.push(Span::styled("  只读", theme::muted()));
+                    spans.push(Span::styled(
+                        format!(
+                            "  {} · 跨会话/定时只读",
+                            item.from.as_deref().unwrap_or_default()
+                        ),
+                        theme::muted(),
+                    ));
                 }
                 let line = cut(Line::from(spans), width);
                 rows.push(if index == selected {
@@ -1165,7 +1183,11 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
             let start = selected_row.saturating_sub(body.saturating_sub(1));
             lines.extend(rows.into_iter().skip(start).take(body));
             lines.push(Line::styled(
-                "e/Enter 编辑 · d 删除 · w 取回 · s 补充 · r 改向 · R 恢复 · Esc 关闭",
+                if items.get(selected).is_some_and(|m| m.is_editable()) {
+                    "p 暂停/恢复 · K/J 移动 · e 编辑 · d 删除 · w 取回 · R 重投"
+                } else {
+                    "p 暂停/恢复 · Esc 关闭"
+                },
                 theme::muted(),
             ));
             lines

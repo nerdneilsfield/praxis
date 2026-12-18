@@ -68,6 +68,19 @@ class FakeHost:
 
 
 class PraxisTests(unittest.IsolatedAsyncioTestCase):
+    async def test_sender_inbox(self):
+        inbox = praxis.Session("target").inbox
+        result = {"paused": True, "pending": []}
+        async with FakeHost({"result": result}) as host:
+            self.assertEqual(await inbox.list(), result)
+            await inbox.edit(7, "new")
+            await inbox.move(8)
+            await inbox.remove(9)
+        self.assertEqual([r["operation"] for _, r in host.requests], [
+            {"action": "list"}, {"action": "edit", "seq": 7, "text": "new"},
+            {"action": "move", "seq": 8, "before": None}, {"action": "remove", "seq": 9},
+        ])
+
     async def test_history_read_request_omits_empty_limit(self):
         async with FakeHost({"result": [{"seq": 1, "kind": "user_message", "text": "hi"}]}) as host:
             events = await praxis.history.read(after=4)

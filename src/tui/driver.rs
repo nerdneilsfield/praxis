@@ -2980,6 +2980,42 @@ async fn send_inbox(
 ) -> std::result::Result<Value, String> {
     let client = rpc_connect(target, existing).await?;
     match action {
+        InboxAction::Control {
+            session,
+            action,
+            seq,
+            before,
+        } => {
+            let workspace = Some(cfg.workspace.to_string_lossy().into_owned());
+            let result: crate::rpc::types::SessionPendingResult = if let Some(seq) = seq {
+                client
+                    .request(
+                        action,
+                        crate::rpc::types::InboxMoveParams {
+                            session_id: session,
+                            workspace,
+                            origin: None,
+                            seq,
+                            before,
+                        },
+                    )
+                    .await
+            } else {
+                client
+                    .request(
+                        action,
+                        SessionIdParams {
+                            session_id: session,
+                            workspace,
+                            config: None,
+                            origin: None,
+                        },
+                    )
+                    .await
+            }
+            .map_err(|e| rpc_error(e).to_string())?;
+            serde_json::to_value(result).map_err(|e| e.to_string())
+        }
         InboxAction::Queue {
             session,
             text,
