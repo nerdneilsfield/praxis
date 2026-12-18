@@ -1578,7 +1578,6 @@ pub fn delete_watch(state: &Path, holder: &str, watch: &str) -> Result<()> {
     if removed == 0 {
         return Err(format!("unknown watch {watch}").into());
     }
-    let _ = db.execute("DELETE FROM watch_deliveries WHERE watch_id=?1", [watch]);
     Ok(())
 }
 
@@ -1706,10 +1705,9 @@ pub(crate) fn scoped_watches(state: &Path) -> Result<Vec<ScopedWatch>> {
     Ok(rows)
 }
 
-/// Undelivered events on `target` after `after_cursor`, oldest first.
+/// Watchable events on `target` strictly after `after_cursor`, oldest first.
 pub(crate) fn watch_events_since(
     state: &Path,
-    watch_id: &str,
     target: &str,
     after_cursor: i64,
 ) -> Result<Vec<Event>> {
@@ -1718,18 +1716,14 @@ pub(crate) fn watch_events_since(
     }
     let db = connect(&state.canonicalize()?)?;
     let mut stmt = db.prepare(
-        "SELECT e.rowid, e.seq, e.turn_id, e.kind, e.payload, e.at
-         FROM events e
-         WHERE e.session_id=?1 AND e.rowid>?2
-           AND e.kind IN ('job_exited','agent_report','result_published','turn_finished','turn_failed','decision_opened')
-           AND NOT EXISTS (
-               SELECT 1 FROM watch_deliveries d
-               WHERE d.watch_id=?3 AND d.event_cursor=e.rowid
-           )
-         ORDER BY e.rowid ASC",
+        "SELECT rowid, seq, turn_id, kind, payload, at
+         FROM events
+         WHERE session_id=?1 AND rowid>?2
+           AND kind IN ('job_exited','agent_report','result_published','turn_finished','turn_failed','decision_opened')
+         ORDER BY rowid ASC",
     )?;
     let rows = stmt
-        .query_map(params![target, after_cursor, watch_id], |row| {
+        .query_map(params![target, after_cursor], |row| {
             let payload: String = row.get(4)?;
             Ok(Event {
                 cursor: row.get(0)?,
@@ -1744,19 +1738,103 @@ pub(crate) fn watch_events_since(
     Ok(rows)
 }
 
-/// Mark `(watch_id, event_cursor)` delivered so retries and restarts never duplicate it.
-pub(crate) fn mark_watch_delivered(
-    state: &Path,
-    watch_id: &str,
-    event_cursor: i64,
-) -> Result<bool> {
+/// Advance a watch's processed event cursor monotonically.
+pub(crate) fn advance_watch_cursor(state: &Path, watch_id: &str, cursor: i64) -> Result<()> {
     let db = open_state(state)?;
-    let changed = db.execute(
-        "INSERT OR IGNORE INTO watch_deliveries(watch_id, event_cursor, delivered_at)
-         VALUES(?1, ?2, ?3)",
-        params![watch_id, event_cursor, crate::schedule::now_millis()],
+    db.execute(
+        "UPDATE watches SET last_cursor = MAX(last_cursor, ?2) WHERE id=?1",
+        params![watch_id, cursor],
     )?;
-    Ok(changed > 0)
+    Ok(())
+}
+
+/// Persisted `session_notice` event seq for `(watch_from, source_cursor)`, if already written.
+pub(crate) fn find_watch_notice_event(
+    state: &Path,
+    session_id: &str,
+    from: &str,
+    source_cursor: i64,
+) -> Result<Option<i64>> {
+    if !state.join("history.db").exists() {
+        return Ok(None);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    Ok(db
+        .query_row(
+            "SELECT seq FROM events
+             WHERE session_id=?1 AND kind='session_notice'
+               AND json_extract(payload, '$.from')=?2
+               AND json_extract(payload, '$.source_cursor')=?3
+             ORDER BY seq ASC LIMIT 1",
+            params![session_id, from, source_cursor],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// Cursor of the latest `job_exited` event recorded for `job_id` on `session_id`.
+pub(crate) fn find_job_exited_cursor(
+    state: &Path,
+    session_id: &str,
+    job_id: &str,
+) -> Result<Option<i64>> {
+    if !state.join("history.db").exists() {
+        return Ok(None);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    Ok(db
+        .query_row(
+            "SELECT rowid FROM events
+             WHERE session_id=?1 AND kind='job_exited'
+               AND json_extract(payload, '$.id')=?2
+             ORDER BY rowid DESC LIMIT 1",
+            params![session_id, job_id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// Distinct non-empty prompts of active self W2 `wake=true` watches matching `job_id`.
+pub(crate) fn matching_w2_job_prompts(
+    state: &Path,
+    session_id: &str,
+    job_id: &str,
+    event_cursor: i64,
+) -> Result<Vec<String>> {
+    if !state.join("history.db").exists() {
+        return Ok(Vec::new());
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let mut stmt = db.prepare(
+        "SELECT on_kinds, source_id, prompt
+         FROM watches
+         WHERE scoped=1 AND holder=?1 AND target=?1 AND wake=1 AND last_cursor<?2
+         ORDER BY rowid ASC",
+    )?;
+    let mut prompts = Vec::new();
+    let rows = stmt.query_map(params![session_id, event_cursor], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (kinds, source_id, prompt) = row?;
+        let on: Vec<String> = serde_json::from_str(&kinds).unwrap_or_default();
+        if !on.iter().any(|k| k == "job_exited") {
+            continue;
+        }
+        if source_id.as_deref().is_some_and(|s| s != job_id) {
+            continue;
+        }
+        if let Some(p) = prompt.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && !prompts.iter().any(|seen| seen == p)
+        {
+            prompts.push(p.to_owned());
+        }
+    }
+    Ok(prompts)
 }
 
 /// Turns other sessions have started here since the user's last message.
@@ -3963,16 +4041,16 @@ pub(crate) fn set_job_wake_skipped(state: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn find_job_wake_event(
+/// First `inbox_queued` seq on `session_id` with exact `payload.from` delivery identity.
+pub(crate) fn find_inbox_event_by_from(
     state: &Path,
     session_id: &str,
-    job_id: &str,
+    from: &str,
 ) -> Result<Option<i64>> {
     if !state.join("history.db").exists() {
         return Ok(None);
     }
     let db = connect(&state.canonicalize()?)?;
-    let from = format!("job:{job_id}");
     Ok(db
         .query_row(
             "SELECT seq FROM events
@@ -3982,6 +4060,14 @@ pub(crate) fn find_job_wake_event(
             |row| row.get(0),
         )
         .optional()?)
+}
+
+pub(crate) fn find_job_wake_event(
+    state: &Path,
+    session_id: &str,
+    job_id: &str,
+) -> Result<Option<i64>> {
+    find_inbox_event_by_from(state, session_id, &format!("job:{job_id}"))
 }
 
 #[derive(Clone, Debug)]

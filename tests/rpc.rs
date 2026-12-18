@@ -6268,3 +6268,534 @@ async fn w2_scoped_watches_dedup_notify_cancel_and_restart() -> Result<()> {
     assert_eq!(result_count, 2, "surviving watch must fire after restart");
     Ok(())
 }
+
+#[tokio::test]
+async fn w2_job_wake_and_watch_share_single_delivery() -> Result<()> {
+    use praxis::rpc::types::{SessionWatchesParams, SessionWatchesResult};
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let sock = daemon::socket_path(&state);
+    let client = RpcClient::connect_unix(
+        &sock,
+        "praxis-w2-j2-dedup-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let ws_str = workspace.display().to_string();
+    let cfg_str = config_path.display().to_string();
+    let call = |id: &str, code: String| {
+        json!([{
+            "type": "function_call",
+            "name": "python",
+            "call_id": id,
+            "arguments": json!({"code": code}).to_string()
+        }])
+    };
+    let create = || {
+        client.request::<_, SessionCreateResult>(
+            "session/create",
+            SessionCreateParams {
+                workspace: ws_str.clone(),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str.clone()),
+                origin: None,
+            },
+        )
+    };
+    let owner = create().await?.session_id;
+    let observer = create().await?.session_id;
+    let mut owner_sub = client.subscribe_session(&owner, 0).await?;
+    let mut observer_sub = client.subscribe_session(&observer, 0).await?;
+
+    let release = workspace.join("release_j2_w2");
+    let owner_t1: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: ws_str.clone(),
+                turn: TurnOp::Message("start job and self watches".into()),
+                session_id: Some(owner.clone()),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str.clone()),
+                client_msg_id: None,
+                origin: None,
+                images: Vec::new(),
+            },
+        )
+        .await?;
+    gateway.next_request().await?;
+    gateway.respond(call(
+        "setup_owner",
+        "j = await praxis.jobs.start('while [ ! -f release_j2_w2 ]; do sleep 0.05; done; echo done', name='shared', wake=True)\n\
+         w_self = await praxis.self.watch(on=['job_exited'], wake=True, once=True, source_id=j.id, prompt='SELF_W2_PROMPT')\n\
+         w_notify = await praxis.self.watch(on=['job_exited'], wake=False, once=False, source_id=j.id, prompt='SELF_NOTIFY')\n\
+         print('IDS', j.id, w_self, w_notify)\n"
+            .into(),
+    ))?;
+    let req = gateway.next_request().await?;
+    let out: Value = serde_json::from_str(&call_output(&req)?)?;
+    assert_eq!(out["exitCode"], 0, "{out}");
+    let line = out["output"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .find(|l| l.starts_with("IDS "))
+        .unwrap()
+        .to_owned();
+    let cols: Vec<&str> = line.split_whitespace().collect();
+    let job_id = cols[1].to_owned();
+    let w_self = cols[2].to_owned();
+    let w_notify = cols[3].to_owned();
+    gateway.respond(final_answer("owner armed"))?;
+    wait_turn_finished(&mut owner_sub, &owner_t1.turn_id).await?;
+
+    let obs_t1: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: ws_str.clone(),
+                turn: TurnOp::Message("watch owner job".into()),
+                session_id: Some(observer.clone()),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str.clone()),
+                client_msg_id: None,
+                origin: None,
+                images: Vec::new(),
+            },
+        )
+        .await?;
+    gateway.next_request().await?;
+    gateway.respond(call(
+        "setup_obs",
+        format!(
+            "w_peer = await praxis.session({owner:?}).watch(on=['job_exited'], wake=True, once=True, source_id={job_id:?}, prompt='PEER_W2_PROMPT')\n\
+             print('PEER', w_peer)\n"
+        ),
+    ))?;
+    let req = gateway.next_request().await?;
+    let out: Value = serde_json::from_str(&call_output(&req)?)?;
+    assert_eq!(out["exitCode"], 0, "{out}");
+    gateway.respond(final_answer("observer armed"))?;
+    wait_turn_finished(&mut observer_sub, &obs_t1.turn_id).await?;
+
+    // Release the job and collect all wake requests for up to ~1s after both expected wakes.
+    fs::write(&release, "go\n")?;
+    let mut owner_wakes = Vec::new();
+    let mut peer_wakes = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut quiet_after = None;
+    loop {
+        if let Some(q) = quiet_after
+            && Instant::now() >= q
+        {
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        let wait = Duration::from_millis(200);
+        if let Ok(Ok(req)) = tokio::time::timeout(wait, gateway.next_request()).await {
+            let text = req.to_string();
+            if text.contains("watch owner job") {
+                peer_wakes.push(text);
+                gateway.respond(final_answer("peer handled"))?;
+            } else {
+                owner_wakes.push(text);
+                gateway.respond(final_answer("owner handled"))?;
+            }
+            if !owner_wakes.is_empty() && !peer_wakes.is_empty() && quiet_after.is_none() {
+                quiet_after = Some(Instant::now() + Duration::from_millis(800));
+            }
+        }
+    }
+
+    let owner_hist: SessionHistoryResult = client
+        .request(
+            "session/history",
+            SessionHistoryParams {
+                session_id: owner.clone(),
+                after: 0,
+                limit: None,
+                origin: None,
+            },
+        )
+        .await?;
+    let owner_turn_starts = owner_hist
+        .events
+        .iter()
+        .filter(|e| e.kind == "turn_started")
+        .count();
+    let owner_job_queued: Vec<_> = owner_hist
+        .events
+        .iter()
+        .filter(|e| e.kind == "inbox_queued")
+        .collect();
+    let owner_notify = owner_hist
+        .events
+        .iter()
+        .filter(|e| {
+            e.kind == "session_notice"
+                && e.payload["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("SELF_NOTIFY"))
+        })
+        .count();
+    assert_eq!(
+        owner_job_queued.len(),
+        1,
+        "owner must get exactly 1 queued wake for job {job_id}, got: {owner_job_queued:?}"
+    );
+    assert_eq!(
+        owner_turn_starts,
+        2,
+        "owner must start 1 initial + 1 wake turn, got {owner_turn_starts} (wakes={})",
+        owner_wakes.len()
+    );
+    assert!(
+        owner_wakes[0].contains("SELF_W2_PROMPT"),
+        "owner wake must preserve W2 prompt: {}",
+        owner_wakes[0]
+    );
+    assert!(
+        owner_wakes[0].contains("praxis.jobs.get"),
+        "owner wake must preserve J2 job log reference: {}",
+        owner_wakes[0]
+    );
+    assert_eq!(
+        owner_notify, 1,
+        "notify-only watch on same session must not be swallowed"
+    );
+    assert_eq!(
+        peer_wakes.len(),
+        1,
+        "peer session watch must not be swallowed"
+    );
+    assert!(peer_wakes[0].contains("PEER_W2_PROMPT"));
+
+    let owner_watches: SessionWatchesResult = client
+        .request(
+            "session/watches",
+            SessionWatchesParams {
+                session_id: owner,
+                origin: None,
+            },
+        )
+        .await?;
+    let ids: Vec<_> = owner_watches
+        .watches
+        .iter()
+        .map(|w| w.id.as_str())
+        .collect();
+    assert!(
+        !ids.contains(&w_self.as_str()),
+        "once self watch must be deleted: {ids:?}"
+    );
+    assert!(
+        ids.contains(&w_notify.as_str()),
+        "non-once notify watch must remain: {ids:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn w2_crash_recovery_and_cursor_advance() -> Result<()> {
+    use praxis::rpc::types::{SessionWatchesParams, SessionWatchesResult};
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let sock = daemon::socket_path(&state);
+    let client = RpcClient::connect_unix(
+        &sock,
+        "praxis-w2-recovery-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let status: praxis::rpc::types::DaemonStatusResult = client
+        .request(
+            "daemon/status",
+            praxis::rpc::types::DaemonStatusParams::default(),
+        )
+        .await?;
+    let old_pid = status.pid as i32;
+    let ws_str = workspace.display().to_string();
+    let cfg_str = config_path.display().to_string();
+    let create = || {
+        client.request::<_, SessionCreateResult>(
+            "session/create",
+            SessionCreateParams {
+                workspace: ws_str.clone(),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str.clone()),
+                origin: None,
+            },
+        )
+    };
+    let holder = create().await?.session_id;
+    let target = create().await?.session_id;
+    let mut holder_sub = client.subscribe_session(&holder, 0).await?;
+    let t0: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: ws_str,
+                turn: TurnOp::Message("init holder".into()),
+                session_id: Some(holder.clone()),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str),
+                client_msg_id: None,
+                origin: None,
+                images: Vec::new(),
+            },
+        )
+        .await?;
+    gateway.next_request().await?;
+    gateway.respond(final_answer("ready"))?;
+    wait_turn_finished(&mut holder_sub, &t0.turn_id).await?;
+    drop(holder_sub);
+    drop(client);
+
+    // Stop daemon and stage exact post-persist / pre-delete crash states in history.db.
+    unsafe { libc::kill(old_pid, libc::SIGKILL) };
+    for _ in 0..50 {
+        if unsafe { libc::kill(old_pid, 0) } != 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _ = fs::remove_file(&sock);
+
+    let db = rusqlite::Connection::open(state.join("history.db"))?;
+    let has_dedup_table: i64 = db.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='watch_deliveries'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(has_dedup_table, 0, "watch_deliveries table must be removed");
+
+    let c0: i64 = db.query_row("SELECT COALESCE(MAX(rowid), 0) FROM events", [], |r| {
+        r.get(0)
+    })?;
+    let next_seq = |session: &str| -> Result<i64> {
+        let s: i64 = db.query_row(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE session_id=?1",
+            [session],
+            |r| r.get(0),
+        )?;
+        Ok(s)
+    };
+    let s1 = next_seq(&target)?;
+    db.execute(
+        "INSERT INTO events(session_id, seq, turn_id, kind, payload) VALUES (?1,?2,'t1','result_published',?3)",
+        rusqlite::params![
+            target,
+            s1,
+            json!({"id": "res-1", "title": "Crash result", "artifacts": []}).to_string()
+        ],
+    )?;
+    let c1 = db.last_insert_rowid();
+    let s2 = next_seq(&target)?;
+    db.execute(
+        "INSERT INTO events(session_id, seq, turn_id, kind, payload) VALUES (?1,?2,'t1','agent_report',?3)",
+        rusqlite::params![target, s2, json!({"summary": "retry report"}).to_string()],
+    )?;
+    let c2 = db.last_insert_rowid();
+    assert!(c1 > c0 && c2 > c1);
+
+    let w_wake_once = "watch-wake-once-crash";
+    let w_notify_once = "watch-notify-once-crash";
+    let w_cursor = "watch-cursor-advance";
+    let w_retry = "watch-retry-transient";
+    let now = 1_700_000_000_000i64;
+    db.execute(
+        "INSERT INTO watches(id, holder, target, on_kinds, wake, once, setter_depth, source_id, prompt, last_cursor, created_at, scoped)
+         VALUES (?1,?2,?3,'[\"result_published\"]',1,1,0,NULL,'CRASH_WAKE',?4,?5,1),
+                (?6,?2,?3,'[\"result_published\"]',0,1,0,NULL,'CRASH_NOTIFY',?4,?5,1),
+                (?7,?2,?3,'[\"result_published\"]',0,0,0,'only-other','SKIP_ME',?4,?5,1),
+                (?8,?2,?3,'[\"agent_report\"]',1,1,0,NULL,'RETRY_REPORT',?9,?5,1)",
+        rusqlite::params![
+            w_wake_once,
+            holder,
+            target,
+            c0,
+            now,
+            w_notify_once,
+            w_cursor,
+            w_retry,
+            c1,
+        ],
+    )?;
+
+    // Simulate crash right after inbox_queued / session_notice committed, before watch delete.
+    let wake_from = format!("watch:{w_wake_once}:{c1}");
+    let hs1 = next_seq(&holder)?;
+    db.execute(
+        "INSERT INTO events(session_id, seq, turn_id, kind, payload) VALUES (?1,?2,'inbox','inbox_queued',?3)",
+        rusqlite::params![
+            holder,
+            hs1,
+            json!({"text": "CRASH_WAKE", "from": wake_from, "depth": 0, "sender_turn": ""}).to_string()
+        ],
+    )?;
+    let notify_from = format!("watch:{w_notify_once}");
+    let hs2 = next_seq(&holder)?;
+    db.execute(
+        "INSERT INTO events(session_id, seq, turn_id, kind, payload) VALUES (?1,?2,'watch','session_notice',?3)",
+        rusqlite::params![
+            holder,
+            hs2,
+            json!({
+                "text": "CRASH_NOTIFY",
+                "level": "info",
+                "from": notify_from,
+                "source_session": target,
+                "source_kind": "result_published",
+                "source_turn": "t1",
+                "source_cursor": c1,
+                "source_id": null,
+                "created_at": now,
+            })
+            .to_string()
+        ],
+    )?;
+
+    // Hold the foreground lock on holder so w_retry hits a real transient error and retains last_cursor.
+    let lock_dir = state.join("locks");
+    fs::create_dir_all(&lock_dir)?;
+    let fg_lock = fs::File::create(lock_dir.join(format!("{holder}.lock")))?;
+    fg_lock.try_lock()?;
+
+    let _guard2 = spawn_daemon(&state, &config_path)?;
+    let client2 = RpcClient::connect_unix(
+        &sock,
+        "praxis-w2-recovery-test-2",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+
+    // Wait >2 scheduler ticks while foreground lock is held.
+    tokio::time::sleep(Duration::from_millis(650)).await;
+
+    let listed: SessionWatchesResult = client2
+        .request(
+            "session/watches",
+            SessionWatchesParams {
+                session_id: holder.clone(),
+                origin: None,
+            },
+        )
+        .await?;
+    let ids: Vec<_> = listed.watches.iter().map(|w| w.id.as_str()).collect();
+    assert!(
+        !ids.contains(&w_wake_once),
+        "recovered once wake watch must be deleted: {ids:?}"
+    );
+    assert!(
+        !ids.contains(&w_notify_once),
+        "recovered once notify watch must be deleted: {ids:?}"
+    );
+    assert!(ids.contains(&w_cursor), "{ids:?}");
+    assert!(
+        ids.contains(&w_retry),
+        "transient failure must keep retry watch alive: {ids:?}"
+    );
+
+    let cursor_val: i64 = db.query_row(
+        "SELECT last_cursor FROM watches WHERE id=?1",
+        [w_cursor],
+        |r| r.get(0),
+    )?;
+    assert!(
+        cursor_val >= c2,
+        "non-matching events must advance last_cursor ({cursor_val} < {c2})"
+    );
+    let retry_cursor: i64 = db.query_row(
+        "SELECT last_cursor FROM watches WHERE id=?1",
+        [w_retry],
+        |r| r.get(0),
+    )?;
+    assert_eq!(
+        retry_cursor, c1,
+        "transient failure must not advance last_cursor"
+    );
+
+    let hist_mid: SessionHistoryResult = client2
+        .request(
+            "session/history",
+            SessionHistoryParams {
+                session_id: holder.clone(),
+                after: 0,
+                limit: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert_eq!(
+        hist_mid
+            .events
+            .iter()
+            .filter(|e| e.kind == "inbox_queued" && e.payload["from"] == wake_from)
+            .count(),
+        1,
+        "recovered wake must not duplicate inbox_queued"
+    );
+    assert_eq!(
+        hist_mid
+            .events
+            .iter()
+            .filter(|e| e.kind == "session_notice" && e.payload["from"] == notify_from)
+            .count(),
+        1,
+        "recovered notify must not duplicate session_notice"
+    );
+    assert_eq!(
+        hist_mid
+            .events
+            .iter()
+            .filter(|e| e.kind == "turn_started")
+            .count(),
+        1,
+        "no new turn should start while recovered / locked"
+    );
+
+    // Release foreground lock: w_retry must now deliver once and delete itself.
+    drop(fg_lock);
+    let retry_req = gateway.next_request().await?;
+    assert!(
+        retry_req.to_string().contains("RETRY_REPORT"),
+        "{retry_req}"
+    );
+    gateway.respond(final_answer("retried ok"))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let listed: SessionWatchesResult = client2
+            .request(
+                "session/watches",
+                SessionWatchesParams {
+                    session_id: holder.clone(),
+                    origin: None,
+                },
+            )
+            .await?;
+        if !listed.watches.iter().any(|w| w.id == w_retry) {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err("retry watch was not deleted after delivering".into())
+}
