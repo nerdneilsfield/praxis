@@ -306,6 +306,36 @@ pub struct SessionSubscribeParams {
     pub origin: Option<Origin>,
 }
 
+/// Latest structured progress item reported by an active execution.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProgressItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_id: Option<String>,
+    pub updated_at: i64,
+}
+
+/// Active model retry/failover details carried in `TurnProgress` for reconnect recovery.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RetryProgress {
+    pub attempt: u64,
+    pub max_attempts: u64,
+    pub delay_ms: u64,
+    /// Server-side Unix epoch milliseconds when the next retry attempt is scheduled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failover: Option<String>,
+}
+
 /// In-flight output as of the subscription boundary, including the uncommitted suffix.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct TurnProgress {
@@ -319,6 +349,10 @@ pub struct TurnProgress {
     pub tool: Option<String>,
     pub command: Option<String>,
     pub execution_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ProgressItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryProgress>,
 }
 
 /// Notification payload sent under `session/notification`.

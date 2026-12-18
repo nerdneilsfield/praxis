@@ -965,6 +965,58 @@ impl Kernels {
                                         }))?;
                                         Value::Null
                                     }
+                                    Request::Progress {
+                                        label,
+                                        current,
+                                        total,
+                                        key,
+                                    } => {
+                                        let label = label.trim();
+                                        if label.is_empty() {
+                                            return Err(host::failure(
+                                                "invalid",
+                                                "progress label must not be empty",
+                                            ));
+                                        }
+                                        let payload = json!({
+                                            "key": key.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                                            "label": label,
+                                            "current": current,
+                                            "total": total,
+                                            "execution_id": history.current_execution(),
+                                            "updated_at": crate::schedule::now_millis(),
+                                        });
+                                        history.event("progress_updated", &payload)?;
+                                        payload
+                                    }
+                                    Request::Notify { text, level } => {
+                                        let text = text.trim();
+                                        if text.is_empty() {
+                                            return Err(host::failure(
+                                                "invalid",
+                                                "notify text must not be empty",
+                                            ));
+                                        }
+                                        let level = level
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or("info");
+                                        if !matches!(level, "info" | "warn" | "error") {
+                                            return Err(host::failure(
+                                                "invalid",
+                                                "notify level must be info, warn or error",
+                                            ));
+                                        }
+                                        let payload = json!({
+                                            "text": text,
+                                            "level": level,
+                                            "execution_id": history.current_execution(),
+                                            "created_at": crate::schedule::now_millis(),
+                                        });
+                                        history.event("session_notice", &payload)?;
+                                        payload
+                                    }
                                     Request::ImageShow { image } => {
                                         let stored=crate::images::store(&history.state,&image)?;
                                         history.event("tool_images",&json!({"images":[stored]}))?;

@@ -86,6 +86,7 @@ pub(crate) const LIFECYCLE: &[&str] = &[
     "process_exited",
     "job_started",
     "job_exited",
+    "session_notice",
 ];
 
 /// An event of the lifecycle, with the session it belongs to.
@@ -2588,7 +2589,7 @@ impl History {
              SELECT ?1,seq,turn_id,kind,payload,at FROM events WHERE session_id=?2
              AND (kind IN ('context_fold','context_compact','goal_set','goal_done','goal_cleared','todo_updated','mode_changed','sandbox_changed') OR turn_id IN
                  (SELECT turn_id FROM events WHERE session_id=?2 AND (kind IN ('turn_finished','turn_cancelled','turn_failed') OR (kind='execution_finished' AND json_extract(payload,'$.unknown')=1))))
-             AND kind NOT IN ('inbox_queued','inbox_steered','inbox_redirected','inbox_dismissed','model_usage','auto_started','auto_stopped','process_started','process_exited')",
+             AND kind NOT IN ('inbox_queued','inbox_steered','inbox_redirected','inbox_dismissed','model_usage','auto_started','auto_stopped','process_started','process_exited','progress_updated')",
             params![session, self.session],
         )?;
         // Pins open no turn; keep those whose message the fork has.
@@ -2892,6 +2893,10 @@ impl History {
     pub fn next_execution(&mut self) -> String {
         self.executions += 1;
         format!("e{}", self.executions)
+    }
+
+    pub fn current_execution(&self) -> Option<String> {
+        (self.executions > 0).then(|| format!("e{}", self.executions))
     }
 
     /// Pin or unpin one user message. The seq must already be a `user_message`.
@@ -3218,6 +3223,18 @@ pub(crate) fn text_of(kind: &str, payload: &Value) -> String {
         "goal_set" => payload["text"].as_str().unwrap_or_default().to_owned(),
         "goal_done" => payload["summary"].as_str().unwrap_or_default().to_owned(),
         "goal_cleared" => "goal cleared".into(),
+        "session_notice" => payload["text"].as_str().unwrap_or_default().to_owned(),
+        "progress_updated" => match (payload["current"].as_u64(), payload["total"].as_u64()) {
+            (Some(current), Some(total)) => format!(
+                "{} ({current}/{total})",
+                payload["label"].as_str().unwrap_or_default()
+            ),
+            (Some(current), None) => format!(
+                "{} ({current})",
+                payload["label"].as_str().unwrap_or_default()
+            ),
+            _ => payload["label"].as_str().unwrap_or_default().to_owned(),
+        },
         "auto_started" => format!(
             "auto started (turns={})",
             payload["budget"]["turns"]

@@ -746,6 +746,58 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(TimeoutError):
                 await job.wait(timeout=0)
 
+    async def test_progress_request_and_omits_none(self):
+        async with FakeHost({"result": {}}) as host:
+            await praxis.progress("处理中", current=3, total=10, key="batch")
+            await praxis.progress("处理中", current=3)
+        self.assertEqual(
+            host.requests[0][1],
+            {
+                "op": "progress",
+                "label": "处理中",
+                "current": 3,
+                "total": 10,
+                "key": "batch",
+            },
+        )
+        self.assertEqual(
+            host.requests[1][1],
+            {"op": "progress", "label": "处理中", "current": 3},
+        )
+
+        body = {"error": {"code": "invalid", "message": "empty label"}}
+        async with FakeHost(body):
+            with self.assertRaises(ValueError) as caught:
+                await praxis.progress("")
+        self.assertNotIsInstance(caught.exception, praxis.PraxisError)
+        self.assertEqual(str(caught.exception), "empty label")
+
+    async def test_notify_request_and_invalid_errors(self):
+        async with FakeHost({"result": {}}) as host:
+            await praxis.notify("已完成阶段一", level="warn")
+            await praxis.notify("已完成阶段一")
+        self.assertEqual(
+            host.requests[0][1],
+            {"op": "notify", "text": "已完成阶段一", "level": "warn"},
+        )
+        self.assertEqual(
+            host.requests[1][1],
+            {"op": "notify", "text": "已完成阶段一", "level": "info"},
+        )
+
+        cases = [
+            ("bad level", lambda: praxis.notify("hi", level="debug")),
+            ("empty text", lambda: praxis.notify("")),
+        ]
+        for message, call in cases:
+            body = {"error": {"code": "invalid", "message": message}}
+            with self.subTest(message=message):
+                async with FakeHost(body):
+                    with self.assertRaises(ValueError) as caught:
+                        await call()
+                self.assertNotIsInstance(caught.exception, praxis.PraxisError)
+                self.assertEqual(str(caught.exception), message)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -47,6 +47,11 @@ If downloading uncached packages or reading caches outside the sandbox is blocke
 
 For work that must outlive the current turn, use `praxis.jobs.start(command, *, name=None, wake=False)` (requires daemon). It runs under the session's effective sandbox and environment, is owned by the daemon, and survives turn completion. `jobs.list(session=None, state=None)` lists jobs; `jobs.get(ref, session=None)` resolves by exact id or unique name (ambiguous names raise `ValueError` with candidates). A `Job` handle provides `status()`, `read(offset=0, limit=None, tail_bytes=None)` (returns `Chunk`; `tail_bytes` reads from the end on a UTF-8 boundary and cannot be combined with a non-zero `offset`), `wait(timeout=None)` (returns terminal `Job`), and `stop()` (kills the process group, records `stopped_by`, skips automatic wake). Setting `wake=True` queues a concise wakeup summary to the session once on natural exit (retried while busy). States: `starting`, `running`, `succeeded`, `failed`, `stopped`, `interrupted`. From Bash: `praxis host jobs start|list|get|read|stop`.
 
+## Progress and notifications
+
+- `await praxis.progress(label, *, current=None, total=None, key=None)` reports the current execution's progress in place (`TurnProgress.progress`). Omit `total` when unknown; stale updates from an earlier execution are ignored, and progress clears on retry, completion, cancellation, or next execution.
+- `await praxis.notify(text, *, level="info")` appends a replayable `session_notice` event (`level`: `"info"`, `"warn"`, or `"error"`) without adding a user message or triggering a model request.
+
 ```python
 import asyncio
 job = await praxis.process.start("for i in 1 2 3; do echo step $i; sleep 1; done")

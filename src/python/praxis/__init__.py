@@ -1189,6 +1189,16 @@ async def show_image(source, *, name=None):
     })
 
 
+async def progress(label, *, current=None, total=None, key=None):
+    """汇报当前执行的实时进度（可带 current/total 和替换用 key），不产生用户消息。"""
+    return await _call("progress", label=label, current=current, total=total, key=key)
+
+
+async def notify(text, *, level="info"):
+    """写入一条持久可回放通知（level: info/warn/error），不触发模型请求或用户消息。"""
+    return await _call("notify", text=text, level=level)
+
+
 async def sleep(seconds):
     """休息至多 seconds 秒（上限 12 小时），期间不消耗模型 token。
 
