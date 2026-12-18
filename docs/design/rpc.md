@@ -38,7 +38,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 - `session/revert` 与 `session/discard` 需要 `control` 权限；`session/fork` 需要 `message` 权限（指定 `turn_id` 时还需 `read`）；`auth/status` 需要 `read` 权限。
 - 带 `origin` 的请求一律使用 Daemon 启动时的配置，传入 `config`、`base_url`、`env` 或 `state_dir_cli` 返回 `denied`；`models/list`、`config/show`、`skills/list`、`mcp/list`、`doctor/run` 带 `origin` 时必须传入已放行的 `workspace`（省略返回 `invalid`，未放行返回 `denied`）。远程请求的拒绝信息不含路径，路径不存在与未放行返回同一个 `denied`。
 - `turn/start`、`inbox/queue`、`inbox/steer`、`inbox/redirect` 接受可选的 `client_msg_id`；需要加载配置的方法接受可选的 `config?`。
-- 启用 `deny_unknown_fields` 的参数结构包括：`inbox/move`、`session/enqueue`、`agent/spawn`、`agent/list`、`agent/status`、`agent/send`、`agent/cancel`、`agent/wait`、`agent/events`、`session/peers`、`session/peerStatus`、`session/peerHistory`、`session/callOutput`、`session/send`、`session/ask`、`session/questionReply`、`session/events`、`session/cancelDelivery`、`session/peerCancel`、`session/peerControl`、`session/watch`。其中除 `session/peerHistory` 与 `session/callOutput` 接受可选 `origin` 外，其余均不接受 `origin`，传入多余字段会报 `-32602` 参数错误，不会静默退化为本机调用。
+- 启用 `deny_unknown_fields` 的参数结构包括：`inbox/move`、`session/enqueue`、`agent/spawn`、`agent/list`、`agent/status`、`agent/send`、`agent/cancel`、`agent/wait`、`agent/events`、`session/peers`、`session/peerStatus`、`session/peerHistory`、`session/callOutput`、`session/send`、`session/ask`、`session/questionReply`、`session/events`、`session/cancelDelivery`、`session/peerCancel`、`session/peerControl`、`session/watch`。其中除 `inbox/move`、`session/peerHistory` 与 `session/callOutput` 接受可选 `origin` 外，其余均不接受 `origin`，传入多余字段会报 `-32602` 参数错误，不会静默退化为本机调用。
 
 会话、快照、产物、回调、通知、问题与待决定事项编号均使用小写连字符 UUID（UUID v4）。
 
@@ -51,7 +51,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `inbox/steer` | `session_id`、`text`、`turn_id?`、`replaces?`、`replace_images?`、`images?`、`origin?`、`client_msg_id?` | `{seq, turn_id, retained, replaces?, duplicate?}`，需 `message` |
 | `inbox/redirect` | `session_id`、`text`、`turn_id?`、`replaces?`、`replace_images?`、`images?`、`origin?`、`client_msg_id?` | `{seq, turn_id, replaces?, duplicate?}`，需 `message` |
 | `inbox/move` | `session_id`、`seq`、`before?`、`workspace?`、`origin?` | `SessionPendingResult`（`{session_id, paused, pending}`），需 `message`；`deny_unknown_fields` |
-| `inbox/pause`、`inbox/resume` | `session_id`、`workspace?`、`origin?` | `SessionPendingResult`，需 `message` |
+| `inbox/pause`、`inbox/resume` | `session_id`、`workspace?`、`config?`、`origin?` | `SessionPendingResult`，需 `message`。复用 `SessionIdParams`，这两个操作不读取 `config`。 |
 | `inbox/dismiss` | `session_id`、`seq`、`workspace?`、`origin?` | `{seq}`，需 `message`；待交付项若来自跨会话或定时任务（`from` 非空）返回 `denied` |
 | `inbox/delivery` | `session_id`、`seq`、`workspace?`、`origin?` | `AgentSendResult`（`{session_id, seq, duplicate, state, turn_id, replaced_by}`），需 `read`；`state` 取 `delivered`、`replaced`、`cancelled`、`delivering`、`paused`、`queued`、`retained` |
 | `session/inbox` | `session_id`、`target`、`operation`（`list` \| `edit` \| `move` \| `remove`） | `SessionPendingResult`，供发送方查看或管理自己发给目标会话的待交付消息（无 `origin`） |
@@ -71,7 +71,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `session/diff` | `session_id`、`from_turn`、`to_turn?`、`path?`、`workspace?`、`config?`、`origin?` | 回合区间 diff 对象，需 `read` |
 | `session/recap`、`session/compactions` | `session_id`、`workspace?`、`config?`、`origin?` | JSON 对象数组，需 `read` |
 | `session/worktree` | `session_id`、`workspace?`、`config?`、`origin?` | worktree 详情对象，需 `read` |
-| `session/search` | `query`、`scope: {session_id?, project?}`、`kinds?`、`before?`（全局 `cursor`）、`limit?`（1..=100）、`origin?` | `{items: [{project, session_id, name, turn_id, seq, cursor, at, kind, snippet}], next_before}`，需 `read`；`kinds` 可选 `question`、`answer`、`report`、`error`；远程无已放行项目返回 `denied`；不触发 `read_result` |
+| `session/search` | `query`、`scope?`（`{session_id?, project?}`）、`kinds?`、`before?`（全局 `cursor`）、`limit?`（1..=100）、`origin?` | `{items: [{project, session_id, name, turn_id, seq, cursor, at, kind, snippet}], next_before}`，需 `read`；`kinds` 可选 `question`、`answer`、`report`、`error`；远程无已放行项目返回 `denied`；不触发 `read_result` |
 | `session/blob` | `session_id`、`sha256`、`origin?` | `{mime, data}`：该会话 `user_message` 或待交付收件箱引用的图片，`data` 为 base64；没有返回 `not_found`；需 `read` |
 | `session/historyPage` | `session_id`、`outline?`、`before?`、`limit`（`> 0`）、`turn_id?`、`origin?` | 从最新向前取 `seq < before` 的一页，按时间正序返回 `{events, has_more}`，需 `read`。默认只含用户消息、执行结果和回合终态；指定 `turn_id` 时只含该轮模型输出和终态；`outline` 为真时只返回已完成回复并跳过压缩回合 |
 | `session/history` | `session_id`、`after`（`>= 0`）、`limit?`（`>= 0`）、`origin?` | `{events: [...]}`，每项含 `seq`、`cursor`、`at`、`turn_id`、`kind`、`payload`，需 `read` |
@@ -156,7 +156,8 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 
 - 只导出用户可读历史事件（如回合终态、`user_message`、`model_output`、`tool_images`、已配对的 `execution_started`/`execution_finished`、折叠/压缩、目标、待办、置顶、`artifact_added`、`result_published`、`agent_report`、`session_notice`、`ui_table`、`ui_panel`），剥离事件 `origin`，并保留原 `seq` 间隔以便折叠与压缩边界仍有效。
 - 显式排除并在 `excluded` 中计数：`pending_decisions`、`active_jobs`、`pending_inbox`、`watches`、`schedules`、`permissions`（`mode_changed`/`sandbox_changed`）。不导出凭据、配置路径、原权限或运行中进程。
-- `include_artifacts = true` 时内联可达图片与产物字节（base64）；导入前校验格式、版本与 SHA-256，忽略但记录顶层未知字段于 `unknown_fields_ignored`。
+- RPC 省略 `include_artifacts` 时默认为 `false`。要在另一台机器打开图片和产物，请显式传 `true`，包内会以 base64 保存可达的附件。CLI 的 `praxis session <ID> export` 默认包含附件，可用 `--no-artifacts` 排除。
+- 预览校验格式、版本和历史图片引用。导入时再核对附件字节与 SHA-256。未知顶层字段会被忽略并列入 `unknown_fields_ignored`。
 - `session/importPreview` 无副作用返回统计、`source_workspace_available`、`excluded`、`sensitive_content_warning` 与 `unknown_fields_ignored`。
 - `session/import` 生成全新 `session_id`、`snapshot_id` 与产物 ID，写入默认 `SessionConfig::default()`（并将 `read_through` 设为导入的最大 `seq`），不启动回合、不恢复权限、不修改目标工作区文件。
 
