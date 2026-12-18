@@ -20,7 +20,7 @@ Bash 解释器里通过 `praxis host agent spawn` 与 `wait` 组合调用子会�
 
 宿主连接只在一次执行（一个代码块）期间有效：执行开始时写入 `PRAXIS_HOST`（形如 `fd:99`，解释器继承的宿主通道）和 `PRAXIS_CALL_TOKEN`，执行结束时清除，之后宿主不再处理这个凭据的请求。库在每次调用时读取这两个环境变量，不在导入时缓存。由此带来两条使用规则：
 
-句柄可以跨代码块保存。`Session`、`Agent`、`Group`、`Process` 等对象只保存目标 ID，下一个代码块里仍可继续调用它们的方法或向它们发消息。
+句柄可以跨代码块保存。`Session`、`Agent`、`Group`、`Process`、`Job`、`Artifact`、`Panel`、`Delivery` 等对象只保存目标 ID 或序号，下一个代码块里仍可继续调用它们的方法或向它们发消息。
 
 等待必须在同一个代码块里完成。代码块结束时还没完成的协程和异步迭代器不会继续运行；下一个代码块里继续使用它们会抛出 `PraxisError`。需要跨代码块继续观测时，重新调用 `wait()` 或 `events(after=...)`。
 
@@ -30,8 +30,12 @@ Bash 解释器里通过 `praxis host agent spawn` 与 `wait` 组合调用子会�
 
 ```python
 # 会话、子会话与组，语义见 agents.md 与 orchestration.md
-async def submit_report(summary: str, *, validation=None, blockers=None) -> None
-async def show_image(source, *, name=None) -> dict
+async def capabilities() -> dict[str, Any]
+async def submit_report(summary: str, *, validation: str | None = None, blockers: str | None = None) -> None
+async def show_image(source, *, name: str | None = None) -> dict
+async def progress(label: str, *, current: int | None = None, total: int | None = None, key: str | None = None) -> dict
+async def notify(text: str, *, level: str = "info") -> dict
+async def publish(title: str, *, text: str = "", files=()) -> PublishedResult
 async def spawn(
     prompt: str,
     *,
@@ -48,6 +52,7 @@ async def delegate(prompt: str, *, model: str | None = None, effort: str | None 
 async def wait(agents: list[Agent], *, any: bool = False, timeout: float | None = None) -> list[Agent]
 async def agents() -> list[Agent]
 async def sessions() -> list[Session]
+async def watches() -> list[dict[str, Any]]
 def session(ref: str) -> Session
 async def group(name: str) -> Group
 async def reply(question_id: str, text: str) -> None
@@ -57,7 +62,7 @@ mode.set(mode: str) -> str  # 进入 plan；离开 plan 只能由 plan.propose �
 parent: Agent | None  # 由模块 __getattr__ 读取 PRAXIS_PARENT 动态返回
 self: Session | None  # 由模块 __getattr__ 读取 PRAXIS_SELF 动态返回
 async def models() -> list[Model]
-async def fork(prompt: str | None = None, *, name: str | None = None) -> Agent
+async def fork(prompt: str | None = None, *, name: str | None = None, turn_id: str | None = None, boundary: str | None = None) -> Agent
 auto.start(goal: str | None = None, *, check: str | None = None, turns: int | None = None, time: str | float | None = None, cost: float | None = None) -> str
 auto.stop() -> str
 async def refine(global_: bool = False) -> str
@@ -74,13 +79,18 @@ class Session:
     async def report(self, *, turn_id=None) -> Report
     async def summary(self, detail="summary", *, after=None, turn_id=None) -> str
     async def history(self, *, after=None, before=None, limit=20, turn_id=None) -> list[Event]
-    async def calls(self, *, after=None, before=None, limit=10) -> list[ToolCall]
+    async def calls(self, *, turn_id=None, failed=None, before=None, after=None, limit=10) -> list[ToolCall]
+    async def worktree(self) -> dict[str, Any]
+    async def diff(self, from_turn: str, to_turn: str | None = None, path: str | None = None) -> dict[str, Any]
+    async def recap(self) -> str
+    async def compactions(self, before: int | None = None, limit: int = 20) -> list[dict[str, Any]]
     async def ask(self, text: str, *, timeout: float | None = None) -> str
     async def send(self, text: str, *, how: str = "queue", notify: bool | str = "auto") -> int
-    async def cancel(self) -> None
+    async def send_message(self, text: str, *, how: str = "queue", notify: bool | str = "auto", turn_id: str | None = None) -> Delivery
+    async def cancel(self, turn_id: str | None = None) -> None
     async def events(self, *, after: int = 0) -> AsyncIterator[Event]
-    async def watch(self, *, on: Sequence[str], wake: bool = False, once: bool = False) -> str
-    async def unwatch(self) -> None
+    async def watch(self, *, on: Sequence[str], wake: bool = False, once: bool = False, source_id: str | None = None, prompt: str | None = None) -> str
+    async def unwatch(self, watch_id: str | None = None) -> None
     async def control(
         self,
         op: str,
@@ -110,14 +120,37 @@ class Group:
     async def cancel(self) -> dict[str, Any]
 
 # 历史与输出
+history.search(query: str, *, session=None, project: str | None = None, kinds=None, before: int | None = None, limit: int = 20) -> SearchPage
 history.read(*, after: int = 0, limit: int | None = None) -> list[Event]
 output.lines(id: str, *, offset: int = 0, contains: str | None = None, limit: int | None = None) -> Page
 
-# 后台进程
+# 后台进程（本回合持有）
 process.start(command: str) -> Process
 Process.read(*, offset: int = 0, limit: int | None = None) -> Chunk
 Process.wait(*, timeout: float | None = None) -> int
 Process.stop() -> int
+
+# 持久作业（仅 Daemon 托管可用）
+jobs.start(command: str, *, name: str | None = None, wake: bool = False) -> Job
+jobs.list(*, session: str | None = None, state: str | None = None) -> list[Job]
+jobs.get(ref: str, *, session: str | None = None) -> Job
+Job.status() -> Job
+Job.read(*, offset: int = 0, limit: int | None = None, tail_bytes: int | None = None) -> Chunk
+Job.wait(*, timeout: float | None = None) -> Job
+Job.stop() -> Job
+
+# 不可变产物
+artifacts.add(source, *, name: str | None = None, mime: str | None = None) -> Artifact
+artifacts.list(*, session: str | None = None, turn_id: str | None = None) -> list[Artifact]
+artifacts.get(ref: str, *, session: str | None = None) -> Artifact
+Artifact.read(*, offset: int = 0, limit: int | None = None) -> ArtifactChunk
+
+# 结构化 UI
+ui.select(title: str, options, *, multi: bool = False, header: str | None = None) -> Any
+ui.form(title: str, fields, *, header: str | None = None) -> dict
+ui.table(columns, rows, *, title: str | None = None) -> dict
+ui.panel(title: str, *, body: str = "", actions=(), key: str | None = None) -> Panel
+Panel.update(*, title: str | None = None, body: str | None = None, actions=None) -> Panel
 
 # 扩展
 mcp.servers() -> list[str]
@@ -147,6 +180,7 @@ plan.propose(summary: str) -> str | dict
 # 定时任务（仅 Daemon 托管可用）
 schedule.add(prompt: str, *, at: str | float | None = None, every: str | float | None = None, cron: str | None = None, session: Session | str | None = None) -> str
 schedule.list() -> list[Schedule]
+schedule.runs(schedule_id: str, *, before: int | None = None, limit: int = 20) -> dict
 schedule.remove(id: str) -> None
 # 网页
 web.fetch(url: str, *, raw: bool = False) -> Fetched
@@ -158,9 +192,19 @@ sleep(seconds: float) -> {"elapsed": float, "woken": bool}
 
 `Todo` 的字段是 `id`、`text`、`status`、`phase`。`todo.set` 替换整个列表，`items` 的每项可以是字符串，或 `{id?, text, status?, phase?}` 字典；`phase` 是所属阶段的短名（如“调研”“实现”“验证”），可省略，同名条目属于同一阶段，阶段按首次出现的顺序排列，多步工作应分成几个阶段并保持一项 `in_progress`；缺少 `id` 时在会话内递增分配，缺少 `status` 时为 `pending`。`status` 取 `pending | in_progress | done`。每次修改写入一条替换完整列表的 `todo_updated` 事件。`todo.update` 返回修改后的 `Todo`。
 
-`schedule.add` 的 `at`、`every` 与 `cron` 参数必须恰传一个；`session` 省略时投递给当前会话，触发时通过收件箱排队唤醒目标会话。在 `exec --foreground` 下调用 `schedule.*` 会抛出 `Denied`。
+`schedule.add` 的 `at`、`every` 与 `cron` 参数必须恰传一个；`session` 省略时投递给当前会话，触发时通过收件箱排队唤醒目标会话。`schedule.runs(schedule_id, *, before=None, limit=20)` 对应宿主请求 `schedule.runs`，按新到旧返回 `{"items", "next_before"}`。在 `exec --foreground` 下调用 `schedule.*` 会抛出 `Denied`。
 
-返回值是 `dataclass`，字段名与宿主 JSON 一致（如 `nextOffset`、`taskId`、`exitCode`、`meter`、`seq`）。`skills.read` 返回正文文本，`context.fold` 返回折叠到的 `seq`，`context.unfold` 返回 `None`。
+返回值是 `dataclass`，字段名与宿主 JSON 一致（如 `nextOffset`、`taskId`、`exitCode`、`meter`、`seq`）。`skills.read` 返回正文文本，`context.fold` 返回折叠到的 `seq`，`context.unfold` 返回 `None`。`Chunk` 由 `Process.read` 与 `Job.read` 共用，字段为 `text: str`、`nextOffset: int`、`eof: bool`、`exitCode: int | None`、`running: bool` 与 `capped: bool = False`。
+
+`capabilities()` 对应只读宿主请求 `capabilities`，返回 `workspace`、`permissions`、`model`、`context_window` 与 `capabilities` 列表（每项含 `name`、`available`、`reason`、`help`），不启动作业也不连接 MCP。底层 `host::capabilities` 按 `Access`（`Daemon`、`Foreground`、`Bridge { control }`）、沙箱模式与已启用 MCP 服务计算可用性：`process.start`、`mcp.tools`、`process.network`、`workspace.write` 在远程 `Bridge` 下不可用，`jobs.start`/`jobs.get`/`jobs.stop`/`schedule.add` 在 `Foreground` 下提示需要 daemon，`jobs.stop`/`schedule.add` 在未授权 `control` 的 `Bridge` 下不可用，`process.network` 与 `workspace.write` 另受沙箱限制，`models` 与 `skills.list` 始终可用。完整签名可通过 `help(praxis)` 与 `help(praxis.jobs.start)` 等查看，TUI `/status` 也展示同一份能力列表。
+
+`praxis.jobs` 是由 Daemon 托管、跨回合存活的持久作业，在 `exec --foreground` 下返回 `denied`。`jobs.start(command, *, name=None, wake=False)` 在当前会话生效的沙箱、权限与环境（含 `plan` 模式与会话权限覆盖）下启动进程组，返回 `Job`（字段含 `id`、`session_id`、`turn_id`、`command`、`cwd`、`state`、`output_id`、`wake`、`wake_status`、`created_at`、`running`、`name`、`pid`、`exit_code`、`reason`、`stopped_by`、`wake_seq`、`started_at`、`ended_at`）。作业状态取 `starting | running | succeeded | failed | stopped | interrupted`（Daemon 重启后未完成作业由 `recover_jobs` 记为 `interrupted` 并写入 `job_exited`）。`jobs.list(session=None, state=None)` 列作业；`jobs.get(ref, session=None)` 按精确 ID 或作用域内唯一名称查询，重名抛出 `ValueError` 并列出候选。`Job.read(offset=0, limit=None, tail_bytes=None)` 默认读 8 KiB、单次上限 64 KiB（超出时 `capped=True`），返回 `Chunk`（`jobs/read` RPC 另含 `state`，经 `_take(Chunk, ...)` 过滤）；`tail_bytes` 从末尾按 UTF-8 字符边界（跳过开头最多 3 个续字节）读取，`tail_bytes=0`、`limit=0` 或将 `tail_bytes` 与非零 `offset` 组合均返回 `invalid`（`ValueError`），并在读取前顺带观测自然退出。`Job.wait(timeout=None)` 每 `0.05` 秒轮询 `status()` 直至 `not running` 并返回终态 `Job`（超时抛 `TimeoutError`）。`Job.stop()` 终止进程组、记录 `stopped_by`（宿主调用为 `model:<caller>`，远程为 `origin:<channel>:<user>`，其余为 `user`）、发出 `state="stopped"` 的 `job_exited` 并跳过自动唤醒；模型调用 `jobs.read`/`jobs.stop` 时只允许操作本会话自己的作业（否则返回 `denied`）。`wake=True` 时仅在自然退出（`succeeded`/`failed`）后向所属会话排队一条简洁唤醒消息，忙碌时重试，`wake_status` 取 `none | pending | delivered | skipped`。
+
+`progress(label, *, current=None, total=None, key=None)` 发送宿主请求 `progress`，写入 `progress_updated` 事件并原地更新 `TurnProgress.progress`，不产生用户消息；空 `label` 返回 `invalid`。Daemon 会忽略 `execution_id` 与当前执行不符的过期更新，并在 `execution_started`、`execution_finished`、`model_retry` 及回合终结时清除 `progress`。`notify(text, *, level="info")` 发送宿主请求 `notify`，写入可回放的 `session_notice` 事件（`level` 取 `info | warn | error`），不产生用户消息也不触发模型请求；空文本或非法 `level` 返回 `invalid`。两个接口在 Daemon 与直接运行模式下都可用。
+
+`praxis.artifacts` 与 `publish` 管理会话内的不可变产物。`Artifact` 含 `id`、`session_id`、`size`、`turn_id`、`name`、`mime`、`sha256`、`created_at`；`ArtifactChunk` 含 `id`、`data: bytes`、`nextOffset`、`eof`、`size`、`session_id`、`name`、`mime`、`sha256`、`capped` 及 `.text(encoding="utf-8")`；`PublishedResult` 含 `id`、`session_id`、`turn_id`、`title`、`text`、`artifacts: list[Artifact]`、`created_at`。传入文件路径时由 Python 在解释器沙箱内读取字节并 base64 编码上传，宿主不读取任意文件路径；单文件上限 32 MiB（`MAX_ARTIFACT_BYTES`），单次 `Artifact.read` 上限 64 KiB（`MAX_ARTIFACT_READ_BYTES`，超出置 `capped=True`，`limit=0` 返回 `invalid`）。`artifacts.list` 只返回元数据。`publish(title, *, text="", files=())` 要求非空 `title`，`files` 每项可为 `Artifact`（传 `{"ref": id}`）、路径、`bytes`/`bytearray`/`memoryview` 或 `(source, name)` 二元组，落库并写入 `result_published` 事件。直接运行模式下同会话的 `artifacts.*` 与 `publish` 可用，跨会话 `artifacts.*` 返回 `denied`。
+
+`praxis.ui` 提供结构化交互与展示，兼容原有 `ask_user`：`ui.select(title, options, *, multi=False, header=None)` 复用 `user.ask` 单次决定（`type="select"`），`options` 接受字符串或含 `label`/`value`/`description` 的字典，空选项抛 `ValueError`，单选返回稳定 `value`（选“其他”时返回自由输入 `text`），多选返回 `value` 列表；`ui.form(title, fields, *, header=None)` 复用 `user.ask`（`type="form"`），每项须有唯一非空 `name`、`type` 取 `text | number | select`（宿主默认 `text`，`select` 须含非空 `options`），空字段列表抛 `ValueError`，非法表单校验失败不会消耗决定，成功返回按 `name` 组织的字典；`ui.table(columns, rows, *, title=None)` 写入只读展示事件 `ui_table`（不等待用户回答，空 `columns` 返回 `invalid`）；`ui.panel(title, *, body="", actions=(), key=None)` 写入 `ui_panel` 事件并返回 `Panel`（`revision` 从 `1` 起），`Panel.update(*, title=None, body=None, actions=None)` 保留省略字段并递增 `revision`，`actions` 每项需有唯一非空 `name`、展示 `label` 及可选 `kind`（`view | answer | action`），未知 `id` 返回 `not_found`。
 
 `mcp.call` 把关键字参数序列化为 JSON 对象。结果若 `isError` 为真，抛出 `McpError`，消息是 text 内容；否则有 `structuredContent` 就返回它；否则把 `type` 为 `text` 的内容按顺序拼接，能 `json.loads` 就返回解析结果，不能就保留字符串；都没有时返回原始字典。
 
@@ -182,7 +226,7 @@ sleep(seconds: float) -> {"elapsed": float, "woken": bool}
 
 `praxis.self` 每次访问读取环境变量 `PRAXIS_SELF`（执行期间宿主写入当前会话 ID），返回当前会话的 `Session`；在非执行上下文中为 `None`。`await praxis.self.control("set_model", name=...)` 与 `control("set_effort", effort=...)` 只支持这两项操作，只修改自己的会话配置，记录方式与用户 `/model`、`/effort` 相同（更新会话保存的 `SessionModel`，不写事件），并在本次执行结束后的下一次模型请求生效：宿主在下一次请求前重配模型客户端；传入 `set_permissions` 一律拒绝，其他操作请用 `praxis.context` 等已有接口。
 
-`praxis.fork(prompt=None, *, name=None)` 走与 `/fork` 相同的已提交历史分叉路径：复制已完成回合、目标、Todo、模式、sandbox 覆盖与上下文快照，排除未结束回合、收件箱待办与自主模式状态；分叉仍是顶层会话，但记录父会话以便调用方通过 `Agent` 句柄 `wait`、`status`、`send`、`cancel` 和 `events` 控制它。`name` 给分叉设置全局唯一名称；`prompt` 非空时作为分叉会话的第一条消息并立即启动一个回合，返回的 `Agent.wait()` 等待该回合。该接口需要 Daemon，`exec --foreground` 下返回 `denied`。
+`fork(prompt=None, *, name=None, turn_id=None, boundary=None)` 走与 `/fork` 相同的已提交历史分叉路径：复制已完成回合、目标、Todo、模式、sandbox 覆盖与上下文快照，排除未结束回合、收件箱待办与自主模式状态；分叉仍是顶层会话，但记录父会话以便调用方通过 `Agent` 句柄 `wait`、`status`、`send`、`cancel` 和 `events` 控制它。`name` 给分叉设置全局唯一名称；`prompt` 非空时作为分叉会话的第一条消息并立即启动一个回合，返回的 `Agent.wait()` 等待该回合；`turn_id` 与 `boundary`（如 `"before"`）控制分叉位置，返回句柄另附 `turn_id`、`boundary`、`through_seq` 与 `draft`。该接口需要 Daemon，`exec --foreground` 下返回 `denied`。
 
 `praxis.auto.start(goal=None, *, check=None, turns=None, time=None, cost=None)` 请求用户批准为当前会话开启自主模式，对应 `kind="auto"` 待决定事项，受 `[decisions.auto]` 的超时规则约束（默认到期拒绝）。`goal` 省略时使用当前未完成目标；提供时先校验非空并可在批准后覆盖目标，`check` 可覆盖该目标的检查命令；预算默认 `turns=20`、`time=1h`，`time` 可用 `humantime` 字符串或秒数，`cost` 为正的美元上限。目标、sandbox、预算和是否已在自主模式都在打开决定前检查。只有用户接受后才写入 `goal_set`（如有覆盖）与 `auto_started`，本回合结束后由 Daemon 按正常自主模式续跑；拒绝、超时或回合取消抛出 `Declined`。`await praxis.auto.stop()` 无需批准，写入 `auto_stopped`（`reason="stopped by model"`）；`auto.start` 需要 Daemon（`exec --foreground` 下返回 `denied`），`auto.stop` 不需要。
 
@@ -247,9 +291,9 @@ def after_execution(event):
 
 | code | 异常 | 典型场景 |
 | --- | --- | --- |
-| `not_found` | `NotFound` | 会话、产物 `outputId`、问题 ID、技能、MCP 服务或 Todo 项不存在 |
-| `invalid` | `ValueError` | 参数不合法，例如 `seq` 超出范围、在非 Git 仓库使用 `worktree=True`、`web.fetch` 的地址不是 http 或 https |
-| `denied` | `Denied` | 操作不在当前会话权限内，例如嵌套派生或跨权限操作他人的子会话 |
+| `not_found` | `NotFound` | 会话、产物 `outputId`/`artifact`、作业、面板、订阅 `watch`、问题 ID、技能、MCP 服务或 Todo 项不存在 |
+| `invalid` | `ValueError` | 参数不合法，例如 `seq` 超出范围、`jobs.*`/`artifacts.*`/`publish`/`ui`/`invalid form`/`progress`/`notify` 参数错误、作业名或产物 ID 有歧义、在非 Git 仓库使用 `worktree=True`、`web.fetch` 的地址不是 http 或 https |
+| `denied` | `Denied` | 操作不在当前会话权限内，例如嵌套派生、操作他人的子会话/作业、在无 Daemon 下调用需要 Daemon 的能力或跨会话读取产物 |
 | `busy` | `Busy` | 目标会话正在执行不能并行的互斥操作 |
 | `limit` | `LimitExceeded` | 超出并发上限或跨会话唤醒深度限制 |
 | `failed` | `AgentFailed` | 子会话的回合失败或网页抓取失败（连接失败、超时），`message` 是失败原因 |
@@ -261,7 +305,7 @@ def after_execution(event):
 
 ## 系统提示
 
-系统提示很短：说明两个常驻解释器，建议优先用 code mode（一段异步 Python 程序完成整个多步任务，用 `asyncio.gather` 并发、`asyncio.create_subprocess_exec` 跑命令，只打印下一步决策所需的内容），长时间任务用 `praxis.process` 起后台进程，并告诉模型 `praxis` 模块的各项能力要先读内置技能。API 的签名与示例不放在系统前缀里，而放在随二进制发布的内置技能 `praxis-python`、`praxis-agents`、`praxis-host`、`praxis-interpreters`、`praxis-charts`（源文件在 `src/skills/builtin/`）中，由模型按需 `await praxis.skills.read(name)` 读取；完整参数与文档仍由 `help(praxis)` 提供，MCP 工具结构由 `mcp.tools(server)` 按需取得。
+系统提示很短：说明两个常驻解释器，建议优先用 code mode（一段异步 Python 程序完成整个多步任务，用 `asyncio.gather` 并发、`asyncio.create_subprocess_exec` 跑命令，只打印下一步决策所需的内容），长时间任务用 `praxis.process` 起后台进程，并告诉模型 `praxis` 模块的各项能力要先读内置技能。API 的签名与示例不放在系统前缀里，而放在随二进制发布的内置技能 `praxis-python`、`praxis-agents`、`praxis-host`、`praxis-interpreters`、`praxis-charts`、`praxis-workflow`（源文件在 `src/skills/builtin/`）中，由模型按需 `await praxis.skills.read(name)` 读取；可用操作先通过 `await praxis.capabilities()` 查询，完整参数与文档仍由 `help(praxis)` 提供，MCP 工具结构由 `mcp.tools(server)` 按需取得。
 
 ## 权限
 
@@ -274,7 +318,7 @@ Python 侧单元测试（[`tests/python/test_praxis.py`](../../tests/python/test
 ### 查看可见的 Session 或 Agent
 
 `inspect()` 与 `status()` 返回同一类快照。空闲时 `progress` 为 None。daemon 运行中提供
-`turn_id, started_at, phase, text, reasoning, calls, tool, command, execution_id`。
+`task, turn_id, started_at, phase, text, reasoning, calls, tool, command, execution_id, progress, retry`（其中 `progress` 为 `praxis.progress` 上报的 `ProgressItem`）。
 local 只提供最近落库事件的 phase，若为 execution_started 还提供 tool 和 command。
 
 ```python
@@ -289,7 +333,11 @@ if page:
     newer = await peer.history(after=page[-1].seq)
 ```
 
-`await praxis.submit_report("修复登录", validation="12 项通过", blockers=None)` 只记录当前回合的交接信息。自动通知优先使用最后一次交接。用 `await peer.report()` 取得 task、summary、validation、blockers 和 files，缺少交接时使用最终答复，文件列表来自工作区快照。
+`await praxis.submit_report("修复登录", validation="12 项通过", blockers=None)` 只记录当前回合的交接信息（`validation` 与 `blockers` 均为 `str | None`）。自动通知优先使用最后一次交接。用 `await peer.report()` 取得 `task`、`summary`、`validation`、`blockers` 和 `files`，缺少交接时使用最终答复，文件列表来自工作区快照。
+
+`Session.send_message(text, *, how="queue", notify="auto", turn_id=None)` 返回 `Delivery` 凭据（字段 `session_id`、`seq`、`duplicate`、`state`、`turn_id`、`replaced_by`，`state` 取 `queued | delivering | delivered | paused | retained | replaced | cancelled`）；`steer`/`redirect` 可传 `turn_id` 限定活动回合。`Delivery.status()` 刷新当前凭据而不跟随 `replaced_by`；`Delivery.wait(timeout=None)` 每 `0.05` 秒轮询直到离开 `("queued", "delivering")`（超时抛 `TimeoutError`）；`Delivery.cancel()` 只撤回自己尚未交付的消息，已被取走时返回实际状态，不取消活动回合。
+
+`Session.watch(on=..., wake=False, once=False, source_id=None, prompt=None)`、`Session.unwatch(watch_id=None)` 与 `praxis.watches()`（返回订阅字典列表）的旧版/W2 作用域语义、共享 `job:<id>` 投递及手动停止作业时的唤醒抑制，见 [Agents](agents.md#寻址与持续回调-watches)。`Session.worktree()` 读取 `session.history` 的 `view="worktree"` 视图，返回隔离工作区状态与占用作业列表，见 [Orchestration](orchestration.md#worktree)。
 
 同一套摘要适用于普通会话、父子 Agent 和组员。默认查当前或最近回合，也可传 `turn_id`。传 `after` 只汇总该序号之后的事件，调用次数只统计所选范围内已结束的调用。摘要从事件生成，无额外模型请求。
 
@@ -300,10 +348,10 @@ if page:
 | `await peer.summary("light")` | 命令、耗时、错误和输出预览 |
 | `await peer.summary("full")` | 按序列出已存储的事件及原始载荷 |
 
-Daemon 按发送方、目标会话和回合去重。成功等待子 Agent 或从摘要、历史读到最终答复时，取消尚未交付的自动提醒。只查进度、工具调用、组员空闲状态或等待超时仍会保留提醒。已启动的回合不撤回。失败和待决定事项照常通知。显式 `True` 始终回传全文，`False` 静默，手动 watch 独立生效。
+Daemon 按发送方、目标会话和回合去重。成功等待子 Agent 或从 `summary()`、`history()`、`report()` 读到 `turn_finished` 时，取消该调用方针对目标回合尚未交付的自动提醒（这与用户侧 `read_through` 游标相互独立，见 [Agents](agents.md#等待与结果)）。只查进度、工具调用（`calls()`）、组员空闲状态、`recap()` 或等待超时仍会保留提醒。已启动的回合不撤回。失败和待决定事项照常通知。显式 `True` 始终回传全文，`False` 静默，手动 watch 独立生效。
 
 两种分页都按 seq 升序返回，limit 为 1–100。默认取最近一页，before 排除上界，
 指定 after 时从下界之后向前递增读取，空列表表示范围内没有记录。
 Event 提供 seq、turn_id、at、kind、text 和 payload。calls 只查 execution_finished，
-ToolCall 还包含 turn_id、at、error 和 timed_out。输出或错误只保留前 512 个字符，缺失的工具元数据为 None。
+ToolCall 还包含 turn_id、at、error 和 timed_out。`output` 是最多保留 512 个字符的 `CallOutput` 预览字符串（存在 `outputId` 时可继续调用 `.lines()`、`.tail()`、`.search()` 读取完整归档），错误同样截断至 512 字符，缺失的工具元数据为 None。
 持续订阅用 `peer.events(after=seq)`。这些读取沿用原有会话可见范围。

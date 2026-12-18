@@ -33,8 +33,8 @@ Core 不解析文本命令。斜杠命令属于 [TUI](tui.md) 输入框的语法
 | --- | --- | --- |
 | 回合 (`TurnOp`) | `Message`、`Compact`、`Refine`、`Distill`、`Execute`（用户直接运行的程序，不调用模型） | 会话写入者，持锁执行并产生 `turn_id` |
 | 控制 (`ControlOp`) | `SetModel`、`SetEffort`、`SetGoal`、`ClearGoal`、`StartAuto`、`StopAuto`、`Fold`、`Unfold`、`Pin`、`Unpin`、`Reload`、`SetTodo`、`SetMode`、`SetPermissions` | 会话写入者，持锁修改状态或写事件，不产生 `turn_id` |
-| 查询 | `show`、`context`、`usage`、`reply`、`pending` | 通过 SQLite WAL 只读连接直接返回，不等待写入者 |
-| 分叉 (`fork`) | 复制已提交事件流创建新会话 | 独立写入新会话记录，排除未结束回合与收件箱待办 |
+| 查询 | `show`、`context`、`usage`、`reply`、`pending`、`diff`、`recap`、`compactions`、`search`、`worktree`、`artifacts`、`panels`、`schedule/runs` | 通过 SQLite WAL 只读连接直接返回，不等待写入者 |
+| 分叉 (`fork`) | 复制已提交事件流创建新会话（支持按 `turn_id` 与 `before`/`after` 边界分叉） | 独立写入新会话记录，排除未结束回合、收件箱待办、用量与运行态作业/进程事件 |
 
 用户消息的文本原样交给模型，首行缩进和末尾换行都保留；全是空白的消息在解析阶段被拒绝。
 
@@ -82,11 +82,12 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 | `mcp list \| tools <SERVER> \| call <SERVER> <TOOL> [ARGS]` | 服务名、工具参数结构或调用结果 | 会话 MCP 连接池 |
 | `agent spawn \| list \| status \| wait \| events \| send \| cancel` | 派生、等待、流式观测、投递与取消当前回合派生的子会话 | Daemon 子会话 |
 | `session context \| fold \| unfold \| compact \| pin \| unpin` | 上下文占用估算与工作视图调整结果 | 会话写入者 |
-| `schedule add \| list \| rm` | 定时任务增删查（仅 Daemon 托管可用） | Daemon SQLite |
+| `schedule add \| list \| runs \| rm` | 定时任务增删查与投递运行记录（仅 Daemon 托管可用） | Daemon SQLite |
+| `jobs start \| list \| get \| read \| stop` | 跨回合持久作业启停、查询与日志读取（仅 Daemon 托管可用） | Daemon SQLite 与产物目录 |
 | `sleep <SECONDS>` | 休息至多 12 小时，期间不消耗模型 Token；本会话收到新消息时提前返回，结果含 `elapsed` 与 `woken`（仅 Daemon 托管可用） | Daemon 会话事件 |
 | `web fetch <URL> [--raw]` | 状态码、最终地址、转换后的正文与产物 `outputId` | 宿主发起的 HTTP 请求 |
 
-内部请求枚举还包含用于跨会话协作与组编排的 `session.list`、`session.status`、`session.events`、`session.send`、`session.ask`、`session.reply`、`session.control`、`session.cancel`、`session.watch`、`session.unwatch` 与 `group.get`、`group.add`、`group.members`、`group.send`、`group.wait`、`group.cancel`，目标的 `goal.get`、`goal.set`、`goal.done`，Todo 的 `todo.get`、`todo.set`、`todo.update`，模式与计划审批的 `mode.get`、`plan.propose`，以及定时任务 `schedule.add`、`schedule.list`、`schedule.remove`，语义见 [Agents](agents.md)、[Orchestration](orchestration.md)、[Daemon](daemon.md) 与 [Python 库](python.md)。`user.ask {questions}` 向用户提结构化问题：Daemon 托管时打开 `kind="question"` 的待决定事项，在独立线程上等待回答，不阻塞同一执行的其他宿主请求；本地 foreground 回合返回 `denied`。`plan.propose` 用同一套问题机制提交计划：只在 plan 模式可用，三个选项为“批准并执行”“继续修改”“留在 plan”；选“批准并执行”时立即写入切回 build 的 `mode_changed` 并返回“已批准，开始执行”，同一回合继续执行，下一次执行按新 sandbox 策略重建解释器，其他选择返回用户选择与自由文本。
+内部请求枚举还包含用于跨会话协作与组编排的 `session.list`、`session.status`、`session.events`、`session.send`、`session.ask`、`session.reply`、`session.control`、`session.cancel`、`session.watch`（支持 `source_id`、`prompt` 及 `job_exited`、`agent_report`、`result_published`）、`session.unwatch`、`session.watches` 与 `group.get`、`group.add`、`group.members`、`group.send`、`group.wait`、`group.cancel`，目标的 `goal.get`、`goal.set`、`goal.done`，Todo 的 `todo.get`、`todo.set`、`todo.update`，模式与计划审批的 `mode.get`、`plan.propose`，定时任务 `schedule.add`、`schedule.list`、`schedule.runs`、`schedule.remove`，持久作业 `jobs.start`、`jobs.list`、`jobs.get`、`jobs.read`、`jobs.stop`，命名产物与结果发布的 `artifacts.add`、`artifacts.list`、`artifacts.get`、`artifacts.read`、`publish`，报告/进度/通知/面板/图片展示的 `report.submit`、`progress`、`notify`、`ui.table`、`ui.panel`、`image.show`，以及只读检索 `history.search`（仅检索已提交的用户可见字段，不触发对端完成确认），语义见 [Agents](agents.md)、[Orchestration](orchestration.md)、[Daemon](daemon.md) 与 [Python 库](python.md)。`user.ask {questions}` 向用户提结构化问题（含 `type="form"` 表单字段校验：`text`、`number`、`select`）：Daemon 托管时打开 `kind="question"` 的待决定事项，在独立线程上等待回答，不阻塞同一执行的其他宿主请求；本地 foreground 回合返回 `denied`。`plan.propose` 用同一套问题机制提交计划：只在 plan 模式可用，三个选项为“批准并执行”“继续修改”“留在 plan”；选“批准并执行”时立即写入切回 build 的 `mode_changed` 并返回“已批准，开始执行”，同一回合继续执行，下一次执行按新 sandbox 策略重建解释器，其他选择返回用户选择与自由文本。
 
 面向模型的会话命令复用上述宿主路径：`session.control` 以 `session="self"` 定向自己的会话时由当前回合写入者直接更新保存的模型或推理强度（与用户 `/model`、`/effort` 同一配置路径），下一次模型请求前重配模型客户端；`models.list` 返回带价格、可用账户与当前标记的模型目录；`mode.set {mode}` 只允许进入 `plan`（写 `mode_changed`），离开仍需 `plan.propose` 批准；`session.name {name}` 走 `history::rename_session`；`session.reload` 重新读取配置、信任、入口快照与技能并更新保存的 sandbox，下一次模型请求和执行即采用；当前回合不会加载新的项目级 `mcp.json` 与钩子，它们在会话下一次从空闲开始回合时按项目配置重新加载（同一批排队回合沿用已加载的钩子，用户 `/reload` 立即生效）。`session.fork {prompt?, name?}` 通过 Daemon 的 `session/fork` 复制已提交历史（与 `/fork` 相同），可选命名并把 `prompt` 作为分叉的第一条消息启动回合；分叉仍是顶层会话；只有模型发起的分叉才另记父子关系（`session_forks`），供调用方用 `agent.*` 等待和控制，用户 `/fork` 不记。模型发起的分叉一律检查子会话不可嵌套；带 `prompt` 时再应用与 `agent.spawn` 相同的 `max_running`（运行中的模型分叉也计入）与 `max_wake_depth`，再经跨会话投递路径排队，第一条消息保留发送者与深度。`session.refine {global}`、`session.distill {goal}` 把对应 `TurnOp` 排入 Daemon 会话写者队列，在当前回合正常结束后按顺序运行；`auto.start` 在检查目标、sandbox 与预算后打开 `kind="auto"` 决定（受 `[decisions.auto]` 约束），仅用户接受后写 `goal_set`（如有覆盖）与 `auto_started`（`started_at` 在批准之后取，并为活动回合挂上时间预算截止计时器），有效 sandbox 按最新会话模式、sandbox 覆盖与保存配置计算，`auto.stop` 无需批准直接写 `auto_stopped`；`session.revert` 在当前回合内经 `kind="undo"` 决定（受 `[decisions.undo]` 约束）调用现有 `undo::undo`。这些需要人工决定的命令在 `exec --foreground` 下返回 `denied`。
 
@@ -207,11 +208,13 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 
 执行还原时，每次读写与复查都通过 `lstat` 逐级检验父目录；在发出人工确认前以及用户确认之后，系统两次将磁盘现状与记录的 `after` 状态比对。只要任一路径的内容、权限或文件类型在回合结束后被外部改动，或如今已落入忽略列表与符号链接之下，整次撤销直接在写入前全部中止，避免静默覆盖用户的后续编辑或留下一半被还原的工作区。校验全部通过后，Praxis 通过同目录临时文件写入与原子重命名还原字节和权限位，并删除本回合新建文件，从不改动历史事件、产物日志或调用 `git reset`/`git checkout`。
 
+G2 变更对比与冲突预览（`src/undo.rs`，服务于 `session/diff` 与 `session/peerHistory` 的 `diff` 参数）按 `min(seq)` 排列回合，计算 `from_turn..=to_turn`（可选 `path` 过滤）的净变更：缺少 `workspace_changed` 的回合或快照侧与 `status`（`added`/`deleted`）不符的路径写入 `missing`（同时记录逐文件 `summaries` 并从净变更中剔除，避免把后续保留版本误当成被淘汰区间的起点），前后版本不连续处写入 `gaps`。随后在不改动磁盘的前提下复用撤销同一套 `conflicts` 检查（符号链接、硬链接、大小、忽略规则、状态目录与当前内容比对），返回 `turns`、`complete`、`missing`、`gaps`、`source: "unknown"`、`conflicts`、`can_revert`、`files`（字段为 `kind` 而非 `status`）与 `summaries`。仅当 `complete` 为真、`conflicts` 为空、单回合且未指定 `path`，同时该回合正是最近一个有完整快照的可撤销回合时，`can_revert` 才为真。
+
 ## 交付给其他模块的事实
 
 ### 会话事件种类
 
-会话历史库持久化 38 种事件。`inbox_queued`、`inbox_dismissed`、`group_changed`、`unattended_limit` 以及未绑定具体回合的 `question_answered` 使用固定 `turn_id = "inbox"`；折叠与展开使用 `context-fold`；固定与解除固定使用 `context-pin`；用户在回合外设置或清除目标使用 `goal`；自主模式起停使用 `auto`；撤销待决与结算使用 `undo`；空闲时用户直接修改的 Todo 使用 `todo`；用户在回合外切换模式使用 `mode`；用户在回合外设置 sandbox 使用 `sandbox`。其中 24 种生命周期事件同时通过 `events/watch` 向看板和远程 Bridge 广播。
+会话历史库持续追加以下事件。`inbox_queued`、`inbox_dismissed`、`inbox_order`、`inbox_pause`、`group_changed`、`unattended_limit` 以及未绑定具体回合的 `question_answered` 使用固定 `turn_id = "inbox"`；折叠与展开使用 `context-fold`；固定与解除固定使用 `context-pin`；用户在回合外设置或清除目标使用 `goal`；自主模式起停使用 `auto`；撤销待决与结算使用 `undo`；空闲时用户直接修改的 Todo 使用 `todo`；用户在回合外切换模式使用 `mode`；用户在回合外设置 sandbox 使用 `sandbox`；notify-only scoped watch 通知使用 `watch`。其中 `LIFECYCLE` 定义的 33 种生命周期事件同时通过 `events/watch` 向看板和远程 Bridge 广播。
 
 用户修改 Todo、切换模式或设置 sandbox 时，会话空闲则直接写 `todo_updated`、`mode_changed` 或 `sandbox_changed`；回合进行中则作为内建 steer 条目进入收件箱，由运行中的回合在下一次模型请求前写入对应事件，并在输入末尾追加当前完整 Todo 列表、模式切换提示或有效 sandbox 说明的 note（不改写历史前缀，用户空闲修改后也会在下一次请求末尾追加同样 note）。`plan` 模式下 sandbox 强制为只读并禁用越权，plan 规则同样作为请求末尾的 note 注入而不放进系统提示。
 
@@ -223,11 +226,13 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 | `turn_failed` | 生命周期 | `reason`（失败原因说明） |
 | `question_asked` | 生命周期 | `question_id`、`from`、`text` |
 | `question_answered` | 生命周期 | `question_id`、`text` |
-| `inbox_queued` | 生命周期 | `text`，可选 `images`（图片引用，格式同 `user_message`）、`origin`、`from`、`from_name`、`question_id`、`replaces` |
+| `inbox_order` | 生命周期 | `{seq: order_seq}` 排队顺序映射（`inbox/move` 写入） |
+| `inbox_pause` | 生命周期 | `paused`（布尔值，`inbox/pause`、`inbox/resume` 写入） |
+| `inbox_queued` | 生命周期 | `text`，可选 `images`（图片引用，格式同 `user_message`）、`origin`、`from`、`from_name`、`question_id`、`replaces`、`order_seq`、`paused`、`sender_managed` |
 | `inbox_steered` | 生命周期 | `text`、`target_turn`，可选 `images`（图片引用，格式同 `user_message`）、`origin`、`from`、`from_name`、`replaces` |
 | `inbox_redirected` | 生命周期 | `text`、`target_turn`，可选 `images`（图片引用，格式同 `user_message`）、`origin`、`from`、`from_name` |
-| `inbox_dismissed` | 生命周期 | `source_seq` |
-| `decision_opened` | 生命周期 | `decision_id`、`kind`（`write`、`undo`、`auto`、`question` 或 `escalate`）、`summary`、`paths`、`diff`（`escalate` 时 `paths` 为空、`diff` 为程序正文；`auto` 时 `paths` 为空、`diff` 为目标、预算与可选检查命令），`question` 另带 `questions`，配置了超时时含 `expires_at`、`on_timeout` |
+| `inbox_dismissed` | 生命周期 | `source_seq`，可选 `replaced_by`、`origin` |
+| `decision_opened` | 生命周期 | `decision_id`、`kind`（`write`、`undo`、`auto`、`question` 或 `escalate`）、`summary`、`paths`、`diff`（`escalate` 时 `paths` 为空、`diff` 为程序正文；`auto` 时 `paths` 为空、`diff` 为目标、预算与可选检查命令），`question` 另带 `questions`（支持 `type="form"` 表单），配置了超时时含 `expires_at`、`on_timeout` |
 | `decision_resolved` | 生命周期 | `decision_id`、`accepted`，可选 `answers`、`origin`（超时自动应答时为 `{"channel": "timeout"}`） |
 | `agent_spawned` | 生命周期 | `childSessionId`、`name`、`detached` |
 | `group_changed` | 生命周期 | `session_id`、`group` |
@@ -237,32 +242,61 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 | `goal_cleared` | 生命周期 | 无 |
 | `auto_started` | 生命周期 | `budget`（`turns`、可选 `time_ms` 与 `cost_usd`）、`started_at`（分叉时不复制） |
 | `auto_stopped` | 生命周期 | `reason`（分叉时不复制） |
+| `quota_parked` | 生命周期 | `resume_at`、`reason`、`schedule_id`、`park_count`（限流停放并登记一次性 `quota-park` 定时唤醒） |
 | `mode_changed` | 生命周期 | `mode`（`build` 或 `plan`） |
-| `sandbox_changed` | 生命周期 | `mode`（`workspace-write`、`read-only` 或 `off`）与 `approval`（`on-request` 或 `never`）；会话覆盖不改 `network` 与 `writable_roots`，plan 模式强制 `read-only` 与 `approval = never` |
+| `sandbox_changed` | 生命周期 | `mode`（`workspace-write`、`read-only` 或 `off`）与 `approval`（`on-request` 或 `never`）；会话覆盖不改 `network`、`gpu` 与 `writable_roots`，plan 模式强制 `read-only` 与 `approval = never` |
 | `process_started` | 生命周期 | `id`（产物编号）、`command`、`started_at`（Unix 毫秒时间戳）；`process.start` 启动后台进程时写入（分叉时不复制） |
 | `process_exited` | 生命周期 | `id`、`exitCode`（整数或 `null`）、`ended_at`（Unix 毫秒时间戳），可选 `unknown`（崩溃恢复补写为 `true`）；后台进程退出、被停止或回合结束清理时写入（分叉时不复制） |
+| `job_started` | 生命周期 | `id`、`name`、`command`、`cwd`、`pid`、`outputId`、`wake`、`started_at`；`jobs.start` 启动跨回合持久作业时写入（分叉时不复制） |
+| `job_exited` | 生命周期 | `id`、`name`、`state`（`succeeded`、`failed`、`stopped` 或 `interrupted`）、`exitCode`、`reason`、`stoppedBy`、`wake`、`wakeStatus`、`ended_at`（分叉时不复制） |
+| `session_notice` | 生命周期 | `text`、`level`（`info`/`warn`/`error`），程序通知含 `execution_id`、`created_at`；notify-only scoped watch 通知另含 `from`（`watch:<id>`）、`source_session`、`source_kind`、`source_turn`、`source_cursor`、`source_id` |
+| `result_published` | 生命周期 | `id`、`session_id`、`turn_id`、`title`、`text`、`artifacts`、`created_at`（同步写入 `published_results` 表） |
+| `ui_panel` | 生命周期 | `id`、`session_id`、`turn_id`、`key`、`title`、`body`、`actions`、`revision`、`updated_at`（`ui/panels` 按 `id` 聚合最新状态） |
+| `agent_report` | 生命周期 | `summary`、`validation`、`blockers`（`report.submit` 写入，供 `recap`、`search` 与自动完成通知摘要使用） |
 | `user_message` | 对话内容 | `role`、`content`，可选 `source_seq`、`origin`、`from`、`from_name`、`depth`、`kind`、`question_id`、`images`（`[{sha256, mime, width, height, name?}]`，图片内容在 `<state_dir>/blobs/<sha256>.<扩展名>`，同一内容只存一份） |
+| `tool_images` | 对话内容 | `images`（`image.show` 写入，引用格式同 `user_message`） |
 | `model_output` | 对话内容 | 模型输出项 JSON 数组 |
-| `model_usage` | 对话计量 | `at`（写入时刻的 Unix 毫秒时间戳）、`purpose`、`input_tokens`、`cached_input_tokens`、`cache_creation_tokens`、`output_tokens`、`cost_usd`、`first_token_ms`。`at` 之前写入的旧记录没有该字段：按时间窗口统计时只计入带 `at` 的事件，全量统计计入所有记录 |
-| `execution_started` | 程序执行 | 模型调用为 `execution_id`、`call_id`；用户运行的程序（`Execute` 回合）以 `python`、`command` 代替 `call_id` |
-| `execution_finished` | 程序执行 | `call_id`、`output`，可选 `execution_id`、`operations`、`duration_ms`、`error`、`unknown`（执行前拒绝不含前三项；崩溃恢复沿用 `execution_started` 的字段并加 `unknown`、`output`）。带 `command` 的记录在恢复上下文时变为一条用户侧说明，内容为所运行的程序与结果 |
+| `model_usage` | 对话计量 | `at`（写入时刻的 Unix 毫秒时间戳）、`model`、`purpose`、`input_tokens`、`cached_input_tokens`、`cache_creation_tokens`、`output_tokens`、`cost_usd`、`first_token_ms`。`at` 之前写入的旧记录没有该字段：按时间窗口统计时只计入带 `at` 的事件，全量统计计入所有记录 |
+| `execution_started` | 程序执行 | 模型调用为 `execution_id`、`call_id`、`tool`；用户运行的程序（`Execute` 回合）以 `python`、`command` 代替 `call_id` |
+| `execution_finished` | 程序执行 | `call_id`、`output`，可选 `execution_id`、`operations`、`duration_ms`、`exit_code`、`timed_out`、`error`、`unknown`（执行前拒绝不含前三项；崩溃恢复沿用 `execution_started` 的字段并加 `unknown`、`output`）。带 `command` 的记录在恢复上下文时变为一条用户侧说明，内容为所运行的程序与结果 |
 | `context_fold` | 工作视图 | `through` |
 | `message_pinned` | 工作视图 | `source_seq` |
 | `message_unpinned` | 工作视图 | `source_seq` |
-| `context_compact` | 检查点 | `from_seq`、`to_seq`、`summary`、`tail_start_seq`；回合内压缩另有 `auto`（Core 按阈值自动压缩时为 `true`） |
+| `context_compact` | 检查点 | `from_seq`、`to_seq`、`summary`、`tail_start_seq`、`reason`、`auto`、`emergency`、`start_seq`、`estimated_before`、`estimated_after`、`duration_ms` |
 | `context_compact_requested` | 工作视图 | 可选 `instructions`（模型调用 `praxis.context.compact()` 的登记，下一次模型请求前由 Core 执行） |
-| `model_retry` | 通知 | `attempt`、`delay_ms`、`error` |
+| `compact_started` | 检查点 | `reason`（`应急`/`模型请求`/`自动`/`手动`）、`auto`、`emergency` |
+| `compact_failed` | 检查点 | 同 `compact_started` 并带 `start_seq`、可选 `estimated_before`/`estimated_after`、`duration_ms`、`error` |
+| `compact_skipped` | 检查点 | 同 `compact_started` 并带 `start_seq`、`estimated_before`、`estimated_after`、`duration_ms`（摘要未变小时写入） |
+| `artifact_added` | 产物视图 | `id`、`session_id`、`turn_id`、`name`、`mime`、`size`、`sha256`、`created_at` |
+| `ui_table` | 展示 | `id`、`session_id`、`turn_id`、`title`、`columns`、`rows`、`execution_id`、`created_at` |
+| `progress_updated` | 展示 | `key`、`label`、`current`、`total`、`execution_id`、`updated_at`（分叉时不复制） |
+| `model_retry` | 通知 | `attempt`、`max_attempts`、`delay_ms`、`retry_at`（Unix 毫秒，有延迟时写入）、`error`，可选 `failover` |
 | `todo_updated` | 工作视图 | `items`（每项 `id`、`text`、`status`，`status` 为 `pending`、`in_progress` 或 `done`；每次替换整个列表） |
 | `workspace_changed` | 撤销异常 | `turn_id`、`files`（每项 `path`、`status`：`added`、`deleted`、`modified` 或 `mode`，`added`、`removed` 行数，`binary`，`diff` 为带 3 行上下文的统一 diff 或 `null`，`truncated`）；回合结束、工作区快照完成且有文件变化时写入一条，没有变化不写。一条事件的 diff 文本总计最多 256 KB，超出的文件只留行数并置 `truncated`；二进制或非 UTF-8 文件置 `binary` 且无 diff |
 | `workspace_snapshot_unavailable` | 撤销异常 | `error` |
 | `hook_output` | 钩子 | `event`、`text`；回合结束时钩子的输出，或没有模型读取的钩子输出，只展示给用户 |
 
+### 状态库结构（v19）
+
+`history::connect` 将 `history.db` 迁移至 `PRAGMA user_version = 19`。`migrations/012.sql`–`017.sql` 对应的表与列变更如下：
+
+| 版本 | 迁移文件 | 变更 |
+| --- | --- | --- |
+| 14 | `012.sql` | `notifies` 增加 `automatic`（默认 `0`）；自动完成回调按 holder 去重并发送截断摘要（优先使用 `agent_report` 摘要，保留 `worktree` 后缀） |
+| 15 | `013.sql` | 新增 `jobs` 表及 `jobs_session_created` 索引，记录跨回合持久作业状态、日志路径与唤醒状态（`none`/`pending`/`delivered`/`skipped`） |
+| 16 | `014.sql` | `artifacts` 扩展 `name`、`mime`、`turn_id`、`sha256`、`created_at` 与 `artifacts_session_turn` 索引；新增 `published_results` 表及 `published_results_session` 索引 |
+| 17 | `015.sql` | 新增 `schedule_runs` 表及 `schedule_runs_plan`、`schedule_runs_target` 索引，并在 `events` 上新增 `schedule_delivery`、`schedule_turn` 索引 |
+| 18 | `016.sql` | `sessions` 增加 `read_through`（迁移时回填为各会话 `MAX(seq)`；分叉与导入时初始化为新会话 `MAX(seq)`），未读统计排除 `compact-*` 回合 |
+| 19 | `017.sql` | 移除 `watches_pair` 唯一索引，`watches` 增加 `source_id`、`prompt`、`last_cursor`、`created_at`、`scoped` 与 `watches_target` 索引；不建 `watch_deliveries` 表，投递去重复用 `events` 中的 `inbox_queued`（`payload.from`）与 `session_notice`（`payload.from` + `payload.source_cursor`） |
+
+`src/history/recap.rs` 提供只读视图 `recap`（目标、Todo、各关键事件最新一条与最近活动时间）与 `compactions`（按 `seq < before` 取最近 `limit` 条 `context_compact`、`compact_failed`、`compact_skipped` 并按正序返回，`limit` 限 `1..=100`）；`src/history/search.rs` 在 `user_message`（`question`）、`turn_finished`（`answer`）、`agent_report`（`report`）、`turn_failed` 与 `execution_finished` 错误前 512 字符（`error`）上做大小写不敏感子串检索，排除 `compact-*`，且不触发对端完成确认。
+
 ### 标识约定
 
 | 标识 | 作用域与语义 |
 | --- | --- |
-| `session_id` | 会话标识（连同快照、产物、回调、通知、问题与待决定事项编号均使用小写连字符 UUID v4） |
-| `turn_id` | 回合标识（顺序号 `t1`、`t2`…，或固定/专用回合 `inbox`、`undo`、`context-fold`、`context-pin`、`goal`、`auto`、`mode`、`sandbox`、`compact-...`） |
+| `session_id` | 会话标识（连同快照、产物、作业、发布结果、回调、通知、问题与待决定事项编号均使用小写连字符 UUID v4） |
+| `turn_id` | 回合标识（顺序号 `t1`、`t2`…，或固定/专用回合 `inbox`、`undo`、`context-fold`、`context-pin`、`goal`、`auto`、`mode`、`sandbox`、`watch`、`compact-...`） |
 | `seq`、`cursor` | 单会话内已提交事件的递增序号，以及跨全部会话的全局存储顺序号 |
 | `at` | 事件写入时间，RFC 3339 本地时间字符串（如 `2026-12-16T20:46:03-05:00`）；迁移前写入的事件为空串。TUI 用它在用户消息和每轮回复的第一个「助手」标题后显示时间 |
 | `call_id`、`execution_id` | 模型发出的调用标识与宿主生成的执行顺序标识（如 `e1`） |

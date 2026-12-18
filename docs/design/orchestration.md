@@ -21,7 +21,7 @@ Praxis 的 Daemon 持有所有会话，TUI 能够同时观测全部进度，模�
 
 子会话以该 worktree 为实际 `workspace`，同时与主检出共用同一个 `project`（git common dir 设了 `core.worktree` 时按它解析，否则取公共目录上级），因此自动沿用主检出的项目信任；模型、执行设置与显式 `--config` 路径均继承自父会话，撤销快照也只覆盖该 worktree。
 
-子会话完成回合时，回传通知附带分支名与相对起点的提交数量，由父会话或用户决定如何合入（Daemon 不自动合并）。用户可执行 `praxis session <ID> worktree remove`（对应 RPC `session/worktreeRemove`）清理目录：若该子会话正有活动回合或撤销操作，请求返回 `busy` 拒绝删除；若存在未提交修改或相对父工作区 `HEAD` 未合并的提交，须加 `--force` 才移除。移除后 Git 分支继续保留，会话记录将 `workspace` 指回父工作区并保留历史只读查询，对其再次发起回合、排队或跨会话发消息则返回 `invalid`。
+子会话完成回合时，回传通知附带分支名与相对起点的提交数量，由父会话或用户决定如何合入（Daemon 不自动合并）。`await session.worktree()`（调用 `session.history` 的 `view="worktree"`，Daemon 另暴露 `Read` 权限的 `session/worktree` RPC）返回 `{session_id, parent, project, workspace, branch, head, base, unmerged, dirty, status, changes, jobs}`，其中 `jobs` 列出当前 `cwd` 位于该 worktree 下且状态为 `starting` 或 `running` 的持久作业。用户可执行 `praxis session <ID> worktree remove`（对应 RPC `session/worktreeRemove`）清理目录：若该子会话正有活动回合或撤销操作，或 `worktree::occupants` 检测到仍有 `starting`/`running` 的持久作业占用该目录，请求返回 `busy` 拒绝删除；若存在未提交修改或相对父工作区 `HEAD` 未合并的提交，须加 `--force` 才移除。移除后 Git 分支继续保留，会话记录将 `workspace` 指回父工作区并保留历史只读查询，对其再次发起回合、排队或跨会话发消息则返回 `invalid`。
 
 ## 提问
 
@@ -71,6 +71,17 @@ TUI 支持在同一窗口以多标签页并行开启多个会话，标签栏位�
 当同时跟进多个会话时，`Ctrl+G` 或 `/board` 进入备用屏幕看板总览同一 `project` 下的全部会话。左栏按组分区并在组内按父子关系缩进（无分组会话排在最后），结合 `events/watch` 实时更新每行的名字、当前状态（等待决定、执行语言与耗时、生成中、等待模型、运行中、已达无人值守上限、失败或空闲）、唤醒深度、无人值守计数、待交付数与子会话计数。
 
 右栏默认追踪选中会话的实时进度（调用 `session/subscribe` 并按右栏宽度格式化记录）；按 `Tab` 切换到分格模式后可用 `Space` 勾选最多 4 个会话并排观察。在看板中可直接按 `Enter` 于标签页打开、`m` 排队发消息、`s` 发送 `steer` 补充、`x` 取消活动回合、`a` 应答当前待决定事项，按 `Esc` 返回主界面。
+
+## 可恢复双 Agent 工作流示例（`praxis-workflow`）
+
+内置技能 `praxis-workflow`（源文件 [`src/skills/builtin/praxis-workflow/SKILL.md`](../../src/skills/builtin/praxis-workflow/SKILL.md) 与 [`review.py`](../../src/skills/builtin/praxis-workflow/review.py)）展示如何仅用现有原语在父会话 Python 解释器中组合可跨回合恢复的协作审查，不增加运行时 DAG 引擎。
+
+`review(folder, *, task=None, roles=None, goal=None, check=None, comparison=None, questions=())` 在原 Daemon 父会话中单写者执行，通过写入 `.tmp` 后 `replace` 的方式把进度原子落盘到 `<folder>/progress.json`（恢复时校验 `owner == praxis.self.id` 与 `task` 一致；解释器重启后需重新加载定义）：
+
+1. **派发**：创建唯一组 `review-<12 位 hex>`，对两个角色逐个先写入 `"session": None` 再调用 `praxis.spawn(..., group=group.name, detach=True, notify=False)` 并回填 `peer.id`。若派发中断留下 `None`，恢复时报错要求先核对 `await group.members()` 再继续，避免重复派生。
+2. **等待与取证**：确认每个子会话的原 `turn_id` 后通过 `group.wait(any=True)` 等待结束，拉取 `peer.report(turn_id=turn)` 与 `peer.calls(turn_id=turn, limit=5)`（若 `report.validation` 为空且有 `outputId`，补读 `(await call.output.tail(20)).lines`），保存为 `report-1.json` 与 `report-2.json`。
+3. **验证作业**：传入 `check` 时先写 `"job": None`，再调用 `praxis.jobs.start(check, name=group.name)` 并保存 `job.id`，通过 `job.wait()` 与 `job.read(tail_bytes=4096)` 收集输出写入 `verification.json`；若记录为 `None`，恢复时要求先用 `praxis.jobs.list()` 核对同名作业。
+4. **发布结果**：传入 `comparison` 时先写 `"result": None`，再调用 `praxis.publish(state["goal"], text=text, files=[report-1.json, report-2.json, verification.json])` 并保存回执 `{id, session, turn, artifacts}`。已完成时再次调用 `await review(folder)` 直接返回该回执；若中断在 `"result": None`，报错提示先检查父会话已发布结果，避免重复发布。
 
 ## 宿主请求与命令
 
