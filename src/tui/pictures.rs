@@ -20,6 +20,8 @@ pub struct Pictures {
     pub viewport_rows: u16,
     pub regions: Vec<(Rect, ImageRef)>,
     pub preview: Option<ImageRef>,
+    pub feedback: Option<String>,
+    clipboard: Option<arboard::Clipboard>,
     pub zoom: u16,
     pub offset: (u16, u16),
     files: HashMap<String, DynamicImage>,
@@ -41,6 +43,8 @@ impl Pictures {
             viewport_rows: 0,
             regions: Vec::new(),
             preview: None,
+            feedback: None,
+            clipboard: None,
             zoom: 1,
             offset: (0, 0),
             files: HashMap::new(),
@@ -84,9 +88,38 @@ impl Pictures {
     }
 
     pub fn open(&mut self, image: ImageRef) {
+        self.feedback = None;
         self.preview = Some(image);
         self.zoom = 1;
         self.offset = (0, 0);
+    }
+
+    pub fn export(&mut self, copy: bool, dir: &std::path::Path) -> crate::Result<String> {
+        let image = self.preview.as_ref().ok_or("没有预览图片")?;
+        let file = self.files.get(&image.sha256).ok_or("图片尚未加载")?;
+        if copy {
+            // X11 and Wayland clipboard owners must stay alive after set_image.
+            let mut clipboard = arboard::Clipboard::new()?;
+            clipboard.set_image(arboard::ImageData {
+                width: file.width() as usize,
+                height: file.height() as usize,
+                bytes: file.to_rgba8().into_raw().into(),
+            })?;
+            self.clipboard = Some(clipboard);
+            Ok("图片已复制".into())
+        } else {
+            let hash: String = image
+                .sha256
+                .chars()
+                .filter(char::is_ascii_hexdigit)
+                .take(12)
+                .collect();
+            let path = dir.join(format!("praxis-{hash}.png"));
+            let mut out = std::io::BufWriter::new(std::fs::File::create_new(&path)?);
+            file.write_to(&mut out, image::ImageFormat::Png)?;
+            std::io::Write::flush(&mut out)?;
+            Ok(format!("已保存 {}", path.display()))
+        }
     }
 
     pub fn cycle(&mut self, image: &ImageRef) {
@@ -193,7 +226,7 @@ mod tests {
     #[test]
     fn a_partial_preview_keeps_the_visible_half() {
         let mut pics = Pictures::new();
-        let im = image("split");
+        let im = image("ab12");
         let pixels = image::RgbImage::from_fn(8, 8, |_, y| {
             if y < 4 {
                 image::Rgb([255, 0, 0])
@@ -202,6 +235,12 @@ mod tests {
             }
         });
         pics.insert(im.sha256.clone(), Some(pixels.into()));
+        pics.open(im.clone());
+        let temp = tempfile::tempdir().unwrap();
+        pics.export(false, temp.path()).unwrap();
+        let saved = image::open(temp.path().join("praxis-ab12.png")).unwrap();
+        assert_eq!(saved.to_rgb8()[(0, 7)], image::Rgb([0, 0, 255]));
+        assert!(pics.export(false, temp.path()).is_err());
         let rect = Rect::new(0, 0, 8, 2);
         let mut buf = Buffer::empty(rect);
         for (skip, color) in [

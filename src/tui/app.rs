@@ -412,7 +412,14 @@ impl App {
         }
         if self.pictures.preview.is_some() {
             let pics = &mut self.pictures;
+            pics.feedback = None;
             match key.code {
+                KeyCode::Char(ch @ ('c' | 's')) if key.modifiers.is_empty() => {
+                    pics.feedback = Some(
+                        pics.export(ch == 'c', std::path::Path::new("."))
+                            .unwrap_or_else(|err| err.to_string()),
+                    );
+                }
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => pics.preview = None,
                 KeyCode::Char('+' | '=') => pics.zoom = (pics.zoom + 1).min(8),
                 KeyCode::Char('-') => pics.zoom = pics.zoom.saturating_sub(1).max(1),

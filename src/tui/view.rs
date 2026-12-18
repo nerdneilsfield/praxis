@@ -2873,11 +2873,15 @@ fn preview(pics: &mut pictures::Pictures, image: ImageRef, area: Rect, buffer: &
     pics.offset.0 = pics.offset.0.min(size.0 - cw);
     pics.offset.1 = pics.offset.1.min(size.1 - ch);
     pics.draw(&image, rect, size, pics.offset, buffer);
+    if let Some(note) = &pics.feedback {
+        footer(buffer, area, note);
+        return;
+    }
     footer(
         buffer,
         area,
         &format!(
-            "{}×{} · {}× · +/- 缩放 · 方向键移动 · Esc 返回",
+            "{}×{} · {}× · +/- 缩放 · 方向键移动 · c 复制 · s 保存 · Esc 返回",
             image.width, image.height, pics.zoom
         ),
     );
