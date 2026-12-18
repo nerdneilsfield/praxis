@@ -202,6 +202,11 @@ pub(crate) enum Request {
     /// message arrives for this session.
     #[serde(rename = "sleep")]
     Sleep { duration: u64 },
+    #[serde(rename = "session.inbox")]
+    SessionInbox {
+        session: String,
+        operation: crate::rpc::types::SenderAction,
+    },
     #[serde(rename = "session.delivery")]
     SessionDelivery {
         session: String,

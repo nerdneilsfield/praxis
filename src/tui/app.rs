@@ -681,6 +681,15 @@ impl App {
             && let Some(&(_, option)) = self.layout.options.iter().find(|(y, _)| *y == mouse.row)
         {
             let id = self.tabs[self.active].id;
+            if matches!(self.popups.last(), Some(Popup::Inbox(_))) {
+                let key = match (mouse.column as usize).checked_sub(option) {
+                    Some(0..=5) => 'p',
+                    Some(7..=12) => 'K',
+                    Some(14..=19) => 'J',
+                    _ => return Vec::new(),
+                };
+                return self.key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
+            }
             let effects = self.tabs[self.active].click(option);
             return self.absorb(id, effects);
         }

@@ -2467,6 +2467,51 @@ fn quota_parked_and_failover_events_update_notices_and_countdown() {
 }
 
 #[test]
+fn queue_controls_follow_identity_across_remote_move() {
+    let mut app = app();
+    app.begin(Some("t1".into()));
+    app.apply(event(2, "inbox", "inbox_queued", json!({"text":"A"})));
+    app.apply(event(3, "inbox", "inbox_queued", json!({"text":"B"})));
+    app.open_inbox();
+    app.key(key(KeyCode::Down));
+    let up = KeyEvent::new(KeyCode::Up, KeyModifiers::ALT | KeyModifiers::SHIFT);
+    for k in [up, key(KeyCode::Char('K'))] {
+        assert!(matches!(
+            app.key(k).as_slice(),
+            [(
+                _,
+                Effect::Send(
+                    super::state::InboxAction::Control {
+                        seq: Some(3),
+                        before: Some(2),
+                        ..
+                    },
+                    _
+                )
+            )]
+        ));
+    }
+    app.apply(event(4, "inbox", "inbox_order", json!({"2":3,"3":2})));
+    app.apply(event(5, "inbox", "inbox_pause", json!({"paused":true})));
+    assert!(matches!(
+        app.key(key(KeyCode::Char('p'))).as_slice(),
+        [(
+            _,
+            Effect::Send(
+                super::state::InboxAction::Control {
+                    action: "inbox/resume",
+                    ..
+                },
+                _
+            )
+        )]
+    ));
+    app.key(key(KeyCode::Enter));
+    assert_eq!(app.queue_edit.as_ref().unwrap().seq, 3);
+    assert_eq!(app.queue_edit_position(), Some((1, 2)));
+}
+
+#[test]
 fn inline_queue_browse_edit_popup_and_drop_preserve_draft_and_order() {
     let mut app = app();
     let id = app.tabs()[app.active()].id;

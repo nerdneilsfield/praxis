@@ -69,6 +69,42 @@ pub fn document() -> Value {
         .subschema_for::<types::InboxQueueResult>()
         .to_value();
     add("inbox/queue", p, r);
+    add(
+        "session/inbox",
+        generator
+            .subschema_for::<types::SenderInboxParams>()
+            .to_value(),
+        generator
+            .subschema_for::<types::SessionPendingResult>()
+            .to_value(),
+    );
+    add(
+        "inbox/move",
+        generator
+            .subschema_for::<types::InboxMoveParams>()
+            .to_value(),
+        generator
+            .subschema_for::<types::SessionPendingResult>()
+            .to_value(),
+    );
+    add(
+        "inbox/resume",
+        generator
+            .subschema_for::<types::SessionIdParams>()
+            .to_value(),
+        generator
+            .subschema_for::<types::SessionPendingResult>()
+            .to_value(),
+    );
+    add(
+        "inbox/pause",
+        generator
+            .subschema_for::<types::SessionIdParams>()
+            .to_value(),
+        generator
+            .subschema_for::<types::SessionPendingResult>()
+            .to_value(),
+    );
 
     let p = generator
         .subschema_for::<types::InboxSteerParams>()

@@ -806,6 +806,29 @@ class Delivery:
         return await self._refresh(True)
 
 
+class _Inbox:
+    """只管理当前发送者发往目标会话的排队消息。每次返回 paused 和 pending。"""
+
+    def __init__(self, target):
+        self._target = target
+
+    async def _request(self, action, **fields):
+        return await _call("session.inbox", session=self._target,
+                           operation=dict(action=action, **fields))
+
+    async def list(self):
+        return await self._request("list")
+
+    async def edit(self, seq, text):
+        return await self._request("edit", seq=seq, text=text)
+
+    async def move(self, seq, before=None):
+        return await self._request("move", seq=seq, before=before)
+
+    async def remove(self, seq):
+        return await self._request("remove", seq=seq)
+
+
 class Session:
     """一个会话的句柄。只保存 id，下一个代码块里仍可调用。"""
 
@@ -814,6 +837,7 @@ class Session:
         self.name = name
         self._wire_id = id if wire_id is None else wire_id
         self._self = _self
+        self.inbox = _Inbox(self._wire_id)
 
     async def status(self):
         """返回 Status，并把 name 更新为宿主当前记录的名字。"""

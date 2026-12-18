@@ -586,6 +586,30 @@ pub struct InboxRedirectResult {
     pub duplicate: Option<bool>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InboxMoveParams {
+    pub session_id: String,
+    pub workspace: Option<String>,
+    pub origin: Option<Origin>,
+    pub seq: i64,
+    pub before: Option<i64>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "action", rename_all = "lowercase")]
+pub enum SenderAction {
+    List,
+    Edit { seq: i64, text: String },
+    Move { seq: i64, before: Option<i64> },
+    Remove { seq: i64 },
+}
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SenderInboxParams {
+    pub session_id: String,
+    pub target: String,
+    pub operation: SenderAction,
+}
+
 /// Parameters for `inbox/dismiss` and `inbox/delivery`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct InboxDismissParams {
@@ -812,6 +836,7 @@ pub struct SessionReplyResult {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionPendingResult {
     pub session_id: String,
+    pub paused: bool,
     pub pending: Vec<InboxEntry>,
 }
 

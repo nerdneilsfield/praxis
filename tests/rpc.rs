@@ -1188,52 +1188,114 @@ async fn a_queued_image_is_pending_and_reaches_the_next_model_request() -> Resul
     let first_req = gateway.next_request().await?;
     assert!(image_parts(&first_req).is_empty(), "{first_req}");
 
-    let queued: InboxQueueResult = client
-        .request(
-            "inbox/queue",
-            InboxQueueParams {
-                session_id: first.session_id.clone(),
-                text: "queued [image #1]".into(),
-                images: vec![image.clone()],
-                replaces: None,
-                preserve_paused: false,
-                replace_images: false,
-                workspace: Some(ws_str),
-                model: Some("rpc-test".into()),
-                base_url: Some(gateway.base_url()),
-                config: Some(cfg_str),
-                client_msg_id: None,
-                origin: None,
-            },
-        )
-        .await?;
-    assert!(queued.turn_id.is_none());
-
-    let pending: SessionPendingResult = client
-        .request(
-            "session/pending",
-            SessionIdParams {
-                session_id: first.session_id.clone(),
-                workspace: None,
-                config: None,
-                origin: None,
-            },
-        )
-        .await?;
-    assert_eq!(pending.pending.len(), 1);
-    assert_eq!(pending.pending[0].images.len(), 1);
-    assert_eq!(
-        pending.pending[0].images[0].name.as_deref(),
-        Some("queued.png")
-    );
-
+    let id = json!({"session_id":first.session_id});
+    let enqueue = |text: &str| json!({"session_id":first.session_id,"text":text,"workspace":ws_str,"config":cfg_str});
+    let a: InboxQueueResult = client.request("inbox/queue", enqueue("queue A")).await?;
+    let mut b = enqueue("queued [image #1]");
+    b["images"] = json!([image]);
+    let queued: InboxQueueResult = client.request("inbox/queue", b).await?;
+    let c: InboxQueueResult = client.request("inbox/queue", enqueue("queue C")).await?;
+    let paused: SessionPendingResult = client.request("inbox/pause", id.clone()).await?;
+    assert!(paused.paused);
     gateway.respond(final_answer("first reply"))?;
     wait_turn_finished(&mut sub, &first.turn_id).await?;
+    let other = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "queue-other",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let moved: SessionPendingResult = other
+        .request(
+            "inbox/move",
+            json!({"session_id":first.session_id,"seq":c.seq,"before":a.seq}),
+        )
+        .await?;
+    assert_eq!(moved.pending[0].seq, c.seq);
+    let mut edit = enqueue("edited [image #1]");
+    edit["replaces"] = json!(queued.seq);
+    edit["preserve_paused"] = json!(true);
+    let edited: InboxQueueResult = client.request("inbox/queue", edit).await?;
+    let pending: SessionPendingResult = other.request("session/pending", id.clone()).await?;
+    assert!(pending.paused);
+    assert_eq!(
+        pending.pending.iter().map(|m| m.seq).collect::<Vec<_>>(),
+        [c.seq, a.seq, edited.seq]
+    );
+    assert_eq!(
+        pending.pending[2].images[0].name.as_deref(),
+        Some("queued.png")
+    );
+    let sender = |operation: Value| {
+        json!({
+            "session_id":first.session_id, "target":first.session_id, "operation":operation
+        })
+    };
+    let denied = other
+        .request::<_, SessionPendingResult>(
+            "session/inbox",
+            sender(json!({"action":"remove","seq":a.seq})),
+        )
+        .await;
+    assert!(denied.is_err());
+    let sent:Value=client.request("session/send",json!({
+        "session_id":first.session_id, "target":first.session_id, "text":"own", "how":"queue"
+    })).await?;
+    let peer: SessionCreateResult = client
+        .request(
+            "session/create",
+            json!({"workspace":ws_str,"config":cfg_str}),
+        )
+        .await?;
+    let denied = other
+        .request::<_, SessionPendingResult>(
+            "session/inbox",
+            json!({
+                "session_id":peer.session_id,"target":first.session_id,
+                "operation":{"action":"remove","seq":sent["seq"]}
+            }),
+        )
+        .await;
+    assert!(denied.is_err());
+    let own: SessionPendingResult = client
+        .request(
+            "session/inbox",
+            sender(json!({"action":"edit","seq":sent["seq"],"text":"updated"})),
+        )
+        .await?;
+    assert_eq!(own.pending.len(), 1);
+    assert_eq!(own.pending[0].text, "updated");
+    let empty: SessionPendingResult = client
+        .request(
+            "session/inbox",
+            sender(json!({"action":"remove","seq":own.pending[0].seq})),
+        )
+        .await?;
+    assert!(empty.pending.is_empty());
+    let retained:Value=client.request("session/send",json!({
+        "session_id":peer.session_id, "target":first.session_id, "text":"retain only", "how":"steer"
+    })).await?;
+    assert_eq!(retained["state"], "retained");
+    let resumed: SessionPendingResult = other.request("inbox/resume", id.clone()).await?;
+    assert!(!resumed.paused);
+    for expected in ["queue C", "queue A"] {
+        let turn = wait_turn_started(&mut sub).await?;
+        let request = gateway.next_request().await?;
+        assert!(request.to_string().contains(expected), "{request}");
+        assert!(image_parts(&request).is_empty());
+        gateway.respond(final_answer("reply"))?;
+        wait_turn_finished(&mut sub, &turn).await?;
+    }
     let queued_turn = wait_turn_started(&mut sub).await?;
     let queued_req = gateway.next_request().await?;
+    assert!(queued_req.to_string().contains("edited [image #1]"));
     assert_eq!(image_parts(&queued_req), vec![data_url]);
     gateway.respond(final_answer("queued reply"))?;
     wait_turn_finished(&mut sub, &queued_turn).await?;
+    let rest: SessionPendingResult = client.request("session/pending", id).await?;
+    assert_eq!(rest.pending.len(), 1);
+    assert_eq!(rest.pending[0].seq, retained["seq"]);
     Ok(())
 }
 

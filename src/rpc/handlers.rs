@@ -501,6 +501,78 @@ pub(super) fn inbox_redirect(
     Ok(to_result(&turn_id, seq))
 }
 
+fn manage_queue(
+    svc: &Service,
+    id: &str,
+    sender: Option<&str>,
+    action: daemon::QueueAction,
+) -> std::result::Result<SessionPendingResult, ErrorObjectOwned> {
+    daemon::queue_control(svc, id, sender, action)
+        .map_err(|e| map_op_err(daemon::OpError::classify(e)))
+}
+
+pub(super) fn sender_inbox(
+    svc: &Service,
+    p: super::types::SenderInboxParams,
+) -> std::result::Result<SessionPendingResult, ErrorObjectOwned> {
+    use super::types::SenderAction::*;
+    let id = daemon::caller_target_op(svc, &p.session_id, &p.target).map_err(map_op_err)?;
+    let action = match p.operation {
+        List => daemon::QueueAction::List,
+        Edit { seq, text } => daemon::QueueAction::Edit(seq, text),
+        Move { seq, before } => daemon::QueueAction::Move(seq, before),
+        Remove { seq } => daemon::QueueAction::Remove(seq),
+    };
+    manage_queue(svc, &id, Some(&p.session_id), action)
+}
+
+pub(super) fn inbox_pause(
+    svc: &Service,
+    p: super::types::SessionIdParams,
+) -> std::result::Result<SessionPendingResult, ErrorObjectOwned> {
+    authorize_session(
+        svc,
+        p.origin.as_ref(),
+        Permission::Message,
+        &p.session_id,
+        p.workspace.as_deref(),
+    )?;
+    manage_queue(svc, &p.session_id, None, daemon::QueueAction::Pause(true))
+}
+
+pub(super) fn inbox_resume(
+    svc: &Service,
+    p: super::types::SessionIdParams,
+) -> std::result::Result<SessionPendingResult, ErrorObjectOwned> {
+    authorize_session(
+        svc,
+        p.origin.as_ref(),
+        Permission::Message,
+        &p.session_id,
+        p.workspace.as_deref(),
+    )?;
+    manage_queue(svc, &p.session_id, None, daemon::QueueAction::Pause(false))
+}
+
+pub(super) fn inbox_move(
+    svc: &Service,
+    p: super::types::InboxMoveParams,
+) -> std::result::Result<SessionPendingResult, ErrorObjectOwned> {
+    authorize_session(
+        svc,
+        p.origin.as_ref(),
+        Permission::Message,
+        &p.session_id,
+        p.workspace.as_deref(),
+    )?;
+    manage_queue(
+        svc,
+        &p.session_id,
+        None,
+        daemon::QueueAction::Move(p.seq, p.before),
+    )
+}
+
 pub(super) fn inbox_dismiss(
     svc: &Service,
     params: InboxDismissParams,
@@ -1024,6 +1096,8 @@ pub(super) fn session_pending(
     let pending = history::pending_inbox(&svc.state, &params.session_id)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     Ok(SessionPendingResult {
+        paused: history::queue_paused(&svc.state, &params.session_id)
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?,
         session_id: params.session_id,
         pending,
     })
