@@ -20,6 +20,7 @@ mod archive;
 mod board;
 mod cell;
 mod chart;
+mod chart_svg;
 mod commands;
 mod diff;
 mod driver;
@@ -32,6 +33,7 @@ mod search;
 mod state;
 mod term;
 mod theme;
+mod vector_diagram;
 mod view;
 
 #[cfg(test)]

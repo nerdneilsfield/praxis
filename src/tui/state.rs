@@ -277,6 +277,7 @@ pub enum Effect {
     /// A login form was filled in.
     Form(FormKind, Vec<String>),
     Copy(String),
+    DiagramRender(super::vector_diagram::DiagramJob),
     /// Edit the draft in `$VISUAL` or `$EDITOR`.
     Edit(String),
     Fork {

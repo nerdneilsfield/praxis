@@ -11,7 +11,7 @@ use super::{
     popup::{self, JobRequest, JobUpdate, PickerKind, Popup, SessionInfo},
     state::{Effect, InboxAction, Reply, WorkerConfig},
     term::Term,
-    theme, view,
+    theme, vector_diagram, view,
 };
 use crate::{
     ControlOp, Result, TurnOp, history, images,
@@ -107,6 +107,7 @@ enum DeltaKind {
 enum Msg {
     /// An image file of the full-screen timeline; empty when it could not be had.
     Image(String, Option<image::DynamicImage>),
+    DiagramDone(vector_diagram::DiagramResult),
     WatchReady(Arc<RpcClient>, Vec<SessionSummary>),
     SubState {
         progress: Option<Box<crate::rpc::types::TurnProgress>>,
@@ -250,6 +251,7 @@ struct Driver {
     deferred_reflow: bool,
     /// The draft to edit in an external editor, once the event loop is idle.
     editing: Option<String>,
+    diagram_tx: Option<std::sync::mpsc::Sender<vector_diagram::DiagramJob>>,
 }
 
 pub enum RemoteChoice {
@@ -481,6 +483,7 @@ pub fn run(
         resize: None,
         deferred_reflow: false,
         editing: None,
+        diagram_tx: None,
     };
     let _enter = runtime.enter();
     let known: HashSet<String> = initial_sessions
@@ -1020,6 +1023,10 @@ impl Driver {
             }
             Msg::Image(sha256, file) => {
                 self.app.pictures.insert(sha256, file);
+                Vec::new()
+            }
+            Msg::DiagramDone(result) => {
+                self.app.diagram_done(result);
                 Vec::new()
             }
             Msg::UndoDone(id, generation, result) => {
@@ -2239,6 +2246,27 @@ impl Driver {
                 let _ = self.term.writer().flush();
                 if let Err(error) = super::copy_text(&text) {
                     self.app.hint = Some(error.to_string());
+                }
+            }
+            Effect::DiagramRender(job) => {
+                if self.diagram_tx.is_none() {
+                    let (dtx, drx) = vector_diagram::spawn_worker();
+                    let out = self.tx.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("diagram-bridge".into())
+                        .spawn(move || {
+                            while let Ok(res) = drx.recv() {
+                                if out.send(Msg::DiagramDone(res)).is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                    self.diagram_tx = Some(dtx);
+                }
+                if let Some(dtx) = &self.diagram_tx
+                    && dtx.send(job).is_err()
+                {
+                    self.app.hint = Some("图表渲染线程已退出".into());
                 }
             }
             Effect::Fork {

@@ -1890,8 +1890,9 @@ fn draw_diagram(
     footer(
         buffer,
         area,
-        feedback
-            .unwrap_or("Tab 文本/源码 · c 复制源码 · s 保存源码 · 方向键滚动 · [] 切图 · Esc 返回"),
+        feedback.unwrap_or(
+            "Tab 文本/源码 · i/Enter 高清预览 · c 复制 · s 源码 · p PNG · v SVG · [] 切图 · Esc 返回",
+        ),
     );
 }
 

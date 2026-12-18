@@ -25,18 +25,41 @@ use unicode_width::UnicodeWidthStr;
 pub(super) const MIN_WIDTH: u16 = 30;
 const HEIGHT: u16 = 14;
 
-enum Chart {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LineKind {
+    Line,
+    Area,
+    Scatter,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Orientation {
+    Vertical,
+    Horizontal,
+}
+
+pub(super) struct LineSeries {
+    pub(super) name: String,
+    pub(super) data: Vec<(f64, f64)>,
+}
+
+pub(super) struct BarData {
+    pub(super) label: String,
+    pub(super) values: Vec<f64>,
+}
+
+pub(super) enum Chart {
     Pie(Vec<(String, f64)>),
     Lines {
-        mode: LineMode,
-        series: Vec<Series>,
+        mode: LineKind,
+        series: Vec<LineSeries>,
         labels: Option<Vec<String>>,
         y_bounds: Option<(f64, f64)>,
     },
     Bars {
-        orientation: BarOrientation,
+        orientation: Orientation,
         names: Vec<String>,
-        groups: Vec<BarGroup>,
+        groups: Vec<BarData>,
     },
     Heat {
         rows: Vec<String>,
@@ -46,20 +69,26 @@ enum Chart {
     Hist(Vec<f64>),
 }
 
+/// Parses a mermaid `pie`/`xychart-beta` or supported Vega-Lite block into a
+/// chart model shared by terminal and SVG renderers.
+pub(super) fn parse(info: &str, source: &str) -> Option<(Option<String>, Chart)> {
+    match info {
+        "mermaid" => mermaid(source),
+        "vega-lite" | "vegalite" => vega_lite(source),
+        _ => None,
+    }
+}
+
 /// The lines of the chart a code block describes, `width` columns wide at
 /// most. `None` when the block is not a chart this module draws.
 pub fn render(info: &str, source: &str, width: usize) -> Option<Vec<Line<'static>>> {
     let width = u16::try_from(width).ok().filter(|w| *w >= MIN_WIDTH)?;
-    let (title, chart) = match info {
-        "mermaid" => mermaid(source)?,
-        "vega-lite" | "vegalite" => vega_lite(source)?,
-        _ => return None,
-    };
+    let (title, chart) = parse(info, source)?;
     let height = match &chart {
         Chart::Heat { rows, .. } => (rows.len() as u16 + 4).clamp(8, 24),
         Chart::Bars {
             groups,
-            orientation: BarOrientation::Horizontal,
+            orientation: Orientation::Horizontal,
             ..
         } => (groups.len() as u16 * 2 + 3).clamp(HEIGHT, 30),
         _ => HEIGHT,
@@ -94,7 +123,16 @@ fn draw(chart: Chart, area: Rect, buffer: &mut Buffer) {
             labels,
             y_bounds,
         } => {
+            let mode = match mode {
+                LineKind::Line => LineMode::Line,
+                LineKind::Area => LineMode::Area,
+                LineKind::Scatter => LineMode::Scatter,
+            };
             let single = series.len() == 1;
+            let series = series
+                .into_iter()
+                .map(|s| Series::new(s.name).data(s.data).mode(mode))
+                .collect();
             let mut x = Axis::new();
             if let Some(labels) = labels {
                 x = x
@@ -122,6 +160,14 @@ fn draw(chart: Chart, area: Rect, buffer: &mut Buffer) {
             names,
             groups,
         } => {
+            let orientation = match orientation {
+                Orientation::Vertical => BarOrientation::Vertical,
+                Orientation::Horizontal => BarOrientation::Horizontal,
+            };
+            let groups = groups
+                .into_iter()
+                .map(|g| BarGroup::new(g.label, g.values))
+                .collect();
             let mut bars = BarChart::new(groups).orientation(orientation);
             if names.len() > 1 {
                 bars = bars.series_names(names);
@@ -206,8 +252,8 @@ fn mermaid(source: &str) -> Option<(Option<String>, Chart)> {
             };
             let chart = if xy.line_series.is_empty() || !xy.bar_series.is_empty() {
                 let orientation = match xy.orientation {
-                    XyOrientation::Horizontal => BarOrientation::Horizontal,
-                    XyOrientation::Vertical => BarOrientation::Vertical,
+                    XyOrientation::Horizontal => Orientation::Horizontal,
+                    XyOrientation::Vertical => Orientation::Vertical,
                 };
                 let mut names = vec!["bar".to_owned()];
                 let mut columns = vec![xy.bar_series];
@@ -216,9 +262,12 @@ fn mermaid(source: &str) -> Option<(Option<String>, Chart)> {
                     columns.push(xy.line_series);
                 }
                 let groups = (0..n)
-                    .map(|i| {
-                        let values = columns.iter().map(|c| c.get(i).copied().unwrap_or(0.0));
-                        BarGroup::new(labels.get(i).cloned().unwrap_or_default(), values)
+                    .map(|i| BarData {
+                        label: labels.get(i).cloned().unwrap_or_default(),
+                        values: columns
+                            .iter()
+                            .map(|c| c.get(i).copied().unwrap_or(0.0))
+                            .collect(),
                     })
                     .collect();
                 Chart::Bars {
@@ -227,9 +276,18 @@ fn mermaid(source: &str) -> Option<(Option<String>, Chart)> {
                     groups,
                 }
             } else {
+                let data = xy
+                    .line_series
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, v)| (i as f64, v))
+                    .collect();
                 Chart::Lines {
-                    mode: LineMode::Line,
-                    series: vec![Series::new("line").values(xy.line_series)],
+                    mode: LineKind::Line,
+                    series: vec![LineSeries {
+                        name: "line".to_owned(),
+                        data,
+                    }],
                     labels: Some(labels),
                     y_bounds: (xy.y_axis.max > xy.y_axis.min)
                         .then_some((xy.y_axis.min, xy.y_axis.max)),
@@ -356,9 +414,9 @@ fn vega_lite(source: &str) -> Option<(Option<String>, Chart)> {
         "bar" => bars(rows, x.as_ref()?, y.as_ref()?, color.as_ref())?,
         "line" | "area" | "point" | "circle" => {
             let mode = match mark {
-                "line" => LineMode::Line,
-                "area" => LineMode::Area,
-                _ => LineMode::Scatter,
+                "line" => LineKind::Line,
+                "area" => LineKind::Area,
+                _ => LineKind::Scatter,
             };
             lines(rows, mode, x.as_ref()?, y.as_ref()?, color.as_ref())?
         }
@@ -407,7 +465,7 @@ fn distinct(rows: &[Map<String, Value>], field: &str) -> Option<Vec<String>> {
 
 fn lines(
     rows: &[Map<String, Value>],
-    mode: LineMode,
+    mode: LineKind,
     x: &Channel,
     y: &Channel,
     color: Option<&Channel>,
@@ -437,7 +495,10 @@ fn lines(
             };
             points.push((at, number(row, &y.field)?));
         }
-        series.push(Series::new(group.clone()).data(points).mode(mode));
+        series.push(LineSeries {
+            name: group.clone(),
+            data: points,
+        });
     }
     Some(Chart::Lines {
         mode,
@@ -454,18 +515,21 @@ fn bars(
     color: Option<&Channel>,
 ) -> Option<Chart> {
     let (category, value, orientation) = if quantitative(rows, y) {
-        (x, y, BarOrientation::Vertical)
+        (x, y, Orientation::Vertical)
     } else {
-        (y, x, BarOrientation::Horizontal)
+        (y, x, Orientation::Horizontal)
     };
     let categories = distinct(rows, &category.field)?;
     let names = match color {
         Some(c) => distinct(rows, &c.field)?,
         None => vec![value.field.clone()],
     };
-    let mut groups: Vec<BarGroup> = categories
+    let mut groups: Vec<BarData> = categories
         .iter()
-        .map(|c| BarGroup::new(c.clone(), vec![0.0; names.len()]))
+        .map(|c| BarData {
+            label: c.clone(),
+            values: vec![0.0; names.len()],
+        })
         .collect();
     for row in rows {
         let at = categories
