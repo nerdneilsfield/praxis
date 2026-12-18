@@ -4418,3 +4418,163 @@ async fn jobs_restart_marks_running_interrupted_and_delivers_pending_wake() -> R
     assert_eq!(listed.jobs.len(), 2);
     Ok(())
 }
+
+#[tokio::test]
+async fn jobs_respects_sandbox_write_denial_and_filters_env() -> Result<()> {
+    use praxis::rpc::types::{JobInfo, JobsReadParams, JobsReadResult};
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-jobs-sandbox-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let call = |id: &str, code: String| json!([{"type": "function_call", "name": "python", "call_id": id, "arguments": json!({"code": code}).to_string()}]);
+
+    // Use a path outside the session workspace and outside /tmp/$TMPDIR so
+    // Seatbelt/Landlock denies the write in read-only and workspace-write modes.
+    let outside_dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target"))?;
+    let denied = outside_dir.path().join("denied.txt");
+    // Turn 1: switch into plan mode (forces read-only sandbox) and try to write outside workspace and /tmp.
+    let turn1: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: workspace.display().to_string(),
+                turn: TurnOp::Message("check sandbox and env".into()),
+                session_id: None,
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(config_path.display().to_string()),
+                client_msg_id: None,
+                origin: None,
+                images: Vec::new(),
+            },
+        )
+        .await?;
+    let session = turn1.session_id.clone();
+    let mut sub = client.subscribe_session(&session, 0).await?;
+    gateway.next_request().await?;
+    let cmd = format!(
+        "printf 'KEY=%s PKG=%s\\n' \"$PRAXIS_API_KEY\" \"$CARGO_PKG_NAME\"; echo blocked > '{}'",
+        denied.display()
+    );
+    gateway.respond(call(
+        "plan_job",
+        format!(
+            "await praxis.mode.set('plan')\n\
+             j = await praxis.jobs.start({:?}, name='ro-job', wake=False)\n\
+             done = await j.wait(timeout=10)\n\
+             print(done.id, done.state, done.exit_code)\n",
+            cmd
+        ),
+    ))?;
+    let req = gateway.next_request().await?;
+    let out_json: Value = serde_json::from_str(&call_output(&req)?)?;
+    let line = out_json["output"].as_str().unwrap().trim();
+    let job1_id = line.split_whitespace().next().unwrap().to_owned();
+    assert!(
+        line.contains("failed"),
+        "expected sandbox write failure: {line}"
+    );
+    assert!(!denied.exists(), "read-only job wrote {}", denied.display());
+    let log1: JobsReadResult = client
+        .request(
+            "jobs/read",
+            JobsReadParams {
+                job_id: job1_id,
+                offset: 0,
+                limit: None,
+                tail_bytes: None,
+                caller: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert!(
+        log1.text.contains("KEY= PKG=\n"),
+        "expected env secrets filtered in turn 1: {:?}",
+        log1.text
+    );
+    gateway.respond(final_answer("turn 1 ok"))?;
+    wait_turn_finished(&mut sub, &turn1.turn_id).await?;
+
+    // Relax config.toml on disk between turns: stored session config must still
+    // keep env_exclude = ['CARGO_PKG_*'] and filter PRAXIS_API_KEY in turn 2.
+    fs::write(
+        &config_path,
+        format!(
+            "[model]\nname = \"rpc-test\"\nbase_url = \"{}\"\n[execution]\nenv_exclude = []\nresult_bytes = 1024\n",
+            gateway.base_url()
+        ),
+    )?;
+    let turn2: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: workspace.display().to_string(),
+                turn: TurnOp::Message("check env across turns".into()),
+                session_id: Some(session.clone()),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(config_path.display().to_string()),
+                client_msg_id: None,
+                origin: None,
+                images: Vec::new(),
+            },
+        )
+        .await?;
+    gateway.next_request().await?;
+    gateway.respond(call(
+        "env_job",
+        "j = await praxis.jobs.start('printf \"KEY2=%s PKG2=%s\\n\" \"$PRAXIS_API_KEY\" \"$CARGO_PKG_NAME\"', name='env-job', wake=False)\n\
+         done = await j.wait(timeout=10)\n\
+         print(done.id, done.state)\n"
+            .into(),
+    ))?;
+    let req2 = gateway.next_request().await?;
+    let out2: Value = serde_json::from_str(&call_output(&req2)?)?;
+    let line2 = out2["output"].as_str().unwrap().trim();
+    let job2_id = line2.split_whitespace().next().unwrap().to_owned();
+    assert!(line2.contains("succeeded"), "{line2}");
+    let log2: JobsReadResult = client
+        .request(
+            "jobs/read",
+            JobsReadParams {
+                job_id: job2_id,
+                offset: 0,
+                limit: None,
+                tail_bytes: None,
+                caller: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert!(
+        log2.text.contains("KEY2= PKG2=\n"),
+        "stored env_exclude or API key leaked across turns: {:?}",
+        log2.text
+    );
+    let info1: JobInfo = client
+        .request(
+            "jobs/get",
+            praxis::rpc::types::JobsGetParams {
+                job_id: "ro-job".into(),
+                session_id: Some(session),
+                caller: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert_eq!(info1.state, "failed");
+    assert_ne!(info1.exit_code, Some(0));
+    gateway.respond(final_answer("turn 2 ok"))?;
+    wait_turn_finished(&mut sub, &turn2.turn_id).await?;
+    Ok(())
+}

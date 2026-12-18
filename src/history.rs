@@ -3568,18 +3568,14 @@ pub(crate) fn resolve_job(
         let mut stmt = db.prepare(&format!(
             "SELECT {JOB_COLUMNS} FROM jobs WHERE name=?1 AND session_id=?2 ORDER BY created_at DESC"
         ))?;
-        let rows = stmt
-            .query_map(params![reference, session_id], job_from_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows
+        stmt.query_map(params![reference, session_id], job_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
     } else {
         let mut stmt = db.prepare(&format!(
             "SELECT {JOB_COLUMNS} FROM jobs WHERE name=?1 ORDER BY created_at DESC"
         ))?;
-        let rows = stmt
-            .query_map([reference], job_from_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows
+        stmt.query_map([reference], job_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
     };
     match matches.len() {
         0 => Ok(None),

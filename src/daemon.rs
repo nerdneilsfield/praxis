@@ -4712,33 +4712,39 @@ pub(crate) fn job_start_op(
         }
     }
     let workspace = PathBuf::from(&slot.workspace);
-    let stored_config_path = history::stored_config(&svc.state, session_id)
-        .map_err(OpError::classify)?
-        .config_path;
+    let mut stored = history::stored_config(&svc.state, session_id).map_err(OpError::classify)?;
     let options = Options {
         workspace: Some(workspace.clone()),
-        config: stored_config_path.or_else(|| svc.config.clone()),
+        config: stored.config_path.clone().or_else(|| svc.config.clone()),
         state_dir: Some(svc.state.clone()),
         model: None,
         effort: None,
         base_url: None,
     };
-    let mut config = Config::load_for(options, None).map_err(OpError::classify)?;
+    let config = Config::load_for(options, None).map_err(OpError::classify)?;
+    // Follow Session::open: keep the session's stored execution/sandbox/model
+    // env references across turns, and refresh MCP and catalog exclusions.
+    stored.mcp_env_references = config.mcp_env_references.clone();
+    config
+        .model_catalog
+        .add_env_references(&mut stored.model.env_references);
+    let mut env_refs = stored.env_references();
+    env_refs.extend(config.env_references.iter().cloned());
     let plan = history::session_mode(&svc.state, session_id).map_err(OpError::classify)?;
     let session_perms =
         history::session_permissions(&svc.state, session_id).map_err(OpError::classify)?;
     let permissions =
-        crate::agent::effective_permissions(plan, session_perms, config.sandbox.permissions());
-    config.sandbox.mode = permissions.sandbox;
-    config.sandbox.approval = permissions.approval;
+        crate::agent::effective_permissions(plan, session_perms, stored.sandbox.permissions());
+    stored.sandbox.mode = permissions.sandbox;
+    stored.sandbox.approval = permissions.approval;
     if let Some(network) = permissions.network {
-        config.sandbox.network = network;
+        stored.sandbox.network = network;
     }
     if let Some(gpu) = permissions.gpu {
-        config.sandbox.gpu = gpu;
+        stored.sandbox.gpu = gpu;
     }
     if let Some(roots) = permissions.writable_roots {
-        config.sandbox.writable_roots = roots;
+        stored.sandbox.writable_roots = roots;
     }
 
     let id = history::new_job_id();
@@ -4799,15 +4805,12 @@ pub(crate) fn job_start_op(
 
     let spawn_result = (|| -> Result<(Child, crate::cancel::ProcessGroup)> {
         let mut cmd = crate::sandbox::command(
-            &config.sandbox,
+            &stored.sandbox,
             &workspace,
             &svc.state.join("artifacts"),
-            &config.execution.shell,
+            &stored.execution.shell,
         )?;
-        let mut env_refs = config.env_references.clone();
-        env_refs.extend(config.mcp_env_references.iter().cloned());
-        config.model_catalog.add_env_references(&mut env_refs);
-        config.execution.filter_env(&mut cmd, &env_refs);
+        stored.execution.filter_env(&mut cmd, &env_refs);
         cmd.process_group(0);
         cmd.arg("-c")
             .arg(command)
