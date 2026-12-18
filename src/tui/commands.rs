@@ -10,6 +10,7 @@ use ratatui::text::{Line, Span};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Query {
     Usage,
+    Artifacts(String),
     Recap(String),
     Compactions,
     Context,
@@ -429,6 +430,7 @@ pub fn parse(input: &str) -> Result<Command> {
         "/recap" if arg == "deep" => Ok(Command::Btw(BtwCommand::Ask(
             "深度回顾当前任务、进展、阻塞与验证，注明来源，区分事实和推断。".into(),
         ))),
+        "/artifacts" => Ok(Command::Query(Query::Artifacts(arg.into()))),
         "/recap" => Ok(Command::Query(Query::Recap(arg.into()))),
         "/timeline" => bare(Command::Timeline),
         "/source" => Ok(Command::Source(arg.parse().map_err(|_| "/source <seq>")?)),
@@ -661,6 +663,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "/watches",
         "列出本会话的回调",
         "列出本会话设置的持久回调（watches），由模型通过 `praxis.session.watch` 登记。",
+    ),
+    (
+        "/artifacts",
+        "查看或下载本会话产物",
+        "清单 /artifacts · 预览 /artifacts <ID> · 下载 /artifacts <ID> <本地文件路径>（不覆盖）",
     ),
     (
         "/jobs",

@@ -3246,6 +3246,23 @@ async fn run_query(
                 .map_err(|e| rpc_error(e).to_string())?;
             Ok(rpc_format::usage_report(&val))
         }
+        Query::Artifacts(arg) => {
+            let id = session.ok_or("没有活动会话")?;
+            let (reference, output) = arg
+                .split_once(char::is_whitespace)
+                .map_or((arg.as_str(), None), |(id, path)| {
+                    (id, Some(std::path::Path::new(path.trim())))
+                });
+            crate::exec::artifacts::browse(
+                &client,
+                &id,
+                (!reference.is_empty()).then_some(reference),
+                output,
+                false,
+            )
+            .await
+            .map_err(|e| e.to_string())
+        }
         Query::Recap(_) | Query::Compactions => {
             let recap = matches!(query, Query::Recap(_));
             let id = match query {

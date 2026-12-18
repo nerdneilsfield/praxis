@@ -837,6 +837,7 @@ impl Tab {
         self.track_inbox(&event);
         let payload = &event.payload;
         match event.kind.as_str() {
+            "result_published" => self.notice(crate::exec::artifacts::published(payload)),
             "session_notice" => self.notice(crate::exec::notice_text(payload)),
             "tool_images" => {
                 if let Ok(images) = serde_json::from_value(payload["images"].clone()) {
