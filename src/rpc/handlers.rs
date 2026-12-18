@@ -977,6 +977,7 @@ pub(super) fn sessions_list(
             (None, 0)
         };
         sessions.push(SessionSummary {
+            own_cost_usd: brief.own_cost_usd,
             first_unread_seq,
             unread_count,
             session_id: summary.id,

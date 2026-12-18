@@ -3923,18 +3923,7 @@ async fn fetch_board(
             if s.state == SessionRunState::Running {
                 busy.push((s.session_id.clone(), s.turn_id.clone()));
             }
-            history::BoardSession {
-                id: s.session_id,
-                parent: s.parent,
-                title: s.title,
-                name: s.name,
-                group: s.group,
-                failed: s.failed,
-                pending: s.pending,
-                depth: s.depth,
-                unattended: s.unattended,
-                limited: s.limited,
-            }
+            history::BoardSession::from(&s)
         })
         .collect();
     rows.reverse();

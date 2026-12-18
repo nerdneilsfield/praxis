@@ -4,7 +4,7 @@
 //! define the name itself, so the drawing code reads `app.cells` and the like.
 
 use super::{
-    board::{Board, Tell},
+    board::{self, Board, Tell},
     cell::{Cell, Detail},
     commands,
     editor::EditorSnapshot,
@@ -104,6 +104,8 @@ pub struct App {
     live: HashMap<String, Live>,
     children: HashMap<String, ChildSession>,
     pub board: Option<Board>,
+    pub agents: Vec<BoardSession>,
+    board_prefs: board::Preferences,
     /// The cursor of the last event of each session the user looked at, kept
     /// in memory for this run of the TUI only.
     viewed: HashMap<String, i64>,
@@ -192,6 +194,8 @@ impl App {
             live: HashMap::new(),
             children: HashMap::new(),
             board: None,
+            agents: Vec::new(),
+            board_prefs: Default::default(),
             viewed: HashMap::new(),
             heard_at: HashMap::new(),
             baseline: 0,
@@ -354,7 +358,7 @@ impl App {
     fn add(&mut self, tab: Tab) -> u64 {
         let id = tab.id;
         self.leave();
-        self.board = None;
+        self.close_board();
         self.peeks.clear();
         let blank = &self.tabs[self.active];
         if self.tabs.len() == 1
@@ -387,7 +391,7 @@ impl App {
 
     pub fn switch(&mut self, index: usize) {
         self.leave();
-        self.board = None;
+        self.close_board();
         self.peeks.clear();
         if index < self.tabs.len() && index != self.active {
             self.active = index;
@@ -1036,9 +1040,18 @@ impl App {
         self.showing(session)?.catch_up(self.since(session))
     }
 
+    fn close_board(&mut self) {
+        if let Some(board) = self.board.take() {
+            self.board_prefs = board.prefs;
+        }
+    }
+
     fn open_board(&mut self) -> Effects {
         self.leave();
-        self.board = Some(Board::new());
+        self.board = Some(Board {
+            prefs: std::mem::take(&mut self.board_prefs),
+            ..Default::default()
+        });
         vec![(self.tabs[self.active].id, Effect::Refresh)]
     }
 
@@ -1060,6 +1073,7 @@ impl App {
         let Some(board) = &mut self.board else {
             return Vec::new();
         };
+        self.agents = sessions.clone();
         board.set_rows(sessions);
         self.peek_wanted()
     }
@@ -1107,14 +1121,11 @@ impl App {
             return Vec::new();
         };
         board.hint = None;
-        if let Some((tell, editor)) = &mut board.input {
+        if let Some((session, tell, editor)) = &mut board.input {
             match key.code {
                 KeyCode::Esc => board.input = None,
                 KeyCode::Enter if key.modifiers.is_empty() => {
-                    let (tell, text) = (*tell, editor.text());
-                    let Some(session) = board.current().map(str::to_owned) else {
-                        return Vec::new();
-                    };
+                    let (session, tell, text) = (session.clone(), tell.clone(), editor.text());
                     if text.trim().is_empty() {
                         return Vec::new();
                     }
@@ -1127,24 +1138,24 @@ impl App {
             }
             return Vec::new();
         }
-        if board.answering {
+        if let Some((session, decision_id)) = board.answering.clone() {
             let accepted = match key.code {
                 KeyCode::Char('y' | 'Y') => Some(true),
                 KeyCode::Char('n' | 'N') => Some(false),
                 KeyCode::Esc => {
-                    board.answering = false;
+                    board.answering = None;
                     return Vec::new();
                 }
                 _ => return Vec::new(),
             };
-            board.answering = false;
-            let session = board.current().map(str::to_owned).unwrap_or_default();
+            board.answering = None;
             // The board can decline a question; answering it needs its tab.
             let decision = self
                 .showing(&session)
                 .and_then(|tab| tab.questions.last())
                 .filter(|question| {
-                    accepted == Some(false) || question.kind != ConfirmKind::Question
+                    question.id == decision_id
+                        && (accepted == Some(false) || question.kind != ConfirmKind::Question)
                 })
                 .map(|question| question.id.clone());
             return match (decision, accepted) {
@@ -1160,9 +1171,17 @@ impl App {
                 _ => Vec::new(),
             };
         }
+        if board.edit_key(key.code) {
+            // Filter text is applied on Enter. Typing must not spawn more peeks.
+            return if matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
+                self.peek_wanted()
+            } else {
+                Vec::new()
+            };
+        }
         match key.code {
             KeyCode::Esc => {
-                self.board = None;
+                self.close_board();
                 self.peeks.clear();
                 self.reflow = true;
                 self.tabs[self.active].printed = 0;
@@ -1196,9 +1215,22 @@ impl App {
                     };
                 }
             }
-            KeyCode::Char('m') => board.input = Some((Tell::Message, super::editor::Editor::new())),
-            KeyCode::Char('s') => board.input = Some((Tell::Steer, super::editor::Editor::new())),
-            KeyCode::Char('x') => {
+            KeyCode::Char('m' | 's') => {
+                let Some(session) = board.current().map(str::to_owned) else {
+                    return Vec::new();
+                };
+                let tell = if key.code == KeyCode::Char('s') {
+                    let Some(turn) = self.live.get(&session).and_then(|l| l.turn.clone()) else {
+                        board.hint = Some("没有活动回合".into());
+                        return Vec::new();
+                    };
+                    Tell::Steer(turn)
+                } else {
+                    Tell::Message
+                };
+                board.input = Some((session, tell, super::editor::Editor::new()));
+            }
+            KeyCode::Char('x') if key.modifiers.is_empty() => {
                 let Some(session) = board.current().map(str::to_owned) else {
                     return Vec::new();
                 };
@@ -1211,10 +1243,11 @@ impl App {
                 let session = board.current().unwrap_or_default().to_owned();
                 let asked = self
                     .showing(&session)
-                    .is_some_and(|tab| !tab.questions.is_empty());
+                    .and_then(|tab| tab.questions.last())
+                    .map(|q| q.id.clone());
                 if let Some(board) = &mut self.board {
-                    if asked {
-                        board.answering = true;
+                    if let Some(decision) = asked {
+                        board.answering = Some((session, decision));
                     } else {
                         board.hint = Some("没有待决定事项".into());
                     }
@@ -1236,8 +1269,8 @@ impl App {
                 preserve_paused: false,
                 replace_images: false,
             },
-            Tell::Steer => {
-                let Some(turn) = self.live.get(&session).and_then(|live| live.turn.clone()) else {
+            Tell::Steer(turn) => {
+                if self.live.get(&session).and_then(|live| live.turn.as_ref()) != Some(&turn) {
                     if let Some(board) = &mut self.board {
                         board.hint = Some("没有活动回合".into());
                     }
@@ -1376,6 +1409,7 @@ impl App {
 
     /// Synchronize session names, running state, and child relationships from `sessions/list`.
     pub fn sync_sessions(&mut self, sessions: &[SessionSummary], update_live: bool) {
+        self.agents = sessions.iter().map(BoardSession::from).collect();
         self.set_mention_sessions(sessions);
         if update_live {
             self.live.retain(|id, _| {
