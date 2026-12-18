@@ -1797,14 +1797,7 @@ impl Tab {
                 confirm.scroll = confirm.scroll.saturating_add_signed(rows);
             }
             Some(Popup::Ask(ask)) => ask.scroll(rows),
-            Some(Popup::Jobs(jobs)) => {
-                if rows < 0 {
-                    jobs.selected = jobs.selected.saturating_sub(1);
-                } else {
-                    let max = jobs.count.get().saturating_sub(1);
-                    jobs.selected = (jobs.selected + 1).min(max);
-                }
-            }
+            Some(Popup::Jobs(jobs)) => jobs.scroll(rows),
             Some(Popup::Inbox(view)) => {
                 if rows < 0 {
                     view.selected = view.selected.saturating_sub(1);
@@ -2952,26 +2945,12 @@ impl Tab {
                 _ => Vec::new(),
             },
             Popup::Inbox(_) | Popup::Btw(_) => unreachable!(),
-            Popup::Jobs(jobs) => match key.code {
-                KeyCode::Esc | KeyCode::Char('q')
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
+            Popup::Jobs(jobs) => {
+                if jobs.key(key) {
                     self.popups.pop();
-                    Vec::new()
                 }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    jobs.selected = jobs.selected.saturating_sub(1);
-                    Vec::new()
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    let max = jobs.count.get().saturating_sub(1);
-                    jobs.selected = (jobs.selected + 1).min(max);
-                    Vec::new()
-                }
-                _ => Vec::new(),
-            },
+                Vec::new()
+            }
             Popup::Picker(picker) => match key.code {
                 KeyCode::Esc => {
                     self.popups.pop();
@@ -3647,7 +3626,7 @@ impl Tab {
                 }]
             }
             Command::Jobs => {
-                self.popups.push(Popup::Jobs(JobsView::default()));
+                self.popups.push(Popup::Jobs(JobsView::new()));
                 Vec::new()
             }
             Command::Auth(command) => vec![Effect::Login(command)],
