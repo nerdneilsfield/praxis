@@ -868,6 +868,17 @@ impl Kernels {
                                             .collect(),
                                     ),
                                     Request::SkillsRead { name } => skills.read(&name)?,
+                                    Request::Capabilities => json!({
+                                        "workspace": history.workspace,
+                                        "permissions": config.sandbox.permissions(),
+                                        "model": config.model.name,
+                                        "context_window": config.model.context_window,
+                                        "capabilities": host::capabilities(
+                                            if hosted { host::Access::Daemon } else { host::Access::Foreground },
+                                            &config.sandbox,
+                                            &servers,
+                                        ),
+                                    }),
                                     Request::SkillsList => skills.list(),
                                     // The approval was for one program, not for what it starts.
                                     Request::ProcessStart { command } => history.processes().start(

@@ -643,6 +643,32 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(listed[0].id, "sched-1")
         self.assertEqual(listed[0].kind, "every")
 
+    async def test_capabilities_and_builtin_job_example(self):
+        import ast
+        import inspect
+
+        skill = (sys_path.parent / "skills/builtin/praxis-python/SKILL.md").read_text()
+        example = skill.split("## Capability discovery", 1)[1].split("\n## ", 1)[0]
+        start, query = [part.split("```", 1)[0] for part in example.split("```python\n")[1:]]
+        self.assertEqual(str(inspect.signature(praxis.jobs.start)), "(command, *, name=None, wake=False)")
+        info = {"workspace": "/work", "capabilities": [
+            {"name": "jobs.start", "available": True, "reason": None, "help": "help(praxis.jobs.start)"}
+        ]}
+        job = dict(id="j1", session_id="s", turn_id="t", command="printf done",
+                   cwd="/work", output_id="out", state="succeeded", exit_code=0)
+        replies = {"capabilities": info, "jobs.start": job, "jobs.get": job,
+                   "jobs.read": dict(text="done", nextOffset=4, eof=True, exitCode=0, running=False)}
+        output = []
+        async with FakeHost(lambda req: {"result": replies[req[1]["op"]]}) as host:
+            for code in (start, query):
+                scope = {"praxis": praxis, "print": lambda *args: output.extend(args)}
+                if output:
+                    scope["job_id"] = output[0]
+                await eval(compile(code, "praxis-python", "exec", ast.PyCF_ALLOW_TOP_LEVEL_AWAIT), scope)
+        self.assertEqual(output, ["j1", "succeeded", 0, "done"])
+        self.assertEqual(host.requests[0][1], {"op": "capabilities"})
+        self.assertEqual(host.requests[2][1]["id"], "j1")
+
     async def test_jobs_start_list_get_and_duplicate_error(self):
         row = {
             "id": "job-1",

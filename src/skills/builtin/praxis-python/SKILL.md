@@ -1,6 +1,6 @@
 ---
 name: praxis-python
-description: Read before using todo lists, plan mode, goals, questions to the user, web fetch, schedules, history, context control, models or auto mode from Python (the `praxis` module).
+description: Read before discovering capabilities, starting persistent jobs, using todo lists, plan mode, goals, questions to the user, web fetch, schedules, history, context control, models or auto mode from Python (the `praxis` module).
 ---
 
 # The `praxis` module
@@ -43,7 +43,32 @@ If downloading uncached packages or reading caches outside the sandbox is blocke
 
 `praxis.process.start(command)` runs the command with the session's shell as a background process of this turn and returns a `Process` (`taskId`, `outputId`). It keeps running across calls and is stopped when the turn ends (or with `stop()`). `read(offset=...)` returns a `Chunk` (`text`, `nextOffset`, `eof`, `exitCode`, `running`, `capped`; 8 KiB per read by default; `limit` above 64 KiB is cut to 64 KiB and `capped` is then true; `eof` means the read reached the end of the log so far). `wait(timeout=None)` polls until exit and returns the exit code (`TimeoutError` on timeout); `stop()` returns the exit code. From Bash: `praxis host process start|read|stop`.
 
-## Persistent jobs (daemon)
+## Capability discovery and persistent jobs
+
+Use `info = await praxis.capabilities()` before choosing a tool. Inspect `info["workspace"]`, `info["permissions"]`, `info["model"]` and the effective `info["context_window"]`. Each operation includes its name, availability, reason and help entry. Use `help(praxis.jobs.start)` for the exact signature. An enabled MCP server may still be offline. Inspect `await praxis.mcp.tools(name)` for a name from `await praxis.mcp.servers()`. Read a listed Skill with `await praxis.skills.read(name)`.
+
+First turn, save the printed ID. Without a daemon, a process ends with this turn.
+
+```python
+info = await praxis.capabilities()
+ops = {op["name"]: op for op in info["capabilities"]}
+if ops["jobs.start"]["available"]:
+    job = await praxis.jobs.start("printf done")
+    print(job.id)
+else:
+    print(ops["jobs.start"]["reason"])
+    proc = await praxis.process.start("printf done")
+    await proc.wait()
+    print((await proc.read()).text)
+```
+
+In the next turn set `job_id` to the printed ID, then query the result.
+
+```python
+job = await praxis.jobs.get(job_id)
+done = await job.wait(timeout=10)
+print(done.state, done.exit_code, (await done.read()).text)
+```
 
 For work that must outlive the current turn, use `praxis.jobs.start(command, *, name=None, wake=False)` (requires daemon). It runs under the session's effective sandbox and environment, is owned by the daemon, and survives turn completion. `jobs.list(session=None, state=None)` lists jobs; `jobs.get(ref, session=None)` resolves by exact id or unique name (ambiguous names raise `ValueError` with candidates). A `Job` handle provides `status()`, `read(offset=0, limit=None, tail_bytes=None)` (returns `Chunk`; `tail_bytes` reads from the end on a UTF-8 boundary and cannot be combined with a non-zero `offset`), `wait(timeout=None)` (returns terminal `Job`), and `stop()` (kills the process group, records `stopped_by`, skips automatic wake). Setting `wake=True` queues a concise wakeup summary to the session once on natural exit (retried while busy). States: `starting`, `running`, `succeeded`, `failed`, `stopped`, `interrupted`. From Bash: `praxis host jobs start|list|get|read|stop`.
 

@@ -3414,6 +3414,10 @@ fn compact_bar_stays_within_two_lines_and_status_overview_renders_sections() {
         },
         show: Some(json!({
             "session_id": "s1",
+            "capabilities": [
+                {"name":"jobs.start","available":true,"help":"help(praxis.jobs.start)"},
+                {"name":"mcp.tools","available":false,"reason":"未授权","help":"await praxis.mcp.servers()"}
+            ],
             "model": "local/model",
             "effort": "high",
             "mode": "build",
@@ -3447,6 +3451,20 @@ fn compact_bar_stays_within_two_lines_and_status_overview_renders_sections() {
         })),
         mcp: Some(json!({"servers": [{"name": "magpie", "transport": "stdio", "enabled": true}]})),
     };
+    app.capabilities = overview.show.as_ref().unwrap()["capabilities"].clone();
+    app.key(key(KeyCode::F(1)));
+    let Some(popup::Popup::Pager(pager)) = app.popups.last() else {
+        panic!("expected help");
+    };
+    let popup::PagerSource::Lines(lines) = &pager.source else {
+        panic!("expected help text");
+    };
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.to_string().contains("mcp.tools · 未授权"))
+    );
+    app.key(key(KeyCode::Esc));
     let rendered: String = view::status_overview_lines(&app, &app.tabs()[app.active()], &overview)
         .into_iter()
         .map(|l| l.to_string())
@@ -3460,6 +3478,8 @@ fn compact_bar_stays_within_two_lines_and_status_overview_renders_sections() {
         "~12K / 90K",
         "check bar",
         "cargo test",
+        "jobs.start · 可用 · help(praxis.jobs.start)",
+        "mcp.tools · 未授权",
         "magpie [stdio, enabled]",
         "Bridge 服务",
         "feishu · running · pid 1234",

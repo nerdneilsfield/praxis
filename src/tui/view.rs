@@ -2719,6 +2719,26 @@ fn sidebar_panel(app: &App, area: Rect, buffer: &mut Buffer) -> Vec<(Rect, Strin
         .collect()
 }
 
+pub(super) fn capability_lines(items: &serde_json::Value) -> Vec<Line<'static>> {
+    items
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| {
+            let state = if item["available"] == true {
+                "可用"
+            } else {
+                item["reason"].as_str().unwrap_or("不可用")
+            };
+            Line::raw(format!(
+                "  {} · {state} · {}",
+                item["name"].as_str().unwrap_or_default(),
+                item["help"].as_str().unwrap_or_default()
+            ))
+        })
+        .collect()
+}
+
 /// Full-screen Overview opened by `/status`: current session, context & usage,
 /// changed files, todo, jobs, MCP servers, daemon resources and usage windows.
 pub(super) fn status_overview_lines(
@@ -3057,6 +3077,16 @@ pub(super) fn status_overview_lines(
         }
     }
 
+    section(&mut lines, "当前能力 · await praxis.capabilities()");
+    if let Some(show) = &data.show {
+        lines.extend(capability_lines(&show["capabilities"]));
+    } else {
+        lines.push(Line::styled(
+            "  打开会话后查看生效权限和能力",
+            theme::muted(),
+        ));
+    }
+
     // 6. MCP
     section(&mut lines, "MCP 服务");
     let servers = data
@@ -3065,7 +3095,9 @@ pub(super) fn status_overview_lines(
         .and_then(|v| v["servers"].as_array())
         .map(Vec::as_slice)
         .unwrap_or_default();
-    if servers.is_empty() {
+    if data.mcp.is_none() {
+        lines.push(Line::styled("  MCP 列表暂时不可用", theme::muted()));
+    } else if servers.is_empty() {
         lines.push(Line::styled("  （无已配置的 MCP 服务）", theme::muted()));
     } else {
         for server in servers {

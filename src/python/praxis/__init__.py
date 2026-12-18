@@ -14,6 +14,7 @@ PRAXIS_PARENT：有所有者时运行时写入其会话 ID，顶层会话不设�
 是所有者的会话 ID，发给宿主的 session 固定为 parent。praxis.self 每次读取
 PRAXIS_SELF，返回当前会话的 Session；它的 control 以自身为目标，支持
 set_model 与 set_effort。
+先用 await praxis.capabilities() 查看可用操作，再用 help(praxis.jobs.start) 等查看签名。
 praxis.models() 返回 /models 目录（含价格和可用账户）。praxis.fork() 按已提交
 上下文分叉当前会话并返回 Agent；praxis.auto.start()/stop() 请求或关闭自主模式；
 praxis.refine()/praxis.distill() 排队记忆与技能整理；praxis.revert() 经撤销决定
@@ -536,7 +537,13 @@ class jobs:
 
     @staticmethod
     async def start(command, *, name=None, wake=False):
-        """在当前会话的沙箱与工作目录启动持久作业，返回 Job。"""
+        """在当前沙箱和工作目录启动 daemon 作业。回合结束后仍运行，保存返回的 id。
+
+        job = await praxis.jobs.start("printf done")
+        print(job.id)
+        后续回合用 job = await praxis.jobs.get(保存的ID)，再用
+        print((await job.read()).text) 查看输出。只需本回合时用 praxis.process.start。
+        """
         return _take(
             Job,
             await _call("jobs.start", command=command, name=name, wake=wake),
@@ -1216,6 +1223,18 @@ class plan:
         其他选择返回 {"choice": ..., "text": ...}。
         """
         return await _call("plan.propose", summary=summary)
+
+
+async def capabilities():
+    """只读查询当前工作区、有效权限、模型和上下文窗口，不启动作业或连接 MCP。
+
+    info = await praxis.capabilities()
+    for item in info["capabilities"]:
+        print(item["name"], item["available"], item["reason"], item["help"])
+    用 help(praxis.jobs.start) 查看签名，await praxis.skills.read("praxis-python")
+    查看完整示例。对 await praxis.mcp.servers() 返回的名称调用 await praxis.mcp.tools(name)。
+    """
+    return await _call("capabilities")
 
 
 async def models():

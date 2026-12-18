@@ -14,9 +14,7 @@ use super::{
     theme, view,
 };
 use crate::{
-    ControlOp, Result, TurnOp,
-    config::Permissions,
-    history, images,
+    ControlOp, Result, TurnOp, history, images,
     rpc::{
         client::{RpcClient, RpcClientError, RpcTarget, rpc_error, watch_to_event},
         format as rpc_format,
@@ -121,15 +119,8 @@ enum Msg {
         effort: Option<String>,
     },
     SubEvent(u64, String, history::Event),
-    /// The model, effort, context window and base permissions a session stores.
-    SessionSynced(
-        u64,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<usize>,
-        Option<Permissions>,
-    ),
+    /// Effective session settings and capabilities from session/show.
+    SessionSynced(u64, String, Value),
     /// A live piece of the reply.
     SubDelta(u64, String, Option<String>, String, DeltaKind),
     SubClosed(u64, String),
@@ -946,13 +937,15 @@ impl Driver {
                     Vec::new()
                 }
             }
-            Msg::SessionSynced(id, session, model, effort, window, permissions) => {
+            Msg::SessionSynced(id, session, mut shown) => {
                 if let Some(tab) = self.app.find(id)
                     && tab.session.as_deref() == Some(&session)
                 {
-                    tab.select_model(model, effort);
-                    tab.context_window = window;
-                    if let Some(permissions) = permissions {
+                    tab.model = shown["model"].as_str().map(str::to_owned);
+                    tab.effort = shown["effort"].as_str().map(str::to_owned);
+                    tab.context_window = shown["context_window"].as_u64().map(|n| n as usize);
+                    tab.capabilities = shown["capabilities"].take();
+                    if let Ok(permissions) = serde_json::from_value(shown["permissions"].take()) {
                         tab.permissions_default = permissions;
                     }
                 }
@@ -1113,6 +1106,14 @@ impl Driver {
                     self.app.created(tab, id.clone(), name);
                     self.ensure_subscribed(tab, &id, after);
                 }
+                let sync = matches!(
+                    &op,
+                    ControlOp::SetModel(_)
+                        | ControlOp::SetEffort(_)
+                        | ControlOp::SetPermissions { .. }
+                        | ControlOp::SetMode(_)
+                        | ControlOp::Reload {}
+                );
                 if let Some(tab) = self.app.find(tab) {
                     let quiet = matches!(
                         &op,
@@ -1140,7 +1141,11 @@ impl Driver {
                         self.refresh_workspace_files();
                     }
                 }
-                Vec::new()
+                if sync && let Some(session) = self.app.find(tab).and_then(|t| t.session.clone()) {
+                    vec![(tab, Effect::SyncSession(session))]
+                } else {
+                    Vec::new()
+                }
             }
             Msg::Control(tab, Err(error)) => {
                 if let Some(tab) = self.app.find(tab) {
@@ -1898,14 +1903,7 @@ impl Driver {
                     }
                     .await;
                     if let Ok(shown) = res {
-                        let _ = tx.send(Msg::SessionSynced(
-                            tab,
-                            session,
-                            shown["model"].as_str().map(str::to_owned),
-                            shown["effort"].as_str().map(str::to_owned),
-                            shown["context_window"].as_u64().map(|n| n as usize),
-                            serde_json::from_value(shown["permissions"].clone()).ok(),
-                        ));
+                        let _ = tx.send(Msg::SessionSynced(tab, session, shown));
                     }
                 });
             }
@@ -3712,14 +3710,18 @@ async fn fetch_models(
         .map(|p| p.id)
         .collect();
     // The key, then what else names the model: its id and provider.
-    let mut found: Vec<(String, String)> = models_val["models"]
+    let mut found: Vec<_> = models_val["models"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|m| {
             let key = m["key"].as_str()?;
             let others = ["id", "provider"].map(|field| m[field].as_str().unwrap_or_default());
-            Some((key.to_owned(), format!("{key} {} {}", others[0], others[1])))
+            Some((
+                key.to_owned(),
+                format!("{key} {} {}", others[0], others[1]),
+                m["context_window"].as_u64().filter(|n| *n > 0),
+            ))
         })
         .collect();
     if found.is_empty() {
@@ -3732,20 +3734,24 @@ async fn fetch_models(
         key.split_once('/')
             .map_or_else(|| key.to_owned(), |(p, _)| p.to_owned())
     };
-    found.sort_by_key(|(key, _)| !logged_in.contains(&provider_of(key)));
+    found.sort_by_key(|(key, ..)| !logged_in.contains(&provider_of(key)));
     let selected = found
         .iter()
-        .position(|(key, _)| *key == current)
+        .position(|(key, ..)| *key == current)
         .unwrap_or(0);
     let rows = found
         .iter()
-        .map(|(key, search)| {
-            popup::model_row(
+        .map(|(key, search, window)| {
+            let mut row = popup::model_row(
                 key,
                 search,
                 logged_in.contains(&provider_of(key)),
                 *key == current,
-            )
+            );
+            if let Some(window) = window {
+                row.line.push_span(format!("  窗口 {window}"));
+            }
+            row
         })
         .collect();
     Ok((rows, selected))

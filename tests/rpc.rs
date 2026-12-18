@@ -1945,6 +1945,16 @@ async fn exec_remote_runs_turn_via_fake_ssh_proxy() -> Result<()> {
     let child = thread::spawn(move || cmd.output());
 
     gateway.next_request().await?;
+    let code = "info = await praxis.capabilities()\nprint(info['workspace'], next(op['available'] for op in info['capabilities'] if op['name'] == 'jobs.start'))";
+    gateway.respond(json!([{
+        "type": "function_call", "name": "python", "call_id": "remote-caps",
+        "arguments": json!({"code": code}).to_string()
+    }]))?;
+    let output = call_output(&gateway.next_request().await?)?;
+    assert!(
+        output.contains(&format!("{} True", remote_ws.canonicalize()?.display())),
+        "{output}"
+    );
     gateway.respond(final_answer("REMOTE-SSH-REPLY"))?;
 
     let output = child.join().map_err(|_| "exec --remote panicked")??;
@@ -2810,6 +2820,12 @@ async fn schedule_at_delivers_prompt_and_supports_cli_python_and_foreground_deni
 
     // `exec --foreground` must deny `praxis.schedule.*`.
     let fg_code = concat!(
+        "info = await praxis.capabilities()\n",
+        "ops = {op['name']:op for op in info['capabilities']}\n",
+        "assert not ops['jobs.start']['available'] and 'daemon' in ops['jobs.start']['reason']\n",
+        "assert ops['process.start']['available'] and not ops['schedule.add']['available']\n",
+        "proc = await praxis.process.start('printf done')\n",
+        "assert await proc.wait(timeout=5) == 0\n",
         "try:\n",
         "    await praxis.schedule.add('nope', at='2s')\n",
         "except praxis.Denied as exc:\n",
@@ -3934,7 +3950,13 @@ async fn jobs_persist_across_turns_and_enforce_tail_bytes_and_origin() -> Result
 
     gateway.next_request().await?;
     let start_py = format!(
-        "job = await praxis.jobs.start({:?}, name='v2-job', wake=False)\nprint(job.id, job.state)\n",
+        "info = await praxis.capabilities()\n\
+         assert info['workspace'] == {:?} and info['context_window'] > 0\n\
+         ops = {{op['name']:op for op in info['capabilities']}}\n\
+         assert ops['jobs.start']['available'] and not ops['mcp.tools']['available']\n\
+         assert 'await praxis.jobs.get(job_id)' in await praxis.skills.read('praxis-python')\n\
+         job = await praxis.jobs.start({:?}, name='v2-job', wake=False)\nprint(job.id, job.state)\n",
+        workspace.canonicalize()?.display().to_string(),
         script
     );
     gateway.respond(call("start", start_py))?;
@@ -5345,6 +5367,23 @@ async fn artifacts_authorized_origin_can_list_get_and_read() -> Result<()> {
         channel: "feishu".into(),
         user: "alice".into(),
     });
+    let shown: Value = client
+        .request(
+            "session/show",
+            SessionIdParams {
+                session_id: session.clone(),
+                workspace: Some(workspace.display().to_string()),
+                config: None,
+                origin: alice.clone(),
+            },
+        )
+        .await?;
+    let caps = shown["capabilities"].as_array().unwrap();
+    for name in ["jobs.start", "jobs.stop", "schedule.add", "process.start"] {
+        let op = caps.iter().find(|op| op["name"] == name).unwrap();
+        assert_eq!(op["available"], false);
+        assert!(op["reason"].is_string());
+    }
     let listed: ArtifactsListResult = client
         .request(
             "artifacts/list",

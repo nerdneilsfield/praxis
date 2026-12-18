@@ -1143,6 +1143,14 @@ impl Session {
 
     /// The session as `praxis session <ID> show` reports it.
     pub fn show_json(&self) -> Result<Value> {
+        self.show_for(if self.hosted {
+            crate::host::Access::Daemon
+        } else {
+            crate::host::Access::Foreground
+        })
+    }
+
+    pub(crate) fn show_for(&self, access: crate::host::Access) -> Result<Value> {
         let last_turn = self.history.db.query_row(
             "SELECT turn_id, kind FROM events WHERE session_id=?1
              AND kind IN ('turn_finished','turn_cancelled','turn_failed') ORDER BY seq DESC LIMIT 1",
@@ -1176,6 +1184,7 @@ impl Session {
             "mode": self.history.mode()?.as_str(),
             "sandbox": effective.sandbox.mode.as_str(),
             "permissions": effective.sandbox.permissions(),
+            "capabilities": crate::host::capabilities(access, &effective.sandbox, &self.mcp.servers()),
             "last_seq": self.history.last_seq(),
             "last_turn": last_turn,
             "pending": crate::history::pending_inbox(&self.history.state, self.id())?.len(),
