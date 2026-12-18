@@ -445,6 +445,11 @@ pub enum PagerSource {
     Message(String),
     Transcript,
     Lines(Vec<Line<'static>>),
+    Diagrams {
+        items: Vec<super::markdown::Diagram>,
+        index: usize,
+        source: bool,
+    },
 }
 
 pub struct Pager {

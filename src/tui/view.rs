@@ -128,7 +128,7 @@ pub fn plan(app: &App, size: Size) -> Plan {
             live.extend(cell::reasoning(app.thinking(), app.detail));
         }
         if app.streaming() {
-            live.extend(tail(app, width));
+            live.extend(tail(app, width, Some(room)));
         }
         if app.detail == Detail::Summary {
             live.extend(cell::activity(
@@ -168,9 +168,9 @@ pub fn plan(app: &App, size: Size) -> Plan {
 }
 
 /// The answer that is still being written, as the rest of its card.
-fn tail(tab: &Tab, width: u16) -> Vec<Line<'static>> {
+fn tail(tab: &Tab, width: u16, height: Option<u16>) -> Vec<Line<'static>> {
     let head = !matches!(tab.cells.last(), Some(Cell::Assistant { .. }));
-    cell::answer(tab.tail(), width, head, "")
+    cell::answer(tab.tail(), width, height, head, "")
 }
 
 /// Write the records that are not in the scrollback yet and paint the bottom
@@ -178,6 +178,7 @@ fn tail(tab: &Tab, width: u16) -> Vec<Line<'static>> {
 pub fn paint<W: std::io::Write>(app: &mut App, term: &mut Term<W>) -> std::io::Result<()> {
     let full = term.size().width;
     let (x, width) = column(app, full);
+    let mut inline_height = None;
     while app.printed < app.cells.len() {
         let pending = &app.cells[app.printed..];
         let group = if app.detail == Detail::Summary {
@@ -194,7 +195,16 @@ pub fn paint<W: std::io::Write>(app: &mut App, term: &mut Term<W>) -> std::io::R
                 .into_iter()
                 .collect()
         } else {
-            pending[0].lines(width, app.detail)
+            let height = match &pending[0] {
+                Cell::Assistant { text, .. } if markdown::may_have_diagram(text) => *inline_height
+                    .get_or_insert_with(|| {
+                        term.size()
+                            .height
+                            .saturating_sub(plan(app, term.size()).height)
+                    }),
+                _ => term.size().height,
+            };
+            pending[0].lines(width, Some(height), app.detail)
         };
         for chunk in lines.chunks(256) {
             term.insert(&inset(&cell::rows(chunk, width), x, full))?;
@@ -1576,7 +1586,7 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
         app.cells
             .iter()
             .take(idx)
-            .map(|c| c.lines(width, Detail::Full).len())
+            .map(|c| c.lines(width, None, Detail::Full).len())
             .sum()
     });
     let lines = match app.popups.last() {
@@ -1586,12 +1596,16 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
             }
             PagerSource::Transcript => Some(transcript(app, width)),
             PagerSource::Lines(lines) => Some(lines.clone()),
+            PagerSource::Diagrams { .. } => None,
         },
         _ => None,
     };
-    match app.popups.last_mut() {
+    let tab: &mut Tab = app;
+    match tab.popups.last_mut() {
         Some(Popup::Pager(pager)) => {
-            let lines = lines.unwrap_or_default();
+            let Some(lines) = lines else {
+                return draw_diagram(pager, area, body, tab.hint.as_deref(), buffer);
+            };
             let total = draw_pager(pager, &lines, page, jump, None, buffer);
             header(buffer, area, &format!("{} · {total} 行", pager.title));
             footer(
@@ -1606,6 +1620,59 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
         }
         _ => {}
     }
+}
+
+fn draw_diagram(
+    pager: &mut Pager,
+    area: Rect,
+    body: Rect,
+    feedback: Option<&str>,
+    buffer: &mut Buffer,
+) {
+    let PagerSource::Diagrams {
+        items,
+        index,
+        source,
+    } = &pager.source
+    else {
+        return;
+    };
+    let diagram = &items[*index];
+    let (mode, lines) = if *source {
+        ("源码".to_owned(), diagram.source_lines())
+    } else {
+        match diagram.lines(usize::from(body.width)) {
+            Ok(rows) => ("文本".into(), rows),
+            Err(error) => (format!("源码 · 解析失败：{error}"), diagram.source_lines()),
+        }
+    };
+    let widest = lines.iter().map(Line::width).max().unwrap_or_default();
+    pager.left = pager
+        .left
+        .min((widest.min(u16::MAX as usize) as u16).saturating_sub(body.width));
+    pager.max = lines.len().saturating_sub(usize::from(body.height));
+    pager.scroll = pager.scroll.min(pager.max);
+    for (line, row) in lines.into_iter().skip(pager.scroll).zip(body.rows()) {
+        Paragraph::new(line)
+            .scroll((0, pager.left))
+            .render(row, buffer);
+    }
+    header(
+        buffer,
+        area,
+        &format!(
+            "{} / {} · {} · {mode}",
+            index + 1,
+            items.len(),
+            diagram.title()
+        ),
+    );
+    footer(
+        buffer,
+        area,
+        feedback
+            .unwrap_or("Tab 文本/源码 · c 复制源码 · s 保存源码 · 方向键滚动 · [] 切图 · Esc 返回"),
+    );
 }
 
 fn draw_btw(app: &mut App, area: Rect, buffer: &mut Buffer) {
@@ -1718,7 +1785,7 @@ fn draw_btw(app: &mut App, area: Rect, buffer: &mut Buffer) {
                 }
                 push_question(&mut chat_lines, &turn.question);
                 chat_lines.push(Line::raw(""));
-                chat_lines.extend(cell::answer(&turn.answer, inner.width, true, ""));
+                chat_lines.extend(cell::answer(&turn.answer, inner.width, None, true, ""));
             }
             if let Some(pending) = &tab.btw.pending {
                 if !tab.btw.turns.is_empty() {
@@ -3006,13 +3073,13 @@ fn transcript(app: &App, width: u16) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = app
         .cells
         .iter()
-        .flat_map(|cell: &Cell| cell.lines(width, Detail::Full))
+        .flat_map(|cell: &Cell| cell.lines(width, None, Detail::Full))
         .collect();
     if !app.thinking().is_empty() {
         lines.extend(cell::reasoning(app.thinking(), Detail::Full));
     }
     if app.streaming() {
-        lines.extend(tail(app, width));
+        lines.extend(tail(app, width, None));
     }
     if let Some(running) = &app.running {
         lines.extend(running.lines(width, Detail::Full, app.frame));
@@ -3514,7 +3581,8 @@ impl Timeline {
     }
 
     fn prepare(&mut self, tab: &Tab, frame: usize, pics: Option<&pictures::Pictures>) {
-        let (width, _, detail, _) = self.key;
+        let (width, height, detail, _) = self.key;
+        let height = pics.map(|_| height);
         self.lines.truncate(self.stable);
         self.heights.truncate(self.stable);
         let mut pending = &tab.cells[self.starts.len()..];
@@ -3533,7 +3601,7 @@ impl Timeline {
                     .extend(cell::activity(&pending[..group], None, width));
                 pending = &pending[group..];
             } else {
-                self.lines.extend(cell.lines(width, detail));
+                self.lines.extend(cell.lines(width, height, detail));
                 pending = rest;
             }
             self.starts
@@ -3556,7 +3624,7 @@ impl Timeline {
             self.lines.extend(cell::reasoning(tab.thinking(), detail));
         }
         if tab.streaming() {
-            self.lines.extend(tail(tab, width));
+            self.lines.extend(tail(tab, width, height));
         }
         if detail == Detail::Summary {
             self.lines

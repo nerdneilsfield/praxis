@@ -6,7 +6,7 @@
 use super::{
     board::{Board, Tell},
     cell::Detail,
-    commands,
+    commands, markdown,
     pictures::Pictures,
     popup::{self, ConfirmKind, Pager, PagerSource, PickerKind, PickerRow, Popup},
     state::{CatchUp, Effect, InboxAction, Link, Reply, Tab, Unseen, WorkerConfig},
@@ -439,6 +439,41 @@ impl App {
             }
             return Vec::new();
         }
+        if key.modifiers.is_empty()
+            && let Some(Popup::Pager(pager)) = self.popups.last_mut()
+            && let PagerSource::Diagrams {
+                items,
+                index,
+                source,
+            } = &mut pager.source
+        {
+            match key.code {
+                KeyCode::Tab => *source = !*source,
+                KeyCode::Char('[') => *index = index.saturating_sub(1),
+                KeyCode::Char(']') => *index = (*index + 1).min(items.len() - 1),
+                KeyCode::Char('c') => {
+                    let text = items[*index].source.clone();
+                    self.hint = Some("已复制源码".into());
+                    return vec![(id, Effect::Copy(text))];
+                }
+                KeyCode::Char('s') => {
+                    self.hint = Some(
+                        items[*index]
+                            .save(std::path::Path::new("."))
+                            .unwrap_or_else(|e| e.to_string()),
+                    );
+                    return Vec::new();
+                }
+                _ => {
+                    let effects = self.tabs[self.active].key(key, &mut self.link);
+                    return self.absorb(id, effects);
+                }
+            }
+            pager.left = 0;
+            pager.scroll = 0;
+            self.hint = None;
+            return Vec::new();
+        }
         if key.code == KeyCode::Enter
             && key.modifiers.is_empty()
             && !self.leader
@@ -575,6 +610,34 @@ impl App {
                 return vec![(id, Effect::Edit(self.tabs[self.active].editor.expanded()))];
             }
             KeyCode::Char('z') => self.tabs[self.active].editor.cycle_height(),
+            KeyCode::Char('m') => {
+                self.hint = None;
+                let items: Vec<_> = self
+                    .cells
+                    .iter()
+                    .filter_map(|cell| match cell {
+                        super::cell::Cell::Assistant { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .chain([self.tail()])
+                    .flat_map(markdown::diagrams)
+                    .collect();
+                if items.is_empty() {
+                    self.hint = Some("当前会话没有图表".into());
+                } else {
+                    let index = items.len() - 1;
+                    let mut pager = Pager::new(
+                        "图表",
+                        PagerSource::Diagrams {
+                            items,
+                            index,
+                            source: false,
+                        },
+                    );
+                    pager.scroll = 0;
+                    self.popups.push(Popup::Pager(pager));
+                }
+            }
             KeyCode::Char('p') => return vec![(id, Effect::Sessions)],
             KeyCode::Char('o') => self.tabs[self.active].open_outline(),
             KeyCode::Char('q') => self.tabs[self.active].open_inbox(),
