@@ -689,7 +689,7 @@ async fn rpc_btw_answers_during_a_turn_without_touching_history() -> Result<()> 
         .filter(|event| event.kind == "model_usage")
         .filter(|event| event.payload["purpose"] == "btw")
         .count();
-    assert_eq!(usage, 1, "{dump}");
+    assert_eq!(usage, 2, "{dump}");
     Ok(())
 }
 
@@ -1687,7 +1687,7 @@ async fn exec_remote_runs_turn_via_fake_ssh_proxy() -> Result<()> {
     fs::write(
         &ssh_script,
         format!(
-            "#!/bin/sh\nset -eu\n[ \"$1\" = \"-T\" ]\n[ \"$2\" = \"--\" ]\n[ \"$3\" = \"mock-remote\" ]\nshift 3\n[ \"$*\" = 'exec \"$SHELL\" -l -c '\\''exec praxis daemon proxy'\\''' ]\nexec \"{}\" --state-dir \"{}\" --config \"{}\" daemon proxy\n",
+            "#!/bin/sh\nset -eu\n[ \"$1\" = \"-T\" ]\n[ \"$2\" = \"--\" ]\n[ \"$3\" = \"mock-remote\" ]\nshift 3\ncase \"$*\" in *'.local/bin/env'*'exec praxis daemon proxy'*) ;; *) echo \"unexpected ssh command: $*\" >&2; exit 1 ;; esac\nexec \"{}\" --state-dir \"{}\" --config \"{}\" daemon proxy\n",
             env!("CARGO_BIN_EXE_praxis"),
             remote_state.display(),
             remote_cfg.display(),

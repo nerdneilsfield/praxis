@@ -3719,7 +3719,9 @@ fn remote_origin_and_model_cannot_change_the_sandbox() -> Result<()> {
     praxis::config::set_project_trust(&layout.state, &workspace, true)?;
     let config = "[model]\nname = \"reconnect-test\"\nbase_url = \"http://127.0.0.1:9\"\n\
          [[remote]]\nchannel = \"feishu\"\nuser = \"ou_s\"\n\
-         allow = [\"read\", \"message\", \"control\"]\n";
+         allow = [\"read\", \"message\", \"control\"]\n\
+         [[remote]]\nchannel = \"feishu\"\nuser = \"ou_ro\"\n\
+         allow = [\"read\", \"message\"]\n";
     let daemon = Daemon::configured(&layout.home, &layout.workspace, &layout.state, config)?;
     let created: Value = rpc_request(&layout.state, "session/create", json!({"workspace": ws}))?;
     let session = created["session_id"]
@@ -3734,11 +3736,10 @@ fn remote_origin_and_model_cannot_change_the_sandbox() -> Result<()> {
                 "session_id": session,
                 "control": {"set_permissions": {"sandbox": mode, "approval": "on-request"}},
                 "workspace": ws,
-                "origin": {"channel": "feishu", "user": "ou_s"},
+                "origin": {"channel": "feishu", "user": "ou_ro"},
             }),
         )?;
         assert!(refused.contains("denied"), "{refused}");
-        assert!(refused.contains("sandbox"), "{refused}");
     }
     let refused = rpc_failure(
         &layout.state,
@@ -3751,6 +3752,28 @@ fn remote_origin_and_model_cannot_change_the_sandbox() -> Result<()> {
     )?;
     assert!(refused.contains("denied"), "{refused}");
     assert!(payloads(&layout.state, &session, "sandbox_changed")?.is_empty());
+    for mode in ["off", "read-only"] {
+        let applied: Value = rpc_request(
+            &layout.state,
+            "control/apply",
+            json!({
+                "session_id": session,
+                "control": {"set_permissions": {"sandbox": mode, "approval": "on-request"}},
+                "workspace": ws,
+                "origin": {"channel": "feishu", "user": "ou_s"},
+            }),
+        )?;
+        assert!(
+            applied["report"]
+                .as_str()
+                .is_some_and(|report| report.contains(mode)),
+            "{applied}"
+        );
+    }
+    assert_eq!(
+        payloads(&layout.state, &session, "sandbox_changed")?.len(),
+        2
+    );
     drop(daemon);
     Ok(())
 }
