@@ -300,6 +300,7 @@ fn python_praxis_reads_history_keeps_a_process_and_rejects_calls_outside_executi
         vec![
             py(r#"
 import asyncio, os, threading, time
+await praxis.submit_report("done", validation="checked")
 events = await praxis.history.read(limit=20)
 print("HIST", ",".join(event.kind for event in events))
 proc = await praxis.process.start("echo praxis-proc")
@@ -328,6 +329,7 @@ print("OUT", seen.get("err"))
     let first = out[0]["output"].as_str().unwrap();
     let second = out[1]["output"].as_str().unwrap();
     assert!(first.contains("user_message"), "{first}");
+    assert!(first.contains("agent_report"), "{first}");
     assert!(second.contains("CODE 0"), "{second}\n{first}");
     assert!(
         second.contains("praxis 只能在执行中的程序里使用"),

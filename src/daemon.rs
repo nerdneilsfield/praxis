@@ -60,6 +60,16 @@ pub(crate) struct Turn {
 static BUSY_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_ACTIVITY: AtomicI64 = AtomicI64::new(0);
 
+fn task_title(text: &str) -> String {
+    text.trim()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(80)
+        .collect()
+}
+
 impl Drop for Turn {
     fn drop(&mut self) {
         BUSY_MS.fetch_add(self.started.elapsed().as_millis() as u64, Ordering::Relaxed);
@@ -2864,6 +2874,7 @@ pub(crate) fn agent_spawn_op(
     session.set_event_lock(Arc::clone(&session_slot.event_lock));
     let payload = json!({
         "childSessionId": id,
+        "task": task_title(prompt),
         "name": stored_name,
         "detached": detach,
     });

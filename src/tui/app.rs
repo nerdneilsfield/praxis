@@ -1207,6 +1207,9 @@ impl App {
                 ended_at: None,
             });
         entry.parent = parent.to_owned();
+        if let Some(task) = payload["task"].as_str() {
+            entry.title = task.to_owned();
+        }
         if name.is_some() {
             entry.name = name;
         }
@@ -1262,13 +1265,17 @@ impl App {
                 .collect();
             children.sort_by(|a, b| a.started_at.cmp(&b.started_at).then(a.id.cmp(&b.id)));
             for child in children {
-                let label = child
+                let mut label = child
                     .name
                     .as_deref()
                     .filter(|name| !name.is_empty())
                     .or((!child.title.is_empty()).then_some(child.title.as_str()))
                     .unwrap_or(&child.id[..child.id.len().min(8)])
                     .to_owned();
+                if !child.title.is_empty() && child.title != label {
+                    label.push_str(" · ");
+                    label.push_str(&child.title);
+                }
                 let (status, elapsed) = if let Some(live) = self.live.get(&child.id) {
                     (JobStatus::Running, Some(live.since.elapsed()))
                 } else {
@@ -1328,6 +1335,20 @@ impl App {
         }
         self.note_board(session, &event);
         match event.kind.as_str() {
+            "user_message" => {
+                if let Some(child) = self.children.get_mut(session)
+                    && let Some(text) = event.payload["content"].as_str()
+                {
+                    child.title = text
+                        .trim()
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(80)
+                        .collect();
+                }
+            }
             "agent_spawned" => {
                 self.note_spawned(session, &event.payload);
             }

@@ -951,6 +951,12 @@ impl Kernels {
                                             }
                                         }
                                     }
+                                    Request::SubmitReport { summary, validation, blockers } => {
+                                        history.event("agent_report", &json!({
+                                            "summary": summary, "validation": validation, "blockers": blockers,
+                                        }))?;
+                                        Value::Null
+                                    }
                                     Request::ImageShow { image } => {
                                         let stored=crate::images::store(&history.state,&image)?;
                                         history.event("tool_images",&json!({"images":[stored]}))?;

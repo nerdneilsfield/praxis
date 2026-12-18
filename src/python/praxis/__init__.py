@@ -976,6 +976,11 @@ async def wait(agents, *, any=False, timeout=None):
     return done
 
 
+async def submit_report(summary, *, validation=None, blockers=None):
+    """将本回合的结论、实际验证和阻塞存入历史，不另发消息。"""
+    await _call("report.submit", summary=summary, validation=validation, blockers=blockers)
+
+
 async def show_image(source, *, name=None):
     """把路径或图片字节作为工具结果插入时间线。文件在当前解释器权限内读取。"""
     if isinstance(source, (str, os.PathLike)):

@@ -285,6 +285,12 @@ pub(crate) enum Request {
     GoalSet { text: String },
     #[serde(rename = "goal.done")]
     GoalDone { summary: String },
+    #[serde(rename = "report.submit")]
+    SubmitReport {
+        summary: String,
+        validation: Option<String>,
+        blockers: Option<String>,
+    },
     #[serde(rename = "image.show")]
     ImageShow {
         image: crate::rpc::types::ImageInput,
