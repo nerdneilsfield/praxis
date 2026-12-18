@@ -704,6 +704,44 @@ async def submit_report(summary, *, validation=None, blockers=None):
     await _call("report.submit", summary=summary, validation=validation, blockers=blockers)
 
 
+@dataclass
+class Delivery:
+    """一次发送的凭据。只有 delivered 才有实际接收回合 turn_id。"""
+
+    session_id: str
+    seq: int
+    duplicate: bool
+    state: str
+    turn_id: str | None
+    replaced_by: int | None
+
+    async def _refresh(self, cancel):
+        row = await _call("session.delivery", session=self.session_id, seq=self.seq, cancel=cancel)
+        self.state = row["state"]
+        self.turn_id = row["turn_id"]
+        self.replaced_by = row["replaced_by"]
+        return self
+
+    async def status(self):
+        """刷新并返回本凭据，不跟随替换消息。"""
+        return await self._refresh(False)
+
+    async def wait(self, timeout=None):
+        """等待交付或停止自动投递，不等业务结果。超时只结束等待。"""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            await self.status()
+            if self.state not in ("queued", "delivering"):
+                return self
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("delivery.wait timed out")
+            await asyncio.sleep(_POLL_SECONDS)
+
+    async def cancel(self):
+        """撤回自己尚未交付的消息。已被取走时返回实际状态，不取消回合。"""
+        return await self._refresh(True)
+
+
 class Session:
     """一个会话的句柄。只保存 id，下一个代码块里仍可调用。"""
 
@@ -861,9 +899,17 @@ class Session:
         )
         return result["seq"]
 
-    async def cancel(self):
-        """取消该会话的活动回合。"""
-        await _call("session.cancel", session=self._wire_id)
+    async def send_message(self, text, *, how="queue", notify="auto", turn_id=None):
+        """发送并返回 Delivery。steer 和 redirect 可指定仍在运行的 turn_id。"""
+        row = await _call(
+            "session.send", session=self._wire_id, text=text, how=how,
+            notify=_notify(notify), turn_id=turn_id, tracked=True,
+        )
+        return Delivery(**row)
+
+    async def cancel(self, turn_id=None):
+        """取消活动回合。指定 turn_id 时只取消该回合。"""
+        await _call("session.cancel", session=self._wire_id, turn_id=turn_id)
 
     async def events(self, *, after=0):
         """逐条产出 seq 大于 after 的事件，直到连接断开。"""

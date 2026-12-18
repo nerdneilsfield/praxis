@@ -95,6 +95,22 @@ pub fn document() -> Value {
     add("inbox/dismiss", p, r);
 
     let p = generator
+        .subschema_for::<types::InboxDismissParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::AgentSendResult>()
+        .to_value();
+    add("inbox/delivery", p, r);
+
+    let p = generator
+        .subschema_for::<types::CancelDeliveryParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::AgentSendResult>()
+        .to_value();
+    add("session/cancelDelivery", p, r);
+
+    let p = generator
         .subschema_for::<types::ControlApplyParams>()
         .to_value();
     let r = generator
@@ -361,7 +377,7 @@ pub fn document() -> Value {
     add("agent/send", p, r);
 
     let p = generator
-        .subschema_for::<types::AgentTargetParams>()
+        .subschema_for::<types::AgentCancelParams>()
         .to_value();
     let r = generator.subschema_for::<types::EmptyResult>().to_value();
     add("agent/cancel", p, r);
@@ -451,7 +467,7 @@ pub fn document() -> Value {
     add("group/cancel", p, r);
 
     let p = generator
-        .subschema_for::<types::AgentTargetParams>()
+        .subschema_for::<types::AgentCancelParams>()
         .to_value();
     let r = generator.subschema_for::<types::EmptyResult>().to_value();
     add("session/peerCancel", p, r);

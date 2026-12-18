@@ -3015,6 +3015,13 @@ fn replaces_swaps_a_pending_queue_or_steer_message_for_a_new_one() -> Result<()>
     let edited = send_queue("second draft", Some(draft))?.unwrap();
     assert_eq!(edited["replaces"], draft);
     let edited_seq = edited["seq"].as_i64().unwrap();
+    let replaced = rpc_request(
+        &state,
+        "inbox/delivery",
+        json!({"session_id": session, "seq": draft}),
+    )?;
+    assert_eq!(replaced["state"], "replaced");
+    assert_eq!(replaced["replaced_by"], edited_seq);
     let events = session_events(&state, &session)?;
     let dismissed = events
         .iter()

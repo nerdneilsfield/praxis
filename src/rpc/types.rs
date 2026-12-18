@@ -552,7 +552,7 @@ pub struct InboxRedirectResult {
     pub duplicate: Option<bool>,
 }
 
-/// Parameters for `inbox/dismiss`.
+/// Parameters for `inbox/dismiss` and `inbox/delivery`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct InboxDismissParams {
     pub session_id: String,
@@ -1299,6 +1299,24 @@ pub struct AgentStatusResult {
     pub agent: Value,
 }
 
+/// Parameters for `agent/cancel` and `session/peerCancel`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentCancelParams {
+    pub session_id: String,
+    pub target: String,
+    pub turn_id: Option<String>,
+}
+
+/// Parameters for `session/cancelDelivery`. Only the sender can withdraw it.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CancelDeliveryParams {
+    pub session_id: String,
+    pub target: String,
+    pub seq: i64,
+}
+
 /// Parameters for `agent/send` and `session/send`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1307,16 +1325,19 @@ pub struct AgentSendParams {
     pub target: String,
     pub text: String,
     pub how: String,
-    #[serde(default)]
     pub notify: Option<bool>,
+    pub turn_id: Option<String>,
 }
 
-/// Result for `agent/send` and `session/send`.
+/// The receiving turn is known only after its user_message has been recorded.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct AgentSendResult {
+    pub session_id: String,
     pub seq: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub duplicate: Option<bool>,
+    pub duplicate: bool,
+    pub state: String,
+    pub turn_id: Option<String>,
+    pub replaced_by: Option<i64>,
 }
 
 /// Parameters for `agent/wait`.

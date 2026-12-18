@@ -134,6 +134,12 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
     register_blocking(&mut module, "inbox/steer", handlers::inbox_steer);
     register_blocking(&mut module, "inbox/redirect", handlers::inbox_redirect);
     register_blocking(&mut module, "inbox/dismiss", handlers::inbox_dismiss);
+    register_blocking(&mut module, "inbox/delivery", handlers::inbox_delivery);
+    register_blocking(
+        &mut module,
+        "session/cancelDelivery",
+        handlers::cancel_delivery,
+    );
     register_blocking(&mut module, "control/apply", handlers::control_apply);
     register_blocking(&mut module, "decision/answer", handlers::decision_answer);
     register_blocking(&mut module, "session/create", handlers::session_create);

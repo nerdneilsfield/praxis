@@ -702,6 +702,7 @@ pub(super) fn session_fork(
                 "queue",
                 Some(false),
                 None,
+                None,
             )
             .map_err(map_op_err)?;
             return Ok(SessionForkResult { session_id });
@@ -1976,34 +1977,67 @@ pub(super) fn agent_status(
     Ok(AgentStatusResult { agent })
 }
 
-fn to_send_result(posted: daemon::Posted) -> AgentSendResult {
-    AgentSendResult {
-        seq: posted.seq,
-        duplicate: posted.duplicate.then_some(true),
-    }
+pub(super) fn inbox_delivery(
+    svc: &Service,
+    params: InboxDismissParams,
+) -> std::result::Result<AgentSendResult, ErrorObjectOwned> {
+    authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Read,
+        &params.session_id,
+        params.workspace.as_deref(),
+    )?;
+    daemon::delivery_op(svc, &params.session_id, params.seq, None).map_err(map_op_err)
+}
+
+pub(super) fn cancel_delivery(
+    svc: &Service,
+    params: super::types::CancelDeliveryParams,
+) -> std::result::Result<AgentSendResult, ErrorObjectOwned> {
+    let id =
+        daemon::caller_target_op(svc, &params.session_id, &params.target).map_err(map_op_err)?;
+    daemon::delivery_op(svc, &id, params.seq, Some(&params.session_id)).map_err(map_op_err)
+}
+
+fn to_send_result(
+    svc: &Service,
+    target: &str,
+    posted: daemon::Posted,
+) -> std::result::Result<AgentSendResult, ErrorObjectOwned> {
+    let mut result = daemon::delivery_op(svc, target, posted.seq, None).map_err(map_op_err)?;
+    result.duplicate = posted.duplicate;
+    Ok(result)
 }
 
 pub(super) fn agent_send(
     svc: &Service,
     params: AgentSendParams,
 ) -> std::result::Result<AgentSendResult, ErrorObjectOwned> {
-    let posted = daemon::agent_send_op(
+    let (target, posted) = daemon::agent_send_op(
         svc,
         &params.session_id,
         &params.target,
         &params.text,
         &params.how,
         params.notify,
+        params.turn_id.as_deref(),
     )
     .map_err(map_op_err)?;
-    Ok(to_send_result(posted))
+    to_send_result(svc, &target, posted)
 }
 
 pub(super) fn agent_cancel(
     svc: &Service,
-    params: AgentTargetParams,
+    params: super::types::AgentCancelParams,
 ) -> std::result::Result<EmptyResult, ErrorObjectOwned> {
-    daemon::agent_cancel_op(svc, &params.session_id, &params.target).map_err(map_op_err)?;
+    daemon::agent_cancel_op(
+        svc,
+        &params.session_id,
+        &params.target,
+        params.turn_id.as_deref(),
+    )
+    .map_err(map_op_err)?;
     Ok(EmptyResult {})
 }
 
@@ -2070,7 +2104,7 @@ pub(super) fn session_send(
     svc: &Service,
     params: AgentSendParams,
 ) -> std::result::Result<AgentSendResult, ErrorObjectOwned> {
-    let posted = daemon::session_send_op(
+    let (target, posted) = daemon::session_send_op(
         svc,
         &params.session_id,
         &params.target,
@@ -2078,16 +2112,23 @@ pub(super) fn session_send(
         &params.how,
         params.notify,
         None,
+        params.turn_id.as_deref(),
     )
     .map_err(map_op_err)?;
-    Ok(to_send_result(posted))
+    to_send_result(svc, &target, posted)
 }
 
 pub(super) fn session_peer_cancel(
     svc: &Service,
-    params: AgentTargetParams,
+    params: super::types::AgentCancelParams,
 ) -> std::result::Result<EmptyResult, ErrorObjectOwned> {
-    daemon::session_peer_cancel_op(svc, &params.session_id, &params.target).map_err(map_op_err)?;
+    daemon::session_peer_cancel_op(
+        svc,
+        &params.session_id,
+        &params.target,
+        params.turn_id.as_deref(),
+    )
+    .map_err(map_op_err)?;
     Ok(EmptyResult {})
 }
 
