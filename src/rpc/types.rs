@@ -792,6 +792,45 @@ pub struct SessionHistoryResult {
     pub events: Vec<SessionEvent>,
 }
 
+/// Both constraints, when present, apply before pagination.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct SearchScope {
+    pub session_id: Option<String>,
+    pub project: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionSearchParams {
+    pub query: String,
+    #[serde(default)]
+    pub scope: SearchScope,
+    /// question, answer, report or error.
+    pub kinds: Option<Vec<String>>,
+    /// Exclusive global event cursor, not a session sequence.
+    pub before: Option<i64>,
+    pub limit: Option<i64>,
+    pub origin: Option<Origin>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SearchHit {
+    pub project: String,
+    pub session_id: String,
+    pub name: Option<String>,
+    pub turn_id: String,
+    pub seq: i64,
+    pub cursor: i64,
+    pub at: String,
+    pub kind: String,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct SessionSearchResult {
+    pub items: Vec<SearchHit>,
+    pub next_before: Option<i64>,
+}
+
 /// Parameters for `session/historyPage`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionHistoryPageParams {

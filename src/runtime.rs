@@ -821,6 +821,22 @@ impl Kernels {
                         req => {
                             let result = (|| -> Result<Value> {
                                 Ok(match req {
+                                    Request::HistorySearch(mut params) => {
+                                        let session = &mut params.scope.session_id;
+                                        if hosted {
+                                            if let Some(id) = session {
+                                                *id = history::resolve_session(&history.state, id)?;
+                                            }
+                                            daemon_call::<_, Value>(&history.state, "session/search", params)?
+                                        } else {
+                                            let id = session.get_or_insert_with(|| history.session.clone());
+                                            if id != &history.session {
+                                                agents.status(&history.state, id)?;
+                                            }
+                                            let project = params.scope.project.as_ref().map(|p| history.workspace.join(p));
+                                            serde_json::to_value(history::search(&history.state, &params, project.as_deref(), None)?)?
+                                        }
+                                    }
                                     Request::HistoryRead { after, limit } => Value::Array(
                                         history
                                             .events(after, limit.unwrap_or(-1))?

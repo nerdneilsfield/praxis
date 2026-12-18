@@ -1571,6 +1571,9 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
     });
     let lines = match app.popups.last() {
         Some(Popup::Pager(pager)) => match &pager.source {
+            PagerSource::Message(text) => {
+                Some(wrap(text, width).into_iter().map(Line::from).collect())
+            }
             PagerSource::Transcript => Some(transcript(app, width)),
             PagerSource::Lines(lines) => Some(lines.clone()),
         },

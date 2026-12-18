@@ -1008,6 +1008,10 @@ fn python_inspects_peer_calls_and_pages_history() -> Result<()> {
 await child.wait()
 state = await child.inspect()
 assert state.progress is None, state.progress
+page = await praxis.history.search("probe", session=child, project=".")
+hit, = page.items
+assert (hit.kind, hit.session_id, hit.turn_id) == ("report", child.id, state.turn_id), hit
+assert "probe passed" in hit.snippet and page.next_before is None
 report = await child.report()
 assert (report.task,report.summary,report.validation,report.blockers) == ('run tool','ready','probe passed',None),report
 call, = await child.calls(limit=1)
@@ -1376,6 +1380,9 @@ fn reading_peer_summary_consumes_only_the_queued_auto_reply() -> Result<()> {
         r#"peer = praxis.session({target:?})
 await peer.send("check this")
 await praxis.sleep(10)
+hit, = (await praxis.history.search("checked", session=peer)).items
+assert hit.kind == "answer"
+assert not any(event.kind == "inbox_dismissed" for event in await praxis.history.read())
 print(await peer.summary())"#
     )))?;
     let request = gateway.request(Duration::from_secs(10))?;

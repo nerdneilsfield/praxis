@@ -706,6 +706,9 @@ pub(crate) fn peer_events(
     Ok(rows)
 }
 
+mod search;
+pub(crate) use search::search;
+
 pub(crate) fn read_page(
     state: &Path,
     session: &str,
