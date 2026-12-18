@@ -1602,7 +1602,7 @@ pub struct JobsReadResult {
     pub next_offset: u64,
     pub eof: bool,
     pub state: String,
-    #[serde(rename = "exitCode", default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "exitCode", default)]
     pub exit_code: Option<i64>,
     pub running: bool,
     pub capped: bool,

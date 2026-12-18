@@ -13,22 +13,23 @@ use super::{
         InboxDismissParams, InboxDismissResult, InboxQueueParams, InboxQueueResult,
         InboxRedirectParams, InboxRedirectResult, InboxSteerParams, InboxSteerResult, JobInfo,
         JobsGetParams, JobsListParams, JobsListResult, JobsReadParams, JobsReadResult,
-        JobsStartParams, JobsStopParams, ModelsListParams, Origin, RpcErrorCode, RpcErrorData, ScheduleAddParams, ScheduleInfo,
-        ScheduleListParams, ScheduleListResult, ScheduleRemoveParams, SessionBlobParams,
-        SessionBlobResult, SessionBtwCancelParams, SessionBtwParams, SessionBtwResult,
-        SessionCreateParams, SessionCreateResult, SessionDiscardResult, SessionEnqueueParams,
-        SessionEvent, SessionForkParams, SessionForkResult, SessionHistoryPageParams,
-        SessionHistoryPageResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
-        SessionNameParams, SessionNameResult, SessionPeerControlParams, SessionPeerStatusResult,
-        SessionPeersResult, SessionPendingResult, SessionQuestionReplyParams, SessionReplyResult,
-        SessionResolveParams, SessionResolveResult, SessionRevertResult, SessionRunState,
-        SessionSummary, SessionUnwatchParams, SessionWatchInfo, SessionWatchParams,
-        SessionWatchResult, SessionWatchesParams, SessionWatchesResult,
-        SessionWorktreeRemoveParams, SessionsListParams, SessionsListResult, TrustStatusKind,
-        TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
-        WorkspaceCompleteParams, WorkspaceCompleteResult, WorkspaceConfigParams,
-        WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceDiffStatus, WorkspaceGitResult,
-        WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams, WorkspaceTrustResult,
+        JobsStartParams, JobsStopParams, ModelsListParams, Origin, RpcErrorCode, RpcErrorData,
+        ScheduleAddParams, ScheduleInfo, ScheduleListParams, ScheduleListResult,
+        ScheduleRemoveParams, SessionBlobParams, SessionBlobResult, SessionBtwCancelParams,
+        SessionBtwParams, SessionBtwResult, SessionCreateParams, SessionCreateResult,
+        SessionDiscardResult, SessionEnqueueParams, SessionEvent, SessionForkParams,
+        SessionForkResult, SessionHistoryPageParams, SessionHistoryPageResult,
+        SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionNameParams,
+        SessionNameResult, SessionPeerControlParams, SessionPeerStatusResult, SessionPeersResult,
+        SessionPendingResult, SessionQuestionReplyParams, SessionReplyResult, SessionResolveParams,
+        SessionResolveResult, SessionRevertResult, SessionRunState, SessionSummary,
+        SessionUnwatchParams, SessionWatchInfo, SessionWatchParams, SessionWatchResult,
+        SessionWatchesParams, SessionWatchesResult, SessionWorktreeRemoveParams,
+        SessionsListParams, SessionsListResult, TrustStatusKind, TurnCancelParams,
+        TurnCancelResult, TurnStartParams, TurnStartResult, WorkspaceCompleteParams,
+        WorkspaceCompleteResult, WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult,
+        WorkspaceDiffStatus, WorkspaceGitResult, WorkspaceListParams, WorkspaceListResult,
+        WorkspaceTrustParams, WorkspaceTrustResult,
     },
 };
 use crate::{
@@ -2369,14 +2370,8 @@ pub(super) fn jobs_read(
         let ws = session_workspace(svc, &row.session_id, None)?;
         check_origin(svc, Some(origin), Permission::Read, Some(&ws))?;
     }
-    daemon::job_read_op(
-        svc,
-        &row.id,
-        params.offset,
-        params.limit,
-        params.tail_bytes,
-    )
-    .map_err(map_op_err)
+    daemon::job_read_op(svc, &row.id, params.offset, params.limit, params.tail_bytes)
+        .map_err(map_op_err)
 }
 
 pub(super) fn jobs_stop(

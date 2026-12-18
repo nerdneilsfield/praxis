@@ -362,6 +362,7 @@ struct RunningJob {
 struct JobsState {
     tasks: HashMap<String, RunningJob>,
     watcher_active: bool,
+    wake_in_flight: HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -716,6 +717,21 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
     // socket sees a history that is already closed.
     for id in history::recover(&state)? {
         tracing::warn!("session {id} has an execution whose result is unknown");
+    }
+    for job in history::recover_jobs(&state)? {
+        tracing::warn!(
+            "job {} on session {} interrupted after daemon restart",
+            job.id,
+            job.session_id
+        );
+        let _ = history::publish(
+            &state,
+            &job.session_id,
+            &job.turn_id,
+            "job_exited",
+            &job_exit_payload(&job),
+            |_| {},
+        );
     }
     history::release_unanswered(&state)?;
     crate::runtime::remove_stale_dirs(Path::new("/tmp"));
@@ -4446,6 +4462,112 @@ fn job_exit_payload(row: &history::JobRow) -> Value {
     })
 }
 
+fn deliver_job_wake(svc: &Service, row: &history::JobRow) {
+    if !row.wake || row.wake_status != "pending" {
+        return;
+    }
+    if !matches!(row.state.as_str(), "succeeded" | "failed") {
+        return;
+    }
+    if svc.stopping.load(Ordering::Acquire) {
+        return;
+    }
+    {
+        let mut jobs = svc.jobs.lock().unwrap();
+        if !jobs.wake_in_flight.insert(row.id.clone()) {
+            return;
+        }
+    }
+    let _clear = JobWakeGuard {
+        jobs: Arc::clone(&svc.jobs),
+        id: row.id.clone(),
+    };
+    let Ok(Some(fresh)) = history::get_job(&svc.state, &row.id) else {
+        return;
+    };
+    if !fresh.wake || fresh.wake_status != "pending" {
+        return;
+    }
+    if !matches!(fresh.state.as_str(), "succeeded" | "failed") {
+        return;
+    }
+    if let Ok(Some(seq)) = history::find_job_wake_event(&svc.state, &fresh.session_id, &fresh.id) {
+        let _ = history::set_job_wake_delivered(&svc.state, &fresh.id, seq);
+        return;
+    }
+    let from = format!("job:{}", fresh.id);
+    let origin = json!({"channel": &from});
+    let label = match fresh.name.as_deref() {
+        Some(name) if !name.is_empty() => format!("{name} ({})", fresh.id),
+        _ => fresh.id.clone(),
+    };
+    let duration = match (fresh.started_at, fresh.ended_at) {
+        (Some(start), Some(end)) if end >= start => {
+            format!("{:.1}s", (end - start) as f64 / 1000.0)
+        }
+        _ => "unknown".into(),
+    };
+    let outcome = match fresh.exit_code {
+        Some(code) => format!("{} (exit {code})", fresh.state),
+        None => fresh.state.clone(),
+    };
+    let reason = fresh
+        .reason
+        .as_deref()
+        .filter(|r| !r.is_empty())
+        .map(|r| format!("，原因：{r}"))
+        .unwrap_or_default();
+    let text = format!(
+        "持久作业 {label} 已结束：{outcome}，耗时 {duration}{reason}。日志引用：{}，可用 praxis.jobs.get(\"{}\").read() 查看。",
+        fresh.output_id, fresh.id
+    );
+    let depth = sender_depth(svc, &fresh.session_id);
+    match post_message(
+        svc,
+        &fresh.session_id,
+        AgentSend {
+            text: &text,
+            how: "queue",
+            from: &from,
+            from_name: fresh.name.clone(),
+            sender_depth: depth,
+            sender_turn: "",
+            callback: true,
+            retain_when_idle: false,
+            notify: Some(false),
+            question_id: None,
+            origin: Some(&origin),
+            claim_due_schedule: None,
+        },
+    ) {
+        Ok(posted) if posted.seq > 0 => {
+            let _ = history::set_job_wake_delivered(&svc.state, &fresh.id, posted.seq);
+        }
+        Ok(_) => {}
+        Err(err) if schedule_error_is_transient(&err) => {}
+        Err(_) if svc.stopping.load(Ordering::Acquire) => {}
+        Err(err) => {
+            tracing::warn!("job {} wake delivery failed: {err}", fresh.id);
+            if schedule_error_is_permanent(&err) {
+                let _ = history::set_job_wake_skipped(&svc.state, &fresh.id);
+            }
+        }
+    }
+}
+
+struct JobWakeGuard {
+    jobs: Arc<Mutex<JobsState>>,
+    id: String,
+}
+
+impl Drop for JobWakeGuard {
+    fn drop(&mut self) {
+        if let Ok(mut jobs) = self.jobs.lock() {
+            jobs.wake_in_flight.remove(&self.id);
+        }
+    }
+}
+
 fn emit_job_exited(svc: &Service, row: &history::JobRow) {
     publish_on(
         svc,
@@ -4461,7 +4583,12 @@ fn finish_running_job_exit(svc: &Service, mut task: RunningJob) {
         let _ = group.stop(child);
     }
     if let Ok(meta) = fs::metadata(&task.log_path) {
-        let _ = history::update_artifact_size_in(&svc.state, &task.session_id, &task.output_id, meta.len());
+        let _ = history::update_artifact_size_in(
+            &svc.state,
+            &task.session_id,
+            &task.output_id,
+            meta.len(),
+        );
     }
 }
 
@@ -4506,6 +4633,7 @@ fn ensure_job_watcher(svc: &Service) {
                 finish_running_job_exit(&svc, task);
                 if let Some(row) = settled {
                     emit_job_exited(&svc, &row);
+                    deliver_job_wake(&svc, &row);
                 }
             }
             if !has_tasks {
@@ -4575,10 +4703,7 @@ pub(crate) fn job_start_op(
     let slot = slot(&svc.registry, &svc.state, session_id).map_err(OpError::classify)?;
     {
         let guard = slot.entry.lock().unwrap();
-        let active_match = guard
-            .active
-            .as_ref()
-            .is_some_and(|turn| turn.id == turn_id);
+        let active_match = guard.active.as_ref().is_some_and(|turn| turn.id == turn_id);
         if !active_match {
             return Err(OpError::new(
                 RpcErrorCode::Invalid,
@@ -4627,7 +4752,10 @@ pub(crate) fn job_start_op(
         .map_err(OpError::classify)?;
 
     let created_at = crate::schedule::now_millis();
-    let clean_name = name.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let clean_name = name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let mut row = history::JobRow {
         id: id.clone(),
         session_id: session_id.to_owned(),
@@ -4709,11 +4837,14 @@ pub(crate) fn job_start_op(
             row.state = "failed".into();
             row.reason = Some(reason);
             row.ended_at = Some(ended_at);
-            row.wake_status = if wake { "pending" } else { "none" }.into();
+            row.wake_status = "none".into();
             emit_job_exited(svc, &row);
             return Err(OpError::new(
                 RpcErrorCode::Failed,
-                format!("failed to start job: {}", row.reason.as_deref().unwrap_or("")),
+                format!(
+                    "failed to start job: {}",
+                    row.reason.as_deref().unwrap_or("")
+                ),
             ));
         }
     };
@@ -4869,6 +5000,7 @@ pub(crate) fn job_read_op(
         finish_running_job_exit(svc, task);
         if let Some(settled) = settled {
             emit_job_exited(svc, &settled);
+            deliver_job_wake(svc, &settled);
         }
     }
 
@@ -4955,9 +5087,8 @@ pub(crate) fn job_stop_op(
         return Ok(row);
     }
     let ended_at = crate::schedule::now_millis();
-    if let Some(row) =
-        history::settle_job_stopped(&svc.state, id, stopped_by, None, ended_at)
-            .map_err(OpError::classify)?
+    if let Some(row) = history::settle_job_stopped(&svc.state, id, stopped_by, None, ended_at)
+        .map_err(OpError::classify)?
     {
         emit_job_exited(svc, &row);
         return Ok(row);
@@ -5061,6 +5192,14 @@ fn start_scheduler(svc: Service, stop_rx: std::sync::mpsc::Receiver<()>) -> thre
                             );
                         }
                     }
+                }
+            }
+            if let Ok(pending) = history::pending_job_wakes(&svc.state) {
+                for job in pending {
+                    if svc.stopping.load(Ordering::Acquire) {
+                        return;
+                    }
+                    deliver_job_wake(&svc, &job);
                 }
             }
             match stop_rx.recv_timeout(Duration::from_secs(1)) {

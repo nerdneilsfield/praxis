@@ -3485,7 +3485,7 @@ pub(crate) fn mark_job_running(state: &Path, id: &str, pid: u32, started_at: i64
 pub(crate) fn fail_job_start(state: &Path, id: &str, reason: &str, ended_at: i64) -> Result<()> {
     let db = connect(&state.canonicalize()?)?;
     db.execute(
-        "UPDATE jobs SET state='failed', reason=?2, wake_status=CASE WHEN wake=1 THEN 'pending' ELSE 'none' END, ended_at=?3
+        "UPDATE jobs SET state='failed', reason=?2, wake_status='none', ended_at=?3
          WHERE id=?1 AND state='starting'",
         params![id, reason, ended_at],
     )?;
@@ -3617,7 +3617,10 @@ pub(crate) fn list_jobs(
     sql.push_str(" ORDER BY created_at DESC, id DESC");
     let mut stmt = db.prepare(&sql)?;
     let rows = stmt
-        .query_map(rusqlite::params_from_iter(owned_params.iter()), job_from_row)?
+        .query_map(
+            rusqlite::params_from_iter(owned_params.iter()),
+            job_from_row,
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
@@ -3684,6 +3687,27 @@ pub(crate) fn set_job_wake_skipped(state: &Path, id: &str) -> Result<()> {
         [id],
     )?;
     Ok(())
+}
+
+pub(crate) fn find_job_wake_event(
+    state: &Path,
+    session_id: &str,
+    job_id: &str,
+) -> Result<Option<i64>> {
+    if !state.join("history.db").exists() {
+        return Ok(None);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let from = format!("job:{job_id}");
+    Ok(db
+        .query_row(
+            "SELECT seq FROM events
+             WHERE session_id=?1 AND kind='inbox_queued' AND json_extract(payload, '$.from')=?2
+             ORDER BY seq ASC LIMIT 1",
+            params![session_id, from],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 
 impl History {

@@ -3677,3 +3677,744 @@ async fn a_confined_program_cannot_change_what_an_escalation_runs() -> Result<()
     wait_turn_finished(&mut sub, &turn.turn_id).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn jobs_persist_across_turns_and_enforce_tail_bytes_and_origin() -> Result<()> {
+    use praxis::rpc::types::{
+        JobInfo, JobsGetParams, JobsListParams, JobsListResult, JobsReadParams, JobsReadResult,
+        JobsStartParams, Origin,
+    };
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-jobs-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+
+    let release = workspace.join("release");
+    let script = format!(
+        "printf 'ready\\n'; while [ ! -f '{}' ]; do sleep 0.1; done; printf '中文finished\\n'; exit 7",
+        release.display()
+    );
+    let call = |id: &str, code: String| json!([{"type": "function_call", "name": "python", "call_id": id, "arguments": json!({"code": code}).to_string()}]);
+
+    let turn1: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: workspace.display().to_string(),
+                turn: TurnOp::Message("start job".into()),
+                session_id: None,
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(config_path.display().to_string()),
+                client_msg_id: None,
+                origin: None,
+                images: Vec::new(),
+            },
+        )
+        .await?;
+    let session = turn1.session_id.clone();
+    let mut sub = client.subscribe_session(&session, 0).await?;
+
+    gateway.next_request().await?;
+    let start_py = format!(
+        "job = await praxis.jobs.start({:?}, name='v2-job', wake=False)\nprint(job.id, job.state)\n",
+        script
+    );
+    gateway.respond(call("start", start_py))?;
+    let req = gateway.next_request().await?;
+    let out = call_output(&req)?;
+    assert!(out.contains("running"), "expected running job: {out}");
+    gateway.respond(final_answer("started"))?;
+    wait_turn_finished(&mut sub, &turn1.turn_id).await?;
+
+    // Turn 1 ended; job must still be running and readable via RPC.
+    let listed: JobsListResult = client
+        .request(
+            "jobs/list",
+            JobsListParams {
+                session_id: Some(session.clone()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(listed.jobs.len(), 1);
+    let job_id = listed.jobs[0].id.clone();
+    assert_eq!(listed.jobs[0].state, "running");
+    assert!(listed.jobs[0].running);
+
+    // Wait briefly until 'ready\n' is flushed.
+    let mut chunk_ready = None;
+    for _ in 0..30 {
+        let chunk: JobsReadResult = client
+            .request(
+                "jobs/read",
+                JobsReadParams {
+                    job_id: job_id.clone(),
+                    offset: 0,
+                    limit: None,
+                    tail_bytes: None,
+                    caller: None,
+                    origin: None,
+                },
+            )
+            .await?;
+        if chunk.text.contains("ready\n") {
+            chunk_ready = Some(chunk);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let chunk_ready = chunk_ready.expect("job did not emit ready");
+    assert!(chunk_ready.running);
+    assert!(chunk_ready.eof);
+
+    // Origin cannot call jobs/start; inactive turn_id is rejected.
+    let origin_err = client
+        .request::<_, JobInfo>(
+            "jobs/start",
+            JobsStartParams {
+                session_id: session.clone(),
+                turn_id: "inactive-turn".into(),
+                command: "echo nope".into(),
+                name: None,
+                wake: false,
+                caller: None,
+                origin: Some(Origin {
+                    channel: "feishu".into(),
+                    user: "u1".into(),
+                }),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        origin_err.to_string().contains("not allowed"),
+        "unexpected origin error: {origin_err}"
+    );
+    let turn_err = client
+        .request::<_, JobInfo>(
+            "jobs/start",
+            JobsStartParams {
+                session_id: session.clone(),
+                turn_id: "inactive-turn".into(),
+                command: "echo nope".into(),
+                name: None,
+                wake: false,
+                caller: Some(session.clone()),
+                origin: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        turn_err.to_string().contains("not active"),
+        "unexpected turn error: {turn_err}"
+    );
+
+    // Another session cannot read this job via caller scope.
+    let other: SessionCreateResult = client
+        .request(
+            "session/create",
+            SessionCreateParams {
+                workspace: workspace.display().to_string(),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(config_path.display().to_string()),
+                origin: None,
+            },
+        )
+        .await?;
+    let cross_err = client
+        .request::<_, JobsReadResult>(
+            "jobs/read",
+            JobsReadParams {
+                job_id: job_id.clone(),
+                offset: 0,
+                limit: None,
+                tail_bytes: None,
+                caller: Some(other.session_id.clone()),
+                origin: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        cross_err.to_string().contains("belongs to another session"),
+        "unexpected cross-session error: {cross_err}"
+    );
+
+    // Turn 2 recovers the job by name, releases it, and waits for exit 7.
+    let turn2: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: workspace.display().to_string(),
+                turn: TurnOp::Message("finish job".into()),
+                session_id: Some(session.clone()),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(config_path.display().to_string()),
+                client_msg_id: None,
+                origin: None,
+                images: Vec::new(),
+            },
+        )
+        .await?;
+    gateway.next_request().await?;
+    let finish_py = format!(
+        "job = await praxis.jobs.get('v2-job')\n\
+         first = await job.read()\n\
+         open({:?}, 'w').write('go')\n\
+         done = await job.wait(timeout=10)\n\
+         rest = await job.read(offset=first.nextOffset)\n\
+         print(done.id, done.state, done.exit_code, repr(rest.text))\n",
+        release.display()
+    );
+    gateway.respond(call("finish", finish_py))?;
+    let req = gateway.next_request().await?;
+    let out = call_output(&req)?;
+    assert!(out.contains(&job_id), "{out}");
+    assert!(out.contains("failed 7"), "{out}");
+    assert!(out.contains("finished"), "{out}");
+    gateway.respond(final_answer("done"))?;
+    wait_turn_finished(&mut sub, &turn2.turn_id).await?;
+
+    // tail_bytes reads valid UTF-8 on a multi-byte boundary and rejects invalid combinations.
+    let tail_err = client
+        .request::<_, JobsReadResult>(
+            "jobs/read",
+            JobsReadParams {
+                job_id: job_id.clone(),
+                offset: 1,
+                limit: None,
+                tail_bytes: Some(8),
+                caller: None,
+                origin: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(tail_err.to_string().contains("offset"), "{tail_err}");
+    let zero_tail_err = client
+        .request::<_, JobsReadResult>(
+            "jobs/read",
+            JobsReadParams {
+                job_id: job_id.clone(),
+                offset: 0,
+                limit: None,
+                tail_bytes: Some(0),
+                caller: None,
+                origin: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        zero_tail_err.to_string().contains("positive"),
+        "{zero_tail_err}"
+    );
+
+    let info: JobInfo = client
+        .request(
+            "jobs/get",
+            JobsGetParams {
+                job_id: job_id.clone(),
+                session_id: Some(session.clone()),
+                caller: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert_eq!(info.state, "failed");
+    assert_eq!(info.exit_code, Some(7));
+
+    // Full log: "ready\n中文finished\n" (6 + 3 + 3 + 9 = 21 bytes).
+    // Requesting tail_bytes=11 cuts inside "文" (E6 96 87); continuation bytes 96 87 must be trimmed.
+    let tail: JobsReadResult = client
+        .request(
+            "jobs/read",
+            JobsReadParams {
+                job_id: job_id.clone(),
+                offset: 0,
+                limit: None,
+                tail_bytes: Some(11),
+                caller: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert_eq!(tail.text, "finished\n");
+    assert_eq!(tail.next_offset, 21);
+    assert!(tail.eof);
+    assert!(!tail.running);
+    assert_eq!(tail.exit_code, Some(7));
+    Ok(())
+}
+
+#[tokio::test]
+async fn jobs_stop_kills_process_group_and_skips_wake() -> Result<()> {
+    use praxis::rpc::types::{JobInfo, JobsListParams, JobsListResult, JobsStopParams};
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-jobs-stop-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+
+    let child_pid_file = workspace.join("child.pid");
+    let release = workspace.join("release");
+    let script = format!(
+        "sleep 60 & echo $! > '{}'; printf 'ready\\n'; while [ ! -f '{}' ]; do sleep 0.1; done",
+        child_pid_file.display(),
+        release.display()
+    );
+    let call = |id: &str, code: String| json!([{"type": "function_call", "name": "python", "call_id": id, "arguments": json!({"code": code}).to_string()}]);
+    let turn1: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: workspace.display().to_string(),
+                turn: TurnOp::Message("start stoppable job".into()),
+                session_id: None,
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(config_path.display().to_string()),
+                client_msg_id: None,
+                origin: None,
+                images: Vec::new(),
+            },
+        )
+        .await?;
+    let session = turn1.session_id.clone();
+    let mut sub = client.subscribe_session(&session, 0).await?;
+    gateway.next_request().await?;
+    gateway.respond(call(
+        "start",
+        format!(
+            "j = await praxis.jobs.start({:?}, name='stop-me', wake=True)\nprint(j.id)\n",
+            script
+        ),
+    ))?;
+    let req = gateway.next_request().await?;
+    let _ = call_output(&req)?;
+    gateway.respond(final_answer("started"))?;
+    wait_turn_finished(&mut sub, &turn1.turn_id).await?;
+
+    for _ in 0..40 {
+        if child_pid_file.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let child_pid: i32 = std::fs::read_to_string(&child_pid_file)?.trim().parse()?;
+
+    let listed: JobsListResult = client
+        .request(
+            "jobs/list",
+            JobsListParams {
+                session_id: Some(session.clone()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let job_id = listed.jobs[0].id.clone();
+    let stopped: JobInfo = client
+        .request(
+            "jobs/stop",
+            JobsStopParams {
+                job_id: job_id.clone(),
+                stopped_by: None,
+                caller: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert_eq!(stopped.state, "stopped");
+    assert_eq!(stopped.stopped_by.as_deref(), Some("user"));
+    assert_eq!(stopped.wake_status, "skipped");
+    assert!(!stopped.running);
+
+    // Wait briefly and confirm the background child in the same process group is gone.
+    let mut alive = true;
+    for _ in 0..20 {
+        if unsafe { libc::kill(child_pid, 0) } != 0 {
+            alive = false;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!alive, "child pid {child_pid} survived jobs/stop");
+
+    // Ensure explicit stop does not enqueue a wake turn.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let hist: SessionHistoryResult = client
+        .request(
+            "session/history",
+            SessionHistoryParams {
+                session_id: session,
+                after: 0,
+                limit: None,
+                origin: None,
+            },
+        )
+        .await?;
+    let turns = hist
+        .events
+        .iter()
+        .filter(|e| e.kind == "turn_started")
+        .count();
+    assert_eq!(turns, 1, "explicit stop must not wake the session");
+    Ok(())
+}
+
+#[tokio::test]
+async fn jobs_wake_once_on_immediate_exit_and_when_busy() -> Result<()> {
+    use praxis::rpc::types::{JobInfo, JobsGetParams};
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-jobs-wake-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let call = |id: &str, code: String| json!([{"type": "function_call", "name": "python", "call_id": id, "arguments": json!({"code": code}).to_string()}]);
+
+    // Case A: immediate exit while session finishes turn 1.
+    let turn1: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: workspace.display().to_string(),
+                turn: TurnOp::Message("run quick wake job".into()),
+                session_id: None,
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(config_path.display().to_string()),
+                client_msg_id: None,
+                origin: None,
+                images: Vec::new(),
+            },
+        )
+        .await?;
+    let session = turn1.session_id.clone();
+    let mut sub = client.subscribe_session(&session, 0).await?;
+    gateway.next_request().await?;
+    gateway.respond(call(
+        "quick1",
+        "j = await praxis.jobs.start('printf \"secret-full-log-line\\n\"', name='quick-a', wake=True)\nprint(j.id)\n"
+            .into(),
+    ))?;
+    let req = gateway.next_request().await?;
+    let out_json: Value = serde_json::from_str(&call_output(&req)?)?;
+    let job_a = out_json["output"].as_str().unwrap().trim().to_owned();
+    gateway.respond(final_answer("launched a"))?;
+    wait_turn_finished(&mut sub, &turn1.turn_id).await?;
+
+    // Expect exactly one wake turn whose prompt references job_a but not the full log.
+    let wake_req = gateway.next_request().await?;
+    let wake_text = wake_req["input"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        wake_text.contains(&job_a),
+        "wake missing job id: {wake_text}"
+    );
+    assert!(
+        !wake_text.contains("secret-full-log-line"),
+        "wake must not inject full log: {wake_text}"
+    );
+    gateway.respond(final_answer("handled a"))?;
+    let wake_turn_a = wait_turn_started(&mut sub).await?;
+    wait_turn_finished(&mut sub, &wake_turn_a).await?;
+
+    let info_a: JobInfo = client
+        .request(
+            "jobs/get",
+            JobsGetParams {
+                job_id: job_a.clone(),
+                session_id: Some(session.clone()),
+                caller: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert_eq!(info_a.state, "succeeded");
+    assert_eq!(info_a.wake_status, "delivered");
+    assert!(info_a.wake_seq.is_some());
+
+    // Case B: job exits while turn 2 is busy -> queued until turn 2 ends, consumed once.
+    let turn2: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: workspace.display().to_string(),
+                turn: TurnOp::Message("stay busy".into()),
+                session_id: Some(session.clone()),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(config_path.display().to_string()),
+                client_msg_id: None,
+                origin: None,
+                images: Vec::new(),
+            },
+        )
+        .await?;
+    gateway.next_request().await?;
+    gateway.respond(call(
+        "quick2",
+        "j = await praxis.jobs.start('printf \"busy-done\\n\"', name='quick-b', wake=True)\nprint(j.id)\n"
+            .into(),
+    ))?;
+    let req = gateway.next_request().await?;
+    let out_json: Value = serde_json::from_str(&call_output(&req)?)?;
+    let job_b = out_json["output"].as_str().unwrap().trim().to_owned();
+    // Wait until job_b finishes naturally while turn2 is still holding the gateway request.
+    let mut settled_b = false;
+    for _ in 0..40 {
+        let info_b: JobInfo = client
+            .request(
+                "jobs/get",
+                JobsGetParams {
+                    job_id: job_b.clone(),
+                    session_id: Some(session.clone()),
+                    caller: None,
+                    origin: None,
+                },
+            )
+            .await?;
+        if !info_b.running {
+            assert_eq!(info_b.state, "succeeded");
+            settled_b = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(settled_b, "job_b did not finish while turn2 was busy");
+
+    // Finish turn 2; queued wake must now start turn 3 once.
+    gateway.respond(final_answer("turn 2 done"))?;
+    wait_turn_finished(&mut sub, &turn2.turn_id).await?;
+    let wake_req_b = gateway.next_request().await?;
+    assert!(
+        wake_req_b.to_string().contains(&job_b),
+        "wake missing job_b: {wake_req_b}"
+    );
+    gateway.respond(final_answer("handled b"))?;
+    let wake_turn_b = wait_turn_started(&mut sub).await?;
+    wait_turn_finished(&mut sub, &wake_turn_b).await?;
+
+    let hist: SessionHistoryResult = client
+        .request(
+            "session/history",
+            SessionHistoryParams {
+                session_id: session,
+                after: 0,
+                limit: None,
+                origin: None,
+            },
+        )
+        .await?;
+    let starts = hist
+        .events
+        .iter()
+        .filter(|e| e.kind == "turn_started")
+        .count();
+    assert_eq!(starts, 4, "expected turn1 + wake_a + turn2 + wake_b");
+    Ok(())
+}
+
+#[tokio::test]
+async fn jobs_restart_marks_running_interrupted_and_delivers_pending_wake() -> Result<()> {
+    use praxis::rpc::types::{JobInfo, JobsGetParams, JobsListParams, JobsListResult};
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-jobs-restart-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let status: praxis::rpc::types::DaemonStatusResult = client
+        .request(
+            "daemon/status",
+            praxis::rpc::types::DaemonStatusParams::default(),
+        )
+        .await?;
+    let old_pid = status.pid as i32;
+
+    let call = |id: &str, code: String| json!([{"type": "function_call", "name": "python", "call_id": id, "arguments": json!({"code": code}).to_string()}]);
+    let turn1: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: workspace.display().to_string(),
+                turn: TurnOp::Message("start long job".into()),
+                session_id: None,
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(config_path.display().to_string()),
+                client_msg_id: None,
+                origin: None,
+                images: Vec::new(),
+            },
+        )
+        .await?;
+    let session = turn1.session_id.clone();
+    let mut sub = client.subscribe_session(&session, 0).await?;
+    gateway.next_request().await?;
+    gateway.respond(call(
+        "long",
+        "j = await praxis.jobs.start('printf \"before-crash\\n\"; sleep 60', name='crash-job')\nprint(j.id)\n"
+            .into(),
+    ))?;
+    let req = gateway.next_request().await?;
+    let out_json: Value = serde_json::from_str(&call_output(&req)?)?;
+    let running_id = out_json["output"].as_str().unwrap().trim().to_owned();
+    gateway.respond(final_answer("running"))?;
+    wait_turn_finished(&mut sub, &turn1.turn_id).await?;
+    drop(sub);
+    drop(client);
+
+    // Simulate an unclean daemon restart with SIGKILL.
+    unsafe { libc::kill(old_pid, libc::SIGKILL) };
+    let sock = daemon::socket_path(&state);
+    for _ in 0..50 {
+        if unsafe { libc::kill(old_pid, 0) } != 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _ = std::fs::remove_file(&sock);
+
+    // Insert a settled job whose wake was pending when the daemon died.
+    let pending_id = "job-pending-wake-restart";
+    let pending_log = state.join("artifacts/pending-restart.log");
+    std::fs::create_dir_all(pending_log.parent().unwrap())?;
+    std::fs::write(&pending_log, "saved log\n")?;
+    {
+        let db = rusqlite::Connection::open(state.join("history.db"))?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis() as i64;
+        db.execute(
+            "INSERT INTO jobs(id, session_id, turn_id, name, command, cwd, state, pid, output_id, log_path, exit_code, reason, stopped_by, wake, wake_status, wake_seq, created_at, started_at, ended_at)
+             VALUES(?1, ?2, ?3, 'pending-after-restart', 'echo ok', ?4, 'succeeded', NULL, 'out-pending', ?5, 0, NULL, NULL, 1, 'pending', NULL, ?6, ?6, ?6)",
+            rusqlite::params![
+                pending_id,
+                session,
+                turn1.turn_id,
+                workspace.display().to_string(),
+                pending_log.display().to_string(),
+                now
+            ],
+        )?;
+    }
+
+    let _guard2 = spawn_daemon(&state, &config_path)?;
+    let client2 = RpcClient::connect_unix(
+        &sock,
+        "praxis-jobs-restart-test-2",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+
+    let recovered: JobInfo = client2
+        .request(
+            "jobs/get",
+            JobsGetParams {
+                job_id: running_id.clone(),
+                session_id: Some(session.clone()),
+                caller: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert_eq!(recovered.state, "interrupted");
+    assert_eq!(recovered.reason.as_deref(), Some("进程状态未知"));
+    assert_eq!(recovered.exit_code, None);
+    assert!(!recovered.running);
+
+    let log_after: praxis::rpc::types::JobsReadResult = client2
+        .request(
+            "jobs/read",
+            praxis::rpc::types::JobsReadParams {
+                job_id: running_id.clone(),
+                offset: 0,
+                limit: None,
+                tail_bytes: None,
+                caller: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert!(log_after.text.contains("before-crash\n"), "{log_after:?}");
+    assert!(!log_after.running);
+
+    // Pending wake must be delivered once after restart.
+    let wake_req = gateway.next_request().await?;
+    assert!(
+        wake_req.to_string().contains(pending_id),
+        "restart wake missing {pending_id}: {wake_req}"
+    );
+    gateway.respond(final_answer("recovered"))?;
+    let mut delivered = false;
+    for _ in 0..40 {
+        let info: JobInfo = client2
+            .request(
+                "jobs/get",
+                JobsGetParams {
+                    job_id: pending_id.into(),
+                    session_id: Some(session.clone()),
+                    caller: None,
+                    origin: None,
+                },
+            )
+            .await?;
+        if info.wake_status == "delivered" {
+            assert!(info.wake_seq.is_some());
+            delivered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(delivered, "pending wake was not delivered after restart");
+
+    let listed: JobsListResult = client2
+        .request(
+            "jobs/list",
+            JobsListParams {
+                session_id: Some(session),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(listed.jobs.len(), 2);
+    Ok(())
+}
