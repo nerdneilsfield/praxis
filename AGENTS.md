@@ -18,6 +18,7 @@
 
 ## Gotchas
 
-- 这台开发机（6 核、15 GB 内存）同一时间只跑 1 个 cargo，加 `-j2`，测试再加 `-- --test-threads=2`。cargo 一律经 `scripts/cargo-slot.sh`：它只有一个槽位，并把 cargo 放进 6 GB、不用 swap 的 systemd scope。两个 worktree 同时编译曾吃光内存，内核杀掉了负责外网连接的用户服务，机器随后重启（2026-12-16 两次）。
+- macOS 使用 `scripts/cargo-slot-macos.sh`，同一时间只跑 1 个 cargo，编译并行度由 Cargo 决定。下列 Linux 脚本和 `-j2` 限制不适用于 macOS。
+- 这台 Linux 开发机（6 核、15 GB 内存）同一时间只跑 1 个 cargo，加 `-j2`，测试再加 `-- --test-threads=2`。cargo 一律经 `scripts/cargo-slot.sh`：它只有一个槽位，并把 cargo 放进 6 GB、不用 swap 的 systemd scope。两个 worktree 同时编译曾吃光内存，内核杀掉了负责外网连接的用户服务，机器随后重启（2026-12-16 两次）。
 - 新 worktree 只编 `--lib` 跑单测前，先 `scripts/cargo-slot.sh build -j2` 编出 `target/debug/praxis`。sandbox 启动器找不到它时会退回测试二进制本身，模型的程序不会真正运行，等程序副作用的用例（如 `agent::tests::cancelling_a_call_pairs_the_calls_that_never_started`）会一直挂起并占着 cargo 槽位。
 - `/tmp` 断电即清空：交接 prompt、审阅 brief、脚本放 `.claude/v040/` 这类项目内目录；worktree 一合并就连 target 一起删（每个 4–7 GB），磁盘写满会死机。
