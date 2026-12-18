@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="660" viewBox="0 0 1200 660" role="img">
+<title>Praxis · 会话预览 · 120×30 设计稿</title>
+<style>text{font:16px Menlo,Consolas,"PingFang SC","Noto Sans Mono CJK SC",monospace} .b{font-weight:700}</style>
+<rect x="0" y="0" width="1200" height="660" fill="#FAFBFC"/>
+<text x="20" y="16" fill="#006873" class="b" textLength="40" lengthAdjust="spacingAndGlyphs">会话</text>
+<text x="80" y="16" fill="#566273" textLength="80" lengthAdjust="spacingAndGlyphs">3 个匹配</text>
+<text x="990" y="16" fill="#566273" textLength="190" lengthAdjust="spacingAndGlyphs">选择后按 Enter 进入</text>
+<rect x="20" y="44" width="1160" height="22" fill="#EEF2F6"/>
+<text x="30" y="60" fill="#006873" class="b" textLength="10" lengthAdjust="spacingAndGlyphs">/</text>
+<text x="50" y="60" fill="#202832" textLength="60" lengthAdjust="spacingAndGlyphs">praxis</text>
+<rect x="110" y="46.2" width="8.5" height="17.6" fill="#006873"/>
+<rect x="474" y="88" width="1.2" height="506" fill="#D6DDE4"/>
+<text x="20" y="104" fill="#566273" textLength="60" lengthAdjust="spacingAndGlyphs">工作区</text>
+<text x="110" y="104" fill="#64449D" textLength="260" lengthAdjust="spacingAndGlyphs">~/Source/langs/rust/praxis</text>
+<text x="30" y="148" fill="#146839" textLength="10" lengthAdjust="spacingAndGlyphs">●</text>
+<text x="60" y="148" fill="#202832" class="b" textLength="140" lengthAdjust="spacingAndGlyphs">blueberry-vole</text>
+<text x="420" y="148" fill="#006873" textLength="40" lengthAdjust="spacingAndGlyphs">当前</text>
+<text x="60" y="170" fill="#566273" textLength="120" lengthAdjust="spacingAndGlyphs">飞书回调验证</text>
+<text x="410" y="170" fill="#566273" textLength="50" lengthAdjust="spacingAndGlyphs">2m 前</text>
+<rect x="20" y="198" width="440" height="44" fill="#E2F1F2"/>
+<rect x="20" y="198" width="2.4" height="44" fill="#006873"/>
+<text x="30" y="214" fill="#006873" class="b" textLength="10" lengthAdjust="spacingAndGlyphs">›</text>
+<text x="60" y="214" fill="#006873" class="b" textLength="80" lengthAdjust="spacingAndGlyphs">reviewer</text>
+<text x="390" y="214" fill="#006873" textLength="60" lengthAdjust="spacingAndGlyphs">运行中</text>
+<text x="60" y="236" fill="#202832" textLength="120" lengthAdjust="spacingAndGlyphs">检查重连顺序</text>
+<text x="430" y="236" fill="#566273" textLength="20" lengthAdjust="spacingAndGlyphs">8s</text>
+<text x="30" y="280" fill="#8D5005" textLength="10" lengthAdjust="spacingAndGlyphs">!</text>
+<text x="60" y="280" fill="#202832" class="b" textLength="100" lengthAdjust="spacingAndGlyphs">lemon-wolf</text>
+<text x="400" y="280" fill="#8D5005" textLength="60" lengthAdjust="spacingAndGlyphs">待决定</text>
+<text x="60" y="302" fill="#566273" textLength="120" lengthAdjust="spacingAndGlyphs">验证沙箱配置</text>
+<text x="400" y="302" fill="#566273" textLength="60" lengthAdjust="spacingAndGlyphs">14m 前</text>
+<text x="490" y="104" fill="#202832" class="b" textLength="80" lengthAdjust="spacingAndGlyphs">reviewer</text>
+<text x="1100" y="104" fill="#566273" textLength="80" lengthAdjust="spacingAndGlyphs">只读预览</text>
+<text x="490" y="126" fill="#566273" textLength="150" lengthAdjust="spacingAndGlyphs">praxis  /  main</text>
+<text x="1020" y="126" fill="#006873" textLength="160" lengthAdjust="spacingAndGlyphs">● 正在执行 Shell</text>
+<text x="490" y="170" fill="#566273" textLength="80" lengthAdjust="spacingAndGlyphs">最近提问</text>
+<text x="490" y="192" fill="#202832" textLength="400" lengthAdjust="spacingAndGlyphs">帮我检查重连时会不会重复交付同一条消息。</text>
+<text x="490" y="236" fill="#566273" textLength="80" lengthAdjust="spacingAndGlyphs">最近回复</text>
+<text x="490" y="258" fill="#202832" textLength="500" lengthAdjust="spacingAndGlyphs">我会先对照订阅快照和重放事件的顺序，再跑最小复现。</text>
+<text x="490" y="302" fill="#566273" textLength="80" lengthAdjust="spacingAndGlyphs">当前活动</text>
+<text x="490" y="324" fill="#006873" textLength="150" lengthAdjust="spacingAndGlyphs">▸ 3 次调用 · 8s</text>
+<rect x="490" y="330" width="690" height="22" fill="#EEF2F6"/>
+<text x="500" y="346" fill="#202832" textLength="320" lengthAdjust="spacingAndGlyphs">cargo test --test tui -- inbox::</text>
+<text x="490" y="390" fill="#8D5005" textLength="80" lengthAdjust="spacingAndGlyphs">待交付 1</text>
+<text x="490" y="434" fill="#566273" textLength="330" lengthAdjust="spacingAndGlyphs">按 Enter 进入，Esc 返回当前会话。</text>
+<text x="20" y="632" fill="#566273" textLength="270" lengthAdjust="spacingAndGlyphs">输入目标仍为 blueberry-vole</text>
+<text x="1100" y="632" fill="#566273" textLength="80" lengthAdjust="spacingAndGlyphs">1 / 1 页</text>
+<text x="20" y="654" fill="#566273" textLength="370" lengthAdjust="spacingAndGlyphs">↑↓ 选择    PgUp/PgDn 翻页    Tab 预览</text>
+<text x="960" y="654" fill="#006873" class="b" textLength="220" lengthAdjust="spacingAndGlyphs">Esc 返回    Enter 进入</text>
+</svg>
