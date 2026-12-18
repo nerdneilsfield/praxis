@@ -2762,15 +2762,27 @@ pub(crate) fn answer_decision_op(
     decision: &str,
     reply: Reply,
 ) -> std::result::Result<(), OpError> {
+    let session_slot = slot(&svc.registry, &svc.state, id).map_err(OpError::classify)?;
+    let is_pending = {
+        let guard = session_slot.entry.lock().unwrap();
+        guard
+            .decisions
+            .get(decision)
+            .is_some_and(|answer| answer.lock().unwrap().is_none())
+    };
+    if !is_pending {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::AlreadyResolved,
+            "already_resolved",
+        ));
+    }
     if reply.accepted
-        && let Some(answers) = reply.answers.as_ref()
         && let Some(questions) =
             history::decision_questions(&svc.state, id, decision).map_err(OpError::classify)?
     {
-        validate_form_answers(&questions, answers)
+        validate_form_answers(&questions, reply.answers.as_ref())
             .map_err(|msg| OpError::new(crate::rpc::types::RpcErrorCode::Invalid, msg))?;
     }
-    let session_slot = slot(&svc.registry, &svc.state, id).map_err(OpError::classify)?;
     let answered = {
         let guard = session_slot.entry.lock().unwrap();
         match guard.decisions.get(decision) {
@@ -5388,13 +5400,31 @@ pub(crate) fn artifact_read_op(
     })
 }
 
-fn validate_form_answers(questions: &Value, answers: &Value) -> std::result::Result<(), String> {
+fn validate_form_answers(
+    questions: &Value,
+    answers: Option<&Value>,
+) -> std::result::Result<(), String> {
     let Some(qs) = questions.as_array() else {
         return Ok(());
     };
-    let Some(ans_list) = answers.as_array() else {
-        return Ok(());
+    let has_form = qs.iter().any(|q| q["type"].as_str() == Some("form"));
+    let Some(answers) = answers else {
+        return if has_form {
+            Err("accepted form decision requires answers".into())
+        } else {
+            Ok(())
+        };
     };
+    let Some(ans_list) = answers.as_array() else {
+        return Err("decision answers must be an array".into());
+    };
+    if has_form && ans_list.len() != qs.len() {
+        return Err(format!(
+            "expected {} answers for decision, got {}",
+            qs.len(),
+            ans_list.len()
+        ));
+    }
     for (idx, q) in qs.iter().enumerate() {
         if q["type"].as_str() != Some("form") {
             continue;
@@ -5416,8 +5446,11 @@ fn validate_form_answers(questions: &Value, answers: &Value) -> std::result::Res
             };
             match field["type"].as_str().unwrap_or("text") {
                 "text" => {
-                    if !val.is_string() {
+                    let Some(text) = val.as_str() else {
                         return Err(format!("form field '{name}' must be a string"));
+                    };
+                    if required && text.trim().is_empty() {
+                        return Err(format!("form field '{name}' is required"));
                     }
                 }
                 "number" => {

@@ -1253,13 +1253,104 @@ impl Tab {
                     job.unknown = payload["unknown"] == true;
                 }
             }
+            "ui_table" => {
+                let columns = payload["columns"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|col| col.as_str().unwrap_or_default().to_owned())
+                    .collect();
+                let rows = payload["rows"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|row| {
+                        row.as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(|val| match val {
+                                Value::String(s) => s.clone(),
+                                Value::Null => String::new(),
+                                other => other.to_string(),
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let title = payload["title"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                self.cells.push(Cell::Table {
+                    title,
+                    columns,
+                    rows,
+                });
+            }
+            "ui_panel" => {
+                let id = payload["id"].as_str().unwrap_or_default().to_owned();
+                let revision = payload["revision"].as_u64().unwrap_or(1);
+                let title = payload["title"].as_str().unwrap_or_default().to_owned();
+                let body = payload["body"].as_str().unwrap_or_default().to_owned();
+                let actions = payload["actions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|action| {
+                        action["label"]
+                            .as_str()
+                            .or(action["name"].as_str())
+                            .unwrap_or_default()
+                            .to_owned()
+                    })
+                    .filter(|label| !label.is_empty())
+                    .collect();
+                if let Some(existing) = self.cells.iter_mut().find_map(|cell| match cell {
+                    Cell::Panel {
+                        id: existing_id,
+                        revision: existing_rev,
+                        title: existing_title,
+                        body: existing_body,
+                        actions: existing_actions,
+                    } if existing_id == &id => Some((
+                        existing_rev,
+                        existing_title,
+                        existing_body,
+                        existing_actions,
+                    )),
+                    _ => None,
+                }) {
+                    if revision >= *existing.0 {
+                        *existing.0 = revision;
+                        *existing.1 = title;
+                        *existing.2 = body;
+                        *existing.3 = actions;
+                        // Invalidate fullscreen layout cache so the panel updates in place.
+                        self.rendered = Default::default();
+                    }
+                } else {
+                    self.cells.push(Cell::Panel {
+                        id,
+                        revision,
+                        title,
+                        body,
+                        actions,
+                    });
+                }
+            }
             _ => {}
         }
         true
     }
 
-    /// Put a question to the user.
+    /// Put a question to the user without stealing focus from an active question.
     pub fn ask(&mut self, question: Question) {
+        let shown = self
+            .popups
+            .iter()
+            .any(|popup| matches!(popup, Popup::Confirm(_) | Popup::Ask(_)));
+        if shown {
+            return;
+        }
         self.popups.push(if question.kind == ConfirmKind::Question {
             Popup::Ask(Ask::new(question))
         } else {
@@ -1297,6 +1388,16 @@ impl Tab {
     /// The daemon no longer knows the question, so nothing will resolve it.
     pub fn moot(&mut self, decision: &str) {
         self.questions.retain(|question| question.id != decision);
+        let before = self.popups.len();
+        self.popups.retain(|popup| match popup {
+            Popup::Confirm(Confirm { question, .. }) | Popup::Ask(Ask { question, .. }) => {
+                question.id != decision
+            }
+            _ => true,
+        });
+        if self.popups.len() != before {
+            self.hint = Some("问题已失效".to_owned());
+        }
         self.ask_next();
     }
 

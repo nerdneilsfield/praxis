@@ -5692,3 +5692,165 @@ fn artifacts_publication_shows_report_and_file_reference() {
     assert!(matches!(&tab.cells[0], Cell::Notice(msg)
         if ["实验报告", "测量完成", "file1", "指标.csv"].iter().all(|s| msg.contains(s))));
 }
+
+#[test]
+fn i1_form_keeps_focus_across_panel_updates_validates_and_handles_external_resolve() {
+    use super::popup::Popup;
+    let mut app = app();
+    let id = app.tabs()[app.active()].id;
+    let tab = app.find(id).unwrap();
+    tab.apply(event(
+        1,
+        "t1",
+        "ui_table",
+        json!({"title":"指标对比","columns":["方案","得分"],"rows":[["A",0.91],["B",0.96]]}),
+    ));
+    tab.apply(event(
+        2,
+        "t1",
+        "ui_panel",
+        json!({
+            "id":"p1","revision":1,"title":"实验面板","body":"v1 metrics",
+            "actions":[{"name":"approve","label":"采用"}]
+        }),
+    ));
+    let mut terminal = Terminal::new(TestBackend::new(80, 28)).unwrap();
+    let mut draw = |app: &mut App| {
+        terminal.draw(|frame| view::fullscreen(app, frame)).unwrap();
+        terminal.backend().to_string()
+    };
+    let s1 = draw(&mut app);
+    assert!(s1.contains("指标对比") && s1.contains("0.96"), "{s1}");
+    assert!(
+        s1.contains("实验面板") && s1.contains("r1") && s1.contains("v1 metrics"),
+        "{s1}"
+    );
+    assert!(s1.contains("[采用]"), "{s1}");
+
+    // Open a form question.
+    let form_payload = |decision_id: &str| {
+        json!({
+            "decision_id": decision_id,
+            "kind": "question",
+            "summary": "参数表单",
+            "questions": [{
+                "type": "form",
+                "question": "请填写训练参数",
+                "fields": [
+                    {"name": "epochs", "label": "轮数", "type": "number", "required": true},
+                    {"name": "mode", "label": "模式", "type": "select", "required": true,
+                     "options": [{"value": "fast", "label": "快速"}, {"value": "acc", "label": "精准"}]},
+                    {"name": "note", "label": "备注", "type": "text"},
+                ]
+            }]
+        })
+    };
+    let tab = app.find(id).unwrap();
+    tab.apply(event(3, "t1", "decision_opened", form_payload("d-form")));
+
+    // Type invalid number, cycle select to "acc", move to note and type "keep-me".
+    let tab = app.find(id).unwrap();
+    for ch in "abc".chars() {
+        tab.key(key(KeyCode::Char(ch)), &mut Link::Ready);
+    }
+    tab.key(key(KeyCode::Down), &mut Link::Ready);
+    tab.key(key(KeyCode::Right), &mut Link::Ready);
+    tab.key(key(KeyCode::Down), &mut Link::Ready);
+    for ch in "keep-me".chars() {
+        tab.key(key(KeyCode::Char(ch)), &mut Link::Ready);
+    }
+
+    // Update panel to r2 and push a second decision WHILE the form is half-filled.
+    let tab = app.find(id).unwrap();
+    tab.apply(event(
+        4,
+        "t1",
+        "ui_panel",
+        json!({
+            "id":"p1","revision":2,"title":"实验面板","body":"v2 live update",
+            "actions":[{"name":"approve","label":"采用"}]
+        }),
+    ));
+    tab.apply(event(5, "t1", "decision_opened", form_payload("d-second")));
+    let s2 = draw(&mut app);
+    assert!(
+        s2.contains("r2") && s2.contains("v2 live update") && !s2.contains("v1 metrics"),
+        "{s2}"
+    );
+    let tab = app.find(id).unwrap();
+    let Some(Popup::Ask(ask)) = tab.popups.last() else {
+        panic!("form popup closed on panel update");
+    };
+    assert_eq!(ask.question.id, "d-form", "second decision stole focus");
+    assert_eq!(ask.pick().focus, 2, "focus drifted after panel update");
+    assert_eq!(ask.pick().form_values, vec!["abc", "acc", "keep-me"]);
+
+    // Submit invalid number: stays open, preserves all fields, shows inline error, focuses field 0.
+    let effects = tab.key(ctrl('s'), &mut Link::Ready);
+    assert!(effects.is_empty(), "invalid form must not submit");
+    let Some(Popup::Ask(ask)) = tab.popups.last() else {
+        panic!("invalid submit closed form");
+    };
+    assert_eq!(ask.pick().focus, 0);
+    assert_eq!(ask.pick().form_values, vec!["abc", "acc", "keep-me"]);
+    assert!(
+        ask.pick()
+            .form_error
+            .as_deref()
+            .is_some_and(|e| e.contains("数字"))
+    );
+
+    // Fix epochs to 60 and submit.
+    for _ in 0..3 {
+        tab.key(key(KeyCode::Backspace), &mut Link::Ready);
+    }
+    for ch in "60".chars() {
+        tab.key(key(KeyCode::Char(ch)), &mut Link::Ready);
+    }
+    let effects = tab.key(ctrl('s'), &mut Link::Ready);
+    let answered = effects.into_iter().find_map(|eff| match eff {
+        Effect::Answer {
+            decision,
+            accepted,
+            answers,
+            ..
+        } => Some((decision, accepted, answers)),
+        _ => None,
+    });
+    let (decision, accepted, answers) = answered.expect("valid form did not emit Effect::Answer");
+    assert_eq!(decision, "d-form");
+    assert!(accepted);
+    let vals = answers.unwrap()[0].values.clone().unwrap();
+    assert_eq!(vals["epochs"], json!(60));
+    assert_eq!(vals["mode"], json!("acc"));
+    assert_eq!(vals["note"], json!("keep-me"));
+
+    // Resolve d-form and ensure queued d-second opens, then resolve d-second externally and moot d-third.
+    tab.apply(event(
+        6,
+        "t1",
+        "decision_resolved",
+        json!({"decision_id":"d-form","accepted":true}),
+    ));
+    let Some(Popup::Ask(ask2)) = tab.popups.last() else {
+        panic!("queued second decision did not open");
+    };
+    assert_eq!(ask2.question.id, "d-second");
+    tab.apply(event(
+        7,
+        "t1",
+        "decision_resolved",
+        json!({"decision_id":"d-second","accepted":true,"origin":{"channel":"feishu"}}),
+    ));
+    assert!(
+        tab.popups.is_empty(),
+        "external resolve did not close popup"
+    );
+    assert_eq!(tab.hint.as_deref(), Some("已由别处接受"));
+
+    tab.apply(event(8, "t1", "decision_opened", form_payload("d-third")));
+    assert_eq!(tab.popups.len(), 1);
+    tab.moot("d-third");
+    assert!(tab.popups.is_empty(), "moot did not close popup");
+    assert_eq!(tab.hint.as_deref(), Some("问题已失效"));
+}
