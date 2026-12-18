@@ -1256,6 +1256,7 @@ pub struct BtwView {
     pub editor: Editor,
     pub scroll: usize,
     pub stick_bottom: bool,
+    pub leader: bool,
     pub page: Cell<usize>,
     pub total: Cell<usize>,
 }
@@ -1266,6 +1267,7 @@ impl BtwView {
             editor: Editor::new(),
             scroll: 0,
             stick_bottom: true,
+            leader: false,
             page: Cell::new(10),
             total: Cell::new(0),
         }

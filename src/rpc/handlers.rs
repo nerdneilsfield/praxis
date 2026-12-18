@@ -829,15 +829,26 @@ pub(super) fn session_arm_auto(
     Ok(EmptyResult {})
 }
 
-pub(super) fn session_btw(
+pub(super) struct PreparedBtw {
+    pub(super) view: Session,
+    pub(super) model: crate::provider::chat::Chat,
+    pub(super) cancel: crate::cancel::Cancellation,
+    pub(super) _guard: daemon::BtwCancelGuard,
+}
+
+pub(super) fn prepare_btw(
     svc: &Service,
-    params: SessionBtwParams,
-) -> std::result::Result<SessionBtwResult, ErrorObjectOwned> {
+    session_id: &str,
+    request_id: Option<String>,
+    workspace: Option<&str>,
+    config: Option<&str>,
+    origin: Option<&Origin>,
+) -> std::result::Result<PreparedBtw, ErrorObjectOwned> {
     let ids = SessionIdParams {
-        session_id: params.session_id,
-        workspace: params.workspace,
-        config: params.config,
-        origin: params.origin,
+        session_id: session_id.to_owned(),
+        workspace: workspace.map(str::to_owned),
+        config: config.map(str::to_owned),
+        origin: origin.cloned(),
     };
     let mut view = open_read_only(svc, &ids)?;
     authorize_session(
@@ -849,14 +860,35 @@ pub(super) fn session_btw(
     )?;
     daemon::observe_reader(svc, &mut view)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
-    let (cancel, _guard) = daemon::register_btw_cancel(svc, &ids.session_id, params.request_id);
+    let (cancel, _guard) = daemon::register_btw_cancel(svc, &ids.session_id, request_id);
     view.set_cancellation(cancel.clone());
     let mut model = view
         .model()
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
-    model.set_cancellation(cancel);
-    let text = view
-        .side_question(&mut model, &params.question, &params.history)
+    model.set_cancellation(cancel.clone());
+    Ok(PreparedBtw {
+        view,
+        model,
+        cancel,
+        _guard,
+    })
+}
+
+pub(super) fn session_btw(
+    svc: &Service,
+    params: SessionBtwParams,
+) -> std::result::Result<SessionBtwResult, ErrorObjectOwned> {
+    let mut prepared = prepare_btw(
+        svc,
+        &params.session_id,
+        params.request_id,
+        params.workspace.as_deref(),
+        params.config.as_deref(),
+        params.origin.as_ref(),
+    )?;
+    let text = prepared
+        .view
+        .side_question(&mut prepared.model, &params.question, &params.history)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     Ok(SessionBtwResult { text })
 }

@@ -681,6 +681,12 @@ pub fn document() -> Value {
             "params": generator.subschema_for::<types::SessionSubscribeParams>().to_value(),
             "notification": generator.subschema_for::<types::SessionNotification>().to_value(),
         },
+        "session/btwSubscribe": {
+            "unsubscribe": "session/btwUnsubscribe",
+            "notification_method": "session/btwNotification",
+            "params": generator.subschema_for::<types::SessionBtwParams>().to_value(),
+            "notification": generator.subschema_for::<types::SessionBtwNotification>().to_value(),
+        },
         "events/watch": {
             "unsubscribe": "events/unwatch",
             "notification_method": "events/notification",

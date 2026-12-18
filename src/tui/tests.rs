@@ -4860,7 +4860,7 @@ fn btw_overlay_supports_follow_ups_reopen_cancel_and_clear() {
     assert_eq!(h2[0].question, "first question");
     assert_eq!(h2[0].answer, "**first** answer");
 
-    // Ctrl+C cancels the in-flight request and restores the question into the overlay editor.
+    // Ctrl+C cancels the in-flight request, keeps failed question for retry, and leaves editor untouched.
     let req_2 = *req_2;
     let cancel_effects = app.key(ctrl('c'));
     assert!(matches!(
@@ -4868,16 +4868,21 @@ fn btw_overlay_supports_follow_ups_reopen_cancel_and_clear() {
         [(_, Effect::CancelBtw)]
     ));
     assert!(app.btw.pending.is_none());
+    assert_eq!(app.btw.failed.as_deref(), Some("follow up"));
     let Some(popup::Popup::Btw(view)) = app.popups.last() else {
         panic!("overlay should stay open after cancelling pending request");
     };
-    assert_eq!(view.editor.text(), "follow up");
+    assert_eq!(view.editor.text(), "");
 
-    // Late completion for cancelled req_2 is ignored.
-    app.find(tab_id)
-        .unwrap()
-        .finish_btw(req_2, Ok("stale".into()));
+    // Late frames for cancelled req_2 are ignored.
+    let tab = app.find(tab_id).unwrap();
+    tab.btw_delta(req_2, "late delta");
+    tab.btw_reset(req_2);
+    tab.btw_cancelled(req_2);
+    tab.finish_btw(req_2, Ok("stale".into()));
+    assert!(app.btw.streaming.is_empty());
     assert_eq!(app.btw.turns.len(), 1);
+    assert_eq!(app.btw.failed.as_deref(), Some("follow up"));
 
     // Ctrl+N clears conversation and editor.
     app.key(ctrl('n'));
@@ -4918,8 +4923,12 @@ fn btw_promotes_conversation_to_new_tab_via_ctrl_t_and_commands() {
     );
     assert!(matches!(app.popups.last(), Some(popup::Popup::Btw(_))));
 
-    // Cancel in-flight request (which restores "in-flight" into the editor), then Ctrl+T promotes with draft.
+    // Cancel in-flight request (keeps failed question without overwriting editor), then type a draft and Ctrl+T promotes with it.
     app.key(ctrl('c'));
+    assert_eq!(app.btw.failed.as_deref(), Some("in-flight"));
+    for ch in "follow-up draft".chars() {
+        app.key(key(KeyCode::Char(ch)));
+    }
     let effects = app.key(ctrl('t'));
     assert!(app.popups.is_empty());
     let [
@@ -4943,7 +4952,7 @@ fn btw_promotes_conversation_to_new_tab_via_ctrl_t_and_commands() {
     assert_eq!(btw_turns.len(), 1);
     assert_eq!(btw_turns[0].question, "side-q1");
     assert_eq!(btw_turns[0].answer, "side-a1");
-    assert_eq!(draft.as_deref(), Some("in-flight"));
+    assert_eq!(draft.as_deref(), Some("follow-up draft"));
     assert!(*from_btw);
 
     // Inside the overlay, `/tab <prompt>` promotes and forwards the initial prompt.
@@ -5044,6 +5053,317 @@ fn btw_promotes_conversation_to_new_tab_via_ctrl_t_and_commands() {
         alt_w_effects.as_slice(),
         [(id, Effect::CancelBtw)] if *id == tab2
     ));
+}
+
+#[test]
+fn btw_streaming_persistence_leader_dynamic_line_retry_tabs_and_short_screens() {
+    let render = |app: &mut App, w: u16, h: u16| {
+        drawn(app, w, h)
+            .into_iter()
+            .map(|row| row.concat())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    let tab_0 = app.id;
+    app.begin(Some("t1".into()));
+    app.editor.set("main draft");
+
+    // Baseline dynamic_line height with a hint present.
+    let quiet_height = view::plan(&app, Size::new(100, 30)).height;
+    app.hint = Some("h".into());
+    let dyn_height = view::plan(&app, Size::new(100, 30)).height;
+    assert_eq!(dyn_height, quiet_height + 1);
+    app.hint = None;
+
+    // Leader hint includes b旁路 and Ctrl+X b opens btw without touching main draft.
+    app.key(ctrl('x'));
+    let leader_screen = render(&mut app, 100, 30);
+    assert!(
+        leader_screen.replace(' ', "").contains("b旁路"),
+        "{leader_screen}"
+    );
+    assert!(app.key(key(KeyCode::Char('b'))).is_empty());
+    assert!(matches!(app.popups.last(), Some(popup::Popup::Btw(_))));
+    assert_eq!(app.editor.text(), "main draft");
+
+    let empty_screen = render(&mut app, 100, 30);
+    assert!(
+        empty_screen
+            .replace(' ', "")
+            .contains("继承当前上下文（含运行中回合，仅供参考）·不调用工具·不写入主历史"),
+        "{empty_screen}"
+    );
+
+    // Ask question 1, stream deltas, reset rollback, and drop stale frames.
+    for ch in "q1".chars() {
+        app.key(key(KeyCode::Char(ch)));
+    }
+    let effects = app.key(key(KeyCode::Enter));
+    let [(_, Effect::Btw { req_id, .. })] = effects.as_slice() else {
+        panic!("expected Effect::Btw");
+    };
+    let req_1 = *req_id;
+    app.find(tab_0).unwrap().btw_delta(req_1, "wrong partial");
+    let stream_screen = render(&mut app, 100, 30);
+    assert!(stream_screen.contains("wrong partial"), "{stream_screen}");
+    assert!(
+        stream_screen.replace(' ', "").contains("输出中"),
+        "{stream_screen}"
+    );
+
+    app.find(tab_0).unwrap().btw_reset(req_1);
+    assert!(app.btw.streaming.is_empty());
+    let reset_screen = render(&mut app, 100, 30);
+    assert!(!reset_screen.contains("wrong partial"), "{reset_screen}");
+    assert!(
+        reset_screen.replace(' ', "").contains("思考中"),
+        "{reset_screen}"
+    );
+
+    app.find(tab_0).unwrap().btw_delta(req_1, "good ");
+    app.find(tab_0).unwrap().btw_delta(req_1, "stream");
+    let stale_id = req_1 + 99;
+    app.find(tab_0).unwrap().btw_delta(stale_id, "STALE");
+    app.find(tab_0).unwrap().btw_reset(stale_id);
+    app.find(tab_0).unwrap().btw_cancelled(stale_id);
+    app.find(tab_0)
+        .unwrap()
+        .finish_btw(stale_id, Ok("STALE".into()));
+    assert_eq!(app.btw.streaming, "good stream");
+    assert_eq!(app.btw.pending.as_deref(), Some("q1"));
+
+    // Type draft, move cursor away from end, test Ctrl+X non-b clears leader and types normally.
+    for ch in "draft-keep".chars() {
+        app.key(key(KeyCode::Char(ch)));
+    }
+    app.key(ctrl('x'));
+    app.key(key(KeyCode::Char('!')));
+    assert!(matches!(app.popups.last(), Some(popup::Popup::Btw(_))));
+    app.key(key(KeyCode::Left));
+    app.key(key(KeyCode::Left));
+    let expected_cursor = match app.popups.last() {
+        Some(popup::Popup::Btw(view)) => view.editor.cursor(),
+        _ => panic!("expected btw"),
+    };
+
+    // Collapse with Ctrl+X b: does not cancel pending, saves draft/cursor, shows dynamic_line without extra row.
+    app.key(ctrl('x'));
+    assert!(app.key(key(KeyCode::Char('b'))).is_empty());
+    assert!(app.popups.is_empty());
+    assert_eq!(app.editor.text(), "main draft");
+    assert_eq!(app.btw.pending.as_deref(), Some("q1"));
+    assert_eq!(view::plan(&app, Size::new(100, 30)).height, dyn_height);
+    let collapsed_stream = render(&mut app, 100, 30);
+    assert!(
+        collapsed_stream.replace(' ', "").contains("btw输出中·^Xb"),
+        "{collapsed_stream}"
+    );
+
+    // hint + btw still shares the single dynamic_line row.
+    app.hint = Some("h".into());
+    assert_eq!(view::plan(&app, Size::new(100, 30)).height, dyn_height);
+    app.hint = None;
+
+    // Reset while collapsed shows thinking state.
+    app.find(tab_0).unwrap().btw_reset(req_1);
+    let collapsed_think = render(&mut app, 100, 30);
+    assert!(
+        collapsed_think.replace(' ', "").contains("btw思考中·^Xb"),
+        "{collapsed_think}"
+    );
+
+    // Finishing while collapsed marks unread.
+    let long_answer = (1..=20)
+        .map(|i| format!("answer line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    app.find(tab_0)
+        .unwrap()
+        .finish_btw(req_1, Ok(long_answer.clone()));
+    assert!(app.btw.unread);
+    assert!(app.btw.streaming.is_empty());
+    let collapsed_done = render(&mut app, 100, 30);
+    assert!(
+        collapsed_done
+            .replace(' ', "")
+            .contains("btw新回复·^Xb查看"),
+        "{collapsed_done}"
+    );
+
+    // Reopen with Ctrl+X b restores draft + cursor and clears unread.
+    app.key(ctrl('x'));
+    app.key(key(KeyCode::Char('b')));
+    assert!(!app.btw.unread);
+    match app.popups.last() {
+        Some(popup::Popup::Btw(view)) => {
+            assert_eq!(view.editor.text(), "draft-keep!");
+            assert_eq!(view.editor.cursor(), expected_cursor);
+        }
+        _ => panic!("expected btw"),
+    }
+
+    // Verify reading position persists across Esc and Ctrl+X b.
+    let _ = render(&mut app, 100, 14);
+    app.key(key(KeyCode::PageUp));
+    let saved_scroll = match app.popups.last() {
+        Some(popup::Popup::Btw(view)) => {
+            assert!(!view.stick_bottom);
+            view.scroll
+        }
+        _ => panic!("expected btw"),
+    };
+    app.key(key(KeyCode::Esc));
+    assert!(app.popups.is_empty());
+    app.key(ctrl('x'));
+    app.key(key(KeyCode::Char('b')));
+    match app.popups.last() {
+        Some(popup::Popup::Btw(view)) => {
+            assert!(!view.stick_bottom);
+            assert_eq!(view.scroll, saved_scroll);
+        }
+        _ => panic!("expected btw"),
+    }
+
+    // Ctrl+Y copies last answer.
+    let copy_effects = app.key(ctrl('y'));
+    assert!(matches!(
+        copy_effects.as_slice(),
+        [(_, Effect::Copy(text))] if text == &long_answer
+    ));
+
+    // Error while closed keeps saved draft, sets failed, and shows error in dynamic_line.
+    app.key(ctrl('u'));
+    if let Some(popup::Popup::Btw(view)) = app.popups.last_mut() {
+        view.editor.set("q2");
+    }
+    let effects = app.key(key(KeyCode::Enter));
+    let [(_, Effect::Btw { req_id: req_2, .. })] = effects.as_slice() else {
+        panic!("expected second Effect::Btw");
+    };
+    let req_2 = *req_2;
+    for ch in "follow-draft".chars() {
+        app.key(key(KeyCode::Char(ch)));
+    }
+    app.key(ctrl('x'));
+    app.key(key(KeyCode::Char('b')));
+    app.find(tab_0)
+        .unwrap()
+        .finish_btw(req_2, Err("boom".into()));
+    assert_eq!(app.btw.error.as_deref(), Some("boom"));
+    assert_eq!(app.btw.failed.as_deref(), Some("q2"));
+    assert_eq!(
+        app.btw.draft.as_ref().map(|d| d.text.as_str()),
+        Some("follow-draft")
+    );
+    let collapsed_err = render(&mut app, 100, 30);
+    assert!(
+        collapsed_err.replace(' ', "").contains("btw出错·^Xb重试"),
+        "{collapsed_err}"
+    );
+
+    // Tab isolation: a second tab must not show tab 0's btw state or dynamic_line badge.
+    app.key(ctrl('x'));
+    app.key(key(KeyCode::Char('n')));
+    app.session = Some("s2".into());
+    assert!(app.btw.turns.is_empty());
+    assert!(app.btw.draft.is_none());
+    assert!(app.btw.failed.is_none());
+    let tab1_screen = render(&mut app, 100, 30);
+    assert!(
+        !tab1_screen.replace(' ', "").contains("btw出错"),
+        "{tab1_screen}"
+    );
+    app.key(ctrl('x'));
+    app.key(key(KeyCode::Char('1')));
+    assert_eq!(app.id, tab_0);
+
+    // Reopen tab 0 btw: error line shows failed summary + Ctrl+R hint, draft intact.
+    app.key(ctrl('x'));
+    app.key(key(KeyCode::Char('b')));
+    let err_screen = render(&mut app, 100, 30);
+    assert!(err_screen.contains("boom"), "{err_screen}");
+    assert!(err_screen.contains("q2"), "{err_screen}");
+    assert!(
+        err_screen.replace(' ', "").contains("Ctrl+R重试"),
+        "{err_screen}"
+    );
+    match app.popups.last() {
+        Some(popup::Popup::Btw(view)) => assert_eq!(view.editor.text(), "follow-draft"),
+        _ => panic!("expected btw"),
+    }
+
+    // Ctrl+R retries failed question with original history without overwriting follow-up draft.
+    let retry_effects = app.key(ctrl('r'));
+    let [
+        (
+            _,
+            Effect::Btw {
+                req_id: req_3,
+                question: rq3,
+                history: rh3,
+                ..
+            },
+        ),
+    ] = retry_effects.as_slice()
+    else {
+        panic!("expected Effect::Btw from Ctrl+R");
+    };
+    assert_eq!(rq3, "q2");
+    assert_eq!(rh3.len(), 1);
+    assert_ne!(*req_3, req_2);
+    match app.popups.last() {
+        Some(popup::Popup::Btw(view)) => assert_eq!(view.editor.text(), "follow-draft"),
+        _ => panic!("expected btw"),
+    }
+
+    // Short screens (60x8, 40x6) render without panic and keep footer + input usable.
+    let _ = render(&mut app, 60, 8);
+    let short_pending = render(&mut app, 40, 6);
+    assert!(short_pending.contains("Ctrl+C"), "{short_pending}");
+
+    // Cancel keeps draft and failed, then `/retry` retries with empty editor after clearing command.
+    let cancel_effects = app.key(ctrl('c'));
+    assert!(matches!(
+        cancel_effects.as_slice(),
+        [(_, Effect::CancelBtw)]
+    ));
+    assert_eq!(app.btw.failed.as_deref(), Some("q2"));
+    match app.popups.last() {
+        Some(popup::Popup::Btw(view)) => assert_eq!(view.editor.text(), "follow-draft"),
+        _ => panic!("expected btw"),
+    }
+    let short_idle = render(&mut app, 40, 6);
+    assert!(short_idle.contains("Enter"), "{short_idle}");
+    assert!(short_idle.contains("follow-draft"), "{short_idle}");
+
+    if let Some(popup::Popup::Btw(view)) = app.popups.last_mut() {
+        view.editor.set("/retry");
+    }
+    let slash_retry = app.key(key(KeyCode::Enter));
+    assert!(matches!(
+        slash_retry.as_slice(),
+        [(_, Effect::Btw { question, history, .. })] if question == "q2" && history.len() == 1
+    ));
+    match app.popups.last() {
+        Some(popup::Popup::Btw(view)) => assert!(view.editor.is_blank()),
+        _ => panic!("expected btw"),
+    }
+
+    // Clear resets every persisted field.
+    let clear_effects = app.key(ctrl('n'));
+    assert!(matches!(clear_effects.as_slice(), [(_, Effect::CancelBtw)]));
+    assert!(app.btw.turns.is_empty());
+    assert!(app.btw.streaming.is_empty());
+    assert!(app.btw.failed.is_none());
+    assert!(app.btw.error.is_none());
+    assert!(!app.btw.unread);
+    assert!(app.btw.draft.is_none());
+    assert_eq!(app.btw.scroll, 0);
+    assert!(app.btw.stick_bottom);
+    assert_eq!(app.editor.text(), "main draft");
 }
 
 #[test]

@@ -43,7 +43,7 @@ allow = ["read", "message", "decide"]
 | 权限级别 | 允许调用的方法范围 |
 | --- | --- |
 | `read` | 会话与工作区只读查询（含 `session/diff`、`session/recap`、`session/compactions`、`session/worktree`、`session/search`、`session/callOutput`、`session/blob`、`inbox/delivery`、`workspace/git`、`workspace/diff`、`workspace/complete`）、`jobs/list`、`jobs/get`、`jobs/read`、`artifacts/list`、`artifacts/get`、`artifacts/read`、`ui/panels`、`daemon/status`、`daemon/logs`、`auth/status`、`workspace/list`、`sessions/list`、`session/subscribe`、`events/watch`、`session/watches`、`session/resolve`、`schedule/list`、`group/list`、`group/members`、`group/wait`、`session/peerHistory`（仅限 `calls=true` 且不含 `full`/`diff`/`view` 的预览） |
-| `message` | `turn/start`（仅消息回合）、`turn/cancel`、`session/create`、`session/fork`（传 `turn_id` 时同时需要 `read`）、`inbox/queue`、`inbox/steer`、`inbox/redirect`、`inbox/move`、`inbox/pause`、`inbox/resume`、`inbox/dismiss`、`session/btw` 与 `session/btwCancel`（二者同时需要 `read`） |
+| `message` | `turn/start`（仅消息回合）、`turn/cancel`、`session/create`、`session/fork`（传 `turn_id` 时同时需要 `read`）、`inbox/queue`、`inbox/steer`、`inbox/redirect`、`inbox/move`、`inbox/pause`、`inbox/resume`、`inbox/dismiss`、`session/btw`、`session/btwSubscribe` 与 `session/btwCancel`（三者同时需要 `read`） |
 | `control` | `control/apply`、`turn/start`（`Compact`/`Refine`/`Distill`/`Execute`）、`session/revert`、`session/name`、`session/discard`、`session/unwatch`、`session/worktreeRemove`、`jobs/stop`、`schedule/add`、`schedule/remove`、`group/get`、`group/add`、`group/send`、`group/cancel` |
 | `decide` | `decision/answer`（回答写入确认、撤销预览、自主模式开启、越权执行确认或结构化提问与表单） |
 

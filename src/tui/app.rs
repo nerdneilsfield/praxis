@@ -798,6 +798,7 @@ impl App {
                 }
             }
             KeyCode::Char('p') => return vec![(id, Effect::Sessions)],
+            KeyCode::Char('b') => self.tabs[self.active].toggle_btw(),
             KeyCode::Char('o') => self.tabs[self.active].open_outline(),
             KeyCode::Char('q') => self.tabs[self.active].open_inbox(),
             KeyCode::Char('v') if self.cfg.fullscreen => self.enter_body(),

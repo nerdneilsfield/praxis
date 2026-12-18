@@ -30,7 +30,7 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 
 主输入框在自适应高度（`Auto`）下不画边框，首两列显示 `› ` 提示符并铺设表面色；留白由 `[tui].density`（`auto` / `compact` / `normal`）控制，`auto` 在不超过 24 行的终端采用 `compact`（最小 1 行，上下不留空行），更高终端采用 `normal`（文字上下各留 1 空行，最小 3 行），自适应上限 10 行。半屏与全屏展开状态以及弹窗、表单、看板里的编辑框保留圆角边框。
 
-输入框上方是单行状态行，再上方是仅在有活动或瞬时提示时出现的单行动态行（`dynamic_line`）：依次承载 `Ctrl+X` 前缀提示、正文选择提示、未读新内容计数（`N 条新内容 · ^X G 回到底部`）、唤醒来源（`由 <来源> 唤醒`）、操作提示、限流冷却倒计时、其他会话等待决定提醒（`<标题> 等待决定 · Ctrl+P`）、运行中后台任务计数（`后台 N`），以及队列编辑或待交付预览。
+输入框上方是单行状态行，再上方是仅在有活动或瞬时提示时出现的单行动态行（`dynamic_line`）：依次承载 `Ctrl+X` 前缀提示、正文选择提示、未读新内容计数（`N 条新内容 · ^X G 回到底部`）、唤醒来源（`由 <来源> 唤醒`）、操作提示、限流冷却倒计时、其他会话等待决定提醒（`<标题> 等待决定 · Ctrl+P`）、运行中后台任务计数（`后台 N`）、旁路对话折叠态提示（`btw 思考中 · ^X b` / `btw 输出中 · ^X b` / `btw 出错 · ^X b 重试` / `btw 新回复 · ^X b 查看`），以及队列编辑或待交付预览。
 
 状态行在全屏且显示侧栏时只保留运行状态、待交付数、权限、`auto k/N`、`plan`，并在最右端显示 `Ctrl+O` 详情档位（模型、用量与费用已在侧栏）；否则依次显示运行状态与计时（如 `执行 Python · 12s`、`生成 · 3s`、`生成工具调用 · 3s`、`思考 · 3s`、`等待模型 · 3s`）、待交付数、模型与推理强度、权限徽章（`RO` / `RW` / `AUTO` / `FULL` / `SBX`，开启时附 `·网` / `·GPU` / `·+N`）、`plan`、`↻k/N`（自主模式）、上下文用量条（宽度 ≥ 90 列画 8 格进度条，否则 `◧`）、`↑输入 ↓输出` Token 与缓存命中率、费用、Todo 进度点（inline 模式）、远端主机名以及工作区目录名与 git 分支；窄屏时按优先级依次省略工作区与分支、费用与 Todo、再省略自主/上下文/Token。分支由驱动层在启动和每个回合结束时用 `git branch --show-current` 在后台读取（远程模式不读）；用量、费用与自主状态随历史回放与新事件更新，不逐帧查询。
 
@@ -93,8 +93,8 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 | `Ctrl+O` | 循环切换执行和思维链的详情：精简、折叠、轻度展开、完全展开（并清空当前标签页的单条展开状态） |
 | `Ctrl+X` `e` | 把草稿写入临时文件，让出终端交给 `$VISUAL` / `$EDITOR`（默认 `vi`），退出后读回草稿并整屏重绘 |
 | `Ctrl+X` `k` | 打开全屏命令面板（`/palette`），复用命令表与导航键并支持搜索、状态标注和保留图文草稿 |
-| `Ctrl+X` `o` / `q` / `v` | 回复大纲（`/outline`）/ 待交付队列面板（`/queue`）/ 全屏正文执行选择（`↑↓` 移动、`Enter` 单条展开或收起、`Esc` 返回） |
 | `Ctrl+X m` | 查看图表，`Tab` 切换文本与源码，`i` 或 `Enter` 高清预览，`p` 导出 PNG，`v` 导出 SVG，`s` 保存源码，`c` 复制源码 |
+| `Ctrl+X` `b` / `o` / `q` / `v` | 开合旁路多轮对话（`/btw`，不破坏主草稿）/ 回复大纲（`/outline`）/ 待交付队列面板（`/queue`）/ 全屏正文执行选择（`↑↓` 移动、`Enter` 单条展开或收起、`Esc` 返回） |
 | `Ctrl+T` / `Ctrl+P` / `Ctrl+G` | 打开全屏历史分页器 / `project` 会话选择器 / 多会话看板 |
 | `F1`，或输入框为空时按 `?` | 打开快捷键帮助并附带当前能力状态（`?` 为单字节，经 SSH 稳定送达；不用 `Ctrl+H`，因为部分终端的退格键发送的就是 `^H`）；全屏模式下也可点击提示行的 `F1 / ? 帮助` |
 | `PageUp` / `PageDown`；`Alt+PgUp` / `Alt+PgDn` | 全屏模式下翻动对话时间线（滚轮同样可用）；跳转上一条/下一条助手回复 |
@@ -130,7 +130,7 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 | 帮助、诊断与退出 | `/help`、`/palette`（`Ctrl+X k`）、`/doctor`、`/status`（全屏概览，含 `await praxis.capabilities()` 能力状态、MCP 可用性、Bridge、Daemon、日志统计与全局用量）、`/version`、`/quit`（别名 `/exit`） |
 | 账户与模型参数 | `/login`（支持参数 `<provider> [--account <name>]` 或 `custom [<provider>]`）、`/logout <provider> [--account <name>]`、`/auth use <provider> [--account <name>]`、`/auth status`、`/models [refresh]`（选择器显示已知 `窗口 <context_window>`）、`/model [名称]`、`/effort [级别]` |
 | 显示与侧栏 | `/images [auto\|halfblocks\|kitty\|sixel\|iterm2\|off]`、`/sidebar [auto\|off\|compact\|full]` |
-| 标签页、看板与会话 | `/new`、`/close`、`/board`、`/sessions`（别名 `/resume`）、`/name <名字>`、`/watches`、`/worktree [会话 ID]`、`/artifacts [ID] [输出路径]`、`/jobs`（持久任务每秒刷新并排在临时进程与子会话之前，`Enter` 进入 64 KiB 尾缓冲实时日志，上滚暂停、`End` 跟随、`s` 停止）、`/schedule [<spec> <prompt>]`（选择器支持 `Enter` 证据、`b` 失败诊断草稿、`r` 重跑、`d` 删除）、`/fork [<prompt>]`、`/btw [<question>\|tab [prompt]\|clear]`（多轮旁路对话，`Ctrl+T` 派生新标签、`Ctrl+Y` 复制、`Ctrl+N`/`Ctrl+L` 新话题、`Ctrl+C` 取消、`Esc` 关闭，不入主历史） |
+| 标签页、看板与会话 | `/new`、`/close`、`/board`、`/sessions`（别名 `/resume`）、`/name <名字>`、`/watches`、`/worktree [会话 ID]`、`/artifacts [ID] [输出路径]`、`/jobs`（持久任务每秒刷新并排在临时进程与子会话之前，`Enter` 进入 64 KiB 尾缓冲实时日志，上滚暂停、`End` 跟随、`s` 停止）、`/schedule [<spec> <prompt>]`（选择器支持 `Enter` 证据、`b` 失败诊断草稿、`r` 重跑、`d` 删除）、`/fork [<prompt>]`、`/btw [<question>\|tab [prompt]\|clear]`（多轮旁路对话，每标签保留多轮记录、草稿、阅读位置、流式增量与 `failed`，顶部标注“继承当前上下文（含运行中回合，仅供参考）”，不入主历史；`Ctrl+X b` 开合不破坏主草稿，折叠态复用 `dynamic_line` 提示状态；浮层内 `Ctrl+R`/`/retry` 重试 `failed` 且不覆盖追问草稿，`Ctrl+T`/`/tab` 派生新标签、`Ctrl+Y`/`/copy` 复制、`Ctrl+N`/`Ctrl+L`/`/clear` 新话题、`Ctrl+C` 取消、`Esc` 收起） |
 | 导航、搜索与回顾 | `/outline`（`Ctrl+X o`，`Ctrl+F` 分叉、`Ctrl+R` 重新提问）、`/timeline`、`/source <seq>`、`/jump <编号>`、`/find <关键词>`、`/search [--project 路径] [--session ID] <关键词>`、`/rewind`、`/recap [会话 ID\|deep]`（`deep` 走计费 `/btw`） |
 | 运行中干预与恢复 | `/steer <text \| #seq>`、`/redirect <text \| #seq>`、`/interrupt [text \| #seq]`、`/queue [#seq <新内容> \| <text>]`、`/requeue <seq> [新内容]`、`/dequeue [seq]`、`/drop [seq \| all]`（别名 `/delete`）、`/cancel` |
 | 输出查看与文件撤销 | `/expand [n]`（分页查看倒数第 `n` 次执行的轻度展开）、`/copy`（本机 Windows 用系统剪贴板，macOS 用 `pbcopy`，其余走 OSC 52）、`/diff [提交]`（全屏浏览器，`Tab` 切 `HEAD`/暂存/未暂存/未跟踪/提交，`Enter` 看文件、`Backspace` 返回、`←→` 横移 8 列、`y` 复制新增行，宽度 ≥ 120 列并排显示）与 `/diff turn t1 [t2] [-- 路径]`、`/revert` |

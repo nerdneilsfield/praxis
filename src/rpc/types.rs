@@ -815,6 +815,34 @@ pub struct SessionBtwResult {
     pub text: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SessionBtwNotification {
+    Delta {
+        #[serde(default)]
+        request_id: Option<String>,
+        text: String,
+    },
+    Reset {
+        #[serde(default)]
+        request_id: Option<String>,
+    },
+    Done {
+        #[serde(default)]
+        request_id: Option<String>,
+        text: String,
+    },
+    Cancelled {
+        #[serde(default)]
+        request_id: Option<String>,
+    },
+    Error {
+        #[serde(default)]
+        request_id: Option<String>,
+        message: String,
+    },
+}
+
 /// Result for `session/revert`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionRevertResult {
