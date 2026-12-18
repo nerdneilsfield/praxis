@@ -206,7 +206,7 @@ pub fn paint<W: std::io::Write>(app: &mut App, term: &mut Term<W>) -> std::io::R
     let mut inline_height = None;
     let updates = std::mem::take(&mut app.panel_updates);
     for index in updates.into_iter().filter(|&i| i < app.printed) {
-        let lines = app.cells[index].lines(width, Some(term.size().height), app.detail);
+        let lines = app.cells[index].lines(width, Some(term.size().height), app.detail, false);
         for chunk in lines.chunks(256) {
             term.insert(&inset(&cell::rows(chunk, width), x, full))?;
         }
@@ -3373,28 +3373,19 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
     draw_images(app, &rendered.slots, body, buffer);
     // The record the keyboard selects: its bar becomes a `›` on every row
     // it has on screen, so the selection shows without colour too.
-    if let Some(index) = app.body {
-        let start = rendered.starts.get(index).copied().unwrap_or(0);
+    if let Some(index) = app.body
+        && let Some(&start) = rendered.starts.get(index)
+    {
         let end = rendered
             .starts
             .get(index + 1)
             .copied()
             .unwrap_or(rendered.rows);
-        let mut row = start;
-        for (line, &height) in rendered.lines[start..end]
-            .iter()
-            .zip(&rendered.heights[start..end])
-        {
-            for _ in 0..usize::from(height) {
-                if row >= top
-                    && row < top + usize::from(body.height)
-                    && line.spans.first().is_some_and(|span| span.content == "┃ ")
-                {
-                    buffer[(body.x, body.y + u16::try_from(row - top).unwrap_or(0))]
-                        .set_symbol("›")
-                        .set_style(theme::accent().add_modifier(Modifier::BOLD));
-                }
-                row += 1;
+        // Starts are wrapped screen rows, not indices into the logical lines.
+        for row in start.max(top)..end.min(top + usize::from(body.height)) {
+            let marker = &mut buffer[(body.x, body.y + (row - top) as u16)];
+            if marker.symbol() == "┃" {
+                marker.set_symbol("›").set_style(theme::accent());
             }
         }
     }

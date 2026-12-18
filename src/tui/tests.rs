@@ -3857,6 +3857,28 @@ fn inked(rows: &[String]) -> usize {
 }
 
 #[test]
+fn keyboard_selection_uses_screen_rows_after_wrapped_text() {
+    let mut app = four_level_app();
+    app.cells.insert(
+        0,
+        Cell::Assistant {
+            text: "长段文字".repeat(200),
+            head: true,
+            at: String::new(),
+        },
+    );
+    timeline_text(&mut app, 80, 30);
+    app.key(ctrl('x'));
+    app.key(key(KeyCode::Char('v')));
+    app.key(key(KeyCode::Enter));
+    let (rows, _) = timeline_text(&mut app, 80, 30);
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("›") && row.contains("cargo test"))
+    );
+}
+
+#[test]
 fn one_call_opens_on_its_own_and_stays_open_after_the_level_changes() {
     let mut app = four_level_app();
     // Summary: one group of three, the failure on its own with its reason.
