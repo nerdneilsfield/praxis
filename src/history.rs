@@ -681,39 +681,84 @@ fn read_events(
     query(&db)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn peer_events(
-    state: &Path,
+    db: &Connection,
     session: &str,
     after: Option<i64>,
     before: Option<i64>,
     limit: i64,
     calls: bool,
+    failed: Option<bool>,
     turn: Option<&str>,
 ) -> Result<Vec<Event>> {
     let order = if after.is_some() { "ASC" } else { "DESC" };
-    let mut rows = read_events(state, |db| {
-        query_events(
-            db,
-            &format!(
-                "SELECT rowid,seq,turn_id,kind,payload,at FROM events
-                 WHERE session_id=?1 AND seq>?2 AND seq<?3
+    let mut rows = query_events(
+        db,
+        &format!(
+            "WITH peer AS (
+                 SELECT rowid AS cursor,seq,turn_id,kind,payload,at,
+                        CASE WHEN json_valid(payload->>'$.output') THEN payload->>'$.output' END AS result
+                 FROM events WHERE session_id=?1 AND seq>?2 AND seq<?3
                    AND (NOT ?4 OR kind='execution_finished') AND (?6 IS NULL OR turn_id=?6)
-                 ORDER BY seq {order} LIMIT ?5"
-            ),
-            params![
-                session,
-                after.unwrap_or(0),
-                before.unwrap_or(i64::MAX),
-                calls,
-                limit.clamp(1, 100),
-                turn
-            ],
-        )
-    })?;
+             )
+             SELECT cursor,seq,turn_id,kind,payload,at FROM peer
+             WHERE ?7 IS NULL OR ?7 = (
+                 coalesce(payload->>'$.error',result->>'$.error') IS NOT NULL
+                 OR coalesce(payload->>'$.exit_code',result->>'$.exitCode',0) != 0
+                 OR coalesce(payload->>'$.timed_out',0) OR coalesce(result->>'$.timedOut',0)
+                 OR coalesce(payload->>'$.unknown',0))
+             ORDER BY seq {order} LIMIT ?5"
+        ),
+        params![
+            session,
+            after.unwrap_or(0),
+            before.unwrap_or(i64::MAX),
+            calls || failed.is_some(),
+            limit.clamp(1, 100),
+            turn,
+            failed,
+        ],
+    )?;
     if after.is_none() {
         rows.reverse();
     }
     Ok(rows)
+}
+
+pub(crate) fn artifact_path(
+    db: &Connection,
+    state: &Path,
+    session: &str,
+    id: &str,
+) -> Result<Option<PathBuf>> {
+    let path: Option<String> = db
+        .prepare_cached("SELECT path FROM artifacts WHERE session_id=?1 AND id=?2")?
+        .query_row(params![session, id], |r| r.get(0))
+        .optional()?;
+    Ok(path.map(|p| state.join(p)))
+}
+
+pub(crate) fn call_artifact(state: &Path, session: &str, seq: i64) -> Result<PathBuf> {
+    let db = open_state(state)?;
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT json_extract(payload,'$.output') FROM events
+         WHERE session_id=?1 AND seq=?2 AND kind='execution_finished'",
+            params![session, seq],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or("no such completed call")?;
+    let result = raw.and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    let preview = "no archived output for this call; only the preview is available";
+    let id = result
+        .as_ref()
+        .and_then(|r| r["outputId"].as_str())
+        .ok_or(preview)?;
+    artifact_path(&db, state, session, id)?
+        .filter(|p| p.is_file())
+        .ok_or_else(|| preview.into())
 }
 
 pub(crate) fn read_page(
@@ -1013,7 +1058,7 @@ pub fn name_taken(state: &Path, name: &str) -> Result<bool> {
     )?)
 }
 
-fn open_state(state: &Path) -> Result<Connection> {
+pub(crate) fn open_state(state: &Path) -> Result<Connection> {
     if !state.join("history.db").exists() {
         return Err("unknown session".into());
     }
@@ -3222,12 +3267,8 @@ impl History {
     }
 
     pub fn artifact(&self, id: &str) -> Result<PathBuf> {
-        let path: String = self.db.query_row(
-            "SELECT path FROM artifacts WHERE session_id=?1 AND id=?2",
-            params![self.session, id],
-            |r| r.get(0),
-        )?;
-        Ok(self.state.join(path))
+        artifact_path(&self.db, &self.state, &self.session, id)?
+            .ok_or_else(|| rusqlite::Error::QueryReturnedNoRows.into())
     }
 }
 

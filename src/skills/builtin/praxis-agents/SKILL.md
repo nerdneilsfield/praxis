@@ -97,7 +97,15 @@ Without the daemon (`exec --foreground`) only directly spawned children work; `r
 Use `state = await peer.inspect()` for status and `state.progress` for current work
 (None when idle, last recorded phase locally). For completed tools use
 `for c in await peer.calls(limit=5): print(c.tool, c.command, c.exit_code, c.duration_ms, c.output)`.
-Output is capped at 512 characters. Use `page = await peer.history(limit=20)`
+Filter before paging with `peer.calls(turn_id=state.turn_id, failed=True, limit=5)`.
+`c.output` previews up to 512 characters. `c.truncated` flags omitted text.
+If `c.outputId is None`, only the preview is available. Otherwise read
+`(await c.output.tail(50)).lines` or search the archive with
+`page = await c.output.search("error", limit=20)`. Until `page.eof`, use
+`offset=page.nextOffset` with the same search. Use `await c.output.lines(offset=0, limit=20)`
+for unfiltered pages. Reading calls or their output leaves automatic reminders armed.
+
+Use `page = await peer.history(limit=20)`
 for recent events. Both methods return ascending seq order (limit 1–100).
 For a nonempty page, pass `before=page[0].seq` for older rows or
 `after=page[-1].seq` for newer ones. Use `peer.events(after=seq)` to keep listening.

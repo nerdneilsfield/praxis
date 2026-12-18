@@ -13,14 +13,15 @@ use crate::{
         types::{
             AgentCallerParams, AgentListResult, AgentSendParams, AgentSendResult, AgentSpawnParams,
             AgentSpawnResult, AgentStatusResult, AgentTargetParams, AgentWaitNotification,
-            AgentWaitParams, ControlApplyResult, EmptyResult, GroupAddParams, GroupCancelResult,
-            GroupGetResult, GroupMembersResult, GroupNameParams, GroupSendParams, GroupSendResult,
-            GroupWaitNotification, GroupWaitParams, PeerEventsParams, ScheduleAddParams,
-            ScheduleInfo, ScheduleListParams, ScheduleListResult, ScheduleRemoveParams,
-            SessionAskNotification, SessionAskParams, SessionEnqueueParams, SessionForkParams,
-            SessionForkResult, SessionIdParams, SessionNotification, SessionPeerControlParams,
-            SessionPeerStatusResult, SessionPeersResult, SessionQuestionReplyParams,
-            SessionUnwatchParams, SessionWatchParams, SessionWatchResult,
+            AgentWaitParams, CallOutputParams, ControlApplyResult, EmptyResult, GroupAddParams,
+            GroupCancelResult, GroupGetResult, GroupMembersResult, GroupNameParams,
+            GroupSendParams, GroupSendResult, GroupWaitNotification, GroupWaitParams, OutputPage,
+            PeerEventsParams, ScheduleAddParams, ScheduleInfo, ScheduleListParams,
+            ScheduleListResult, ScheduleRemoveParams, SessionAskNotification, SessionAskParams,
+            SessionEnqueueParams, SessionForkParams, SessionForkResult, SessionIdParams,
+            SessionNotification, SessionPeerControlParams, SessionPeerStatusResult,
+            SessionPeersResult, SessionQuestionReplyParams, SessionUnwatchParams,
+            SessionWatchParams, SessionWatchResult,
         },
     },
     schedule::ScheduleKind,
@@ -593,6 +594,7 @@ impl Kernels {
                         Request::SessionList
                         | Request::SessionStatus { .. }
                         | Request::SessionHistory { .. }
+                        | Request::SessionCallOutput(_)
                         | Request::SessionEvents { .. }
                         | Request::SessionSend { .. }
                         | Request::SessionDelivery { .. }
@@ -807,6 +809,7 @@ impl Kernels {
                                             limit,
                                             writing,
                                         )
+                                        .map(|page| json!(page))
                                     }),
                                 )
                             });
@@ -990,6 +993,7 @@ impl Kernels {
                                     | Request::SessionList
                                     | Request::SessionStatus { .. }
                                     | Request::SessionHistory { .. }
+                                    | Request::SessionCallOutput(_)
                                     | Request::SessionEvents { .. }
                                     | Request::SessionSend { .. }
                                     | Request::SessionDelivery { .. }
@@ -1818,6 +1822,7 @@ fn serve_session(
             before,
             limit,
             calls,
+            failed,
             turn_id,
             full,
         } => {
@@ -1831,11 +1836,19 @@ fn serve_session(
                     before,
                     limit,
                     calls,
+                    failed,
                     turn_id,
                     full,
+                    origin: None,
                 },
             );
             host::respond(stream, result.map(|rows| json!(rows)));
+        }
+        Request::SessionCallOutput(params) => {
+            host::respond(
+                stream,
+                daemon_call(&history.state, "session/callOutput", params),
+            );
         }
         Request::SessionStatus { session } => {
             let result = daemon_call::<_, SessionPeerStatusResult>(
@@ -2136,35 +2149,48 @@ pub(crate) fn peer_history(
     before: Option<i64>,
     limit: i64,
     calls: bool,
+    failed: Option<bool>,
     turn: Option<&str>,
     full: bool,
 ) -> Result<Vec<Value>> {
-    let events = crate::history::peer_events(state, session, after, before, limit, calls, turn)?;
-    Ok(events
+    let db = history::open_state(state)?;
+    let events = history::peer_events(&db, session, after, before, limit, calls, failed, turn)?;
+    events
         .into_iter()
         .map(|event| {
             let mut payload = event.payload;
             if !full && event.kind == "execution_finished" {
-                let raw = crate::history::output_text(&payload);
-                let result = serde_json::from_str::<Value>(&raw).ok();
-                let output = result
-                    .as_ref()
-                    .and_then(|value| value["output"].as_str())
-                    .unwrap_or(&raw);
+                let raw = history::output_text(&payload);
+                let result = serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null);
+                let output = result["output"].as_str().unwrap_or(&raw);
+                let exit = payload["exit_code"].as_i64().or_else(|| result["exitCode"].as_i64());
+                let timed_out = payload["timed_out"] == true || result["timedOut"] == true;
+                let error = payload["error"].as_str().or_else(|| result["error"].as_str());
+                let mut chars = output.chars();
+                let preview = chars.by_ref().take(512).collect::<String>();
+                let mut output_id = None;
+                if let Some(id) = result["outputId"].as_str()
+                    && history::artifact_path(&db, state, session, id)?.is_some_and(|p| p.is_file())
+                {
+                    output_id = Some(id);
+                }
                 payload = json!({
                     "tool": payload["tool"],
                     "command": payload["command"],
-                    "exit_code": payload["exit_code"].as_i64().or_else(|| result.as_ref()?.get("exitCode")?.as_i64()),
-                    "error": payload["error"].as_str().map(|s| s.chars().take(512).collect::<String>()),
-                    "timed_out": payload["timed_out"] == true || result.as_ref().is_some_and(|r| r["timedOut"] == true),
+                    "exit_code": exit,
+                    "error": error.map(|s| s.chars().take(512).collect::<String>()),
+                    "timed_out": timed_out,
+                    "failed": timed_out || error.is_some() || payload["unknown"] == true || exit.is_some_and(|n| n != 0),
                     "duration_ms": payload["duration_ms"],
-                    "output": output.chars().take(512).collect::<String>(),
+                    "output": preview,
+                    "truncated": chars.next().is_some() || result["truncated"] == true,
+                    "outputId": output_id,
                 });
             }
-            json!({"seq": event.seq, "kind": event.kind, "turn_id": event.turn,
-               "at": event.at, "payload": payload})
+            Ok(json!({"session_id": session, "seq": event.seq, "kind": event.kind, "turn_id": event.turn,
+               "at": event.at, "payload": payload}))
         })
-        .collect())
+        .collect()
 }
 
 fn serve_local_session(
@@ -2199,6 +2225,7 @@ fn serve_local_session(
             before,
             limit,
             calls,
+            failed,
             turn_id,
             full,
         } => {
@@ -2210,22 +2237,31 @@ fn serve_local_session(
                     before,
                     limit,
                     calls,
+                    failed,
                     turn_id.as_deref(),
                     full,
                 )
             });
             host::respond(stream, result.map(|rows| json!(rows)));
         }
+        Request::SessionCallOutput(params) => {
+            let result = agents
+                .status(&history.state, &params.session_id)
+                .and_then(|_| call_output(&history.state, params))
+                .map(|page| json!(page));
+            host::respond(stream, result);
+        }
         Request::SessionStatus { session } => {
             let result = agents.status(&history.state, &session).and_then(|mut row| {
                 if row["status"] == "running" {
                     let mut events = crate::history::peer_events(
-                        &history.state,
+                        &history::open_state(&history.state)?,
                         &session,
                         None,
                         None,
                         1,
                         false,
+                        None,
                         None,
                     )?;
                     if let Some(event) = events.pop() {
@@ -2924,6 +2960,48 @@ fn take_requests(
     }
     Ok(ready)
 }
+
+pub(crate) fn call_output(state: &Path, params: CallOutputParams) -> Result<OutputPage> {
+    let limit = params.limit.unwrap_or(50);
+    if limit == 0 {
+        return Err("limit must be positive".into());
+    }
+    let mut file = File::open(history::call_artifact(
+        state,
+        &params.session_id,
+        params.seq,
+    )?)?;
+    let offset = if params.tail {
+        tail_offset(&mut file, limit)?
+    } else {
+        params.offset
+    };
+    output_lines(file, offset, params.contains, Some(limit), false)
+}
+
+/// Locate the last lines without loading the whole archive. A final newline
+/// terminates the last line rather than starting an extra empty one.
+fn tail_offset(file: &mut File, mut lines: usize) -> Result<u64> {
+    let mut buf = [0; 8192];
+    let end = file.metadata()?.len();
+    let mut pos = end.saturating_sub(1);
+    while pos > 0 {
+        let len = pos.min(buf.len() as u64) as usize;
+        pos -= len as u64;
+        file.seek(SeekFrom::Start(pos))?;
+        file.read_exact(&mut buf[..len])?;
+        for i in (0..len).rev() {
+            if buf[i] == b'\n' {
+                lines -= 1;
+                if lines == 0 {
+                    return Ok(pos + i as u64 + 1);
+                }
+            }
+        }
+    }
+    Ok(0)
+}
+
 /// A last line without a newline is returned only once its writer has ended.
 fn output_lines(
     mut file: File,
@@ -2931,7 +3009,7 @@ fn output_lines(
     contains: Option<String>,
     limit: Option<usize>,
     writing: bool,
-) -> Result<Value> {
+) -> Result<OutputPage> {
     file.seek(SeekFrom::Start(offset))?;
     let mut reader = BufReader::new(file);
     let mut lines = Vec::new();
@@ -2953,7 +3031,11 @@ fn output_lines(
             lines.push(line.trim_end_matches(['\n', '\r']).to_owned());
         }
     }
-    Ok(json!({"lines":lines,"nextOffset":next,"eof":held || reader.fill_buf()?.is_empty()}))
+    Ok(OutputPage {
+        lines,
+        next_offset: next,
+        eof: held || reader.fill_buf()?.is_empty(),
+    })
 }
 /// Remove the execution directories under `root` whose process ended
 /// without removing them, as a killed daemon does. Only directories of this
@@ -3016,7 +3098,7 @@ mod tests {
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(content.as_bytes()).unwrap();
         let file: File = file;
-        output_lines(file, offset, contains.map(Into::into), limit, false).unwrap()
+        json!(output_lines(file, offset, contains.map(Into::into), limit, false).unwrap())
     }
 
     #[test]
@@ -3047,9 +3129,15 @@ mod tests {
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(b"a\nb").unwrap();
         let held = output_lines(file.try_clone().unwrap(), 0, None, None, true).unwrap();
-        assert_eq!(held, json!({"lines":["a"],"nextOffset":2,"eof":true}));
+        assert_eq!(
+            json!(held),
+            json!({"lines":["a"],"nextOffset":2,"eof":true})
+        );
         let done = output_lines(file, 2, None, None, false).unwrap();
-        assert_eq!(done, json!({"lines":["b"],"nextOffset":3,"eof":true}));
+        assert_eq!(
+            json!(done),
+            json!({"lines":["b"],"nextOffset":3,"eof":true})
+        );
     }
 
     #[test]

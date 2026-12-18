@@ -1017,9 +1017,20 @@ older, = await child.history(before=call.seq, limit=1)
 same, = await child.history(after=older.seq, limit=1)
 assert same.seq == call.seq and same.kind == 'execution_finished'
 assert not await child.calls(after=call.seq)
+assert not await child.calls(turn_id="other", failed=True)
+bad, = await child.calls(turn_id=call.turn_id, failed=True, limit=1)
+assert bad.failed and bad.seq < call.seq and bad.truncated and bad.outputId
+assert len(bad.output) == 512 and "E921" not in bad.output
+assert (await bad.output.tail(1)).lines == ["错误 E921"]
+first = await bad.output.search("错误", limit=1)
+assert first.lines == ["错误 一"] and not first.eof
+last = await bad.output.search("错误", offset=first.nextOffset, limit=1)
+assert last.lines == ["错误 E921"] and last.eof
+assert (await bad.output.lines(offset=first.nextOffset, limit=1)).lines == ["中间"]
+assert [c.seq for c in await child.calls(failed=False, after=bad.seq)] == [call.seq]
 for level in ('summary', 'folded', 'light', 'full'):
     report = await child.summary(level, turn_id=call.turn_id)
-    assert 'done' in report and '2 次调用' in report, report
+    assert 'done' in report and '3 次调用' in report, report
     assert ('printf probe' in report) == (level != 'summary'), report
 assert '0 次调用' in await child.summary(after=call.seq)
 print('peer inspected')"#,
@@ -1027,6 +1038,10 @@ print('peer inspected')"#,
     gateway.request(Duration::from_secs(10))?;
     gateway.respond(python(
         "await praxis.submit_report('ready', validation='probe passed')",
+    ))?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(function_call(
+        r"printf '%020000d\n错误 一\n中间\n错误 E921' 0; false",
     ))?;
     gateway.request(Duration::from_secs(10))?;
     gateway.respond(function_call("printf probe"))?;
@@ -2582,6 +2597,53 @@ fn a_remote_origin_stays_in_the_daemon_config_and_trusted_projects() -> Result<(
         json!({"workspace": other_s}),
     )?;
     let hidden_id = hidden["session_id"].as_str().ok_or("no session")?;
+    let visible = rpc_request(
+        &layout.state,
+        "session/create",
+        json!({"workspace": main_s}),
+    )?;
+    let id = visible["session_id"].as_str().ok_or("no session")?;
+    let calls = |target: &str| {
+        json!({
+            "session_id": id, "target": target, "origin": origin, "calls": true,
+            "turn_id": "t", "failed": true, "limit": 1,
+        })
+    };
+    let denied = rpc_failure(&layout.state, "session/peerHistory", calls(hidden_id))?;
+    assert!(
+        denied.contains("denied") && !denied.contains(&other_s),
+        "{denied}"
+    );
+    let denied = rpc_failure(
+        &layout.state,
+        "session/callOutput",
+        json!({"session_id": hidden_id, "seq": 1, "origin": origin}),
+    )?;
+    assert!(
+        denied.contains("denied") && !denied.contains(&other_s),
+        "{denied}"
+    );
+    // A copied event alone cannot grant access to another session's archive.
+    let db = db(&layout.state)?;
+    db.execute(
+        "INSERT INTO artifacts(id,session_id,path,size) VALUES ('other',?1,'history.db',0)",
+        [hidden_id],
+    )?;
+    let result = json!({"outputId": "other", "output": "short", "exitCode": 1});
+    db.execute(
+        "INSERT INTO events(session_id,seq,turn_id,kind,payload)
+         VALUES (?1,100,'t','execution_finished',?2)",
+        (id, json!({"output": result.to_string()}).to_string()),
+    )?;
+    let rows = rpc_request(&layout.state, "session/peerHistory", calls(id))?;
+    assert_eq!(rows[0]["payload"]["output"], "short");
+    assert!(rows[0]["payload"]["outputId"].is_null());
+    let missing = rpc_failure(
+        &layout.state,
+        "session/callOutput",
+        json!({"session_id": id, "seq": 100, "origin": origin}),
+    )?;
+    assert!(missing.contains("only the preview"), "{missing}");
     let resolved = rpc_failure(
         &layout.state,
         "session/resolve",

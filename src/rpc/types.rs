@@ -1418,9 +1418,40 @@ pub struct PeerHistoryParams {
     pub before: Option<i64>,
     pub limit: i64,
     pub calls: bool,
+    /// Only completed calls with this outcome, before pagination.
+    pub failed: Option<bool>,
     pub turn_id: Option<String>,
     #[serde(default)]
     pub full: bool,
+    /// Bridge requests may only read completed call previews.
+    pub origin: Option<Origin>,
+}
+
+/// A page of archived output from one execution_finished event.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CallOutputParams {
+    pub session_id: String,
+    pub seq: i64,
+    /// Byte position returned as nextOffset by the previous page.
+    #[serde(default)]
+    pub offset: u64,
+    pub contains: Option<String>,
+    /// Maximum number of lines (default 50).
+    pub limit: Option<usize>,
+    /// Start at the last limit lines instead of offset.
+    #[serde(default)]
+    pub tail: bool,
+    pub origin: Option<Origin>,
+}
+
+/// Lines of archived output with a byte cursor for the next request.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputPage {
+    pub lines: Vec<String>,
+    pub next_offset: u64,
+    pub eof: bool,
 }
 
 /// Result for `session/peerStatus`.

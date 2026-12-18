@@ -99,6 +99,12 @@ print(page.text[:2000], page.truncated)                                # Markdow
 
 page = await praxis.output.lines(output_id, offset=0, contains="error", limit=50)   # Page(lines, nextOffset, eof)
 events = await praxis.history.read(after=0, limit=20)  # [Event(seq, kind, text)]
+# Read a peer's archive through the selected call.
+for call in await peer.calls(turn_id=turn_id, failed=True, limit=5):
+    print(call.output)  # first 512 characters, the only evidence if outputId is None
+    if call.outputId:
+        print((await call.output.tail(50)).lines)
+        hits = await call.output.search("error", limit=10)  # page with offset=hits.nextOffset
 ```
 
 ## Context
