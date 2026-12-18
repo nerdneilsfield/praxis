@@ -534,6 +534,9 @@ fn status_bar(app: &App, width: u16) -> Line<'static> {
         (None, None) => directory,
     };
 
+    let room = usize::from(width)
+        .saturating_sub(Line::from(head.clone()).width() + perm_badge.width() + 6);
+    let model = elide_middle(&model, room);
     let mut parts = vec![
         part(Some(model), Style::default(), 0),
         part(Some(perm_badge), perm_style, 0),
@@ -794,6 +797,35 @@ fn take_columns(text: &str, room: usize) -> String {
         })
         .map(|grapheme| grapheme.symbol)
         .collect()
+}
+
+pub(super) fn elide_middle(text: &str, room: usize) -> String {
+    let width = text.width();
+    if width <= room {
+        return text.to_owned();
+    }
+    if room == 0 {
+        return String::new();
+    }
+    let available = room - 1;
+    let tail = text
+        .rsplit_once(['/', '\\'])
+        .map_or(0, |(_, file)| file.width());
+    let budget = if tail <= available {
+        tail.max(available / 2)
+    } else {
+        available / 2
+    };
+    let mut suffix = text;
+    let mut remaining = width;
+    for g in Span::raw(text).styled_graphemes(Style::default()) {
+        if remaining <= budget {
+            break;
+        }
+        remaining -= g.symbol.width();
+        suffix = &suffix[g.symbol.len()..];
+    }
+    format!("{}…{}", take_columns(text, available - remaining), suffix)
 }
 
 /// A duration as it fits on the line of a confirmation.
@@ -1183,6 +1215,7 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
                 .skip(start)
                 .take(count)
                 .map(|(index, (name, text))| {
+                    let name = elide_middle(name, usize::from(width));
                     let pad = name_col.saturating_sub(UnicodeWidthStr::width(name.as_str()));
                     let line = cut(
                         Line::from(vec![
@@ -1358,7 +1391,7 @@ fn wrap(text: &str, width: u16) -> Vec<String> {
 
 /// The search line and the rows of the page that holds the selected one, for
 /// `size` rows. Both layouts draw this, so they page alike.
-fn picker_body(picker: &Picker, size: usize) -> Vec<Line<'static>> {
+fn picker_body(picker: &Picker, size: usize, width: u16) -> Vec<Line<'static>> {
     let size = size.max(1);
     picker.page.set(size);
     let (entries, at) = picker.entries();
@@ -1396,6 +1429,18 @@ fn picker_body(picker: &Picker, size: usize) -> Vec<Line<'static>> {
             Entry::Row(_, row) => {
                 let mut spans = vec![Span::raw(if index == at { "› " } else { "  " })];
                 spans.extend(row.line.spans.clone());
+                let target = match picker.kind {
+                    PickerKind::Models => Some(row.id.as_str()),
+                    PickerKind::Remote => row.id.strip_prefix("workspace:"),
+                    _ => None,
+                };
+                if let Some(target) = target {
+                    let used = row.line.width() + 2 - target.width();
+                    if let Some(span) = spans.iter_mut().find(|s| s.content == target) {
+                        span.content =
+                            elide_middle(target, usize::from(width).saturating_sub(used)).into();
+                    }
+                }
                 let line = Line::from(spans);
                 lines.push(if index == at {
                     line.style(theme::selected())
@@ -1427,9 +1472,9 @@ fn picker_hint(picker: &Picker) -> &'static str {
     }
 }
 
-fn picker_lines(picker: &Picker, room: usize, _width: u16) -> Vec<Line<'static>> {
+fn picker_lines(picker: &Picker, room: usize, width: u16) -> Vec<Line<'static>> {
     let search = usize::from(picker.kind != PickerKind::Schedules);
-    let mut lines = picker_body(picker, room.saturating_sub(2 + search));
+    let mut lines = picker_body(picker, room.saturating_sub(2 + search), width);
     lines.insert(
         0,
         Line::from(vec![
@@ -1681,6 +1726,7 @@ pub(super) fn draw_picker(
     let lines = picker_body(
         picker,
         usize::from(body.height).saturating_sub(usize::from(picker.kind != PickerKind::Schedules)),
+        body.width,
     );
     Paragraph::new(lines).render(body, buffer);
     header(
@@ -1891,7 +1937,7 @@ fn sidebar_panel(app: &App, area: Rect, buffer: &mut Buffer) -> Vec<(Rect, Strin
         (Some(m), None) => m.clone(),
         _ => "未选择模型".to_owned(),
     };
-    lines.push(cut(Line::raw(model), area.width));
+    lines.push(Line::raw(elide_middle(&model, usize::from(area.width))));
 
     let mut meta = vec![Span::styled(
         popup::permissions_label(&app.effective_permissions()),

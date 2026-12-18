@@ -141,7 +141,10 @@ fn changes(files: &[Change], width: u16, detail: Detail) -> Vec<Line<'static>> {
         head.push_str(&names.join(" "));
         let room = usize::from(width).saturating_sub(usize::from(BAR_WIDTH));
         return separated(card(
-            vec![Line::styled(truncate(&head, room), theme::muted())],
+            vec![Line::styled(
+                super::view::elide_middle(&head, room),
+                theme::muted(),
+            )],
             theme::palette().accent,
         ));
     }

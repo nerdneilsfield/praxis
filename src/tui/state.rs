@@ -426,6 +426,7 @@ pub struct Tab {
     pub hint: Option<String>,
     pub menu_index: usize,
     menu_off: bool,
+    pub model_preview: Option<Vec<PickerRow>>,
     pub skills: Vec<(String, String)>,
     pub workspace_files: Vec<String>,
     pub mention_sessions: Vec<(String, String, String)>,
@@ -525,6 +526,7 @@ impl Tab {
             hint: None,
             menu_index: 0,
             menu_off: false,
+            model_preview: None,
             skills: Vec::new(),
             workspace_files: Vec::new(),
             mention_sessions: Vec::new(),
@@ -2007,6 +2009,55 @@ impl Tab {
             .collect()
     }
 
+    pub fn model_query(&self) -> Option<&str> {
+        if self.busy
+            || self.queue_edit.is_some()
+            || self.menu_off
+            || self.editor.browsing_history()
+            || !self.popups.is_empty()
+        {
+            return None;
+        }
+        match self.editor.single_line()? {
+            "/model" => Some(""),
+            input => input.strip_prefix("/model "),
+        }
+    }
+
+    pub fn sync_model_preview(&mut self) -> bool {
+        if self.model_query().is_none() {
+            self.model_preview = None;
+        } else if self.model_preview.is_none() {
+            self.model_preview = Some(Vec::new());
+            return true;
+        }
+        false
+    }
+
+    fn model_matches(&self) -> Vec<(&str, &str)> {
+        let (Some(query), Some(rows)) = (self.model_query(), &self.model_preview) else {
+            return Vec::new();
+        };
+        let mut ranked = super::list::rank(rows, query.trim(), |row| &row.search);
+        if let Some(i) = ranked.iter().position(|&i| rows[i].id == query.trim()) {
+            ranked[..=i].rotate_right(1);
+        }
+        ranked
+            .into_iter()
+            .map(|i| {
+                let id = rows[i].id.as_str();
+                (
+                    id,
+                    if self.model.as_deref() == Some(id) {
+                        "  当前"
+                    } else {
+                        ""
+                    },
+                )
+            })
+            .collect()
+    }
+
     fn menu(&self) -> Vec<(String, String)> {
         if self.menu_off || self.editor.browsing_history() {
             return Vec::new();
@@ -2015,6 +2066,13 @@ impl Tab {
             && let Some(input) = self.editor.single_line()
             && input.starts_with('/')
         {
+            let models = self.model_matches();
+            if !models.is_empty() {
+                return models
+                    .into_iter()
+                    .map(|(id, label)| (id.to_owned(), label.to_owned()))
+                    .collect();
+            }
             let items = commands::matches(input);
             let list: Vec<(&'static str, &'static str)> = if items.is_empty() {
                 // Arguments are being typed: keep the command's help on screen.
@@ -2044,10 +2102,10 @@ impl Tab {
             return false;
         }
         if self.queue_edit.is_none()
-            && self
-                .editor
-                .single_line()
-                .is_some_and(|input| input.starts_with('/') && !commands::matches(input).is_empty())
+            && self.editor.single_line().is_some_and(|input| {
+                input.starts_with('/')
+                    && (!commands::matches(input).is_empty() || !self.model_matches().is_empty())
+            })
         {
             return true;
         }
@@ -2187,16 +2245,13 @@ impl Tab {
             && let Some(input) = self.editor.single_line()
             && input.starts_with('/')
         {
-            if key.code == KeyCode::Tab
-                && !self.busy
-                && (input == "/model" || input.starts_with("/model "))
-            {
-                return Some(vec![Effect::Models {
-                    refresh: false,
-                    preview: true,
-                }]);
-            }
-            let items = commands::matches(input);
+            let models = self.model_matches();
+            let preview = !models.is_empty();
+            let items = if preview {
+                models
+            } else {
+                commands::matches(input)
+            };
             if items.is_empty() {
                 return None;
             }
@@ -2210,12 +2265,21 @@ impl Tab {
                 KeyCode::Tab | KeyCode::Enter
                     if key.code == KeyCode::Tab || key.modifiers.is_empty() =>
                 {
-                    let name = items[index].0;
+                    if preview {
+                        self.editor.set(&format!("/model {}", items[index].0));
+                        self.menu_index = 0;
+                        return Some(if key.code == KeyCode::Enter {
+                            self.submit(link)
+                        } else {
+                            Vec::new()
+                        });
+                    }
+                    let name = items[index].0.to_owned();
                     self.menu_index = 0;
-                    if commands::takes_argument(name) {
+                    if commands::takes_argument(&name) {
                         self.editor.set(&format!("{name} "));
                     } else {
-                        self.editor.set(name);
+                        self.editor.set(&name);
                         if key.code == KeyCode::Enter {
                             return Some(self.submit(link));
                         }

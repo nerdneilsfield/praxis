@@ -567,7 +567,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "/model",
         "选择或设置模型",
-        "`/model` 打开模型列表，`/model <name>` 直接切到该模型。\n只影响本会话。",
+        "`/model` 显示候选，空格后输入关键词筛选，↑↓ 选择，Tab 补全，Enter 确认。\n只影响本会话。",
     ),
     (
         "/models",

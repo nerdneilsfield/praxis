@@ -3151,6 +3151,41 @@ fn dollar_skill_completion_inserts_skill_without_submitting() {
 }
 
 #[test]
+fn narrow_labels_keep_filenames_and_versions() {
+    assert_eq!(
+        view::elide_middle("C:\\very-long-path\\文件.rs", 10),
+        "C:…文件.rs"
+    );
+    assert!(view::elide_middle("provider/model-name-261214", 16).ends_with("-261214"));
+    assert_eq!(view::elide_middle("abc", 0), "");
+}
+
+#[test]
+fn inline_model_search_keeps_the_draft() {
+    let mut app = app();
+    app.editor.set("/model");
+    assert!(app.sync_model_preview());
+    app.model_preview = Some(vec![
+        popup::model_row("p/fast", "p/fast", true, false),
+        popup::model_row("p/deep", "p/deep", true, false),
+    ]);
+    assert_eq!(app.menu_items().0.len(), 2);
+    for c in " dee".chars() {
+        app.key(key(KeyCode::Char(c)));
+    }
+    assert!(!app.sync_model_preview());
+    assert_eq!(app.menu_items().0[0].0, "p/deep");
+    app.key(key(KeyCode::Tab));
+    assert_eq!(app.editor.text(), "/model p/deep");
+    assert!(
+        matches!(app.key(key(KeyCode::Enter)).as_slice(), [(_,Effect::Control{op:crate::ControlOp::SetModel(id),..})] if id=="p/deep")
+    );
+    app.editor.set("/models");
+    assert!(!app.sync_model_preview());
+    assert!(app.model_preview.is_none());
+}
+
+#[test]
 fn model_picker_pages_and_ranks_the_search() {
     let mut app = app();
     let mut rows: Vec<PickerRow> = (0..35)

@@ -1180,28 +1180,13 @@ impl Driver {
             }
             Msg::ModelsDone(tab, preview, result) => {
                 if let Some(tab) = self.app.find(tab) {
+                    if preview && tab.model_query().is_none() {
+                        return;
+                    }
                     match result {
+                        Ok((rows, _)) if preview => tab.model_preview = Some(rows),
                         Ok((rows, selected)) => {
-                            let filter = if preview {
-                                let input = tab.editor.text();
-                                if !tab.popups.is_empty()
-                                    || tab.busy
-                                    || !(input == "/model" || input.starts_with("/model "))
-                                {
-                                    return;
-                                }
-                                tab.editor.clear();
-                                input[6..].trim().to_owned()
-                            } else {
-                                String::new()
-                            };
-                            tab.show_picker(PickerKind::Models, "模型", rows, selected);
-                            if !filter.is_empty()
-                                && let Some(Popup::Picker(picker)) = tab.popups.last_mut()
-                            {
-                                picker.filter = filter;
-                                picker.selected = 0;
-                            }
+                            tab.show_picker(PickerKind::Models, "模型", rows, selected)
                         }
                         Err(error) => tab.hint = Some(error),
                     }
@@ -1363,6 +1348,15 @@ impl Driver {
     // ---- drawing ----------------------------------------------------------
 
     fn render(&mut self) -> Result<()> {
+        if self.app.sync_model_preview() {
+            self.effect(
+                self.app.id,
+                Effect::Models {
+                    refresh: false,
+                    preview: true,
+                },
+            );
+        }
         self.dirty = false;
         self.last_draw = Instant::now();
         self.sync_alt()?;
