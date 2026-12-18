@@ -119,31 +119,47 @@ pub fn plan(app: &App, size: Size) -> Plan {
     let (x, width) = column(app, full);
     let (bx, bw) = row(full);
     let compact = app.compact_inline();
-    let show_tabs = !compact || app.tabs().len() > 1;
-    let tab_rows = u16::from(show_tabs);
+    let asking = matches!(app.popups.last(), Some(Popup::Ask(_)));
+    let mut show_tabs = !compact || app.tabs().len() > 1;
+    let mut tab_rows = u16::from(show_tabs);
     // The tab bar, optional dynamic line, status bar and hint line. Inline
     // mode leaves the terminal's last row alone (`Term::draw`); the hint
     // line goes first when what is left is too short.
     // Quick-chat keeps the idle bottom area to status + input and shows
     // `Ask` hints on demand (other inline popups render their own hints).
-    let hints = u16::from(
-        size.height >= MIN_HINT_ROWS
-            && (!compact || matches!(app.popups.last(), Some(Popup::Ask(_)))),
-    );
+    let mut hints = u16::from(size.height >= MIN_HINT_ROWS && (!compact || asking));
     let limit = size
         .height
         .saturating_sub(u16::from(!app.cfg.fullscreen))
         .max(if compact { 2 } else { 3 });
     // The editor keeps at least one row; the tab bar (when shown) and the
     // status bar keep theirs.
-    let dynamic = dynamic_line(app, bw);
-    let dyn_rows = u16::from(dynamic.is_some());
-    let available = limit.saturating_sub(tab_rows + dyn_rows + hints);
-    let input_height = app
+    let mut dynamic = dynamic_line(app, bw);
+    let mut dyn_rows = u16::from(dynamic.is_some());
+    // When Ask captures input on a short terminal, shed non-essential chrome
+    // (hints -> dynamic line -> tab bar) so the question or active choice stays visible.
+    let mut available = limit.saturating_sub(tab_rows + dyn_rows + 1 + hints);
+    let mut input_height = app
         .editor
         .height(bw, size.height)
         .max(1)
         .min(available.max(1));
+    if asking && available.saturating_sub(input_height) < 3 {
+        input_height = 1;
+        if limit.saturating_sub(tab_rows + dyn_rows + 2 + hints) < 3 {
+            hints = 0;
+        }
+        if limit.saturating_sub(tab_rows + dyn_rows + 2 + hints) < 3 {
+            dynamic = None;
+            dyn_rows = 0;
+        }
+        // Fullscreen always reserves row 0 for the tab bar (`screen`).
+        if !app.cfg.fullscreen && limit.saturating_sub(tab_rows + dyn_rows + 2 + hints) < 3 {
+            show_tabs = false;
+            tab_rows = 0;
+        }
+        available = limit.saturating_sub(tab_rows + dyn_rows + 1 + hints);
+    }
     let mut room = available.saturating_sub(input_height);
 
     let (popup, options, ask_box) = match app.popups.last() {
@@ -1441,6 +1457,9 @@ fn ask_lines(
 ) -> (Vec<Line<'static>>, Vec<Option<usize>>, u16) {
     // Auto grows with the text up to ten rows. Half and full match the main
     // input. The header and one question row stay on screen.
+    if room == 0 {
+        return (Vec::new(), Vec::new(), 0);
+    }
     let box_height = if ask.typing {
         let cap = room.saturating_sub(2);
         if cap < 3 {

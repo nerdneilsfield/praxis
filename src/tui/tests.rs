@@ -1091,13 +1091,116 @@ fn a_watched_turn_start_does_not_skip_the_events_before_it() {
 
 #[test]
 fn the_command_menu_fits_a_short_terminal() {
-    let mut app = app();
-    app.key(key(KeyCode::Char('/')));
-    for height in [5, 7, 8, 10] {
-        let mut screen = Screen::new(60, height);
+    for quick in [false, true] {
+        for with_dynamic in [false, true] {
+            let mut app = app();
+            app.cfg.quick = quick;
+            if with_dynamic {
+                app.hint = Some("动态提示".into());
+            }
+            app.key(key(KeyCode::Char('/')));
+            for height in [5, 7, 8, 10] {
+                let mut screen = Screen::new(60, height);
+                screen.paint(&mut app);
+                let size = ratatui::layout::Size::new(60, height);
+                let plan = view::plan(&app, size);
+                assert!(
+                    plan.height < height,
+                    "quick={quick} dyn={with_dynamic} h={height} plan={}",
+                    plan.height
+                );
+                let rendered = screen.joined();
+                assert!(
+                    rendered.contains('›'),
+                    "quick={quick} dyn={with_dynamic} h={height} missing input: {rendered}"
+                );
+            }
+        }
+    }
+
+    // Popup::Ask with dynamic_line on short terminals sheds non-essential rows so
+    // the question/active choice (and free-text input) stays visible without blind presses.
+    for quick in [false, true] {
+        let mut app = app();
+        app.cfg.quick = quick;
+        app.hint = Some("动态提示".into());
+        app.load(vec![question_opened(
+            1,
+            "q1",
+            json!([{"question": "继续吗？", "options": [{"label": "继续执行"}, {"label": "取消操作"}]}]),
+        )]);
+        for height in [5, 7, 8, 10] {
+            let mut screen = Screen::new(60, height);
+            screen.paint(&mut app);
+            let size = ratatui::layout::Size::new(60, height);
+            let plan = view::plan(&app, size);
+            assert!(
+                plan.height < height,
+                "ask quick={quick} h={height} plan={}",
+                plan.height
+            );
+            let rendered = screen.joined().replace(' ', "");
+            assert!(
+                rendered.contains("提问1/1"),
+                "ask quick={quick} h={height} missing ask header: {rendered}"
+            );
+            assert!(
+                rendered.contains("继续执行") || rendered.contains("继续吗？"),
+                "ask quick={quick} h={height} missing ask body/selection: {rendered}"
+            );
+        }
+        // Moving to the second option keeps the newly selected option visible at 60x5.
+        app.key(key(KeyCode::Down));
+        let mut screen = Screen::new(60, 5);
         screen.paint(&mut app);
-        let size = ratatui::layout::Size::new(60, height);
-        assert!(view::plan(&app, size).height < height, "{height}");
+        let rendered = screen.joined().replace(' ', "");
+        assert!(
+            rendered.contains("取消操作"),
+            "ask quick={quick} h=5 missing selected option: {rendered}"
+        );
+        // Free-text "其他" input stays visible at 60x5 too.
+        app.key(key(KeyCode::Down));
+        app.key(key(KeyCode::Enter));
+        for ch in "自定义".chars() {
+            app.key(key(KeyCode::Char(ch)));
+        }
+        let mut screen = Screen::new(60, 5);
+        screen.paint(&mut app);
+        let rendered = screen.joined().replace(' ', "");
+        assert!(
+            rendered.contains("自定义"),
+            "ask quick={quick} h=5 missing typed Ask text: {rendered}"
+        );
+    }
+
+    // Fullscreen keeps the tab bar row at 60x5 and 60x7 without overflowing below.
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    app.hint = Some("动态提示".into());
+    app.load(vec![question_opened(
+        1,
+        "q1",
+        json!([{"question": "继续吗？", "options": [{"label": "继续执行"}, {"label": "取消操作"}]}]),
+    )]);
+    for height in [5, 7] {
+        let plan = view::plan(&app, ratatui::layout::Size::new(60, height));
+        assert!(
+            plan.height <= height,
+            "fullscreen h={height} plan={}",
+            plan.height
+        );
+        let rows = drawn(&mut app, 60, height);
+        let top_row = rows[0].concat().replace(' ', "");
+        assert!(
+            top_row.contains("新会话"),
+            "fullscreen h={height} must keep tab bar on row 0: {top_row}"
+        );
+        let rendered = rows.concat().concat().replace(' ', "");
+        assert!(
+            rendered.contains("提问1/1")
+                && (rendered.contains("继续执行") || rendered.contains("继续吗？")),
+            "fullscreen h={height} missing ask body: {rendered}"
+        );
     }
 }
 
