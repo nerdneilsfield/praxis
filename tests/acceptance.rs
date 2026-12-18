@@ -19,10 +19,9 @@ use praxis::{
             ArtifactsReadParams, JobInfo, JobsGetParams, JobsListParams, JobsListResult,
             JobsReadParams, JobsReadResult, JobsStopParams, Origin, SearchScope,
             SessionExportParams, SessionExportResult, SessionHistoryParams, SessionHistoryResult,
-            SessionIdParams, SessionImportPreviewParams, SessionImportPreviewResult,
-            SessionNotification, SessionSearchParams, SessionSearchResult, SessionWatchesParams,
-            SessionWatchesResult, SessionsListParams, SessionsListResult, TurnStartParams,
-            TurnStartResult,
+            SessionImportPreviewParams, SessionImportPreviewResult, SessionNotification,
+            SessionSearchParams, SessionSearchResult, SessionWatchesParams, SessionWatchesResult,
+            SessionsListParams, SessionsListResult, TurnStartParams, TurnStartResult,
         },
     },
 };
@@ -480,6 +479,7 @@ async fn final_acceptance_mainline_and_stop_branch() -> Result<()> {
                 "stop-setup",
                 "j = await praxis.jobs.start('printf \"started\\n\"; sleep 60 & echo $! > child.pid; wait', name='stop-job', wake=True)\n\
                  w_wake = await praxis.self.watch(on=['job_exited'], wake=True, once=True, source_id=j.id, prompt='MUST_NOT_WAKE')\n\
+                 await praxis.self.watch(on=['job_exited'], wake=True, once=True, prompt='NEXT_JOB')\n\
                  w_note = await praxis.self.watch(on=['job_exited'], wake=False, once=False, source_id=j.id, prompt='STOP_NOTICE')\n\
                  print('STOP_JOB_STARTED', j.id, w_wake, w_note)\n",
             );
@@ -1015,6 +1015,7 @@ async fn final_acceptance_mainline_and_stop_branch() -> Result<()> {
     }
     let child_pid: i32 = fs::read_to_string(&child_pid_path)?.trim().parse()?;
 
+    let requests_before_stop = gateway.request_count();
     let stopped: JobInfo = bridge
         .request(
             "jobs/stop",
@@ -1082,6 +1083,29 @@ async fn final_acceptance_mainline_and_stop_branch() -> Result<()> {
         })
         .count();
     assert_eq!(stop_notices, 1, "expected exactly 1 stop session_notice");
+    assert!(stop_queued.is_empty(), "{stop_queued:?}");
+    assert_eq!(gateway.request_count(), requests_before_stop);
+    let remaining: SessionWatchesResult = back
+        .request(
+            "session/watches",
+            SessionWatchesParams {
+                session_id: stop_session.clone(),
+                origin: None,
+            },
+        )
+        .await?;
+    assert!(
+        remaining
+            .watches
+            .iter()
+            .any(|w| w.prompt.as_deref() == Some("NEXT_JOB"))
+    );
+    assert!(
+        !remaining
+            .watches
+            .iter()
+            .any(|w| w.prompt.as_deref() == Some("MUST_NOT_WAKE"))
+    );
     let running_left: JobsListResult = back
         .request(
             "jobs/list",
@@ -1098,12 +1122,6 @@ async fn final_acceptance_mainline_and_stop_branch() -> Result<()> {
         "no leftover running jobs allowed: {:?}",
         running_left.jobs
     );
-    let _ = SessionIdParams {
-        session_id: ok_child_id.clone(),
-        workspace: None,
-        config: None,
-        origin: None,
-    };
 
     eprintln!(
         "ACCEPTANCE EVIDENCE:\n  parent={parent_id} ok_child={ok_child_id} fail_child={fail_child_id}\n  job={job_id} wake_seq={:?} stop_job={stop_job_id} stopped_by={:?}\n  model_requests={} reqs={:?}\n  unread_before={unread_before} unread_after={unread_after}\n  png_bytes={} csv_bytes={} export_artifacts={}\n  frame_80:\n{frame_80}\n  frame_180:\n{frame_180}",

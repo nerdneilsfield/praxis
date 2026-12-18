@@ -6158,6 +6158,15 @@ fn dispatch_scoped_watches(svc: &Service) {
             }
             if watch.wake {
                 let shared_job = if event.kind == "job_exited" && watch.holder == watch.target {
+                    // A manual stop also cancels the owner's watch-based wake.
+                    if event.payload["state"] == "stopped" {
+                        if watch.once && watch.source_id.is_some() {
+                            let _ = history::delete_watch(&svc.state, &watch.holder, &watch.id);
+                            break;
+                        }
+                        let _ = history::advance_watch_cursor(&svc.state, &watch.id, event.cursor);
+                        continue;
+                    }
                     event.payload["id"]
                         .as_str()
                         .and_then(|id| history::get_job(&svc.state, id).ok().flatten())
