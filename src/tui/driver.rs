@@ -1436,18 +1436,19 @@ impl Driver {
                         )
                         .await
                         .map_err(|e| rpc_error(e).to_string())?;
-                    base64::engine::general_purpose::STANDARD
-                        .decode(blob.data)
-                        .map_err(|e| e.to_string())
+                    Ok::<_, String>(blob.data)
                 }
                 .await;
                 let decoded = match file {
-                    Ok(bytes) => {
-                        tokio::task::spawn_blocking(move || image::load_from_memory(&bytes).ok())
-                            .await
-                            .ok()
-                            .flatten()
-                    }
+                    Ok(data) => tokio::task::spawn_blocking(move || {
+                        let bytes = base64::engine::general_purpose::STANDARD
+                            .decode(data)
+                            .ok()?;
+                        image::load_from_memory(&bytes).ok()
+                    })
+                    .await
+                    .ok()
+                    .flatten(),
                     Err(_) => None,
                 };
                 let _ = tx.send(Msg::Image(sha256, decoded));

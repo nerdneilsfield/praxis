@@ -1837,7 +1837,9 @@ fn an_image_is_one_line_inline_and_is_drawn_in_the_full_screen_timeline() {
             .iter()
             .any(|c| c.bg == red)
     );
-    app.key(key(KeyCode::Enter));
+    let at = app.pictures.regions[0].0.as_position();
+    click(&mut app, MouseEventKind::Down(MouseButton::Left), at);
+    click(&mut app, MouseEventKind::Up(MouseButton::Left), at);
     assert!(app.pictures.preview.is_some());
     app.key(key(KeyCode::Char('+')));
     terminal
@@ -1845,6 +1847,15 @@ fn an_image_is_one_line_inline_and_is_drawn_in_the_full_screen_timeline() {
         .unwrap();
     assert!(terminal.backend().to_string().contains("缩放"));
     app.key(key(KeyCode::Esc));
+    assert!(app.pictures.preview.is_none());
+    terminal
+        .draw(|frame| view::fullscreen(&mut app, frame))
+        .unwrap();
+    let text = Position::new(app.layout.timeline.x, at.y - 2);
+    click(&mut app, MouseEventKind::Down(MouseButton::Left), text);
+    click(&mut app, MouseEventKind::Drag(MouseButton::Left), at);
+    let effects = click(&mut app, MouseEventKind::Up(MouseButton::Left), at);
+    assert!(matches!(effects.as_slice(),[(_,Effect::Copy(text))] if text.contains("red.png")));
     assert!(app.pictures.preview.is_none());
     app.pictures.set(crate::config::ImageMode::Off);
     terminal
@@ -1866,6 +1877,11 @@ fn image_markers_drop_deleted_images_and_number_the_rest_from_one() {
         app.editor.attach(image(name));
     }
     assert_eq!(app.editor.text(), "[image #1][image #2][image #3]");
+    app.editor.key(key(KeyCode::Backspace));
+    assert_eq!(app.editor.text(), "[image #1][image #2]");
+    assert_eq!(app.editor.attached().len(), 2);
+    app.editor.key(ctrl('_'));
+    assert_eq!(app.editor.attached().len(), 3);
     app.editor.set("[image #1] and [image #3]");
     let attached: Vec<_> = app
         .editor

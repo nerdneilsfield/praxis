@@ -294,6 +294,35 @@ impl Editor {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if key.modifiers.is_empty()
+            && matches!(key.code, KeyCode::Backspace | KeyCode::Delete)
+            && !self.images.is_empty()
+            && self.area.selection_range().is_none()
+        {
+            let (row, col) = self.cursor();
+            let line = &self.lines()[row];
+            let byte = line.char_indices().nth(col).map_or(line.len(), |(i, _)| i);
+            let back = key.code == KeyCode::Backspace;
+            for number in 1..=self.images.len() {
+                let marker = format!("[image #{number}]");
+                if (back && line[..byte].ends_with(&marker))
+                    || (!back && line[byte..].starts_with(&marker))
+                {
+                    self.area.start_selection();
+                    self.area.move_cursor(CursorMove::Jump(
+                        row as u16,
+                        if back {
+                            col - marker.len()
+                        } else {
+                            col + marker.len()
+                        } as u16,
+                    ));
+                    self.area.delete_char();
+                    self.browsing = None;
+                    return true;
+                }
+            }
+        }
         match key.code {
             KeyCode::Char('a') if ctrl => self.area.move_cursor(CursorMove::Head),
             KeyCode::Char('e') if ctrl => self.area.move_cursor(CursorMove::End),

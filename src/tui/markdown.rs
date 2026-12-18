@@ -186,19 +186,35 @@ pub fn formula_source(text: &str, selection: &str) -> Option<String> {
     if selected.is_empty() {
         return None;
     }
-    let mut matches = Parser::new_ext(&source, Options::all())
-        .into_offset_iter()
-        .filter_map(|(event, range)| {
-            let (expression, inline) = match event {
-                Event::InlineMath(s) => (s, true),
-                Event::DisplayMath(s) => (s, false),
-                _ => return None,
-            };
-            let rendered = math(&expression, inline);
-            (rendered.lines().map(str::trim).eq(selected.lines())).then(|| source[range].to_owned())
-        });
-    let result = matches.next()?;
-    matches.next().is_none().then_some(result)
+    let mut fence = None;
+    let mut found = None;
+    for (event, range) in Parser::new_ext(&source, Options::all()).into_offset_iter() {
+        let (rendered, original) = match event {
+            Event::InlineMath(s) => (math(&s, true), source[range].to_owned()),
+            Event::DisplayMath(s) => (math(&s, false), source[range].to_owned()),
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info)))
+                if matches!(info.split_whitespace().next(), Some("math" | "katex")) =>
+            {
+                fence = Some(String::new());
+                continue;
+            }
+            Event::Text(code) if let Some(content) = &mut fence => {
+                content.push_str(&code);
+                continue;
+            }
+            Event::End(TagEnd::CodeBlock) if let Some(content) = fence.take() => {
+                (math(&content, false), content.trim_end().to_owned())
+            }
+            _ => continue,
+        };
+        if rendered.trim().lines().map(str::trim).eq(selected.lines()) {
+            if found.as_ref().is_some_and(|old| old != &original) {
+                return None;
+            }
+            found = Some(original);
+        }
+    }
+    found
 }
 
 /// Math as Unicode text. mdwright lays it out, with font commands it does
@@ -598,6 +614,14 @@ mod tests {
 
     #[test]
     fn math_and_mermaid_become_unicode_text() {
+        assert_eq!(
+            super::formula_source("⋅ $x^2$ and $x^2$", "x²").as_deref(),
+            Some("$x^2$")
+        );
+        assert_eq!(
+            super::formula_source("```math\nx^2\n```", "x²").as_deref(),
+            Some("x^2")
+        );
         assert_eq!(
             super::formula_source(r"Area $x^2$", "x²").as_deref(),
             Some("$x^2$")

@@ -542,7 +542,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "/images",
         "图片显示 · auto|halfblocks|kitty|sixel|iterm2|off",
-        "查看或切换本地终端图片协议。单击切换大小，右击预览，Esc 返回。/images halfblocks 使用彩色半块。",
+        "查看或切换本地终端图片协议。单击预览，右击切换大小，Esc 返回。/images halfblocks 使用彩色半块。",
     ),
     (
         "/status",

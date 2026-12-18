@@ -620,12 +620,12 @@ impl App {
             .cloned()
         {
             if mouse.kind == MouseEventKind::Down(MouseButton::Right) {
-                self.pictures.open(image);
+                self.pictures.cycle(&image);
                 return Vec::new();
             }
             if mouse.kind == MouseEventKind::Up(MouseButton::Left) && self.drag == Some((at, at)) {
                 self.drag = None;
-                self.pictures.cycle(&image);
+                self.pictures.open(image);
                 return Vec::new();
             }
         }
