@@ -160,9 +160,12 @@ fn serve(
     requests
         .send(request)
         .map_err(|_| "the test dropped the request channel")?;
-    let output = responses
-        .recv()
-        .map_err(|_| "the test dropped the response channel")?;
+    let Ok(output) = responses.recv() else {
+        let _ = stream.write_all(
+            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 14\r\nConnection: close\r\n\r\ngateway closed",
+        );
+        return Err("the test dropped the response channel".into());
+    };
     write_sse(&mut stream, &output)
 }
 

@@ -791,8 +791,20 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
 const KEYS: &[(&str, &str)] = &[
     ("Enter", "发送；回合运行中发入收件箱排队"),
     ("Shift+Enter / Alt+Enter / Ctrl+J", "换行"),
-    ("Ctrl+E", "切换输入框高度：自适应、半屏、全屏"),
-    ("Ctrl+U / Ctrl+K / Ctrl+W", "删至行首 / 删至行尾 / 删除前词"),
+    (
+        "Ctrl+A / Ctrl+E / Ctrl+B / Ctrl+F",
+        "移至行首 / 行尾 / 左移 / 右移",
+    ),
+    ("Alt+B / Alt+F / Ctrl+← / Ctrl+→", "按词左移 / 按词右移"),
+    (
+        "Ctrl+D / Ctrl+H / Alt+Backspace",
+        "向后删字符 / 向前删字符 / 向前删词",
+    ),
+    (
+        "Ctrl+U / Ctrl+K / Ctrl+W / Alt+D / Ctrl+Y",
+        "删至行首 / 行尾 / 前词 / 后词 / 粘贴",
+    ),
+    ("Alt+E / Ctrl+X z", "切换输入框高度：自适应、半屏、全屏"),
     ("Ctrl+_ / Ctrl+7", "撤销编辑"),
     ("↑ / ↓", "补全菜单中移动；空草稿或首末屏幕行翻阅历史输入"),
     ("Tab", "补全斜杠命令或工作区路径"),
@@ -803,10 +815,10 @@ const KEYS: &[(&str, &str)] = &[
     ("Ctrl+Z", "无损编辑最近一条待交付消息（Esc 放弃并还原草稿）"),
     ("Esc", "逐层退出：弹窗 → 队列编辑 → 输入框高度 → 取消回合"),
     ("Ctrl+C", "取消回合；清空草稿；空闲时连按两次退出"),
-    ("Ctrl+D / Ctrl+Q", "退出，后台回合继续运行"),
+    ("Ctrl+D（空输入）/ Ctrl+Q", "退出，后台回合继续运行"),
     (
         "Ctrl+X 前缀键",
-        "n 新建 w 关闭 1-9 跳转 h/l 切换 e 编辑 p 会话 q 队列",
+        "n 新建 w 关闭 1-9 跳转 h/l 切换 e 编辑 z 高度 p 会话 q 队列",
     ),
     (
         "Ctrl+Tab / Ctrl+Shift+Tab",

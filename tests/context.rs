@@ -211,7 +211,16 @@ fn long_secondary_compaction_keeps_initial_recent_and_source() -> Result<()> {
         .map(String::as_str)
         .collect::<Vec<_>>();
     keys.sort_unstable();
-    assert_eq!(keys, ["from_seq", "summary", "tail_start_seq", "to_seq"]);
+    assert_eq!(
+        keys,
+        [
+            "estimated_after",
+            "from_seq",
+            "summary",
+            "tail_start_seq",
+            "to_seq"
+        ]
+    );
     assert!(
         payload["summary"]
             .as_str()

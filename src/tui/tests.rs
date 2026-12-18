@@ -1605,17 +1605,43 @@ fn ctrl_e_grows_the_question_box() {
         to - from
     };
     let auto = gap(&mut screen, &mut app);
-    let ctrl_e = KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL);
-    app.key(ctrl_e);
+    let alt_e = alt('e');
+    app.key(alt_e);
     let half = gap(&mut screen, &mut app);
-    app.key(ctrl_e);
+    app.key(alt_e);
     let full = gap(&mut screen, &mut app);
-    app.key(ctrl_e);
+    app.key(alt_e);
     let again = gap(&mut screen, &mut app);
     assert!(
         half > auto && full > half && again == auto,
         "{auto} {half} {full} {again}"
     );
+}
+
+#[test]
+fn terminal_shortcuts_reach_editor_and_ctrl_d_quits_only_when_empty() {
+    let mut app = app();
+    app.editor.set("hello world");
+
+    app.key(ctrl('a'));
+    assert_eq!(app.editor.cursor(), (0, 0));
+
+    let effects = app.key(ctrl('d'));
+    assert!(effects.is_empty());
+    assert_eq!(app.editor.text(), "ello world");
+
+    app.key(ctrl('e'));
+    assert_eq!(app.editor.cursor(), (0, 10));
+
+    app.key(alt('b'));
+    assert_eq!(app.editor.cursor(), (0, 5));
+    app.key(alt('f'));
+    assert_eq!(app.editor.cursor(), (0, 10));
+
+    app.editor.clear();
+    let effects = app.key(ctrl('d'));
+    assert_eq!(effects.len(), 1);
+    assert!(matches!(effects[0].1, Effect::Quit));
 }
 
 #[test]

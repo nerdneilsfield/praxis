@@ -162,6 +162,20 @@ fn session_workspace(
     Ok(actual)
 }
 
+fn authorize_session(
+    svc: &Service,
+    origin: Option<&Origin>,
+    needed: Permission,
+    session_id: &str,
+    explicit: Option<&str>,
+) -> std::result::Result<PathBuf, ErrorObjectOwned> {
+    let hint = explicit.map(expand_path);
+    check_origin(svc, origin, needed, hint.as_deref())?;
+    let ws = session_workspace(svc, session_id, explicit)?;
+    check_origin(svc, origin, needed, Some(&ws))?;
+    Ok(ws)
+}
+
 /// Claim a `client_msg_id` within the request's origin, so another origin that
 /// reuses the id gets its own answer. The session is not part of the scope: a
 /// channel redelivers a message after the bridge has bound it to a session.
@@ -339,8 +353,13 @@ pub(super) fn turn_cancel(
     svc: &Service,
     params: TurnCancelParams,
 ) -> std::result::Result<TurnCancelResult, ErrorObjectOwned> {
-    let ws = session_workspace(svc, &params.session_id, None)?;
-    check_origin(svc, params.origin.as_ref(), Permission::Message, Some(&ws))?;
+    authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Message,
+        &params.session_id,
+        None,
+    )?;
     let turn_id = daemon::cancel_turn_op(svc, &params.session_id, params.turn_id.as_deref())
         .map_err(map_op_err)?;
     Ok(TurnCancelResult { turn_id })
@@ -350,8 +369,13 @@ pub(super) fn inbox_queue(
     svc: &Service,
     params: InboxQueueParams,
 ) -> std::result::Result<InboxQueueResult, ErrorObjectOwned> {
-    let ws = session_workspace(svc, &params.session_id, params.workspace.as_deref())?;
-    check_origin(svc, params.origin.as_ref(), Permission::Message, Some(&ws))?;
+    let ws = authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Message,
+        &params.session_id,
+        params.workspace.as_deref(),
+    )?;
 
     let (claim, cached) = claim_id(svc, params.origin.as_ref(), params.client_msg_id.as_deref())?;
     if let Some(cached) = cached {
@@ -395,8 +419,13 @@ pub(super) fn inbox_steer(
     svc: &Service,
     params: InboxSteerParams,
 ) -> std::result::Result<InboxSteerResult, ErrorObjectOwned> {
-    let ws = session_workspace(svc, &params.session_id, None)?;
-    check_origin(svc, params.origin.as_ref(), Permission::Message, Some(&ws))?;
+    authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Message,
+        &params.session_id,
+        None,
+    )?;
 
     let (claim, cached) = claim_id(svc, params.origin.as_ref(), params.client_msg_id.as_deref())?;
     if let Some(cached) = cached {
@@ -433,8 +462,13 @@ pub(super) fn inbox_redirect(
     svc: &Service,
     params: InboxRedirectParams,
 ) -> std::result::Result<InboxRedirectResult, ErrorObjectOwned> {
-    let ws = session_workspace(svc, &params.session_id, None)?;
-    check_origin(svc, params.origin.as_ref(), Permission::Message, Some(&ws))?;
+    authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Message,
+        &params.session_id,
+        None,
+    )?;
 
     let (claim, cached) = claim_id(svc, params.origin.as_ref(), params.client_msg_id.as_deref())?;
     if let Some(cached) = cached {
@@ -468,8 +502,13 @@ pub(super) fn inbox_dismiss(
     svc: &Service,
     params: InboxDismissParams,
 ) -> std::result::Result<InboxDismissResult, ErrorObjectOwned> {
-    let ws = session_workspace(svc, &params.session_id, params.workspace.as_deref())?;
-    check_origin(svc, params.origin.as_ref(), Permission::Message, Some(&ws))?;
+    authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Message,
+        &params.session_id,
+        params.workspace.as_deref(),
+    )?;
     daemon::dismiss_op(
         svc,
         &params.session_id,
@@ -485,8 +524,13 @@ pub(super) fn control_apply(
     svc: &Service,
     params: ControlApplyParams,
 ) -> std::result::Result<ControlApplyResult, ErrorObjectOwned> {
-    let ws = session_workspace(svc, &params.session_id, params.workspace.as_deref())?;
-    check_origin(svc, params.origin.as_ref(), Permission::Control, Some(&ws))?;
+    let ws = authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Control,
+        &params.session_id,
+        params.workspace.as_deref(),
+    )?;
     let options = build_options(
         svc,
         params.origin.as_ref(),
@@ -505,8 +549,13 @@ pub(super) fn decision_answer(
     svc: &Service,
     params: DecisionAnswerParams,
 ) -> std::result::Result<DecisionAnswerResult, ErrorObjectOwned> {
-    let ws = session_workspace(svc, &params.session_id, None)?;
-    check_origin(svc, params.origin.as_ref(), Permission::Decide, Some(&ws))?;
+    authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Decide,
+        &params.session_id,
+        None,
+    )?;
     daemon::answer_decision_op(
         svc,
         &params.session_id,
@@ -555,8 +604,13 @@ pub(super) fn session_revert(
     svc: &Service,
     params: SessionIdParams,
 ) -> std::result::Result<SessionRevertResult, ErrorObjectOwned> {
-    let ws = session_workspace(svc, &params.session_id, params.workspace.as_deref())?;
-    check_origin(svc, params.origin.as_ref(), Permission::Control, Some(&ws))?;
+    let ws = authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Control,
+        &params.session_id,
+        params.workspace.as_deref(),
+    )?;
     let options = build_options(
         svc,
         params.origin.as_ref(),
@@ -577,8 +631,13 @@ pub(super) fn session_fork(
     svc: &Service,
     params: SessionForkParams,
 ) -> std::result::Result<SessionForkResult, ErrorObjectOwned> {
-    let ws = session_workspace(svc, &params.session_id, params.workspace.as_deref())?;
-    check_origin(svc, params.origin.as_ref(), Permission::Message, Some(&ws))?;
+    let ws = authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Message,
+        &params.session_id,
+        params.workspace.as_deref(),
+    )?;
     let name = match params.name {
         Some(name) if name.is_empty() => {
             return Err(rpc_error(RpcErrorCode::Invalid, "name cannot be empty"));
@@ -688,8 +747,13 @@ pub(super) fn session_btw(
         origin: params.origin,
     };
     let mut view = open_read_only(svc, &ids)?;
-    let ws = session_workspace(svc, &ids.session_id, ids.workspace.as_deref())?;
-    check_origin(svc, ids.origin.as_ref(), Permission::Message, Some(&ws))?;
+    authorize_session(
+        svc,
+        ids.origin.as_ref(),
+        Permission::Message,
+        &ids.session_id,
+        ids.workspace.as_deref(),
+    )?;
     daemon::observe_reader(svc, &mut view)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     let (cancel, _guard) = daemon::register_btw_cancel(svc, &ids.session_id, params.request_id);
@@ -715,8 +779,13 @@ pub(super) fn session_btw_cancel(
         origin: params.origin,
     };
     let _view = open_read_only(svc, &ids)?;
-    let ws = session_workspace(svc, &ids.session_id, ids.workspace.as_deref())?;
-    check_origin(svc, ids.origin.as_ref(), Permission::Message, Some(&ws))?;
+    authorize_session(
+        svc,
+        ids.origin.as_ref(),
+        Permission::Message,
+        &ids.session_id,
+        ids.workspace.as_deref(),
+    )?;
     daemon::cancel_btw(svc, &ids.session_id, params.request_id.as_deref());
     Ok(EmptyResult {})
 }
@@ -842,8 +911,13 @@ fn open_read_only(
     svc: &Service,
     params: &SessionIdParams,
 ) -> std::result::Result<Session, ErrorObjectOwned> {
-    let ws = session_workspace(svc, &params.session_id, params.workspace.as_deref())?;
-    check_origin(svc, params.origin.as_ref(), Permission::Read, Some(&ws))?;
+    let ws = authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Read,
+        &params.session_id,
+        params.workspace.as_deref(),
+    )?;
     let options = build_options(
         svc,
         params.origin.as_ref(),
@@ -917,8 +991,13 @@ pub(super) fn session_pending(
     svc: &Service,
     params: SessionIdParams,
 ) -> std::result::Result<SessionPendingResult, ErrorObjectOwned> {
-    let ws = session_workspace(svc, &params.session_id, params.workspace.as_deref())?;
-    check_origin(svc, params.origin.as_ref(), Permission::Read, Some(&ws))?;
+    let ws = authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Read,
+        &params.session_id,
+        params.workspace.as_deref(),
+    )?;
     if params.workspace.is_some() {
         history::require_workspace(&ws, &svc.state, &params.session_id)
             .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
@@ -951,8 +1030,13 @@ pub(super) fn session_history(
             None::<()>,
         ));
     }
-    let ws = session_workspace(svc, &params.session_id, None)?;
-    check_origin(svc, params.origin.as_ref(), Permission::Read, Some(&ws))?;
+    authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Read,
+        &params.session_id,
+        None,
+    )?;
     let events = history::read_limit(
         &svc.state,
         &params.session_id,
@@ -979,8 +1063,13 @@ pub(super) fn session_blob(
     svc: &Service,
     params: SessionBlobParams,
 ) -> std::result::Result<SessionBlobResult, ErrorObjectOwned> {
-    let ws = session_workspace(svc, &params.session_id, None)?;
-    check_origin(svc, params.origin.as_ref(), Permission::Read, Some(&ws))?;
+    authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Read,
+        &params.session_id,
+        None,
+    )?;
     let image = history::session_image(&svc.state, &params.session_id, &params.sha256)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
         .ok_or_else(|| rpc_error(RpcErrorCode::NotFound, "no such image in the session"))?;
@@ -1415,11 +1504,11 @@ pub(super) fn session_resolve(
     svc: &Service,
     params: SessionResolveParams,
 ) -> std::result::Result<SessionResolveResult, ErrorObjectOwned> {
+    check_origin(svc, params.origin.as_ref(), Permission::Read, None)?;
     let id = history::resolve_session(&svc.state, &params.reference)
         .map_err(|e| rpc_error(RpcErrorCode::NotFound, e.to_string()))?;
     if params.origin.is_some() {
-        let ws = session_workspace(svc, &id, None)?;
-        check_origin(svc, params.origin.as_ref(), Permission::Read, Some(&ws))?;
+        authorize_session(svc, params.origin.as_ref(), Permission::Read, &id, None)?;
     }
     Ok(SessionResolveResult { session_id: id })
 }
@@ -1428,8 +1517,13 @@ pub(super) fn session_name(
     svc: &Service,
     params: SessionNameParams,
 ) -> std::result::Result<SessionNameResult, ErrorObjectOwned> {
-    let ws = session_workspace(svc, &params.session_id, None)?;
-    check_origin(svc, params.origin.as_ref(), Permission::Control, Some(&ws))?;
+    authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Control,
+        &params.session_id,
+        None,
+    )?;
     history::rename_session(&svc.state, &params.session_id, &params.name)
         .map_err(|e| map_op_err(OpError::classify(e)))?;
     Ok(SessionNameResult { name: params.name })
@@ -1441,8 +1535,13 @@ pub(super) fn session_discard(
     svc: &Service,
     params: SessionIdParams,
 ) -> std::result::Result<SessionDiscardResult, ErrorObjectOwned> {
-    let ws = session_workspace(svc, &params.session_id, params.workspace.as_deref())?;
-    check_origin(svc, params.origin.as_ref(), Permission::Control, Some(&ws))?;
+    authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Control,
+        &params.session_id,
+        params.workspace.as_deref(),
+    )?;
     let discarded = daemon::discard_unused(svc, &params.session_id)
         .map_err(|e| map_op_err(OpError::classify(e)))?;
     Ok(SessionDiscardResult { discarded })
@@ -1452,8 +1551,13 @@ pub(super) fn session_watches(
     svc: &Service,
     params: SessionWatchesParams,
 ) -> std::result::Result<SessionWatchesResult, ErrorObjectOwned> {
-    let ws = session_workspace(svc, &params.session_id, None)?;
-    check_origin(svc, params.origin.as_ref(), Permission::Read, Some(&ws))?;
+    authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Read,
+        &params.session_id,
+        None,
+    )?;
     let watches = history::list_watches(&svc.state, &params.session_id)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
         .into_iter()
@@ -1473,8 +1577,13 @@ pub(super) fn session_unwatch(
     params: SessionUnwatchParams,
 ) -> std::result::Result<EmptyResult, ErrorObjectOwned> {
     if params.origin.is_some() {
-        let ws = session_workspace(svc, &params.session_id, None)?;
-        check_origin(svc, params.origin.as_ref(), Permission::Control, Some(&ws))?;
+        authorize_session(
+            svc,
+            params.origin.as_ref(),
+            Permission::Control,
+            &params.session_id,
+            None,
+        )?;
     }
     match (params.watch.as_deref(), params.target.as_deref()) {
         (Some(watch), _) => history::delete_watch(&svc.state, &params.session_id, watch)
@@ -1498,8 +1607,13 @@ pub(super) fn session_worktree_remove(
     svc: &Service,
     params: SessionWorktreeRemoveParams,
 ) -> std::result::Result<EmptyResult, ErrorObjectOwned> {
-    let ws = session_workspace(svc, &params.session_id, None)?;
-    check_origin(svc, params.origin.as_ref(), Permission::Control, Some(&ws))?;
+    authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Control,
+        &params.session_id,
+        None,
+    )?;
     daemon::worktree_remove_op(svc, &params.session_id, params.force.unwrap_or(false))
         .map_err(map_op_err)?;
     Ok(EmptyResult {})

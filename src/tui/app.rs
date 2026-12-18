@@ -408,7 +408,16 @@ impl App {
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let id = self.tabs[self.active].id;
-        if ctrl && matches!(key.code, KeyCode::Char('q' | 'd')) {
+        if ctrl && key.code == KeyCode::Char('q') {
+            return vec![(id, Effect::Quit)];
+        }
+        if ctrl
+            && key.code == KeyCode::Char('d')
+            && self.board.is_none()
+            && self.popups.is_empty()
+            && self.tabs[self.active].popups.is_empty()
+            && self.tabs[self.active].editor.text().is_empty()
+        {
             return vec![(id, Effect::Quit)];
         }
         // The key after Ctrl+X. A popup that came up meanwhile gets the key.
@@ -454,18 +463,25 @@ impl App {
                 _ => {}
             }
         }
-        // Alt+Enter is a newline in the input, and Alt+Up/Down browse queued items.
-        if key.modifiers.contains(KeyModifiers::ALT)
-            && !matches!(key.code, KeyCode::Enter | KeyCode::Up | KeyCode::Down)
-        {
+        // Tab-switching Alt shortcuts stay global; other Alt keys (e.g.
+        // Alt+Enter/b/f/d/e/Up/Down) pass through to the active tab.
+        if key.modifiers.contains(KeyModifiers::ALT) {
             match key.code {
-                KeyCode::Char(digit @ '1'..='9') => self.switch(digit as usize - '1' as usize),
-                KeyCode::Left => self.step(false),
-                KeyCode::Right => self.step(true),
+                KeyCode::Char(digit @ '1'..='9') => {
+                    self.switch(digit as usize - '1' as usize);
+                    return Vec::new();
+                }
+                KeyCode::Left => {
+                    self.step(false);
+                    return Vec::new();
+                }
+                KeyCode::Right => {
+                    self.step(true);
+                    return Vec::new();
+                }
                 KeyCode::Char('w' | 'W') => return self.close(),
                 _ => {}
             }
-            return Vec::new();
         }
         let effects = self.tabs[self.active].key(key, &mut self.link);
         self.absorb(id, effects)
@@ -485,6 +501,7 @@ impl App {
             KeyCode::Char('e') => {
                 return vec![(id, Effect::Edit(self.tabs[self.active].editor.expanded()))];
             }
+            KeyCode::Char('z') => self.tabs[self.active].editor.cycle_height(),
             KeyCode::Char('p') => return vec![(id, Effect::Sessions)],
             KeyCode::Char('q') => self.tabs[self.active].open_inbox(),
             KeyCode::Char('g') if self.cfg.fullscreen => self.tabs[self.active].timeline.scroll = 0,

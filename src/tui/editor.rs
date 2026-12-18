@@ -280,6 +280,14 @@ impl Editor {
         std::mem::replace(&mut self.size, Size::Auto) != Size::Auto
     }
 
+    pub fn cycle_height(&mut self) {
+        self.size = match self.size {
+            Size::Auto => Size::Half,
+            Size::Half => Size::Full,
+            Size::Full => Size::Auto,
+        };
+    }
+
     /// Handle a key that edits text. Keys that do something else, such as
     /// Enter and Esc, are for the caller.
     pub fn key(&mut self, key: KeyEvent) -> bool {
@@ -287,13 +295,32 @@ impl Editor {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
-            KeyCode::Char('e') if ctrl => {
-                self.size = match self.size {
-                    Size::Auto => Size::Half,
-                    Size::Half => Size::Full,
-                    Size::Full => Size::Auto,
-                };
+            KeyCode::Char('a') if ctrl => self.area.move_cursor(CursorMove::Head),
+            KeyCode::Char('e') if ctrl => self.area.move_cursor(CursorMove::End),
+            KeyCode::Char('b') if ctrl => self.area.move_cursor(CursorMove::Back),
+            KeyCode::Char('f') if ctrl => self.area.move_cursor(CursorMove::Forward),
+            KeyCode::Char('p') if ctrl => self.move_up_or_older(),
+            KeyCode::Char('n') if ctrl => self.move_down_or_newer(),
+            KeyCode::Char('b' | 'B') if alt => self.area.move_cursor(CursorMove::WordBack),
+            KeyCode::Char('f' | 'F') if alt => self.area.move_cursor(CursorMove::WordForward),
+            KeyCode::Left if ctrl => self.area.move_cursor(CursorMove::WordBack),
+            KeyCode::Right if ctrl => self.area.move_cursor(CursorMove::WordForward),
+            KeyCode::Char('d') if ctrl => {
+                self.area.delete_next_char();
             }
+            KeyCode::Char('d' | 'D') if alt => {
+                self.area.delete_next_word();
+            }
+            KeyCode::Char('y') if ctrl => {
+                self.area.paste();
+            }
+            KeyCode::Backspace if alt || ctrl => {
+                self.area.delete_word();
+            }
+            KeyCode::Delete if alt || ctrl => {
+                self.area.delete_next_word();
+            }
+            KeyCode::Char('e' | 'E') if alt => self.cycle_height(),
             KeyCode::Char('u') if ctrl => {
                 self.area.delete_line_by_head();
             }
@@ -314,23 +341,9 @@ impl Editor {
             KeyCode::Char('j') if ctrl => self.area.insert_newline(),
             KeyCode::Enter if alt || shift => self.area.insert_newline(),
             KeyCode::Enter => return false,
-            // Up and Down follow wrapped screen rows. History moves only from
-            // the first or the last of those rows.
-            KeyCode::Up
-                if !self.sent.is_empty()
-                    && (self.is_blank() || self.area.screen_cursor().row == 0) =>
-            {
-                self.older();
-            }
-            KeyCode::Up => self.area.move_cursor(CursorMove::Up),
-            KeyCode::Down => {
-                let row = self.area.screen_cursor().row;
-                self.area.move_cursor(CursorMove::Down);
-                if self.browsing.is_some() && self.area.screen_cursor().row == row {
-                    self.newer();
-                }
-            }
-            KeyCode::Char(_) if ctrl => return false,
+            KeyCode::Up => self.move_up_or_older(),
+            KeyCode::Down => self.move_down_or_newer(),
+            KeyCode::Char(_) if ctrl || alt => return false,
             KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab => return false,
             _ => {
                 if !self.area.input(key) {
@@ -338,10 +351,30 @@ impl Editor {
                 }
             }
         }
-        if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
+        if !matches!(key.code, KeyCode::Up | KeyCode::Down)
+            && !(ctrl && matches!(key.code, KeyCode::Char('p' | 'n')))
+        {
             self.browsing = None;
         }
         true
+    }
+
+    // Up and Down follow wrapped screen rows. History moves only from
+    // the first or the last of those rows.
+    fn move_up_or_older(&mut self) {
+        if !self.sent.is_empty() && (self.is_blank() || self.area.screen_cursor().row == 0) {
+            self.older();
+        } else {
+            self.area.move_cursor(CursorMove::Up);
+        }
+    }
+
+    fn move_down_or_newer(&mut self) {
+        let row = self.area.screen_cursor().row;
+        self.area.move_cursor(CursorMove::Down);
+        if self.browsing.is_some() && self.area.screen_cursor().row == row {
+            self.newer();
+        }
     }
 
     fn show_history(&mut self, index: usize) {
@@ -498,5 +531,72 @@ mod tests {
         let mut editor = Editor::new();
         editor.insert("你好世界你好世界");
         assert_eq!(editor.height(6, 24), 6);
+    }
+
+    #[test]
+    fn terminal_cursor_and_editing_shortcuts() {
+        let ctrl = |code| KeyEvent::new(code, KeyModifiers::CONTROL);
+        let alt = |code| KeyEvent::new(code, KeyModifiers::ALT);
+
+        let mut editor = Editor::new();
+        editor.insert("hello world");
+        assert_eq!(editor.cursor(), (0, 11));
+
+        assert!(editor.key(ctrl(KeyCode::Char('a'))));
+        assert_eq!(editor.cursor(), (0, 0));
+
+        assert!(editor.key(ctrl(KeyCode::Char('e'))));
+        assert_eq!(editor.cursor(), (0, 11));
+
+        assert!(editor.key(ctrl(KeyCode::Char('b'))));
+        assert_eq!(editor.cursor(), (0, 10));
+        assert!(editor.key(ctrl(KeyCode::Char('f'))));
+        assert_eq!(editor.cursor(), (0, 11));
+
+        assert!(editor.key(alt(KeyCode::Char('b'))));
+        assert_eq!(editor.cursor(), (0, 6));
+        assert!(editor.key(ctrl(KeyCode::Left)));
+        assert_eq!(editor.cursor(), (0, 0));
+        assert!(editor.key(alt(KeyCode::Char('f'))));
+        assert_eq!(editor.cursor(), (0, 6));
+        assert!(editor.key(ctrl(KeyCode::Right)));
+        assert_eq!(editor.cursor(), (0, 11));
+
+        assert!(editor.key(ctrl(KeyCode::Char('a'))));
+        assert!(editor.key(ctrl(KeyCode::Char('d'))));
+        assert_eq!(editor.text(), "ello world");
+
+        assert!(editor.key(alt(KeyCode::Char('d'))));
+        assert_eq!(editor.text(), " world");
+
+        assert!(editor.key(ctrl(KeyCode::Char('e'))));
+        assert!(editor.key(alt(KeyCode::Backspace)));
+        assert_eq!(editor.text(), " ");
+
+        assert!(editor.key(ctrl(KeyCode::Char('y'))));
+        assert_eq!(editor.text(), " world");
+
+        editor.set("abc def");
+        assert!(editor.key(ctrl(KeyCode::Char('w'))));
+        assert_eq!(editor.text(), "abc ");
+        assert!(editor.key(ctrl(KeyCode::Char('u'))));
+        assert_eq!(editor.text(), "");
+        assert!(editor.key(ctrl(KeyCode::Char('y'))));
+        assert_eq!(editor.text(), "abc ");
+        assert!(editor.key(ctrl(KeyCode::Char('a'))));
+        assert!(editor.key(ctrl(KeyCode::Char('k'))));
+        assert_eq!(editor.text(), "");
+        assert!(editor.key(ctrl(KeyCode::Char('y'))));
+        assert_eq!(editor.text(), "abc ");
+
+        assert!(!editor.is_expanded());
+        assert!(editor.key(alt(KeyCode::Char('e'))));
+        assert!(editor.is_expanded());
+        assert!(editor.key(alt(KeyCode::Char('e'))));
+        assert!(editor.key(alt(KeyCode::Char('e'))));
+        assert!(!editor.is_expanded());
+
+        assert!(!editor.key(alt(KeyCode::Char('x'))));
+        assert_eq!(editor.text(), "abc ");
     }
 }

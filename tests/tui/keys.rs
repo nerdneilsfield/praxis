@@ -89,6 +89,8 @@ fn diagnostics_are_local_without_credentials() {
     ui.enter("/version");
     ui.wait(concat!("praxis ", env!("CARGO_PKG_VERSION")));
     ui.enter("/status");
+    ui.wait("Overview · /status");
+    ui.send("G");
     let screen = ui.wait("31d");
     assert!(
         screen.contains("daemon running") && screen.contains("process"),

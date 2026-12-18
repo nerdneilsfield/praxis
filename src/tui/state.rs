@@ -2058,7 +2058,14 @@ impl Tab {
         }
         self.hint = None;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && matches!(key.code, KeyCode::Char('q' | 'd')) {
+        if ctrl && key.code == KeyCode::Char('q') {
+            return vec![Effect::Quit];
+        }
+        if ctrl
+            && key.code == KeyCode::Char('d')
+            && self.popups.is_empty()
+            && self.editor.text().is_empty()
+        {
             return vec![Effect::Quit];
         }
         if !self.popups.is_empty() {
