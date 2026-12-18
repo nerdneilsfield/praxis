@@ -25,12 +25,18 @@ struct Skill {
 }
 
 /// Skills shipped in the binary, in the order they are listed.
-const BUILTIN: [&str; 5] = [
+const BUILTIN: [&str; 6] = [
     include_str!("skills/builtin/praxis-python/SKILL.md"),
     include_str!("skills/builtin/praxis-agents/SKILL.md"),
     include_str!("skills/builtin/praxis-host/SKILL.md"),
     include_str!("skills/builtin/praxis-interpreters/SKILL.md"),
     include_str!("skills/builtin/praxis-charts/SKILL.md"),
+    concat!(
+        include_str!("skills/builtin/praxis-workflow/SKILL.md"),
+        "\n```python\n",
+        include_str!("skills/builtin/praxis-workflow/review.py"),
+        "```\n",
+    ),
 ];
 
 fn builtin() -> impl Iterator<Item = Skill> {
@@ -421,6 +427,7 @@ mod tests {
                 ("praxis-host", "builtin"),
                 ("praxis-interpreters", "builtin"),
                 ("praxis-charts", "builtin"),
+                ("praxis-workflow", "builtin"),
                 ("alpha", "global"),
                 ("zeta", "global"),
             ]

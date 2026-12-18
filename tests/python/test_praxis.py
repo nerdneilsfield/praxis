@@ -70,6 +70,70 @@ class FakeHost:
 
 
 class PraxisTests(unittest.IsolatedAsyncioTestCase):
+    async def test_workflow_resumes_after_first_report(self):
+        import runpy
+        from unittest.mock import patch
+
+        script = sys_path.parent / "skills/builtin/praxis-workflow/review.py"
+        started = []
+        waits = 0
+        job = dict(id="job1", session_id="owner", turn_id="t", command="check",
+                   cwd=".", state="succeeded", output_id="out", exit_code=0)
+
+        def reply(request):
+            nonlocal waits
+            args = request[1]
+            op = args["op"]
+            sid = args.get("session")
+            if op == "agent.spawn":
+                started.append(args)
+                return {"result": {"session_id": f"c{len(started)}"}}
+            if op == "session.status":
+                running = sid == "c2" and waits < 2
+                return {"result": dict(session_id=sid, turn_id="t",
+                                       status="running" if running else "idle")}
+            if op == "group.wait":
+                waits += 1
+                return [{"result": {"timed_out": waits == 1}}]
+            if op == "session.history":
+                if not args["calls"]:
+                    payload = dict(summary=sid, validation="checked" if sid == "c1" else None)
+                    return {"result": [dict(seq=3, kind="agent_report", payload=payload)]}
+                payload = dict(tool="bash", command="test", exit_code=0, duration_ms=3,
+                               output="preview", outputId=sid, truncated=True, failed=False)
+                return {"result": [dict(seq=2, session_id=sid, turn_id="t", at="", payload=payload)]}
+            if op == "session.callOutput":
+                return {"result": dict(lines=["actual output"], nextOffset=13, eof=True)}
+            if op == "jobs.read":
+                return {"result": dict(text="ok", nextOffset=2, eof=True, exitCode=0, running=False)}
+            if op == "publish":
+                return {"result": dict(id="published", session_id="owner", turn_id="t",
+                                       title=args["title"], text=args["text"], created_at=1)}
+            return {"result": job if op.startswith("jobs.") else {}}
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, PRAXIS_SELF="owner"):
+            async with FakeHost(reply) as host:
+                with self.assertRaises(TimeoutError):
+                    await runpy.run_path(str(script))["review"](
+                        folder, task="investigate", roles=["duplicates", "order"], goal="compare")
+                self.assertTrue((Path(folder) / "report-1.json").exists())
+                self.assertFalse((Path(folder) / "report-2.json").exists())
+                review = runpy.run_path(str(script))["review"]
+                reports, check = await review(folder, check="check")
+                self.assertEqual(check["job"], "job1")
+                self.assertEqual(reports[1]["calls"][0]["output"], ["actual output"])
+                receipt = await review(folder, comparison="findings")
+                self.assertEqual(await review(folder), receipt)
+                self.assertEqual(len(started), 2)
+                self.assertTrue(all(a["detach"] for a in started))
+                calls = [a for _, a in host.requests]
+                self.assertEqual([a["session_id"] for a in calls
+                                  if a["op"] == "session.callOutput"], ["c2"])
+                self.assertEqual(sum(a["op"] == "jobs.start" for a in calls), 1)
+                published = [a for a in calls if a["op"] == "publish"]
+                self.assertEqual(len(published), 1)
+                self.assertEqual(len(published[0]["files"]), 3)
+
     async def test_sender_inbox(self):
         inbox = praxis.Session("target").inbox
         result = {"paused": True, "pending": []}
