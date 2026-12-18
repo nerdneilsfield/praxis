@@ -747,7 +747,8 @@ fn revert_on_terminal(
 
 #[test]
 fn cli_revert_asks_on_a_terminal_and_never_accepts_without_one() -> Result<()> {
-    let dir = root("undo-cli-answers")?;
+    // Keep the daemon socket under macOS SUN_LEN even with its long TMPDIR.
+    let dir = tempfile::tempdir()?;
     let root = dir.path();
     let workspace = root.join("work");
     fs::create_dir_all(&workspace)?;

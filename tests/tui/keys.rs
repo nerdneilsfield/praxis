@@ -149,7 +149,10 @@ fn help_opens_with_f1_and_with_a_question_mark_in_an_empty_input() {
     ui.send("why?");
     ui.wait("why?");
     ui.send("\x08");
-    ui.wait("why ");
+    ui.wait_for(
+        |screen| screen.contains("why") && !screen.contains("why?"),
+        "Ctrl+H to remove the question mark",
+    );
 
     ui.send("\x11");
     ui.wait_exit();
