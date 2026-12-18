@@ -1012,6 +1012,9 @@ page = await praxis.history.search("probe", session=child, project=".")
 hit, = page.items
 assert (hit.kind, hit.session_id, hit.turn_id) == ("report", child.id, state.turn_id), hit
 assert "probe passed" in hit.snippet and page.next_before is None
+recap = await child.recap()
+assert 'run tool' in recap and 'probe passed' in recap and 'printf probe' in recap, recap
+assert await child.compactions() == []
 report = await child.report()
 assert (report.task,report.summary,report.validation,report.blockers) == ('run tool','ready','probe passed',None),report
 call, = await child.calls(limit=1)

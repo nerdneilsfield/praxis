@@ -214,9 +214,14 @@ fn long_secondary_compaction_keeps_initial_recent_and_source() -> Result<()> {
     assert_eq!(
         keys,
         [
+            "auto",
+            "duration_ms",
+            "emergency",
             "estimated_after",
             "estimated_before",
             "from_seq",
+            "reason",
+            "start_seq",
             "summary",
             "tail_start_seq",
             "to_seq"
@@ -446,6 +451,9 @@ fn a_failed_compaction_keeps_the_previous_checkpoint() -> Result<()> {
             .to_string()
             .contains("Your reply had no text")
     );
+    let db = Connection::open(root.join("state/history.db"))?;
+    let (starts,failures):(i64,i64)=db.query_row("SELECT sum(kind='compact_started'),sum(kind='compact_failed' AND payload->>'duration_ms' IS NOT NULL) FROM events WHERE session_id=?1",[session.id()],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    assert_eq!((starts, failures), (2, 1));
     assert_eq!(session.context_stats()?.compacted_through_seq, before);
     session.turn(&mut model, "six")?;
     let request = model.requests.last().unwrap();
@@ -637,6 +645,8 @@ fn context_nearly_full_compacts_automatically_once() -> Result<()> {
     let events = compact_events(root, &id)?;
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["auto"], true);
+    assert!(events[0]["duration_ms"].is_number());
+    assert_eq!(events[0]["summary"], "SUMMARY-OF-FIRST");
     assert!(
         model
             .requests
@@ -645,5 +655,63 @@ fn context_nearly_full_compacts_automatically_once() -> Result<()> {
             .to_string()
             .contains("SUMMARY-OF-FIRST")
     );
+    Ok(())
+}
+
+#[test]
+fn recap_reads_compacted_command_without_an_extra_request() -> Result<()> {
+    let dir = root("recap");
+    let config = config(dir.path(), None)?;
+    let mut session = Session::create(&config)?;
+    let code = r#"archive, = await praxis.self.compactions()
+p = archive["payload"]
+assert p["summary"] == "saved handoff", archive
+assert not await praxis.self.compactions(before=archive["seq"])
+calls = await praxis.self.calls(after=p["from_seq"]-1, before=p["to_seq"]+1)
+assert "lookup" in (await praxis.self.recap())
+print("retrieved:", calls[0].command)"#;
+    let mut model = Fixture {
+        replies: VecDeque::from([
+            call("original", "printf archived"),
+            reply("done"),
+            reply("second"),
+            json!({"output":[{"type":"function_call","name":"python","call_id":"lookup","arguments":json!({"code":code}).to_string()}]}),
+            reply("ok"),
+        ]),
+        compactions: VecDeque::from([reply("saved handoff")]),
+        requests: vec![],
+    };
+    session.turn(&mut model, &long("first"))?;
+    session.turn(&mut model, "second")?;
+    session.compact(&mut model)?;
+    session.turn(&mut model, "lookup")?;
+    let output = tool_output(model.requests.last().unwrap(), "lookup");
+    assert!(output.contains("retrieved: printf archived"), "{output}");
+    assert_eq!(model.requests.len(), 6);
+    Ok(())
+}
+
+#[test]
+fn recap_preserves_the_automatic_checkpoint_after_a_failed_retry() -> Result<()> {
+    let dir = root("recap-sequence");
+    let config = config_auto(dir.path(), Some(8000), 0.1)?;
+    let mut session = Session::create(&config)?;
+    let mut model = Fixture {
+        replies: VecDeque::from([reply("one"), reply("two"), reply("three")]),
+        compactions: VecDeque::from([reply("manual"), reply("automatic")]),
+        requests: vec![],
+    };
+    session.turn(&mut model, &long("first"))?;
+    session.turn(&mut model, &long("second"))?;
+    session.compact(&mut model)?;
+    session.turn(&mut model, &long("third").repeat(8))?;
+    let kept = session.context_stats()?.compacted_through_seq;
+    assert!(session.turn(&mut model, "fourth").is_err());
+    assert_eq!(session.context_stats()?.compacted_through_seq, kept);
+    let events = compact_events(dir.path(), session.id())?;
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["reason"], "手动");
+    assert_eq!(events[1]["reason"], "自动");
+    assert_eq!(events[1]["summary"], "automatic");
     Ok(())
 }

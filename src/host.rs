@@ -125,6 +125,7 @@ pub(crate) enum Request {
         before: Option<i64>,
         limit: i64,
         calls: bool,
+        view: Option<String>,
         failed: Option<bool>,
         turn_id: Option<String>,
         #[serde(default)]

@@ -761,6 +761,7 @@ pub(crate) fn call_artifact(state: &Path, session: &str, seq: i64) -> Result<Pat
         .ok_or_else(|| preview.into())
 }
 
+pub(crate) mod recap;
 mod search;
 pub(crate) use search::search;
 

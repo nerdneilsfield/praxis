@@ -16,6 +16,7 @@ use crossterm::execute;
 use std::io;
 
 mod app;
+mod archive;
 mod board;
 mod cell;
 mod chart;

@@ -3182,6 +3182,33 @@ async fn run_query(
                 .map_err(|e| rpc_error(e).to_string())?;
             Ok(rpc_format::usage_report(&val))
         }
+        Query::Recap(_) | Query::Compactions => {
+            let recap = matches!(query, Query::Recap(_));
+            let id = match query {
+                Query::Recap(id) if !id.is_empty() => id,
+                _ => session.ok_or("没有活动会话")?,
+            };
+            let rows: Vec<Value> = client
+                .request(
+                    if recap {
+                        "session/recap"
+                    } else {
+                        "session/compactions"
+                    },
+                    SessionIdParams {
+                        session_id: id,
+                        workspace: Some(ws),
+                        config: cfg_file,
+                        origin: None,
+                    },
+                )
+                .await
+                .map_err(|e| rpc_error(e).to_string())?;
+            if recap {
+                return Ok(rows[0]["text"].as_str().unwrap_or_default().into());
+            }
+            Ok(super::archive::render(&rows))
+        }
         Query::Context => {
             let id = session.ok_or("没有活动会话")?;
             let val: Value = client
