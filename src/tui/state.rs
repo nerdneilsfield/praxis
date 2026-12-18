@@ -490,7 +490,7 @@ impl Tab {
             context_window: None,
             title: None,
             name: None,
-            editor: Editor::new(),
+            editor: Editor::bare(),
             popups: Vec::new(),
             btw: BtwState::default(),
             cells: Vec::new(),

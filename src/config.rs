@@ -563,6 +563,8 @@ pub struct Tui {
     pub images: ImageMode,
     /// The widest the conversation gets, in columns; 0 for no limit.
     pub max_width: u16,
+    /// How much room the input and the messages leave around text.
+    pub density: Density,
 }
 
 /// The columns `[tui].max_width` accepts besides 0, which sets no limit.
@@ -575,6 +577,17 @@ pub enum TuiTheme {
     Auto,
     Dark,
     Light,
+}
+
+/// How much room the conversation leaves around text. `auto` is compact on
+/// terminals of at most 24 rows.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Density {
+    #[default]
+    Auto,
+    Compact,
+    Normal,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
@@ -596,6 +609,7 @@ impl Default for Tui {
             theme: TuiTheme::Auto,
             images: ImageMode::Auto,
             max_width: 0,
+            density: Density::Auto,
         }
     }
 }
@@ -3412,6 +3426,27 @@ mod tests {
             fs::write(&path, format!("[tui]\nmax_width = {width}\n")).unwrap();
             assert_eq!(super::Tui::load(Some(&path)).unwrap().max_width, width);
         }
+    }
+
+    #[test]
+    fn tui_density_reads_the_three_values() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.toml");
+        for (text, density) in [
+            ("", super::Density::Auto),
+            ("[tui]\ndensity = \"compact\"\n", super::Density::Compact),
+            ("[tui]\ndensity = \"normal\"\n", super::Density::Normal),
+            ("[tui]\ndensity = \"auto\"\n", super::Density::Auto),
+        ] {
+            fs::write(&path, text).unwrap();
+            assert_eq!(
+                super::Tui::load(Some(&path)).unwrap().density,
+                density,
+                "{text:?}"
+            );
+        }
+        fs::write(&path, "[tui]\ndensity = \"tight\"\n").unwrap();
+        assert!(super::Tui::load(Some(&path)).is_err());
     }
 
     #[test]

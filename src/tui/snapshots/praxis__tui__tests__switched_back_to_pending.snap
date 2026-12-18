@@ -1,6 +1,6 @@
 ---
 source: src/tui/tests.rs
-assertion_line: 341
+assertion_line: 410
 expression: "text.join(\"\\n\")"
 ---
 
@@ -8,9 +8,5 @@ expression: "text.join(\"\\n\")"
   1 新会话  2 first
   待交付 · 1 #2 排队 from another terminal · ^Z编辑
   ● 空闲 · 1 待交付 · local/model · RW · ◧0/100K · work
-  ╭──────────────────────────────────────────────────────────────────────────╮
-  │ 输入消息，/ 查看命令                                                     │
-  │                                                                          │
-  │                                                                          │
-  ╰──────────────────────────────────────────────────────────────────────────╯
-  F1 / ? 帮助 · Enter 发送 · Shift+Enter 换行 · Ctrl+T 记录 · Ctrl+P 会话 · Ct
+  ›  输入消息，/ 查看命令
+  F1 / ? 帮助 · Enter 发送 · Shift+Enter 换行 · Ctrl+T 记录 · Ctrl+P 会话

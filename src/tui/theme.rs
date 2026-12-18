@@ -1,6 +1,7 @@
 //! Colors for text drawn over the terminal's own background. Nothing here
-//! fills a background except code blocks, so the conversation looks right on
-//! light and dark terminals alike.
+//! fills a background except code blocks, surfaces and selected items, and
+//! each of those pairs its background with a readable foreground, so the
+//! conversation looks right on light and dark terminals alike.
 
 use crate::config::TuiTheme;
 use ratatui::style::{Color, Modifier, Style};
@@ -13,8 +14,9 @@ use std::{
 };
 use tui_markdown::CodeTheme;
 
-/// The colors of text, from the traditional Japanese palette. Each has a
-/// pale shade for dark terminals and a deep one for light terminals.
+/// The colors of marks and identifiers. Each has a pale shade for dark
+/// terminals and a deep one for light terminals. `violet` is the identifier
+/// color: inline code, paths, branches, model mode.
 pub struct Palette {
     pub accent: Color,
     pub violet: Color,
@@ -23,22 +25,20 @@ pub struct Palette {
     pub error: Color,
 }
 
-/// 白群, 藤紫, 若竹, 芥子 and 今様色.
 const ON_DARK: Palette = Palette {
-    accent: Color::Rgb(131, 204, 210),
-    violet: Color::Rgb(165, 154, 202),
-    ok: Color::Rgb(104, 190, 141),
-    warn: Color::Rgb(208, 175, 76),
-    error: Color::Rgb(208, 87, 107),
+    accent: Color::Rgb(0x70, 0xD8, 0xDC),
+    violet: Color::Rgb(0xC3, 0xAF, 0xFC),
+    ok: Color::Rgb(0x7A, 0xDA, 0xA4),
+    warn: Color::Rgb(0xF2, 0xBC, 0x69),
+    error: Color::Rgb(0xFF, 0x94, 0x9A),
 };
 
-/// 納戸色, 菫色, 常磐色, 琥珀色 and 臙脂.
 const ON_LIGHT: Palette = Palette {
-    accent: Color::Rgb(0, 136, 153),
-    violet: Color::Rgb(112, 88, 163),
-    ok: Color::Rgb(0, 123, 67),
-    warn: Color::Rgb(191, 120, 62),
-    error: Color::Rgb(185, 64, 71),
+    accent: Color::Rgb(0x00, 0x68, 0x73),
+    violet: Color::Rgb(0x64, 0x44, 0x9D),
+    ok: Color::Rgb(0x14, 0x68, 0x39),
+    warn: Color::Rgb(0x8D, 0x50, 0x05),
+    error: Color::Rgb(0xAC, 0x30, 0x39),
 };
 
 static DARK_CODE: LazyLock<CodeTheme> =
@@ -73,11 +73,53 @@ pub fn palette() -> &'static Palette {
     if light() { &ON_LIGHT } else { &ON_DARK }
 }
 
+/// The background of a surface: a user block, the input box and fenced
+/// code all share it.
 pub fn code_bg() -> Color {
     if light() {
-        Color::Rgb(242, 239, 230)
+        Color::Rgb(0xEE, 0xF2, 0xF6)
     } else {
-        Color::Rgb(34, 39, 51)
+        Color::Rgb(0x20, 0x26, 0x30)
+    }
+}
+
+/// The background of the selected surface: the active tab, the list cursor,
+/// the focused input.
+pub fn selected_surface() -> Color {
+    if light() {
+        Color::Rgb(0xE2, 0xF1, 0xF2)
+    } else {
+        Color::Rgb(0x19, 0x3B, 0x43)
+    }
+}
+
+/// The color of a divider between the sidebar and the list preview. It
+/// carries no text.
+pub fn divider_color() -> Color {
+    if light() {
+        Color::Rgb(0xD6, 0xDD, 0xE4)
+    } else {
+        Color::Rgb(0x39, 0x41, 0x50)
+    }
+}
+
+/// The text color of a region that has an explicit background.
+pub fn body_fg() -> Color {
+    if light() {
+        Color::Rgb(0x20, 0x28, 0x32)
+    } else {
+        Color::Rgb(0xE3, 0xE8, 0xEF)
+    }
+}
+
+/// Secondary text: time, exit duration, path prefix, inactive tab. A real
+/// color, so it stays readable on light terminals where DIM would print
+/// gray on a dark cell.
+pub fn secondary_fg() -> Color {
+    if light() {
+        Color::Rgb(0x56, 0x62, 0x73)
+    } else {
+        Color::Rgb(0xA2, 0xAD, 0xBD)
     }
 }
 
@@ -91,7 +133,23 @@ pub fn code_theme() -> CodeTheme {
 }
 
 pub fn muted() -> Style {
-    Style::default().add_modifier(Modifier::DIM)
+    Style::default().fg(secondary_fg())
+}
+
+/// A surface with its background and readable text on it.
+pub fn surface() -> Style {
+    Style::default().bg(code_bg()).fg(body_fg())
+}
+
+/// The selected surface: background, readable text and bold, so the
+/// selection is also visible without color.
+pub fn selected_bg() -> Style {
+    Style::default().bg(selected_surface()).fg(body_fg())
+}
+
+/// A sidebar or list boundary.
+pub fn divider() -> Style {
+    Style::default().fg(divider_color())
 }
 
 pub fn accent() -> Style {
@@ -107,7 +165,7 @@ pub fn fg(color: Color) -> Style {
 }
 
 pub fn selected() -> Style {
-    accent().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    selected_bg().add_modifier(Modifier::BOLD)
 }
 
 pub fn diff_color(line: &str) -> Style {

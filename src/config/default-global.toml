@@ -29,6 +29,8 @@ fullscreen = true
 theme = "auto"
 # 对话的最大宽度（列，40-200）；0 不限制，对话占满终端，左右各留 2 列。
 max_width = 0
+# 留白：compact 输入框与消息之间不留空行；normal 输入框在文字上下各留一行。auto 在不超过 24 行的终端用 compact。
+density = "auto"
 
 [log]
 # 日志文件级别：off、error、warn、info、debug、trace，或 EnvFilter 指令；可由 PRAXIS_LOG_FILE_LEVEL / PRAXIS_LOG / RUST_LOG 覆盖。

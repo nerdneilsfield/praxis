@@ -8,17 +8,31 @@ use ratatui::{
     buffer::Buffer,
     layout::Rect,
     style::{Modifier, Style},
-    text::Span,
+    text::{Line, Span},
     widgets::{Block, BorderType, Widget},
 };
 use ratatui_textarea::{CursorMove, TextArea, WrapMode};
 
 const AUTO_MAX_HEIGHT: u16 = 10;
-/// An empty input shows three rows of text inside its border, but takes at
-/// most a quarter of a short screen.
+/// An empty bordered box shows three rows of text, but takes at most a
+/// quarter of a short screen.
 const MIN_HEIGHT: u16 = 5;
 const PASTE_LINES: usize = 10;
 const PASTE_CHARS: usize = 1000;
+
+/// How much room the input leaves around one row of text.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Density {
+    /// No padding; the box is as tall as its rows.
+    Compact,
+    /// One blank row above and below the text.
+    #[default]
+    Normal,
+}
+
+/// Columns before the text of the main input: the prompt mark and a space.
+pub const PROMPT: &str = "› ";
+pub const PROMPT_WIDTH: u16 = 2;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum Size {
@@ -56,6 +70,10 @@ impl EditorSnapshot {
 pub struct Editor {
     area: TextArea<'static>,
     size: Size,
+    /// Whether the box draws a border. The main input does not; the
+    /// question form, the board and the overlay editors keep theirs.
+    framed: bool,
+    density: Density,
     /// The original text behind each `[粘贴 #n · L 行]` placeholder.
     pastes: Vec<String>,
     /// The images behind the `[image #n]` markers, in the order they were
@@ -71,7 +89,15 @@ pub struct Editor {
 }
 
 impl Editor {
+    /// A bordered box: the question form, the board and the overlays.
     pub fn new() -> Self {
+        let mut editor = Self::bare();
+        editor.framed = true;
+        editor
+    }
+
+    /// The main input: no border, a prompt mark in the first two columns.
+    pub fn bare() -> Self {
         let mut area = TextArea::default();
         area.set_wrap_mode(WrapMode::WordOrGlyph);
         area.set_cursor_line_style(Style::default());
@@ -80,6 +106,8 @@ impl Editor {
         Self {
             area,
             size: Size::Auto,
+            framed: false,
+            density: Density::Normal,
             pastes: Vec::new(),
             images: Vec::new(),
             sent: Vec::new(),
@@ -442,15 +470,35 @@ impl Editor {
     pub fn height(&self, width: u16, screen: u16) -> u16 {
         let room = screen.saturating_sub(6).max(3);
         match self.size {
-            Size::Auto => self
-                .content_rows(width)
-                .saturating_add(2)
-                .max(MIN_HEIGHT.min(screen / 4).max(3))
-                .min(AUTO_MAX_HEIGHT)
-                .min(room),
+            Size::Auto => {
+                let rows = self.content_rows(width);
+                let padding = match (self.framed(), self.density) {
+                    (true, _) => 2,
+                    (false, Density::Compact) => 0,
+                    (false, Density::Normal) => 2,
+                };
+                let least = if self.framed() {
+                    MIN_HEIGHT.min(screen / 4).max(3)
+                } else {
+                    match self.density {
+                        Density::Compact => 1,
+                        Density::Normal => 3,
+                    }
+                };
+                rows.saturating_add(padding)
+                    .max(least)
+                    .min(AUTO_MAX_HEIGHT)
+                    .min(room)
+            }
             Size::Half => (screen / 2).clamp(3, room),
             Size::Full => room,
         }
+    }
+
+    /// Whether the box draws a border. The main input only does so once the
+    /// user expands it to half or full screen; the other editors always do.
+    fn framed(&self) -> bool {
+        self.framed || self.size != Size::Auto
     }
 
     /// Rows of the bordered box. Auto grows with the text. Half and full use
@@ -459,8 +507,15 @@ impl Editor {
         self.height(width, screen).min(max)
     }
 
+    /// The columns the text wraps in: the box without its border, or
+    /// without the prompt of the main input.
+    fn text_width(&self, width: u16) -> usize {
+        let inset = if self.framed() { 2 } else { PROMPT_WIDTH };
+        usize::from(width.saturating_sub(inset).max(1))
+    }
+
     fn content_rows(&self, width: u16) -> u16 {
-        let width = usize::from(width.saturating_sub(2).max(1));
+        let width = self.text_width(width);
         self.area
             .lines()
             .iter()
@@ -468,20 +523,59 @@ impl Editor {
             .sum()
     }
 
+    pub fn set_density(&mut self, density: Density) {
+        self.density = density;
+    }
+
     pub fn render(&mut self, area: Rect, buffer: &mut Buffer, placeholder: &str) {
         self.last_area = area;
-        let border = if self.is_expanded() {
-            theme::accent()
-        } else {
-            theme::muted()
-        };
-        self.area.set_block(
-            Block::bordered()
-                .border_type(BorderType::Rounded)
-                .border_style(border),
-        );
         self.area.set_placeholder_text(placeholder);
-        (&self.area).render(area, buffer);
+        if self.framed() {
+            let border = if self.is_expanded() {
+                theme::accent()
+            } else {
+                theme::muted()
+            };
+            self.area.set_block(
+                Block::bordered()
+                    .border_type(BorderType::Rounded)
+                    .border_style(border),
+            );
+            (&self.area).render(area, buffer);
+            return;
+        }
+        self.area.set_block(Block::default());
+        let style = theme::surface();
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                buffer[(x, y)].set_style(style);
+            }
+            buffer[(area.left(), y)].set_style(theme::accent());
+        }
+        // Normal density leaves a blank row above and below the text, so the
+        // prompt and the text sit on the row after the padding.
+        let pad = self.padding(area.height);
+        let text = Rect::new(
+            area.x + PROMPT_WIDTH,
+            area.y + pad,
+            area.width.saturating_sub(PROMPT_WIDTH),
+            area.height.saturating_sub(2 * pad),
+        );
+        Line::from(Span::styled(
+            PROMPT,
+            theme::accent().add_modifier(Modifier::BOLD),
+        ))
+        .render(
+            Rect::new(area.x, area.y + pad, PROMPT_WIDTH, area.height.min(1)),
+            buffer,
+        );
+        (&self.area).render(text, buffer);
+    }
+
+    /// The blank rows the main input leaves above its text: one in normal
+    /// density when there is room, none when compact, framed or expanded.
+    fn padding(&self, height: u16) -> u16 {
+        u16::from(!self.framed() && self.density == Density::Normal && height >= 3)
     }
 }
 

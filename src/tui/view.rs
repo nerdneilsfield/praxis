@@ -6,12 +6,13 @@ use super::{
     cell::{self, Cell, Detail},
     commands,
     driver::StatusOverview,
-    list, markdown, pictures,
+    editor, list, markdown, pictures,
     popup::{self, Ask, ConfirmKind, Entry, Pager, PagerSource, Picker, PickerKind, Popup},
     state::{CatchUp, End, Link, Tab},
     term::Term,
     theme,
 };
+use crate::config::Density;
 use crate::rpc::format::compact;
 use crate::{
     images::ImageRef,
@@ -102,18 +103,39 @@ pub struct Plan {
     bar: Line<'static>,
     input_height: u16,
     hint: Line<'static>,
+    /// Whether the hint line is drawn: it is the first to go on a short screen.
+    hints: u16,
 }
+
+/// Below this many rows the hint line is dropped so the status bar, the
+/// editor and the conversation keep their place.
+const MIN_HINT_ROWS: u16 = 7;
+/// `density = "auto"` lays out compactly up to this many rows.
+const AUTO_COMPACT_ROWS: u16 = 24;
 
 pub fn plan(app: &App, size: Size) -> Plan {
     let full = size.width.max(1);
     let (x, width) = column(app, full);
     let (bx, bw) = row(full);
-    let limit = size.height.saturating_sub(1).max(3);
-    let input_height = app.editor.height(bw, size.height);
+    // The tab bar, optional dynamic line, status bar and hint line. Inline
+    // mode leaves the terminal's last row alone (`Term::draw`); the hint
+    // line goes first when what is left is too short.
+    let hints = u16::from(size.height >= MIN_HINT_ROWS);
+    let limit = size
+        .height
+        .saturating_sub(u16::from(!app.cfg.fullscreen))
+        .max(3);
+    // The editor keeps at least one row; the tab bar and the status bar
+    // keep theirs.
+    let input_height = app
+        .editor
+        .height(bw, size.height)
+        .max(1)
+        .min(limit.saturating_sub(2).max(1));
     let dynamic = dynamic_line(app, bw);
     let dyn_rows = u16::from(dynamic.is_some());
-    // The tab bar, optional dynamic line, status/info bar, and hint line.
-    let mut room = limit.saturating_sub(input_height + 3 + dyn_rows);
+    // The tab bar, optional dynamic line, status bar and hint line.
+    let mut room = limit.saturating_sub(input_height + 2 + dyn_rows);
 
     let (popup, options, ask_box) = match app.popups.last() {
         Some(Popup::Ask(ask)) => ask_lines(ask, bw, room, size.height),
@@ -145,7 +167,8 @@ pub fn plan(app: &App, size: Size) -> Plan {
         .map(|line| cell::height(line, width))
         .sum::<u16>()
         .min(MAX_LIVE.min(room));
-    let height = 1 + live_height + popup.len() as u16 + ask_box + dyn_rows + 2 + input_height;
+    let height =
+        1 + live_height + popup.len() as u16 + ask_box + dyn_rows + 1 + input_height + hints;
     let (tabs, tab_spots) = tab_bar(app, bw);
     Plan {
         height,
@@ -164,6 +187,7 @@ pub fn plan(app: &App, size: Size) -> Plan {
         bar: status_bar(app, bw, app.cfg.fullscreen && sidebar_width(app, full) > 0),
         input_height,
         hint: hint_line(app, bw),
+        hints,
     }
 }
 
@@ -201,7 +225,16 @@ pub fn paint<W: std::io::Write>(app: &mut App, term: &mut Term<W>) -> std::io::R
         }
         app.printed += group.max(1);
     }
-    let plan = plan(app, term.size());
+    let plan = {
+        let density = match app.density {
+            Density::Compact => editor::Density::Compact,
+            Density::Normal => editor::Density::Normal,
+            Density::Auto if term.size().height <= AUTO_COMPACT_ROWS => editor::Density::Compact,
+            Density::Auto => editor::Density::Normal,
+        };
+        app.editor.set_density(density);
+        plan(app, term.size())
+    };
     term.draw(plan.height, |buffer| {
         render(app, &plan, buffer.area, buffer)
     })
@@ -282,8 +315,11 @@ fn bottom(app: &mut App, plan: &Plan, area: Rect, mut y: u16, buffer: &mut Buffe
         placeholder,
     );
     y += plan.input_height;
-    (&plan.hint).render(Rect::new(area.x + plan.bx, y, plan.bw, 1), buffer);
-    app.layout.help = Rect::new(area.x + plan.bx, y, Span::raw(HELP).width() as u16, 1);
+    app.layout.help = Rect::default();
+    if plan.hints > 0 {
+        (&plan.hint).render(Rect::new(area.x + plan.bx, y, plan.bw, 1), buffer);
+        app.layout.help = Rect::new(area.x + plan.bx, y, Span::raw(HELP).width() as u16, 1);
+    }
 }
 
 /// Copy the rows of `rows` from row `skip` on into `area`.
@@ -486,7 +522,7 @@ fn status_bar(app: &App, width: u16, sidebar: bool) -> Line<'static> {
     if sidebar {
         head.push(Span::styled(
             format!(
-                " · {}",
+                " {}",
                 popup::permissions_label(&app.effective_permissions())
             ),
             theme::muted(),
@@ -500,6 +536,16 @@ fn status_bar(app: &App, width: u16, sidebar: bool) -> Line<'static> {
         }
         if app.mode == crate::mode::Mode::Plan {
             head.push(Span::styled(" · plan", theme::fg(theme::palette().warn)));
+        }
+        // The right end: the Ctrl+O level. The sidebar carries the model
+        // name, usage and cost, so the bar does not repeat them.
+        let level = Span::styled(app.detail.name(), theme::muted());
+        let left = Line::from(head.clone()).width();
+        if left + level.width() + 4 <= usize::from(width) {
+            head.push(Span::raw(
+                " ".repeat(usize::from(width) - left - level.width()),
+            ));
+            head.push(level);
         }
         return cut(Line::from(head), width);
     }
@@ -579,11 +625,10 @@ fn status_bar(app: &App, width: u16, sidebar: bool) -> Line<'static> {
     };
 
     let directory = popup::workspace_label(&app.cfg.workspace.to_string_lossy());
-    let ws = match (&app.cfg.remote, &app.branch) {
-        (Some(host), Some(branch)) => format!("{host}:{directory} ⎇ {branch}"),
-        (Some(host), None) => format!("{host}:{directory}"),
-        (None, Some(branch)) => format!("{directory} ⎇ {branch}"),
-        (None, None) => directory,
+    let host = app.cfg.remote.clone();
+    let ws = match &app.branch {
+        Some(branch) => format!("{directory} ⎇ {branch}"),
+        None => directory,
     };
 
     let room = usize::from(width)
@@ -592,7 +637,7 @@ fn status_bar(app: &App, width: u16, sidebar: bool) -> Line<'static> {
     let mut parts = vec![
         part(Some(model), Style::default(), 0),
         part(Some(perm_badge), perm_style, 0),
-        part(plan, theme::fg(theme::palette().warn), 1),
+        part(plan, theme::fg(theme::palette().warn), 0),
         part(auto, theme::fg(theme::palette().violet), 1),
         part(context, theme::fg(context_color), 1),
         part(tokens, theme::muted(), 1),
@@ -602,6 +647,7 @@ fn status_bar(app: &App, width: u16, sidebar: bool) -> Line<'static> {
             2,
         ),
         ((!strip.is_empty()).then_some(strip), 2),
+        part(host, theme::accent(), 0),
         part(Some(ws), theme::muted(), 3),
     ];
     fit(&mut parts, Line::from(head.clone()).width(), width);
@@ -798,14 +844,20 @@ fn hint_line(app: &App, width: u16) -> Line<'static> {
             "Enter 发送 · Shift+Enter 换行 · Ctrl+T 记录 · Ctrl+P 会话 · Ctrl+G 看板 · Ctrl+X 标签页"
         }
     };
-    let mut spans = vec![
-        Span::styled(HELP, theme::accent().add_modifier(Modifier::BOLD)),
-        Span::styled(format!(" · {keys}"), theme::muted()),
-    ];
-    if app.cfg.fullscreen && app.popups.is_empty() {
-        spans.push(Span::styled(" · 滚轮 滚动 · 拖动 复制", theme::muted()));
+    let mut units: Vec<Span<'static>> = vec![Span::styled(HELP, theme::muted())];
+    for unit in keys.split(" · ") {
+        units.push(Span::styled(format!(" · {unit}"), theme::muted()));
     }
-    cut(Line::from(spans), width)
+    if app.cfg.fullscreen && app.popups.is_empty() {
+        units.push(Span::styled(" · 滚轮 滚动 · 拖动 复制", theme::muted()));
+    }
+    // Keep whole "key · action" units; the first ones matter most.
+    let mut line = Line::from(units.clone());
+    while line.width() > usize::from(width) && line.spans.len() > 1 {
+        units.pop();
+        line = Line::from(units.clone());
+    }
+    cut(line, width)
 }
 
 fn truncate_job_label(text: &str, max_chars: usize) -> String {
@@ -2750,7 +2802,16 @@ pub(super) fn status_overview_lines(
 /// scrolls (plus the right Overview sidebar on wide terminals), and below it
 /// what the inline mode has at the bottom.
 fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
-    let plan = plan(app, area.as_size());
+    let plan = {
+        let density = match app.density {
+            Density::Compact => editor::Density::Compact,
+            Density::Normal => editor::Density::Normal,
+            Density::Auto if area.height <= AUTO_COMPACT_ROWS => editor::Density::Compact,
+            Density::Auto => editor::Density::Normal,
+        };
+        app.editor.set_density(density);
+        plan(app, area.as_size())
+    };
     let below = plan.height - 1;
     (&plan.tabs).render(Rect::new(area.x + plan.bx, area.y, plan.bw, 1), buffer);
     app.layout.tabs = plan
@@ -2850,7 +2911,7 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
     if let Some(panel) = sidebar {
         let divider = panel.x.saturating_sub(2);
         for y in panel.y..panel.bottom() {
-            Line::styled("│", theme::muted()).render(Rect::new(divider, y, 1, 1), buffer);
+            Line::styled("│", theme::divider()).render(Rect::new(divider, y, 1, 1), buffer);
         }
         app.layout.todo_heads = sidebar_panel(app, panel, buffer);
     } else {
