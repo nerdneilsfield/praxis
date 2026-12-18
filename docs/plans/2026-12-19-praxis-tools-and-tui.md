@@ -691,4 +691,4 @@ rtk proxy git diff --check
 - **参考定位**。Codex 的 app-server 与 thread_events 用于重连和多端状态，OpenCode v2 的 session/inbox 与 diff 用于投递和区间，Grok Build 的 compaction-transcript、hunk-tracker 和 mermaid 用于档案和图表，jcode 用于终端媒体与复制，Prime Agent 用于队列和后台任务，OpenHands 的 group-events 与 step-disclosure 用于局部展开。按具体任务比对并复用 Praxis 现有实现。
 
 - **U1、U2、U5、G2、A4、W1 · 进行中**。已合入布局、配色、会话预览、区间差异、已读进度及定时运行历史。W1 用 v17，A4 用 v18。49df3e4 的库、agents、python_lib、rpc、tui、undo 六组共 412 项通过，短屏菜单覆盖 5、7、8、10 行。浅色真机与双端已读尚未人工验收。
-- **I1、I2、U3、U4 · 进行中**。I1 后端 fa9ded8 已合入。Antigravity 负责表单和面板终端接入，OpenCode 负责四档输出和阅读交互，飞书分支接入交互卡片。交付后复验跨端单次回答及刷新保留输入。
+- **I1、I2、U3、U4 · 进行中**。I1 后端 fa9ded8 已合入。终端 8368798、飞书 eda7005 已合入。全屏原位更新，inline 对已进入滚动历史的面板每帧追加最新修订（ba81af3）。库、RPC、TUI 共 343 项和飞书 113 项通过；模拟验证焦点与决定关闭，真机鼠标与真实飞书未验。OpenCode 继续 U3、U4。
