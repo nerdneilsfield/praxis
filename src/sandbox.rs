@@ -80,7 +80,7 @@ fn gpu_paths() -> Vec<PathBuf> {
 #[cfg(target_os = "linux")]
 fn restrict(command: Command, roots: &[PathBuf], network: bool, gpu: bool) -> Result<Command> {
     use landlock::{
-        ABI, AccessFs, PathBeneathError, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus,
+        ABI, AccessFs, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetError, RulesetStatus,
         path_beneath_rules,
     };
     // Only writes are handled, so reads stay open everywhere. ABI 3 adds
@@ -94,7 +94,7 @@ fn restrict(command: Command, roots: &[PathBuf], network: bool, gpu: bool) -> Re
     if gpu {
         let gpu_rules = path_beneath_rules(gpu_paths(), AccessFs::from_write(abi))
             .filter_map(std::result::Result::ok)
-            .map(Ok::<_, PathBeneathError>);
+            .map(Ok::<_, RulesetError>);
         created = created.add_rules(gpu_rules)?;
     }
     let status = created.restrict_self()?;
