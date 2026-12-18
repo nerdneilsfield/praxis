@@ -4,7 +4,10 @@
 
 use super::{editor::Editor, list, theme};
 use crate::todo::TodoItem;
-use crate::{config::Permissions, rpc::types::QuestionAnswer};
+use crate::{
+    config::{Permissions, SandboxMode},
+    rpc::types::QuestionAnswer,
+};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
@@ -619,6 +622,58 @@ impl TodoEdit {
     }
 }
 
+/// Editing extra capability grants when choosing `auto` permissions.
+#[derive(Clone, Debug, Default)]
+pub struct PermissionsEdit {
+    pub network: bool,
+    pub gpu: bool,
+    pub writable: String,
+    pub focus: usize,
+}
+
+impl PermissionsEdit {
+    pub fn new(current: &Permissions) -> Self {
+        let writable = current
+            .writable_roots
+            .as_ref()
+            .map(|roots| {
+                roots
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        Self {
+            network: current.network.unwrap_or(false),
+            gpu: current.gpu.unwrap_or(false),
+            writable,
+            focus: 0,
+        }
+    }
+
+    pub fn to_permissions(&self) -> Permissions {
+        let mut permissions = Permissions::parse("auto").expect("auto preset");
+        permissions.network = Some(self.network);
+        permissions.gpu = Some(self.gpu);
+        let roots = self
+            .writable
+            .split([',', ';', '，'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .collect();
+        permissions.writable_roots = Some(roots);
+        permissions
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        if self.focus == 2 {
+            self.writable.push_str(text.trim());
+        }
+    }
+}
+
 /// Viewing and managing the session's pending inbox queue with `/queue` or `Ctrl+X q`.
 #[derive(Default)]
 pub struct InboxView {
@@ -681,6 +736,7 @@ pub enum Popup {
     #[cfg_attr(not(feature = "local"), allow(dead_code))]
     Form(Form),
     Todo(TodoEdit),
+    Permissions(PermissionsEdit),
     Inbox(InboxView),
     Jobs(JobsView),
     Btw(BtwView),
@@ -698,6 +754,7 @@ impl Popup {
             | Self::Ask(_)
             | Self::Form(_)
             | Self::Todo(_)
+            | Self::Permissions(_)
             | Self::Inbox(_)
             | Self::Jobs(_) => false,
         }
@@ -891,15 +948,15 @@ pub const PRESETS: [(&str, &str, &str); 4] = [
     (
         "auto",
         "自动",
-        "可写工作区与临时目录 · 网络按配置 · 不询问越权",
+        "可写工作区与临时目录 · 不询问越权 · 可继续开放网络 / GPU / 目录",
     ),
     ("full-access", "完全访问", "不隔离，可写任意位置 · 不询问"),
 ];
 
 /// The Chinese name of a preset, or `sandbox <mode> · <approval>` for a pair
-/// that is none of them.
-pub fn permissions_label(permissions: Permissions) -> String {
-    match permissions.preset() {
+/// that is none of them, plus any active capability grants.
+pub fn permissions_label(permissions: &Permissions) -> String {
+    let mut base = match permissions.preset() {
         Some(name) => PRESETS
             .iter()
             .find(|(preset, ..)| *preset == name)
@@ -910,7 +967,21 @@ pub fn permissions_label(permissions: Permissions) -> String {
             permissions.sandbox.as_str(),
             permissions.approval.as_str()
         ),
+    };
+    if permissions.sandbox != SandboxMode::Off {
+        if permissions.network == Some(true) {
+            base.push_str(" · 网络");
+        }
+        if permissions.gpu == Some(true) {
+            base.push_str(" · GPU");
+        }
+        if let Some(roots) = &permissions.writable_roots
+            && !roots.is_empty()
+        {
+            base.push_str(&format!(" · +{}目录", roots.len()));
+        }
     }
+    base
 }
 
 pub fn permissions_row(name: &str, current: bool) -> PickerRow {

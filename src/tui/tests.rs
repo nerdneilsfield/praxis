@@ -1469,6 +1469,72 @@ fn up_and_down_do_not_get_trapped_in_slash_menu_when_browsing_history() {
 }
 
 #[test]
+fn at_mention_completes_files_and_history_sessions() {
+    let mut app = app();
+    app.set_workspace_files(vec![
+        "README.md".into(),
+        "src/main.rs".into(),
+        "src/tui/state.rs".into(),
+    ]);
+    let summary = |id: &str, name: Option<&str>, title: &str| crate::rpc::types::SessionSummary {
+        session_id: id.into(),
+        workspace: "/tmp/work".into(),
+        project: "/tmp/work".into(),
+        last_seq: 1,
+        state: crate::rpc::types::SessionRunState::Idle,
+        turn_id: None,
+        pending: 0,
+        parent: None,
+        name: name.map(str::to_owned),
+        group: None,
+        title: title.into(),
+        failed: false,
+        children: 0,
+        waiting: false,
+        depth: 0,
+        unattended: 0,
+        limited: false,
+    };
+    app.set_mention_sessions(&[
+        summary("s1", Some("current"), "current session"),
+        summary("sess-auth-99", Some("auth-fix"), "fix login bug"),
+    ]);
+
+    // Email addresses do not open the @ mention menu.
+    app.editor.set("mail foo@bar.com");
+    assert!(!app.menu_completing());
+
+    // Bare `@` offers both history sessions (excluding current `s1`) and workspace files.
+    app.editor.set("check @");
+    assert!(app.menu_completing());
+    let (items, _) = app.menu_items();
+    assert!(
+        items
+            .iter()
+            .any(|(item, _)| item == "@session:sess-auth-99")
+    );
+    assert!(!items.iter().any(|(item, _)| item == "@session:s1"));
+    assert!(items.iter().any(|(item, _)| item == "@src/main.rs"));
+
+    // `@f:` filters to files only and completes on Tab.
+    app.editor.set("inspect @f:state");
+    let (items, _) = app.menu_items();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].0, "@src/tui/state.rs");
+    app.key(key(KeyCode::Tab));
+    assert_eq!(app.editor.text(), "inspect @src/tui/state.rs ");
+
+    // `@s:` filters to sessions only and completes on Enter.
+    app.editor.set("continue @s:auth");
+    let (items, _) = app.menu_items();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].0, "@session:sess-auth-99");
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(effects.is_empty());
+    assert_eq!(app.editor.text(), "continue @session:sess-auth-99 ");
+}
+
+#[test]
 fn status_bar_distinguishes_thinking_and_tool_calling_from_waiting() {
     let mut app = app();
     let id = app.tabs()[app.active()].id;
@@ -3323,18 +3389,82 @@ fn permissions_command_sets_a_preset_and_the_info_bar_shows_it() {
         crate::ControlOp::SetPermissions {
             sandbox: crate::config::SandboxMode::WorkspaceWrite,
             approval: crate::config::Approval::Never,
+            network: None,
+            gpu: None,
+            writable_roots: None,
         }
     ));
     app.apply(event(
         1,
         "sandbox",
         "sandbox_changed",
-        json!({"mode": "workspace-write", "approval": "never"}),
+        json!({
+            "mode": "workspace-write",
+            "approval": "never",
+            "network": true,
+            "gpu": true,
+            "writable_roots": ["/tmp/data"]
+        }),
     ));
     assert_eq!(
-        popup::permissions_label(app.effective_permissions()),
-        "自动"
+        popup::permissions_label(&app.effective_permissions()),
+        "自动 · 网络 · GPU · +1目录"
     );
+}
+
+#[test]
+fn permissions_picker_auto_opens_capability_grants_and_applies() {
+    let mut app = app();
+    app.permissions_default = crate::config::Permissions {
+        sandbox: crate::config::SandboxMode::WorkspaceWrite,
+        approval: crate::config::Approval::OnRequest,
+        network: Some(false),
+        gpu: Some(false),
+        writable_roots: Some(vec![std::path::PathBuf::from("/tmp/existing")]),
+    };
+
+    app.editor.set("/permissions");
+    assert!(app.key(key(KeyCode::Enter)).is_empty());
+    let Some(popup::Popup::Picker(picker)) = app.popups.last_mut() else {
+        panic!("expected permissions picker");
+    };
+    assert!(picker.kind == popup::PickerKind::Permissions);
+    // Select "auto" (index 2: read-only, default, auto, full-access).
+    picker.selected = 2;
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(effects.is_empty());
+    let Some(popup::Popup::Permissions(edit)) = app.popups.last() else {
+        panic!("expected Popup::Permissions after choosing auto");
+    };
+    assert!(!edit.network);
+    assert!(!edit.gpu);
+    assert_eq!(edit.writable, "/tmp/existing");
+
+    // Toggle network, move to GPU and toggle it, move to writable and append another path.
+    assert!(app.key(key(KeyCode::Char(' '))).is_empty());
+    assert!(app.key(key(KeyCode::Down)).is_empty());
+    assert!(app.key(key(KeyCode::Char(' '))).is_empty());
+    assert!(app.key(key(KeyCode::Down)).is_empty());
+    app.paste(", /tmp/extra");
+
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(app.popups.is_empty());
+    let [(_, Effect::Control { op, .. })] = effects.as_slice() else {
+        panic!("expected SetPermissions control effect");
+    };
+    assert!(matches!(
+        op,
+        crate::ControlOp::SetPermissions {
+            sandbox: crate::config::SandboxMode::WorkspaceWrite,
+            approval: crate::config::Approval::Never,
+            network: Some(true),
+            gpu: Some(true),
+            writable_roots: Some(roots),
+        } if roots == &[
+            std::path::PathBuf::from("/tmp/existing"),
+            std::path::PathBuf::from("/tmp/extra")
+        ]
+    ));
 }
 
 #[test]

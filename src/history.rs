@@ -39,7 +39,8 @@ pub(crate) struct GoalState {
 /// Budget limits for autonomous mode.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct AutoBudget {
-    pub turns: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turns: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,6 +79,7 @@ pub(crate) const LIFECYCLE: &[&str] = &[
     "goal_cleared",
     "auto_started",
     "auto_stopped",
+    "quota_parked",
     "mode_changed",
     "sandbox_changed",
     "process_started",
@@ -2027,6 +2029,7 @@ fn read_todo_items(db: &Connection, session: &str) -> Result<Vec<TodoItem>> {
     let payload: Option<String> = db
         .query_row(
             "SELECT payload FROM events WHERE session_id=?1 AND kind='todo_updated'
+             AND seq > COALESCE((SELECT MAX(seq) FROM events WHERE session_id=?1 AND kind='goal_set'), 0)
              ORDER BY seq DESC LIMIT 1",
             [session],
             |row| row.get(0),
@@ -2058,14 +2061,16 @@ pub(crate) fn read_auto_state(db: &Connection, session: &str) -> Result<Option<A
     }
     let budget: AutoBudget = serde_json::from_value(event.payload["budget"].clone())?;
     let started_at = event.payload["started_at"].as_i64().unwrap_or(0);
-    let turns_used: u32 = db.query_row(
+    let base_turns = event.payload["base_turns"].as_u64().unwrap_or(0) as u32;
+    let base_spent_usd = event.payload["base_spent_usd"].as_f64().unwrap_or(0.0);
+    let turns_since: u32 = db.query_row(
         "SELECT COUNT(*) FROM events WHERE session_id=?1 AND seq > ?2 AND kind='turn_started' \
          AND turn_id NOT IN ('context-fold','context-pin','inbox','undo','goal','auto') \
          AND turn_id NOT LIKE 'compact-%'",
         params![session, event.seq],
         |row| row.get(0),
     )?;
-    let spent_usd: f64 = db.query_row(
+    let spent_since: f64 = db.query_row(
         "SELECT COALESCE(SUM(json_extract(payload,'$.cost_usd')), 0.0) \
          FROM events \
          WHERE (session_id=?1 OR session_id IN (SELECT id FROM sessions WHERE parent_session=?1) \
@@ -2077,8 +2082,8 @@ pub(crate) fn read_auto_state(db: &Connection, session: &str) -> Result<Option<A
     Ok(Some(AutoState {
         budget,
         started_at,
-        turns_used,
-        spent_usd,
+        turns_used: base_turns.saturating_add(turns_since),
+        spent_usd: base_spent_usd + spent_since,
     }))
 }
 
@@ -3093,17 +3098,26 @@ pub(crate) fn text_of(kind: &str, payload: &Value) -> String {
         "goal_set" => payload["text"].as_str().unwrap_or_default().to_owned(),
         "goal_done" => payload["summary"].as_str().unwrap_or_default().to_owned(),
         "goal_cleared" => "goal cleared".into(),
-        "auto_started" => format!("auto started (turns={})", payload["budget"]["turns"]),
+        "auto_started" => format!(
+            "auto started (turns={})",
+            payload["budget"]["turns"]
+                .as_u64()
+                .map_or_else(|| "unlimited".to_owned(), |n| n.to_string())
+        ),
         "auto_stopped" => payload["reason"]
             .as_str()
             .unwrap_or("auto stopped")
             .to_owned(),
         "mode_changed" => format!("mode {}", payload["mode"].as_str().unwrap_or_default()),
-        "sandbox_changed" => format!(
-            "permissions {} · {}",
-            payload["mode"].as_str().unwrap_or_default(),
-            payload["approval"].as_str().unwrap_or_default()
-        ),
+        "sandbox_changed" => serde_json::from_value::<crate::config::Permissions>(payload.clone())
+            .map(|permissions| permissions.report())
+            .unwrap_or_else(|_| {
+                format!(
+                    "permissions {} · {}",
+                    payload["mode"].as_str().unwrap_or_default(),
+                    payload["approval"].as_str().unwrap_or_default()
+                )
+            }),
         "process_started" => format!(
             "process {} started: {}",
             payload["id"].as_str().unwrap_or_default(),
@@ -3724,5 +3738,27 @@ mod tests {
             )
             .unwrap();
         assert_eq!(fx.history.peek_turn().unwrap(), "t1");
+    }
+
+    #[test]
+    fn todo_items_ignore_todos_before_latest_goal() {
+        let mut fx = fixture();
+        let id = fx.history.session.clone();
+        fx.history
+            .event_in("t1", "goal_set", &json!({"text": "goal A"}))
+            .unwrap();
+        fx.history
+            .event_in(
+                "t1",
+                "todo_updated",
+                &json!({"items": [{"id": 1, "text": "done a", "status": "done"}]}),
+            )
+            .unwrap();
+        assert_eq!(todo_items_at(&fx.state, &id).unwrap().len(), 1);
+
+        fx.history
+            .event_in("t2", "goal_set", &json!({"text": "goal B"}))
+            .unwrap();
+        assert!(todo_items_at(&fx.state, &id).unwrap().is_empty());
     }
 }

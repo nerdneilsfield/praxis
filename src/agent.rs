@@ -133,11 +133,31 @@ impl Approver for Refuse {
 }
 /// What the model is told when the user changes the permissions.
 fn permissions_note(sandbox: &Sandbox) -> String {
-    format!(
+    let mut note = format!(
         "The session sandbox mode is now {} and approval is {}.",
         sandbox.mode.as_str(),
         sandbox.approval.as_str()
-    )
+    );
+    if sandbox.mode != SandboxMode::Off {
+        note.push_str(if sandbox.network {
+            " Network access is allowed."
+        } else {
+            " Network access is blocked."
+        });
+        if sandbox.gpu {
+            note.push_str(" GPU access is allowed.");
+        }
+        if !sandbox.writable_roots.is_empty() {
+            let roots = sandbox
+                .writable_roots
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            note.push_str(&format!(" Extra writable roots: {roots}."));
+        }
+    }
+    note
 }
 
 pub(crate) fn effective_permissions(
@@ -145,14 +165,7 @@ pub(crate) fn effective_permissions(
     session: Option<Permissions>,
     configured: Permissions,
 ) -> Permissions {
-    if plan == Mode::Plan {
-        Permissions {
-            sandbox: SandboxMode::ReadOnly,
-            approval: Approval::Never,
-        }
-    } else {
-        session.unwrap_or(configured)
-    }
+    Permissions::resolve(plan == Mode::Plan, session.as_ref(), &configured)
 }
 
 /// Select a model in a session config, the same way `/model` does.
@@ -256,46 +269,106 @@ pub(crate) fn prepare_start_auto(
     goal: Option<crate::history::GoalState>,
     auto: Option<crate::history::AutoState>,
     fixed: &SessionConfig,
-    sandbox: SandboxMode,
     turns: Option<u32>,
     time_ms: Option<u64>,
     cost_usd: Option<f64>,
+    unlimited: bool,
 ) -> Result<(Value, String, i64, Option<u64>)> {
-    if auto.is_some() {
-        return Err("auto mode is already active".into());
-    }
     let goal = goal.ok_or("auto mode requires an active goal")?;
     if goal.done {
         return Err("auto mode requires an unfinished goal".into());
     }
     let check = goal_check(&goal, fixed);
-    if sandbox == SandboxMode::Off {
-        return Err("auto mode cannot start when the session sandbox is off".into());
-    }
-    let turns = turns.unwrap_or(DEFAULT_AUTO_TURNS);
-    if turns == 0 {
-        return Err("auto turns budget must be at least 1".into());
-    }
-    let time_ms = time_ms.or(Some(DEFAULT_AUTO_TIME_MS));
-    if time_ms.is_some_and(|ms| ms == 0) {
-        return Err("auto time budget must be positive".into());
-    }
     if let Some(limit) = cost_usd
-        && (!limit.is_finite() || limit <= 0.0)
+        && (!limit.is_finite() || limit < 0.0)
     {
-        return Err("auto cost budget must be a positive number".into());
+        return Err("auto cost budget must be non-negative".into());
     }
+    let (turns, time_ms, cost_usd, started_at, base_turns, base_spent) = match auto {
+        Some(existing) => {
+            let next_turns = if unlimited && turns.is_none() {
+                None
+            } else {
+                match turns {
+                    Some(0) => None,
+                    Some(n) => Some(n),
+                    None => existing.budget.turns,
+                }
+            };
+            let next_time = if unlimited && time_ms.is_none() {
+                None
+            } else {
+                match time_ms {
+                    Some(0) => None,
+                    Some(ms) => Some(ms),
+                    None => existing.budget.time_ms,
+                }
+            };
+            let next_cost = if unlimited && cost_usd.is_none() {
+                None
+            } else {
+                match cost_usd {
+                    Some(0.0) => None,
+                    Some(c) => Some(c),
+                    None => existing.budget.cost_usd,
+                }
+            };
+            (
+                next_turns,
+                next_time,
+                next_cost,
+                existing.started_at,
+                existing.turns_used,
+                existing.spent_usd,
+            )
+        }
+        None => {
+            let next_turns = if unlimited {
+                turns.filter(|&n| n > 0)
+            } else {
+                match turns {
+                    Some(0) => None,
+                    Some(n) => Some(n),
+                    None => Some(DEFAULT_AUTO_TURNS),
+                }
+            };
+            let next_time = if unlimited {
+                time_ms.filter(|&ms| ms > 0)
+            } else {
+                match time_ms {
+                    Some(0) => None,
+                    Some(ms) => Some(ms),
+                    None => Some(DEFAULT_AUTO_TIME_MS),
+                }
+            };
+            let next_cost = cost_usd.filter(|&c| c > 0.0);
+            (
+                next_turns,
+                next_time,
+                next_cost,
+                crate::schedule::now_millis(),
+                0,
+                0.0,
+            )
+        }
+    };
     let budget = crate::history::AutoBudget {
         turns,
         time_ms,
         cost_usd,
     };
-    let started_at = crate::schedule::now_millis();
-    let payload = json!({
+    let mut payload = json!({
         "budget": budget,
         "started_at": started_at,
     });
-    let mut report = format!("auto 0/{turns}");
+    if base_turns > 0 {
+        payload["base_turns"] = json!(base_turns);
+    }
+    if base_spent > 0.0 {
+        payload["base_spent_usd"] = json!(base_spent);
+    }
+    let turns_label = turns.map_or_else(|| "∞".to_owned(), |n| n.to_string());
+    let mut report = format!("auto {base_turns}/{turns_label}");
     if let Some(ms) = time_ms {
         report.push_str(&format!(
             " · {}",
@@ -687,7 +760,9 @@ impl Session {
                 turns,
                 time_ms,
                 cost_usd,
-            } => self.start_auto(turns, time_ms, cost_usd),
+                goal,
+                unlimited,
+            } => self.start_auto(turns, time_ms, cost_usd, goal, unlimited),
             ControlOp::StopAuto {} => self.stop_auto(),
             ControlOp::Fold { through } => self.fold(through),
             ControlOp::Unfold {} => self.fold(Some(0)),
@@ -699,9 +774,19 @@ impl Session {
                 Ok(todo::report(&items))
             }
             ControlOp::SetMode(mode) => self.set_mode(mode),
-            ControlOp::SetPermissions { sandbox, approval } => {
-                self.set_permissions(Permissions { sandbox, approval })
-            }
+            ControlOp::SetPermissions {
+                sandbox,
+                approval,
+                network,
+                gpu,
+                writable_roots,
+            } => self.set_permissions(Permissions {
+                sandbox,
+                approval,
+                network,
+                gpu,
+                writable_roots,
+            }),
         }
     }
 
@@ -710,19 +795,17 @@ impl Session {
         Ok(format!("mode {}", mode.as_str()))
     }
 
-    fn set_permissions(&mut self, permissions: Permissions) -> Result<String> {
+    fn set_permissions(&mut self, mut permissions: Permissions) -> Result<String> {
+        permissions.normalize()?;
+        let report = permissions.report();
         self.history.set_permissions("sandbox", permissions)?;
-        Ok(format!(
-            "permissions {} · {}",
-            permissions.sandbox.as_str(),
-            permissions.approval.as_str()
-        ))
+        Ok(report)
     }
 
     /// The session config for one execution: plan mode forces the sandbox to
     /// read-only and disables escalation with `approval = never`; otherwise a
-    /// session override of the mode and approval wins over the configured
-    /// ones. Network and writable roots always come from the config.
+    /// session override of the mode, approval, and optional network/gpu/writable_roots
+    /// wins over the configured ones.
     fn effective_config(&self) -> Result<SessionConfig> {
         let mut config = self.fixed.clone();
         let plan = self.history.mode()?;
@@ -733,6 +816,15 @@ impl Session {
         );
         config.sandbox.mode = permissions.sandbox;
         config.sandbox.approval = permissions.approval;
+        if let Some(network) = permissions.network {
+            config.sandbox.network = network;
+        }
+        if let Some(gpu) = permissions.gpu {
+            config.sandbox.gpu = gpu;
+        }
+        if let Some(roots) = permissions.writable_roots {
+            config.sandbox.writable_roots = roots;
+        }
         Ok(config)
     }
 
@@ -745,12 +837,14 @@ impl Session {
         if let Some(check) = &check {
             payload["check"] = json!(check);
         }
+        let _ = crate::history::delete_quota_park_schedules(&self.history.state, self.id());
         self.history.event_in("goal", "goal_set", &payload)?;
         Ok(format!("goal {text}"))
     }
 
     fn clear_goal(&mut self) -> Result<String> {
         if self.history.auto_state()?.is_some() {
+            let _ = crate::history::delete_quota_park_schedules(&self.history.state, self.id());
             self.history
                 .event_in("auto", "auto_stopped", &json!({"reason": "goal cleared"}))?;
         }
@@ -763,16 +857,28 @@ impl Session {
         turns: Option<u32>,
         time_ms: Option<u64>,
         cost_usd: Option<f64>,
+        goal_text: Option<String>,
+        unlimited: bool,
     ) -> Result<String> {
-        let sandbox = self.effective_config()?.sandbox.mode;
+        let mut goal = self.history.goal_state()?;
+        if let Some(text) = goal_text
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+            && goal.as_ref().is_none_or(|g| g.done || g.text != text)
+        {
+            let _ = crate::history::delete_quota_park_schedules(&self.history.state, self.id());
+            self.history
+                .event_in("goal", "goal_set", &json!({"text": text}))?;
+            goal = self.history.goal_state()?;
+        }
         let (payload, report, _, _) = prepare_start_auto(
-            self.history.goal_state()?,
+            goal,
             self.history.auto_state()?,
             &self.fixed,
-            sandbox,
             turns,
             time_ms,
             cost_usd,
+            unlimited,
         )?;
         self.history.event_in("auto", "auto_started", &payload)?;
         Ok(report)
@@ -782,6 +888,7 @@ impl Session {
         if self.history.auto_state()?.is_none() {
             return Err("auto mode is not active".into());
         }
+        let _ = crate::history::delete_quota_park_schedules(&self.history.state, self.id());
         self.history.event_in(
             "auto",
             "auto_stopped",
@@ -1058,6 +1165,7 @@ impl Session {
         }
         let auto = self.history.auto_state()?;
         let name = self.name()?;
+        let effective = self.effective_config()?;
         Ok(json!({
             "session_id": self.id(),
             "name": name,
@@ -1066,8 +1174,8 @@ impl Session {
             "effort": self.fixed.model.effort,
             "context_window": self.fixed.model.context_window,
             "mode": self.history.mode()?.as_str(),
-            "sandbox": self.effective_config()?.sandbox.mode.as_str(),
-            "permissions": self.fixed.sandbox.permissions(),
+            "sandbox": effective.sandbox.mode.as_str(),
+            "permissions": effective.sandbox.permissions(),
             "last_seq": self.history.last_seq(),
             "last_turn": last_turn,
             "pending": crate::history::pending_inbox(&self.history.state, self.id())?.len(),
@@ -3589,13 +3697,25 @@ mod tests {
 
     #[test]
     fn permissions_override_applies_and_plan_mode_still_wins() {
-        let auto = Permissions::parse("auto").unwrap();
-        let configured = Permissions::default();
+        let mut auto = Permissions::parse("auto").unwrap();
+        auto.network = Some(true);
+        auto.gpu = Some(true);
+        auto.writable_roots = Some(vec![PathBuf::from("/tmp/data")]);
+        let configured = Permissions {
+            sandbox: SandboxMode::WorkspaceWrite,
+            approval: Approval::OnRequest,
+            network: Some(false),
+            gpu: Some(false),
+            writable_roots: Some(vec![PathBuf::from("/tmp/cfg")]),
+        };
         assert_eq!(
-            effective_permissions(Mode::Build, Some(auto), configured),
+            effective_permissions(Mode::Build, Some(auto.clone()), configured.clone()),
             Permissions {
                 sandbox: SandboxMode::WorkspaceWrite,
                 approval: Approval::Never,
+                network: Some(true),
+                gpu: Some(true),
+                writable_roots: Some(vec![PathBuf::from("/tmp/data")]),
             }
         );
         assert_eq!(
@@ -3603,8 +3723,57 @@ mod tests {
             Permissions {
                 sandbox: SandboxMode::ReadOnly,
                 approval: Approval::Never,
+                network: Some(true),
+                gpu: Some(true),
+                writable_roots: Some(Vec::new()),
             }
         );
+    }
+
+    #[test]
+    fn auto_budget_supports_unlimited_and_inplace_updates() {
+        let goal = crate::history::GoalState {
+            text: "ship it".into(),
+            check: Some("cargo test".into()),
+            done: false,
+            summary: None,
+        };
+        let fixed = SessionConfig::default();
+
+        // Fresh unlimited auto clears turns and time defaults.
+        let (payload, report, _, _) =
+            prepare_start_auto(Some(goal.clone()), None, &fixed, None, None, None, true).unwrap();
+        assert_eq!(report, "auto 0/∞");
+        assert!(payload["budget"]["turns"].is_null(), "{payload}");
+        assert!(payload["budget"]["time_ms"].is_null(), "{payload}");
+
+        // Live in-place budget update preserves started_at, turns_used, and spent_usd.
+        let existing = crate::history::AutoState {
+            budget: crate::history::AutoBudget {
+                turns: Some(20),
+                time_ms: Some(3_600_000),
+                cost_usd: Some(5.0),
+            },
+            started_at: 123_456,
+            turns_used: 4,
+            spent_usd: 1.25,
+        };
+        let (updated, report, started_at, time_ms) = prepare_start_auto(
+            Some(goal),
+            Some(existing),
+            &fixed,
+            Some(50),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(started_at, 123_456);
+        assert_eq!(time_ms, Some(3_600_000));
+        assert_eq!(updated["budget"]["turns"], 50);
+        assert_eq!(updated["base_turns"], 4);
+        assert_eq!(updated["base_spent_usd"], 1.25);
+        assert!(report.starts_with("auto 4/50"), "{report}");
     }
 
     struct Script {
@@ -4091,6 +4260,76 @@ mod tests {
                 .filter(|e| e.kind == "user_message")
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn show_json_returns_effective_permissions_and_quota_park_schedule_rules() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = session(root.path());
+        let cfg = Config::load(Options {
+            workspace: Some(root.path().join("work")),
+            config: Some(root.path().join("config.toml")),
+            state_dir: Some(root.path().join("state")),
+            ..Default::default()
+        })
+        .unwrap();
+        let extra = root.path().join("extra");
+        std::fs::create_dir_all(&extra).unwrap();
+
+        session
+            .run_control(
+                &cfg,
+                ControlOp::SetPermissions {
+                    sandbox: SandboxMode::WorkspaceWrite,
+                    approval: Approval::Never,
+                    network: Some(true),
+                    gpu: Some(true),
+                    writable_roots: Some(vec![extra.clone()]),
+                },
+            )
+            .unwrap();
+        let shown = session.show_json().unwrap();
+        assert_eq!(shown["permissions"]["network"], true);
+        assert_eq!(shown["permissions"]["gpu"], true);
+        assert_eq!(
+            shown["permissions"]["writable_roots"],
+            serde_json::json!([extra])
+        );
+
+        let now = crate::schedule::now_millis();
+        crate::history::insert_schedule(
+            &session.history.state,
+            session.id(),
+            "resume",
+            crate::schedule::ScheduleKind::At,
+            "10s",
+            now + 10_000,
+            Some(crate::history::QUOTA_PARK_CREATOR),
+            now,
+        )
+        .unwrap();
+        assert!(session.run_control(&cfg, ControlOp::StopAuto {}).is_err());
+        session.run_control(&cfg, ControlOp::ClearGoal {}).unwrap();
+        assert_eq!(
+            crate::history::list_schedules(&session.history.state, Some(session.id()), None)
+                .unwrap()
+                .len(),
+            1
+        );
+        session
+            .run_control(
+                &cfg,
+                ControlOp::SetGoal {
+                    text: "new goal".into(),
+                    check: None,
+                },
+            )
+            .unwrap();
+        assert!(
+            crate::history::list_schedules(&session.history.state, Some(session.id()), None)
+                .unwrap()
+                .is_empty()
         );
     }
 }

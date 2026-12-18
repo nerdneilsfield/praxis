@@ -69,6 +69,10 @@ pub enum ControlOp {
         time_ms: Option<u64>,
         #[serde(default)]
         cost_usd: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        goal: Option<String>,
+        #[serde(default)]
+        unlimited: bool,
     },
     StopAuto {},
     Fold {
@@ -83,6 +87,12 @@ pub enum ControlOp {
     SetPermissions {
         sandbox: SandboxMode,
         approval: Approval,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        network: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gpu: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        writable_roots: Option<Vec<std::path::PathBuf>>,
     },
 }
 
@@ -91,38 +101,40 @@ impl From<Permissions> for ControlOp {
         Self::SetPermissions {
             sandbox: permissions.sandbox,
             approval: permissions.approval,
+            network: permissions.network,
+            gpu: permissions.gpu,
+            writable_roots: permissions.writable_roots,
         }
     }
 }
 
+#[cfg(feature = "local")]
 pub const DEFAULT_AUTO_TURNS: u32 = 20;
+#[cfg(feature = "local")]
 pub const DEFAULT_AUTO_TIME_MS: u64 = 3_600_000;
 
 /// Parse and validate `/auto` budget options shared by CLI and TUI.
+/// `Some(0)` for turns, `"0"`/`"none"`/`"unlimited"` for time, or `Some(0.0)`
+/// for cost clears that limit; `None` keeps the default (or existing value on
+/// update).
 pub fn parse_auto_budget(
     turns: Option<u32>,
     time: Option<&str>,
     cost: Option<f64>,
-) -> Result<(u32, u64, Option<f64>)> {
-    let turns = turns.unwrap_or(DEFAULT_AUTO_TURNS);
-    if turns == 0 {
-        return Err("auto turns budget must be at least 1".into());
-    }
-    let time_ms = match time {
+) -> Result<(Option<u32>, Option<u64>, Option<f64>)> {
+    let time_ms = match time.map(str::trim) {
+        Some("0" | "none" | "unlimited") => Some(0),
         Some(raw) => {
-            let dur = humantime::parse_duration(raw.trim())
+            let dur = humantime::parse_duration(raw)
                 .map_err(|e| format!("invalid auto time budget {raw:?}: {e}"))?;
-            if dur.is_zero() {
-                return Err("auto time budget must be positive".into());
-            }
-            u64::try_from(dur.as_millis())?
+            Some(u64::try_from(dur.as_millis())?)
         }
-        None => DEFAULT_AUTO_TIME_MS,
+        None => None,
     };
     if let Some(limit) = cost
-        && (!limit.is_finite() || limit <= 0.0)
+        && (!limit.is_finite() || limit < 0.0)
     {
-        return Err("auto cost budget must be a positive number".into());
+        return Err("auto cost budget must be non-negative".into());
     }
     Ok((turns, time_ms, cost))
 }

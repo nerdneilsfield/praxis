@@ -711,11 +711,15 @@ pub(crate) fn wake_accept(svc: &Service) {
             libc::SHUT_RDWR,
         )
     };
+    // On macOS/BSD, shutdown() on a listening Unix domain socket does not wake
+    // accept(), so connect once to unblock listener.incoming().
+    let _ = UnixStream::connect(socket_path(&svc.state));
 }
 
-/// Start the configured bridges and watch them from a thread of their own. One
-/// that exits is reported and not restarted. When the service stops they are
-/// asked to end and, if five seconds later some are still there, killed.
+/// Start the configured bridges and watch them from a thread of their own.
+/// Bridges that exit unexpectedly are restarted with exponential backoff while
+/// the daemon is running. When the service stops they are asked to end and, if
+/// five seconds later some are still there, killed.
 fn supervise(
     config: &[Bridge],
     state: &Path,
@@ -723,24 +727,45 @@ fn supervise(
     bridge_states: Arc<Mutex<Vec<BridgeRuntime>>>,
 ) -> Option<thread::JoinHandle<()>> {
     use crate::rpc::types::BridgeState;
+    if config.is_empty() {
+        *bridge_states.lock().unwrap() = Vec::new();
+        return None;
+    }
+    struct SupervisedBridge {
+        idx: usize,
+        config: Bridge,
+        log_path: PathBuf,
+        child: Option<Child>,
+        started: Option<Instant>,
+        next_restart: Option<Instant>,
+        backoff: Duration,
+    }
+    const INITIAL_BACKOFF: Duration = Duration::from_secs(2);
+    fn spawn_bridge(bridge: &Bridge, log_path: &Path) -> io::Result<Child> {
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+            .and_then(|log| {
+                let mut command = ProcessCommand::new(&bridge.command);
+                command
+                    .args(&bridge.args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::from(log.try_clone()?))
+                    .stderr(Stdio::from(log));
+                // `serve()` runs `supervise` on the daemon's long-lived main thread,
+                // so `PR_SET_PDEATHSIG` tracks the daemon's lifetime across SIGKILL.
+                crate::cancel::set_pdeathsig(&mut command);
+                command.spawn()
+            })
+    }
+
     let mut states = Vec::with_capacity(config.len());
-    let mut children = Vec::new();
+    let mut supervised = Vec::with_capacity(config.len());
     for bridge in config {
         let log_path = state.join(format!("bridge-{}.log", bridge.name));
-        let child = fs::File::create(&log_path).and_then(|log| {
-            let mut command = ProcessCommand::new(&bridge.command);
-            command
-                .args(&bridge.args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::from(log.try_clone()?))
-                .stderr(Stdio::from(log));
-            // `serve()` runs `supervise` on the daemon's long-lived main thread,
-            // so `PR_SET_PDEATHSIG` tracks the daemon's lifetime across SIGKILL.
-            crate::cancel::set_pdeathsig(&mut command);
-            command.spawn()
-        });
         let idx = states.len();
-        match child {
+        match spawn_bridge(bridge, &log_path) {
             Ok(child) => {
                 let pid = child.id();
                 states.push(BridgeRuntime {
@@ -751,9 +776,17 @@ fn supervise(
                     started_at: Some(crate::schedule::now_millis()),
                     exited_at: None,
                     detail: None,
-                    log_path,
+                    log_path: log_path.clone(),
                 });
-                children.push((idx, bridge.name.clone(), child));
+                supervised.push(SupervisedBridge {
+                    idx,
+                    config: bridge.clone(),
+                    log_path,
+                    child: Some(child),
+                    started: Some(Instant::now()),
+                    next_restart: None,
+                    backoff: INITIAL_BACKOFF,
+                });
             }
             Err(error) => {
                 tracing::warn!("bridge {} did not start: {error}", bridge.name);
@@ -765,57 +798,109 @@ fn supervise(
                     started_at: None,
                     exited_at: Some(crate::schedule::now_millis()),
                     detail: Some(error.to_string()),
+                    log_path: log_path.clone(),
+                });
+                supervised.push(SupervisedBridge {
+                    idx,
+                    config: bridge.clone(),
                     log_path,
+                    child: None,
+                    started: None,
+                    next_restart: Some(Instant::now() + INITIAL_BACKOFF),
+                    backoff: INITIAL_BACKOFF,
                 });
             }
         }
     }
     *bridge_states.lock().unwrap() = states;
-    (!children.is_empty())
-        .then(|| thread::spawn(move || watch_bridges(children, stopping, bridge_states)))
-}
-
-fn watch_bridges(
-    mut bridges: Vec<(usize, String, Child)>,
-    stopping: Arc<AtomicBool>,
-    bridge_states: Arc<Mutex<Vec<BridgeRuntime>>>,
-) {
-    let mut deadline = None;
-    while !bridges.is_empty() {
-        let mut index = 0;
-        while index < bridges.len() {
-            if let Ok(Some(status)) = bridges[index].2.try_wait() {
-                let (state_idx, name, _) = bridges.swap_remove(index);
-                tracing::warn!("bridge {name} exited with {status}");
-                let mut guard = bridge_states.lock().unwrap();
-                if let Some(entry) = guard.get_mut(state_idx) {
-                    entry.state = crate::rpc::types::BridgeState::Exited;
-                    entry.exited_at = Some(crate::schedule::now_millis());
-                    entry.detail = Some(status.to_string());
+    Some(thread::spawn(move || {
+        const MAX_BACKOFF: Duration = Duration::from_secs(60);
+        const HEALTHY_WINDOW: Duration = Duration::from_secs(30);
+        let mut deadline = None;
+        let mut signaled_stop = false;
+        loop {
+            let stop_now = stopping.load(Ordering::Acquire);
+            for slot in &mut supervised {
+                if let Some(child) = &mut slot.child {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        slot.child = None;
+                        let ran_long = slot
+                            .started
+                            .take()
+                            .is_some_and(|t| t.elapsed() >= HEALTHY_WINDOW);
+                        if ran_long {
+                            slot.backoff = INITIAL_BACKOFF;
+                        }
+                        tracing::warn!("bridge {} exited with {status}", slot.config.name);
+                        let mut guard = bridge_states.lock().unwrap();
+                        if let Some(entry) = guard.get_mut(slot.idx) {
+                            entry.state = BridgeState::Exited;
+                            entry.pid = None;
+                            entry.exited_at = Some(crate::schedule::now_millis());
+                            entry.detail = Some(status.to_string());
+                        }
+                        if !stop_now {
+                            slot.next_restart = Some(Instant::now() + slot.backoff);
+                            slot.backoff = (slot.backoff * 2).min(MAX_BACKOFF);
+                        }
+                    }
+                } else if !stop_now && slot.next_restart.is_some_and(|at| Instant::now() >= at) {
+                    match spawn_bridge(&slot.config, &slot.log_path) {
+                        Ok(child) => {
+                            let pid = child.id();
+                            tracing::info!("bridge {} restarted (pid {pid})", slot.config.name);
+                            slot.child = Some(child);
+                            slot.started = Some(Instant::now());
+                            slot.next_restart = None;
+                            let mut guard = bridge_states.lock().unwrap();
+                            if let Some(entry) = guard.get_mut(slot.idx) {
+                                entry.state = BridgeState::Running;
+                                entry.pid = Some(pid);
+                                entry.started_at = Some(crate::schedule::now_millis());
+                                entry.exited_at = None;
+                                entry.detail = None;
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!("bridge {} restart failed: {error}", slot.config.name);
+                            let mut guard = bridge_states.lock().unwrap();
+                            if let Some(entry) = guard.get_mut(slot.idx) {
+                                entry.state = BridgeState::Failed;
+                                entry.pid = None;
+                                entry.exited_at = Some(crate::schedule::now_millis());
+                                entry.detail = Some(error.to_string());
+                            }
+                            slot.next_restart = Some(Instant::now() + slot.backoff);
+                            slot.backoff = (slot.backoff * 2).min(MAX_BACKOFF);
+                        }
+                    }
                 }
-            } else {
-                index += 1;
             }
-        }
-        if bridges.is_empty() {
-            break;
-        }
-        if stopping.load(Ordering::Acquire) {
-            let end = *deadline.get_or_insert_with(|| {
-                for (_, _, child) in &bridges {
-                    // The child is unreaped, so its id is still its own.
-                    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+            let live_count = supervised.iter().filter(|s| s.child.is_some()).count();
+            if stop_now {
+                if live_count == 0 {
+                    break;
                 }
-                Instant::now() + Duration::from_secs(5)
-            });
-            if Instant::now() >= end {
-                for (_, _, child) in &mut bridges {
-                    let _ = child.kill();
+                if !signaled_stop {
+                    signaled_stop = true;
+                    for slot in &supervised {
+                        if let Some(child) = &slot.child {
+                            // The child is unreaped, so its id is still its own.
+                            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+                        }
+                    }
+                    deadline = Some(Instant::now() + Duration::from_secs(5));
+                } else if deadline.is_some_and(|end| Instant::now() >= end) {
+                    for slot in &mut supervised {
+                        if let Some(child) = &mut slot.child {
+                            let _ = child.kill();
+                        }
+                    }
                 }
             }
+            thread::sleep(Duration::from_millis(100));
         }
-        thread::sleep(Duration::from_millis(100));
-    }
+    }))
 }
 
 /// Free the path for a new listener. Only a socket that nothing listens on is
@@ -1300,16 +1385,39 @@ pub(crate) fn run_control_op(
             ControlOp::SetMode(mode) => {
                 queue_user_mode(svc, &session_slot, mode).map_err(OpError::classify)
             }
-            ControlOp::SetPermissions { sandbox, approval } => {
-                queue_user_permissions(svc, &session_slot, Permissions { sandbox, approval })
-                    .map_err(OpError::classify)
+            ControlOp::SetPermissions {
+                sandbox,
+                approval,
+                network,
+                gpu,
+                writable_roots,
+            } => {
+                let mut permissions = Permissions {
+                    sandbox,
+                    approval,
+                    network,
+                    gpu,
+                    writable_roots,
+                };
+                permissions.normalize().map_err(OpError::classify)?;
+                queue_user_permissions(svc, &session_slot, permissions).map_err(OpError::classify)
             }
             ControlOp::StartAuto {
                 turns,
                 time_ms,
                 cost_usd,
-            } => start_auto_while_working(svc, &session_slot, turns, time_ms, cost_usd)
-                .map_err(OpError::classify),
+                goal,
+                unlimited,
+            } => start_auto_while_working(
+                svc,
+                &session_slot,
+                turns,
+                time_ms,
+                cost_usd,
+                goal,
+                unlimited,
+            )
+            .map_err(OpError::classify),
             ControlOp::StopAuto {} => {
                 stop_auto_while_working(svc, &session_slot).map_err(OpError::classify)
             }
@@ -1368,10 +1476,11 @@ fn auto_continuation_prompt(
     auto: &history::AutoState,
     until_todos: bool,
 ) -> String {
-    let mut prompt = format!(
-        "继续推进目标（自主第 {turn}/{} 轮）。目标：{goal}",
-        auto.budget.turns
-    );
+    let turns_label = auto
+        .budget
+        .turns
+        .map_or_else(|| "∞".to_owned(), |n| n.to_string());
+    let mut prompt = format!("继续推进目标（自主第 {turn}/{turns_label} 轮）。目标：{goal}");
     if let Some(ms) = auto.budget.time_ms {
         let deadline = auto.started_at.saturating_add(ms as i64);
         let left =
@@ -1513,20 +1622,35 @@ fn start_auto_while_working(
     turns: Option<u32>,
     time_ms: Option<u64>,
     cost_usd: Option<f64>,
+    goal_text: Option<String>,
+    unlimited: bool,
 ) -> Result<String> {
     let _events = slot.event_lock.lock().unwrap();
     let mut guard = slot.entry.lock().unwrap();
-    let goal = history::goal_state_at(&svc.state, &slot.id)?;
+    let mut goal = history::goal_state_at(&svc.state, &slot.id)?;
+    if let Some(text) = goal_text
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+        && goal.as_ref().is_none_or(|g| g.done || g.text != text)
+    {
+        let _ = history::delete_quota_park_schedules(&svc.state, &slot.id);
+        let goal_event = history::publish(
+            &svc.state,
+            &slot.id,
+            "goal",
+            "goal_set",
+            &json!({"text": text}),
+            |e| {
+                notify_watchers(&slot.id, &slot.workspace, &slot.project, &svc.watchers, e);
+            },
+        )?;
+        send_all(&mut guard, Frame::Line(event_line(&goal_event)));
+        goal = history::goal_state_at(&svc.state, &slot.id)?;
+    }
     let auto = history::auto_state_at(&svc.state, &slot.id)?;
     let fixed = history::stored_config(&svc.state, &slot.id)?;
-    let sandbox = crate::agent::effective_permissions(
-        history::session_mode(&svc.state, &slot.id)?,
-        history::session_permissions(&svc.state, &slot.id)?,
-        fixed.sandbox.permissions(),
-    )
-    .sandbox;
     let (payload, report, started_at, time_ms) =
-        crate::agent::prepare_start_auto(goal, auto, &fixed, sandbox, turns, time_ms, cost_usd)?;
+        crate::agent::prepare_start_auto(goal, auto, &fixed, turns, time_ms, cost_usd, unlimited)?;
     let event = history::publish(
         &svc.state,
         &slot.id,
@@ -1578,6 +1702,7 @@ fn stop_auto_while_working(svc: &Service, slot: &SessionSlot) -> Result<String> 
     if history::auto_state_at(&svc.state, &slot.id)?.is_none() {
         return Err("auto mode is not active".into());
     }
+    let _ = history::delete_quota_park_schedules(&svc.state, &slot.id);
     let event = history::publish(
         &svc.state,
         &slot.id,
@@ -1635,6 +1760,7 @@ fn queue_user_permissions(
     slot: &SessionSlot,
     permissions: Permissions,
 ) -> Result<String> {
+    let report = permissions.report();
     let _events = slot.event_lock.lock().unwrap();
     let mut guard = slot.entry.lock().unwrap();
     let accepting = guard
@@ -1661,7 +1787,7 @@ fn queue_user_permissions(
             &slot.id,
             "sandbox",
             "sandbox_changed",
-            &json!(permissions),
+            &json!(&permissions),
             |event| {
                 notify_watchers(
                     &slot.id,
@@ -1674,11 +1800,7 @@ fn queue_user_permissions(
         )?;
         send_all(&mut guard, Frame::Line(event_line(&event)));
     }
-    Ok(format!(
-        "permissions {} · {}",
-        permissions.sandbox.as_str(),
-        permissions.approval.as_str()
-    ))
+    Ok(report)
 }
 
 /// Queue a follow-up prompt for the next turn of a session. If the session is
@@ -5317,10 +5439,29 @@ fn close(
         }
     };
 
+    const MAX_CONSECUTIVE_PARKS: u32 = 8;
+    let parks_used = history::consecutive_quota_parks(&svc.state, &slot.id).unwrap_or(0);
+    let auto = history::auto_state_at(&svc.state, &slot.id).ok().flatten();
+    let auto_budget_exhausted = auto.as_ref().is_some_and(|auto| {
+        auto.budget.turns.is_some_and(|max| auto.turns_used >= max)
+            || auto
+                .budget
+                .time_ms
+                .is_some_and(|ms| crate::schedule::now_millis() - auto.started_at >= ms as i64)
+            || auto
+                .budget
+                .cost_usd
+                .is_some_and(|limit| auto.spent_usd >= limit)
+    });
+    let will_park = quota_park.is_some()
+        && !svc.stopping.load(Ordering::Acquire)
+        && parks_used < MAX_CONSECUTIVE_PARKS
+        && !auto_budget_exhausted;
+
     let mut auto_prompt = None;
-    if let Some(auto) = history::auto_state_at(&svc.state, &slot.id).ok().flatten() {
-        let stop_reason = if redirected {
-            Some("redirected by user".to_owned())
+    if let Some(auto) = auto {
+        let stop_reason = if will_park || redirected {
+            None
         } else if cancelled {
             Some(if svc.stopping.load(Ordering::Acquire) {
                 "daemon stopping".to_owned()
@@ -5342,10 +5483,11 @@ fn close(
                 Some("goal completed".to_owned())
             } else if until_todos && todos_all_done(svc, &slot.id) {
                 Some("all todos done".to_owned())
-            } else if auto.turns_used >= auto.budget.turns {
+            } else if auto.budget.turns.is_some_and(|max| auto.turns_used >= max) {
                 Some(format!(
                     "budget exhausted: turns {}/{}",
-                    auto.turns_used, auto.budget.turns
+                    auto.turns_used,
+                    auto.budget.turns.unwrap_or_default()
                 ))
             } else if auto
                 .budget
@@ -5437,42 +5579,38 @@ fn close(
     guard.working = false;
     guard.delivering.clear();
     if let Some((wait, reason)) = quota_park
-        && !svc.stopping.load(Ordering::Acquire)
+        && will_park
     {
-        const MAX_CONSECUTIVE_PARKS: u32 = 8;
         const QUOTA_RESUME_PROMPT: &str = "<quota_resumed>\n模型额度或限流冷却已结束，这是自动恢复。请从中断处继续完成之前的任务。\n</quota_resumed>";
-        let parks_used = history::consecutive_quota_parks(&svc.state, &slot.id).unwrap_or(0);
-        if parks_used < MAX_CONSECUTIVE_PARKS {
-            let now = crate::schedule::now_millis();
-            let resume_at = now.saturating_add(i64::try_from(wait.as_millis()).unwrap_or(i64::MAX));
-            let spec = chrono::DateTime::from_timestamp_millis(resume_at)
-                .map(|dt| dt.to_rfc3339())
-                .unwrap_or_else(|| format!("{}s", wait.as_secs().max(1)));
-            let _ = history::delete_quota_park_schedules(&svc.state, &slot.id);
-            if let Ok(row) = history::insert_schedule(
-                &svc.state,
-                &slot.id,
-                QUOTA_RESUME_PROMPT,
-                crate::schedule::ScheduleKind::At,
-                &spec,
-                resume_at,
-                Some(history::QUOTA_PARK_CREATOR),
-                now,
-            ) {
-                publish_on_locked(
-                    svc,
-                    slot,
-                    &mut guard,
-                    &turn.id,
-                    "quota_parked",
-                    &json!({
-                        "resume_at": resume_at,
-                        "reason": reason,
-                        "schedule_id": row.id,
-                        "park_count": parks_used + 1,
-                    }),
-                );
-            }
+        let now = crate::schedule::now_millis();
+        let resume_at = now.saturating_add(i64::try_from(wait.as_millis()).unwrap_or(i64::MAX));
+        let spec = chrono::DateTime::from_timestamp_millis(resume_at)
+            .map(|dt| dt.to_rfc3339())
+            .unwrap_or_else(|| format!("{}s", wait.as_secs().max(1)));
+        let _ = history::delete_quota_park_schedules(&svc.state, &slot.id);
+        if let Ok(row) = history::insert_schedule(
+            &svc.state,
+            &slot.id,
+            QUOTA_RESUME_PROMPT,
+            crate::schedule::ScheduleKind::At,
+            &spec,
+            resume_at,
+            Some(history::QUOTA_PARK_CREATOR),
+            now,
+        ) {
+            publish_on_locked(
+                svc,
+                slot,
+                &mut guard,
+                &turn.id,
+                "quota_parked",
+                &json!({
+                    "resume_at": resume_at,
+                    "reason": reason,
+                    "schedule_id": row.id,
+                    "park_count": parks_used + 1,
+                }),
+            );
         }
     }
     send_all(&mut guard, Frame::Line(idle_state_line()));
@@ -5497,7 +5635,13 @@ fn spawn_auto_deadline(
                 if history::auto_state_at(&state, &session_id)
                     .ok()
                     .flatten()
-                    .is_some_and(|auto| auto.started_at == started_at)
+                    .is_some_and(|auto| {
+                        auto.started_at == started_at
+                            && auto
+                                .budget
+                                .time_ms
+                                .is_some_and(|ms| now >= auto.started_at.saturating_add(ms as i64))
+                    })
                 {
                     cancel.cancel_because("budget exhausted: time limit reached");
                 }

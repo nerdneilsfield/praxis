@@ -23,6 +23,9 @@ pub struct Args {
     /// Allow network access
     #[arg(long)]
     network: bool,
+    /// Allow GPU / accelerator access
+    #[arg(long)]
+    gpu: bool,
     /// Another directory the program may write
     #[arg(long = "writable", value_name = "PATH")]
     writable: Vec<PathBuf>,
@@ -48,26 +51,53 @@ pub fn run(args: Args) -> Result<()> {
             .iter()
             .filter_map(|root| root.canonicalize().ok())
             .collect();
-        command = restrict(command, &roots, args.network)?;
+        command = restrict(command, &roots, args.network, args.gpu)?;
     }
     let error = command.exec();
     Err(format!("{}: {error}", args.command[0].to_string_lossy()).into())
 }
 
 #[cfg(target_os = "linux")]
-fn restrict(command: Command, roots: &[PathBuf], network: bool) -> Result<Command> {
+fn gpu_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/dev") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("nvidia") {
+                paths.push(entry.path());
+            }
+        }
+    }
+    for fixed in ["/dev/dri", "/dev/kfd", "/dev/shm", "/dev/dma_heap"] {
+        let path = PathBuf::from(fixed);
+        if path.exists() {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+#[cfg(target_os = "linux")]
+fn restrict(command: Command, roots: &[PathBuf], network: bool, gpu: bool) -> Result<Command> {
     use landlock::{
-        ABI, AccessFs, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, path_beneath_rules,
+        ABI, AccessFs, PathBeneathError, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus,
+        path_beneath_rules,
     };
     // Only writes are handled, so reads stay open everywhere. ABI 3 adds
     // truncate; the device ioctl right of ABI 5 would also stop terminals.
     let abi = ABI::V3;
-    let status = Ruleset::default()
+    let mut created = Ruleset::default()
         .handle_access(AccessFs::from_write(abi))?
         .create()?
         .add_rules(path_beneath_rules(roots, AccessFs::from_write(abi)))?
-        .add_rules(path_beneath_rules(["/dev/null"], AccessFs::from_write(abi)))?
-        .restrict_self()?;
+        .add_rules(path_beneath_rules(["/dev/null"], AccessFs::from_write(abi)))?;
+    if gpu {
+        let gpu_rules = path_beneath_rules(gpu_paths(), AccessFs::from_write(abi))
+            .filter_map(std::result::Result::ok)
+            .map(Ok::<_, PathBeneathError>);
+        created = created.add_rules(gpu_rules)?;
+    }
+    let status = created.restrict_self()?;
     if status.ruleset == RulesetStatus::NotEnforced {
         return Err("this kernel does not enforce Landlock, so the sandbox cannot start; set [sandbox] mode = \"off\" in config.toml to run programs without it".into());
     }
@@ -114,7 +144,7 @@ fn deny_sockets(network: bool) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn restrict(command: Command, roots: &[PathBuf], network: bool) -> Result<Command> {
+fn restrict(command: Command, roots: &[PathBuf], network: bool, gpu: bool) -> Result<Command> {
     const BASE: &str = include_str!("sandbox/seatbelt_base_policy.sbpl");
     const NETWORK: &str = include_str!("sandbox/seatbelt_network_policy.sbpl");
     let mut policy = format!("{BASE}\n(allow file-read*)\n");
@@ -126,6 +156,18 @@ fn restrict(command: Command, roots: &[PathBuf], network: bool) -> Result<Comman
         let mut define = OsString::from(format!("-DWRITABLE_ROOT_{index}="));
         define.push(root);
         seatbelt.arg(define);
+    }
+    if gpu {
+        policy.push_str(
+            "(allow iokit-open\n\
+               (iokit-registry-entry-class \"AGXAccelerator\")\n\
+               (iokit-registry-entry-class \"IOAccelerator\")\n\
+               (iokit-registry-entry-class \"IOSurfaceRoot\"))\n\
+             (allow iokit-get-properties)\n\
+             (allow mach-lookup\n\
+               (global-name \"com.apple.MTLCompilerService\")\n\
+               (global-name \"com.apple.CARenderServer\"))\n",
+        );
     }
     if network {
         policy.push_str("(allow network-outbound)\n(allow network-inbound)\n");
@@ -158,6 +200,9 @@ pub(crate) fn command(
     command.args(["sandbox", "--mode", policy.mode.as_str()]);
     if policy.network {
         command.arg("--network");
+    }
+    if policy.gpu {
+        command.arg("--gpu");
     }
     command.arg("--writable").arg(artifacts);
     if policy.mode == SandboxMode::WorkspaceWrite {
@@ -339,5 +384,33 @@ mod tests {
                 "{name} made the repository writable"
             );
         }
+    }
+
+    #[test]
+    fn command_forwards_network_gpu_and_writable_roots() {
+        let policy = Sandbox {
+            mode: SandboxMode::WorkspaceWrite,
+            network: true,
+            gpu: true,
+            writable_roots: vec![PathBuf::from("/tmp/extra-a"), PathBuf::from("/tmp/extra-b")],
+            ..Sandbox::default()
+        };
+        let program = command(&policy, Path::new("/tmp"), Path::new("/tmp/art"), "true").unwrap();
+        let args: Vec<String> = program
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"--network".to_owned()), "{args:?}");
+        assert!(args.contains(&"--gpu".to_owned()), "{args:?}");
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--writable", "/tmp/extra-a"]),
+            "{args:?}"
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--writable", "/tmp/extra-b"]),
+            "{args:?}"
+        );
     }
 }

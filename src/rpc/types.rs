@@ -874,6 +874,8 @@ pub struct WorkspaceCompleteParams {
     pub workspace: String,
     pub prefix: String,
     #[serde(default)]
+    pub recursive: Option<bool>,
+    #[serde(default)]
     pub origin: Option<Origin>,
 }
 

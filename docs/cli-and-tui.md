@@ -85,7 +85,7 @@ turn continues in background · praxis --session <id>
 | `reload` | 重新加载指令文件、记忆、项目信任、技能与 `mcp.json` |
 | `model [--json] [NAME]` / `effort [--json] [LEVEL]` | 查询或切换该会话的模型与推理强度 |
 | `goal [--json] [--check <COMMAND>] [<TEXT>\|clear]` | 查看、设置或清除会话目标；`--check` 指定 `goal.done` 的检查命令，省略文本时查看当前目标，`clear` 清除 |
-| `auto [--turns <N>] [--time <DURATION>] [--cost <USD>] \| off` | 开启或关闭自主模式（默认 `--turns 20`、`--time 1h`；开启要求已有未完成目标且会话的有效 sandbox 不为 `off`；目标没有检查命令时，Todo 全部完成即结束）；开启后会话空闲时立即排入第一轮续跑消息 |
+| `auto [--turns <N>\|--unlimited] [--time <DURATION>] [--cost <USD>] [goal=<TEXT>] \| off` | 开启、调整预算或关闭自主模式（默认 `--turns 20`、`--time 1h`；支持 `--unlimited` 或将单个预算项设为 `0` 解除限制；已开启时可原地追加或修改预算；允许在 `sandbox = off` 下启动；目标没有检查命令时，以当前目标之后的 Todo 全部完成为结束条件）；开启后会话空闲时立即排入第一轮续跑消息 |
 | `compact` | 压缩较早的对话回合 |
 | `refine [--global] [--yes]` | 整理项目或全局记忆并展示 diff，确认后写入 |
 | `distill [--yes] <GOAL>` | 提取可复用的脚本或技能并展示 diff，确认后写入 |
@@ -195,7 +195,7 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 
 | 弹窗或视图 | 触发入口 | 操作按键与行为 |
 | --- | --- | --- |
-| 选择框 | `/login`、`/model`、`/schedule`、`/permissions`、`/trust`、`Ctrl+P` | `↑` / `↓` 移动，`PgUp` / `PgDn` 翻页（标题显示 `第 n/m 页 · k 项`），`Enter` 选中，`Esc` 关闭，顶部搜索行按输入做模糊匹配并按得分排序（多个词须全部匹配；`/` 命令菜单同样模糊匹配，名称前缀匹配者在前）；`Ctrl+P` 会话按工作区分组，标题行不可选中；`/login` 列出已保存账户（选中即激活）、未认证 provider、`add named account` 与 `custom provider` 入口；`/schedule` 列出当前会话的定时任务并按 `d` 删除；`/permissions` 列出 `只读`、`默认`、`自动`、`完全访问` 四个预设并标出当前有效值（选中即发 `control/apply`）；信息栏始终显示当前有效预设（plan 模式显示 `只读`），与预设都不符的组合显示 `sandbox <mode> · <approval>`；`Ctrl+P` 列出当前 `project` 顶层会话与等待决定的子会话，并标注运行状态、待决定事项、失败状态、待交付消息数及子会话折叠计数（`▸ N 个子会话`） |
+| 选择框 | `/login`、`/model`、`/schedule`、`/permissions`、`/trust`、`Ctrl+P` | `↑` / `↓` 移动，`PgUp` / `PgDn` 翻页（标题显示 `第 n/m 页 · k 项`），`Enter` 选中，`Esc` 关闭，顶部搜索行按输入做模糊匹配并按得分排序（多个词须全部匹配；`/` 命令菜单同样模糊匹配，名称前缀匹配者在前）；输入 `@` 打开工作区文件（递归 `workspace/complete`）与历史会话（`@session:<id>`）补全；`Ctrl+P` 会话按工作区分组，标题行不可选中；`/login` 列出已保存账户（选中即激活）、未认证 provider、`add named account` 与 `custom provider` 入口；`/schedule` 列出当前会话的定时任务并按 `d` 删除；`/permissions` 交互式选择 `只读`、`默认`、`自动`、`完全访问` 并切换会话级 `network`、`gpu`、`writable_roots` 授权（选中即发 `control/apply`）；信息栏始终显示当前有效预设（plan 模式显示 `只读`），与预设都不符的组合显示 `sandbox <mode> · <approval>`；`Ctrl+P` 列出当前 `project` 顶层会话与等待决定的子会话，并标注运行状态、待决定事项、失败状态、待交付消息数及子会话折叠计数（`▸ N 个子会话`） |
 | 登录表单 | `/login` 选中 API key provider、`add named account` 或 `custom provider` | 在 TUI 内逐项填写 provider、账户名、base URL、API 格式与 API key，key 以圆点遮盖；`Tab` / `↑` / `↓` 切换字段，`Enter` 进入下一项，在最后一项按 `Enter` 提交，`Esc` 取消。OAuth 登录不离开 TUI：授权链接与验证码显示在对话中，后台等待浏览器完成，等待期间按 `Esc` 取消。登录成功后，没有模型的标签页改用该 provider 的默认模型；provider 没有默认模型时打开模型选择框 |
 | 分页器 | `Ctrl+T`、`/diff` | `q` / `Esc` 关闭；`↑` / `k`、`↓` / `j` 逐行滚动；`PageUp`、`PageDown` / `Space` 翻页；`Home` / `g`、`End` / `G` 跳到首尾；`←` / `h`、`→` / `l` 横向滚动长代码行 |
 | 确认框 | 写入、越权与撤销审批 | `y` / `Y` 同意，`n` / `N` 或 `Esc` 拒绝，`↑` / `↓` 与 `PageUp` / `PageDown` 滚动预览内容。越权审批的标题为“允许在 sandbox 外运行一次 · 理由”，正文是完整程序。在写入或越权确认时按 `Ctrl+C` 会拒绝并同时取消回合；在撤销确认时按 `Ctrl+C` 仅拒绝 |
@@ -222,10 +222,10 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 | 上下文与记忆 | `/context`、`/usage`、`/fold [<seq>]`、`/unfold`、`/pin <seq>`、`/unpin <seq>`、`/compact`、`/reload`、`/refine [global]`、`/distill <goal>` |
 | 拷问 | `/grill <主题>`：发送一条普通消息，内容是内置模板，要求模型先调研代码，再用 `praxis.ask_user` 每轮问 1–4 个会实质改变结果的问题（第一个选项是推荐项并说明理由），问到没有未决问题为止，最后输出共识摘要并单独列出未定条目 |
 | 目标 | `/goal`（查看）、`/goal [--check "<COMMAND>"] <text>`（设置）、`/goal clear`（清除） |
-| 自主模式 | `/auto [turns=20] [time=1h] [cost=<美元>]`（开启；目标没有检查命令时，Todo 全部完成即结束，仍受轮数、时间、费用预算限制；要求已有未完成目标且会话的有效 sandbox 不为 `off`）、`/auto off`（关闭） |
+| 自主模式 | `/auto [unlimited] [turns=20\|0\|none] [time=1h\|0\|none] [cost=<美元>\|0\|none] [<goal>]`（开启或运行中原地更新预算；支持在参数中直接附带目标文本；允许 `sandbox = off` 下开启，且在配额暂停 `quota_park` 与 `/redirect` 期间保留 Auto 状态；目标没有检查命令时，当前目标之后的 Todo 全部完成即结束）、`/auto off`（关闭） |
 | Todo | `/todo` |
 | 模式 | `/plan`：切换 build / plan 模式（`plan` 模式下 sandbox 强制只读并禁用越权）；回合进行中经 steer 队列由运行中的回合在下次模型请求前写入 `mode_changed` |
-| 权限 | `/permissions`（打开选择框）、`/permissions <只读|默认|自动|完全访问>` 或 `read-only|default|auto|full-access`（直接设置）：`只读` 为 read-only + on-request，`默认` 为 workspace-write + on-request，`自动` 为 workspace-write + never，`完全访问` 为 off；回合进行中经 steer 队列由运行中的回合在下次模型请求前写入 `sandbox_changed`，并追加当前有效 sandbox 与 approval 的说明 |
+| 权限 | `/permissions`（打开交互设置框，可调整预设与会话级 `network`/`gpu`/`writable_roots`）、`/permissions <只读\|默认\|自动\|完全访问\|read-only\|default\|auto\|full-access> [--network\|--no-network] [--gpu\|--no-gpu] [--writable <DIR>]...`（直接设置）：`只读` 为 read-only + on-request，`默认` 为 workspace-write + on-request，`自动` 为 workspace-write + never，`完全访问` 为 off；回合进行中经 steer 队列由运行中的回合在下次模型请求前写入 `sandbox_changed`，并追加当前有效策略说明 |
 | 环境只读查询 | `/config`、`/skills`、`/mcp` |
 | 项目信任 | `/trust`（打开选择框，标题显示项目根目录与当前状态）、`/trust on`、`/trust off`；经 `workspace/trust` 记录当前项目配置摘要，设置后重载当前会话的配置；项目配置变更后状态为 `changed`，需要重新信任；回合进行中不可用 |
 | 直接运行程序 | `!sh <command>`、`!py <code>`：前缀之后（可跨多行）的全部内容作为一个回合在会话的 Bash 或 Python 解释器中运行，不调用模型；与模型的 `shell`、`python` 调用共用同一解释器状态，可用 `/cancel` 取消，模型在下一回合看到运行的程序与结果 |

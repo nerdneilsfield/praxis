@@ -115,47 +115,85 @@ pub enum Command {
 }
 
 const GOAL_USAGE: &str = "用法: /goal [--check <COMMAND>] [<text>|clear]";
-const AUTO_USAGE: &str = "用法: /auto [turns=20] [time=1h] [cost=<美元>] | off";
+const AUTO_USAGE: &str =
+    "用法: /auto [unlimited] [turns=20|0] [time=1h|0] [cost=<美元>] [<目标>] | off";
 
 fn auto_command(arg: &str) -> Result<Command> {
     if arg == "off" {
         return Ok(Command::Control(ControlOp::StopAuto {}));
     }
+    if arg
+        .strip_prefix("off")
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    {
+        return Err(AUTO_USAGE.into());
+    }
     let mut turns = None;
     let mut time: Option<&str> = None;
     let mut cost = None;
-    for token in arg.split_whitespace() {
-        let Some((key, value)) = token.split_once('=') else {
-            return Err(AUTO_USAGE.into());
+    let mut unlimited = false;
+    let mut rest = arg.trim();
+    while !rest.is_empty() {
+        let Some((token, tail)) = split_word(rest) else {
+            break;
         };
-        if value.is_empty() {
-            return Err(AUTO_USAGE.into());
+        if token == "unlimited" {
+            unlimited = true;
+            rest = tail.trim_start();
+            continue;
         }
-        match key {
-            "turns" => {
-                turns = Some(
-                    value
-                        .parse::<u32>()
-                        .map_err(|_| format!("{AUTO_USAGE} · 无效 turns {value:?}"))?,
-                );
+        if let Some((key, value)) = token.split_once('=')
+            && !value.is_empty()
+        {
+            match key {
+                "turns" => {
+                    turns = Some(match value {
+                        "none" | "unlimited" | "inf" => 0,
+                        _ => value
+                            .parse::<u32>()
+                            .map_err(|_| format!("{AUTO_USAGE} · 无效 turns {value:?}"))?,
+                    });
+                    rest = tail.trim_start();
+                    continue;
+                }
+                "time" => {
+                    time = Some(if matches!(value, "none" | "unlimited" | "inf") {
+                        "0"
+                    } else {
+                        // Safe because `token` is a slice of `rest` without quotes here, or fallback cleanly:
+                        rest.split_whitespace()
+                            .next()
+                            .and_then(|raw| raw.strip_prefix("time="))
+                            .unwrap_or("0")
+                    });
+                    rest = tail.trim_start();
+                    continue;
+                }
+                "cost" => {
+                    let raw = value.strip_prefix('$').unwrap_or(value);
+                    cost = Some(if matches!(raw, "none" | "unlimited" | "inf") {
+                        0.0
+                    } else {
+                        raw.parse::<f64>()
+                            .map_err(|_| format!("{AUTO_USAGE} · 无效 cost {value:?}"))?
+                    });
+                    rest = tail.trim_start();
+                    continue;
+                }
+                _ => {}
             }
-            "time" => time = Some(value),
-            "cost" => {
-                let raw = value.strip_prefix('$').unwrap_or(value);
-                cost = Some(
-                    raw.parse::<f64>()
-                        .map_err(|_| format!("{AUTO_USAGE} · 无效 cost {value:?}"))?,
-                );
-            }
-            _ => return Err(AUTO_USAGE.into()),
         }
+        break;
     }
+    let goal = (!rest.is_empty()).then(|| rest.to_owned());
     let (turns, time_ms, cost_usd) = crate::parse_auto_budget(turns, time, cost)
         .map_err(|err| format!("{AUTO_USAGE} · {err}"))?;
     Ok(Command::Control(ControlOp::StartAuto {
-        turns: Some(turns),
-        time_ms: Some(time_ms),
+        turns,
+        time_ms,
         cost_usd,
+        goal,
+        unlimited,
     }))
 }
 
@@ -210,6 +248,52 @@ fn split_word(input: &str) -> Option<(String, &str)> {
         }
     }
     None
+}
+
+fn permissions_command(arg: &str) -> Result<Command> {
+    const USAGE: &str = "用法: /permissions [只读|默认|自动|完全访问 | read-only|default|auto|full-access] [--network|--no-network] [--gpu|--no-gpu] [--writable <path>]...";
+    if arg.is_empty() {
+        return Ok(Command::Permissions);
+    }
+    let (preset_raw, mut rest) = split_word(arg).ok_or(USAGE)?;
+    let mut permissions = popup::PRESETS
+        .iter()
+        .find(|(name, label, _)| preset_raw == *name || preset_raw == *label)
+        .map(|(name, ..)| Permissions::parse(name).expect("a preset name"))
+        .ok_or(USAGE)?;
+    while !rest.trim_start().is_empty() {
+        let (flag, next) = split_word(rest.trim_start()).ok_or(USAGE)?;
+        rest = next;
+        match flag.as_str() {
+            "--network" => permissions.network = Some(true),
+            "--no-network" => permissions.network = Some(false),
+            "--gpu" => permissions.gpu = Some(true),
+            "--no-gpu" => permissions.gpu = Some(false),
+            "--writable" => {
+                let (path, after) = split_word(rest.trim_start()).ok_or(USAGE)?;
+                if path.is_empty() {
+                    return Err(USAGE.into());
+                }
+                rest = after;
+                permissions
+                    .writable_roots
+                    .get_or_insert_with(Vec::new)
+                    .push(std::path::PathBuf::from(path));
+            }
+            _ if flag.starts_with("--writable=") => {
+                let path = flag.trim_start_matches("--writable=");
+                if path.is_empty() {
+                    return Err(USAGE.into());
+                }
+                permissions
+                    .writable_roots
+                    .get_or_insert_with(Vec::new)
+                    .push(std::path::PathBuf::from(path));
+            }
+            _ => return Err(USAGE.into()),
+        }
+    }
+    Ok(Command::Control(permissions.into()))
 }
 
 pub fn parse(input: &str) -> Result<Command> {
@@ -290,16 +374,7 @@ pub fn parse(input: &str) -> Result<Command> {
         "/watches" => bare(Command::Watches),
         "/todo" => bare(Command::Todo),
         "/plan" => bare(Command::Plan),
-        "/permissions" if arg.is_empty() => Ok(Command::Permissions),
-        "/permissions" => popup::PRESETS
-            .iter()
-            .find(|(name, label, _)| arg == *name || arg == *label)
-            .map(|(name, ..)| Permissions::parse(name).expect("a preset name"))
-            .map(|permissions| Command::Control(permissions.into()))
-            .ok_or_else(|| {
-                "用法: /permissions [只读|默认|自动|完全访问 | read-only|default|auto|full-access]"
-                    .into()
-            }),
+        "/permissions" | "/permission" => permissions_command(arg),
         "/schedule" if arg.is_empty() => Ok(Command::Schedules),
         "/schedule" => crate::schedule::parse_tui_add(arg)
             .map(|(kind, spec, prompt)| Command::ScheduleAdd { kind, spec, prompt })
@@ -541,7 +616,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "/permissions",
         "设置本会话的权限 · [只读|默认|自动|完全访问]",
-        "`/permissions` 打开选择框，`/permissions <名称>` 直接设置，也可用 read-only、default、auto、full-access。\n`自动` 不再询问越权，`完全访问` 关闭隔离，请谨慎使用。",
+        "`/permissions` 打开选择框（选 `自动` 可继续勾选网络、GPU 与额外可写目录），也支持 `/permissions auto --network --gpu --writable <path>`。\n预设名可用 read-only、default、auto、full-access；别名 `/permission`。",
     ),
     (
         "/schedule",
@@ -924,8 +999,19 @@ mod tests {
         assert_eq!(kind("/goal --check 'cargo test' ship it"), "set-goal");
         assert_eq!(kind("/plan"), "plan");
         assert_eq!(kind("/permissions"), "permissions");
+        assert_eq!(kind("/permission"), "permissions");
         assert_eq!(kind("/permissions 完全访问"), "set-permissions");
         assert_eq!(kind("/permissions auto"), "set-permissions");
+        assert!(matches!(
+            parse("/permissions auto --network --gpu --writable /data --writable=/logs").unwrap(),
+            Command::Control(ControlOp::SetPermissions {
+                sandbox: crate::config::SandboxMode::WorkspaceWrite,
+                approval: crate::config::Approval::Never,
+                network: Some(true),
+                gpu: Some(true),
+                writable_roots: Some(roots),
+            }) if roots == [std::path::PathBuf::from("/data"), std::path::PathBuf::from("/logs")]
+        ));
         assert!(parse("/permissions bogus").is_err());
         assert!(
             matches!(parse("/goal --check \"cargo test\" ship it").unwrap(),
@@ -942,7 +1028,29 @@ mod tests {
                 turns: Some(5),
                 time_ms: Some(1_800_000),
                 cost_usd: Some(c),
+                goal: None,
+                unlimited: false,
             }) if (c - 1.5).abs() < 1e-9
+        ));
+        assert!(matches!(
+            parse("/auto unlimited 完成整个项目重构").unwrap(),
+            Command::Control(ControlOp::StartAuto {
+                turns: None,
+                time_ms: None,
+                cost_usd: None,
+                goal: Some(g),
+                unlimited: true,
+            }) if g == "完成整个项目重构"
+        ));
+        assert!(matches!(
+            parse("/auto 完成整个项目重构").unwrap(),
+            Command::Control(ControlOp::StartAuto {
+                turns: None,
+                time_ms: None,
+                cost_usd: None,
+                goal: Some(g),
+                unlimited: false,
+            }) if g == "完成整个项目重构"
         ));
         assert!(parse("/auto").unwrap().runs_during_turn());
         assert!(parse("/auto off").unwrap().runs_during_turn());
@@ -1037,8 +1145,8 @@ mod tests {
             "/pin x",
             "/pin",
             "/unpin 1 2",
-            "/auto foo",
-            "/auto turns=0",
+            "/auto turns=abc",
+            "/auto time=bogus",
             "/auto cost=-1",
             "/auto off extra",
             "/usage now",

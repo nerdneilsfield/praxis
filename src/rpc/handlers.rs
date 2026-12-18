@@ -31,7 +31,7 @@ use super::{
     },
 };
 use crate::{
-    ControlOp, Session,
+    Session,
     auth::AuthStore,
     config::{self, CatalogUse, Config, Options, Permission, ProjectTrust, TrustStatus},
     daemon::{self, OpError, Service, StartedTurnInfo},
@@ -139,9 +139,6 @@ fn session_workspace(
     session_id: &str,
     explicit: Option<&str>,
 ) -> std::result::Result<PathBuf, ErrorObjectOwned> {
-    if let Some(ws) = explicit {
-        return Ok(expand_path(ws));
-    }
     let ws = history::workspace(&svc.state, session_id)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
         .ok_or_else(|| {
@@ -150,7 +147,19 @@ fn session_workspace(
                 format!("unknown session {session_id}"),
             )
         })?;
-    Ok(PathBuf::from(ws))
+    let actual = PathBuf::from(ws);
+    if let Some(raw) = explicit {
+        let given = expand_path(raw);
+        let given_canon = std::fs::canonicalize(&given).unwrap_or(given);
+        let actual_canon = std::fs::canonicalize(&actual).unwrap_or_else(|_| actual.clone());
+        if given_canon != actual_canon {
+            return Err(rpc_error(
+                RpcErrorCode::Invalid,
+                format!("session {session_id} belongs to another workspace"),
+            ));
+        }
+    }
+    Ok(actual)
 }
 
 /// Claim a `client_msg_id` within the request's origin, so another origin that
@@ -232,7 +241,7 @@ pub(super) fn daemon_logs(
     svc: &Service,
     params: DaemonLogsParams,
 ) -> std::result::Result<DaemonLogsResult, ErrorObjectOwned> {
-    reject_remote(params.origin.as_ref(), "daemon/logs")?;
+    check_origin(svc, params.origin.as_ref(), Permission::Read, None)?;
     let min_level = params
         .level
         .as_deref()
@@ -478,12 +487,6 @@ pub(super) fn control_apply(
 ) -> std::result::Result<ControlApplyResult, ErrorObjectOwned> {
     let ws = session_workspace(svc, &params.session_id, params.workspace.as_deref())?;
     check_origin(svc, params.origin.as_ref(), Permission::Control, Some(&ws))?;
-    if params.origin.is_some() && matches!(params.control, ControlOp::SetPermissions { .. }) {
-        return Err(rpc_error(
-            RpcErrorCode::Denied,
-            "remote origins cannot change the sandbox",
-        ));
-    }
     let options = build_options(
         svc,
         params.origin.as_ref(),
@@ -552,8 +555,8 @@ pub(super) fn session_revert(
     svc: &Service,
     params: SessionIdParams,
 ) -> std::result::Result<SessionRevertResult, ErrorObjectOwned> {
-    reject_remote(params.origin.as_ref(), "session/revert")?;
     let ws = session_workspace(svc, &params.session_id, params.workspace.as_deref())?;
+    check_origin(svc, params.origin.as_ref(), Permission::Control, Some(&ws))?;
     let options = build_options(
         svc,
         params.origin.as_ref(),
@@ -574,8 +577,8 @@ pub(super) fn session_fork(
     svc: &Service,
     params: SessionForkParams,
 ) -> std::result::Result<SessionForkResult, ErrorObjectOwned> {
-    reject_remote(params.origin.as_ref(), "session/fork")?;
     let ws = session_workspace(svc, &params.session_id, params.workspace.as_deref())?;
+    check_origin(svc, params.origin.as_ref(), Permission::Message, Some(&ws))?;
     let name = match params.name {
         Some(name) if name.is_empty() => {
             return Err(rpc_error(RpcErrorCode::Invalid, "name cannot be empty"));
@@ -1120,6 +1123,13 @@ pub(super) fn workspace_complete(
     let root = ws
         .canonicalize()
         .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
+    if params.recursive == Some(true) {
+        let mut entries = list_workspace_files(&root);
+        if !params.prefix.is_empty() {
+            entries.retain(|path| path.starts_with(&params.prefix));
+        }
+        return Ok(WorkspaceCompleteResult { entries });
+    }
     let (dir, prefix) = params
         .prefix
         .rsplit_once('/')
@@ -1166,6 +1176,83 @@ pub(super) fn workspace_complete(
         .collect();
     names.sort();
     Ok(WorkspaceCompleteResult { entries: names })
+}
+
+fn list_workspace_files(root: &Path) -> Vec<String> {
+    const LIMIT: usize = 4000;
+    const SKIP_DIRS: &[&str] = &[
+        ".git",
+        "target",
+        "node_modules",
+        ".venv",
+        "__pycache__",
+        "dist",
+        "build",
+    ];
+    let mut files = Vec::new();
+    let git_out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
+        .output();
+    if let Ok(out) = git_out
+        && out.status.success()
+    {
+        for raw in out.stdout.split(|&byte| byte == 0) {
+            if raw.is_empty() {
+                continue;
+            }
+            let entry = String::from_utf8_lossy(raw);
+            let normalized = if cfg!(windows) {
+                entry.replace('\\', "/")
+            } else {
+                entry.into_owned()
+            };
+            files.push(normalized);
+            if files.len() >= LIMIT {
+                break;
+            }
+        }
+    } else {
+        let walker = walkdir::WalkDir::new(root)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|entry| {
+                if entry.depth() == 0 {
+                    return true;
+                }
+                if entry.file_type().is_dir() {
+                    let name = entry.file_name().to_string_lossy();
+                    return !name.starts_with('.') && !SKIP_DIRS.contains(&name.as_ref());
+                }
+                true
+            });
+        for entry in walker.flatten() {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            if let Ok(rel) = entry.path().strip_prefix(root) {
+                let s = rel.to_string_lossy().replace('\\', "/");
+                if !s.is_empty() {
+                    files.push(s);
+                    if files.len() >= LIMIT {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    files.sort();
+    files.dedup();
+    files
 }
 
 pub(super) fn config_show(
@@ -1283,7 +1370,7 @@ pub(super) fn auth_status(
     svc: &Service,
     params: AuthStatusParams,
 ) -> std::result::Result<AuthStatusResult, ErrorObjectOwned> {
-    reject_remote(params.origin.as_ref(), "auth/status")?;
+    check_origin(svc, params.origin.as_ref(), Permission::Read, None)?;
     let options = build_options(
         svc,
         params.origin.as_ref(),
@@ -1354,7 +1441,8 @@ pub(super) fn session_discard(
     svc: &Service,
     params: SessionIdParams,
 ) -> std::result::Result<SessionDiscardResult, ErrorObjectOwned> {
-    reject_remote(params.origin.as_ref(), "session/discard")?;
+    let ws = session_workspace(svc, &params.session_id, params.workspace.as_deref())?;
+    check_origin(svc, params.origin.as_ref(), Permission::Control, Some(&ws))?;
     let discarded = daemon::discard_unused(svc, &params.session_id)
         .map_err(|e| map_op_err(OpError::classify(e)))?;
     Ok(SessionDiscardResult { discarded })
@@ -1862,4 +1950,27 @@ pub(super) fn schedule_remove(
     daemon::schedule_remove_op(svc, params.caller.as_deref().unwrap_or(""), &params.id)
         .map_err(map_op_err)?;
     Ok(EmptyResult {})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::list_workspace_files;
+
+    #[test]
+    fn list_workspace_files_preserves_utf8_paths_in_git_repo() {
+        let root = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root.path())
+            .arg("init")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let nested = root.path().join("文档");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("说明.md"), "hello").unwrap();
+
+        let files = list_workspace_files(root.path());
+        assert_eq!(files, vec!["文档/说明.md"]);
+    }
 }

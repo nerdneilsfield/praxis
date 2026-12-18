@@ -198,6 +198,7 @@ enum Msg {
     /// The git branch of the workspace.
     Branch(Option<String>, Option<(u64, u64)>),
     SkillsLoaded(Vec<(String, String)>),
+    WorkspaceFilesLoaded(Vec<String>),
     Quit,
 }
 
@@ -791,6 +792,7 @@ impl Driver {
                     self.ensure_subscribed(tab_id, &session, after);
                 }
                 self.refresh_skills();
+                self.refresh_workspace_files();
                 effects
             }
             Msg::SubState {
@@ -972,8 +974,12 @@ impl Driver {
                     self.app.backlog(&session, event);
                     Vec::new()
                 } else {
+                    let finished = event.kind == "turn_finished";
                     let effects = self.app.watch(&session, title, event);
                     self.refresh_sessions();
+                    if finished {
+                        self.refresh_workspace_files();
+                    }
                     if self.app.board.is_some() {
                         self.effect(self.app.id, Effect::Refresh);
                     }
@@ -1054,6 +1060,7 @@ impl Driver {
                     }
                     if reload_skills {
                         self.refresh_skills();
+                        self.refresh_workspace_files();
                     }
                 }
                 Vec::new()
@@ -1143,6 +1150,7 @@ impl Driver {
                 }
                 if reload_skills {
                     self.refresh_skills();
+                    self.refresh_workspace_files();
                 }
                 effects
             }
@@ -1320,6 +1328,10 @@ impl Driver {
             }
             Msg::SkillsLoaded(skills) => {
                 self.app.set_skills(skills);
+                Vec::new()
+            }
+            Msg::WorkspaceFilesLoaded(files) => {
+                self.app.set_workspace_files(files);
                 Vec::new()
             }
             Msg::Quit => vec![(self.app.id, Effect::Quit)],
@@ -1502,7 +1514,7 @@ impl Driver {
                         let turn_model = model.or_else(|| cfg.model.clone());
                         let mut session = session;
                         if session.is_none()
-                            && let Some(permissions) = cfg.new_permissions
+                            && let Some(permissions) = cfg.new_permissions.clone()
                         {
                             let created: SessionCreateResult = client
                                 .request(
@@ -1645,6 +1657,7 @@ impl Driver {
                                 WorkspaceCompleteParams {
                                     workspace: cfg.workspace.to_string_lossy().into_owned(),
                                     prefix: word.clone(),
+                                    recursive: None,
                                     origin: None,
                                 },
                             )
@@ -2230,6 +2243,31 @@ impl Driver {
                 })
                 .collect();
             let _ = tx.send(Msg::SkillsLoaded(skills));
+        });
+    }
+
+    fn refresh_workspace_files(&self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let ws = self.app.cfg.workspace.to_string_lossy().into_owned();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let Ok(res) = client
+                .request::<_, WorkspaceCompleteResult>(
+                    "workspace/complete",
+                    WorkspaceCompleteParams {
+                        workspace: ws,
+                        prefix: String::new(),
+                        recursive: Some(true),
+                        origin: None,
+                    },
+                )
+                .await
+            else {
+                return;
+            };
+            let _ = tx.send(Msg::WorkspaceFilesLoaded(res.entries));
         });
     }
 
@@ -2825,7 +2863,7 @@ async fn apply_control(
     };
     if created.is_some()
         && !matches!(op, ControlOp::SetPermissions { .. })
-        && let Some(permissions) = cfg.new_permissions
+        && let Some(permissions) = cfg.new_permissions.clone()
     {
         let _: ControlApplyResult = client
             .request(

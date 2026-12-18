@@ -90,10 +90,10 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以加 `--foreground` 在前台�
 
 ### 自主模式
 
-自主模式由 Daemon 的会话闭环驱动。开启 `auto` 前要求会话存在未完成目标、且 `[sandbox].mode` 不为 `off`（目标没有检查命令时，Todo 全部完成即停止，开启时已全部完成则不再投递回合），预算默认 `turns = 20`、`time = 1h`、费用上限可选（开启后若设置 `time` 预算，当前及后续回合启动时会挂载计时线程并在到期时取消回合）。每次回合在 `close()` 结算时，Daemon 读取历史中的自主状态，统计自 `auto_started` 以来的回合数，并汇总本会话及其全部派生子会话的 `model_usage` 费用：
+自主模式由 Daemon 的会话闭环驱动。开启 `auto` 前要求会话存在未完成目标（支持从 `StartAuto` 直接写入目标文本），允许在 `sandbox = off` 下开启；目标没有检查命令时，以最新一次 `goal_set` 之后的 Todo 全部完成为结束条件（开启时若当前目标的 Todo 已全部完成则不再投递回合）。预算默认 `turns = 20`、`time = 1h`、费用上限可选，也支持 `unlimited` 或将单项置 `0` 解除限制；运行中再次 `StartAuto` 可原地更新预算并保留 `started_at`、`base_turns` 与 `base_spent_usd`（若设置了 `time` 预算，计时线程触发取消前会复核最新 `auto.budget.time_ms`）。每次回合在 `close()` 结算时，Daemon 读取历史中的自主状态，统计自 `auto_started` 以来的回合数，并汇总本会话及其全部派生子会话的 `model_usage` 费用：
 
-1. 若目标已完成、目标无检查命令且 Todo 全部完成、会话被 `redirect`、被用户或预算触发取消、回合失败、触发无人值守上限或 Daemon 正在停机，Daemon 写入 `auto_stopped` 并记录原因。
-2. 否则，若当前没有后续用户或排队消息需要立即在同一写者循环内接续且未处于 `user_paused`，Daemon 以 `origin = {"channel": "auto"}`、`from = "auto"` 通过收件箱向该会话排队投递下一轮推进提示（`"继续推进目标（自主第 k/N 轮）。目标：..."`）。提示在设置了 `time` 预算时写明截止的本地时间（RFC 3339）与剩余时长，并简短要求模型：持续推进到检查通过或预算用完，等待外部结果时用 `praxis.sleep`（`praxis host sleep`）而不是结束回合，后续动作不超出用户授权、不重复已发消息、把结果与阻塞告知用户；若因暂停或无人值守计数被保留为 `retained`，同样写入 `auto_stopped`。
+1. 若当前回合因限流进入 `quota_park`（且 Auto 预算尚未耗尽、连续停放次数未超过上限）或被用户 `/redirect`，Daemon 不停止 Auto：`/redirect` 在打断后保留 Auto 并在新方向结束后继续结算，`quota_park` 则定时唤醒同一会话继续推进；其余情况（目标已完成、当前目标 Todo 全部完成、预算耗尽、被用户取消、回合失败、触发无人值守上限或 Daemon 正在停机）写入 `auto_stopped` 并记录原因。
+2. 否则，若当前没有后续用户或排队消息需要立即在同一写者循环内接续且未处于 `user_paused`，Daemon 以 `origin = {"channel": "auto"}`、`from = "auto"` 通过收件箱向该会话排队投递下一轮推进提示（`"继续推进目标（自主第 k/N 轮，或 k/∞）。目标：..."`）。提示在设置了 `time` 预算时写明截止的本地时间（RFC 3339）与剩余时长，并简短要求模型：持续推进到检查通过或预算用完，等待外部结果时用 `praxis.sleep`（`praxis host sleep`）而不是结束回合，后续动作不超出用户授权、不重复已发消息、把结果与阻塞告知用户；若因暂停或无人值守计数被保留为 `retained`，同样写入 `auto_stopped`。
 
 ### 幂等与来源
 
@@ -105,7 +105,7 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以加 `--foreground` 在前台�
 
 Daemon 启动时只读取一次指定用户配置文件（来自 `--config`、`PRAXIS_CONFIG` 或默认 `$HOME/.config/praxis/config.toml`；`daemon start` 会把调用方指定的 `--config` 传递给后台进程），从中加载 `[[bridge]]`、`[[remote]]`、`[decisions]` 与 `[agents]`。修改这些服务端配置需要重启 Daemon 才能生效。通过 `agent/spawn` 派生的子会话也会继承父会话创建时记录的显式 `--config` 路径（`config_path`），不会在子会话中意外退回默认配置文件。
 
-配置中的每个 `[[bridge]]`（`name`、`command`、`args`）在监听 socket 就绪后拉起，标准输出与标准错误重定向至 `<state_dir>/bridge-<name>.log`（每次启动清空）。Bridge 异常退出时 Daemon 只把退出状态记入自身标准错误而不自动拉起；收到 `daemon stop`、`SIGTERM` 或 `SIGINT` 时，Daemon 先取消活动回合、等待其结束并清理持久解释器，再向所有受管 bridge 发 `SIGTERM`，等待最多 5 秒，仍未退出的强制终止，随后移除自身 socket 并关闭。
+配置中的每个 `[[bridge]]`（`name`、`command`、`args`）在监听 socket 就绪后拉起，标准输出与标准错误以追加模式写入 `<state_dir>/bridge-<name>.log`。Bridge 异常退出或启动失败时 Daemon 会在 `bridge_states` 记录状态，并在运行期间按 2 秒起、每次翻倍、封顶 60 秒的退避间隔自动拉起（稳定运行满 30 秒后重置退避）；收到 `daemon stop`、`SIGTERM` 或 `SIGINT` 时，Daemon 先取消活动回合、等待其结束并清理持久解释器，再向所有受管 bridge 发 `SIGTERM`，等待最多 5 秒，仍未退出的强制终止，随后移除自身 socket 并关闭。
 
 ### 会话与解释器
 

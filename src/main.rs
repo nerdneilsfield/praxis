@@ -1307,6 +1307,17 @@ fn cli() -> Result<ExitCode> {
                     rpc_format::config_field(&show_cfg, "sandbox.approval").into(),
                 )
                 .unwrap_or_default(),
+                network: rpc_format::config_field(&show_cfg, "sandbox.network")
+                    .parse::<bool>()
+                    .ok(),
+                gpu: rpc_format::config_field(&show_cfg, "sandbox.gpu")
+                    .parse::<bool>()
+                    .ok(),
+                writable_roots: serde_json::from_str(rpc_format::config_field(
+                    &show_cfg,
+                    "sandbox.writable_roots",
+                ))
+                .ok(),
             },
             new_permissions: global.permissions,
             fullscreen: !inline && tui.fullscreen,
@@ -1770,7 +1781,7 @@ fn exec_command(global: &Global, target: &RpcTarget, args: Exec) -> Result<ExitC
                 &mut printer,
                 &mut confirm,
                 Some(&interrupt),
-                global.permissions,
+                global.permissions.clone(),
             )
         }
         #[cfg(not(feature = "local"))]
@@ -1791,7 +1802,7 @@ fn exec_command(global: &Global, target: &RpcTarget, args: Exec) -> Result<ExitC
             .await?;
             prepare_trust_rpc(&client, &ws).await?;
             if session.is_none()
-                && let Some(permissions) = global.permissions
+                && let Some(ref permissions) = global.permissions
             {
                 let created: SessionCreateResult = client
                     .request(
@@ -1813,7 +1824,7 @@ fn exec_command(global: &Global, target: &RpcTarget, args: Exec) -> Result<ExitC
                         "control/apply",
                         ControlApplyParams {
                             session_id: id.clone(),
-                            control: permissions.into(),
+                            control: permissions.clone().into(),
                             workspace: Some(ws.clone()),
                             base_url: args.start.base_url.clone(),
                             config: cfg_path.clone(),
@@ -2441,9 +2452,11 @@ fn session_command(
                         praxis::parse_auto_budget(turns, time.as_deref(), cost)
                             .unwrap_or_else(|err| usage_error(&err.to_string()));
                     apply_control(ControlOp::StartAuto {
-                        turns: Some(turns),
-                        time_ms: Some(time_ms),
+                        turns,
+                        time_ms,
                         cost_usd,
+                        goal: None,
+                        unlimited: false,
                     })
                     .await?;
                 }

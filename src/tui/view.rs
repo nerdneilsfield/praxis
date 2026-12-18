@@ -467,8 +467,25 @@ fn status_bar(app: &App, width: u16) -> Line<'static> {
         ),
         _ => ("SBX", theme::muted()),
     };
+    let mut perm_badge = perm_sym.to_owned();
+    if permissions.sandbox != crate::config::SandboxMode::Off {
+        if permissions.network == Some(true) {
+            perm_badge.push_str("·网");
+        }
+        if permissions.gpu == Some(true) {
+            perm_badge.push_str("·GPU");
+        }
+        if let Some(roots) = &permissions.writable_roots
+            && !roots.is_empty()
+        {
+            perm_badge.push_str(&format!("·+{}", roots.len()));
+        }
+    }
     let plan = (app.mode == crate::mode::Mode::Plan).then(|| "plan".to_owned());
-    let auto = app.auto.map(|(used, max)| format!("↻{used}/{max}"));
+    let auto = app.auto.map(|(used, max)| match max {
+        Some(max) => format!("↻{used}/{max}"),
+        None => format!("↻{used}/∞"),
+    });
 
     let window = app.context_window.unwrap_or(app.cfg.context_window) as u64;
     let context = (window > 0).then(|| {
@@ -519,7 +536,7 @@ fn status_bar(app: &App, width: u16) -> Line<'static> {
 
     let mut parts = vec![
         part(Some(model), Style::default(), 0),
-        part(Some(perm_sym.to_owned()), perm_style, 0),
+        part(Some(perm_badge), perm_style, 0),
         part(plan, theme::fg(theme::palette().warn), 1),
         part(auto, theme::fg(theme::palette().violet), 1),
         part(context, theme::fg(context_color), 1),
@@ -711,6 +728,10 @@ fn hint_line(app: &App, width: u16) -> Line<'static> {
             "↑↓ 选择 · e/Enter 编辑 · d 删除 · w 取回 · s 补充 · r 改向 · R 恢复 · Esc/q 关闭"
         }
         Some(Popup::Jobs(_)) => "↑↓ 选择 · Esc/q 关闭",
+        Some(Popup::Permissions(edit)) if edit.focus == 2 => {
+            "输入绝对路径(逗号分隔) · ↑↓/Tab 切换 · Enter 应用 · Esc 取消"
+        }
+        Some(Popup::Permissions(_)) => "Space 开关 · ↑↓/Tab 切换 · Enter 应用 · Esc 取消",
         Some(_) => "↑↓ 选择 · Enter 确认 · Esc 关闭",
         None if !items.is_empty() && app.menu_completing() => {
             "↑↓ 选择 · Tab 补全 · Enter 执行 · Esc 关闭菜单"
@@ -920,6 +941,53 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
                 } else {
                     "a 新增 · e/Enter 编辑 · p 阶段 · d 删除 · Space 状态 · Shift+↑↓ 移动 · Esc 关闭"
                 },
+                theme::muted(),
+            ));
+            lines
+        }
+        Some(Popup::Permissions(edit)) => {
+            let mut lines = vec![Line::styled(
+                "自动模式 · 额外开放权限",
+                theme::fg(theme::palette().violet).add_modifier(Modifier::BOLD),
+            )];
+            let checks = [
+                (0, edit.network, "允许网络 (network)"),
+                (1, edit.gpu, "允许 GPU / 显卡 (gpu)"),
+            ];
+            for (idx, on, label) in checks {
+                let focused = edit.focus == idx;
+                let line = Line::from(vec![
+                    Span::raw(if focused { "› " } else { "  " }),
+                    Span::styled(
+                        if on { "[x] " } else { "[ ] " },
+                        if on {
+                            theme::fg(theme::palette().ok)
+                        } else {
+                            theme::muted()
+                        },
+                    ),
+                    Span::raw(label),
+                ]);
+                lines.push(if focused {
+                    line.style(theme::selected())
+                } else {
+                    line
+                });
+            }
+            let focused = edit.focus == 2;
+            let writable_line = Line::from(vec![
+                Span::raw(if focused { "› " } else { "  " }),
+                Span::styled("额外可写目录 (逗号分隔): ", theme::muted()),
+                Span::raw(edit.writable.clone()),
+                Span::raw(if focused { "▏" } else { "" }),
+            ]);
+            lines.push(if focused {
+                writable_line.style(theme::selected())
+            } else {
+                writable_line
+            });
+            lines.push(Line::styled(
+                "Space 开关 · ↑↓/Tab 切换 · Enter 应用 · Esc 取消",
                 theme::muted(),
             ));
             lines
@@ -1822,15 +1890,16 @@ fn sidebar_panel(app: &App, area: Rect, buffer: &mut Buffer) -> Vec<(Rect, Strin
     lines.push(cut(Line::raw(model), area.width));
 
     let mut meta = vec![Span::styled(
-        popup::permissions_label(app.effective_permissions()),
+        popup::permissions_label(&app.effective_permissions()),
         theme::muted(),
     )];
     if app.mode == crate::mode::Mode::Plan {
         meta.push(Span::styled(" · plan", theme::fg(theme::palette().warn)));
     }
     if let Some((used, max)) = app.auto {
+        let max_label = max.map_or_else(|| "∞".to_owned(), |n| n.to_string());
         meta.push(Span::styled(
-            format!(" · auto {used}/{max}"),
+            format!(" · auto {used}/{max_label}"),
             theme::fg(theme::palette().violet),
         ));
     }
@@ -2091,16 +2160,30 @@ pub(super) fn status_overview_lines(
             None => id.to_owned(),
         };
         lines.push(kv("会话", id_str));
+        let effective = tab.effective_permissions();
         lines.push(kv(
             "模型",
             format!(
-                "{} · effort {} · mode {} · sandbox {}",
+                "{} · effort {} · mode {} · {}",
                 show["model"].as_str().unwrap_or("not configured"),
                 show["effort"].as_str().unwrap_or("default"),
                 show["mode"].as_str().unwrap_or("build"),
-                show["sandbox"].as_str().unwrap_or("workspace-write"),
+                popup::permissions_label(&effective),
             ),
         ));
+        if effective.sandbox != crate::config::SandboxMode::Off
+            && let Some(roots) = &effective.writable_roots
+            && !roots.is_empty()
+        {
+            lines.push(kv(
+                "可写目录",
+                roots
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ));
+        }
         let last_turn = match show["last_turn"].as_object() {
             Some(turn) => format!(
                 "{} ({})",
@@ -2137,14 +2220,28 @@ pub(super) fn status_overview_lines(
         ));
     } else {
         lines.push(kv("会话", "（尚未创建会话）".to_owned()));
+        let effective = tab.effective_permissions();
         lines.push(kv(
             "模型",
             format!(
                 "{} · {}",
                 tab.model.as_deref().unwrap_or("未选择模型"),
-                popup::permissions_label(tab.effective_permissions())
+                popup::permissions_label(&effective)
             ),
         ));
+        if effective.sandbox != crate::config::SandboxMode::Off
+            && let Some(roots) = &effective.writable_roots
+            && !roots.is_empty()
+        {
+            lines.push(kv(
+                "可写目录",
+                roots
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ));
+        }
     }
 
     // 2. Context & Usage

@@ -66,3 +66,38 @@ fn writes_stay_in_the_workspace_and_no_socket_connects() {
     let run = sandbox(workspace.path(), &["--network"], &tcp);
     assert_eq!(String::from_utf8_lossy(&run.stdout), "connected\n");
 }
+
+#[test]
+fn writable_and_gpu_flags_allow_extra_writes_and_run_cleanly() {
+    let workspace = tempfile::tempdir().unwrap();
+    let extra = tempfile::tempdir().unwrap();
+    let target = extra.path().join("written.txt");
+    let write = format!("open({:?}, 'w').write('ok')\nprint('ok')", target.display());
+    let extra_arg = extra.path().to_string_lossy().into_owned();
+    let run = sandbox(workspace.path(), &["--writable", &extra_arg], &write);
+    assert!(
+        run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "ok");
+
+    let gpu_script = if cfg!(target_os = "linux") {
+        format!(
+            "open('/dev/shm/praxis-gpu-test-{}', 'w').write('ok')\nprint('gpu-ok')",
+            std::process::id()
+        )
+    } else {
+        "print('gpu-ok')".to_owned()
+    };
+    let run = sandbox(workspace.path(), &["--gpu"], &gpu_script);
+    if cfg!(target_os = "linux") {
+        let _ = std::fs::remove_file(format!("/dev/shm/praxis-gpu-test-{}", std::process::id()));
+    }
+    assert!(
+        run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "gpu-ok\n");
+}

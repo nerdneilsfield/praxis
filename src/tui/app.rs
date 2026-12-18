@@ -8,7 +8,7 @@ use super::{
     cell::Detail,
     commands,
     pictures::Pictures,
-    popup::{ConfirmKind, Pager, PagerSource, PickerKind, PickerRow, Popup},
+    popup::{self, ConfirmKind, Pager, PagerSource, PickerKind, PickerRow, Popup},
     state::{CatchUp, Effect, InboxAction, Link, Reply, Tab, Unseen, WorkerConfig},
 };
 use crate::{
@@ -127,6 +127,10 @@ pub struct App {
     names: HashMap<String, String>,
     /// Discovered skills `(name, description)` for `$` completion.
     skills: Vec<(String, String)>,
+    /// Workspace relative file paths for `@` completion.
+    workspace_files: Vec<String>,
+    /// Known sessions `(id, label, workspace_label)` for `@session:` completion.
+    mention_sessions: Vec<(String, String, String)>,
     /// Ctrl+O: how much of executions and reasoning is shown.
     pub detail: Detail,
     /// The images the full-screen timeline draws.
@@ -156,7 +160,7 @@ impl App {
     /// An app with one empty tab.
     pub fn new(cfg: WorkerConfig, model: Option<String>, effort: Option<String>) -> Self {
         let mut first = Tab::new(0, None, model, effort, None);
-        first.permissions_default = cfg.permissions;
+        first.permissions_default = cfg.permissions.clone();
         let pictures = Pictures::new();
         Self {
             cfg,
@@ -182,6 +186,8 @@ impl App {
             drag: None,
             names: HashMap::new(),
             skills: Vec::new(),
+            workspace_files: Vec::new(),
+            mention_sessions: Vec::new(),
             detail: Detail::Folded,
             pictures,
             leader: false,
@@ -227,6 +233,33 @@ impl App {
         }
     }
 
+    pub fn set_workspace_files(&mut self, files: Vec<String>) {
+        self.workspace_files = files.clone();
+        for tab in self.tabs.iter_mut().chain(self.peeks.iter_mut()) {
+            tab.workspace_files = files.clone();
+        }
+    }
+
+    pub fn set_mention_sessions(&mut self, sessions: &[SessionSummary]) {
+        let list: Vec<(String, String, String)> = sessions
+            .iter()
+            .map(|s| {
+                let label = s
+                    .name
+                    .as_deref()
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(&s.title)
+                    .to_owned();
+                let ws = popup::workspace_label(&s.workspace);
+                (s.session_id.clone(), label, ws)
+            })
+            .collect();
+        self.mention_sessions = list.clone();
+        for tab in self.tabs.iter_mut().chain(self.peeks.iter_mut()) {
+            tab.mention_sessions = list.clone();
+        }
+    }
+
     /// The sessions of the tabs and which one is shown, for the next start.
     pub fn open_sessions(&self) -> (Vec<String>, Option<String>) {
         (
@@ -257,8 +290,10 @@ impl App {
             ),
         };
         let mut tab = Tab::new(id, session, model, effort, initial);
-        tab.permissions_default = self.cfg.permissions;
+        tab.permissions_default = self.cfg.permissions.clone();
         tab.skills = self.skills.clone();
+        tab.workspace_files = self.workspace_files.clone();
+        tab.mention_sessions = self.mention_sessions.clone();
         if let Some(id) = tab.session.clone() {
             tab.name = self.names.get(&id).cloned();
         }
@@ -975,6 +1010,7 @@ impl App {
 
     /// Synchronize session names, running state, and child relationships from `sessions/list`.
     pub fn sync_sessions(&mut self, sessions: &[SessionSummary], update_live: bool) {
+        self.set_mention_sessions(sessions);
         if update_live {
             self.live.retain(|id, _| {
                 sessions

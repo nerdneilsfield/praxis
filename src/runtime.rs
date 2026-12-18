@@ -1285,20 +1285,14 @@ fn start_auto(
     let (turns, time_ms, cost) = crate::parse_auto_budget(turns, time.as_deref(), cost)
         .map_err(|error| host::failure("invalid", error.to_string()))?;
     let stored = stored_session(history)?;
-    let sandbox = crate::agent::effective_permissions(
-        history.mode()?,
-        history.permissions()?,
-        stored.sandbox.permissions(),
-    )
-    .sandbox;
     let (mut payload, report, _, _) = crate::agent::prepare_start_auto(
         Some(goal.clone()),
         history.auto_state()?,
         &stored,
-        sandbox,
-        Some(turns),
-        Some(time_ms),
+        turns,
+        time_ms,
         cost,
+        false,
     )
     .map_err(|error| host::failure("invalid", error.to_string()))?;
     let summary = format!("auto: {}", goal.text);

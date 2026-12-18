@@ -19,6 +19,7 @@ auto_compact = 0.1
 [sandbox]
 mode = "workspace-write"
 network = false
+gpu = false
 writable_roots = []
 approval = "on-request"
 

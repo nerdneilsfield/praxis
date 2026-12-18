@@ -2356,8 +2356,11 @@ fn a_remote_origin_stays_in_the_daemon_config_and_trusted_projects() -> Result<(
         let bare = rpc_failure(&layout.state, method, json!({"origin": origin}))?;
         assert!(bare.contains("workspace"), "{method}: {bare}");
     }
-    let auth = rpc_failure(&layout.state, "auth/status", json!({"origin": origin}))?;
-    assert!(auth.contains("denied"), "{auth}");
+    let auth_ok = rpc_request(&layout.state, "auth/status", json!({"origin": origin}))?;
+    assert!(auth_ok["providers"].is_array(), "{auth_ok}");
+    let stranger = json!({"channel": "feishu", "user": "stranger"});
+    let auth_denied = rpc_failure(&layout.state, "auth/status", json!({"origin": stranger}))?;
+    assert!(auth_denied.contains("configured remote"), "{auth_denied}");
 
     let complete = |prefix: &str| {
         rpc_request(
@@ -4452,11 +4455,44 @@ except Exception as error:
             "answers": [{"choices": ["批准并执行"]}],
         }),
     )?;
+    let auto_open = {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(found) = payloads(&layout.state, &session, "decision_opened")?
+                .into_iter()
+                .find(|p| p["kind"] == "auto")
+            {
+                break found;
+            }
+            if Instant::now() >= deadline {
+                return Err(
+                    format!("timed out waiting for auto decision_opened on {session}").into(),
+                );
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    rpc_request(
+        &layout.state,
+        "decision/answer",
+        json!({
+            "session_id": session,
+            "decision_id": auto_open["decision_id"],
+            "accepted": true,
+        }),
+    )?;
     let next = gateway.request(Duration::from_secs(10))?;
     let output = tool_blob(&next);
-    assert!(output.contains("AUTO_REFUSED"), "{output}");
-    assert!(output.contains("sandbox is off"), "{output}");
-    assert!(payloads(&layout.state, &session, "auto_started")?.is_empty());
+    assert!(output.contains("AUTO_STARTED"), "{output}");
+    assert!(!payloads(&layout.state, &session, "auto_started")?.is_empty());
+    rpc_request(
+        &layout.state,
+        "control/apply",
+        json!({
+            "session_id": session,
+            "control": {"stop_auto": {}},
+        }),
+    )?;
     gateway.respond(final_answer("done"))?;
     wait_idle(&layout.state, &session)?;
     drop(daemon);

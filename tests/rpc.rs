@@ -2866,6 +2866,8 @@ async fn auto_time_budget_does_not_cancel_a_turn_after_stop_or_restart() -> Resu
         turns: Some(5),
         time_ms: Some(400),
         cost_usd: None,
+        goal: None,
+        unlimited: false,
     })
     .await?;
     let _ = gateway.next_request().await?;
@@ -2876,6 +2878,8 @@ async fn auto_time_budget_does_not_cancel_a_turn_after_stop_or_restart() -> Resu
         turns: Some(5),
         time_ms: Some(60_000),
         cost_usd: None,
+        goal: None,
+        unlimited: false,
     })
     .await?;
     tokio::time::sleep(Duration::from_millis(450)).await;
@@ -2889,6 +2893,8 @@ async fn auto_time_budget_does_not_cancel_a_turn_after_stop_or_restart() -> Resu
         turns: Some(5),
         time_ms: Some(400),
         cost_usd: None,
+        goal: None,
+        unlimited: false,
     })
     .await?;
     let _ = gateway.next_request().await?;
@@ -2957,6 +2963,8 @@ async fn auto_turns_do_not_consume_unattended_wakes() -> Result<()> {
                     turns: Some(3),
                     time_ms: None,
                     cost_usd: None,
+                    goal: None,
+                    unlimited: false,
                 },
                 workspace: Some(workspace.display().to_string()),
                 base_url: None,
@@ -3058,6 +3066,8 @@ async fn auto_mode_starts_a_turn_immediately_when_enabled_on_an_idle_session() -
                     turns: Some(1),
                     time_ms: None,
                     cost_usd: None,
+                    goal: None,
+                    unlimited: false,
                 },
                 workspace: Some(workspace.display().to_string()),
                 base_url: None,
@@ -3202,8 +3212,7 @@ async fn auto_mode_refuses_sandbox_off_stops_on_budget_and_goal_done_and_skips_f
         )
         .await?;
 
-    // 2. Refuse enabling auto mode when the session's effective sandbox is off,
-    // then allow once the session sandbox is set back to workspace-write.
+    // 2. Auto mode runs directly even when the session's effective sandbox is off.
     let _: Value = client
         .request(
             "control/apply",
@@ -3228,44 +3237,9 @@ async fn auto_mode_refuses_sandbox_off_stops_on_budget_and_goal_done_and_skips_f
                 control: praxis::ControlOp::SetPermissions {
                     sandbox: praxis::config::SandboxMode::Off,
                     approval: praxis::config::Approval::OnRequest,
-                },
-                workspace: Some(workspace.display().to_string()),
-                base_url: None,
-                config: Some(config_path.display().to_string()),
-                origin: None,
-            },
-        )
-        .await?;
-    let off_err = client
-        .request::<_, Value>(
-            "control/apply",
-            praxis::rpc::types::ControlApplyParams {
-                session_id: s1.clone(),
-                control: praxis::ControlOp::StartAuto {
-                    turns: Some(2),
-                    time_ms: None,
-                    cost_usd: None,
-                },
-                workspace: Some(workspace.display().to_string()),
-                base_url: None,
-                config: Some(config_path.display().to_string()),
-                origin: None,
-            },
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        off_err.to_string().contains("sandbox"),
-        "expected sandbox refusal, got {off_err}"
-    );
-    let _: Value = client
-        .request(
-            "control/apply",
-            praxis::rpc::types::ControlApplyParams {
-                session_id: s1.clone(),
-                control: praxis::ControlOp::SetPermissions {
-                    sandbox: praxis::config::SandboxMode::WorkspaceWrite,
-                    approval: praxis::config::Approval::OnRequest,
+                    network: None,
+                    gpu: None,
+                    writable_roots: None,
                 },
                 workspace: Some(workspace.display().to_string()),
                 base_url: None,
@@ -3283,6 +3257,8 @@ async fn auto_mode_refuses_sandbox_off_stops_on_budget_and_goal_done_and_skips_f
                     turns: Some(2),
                     time_ms: None,
                     cost_usd: None,
+                    goal: None,
+                    unlimited: false,
                 },
                 workspace: Some(workspace.display().to_string()),
                 base_url: None,
@@ -3385,6 +3361,8 @@ async fn auto_mode_refuses_sandbox_off_stops_on_budget_and_goal_done_and_skips_f
                     turns: Some(5),
                     time_ms: None,
                     cost_usd: None,
+                    goal: None,
+                    unlimited: false,
                 },
                 workspace: Some(workspace.display().to_string()),
                 base_url: None,
@@ -3444,6 +3422,8 @@ async fn auto_mode_refuses_sandbox_off_stops_on_budget_and_goal_done_and_skips_f
             turns: Some(5),
             time_ms: None,
             cost_usd: None,
+            goal: None,
+            unlimited: false,
         },
     ] {
         let _: Value = client

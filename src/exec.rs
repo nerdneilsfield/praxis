@@ -2,15 +2,6 @@
 //! daemon turn, or the events of a turn run in this process, become the
 //! command's output and its outcome.
 
-#[cfg(feature = "local")]
-use crate::{
-    ControlOp, Session,
-    cancel::Cancellation,
-    config::{Config, Permissions},
-    daemon,
-    history::Event,
-    undo::Approver as UndoApprover,
-};
 use crate::{
     Result, TurnOp,
     refine::{Approver, accept_answer, visible},
@@ -22,6 +13,15 @@ use crate::{
             TurnStartResult,
         },
     },
+};
+#[cfg(feature = "local")]
+use crate::{
+    Session,
+    cancel::Cancellation,
+    config::{Config, Permissions},
+    daemon,
+    history::Event,
+    undo::Approver as UndoApprover,
 };
 use serde_json::{Value, json};
 #[cfg(feature = "local")]
@@ -914,8 +914,8 @@ pub fn foreground(
     session.observe(Box::new(move |event: &Event| {
         let _ = events.send(daemon::event_frame(event));
     }));
-    if created && let Some(Permissions { sandbox, approval }) = permissions {
-        session.run_control(config, ControlOp::SetPermissions { sandbox, approval })?;
+    if created && let Some(permissions) = permissions {
+        session.run_control(config, permissions.into())?;
     }
     let cancellation: Cancellation = session.cancellation().clone();
     if let Some(interrupt) = interrupt {

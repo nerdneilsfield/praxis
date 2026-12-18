@@ -9,13 +9,13 @@ use super::{
     markdown,
     popup::{
         Answered, Ask, BtwView, Confirm, ConfirmKind, FormKind, InboxView, JobsView, Pager,
-        PagerSource, Picker, PickerKind, PickerRow, Popup, Question, TodoEdit,
+        PagerSource, PermissionsEdit, Picker, PickerKind, PickerRow, Popup, Question, TodoEdit,
     },
 };
 use crate::{
     ControlOp, TurnOp,
     auth::AuthCommand,
-    config::{Approval, Permissions, SandboxMode},
+    config::Permissions,
     history::Event,
     images::ImageRef,
     mode::Mode,
@@ -388,7 +388,7 @@ pub struct Tab {
     /// Background processes started in this session via `process_*` events.
     pub jobs: Vec<ProcessJob>,
     /// Active autonomous mode progress `(turns_used, max_turns)` from `auto_*` events.
-    pub auto: Option<(u32, u32)>,
+    pub auto: Option<(u32, Option<u32>)>,
     /// Next auto-resume wall-clock timestamp (epoch ms) and schedule ID while quota-parked.
     pub parked_until: Option<i64>,
     pub park_schedule_id: Option<String>,
@@ -422,6 +422,8 @@ pub struct Tab {
     pub menu_index: usize,
     menu_off: bool,
     pub skills: Vec<(String, String)>,
+    pub workspace_files: Vec<String>,
+    pub mention_sessions: Vec<(String, String, String)>,
     quit_armed: Option<Instant>,
     seen: HashSet<i64>,
     pub last_seq: i64,
@@ -517,6 +519,8 @@ impl Tab {
             menu_index: 0,
             menu_off: false,
             skills: Vec::new(),
+            workspace_files: Vec::new(),
+            mention_sessions: Vec::new(),
             quit_armed: None,
             seen: HashSet::new(),
             last_seq: 0,
@@ -537,14 +541,11 @@ impl Tab {
     }
 
     pub fn effective_permissions(&self) -> Permissions {
-        if self.mode == Mode::Plan {
-            Permissions {
-                sandbox: SandboxMode::ReadOnly,
-                approval: Approval::Never,
-            }
-        } else {
-            self.permissions.unwrap_or(self.permissions_default)
-        }
+        Permissions::resolve(
+            self.mode == Mode::Plan,
+            self.permissions.as_ref(),
+            &self.permissions_default,
+        )
     }
 
     // ---- the conversation -------------------------------------------------
@@ -1127,8 +1128,9 @@ impl Tab {
                 }
             }
             "auto_started" => {
-                let max = payload["budget"]["turns"].as_u64().unwrap_or(20) as u32;
-                self.auto = Some((0, max));
+                let used = payload["base_turns"].as_u64().unwrap_or(0) as u32;
+                let max = payload["budget"]["turns"].as_u64().map(|n| n as u32);
+                self.auto = Some((used, max));
             }
             "auto_stopped" => {
                 self.auto = None;
@@ -1738,6 +1740,7 @@ impl Tab {
         match self.popups.last_mut() {
             None => self.editor.paste(text),
             Some(Popup::Form(form)) => form.paste(text),
+            Some(Popup::Permissions(edit)) => edit.paste(text),
             Some(Popup::Ask(ask)) => ask.paste(text),
             Some(Popup::Todo(todo)) => {
                 if let Some((_, field)) = &mut todo.editing {
@@ -1782,7 +1785,7 @@ impl Tab {
                 view.selected_seq = inbox_seqs.get(view.selected).copied();
             }
             Some(Popup::Btw(btw)) => btw.scroll_by(rows),
-            Some(Popup::Form(_)) | Some(Popup::Todo(_)) | None => {}
+            Some(Popup::Form(_)) | Some(Popup::Todo(_)) | Some(Popup::Permissions(_)) | None => {}
         }
     }
 
@@ -1896,6 +1899,99 @@ impl Tab {
         starts
     }
 
+    fn mention_token_at_cursor(&self) -> Option<(usize, String)> {
+        let (row, col) = self.editor.cursor();
+        let lines = self.editor.lines();
+        let line = lines.get(row)?;
+        if row == 0 && line.starts_with('/') {
+            return None;
+        }
+        let chars: Vec<char> = line.chars().take(col).collect();
+        let mut start = chars.len();
+        while start > 0 && !chars[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        if chars.get(start) != Some(&'@') {
+            return None;
+        }
+        let query: String = chars[start + 1..].iter().collect();
+        Some((chars.len() - start, query))
+    }
+
+    fn mention_matches(&self, query: &str) -> Vec<(String, String)> {
+        let (include_files, include_sessions, rest) = if let Some(q) = query.strip_prefix("file:") {
+            (true, false, q)
+        } else if let Some(q) = query.strip_prefix("f:") {
+            (true, false, q)
+        } else if let Some(q) = query.strip_prefix("session:") {
+            (false, true, q)
+        } else if let Some(q) = query.strip_prefix("s:") {
+            (false, true, q)
+        } else if let Some(q) = query.strip_prefix("会话:") {
+            (false, true, q)
+        } else {
+            (true, true, query)
+        };
+        let rest = rest.trim();
+        if rest.is_empty() {
+            let mut out = Vec::new();
+            if include_sessions {
+                for (id, label, ws) in self
+                    .mention_sessions
+                    .iter()
+                    .filter(|(id, ..)| self.session.as_deref() != Some(id.as_str()))
+                    .take(6)
+                {
+                    out.push((format!("@session:{id}"), format!("会话 · {label} · {ws}")));
+                }
+            }
+            if include_files {
+                for path in self.workspace_files.iter().take(10) {
+                    out.push((format!("@{path}"), "文件".to_owned()));
+                }
+            }
+            return out;
+        }
+        let needle = rest.to_ascii_lowercase();
+        let mut ranked: Vec<(u8, String, String)> = Vec::new();
+        if include_sessions {
+            for (id, label, ws) in &self.mention_sessions {
+                if self.session.as_deref() == Some(id.as_str()) {
+                    continue;
+                }
+                let tag = format!("session:{id}");
+                let rank = [id.as_str(), tag.as_str(), label.as_str(), ws.as_str()]
+                    .into_iter()
+                    .filter_map(|cand| mention_rank(cand, &needle))
+                    .min();
+                if let Some(rank) = rank {
+                    ranked.push((
+                        rank,
+                        format!("@session:{id}"),
+                        format!("会话 · {label} · {ws}"),
+                    ));
+                }
+            }
+        }
+        if include_files {
+            for path in &self.workspace_files {
+                if let Some(rank) = mention_rank(path, &needle) {
+                    ranked.push((rank, format!("@{path}"), "文件".to_owned()));
+                }
+            }
+        }
+        ranked.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.len().cmp(&b.1.len()))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        ranked.truncate(20);
+        ranked
+            .into_iter()
+            .map(|(_, item, desc)| (item, desc))
+            .collect()
+    }
+
     fn menu(&self) -> Vec<(String, String)> {
         if self.menu_off || self.editor.browsing_history() {
             return Vec::new();
@@ -1919,12 +2015,15 @@ impl Tab {
         if let Some((_, prefix)) = self.skill_token_at_cursor() {
             return self.skill_matches(&prefix);
         }
+        if let Some((_, query)) = self.mention_token_at_cursor() {
+            return self.mention_matches(&query);
+        }
         Vec::new()
     }
 
-    /// Whether the menu is completing a command name or `$skill`, so the keys
-    /// act on it rather than only showing the help of a command that already
-    /// has arguments.
+    /// Whether the menu is completing a command name, `$skill`, or `@mention`,
+    /// so the keys act on it rather than only showing the help of a command
+    /// that already has arguments.
     pub fn menu_completing(&self) -> bool {
         if self.menu_off || self.editor.browsing_history() {
             return false;
@@ -1937,8 +2036,14 @@ impl Tab {
         {
             return true;
         }
-        self.skill_token_at_cursor()
+        if self
+            .skill_token_at_cursor()
             .is_some_and(|(_, prefix)| !self.skill_matches(&prefix).is_empty())
+        {
+            return true;
+        }
+        self.mention_token_at_cursor()
+            .is_some_and(|(_, query)| !self.mention_matches(&query).is_empty())
     }
 
     pub fn menu_items(&self) -> (Vec<(String, String)>, usize) {
@@ -2092,8 +2197,23 @@ impl Tab {
             }
             return Some(Vec::new());
         }
-        let (back, prefix) = self.skill_token_at_cursor()?;
-        let items = self.skill_matches(&prefix);
+        if let Some((back, prefix)) = self.skill_token_at_cursor() {
+            let items = self.skill_matches(&prefix);
+            return self.complete_menu_token(key, back, &items);
+        }
+        if let Some((back, query)) = self.mention_token_at_cursor() {
+            let items = self.mention_matches(&query);
+            return self.complete_menu_token(key, back, &items);
+        }
+        None
+    }
+
+    fn complete_menu_token(
+        &mut self,
+        key: KeyEvent,
+        back: usize,
+        items: &[(String, String)],
+    ) -> Option<Vec<Effect>> {
         if items.is_empty() {
             return None;
         }
@@ -2631,6 +2751,50 @@ impl Tab {
                 }
                 Vec::new()
             }
+            Popup::Permissions(edit) => match key.code {
+                KeyCode::Esc => {
+                    self.popups.pop();
+                    Vec::new()
+                }
+                KeyCode::Up | KeyCode::BackTab => {
+                    edit.focus = edit.focus.saturating_sub(1);
+                    Vec::new()
+                }
+                KeyCode::Down | KeyCode::Tab => {
+                    edit.focus = (edit.focus + 1).min(2);
+                    Vec::new()
+                }
+                KeyCode::Char(' ') if edit.focus == 0 => {
+                    edit.network = !edit.network;
+                    Vec::new()
+                }
+                KeyCode::Char(' ') if edit.focus == 1 => {
+                    edit.gpu = !edit.gpu;
+                    Vec::new()
+                }
+                KeyCode::Backspace if edit.focus == 2 => {
+                    edit.writable.pop();
+                    Vec::new()
+                }
+                KeyCode::Char(ch)
+                    if edit.focus == 2
+                        && !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    edit.writable.push(ch);
+                    Vec::new()
+                }
+                KeyCode::Enter => {
+                    let permissions = edit.to_permissions();
+                    self.popups.pop();
+                    vec![Effect::Control {
+                        op: permissions.into(),
+                        session: self.session.clone(),
+                    }]
+                }
+                _ => Vec::new(),
+            },
             Popup::Form(form) => {
                 if key.code == KeyCode::Esc {
                     self.popups.pop();
@@ -2766,13 +2930,21 @@ impl Tab {
                 vec![Effect::Login(command)]
             }
             PickerKind::Trust => vec![Effect::Trust(Some(id == "on"))],
-            PickerKind::Permissions => match Permissions::parse(&id) {
-                Ok(permissions) => vec![Effect::Control {
-                    op: permissions.into(),
-                    session: self.session.clone(),
-                }],
-                Err(_) => Vec::new(),
-            },
+            PickerKind::Permissions => {
+                if id == "auto" {
+                    let edit = PermissionsEdit::new(&self.effective_permissions());
+                    self.popups.push(Popup::Permissions(edit));
+                    Vec::new()
+                } else {
+                    match Permissions::parse(&id) {
+                        Ok(permissions) => vec![Effect::Control {
+                            op: permissions.into(),
+                            session: self.session.clone(),
+                        }],
+                        Err(_) => Vec::new(),
+                    }
+                }
+            }
         }
     }
 
@@ -3729,4 +3901,37 @@ fn origin(payload: &Value) -> Option<String> {
 fn is_refine_request(text: &str) -> bool {
     text.starts_with("Refine the project memory of this session.")
         || text.starts_with("Refine the global memory of this session.")
+}
+
+fn mention_rank(candidate: &str, needle: &str) -> Option<u8> {
+    let lower = candidate.to_ascii_lowercase();
+    if lower.starts_with(needle) {
+        return Some(0);
+    }
+    if lower
+        .split(['/', '-', '_', '.', ' '])
+        .any(|seg| seg.starts_with(needle))
+    {
+        return Some(1);
+    }
+    if lower.contains(needle) {
+        return Some(2);
+    }
+    is_subsequence(&lower, needle).then_some(3)
+}
+
+fn is_subsequence(haystack: &str, needle: &str) -> bool {
+    let mut chars = needle.chars();
+    let Some(mut target) = chars.next() else {
+        return true;
+    };
+    for ch in haystack.chars() {
+        if ch == target {
+            match chars.next() {
+                Some(next) => target = next,
+                None => return true,
+            }
+        }
+    }
+    false
 }
