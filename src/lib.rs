@@ -36,6 +36,8 @@ pub mod mode;
 mod nickname;
 mod ops;
 #[cfg(feature = "local")]
+pub mod portable;
+#[cfg(feature = "local")]
 mod process;
 #[cfg(feature = "local")]
 mod provider;

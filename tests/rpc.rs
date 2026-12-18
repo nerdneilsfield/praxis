@@ -6838,3 +6838,506 @@ async fn w2_crash_recovery_and_cursor_advance() -> Result<()> {
     }
     Err("retry watch was not deleted after delivering".into())
 }
+
+#[tokio::test]
+async fn r2_portable_export_preview_cancel_and_import() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use praxis::rpc::types::{
+        ArtifactReadResult, ArtifactsListParams, ArtifactsListResult, ArtifactsReadParams,
+        ImageInput, JobsListParams, JobsListResult, SessionExportParams, SessionExportResult,
+        SessionImportParams, SessionImportPreviewParams, SessionImportPreviewResult,
+        SessionImportResult, SessionWatchesParams, SessionWatchesResult, SessionsListResult,
+    };
+
+    let src_root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (src_ws, src_state, src_cfg, src_guard) =
+        setup_gateway_daemon(&src_root.path, &gateway.base_url())?;
+    let src_sock = daemon::socket_path(&src_state);
+    let src_client = RpcClient::connect_unix(
+        &src_sock,
+        "praxis-r2-src",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let src_ws_str = src_ws.display().to_string();
+    let src_cfg_str = src_cfg.display().to_string();
+    let call = |id: &str, code: String| {
+        json!([{
+            "type": "function_call",
+            "name": "python",
+            "call_id": id,
+            "arguments": json!({"code": code}).to_string()
+        }])
+    };
+
+    // Build a real 1x1 PNG image so images::store accepts and stores it under blobs/.
+    let mut png_bytes = Vec::new();
+    image::RgbaImage::from_pixel(1, 1, image::Rgba([10, 20, 30, 255])).write_to(
+        &mut std::io::Cursor::new(&mut png_bytes),
+        image::ImageFormat::Png,
+    )?;
+    let png_b64 = STANDARD.encode(&png_bytes);
+
+    // Turn 1: message with image, named artifact, failed execution log, and active job + watch.
+    let t1: TurnStartResult = src_client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: src_ws_str.clone(),
+                turn: TurnOp::Message("produce media, failure, job".into()),
+                session_id: None,
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(src_cfg_str.clone()),
+                client_msg_id: None,
+                origin: None,
+                images: vec![ImageInput {
+                    mime: "image/png".into(),
+                    data: png_b64.clone(),
+                    name: Some("pixel.png".into()),
+                }],
+            },
+        )
+        .await?;
+    let src_session = t1.session_id.clone();
+    let mut src_sub = src_client.subscribe_session(&src_session, 0).await?;
+    gateway.next_request().await?;
+    gateway.respond(call(
+        "prep",
+        "await praxis.artifacts.add(b'csv,val\\n1,2\\n', name='report.csv', mime='text/csv')\n\
+         await praxis.jobs.start('sleep 60', name='live-job', wake=True)\n\
+         await praxis.self.watch(on=['job_exited'], wake=False, prompt='LIVE_WATCH')\n\
+         raise RuntimeError('boom failure detail')\n"
+            .into(),
+    ))?;
+    let req = gateway.next_request().await?;
+    assert!(call_output(&req)?.contains("boom failure detail"), "{req}");
+    gateway.respond(final_answer("first turn done"))?;
+    wait_turn_finished(&mut src_sub, &t1.turn_id).await?;
+
+    // Turn 2: leave an unanswered decision_opened pending.
+    let t2: TurnStartResult = src_client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: src_ws_str.clone(),
+                turn: TurnOp::Message("ask and leave pending".into()),
+                session_id: Some(src_session.clone()),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(src_cfg_str.clone()),
+                client_msg_id: None,
+                origin: None,
+                images: Vec::new(),
+            },
+        )
+        .await?;
+    gateway.next_request().await?;
+    gateway.respond(call(
+        "ask",
+        "await praxis.ask_user([{'question': 'Proceed?', 'options': [{'label': 'yes'}, {'label': 'no'}]}])\n"
+            .into(),
+    ))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let hist: SessionHistoryResult = src_client
+            .request(
+                "session/history",
+                SessionHistoryParams {
+                    session_id: src_session.clone(),
+                    after: 0,
+                    limit: None,
+                    origin: None,
+                },
+            )
+            .await?;
+        if hist.events.iter().any(|e| e.kind == "decision_opened") {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for decision_opened".into());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let bundle_dir = tempfile::Builder::new()
+        .prefix("prx-bundle-")
+        .tempdir_in("/tmp")?;
+    let bundle_with = bundle_dir.path().join("with_artifacts.json");
+    let bundle_without = bundle_dir.path().join("without_artifacts.json");
+
+    // Export with artifacts via CLI, and without artifacts via RPC.
+    let bin = env!("CARGO_BIN_EXE_praxis");
+    let exported_cli = Command::new(bin)
+        .args([
+            "--state-dir",
+            &src_state.display().to_string(),
+            "session",
+            &src_session,
+            "export",
+            "--output",
+            &bundle_with.display().to_string(),
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        exported_cli.status.success(),
+        "export cli failed: stderr={}",
+        String::from_utf8_lossy(&exported_cli.stderr)
+    );
+    let exp_with: SessionExportResult = serde_json::from_slice(&exported_cli.stdout)?;
+    assert_eq!(exp_with.included_images, 1);
+    assert!(exp_with.included_artifacts >= 2, "{exp_with:?}");
+    assert_eq!(exp_with.excluded.pending_decisions, 1);
+    assert_eq!(exp_with.excluded.active_jobs, 1);
+    assert_eq!(exp_with.excluded.watches, 1);
+    assert!(!exp_with.sensitive_content_warning.is_empty());
+
+    // Inject an unknown third-party field to prove it is ignored and never executed.
+    let mut bundle_json: Value = serde_json::from_slice(&fs::read(&bundle_with)?)?;
+    bundle_json["third_party_cmd"] = json!("echo should-never-run");
+    fs::write(&bundle_with, serde_json::to_vec_pretty(&bundle_json)?)?;
+    let img_sha = bundle_json["images"][0]["sha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let exp_without: SessionExportResult = src_client
+        .request(
+            "session/export",
+            SessionExportParams {
+                session_id: src_session.clone(),
+                output: bundle_without.display().to_string(),
+                include_artifacts: false,
+                through_turn: Some(t2.turn_id.clone()),
+                workspace: Some(src_ws_str.clone()),
+                origin: None,
+            },
+        )
+        .await?;
+    assert_eq!(exp_without.included_images, 0);
+    assert_eq!(exp_without.missing_images.len(), 1);
+    assert_eq!(exp_without.included_artifacts, 0);
+    assert!(exp_without.missing_artifacts.len() >= 2, "{exp_without:?}");
+
+    // Source session remains intact: decision still pending, job still running, watch still active.
+    let src_jobs: JobsListResult = src_client
+        .request(
+            "jobs/list",
+            JobsListParams {
+                session_id: Some(src_session.clone()),
+                state: None,
+                caller: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert!(src_jobs.jobs.iter().any(|j| j.state == "running"));
+
+    // Tear down source daemon and delete source workspace completely.
+    drop(src_sub);
+    drop(src_client);
+    drop(src_guard);
+    fs::remove_dir_all(&src_ws)?;
+    assert!(!src_ws.exists());
+
+    // Start an isolated destination daemon in a fresh workspace with a sentinel file.
+    let dst_root = TempDir::new()?;
+    let (dst_ws, dst_state, _dst_cfg, _dst_guard) =
+        setup_gateway_daemon(&dst_root.path, &gateway.base_url())?;
+    let sentinel = dst_ws.join("keep.txt");
+    fs::write(&sentinel, "untouched\n")?;
+    let dst_sock = daemon::socket_path(&dst_state);
+    let dst_client = RpcClient::connect_unix(
+        &dst_sock,
+        "praxis-r2-dst",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+
+    // 1. Preview via CLI reports unavailable source, missing=0, excluded counts, warning, unknown field, and creates no session.
+    let preview_out = Command::new(bin)
+        .args([
+            "--state-dir",
+            &dst_state.display().to_string(),
+            "import-preview",
+            &bundle_with.display().to_string(),
+            "--workspace",
+            &dst_ws.display().to_string(),
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        preview_out.status.success(),
+        "preview failed: {}",
+        String::from_utf8_lossy(&preview_out.stderr)
+    );
+    let preview: SessionImportPreviewResult = serde_json::from_slice(&preview_out.stdout)?;
+    assert!(!preview.source_workspace_available);
+    assert_eq!(preview.session_count, 1);
+    assert_eq!(preview.included_images, 1);
+    assert!(preview.missing_images.is_empty());
+    assert!(preview.included_artifacts >= 2);
+    assert_eq!(preview.excluded.pending_decisions, 1);
+    assert_eq!(preview.excluded.active_jobs, 1);
+    assert_eq!(preview.excluded.watches, 1);
+    assert!(
+        preview
+            .unknown_fields_ignored
+            .contains(&"third_party_cmd".to_owned())
+    );
+    let sessions_after_preview: SessionsListResult = dst_client
+        .request(
+            "sessions/list",
+            SessionsListParams {
+                all: Some(true),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert!(sessions_after_preview.sessions.is_empty());
+
+    // 2. Cancelling CLI import prompt creates no session.
+    let mut cancel_child = Command::new(bin)
+        .args([
+            "--state-dir",
+            &dst_state.display().to_string(),
+            "import",
+            &bundle_with.display().to_string(),
+            "--workspace",
+            &dst_ws.display().to_string(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    cancel_child.stdin.take().unwrap().write_all(b"n\n")?;
+    let cancel_out = cancel_child.wait_with_output()?;
+    assert!(cancel_out.status.success());
+    assert!(String::from_utf8_lossy(&cancel_out.stdout).contains("cancelled"));
+    let sessions_after_cancel: SessionsListResult = dst_client
+        .request(
+            "sessions/list",
+            SessionsListParams {
+                all: Some(true),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert!(sessions_after_cancel.sessions.is_empty());
+
+    // 3. Confirmed import via CLI creates a fresh session with readable image, artifact, and failed log, and zero live actions.
+    let import_out = Command::new(bin)
+        .args([
+            "--state-dir",
+            &dst_state.display().to_string(),
+            "import",
+            &bundle_with.display().to_string(),
+            "--workspace",
+            &dst_ws.display().to_string(),
+            "--yes",
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        import_out.status.success(),
+        "import failed: {}",
+        String::from_utf8_lossy(&import_out.stderr)
+    );
+    let imported: SessionImportResult = serde_json::from_slice(&import_out.stdout)?;
+    assert_ne!(imported.session_id, src_session);
+    assert_eq!(imported.imported_images, 1);
+    assert!(imported.imported_artifacts >= 2);
+    assert!(
+        imported
+            .unknown_fields_ignored
+            .contains(&"third_party_cmd".to_owned())
+    );
+
+    let blob: SessionBlobResult = dst_client
+        .request(
+            "session/blob",
+            SessionBlobParams {
+                session_id: imported.session_id.clone(),
+                sha256: img_sha.clone(),
+                origin: None,
+            },
+        )
+        .await?;
+    assert_eq!(blob.mime, "image/png");
+    assert_eq!(blob.data, png_b64);
+
+    let arts: ArtifactsListResult = dst_client
+        .request(
+            "artifacts/list",
+            ArtifactsListParams {
+                session_id: imported.session_id.clone(),
+                turn_id: None,
+                caller: None,
+                origin: None,
+            },
+        )
+        .await?;
+    let csv = arts
+        .artifacts
+        .iter()
+        .find(|a| a.name.as_deref() == Some("report.csv"))
+        .expect("imported report.csv must exist");
+    let csv_read: ArtifactReadResult = dst_client
+        .request(
+            "artifacts/read",
+            ArtifactsReadParams {
+                reference: csv.id.clone(),
+                session_id: Some(imported.session_id.clone()),
+                offset: 0,
+                limit: None,
+                caller: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert_eq!(STANDARD.decode(&csv_read.data)?, b"csv,val\n1,2\n");
+
+    let dst_hist: SessionHistoryResult = dst_client
+        .request(
+            "session/history",
+            SessionHistoryParams {
+                session_id: imported.session_id.clone(),
+                after: 0,
+                limit: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert!(
+        dst_hist
+            .events
+            .iter()
+            .any(|e| e.kind == "execution_finished"
+                && e.payload.to_string().contains("boom failure detail"))
+    );
+    for forbidden in [
+        "decision_opened",
+        "decision_resolved",
+        "question_asked",
+        "job_started",
+        "job_exited",
+        "inbox_queued",
+        "mode_changed",
+        "sandbox_changed",
+    ] {
+        assert!(
+            dst_hist.events.iter().all(|e| e.kind != forbidden),
+            "forbidden event {forbidden} leaked into imported session"
+        );
+    }
+    assert!(
+        dst_hist
+            .events
+            .iter()
+            .all(|e| e.payload.get("origin").is_none())
+    );
+    let dst_jobs: JobsListResult = dst_client
+        .request(
+            "jobs/list",
+            JobsListParams {
+                session_id: Some(imported.session_id.clone()),
+                state: None,
+                caller: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert!(dst_jobs.jobs.is_empty());
+    let dst_watches: SessionWatchesResult = dst_client
+        .request(
+            "session/watches",
+            SessionWatchesParams {
+                session_id: imported.session_id.clone(),
+                origin: None,
+            },
+        )
+        .await?;
+    assert!(dst_watches.watches.is_empty());
+    let dst_pending: SessionPendingResult = dst_client
+        .request(
+            "session/pending",
+            SessionIdParams {
+                session_id: imported.session_id.clone(),
+                workspace: None,
+                config: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert!(dst_pending.pending.is_empty());
+    assert_eq!(fs::read_to_string(&sentinel)?, "untouched\n");
+    assert_eq!(fs::read_dir(&dst_ws)?.count(), 1);
+
+    // 4. Bundle exported without artifacts previews missing attachments and imports cleanly without dangling blobs.
+    let dst_ws_str = dst_ws.display().to_string();
+    let preview_no: SessionImportPreviewResult = dst_client
+        .request(
+            "session/importPreview",
+            SessionImportPreviewParams {
+                source: bundle_without.display().to_string(),
+                workspace: dst_ws_str.clone(),
+                origin: None,
+            },
+        )
+        .await?;
+    assert_eq!(preview_no.included_images, 0);
+    assert_eq!(preview_no.missing_images.len(), 1);
+    assert_eq!(preview_no.included_artifacts, 0);
+    assert!(preview_no.missing_artifacts.len() >= 2);
+
+    let imported_no: SessionImportResult = dst_client
+        .request(
+            "session/import",
+            SessionImportParams {
+                source: bundle_without.display().to_string(),
+                workspace: dst_ws_str,
+                origin: None,
+            },
+        )
+        .await?;
+    assert_eq!(imported_no.imported_images, 0);
+    assert_eq!(imported_no.missing_images.len(), 1);
+    assert_eq!(imported_no.imported_artifacts, 0);
+    assert!(imported_no.missing_artifacts.len() >= 2);
+    let arts_no: ArtifactsListResult = dst_client
+        .request(
+            "artifacts/list",
+            ArtifactsListParams {
+                session_id: imported_no.session_id.clone(),
+                turn_id: None,
+                caller: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert!(arts_no.artifacts.is_empty());
+    let dst_hist_no: SessionHistoryResult = dst_client
+        .request(
+            "session/history",
+            SessionHistoryParams {
+                session_id: imported_no.session_id,
+                after: 0,
+                limit: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert!(
+        dst_hist_no
+            .events
+            .iter()
+            .any(|e| { e.kind == "artifact_added" && e.payload["missing"] == json!(true) })
+    );
+    Ok(())
+}

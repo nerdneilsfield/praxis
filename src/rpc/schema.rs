@@ -299,6 +299,30 @@ pub fn document() -> Value {
     add("session/blob", p, r);
 
     let p = generator
+        .subschema_for::<types::SessionExportParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::SessionExportResult>()
+        .to_value();
+    add("session/export", p, r);
+
+    let p = generator
+        .subschema_for::<types::SessionImportPreviewParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::SessionImportPreviewResult>()
+        .to_value();
+    add("session/importPreview", p, r);
+
+    let p = generator
+        .subschema_for::<types::SessionImportParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::SessionImportResult>()
+        .to_value();
+    add("session/import", p, r);
+
+    let p = generator
         .subschema_for::<types::ModelsListParams>()
         .to_value();
     add("models/list", p, json!({ "type": "object" }));

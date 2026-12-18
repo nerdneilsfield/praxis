@@ -289,6 +289,27 @@ enum Action {
         #[command(subcommand)]
         op: SessionOp,
     },
+    /// Preview importing a portable session bundle without creating a session
+    #[cfg(feature = "local")]
+    ImportPreview {
+        source: std::path::PathBuf,
+        #[arg(long)]
+        workspace: Option<std::path::PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Import a portable session bundle as a new session
+    #[cfg(feature = "local")]
+    Import {
+        source: std::path::PathBuf,
+        #[arg(long)]
+        workspace: Option<std::path::PathBuf>,
+        /// Skip interactive preview confirmation
+        #[arg(short = 'y', long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// List available models
     #[cfg(feature = "local")]
     Models {
@@ -553,6 +574,22 @@ enum SessionOp {
         reference: Option<String>,
         #[arg(short, long, requires = "reference")]
         output: Option<std::path::PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export readable history to a portable bundle
+    Export {
+        #[arg(short, long)]
+        output: std::path::PathBuf,
+        /// Include reachable images and artifacts in the bundle
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        include_artifacts: bool,
+        /// Exclude images and artifacts (metadata only)
+        #[arg(long, conflicts_with = "include_artifacts")]
+        no_artifacts: bool,
+        /// Limit export scope through this turn id
+        #[arg(long)]
+        through_turn: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -1371,6 +1408,23 @@ fn cli() -> Result<ExitCode> {
         Action::Exec(args) => return exec_command(&global, &target, args),
         #[cfg(feature = "local")]
         Action::Session { id, op } => return session_command(&global, &target, &id, op),
+        #[cfg(feature = "local")]
+        Action::ImportPreview {
+            source,
+            workspace,
+            json,
+        } => {
+            return import_preview_command(&global, &target, &source, workspace.as_deref(), json);
+        }
+        #[cfg(feature = "local")]
+        Action::Import {
+            source,
+            workspace,
+            yes,
+            json,
+        } => {
+            return import_command(&global, &target, &source, workspace.as_deref(), yes, json);
+        }
         Action::Sessions { all, json } => sessions(&global, &target, all, json)?,
         #[cfg(feature = "local")]
         Action::Groups => groups(&global, &target)?,
@@ -2561,6 +2615,50 @@ fn session_command(
                     .map_err(rpc_error)?;
                 out(res.session_id)?;
             }
+            Export {
+                output,
+                include_artifacts,
+                no_artifacts,
+                through_turn,
+                json,
+            } => {
+                let abs = std::path::absolute(&output)?;
+                let res: praxis::rpc::types::SessionExportResult = client
+                    .request(
+                        "session/export",
+                        praxis::rpc::types::SessionExportParams {
+                            session_id: id.to_owned(),
+                            output: abs.display().to_string(),
+                            include_artifacts: include_artifacts && !no_artifacts,
+                            through_turn,
+                            workspace: None,
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)?;
+                if json {
+                    out_json(&serde_json::to_value(&res)?)?;
+                } else {
+                    out(format!(
+                        "exported {}\nmessages: {}  events: {}  images: {} (missing {})  artifacts: {} (missing {})\nexcluded: decisions={} jobs={} inbox={} watches={} schedules={} permissions={}\n{}",
+                        res.output,
+                        res.message_count,
+                        res.event_count,
+                        res.included_images,
+                        res.missing_images.len(),
+                        res.included_artifacts,
+                        res.missing_artifacts.len(),
+                        res.excluded.pending_decisions,
+                        res.excluded.active_jobs,
+                        res.excluded.pending_inbox,
+                        res.excluded.watches,
+                        res.excluded.schedules,
+                        res.excluded.permissions,
+                        res.sensitive_content_warning
+                    ))?;
+                }
+            }
             Attach { after } => exec::attach_rpc(target, client, id, after).await?,
             Delivery { seq, json } => {
                 let res: praxis::rpc::types::AgentSendResult = client
@@ -2981,4 +3079,167 @@ fn schedule_command(global: &Global, target: &RpcTarget, op: ScheduleAction) -> 
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "local")]
+fn import_preview_text(res: &praxis::rpc::types::SessionImportPreviewResult) -> String {
+    let mut lines = vec![
+        format!(
+            "source: {} ({})",
+            res.source_session_id, res.source_workspace
+        ),
+        format!(
+            "source workspace available: {}",
+            res.source_workspace_available
+        ),
+        format!("target workspace: {}", res.target_workspace),
+        format!(
+            "sessions: {}  messages: {}  events: {}",
+            res.session_count, res.message_count, res.event_count
+        ),
+        format!(
+            "images: {} included, {} missing{}",
+            res.included_images,
+            res.missing_images.len(),
+            if res.missing_images.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", res.missing_images.join(", "))
+            }
+        ),
+        format!(
+            "artifacts: {} included, {} missing{}",
+            res.included_artifacts,
+            res.missing_artifacts.len(),
+            if res.missing_artifacts.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", res.missing_artifacts.join(", "))
+            }
+        ),
+        format!(
+            "excluded: decisions={} jobs={} inbox={} watches={} schedules={} permissions={}",
+            res.excluded.pending_decisions,
+            res.excluded.active_jobs,
+            res.excluded.pending_inbox,
+            res.excluded.watches,
+            res.excluded.schedules,
+            res.excluded.permissions
+        ),
+    ];
+    if !res.unknown_fields_ignored.is_empty() {
+        lines.push(format!(
+            "unknown fields ignored: {}",
+            res.unknown_fields_ignored.join(", ")
+        ));
+    }
+    lines.push(res.sensitive_content_warning.clone());
+    lines.join("\n")
+}
+
+#[cfg(feature = "local")]
+fn resolve_import_target(
+    global: &Global,
+    target: &RpcTarget,
+    workspace: Option<&std::path::Path>,
+) -> Result<String> {
+    if let Some(ws) = workspace {
+        return Ok(std::path::absolute(ws)?.display().to_string());
+    }
+    if let Some(ws) = workspace_arg(global, target, false)? {
+        return Ok(ws);
+    }
+    Ok(std::env::current_dir()?.display().to_string())
+}
+
+#[cfg(feature = "local")]
+fn import_preview_command(
+    global: &Global,
+    target: &RpcTarget,
+    source: &std::path::Path,
+    workspace: Option<&std::path::Path>,
+    json: bool,
+) -> Result<ExitCode> {
+    let source = std::path::absolute(source)?.display().to_string();
+    let workspace = resolve_import_target(global, target, workspace)?;
+    let res: praxis::rpc::types::SessionImportPreviewResult = runtime()?.block_on(async {
+        let client = connect_required_rpc(target, true).await?;
+        client
+            .request(
+                "session/importPreview",
+                praxis::rpc::types::SessionImportPreviewParams {
+                    source,
+                    workspace,
+                    origin: None,
+                },
+            )
+            .await
+            .map_err(rpc_error)
+    })?;
+    if json {
+        out_json(&serde_json::to_value(&res)?)?;
+    } else {
+        out(import_preview_text(&res))?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(feature = "local")]
+fn import_command(
+    global: &Global,
+    target: &RpcTarget,
+    source: &std::path::Path,
+    workspace: Option<&std::path::Path>,
+    yes: bool,
+    json: bool,
+) -> Result<ExitCode> {
+    use std::io::Write;
+    let source = std::path::absolute(source)?.display().to_string();
+    let workspace = resolve_import_target(global, target, workspace)?;
+    let rt = runtime()?;
+    if !yes {
+        let preview: praxis::rpc::types::SessionImportPreviewResult = rt.block_on(async {
+            let client = connect_required_rpc(target, true).await?;
+            client
+                .request(
+                    "session/importPreview",
+                    praxis::rpc::types::SessionImportPreviewParams {
+                        source: source.clone(),
+                        workspace: workspace.clone(),
+                        origin: None,
+                    },
+                )
+                .await
+                .map_err(rpc_error)
+        })?;
+        eprintln!("{}", import_preview_text(&preview));
+        eprint!("Import into {}? [y/N]: ", preview.target_workspace);
+        io::stderr().flush()?;
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer)?;
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            out("cancelled")?;
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
+    let res: praxis::rpc::types::SessionImportResult = rt.block_on(async {
+        let client = connect_required_rpc(target, true).await?;
+        client
+            .request(
+                "session/import",
+                praxis::rpc::types::SessionImportParams {
+                    source,
+                    workspace,
+                    origin: None,
+                },
+            )
+            .await
+            .map_err(rpc_error)
+    })?;
+    if json {
+        out_json(&serde_json::to_value(&res)?)?;
+    } else {
+        out(res.session_id)?;
+    }
+    Ok(ExitCode::SUCCESS)
 }

@@ -2026,3 +2026,115 @@ pub struct UiPanelsParams {
 pub struct UiPanelsResult {
     pub panels: Vec<UiPanelInfo>,
 }
+
+/// Counts of live/non-portable items deliberately excluded from a portable export.
+#[derive(Debug, Clone, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ExportExcludedCounts {
+    #[serde(default)]
+    pub pending_decisions: usize,
+    #[serde(default)]
+    pub active_jobs: usize,
+    #[serde(default)]
+    pub pending_inbox: usize,
+    #[serde(default)]
+    pub watches: usize,
+    #[serde(default)]
+    pub schedules: usize,
+    #[serde(default)]
+    pub permissions: usize,
+}
+
+/// Parameters for `session/export`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionExportParams {
+    pub session_id: String,
+    /// Destination bundle path on the daemon host.
+    pub output: String,
+    /// Whether to embed reachable image and artifact bytes in the bundle.
+    #[serde(default)]
+    pub include_artifacts: bool,
+    /// Optional turn id limiting export scope through that turn inclusive.
+    #[serde(default)]
+    pub through_turn: Option<String>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `session/export`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionExportResult {
+    pub output: String,
+    pub session_id: String,
+    pub source_workspace: String,
+    pub event_count: usize,
+    pub message_count: usize,
+    pub included_images: usize,
+    pub missing_images: Vec<String>,
+    pub included_artifacts: usize,
+    pub missing_artifacts: Vec<String>,
+    pub excluded: ExportExcludedCounts,
+    pub sensitive_content_warning: String,
+}
+
+/// Parameters for `session/importPreview`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionImportPreviewParams {
+    /// Source portable bundle path on the daemon host.
+    pub source: String,
+    /// Target workspace directory where the new session would be created.
+    pub workspace: String,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `session/importPreview`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionImportPreviewResult {
+    pub format: String,
+    pub version: u32,
+    pub source_session_id: String,
+    pub source_workspace: String,
+    pub source_workspace_available: bool,
+    pub target_workspace: String,
+    pub session_count: usize,
+    pub event_count: usize,
+    pub message_count: usize,
+    pub included_images: usize,
+    pub missing_images: Vec<String>,
+    pub included_artifacts: usize,
+    pub missing_artifacts: Vec<String>,
+    pub excluded: ExportExcludedCounts,
+    pub sensitive_content_warning: String,
+    #[serde(default)]
+    pub unknown_fields_ignored: Vec<String>,
+}
+
+/// Parameters for `session/import`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionImportParams {
+    /// Source portable bundle path on the daemon host.
+    pub source: String,
+    /// Target workspace directory where the new session is created.
+    pub workspace: String,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `session/import`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionImportResult {
+    pub session_id: String,
+    pub source_session_id: String,
+    pub source_workspace: String,
+    pub target_workspace: String,
+    pub event_count: usize,
+    pub imported_images: usize,
+    pub missing_images: Vec<String>,
+    pub imported_artifacts: usize,
+    pub missing_artifacts: Vec<String>,
+    pub excluded: ExportExcludedCounts,
+    #[serde(default)]
+    pub unknown_fields_ignored: Vec<String>,
+}

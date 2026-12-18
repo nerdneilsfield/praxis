@@ -1,0 +1,926 @@
+//! Portable session export, preview, and safe import into a fresh session identity.
+//!
+//! Exports only user-readable history and explicitly requested reachable attachments.
+//! Never exports credentials, config paths, original permissions, pending decisions or
+//! questions, pending inbox commands, watches, schedules, or running jobs/processes.
+
+use crate::{
+    Result,
+    config::{SessionConfig, project_root},
+    history,
+    images::ImageRef,
+    rpc::types::{
+        ExportExcludedCounts, SessionExportParams, SessionExportResult, SessionImportPreviewResult,
+        SessionImportResult,
+    },
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+pub const BUNDLE_FORMAT: &str = "praxis-session-export";
+pub const BUNDLE_VERSION: u32 = 1;
+const SENSITIVE_CONTENT_WARNING: &str =
+    "导出内容可能包含业务敏感文本，请确认范围和目标工作区；不会自动发往外部。";
+
+const KNOWN_BUNDLE_FIELDS: &[&str] = &[
+    "format",
+    "version",
+    "exported_at",
+    "source_session_id",
+    "source_workspace",
+    "include_artifacts",
+    "through_turn",
+    "through_seq",
+    "events",
+    "images",
+    "artifacts",
+    "excluded",
+    "sensitive_content_warning",
+];
+
+const EXPORTABLE_EVENT_KINDS: &[&str] = &[
+    "turn_started",
+    "turn_finished",
+    "turn_failed",
+    "turn_cancelled",
+    "user_message",
+    "model_output",
+    "tool_images",
+    "execution_started",
+    "execution_finished",
+    "context_fold",
+    "context_compact",
+    "goal_set",
+    "goal_done",
+    "goal_cleared",
+    "todo_updated",
+    "message_pinned",
+    "message_unpinned",
+    "artifact_added",
+    "result_published",
+    "agent_report",
+    "session_notice",
+    "ui_panel",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PortableBundle {
+    format: String,
+    version: u32,
+    exported_at: i64,
+    source_session_id: String,
+    source_workspace: String,
+    include_artifacts: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    through_turn: Option<String>,
+    through_seq: i64,
+    events: Vec<PortableEvent>,
+    #[serde(default)]
+    images: Vec<PortableImage>,
+    #[serde(default)]
+    artifacts: Vec<PortableArtifact>,
+    #[serde(default)]
+    excluded: ExportExcludedCounts,
+    #[serde(default)]
+    sensitive_content_warning: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PortableEvent {
+    seq: i64,
+    turn_id: String,
+    kind: String,
+    payload: Value,
+    #[serde(default)]
+    at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PortableImage {
+    sha256: String,
+    mime: String,
+    width: u32,
+    height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    included: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    data_base64: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PortableArtifact {
+    id: String,
+    size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_at: Option<i64>,
+    extension: String,
+    included: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    data_base64: Option<String>,
+}
+
+fn is_valid_sha256(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn image_ext(mime: &str) -> Result<&'static str> {
+    match mime {
+        "image/png" => Ok("png"),
+        "image/jpeg" => Ok("jpg"),
+        "image/gif" => Ok("gif"),
+        "image/webp" => Ok("webp"),
+        other => Err(format!("unsupported image mime in bundle: {other}").into()),
+    }
+}
+
+fn safe_extension(path: &str) -> String {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("bin");
+    if !ext.is_empty() && ext.len() <= 16 && ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        ext.to_ascii_lowercase()
+    } else {
+        "bin".to_owned()
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn count_messages(events: &[PortableEvent]) -> usize {
+    events
+        .iter()
+        .filter(|e| {
+            e.kind == "user_message"
+                || (e.kind == "model_output"
+                    && e.payload
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(|i| i["type"] == "message")))
+        })
+        .count()
+}
+
+fn strip_origin(payload: &mut Value) {
+    if let Some(obj) = payload.as_object_mut() {
+        obj.remove("origin");
+    }
+}
+
+fn collect_event_images(events: &[PortableEvent]) -> BTreeMap<String, ImageRef> {
+    let mut images = BTreeMap::new();
+    for event in events {
+        if !matches!(event.kind.as_str(), "user_message" | "tool_images") {
+            continue;
+        }
+        let Some(items) = event.payload["images"].as_array() else {
+            continue;
+        };
+        for item in items {
+            if let Ok(img) = serde_json::from_value::<ImageRef>(item.clone()) {
+                images.entry(img.sha256.clone()).or_insert(img);
+            }
+        }
+    }
+    images
+}
+
+fn collect_event_artifact_ids(events: &[PortableEvent]) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    for event in events {
+        match event.kind.as_str() {
+            "artifact_added" => {
+                if let Some(id) = event.payload["id"].as_str() {
+                    ids.insert(id.to_owned());
+                }
+            }
+            "execution_finished" => {
+                if let Some(raw) = event.payload["output"].as_str()
+                    && let Ok(parsed) = serde_json::from_str::<Value>(raw)
+                    && let Some(id) = parsed["outputId"].as_str()
+                {
+                    ids.insert(id.to_owned());
+                }
+            }
+            "result_published" => {
+                if let Some(items) = event.payload["artifacts"].as_array() {
+                    for item in items {
+                        if let Some(id) = item["id"].as_str() {
+                            ids.insert(id.to_owned());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    ids
+}
+
+fn resolve_through_seq(
+    db: &rusqlite::Connection,
+    session_id: &str,
+    through_turn: Option<&str>,
+) -> Result<i64> {
+    let Some(turn) = through_turn else {
+        return Ok(db.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id=?1",
+            [session_id],
+            |r| r.get(0),
+        )?);
+    };
+    let end: Option<i64> = db
+        .query_row(
+            "SELECT MAX(seq) FROM events WHERE session_id=?1 AND turn_id=?2",
+            params![session_id, turn],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    end.ok_or_else(|| format!("unknown turn {turn}").into())
+}
+
+fn excluded_counts(
+    db: &rusqlite::Connection,
+    state: &Path,
+    session_id: &str,
+) -> Result<ExportExcludedCounts> {
+    let mut opened = HashSet::new();
+    let mut resolved = HashSet::new();
+    let mut permissions = 0usize;
+    let mut stmt = db.prepare(
+        "SELECT kind, payload FROM events
+         WHERE session_id=?1 AND kind IN ('decision_opened','decision_resolved','mode_changed','sandbox_changed')",
+    )?;
+    let rows = stmt.query_map([session_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (kind, raw) = row?;
+        match kind.as_str() {
+            "decision_opened" => {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw)
+                    && let Some(id) = v["decision_id"].as_str()
+                {
+                    opened.insert(id.to_owned());
+                }
+            }
+            "decision_resolved" => {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw)
+                    && let Some(id) = v["decision_id"].as_str()
+                {
+                    resolved.insert(id.to_owned());
+                }
+            }
+            "mode_changed" | "sandbox_changed" => permissions += 1,
+            _ => {}
+        }
+    }
+    let pending_decisions = opened.difference(&resolved).count();
+    let active_jobs: i64 = db.query_row(
+        "SELECT COUNT(*) FROM jobs WHERE session_id=?1 AND state IN ('starting','running')",
+        [session_id],
+        |r| r.get(0),
+    )?;
+    let watches: i64 = db.query_row(
+        "SELECT COUNT(*) FROM watches WHERE holder=?1 OR target=?1",
+        [session_id],
+        |r| r.get(0),
+    )?;
+    let schedules: i64 = db.query_row(
+        "SELECT COUNT(*) FROM schedules WHERE session_id=?1",
+        [session_id],
+        |r| r.get(0),
+    )?;
+    let pending_inbox = history::pending_inbox(state, session_id).map_or(0, |rows| rows.len());
+    Ok(ExportExcludedCounts {
+        pending_decisions,
+        active_jobs: active_jobs.max(0) as usize,
+        pending_inbox,
+        watches: watches.max(0) as usize,
+        schedules: schedules.max(0) as usize,
+        permissions,
+    })
+}
+
+fn atomic_write_json(output: &Path, bundle: &PortableBundle) -> Result<()> {
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    let bytes = serde_json::to_vec_pretty(bundle)?;
+    temp.write_all(&bytes)?;
+    temp.write_all(b"\n")?;
+    temp.as_file().sync_all()?;
+    temp.persist(output).map_err(|e| e.error)?;
+    Ok(())
+}
+
+fn read_bundle(source: &Path) -> Result<(PortableBundle, Vec<String>)> {
+    let raw = fs::read(source)?;
+    let value: Value =
+        serde_json::from_slice(&raw).map_err(|e| format!("invalid portable bundle JSON: {e}"))?;
+    let Some(obj) = value.as_object() else {
+        return Err("portable bundle must be a JSON object".into());
+    };
+    let unknown_fields_ignored: Vec<String> = obj
+        .keys()
+        .filter(|k| !KNOWN_BUNDLE_FIELDS.contains(&k.as_str()))
+        .cloned()
+        .collect();
+    let bundle: PortableBundle = serde_json::from_value(value)
+        .map_err(|e| format!("invalid portable bundle fields: {e}"))?;
+    if bundle.format != BUNDLE_FORMAT {
+        return Err(format!("unsupported bundle format {}", bundle.format).into());
+    }
+    if bundle.version != BUNDLE_VERSION {
+        return Err(format!("unsupported bundle version {}", bundle.version).into());
+    }
+    Ok((bundle, unknown_fields_ignored))
+}
+
+/// Export readable history and optional reachable attachments without touching the source session.
+pub(crate) fn export_session(
+    state: &Path,
+    params: &SessionExportParams,
+) -> Result<SessionExportResult> {
+    let db = history::open_state(state)?;
+    let source_workspace: String = db
+        .query_row(
+            "SELECT workspace FROM sessions WHERE id=?1",
+            [&params.session_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| format!("unknown session {}", params.session_id))?;
+    let through_seq = resolve_through_seq(&db, &params.session_id, params.through_turn.as_deref())?;
+    let mut stmt = db.prepare(
+        "SELECT seq, turn_id, kind, payload, at FROM events
+         WHERE session_id=?1 AND seq<=?2 ORDER BY seq ASC",
+    )?;
+    let raw_events = stmt
+        .query_map(params![&params.session_id, through_seq], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut finished_calls = HashSet::new();
+    for (_, turn_id, kind, raw, _) in &raw_events {
+        if kind == "execution_finished"
+            && let Ok(v) = serde_json::from_str::<Value>(raw)
+            && let Some(call_id) = v["call_id"].as_str()
+        {
+            finished_calls.insert((turn_id.clone(), call_id.to_owned()));
+        }
+    }
+
+    let mut events = Vec::new();
+    let mut kept_seqs = HashSet::new();
+    for (seq, turn_id, kind, raw, at) in raw_events {
+        if !EXPORTABLE_EVENT_KINDS.contains(&kind.as_str()) {
+            continue;
+        }
+        let mut payload: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        if kind == "execution_started" {
+            let Some(call_id) = payload["call_id"].as_str() else {
+                continue;
+            };
+            if !finished_calls.contains(&(turn_id.clone(), call_id.to_owned())) {
+                continue;
+            }
+        }
+        if matches!(kind.as_str(), "message_pinned" | "message_unpinned") {
+            let Some(target_seq) = payload["source_seq"].as_i64() else {
+                continue;
+            };
+            if !kept_seqs.contains(&target_seq) {
+                continue;
+            }
+        }
+        strip_origin(&mut payload);
+        kept_seqs.insert(seq);
+        events.push(PortableEvent {
+            seq,
+            turn_id,
+            kind,
+            payload,
+            at,
+        });
+    }
+
+    let image_refs = collect_event_images(&events);
+    let mut images = Vec::new();
+    let mut included_images = 0usize;
+    let mut missing_images = Vec::new();
+    for img in image_refs.into_values() {
+        let mut data_base64 = None;
+        let mut included = false;
+        if params.include_artifacts
+            && let Ok(bytes) = fs::read(img.path(state))
+        {
+            data_base64 = Some(STANDARD.encode(&bytes));
+            included = true;
+            included_images += 1;
+        } else {
+            missing_images.push(img.name.clone().unwrap_or_else(|| img.sha256.clone()));
+        }
+        images.push(PortableImage {
+            sha256: img.sha256,
+            mime: img.mime,
+            width: img.width,
+            height: img.height,
+            name: img.name,
+            included,
+            data_base64,
+        });
+    }
+
+    let artifact_ids = collect_event_artifact_ids(&events);
+    let mut artifacts = Vec::new();
+    let mut included_artifacts = 0usize;
+    let mut missing_artifacts = Vec::new();
+    for id in artifact_ids {
+        let Some(row) = history::get_artifact(state, &params.session_id, &id)? else {
+            continue;
+        };
+        let label = row.name.clone().unwrap_or_else(|| row.id.clone());
+        let mut data_base64 = None;
+        let mut included = false;
+        if params.include_artifacts
+            && let Ok(bytes) = fs::read(state.join(&row.path))
+        {
+            data_base64 = Some(STANDARD.encode(&bytes));
+            included = true;
+            included_artifacts += 1;
+        } else {
+            missing_artifacts.push(label);
+        }
+        artifacts.push(PortableArtifact {
+            id: row.id,
+            size: row.size,
+            name: row.name,
+            mime: row.mime,
+            turn_id: row.turn_id,
+            sha256: row.sha256,
+            created_at: row.created_at,
+            extension: safe_extension(&row.path),
+            included,
+            data_base64,
+        });
+    }
+
+    let excluded = excluded_counts(&db, state, &params.session_id)?;
+    let message_count = count_messages(&events);
+    let event_count = events.len();
+    let bundle = PortableBundle {
+        format: BUNDLE_FORMAT.to_owned(),
+        version: BUNDLE_VERSION,
+        exported_at: crate::schedule::now_millis(),
+        source_session_id: params.session_id.clone(),
+        source_workspace: source_workspace.clone(),
+        include_artifacts: params.include_artifacts,
+        through_turn: params.through_turn.clone(),
+        through_seq,
+        events,
+        images,
+        artifacts,
+        excluded: excluded.clone(),
+        sensitive_content_warning: SENSITIVE_CONTENT_WARNING.to_owned(),
+    };
+    let output_path = PathBuf::from(&params.output);
+    atomic_write_json(&output_path, &bundle)?;
+
+    Ok(SessionExportResult {
+        output: output_path.display().to_string(),
+        session_id: params.session_id.clone(),
+        source_workspace,
+        event_count,
+        message_count,
+        included_images,
+        missing_images,
+        included_artifacts,
+        missing_artifacts,
+        excluded,
+        sensitive_content_warning: SENSITIVE_CONTENT_WARNING.to_owned(),
+    })
+}
+
+/// Preview what importing `source` into `target_workspace` would create, with zero side effects.
+pub(crate) fn preview_import(
+    source: &Path,
+    target_workspace: &Path,
+) -> Result<SessionImportPreviewResult> {
+    let (bundle, unknown_fields_ignored) = read_bundle(source)?;
+    let mut included_images = 0usize;
+    let mut missing_images = Vec::new();
+    for img in &bundle.images {
+        if img.included && img.data_base64.is_some() {
+            included_images += 1;
+        } else {
+            missing_images.push(img.name.clone().unwrap_or_else(|| img.sha256.clone()));
+        }
+    }
+    let mut included_artifacts = 0usize;
+    let mut missing_artifacts = Vec::new();
+    for art in &bundle.artifacts {
+        if art.included && art.data_base64.is_some() {
+            included_artifacts += 1;
+        } else {
+            missing_artifacts.push(art.name.clone().unwrap_or_else(|| art.id.clone()));
+        }
+    }
+    let target = target_workspace
+        .canonicalize()
+        .unwrap_or_else(|_| target_workspace.to_path_buf());
+    let warning = if bundle.sensitive_content_warning.is_empty() {
+        SENSITIVE_CONTENT_WARNING.to_owned()
+    } else {
+        bundle.sensitive_content_warning
+    };
+    Ok(SessionImportPreviewResult {
+        format: bundle.format,
+        version: bundle.version,
+        source_session_id: bundle.source_session_id,
+        source_workspace_available: Path::new(&bundle.source_workspace).exists(),
+        source_workspace: bundle.source_workspace,
+        target_workspace: target.display().to_string(),
+        session_count: 1,
+        event_count: bundle.events.len(),
+        message_count: count_messages(&bundle.events),
+        included_images,
+        missing_images,
+        included_artifacts,
+        missing_artifacts,
+        excluded: bundle.excluded,
+        sensitive_content_warning: warning,
+        unknown_fields_ignored,
+    })
+}
+
+fn rewrite_event_payload(
+    kind: &str,
+    payload: &mut Value,
+    artifact_map: &HashMap<String, String>,
+    missing_artifact_ids: &HashSet<String>,
+    seq_map: &HashMap<i64, i64>,
+) -> bool {
+    strip_origin(payload);
+    match kind {
+        "message_pinned" | "message_unpinned" => {
+            let Some(old_seq) = payload["source_seq"].as_i64() else {
+                return false;
+            };
+            let Some(new_seq) = seq_map.get(&old_seq) else {
+                return false;
+            };
+            payload["source_seq"] = json!(new_seq);
+        }
+        "artifact_added" => {
+            if let Some(old_id) = payload["id"].as_str().map(str::to_owned) {
+                if let Some(new_id) = artifact_map.get(&old_id) {
+                    payload["id"] = json!(new_id);
+                } else if missing_artifact_ids.contains(&old_id) {
+                    payload["missing"] = json!(true);
+                }
+            }
+        }
+        "execution_finished" => {
+            if let Some(raw) = payload["output"].as_str()
+                && let Ok(mut parsed) = serde_json::from_str::<Value>(raw)
+                && let Some(old_id) = parsed["outputId"].as_str().map(str::to_owned)
+            {
+                if let Some(new_id) = artifact_map.get(&old_id) {
+                    parsed["outputId"] = json!(new_id);
+                    payload["output"] = json!(parsed.to_string());
+                } else if missing_artifact_ids.contains(&old_id) {
+                    parsed["missing"] = json!(true);
+                    payload["output"] = json!(parsed.to_string());
+                }
+            }
+        }
+        "result_published" => {
+            if let Some(items) = payload["artifacts"].as_array_mut() {
+                for item in items {
+                    if let Some(old_id) = item["id"].as_str().map(str::to_owned) {
+                        if let Some(new_id) = artifact_map.get(&old_id) {
+                            item["id"] = json!(new_id);
+                        } else if missing_artifact_ids.contains(&old_id) {
+                            item["missing"] = json!(true);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+/// Import a portable bundle into `target_workspace` as a brand-new, inactive session.
+/// Never starts turns, restarts jobs, answers questions, restores permissions, or modifies
+/// any file inside `target_workspace`.
+pub(crate) fn import_session(
+    state: &Path,
+    source: &Path,
+    target_workspace: &Path,
+) -> Result<SessionImportResult> {
+    let canonical_ws = target_workspace
+        .canonicalize()
+        .map_err(|e| format!("target workspace {}: {e}", target_workspace.display()))?;
+    if !canonical_ws.is_dir() {
+        return Err(format!(
+            "target workspace {} is not a directory",
+            canonical_ws.display()
+        )
+        .into());
+    }
+    let ws_str = canonical_ws.to_str().ok_or("non UTF-8 workspace path")?;
+    let project = project_root(&canonical_ws)?;
+    let project_str = project.to_str().ok_or("non UTF-8 project path")?;
+
+    let (bundle, unknown_fields_ignored) = read_bundle(source)?;
+
+    // Validate and stage all embedded images before touching SQLite.
+    let mut imported_images = 0usize;
+    let mut missing_images = Vec::new();
+    let mut staged_images = Vec::new();
+    for img in &bundle.images {
+        if !img.included || img.data_base64.is_none() {
+            missing_images.push(img.name.clone().unwrap_or_else(|| img.sha256.clone()));
+            continue;
+        }
+        if !is_valid_sha256(&img.sha256) {
+            return Err(format!("invalid image sha256 in bundle: {}", img.sha256).into());
+        }
+        let ext = image_ext(&img.mime)?;
+        let bytes = STANDARD
+            .decode(img.data_base64.as_deref().unwrap())
+            .map_err(|_| format!("invalid base64 for image {}", img.sha256))?;
+        let actual = sha256_hex(&bytes);
+        if actual != img.sha256 {
+            return Err(format!("image sha256 mismatch for {}", img.sha256).into());
+        }
+        staged_images.push((img.sha256.clone(), ext, bytes));
+    }
+
+    // Validate and stage all embedded artifacts with fresh ids so imports never collide.
+    let mut imported_artifacts = 0usize;
+    let mut missing_artifacts = Vec::new();
+    let mut missing_artifact_ids = HashSet::new();
+    let mut artifact_map = HashMap::new();
+    let mut staged_artifacts = Vec::new();
+    for art in &bundle.artifacts {
+        if !art.included || art.data_base64.is_none() {
+            missing_artifact_ids.insert(art.id.clone());
+            missing_artifacts.push(art.name.clone().unwrap_or_else(|| art.id.clone()));
+            continue;
+        }
+        let bytes = STANDARD
+            .decode(art.data_base64.as_deref().unwrap())
+            .map_err(|_| format!("invalid base64 for artifact {}", art.id))?;
+        let actual_sha = sha256_hex(&bytes);
+        if let Some(expected) = art.sha256.as_deref()
+            && (!is_valid_sha256(expected) || actual_sha != expected)
+        {
+            return Err(format!("artifact sha256 mismatch for {}", art.id).into());
+        }
+        let new_id = history::new_id();
+        let ext = safe_extension(&format!("x.{}", art.extension));
+        let rel_path = format!("artifacts/{new_id}.{ext}");
+        artifact_map.insert(art.id.clone(), new_id.clone());
+        staged_artifacts.push((art, new_id, rel_path, actual_sha, bytes));
+    }
+
+    fs::create_dir_all(state)?;
+    let mut db = history::connect(&state.canonicalize()?)?;
+    let session_id = history::new_id();
+    let snapshot_id = history::new_id();
+    let config_json = serde_json::to_string(&SessionConfig::default())?;
+
+    // Write content-addressed image blobs and fresh artifact files.
+    if !staged_images.is_empty() {
+        let blob_dir = state.join("blobs");
+        fs::create_dir_all(&blob_dir)?;
+        for (sha, ext, bytes) in staged_images {
+            let dest = blob_dir.join(format!("{sha}.{ext}"));
+            if !dest.exists() {
+                fs::write(&dest, bytes)?;
+            }
+            imported_images += 1;
+        }
+    }
+    let mut written_files = Vec::new();
+    if !staged_artifacts.is_empty() {
+        fs::create_dir_all(state.join("artifacts"))?;
+        for (_, _, rel_path, _, bytes) in &staged_artifacts {
+            let dest = state.join(rel_path);
+            fs::write(&dest, bytes)?;
+            written_files.push(dest);
+        }
+    }
+
+    let tx = match db.transaction() {
+        Ok(tx) => tx,
+        Err(e) => {
+            for path in written_files {
+                let _ = fs::remove_file(path);
+            }
+            return Err(e.into());
+        }
+    };
+    let result: Result<usize> = (|| {
+        tx.execute(
+            "INSERT INTO snapshots(id, session_id, body) VALUES (?1, ?2, '{}')",
+            params![snapshot_id, session_id],
+        )?;
+        tx.execute(
+            "INSERT INTO sessions(id, workspace, project, config, snapshot_id, parent_session)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+            params![session_id, ws_str, project_str, config_json, snapshot_id],
+        )?;
+
+        let mut seq_map = HashMap::new();
+        let mut next_seq = 0i64;
+        for event in &bundle.events {
+            if !EXPORTABLE_EVENT_KINDS.contains(&event.kind.as_str()) {
+                continue;
+            }
+            let mut payload = event.payload.clone();
+            if !rewrite_event_payload(
+                &event.kind,
+                &mut payload,
+                &artifact_map,
+                &missing_artifact_ids,
+                &seq_map,
+            ) {
+                continue;
+            }
+            next_seq += 1;
+            let at = if event.at.is_empty() {
+                chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
+            } else {
+                event.at.clone()
+            };
+            tx.execute(
+                "INSERT INTO events(session_id, seq, turn_id, kind, payload, at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    session_id,
+                    next_seq,
+                    event.turn_id,
+                    event.kind,
+                    payload.to_string(),
+                    at
+                ],
+            )?;
+            seq_map.insert(event.seq, next_seq);
+        }
+
+        for (art, new_id, rel_path, actual_sha, bytes) in &staged_artifacts {
+            tx.execute(
+                "INSERT INTO artifacts(id, session_id, path, size, name, mime, turn_id, sha256, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    new_id,
+                    session_id,
+                    rel_path,
+                    bytes.len() as i64,
+                    art.name,
+                    art.mime,
+                    art.turn_id,
+                    actual_sha,
+                    art.created_at,
+                ],
+            )?;
+            imported_artifacts += 1;
+        }
+
+        tx.execute(
+            "UPDATE sessions SET read_through=?2 WHERE id=?1",
+            params![session_id, next_seq],
+        )?;
+        tx.commit()?;
+        Ok(next_seq as usize)
+    })();
+
+    let event_count = match result {
+        Ok(count) => count,
+        Err(e) => {
+            for path in written_files {
+                let _ = fs::remove_file(path);
+            }
+            return Err(e);
+        }
+    };
+
+    Ok(SessionImportResult {
+        session_id,
+        source_session_id: bundle.source_session_id,
+        source_workspace: bundle.source_workspace,
+        target_workspace: ws_str.to_owned(),
+        event_count,
+        imported_images,
+        missing_images,
+        imported_artifacts,
+        missing_artifacts,
+        excluded: bundle.excluded,
+        unknown_fields_ignored,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_rejects_bad_version_and_sha256_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let state = dir.path().join("state");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&state).unwrap();
+
+        let bad_ver = dir.path().join("bad_ver.json");
+        fs::write(
+            &bad_ver,
+            serde_json::to_vec(&json!({
+                "format": BUNDLE_FORMAT,
+                "version": 99,
+                "exported_at": 0,
+                "source_session_id": "s1",
+                "source_workspace": "/missing",
+                "include_artifacts": true,
+                "through_seq": 0,
+                "events": [],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            preview_import(&bad_ver, &ws)
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported bundle version")
+        );
+
+        let bad_sha = dir.path().join("bad_sha.json");
+        fs::write(
+            &bad_sha,
+            serde_json::to_vec(&json!({
+                "format": BUNDLE_FORMAT,
+                "version": BUNDLE_VERSION,
+                "exported_at": 0,
+                "source_session_id": "s1",
+                "source_workspace": "/missing",
+                "include_artifacts": true,
+                "through_seq": 0,
+                "events": [],
+                "images": [{
+                    "sha256": "0".repeat(64),
+                    "mime": "image/png",
+                    "width": 1,
+                    "height": 1,
+                    "included": true,
+                    "data_base64": STANDARD.encode(b"tampered"),
+                }],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            import_session(&state, &bad_sha, &ws)
+                .unwrap_err()
+                .to_string()
+                .contains("sha256 mismatch")
+        );
+    }
+}

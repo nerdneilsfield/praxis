@@ -19,8 +19,10 @@ use super::{
         ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult, SessionBlobParams,
         SessionBlobResult, SessionBtwCancelParams, SessionBtwParams, SessionBtwResult,
         SessionCreateParams, SessionCreateResult, SessionDiscardResult, SessionEnqueueParams,
-        SessionEvent, SessionForkParams, SessionForkResult, SessionHistoryPageParams,
-        SessionHistoryPageResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
+        SessionEvent, SessionExportParams, SessionExportResult, SessionForkParams,
+        SessionForkResult, SessionHistoryPageParams, SessionHistoryPageResult,
+        SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionImportParams,
+        SessionImportPreviewParams, SessionImportPreviewResult, SessionImportResult,
         SessionNameParams, SessionNameResult, SessionPeerControlParams, SessionPeerStatusResult,
         SessionPeersResult, SessionPendingResult, SessionQuestionReplyParams, SessionReplyResult,
         SessionResolveParams, SessionResolveResult, SessionRevertResult, SessionRunState,
@@ -2788,6 +2790,46 @@ pub(super) fn ui_panels(
         .filter_map(|row| serde_json::from_value::<UiPanelInfo>(row).ok())
         .collect();
     Ok(UiPanelsResult { panels })
+}
+
+pub(super) fn session_export(
+    svc: &Service,
+    params: SessionExportParams,
+) -> std::result::Result<SessionExportResult, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "session/export")?;
+    authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Read,
+        &params.session_id,
+        params.workspace.as_deref(),
+    )?;
+    let output = expand_path(&params.output).display().to_string();
+    let req = SessionExportParams { output, ..params };
+    crate::portable::export_session(&svc.state, &req).map_err(|e| map_op_err(OpError::classify(e)))
+}
+
+pub(super) fn session_import_preview(
+    svc: &Service,
+    params: SessionImportPreviewParams,
+) -> std::result::Result<SessionImportPreviewResult, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "session/importPreview")?;
+    let ws = expand_path(&params.workspace);
+    check_origin(svc, params.origin.as_ref(), Permission::Read, Some(&ws))?;
+    let source = expand_path(&params.source);
+    crate::portable::preview_import(&source, &ws).map_err(|e| map_op_err(OpError::classify(e)))
+}
+
+pub(super) fn session_import(
+    svc: &Service,
+    params: SessionImportParams,
+) -> std::result::Result<SessionImportResult, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "session/import")?;
+    let ws = expand_path(&params.workspace);
+    check_origin(svc, params.origin.as_ref(), Permission::Message, Some(&ws))?;
+    let source = expand_path(&params.source);
+    crate::portable::import_session(&svc.state, &source, &ws)
+        .map_err(|e| map_op_err(OpError::classify(e)))
 }
 
 #[cfg(test)]
