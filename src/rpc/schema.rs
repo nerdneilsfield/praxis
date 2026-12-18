@@ -391,6 +391,12 @@ pub fn document() -> Value {
     add("session/peerHistory", p, r);
 
     let p = generator
+        .subschema_for::<types::CallOutputParams>()
+        .to_value();
+    let r = generator.subschema_for::<types::OutputPage>().to_value();
+    add("session/callOutput", p, r);
+
+    let p = generator
         .subschema_for::<types::AgentSendParams>()
         .to_value();
     let r = generator

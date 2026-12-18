@@ -198,9 +198,37 @@ class Event:
     payload: object = None
 
 
+class CallOutput(str):
+    """前 512 个字符的预览。按完成事件读取同一会话的归档。"""
+
+    def __new__(cls, preview, session_id, seq, output_id):
+        value = super().__new__(cls, preview)
+        value.session_id = session_id
+        value.seq = seq
+        value.outputId = output_id
+        return value
+
+    async def lines(self, *, offset=0, contains=None, limit=50, tail=False):
+        """返回 Page。下一页传 offset=page.nextOffset。"""
+        if self.outputId is None:
+            raise NotFound("没有归档，仅有预览")
+        return _take(Page, await _call(
+            "session.callOutput", session_id=self.session_id, seq=self.seq,
+            offset=offset, contains=contains, limit=limit, tail=tail,
+        ))
+
+    async def tail(self, limit=50):
+        """读取归档最后 limit 行。"""
+        return await self.lines(limit=limit, tail=True)
+
+    async def search(self, text, *, offset=0, limit=50):
+        """从字节 offset 起查找含有指定文本的行。"""
+        return await self.lines(offset=offset, contains=text, limit=limit)
+
+
 @dataclass
 class ToolCall:
-    """已完成的工具调用。output 只保留前 512 个字符。"""
+    """已完成的工具调用。outputId 为 None 时只有预览。"""
 
     seq: int
     turn_id: str
@@ -209,7 +237,10 @@ class ToolCall:
     command: str | None
     exit_code: int | None
     duration_ms: int | None
-    output: str
+    output: CallOutput
+    outputId: str | None
+    truncated: bool
+    failed: bool
     error: str | None = None
     timed_out: bool = False
 
@@ -641,12 +672,12 @@ class Session:
 
     inspect = status
 
-    async def _page(self, after, before, limit, calls, turn_id=None, full=False):
+    async def _page(self, after, before, limit, calls, turn_id=None, full=False, failed=None):
         if not 1 <= limit <= 100:
             raise ValueError("limit must be between 1 and 100")
         return await _call(
             "session.history", session=self._wire_id, after=after,
-            before=before, limit=limit, calls=calls, turn_id=turn_id, full=full,
+            before=before, limit=limit, calls=calls, turn_id=turn_id, full=full, failed=failed,
         )
 
     async def history(self, *, after=None, before=None, limit=20, turn_id=None):
@@ -727,13 +758,17 @@ class Session:
         header = f"{state.name or state.session_id} · {status} · {count} 次调用 · seq {cursor}"
         return "\n".join([header, *filter(None, lines)])
 
-    async def calls(self, *, after=None, before=None, limit=10):
-        """按 history 的分页规则返回已完成的 ToolCall，运行中调用见 inspect().progress。"""
-        rows = await self._page(after, before, limit, True)
-        return [
-            ToolCall(row["seq"], row["turn_id"], row["at"], **row["payload"])
-            for row in rows
-        ]
+    async def calls(self, *, turn_id=None, failed=None, before=None, after=None, limit=10):
+        """先按回合、失败状态筛选已完成调用，再按 history 的规则分页。"""
+        rows = await self._page(after, before, limit, True, turn_id, failed=failed)
+        calls = []
+        for row in rows:
+            data = row["payload"]
+            data["output"] = CallOutput(
+                data["output"], row["session_id"], row["seq"], data["outputId"]
+            )
+            calls.append(ToolCall(row["seq"], row["turn_id"], row["at"], **data))
+        return calls
 
     async def ask(self, text, *, timeout=None):
         """向该会话提问，并在当前代码块里等待回答。timeout 以秒计。

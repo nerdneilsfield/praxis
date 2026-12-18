@@ -119,10 +119,13 @@ pub(crate) enum Request {
         before: Option<i64>,
         limit: i64,
         calls: bool,
+        failed: Option<bool>,
         turn_id: Option<String>,
         #[serde(default)]
         full: bool,
     },
+    #[serde(rename = "session.callOutput")]
+    SessionCallOutput(crate::rpc::types::CallOutputParams),
     #[serde(rename = "session.events")]
     SessionEvents {
         session: String,

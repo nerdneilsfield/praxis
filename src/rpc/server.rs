@@ -200,6 +200,11 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
     );
     register_blocking(
         &mut module,
+        "session/callOutput",
+        handlers::session_call_output,
+    );
+    register_blocking(
+        &mut module,
         "session/peerStatus",
         handlers::session_peer_status,
     );
