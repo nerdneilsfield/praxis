@@ -247,7 +247,10 @@ fn conversation_tools_copy_revert_fork_and_resume() {
     ui.send("\r");
     ui.wait("重载会话配置");
     ui.enter("/status");
-    ui.wait("current session");
+    ui.wait_for(
+        |screen| screen.contains("current session") && screen.contains("q/Esc 关闭"),
+        "status overview",
+    );
     ui.send("q");
     ui.wait_idle();
 

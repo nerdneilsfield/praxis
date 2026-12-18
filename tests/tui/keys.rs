@@ -24,9 +24,9 @@ fn cjk_paste_survives_half_full_and_escape_cycle() {
     let screen = ui.wait("第二行");
     assert!(screen.contains("你好，世界"));
 
-    ui.send("\x05");
+    ui.send("\x1be");
     ui.wait("Esc 收起");
-    ui.send("\x05");
+    ui.send("\x1be");
     ui.wait("Esc 收起");
     ui.send("\x1b");
     let screen = ui.wait("Shift+Enter 换行");
