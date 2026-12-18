@@ -2718,8 +2718,12 @@ async fn escalation_runs_outside_the_sandbox_only_when_approved() -> Result<()> 
     let mut gateway = StubGateway::start()?;
     let (workspace, state, config_path, _guard) =
         setup_gateway_daemon(&root.path, &gateway.base_url())?;
-    // Neither the workspace nor a temporary directory.
-    let outside = Path::new("/dev/shm").join(format!(
+    // A writable directory outside both the workspace and the sandbox's /tmp.
+    #[cfg(target_os = "macos")]
+    let outside_dir = Path::new("/private/var/tmp");
+    #[cfg(not(target_os = "macos"))]
+    let outside_dir = Path::new("/dev/shm");
+    let outside = outside_dir.join(format!(
         "escalate-{}",
         root.path.file_name().unwrap().to_string_lossy()
     ));
@@ -2753,10 +2757,8 @@ async fn escalation_runs_outside_the_sandbox_only_when_approved() -> Result<()> 
     gateway.next_request().await?;
     gateway.respond(call("plain", json!({"command": touch})))?;
     let request = gateway.next_request().await?;
-    assert!(
-        call_output(&request)?.contains("Permission denied"),
-        "{request}"
-    );
+    let denied: Value = serde_json::from_str(&call_output(&request)?)?;
+    assert_ne!(denied["exitCode"].as_i64().unwrap(), 0, "{denied}");
     assert!(!outside.exists());
 
     let escalated = format!("{touch} && praxis host history read --limit 1 > /dev/null && echo ok");

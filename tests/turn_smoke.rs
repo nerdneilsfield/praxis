@@ -599,14 +599,18 @@ fn process_read_reports_end_of_output_apart_from_exit() {
 #[test]
 fn observing_the_leader_exit_leaves_the_rest_of_the_process_group_to_the_turn() {
     let dir = tempfile::tempdir().unwrap();
-    let start = format!(
-        "praxis host process start 'sleep 60 & echo $! > {}' > task; sleep 0.5; praxis host process read $(cut -d '\"' -f4 task)",
-        dir.path().join("pid").display()
-    );
+    // Ask the descendant to acknowledge a file after the leader has exited.
+    // macOS denies kill -0 across sandboxed processes even for a live target.
+    let start = "praxis host process start '(while [ ! -f probe ]; do sleep 0.05; done; echo alive > reply) &' > task; sleep 0.5; praxis host process read $(cut -d '\"' -f4 task)";
     let out = run_calls(
         dir.path(),
         "",
-        vec![sh(&start), sh("kill -0 $(cat pid) && echo alive")],
+        vec![
+            sh(start),
+            sh(
+                "touch probe; for i in {1..30}; do [ -s reply ] && break; sleep 0.05; done; cat reply",
+            ),
+        ],
     );
     assert!(
         out[0]["output"]

@@ -1576,6 +1576,7 @@ pub(crate) fn project_root(workspace: &Path) -> Result<PathBuf> {
     ) else {
         return Ok(workspace.to_path_buf());
     };
+    let resolved = workspace.canonicalize()?;
     let common = PathBuf::from(common);
     let worktrees = match git(&common, &["config", "core.worktree"]) {
         Some(worktree) => vec![common.join(worktree).canonicalize()?],
@@ -1592,13 +1593,11 @@ pub(crate) fn project_root(workspace: &Path) -> Result<PathBuf> {
             .collect()
         }
     };
-    Ok(
-        if worktrees.iter().any(|tree| workspace.starts_with(tree)) {
-            worktrees[0].clone()
-        } else {
-            workspace.to_path_buf()
-        },
-    )
+    Ok(if worktrees.iter().any(|tree| resolved.starts_with(tree)) {
+        worktrees[0].clone()
+    } else {
+        workspace.to_path_buf()
+    })
 }
 
 fn home_dir() -> Result<PathBuf> {

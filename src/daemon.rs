@@ -748,9 +748,30 @@ fn supervise(
             .open(log_path)
             .and_then(|log| {
                 let mut command = ProcessCommand::new(&bridge.command);
+                command.stdin(Stdio::null());
+                // macOS has no PDEATHSIG. Keep the write end in Child.stdin.
+                // The monitor inherits only the read end. exec preserves the
+                // supervised PID and the bridge itself still sees /dev/null.
+                #[cfg(target_os = "macos")]
+                let mut command = {
+                    let mut wrapper = ProcessCommand::new("/bin/sh");
+                    wrapper
+                        .args([
+                            "-c",
+                            r#"
+                        bridge=$$
+                        (read -r _; kill -TERM "$bridge" 2>/dev/null) <&0 &
+                        exec "$@" </dev/null
+                    "#,
+                            "praxis-bridge-watch",
+                        ])
+                        .arg(command.get_program())
+                        .args(command.get_args());
+                    wrapper.stdin(Stdio::piped());
+                    wrapper
+                };
                 command
                     .args(&bridge.args)
-                    .stdin(Stdio::null())
                     .stdout(Stdio::from(log.try_clone()?))
                     .stderr(Stdio::from(log));
                 // `serve()` runs `supervise` on the daemon's long-lived main thread,
