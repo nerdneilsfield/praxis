@@ -4356,13 +4356,16 @@ fn model_can_fork_with_context_and_queue_refine_and_distill() -> Result<()> {
     assert!(started["turn_id"].is_string(), "{started}");
     let request = gateway.request(Duration::from_secs(10))?;
     assert!(has_user(&request, "fork and queue"), "{request}");
-    gateway.respond(python(
-        "fork = await praxis.fork('child first', name='model-fork')\n\
+    gateway.respond(python(&format!(
+        "rewound = await praxis.fork(turn_id={}, boundary='before')\n\
+         print('REWOUND', rewound.boundary, rewound.draft['content'])\n\
+         fork = await praxis.fork('child first', name='model-fork')\n\
          print('FORKNAME', fork.name)\n\
          print('FORKREPLY', await fork.wait())\n\
          print('REFINE', await praxis.refine())\n\
          print('DISTILL', await praxis.distill('save check'))",
-    ))?;
+        started["turn_id"]
+    )))?;
 
     let child = gateway.request(Duration::from_secs(10))?;
     assert!(has_user(&child, "child first"), "{child}");
@@ -4374,6 +4377,10 @@ fn model_can_fork_with_context_and_queue_refine_and_distill() -> Result<()> {
 
     let parent_next = gateway.request(Duration::from_secs(10))?;
     let progress = tool_blob(&parent_next);
+    assert!(
+        progress.contains("REWOUND before fork and queue"),
+        "{progress}"
+    );
     assert!(progress.contains("FORKNAME model-fork"), "{progress}");
     assert!(progress.contains("FORKREPLY child done"), "{progress}");
     assert!(progress.contains("REFINE queued refine"), "{progress}");

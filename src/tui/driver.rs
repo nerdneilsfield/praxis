@@ -189,7 +189,7 @@ enum Msg {
     ProvidersDone(std::result::Result<Vec<popup::PickerRow>, String>),
     ForkDone {
         source_tab: u64,
-        result: std::result::Result<String, String>,
+        result: std::result::Result<(SessionForkResult, Vec<EditorImage>), String>,
         prompt: Option<String>,
         draft: Option<String>,
         from_btw: bool,
@@ -1324,7 +1324,8 @@ impl Driver {
                 btw_req_id,
             } => {
                 match result {
-                    Ok(fork) => {
+                    Ok((result, images)) => {
+                        let fork = result.session_id;
                         if from_btw
                             && let Some(source) = self.app.find(source_tab)
                             && source.btw.pending.is_none()
@@ -1336,12 +1337,20 @@ impl Driver {
                         if prompt.is_some() {
                             self.app.initial = prompt;
                             self.app.initial_literal = true;
+                        } else if let Some(original) = result.draft {
+                            self.app.editor.prepend(&original.content, images);
                         } else if let Some(draft) = draft {
                             self.app.editor.set(&draft);
                         }
                         let short: String = fork.chars().take(8).collect();
                         self.app.notice(if from_btw {
                             format!("已从 /btw 派生新标签页 · {short}")
+                        } else if let Some(boundary) = result.boundary {
+                            let at = match boundary {
+                                crate::rpc::types::ForkBoundary::Before => "回合前",
+                                crate::rpc::types::ForkBoundary::After => "回合后",
+                            };
+                            format!("已分叉 · {short} · {at} · #{}", result.through_seq)
                         } else {
                             format!("已分叉 · {short}")
                         });
@@ -2147,6 +2156,7 @@ impl Driver {
                 }
             }
             Effect::Fork {
+                target: position,
                 session,
                 prompt,
                 btw_turns,
@@ -2161,7 +2171,9 @@ impl Driver {
                             .request(
                                 "session/fork",
                                 SessionForkParams {
-                                    session_id: session,
+                                    turn_id: position.as_ref().map(|t| t.0.clone()),
+                                    boundary: position.map(|t| t.1),
+                                    session_id: session.clone(),
                                     workspace: Some(cfg.workspace.to_string_lossy().into_owned()),
                                     config: cfg_path(&cfg),
                                     origin: None,
@@ -2173,7 +2185,16 @@ impl Driver {
                             )
                             .await
                             .map_err(|e| rpc_error(e).to_string())?;
-                        Ok::<_, String>(forked.session_id)
+                        // A rewound branch does not contain the original message.
+                        let mut images = Vec::new();
+                        if let Some(original) = &forked.draft {
+                            for image in &original.images {
+                                images.push(EditorImage::Inline(
+                                    fetch_blob(&client, &session, image.clone()).await?,
+                                ));
+                            }
+                        }
+                        Ok::<_, String>((forked, images))
                     }
                     .await;
                     let _ = tx.send(Msg::ForkDone {

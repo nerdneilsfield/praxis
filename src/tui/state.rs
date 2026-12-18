@@ -2,6 +2,8 @@
 //! in; changed state and a list of effects for the driver come out. Nothing
 //! here reads a file or a socket.
 
+#[path = "fork.rs"]
+mod fork;
 use super::{
     cell::{self, Cell, Exec, Running},
     commands::{self, BtwCommand, Command, DropTarget, InboxTarget, Query},
@@ -270,6 +272,7 @@ pub enum Effect {
     /// Edit the draft in `$VISUAL` or `$EDITOR`.
     Edit(String),
     Fork {
+        target: Option<(String, crate::rpc::types::ForkBoundary)>,
         session: String,
         prompt: Option<String>,
         btw_turns: Vec<BtwTurn>,
@@ -377,6 +380,7 @@ pub struct Tab {
     pub editor: Editor,
     pub popups: Vec<Popup>,
     pub btw: BtwState,
+    question_turns: HashMap<i64, String>,
     /// The records of the conversation; the first `printed` are in the scrollback.
     pub cells: Vec<Cell>,
     pub rendered: super::view::Timeline,
@@ -496,6 +500,7 @@ impl Tab {
             editor: Editor::new(),
             popups: Vec::new(),
             btw: BtwState::default(),
+            question_turns: HashMap::new(),
             cells: Vec::new(),
             rendered: Default::default(),
             printed: 0,
@@ -844,6 +849,7 @@ impl Tab {
                     .get("images")
                     .and_then(|images| serde_json::from_value(images.clone()).ok())
                     .unwrap_or_default();
+                self.question_turns.insert(event.seq, event.turn.clone());
                 self.push(Cell::User {
                     text: text.to_owned(),
                     seq: Some(event.seq),
@@ -2972,6 +2978,16 @@ impl Tab {
                 Vec::new()
             }
             Popup::Picker(picker) => match key.code {
+                KeyCode::Char(c @ ('f' | 'r'))
+                    if picker.kind == PickerKind::Outline
+                        && key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    let Some(id) = picker.current().map(|row| row.id.clone()) else {
+                        return Vec::new();
+                    };
+                    self.popups.pop();
+                    self.preview_fork(&id, c == 'r')
+                }
                 KeyCode::Esc => {
                     self.popups.pop();
                     Vec::new()
@@ -3009,6 +3025,16 @@ impl Tab {
 
     fn pick(&mut self, kind: PickerKind, id: String) -> Vec<Effect> {
         match kind {
+            PickerKind::Rewind => self.preview_fork(&id, true),
+            PickerKind::Fork(turn, boundary) => vec![Effect::Fork {
+                session: id,
+                target: Some((turn, boundary)),
+                prompt: None,
+                btw_turns: Vec::new(),
+                draft: None,
+                from_btw: false,
+                btw_req_id: None,
+            }],
             PickerKind::Outline => {
                 self.jump_cell = id.parse().ok();
                 Vec::new()
@@ -3064,7 +3090,12 @@ impl Tab {
     }
 
     pub fn open_outline(&mut self) {
-        self.show_picker(PickerKind::Outline, "回复目录", self.outline_rows(), 0);
+        self.show_picker(
+            PickerKind::Outline,
+            "回复目录 · Ctrl+F 分叉 · Ctrl+R 重新提问",
+            self.outline_rows(),
+            0,
+        );
     }
 
     fn outline_rows(&self) -> Vec<PickerRow> {
@@ -3233,6 +3264,7 @@ impl Tab {
         };
         self.popups.retain(|p| !matches!(p, Popup::Btw(_)));
         Ok(vec![Effect::Fork {
+            target: None,
             session,
             prompt,
             btw_turns,
@@ -3566,6 +3598,15 @@ impl Tab {
                 )]
             }
             Command::Search(scope, query) => vec![self.start_search(scope, query)],
+            Command::Rewind => {
+                self.show_picker(
+                    PickerKind::Rewind,
+                    "重新提问 · 选择回复",
+                    self.outline_rows(),
+                    0,
+                );
+                Vec::new()
+            }
             Command::Outline => {
                 self.open_outline();
                 Vec::new()
@@ -3707,6 +3748,7 @@ impl Tab {
             Command::Board => vec![Effect::Board],
             Command::Sessions => vec![Effect::Sessions],
             Command::Fork(prompt) => vec![Effect::Fork {
+                target: None,
                 session: self.session.clone().ok_or("没有活动会话")?,
                 prompt,
                 btw_turns: Vec::new(),

@@ -764,6 +764,7 @@ pub(crate) fn call_artifact(state: &Path, session: &str, seq: i64) -> Result<Pat
         .ok_or_else(|| preview.into())
 }
 
+mod fork;
 mod search;
 pub(crate) use search::search;
 
@@ -2645,76 +2646,7 @@ impl History {
         parent: Option<&str>,
         btw_turns: &[crate::rpc::types::BtwTurn],
     ) -> Result<String> {
-        let tx = self.db.unchecked_transaction()?;
-        let session = new_id();
-        tx.execute(
-            "INSERT INTO sessions(id,workspace,project,config,snapshot_id,parent_session) \
-             SELECT ?1,workspace,project,config,snapshot_id,NULL FROM sessions WHERE id=?2",
-            params![session, self.session],
-        )?;
-        if let Some(parent) = parent {
-            tx.execute(
-                "INSERT INTO session_forks(child,parent) VALUES (?1,?2)",
-                params![session, parent],
-            )?;
-        }
-        tx.execute(
-            "INSERT INTO events(session_id,seq,turn_id,kind,payload,at) \
-             SELECT ?1,seq,turn_id,kind,payload,at FROM events WHERE session_id=?2
-             AND (kind IN ('context_fold','context_compact','goal_set','goal_done','goal_cleared','todo_updated','mode_changed','sandbox_changed') OR turn_id IN
-                 (SELECT turn_id FROM events WHERE session_id=?2 AND (kind IN ('turn_finished','turn_cancelled','turn_failed') OR (kind='execution_finished' AND json_extract(payload,'$.unknown')=1))))
-             AND kind NOT IN ('inbox_queued','inbox_steered','inbox_redirected','inbox_dismissed','model_usage','auto_started','auto_stopped','process_started','process_exited','progress_updated')",
-            params![session, self.session],
-        )?;
-        // Pins open no turn; keep those whose message the fork has.
-        tx.execute(
-            "INSERT INTO events(session_id,seq,turn_id,kind,payload,at) \
-             SELECT ?1,seq,turn_id,kind,payload,at FROM events WHERE session_id=?2
-             AND kind IN ('message_pinned','message_unpinned')
-             AND json_extract(payload,'$.source_seq') IN (SELECT seq FROM events WHERE session_id=?1)",
-            params![session, self.session],
-        )?;
-        tx.execute(
-            "INSERT INTO artifacts(id,session_id,path,size) SELECT id,?1,path,size FROM artifacts WHERE session_id=?2",
-            params![session, self.session],
-        )?;
-        for turn in btw_turns {
-            let turn_id = new_id();
-            insert_event_db(
-                &tx,
-                &session,
-                &turn_id,
-                "turn_started",
-                &json!({"kind": "message"}),
-            )?;
-            insert_event_db(
-                &tx,
-                &session,
-                &turn_id,
-                "user_message",
-                &json!({"role": "user", "content": turn.question}),
-            )?;
-            insert_event_db(
-                &tx,
-                &session,
-                &turn_id,
-                "model_output",
-                &json!([{
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": turn.answer}],
-                }]),
-            )?;
-            insert_event_db(
-                &tx,
-                &session,
-                &turn_id,
-                "turn_finished",
-                &json!({"text": turn.answer}),
-            )?;
-        }
-        tx.commit()?;
-        Ok(session)
+        Ok(self.fork_at(parent, btw_turns, None, None)?.session_id)
     }
 
     /// Hand every event of this session to `sink` as it is written.

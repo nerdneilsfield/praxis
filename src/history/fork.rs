@@ -1,0 +1,207 @@
+use super::{History, Result, insert_event_db, new_id, params};
+use crate::rpc::types::{ForkBoundary, SessionForkResult};
+use serde_json::json;
+
+impl History {
+    pub(crate) fn fork_at(
+        &self,
+        parent: Option<&str>,
+        btw_turns: &[crate::rpc::types::BtwTurn],
+        turn: Option<String>,
+        requested: Option<crate::rpc::types::ForkBoundary>,
+    ) -> Result<crate::rpc::types::SessionForkResult> {
+        let tx = self.db.unchecked_transaction()?;
+        let result = self.fork_position(turn, requested)?;
+        let session = &result.session_id;
+        tx.execute(
+            "INSERT INTO sessions(id,workspace,project,config,snapshot_id,parent_session) \
+             SELECT ?1,workspace,project,config,snapshot_id,NULL FROM sessions WHERE id=?2",
+            params![session, self.session],
+        )?;
+        if let Some(parent) = parent {
+            tx.execute(
+                "INSERT INTO session_forks(child,parent) VALUES (?1,?2)",
+                params![session, parent],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO events(session_id,seq,turn_id,kind,payload,at) \
+             SELECT ?1,seq,turn_id,kind,payload,at FROM events WHERE session_id=?2
+             AND seq<=?3 AND (kind IN ('context_fold','context_compact','goal_set','goal_done','goal_cleared','todo_updated','mode_changed','sandbox_changed') OR turn_id IN
+                 (SELECT turn_id FROM events WHERE session_id=?2 AND seq<=?3 AND (kind IN ('turn_finished','turn_cancelled','turn_failed') OR (kind='execution_finished' AND json_extract(payload,'$.unknown')=1))))
+             AND kind NOT IN ('inbox_queued','inbox_steered','inbox_redirected','inbox_dismissed','model_usage','auto_started','auto_stopped','process_started','process_exited','progress_updated','job_started','job_exited')",
+            params![session, self.session, result.through_seq],
+        )?;
+        // Pins open no turn; keep those whose message the fork has.
+        tx.execute(
+            "INSERT INTO events(session_id,seq,turn_id,kind,payload,at) \
+             SELECT ?1,seq,turn_id,kind,payload,at FROM events WHERE session_id=?2
+             AND seq<=?3 AND kind IN ('message_pinned','message_unpinned')
+             AND json_extract(payload,'$.source_seq') IN (SELECT seq FROM events WHERE session_id=?1)",
+            params![session, self.session, result.through_seq],
+        )?;
+        tx.execute(
+            "INSERT INTO artifacts(id,session_id,path,size,name,mime,turn_id,sha256,created_at) SELECT id,?1,path,size,name,mime,turn_id,sha256,created_at FROM artifacts WHERE session_id=?2
+             AND (?3 OR id IN (SELECT json_extract(payload,'$.id') FROM events WHERE session_id=?1 AND kind='artifact_added') OR id IN (SELECT json_extract(json_extract(payload,'$.output'),'$.outputId')
+             FROM events WHERE session_id=?1 AND kind='execution_finished' AND json_valid(json_extract(payload,'$.output'))))",
+            params![session, self.session, result.turn_id.is_none()],
+        )?;
+        for turn in btw_turns {
+            let turn_id = new_id();
+            insert_event_db(
+                &tx,
+                session,
+                &turn_id,
+                "turn_started",
+                &json!({"kind": "message"}),
+            )?;
+            insert_event_db(
+                &tx,
+                session,
+                &turn_id,
+                "user_message",
+                &json!({"role": "user", "content": turn.question}),
+            )?;
+            insert_event_db(
+                &tx,
+                session,
+                &turn_id,
+                "model_output",
+                &json!([{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": turn.answer}],
+                }]),
+            )?;
+            insert_event_db(
+                &tx,
+                session,
+                &turn_id,
+                "turn_finished",
+                &json!({"text": turn.answer}),
+            )?;
+        }
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn fork_position(
+        &self,
+        turn_id: Option<String>,
+        requested: Option<ForkBoundary>,
+    ) -> Result<SessionForkResult> {
+        let mut result = SessionForkResult {
+            session_id: new_id(),
+            turn_id,
+            boundary: None,
+            through_seq: self.last_seq(),
+            draft: None,
+        };
+        let Some(turn) = &result.turn_id else {
+            return Ok(result);
+        };
+        let (start, end): (i64, Option<i64>) = self.db.query_row(
+            "SELECT min(seq) FILTER (WHERE kind='turn_started'),
+                    max(seq) FILTER (WHERE kind IN ('turn_finished','turn_cancelled','turn_failed'))
+             FROM events WHERE session_id=?1 AND turn_id=?2 HAVING count(*)>0",
+            params![self.session, turn],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if let Some(end) = end
+            && requested != Some(ForkBoundary::Before)
+        {
+            result.boundary = Some(ForkBoundary::After);
+            result.through_seq = end;
+        } else {
+            result.boundary = Some(ForkBoundary::Before);
+            result.through_seq = start - 1;
+            if requested == Some(ForkBoundary::Before) {
+                let raw: String = self.db.query_row(
+                    "SELECT payload FROM events WHERE session_id=?1 AND turn_id=?2
+                     AND kind='user_message' ORDER BY seq LIMIT 1",
+                    params![self.session, turn],
+                    |r| r.get(0),
+                )?;
+                result.draft = Some(serde_json::from_str(&raw)?);
+            }
+        }
+        Ok(result)
+    }
+}
+
+#[test]
+fn historical_fork_scopes_tools_pins_and_compaction() -> Result<()> {
+    use super::{SessionConfig, call_artifact, read};
+    use std::fs;
+    let root = tempfile::tempdir()?;
+    let state = root.path().join("state");
+    let file = root.path().join("work.txt");
+    let mut h = History::create(
+        root.path(),
+        &state,
+        &SessionConfig::default(),
+        &json!({}),
+        None,
+    )?;
+    for id in ["one", "two", "three"] {
+        h.event_in(id, "turn_started", &json!({"kind":"message"}))?;
+        h.event_in(id, "user_message", &json!({"content":id}))?;
+        if id == "two" {
+            h.event_in(id, "user_message", &json!({"content":"steer"}))?;
+        }
+        if id == "three" {
+            h.event_in(id, "context_compact", &json!({"summary":"future"}))?;
+            h.event_in("pin", "message_pinned", &json!({"source_seq":2}))?;
+        }
+        h.event_in(id, "execution_started", &json!({"call_id":id}))?;
+        fs::write(state.join(id), id)?;
+        h.register(id, id, id.len() as u64)?;
+        h.event_in(
+            id,
+            "execution_finished",
+            &json!({"call_id":id,"output":json!({"outputId":id}).to_string()}),
+        )?;
+        h.event_in(id, "turn_finished", &json!({"text":"done"}))?;
+    }
+    fs::write(&file, "future")?;
+    h.event_in("live", "turn_started", &json!({}))?;
+    h.event_in("live", "execution_started", &json!({}))?;
+    let live = h.fork_at(None, &[], Some("live".into()), None)?;
+    assert_eq!(live.boundary, Some(ForkBoundary::Before));
+    assert!(
+        read(&state, &live.session_id, 0)?
+            .iter()
+            .all(|e| e.turn != "live")
+    );
+    let branch = h.fork_at(None, &[], Some("two".into()), None)?;
+    let events = read(&state, &branch.session_id, 0)?;
+    assert!(
+        events
+            .iter()
+            .all(|e| matches!(e.turn.as_str(), "one" | "two"))
+    );
+    let calls: Vec<_> = events
+        .iter()
+        .filter(|e| e.turn == "two" && e.kind.starts_with("execution_"))
+        .collect();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        fs::read_to_string(call_artifact(&state, &branch.session_id, calls[1].seq)?)?,
+        "two"
+    );
+    assert!(super::artifact_path(&h.db, &state, &branch.session_id, "three")?.is_none());
+    let rewind = h.fork_at(None, &[], Some("two".into()), Some(ForkBoundary::Before))?;
+    assert_eq!(rewind.draft.unwrap().content, "two");
+    assert!(
+        read(&state, &rewind.session_id, 0)?
+            .iter()
+            .all(|e| e.turn == "one")
+    );
+    assert!(
+        read(&state, &h.session, 0)?
+            .iter()
+            .any(|e| e.kind == "context_compact")
+    );
+    assert_eq!(fs::read_to_string(file)?, "future");
+    Ok(())
+}

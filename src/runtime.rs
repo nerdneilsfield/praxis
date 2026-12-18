@@ -703,7 +703,12 @@ impl Kernels {
                         Request::AutoStop => {
                             host::respond(stream, stop_auto(history));
                         }
-                        Request::SessionFork { prompt, name } => {
+                        Request::SessionFork {
+                            prompt,
+                            name,
+                            turn_id,
+                            boundary,
+                        } => {
                             let result = if !hosted {
                                 Err(host::failure(
                                     "denied",
@@ -715,6 +720,8 @@ impl Kernels {
                                         &history.state,
                                         "session/fork",
                                         SessionForkParams {
+                                            turn_id,
+                                            boundary,
                                             session_id: history.session.clone(),
                                             workspace: Some(
                                                 history.workspace.to_string_lossy().into_owned(),
@@ -729,7 +736,7 @@ impl Kernels {
                                             btw_turns: Vec::new(),
                                         },
                                     )
-                                    .map(|res| json!({"session_id": res.session_id}))
+                                    .map(|res| json!(res))
                                 })
                             };
                             host::respond(stream, result);

@@ -333,6 +333,8 @@ pub(crate) enum Request {
     /// Fork this session's committed history into a new session and optionally send its first message.
     #[serde(rename = "session.fork")]
     SessionFork {
+        turn_id: Option<String>,
+        boundary: Option<crate::rpc::types::ForkBoundary>,
         #[serde(default)]
         prompt: Option<String>,
         #[serde(default)]

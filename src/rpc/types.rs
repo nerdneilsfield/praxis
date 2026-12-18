@@ -694,6 +694,8 @@ pub struct SessionIdParams {
 /// Parameters for `session/fork`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionForkParams {
+    pub turn_id: Option<String>,
+    pub boundary: Option<ForkBoundary>,
     pub session_id: String,
     #[serde(default)]
     pub workspace: Option<String>,
@@ -775,9 +777,27 @@ pub struct SessionRevertResult {
     pub text: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ForkBoundary {
+    Before,
+    After,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ForkDraft {
+    pub content: String,
+    #[serde(default)]
+    pub images: Vec<crate::images::ImageRef>,
+}
+
 /// Result for `session/fork`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionForkResult {
+    pub turn_id: Option<String>,
+    pub boundary: Option<ForkBoundary>,
+    pub through_seq: i64,
+    pub draft: Option<ForkDraft>,
     pub session_id: String,
 }
 

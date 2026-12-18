@@ -641,6 +641,18 @@ pub(super) fn session_fork(
         &params.session_id,
         params.workspace.as_deref(),
     )?;
+    if (params.boundary.is_some() && params.turn_id.is_none())
+        || (params.turn_id.is_some() && !params.btw_turns.is_empty())
+        || (params.boundary == Some(super::types::ForkBoundary::Before) && params.prompt.is_some())
+    {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            "invalid historical fork options",
+        ));
+    }
+    if params.turn_id.is_some() {
+        check_origin(svc, params.origin.as_ref(), Permission::Read, Some(&ws))?;
+    }
     let name = match params.name {
         Some(name) if name.is_empty() => {
             return Err(rpc_error(RpcErrorCode::Invalid, "name cannot be empty"));
@@ -683,14 +695,17 @@ pub(super) fn session_fork(
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     let view = Session::read_only(&config, &params.session_id)
         .map_err(|e| rpc_error(RpcErrorCode::NotFound, e.to_string()))?;
-    let session_id = view
-        .fork_with_btw(
+    let result = view
+        .fork_at(
             params.by_model.then_some(params.session_id.as_str()),
             &params.btw_turns,
+            params.turn_id,
+            params.boundary,
         )
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    let session_id = &result.session_id;
     if let Some(name) = name {
-        history::rename_session(&svc.state, &session_id, &name)
+        history::rename_session(&svc.state, session_id, &name)
             .map_err(|e| map_op_err(OpError::classify(e)))?;
     }
     if let Some(prompt) = prompt {
@@ -698,7 +713,7 @@ pub(super) fn session_fork(
             daemon::session_send_op(
                 svc,
                 &params.session_id,
-                &session_id,
+                session_id,
                 &prompt,
                 "queue",
                 Some(false),
@@ -706,13 +721,13 @@ pub(super) fn session_fork(
                 None,
             )
             .map_err(map_op_err)?;
-            return Ok(SessionForkResult { session_id });
+            return Ok(result);
         }
         daemon::start_turn_op(
             svc,
             crate::TurnOp::Message(prompt),
             Vec::new(),
-            Some(&session_id),
+            Some(session_id),
             options,
             None,
             None,
@@ -720,7 +735,7 @@ pub(super) fn session_fork(
         )
         .map_err(map_op_err)?;
     }
-    Ok(SessionForkResult { session_id })
+    Ok(result)
 }
 
 pub(super) fn session_enqueue(
