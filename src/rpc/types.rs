@@ -1005,6 +1005,21 @@ pub struct WorkspaceTrustResult {
     pub root: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct TurnRange {
+    pub from_turn: String,
+    pub to_turn: Option<String>,
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionDiffParams {
+    #[serde(flatten)]
+    pub scope: SessionIdParams,
+    #[serde(flatten)]
+    pub range: TurnRange,
+}
+
 /// Parameters for `workspace/diff`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct WorkspaceDiffParams {
@@ -1560,6 +1575,7 @@ pub struct SessionPeersResult {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PeerHistoryParams {
+    pub diff: Option<TurnRange>,
     pub session_id: String,
     pub target: String,
     pub after: Option<i64>,

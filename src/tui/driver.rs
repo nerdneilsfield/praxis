@@ -3310,6 +3310,75 @@ async fn run_query(
             .await
             .map_err(|e| e.to_string())
         }
+        Query::TurnDiff(args) => {
+            use crate::rpc::types::{SessionDiffParams, TurnRange};
+            let (ids, path) = args
+                .split_once(" -- ")
+                .map_or((args.as_str(), None), |(a, b)| (a, Some(b.to_owned())));
+            let mut ids = ids.split_whitespace();
+            let from_turn = ids.next().ok_or("缺少回合 ID")?.into();
+            let to_turn = ids.next().map(String::from);
+            if ids.next().is_some() {
+                return Err("/diff turn t1 [t2] [-- 路径]".into());
+            }
+            let v: Value = client
+                .request(
+                    "session/diff",
+                    SessionDiffParams {
+                        scope: SessionIdParams {
+                            session_id: session.ok_or("没有活动会话")?,
+                            workspace: Some(ws),
+                            config: cfg_file,
+                            origin: None,
+                        },
+                        range: TurnRange {
+                            from_turn,
+                            to_turn,
+                            path,
+                        },
+                    },
+                )
+                .await
+                .map_err(|e| rpc_error(e).to_string())?;
+            let mut out = format!(
+                "回合 {} · 修改来源未知 · 可撤销 {}\n",
+                v["turns"],
+                if v["can_revert"] == true {
+                    "是"
+                } else {
+                    "否"
+                }
+            );
+            if v["complete"] != true {
+                out.push_str(&format!(
+                    "证据不完整，无法连续重建 · 缺失 {} · 断点 {}\n",
+                    v["missing"], v["gaps"]
+                ));
+            }
+            for f in v["summaries"].as_array().unwrap() {
+                out.push_str(&format!(
+                    "仅摘要 {} {} +{} -{}\n",
+                    f["turn_id"], f["path"], f["added"], f["removed"]
+                ));
+            }
+            if v["complete"] == true && v["files"] == serde_json::json!([]) {
+                out.push_str("无净变化\n");
+            }
+            for c in v["conflicts"].as_array().unwrap() {
+                out.push_str(&format!("冲突 {c}\n"));
+            }
+            for f in v["files"].as_array().unwrap() {
+                out.push_str(&format!(
+                    "{} {} +{} -{}\n{}\n",
+                    f["path"],
+                    f["kind"],
+                    f["added"],
+                    f["removed"],
+                    f["diff"].as_str().unwrap_or("二进制或差异过长")
+                ));
+            }
+            Ok(out)
+        }
         Query::Recap(_) | Query::Compactions => {
             let recap = matches!(query, Query::Recap(_));
             let id = match query {

@@ -1012,6 +1012,8 @@ page = await praxis.history.search("probe", session=child, project=".")
 hit, = page.items
 assert (hit.kind, hit.session_id, hit.turn_id) == ("report", child.id, state.turn_id), hit
 assert "probe passed" in hit.snippet and page.next_before is None
+preview = await child.diff(state.turn_id)
+assert preview["turns"] == [state.turn_id] and not preview["can_revert"], preview
 recap = await child.recap()
 assert 'run tool' in recap and 'probe passed' in recap and 'printf probe' in recap, recap
 assert await child.compactions() == []

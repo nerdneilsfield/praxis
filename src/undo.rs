@@ -1,4 +1,4 @@
-use crate::{Result, history::History};
+use crate::{Result, history::History, rpc::types::TurnRange};
 use rusqlite::{OptionalExtension, params};
 use serde_json::json;
 use similar::{ChangeTag, TextDiff};
@@ -1084,4 +1084,113 @@ mod tests {
         assert!(scan.included.contains_key("kept"));
         assert!(scan.excluded.contains("locked"));
     }
+}
+
+pub(crate) fn peer_diff(state: &Path, id: &str, range: &TurnRange) -> Result<serde_json::Value> {
+    let root = crate::history::workspace(state, id)?.ok_or("unknown session")?;
+    diff(&History::open(Path::new(&root), state, id, false)?, range)
+}
+
+pub(crate) fn diff(history: &History, range: &TurnRange) -> Result<serde_json::Value> {
+    let mut stmt = history.db.prepare(
+        // Local Session::turn records the user message without daemon registration.
+        "SELECT turn_id FROM events WHERE session_id=?1
+         AND kind IN ('turn_started','user_message','workspace_changed','workspace_snapshot_unavailable')
+         GROUP BY turn_id ORDER BY min(seq)",
+    )?;
+    let ids = stmt
+        .query_map([&history.session], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let index = |id: &str| {
+        ids.iter()
+            .position(|t| t == id)
+            .ok_or_else(|| format!("unknown turn {id}"))
+    };
+    let start = index(&range.from_turn)?;
+    let end = index(range.to_turn.as_ref().unwrap_or(&range.from_turn))?;
+    if start > end {
+        return Err("reversed turn range".into());
+    }
+    let turns = &ids[start..=end];
+    let mut net = BTreeMap::<String, Change>::new();
+    let mut missing = Vec::new();
+    let mut gaps = Vec::new();
+    let mut summaries = Vec::new();
+    let mut changed = history.db.prepare(
+        "SELECT payload FROM events WHERE session_id=?1 AND turn_id=?2 AND kind='workspace_changed'",
+    )?;
+    let mut unavailable = BTreeSet::new();
+    for turn in turns {
+        let payload: Option<String> = changed
+            .query_row(params![history.session, turn], |r| r.get(0))
+            .optional()?;
+        let Some(payload) = payload else {
+            missing.push(turn);
+            continue;
+        };
+        let event: serde_json::Value = serde_json::from_str(&payload)?;
+        let mut before = load_side(history, turn, "before")?;
+        let mut after = load_side(history, turn, "after")?;
+        for file in event["files"]
+            .as_array()
+            .ok_or("invalid snapshot summary")?
+        {
+            let path = file["path"].as_str().ok_or("missing snapshot path")?;
+            if range.path.as_deref().is_some_and(|p| p != path) {
+                continue;
+            }
+            let old = before.remove(path);
+            let new = after.remove(path);
+            if old.is_none() != (file["status"] == "added")
+                || new.is_none() != (file["status"] == "deleted")
+            {
+                if missing.last() != Some(&turn) {
+                    missing.push(turn);
+                }
+                unavailable.insert(path.to_owned());
+                summaries.push(json!({"turn_id":turn,"path":path,"added":file["added"],"removed":file["removed"]}));
+                continue;
+            }
+            if let Some(change) = net.get_mut(path) {
+                if change.after != old {
+                    gaps.push(json!({"before_turn":turn,"path":path}));
+                }
+                change.after = new;
+            } else {
+                net.insert(
+                    path.into(),
+                    Change {
+                        path: path.into(),
+                        before: old,
+                        after: new,
+                    },
+                );
+            }
+        }
+    }
+    // Never present a later retained version as the start of an evicted interval.
+    net.retain(|path, _| !unavailable.contains(path));
+    let changes: Vec<_> = net.into_values().collect();
+    let blocked = conflicts(history, &changes)?;
+    let complete = missing.is_empty() && gaps.is_empty();
+    let can_revert = complete
+        && blocked.is_empty()
+        && turns.len() == 1
+        && range.path.is_none()
+        && prepare(history).is_ok_and(|p| p.turn == turns[0]);
+    let net: Vec<_> = changes
+        .into_iter()
+        .filter(|c| c.before != c.after)
+        .collect();
+    let mut files = changed_payload(&ids[end], &net)["files"].take();
+    for f in files.as_array_mut().unwrap() {
+        let fields = f.as_object_mut().unwrap();
+        let kind = fields.remove("status").unwrap();
+        fields.insert("kind".into(), kind);
+    }
+    Ok(json!({
+        "turns": turns, "complete": complete, "missing": missing, "gaps": gaps,
+        "source": "unknown", "conflicts": blocked, "can_revert": can_revert,
+        "files": files, "summaries": summaries
+    }))
 }

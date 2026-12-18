@@ -614,6 +614,9 @@ async fn rpc_btw_answers_during_a_turn_without_touching_history() -> Result<()> 
     assert_eq!(progress.calls, 1);
     live.unsubscribe().await?;
 
+    let preview:Value=client.request("session/diff",json!({"session_id":turn.session_id,"workspace":ws_str,"config":cfg_str,"from_turn":turn.turn_id})).await?;
+    assert_eq!(preview["missing"], json!([turn.turn_id]));
+    assert_eq!(preview["can_revert"], false);
     let recap: Vec<Value> = client
         .request(
             "session/recap",

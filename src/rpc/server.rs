@@ -166,6 +166,7 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
         "session/compactions",
         handlers::session_compactions,
     );
+    register_blocking(&mut module, "session/diff", handlers::session_diff);
     register_blocking(&mut module, "session/recap", handlers::session_recap);
     register_blocking(&mut module, "session/reply", handlers::session_reply);
     register_blocking(&mut module, "session/pending", handlers::session_pending);

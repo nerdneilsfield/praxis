@@ -440,6 +440,13 @@ fn snapshot_limits_do_not_fail_the_ordinary_turn() -> Result<()> {
     let id = session.id().to_owned();
     assert_eq!(session.turn(&mut model, "run without undo evidence")?, "ok");
     let db = Connection::open(root.join("state/history.db"))?;
+    let preview = session.diff(&praxis::rpc::types::TurnRange {
+        from_turn: "t1".into(),
+        to_turn: None,
+        path: None,
+    })?;
+    assert_eq!(preview["missing"], json!(["t1"]));
+    assert_eq!(preview["files"], json!([]));
     let unavailable: String = db.query_row(
         "SELECT payload FROM events WHERE session_id=?1 \
          AND kind='workspace_snapshot_unavailable' ORDER BY seq DESC LIMIT 1",
@@ -872,5 +879,70 @@ fn a_turn_that_changes_files_writes_one_workspace_changed_event() -> Result<()> 
     let created = file("new.txt");
     assert_eq!(created["status"], "added");
     assert!(created["diff"].as_str().unwrap().contains("+new"));
+    Ok(())
+}
+
+#[test]
+fn turn_diff_compares_endpoints_and_reports_external_edits() -> Result<()> {
+    use praxis::rpc::types::TurnRange;
+    let dir = root("turn-diff")?;
+    let workspace = dir.path().join("work");
+    fs::create_dir_all(&workspace)?;
+    let path = workspace.join("file");
+    fs::write(&path, "base\n")?;
+    let config = config(&workspace, dir.path())?;
+    let mut session = Session::create(&config)?;
+    let mut model = Fixture {
+        replies: VecDeque::from([
+            call("echo extra >> file"),
+            reply("added"),
+            call("echo base > file"),
+            reply("removed"),
+            call("echo third >> file; echo new > untracked"),
+            reply("third"),
+        ]),
+    };
+    let range = |end: &str| TurnRange {
+        from_turn: "t1".into(),
+        to_turn: Some(end.into()),
+        path: Some("file".into()),
+    };
+    session.turn(&mut model, "add")?;
+    session.turn(&mut model, "remove")?;
+    let clean = session.diff(&range("t2"))?;
+    assert_eq!(clean["complete"], true, "{clean}");
+    assert_eq!(clean["files"], json!([]));
+    fs::write(&path, "manual\n")?;
+    assert_eq!(
+        session.diff(&range("t2"))?["conflicts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    session.turn(&mut model, "third")?;
+    let diff = session.diff(&range("t3"))?;
+    assert_eq!(diff["gaps"][0]["before_turn"], "t3");
+    assert_eq!(diff["source"], "unknown");
+    assert_eq!(diff["files"][0]["added"], 2);
+    assert_eq!(diff["files"].as_array().unwrap().len(), 1);
+    let mode = fs::metadata(&path)?.permissions().mode();
+    let mut reject = Script::new(&[false]);
+    session.undo(&mut reject)?;
+    assert!(reject.seen[0].contains("untracked"));
+    assert_eq!(fs::metadata(&path)?.permissions().mode(), mode);
+    assert_eq!(fs::read_to_string(path)?, "manual\nthird\n");
+    assert_eq!(fs::read_to_string(workspace.join("untracked"))?, "new\n");
+    let latest = TurnRange {
+        from_turn: "t3".into(),
+        to_turn: None,
+        path: None,
+    };
+    assert_eq!(session.diff(&latest)?["can_revert"], true);
+    session.undo(&mut Script::new(&[true]))?;
+    let forgotten = session.diff(&range("t3"))?;
+    assert_eq!(forgotten["missing"], json!(["t3"]));
+    assert_eq!(forgotten["summaries"][0]["path"], "file");
+    assert_eq!(forgotten["files"], json!([]));
     Ok(())
 }

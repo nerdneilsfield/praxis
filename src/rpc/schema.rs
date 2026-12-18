@@ -220,6 +220,10 @@ pub fn document() -> Value {
         .to_value();
     add("sessions/list", p, r);
 
+    let p = generator
+        .subschema_for::<types::SessionDiffParams>()
+        .to_value();
+    add("session/diff", p, json!({"type":"object"}));
     for query in ["session/recap", "session/compactions"] {
         let p = generator
             .subschema_for::<types::SessionIdParams>()

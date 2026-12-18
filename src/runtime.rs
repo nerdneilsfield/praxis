@@ -2241,6 +2241,7 @@ fn serve_session(
             host::respond(stream, result);
         }
         Request::SessionHistory {
+            diff,
             view,
             session,
             after,
@@ -2255,6 +2256,7 @@ fn serve_session(
                 &history.state,
                 "session/peerHistory",
                 crate::rpc::types::PeerHistoryParams {
+                    diff,
                     view,
                     session_id: history.session.clone(),
                     target: session,
@@ -2659,6 +2661,7 @@ fn serve_local_session(
             host::respond(stream, agents.list(&history.state, &history.session))
         }
         Request::SessionHistory {
+            diff,
             view,
             session,
             after,
@@ -2672,6 +2675,13 @@ fn serve_local_session(
             let result = (|| {
                 if session != history.session {
                     agents.status(&history.state, &session)?;
+                }
+                if let Some(range) = diff {
+                    return Ok(vec![crate::undo::peer_diff(
+                        &history.state,
+                        &session,
+                        &range,
+                    )?]);
                 }
                 if let Some(view) = view {
                     return history::recap::read(

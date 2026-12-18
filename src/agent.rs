@@ -1430,6 +1430,10 @@ impl Session {
         Ok(line)
     }
 
+    pub fn diff(&self, range: &crate::rpc::types::TurnRange) -> Result<Value> {
+        undo::diff(&self.history, range)
+    }
+
     pub(crate) fn archive(&self, view: &str) -> Result<Value> {
         Ok(json!(crate::history::recap::read(
             &self.history.db,
