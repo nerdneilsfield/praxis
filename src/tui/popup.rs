@@ -752,6 +752,7 @@ impl Ask {
 
 #[derive(Clone, Eq, PartialEq)]
 pub enum PickerKind {
+    Palette,
     Search(Box<super::search::Search>),
     Outline,
     Rewind,
@@ -1312,7 +1313,10 @@ impl Popup {
             Self::Pager(_) | Self::Btw(_) => true,
             Self::Jobs(jobs) => jobs.log.is_some(),
             Self::Picker(picker) => {
-                matches!(picker.kind, PickerKind::Sessions | PickerKind::Remote)
+                matches!(
+                    picker.kind,
+                    PickerKind::Sessions | PickerKind::Palette | PickerKind::Remote
+                )
             }
             Self::Confirm(_)
             | Self::Ask(_)
@@ -1339,6 +1343,18 @@ impl Picker {
                 .into_iter()
                 .map(|index| &self.rows[index])
                 .collect();
+        if self.kind == PickerKind::Palette {
+            let query = self.filter.trim().trim_start_matches('/');
+            rows.sort_by_key(|row| {
+                (
+                    !row.id.trim_start_matches('/').eq_ignore_ascii_case(query),
+                    !row.search
+                        .split_whitespace()
+                        .any(|word| word.eq_ignore_ascii_case(query)),
+                )
+            });
+            return rows;
+        }
         rows.sort_by_key(|row| {
             row.group
                 .as_deref()

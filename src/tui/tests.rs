@@ -6361,3 +6361,106 @@ fn board_keeps_action_identity_and_counts_each_session_once() {
     assert!(app.key(key(KeyCode::Char('x'))).is_empty());
     assert_eq!(app.session.as_deref(), Some("s1"));
 }
+
+#[test]
+fn palette_search_pages_and_returns_the_image_draft() {
+    let mut app = app();
+    app.editor.attach(crate::rpc::types::ImageInput {
+        mime: "image/png".into(),
+        data: "a".into(),
+        name: None,
+    });
+    app.editor.insert("draft");
+    app.key(key(KeyCode::Left));
+    let saved = app.editor.snapshot();
+    let open = |app: &mut App, query: &str| {
+        app.key(ctrl('x'));
+        app.key(key(KeyCode::Char('k')));
+        for ch in query.chars() {
+            app.key(key(KeyCode::Char(ch)));
+        }
+        let Some(popup::Popup::Picker(p)) = app.popups.last() else {
+            panic!("missing palette")
+        };
+        p.current().unwrap().id.clone()
+    };
+    for query in ["模型", "model", "/model"] {
+        assert_eq!(open(&mut app, query), "/model");
+        app.key(key(KeyCode::Esc));
+        assert_eq!(app.editor.text(), saved.text);
+        assert_eq!(app.editor.cursor(), saved.cursor);
+        assert_eq!(app.editor.attached(), saved.images);
+    }
+    assert_eq!(open(&mut app, "Ctrl+T"), "Ctrl+T");
+    app.key(key(KeyCode::Enter));
+    assert!(matches!(app.popups.last(), Some(popup::Popup::Pager(_))));
+    app.key(key(KeyCode::Esc));
+    assert_eq!(open(&mut app, "Ctrl+P"), "/sessions");
+    assert!(matches!(
+        app.key(key(KeyCode::Enter)).as_slice(),
+        [(_, Effect::Sessions)]
+    ));
+    assert_eq!(open(&mut app, "name"), "/name");
+    assert!(app.key(key(KeyCode::Enter)).is_empty());
+    assert_eq!(app.editor.text(), "/name ");
+    assert!(app.editor.attached().is_empty());
+    app.key(key(KeyCode::Esc));
+    assert_eq!(app.editor.cursor(), saved.cursor);
+    assert_eq!(app.editor.attached(), saved.images);
+    open(&mut app, "sidebar");
+    assert!(app.key(key(KeyCode::Enter)).is_empty());
+    app.editor.insert("off");
+    assert!(
+        matches!(app.key(key(KeyCode::Enter)).as_slice(),[(_,Effect::Sidebar(mode))] if mode=="off")
+    );
+    assert_eq!(app.editor.text(), saved.text);
+    assert_eq!(app.editor.attached(), saved.images);
+    open(&mut app, "");
+    drawn(&mut app, 60, 5);
+    app.key(key(KeyCode::PageDown));
+    let screen = drawn(&mut app, 60, 5).concat().concat();
+    let Some(popup::Popup::Picker(p)) = app.popups.last() else {
+        panic!()
+    };
+    assert_eq!(p.page.get(), 2);
+    assert!(
+        screen.contains(&p.current().unwrap().id) && screen.contains('›'),
+        "{screen}"
+    );
+}
+
+#[test]
+fn palette_uses_live_command_guards_and_never_auto_runs_mutations() {
+    let mut app = app();
+    app.busy = true;
+    app.sidebar_mode = "off".into();
+    app.editor.set("/palette");
+    assert!(app.key(key(KeyCode::Enter)).is_empty());
+    app.paste("model");
+    let screen = drawn(&mut app, 80, 8).concat().concat().replace(' ', "");
+    assert!(screen.contains("等待当前回合结束"), "{screen}");
+    assert!(app.key(key(KeyCode::Enter)).is_empty());
+    assert!(
+        matches!(app.popups.last(),Some(popup::Popup::Picker(p)) if p.kind==PickerKind::Palette)
+    );
+    app.busy = false;
+    assert!(matches!(
+        app.key(key(KeyCode::Enter)).as_slice(),
+        [(_, Effect::Models { preview: false, .. })]
+    ));
+    app.busy = true;
+    app.key(ctrl('x'));
+    app.key(key(KeyCode::Char('k')));
+    app.paste("status");
+    assert!(matches!(
+        app.key(key(KeyCode::Enter)).as_slice(),
+        [(_, Effect::Query(super::commands::Query::Status))]
+    ));
+    app.key(ctrl('x'));
+    app.key(key(KeyCode::Char('k')));
+    app.paste("cancel");
+    assert!(app.key(key(KeyCode::Enter)).is_empty());
+    assert_eq!(app.editor.text(), "/cancel ");
+    assert!(app.key(key(KeyCode::Esc)).is_empty());
+    assert!(app.busy);
+}

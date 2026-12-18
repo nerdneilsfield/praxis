@@ -6,7 +6,7 @@
 use super::{
     board::{self, Board, Tell},
     cell::{Cell, Detail},
-    commands,
+    commands::{self, PaletteAction},
     editor::EditorSnapshot,
     markdown,
     pictures::Pictures,
@@ -410,6 +410,7 @@ impl App {
 
     /// The shown tab goes away; its session carries on in the daemon.
     pub fn close(&mut self) -> Effects {
+        self.restore_palette_draft();
         let closed_id = self.tabs[self.active].id;
         let cancel_btw = self.tabs[self.active].btw.pending.is_some();
         self.leave();
@@ -534,6 +535,33 @@ impl App {
             && self.tabs[self.active].editor.text().is_empty()
         {
             return vec![(id, Effect::Quit)];
+        }
+        if key.code == KeyCode::Enter
+            && let Some(Popup::Picker(p)) = self.popups.last()
+            && p.kind == PickerKind::Palette
+        {
+            if !key.modifiers.is_empty() || key.kind != KeyEventKind::Press {
+                return Vec::new();
+            }
+            let Some(name) = p.current().map(|r| r.id.clone()) else {
+                return Vec::new();
+            };
+            let Ok(action) = self.palette_action(&name) else {
+                return Vec::new();
+            };
+            self.popups.pop();
+            self.hint = None;
+            match action {
+                PaletteAction::Leader(ch) => {
+                    return self.leader_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+                }
+                PaletteAction::Ctrl(ch) => {
+                    return self.key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL));
+                }
+                _ => {}
+            }
+            let effects = self.tabs[self.active].palette_command(&name, action, &mut self.link);
+            return self.absorb(id, effects);
         }
         // The key after Ctrl+X. A popup that came up meanwhile gets the key.
         if std::mem::take(&mut self.leader) && self.popups.is_empty() {
@@ -661,6 +689,16 @@ impl App {
         self.absorb(id, effects)
     }
 
+    pub fn palette_action(&self, name: &str) -> Result<PaletteAction, &'static str> {
+        if let Some(&(_, _, action)) = commands::NAV_KEYS.iter().find(|(id, ..)| *id == name) {
+            if matches!(action, PaletteAction::Leader(_)) && self.tabs.len() < 2 {
+                return Err("没有其他标签页");
+            }
+            return Ok(action);
+        }
+        self.tabs[self.active].palette_action(name, &self.link)
+    }
+
     /// The key after Ctrl+X. Any key that is not one of these only cancels.
     fn leader_key(&mut self, key: KeyEvent) -> Effects {
         let id = self.tabs[self.active].id;
@@ -668,6 +706,7 @@ impl App {
             KeyCode::Char('n') => {
                 self.new_tab(None);
             }
+            KeyCode::Char('k') => self.open_palette(),
             KeyCode::Char('w') => return self.close(),
             KeyCode::Char(digit @ '1'..='9') => self.switch(digit as usize - '1' as usize),
             KeyCode::Char('h') | KeyCode::Left => self.step(false),
