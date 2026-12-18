@@ -233,7 +233,7 @@ const MIGRATIONS: [&str; 17] = [
     include_str!("../migrations/017.sql"),
 ];
 
-fn connect(state: &Path) -> Result<Connection> {
+pub(crate) fn connect(state: &Path) -> Result<Connection> {
     let mut db = Connection::open(state.join("history.db"))?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
     if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 19 {

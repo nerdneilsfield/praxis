@@ -179,6 +179,13 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
         handlers::session_history_page,
     );
     register_blocking(&mut module, "session/blob", handlers::session_blob);
+    register_blocking(&mut module, "session/export", handlers::session_export);
+    register_blocking(
+        &mut module,
+        "session/importPreview",
+        handlers::session_import_preview,
+    );
+    register_blocking(&mut module, "session/import", handlers::session_import);
     register_blocking_default(&mut module, "models/list", handlers::models_list);
     register_blocking_default(&mut module, "workspace/list", handlers::workspace_list);
     register_blocking(&mut module, "workspace/trust", handlers::workspace_trust);
