@@ -239,7 +239,6 @@ impl Ui {
     fn open_args(&mut self, args: &[&str]) {
         // Trusted as the fixtures left it when the terminal opens.
         praxis::config::set_project_trust(&self.state, &self.workspace, true).unwrap();
-        let pair = native_pty_system().openpty(self.size).unwrap();
         let mut cmd = CommandBuilder::new(BIN);
         cmd.env_clear();
         for (k, v) in self.environment() {
@@ -254,6 +253,10 @@ impl Ui {
         cmd.arg("--state-dir");
         cmd.arg(&self.state);
         cmd.args(args);
+        self.spawn_pty(cmd);
+    }
+    fn spawn_pty(&mut self, cmd: CommandBuilder) {
+        let pair = native_pty_system().openpty(self.size).unwrap();
         let child = pair.slave.spawn_command(cmd).unwrap();
         let mut reader = pair.master.try_clone_reader().unwrap();
         let input = pair.master.take_writer().unwrap();

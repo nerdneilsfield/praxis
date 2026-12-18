@@ -37,7 +37,7 @@ mod view;
 #[cfg(test)]
 mod tests;
 
-pub use driver::{RemoteChoice, pick_remote_target, run};
+pub use driver::{RemoteChoice, pick_remote_target, quick_resume_command, run};
 pub use state::WorkerConfig;
 
 /// Copy on the TUI host, even when the daemon is remote. A TUI launched

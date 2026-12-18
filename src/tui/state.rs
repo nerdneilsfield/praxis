@@ -52,6 +52,9 @@ pub struct WorkerConfig {
     pub new_permissions: Option<Permissions>,
     /// The whole session runs on the alternate screen with the mouse captured.
     pub fullscreen: bool,
+    /// Inline quick-chat mode (`praxis chat`): compact bottom area, never
+    /// clears terminal history, and prints a resume command on exit.
+    pub quick: bool,
     pub theme: crate::config::TuiTheme,
     pub images: crate::config::ImageMode,
     /// The widest the conversation gets, in columns; 0 for no limit.

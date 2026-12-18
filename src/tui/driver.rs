@@ -66,7 +66,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     io::{self, BufWriter, Stdout, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -375,14 +375,69 @@ pub fn pick_remote_target(
     }
 }
 
-/// Run the interactive terminal front end.
+pub fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+pub fn quick_resume_command(
+    session_id: &str,
+    workspace: &Path,
+    remote: Option<&str>,
+    config: Option<&Path>,
+    state_dir: Option<&Path>,
+    model: Option<&str>,
+) -> Option<String> {
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        return None;
+    }
+    let mut parts = vec![
+        "praxis".to_owned(),
+        "chat".to_owned(),
+        "--session".to_owned(),
+        shell_quote(session_id),
+    ];
+    if let Some(host) = remote.filter(|h| !h.is_empty()) {
+        parts.push("--remote".to_owned());
+        parts.push(shell_quote(host));
+    }
+    let ws = workspace.to_string_lossy();
+    if !ws.is_empty() {
+        parts.push("--workspace".to_owned());
+        parts.push(shell_quote(&ws));
+    }
+    if let Some(cfg) = config {
+        let cfg = cfg.to_string_lossy();
+        if !cfg.is_empty() {
+            parts.push("--config".to_owned());
+            parts.push(shell_quote(&cfg));
+        }
+    }
+    if remote.is_none()
+        && let Some(dir) = state_dir
+    {
+        let dir = dir.to_string_lossy();
+        if !dir.is_empty() {
+            parts.push("--state-dir".to_owned());
+            parts.push(shell_quote(&dir));
+        }
+    }
+    if let Some(model) = model.filter(|m| !m.is_empty()) {
+        parts.push("--model".to_owned());
+        parts.push(shell_quote(model));
+    }
+    Some(parts.join(" "))
+}
+
+/// Run the interactive terminal front end. Returns the active session ID on
+/// exit when one exists.
 pub fn run(
     target: RpcTarget,
     cfg: WorkerConfig,
     client: Option<Arc<RpcClient>>,
     session: Option<String>,
     first_message: Option<String>,
-) -> Result<()> {
+) -> Result<Option<String>> {
     #[cfg(feature = "local")]
     if !target.is_remote() {
         crate::config::refresh_models_background(cfg.state_dir.clone());
@@ -502,23 +557,32 @@ pub fn run(
     driver.alt = None;
     leave_alt();
     let _ = driver.term.finish();
-    let resume = driver
+    let session_id = driver
         .app
         .session
-        .as_ref()
-        .filter(|_| driver.app.busy)
-        .map(|id| match &driver.app.cfg.remote {
-            Some(host) => {
-                format!("turn continues in background · praxis --remote {host} --session {id}")
-            }
-            None => format!("turn continues in background · praxis --session {id}"),
-        });
+        .clone()
+        .filter(|id| !id.trim().is_empty());
+    let busy = driver.app.busy;
+    let quick = driver.app.cfg.quick;
+    let resume = if quick {
+        busy.then(|| "turn continues in background".to_owned())
+    } else {
+        session_id
+            .as_ref()
+            .filter(|_| busy)
+            .map(|id| match &driver.app.cfg.remote {
+                Some(host) => {
+                    format!("turn continues in background · praxis --remote {host} --session {id}")
+                }
+                None => format!("turn continues in background · praxis --session {id}"),
+            })
+    };
     drop(driver);
     drop(_guard);
     if let Some(resume) = resume {
         eprintln!("{resume}");
     }
-    outcome
+    outcome.map(|()| session_id)
 }
 
 /// Whether the keyboard protocol was pushed, and whether a full-screen view
@@ -801,10 +865,12 @@ impl Driver {
         let size = Size::new(width, height);
         if width != self.term.size().width {
             self.term.set_size(size)?;
-            if self.app.streaming() {
-                self.deferred_reflow = true;
-            } else {
-                self.app.reflow = true;
+            if !self.app.compact_inline() {
+                if self.app.streaming() {
+                    self.deferred_reflow = true;
+                } else {
+                    self.app.reflow = true;
+                }
             }
         } else if height != self.term.size().height {
             self.term.set_size(size)?;
@@ -1542,9 +1608,13 @@ impl Driver {
         }
         if self.app.reflow {
             self.app.reflow = false;
-            let (width, height) = crossterm::terminal::size()?;
-            self.term.clear_all(Size::new(width, height))?;
-            self.app.printed = 0;
+            if self.app.compact_inline() {
+                self.term.invalidate()?;
+            } else {
+                let (width, height) = crossterm::terminal::size()?;
+                self.term.clear_all(Size::new(width, height))?;
+                self.app.printed = 0;
+            }
         }
         view::paint(&mut self.app, &mut self.term)?;
         self.mark_visible_read();
