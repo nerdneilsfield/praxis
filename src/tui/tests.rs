@@ -5474,3 +5474,19 @@ fn session_picker_preview_is_read_only_and_follows_selection() {
         matches!(app.key(key(KeyCode::Enter)).as_slice(), [(_,Effect::Open(Some(id)))] if id=="C")
     );
 }
+
+#[test]
+fn artifacts_publication_shows_report_and_file_reference() {
+    let mut app = app();
+    let tab = app.find(app.tabs()[app.active()].id).unwrap();
+    tab.apply(event(
+        1,
+        "t1",
+        "result_published",
+        json!({"title":"实验报告","text":"测量完成","artifacts":[{
+            "id":"file1","session_id":"s1","turn_id":"t1","name":"指标.csv","size":12
+        }]}),
+    ));
+    assert!(matches!(&tab.cells[0], Cell::Notice(msg)
+        if ["实验报告", "测量完成", "file1", "指标.csv"].iter().all(|s| msg.contains(s))));
+}
