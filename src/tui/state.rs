@@ -394,6 +394,7 @@ pub struct Tab {
     pub cells: Vec<Cell>,
     pub rendered: super::view::Timeline,
     pub printed: usize,
+    pub panel_updates: Vec<usize>,
     stream: Stream,
     pub(crate) activity: crate::exec::Activity,
     pub running: Option<Running>,
@@ -516,6 +517,7 @@ impl Tab {
             cells: Vec::new(),
             rendered: Default::default(),
             printed: 0,
+            panel_updates: Vec::new(),
             stream: Stream::default(),
             activity: Default::default(),
             running: None,
@@ -1315,37 +1317,34 @@ impl Tab {
                     })
                     .filter(|label| !label.is_empty())
                     .collect();
-                if let Some(existing) = self.cells.iter_mut().find_map(|cell| match cell {
-                    Cell::Panel {
-                        id: existing_id,
-                        revision: existing_rev,
-                        title: existing_title,
-                        body: existing_body,
-                        actions: existing_actions,
-                    } if existing_id == &id => Some((
-                        existing_rev,
-                        existing_title,
-                        existing_body,
-                        existing_actions,
-                    )),
-                    _ => None,
-                }) {
-                    if revision >= *existing.0 {
-                        *existing.0 = revision;
-                        *existing.1 = title;
-                        *existing.2 = body;
-                        *existing.3 = actions;
-                        // Invalidate fullscreen layout cache so the panel updates in place.
+                let existing = self
+                    .cells
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, cell)| match cell {
+                        Cell::Panel {
+                            id: key, revision, ..
+                        } if *key == id => Some((index, *revision)),
+                        _ => None,
+                    });
+                let panel = Cell::Panel {
+                    id,
+                    revision,
+                    title,
+                    body,
+                    actions,
+                };
+                if let Some((index, previous)) = existing {
+                    if revision > previous {
+                        self.cells[index] = panel;
                         self.rendered = Default::default();
+                        // Inline scrollback is immutable. Print just the latest revision next frame.
+                        if index < self.printed && !self.panel_updates.contains(&index) {
+                            self.panel_updates.push(index);
+                        }
                     }
                 } else {
-                    self.cells.push(Cell::Panel {
-                        id,
-                        revision,
-                        title,
-                        body,
-                        actions,
-                    });
+                    self.cells.push(panel);
                 }
             }
             _ => {}

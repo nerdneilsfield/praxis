@@ -204,6 +204,13 @@ pub fn paint<W: std::io::Write>(app: &mut App, term: &mut Term<W>) -> std::io::R
     let full = term.size().width;
     let (x, width) = column(app, full);
     let mut inline_height = None;
+    let updates = std::mem::take(&mut app.panel_updates);
+    for index in updates.into_iter().filter(|&i| i < app.printed) {
+        let lines = app.cells[index].lines(width, Some(term.size().height), app.detail);
+        for chunk in lines.chunks(256) {
+            term.insert(&inset(&cell::rows(chunk, width), x, full))?;
+        }
+    }
     while app.printed < app.cells.len() {
         let pending = &app.cells[app.printed..];
         let group = if app.detail == Detail::Summary {

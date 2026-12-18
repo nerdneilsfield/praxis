@@ -5731,6 +5731,28 @@ fn artifacts_publication_shows_report_and_file_reference() {
 }
 
 #[test]
+fn inline_panel_refresh_shows_the_latest_revision_without_replaying_history() {
+    let mut app = app();
+    let mut screen = Screen::new(80, 24);
+    for revision in 1..=3 {
+        app.apply(event(
+            revision,
+            "t1",
+            "ui_panel",
+            json!({"id":"p","revision":revision,"title":"metrics","body":format!("score-{revision}")}),
+        ));
+        if revision != 2 {
+            screen.paint(&mut app);
+        }
+    }
+    screen.paint(&mut app);
+    let text = screen.joined();
+    assert_eq!(text.matches("score-3").count(), 1, "{text}");
+    assert!(!text.contains("score-2"), "{text}");
+    assert_eq!(text.matches("score-1").count(), 1, "{text}");
+}
+
+#[test]
 fn i1_form_keeps_focus_across_panel_updates_validates_and_handles_external_resolve() {
     use super::popup::Popup;
     let mut app = app();
