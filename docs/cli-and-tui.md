@@ -238,3 +238,7 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 全屏时间线按比例显示附件和 `await praxis.show_image("plot.png")` 输出的图片。单击图片依次切换适应、放大、全宽，右击预览。空输入框按 Enter 预览最后一张可见图片。预览用 + / - 缩放，方向键移动，Esc 返回。inline 保留文件标签。
 
 `/images` 查看当前协议，`/images halfblocks` 强制彩色半块。配置文件的 `[tui].images` 支持 `auto`、`halfblocks`、`kitty`、`sixel`、`iterm2`、`off`。协议由本地终端选择，远程会话也适用。
+
+### 长对话导航
+
+全屏下 Alt+PgUp / Alt+PgDn 跳到上一条或下一条回复。离开底部后，调整终端宽度或切换显示级别会尽量保留当前消息及行偏移。快速连续滚动会加速。完整选中单个公式时复制 LaTeX 源码。输入 `/model` 或 `/model 关键词` 后按 Tab 直接筛选模型。

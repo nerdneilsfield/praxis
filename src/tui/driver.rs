@@ -169,6 +169,7 @@ enum Msg {
     ),
     ModelsDone(
         u64,
+        bool,
         std::result::Result<(Vec<popup::PickerRow>, usize), String>,
     ),
     SchedulesDone(u64, std::result::Result<Vec<popup::PickerRow>, String>),
@@ -1177,11 +1178,30 @@ impl Driver {
                 }
                 Vec::new()
             }
-            Msg::ModelsDone(tab, result) => {
+            Msg::ModelsDone(tab, preview, result) => {
                 if let Some(tab) = self.app.find(tab) {
                     match result {
                         Ok((rows, selected)) => {
+                            let filter = if preview {
+                                let input = tab.editor.text();
+                                if !tab.popups.is_empty()
+                                    || tab.busy
+                                    || !(input == "/model" || input.starts_with("/model "))
+                                {
+                                    return;
+                                }
+                                tab.editor.clear();
+                                input[6..].trim().to_owned()
+                            } else {
+                                String::new()
+                            };
                             tab.show_picker(PickerKind::Models, "模型", rows, selected);
+                            if !filter.is_empty()
+                                && let Some(Popup::Picker(picker)) = tab.popups.last_mut()
+                            {
+                                picker.filter = filter;
+                                picker.selected = 0;
+                            }
                         }
                         Err(error) => tab.hint = Some(error),
                     }
@@ -1980,14 +2000,14 @@ impl Driver {
                     let _ = tx.send(Msg::SessionsDone(result));
                 });
             }
-            Effect::Models { refresh } => {
+            Effect::Models { refresh, preview } => {
                 let current_model = self.app.find(tab).and_then(|t| t.model.clone());
                 if refresh {
                     self.app.notice("正在刷新模型列表、上下文和价格");
                 }
                 tokio::spawn(async move {
                     let result = fetch_models(&target, client, &cfg, current_model, refresh).await;
-                    let _ = tx.send(Msg::ModelsDone(tab, result));
+                    let _ = tx.send(Msg::ModelsDone(tab, preview, result));
                 });
             }
             Effect::Providers => {
@@ -2564,7 +2584,13 @@ impl Driver {
             .and_then(|p| p.default_model);
         match default {
             Some(model) => self.app.model = Some(format!("{id}/{model}")),
-            None => self.effect(self.app.id, Effect::Models { refresh: false }),
+            None => self.effect(
+                self.app.id,
+                Effect::Models {
+                    refresh: false,
+                    preview: false,
+                },
+            ),
         }
     }
 }

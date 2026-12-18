@@ -175,6 +175,32 @@ fn remembered(key: Key, render: impl FnOnce() -> Option<Rendered>) -> Option<Ren
     done
 }
 
+/// Preserve the source when a selection spans exactly one rendered formula.
+pub fn formula_source(text: &str, selection: &str) -> Option<String> {
+    let source = dollars(text);
+    let selected = selection
+        .lines()
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if selected.is_empty() {
+        return None;
+    }
+    let mut matches = Parser::new_ext(&source, Options::all())
+        .into_offset_iter()
+        .filter_map(|(event, range)| {
+            let (expression, inline) = match event {
+                Event::InlineMath(s) => (s, true),
+                Event::DisplayMath(s) => (s, false),
+                _ => return None,
+            };
+            let rendered = math(&expression, inline);
+            (rendered.lines().map(str::trim).eq(selected.lines())).then(|| source[range].to_owned())
+        });
+    let result = matches.next()?;
+    matches.next().is_none().then_some(result)
+}
+
 /// Math as Unicode text. mdwright lays it out, with font commands it does
 /// not take turned into Unicode letters first when it refuses them; what it
 /// still cannot lay out, and laid-out math asked for on one row, becomes one
@@ -572,6 +598,10 @@ mod tests {
 
     #[test]
     fn math_and_mermaid_become_unicode_text() {
+        assert_eq!(
+            super::formula_source(r"Area $x^2$", "x²").as_deref(),
+            Some("$x^2$")
+        );
         let markdown = "Inline: $x^2 + \\alpha_1 * 2$ and $\\mathbb{R}$, `$x^2$`.\n\n$$\n\\sum_{i=1}^{n} i = \\frac{n(n+1)}{2}\n$$\n\n```mermaid\ngraph LR\n  A[Start] --> B[End]\n```\n";
         insta::assert_snapshot!("math_and_mermaid", text(markdown, 60));
         let notations = r#"Inline \(x_i \in \mathbb{R}\), $\text{if } x > 0$, $\frac{a+b}{2}$ and `\(code\)`.

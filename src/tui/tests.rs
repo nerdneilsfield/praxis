@@ -3271,6 +3271,12 @@ fn timeline_keys_jump_to_the_start_the_latest_reply_and_the_end() {
     };
     assert!(screen(&mut app).iter().any(|row| row.contains("line 5-7")));
 
+    app.key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::ALT));
+    let resized = drawn(&mut app, 50, 20);
+    assert!(resized[1..4].iter().any(|r| r.concat().contains("line 5-0")));
+    app.key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::ALT));
+    assert!(screen(&mut app)[1..4].iter().any(|row| row.contains("line 4-0")));
+
     leader(&mut app, 'g');
     let rows = screen(&mut app);
     assert!(

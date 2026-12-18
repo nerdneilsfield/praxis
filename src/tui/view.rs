@@ -1483,7 +1483,7 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
     match app.popups.last_mut() {
         Some(Popup::Pager(pager)) => {
             let lines = lines.unwrap_or_default();
-            let total = draw_pager(pager, &lines, page, None, buffer);
+            let total = draw_pager(pager, &lines, page, None,None, buffer);
             header(buffer, area, &format!("{} · {total} 行", pager.title));
             footer(
                 buffer,
@@ -2636,19 +2636,51 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
         )
     };
     app.pictures.viewport_rows = body.height;
-    let mut slots = Vec::new();
-    let mut reply = None;
-    let lines = records(
-        app,
-        body.width,
-        app.detail,
-        app.frame,
-        Some((&mut slots, &mut reply, &app.pictures)),
+    let mut rendered = std::mem::take(&mut app.rendered);
+    let key = (body.width, body.height, app.detail, app.pictures.revision);
+    let scroll = app.timeline.scroll;
+    let anchor = if rendered.key != key {
+        let anchor = rendered.anchor(scroll);
+        rendered = Timeline {
+            key,
+            ..Default::default()
+        };
+        anchor
+    } else {
+        None
+    };
+    rendered.prepare(app, app.frame, Some(&app.pictures));
+    let target = app.jump_cell.take().or_else(|| {
+        if !std::mem::take(&mut app.jump_reply) {
+            return None;
+        }
+        app.cells
+            .iter()
+            .rposition(|cell| matches!(cell, Cell::Assistant { head: true, .. }))
+            .or_else(|| {
+                app.cells
+                    .iter()
+                    .rposition(|cell| matches!(cell, Cell::User { .. }))
+            })
+    });
+    if let Some((index, offset)) = target.map(|i| (i, 0)).or(anchor)
+        && let Some(&row) = rendered.starts.get(index)
+    {
+        let end = rendered
+            .starts
+            .get(index + 1)
+            .copied()
+            .unwrap_or(rendered.rows);
+        app.timeline.scroll = (row + offset).min(end.saturating_sub(1)).max(row);
+    }
+    draw_pager(
+        &mut app.timeline,
+        &rendered.lines,
+        body,
+        None,
+        Some(&rendered.heights),
+        buffer,
     );
-    let jump = std::mem::take(&mut app.jump_reply)
-        .then_some(reply)
-        .flatten();
-    draw_pager(&mut app.timeline, &lines, body, jump, buffer);
     app.layout.timeline = body;
     app.layout.cells = symbols(buffer, body);
     if let Some((from, to)) = app.selection() {
@@ -2660,7 +2692,8 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
             }
         }
     }
-    draw_images(app, &lines, &slots, body, buffer);
+    draw_images(app, &rendered.slots, body, buffer);
+    app.rendered = rendered;
     if let Some(panel) = sidebar {
         let divider = panel.x.saturating_sub(2);
         for y in panel.y..panel.bottom() {
@@ -2743,9 +2776,16 @@ fn draw_pager(
     lines: &[Line<'static>],
     body: Rect,
     jump: Option<usize>,
+    cached: Option<&[u16]>,
     buffer: &mut Buffer,
 ) -> usize {
-    let heights = line_heights(lines, body.width);
+    let computed;
+    let heights = if let Some(h) = cached {
+        h
+    } else {
+        computed = line_heights(lines, body.width);
+        &computed
+    };
     let total: usize = heights.iter().map(|h| usize::from(*h)).sum();
     let max = total.saturating_sub(usize::from(body.height));
     if let Some(line) = jump {
@@ -2756,7 +2796,7 @@ fn draw_pager(
     pager.scroll = if top == max { usize::MAX } else { top };
     let mut row = 0usize;
     let mut y = 0u16;
-    for (line, rows) in lines.iter().zip(&heights) {
+    for (line, rows) in lines.iter().zip(heights) {
         let rows = *rows;
         if row + usize::from(rows) <= top {
             row += usize::from(rows);
@@ -2792,24 +2832,11 @@ fn line_heights(lines: &[Line<'static>], width: u16) -> Vec<u16> {
         .collect()
 }
 
-fn draw_images(
-    app: &mut App,
-    lines: &[Line<'static>],
-    slots: &[(usize, ImageRef)],
-    body: Rect,
-    buffer: &mut Buffer,
-) {
+fn draw_images(app: &mut App, slots: &[(usize, ImageRef)], body: Rect, buffer: &mut Buffer) {
     let top = app.timeline.scroll.min(app.timeline.max);
     let pics = &mut app.pictures;
     pics.regions.clear();
-    let mut start = 0;
-    let mut previous = 0;
-    for (index, image) in slots {
-        start += line_heights(&lines[previous..*index], body.width)
-            .into_iter()
-            .map(usize::from)
-            .sum::<usize>();
-        previous = *index;
+    for &(start, ref image) in slots {
         let size = pics.inline(image, body.width.saturating_sub(5));
         let first = start.max(top);
         let last = (start + usize::from(size.1)).min(top + usize::from(body.height));
@@ -3149,7 +3176,14 @@ fn progress(
     }
     let rest = Rect::new(pane.x, top, pane.width, pane.bottom().saturating_sub(top));
     let mut lines = match app.showing(session) {
-        Some(tab) => records(tab, rest.width, app.detail, app.frame, None),
+        Some(tab) => {
+            let mut timeline = Timeline {
+                key: (rest.width, rest.height, app.detail, 0),
+                ..Default::default()
+            };
+            timeline.prepare(tab, app.frame, None);
+            timeline.lines
+        }
         None => vec![Line::styled("读取中…", theme::muted())],
     };
     // Only the last rows are kept, so the scroll fits in a u16.
@@ -3198,58 +3232,64 @@ fn catch_up_lines(catch_up: &CatchUp) -> Vec<Line<'static>> {
     lines
 }
 
-/// Where the full-screen layout gets the rows kept for images and the line of
-/// the latest reply.
-type Full<'a> = (
-    &'a mut Vec<(usize, ImageRef)>,
-    &'a mut Option<usize>,
-    &'a pictures::Pictures,
-);
-
-/// The records of a tab as the scrollback has them, and what is live. The
-/// full-screen layout also gets the rows kept for images and the index of the
-/// line where the latest reply starts, or else the last message of the user.
-fn records(
-    tab: &Tab,
-    width: u16,
-    detail: Detail,
-    frame: usize,
-    mut full: Option<Full>,
-) -> Vec<Line<'static>> {
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let (mut head, mut user) = (None, None);
-    for cell in &tab.cells {
-        match cell {
-            Cell::Assistant { head: true, .. } => head = Some(lines.len()),
-            Cell::User { .. } => user = Some(lines.len()),
-            _ => {}
+/// Settled cells are append-only. Rollback clears the cache. The open
+/// activity group and streaming tail are rebuilt each frame.
+#[derive(Default)]
+pub struct Timeline {
+    key: (u16, u16, Detail, usize),
+    lines: Vec<Line<'static>>,
+    heights: Vec<u16>,
+    pub starts: Vec<usize>,
+    slots: Vec<(usize, ImageRef)>,
+    rows: usize,
+    stable: usize,
+}
+impl Timeline {
+    pub fn anchor(&self, scroll: usize) -> Option<(usize, usize)> {
+        if scroll == usize::MAX {
+            return None;
         }
-        lines.extend(cell.lines(width, detail));
-        // The full-screen layout keeps free rows below a message for its images.
-        if let (Some((slots, _, pics)), Cell::User { images, .. } | Cell::Pictures(images)) =
-            (full.as_mut(), cell)
-        {
-            for image in images {
-                slots.push((lines.len(), image.clone()));
-                lines.extend(
-                    (0..pics.inline(image, width.saturating_sub(5)).1).map(|_| Line::raw("")),
-                );
+        let i = self
+            .starts
+            .partition_point(|&row| row <= scroll)
+            .checked_sub(1)?;
+        Some((i, scroll - self.starts[i]))
+    }
+
+    fn prepare(&mut self, tab: &Tab, frame: usize, pics: Option<&pictures::Pictures>) {
+        let (width, _, detail, _) = self.key;
+        self.lines.truncate(self.stable);
+        self.heights.truncate(self.stable);
+        for cell in &tab.cells[self.starts.len()..] {
+            let first = self.lines.len();
+            self.lines.extend(cell.lines(width, detail));
+            self.starts.push(self.rows);
+            let heights = line_heights(&self.lines[first..], width);
+            self.rows += heights.iter().map(|&h| usize::from(h)).sum::<usize>();
+            self.heights.extend(heights);
+            if let (Some(pics), Cell::User { images, .. } | Cell::Pictures(images)) = (pics, cell) {
+                for image in images {
+                    let (_, n) = pics.inline(image, width.saturating_sub(5));
+                    self.slots.push((self.rows, image.clone()));
+                    self.lines.extend((0..n).map(|_| Line::raw("")));
+                    self.heights.extend(std::iter::repeat_n(1, n.into()));
+                    self.rows += usize::from(n);
+                }
             }
         }
+        self.stable = self.lines.len();
+        if !tab.thinking().is_empty() {
+            self.lines.extend(cell::reasoning(tab.thinking(), detail));
+        }
+        if tab.streaming() {
+            self.lines.extend(tail(tab, width));
+        }
+        if let Some(running) = &tab.running {
+            self.lines.extend(running.lines(width, detail, frame));
+        }
+        self.heights
+            .extend(line_heights(&self.lines[self.stable..], width));
     }
-    if let Some((_, reply, _)) = full {
-        *reply = head.or(user);
-    }
-    if !tab.thinking().is_empty() {
-        lines.extend(cell::reasoning(tab.thinking(), detail));
-    }
-    if tab.streaming() {
-        lines.extend(tail(tab, width));
-    }
-    if let Some(running) = &tab.running {
-        lines.extend(running.lines(width, detail, frame));
-    }
-    lines
 }
 
 #[cfg(test)]

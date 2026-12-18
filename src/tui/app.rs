@@ -48,9 +48,6 @@ pub struct Layout {
     pub cells: Vec<Vec<String>>,
 }
 
-/// Rows of the timeline that PageUp and PageDown move.
-const PAGE: usize = 20;
-
 /// A session with a turn running, as far as the watch and `status` say.
 pub struct Live {
     pub turn: Option<String>,
@@ -122,6 +119,7 @@ pub struct App {
     pub changes: Option<(u64, u64)>,
     pub layout: Layout,
     /// The cells a left-button drag over the timeline went from and to.
+    wheel: Option<(Instant, bool)>,
     pub drag: Option<(Position, Position)>,
     /// Nicknames learned from create, list, show and `/name`.
     names: HashMap<String, String>,
@@ -183,6 +181,7 @@ impl App {
             branch: None,
             changes: None,
             layout: Layout::default(),
+            wheel: None,
             drag: None,
             names: HashMap::new(),
             skills: Vec::new(),
@@ -481,9 +480,34 @@ impl App {
             return Vec::new();
         }
         if self.cfg.fullscreen && self.popups.is_empty() {
+            let page = usize::from(self.layout.timeline.height.saturating_sub(1).max(1));
             match key.code {
-                KeyCode::PageUp => return self.scroll(|timeline| timeline.up(PAGE)),
-                KeyCode::PageDown => return self.scroll(|timeline| timeline.down(PAGE)),
+                KeyCode::PageUp | KeyCode::PageDown
+                    if key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    let top = self.timeline.scroll.min(self.timeline.max);
+                    let forward = key.code == KeyCode::PageDown;
+                    let mut replies =
+                        self.rendered
+                            .starts
+                            .iter()
+                            .zip(&self.cells)
+                            .filter_map(|(&row, cell)| {
+                                matches!(cell, super::cell::Cell::Assistant { head: true, .. })
+                                    .then_some(row)
+                            });
+                    let row = if forward {
+                        replies.find(|&r| r > top)
+                    } else {
+                        replies.rfind(|&r| r < top)
+                    };
+                    if let Some(row) = row {
+                        self.timeline.scroll = row;
+                    }
+                    return Vec::new();
+                }
+                KeyCode::PageUp => return self.scroll(|timeline| timeline.up(page)),
+                KeyCode::PageDown => return self.scroll(|timeline| timeline.down(page)),
                 KeyCode::Home if ctrl => return self.scroll(|timeline| timeline.scroll = 0),
                 KeyCode::End if ctrl => {
                     return self.scroll(|timeline| timeline.scroll = usize::MAX);
@@ -599,8 +623,21 @@ impl App {
             }
         }
         match mouse.kind {
-            MouseEventKind::ScrollUp => return self.scroll(|timeline| timeline.up(3)),
-            MouseEventKind::ScrollDown => return self.scroll(|timeline| timeline.down(3)),
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let up = mouse.kind == MouseEventKind::ScrollUp;
+                let fast = self
+                    .wheel
+                    .replace((Instant::now(), up))
+                    .is_some_and(|(t, d)| d == up && t.elapsed() <= Duration::from_millis(30));
+                let step = if fast { 6 } else { 3 };
+                return self.scroll(|timeline| {
+                    if up {
+                        timeline.up(step)
+                    } else {
+                        timeline.down(step)
+                    }
+                });
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 self.drag = None;
                 let tab = self.layout.tabs.iter().find(|(rect, _)| rect.contains(at));
@@ -673,7 +710,15 @@ impl App {
             let text: String = row[usize::from(start).min(end)..end].concat();
             lines.push(text.trim_end().to_owned());
         }
-        lines.join("\n")
+        let selected = lines.join("\n");
+        let row = self.timeline.scroll.min(self.timeline.max) + usize::from(from.y - area.y);
+        if let Some((i, _)) = self.rendered.anchor(row)
+            && let Some(super::cell::Cell::Assistant { text, .. }) = self.cells.get(i)
+            && let Some(source) = super::markdown::formula_source(text, &selected)
+        {
+            return source;
+        }
+        selected
     }
 
     /// What the tab asks for and the app can do by itself is done here.

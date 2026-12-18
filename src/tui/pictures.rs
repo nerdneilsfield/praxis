@@ -16,6 +16,7 @@ pub struct Pictures {
     detected: ProtocolType,
     off: bool,
     levels: HashMap<String, usize>,
+    pub revision: usize,
     pub viewport_rows: u16,
     pub regions: Vec<(Rect, ImageRef)>,
     pub preview: Option<ImageRef>,
@@ -36,6 +37,7 @@ impl Pictures {
             detected: ProtocolType::Halfblocks,
             off: false,
             levels: HashMap::new(),
+            revision: 0,
             viewport_rows: 0,
             regions: Vec::new(),
             preview: None,
@@ -61,6 +63,7 @@ impl Pictures {
     }
 
     pub fn set(&mut self, mode: ImageMode) {
+        self.revision += 1;
         self.off = mode == ImageMode::Off;
         self.picker.set_protocol_type(match mode {
             ImageMode::Auto => self.detected,
@@ -87,6 +90,7 @@ impl Pictures {
     }
 
     pub fn cycle(&mut self, image: &ImageRef) {
+        self.revision += 1;
         let level = self.levels.entry(image.sha256.clone()).or_default();
         *level = (*level + 1) % 3;
     }

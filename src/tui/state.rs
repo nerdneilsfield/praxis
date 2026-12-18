@@ -258,6 +258,7 @@ pub enum Effect {
     Sessions,
     /// Open the model picker; `refresh` fetches every catalog first.
     Models {
+        preview: bool,
         refresh: bool,
     },
     Providers,
@@ -375,6 +376,7 @@ pub struct Tab {
     pub btw: BtwState,
     /// The records of the conversation; the first `printed` are in the scrollback.
     pub cells: Vec<Cell>,
+    pub rendered: super::view::Timeline,
     pub printed: usize,
     stream: Stream,
     pub running: Option<Running>,
@@ -418,6 +420,7 @@ pub struct Tab {
     pub timeline: Pager,
     /// Ctrl+X r: the next frame scrolls the latest reply to the top.
     pub jump_reply: bool,
+    pub jump_cell: Option<usize>,
     pub end: Option<End>,
     /// A short message for the status line, until the next key.
     pub hint: Option<String>,
@@ -489,6 +492,7 @@ impl Tab {
             popups: Vec::new(),
             btw: BtwState::default(),
             cells: Vec::new(),
+            rendered: Default::default(),
             printed: 0,
             stream: Stream::default(),
             running: None,
@@ -516,6 +520,7 @@ impl Tab {
             context_tokens: 0,
             timeline: Pager::new("", PagerSource::Transcript),
             jump_reply: false,
+            jump_cell: None,
             end: None,
             hint: None,
             menu_index: 0,
@@ -700,6 +705,7 @@ impl Tab {
     fn discard_one_stream(&mut self, stream: Stream) {
         if let Some(start) = stream.cells_start {
             self.cells.truncate(start.max(self.printed));
+            self.rendered = Default::default();
         }
     }
 
@@ -2179,6 +2185,15 @@ impl Tab {
             && let Some(input) = self.editor.single_line()
             && input.starts_with('/')
         {
+            if key.code == KeyCode::Tab
+                && !self.busy
+                && (input == "/model" || input.starts_with("/model "))
+            {
+                return Some(vec![Effect::Models {
+                    refresh: false,
+                    preview: true,
+                }]);
+            }
             let items = commands::matches(input);
             if items.is_empty() {
                 return None;
@@ -3511,7 +3526,10 @@ impl Tab {
             }
             Command::Auth(command) => vec![Effect::Login(command)],
             Command::Login => vec![Effect::Providers],
-            Command::Models { refresh } => vec![Effect::Models { refresh }],
+            Command::Models { refresh } => vec![Effect::Models {
+                refresh,
+                preview: false,
+            }],
             Command::Effort => {
                 self.notice(format!(
                     "effort {}",
