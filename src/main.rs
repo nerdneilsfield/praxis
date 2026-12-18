@@ -547,6 +547,23 @@ enum SessionOp {
         #[arg(long)]
         json: bool,
     },
+    /// List the session's persistent jobs
+    Jobs {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read a persistent job's log by ID or name
+    JobLog {
+        job: String,
+        /// Continue reading until the job exits
+        #[arg(long, short)]
+        follow: bool,
+        /// Begin at this byte offset
+        #[arg(long, default_value_t = 0)]
+        offset: u64,
+    },
+    /// Stop a persistent job by ID or name
+    JobStop { job: String },
     /// List messages that are not yet delivered
     Pending {
         #[arg(long)]
@@ -2200,6 +2217,22 @@ fn group_command(
 }
 
 #[cfg(feature = "local")]
+async fn session_job(
+    client: &RpcClient,
+    session: &str,
+    job: &str,
+) -> Result<praxis::rpc::types::JobInfo> {
+    let info: praxis::rpc::types::JobInfo = client
+        .request("jobs/get", json!({"session_id":session,"job_id":job}))
+        .await
+        .map_err(rpc_error)?;
+    if info.session_id != session {
+        return Err("job does not belong to this session".into());
+    }
+    Ok(info)
+}
+
+#[cfg(feature = "local")]
 fn session_command(
     global: &Global,
     target: &RpcTarget,
@@ -2323,6 +2356,42 @@ fn session_command(
                 } else {
                     write!(io::stdout(), "{}", res.text)?;
                 }
+            }
+            Jobs { json } => {
+                let result: praxis::rpc::types::JobsListResult = client
+                    .request("jobs/list", json!({"session_id": id}))
+                    .await.map_err(rpc_error)?;
+                if json {
+                    out_json(&json!(result))?;
+                } else if result.jobs.is_empty() {
+                    out("no persistent jobs")?;
+                } else {
+                    for job in result.jobs {
+                        out(format!("{}  {}  {}  {}",job.id, job.state, job.name.as_deref().unwrap_or("-"),job.command.lines().next().unwrap_or_default()))?;
+                    }
+                }
+            }
+            JobLog { job, follow, mut offset } => {
+                let job = session_job(&client, id, &job).await?;
+                loop {
+                    let chunk: praxis::rpc::types::JobsReadResult = client
+                        .request("jobs/read", json!({"job_id": job.id, "offset": offset}))
+                        .await.map_err(rpc_error)?;
+                    io::stdout().write_all(chunk.text.as_bytes())?;
+                    io::stdout().flush()?;
+                    offset = chunk.next_offset;
+                    if chunk.eof {
+                        if !follow || !chunk.running { break; }
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
+                }
+            }
+            JobStop { job } => {
+                let job = session_job(&client,id,&job).await?;
+                let result: praxis::rpc::types::JobInfo = client
+                    .request("jobs/stop", json!({"job_id": job.id}))
+                    .await.map_err(rpc_error)?;
+                out(format!("{}  {}",result.id,result.state))?;
             }
             Pending { json } => {
                 let res: SessionPendingResult = client

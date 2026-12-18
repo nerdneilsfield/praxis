@@ -3776,6 +3776,21 @@ async fn jobs_persist_across_turns_and_enforce_tail_bytes_and_origin() -> Result
     assert!(chunk_ready.running);
     assert!(chunk_ready.eof);
 
+    let log = Command::new(env!("CARGO_BIN_EXE_praxis"))
+        .current_dir(&workspace)
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--config")
+        .arg(&config_path)
+        .args(["session", &session, "job-log", &job_id])
+        .output()?;
+    assert!(
+        log.status.success(),
+        "{}",
+        String::from_utf8_lossy(&log.stderr)
+    );
+    assert_eq!(log.stdout, b"ready\n");
+
     // Origin cannot call jobs/start; inactive turn_id is rejected.
     let origin_err = client
         .request::<_, JobInfo>(
