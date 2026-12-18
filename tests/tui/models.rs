@@ -61,6 +61,7 @@ fn minimax_cn_login_picker_resume_and_cancel() {
     ui.wait("模型");
     ui.send("flash");
     ui.wait("搜索: flash");
+    ui.wait("窗口 1000000");
     ui.send("\r");
     ui.wait("model minimax-cn/MiniMax-M3.1-Flash");
     let flash_session = ui.session();

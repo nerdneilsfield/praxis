@@ -1044,8 +1044,15 @@ pub(super) fn session_show(
     svc: &Service,
     params: SessionIdParams,
 ) -> std::result::Result<Value, ErrorObjectOwned> {
-    open_read_only(svc, &params)?
-        .show_json()
+    let session = open_read_only(svc, &params)?;
+    let access = match params.origin.as_ref() {
+        Some(origin) => crate::host::Access::Bridge {
+            control: check_origin(svc, Some(origin), Permission::Control, None).is_ok(),
+        },
+        None => crate::host::Access::Daemon,
+    };
+    session
+        .show_for(access)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
 }
 

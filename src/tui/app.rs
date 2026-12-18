@@ -661,10 +661,12 @@ impl App {
     }
 
     fn help(&mut self) {
-        let mut pager = Pager::new(
-            "帮助",
-            PagerSource::Lines(commands::help(self.cfg.fullscreen)),
-        );
+        let mut lines = commands::help(self.cfg.fullscreen);
+        lines.push(ratatui::text::Line::raw(
+            "当前能力 · /status · await praxis.capabilities()",
+        ));
+        lines.extend(super::view::capability_lines(&self.capabilities));
+        let mut pager = Pager::new("帮助", PagerSource::Lines(lines));
         pager.scroll = 0;
         self.popups.push(Popup::Pager(pager));
     }

@@ -36,6 +36,46 @@ pub(crate) struct PublishFileInput {
     pub mime: Option<String>,
 }
 
+pub(crate) enum Access {
+    Foreground,
+    Daemon,
+    Bridge { control: bool },
+}
+
+pub(crate) fn capabilities(
+    access: Access,
+    sandbox: &crate::config::Sandbox,
+    servers: &Value,
+) -> Value {
+    use crate::config::SandboxMode;
+    let bridge = matches!(access, Access::Bridge { .. }).then_some("Bridge 不支持直接执行");
+    let daemon = matches!(access, Access::Foreground).then_some("需要 daemon");
+    let control = matches!(access, Access::Bridge { control: false }).then_some("未授权 control");
+    let network = (sandbox.mode != SandboxMode::Off && !sandbox.network).then_some("沙箱禁止网络");
+    let write = (sandbox.mode == SandboxMode::ReadOnly).then_some("工作区只读");
+    let mcp = servers
+        .as_array()
+        .is_none_or(Vec::is_empty)
+        .then_some("没有启用的 MCP 服务");
+    let entry = |name: &str, help: &str, reason: Option<&str>| json!({"name": name, "available": reason.is_none(), "reason": reason, "help": help});
+    json!([
+        entry("process.start", "help(praxis.process.start)", bridge),
+        entry("jobs.start", "help(praxis.jobs.start)", bridge.or(daemon)),
+        entry("jobs.get", "help(praxis.jobs.get)", daemon),
+        entry("jobs.stop", "help(praxis.Job.stop)", daemon.or(control)),
+        entry(
+            "schedule.add",
+            "help(praxis.schedule.add)",
+            daemon.or(control)
+        ),
+        entry("models", "await praxis.models()", None),
+        entry("skills.list", "await praxis.skills.list()", None),
+        entry("mcp.tools", "await praxis.mcp.servers()", bridge.or(mcp)),
+        entry("process.network", "/permissions", bridge.or(network)),
+        entry("workspace.write", "/permissions", bridge.or(write)),
+    ])
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op")]
 pub(crate) enum Request {
@@ -312,6 +352,8 @@ pub(crate) enum Request {
     /// Put structured questions to the user and wait for the answers.
     #[serde(rename = "user.ask")]
     UserAsk { questions: Value },
+    #[serde(rename = "capabilities")]
+    Capabilities,
     #[serde(rename = "models.list")]
     ModelsList,
     #[serde(rename = "mode.get")]

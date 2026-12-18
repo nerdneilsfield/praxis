@@ -235,6 +235,15 @@ fn stdio_mcp_reloads_and_reconnects_without_replaying() -> Result<()> {
         ..Default::default()
     })?;
     session.reload(&config)?;
+    let shown = session.show_json()?;
+    assert!(
+        shown["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|op| op["name"] == "mcp.tools" && op["available"] == true)
+    );
+    assert!(!start_log.exists(), "discovery must not launch the server");
     let mut model = Fixture {
         replies: vec![
             execute(

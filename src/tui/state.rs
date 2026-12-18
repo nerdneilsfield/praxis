@@ -382,6 +382,7 @@ pub struct Tab {
     pub effort: Option<String>,
     /// The stored context window, once a turn ended; else the configured one.
     pub context_window: Option<usize>,
+    pub capabilities: Value,
     pub title: Option<String>,
     /// The session nickname, when it has one.
     pub name: Option<String>,
@@ -507,6 +508,7 @@ impl Tab {
             model,
             effort,
             context_window: None,
+            capabilities: Value::Null,
             title: None,
             name: None,
             editor: Editor::bare(),

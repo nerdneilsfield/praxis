@@ -603,8 +603,8 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "/status",
-        "打开全屏 Overview（会话、上下文、任务与 Daemon 状态）",
-        "在全屏页面查看当前会话、上下文与用量、改动文件、Todo、后台任务、MCP 服务、Daemon 资源及各时间窗口统计。\n按 q 或 Esc 关闭。",
+        "查看当前能力、权限、模型窗口与 Daemon 状态",
+        "通过 await praxis.capabilities() 查询能力，用 help(praxis.jobs.start) 查看签名。\n在全屏页面查看当前会话、上下文与用量、改动文件、Todo、后台任务、MCP 服务、Daemon 资源及各时间窗口统计。\n按 q 或 Esc 关闭。",
     ),
     (
         "/login",
