@@ -61,7 +61,7 @@ use crossterm::{
     },
 };
 use futures_util::StreamExt;
-use ratatui::{backend::CrosstermBackend, layout::Size, text::Line};
+use ratatui::{backend::CrosstermBackend, layout::Size};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -199,7 +199,11 @@ enum Msg {
     BtwDone(u64, u64, std::result::Result<String, String>),
     PeekDone(String, Selection, Vec<history::Event>, Option<String>),
     BoardDone(std::result::Result<BoardData, String>),
-    DiffDone(std::result::Result<String, String>),
+    DiffDone(
+        u64,
+        super::diff::Request,
+        std::result::Result<Box<WorkspaceDiffResult>, String>,
+    ),
     CompleteDone(u64, String, Vec<String>),
     /// What the user has to open or type in the browser to log in.
     #[cfg(feature = "local")]
@@ -1370,21 +1374,13 @@ impl Driver {
                     Vec::new()
                 }
             },
-            Msg::DiffDone(result) => {
-                match result {
-                    Ok(text) => {
-                        let lines = text
-                            .lines()
-                            .map(|line| {
-                                Line::styled(
-                                    crate::refine::visible(&line.replace('\t', "    ")),
-                                    theme::diff_color(line),
-                                )
-                            })
-                            .collect();
-                        self.app.show_diff(lines);
-                    }
-                    Err(error) => self.app.hint = Some(error),
+            Msg::DiffDone(tab, request, result) => {
+                if let Some(tab) = self.app.find(tab)
+                    && let Some(Popup::Pager(pager)) = tab.popups.last_mut()
+                    && let popup::PagerSource::Diff(browser) = &mut pager.source
+                    && browser.request == request
+                {
+                    browser.result = Some(result);
                 }
                 Vec::new()
             }
@@ -2323,7 +2319,7 @@ impl Driver {
             }
             // The app handles these itself.
             Effect::Close | Effect::Board => {}
-            Effect::Diff => {
+            Effect::Diff(request) => {
                 tokio::spawn(async move {
                     let res = async {
                         let client = rpc_connect(&target, client).await?;
@@ -2331,16 +2327,19 @@ impl Driver {
                             .request(
                                 "workspace/diff",
                                 WorkspaceDiffParams {
+                                    scope: request.scope,
+                                    revision: request.revision.clone(),
+                                    path: request.path.clone(),
                                     workspace: cfg.workspace.to_string_lossy().into_owned(),
                                     origin: None,
                                 },
                             )
                             .await
                             .map_err(|e| rpc_error(e).to_string())?;
-                        Ok::<_, String>(diff.diff)
+                        Ok::<_, String>(Box::new(diff))
                     }
                     .await;
-                    let _ = tx.send(Msg::DiffDone(res));
+                    let _ = tx.send(Msg::DiffDone(tab, request, res));
                 });
             }
             Effect::Images(mode) => {
@@ -2369,6 +2368,9 @@ impl Driver {
                 .request::<_, WorkspaceGitResult>(
                     "workspace/git",
                     WorkspaceDiffParams {
+                        scope: Default::default(),
+                        revision: None,
+                        path: None,
                         workspace,
                         origin: None,
                     },

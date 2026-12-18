@@ -963,6 +963,10 @@ pub struct WorkspaceTrustResult {
 /// Parameters for `workspace/diff`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct WorkspaceDiffParams {
+    #[serde(default)]
+    pub scope: DiffScope,
+    pub revision: Option<String>,
+    pub path: Option<String>,
     pub workspace: String,
     #[serde(default)]
     pub origin: Option<Origin>,
@@ -978,6 +982,26 @@ pub struct WorkspaceGitResult {
     pub removed: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffScope {
+    #[default]
+    Head,
+    Staged,
+    Unstaged,
+    Untracked,
+    Commit,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DiffFile {
+    pub path: String,
+    pub kind: String,
+    pub added: u64,
+    pub removed: u64,
+    pub binary: bool,
+}
+
 /// Status of `workspace/diff`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -985,11 +1009,17 @@ pub enum WorkspaceDiffStatus {
     Changes,
     Clean,
     EmptyRepository,
+    NotRepository,
 }
 
 /// Result for `workspace/diff`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct WorkspaceDiffResult {
+    pub branch: String,
+    pub base: String,
+    pub target: String,
+    pub files: Vec<DiffFile>,
+    pub remaining_bytes: usize,
     pub diff: String,
     pub status: WorkspaceDiffStatus,
 }

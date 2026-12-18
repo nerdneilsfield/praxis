@@ -94,7 +94,7 @@ pub enum Command {
     Btw(BtwCommand),
     Cancel,
     Copy,
-    Diff,
+    Diff(Option<String>),
     Revert,
     /// `/name <名字>`
     Name(String),
@@ -418,7 +418,7 @@ pub fn parse(input: &str) -> Result<Command> {
         }
         "/cancel" => bare(Command::Cancel),
         "/copy" => bare(Command::Copy),
-        "/diff" => bare(Command::Diff),
+        "/diff" => Ok(Command::Diff((!arg.is_empty()).then(|| arg.to_owned()))),
         "/revert" => bare(Command::Revert),
         "/usage" => bare(Command::Query(Query::Usage)),
         "/context" => bare(Command::Query(Query::Context)),
@@ -762,7 +762,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "/diff",
         "查看相对 HEAD 的差异",
-        "分页查看相对 `HEAD` 的差异，含未跟踪文件。",
+        "/diff [提交] · Tab 切换 HEAD、暂存、未暂存和未跟踪。",
     ),
     (
         "/revert",

@@ -5,17 +5,20 @@ use std::{path::Path, process::Command};
 
 /// The model can write the repository, so its configuration must not start
 /// a program: no hook, no fsmonitor.
+pub(crate) fn git_command(dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+    ])
+    .current_dir(dir);
+    cmd
+}
+
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-        ])
-        .current_dir(dir)
-        .args(args)
-        .output()?;
+    let output = git_command(dir).args(args).output()?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
         let err = err.trim();

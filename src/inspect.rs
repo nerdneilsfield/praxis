@@ -1,5 +1,4 @@
-use crate::{Result, config::Config};
-use std::process::{Command, Output};
+use crate::config::Config;
 
 pub fn mcp_json(config: &Config) -> serde_json::Value {
     crate::mcp::report_json(&config.mcp)
@@ -9,67 +8,8 @@ pub fn skills_json(config: &Config) -> serde_json::Value {
     crate::skills::Skills::from_config(config).report_json()
 }
 
-pub(crate) fn diff_with_status(config: &Config) -> Result<(String, &'static str)> {
-    let output = git(config, &["diff", "--no-ext-diff", "--no-textconv", "HEAD"])?;
-    if output.status.success() {
-        let mut diff = String::from_utf8_lossy(&output.stdout).into_owned();
-        let untracked = git(
-            config,
-            &["ls-files", "--others", "--exclude-standard", "-z"],
-        )?;
-        for path in untracked
-            .stdout
-            .split(|byte| *byte == 0)
-            .filter(|p| !p.is_empty())
-        {
-            let path = String::from_utf8_lossy(path);
-            // `--no-index` exits with 1 when the files differ.
-            let added = git(
-                config,
-                &[
-                    "diff",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--no-index",
-                    "--",
-                    "/dev/null",
-                    &path,
-                ],
-            )?;
-            diff.push_str(&String::from_utf8_lossy(&added.stdout));
-        }
-        return Ok(if diff.trim().is_empty() {
-            ("no changes".into(), "clean")
-        } else {
-            (diff, "changes")
-        });
-    }
-
-    let head = git(config, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
-    let repository = git(config, &["rev-parse", "--is-inside-work-tree"])?;
-    if !head.status.success()
-        && repository.status.success()
-        && repository.stdout.trim_ascii() == b"true"
-    {
-        return Ok(("empty repository".into(), "empty_repository"));
-    }
-    Err(format!(
-        "git diff HEAD failed: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    )
-    .into())
-}
-
-/// Runs git in a workspace that may not be trusted, so repository config
-/// must not start a program: no fsmonitor hook, external diff or textconv.
-fn git(config: &Config, args: &[&str]) -> Result<Output> {
-    Ok(Command::new("git")
-        .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
-        .args(args)
-        .current_dir(&config.workspace)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()?)
-}
+mod diff;
+pub(crate) use diff::workspace_diff;
 
 #[cfg(test)]
 mod tests {
@@ -116,8 +56,9 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let (diff, status) = super::diff_with_status(&config).unwrap();
-        assert_eq!(status, "changes");
+        let diff = super::workspace_diff(&config.workspace, Default::default(), None, Some("f"))
+            .unwrap()
+            .diff;
         assert!(diff.contains("+b"));
         assert!(!marker.exists());
     }

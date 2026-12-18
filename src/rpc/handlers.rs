@@ -29,8 +29,8 @@ use super::{
         SessionsListParams, SessionsListResult, TrustStatusKind, TurnCancelParams,
         TurnCancelResult, TurnStartParams, TurnStartResult, WorkspaceCompleteParams,
         WorkspaceCompleteResult, WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult,
-        WorkspaceDiffStatus, WorkspaceGitResult, WorkspaceListParams, WorkspaceListResult,
-        WorkspaceTrustParams, WorkspaceTrustResult,
+        WorkspaceGitResult, WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams,
+        WorkspaceTrustResult,
     },
 };
 use crate::{
@@ -1338,14 +1338,13 @@ pub(super) fn workspace_diff(
     )?;
     let config =
         Config::load(options).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
-    let (diff, status_str) = inspect::diff_with_status(&config)
-        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
-    let status = match status_str {
-        "clean" => WorkspaceDiffStatus::Clean,
-        "empty_repository" => WorkspaceDiffStatus::EmptyRepository,
-        _ => WorkspaceDiffStatus::Changes,
-    };
-    Ok(WorkspaceDiffResult { diff, status })
+    inspect::workspace_diff(
+        &config.workspace,
+        params.scope,
+        params.revision.as_deref(),
+        params.path.as_deref(),
+    )
+    .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
 }
 
 pub(super) fn workspace_complete(
