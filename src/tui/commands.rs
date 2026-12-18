@@ -12,6 +12,7 @@ pub enum Query {
     Usage,
     Artifacts(String),
     TurnDiff(String),
+    Worktree(String),
     Recap(String),
     Compactions,
     Context,
@@ -433,6 +434,7 @@ pub fn parse(input: &str) -> Result<Command> {
             "深度回顾当前任务、进展、阻塞与验证，注明来源，区分事实和推断。".into(),
         ))),
         "/artifacts" => Ok(Command::Query(Query::Artifacts(arg.into()))),
+        "/worktree" => Ok(Command::Query(Query::Worktree(arg.into()))),
         "/recap" => Ok(Command::Query(Query::Recap(arg.into()))),
         "/timeline" => bare(Command::Timeline),
         "/source" => Ok(Command::Source(arg.parse().map_err(|_| "/source <seq>")?)),
@@ -800,6 +802,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "/copy",
         "复制最近一条答复",
         "复制最近一条答复。\n本机 Windows 用系统剪贴板，macOS 用 `pbcopy`，其余环境经 OSC 52 写入终端剪贴板。",
+    ),
+    (
+        "/worktree",
+        "查看隔离工作区",
+        "/worktree [会话 ID] 查看起点、改动、未合入提交和作业。用 /sessions 进入工作区。",
     ),
     (
         "/diff",

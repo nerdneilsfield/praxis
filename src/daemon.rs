@@ -2968,6 +2968,13 @@ pub(crate) fn worktree_remove_op(
         .ok_or_else(|| OpError::new(RpcErrorCode::NotFound, format!("unknown session {parent}")))?;
     let dest = PathBuf::from(&record.workspace);
     let parent_path = Path::new(&parent_ws);
+    let jobs = crate::worktree::occupants(&svc.state, &dest).map_err(OpError::classify)?;
+    if !jobs.is_empty() {
+        return Err(OpError::new(
+            RpcErrorCode::Busy,
+            format!("worktree in use by jobs {}", serde_json::Value::Array(jobs)),
+        ));
+    }
     if !force {
         if crate::worktree::dirty(&dest)
             .map_err(|error| OpError::new(RpcErrorCode::Invalid, error.to_string()))?

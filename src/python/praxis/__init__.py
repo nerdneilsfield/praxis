@@ -871,6 +871,10 @@ class Session:
         return await _call("session.history", session=self._wire_id, view=view,
                            before=before, limit=limit, calls=False)
 
+    async def worktree(self):
+        """读取隔离工作区的分支、起点、未合入提交、改动摘要和活跃作业。"""
+        return (await self._archive("worktree"))[0]
+
     async def diff(self, from_turn, to_turn=None, path=None):
         """按回合 ID（含两端）读取快照净差异。省略终点时只看一个回合。"""
         rows = await _call("session.history", session=self._wire_id, calls=False, limit=1,

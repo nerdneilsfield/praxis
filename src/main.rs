@@ -743,6 +743,8 @@ enum TodoAction {
 #[cfg(feature = "local")]
 #[derive(Subcommand)]
 enum WorktreeOp {
+    /// Show the checkout, changes since creation, unmerged commits and active jobs
+    Show,
     /// Delete the worktree directory. Refuses uncommitted or unmerged work
     Remove {
         #[arg(long)]
@@ -2820,6 +2822,10 @@ fn session_command(
                     }
                 }
             },
+            Worktree(WorktreeOp::Show) => {
+                let value:serde_json::Value=client.request("session/worktree",serde_json::json!({"session_id":id})).await.map_err(rpc_error)?;
+                out(serde_json::to_string_pretty(&value)?)?;
+            }
             Worktree(WorktreeOp::Remove { force }) => {
                 let _: EmptyResult = client
                     .request(

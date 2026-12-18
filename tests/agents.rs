@@ -5018,3 +5018,80 @@ fn the_auto_prompt_states_the_deadline() -> Result<()> {
     drop(daemon);
     Ok(())
 }
+
+#[test]
+fn isolated_worktree_details_and_idle_job_guard() -> Result<()> {
+    let layout = Layout::new()?;
+    git_init(&layout.workspace)?;
+    let mut gateway = Gateway::start()?;
+    let _daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let _parent = exec(&layout, &gateway.base_url(), false, "compare")?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(python(
+        r#"a = await praxis.spawn("first",name="first",worktree=True)
+await a.wait()
+b = await praxis.spawn("second",name="second",worktree=True)
+await b.wait()
+x, y = await a.worktree(), await b.worktree()
+assert x["branch"]=="praxis/first" and y["branch"]=="praxis/second", (x,y)
+assert x["base"]==y["base"] and x["workspace"]!=y["workspace"]
+assert x["jobs"][0]["name"]=="holder" and not y["jobs"]
+assert x["dirty"] and y["dirty"] and "README" in x["changes"]
+print("isolated ok")"#,
+    ))?;
+    for name in ["first", "second"] {
+        let child = gateway.request(Duration::from_secs(10))?;
+        assert_eq!(user_text(&child), name, "{}", tool_blob(&child));
+        if name == "first" {
+            gateway.respond(python(
+                "await praxis.jobs.start('sleep 60', name='holder', wake=False)",
+            ))?;
+            gateway.request(Duration::from_secs(10))?;
+        }
+        gateway.respond(function_call(&format!("echo {name} > README")))?;
+        gateway.request(Duration::from_secs(10))?;
+        gateway.respond(final_answer("done"))?;
+    }
+    let parent = gateway.request(Duration::from_secs(10))?;
+    assert!(
+        tool_blob(&parent).contains("isolated ok"),
+        "{}",
+        tool_blob(&parent)
+    );
+    gateway.respond(final_answer("done"))?;
+    for (id, name, _) in children(&layout.state)? {
+        wait_idle(&layout.state, &id)?;
+        let info = rpc_request(&layout.state, "session/worktree", json!({"session_id":id}))?;
+        let path = Path::new(info["workspace"].as_str().unwrap());
+        assert_eq!(
+            fs::read_to_string(path.join("README"))?.trim(),
+            name.as_deref().unwrap()
+        );
+        if name.as_deref() == Some("first") {
+            let busy = rpc_failure(
+                &layout.state,
+                "session/worktreeRemove",
+                json!({"session_id":id,"force":true}),
+            )?;
+            assert!(
+                busy.contains("holder") && busy.contains(info["jobs"][0]["id"].as_str().unwrap()),
+                "{busy}"
+            );
+            assert!(path.is_dir());
+        } else {
+            git(path, &["commit", "-am", "second"])?;
+            let output = cli(&layout, &["session", &id, "worktree", "show"])?;
+            let shown: Value = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(
+                shown["unmerged"],
+                json!([git(path, &["rev-parse", "HEAD"])?])
+            );
+            assert_eq!(shown["dirty"], false);
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(layout.workspace.join("README"))?,
+        "base\n"
+    );
+    Ok(())
+}

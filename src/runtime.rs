@@ -2861,6 +2861,9 @@ fn serve_local_session(
                         &range,
                     )?]);
                 }
+                if view.as_deref() == Some("worktree") {
+                    return Ok(vec![crate::worktree::details(&history.state, &session)?]);
+                }
                 if let Some(view) = view {
                     return history::recap::read(
                         &history::open_state(&history.state)?,
