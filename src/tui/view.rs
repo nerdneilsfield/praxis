@@ -89,6 +89,7 @@ pub struct Plan {
     /// conversation.
     bx: u16,
     bw: u16,
+    show_tabs: bool,
     tabs: Line<'static>,
     /// Where each tab's name is on the tab bar: its column and width.
     tab_spots: Vec<(u16, u16)>,
@@ -117,19 +118,27 @@ pub fn plan(app: &App, size: Size) -> Plan {
     let full = size.width.max(1);
     let (x, width) = column(app, full);
     let (bx, bw) = row(full);
+    let compact = app.compact_inline();
+    let show_tabs = !compact || app.tabs().len() > 1;
+    let tab_rows = u16::from(show_tabs);
     // The tab bar, optional dynamic line, status bar and hint line. Inline
     // mode leaves the terminal's last row alone (`Term::draw`); the hint
     // line goes first when what is left is too short.
-    let hints = u16::from(size.height >= MIN_HINT_ROWS);
+    // Quick-chat keeps the idle bottom area to status + input and shows
+    // `Ask` hints on demand (other inline popups render their own hints).
+    let hints = u16::from(
+        size.height >= MIN_HINT_ROWS
+            && (!compact || matches!(app.popups.last(), Some(Popup::Ask(_)))),
+    );
     let limit = size
         .height
         .saturating_sub(u16::from(!app.cfg.fullscreen))
-        .max(3);
-    // The editor keeps at least one row; the tab bar and the status bar
-    // keep theirs.
+        .max(if compact { 2 } else { 3 });
+    // The editor keeps at least one row; the tab bar (when shown) and the
+    // status bar keep theirs.
     let dynamic = dynamic_line(app, bw);
     let dyn_rows = u16::from(dynamic.is_some());
-    let available = limit.saturating_sub(2 + dyn_rows + hints);
+    let available = limit.saturating_sub(tab_rows + dyn_rows + hints);
     let input_height = app
         .editor
         .height(bw, size.height)
@@ -169,14 +178,19 @@ pub fn plan(app: &App, size: Size) -> Plan {
         .sum::<u16>()
         .min(MAX_LIVE.min(room));
     let height =
-        1 + live_height + popup.len() as u16 + ask_box + dyn_rows + 1 + input_height + hints;
-    let (tabs, tab_spots) = tab_bar(app, bw);
+        tab_rows + live_height + popup.len() as u16 + ask_box + dyn_rows + 1 + input_height + hints;
+    let (tabs, tab_spots) = if show_tabs {
+        tab_bar(app, bw)
+    } else {
+        (Line::default(), Vec::new())
+    };
     Plan {
         height,
         x,
         inner: width,
         bx,
         bw,
+        show_tabs,
         tabs,
         tab_spots,
         live,
@@ -244,11 +258,17 @@ pub fn paint<W: std::io::Write>(app: &mut App, term: &mut Term<W>) -> std::io::R
         app.printed += group.max(1);
     }
     let plan = {
-        let density = match app.density {
-            Density::Compact => editor::Density::Compact,
-            Density::Normal => editor::Density::Normal,
-            Density::Auto if term.size().height <= AUTO_COMPACT_ROWS => editor::Density::Compact,
-            Density::Auto => editor::Density::Normal,
+        let density = if app.compact_inline() {
+            editor::Density::Compact
+        } else {
+            match app.density {
+                Density::Compact => editor::Density::Compact,
+                Density::Normal => editor::Density::Normal,
+                Density::Auto if term.size().height <= AUTO_COMPACT_ROWS => {
+                    editor::Density::Compact
+                }
+                Density::Auto => editor::Density::Normal,
+            }
         };
         app.editor.set_density(density);
         plan(app, term.size())
@@ -272,8 +292,10 @@ fn inset(rows: &Buffer, x: u16, width: u16) -> Buffer {
 
 pub fn render(app: &mut App, plan: &Plan, area: Rect, buffer: &mut Buffer) {
     let mut y = area.y;
-    (&plan.tabs).render(Rect::new(area.x + plan.bx, y, plan.bw, 1), buffer);
-    y += 1;
+    if plan.show_tabs {
+        (&plan.tabs).render(Rect::new(area.x + plan.bx, y, plan.bw, 1), buffer);
+        y += 1;
+    }
     if plan.live_height > 0 {
         let rect = Rect::new(area.x + plan.x, y, plan.inner, plan.live_height);
         let rows = cell::rows(&plan.live, plan.inner);

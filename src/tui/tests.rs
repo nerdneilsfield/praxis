@@ -97,6 +97,7 @@ fn app() -> App {
         permissions: crate::config::Permissions::default(),
         new_permissions: None,
         fullscreen: false,
+        quick: false,
         theme: crate::config::TuiTheme::Dark,
         images: crate::config::ImageMode::Auto,
         max_width: 120,
@@ -7102,4 +7103,110 @@ fn palette_uses_live_command_guards_and_never_auto_runs_mutations() {
     assert_eq!(app.editor.text(), "/cancel ");
     assert!(app.key(key(KeyCode::Esc)).is_empty());
     assert!(app.busy);
+}
+
+#[test]
+fn quick_mode_hides_tabs_and_hints_and_avoids_reflow() {
+    let mut app = app();
+    app.cfg.quick = true;
+    app.density = crate::config::Density::Normal;
+    let mut screen = Screen::new(80, 30);
+    screen.paint(&mut app);
+    let plan = view::plan(&app, Size::new(80, 30));
+    assert_eq!(plan.height, 2);
+    let text = screen.joined();
+    assert!(!text.contains("1 新会话"), "{text}");
+    assert!(!text.contains("F1 / ? 帮助"), "{text}");
+    assert!(
+        text.contains("● 空闲") && text.contains("输入消息"),
+        "{text}"
+    );
+
+    app.printed = 3;
+    app.key(ctrl('o'));
+    assert_eq!(app.detail, Detail::Folded);
+    assert!(!app.reflow);
+    assert_eq!(app.printed, 3);
+    assert_eq!(app.hint.as_deref(), Some("详情：折叠（仅影响后续输出）"));
+    let plan = view::plan(&app, Size::new(80, 30));
+    assert_eq!(plan.height, 3);
+
+    app.key(ctrl('x'));
+    assert!(app.leader);
+    let plan = view::plan(&app, Size::new(80, 30));
+    assert_eq!(plan.height, 3);
+    app.key(key(KeyCode::Char('n')));
+    assert_eq!(app.tabs().len(), 2);
+    assert!(!app.reflow);
+    screen.paint(&mut app);
+    let plan = view::plan(&app, Size::new(80, 30));
+    assert_eq!(plan.height, 3); // tab bar + status + input
+    app.switch(0);
+    assert!(!app.reflow);
+    assert_eq!(app.printed, 3);
+
+    app.key(ctrl('g'));
+    app.key(key(KeyCode::Esc));
+    assert!(!app.reflow);
+    assert_eq!(app.printed, 3);
+}
+
+#[test]
+fn quick_resume_command_quotes_special_chars_and_omits_secrets() {
+    use std::path::Path;
+
+    assert_eq!(super::driver::shell_quote("plain"), "'plain'");
+    assert_eq!(
+        super::driver::shell_quote("a'b $HOME `id`; rm"),
+        "'a'\\''b $HOME `id`; rm'"
+    );
+    assert_eq!(
+        super::driver::quick_resume_command("   ", Path::new("/tmp/ws"), None, None, None, None),
+        None
+    );
+
+    let local = super::driver::quick_resume_command(
+        "sess-123",
+        Path::new("/tmp/my work's dir/$x"),
+        None,
+        Some(Path::new("/tmp/cfg's dir/config.toml")),
+        Some(Path::new("/tmp/state dir")),
+        Some("gpt-5"),
+    )
+    .unwrap();
+    assert_eq!(
+        local,
+        "praxis chat --session 'sess-123' --workspace '/tmp/my work'\\''s dir/$x' --config '/tmp/cfg'\\''s dir/config.toml' --state-dir '/tmp/state dir' --model 'gpt-5'"
+    );
+
+    let minimal = super::driver::quick_resume_command(
+        "sess-123",
+        Path::new("/tmp/ws"),
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        minimal,
+        "praxis chat --session 'sess-123' --workspace '/tmp/ws'"
+    );
+
+    let remote = super::driver::quick_resume_command(
+        "sess-456",
+        Path::new("/srv/app's dir"),
+        Some("user@host;echo"),
+        Some(Path::new("remote.toml")),
+        Some(Path::new("/local/state/ignored")),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        remote,
+        "praxis chat --session 'sess-456' --remote 'user@host;echo' --workspace '/srv/app'\\''s dir' --config 'remote.toml'"
+    );
+    assert!(!remote.contains("--state-dir"));
+    assert!(!remote.contains("--base-url"));
+    assert!(!remote.contains("--model"));
 }

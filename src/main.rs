@@ -38,7 +38,7 @@ use praxis::{
             WorkspaceListResult, WorkspaceTrustParams, WorkspaceTrustResult,
         },
     },
-    tui::{RemoteChoice, WorkerConfig, pick_remote_target, run as run_tui},
+    tui::{RemoteChoice, WorkerConfig, pick_remote_target, quick_resume_command, run as run_tui},
 };
 use serde_json::{Value, json};
 use std::{
@@ -1250,11 +1250,29 @@ fn cli() -> Result<ExitCode> {
                 permissions: config.sandbox.permissions(),
                 new_permissions: global.permissions,
                 fullscreen: !inline && tui.fullscreen,
+                quick: inline,
                 theme: tui.theme,
                 images: tui.images,
                 max_width: tui.max_width,
             };
-            run_tui(target, worker_cfg, None, None, prompt)?;
+            let resume_ws = worker_cfg.workspace.clone();
+            let resume_cfg = worker_cfg
+                .config_explicit
+                .then(|| worker_cfg.config_path.clone());
+            let resume_state = global.state_dir.as_deref().map(absolutize).transpose()?;
+            if let Some(session_id) = run_tui(target, worker_cfg, None, None, prompt)?
+                && inline
+                && let Some(cmd) = quick_resume_command(
+                    &session_id,
+                    &resume_ws,
+                    None,
+                    resume_cfg.as_deref(),
+                    resume_state.as_deref(),
+                    start.model.as_deref(),
+                )
+            {
+                eprintln!("{cmd}");
+            }
             return Ok(ExitCode::SUCCESS);
         }
         let cfg_arg = config_arg(&global, &target)?;
@@ -1359,8 +1377,20 @@ fn cli() -> Result<ExitCode> {
         let resolved_ws = rpc_format::config_field(&show_cfg, "workspace");
         let resolved_state = rpc_format::config_field(&show_cfg, "state_dir");
         let resolved_cfg = rpc_format::config_field(&show_cfg, "config");
+        let explicit_model = start.model.clone();
         let model = start.model.or(default_model);
         let effort = start.effort.or(default_effort);
+        let resume_ws = PathBuf::from(resolved_ws);
+        let resume_cfg = cfg_arg.as_deref().map(PathBuf::from);
+        #[cfg(feature = "local")]
+        let resume_state = if target.is_remote() {
+            None
+        } else {
+            global.state_dir.as_deref().map(absolutize).transpose()?
+        };
+        #[cfg(not(feature = "local"))]
+        let resume_state: Option<PathBuf> = None;
+        let resume_remote = target.remote_host().map(str::to_owned);
         let worker_cfg = WorkerConfig {
             workspace: PathBuf::from(resolved_ws),
             state_dir: PathBuf::from(resolved_state),
@@ -1393,11 +1423,24 @@ fn cli() -> Result<ExitCode> {
             },
             new_permissions: global.permissions,
             fullscreen: !inline && tui.fullscreen,
+            quick: inline,
             theme: tui.theme,
             images: tui.images,
             max_width: tui.max_width,
         };
-        run_tui(target, worker_cfg, Some(client), session, prompt)?;
+        if let Some(session_id) = run_tui(target, worker_cfg, Some(client), session, prompt)?
+            && inline
+            && let Some(cmd) = quick_resume_command(
+                &session_id,
+                &resume_ws,
+                resume_remote.as_deref(),
+                resume_cfg.as_deref(),
+                resume_state.as_deref(),
+                explicit_model.as_deref(),
+            )
+        {
+            eprintln!("{cmd}");
+        }
         return Ok(ExitCode::SUCCESS);
     };
 

@@ -236,6 +236,10 @@ impl App {
         self.active
     }
 
+    pub(super) fn compact_inline(&self) -> bool {
+        self.cfg.quick && !self.cfg.fullscreen
+    }
+
     /// The tab or peek with this id.
     pub fn find(&mut self, id: u64) -> Option<&mut Tab> {
         self.tabs
@@ -382,12 +386,17 @@ impl App {
 
     /// The shown tab changed: the screen and the scrollback get its records.
     fn shown(&mut self) {
+        let compact = self.compact_inline();
         let tab = &mut self.tabs[self.active];
         tab.unseen = None;
-        tab.printed = 0;
+        if !compact {
+            tab.printed = 0;
+        }
         // The keyboard selection belongs to the tab it was made in.
         self.body = None;
-        self.reflow = true;
+        if !compact {
+            self.reflow = true;
+        }
         self.tabs_changed = true;
     }
 
@@ -623,7 +632,12 @@ impl App {
         }
         if ctrl && key.code == KeyCode::Char('o') {
             self.detail = self.detail.next();
-            self.hint = Some(format!("详情：{}", self.detail.name()));
+            let compact = self.compact_inline();
+            self.hint = Some(if compact {
+                format!("详情：{}（仅影响后续输出）", self.detail.name())
+            } else {
+                format!("详情：{}", self.detail.name())
+            });
             // A new global level replaces the open records of this tab; the
             // revision change re-anchors the view.
             let tab = &mut self.tabs[self.active];
@@ -631,7 +645,9 @@ impl App {
                 tab.exec_open.clear();
                 tab.exec_open_rev += 1;
             }
-            self.reflow = true;
+            if !compact {
+                self.reflow = true;
+            }
             return Vec::new();
         }
         if self.body.is_some()
@@ -1281,8 +1297,10 @@ impl App {
             KeyCode::Esc => {
                 self.close_board();
                 self.peeks.clear();
-                self.reflow = true;
-                self.tabs[self.active].printed = 0;
+                if !self.compact_inline() {
+                    self.reflow = true;
+                    self.tabs[self.active].printed = 0;
+                }
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 board.step(false);

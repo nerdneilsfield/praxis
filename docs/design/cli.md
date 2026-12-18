@@ -52,6 +52,8 @@ praxis host <宿主操作>                       只供回合内的程序使用
 
 `--session`、`--last`（二者互斥）、`--model`、`--effort` 和 `--base-url` 出现在根命令、`chat`、`grill` 和 `exec` 上，用来决定要打开或续接的会话以及新会话的模型配置。`--permissions <PRESET>` 是全局选项，取 `read-only`、`default`、`auto` 或 `full-access`，为这条命令新建的会话设置权限（创建后立即写入 `sandbox_changed`）。
 
+`praxis chat` 始终以紧凑 inline 快聊模式运行（强制 `fullscreen = false`、不恢复主 TUI 标签且 `tabs_dir = None`），保留首问、追问、图片附件、`--session`/`--last`、原生滚动复制及完整工具与权限体系。退出时保留终端回滚区中的最终答案；若存在有效 `session_id`，在标准错误单独打印一行严格 POSIX 单引号转义、可直接执行的恢复命令（`praxis chat --session ... --workspace ...`，远端模式附 `--remote`，显式配置时附 `--config`，本机显式传 `--state-dir` 时附 `--state-dir`，显式传 `--model` 时附 `--model`；绝不输出 `--base-url`、API key、token 或其他密钥）。若退出时仍有后台回合运行，在恢复命令前另起一行打印 `turn continues in background`。
+
 `--list-sessions` 与 `--list-workspaces` 不能与任何子命令、`--session`、`--last`、`PROMPT` 或彼此同时使用；`--list-sessions` 未传 `--workspace` 时列出全部工作区。`sessions` 列出当前 `project` 的顶层会话（按 Git 仓库主检出归并 worktree，非 Git 目录为其自身），`--all` 列出全部项目并将子会话缩进两空格列在其父会话下方。因为历史库不存储墙钟时间戳，所以不显示最近活动时间，只按最近事件的先后排序。每一项包括会话 ID（小写连字符 UUID）、工作区、`last_seq`、运行状态、活动回合、名称（若已设置）与待交付消息数；运行状态来自 Daemon，Daemon 没有运行时显示为空闲。
 
 ### 会话的指定方式
