@@ -69,6 +69,7 @@ const EXPORTABLE_EVENT_KINDS: &[&str] = &[
     "result_published",
     "agent_report",
     "session_notice",
+    "ui_table",
     "ui_panel",
 ];
 
@@ -252,7 +253,8 @@ fn resolve_through_seq(
     };
     let end: Option<i64> = db
         .query_row(
-            "SELECT MAX(seq) FROM events WHERE session_id=?1 AND turn_id=?2",
+            "SELECT COALESCE(MAX(seq) FILTER (WHERE kind IN ('turn_finished','turn_failed','turn_cancelled')), MAX(seq))
+             FROM events WHERE session_id=?1 AND turn_id=?2",
             params![session_id, turn],
             |r| r.get(0),
         )
@@ -358,6 +360,12 @@ fn read_bundle(source: &Path) -> Result<(PortableBundle, Vec<String>)> {
     }
     if bundle.version != BUNDLE_VERSION {
         return Err(format!("unsupported bundle version {}", bundle.version).into());
+    }
+    // Image references in history supply blob paths even in bundles without attachments.
+    for image in collect_event_images(&bundle.events).values() {
+        if !is_valid_sha256(&image.sha256) {
+            return Err("invalid image reference in history".into());
+        }
     }
     Ok((bundle, unknown_fields_ignored))
 }
@@ -591,18 +599,19 @@ fn rewrite_event_payload(
     payload: &mut Value,
     artifact_map: &HashMap<String, String>,
     missing_artifact_ids: &HashSet<String>,
-    seq_map: &HashMap<i64, i64>,
+    kept: &HashSet<i64>,
+    session_id: &str,
 ) -> bool {
     strip_origin(payload);
+    if let Some(id) = payload.get_mut("session_id") {
+        *id = json!(session_id);
+    }
     match kind {
         "message_pinned" | "message_unpinned" => {
             let Some(old_seq) = payload["source_seq"].as_i64() else {
                 return false;
             };
-            let Some(new_seq) = seq_map.get(&old_seq) else {
-                return false;
-            };
-            payload["source_seq"] = json!(new_seq);
+            return kept.contains(&old_seq);
         }
         "artifact_added" => {
             if let Some(old_id) = payload["id"].as_str().map(str::to_owned) {
@@ -630,6 +639,9 @@ fn rewrite_event_payload(
         "result_published" => {
             if let Some(items) = payload["artifacts"].as_array_mut() {
                 for item in items {
+                    if let Some(id) = item.get_mut("session_id") {
+                        *id = json!(session_id);
+                    }
                     if let Some(old_id) = item["id"].as_str().map(str::to_owned) {
                         if let Some(new_id) = artifact_map.get(&old_id) {
                             item["id"] = json!(new_id);
@@ -768,8 +780,9 @@ pub(crate) fn import_session(
             params![session_id, ws_str, project_str, config_json, snapshot_id],
         )?;
 
-        let mut seq_map = HashMap::new();
-        let mut next_seq = 0i64;
+        // As in historical forks, keep gaps so folds and compaction still point at the same history.
+        let mut kept = HashSet::new();
+        let mut last_seq = 0;
         for event in &bundle.events {
             if !EXPORTABLE_EVENT_KINDS.contains(&event.kind.as_str()) {
                 continue;
@@ -780,11 +793,15 @@ pub(crate) fn import_session(
                 &mut payload,
                 &artifact_map,
                 &missing_artifact_ids,
-                &seq_map,
+                &kept,
+                &session_id,
             ) {
                 continue;
             }
-            next_seq += 1;
+            if event.seq <= last_seq {
+                return Err("portable events must have increasing sequence numbers".into());
+            }
+            last_seq = event.seq;
             let at = if event.at.is_empty() {
                 chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
             } else {
@@ -795,14 +812,14 @@ pub(crate) fn import_session(
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
                     session_id,
-                    next_seq,
+                    event.seq,
                     event.turn_id,
                     event.kind,
                     payload.to_string(),
                     at
                 ],
             )?;
-            seq_map.insert(event.seq, next_seq);
+            kept.insert(event.seq);
         }
 
         for (art, new_id, rel_path, actual_sha, bytes) in &staged_artifacts {
@@ -826,10 +843,10 @@ pub(crate) fn import_session(
 
         tx.execute(
             "UPDATE sessions SET read_through=?2 WHERE id=?1",
-            params![session_id, next_seq],
+            params![session_id, last_seq],
         )?;
         tx.commit()?;
-        Ok(next_seq as usize)
+        Ok(kept.len())
     })();
 
     let event_count = match result {
@@ -860,6 +877,40 @@ pub(crate) fn import_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_boundaries_keep_original_sequence_numbers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ws = dir.path().join("ws");
+        let state = dir.path().join("state");
+        fs::create_dir(&ws)?;
+        let source = dir.path().join("bundle.json");
+        let mut bundle = json!({
+            "format": BUNDLE_FORMAT, "version": BUNDLE_VERSION, "exported_at":0,
+            "source_session_id":"old", "source_workspace":"old", "include_artifacts":false,
+            "through_seq":8, "events":[
+                {"seq":1,"turn_id":"a","kind":"turn_started","payload":{}},
+                {"seq":4,"turn_id":"a","kind":"turn_finished","payload":{}},
+                {"seq":6,"turn_id":"b","kind":"context_fold","payload":{"through":4}},
+                {"seq":7,"turn_id":"b","kind":"user_message","payload":{"content":"later"}}
+            ]
+        });
+        fs::write(&source, serde_json::to_vec(&bundle)?)?;
+        let imported = import_session(&state, &source, &ws)?;
+        let db = history::open_state(&state)?;
+        db.execute("INSERT INTO events(session_id,seq,turn_id,kind,payload) VALUES (?1,8,'a','job_exited','{}')", [&imported.session_id])?;
+        assert_eq!(
+            resolve_through_seq(&db, &imported.session_id, Some("a"))?,
+            4
+        );
+        assert_eq!(history::read(&state, &imported.session_id, 4)?[0].seq, 6);
+        bundle["events"][3]["payload"]["images"] = json!([{
+            "sha256":"../other","mime":"image/png","width":1,"height":1
+        }]);
+        fs::write(&source, serde_json::to_vec(&bundle)?)?;
+        assert!(import_session(&state, &source, &ws).is_err());
+        Ok(())
+    }
 
     #[test]
     fn import_rejects_bad_version_and_sha256_mismatch() {

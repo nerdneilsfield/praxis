@@ -6907,7 +6907,9 @@ async fn r2_portable_export_preview_cancel_and_import() -> Result<()> {
     gateway.next_request().await?;
     gateway.respond(call(
         "prep",
-        "await praxis.artifacts.add(b'csv,val\\n1,2\\n', name='report.csv', mime='text/csv')\n\
+        "await praxis.ui.table(['score'], [[42]], title='metrics')\n\
+         await praxis.ui.panel('summary', body='complete')\n\
+         await praxis.artifacts.add(b'csv,val\\n1,2\\n', name='report.csv', mime='text/csv')\n\
          await praxis.jobs.start('sleep 60', name='live-job', wake=True)\n\
          await praxis.self.watch(on=['job_exited'], wake=False, prompt='LIVE_WATCH')\n\
          raise RuntimeError('boom failure detail')\n"
@@ -7221,6 +7223,14 @@ async fn r2_portable_export_preview_cancel_and_import() -> Result<()> {
             .any(|e| e.kind == "execution_finished"
                 && e.payload.to_string().contains("boom failure detail"))
     );
+    for kind in ["ui_table", "ui_panel", "artifact_added"] {
+        let record = dst_hist
+            .events
+            .iter()
+            .find(|e| e.kind == kind)
+            .unwrap_or_else(|| panic!("lost {kind}"));
+        assert_eq!(record.payload["session_id"], imported.session_id, "{kind}");
+    }
     for forbidden in [
         "decision_opened",
         "decision_resolved",
