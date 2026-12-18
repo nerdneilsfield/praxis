@@ -734,9 +734,16 @@ impl App {
         };
         let top = tab.timeline.scroll.min(tab.timeline.max);
         let bottom = top + usize::from(self.layout.timeline.height);
+        // A call with rows of its own is found by them; a folded one by the
+        // line of its group. Either way it is on screen when that row is.
         let visible = candidates
             .into_iter()
-            .filter(|&i| tab.rendered.starts.get(i).is_some_and(|&row| row < bottom))
+            .filter(|&i| {
+                tab.rendered
+                    .spans
+                    .get(i)
+                    .is_some_and(|&(start, _)| start >= top && start < bottom)
+            })
             .last()
             .unwrap_or(last);
         self.body = Some(visible);
@@ -796,12 +803,9 @@ impl App {
         else {
             return;
         };
-        let index = tab
-            .rendered
-            .starts
-            .partition_point(|&start| start <= row)
-            .checked_sub(1);
-        let Some(index) = index else { return };
+        let Some(index) = tab.rendered.cell_at(row) else {
+            return;
+        };
         let key = tab.cells.get(index).and_then(|cell| match cell {
             Cell::Exec(exec) => Some(Tab::exec_key(exec)),
             _ => None,

@@ -4070,6 +4070,197 @@ fn inline_expand_shows_the_latest_call_in_a_pager_and_keeps_the_draft() {
 }
 
 #[test]
+fn a_trailing_success_group_opens_its_calls_and_each_call_is_found_on_its_own() {
+    // The group before the reply is the last one, so it is the "open" group
+    // the timeline keeps rebuilding; then a reply follows and a new group
+    // starts, which is the tail the layout used to draw without `starts`.
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    app.apply(event(
+        1,
+        "t1",
+        "user_message",
+        json!({"content": "question"}),
+    ));
+    for (seq, call, command) in [
+        (2, "c1", "first-command"),
+        (4, "c2", "second-command"),
+        (6, "c3", "third-command"),
+    ] {
+        app.apply(event(
+            seq,
+            "t1",
+            "execution_started",
+            json!({"call_id": call, "command": command}),
+        ));
+        app.apply(event(
+            seq + 10,
+            "t1",
+            "execution_finished",
+            json!({"call_id": call, "output": json!({"exitCode": 0, "output": format!("out {call}")}).to_string()}),
+        ));
+    }
+    // The tail: three successes and nothing after them.
+    let (text, _) = timeline_text(&mut app, 80, 30);
+    assert!(dense(&text).contains("3次调用"), "{text:#?}");
+    // Open the first of the three by keyboard: Enter on the selected one.
+    app.key(ctrl('x'));
+    app.key(key(KeyCode::Char('v')));
+    let selected = app.body.expect("a call is selected");
+    assert_eq!(
+        selected, 3,
+        "the latest call on screen is the last of the group"
+    );
+    // Move up twice to the first call of the group and open it.
+    app.key(key(KeyCode::Up));
+    app.key(key(KeyCode::Up));
+    assert_eq!(app.body, Some(1));
+    app.key(key(KeyCode::Enter));
+    let tab = &app.tabs()[app.active()];
+    let keys: Vec<_> = tab.exec_open.iter().cloned().collect();
+    assert_eq!(
+        keys,
+        vec![(12, Some("c1".into()))],
+        "exactly the first call"
+    );
+    let (text, _) = timeline_text(&mut app, 80, 30);
+    // The group is still one line; the open call is drawn under it.
+    assert_eq!(dense(&text).matches("次调用").count(), 1, "{text:#?}");
+    assert!(
+        text.iter().any(|row| row.contains("first-command")),
+        "{text:#?}"
+    );
+    assert!(
+        !text.iter().any(|row| row.contains("second-command")),
+        "{text:#?}"
+    );
+    // Every cell has its own span: the open call by its rows, the folded
+    // ones by the line of the group. A click on the open call's rows finds
+    // that call, not the last one of the group.
+    let spans = app.tabs()[app.active()].rendered.spans.clone();
+    assert_eq!(spans.len(), app.tabs()[app.active()].cells.len());
+    let (_, open_rows) = spans[1];
+    assert!(open_rows > 0, "{spans:?}");
+    assert_ne!((spans[1].0, spans[1].1), (spans[3].0, spans[3].1));
+    let row_of = |app: &mut App, needle: &str| {
+        let (text, _) = timeline_text(app, 80, 30);
+        text.iter()
+            .position(|row| dense(std::slice::from_ref(row)).contains(needle))
+            .unwrap_or_else(|| panic!("{needle} in {text:#?}"))
+    };
+    let area = app.layout.timeline;
+    let at = |row: usize| Position::new(area.x + 6, row as u16);
+    // A click on the open call's header closes exactly that call.
+    let first_row = row_of(&mut app, "first-command");
+    assert_eq!(area.y, 1, "the timeline starts under the tab bar");
+    let spans = app.tabs()[app.active()].rendered.spans.clone();
+    let top = app.timeline.scroll.min(app.timeline.max);
+    let at_cell = app.tabs()[app.active()]
+        .rendered
+        .cell_at(first_row - 1 + top);
+    click(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        at(first_row),
+    );
+    let after_down = app.tabs()[app.active()].exec_open.len();
+    click(
+        &mut app,
+        MouseEventKind::Up(MouseButton::Left),
+        at(first_row),
+    );
+    assert!(
+        app.tabs()[app.active()].exec_open.is_empty(),
+        "screen row {first_row} top {top} cell {at_cell:?} spans {spans:?} after down {after_down} drag {:?} at {:?} area {:?}",
+        app.drag,
+        at(first_row),
+        app.layout.timeline
+    );
+    // The group line opens the call it names: the latest of the group.
+    let group_row = row_of(&mut app, "3次调用");
+    click(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        at(group_row),
+    );
+    click(
+        &mut app,
+        MouseEventKind::Up(MouseButton::Left),
+        at(group_row),
+    );
+    let keys: Vec<_> = app.tabs()[app.active()].exec_open.iter().cloned().collect();
+    assert_eq!(
+        keys,
+        vec![(16, Some("c3".into()))],
+        "the group's latest call"
+    );
+    // A click on the third call's own rows then closes it; the group is
+    // still one line and no other call opened.
+    let third_row = row_of(&mut app, "third-command");
+    let top = app.timeline.scroll.min(app.timeline.max);
+    click(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        at(third_row),
+    );
+    click(
+        &mut app,
+        MouseEventKind::Up(MouseButton::Left),
+        at(third_row),
+    );
+    assert!(
+        app.tabs()[app.active()].exec_open.is_empty(),
+        "row {third_row} top {top}"
+    );
+    // Clean the debugging aids: the assertions above already name the row.
+    let _ = (at_cell, after_down);
+    // The keyboard opens the second call from the group: it is selected by
+    // index and Enter opens that one, the one in the middle.
+    app.key(ctrl('x'));
+    app.key(key(KeyCode::Char('v')));
+    app.body = Some(2);
+    app.key(key(KeyCode::Enter));
+    let keys: Vec<_> = app.tabs()[app.active()].exec_open.iter().cloned().collect();
+    assert_eq!(
+        keys,
+        vec![(14, Some("c2".into()))],
+        "exactly the second call"
+    );
+    // The middle call is drawn under the group line, after a blank row and
+    // its own header; its rows are between the group and nothing else.
+    let (text, _) = timeline_text(&mut app, 80, 30);
+    let group_row = text
+        .iter()
+        .position(|row| dense(std::slice::from_ref(row)).contains("3次调用"))
+        .unwrap();
+    let own_row = text
+        .iter()
+        .position(|row| row.contains("second-command"))
+        .unwrap();
+    assert!(own_row > group_row, "{text:#?}");
+    // A click on the middle call's output row ("结果" is two rows under its
+    // header) closes it, not the last call of the group.
+    let result_row = text
+        .iter()
+        .position(|row| dense(std::slice::from_ref(row)).contains("结果"))
+        .unwrap();
+    click(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        at(result_row),
+    );
+    click(
+        &mut app,
+        MouseEventKind::Up(MouseButton::Left),
+        at(result_row),
+    );
+    assert!(
+        app.tabs()[app.active()].exec_open.is_empty(),
+        "the middle call closed by a click on its own rows"
+    );
+}
+
+#[test]
 fn execution_detail_levels_cut_code_and_output() {
     let output = (1..=50)
         .map(|n| format!("out {n}"))

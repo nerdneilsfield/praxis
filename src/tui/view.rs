@@ -3834,6 +3834,10 @@ pub struct Timeline {
     lines: Vec<Line<'static>>,
     heights: Vec<u16>,
     pub starts: Vec<usize>,
+    /// The first row and the row count of every cell. The members of a
+    /// folded group start at the group's line with no rows of their own; a
+    /// call drawn open has its rows here, so a row finds the right cell.
+    pub spans: Vec<(usize, usize)>,
     slots: Vec<(usize, ImageRef)>,
     rows: usize,
     stable: usize,
@@ -3850,49 +3854,57 @@ impl Timeline {
         Some((i, scroll - self.starts[i]))
     }
 
+    /// The cell that owns `row`: the one whose rows cover it. The line of a
+    /// folded group belongs to its last call, which the heading names.
+    pub fn cell_at(&self, row: usize) -> Option<usize> {
+        self.spans.iter().rposition(|&(start, len)| {
+            start == row || (len > 0 && row > start && row < start + len)
+        })
+    }
+
     fn prepare(&mut self, tab: &Tab, frame: usize, pics: Option<&pictures::Pictures>) {
         let (width, height, detail, _, _) = self.key;
         let height = pics.map(|_| height);
         self.lines.truncate(self.stable);
         self.heights.truncate(self.stable);
-        let mut pending = &tab.cells[self.starts.len()..];
-        while let Some((cell, rest)) = pending.split_first() {
+        self.spans.truncate(self.starts.len());
+        let cells = &tab.cells[self.starts.len()..];
+        let mut at = 0usize;
+        while at < cells.len() {
             let group = if detail == Detail::Summary {
-                cell::activity_len(pending)
+                cell::activity_len(&cells[at..])
             } else {
                 0
             };
-            if group > 0 && group == pending.len() {
+            // The last group may still grow while the turn runs; it is
+            // drawn after the stable part, with the running call in its
+            // heading, and is not recorded until the turn has ended.
+            if group > 0 && at + group == cells.len() && tab.busy {
                 break;
             }
-            let first = self.lines.len();
             if group > 0 {
-                self.lines
-                    .extend(cell::activity(&pending[..group], None, width));
-                // A call the user opened shows on its own under the group.
-                for cell in &pending[..group] {
-                    if let Cell::Exec(exec) = cell
-                        && tab.exec_is_open(exec)
-                    {
-                        self.lines
-                            .extend(cell.lines(width, height, Detail::Light, true));
-                    }
-                }
-                pending = &pending[group..];
-            } else if let Cell::Exec(exec) = cell {
-                let open = tab.exec_is_open(exec);
-                self.lines
-                    .extend(cell.lines(width, height, detail_of(detail, open), open));
-                pending = rest;
-            } else {
-                self.lines.extend(cell.lines(width, height, detail, false));
-                pending = rest;
+                self.group(&cells[at..at + group], None, tab, width, height, true);
+                at += group;
+                continue;
             }
-            self.starts
-                .extend(std::iter::repeat_n(self.rows, group.max(1)));
+            let cell = &cells[at];
+            let first = self.lines.len();
+            let start = self.rows;
+            let open = matches!(cell, Cell::Exec(exec) if tab.exec_is_open(exec));
+            let lines = match cell {
+                Cell::Exec(_) => cell.lines(width, height, detail_of(detail, open), open),
+                _ => cell.lines(width, height, detail, false),
+            };
+            let len = lines
+                .iter()
+                .map(|line| usize::from(cell::height(line, width)))
+                .sum::<usize>();
+            self.lines.extend(lines);
             let heights = line_heights(&self.lines[first..], width);
             self.rows += heights.iter().map(|&h| usize::from(h)).sum::<usize>();
             self.heights.extend(heights);
+            self.starts.push(start);
+            self.spans.push((start, len));
             if let (Some(pics), Cell::User { images, .. } | Cell::Pictures(images)) = (pics, cell) {
                 for image in images {
                     let (_, n) = pics.inline(image, width.saturating_sub(5));
@@ -3902,6 +3914,7 @@ impl Timeline {
                     self.rows += usize::from(n);
                 }
             }
+            at += 1;
         }
         self.stable = self.lines.len();
         if !tab.thinking().is_empty() {
@@ -3910,14 +3923,75 @@ impl Timeline {
         if tab.streaming() {
             self.lines.extend(tail(tab, width, height));
         }
+        let rest = &cells[at..];
         if detail == Detail::Summary {
-            self.lines
-                .extend(cell::activity(pending, tab.running.as_ref(), width));
+            let group = cell::activity_len(rest);
+            // The heading speaks for the settled calls and the running one.
+            if group > 0 || tab.running.is_some() {
+                self.group(
+                    &rest[..group.min(rest.len())],
+                    tab.running.as_ref(),
+                    tab,
+                    width,
+                    height,
+                    false,
+                );
+            }
         } else if let Some(running) = &tab.running {
             self.lines.extend(running.lines(width, detail, frame));
+            self.heights
+                .extend(line_heights(&self.lines[self.stable..], width));
         }
-        self.heights
-            .extend(line_heights(&self.lines[self.stable..], width));
+    }
+
+    /// A success group: its heading on one line, then the calls the user
+    /// opened on their own rows under it. `starts` and `spans` get one entry
+    /// per member; a member with rows of its own is the one a click on
+    /// those rows finds.
+    #[allow(clippy::too_many_arguments)]
+    fn group(
+        &mut self,
+        cells: &[Cell],
+        running: Option<&super::cell::Running>,
+        tab: &Tab,
+        width: u16,
+        height: Option<u16>,
+        record: bool,
+    ) {
+        let start = self.rows;
+        let first = self.lines.len();
+        let head = cell::activity(cells, running, width);
+        self.lines.extend(head);
+        let head_heights = line_heights(&self.lines[first..], width);
+        let head_rows: usize = head_heights.iter().map(|&h| usize::from(h)).sum();
+        self.heights.extend(head_heights);
+        if record {
+            self.starts.extend(std::iter::repeat_n(start, cells.len()));
+            self.spans
+                .extend(std::iter::repeat_n((start, 0), cells.len()));
+        }
+        let mut row = start + head_rows;
+        for (index, cell) in cells.iter().enumerate() {
+            let Cell::Exec(exec) = cell else { continue };
+            if !tab.exec_is_open(exec) {
+                continue;
+            }
+            let first = self.lines.len();
+            let lines = cell.lines(width, height, Detail::Light, true);
+            let len = lines
+                .iter()
+                .map(|line| usize::from(cell::height(line, width)))
+                .sum::<usize>();
+            self.lines.extend(lines);
+            self.heights
+                .extend(line_heights(&self.lines[first..], width));
+            if record {
+                let at = self.spans.len() - cells.len() + index;
+                self.spans[at] = (row, len);
+            }
+            row += len;
+        }
+        self.rows = row;
     }
 }
 
