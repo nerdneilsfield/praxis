@@ -866,6 +866,12 @@ class Session:
         return await _call("session.history", session=self._wire_id, view=view,
                            before=before, limit=limit, calls=False)
 
+    async def diff(self, from_turn, to_turn=None, path=None):
+        """按回合 ID（含两端）读取快照净差异。省略终点时只看一个回合。"""
+        rows = await _call("session.history", session=self._wire_id, calls=False, limit=1,
+                           diff=dict(from_turn=from_turn, to_turn=to_turn, path=path))
+        return rows[0]
+
     async def recap(self):
         """只读回顾，不领取结果或请求模型。"""
         return (await self._archive("recap"))[0]["text"]

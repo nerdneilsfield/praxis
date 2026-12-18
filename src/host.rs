@@ -132,6 +132,7 @@ pub(crate) enum Request {
     SessionStatus { session: String },
     #[serde(rename = "session.history")]
     SessionHistory {
+        diff: Option<crate::rpc::types::TurnRange>,
         session: String,
         after: Option<i64>,
         before: Option<i64>,

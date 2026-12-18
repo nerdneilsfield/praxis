@@ -10,6 +10,7 @@ use ratatui::text::{Line, Span};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Query {
     Usage,
+    TurnDiff(String),
     Recap(String),
     Compactions,
     Context,
@@ -423,6 +424,7 @@ pub fn parse(input: &str) -> Result<Command> {
         }
         "/cancel" => bare(Command::Cancel),
         "/copy" => bare(Command::Copy),
+        "/diff" if arg.starts_with("turn ") => Ok(Command::Query(Query::TurnDiff(arg[5..].into()))),
         "/diff" => Ok(Command::Diff((!arg.is_empty()).then(|| arg.to_owned()))),
         "/revert" => bare(Command::Revert),
         "/usage" => bare(Command::Query(Query::Usage)),
@@ -795,7 +797,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "/diff",
         "查看相对 HEAD 的差异",
-        "/diff [提交] · Tab 切换 HEAD、暂存、未暂存和未跟踪。",
+        "/diff [提交] · Tab 切换 HEAD、暂存、未暂存和未跟踪。\n/diff turn t1 [t2] [-- 路径] 查看回合净变化。",
     ),
     (
         "/revert",
