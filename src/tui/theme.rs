@@ -160,6 +160,10 @@ pub fn bold() -> Style {
     Style::default().add_modifier(Modifier::BOLD)
 }
 
+pub fn is_light() -> bool {
+    light()
+}
+
 pub fn fg(color: Color) -> Style {
     Style::default().fg(color)
 }

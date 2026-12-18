@@ -12,6 +12,8 @@ use super::{
     pictures::Pictures,
     popup::{self, ConfirmKind, Pager, PagerSource, PickerKind, PickerRow, Popup},
     state::{CatchUp, Effect, InboxAction, Link, Reply, Tab, Unseen, WorkerConfig},
+    theme,
+    vector_diagram::{self, DiagramAction, DiagramJob, DiagramOutput, DiagramResult},
 };
 use crate::{
     history::{BoardSession, Event},
@@ -502,6 +504,58 @@ impl App {
                             .unwrap_or_else(|e| e.to_string()),
                     );
                     return Vec::new();
+                }
+                KeyCode::Char(ch @ ('p' | 'v')) => {
+                    let kind = items[*index].kind.clone();
+                    let source = items[*index].source.clone();
+                    let action = if ch == 'p' {
+                        DiagramAction::SavePng
+                    } else {
+                        DiagramAction::SaveSvg
+                    };
+                    self.hint = Some(if ch == 'p' {
+                        "正在生成 PNG…".into()
+                    } else {
+                        "正在生成 SVG…".into()
+                    });
+                    return vec![(
+                        id,
+                        Effect::DiagramRender(DiagramJob {
+                            tab: id,
+                            kind,
+                            source,
+                            dark: !theme::is_light(),
+                            action,
+                            dir: std::path::PathBuf::from("."),
+                        }),
+                    )];
+                }
+                KeyCode::Char('i') | KeyCode::Enter => {
+                    let kind = items[*index].kind.clone();
+                    let source = items[*index].source.clone();
+                    if self.pictures.is_off() {
+                        self.hint =
+                            Some("当前已关闭图片显示，可用 p 保存 PNG 或 v 保存 SVG".into());
+                        return Vec::new();
+                    }
+                    let dark = !theme::is_light();
+                    let key = vector_diagram::render_key(&kind, &source, dark);
+                    if self.pictures.open_cached(&key) {
+                        self.hint = None;
+                        return Vec::new();
+                    }
+                    self.hint = Some("正在渲染高清图表…".into());
+                    return vec![(
+                        id,
+                        Effect::DiagramRender(DiagramJob {
+                            tab: id,
+                            kind,
+                            source,
+                            dark,
+                            action: DiagramAction::Preview,
+                            dir: std::path::PathBuf::from("."),
+                        }),
+                    )];
                 }
                 _ => {
                     let effects = self.tabs[self.active].key(key, &mut self.link);
@@ -1917,6 +1971,50 @@ impl App {
             );
             tab
         }));
+    }
+
+    pub fn diagram_done(&mut self, result: DiagramResult) {
+        let active_id = self.tabs[self.active].id;
+        let Some(target) = self.find(result.tab) else {
+            return;
+        };
+        let dark = !theme::is_light();
+        let in_diagrams = matches!(
+            target.popups.last(),
+            Some(Popup::Pager(pager)) if matches!(&pager.source, PagerSource::Diagrams { .. })
+        );
+        match result.outcome {
+            Ok(DiagramOutput::Saved(msg)) => {
+                target.hint = Some(msg);
+            }
+            Ok(DiagramOutput::Preview(img_ref, image)) => {
+                if active_id != result.tab {
+                    return;
+                }
+                let matches_current = matches!(
+                    target.popups.last(),
+                    Some(Popup::Pager(pager))
+                        if matches!(
+                            &pager.source,
+                            PagerSource::Diagrams { items, index, .. }
+                                if items.get(*index).is_some_and(|item| {
+                                    vector_diagram::render_key(&item.kind, &item.source, dark)
+                                        == result.key
+                                })
+                        )
+                );
+                if matches_current {
+                    target.hint = None;
+                    self.pictures.insert(img_ref.sha256.clone(), Some(image));
+                    self.pictures.open(img_ref);
+                }
+            }
+            Err(err) => {
+                if result.action != DiagramAction::Preview || in_diagrams {
+                    target.hint = Some(err);
+                }
+            }
+        }
     }
 
     /// The session picker is open and its rows were read again. The filter

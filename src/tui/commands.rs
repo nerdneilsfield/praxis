@@ -979,7 +979,7 @@ const KEYS: &[(&str, &str)] = &[
     ("Ctrl+X k", "命令面板 · /palette"),
     (
         "Ctrl+X m",
-        "展开图表，Tab 切换源码，[] 切图，c 复制源码，s 保存源码",
+        "展开图表，Tab 切源码，i/Enter 高清预览，[] 切图，c 复制源码，s 源码，p PNG，v SVG",
     ),
     ("Ctrl+P", "会话选择器"),
     ("Ctrl+G", "多会话看板"),

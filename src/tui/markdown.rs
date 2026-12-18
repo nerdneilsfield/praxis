@@ -481,7 +481,7 @@ fn diagram_lines(source: &str) -> Result<Vec<Line<'static>>, String> {
 const CHART: &str = "\u{e000}chart-";
 
 pub struct Diagram {
-    kind: String,
+    pub(super) kind: String,
     pub source: String,
 }
 

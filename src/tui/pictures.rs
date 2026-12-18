@@ -87,11 +87,29 @@ impl Pictures {
         }
     }
 
+    pub fn is_off(&self) -> bool {
+        self.off
+    }
+
     pub fn open(&mut self, image: ImageRef) {
         self.feedback = None;
         self.preview = Some(image);
         self.zoom = 1;
         self.offset = (0, 0);
+    }
+
+    pub fn open_cached(&mut self, sha256: &str) -> bool {
+        let Some(file) = self.files.get(sha256) else {
+            return false;
+        };
+        self.open(ImageRef {
+            sha256: sha256.to_owned(),
+            mime: "image/png".into(),
+            width: file.width(),
+            height: file.height(),
+            name: None,
+        });
+        true
     }
 
     pub fn export(&mut self, copy: bool, dir: &std::path::Path) -> crate::Result<String> {

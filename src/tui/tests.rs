@@ -3212,6 +3212,122 @@ fn mermaid_pager_keeps_the_conclusion_and_original_source() {
 }
 
 #[test]
+fn diagram_pager_dispatches_vector_actions_and_guards_stale_preview() {
+    use super::{
+        popup::{PagerSource, Popup},
+        vector_diagram::{self, DiagramAction, DiagramOutput, DiagramResult},
+    };
+    use crate::images::ImageRef;
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    let first = "flowchart TD\n  A[起始节点] --> B[结束节点]\n";
+    let second = "sequenceDiagram\n  用户->>系统: 请求\n";
+    app.cells.push(Cell::Assistant {
+        text: format!("```mermaid\n{first}```\n\n```mermaid\n{second}```"),
+        head: true,
+        at: String::new(),
+    });
+    app.key(ctrl('x'));
+    app.key(key(KeyCode::Char('m')));
+    let tab_a = app.id;
+
+    let png = app.key(key(KeyCode::Char('p')));
+    assert!(matches!(
+        png.as_slice(),
+        [(_, Effect::DiagramRender(job))]
+            if job.tab == tab_a && job.action == DiagramAction::SavePng && job.source == second
+    ));
+    let svg = app.key(key(KeyCode::Char('v')));
+    assert!(matches!(
+        svg.as_slice(),
+        [(_, Effect::DiagramRender(job))]
+            if job.tab == tab_a && job.action == DiagramAction::SaveSvg && job.source == second
+    ));
+
+    let preview = app.key(key(KeyCode::Enter));
+    assert!(matches!(
+        preview.as_slice(),
+        [(_, Effect::DiagramRender(job))]
+            if job.tab == tab_a && job.action == DiagramAction::Preview && job.source == second
+    ));
+    let dark = !super::theme::is_light();
+    let first_key = vector_diagram::render_key("mermaid", first, dark);
+    let second_key = vector_diagram::render_key("mermaid", second, dark);
+    let img = image::DynamicImage::ImageRgb8(image::RgbImage::new(16, 16));
+    let img_ref = ImageRef {
+        sha256: second_key.clone(),
+        mime: "image/png".into(),
+        width: 16,
+        height: 16,
+        name: None,
+    };
+
+    // A stale preview for the other diagram must not hijack the viewer.
+    app.diagram_done(DiagramResult {
+        tab: tab_a,
+        key: first_key,
+        action: DiagramAction::Preview,
+        outcome: Ok(DiagramOutput::Preview(img_ref.clone(), img.clone())),
+    });
+    assert!(app.pictures.preview.is_none());
+
+    app.diagram_done(DiagramResult {
+        tab: tab_a,
+        key: second_key.clone(),
+        action: DiagramAction::Preview,
+        outcome: Ok(DiagramOutput::Preview(img_ref.clone(), img.clone())),
+    });
+    assert_eq!(
+        app.pictures.preview.as_ref().map(|r| r.sha256.as_str()),
+        Some(second_key.as_str())
+    );
+    app.key(key(KeyCode::Esc));
+    assert!(app.pictures.preview.is_none());
+    assert!(matches!(
+        app.popups.last(),
+        Some(Popup::Pager(p)) if matches!(p.source, PagerSource::Diagrams { .. })
+    ));
+
+    // Pressing `i` again reuses the cached DynamicImage without re-dispatching.
+    assert!(app.key(key(KeyCode::Char('i'))).is_empty());
+    assert!(app.pictures.preview.is_some());
+    app.key(key(KeyCode::Esc));
+
+    // Switching to tab B keeps tab A's save hint on tab A and blocks tab A's preview from hijacking B.
+    app.new_tab(None);
+    app.hint = Some("标签 B 提示".into());
+    app.diagram_done(DiagramResult {
+        tab: tab_a,
+        key: second_key.clone(),
+        action: DiagramAction::SavePng,
+        outcome: Ok(DiagramOutput::Saved("已保存 A.png".into())),
+    });
+    assert_eq!(app.hint.as_deref(), Some("标签 B 提示"));
+    app.diagram_done(DiagramResult {
+        tab: tab_a,
+        key: second_key.clone(),
+        action: DiagramAction::Preview,
+        outcome: Ok(DiagramOutput::Preview(img_ref.clone(), img.clone())),
+    });
+    assert!(app.pictures.preview.is_none());
+    assert_eq!(
+        app.find(tab_a).unwrap().hint.as_deref(),
+        Some("已保存 A.png")
+    );
+    app.switch(0);
+
+    // Closing the pager before preview arrives discards the preview.
+    app.key(key(KeyCode::Esc));
+    app.diagram_done(DiagramResult {
+        tab: tab_a,
+        key: second_key,
+        action: DiagramAction::Preview,
+        outcome: Ok(DiagramOutput::Preview(img_ref, img)),
+    });
+    assert!(app.pictures.preview.is_none());
+}
+
+#[test]
 fn the_conversation_and_the_input_keep_to_max_width_and_a_margin() {
     let text =
         "这是一段很长的中文段落，包含标点、English words 和数字 12345，用来填满每一行。".repeat(8);
