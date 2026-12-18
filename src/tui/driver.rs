@@ -26,8 +26,8 @@ use crate::{
             InboxSteerResult, JobsGetParams, JobsListParams, JobsListResult, JobsStopParams,
             ModelsListParams, ScheduleAddParams, ScheduleInfo, ScheduleListParams,
             ScheduleListResult, ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult,
-            SessionBlobParams, SessionBlobResult, SessionBtwCancelParams, SessionBtwParams,
-            SessionBtwResult, SessionCreateParams, SessionCreateResult, SessionForkParams,
+            SessionBlobParams, SessionBlobResult, SessionBtwCancelParams, SessionBtwNotification,
+            SessionBtwParams, SessionCreateParams, SessionCreateResult, SessionForkParams,
             SessionForkResult, SessionHistoryPageParams, SessionHistoryPageResult,
             SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionNameParams,
             SessionNameResult, SessionNotification, SessionRevertResult, SessionRunState,
@@ -193,6 +193,9 @@ enum Msg {
         btw_req_id: Option<u64>,
     },
     JobsDone(u64, u64, std::result::Result<JobUpdate, String>),
+    BtwDelta(u64, u64, String),
+    BtwReset(u64, u64),
+    BtwCancelled(u64, u64),
     BtwDone(u64, u64, std::result::Result<String, String>),
     PreviewDone(
         Arc<()>,
@@ -1356,6 +1359,27 @@ impl Driver {
                 }
                 Vec::new()
             }
+            Msg::BtwDelta(tab, req_id, text) => {
+                if let Some(tab) = self.app.find(tab) {
+                    tab.btw_delta(req_id, &text);
+                }
+                Vec::new()
+            }
+            Msg::BtwReset(tab, req_id) => {
+                if let Some(tab) = self.app.find(tab) {
+                    tab.btw_reset(req_id);
+                }
+                Vec::new()
+            }
+            Msg::BtwCancelled(tab, req_id) => {
+                if self.btw_tasks.get(&tab).is_some_and(|t| t.req_id == req_id) {
+                    self.btw_tasks.remove(&tab);
+                }
+                if let Some(tab) = self.app.find(tab) {
+                    tab.btw_cancelled(req_id);
+                }
+                Vec::new()
+            }
             Msg::BtwDone(tab, req_id, result) => {
                 if self.btw_tasks.get(&tab).is_some_and(|t| t.req_id == req_id) {
                     self.btw_tasks.remove(&tab);
@@ -2306,27 +2330,87 @@ impl Driver {
                 let task_session = session.clone();
                 let rpc_request_id = request_id.clone();
                 let handle = tokio::spawn(async move {
-                    let result = async {
-                        let client = rpc_connect(&target, client).await?;
-                        let answer: SessionBtwResult = client
-                            .request(
-                                "session/btw",
-                                SessionBtwParams {
-                                    session_id: session,
-                                    question,
-                                    history,
-                                    request_id: Some(rpc_request_id),
-                                    workspace: Some(cfg.workspace.to_string_lossy().into_owned()),
-                                    config: cfg_path(&cfg),
-                                    origin: None,
-                                },
-                            )
-                            .await
-                            .map_err(|e| rpc_error(e).to_string())?;
-                        Ok::<_, String>(answer.text)
+                    let client = match rpc_connect(&target, client).await {
+                        Ok(client) => client,
+                        Err(error) => {
+                            let _ = tx.send(Msg::BtwDone(tab, req_id, Err(error)));
+                            return;
+                        }
+                    };
+                    let mut sub = match client
+                        .subscribe::<_, SessionBtwNotification>(
+                            "session/btwSubscribe",
+                            SessionBtwParams {
+                                session_id: session,
+                                question,
+                                history,
+                                request_id: Some(rpc_request_id.clone()),
+                                workspace: Some(cfg.workspace.to_string_lossy().into_owned()),
+                                config: cfg_path(&cfg),
+                                origin: None,
+                            },
+                            "session/btwUnsubscribe",
+                        )
+                        .await
+                    {
+                        Ok(sub) => sub,
+                        Err(error) => {
+                            let _ = tx.send(Msg::BtwDone(
+                                tab,
+                                req_id,
+                                Err(rpc_error(error).to_string()),
+                            ));
+                            return;
+                        }
+                    };
+                    let matches_request =
+                        |got: &Option<String>| got.as_deref().is_none_or(|id| id == rpc_request_id);
+                    while let Some(frame) = sub.next().await {
+                        let notif = match frame {
+                            Ok(notif) => notif,
+                            Err(error) => {
+                                let _ = tx.send(Msg::BtwDone(tab, req_id, Err(error.to_string())));
+                                return;
+                            }
+                        };
+                        match notif {
+                            SessionBtwNotification::Delta { request_id, text }
+                                if matches_request(&request_id) =>
+                            {
+                                if tx.send(Msg::BtwDelta(tab, req_id, text)).is_err() {
+                                    return;
+                                }
+                            }
+                            SessionBtwNotification::Reset { request_id }
+                                if matches_request(&request_id) =>
+                            {
+                                if tx.send(Msg::BtwReset(tab, req_id)).is_err() {
+                                    return;
+                                }
+                            }
+                            SessionBtwNotification::Done { request_id, text }
+                                if matches_request(&request_id) =>
+                            {
+                                let _ = tx.send(Msg::BtwDone(tab, req_id, Ok(text)));
+                                return;
+                            }
+                            SessionBtwNotification::Cancelled { request_id }
+                                if matches_request(&request_id) =>
+                            {
+                                let _ = tx.send(Msg::BtwCancelled(tab, req_id));
+                                return;
+                            }
+                            SessionBtwNotification::Error {
+                                request_id,
+                                message,
+                            } if matches_request(&request_id) => {
+                                let _ = tx.send(Msg::BtwDone(tab, req_id, Err(message)));
+                                return;
+                            }
+                            _ => {}
+                        }
                     }
-                    .await;
-                    let _ = tx.send(Msg::BtwDone(tab, req_id, result));
+                    let _ = tx.send(Msg::BtwDone(tab, req_id, Err("旁路连接已断开".into())));
                 })
                 .abort_handle();
                 self.btw_tasks.insert(

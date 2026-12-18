@@ -360,12 +360,34 @@ pub struct ProcessJob {
     pub exited: bool,
 }
 
-#[derive(Default)]
 pub struct BtwState {
     pub turns: Vec<BtwTurn>,
     pub pending: Option<String>,
+    pub streaming: String,
+    pub failed: Option<String>,
     pub error: Option<String>,
+    pub unread: bool,
+    pub draft: Option<EditorSnapshot>,
+    pub scroll: usize,
+    pub stick_bottom: bool,
     pub req_id: u64,
+}
+
+impl Default for BtwState {
+    fn default() -> Self {
+        Self {
+            turns: Vec::new(),
+            pending: None,
+            streaming: String::new(),
+            failed: None,
+            error: None,
+            unread: false,
+            draft: None,
+            scroll: 0,
+            stick_bottom: true,
+            req_id: 0,
+        }
+    }
 }
 
 /// Everything that belongs to one open session: what the user is typing, the
@@ -3537,12 +3559,40 @@ impl Tab {
     }
 
     pub fn open_btw(&mut self) {
+        self.btw.unread = false;
         if let Some(Popup::Btw(view)) = self.popups.last_mut() {
             view.stick_bottom = true;
             return;
         }
         self.popups.retain(|p| !matches!(p, Popup::Btw(_)));
-        self.popups.push(Popup::Btw(BtwView::new()));
+        let mut view = BtwView::new();
+        if let Some(draft) = self.btw.draft.take() {
+            view.editor.restore_snapshot(draft);
+        }
+        view.scroll = self.btw.scroll;
+        view.stick_bottom = self.btw.stick_bottom;
+        self.popups.push(Popup::Btw(view));
+    }
+
+    pub fn close_btw(&mut self) {
+        if matches!(self.popups.last(), Some(Popup::Btw(_)))
+            && let Some(Popup::Btw(view)) = self.popups.pop()
+        {
+            self.btw.draft = (!view.editor.text().is_empty() || !view.editor.attached().is_empty())
+                .then(|| view.editor.snapshot());
+            self.btw.scroll = view.scroll;
+            self.btw.stick_bottom = view.stick_bottom;
+        }
+    }
+
+    pub fn toggle_btw(&mut self) {
+        if matches!(self.popups.last(), Some(Popup::Btw(_))) {
+            self.close_btw();
+        } else if self.session.is_none() {
+            self.hint = Some("没有活动会话".into());
+        } else {
+            self.open_btw();
+        }
     }
 
     pub fn submit_btw(&mut self, question: String) -> Result<Vec<Effect>, String> {
@@ -3563,8 +3613,14 @@ impl Tab {
         let req_id = self.btw.req_id;
         let history = self.btw.turns.clone();
         self.btw.pending = Some(question.clone());
+        self.btw.streaming.clear();
+        self.btw.failed = None;
         self.btw.error = None;
+        self.btw.unread = false;
         self.open_btw();
+        if let Some(Popup::Btw(view)) = self.popups.last_mut() {
+            view.stick_bottom = true;
+        }
         Ok(vec![Effect::Btw {
             session,
             req_id,
@@ -3573,10 +3629,28 @@ impl Tab {
         }])
     }
 
+    pub fn retry_btw(&mut self) -> Result<Vec<Effect>, String> {
+        if self.btw.pending.is_some() {
+            self.hint = Some("等待上一条旁路答复完成（Ctrl+C 可取消）".into());
+            return Ok(Vec::new());
+        }
+        let Some(question) = self.btw.failed.clone() else {
+            self.hint = Some("没有可重试的旁路问题".into());
+            return Ok(Vec::new());
+        };
+        self.submit_btw(question)
+    }
+
     pub fn clear_btw(&mut self) -> Vec<Effect> {
         let had_pending = self.btw.pending.take().is_some();
         self.btw.turns.clear();
+        self.btw.streaming.clear();
+        self.btw.failed = None;
         self.btw.error = None;
+        self.btw.unread = false;
+        self.btw.draft = None;
+        self.btw.scroll = 0;
+        self.btw.stick_bottom = true;
         self.btw.req_id += 1;
         if let Some(Popup::Btw(view)) = self.popups.last_mut() {
             view.scroll = 0;
@@ -3589,6 +3663,33 @@ impl Tab {
         }
     }
 
+    pub fn btw_delta(&mut self, req_id: u64, chunk: &str) {
+        if self.btw.req_id != req_id || self.btw.pending.is_none() {
+            return;
+        }
+        self.btw.streaming.push_str(chunk);
+    }
+
+    pub fn btw_reset(&mut self, req_id: u64) {
+        if self.btw.req_id != req_id || self.btw.pending.is_none() {
+            return;
+        }
+        self.btw.streaming.clear();
+    }
+
+    pub fn btw_cancelled(&mut self, req_id: u64) {
+        if self.btw.req_id != req_id {
+            return;
+        }
+        let Some(question) = self.btw.pending.take() else {
+            return;
+        };
+        self.btw.streaming.clear();
+        self.btw.failed = Some(question);
+        self.btw.error = None;
+        self.hint = Some("旁路请求已取消（Ctrl+R 重试）".into());
+    }
+
     pub fn finish_btw(&mut self, req_id: u64, result: Result<String, String>) {
         if self.btw.req_id != req_id {
             return;
@@ -3596,20 +3697,23 @@ impl Tab {
         let Some(question) = self.btw.pending.take() else {
             return;
         };
+        self.btw.streaming.clear();
         match result {
             Ok(answer) => {
                 self.btw.turns.push(BtwTurn { question, answer });
                 self.btw.error = None;
+                self.btw.failed = None;
                 if let Some(Popup::Btw(view)) = self.popups.last_mut() {
                     view.stick_bottom = true;
+                    self.btw.unread = false;
+                } else {
+                    self.btw.unread = true;
                 }
             }
             Err(error) => {
                 self.btw.error = Some(error);
+                self.btw.failed = Some(question);
                 if let Some(Popup::Btw(view)) = self.popups.last_mut() {
-                    if view.editor.is_blank() {
-                        view.editor.set(&question);
-                    }
                     view.stick_bottom = true;
                 }
             }
@@ -3625,26 +3729,36 @@ impl Tab {
             return Ok(Vec::new());
         }
         let btw_turns = self.btw.turns.clone();
-        let draft = if prompt.is_none()
-            && let Some(Popup::Btw(view)) = self.popups.last_mut()
-            && !view.editor.is_blank()
-        {
-            let text = view.editor.text();
-            let trimmed = text.trim();
-            if matches!(trimmed, "/tab" | "/fork")
-                || trimmed
-                    .split_once(char::is_whitespace)
-                    .is_some_and(|(cmd, _)| matches!(cmd, "/tab" | "/fork"))
-            {
-                view.editor.clear();
-                None
+        let draft = if prompt.is_none() {
+            if let Some(Popup::Btw(view)) = self.popups.last_mut() {
+                if !view.editor.is_blank() {
+                    let text = view.editor.text();
+                    let trimmed = text.trim();
+                    if matches!(trimmed, "/tab" | "/fork")
+                        || trimmed
+                            .split_once(char::is_whitespace)
+                            .is_some_and(|(cmd, _)| matches!(cmd, "/tab" | "/fork"))
+                    {
+                        view.editor.clear();
+                        None
+                    } else {
+                        Some(view.editor.take())
+                    }
+                } else {
+                    None
+                }
             } else {
-                Some(view.editor.take())
+                self.btw
+                    .draft
+                    .take()
+                    .filter(|s| !s.text.trim().is_empty())
+                    .map(|s| s.text)
             }
         } else {
             if let Some(Popup::Btw(view)) = self.popups.last_mut() {
                 view.editor.clear();
             }
+            self.btw.draft = None;
             None
         };
         self.popups.retain(|p| !matches!(p, Popup::Btw(_)));
@@ -3678,20 +3792,32 @@ impl Tab {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let was_leader = match self.popups.last_mut() {
+            Some(Popup::Btw(view)) => std::mem::take(&mut view.leader),
+            _ => return Vec::new(),
+        };
+        if was_leader && key.code == KeyCode::Char('b') && !ctrl && !alt {
+            self.close_btw();
+            return Vec::new();
+        }
+        if key.code == KeyCode::Char('x') && ctrl && !alt {
+            if let Some(Popup::Btw(view)) = self.popups.last_mut() {
+                view.leader = true;
+            }
+            return Vec::new();
+        }
         match key.code {
             KeyCode::Esc => {
-                self.popups.pop();
+                self.close_btw();
                 Vec::new()
             }
             KeyCode::Char('c') if ctrl => {
                 if let Some(question) = self.btw.pending.take() {
                     self.btw.req_id += 1;
+                    self.btw.streaming.clear();
+                    self.btw.failed = Some(question);
                     self.btw.error = None;
-                    if let Some(Popup::Btw(view)) = self.popups.last_mut()
-                        && view.editor.is_blank()
-                    {
-                        view.editor.set(&question);
-                    }
+                    self.hint = Some("已取消旁路请求（Ctrl+R 重试）".into());
                     return vec![Effect::CancelBtw];
                 }
                 if let Some(Popup::Btw(view)) = self.popups.last_mut()
@@ -3700,9 +3826,16 @@ impl Tab {
                     view.editor.clear();
                     return Vec::new();
                 }
-                self.popups.pop();
+                self.close_btw();
                 Vec::new()
             }
+            KeyCode::Char('r') if ctrl && !alt => match self.retry_btw() {
+                Ok(effects) => effects,
+                Err(error) => {
+                    self.hint = Some(error);
+                    Vec::new()
+                }
+            },
             KeyCode::Char('n' | 'l') if ctrl => {
                 if let Some(Popup::Btw(view)) = self.popups.last_mut() {
                     view.editor.clear();
@@ -3786,6 +3919,18 @@ impl Tab {
                     }
                     self.hint = Some("没有可复制的旁路答复".into());
                     return Vec::new();
+                }
+                if trimmed == "/retry" {
+                    if let Some(Popup::Btw(view)) = self.popups.last_mut() {
+                        view.editor.clear();
+                    }
+                    return match self.retry_btw() {
+                        Ok(effects) => effects,
+                        Err(error) => {
+                            self.hint = Some(error);
+                            Vec::new()
+                        }
+                    };
                 }
                 if matches!(trimmed, "/tab" | "/fork") {
                     return match self.promote_btw(None) {

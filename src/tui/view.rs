@@ -697,7 +697,7 @@ fn dynamic_line(app: &App, width: u16) -> Option<Line<'static>> {
     let mut segments: Vec<Vec<Span<'static>>> = Vec::new();
     if app.leader {
         segments.push(vec![Span::styled(
-            "^X: k命令 p会话 q队列 o大纲 n新建 w关闭 1-9 h/l切换 e编辑 v展开",
+            "^X: k命令 p会话 q队列 o大纲 n新建 w关闭 1-9 h/l切换 e编辑 v展开 b旁路",
             theme::fg(theme::palette().warn),
         )]);
     }
@@ -745,6 +745,26 @@ fn dynamic_line(app: &App, width: u16) -> Option<Line<'static>> {
             format!("后台 {jobs}"),
             theme::fg(theme::palette().accent),
         )]);
+    }
+    if !matches!(app.popups.last(), Some(Popup::Btw(_))) {
+        if app.btw.pending.is_some() {
+            let label = if !app.btw.streaming.is_empty() {
+                "btw 输出中 · ^X b"
+            } else {
+                "btw 思考中 · ^X b"
+            };
+            segments.push(vec![Span::styled(label, theme::accent())]);
+        } else if app.btw.error.is_some() {
+            segments.push(vec![Span::styled(
+                "btw 出错 · ^X b 重试",
+                theme::fg(theme::palette().error),
+            )]);
+        } else if app.btw.unread {
+            segments.push(vec![Span::styled(
+                "btw 新回复 · ^X b 查看",
+                theme::fg(theme::palette().ok),
+            )]);
+        }
     }
     if let Some(edit) = &app.queue_edit {
         let pos = app
@@ -1928,16 +1948,20 @@ fn draw_btw(app: &mut App, area: Rect, buffer: &mut Buffer) {
         None => " /btw 旁路对话 ".to_owned(),
     };
     let badge = if tab.btw.pending.is_some() {
-        Some(format!(" {spinner} 思考中… "))
+        Some(if tab.btw.streaming.is_empty() {
+            format!(" {spinner} 思考中… ")
+        } else {
+            format!(" {spinner} 输出中… ")
+        })
     } else if tab.busy {
         Some(" 主回合运行中 ".to_owned())
     } else {
         None
     };
     let footer_text = if tab.btw.pending.is_some() {
-        " Ctrl+C 取消 · PgUp/PgDn 滚动 · Esc 关闭 "
+        " Ctrl+C 取消 · PgUp/PgDn 滚动 · Ctrl+X b 收起 · Esc 关闭 "
     } else {
-        " Enter 发送 · Shift+Enter 换行 · Ctrl+T 派生新标签 · Ctrl+Y 复制 · Ctrl+N 新话题 · Esc 关闭 "
+        " Enter 发送 · Ctrl+R 重试 · Ctrl+T 派生 · Ctrl+Y 复制 · Ctrl+N 新话题 · Ctrl+X b 收起 · Esc 关闭 "
     };
     let footer_clipped =
         truncate_job_label(footer_text, usize::from(width).saturating_sub(4).max(12));
@@ -1961,7 +1985,7 @@ fn draw_btw(app: &mut App, area: Rect, buffer: &mut Buffer) {
 
     let max_input = (inner.height / 3)
         .max(3)
-        .min(inner.height.saturating_sub(2).max(1));
+        .min(inner.height.saturating_sub(1).max(1));
     let editor_height = tab
         .popups
         .last()
@@ -1971,13 +1995,16 @@ fn draw_btw(app: &mut App, area: Rect, buffer: &mut Buffer) {
         })
         .unwrap_or(3)
         .min(max_input);
-    let has_sep = inner.height > editor_height;
+    let has_sep = inner.height > editor_height + 1;
     let chat_height = inner
         .height
         .saturating_sub(editor_height + u16::from(has_sep));
 
     let chat_rows = if chat_height > 0 {
-        let mut chat_lines: Vec<Line<'static>> = Vec::new();
+        let mut chat_lines: Vec<Line<'static>> = vec![Line::styled(
+            "继承当前上下文（含运行中回合，仅供参考）· 不调用工具 · 不写入主历史",
+            theme::muted(),
+        )];
         let push_question = |lines: &mut Vec<Line<'static>>, q: &str| {
             let mut q_lines = q.lines();
             let first = q_lines.next().unwrap_or_default();
@@ -1989,16 +2016,17 @@ fn draw_btw(app: &mut App, area: Rect, buffer: &mut Buffer) {
                 lines.push(Line::styled(format!("  {}", visible(rest)), theme::bold()));
             }
         };
-        if tab.btw.turns.is_empty() && tab.btw.pending.is_none() && tab.btw.error.is_none() {
+        if tab.btw.turns.is_empty()
+            && tab.btw.pending.is_none()
+            && tab.btw.error.is_none()
+            && tab.btw.failed.is_none()
+        {
             chat_lines.push(Line::styled(
-                "基于当前会话上下文的临时旁路对话：不调用工具、不写入主历史，可连续追问。",
-                theme::muted(),
-            ));
-            chat_lines.push(Line::styled(
-                "Esc 关闭后状态保留，再次输入 /btw 可继续；主回合仍在后台运行。",
+                "Esc 或 Ctrl+X b 收起后保留草稿与阅读位置；主回合仍在后台运行。Ctrl+R 或 /retry 可重试。",
                 theme::muted(),
             ));
         } else {
+            chat_lines.push(Line::raw(""));
             for (idx, turn) in tab.btw.turns.iter().enumerate() {
                 if idx > 0 {
                     chat_lines.push(Line::raw(""));
@@ -2012,15 +2040,48 @@ fn draw_btw(app: &mut App, area: Rect, buffer: &mut Buffer) {
                     chat_lines.push(Line::raw(""));
                 }
                 push_question(&mut chat_lines, pending);
-                chat_lines.push(Line::styled(format!("  {spinner} 思考中…"), theme::muted()));
-            }
-            if let Some(error) = &tab.btw.error {
-                if !tab.btw.turns.is_empty() || tab.btw.pending.is_some() {
+                if tab.btw.streaming.is_empty() {
+                    chat_lines.push(Line::styled(format!("  {spinner} 思考中…"), theme::muted()));
+                } else {
+                    chat_lines.push(Line::raw(""));
+                    let mut streamed =
+                        cell::answer(&tab.btw.streaming, inner.width, None, true, "");
+                    if let Some(last) = streamed.last_mut() {
+                        last.spans
+                            .push(Span::styled(format!(" {spinner}"), theme::accent()));
+                    } else {
+                        streamed.push(Line::styled(format!("  {spinner}"), theme::accent()));
+                    }
+                    chat_lines.extend(streamed);
+                }
+            } else if let Some(error) = &tab.btw.error {
+                if !tab.btw.turns.is_empty() {
                     chat_lines.push(Line::raw(""));
                 }
+                let line = if let Some(failed) = &tab.btw.failed {
+                    let first = visible(failed.lines().next().unwrap_or_default().trim());
+                    let summary = truncate_job_label(
+                        &first,
+                        usize::from(inner.width).saturating_sub(24).max(12),
+                    );
+                    format!(
+                        "  错误：{}（失败问题：{summary} · Ctrl+R 重试）",
+                        visible(error)
+                    )
+                } else {
+                    format!("  错误：{}", visible(error))
+                };
+                chat_lines.push(Line::styled(line, theme::fg(theme::palette().error)));
+            } else if let Some(failed) = &tab.btw.failed {
+                if !tab.btw.turns.is_empty() {
+                    chat_lines.push(Line::raw(""));
+                }
+                let first = visible(failed.lines().next().unwrap_or_default().trim());
+                let summary =
+                    truncate_job_label(&first, usize::from(inner.width).saturating_sub(20).max(12));
                 chat_lines.push(Line::styled(
-                    format!("  错误：{}", visible(error)),
-                    theme::fg(theme::palette().error),
+                    format!("  已取消：{summary} · Ctrl+R 重试"),
+                    theme::fg(theme::palette().warn),
                 ));
             }
         }

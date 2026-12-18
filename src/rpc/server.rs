@@ -6,7 +6,8 @@ use super::{
         AgentWaitNotification, AgentWaitParams, ClientInfo, DaemonStatusParams, EventsWatchParams,
         GroupWaitNotification, GroupWaitParams, InitializeParams, InitializeResult, Origin,
         PeerEventsParams, RpcErrorCode, SessionAskNotification, SessionAskParams,
-        SessionNotification, SessionSubscribeParams, WatchNotification,
+        SessionBtwNotification, SessionBtwParams, SessionNotification, SessionSubscribeParams,
+        WatchNotification,
     },
 };
 use crate::{Result, config::Permission, daemon, history};
@@ -313,6 +314,138 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
             },
         )
         .expect("register session/subscribe");
+
+    module
+        .register_subscription(
+            "session/btwSubscribe",
+            "session/btwNotification",
+            "session/btwUnsubscribe",
+            |params, pending, ctx, _| async move {
+                let params: SessionBtwParams = match params.parse() {
+                    Ok(params) => params,
+                    Err(err) => {
+                        pending.reject(err).await;
+                        return;
+                    }
+                };
+                let request_id = params.request_id.clone();
+                let question = params.question;
+                let history = params.history;
+                let setup = tokio::task::spawn_blocking({
+                    let ctx = ctx.clone();
+                    move || {
+                        handlers::prepare_btw(
+                            &ctx.svc,
+                            &params.session_id,
+                            params.request_id,
+                            params.workspace.as_deref(),
+                            params.config.as_deref(),
+                            params.origin.as_ref(),
+                        )
+                    }
+                })
+                .await;
+                let mut prepared = match setup {
+                    Ok(Ok(prepared)) => prepared,
+                    Ok(Err(err)) => {
+                        pending.reject(err).await;
+                        return;
+                    }
+                    Err(err) => {
+                        pending
+                            .reject(rpc_error(
+                                RpcErrorCode::Failed,
+                                format!("task failed: {err}"),
+                            ))
+                            .await;
+                        return;
+                    }
+                };
+                struct CancelOnDrop(crate::cancel::Cancellation);
+                impl Drop for CancelOnDrop {
+                    fn drop(&mut self) {
+                        self.0.cancel();
+                    }
+                }
+                let cancel = prepared.cancel.clone();
+                let _cancel_on_drop = CancelOnDrop(cancel.clone());
+                let Ok(sink) = pending.accept().await else {
+                    return;
+                };
+                let (tx, mut rx) = mpsc::unbounded_channel::<SessionBtwNotification>();
+                {
+                    let tx = tx.clone();
+                    let cancel = cancel.clone();
+                    let request_id = request_id.clone();
+                    prepared.model.set_delta_sink(Box::new(move |delta| {
+                        if !cancel.is_cancelled()
+                            && let crate::provider::Delta::Text(text) = delta
+                        {
+                            let _ = tx.send(SessionBtwNotification::Delta {
+                                request_id: request_id.clone(),
+                                text: text.to_owned(),
+                            });
+                        }
+                    }));
+                }
+                {
+                    let tx = tx.clone();
+                    let cancel = cancel.clone();
+                    let request_id = request_id.clone();
+                    prepared.model.set_retry_sink(Box::new(move |_, _| {
+                        if !cancel.is_cancelled() {
+                            let _ = tx.send(SessionBtwNotification::Reset {
+                                request_id: request_id.clone(),
+                            });
+                        }
+                        Ok(())
+                    }));
+                }
+                let task_cancel = cancel.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _guard = prepared._guard;
+                    let outcome =
+                        prepared
+                            .view
+                            .side_question(&mut prepared.model, &question, &history);
+                    let notif = match outcome {
+                        Ok(_) if task_cancel.is_cancelled() => {
+                            SessionBtwNotification::Cancelled { request_id }
+                        }
+                        Ok(text) => SessionBtwNotification::Done { request_id, text },
+                        Err(_) if task_cancel.is_cancelled() => {
+                            SessionBtwNotification::Cancelled { request_id }
+                        }
+                        Err(err) if err.to_string() == "turn cancelled" => {
+                            SessionBtwNotification::Cancelled { request_id }
+                        }
+                        Err(err) => SessionBtwNotification::Error {
+                            request_id,
+                            message: err.to_string(),
+                        },
+                    };
+                    let _ = tx.send(notif);
+                });
+                loop {
+                    tokio::select! {
+                        _ = sink.closed() => {
+                            cancel.cancel();
+                            break;
+                        }
+                        maybe = rx.recv() => match maybe {
+                            Some(notif) => {
+                                if send_notif(&sink, &notif).await.is_err() {
+                                    cancel.cancel();
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            },
+        )
+        .expect("register session/btwSubscribe");
 
     module
         .register_subscription(

@@ -393,8 +393,10 @@ pub(crate) struct BridgeRuntime {
     log_path: PathBuf,
 }
 
+type BtwKey = (String, Option<String>);
+
 /// What every connection and every writer thread of one daemon shares.
-type BtwCancels = Arc<Mutex<HashMap<String, (u64, Option<String>, Cancellation)>>>;
+type BtwCancels = Arc<Mutex<HashMap<BtwKey, (u64, Cancellation)>>>;
 
 struct RunningJob {
     child: Option<Child>,
@@ -433,7 +435,7 @@ pub(crate) struct Service {
 
 pub(crate) struct BtwCancelGuard {
     cancels: BtwCancels,
-    session: String,
+    key: BtwKey,
     token_id: u64,
 }
 
@@ -441,10 +443,10 @@ impl Drop for BtwCancelGuard {
     fn drop(&mut self) {
         if let Ok(mut map) = self.cancels.lock()
             && map
-                .get(&self.session)
-                .is_some_and(|(id, _, _)| *id == self.token_id)
+                .get(&self.key)
+                .is_some_and(|(id, _)| *id == self.token_id)
         {
-            map.remove(&self.session);
+            map.remove(&self.key);
         }
     }
 }
@@ -457,35 +459,43 @@ pub(crate) fn register_btw_cancel(
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let token_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let cancel = Cancellation::new();
+    let key = (session_id.to_owned(), request_id);
     let prev = {
         let mut map = svc.btw_cancels.lock().unwrap();
-        map.insert(
-            session_id.to_owned(),
-            (token_id, request_id, cancel.clone()),
-        )
+        map.insert(key.clone(), (token_id, cancel.clone()))
     };
-    if let Some((_, _, old)) = prev {
+    if let Some((_, old)) = prev {
         old.cancel();
     }
     let guard = BtwCancelGuard {
         cancels: Arc::clone(&svc.btw_cancels),
-        session: session_id.to_owned(),
+        key,
         token_id,
     };
     (cancel, guard)
 }
 
 pub(crate) fn cancel_btw(svc: &Service, session_id: &str, request_id: Option<&str>) -> bool {
-    let cancel = svc
-        .btw_cancels
-        .lock()
-        .unwrap()
-        .get(session_id)
-        .filter(|(_, active_req, _)| {
-            request_id.is_none_or(|req| active_req.as_deref() == Some(req))
-        })
-        .map(|(_, _, c)| c.clone());
-    cancel.is_some_and(|c| c.cancel())
+    let cancels: Vec<Cancellation> = {
+        let map = svc.btw_cancels.lock().unwrap();
+        match request_id {
+            Some(req) => map
+                .get(&(session_id.to_owned(), Some(req.to_owned())))
+                .map(|(_, c)| c.clone())
+                .into_iter()
+                .collect(),
+            None => map
+                .iter()
+                .filter(|((sid, _), _)| sid == session_id)
+                .map(|(_, (_, c))| c.clone())
+                .collect(),
+        }
+    };
+    let mut cancelled = false;
+    for cancel in cancels {
+        cancelled |= cancel.cancel();
+    }
+    cancelled
 }
 
 /// A connection that follows the lifecycle of every session, or of the
@@ -7759,20 +7769,38 @@ mod tests {
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
         };
 
+        // Distinct request_ids in the same session coexist independently.
         let (first, guard1) = register_btw_cancel(&svc, "s1", Some("req-1".into()));
         let (second, guard2) = register_btw_cancel(&svc, "s1", Some("req-2".into()));
-        assert!(first.is_cancelled());
+        assert!(!first.is_cancelled());
         assert!(!second.is_cancelled());
 
-        // Dropping the superseded guard or cancelling its stale request_id must not affect the newer /btw.
-        drop(guard1);
-        assert!(!cancel_btw(&svc, "s1", Some("req-1")));
+        // Overlapping the same request_id cancels only the older token for that key.
+        let (first_v2, guard1_v2) = register_btw_cancel(&svc, "s1", Some("req-1".into()));
+        assert!(first.is_cancelled());
+        assert!(!first_v2.is_cancelled());
         assert!(!second.is_cancelled());
+
+        // Dropping the superseded guard must not remove the newer entry for the same key.
+        drop(guard1);
+        assert!(cancel_btw(&svc, "s1", Some("req-1")));
+        assert!(first_v2.is_cancelled());
+        assert!(!second.is_cancelled());
+        drop(guard1_v2);
+        assert!(!cancel_btw(&svc, "s1", Some("req-1")));
 
         assert!(cancel_btw(&svc, "s1", Some("req-2")));
         assert!(second.is_cancelled());
-
         drop(guard2);
+
+        // request_id: None cancels all active BTW tokens for the session.
+        let (third, guard3) = register_btw_cancel(&svc, "s1", Some("req-3".into()));
+        let (untagged, guard_untagged) = register_btw_cancel(&svc, "s1", None);
+        assert!(cancel_btw(&svc, "s1", None));
+        assert!(third.is_cancelled());
+        assert!(untagged.is_cancelled());
+        drop(guard3);
+        drop(guard_untagged);
         assert!(!cancel_btw(&svc, "s1", None));
     }
 

@@ -10,12 +10,12 @@ use praxis::{
         types::{
             DecisionAnswerParams, DecisionAnswerResult, InboxQueueParams, InboxQueueResult, Origin,
             ScheduleListParams, ScheduleListResult, ScheduleRunsParams, ScheduleRunsResult,
-            SessionBlobParams, SessionBlobResult, SessionBtwParams, SessionBtwResult,
-            SessionCreateParams, SessionCreateResult, SessionHistoryPageParams,
-            SessionHistoryPageResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
-            SessionNotification, SessionPendingResult, SessionRunState, SessionsListParams,
-            TrustStatusKind, TurnStartParams, TurnStartResult, WatchNotification,
-            WorkspaceTrustParams, WorkspaceTrustResult,
+            SessionBlobParams, SessionBlobResult, SessionBtwCancelParams, SessionBtwNotification,
+            SessionBtwParams, SessionBtwResult, SessionCreateParams, SessionCreateResult,
+            SessionHistoryPageParams, SessionHistoryPageResult, SessionHistoryParams,
+            SessionHistoryResult, SessionIdParams, SessionNotification, SessionPendingResult,
+            SessionRunState, SessionsListParams, TrustStatusKind, TurnStartParams, TurnStartResult,
+            WatchNotification, WorkspaceTrustParams, WorkspaceTrustResult,
         },
     },
 };
@@ -735,6 +735,400 @@ async fn rpc_btw_answers_during_a_turn_without_touching_history() -> Result<()> 
         .filter(|event| event.payload["purpose"] == "btw")
         .count();
     assert_eq!(usage, 2, "{dump}");
+    Ok(())
+}
+
+struct ConcurrentGateway {
+    addr: SocketAddr,
+    requests: tokio::sync::mpsc::UnboundedReceiver<(Value, TcpStream)>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl ConcurrentGateway {
+    fn start() -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let (req_tx, req_rx) = tokio::sync::mpsc::unbounded_channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !stop_thread.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if stream.set_nonblocking(false).is_err() {
+                            continue;
+                        }
+                        let req_tx = req_tx.clone();
+                        thread::spawn(move || {
+                            let Ok(cloned) = stream.try_clone() else {
+                                return;
+                            };
+                            let mut reader = BufReader::new(cloned);
+                            let mut line = String::new();
+                            let mut length = 0usize;
+                            loop {
+                                line.clear();
+                                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                    return;
+                                }
+                                let text = line.trim_end();
+                                if text.is_empty() {
+                                    break;
+                                }
+                                if let Some((name, value)) = text.split_once(':')
+                                    && name.eq_ignore_ascii_case("content-length")
+                                {
+                                    length = value.trim().parse().unwrap_or(0);
+                                }
+                            }
+                            let mut body = vec![0; length];
+                            if reader.read_exact(&mut body).is_err() {
+                                return;
+                            }
+                            if let Ok(req) = serde_json::from_slice::<Value>(&body) {
+                                let _ = req_tx.send((req, stream));
+                            }
+                        });
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(err) => {
+                        eprintln!("concurrent gateway accept: {err}");
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            addr,
+            requests: req_rx,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    async fn next_request(&mut self) -> Result<(Value, TcpStream)> {
+        tokio::time::timeout(Duration::from_secs(10), self.requests.recv())
+            .await?
+            .ok_or_else(|| "concurrent gateway request channel closed".into())
+    }
+}
+
+impl Drop for ConcurrentGateway {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn start_sse(stream: &mut TcpStream) -> Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+    )?;
+    stream.flush()?;
+    Ok(())
+}
+
+fn write_sse_chunk(stream: &mut TcpStream, data: &str) -> Result<()> {
+    write!(stream, "{:x}\r\n{data}\r\n", data.len())?;
+    stream.flush()?;
+    Ok(())
+}
+
+fn finish_sse(stream: &mut TcpStream, answer: &str) -> Result<()> {
+    write_sse_chunk(
+        stream,
+        &common::completed("rpc-test", &final_answer(answer), None),
+    )?;
+    write!(stream, "0\r\n\r\n")?;
+    stream.flush()?;
+    Ok(())
+}
+
+fn req_contains(req: &Value, needle: &str) -> bool {
+    req["input"].to_string().contains(needle)
+}
+
+#[tokio::test]
+async fn rpc_btw_subscribe_isolates_concurrent_requests_and_keeps_main_stream_clean() -> Result<()>
+{
+    let root = TempDir::new()?;
+    let mut gateway = ConcurrentGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let ws_str = workspace.display().to_string();
+    let cfg_str = config_path.display().to_string();
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-rpc-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let _: WorkspaceTrustResult = client
+        .request(
+            "workspace/trust",
+            WorkspaceTrustParams {
+                workspace: ws_str.clone(),
+                set: Some(true),
+                origin: None,
+            },
+        )
+        .await?;
+    let turn: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: ws_str.clone(),
+                turn: TurnOp::Message("seed session".into()),
+                session_id: None,
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str.clone()),
+                client_msg_id: None,
+                origin: None,
+                images: Vec::new(),
+            },
+        )
+        .await?;
+    let mut main_sub = client.subscribe_session(&turn.session_id, 0).await?;
+    let (_seed_req, mut seed_stream) = gateway.next_request().await?;
+    start_sse(&mut seed_stream)?;
+    write_sse_chunk(&mut seed_stream, &common::text_delta("seeded"))?;
+    finish_sse(&mut seed_stream, "seeded")?;
+    wait_turn_finished(&mut main_sub, &turn.turn_id).await?;
+    drop(main_sub);
+
+    let mut live_sub = client
+        .subscribe::<_, SessionNotification>(
+            "session/subscribe",
+            json!({"session_id": turn.session_id, "after": 0, "snapshot_only": true}),
+            "session/unsubscribe",
+        )
+        .await?;
+    let Some(Ok(SessionNotification::State {
+        caught_up: true, ..
+    })) = tokio::time::timeout(Duration::from_secs(5), live_sub.next()).await?
+    else {
+        panic!("expected caught_up state snapshot");
+    };
+
+    let subscribe_btw = |req_id: &str, question: &str| {
+        client.subscribe::<_, SessionBtwNotification>(
+            "session/btwSubscribe",
+            SessionBtwParams {
+                session_id: turn.session_id.clone(),
+                question: question.into(),
+                history: Vec::new(),
+                request_id: Some(req_id.into()),
+                workspace: Some(ws_str.clone()),
+                config: Some(cfg_str.clone()),
+                origin: None,
+            },
+            "session/btwUnsubscribe",
+        )
+    };
+
+    // Phase 1: two concurrent requests both stream Delta and complete with Done.
+    let mut sub1 = subscribe_btw("btw-1", "q-one").await?;
+    let mut sub2 = subscribe_btw("btw-2", "q-two").await?;
+    let (req_a, stream_a) = gateway.next_request().await?;
+    let (req_b, stream_b) = gateway.next_request().await?;
+    let (mut stream1, mut stream2) = if req_contains(&req_a, "q-one") {
+        assert!(req_contains(&req_b, "q-two"));
+        (stream_a, stream_b)
+    } else {
+        assert!(req_contains(&req_a, "q-two") && req_contains(&req_b, "q-one"));
+        (stream_b, stream_a)
+    };
+    start_sse(&mut stream1)?;
+    start_sse(&mut stream2)?;
+    write_sse_chunk(&mut stream1, &common::text_delta("one-"))?;
+    write_sse_chunk(&mut stream2, &common::text_delta("two-"))?;
+    let n1 = tokio::time::timeout(Duration::from_secs(5), sub1.next())
+        .await?
+        .ok_or("sub1 closed")??;
+    let n2 = tokio::time::timeout(Duration::from_secs(5), sub2.next())
+        .await?
+        .ok_or("sub2 closed")??;
+    assert!(
+        matches!(&n1, SessionBtwNotification::Delta { request_id, text } if request_id.as_deref() == Some("btw-1") && text == "one-"),
+        "{n1:?}"
+    );
+    assert!(
+        matches!(&n2, SessionBtwNotification::Delta { request_id, text } if request_id.as_deref() == Some("btw-2") && text == "two-"),
+        "{n2:?}"
+    );
+    write_sse_chunk(&mut stream1, &common::text_delta("done"))?;
+    finish_sse(&mut stream1, "one-done")?;
+    write_sse_chunk(&mut stream2, &common::text_delta("done"))?;
+    finish_sse(&mut stream2, "two-done")?;
+    for (sub, expected_id, expected_tail, expected_full) in [
+        (&mut sub1, "btw-1", "done", "one-done"),
+        (&mut sub2, "btw-2", "done", "two-done"),
+    ] {
+        let delta = tokio::time::timeout(Duration::from_secs(5), sub.next())
+            .await?
+            .ok_or("sub closed before second delta")??;
+        assert!(
+            matches!(&delta, SessionBtwNotification::Delta { request_id, text } if request_id.as_deref() == Some(expected_id) && text == expected_tail),
+            "{delta:?}"
+        );
+        let done = tokio::time::timeout(Duration::from_secs(5), sub.next())
+            .await?
+            .ok_or("sub closed before done")??;
+        assert!(
+            matches!(&done, SessionBtwNotification::Done { request_id, text } if request_id.as_deref() == Some(expected_id) && text == expected_full),
+            "{done:?}"
+        );
+    }
+
+    // Phase 2: cancelling btw-3 sends only Cancelled and does not affect btw-4.
+    let mut sub3 = subscribe_btw("btw-3", "q-cancel").await?;
+    let mut sub4 = subscribe_btw("btw-4", "q-keep").await?;
+    let (req_c, stream_c) = gateway.next_request().await?;
+    let (req_d, stream_d) = gateway.next_request().await?;
+    let (mut stream3, mut stream4) = if req_contains(&req_c, "q-cancel") {
+        assert!(req_contains(&req_d, "q-keep"));
+        (stream_c, stream_d)
+    } else {
+        assert!(req_contains(&req_c, "q-keep") && req_contains(&req_d, "q-cancel"));
+        (stream_d, stream_c)
+    };
+    start_sse(&mut stream3)?;
+    start_sse(&mut stream4)?;
+    write_sse_chunk(&mut stream3, &common::text_delta("cancel-part"))?;
+    write_sse_chunk(&mut stream4, &common::text_delta("keep-"))?;
+    let n3 = tokio::time::timeout(Duration::from_secs(5), sub3.next())
+        .await?
+        .ok_or("sub3 closed")??;
+    let n4 = tokio::time::timeout(Duration::from_secs(5), sub4.next())
+        .await?
+        .ok_or("sub4 closed")??;
+    assert!(
+        matches!(&n3, SessionBtwNotification::Delta { request_id, text } if request_id.as_deref() == Some("btw-3") && text == "cancel-part"),
+        "{n3:?}"
+    );
+    assert!(
+        matches!(&n4, SessionBtwNotification::Delta { request_id, text } if request_id.as_deref() == Some("btw-4") && text == "keep-"),
+        "{n4:?}"
+    );
+    let _: serde_json::Value = client
+        .request(
+            "session/btwCancel",
+            SessionBtwCancelParams {
+                session_id: turn.session_id.clone(),
+                request_id: Some("btw-3".into()),
+                workspace: Some(ws_str.clone()),
+                config: Some(cfg_str.clone()),
+                origin: None,
+            },
+        )
+        .await?;
+    let cancelled = tokio::time::timeout(Duration::from_secs(5), sub3.next())
+        .await?
+        .ok_or("sub3 closed before cancelled")??;
+    assert!(
+        matches!(&cancelled, SessionBtwNotification::Cancelled { request_id } if request_id.as_deref() == Some("btw-3")),
+        "{cancelled:?}"
+    );
+    write_sse_chunk(&mut stream4, &common::text_delta("going"))?;
+    finish_sse(&mut stream4, "keep-going")?;
+    let delta4 = tokio::time::timeout(Duration::from_secs(5), sub4.next())
+        .await?
+        .ok_or("sub4 closed before second delta")??;
+    assert!(
+        matches!(&delta4, SessionBtwNotification::Delta { request_id, text } if request_id.as_deref() == Some("btw-4") && text == "going"),
+        "{delta4:?}"
+    );
+    let done4 = tokio::time::timeout(Duration::from_secs(5), sub4.next())
+        .await?
+        .ok_or("sub4 closed before done")??;
+    assert!(
+        matches!(&done4, SessionBtwNotification::Done { request_id, text } if request_id.as_deref() == Some("btw-4") && text == "keep-going"),
+        "{done4:?}"
+    );
+    drop(stream3);
+
+    // Main session/subscribe sees only model_usage (purpose == "btw"), never btw text or deltas.
+    let mut main_notifs = Vec::new();
+    let mut btw_usage_seen = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while btw_usage_seen < 3 {
+        let item = tokio::time::timeout_at(deadline, live_sub.next())
+            .await?
+            .ok_or("live_sub closed unexpectedly")??;
+        if let SessionNotification::Event { kind, payload, .. } = &item
+            && kind == "model_usage"
+            && payload["purpose"] == "btw"
+        {
+            btw_usage_seen += 1;
+        }
+        main_notifs.push(item);
+    }
+    assert!(
+        matches!(
+            tokio::time::timeout(Duration::from_millis(200), sub3.next()).await,
+            Err(_) | Ok(None)
+        ),
+        "btw-3 must not emit notifications after Cancelled"
+    );
+    let forbidden = [
+        "q-one",
+        "q-two",
+        "q-cancel",
+        "q-keep",
+        "one-",
+        "two-",
+        "one-done",
+        "two-done",
+        "cancel-part",
+        "keep-",
+        "keep-going",
+    ];
+    let main_dump = serde_json::to_string(&main_notifs)?;
+    for needle in forbidden {
+        assert!(
+            !main_dump.contains(needle),
+            "{needle} leaked into main stream: {main_dump}"
+        );
+    }
+
+    let history: SessionHistoryResult = client
+        .request(
+            "session/history",
+            SessionHistoryParams {
+                session_id: turn.session_id,
+                after: 0,
+                limit: None,
+                origin: None,
+            },
+        )
+        .await?;
+    let dump = serde_json::to_string(&history.events)?;
+    for needle in forbidden {
+        assert!(
+            !dump.contains(needle),
+            "{needle} leaked into history: {dump}"
+        );
+    }
+    let usage = history
+        .events
+        .iter()
+        .filter(|event| event.kind == "model_usage" && event.payload["purpose"] == "btw")
+        .count();
+    assert_eq!(usage, 3, "{dump}");
     Ok(())
 }
 

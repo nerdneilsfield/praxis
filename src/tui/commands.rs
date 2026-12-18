@@ -750,8 +750,8 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "/btw",
-        "打开旁路多轮对话 · [<question>|tab [prompt]|clear]",
-        "旁路多轮对话，不写入主历史 · `/btw` 打开或恢复，`/btw <question>` 直接提问，`/btw tab [prompt]` 派生为新标签页，`/btw clear` 清空。\n浮层内可继续追问或按 Ctrl+T / 输入 `/tab` 派生为新标签页（Enter 发送 · Shift+Enter 换行 · PgUp/PgDn 滚动 · Ctrl+Y 复制 · Ctrl+N 新话题 · Ctrl+C 取消 · Esc 关闭）；用量仍计入总费用与 /auto 预算。",
+        "打开旁路多轮对话 · Ctrl+X b · [<question>|tab [prompt]|clear]",
+        "旁路多轮对话，继承当前上下文（含运行中回合，仅供参考），不调用工具、不写入主历史，支持流式输出与每标签草稿/阅读位置保留。\n`/btw` 或 `Ctrl+X b` 开合，`/btw <question>` 提问，`/btw tab [prompt]` 派生新标签，`/btw clear` 清空。\n浮层内：`Enter` 发送 · `Shift+Enter` 换行 · `Ctrl+R` / `/retry` 重试 · `Ctrl+T` / `/tab` 派生 · `Ctrl+Y` / `/copy` 复制 · `Ctrl+N` / `/clear` 清空 · `Ctrl+C` 取消 · `Ctrl+X b` / `Esc` 收起。\n用量仍计入总费用与 /auto 预算。",
     ),
     (
         "/cancel",
@@ -969,7 +969,7 @@ const KEYS: &[(&str, &str)] = &[
     ("Ctrl+D（空输入）/ Ctrl+Q", "退出，后台回合继续运行"),
     (
         "Ctrl+X 前缀键",
-        "n新建 w关闭 1-9 h/l切换 e编辑 z高度 p会话 o大纲 q队列 v展开",
+        "n新建 w关闭 1-9 h/l切换 e编辑 z高度 p会话 o大纲 q队列 v展开 b旁路",
     ),
     (
         "Ctrl+Tab / Ctrl+Shift+Tab",
