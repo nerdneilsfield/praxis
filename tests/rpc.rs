@@ -2050,6 +2050,12 @@ async fn watch_empty_admitted_denied_and_workspace_filter_persists_across_other_
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
+    let first: Value = client
+        .request("session/search", json!({"query":"r","limit":1}))
+        .await?;
+    assert_eq!(first["items"][0]["kind"], "answer");
+    assert!(first["next_before"].is_number());
+
     // Now run a turn in `ws-a`: `watch_a` must still be alive and receive `ws-a` only.
     let turn_a: TurnStartResult = client
         .request(
@@ -2095,6 +2101,45 @@ async fn watch_empty_admitted_denied_and_workspace_filter_persists_across_other_
             }
         }
     }
+    let older: Value = client
+        .request(
+            "session/search",
+            json!({"query":"r","before":first["next_before"]}),
+        )
+        .await?;
+    assert_eq!(older["items"].as_array().unwrap().len(), 1);
+    assert_eq!(older["items"][0]["session_id"], turn_b.session_id);
+    assert_eq!(older["items"][0]["kind"], "question");
+    assert!(older["next_before"].is_null());
+
+    let scoped: Value = client
+        .request(
+            "session/search",
+            json!({"query":"turn in","scope":{"project":ws_b}}),
+        )
+        .await?;
+    assert_eq!(scoped["items"], older["items"]);
+    praxis::config::set_project_trust(&state, &ws_b, true)?;
+    let origin = json!({"channel":"feishu","user":"u_empty"});
+    let allowed: Value = client
+        .request(
+            "session/search",
+            json!({"query":"reply","limit":1,"origin":origin}),
+        )
+        .await?;
+    assert_eq!(allowed["items"], first["items"]);
+    assert!(allowed["next_before"].is_null());
+    let denied = client
+        .request::<_, Value>(
+            "session/search",
+            json!({"query":"reply","scope":{"session_id":turn_a.session_id},"origin":origin}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        praxis::rpc::client::rpc_error_code(&denied).as_deref(),
+        Some("denied")
+    );
     Ok(())
 }
 

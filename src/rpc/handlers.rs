@@ -1013,6 +1013,24 @@ pub(super) fn session_pending(
     })
 }
 
+pub(super) fn session_search(
+    svc: &Service,
+    params: super::types::SessionSearchParams,
+) -> std::result::Result<super::types::SessionSearchResult, ErrorObjectOwned> {
+    let origin = params.origin.as_ref();
+    let project = params.scope.project.as_deref().map(expand_path);
+    check_origin(svc, origin, Permission::Read, project.as_deref())?;
+    if let Some(id) = &params.scope.session_id {
+        authorize_session(svc, origin, Permission::Read, id, None)?;
+    }
+    let admitted = origin.map(|_| daemon::admitted(svc));
+    if admitted.as_ref().is_some_and(Vec::is_empty) {
+        return Err(rpc_error(RpcErrorCode::Denied, "no admitted projects"));
+    }
+    history::search(&svc.state, &params, project.as_deref(), admitted.as_deref())
+        .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))
+}
+
 pub(super) fn session_history(
     svc: &Service,
     params: SessionHistoryParams,

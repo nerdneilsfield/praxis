@@ -26,6 +26,7 @@ mod list;
 mod markdown;
 mod pictures;
 mod popup;
+mod search;
 mod state;
 mod term;
 mod theme;

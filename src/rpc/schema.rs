@@ -216,6 +216,14 @@ pub fn document() -> Value {
     add("session/history", p, r);
 
     let p = generator
+        .subschema_for::<types::SessionSearchParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::SessionSearchResult>()
+        .to_value();
+    add("session/search", p, r);
+
+    let p = generator
         .subschema_for::<types::SessionHistoryPageParams>()
         .to_value();
     let r = generator

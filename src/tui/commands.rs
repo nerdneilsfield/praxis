@@ -53,8 +53,11 @@ pub enum Command {
     Control(ControlOp),
     Steer(InboxTarget),
     Redirect(InboxTarget),
-    /// `/queue` with no args opens the queue panel.
     Outline,
+    Jump(usize),
+    Find(String),
+    Search(crate::rpc::types::SearchScope, String),
+    /// `/queue` with no args opens the queue panel.
     QueueOpen,
     /// `/queue #<seq> <text>`: edit a pending item in-place.
     QueueEdit {
@@ -452,6 +455,28 @@ pub fn parse(input: &str) -> Result<Command> {
         "/interrupt" => Ok(Command::Redirect(parse_inbox_target(
             "/interrupt [text | #seq]",
         )?)),
+        "/find" => Ok(Command::Find(text_arg("/find <关键词>")?)),
+        "/search" => {
+            let usage = "用法: /search [--project <路径>] [--session <ID>] <关键词>";
+            let mut scope = crate::rpc::types::SearchScope::default();
+            let mut query = arg;
+            while let Some((flag @ ("--project" | "--session"), rest)) =
+                query.split_once(char::is_whitespace)
+            {
+                let (value, rest) = split_word(rest.trim_start()).ok_or(usage)?;
+                if flag == "--project" {
+                    scope.project = Some(value);
+                } else {
+                    scope.session_id = Some(value);
+                }
+                query = rest.trim_start();
+            }
+            if query.is_empty() {
+                return Err(usage.into());
+            }
+            Ok(Command::Search(scope, query.to_owned()))
+        }
+        "/jump" => Ok(Command::Jump(seq("/jump <回复编号>")? as usize)),
         "/outline" if arg.is_empty() => Ok(Command::Outline),
         "/queue" if arg.is_empty() => Ok(Command::QueueOpen),
         "/queue" => match parse_inbox_target("/queue [#seq <新内容> | <消息>]")? {
@@ -690,6 +715,21 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "打断正在运行的回合 · `/interrupt` 直接取消（同 `/cancel`），或 `/interrupt <text | #seq | #seq text>` 取消并立即改向（同 `/redirect`）。",
     ),
     (
+        "/find",
+        "搜索当前会话 · <关键词>",
+        "在当前会话的问题、回答、报告和错误中搜索。Enter 阅读原文，Esc 返回结果。",
+    ),
+    (
+        "/search",
+        "搜索可见项目 · [--project 路径] [--session ID] <关键词>",
+        "按关键词搜索历史。可用 --project 或 --session 限定范围，路径有空格时加引号。选择「更早的结果」继续。",
+    ),
+    (
+        "/jump",
+        "跳到大纲中的回复 · <编号>",
+        "用 /outline 中的回复编号跳转，例如 /jump #3。编号与事件序号不同。",
+    ),
+    (
         "/outline",
         "按提问或回答搜索并跳转到历史回复 · Ctrl+X o",
         "按时间倒序列出助手回复。输入关键词筛选，PgUp/PgDn 翻页，Enter 跳转，Esc 关闭。",
@@ -925,6 +965,9 @@ pub fn takes_argument(name: &str) -> bool {
             | "/images"
             | "/image"
             | "/redirect"
+            | "/find"
+            | "/search"
+            | "/jump"
             | "/requeue"
             | "/pin"
             | "/unpin"

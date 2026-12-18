@@ -444,6 +444,69 @@ fn history(text: &str, reply: &str) -> Vec<Event> {
 }
 
 #[test]
+fn history_search_keeps_the_picker_and_draft_and_jumps_by_outline_number() {
+    let mut app = app();
+    app.load(history("question", "answer"));
+    app.editor.set("/find needle");
+    let effects = app.key(key(KeyCode::Enter));
+    let [(_, Effect::Search(params))] = effects.as_slice() else {
+        panic!()
+    };
+    assert_eq!(params.scope.session_id.as_deref(), Some("s1"));
+    app.editor.set("draft");
+    let page = |seq, cursor, next| {
+        serde_json::from_value(json!({
+            "items":[{"project":"/p","session_id":"s1","turn_id":"old","seq":seq,"cursor":cursor,
+                "at":"","kind":"question","snippet":"needle"}],
+            "next_before":next
+        }))
+        .unwrap()
+    };
+    app.search_page(params.clone(), Ok(page(90, 201, Some(201))));
+    app.key(key(KeyCode::Down));
+    let effects = app.key(key(KeyCode::Enter));
+    let [(_, Effect::Search(more))] = effects.as_slice() else {
+        panic!()
+    };
+    assert_eq!(more.before, Some(201));
+    app.search_page(more.clone(), Ok(page(17, 45, None)));
+    let effects = app.key(key(KeyCode::Enter));
+    let [(_, Effect::ReadHit(hit))] = effects.as_slice() else {
+        panic!()
+    };
+    assert_eq!(hit.seq, 17);
+    let original = serde_json::from_value(json!({
+        "seq":17,"cursor":45,"turn_id":"old","kind":"user_message",
+        "payload":{"content":"original needle"}
+    }))
+    .unwrap();
+    app.show_hit(hit.clone(), Ok(original));
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| view::fullscreen(&mut app, frame))
+        .unwrap();
+    let text: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(text.contains("original needle"));
+    app.key(key(KeyCode::Esc));
+    assert!(
+        matches!(app.popups.last(), Some(popup::Popup::Picker(p)) if p.selected == 1 && p.title.contains("needle"))
+    );
+    app.key(key(KeyCode::Esc));
+    assert_eq!(app.editor.expanded(), "draft");
+
+    app.editor.set("/jump #1");
+    app.key(key(KeyCode::Enter));
+    assert_eq!(app.jump_cell, Some(1));
+    assert!(matches!(app.popups.last(), Some(popup::Popup::Pager(_))));
+}
+
+#[test]
 fn tabs_keep_their_own_draft_and_pending_messages() {
     let mut app = app();
     app.editor.set("draft one");

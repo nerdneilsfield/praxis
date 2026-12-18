@@ -301,6 +301,8 @@ fn python_praxis_reads_history_keeps_a_process_and_rejects_calls_outside_executi
             py(r#"
 import asyncio, os, threading, time
 await praxis.submit_report("done", validation="checked")
+hit, = (await praxis.history.search("checked", kinds=["report"])).items
+assert hit.session_id == praxis.self.id and "checked" in hit.snippet
 events = await praxis.history.read(limit=20)
 print("HIST", ",".join(event.kind for event in events))
 proc = await praxis.process.start("echo praxis-proc")

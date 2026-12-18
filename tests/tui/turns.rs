@@ -50,6 +50,44 @@ pub(super) fn reply<'a>(
 }
 
 #[test]
+fn history_search_opens_persisted_messages_without_another_model_request() {
+    let server = MockServer::start();
+    let answer = reply(&server, "find-question", &[], "FIND-ANSWER", Duration::ZERO);
+    let mut ui = Ui::new(100, 24);
+    local_model(&ui, &server);
+    ui.start();
+    ui.enter("find-question");
+    ui.wait("FIND-ANSWER");
+    ui.wait_idle();
+
+    for (command, query, original) in [
+        ("/find question", "question", "find-question"),
+        ("/search --project . answer", "answer", "FIND-ANSWER"),
+    ] {
+        let title = format!("历史 · {query}");
+        ui.enter(command);
+        ui.wait(&title);
+        ui.send("\r");
+        let screen = ui.wait("q/Esc 关闭");
+        assert!(
+            screen.contains(original) && screen.contains("seq "),
+            "{screen}"
+        );
+        ui.send("q");
+        ui.wait(&title);
+        ui.send("\x1b");
+        ui.wait_for(
+            |s| !s.contains(&title) && s.contains("● 空闲"),
+            "picker closed",
+        );
+    }
+    ui.enter("/jump #1");
+    let screen = ui.wait("完整记录");
+    assert!(screen.contains("FIND-ANSWER"), "{screen}");
+    answer.assert_calls(1);
+}
+
+#[test]
 fn queued_messages_belong_to_the_daemon_and_ctrl_z_takes_one_back() {
     let server = MockServer::start();
     let first = reply(

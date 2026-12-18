@@ -227,6 +227,25 @@ class CallOutput(str):
 
 
 @dataclass
+class Hit:
+    project: str
+    session_id: str
+    name: str | None
+    turn_id: str
+    seq: int
+    cursor: int
+    at: str
+    kind: str
+    snippet: str
+
+
+@dataclass
+class SearchPage:
+    items: list[Hit]
+    next_before: int | None
+
+
+@dataclass
 class ToolCall:
     """已完成的工具调用。outputId 为 None 时只有预览。"""
 
@@ -373,6 +392,20 @@ class schedule:
 
 class history:
     """已提交的会话事件。"""
+
+    @staticmethod
+    async def search(query, *, session=None, project=None, kinds=None, before=None, limit=20):
+        """搜索问题、回答、报告和错误，不标记已读。kinds 可选 question、answer、report、error。
+        按新到旧返回 items。将 next_before 传给 before 翻页，None 表示已到末页。
+        默认搜索守护进程可见的会话，独立运行时默认只搜当前会话。
+        """
+        ref = session.id if isinstance(session, Session) else session
+        page = await _call(
+            "history.search", query=query,
+            scope={"session_id": ref, "project": os.path.abspath(project) if project is not None else None},
+            kinds=kinds, before=before, limit=limit,
+        )
+        return SearchPage([_take(Hit, row) for row in page["items"]], page["next_before"])
 
     @staticmethod
     async def read(*, after=0, limit=None):

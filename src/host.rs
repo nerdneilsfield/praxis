@@ -37,6 +37,8 @@ pub(crate) enum Request {
         #[serde(default)]
         limit: Option<usize>,
     },
+    #[serde(rename = "history.search")]
+    HistorySearch(crate::rpc::types::SessionSearchParams),
     #[serde(rename = "history.read")]
     HistoryRead {
         #[serde(default)]

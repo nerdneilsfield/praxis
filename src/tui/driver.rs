@@ -159,6 +159,16 @@ enum Msg {
         u64,
         std::result::Result<(ControlOp, String, Option<(String, Option<String>)>), String>,
     ),
+    SearchDone(
+        u64,
+        crate::rpc::types::SessionSearchParams,
+        std::result::Result<crate::rpc::types::SessionSearchResult, String>,
+    ),
+    HitDone(
+        u64,
+        crate::rpc::types::SearchHit,
+        std::result::Result<crate::rpc::types::SessionEvent, String>,
+    ),
     QueryDone(u64, std::result::Result<String, String>),
     StatusDone(u64, std::result::Result<Box<StatusOverview>, String>),
     /// The trust of the project, and whether it was just set.
@@ -1115,6 +1125,18 @@ impl Driver {
             Msg::Control(tab, Err(error)) => {
                 if let Some(tab) = self.app.find(tab) {
                     tab.hint = Some(error);
+                }
+                Vec::new()
+            }
+            Msg::SearchDone(tab, params, result) => {
+                if let Some(tab) = self.app.find(tab) {
+                    tab.search_page(params, result);
+                }
+                Vec::new()
+            }
+            Msg::HitDone(tab, hit, result) => {
+                if let Some(tab) = self.app.find(tab) {
+                    tab.show_hit(hit, result);
                 }
                 Vec::new()
             }
@@ -2235,6 +2257,52 @@ impl Driver {
                 }
             }
             Effect::Open(session) => self.open(session),
+            Effect::Search(params) => {
+                tokio::spawn(async move {
+                    let result = async {
+                        let mut request = params.clone();
+                        if let Some(path) = &mut request.scope.project
+                            && !path.starts_with('~')
+                        {
+                            *path = cfg.workspace.join(&*path).to_string_lossy().into_owned();
+                        }
+                        rpc_connect(&target, client)
+                            .await?
+                            .request("session/search", request)
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())
+                    }
+                    .await;
+                    let _ = tx.send(Msg::SearchDone(tab, params, result));
+                });
+            }
+            Effect::ReadHit(hit) => {
+                tokio::spawn(async move {
+                    let result = async {
+                        let history: SessionHistoryResult = rpc_connect(&target, client)
+                            .await?
+                            .request(
+                                "session/history",
+                                SessionHistoryParams {
+                                    session_id: hit.session_id.clone(),
+                                    after: hit.seq - 1,
+                                    limit: Some(1),
+                                    origin: None,
+                                },
+                            )
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())?;
+                        history
+                            .events
+                            .into_iter()
+                            .next()
+                            .filter(|e| e.seq == hit.seq && e.cursor == hit.cursor)
+                            .ok_or_else(|| "原消息已不存在".to_owned())
+                    }
+                    .await;
+                    let _ = tx.send(Msg::HitDone(tab, hit, result));
+                });
+            }
             Effect::Peek(session) => {
                 tokio::spawn(async move {
                     if let Ok((selection, events, name)) =

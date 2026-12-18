@@ -292,6 +292,8 @@ pub enum Effect {
     Close,
     /// Open the board.
     Board,
+    Search(crate::rpc::types::SessionSearchParams),
+    ReadHit(crate::rpc::types::SearchHit),
     /// Follow a session the board shows, without a tab.
     Peek(String),
     /// Read the board's rows again.
@@ -2972,7 +2974,10 @@ impl Tab {
                     let Some(id) = picker.current().map(|row| row.id.clone()) else {
                         return Vec::new();
                     };
-                    let kind = picker.kind;
+                    if let PickerKind::Search(search) = &picker.kind {
+                        return vec![search.select(&id)];
+                    }
+                    let kind = picker.kind.clone();
                     self.popups.pop();
                     self.pick(kind, id)
                 }
@@ -2991,7 +2996,7 @@ impl Tab {
                 Vec::new()
             }
             PickerKind::Sessions => vec![Effect::Open(Some(id))],
-            PickerKind::Remote | PickerKind::Schedules => Vec::new(),
+            PickerKind::Remote | PickerKind::Schedules | PickerKind::Search(_) => Vec::new(),
             PickerKind::Models => vec![Effect::Control {
                 op: ControlOp::SetModel(id),
                 session: self.session.clone(),
@@ -3041,6 +3046,10 @@ impl Tab {
     }
 
     pub fn open_outline(&mut self) {
+        self.show_picker(PickerKind::Outline, "回复目录", self.outline_rows(), 0);
+    }
+
+    fn outline_rows(&self) -> Vec<PickerRow> {
         let mut replies: Vec<(usize, &str, &str, String)> = Vec::new();
         let mut question = "";
         for (index, cell) in self.cells.iter().enumerate() {
@@ -3054,7 +3063,7 @@ impl Tab {
                 }
             }
         }
-        let rows = replies
+        replies
             .into_iter()
             .enumerate()
             .rev()
@@ -3073,8 +3082,7 @@ impl Tab {
                     group: None,
                 }
             })
-            .collect();
-        self.show_picker(PickerKind::Outline, "回复目录", rows, 0);
+            .collect()
     }
 
     pub fn show_picker(
@@ -3525,6 +3533,26 @@ impl Tab {
             }],
             Command::Steer(target) => self.direct_target(true, target)?,
             Command::Redirect(target) => self.direct_target(false, target)?,
+            Command::Jump(number) => {
+                let rows = self.outline_rows();
+                let row = rows
+                    .iter()
+                    .rev()
+                    .nth(number.checked_sub(1).ok_or("编号从 1 开始")?)
+                    .ok_or("没有这个回复编号")?;
+                self.pick(PickerKind::Outline, row.id.clone())
+            }
+            Command::Find(query) => {
+                let session = self.session.clone().ok_or("当前还没有会话")?;
+                vec![self.start_search(
+                    crate::rpc::types::SearchScope {
+                        session_id: Some(session),
+                        project: None,
+                    },
+                    query,
+                )]
+            }
+            Command::Search(scope, query) => vec![self.start_search(scope, query)],
             Command::Outline => {
                 self.open_outline();
                 Vec::new()

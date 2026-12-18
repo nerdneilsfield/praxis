@@ -398,8 +398,9 @@ impl Ask {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum PickerKind {
+    Search(Box<super::search::Search>),
     Outline,
     Sessions,
     Remote,
@@ -441,6 +442,7 @@ pub struct Picker {
 }
 
 pub enum PagerSource {
+    Message(String),
     Transcript,
     Lines(Vec<Line<'static>>),
 }
