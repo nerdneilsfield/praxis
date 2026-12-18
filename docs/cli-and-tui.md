@@ -52,7 +52,7 @@ turn continues in background · praxis --session <id>
 | 命令 | 说明 |
 | --- | --- |
 | `praxis [OPTIONS] [PROMPT]` | 在终端打开 TUI，可附带首条消息；无终端时以退出码 `2` 失败 |
-| `praxis chat [OPTIONS] [<QUESTION>...]` | 以 inline 模式打开快速对话（无视 `[tui].fullscreen`）；无 `--session` / `--last` 时只开一个新会话，不恢复上次 TUI 的标签页；给出问题时作为首条消息发出，否则仅打开输入框，可在下面继续追问，`/quit` 或 `Ctrl+D` 退出后记录留在终端回滚区 |
+| `praxis chat [OPTIONS] [<QUESTION>...]` | 打开紧凑的 inline 快聊。默认新建会话，不恢复主 TUI 标签。命令行问题作为首条消息发送，可继续追问。用 `--session` 或 `--last` 恢复会话。退出后保留终端记录，并在有会话 ID 时打印续聊命令。 |
 | `praxis grill [OPTIONS] <TOPIC>...` | 打开 TUI，并把内置的拷问模板作为首条消息发出，等同于在 TUI 里输入 `/grill <TOPIC>`。接受与 `praxis` 相同的 `--session`、`--last`、`--model`、`--effort`、`--base-url`；指定会话时消息发给该会话，否则开新会话 |
 | `praxis exec [OPTIONS] <PROMPT>` | 非交互执行一轮。`<PROMPT>` 为 `-` 时从标准输入读取原文；`--json` 输出 JSONL 事件流；`--foreground` 在当前进程执行而不经过 Daemon；`--yes` 自动接受写入与撤销确认，不批准越权运行；模型的结构化提问（`praxis.ask_user`）与计划审批（`praxis.plan.propose`）在非交互模式下按拒绝处理（`--foreground` 下返回 `denied`） |
 | `praxis sessions [--all] [--json]` | 列出当前 `project`（Git 仓库主检出及其 worktree 共用）的顶层会话；`--all` 列出全部项目，并将子会话缩进两空格列在其父会话下方 |
@@ -152,6 +152,8 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 | --- | --- | --- | --- |
 | 全屏（默认） | 启动即进入备用屏幕，退出后终端恢复原样 | 标签栏下方的可滚动时间线；停在底部时自动跟随新输出，滚轮与 `PageUp` / `PageDown` 回看，`Ctrl+X g` / `Ctrl+Home` 跳到开头，`Ctrl+X r` 把最近一条回复置顶，`Ctrl+X G` / `Ctrl+End` 回到底部并继续跟随 | 整个会话期间捕获：滚轮滚动时间线，点击标签页切换，点击提示行的 `F1 / ? 帮助` 打开帮助，左键拖动选择时间线文字，松开后复制到剪贴板（与 `/copy` 相同：本机 Windows 用系统剪贴板，macOS 用 `pbcopy`，其余经 OSC 52）并提示 `已复制 N 个字符` |
 | inline（`fullscreen = false`） | 终端主屏幕，只重绘底部区域 | 已完成的记录写入终端回滚区，退出后仍留在终端里 | 不捕获，终端原生的滚轮、选择与复制照常可用 |
+
+`praxis chat` 只有一个标签时隐藏标签栏，空闲时仅显示状态行和输入行。打开多个标签后可正常切换。按 `Ctrl+O` 调整后续输出的详情，已写入终端的回答保持原样。想查看之前的执行细节，按 `Ctrl+T` 或使用 `/expand`。输入 `/quit` 或在空输入框按 `Ctrl+D` 退出，正在执行的回合继续在后台运行。可在 POSIX shell 里粘贴退出时打印的命令继续对话。
 
 全屏模式捕获鼠标后，多数终端仍可按住 `Shift` 拖动做终端原生选择（个别终端用其他修饰键，以终端文档为准）；只需复制最后一条答复时用 `/copy`。两种模式下，`Ctrl+T` 完整记录、`/diff`、`Ctrl+P` 会话选择器与 `Ctrl+G` 看板都以全屏视图打开；inline 模式在打开期间临时切入备用屏幕并捕获鼠标滚轮，关闭后归还。
 
