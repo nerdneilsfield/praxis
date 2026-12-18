@@ -8,7 +8,7 @@ use super::{
     app::{App, Effects, Selection},
     commands::Query,
     editor::EditorImage,
-    popup::{self, PickerKind, Popup, SessionInfo},
+    popup::{self, JobRequest, JobUpdate, PickerKind, Popup, SessionInfo},
     state::{Effect, InboxAction, Reply, WorkerConfig},
     term::Term,
     theme, view,
@@ -25,17 +25,18 @@ use crate::{
             ControlApplyResult, DaemonStatusResult, DecisionAnswerParams, DecisionAnswerResult,
             DoctorRunParams, ImageInput, InboxDismissParams, InboxDismissResult, InboxQueueParams,
             InboxQueueResult, InboxRedirectParams, InboxRedirectResult, InboxSteerParams,
-            InboxSteerResult, ModelsListParams, ScheduleAddParams, ScheduleInfo,
-            ScheduleListParams, ScheduleListResult, ScheduleRemoveParams, SessionBlobParams,
-            SessionBlobResult, SessionBtwCancelParams, SessionBtwParams, SessionBtwResult,
-            SessionCreateParams, SessionCreateResult, SessionForkParams, SessionForkResult,
-            SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionNameParams,
-            SessionNameResult, SessionNotification, SessionRevertResult, SessionRunState,
-            SessionSummary, SessionWatchesParams, SessionWatchesResult, SessionsListParams,
-            SessionsListResult, TrustStatusKind, TurnCancelParams, TurnCancelResult,
-            TurnStartParams, TurnStartResult, WatchNotification, WorkspaceCompleteParams,
-            WorkspaceCompleteResult, WorkspaceConfigParams, WorkspaceDiffParams,
-            WorkspaceDiffResult, WorkspaceGitResult, WorkspaceTrustParams, WorkspaceTrustResult,
+            InboxSteerResult, JobsGetParams, JobsListParams, JobsListResult, JobsStopParams,
+            ModelsListParams, ScheduleAddParams, ScheduleInfo, ScheduleListParams,
+            ScheduleListResult, ScheduleRemoveParams, SessionBlobParams, SessionBlobResult,
+            SessionBtwCancelParams, SessionBtwParams, SessionBtwResult, SessionCreateParams,
+            SessionCreateResult, SessionForkParams, SessionForkResult, SessionHistoryParams,
+            SessionHistoryResult, SessionIdParams, SessionNameParams, SessionNameResult,
+            SessionNotification, SessionRevertResult, SessionRunState, SessionSummary,
+            SessionWatchesParams, SessionWatchesResult, SessionsListParams, SessionsListResult,
+            TrustStatusKind, TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
+            WatchNotification, WorkspaceCompleteParams, WorkspaceCompleteResult,
+            WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceGitResult,
+            WorkspaceTrustParams, WorkspaceTrustResult,
         },
     },
     schedule::format_local,
@@ -183,6 +184,7 @@ enum Msg {
         from_btw: bool,
         btw_req_id: Option<u64>,
     },
+    JobsDone(u64, u64, std::result::Result<JobUpdate, String>),
     BtwDone(u64, u64, std::result::Result<String, String>),
     PeekDone(String, Selection, Vec<history::Event>, Option<String>),
     BoardDone(std::result::Result<BoardData, String>),
@@ -577,9 +579,27 @@ impl Drop for Guard {
 impl Driver {
     async fn run(&mut self) -> Result<()> {
         let mut events = EventStream::new();
+        let mut job_seq = 0;
         loop {
             let now = Instant::now();
             let mut wake = Duration::from_secs(3600);
+            if self.app.board.is_none()
+                && let Some(Popup::Jobs(jobs)) = self.app.popups.last_mut()
+                && let Some(at) = jobs.deadline()
+            {
+                if at > now {
+                    wake = wake.min(at - now);
+                } else {
+                    job_seq += 1;
+                    let request = jobs.begin(job_seq);
+                    let (target, client) = self.rpc_slot();
+                    let (tab, tx) = (self.app.id, self.tx.clone());
+                    tokio::spawn(async move {
+                        let result = request_jobs(&target, client, request).await;
+                        let _ = tx.send(Msg::JobsDone(tab, job_seq, result));
+                    });
+                }
+            }
             if self.dirty {
                 wake = wake.min((self.last_draw + FRAME).saturating_duration_since(now));
             }
@@ -1242,6 +1262,18 @@ impl Driver {
                 match result {
                     Ok(rows) => self.app.show_picker(PickerKind::Auth, "登录", rows, 0),
                     Err(error) => self.app.hint = Some(format!("登录方式不可用 · {error}")),
+                }
+                Vec::new()
+            }
+            Msg::JobsDone(tab, seq, result) => {
+                if let Some(tab) = self.app.find(tab)
+                    && let Some(Popup::Jobs(jobs)) = tab
+                        .popups
+                        .iter_mut()
+                        .rev()
+                        .find(|popup| matches!(popup, Popup::Jobs(_)))
+                {
+                    jobs.finish(seq, result);
                 }
                 Vec::new()
             }
@@ -2649,6 +2681,49 @@ impl Driver {
 fn cfg_path(cfg: &WorkerConfig) -> Option<String> {
     cfg.config_explicit
         .then(|| cfg.config_path.to_string_lossy().into_owned())
+}
+
+async fn request_jobs(
+    target: &RpcTarget,
+    existing: Option<Arc<RpcClient>>,
+    request: JobRequest,
+) -> std::result::Result<JobUpdate, String> {
+    let client = rpc_connect(target, existing).await?;
+    match request {
+        JobRequest::List => client
+            .request("jobs/list", JobsListParams::default())
+            .await
+            .map(|result: JobsListResult| JobUpdate::List(result.jobs)),
+        JobRequest::Get(job_id) => client
+            .request(
+                "jobs/get",
+                JobsGetParams {
+                    job_id,
+                    session_id: None,
+                    caller: None,
+                    origin: None,
+                },
+            )
+            .await
+            .map(JobUpdate::Info),
+        JobRequest::Read(params) => client
+            .request("jobs/read", params)
+            .await
+            .map(JobUpdate::Log),
+        JobRequest::Stop(job_id) => client
+            .request(
+                "jobs/stop",
+                JobsStopParams {
+                    job_id,
+                    stopped_by: Some("user".into()),
+                    caller: None,
+                    origin: None,
+                },
+            )
+            .await
+            .map(JobUpdate::Info),
+    }
+    .map_err(|e| rpc_error(e).to_string())
 }
 
 async fn rpc_connect(

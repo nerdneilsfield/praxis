@@ -12,7 +12,7 @@ use super::{
     term::Term,
     theme,
 };
-use crate::rpc::format::compact;
+use crate::rpc::{format::compact, types::JobInfo};
 use crate::{
     images::ImageRef,
     refine::visible,
@@ -782,7 +782,7 @@ fn hint_line(app: &App, width: u16) -> Line<'static> {
         Some(Popup::Inbox(_)) => {
             "↑↓ 选择 · e/Enter 编辑 · d 删除 · w 取回 · s 补充 · r 改向 · R 恢复 · Esc/q 关闭"
         }
-        Some(Popup::Jobs(_)) => "↑↓ 选择 · Esc/q 关闭",
+        Some(Popup::Jobs(jobs)) => jobs_help(jobs),
         Some(Popup::Permissions(edit)) if edit.focus == 2 => {
             "输入绝对路径(逗号分隔) · ↑↓/Tab 切换 · Enter 应用 · Esc 取消"
         }
@@ -1162,13 +1162,15 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
         }
         Some(Popup::Jobs(jobs)) => {
             let rows = app.job_rows();
-            let active = rows
-                .iter()
-                .filter(|row| row.status == JobStatus::Running)
-                .count();
-            jobs.count.set(rows.len());
+            let total = jobs.jobs.len() + rows.len();
+            jobs.count.set(total);
+            let active = jobs.jobs.iter().filter(|job| job.running).count()
+                + rows
+                    .iter()
+                    .filter(|row| row.status == JobStatus::Running)
+                    .count();
             let mut header = vec![Span::styled(
-                format!("后台任务 · {}", rows.len()),
+                format!("后台任务 · {total}"),
                 theme::fg(theme::palette().violet).add_modifier(Modifier::BOLD),
             )];
             if active > 0 {
@@ -1179,37 +1181,38 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
             }
             let mut lines = vec![Line::from(header)];
             let body = room.saturating_sub(2).max(1);
-            let total = rows.len();
             let selected = jobs.selected.min(total.saturating_sub(1));
             let start = selected.saturating_sub(body.saturating_sub(1));
-            for (index, row) in rows.iter().enumerate().skip(start).take(body) {
-                let (status_text, status_color) = match row.status {
-                    JobStatus::Running => ("运行中".to_owned(), theme::palette().warn),
-                    JobStatus::Exited(Some(code)) => (
-                        format!("已退出 ({code})"),
-                        if code == 0 {
-                            theme::palette().ok
-                        } else {
-                            theme::palette().error
-                        },
-                    ),
-                    JobStatus::Exited(None) => ("已退出 (未知)".to_owned(), theme::palette().error),
-                    JobStatus::Failed => ("已退出 (失败)".to_owned(), theme::palette().error),
-                    JobStatus::Cancelled => ("已取消".to_owned(), theme::palette().warn),
-                    JobStatus::Done => ("已退出".to_owned(), theme::palette().ok),
-                };
-                let label = truncate_job_label(&visible(&row.label.replace(['\n', '\r'], " ")), 32);
-                let mut spans = vec![
-                    Span::raw(if index == selected { "› " } else { "  " }),
-                    Span::styled(format!("[{}] ", row.kind), theme::muted()),
-                    Span::raw(label),
-                    Span::styled(format!("  {status_text}"), theme::fg(status_color)),
-                ];
-                if let Some(elapsed) = row.elapsed {
-                    spans.push(Span::styled(
-                        format!(" · {}", countdown(elapsed)),
-                        theme::muted(),
-                    ));
+            for index in start..total.min(start + body) {
+                let mut spans = vec![Span::raw(if index == selected { "› " } else { "  " })];
+                if let Some(job) = jobs.jobs.get(index) {
+                    let (status, color) = persistent_status(job);
+                    let name = job.name.as_deref().unwrap_or(&job.command);
+                    spans.extend([
+                        Span::styled("[任务] ", theme::muted()),
+                        Span::styled(status, theme::fg(color)),
+                        Span::raw(format!(" {}", truncate_job_label(&visible(name), 20))),
+                        Span::styled(
+                            format!(" · {} · {}", visible(&job.session_id), job_elapsed(job)),
+                            theme::muted(),
+                        ),
+                    ]);
+                } else {
+                    let row = &rows[index - jobs.jobs.len()];
+                    let (status, color) = job_status_label(row.status);
+                    let label =
+                        truncate_job_label(&visible(&row.label.replace(['\n', '\r'], " ")), 32);
+                    spans.extend([
+                        Span::styled(format!("[{}] ", row.kind), theme::muted()),
+                        Span::raw(label),
+                        Span::styled(format!("  {status}"), theme::fg(color)),
+                    ]);
+                    if let Some(elapsed) = row.elapsed {
+                        spans.push(Span::styled(
+                            format!(" · {}", countdown(elapsed)),
+                            theme::muted(),
+                        ));
+                    }
                 }
                 let line = cut(Line::from(spans), width);
                 lines.push(if index == selected {
@@ -1221,7 +1224,14 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
             if total == 0 {
                 lines.push(Line::styled("  （无后台任务）", theme::muted()));
             }
-            lines.push(Line::styled("↑↓ 选择 · Esc/q 关闭", theme::muted()));
+            if let Some(error) = &jobs.error {
+                lines.push(Line::styled(
+                    visible(error),
+                    theme::fg(theme::palette().error),
+                ));
+            } else {
+                lines.push(Line::styled(jobs_help(jobs), theme::muted()));
+            }
             lines
         }
         Some(_) => Vec::new(),
@@ -1587,6 +1597,7 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
                 "q/Esc 关闭 · ↑↓/PgUp/PgDn 滚动 · ←→ 横向 · g/G 首尾",
             );
         }
+        Some(Popup::Jobs(jobs)) => draw_job(jobs, area, page, buffer),
         Some(Popup::Picker(picker)) => {
             draw_picker(picker, area, buffer, None);
         }
@@ -1894,6 +1905,92 @@ fn append_todo_items(
         }
     }
     heads
+}
+
+fn jobs_help(view: &popup::JobsView) -> &'static str {
+    if view.selected < view.jobs.len() {
+        "↑↓ 选择 · Enter 详情 · Esc/q 关闭"
+    } else {
+        "↑↓ 选择 · Esc/q 关闭"
+    }
+}
+
+fn persistent_status(job: &JobInfo) -> (&'static str, ratatui::style::Color) {
+    let colors = theme::palette();
+    match job.state.as_str() {
+        "starting" => ("◌ 启动中", colors.warn),
+        "running" => ("● 运行中", colors.warn),
+        "succeeded" => ("✓ 完成", colors.ok),
+        "stopped" => ("■ 已停止", colors.warn),
+        "interrupted" => ("! 已中断", colors.error),
+        _ => ("× 失败", colors.error),
+    }
+}
+
+fn job_elapsed(job: &JobInfo) -> String {
+    let start = job.started_at.unwrap_or(job.created_at);
+    let end = job.ended_at.unwrap_or_else(crate::schedule::now_millis);
+    countdown(Duration::from_millis(
+        end.saturating_sub(start).max(0) as u64
+    ))
+}
+
+fn draw_job(view: &mut popup::JobsView, area: Rect, mut page: Rect, buffer: &mut Buffer) {
+    let job = &view.jobs[view.selected];
+    let log = view.log.as_mut().unwrap();
+    let (status, _) = persistent_status(job);
+    let mut title = format!("{status} · {}", job_elapsed(job));
+    if let Some(code) = job.exit_code {
+        title.push_str(&format!(" · exit {code}"));
+    }
+    if let Some(pid) = job.pid {
+        title.push_str(&format!(" · PID {pid}"));
+    }
+    if let Some(name) = &job.name {
+        title.push_str(&format!(" · {}", visible(name)));
+    }
+    header(buffer, area, &title);
+    let meta = [
+        format!("任务 {}", visible(&job.id)),
+        format!("会话 {}", visible(&job.session_id)),
+        format!("命令 {}", visible(&job.command)),
+        format!("目录 {}", visible(&job.cwd)),
+    ];
+    for text in meta {
+        if page.height <= 1 {
+            break;
+        }
+        cut(Line::styled(text, theme::muted()), page.width)
+            .render(Rect::new(page.x, page.y, page.width, 1), buffer);
+        page.y += 1;
+        page.height -= 1;
+    }
+    log.page = usize::from(page.height).max(1);
+    let lines: Vec<_> = log
+        .text
+        .lines()
+        .map(|line| Line::raw(visible(line)))
+        .collect();
+    // Even a short log can be paused before the next burst of output.
+    let at_top = log.pager.scroll == 0;
+    draw_pager(&mut log.pager, &lines, page, None, None, buffer);
+    if at_top {
+        log.pager.scroll = 0;
+    }
+    let hint = if let Some(error) = &view.error {
+        visible(error)
+    } else {
+        let follow = if log.pager.scroll != usize::MAX {
+            "暂停 · End 跟随"
+        } else if job.running {
+            "跟随中"
+        } else {
+            "日志末尾"
+        };
+        let stop = if job.running { " · s 停止" } else { "" };
+        format!("{follow}{stop} · Esc 返回 · ↑↓/PgUp/PgDn 滚动")
+    };
+    footer(buffer, area, &hint);
 }
 
 fn job_status_label(status: JobStatus) -> (String, ratatui::style::Color) {

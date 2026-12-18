@@ -6,7 +6,7 @@ use super::{editor::Editor, list, theme};
 use crate::todo::TodoItem;
 use crate::{
     config::{Permissions, SandboxMode},
-    rpc::types::QuestionAnswer,
+    rpc::types::{JobInfo, JobsReadParams, JobsReadResult, QuestionAnswer},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::text::{Line, Span};
@@ -682,11 +682,188 @@ pub struct InboxView {
     pub selected_seq: Option<i64>,
 }
 
-/// Viewing the session's background processes and child sessions with `/jobs`.
-#[derive(Default)]
+pub enum JobRequest {
+    List,
+    Get(String),
+    Read(JobsReadParams),
+    Stop(String),
+}
+
+pub enum JobUpdate {
+    List(Vec<JobInfo>),
+    Info(Box<JobInfo>),
+    Log(JobsReadResult),
+}
+
+pub struct JobLog {
+    pub pager: Pager,
+    pub page: usize,
+    pub text: String,
+    offset: Option<u64>,
+    done: bool,
+}
+
+/// Persistent jobs precede the tab's transient processes and child sessions.
 pub struct JobsView {
+    pub jobs: Vec<JobInfo>,
     pub selected: usize,
     pub count: Cell<usize>,
+    pub log: Option<JobLog>,
+    pub error: Option<String>,
+    next: Option<(Instant, JobRequest)>,
+    pending: Option<u64>,
+}
+
+impl JobsView {
+    const CHUNK: u64 = 16 * 1024;
+    const MAX_LOG: usize = 64 * 1024;
+
+    pub fn new() -> Self {
+        Self {
+            jobs: Vec::new(),
+            selected: 0,
+            count: Cell::new(0),
+            log: None,
+            error: None,
+            next: Some((Instant::now(), JobRequest::List)),
+            pending: None,
+        }
+    }
+
+    fn schedule(&mut self, request: JobRequest, delay: Duration) {
+        self.pending = None;
+        self.next = Some((Instant::now() + delay, request));
+        self.error = None;
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        let (at, request) = self.next.as_ref()?;
+        if matches!(request, JobRequest::Read(_)) && self.log.as_ref()?.pager.scroll != usize::MAX {
+            return None;
+        }
+        Some(*at)
+    }
+
+    pub fn begin(&mut self, seq: u64) -> JobRequest {
+        self.pending = Some(seq);
+        self.next.take().unwrap().1
+    }
+
+    pub fn finish(&mut self, seq: u64, result: Result<JobUpdate, String>) {
+        // A reply from a previous selection or a closed popup has no owner.
+        if self.pending != Some(seq) {
+            return;
+        }
+        self.pending = None;
+        let mut delay = Duration::ZERO;
+        match result {
+            Ok(JobUpdate::List(rows)) => {
+                if let Some(selected) = self.jobs.get(self.selected) {
+                    self.selected = rows
+                        .iter()
+                        .position(|row| row.id == selected.id)
+                        .unwrap_or(0);
+                } else if !self.jobs.is_empty() || self.selected > 0 {
+                    // Keep the same process/child row after the persistent group changes.
+                    self.selected = rows.len() + (self.selected - self.jobs.len());
+                }
+                self.jobs = rows;
+                self.schedule(JobRequest::List, Duration::from_secs(1));
+                return;
+            }
+            Ok(JobUpdate::Info(info)) => self.jobs[self.selected] = *info,
+            Ok(JobUpdate::Log(chunk)) => {
+                let job = &self.jobs[self.selected];
+                let log = self.log.as_mut().unwrap();
+                log.offset = Some(chunk.next_offset);
+                log.text.push_str(&chunk.text);
+                // Keep a bounded live tail. Paused readers retain their viewport.
+                if log.pager.scroll == usize::MAX && log.text.len() > Self::MAX_LOG {
+                    let start = log.text.ceil_char_boundary(log.text.len() - Self::MAX_LOG);
+                    log.text.drain(..start);
+                }
+                log.done = chunk.eof && !chunk.running;
+                if job.running && !chunk.running {
+                    let id = job.id.clone();
+                    self.schedule(JobRequest::Get(id), Duration::ZERO);
+                    return;
+                }
+                if chunk.eof {
+                    delay = Duration::from_secs(1);
+                }
+            }
+            Err(error) => {
+                self.error = Some(error);
+                return;
+            }
+        }
+        let log = self.log.as_ref().unwrap();
+        if !log.done {
+            let request = JobsReadParams {
+                job_id: self.jobs[self.selected].id.clone(),
+                offset: log.offset.unwrap_or_default(),
+                tail_bytes: log.offset.is_none().then_some(Self::CHUNK),
+                limit: Some(Self::CHUNK),
+                caller: None,
+                origin: None,
+            };
+            self.schedule(JobRequest::Read(request), delay);
+        }
+    }
+
+    pub fn scroll(&mut self, rows: isize) {
+        if let Some(log) = &mut self.log {
+            if rows < 0 {
+                log.pager.up(rows.unsigned_abs());
+            } else {
+                log.pager.down(rows as usize);
+            }
+        } else {
+            self.selected = self
+                .selected
+                .saturating_add_signed(rows.signum())
+                .min(self.count.get().saturating_sub(1));
+        }
+    }
+
+    pub fn key(&mut self, key: KeyEvent) -> bool {
+        if let Some(log) = &mut self.log {
+            let job = &self.jobs[self.selected];
+            if key.code == KeyCode::Char('s') && key.modifiers.is_empty() && job.running {
+                self.schedule(JobRequest::Stop(job.id.clone()), Duration::ZERO);
+            } else if log.pager.key(key, log.page) {
+                self.log = None;
+                self.schedule(JobRequest::List, Duration::ZERO);
+            }
+        } else {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q')
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    return true;
+                }
+                KeyCode::Up | KeyCode::Char('k') => self.scroll(-1),
+                KeyCode::Down | KeyCode::Char('j') => self.scroll(1),
+                KeyCode::Enter if self.selected < self.jobs.len() => {
+                    self.log = Some(JobLog {
+                        pager: Pager::new("", PagerSource::Lines(Vec::new())),
+                        page: 1,
+                        text: String::new(),
+                        offset: None,
+                        done: false,
+                    });
+                    self.schedule(
+                        JobRequest::Get(self.jobs[self.selected].id.clone()),
+                        Duration::ZERO,
+                    );
+                }
+                _ => {}
+            }
+        }
+        false
+    }
 }
 
 pub struct BtwView {
@@ -748,6 +925,7 @@ impl Popup {
     pub fn fullscreen(&self) -> bool {
         match self {
             Self::Pager(_) | Self::Btw(_) => true,
+            Self::Jobs(jobs) => jobs.log.is_some(),
             Self::Picker(picker) => {
                 matches!(picker.kind, PickerKind::Sessions | PickerKind::Remote)
             }
@@ -756,8 +934,7 @@ impl Popup {
             | Self::Form(_)
             | Self::Todo(_)
             | Self::Permissions(_)
-            | Self::Inbox(_)
-            | Self::Jobs(_) => false,
+            | Self::Inbox(_) => false,
         }
     }
 }

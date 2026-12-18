@@ -1798,6 +1798,98 @@ fn background_jobs_count_in_status_line_and_list_in_jobs_popup() {
 }
 
 #[test]
+fn jobs_follow_the_selected_id_and_resume_at_the_daemon_offset() {
+    use crate::rpc::types::{JobInfo, JobsReadResult};
+    use popup::{JobRequest, JobUpdate, JobsView, Popup};
+
+    fn jobs(app: &mut App) -> &mut JobsView {
+        let Some(Popup::Jobs(view)) = app.popups.last_mut() else {
+            panic!()
+        };
+        view
+    }
+
+    let job = |id: &str, running: bool| -> JobInfo {
+        serde_json::from_value(json!({
+            "id": id, "name": "训练", "session_id": format!("session-{id}"), "turn_id": "t1",
+            "command": "train", "cwd": "/project", "pid": 42, "output_id": id,
+            "state": if running { "running" } else { "stopped" }, "running": running,
+            "wake": false, "wake_status": "none", "created_at": 1,
+        }))
+        .unwrap()
+    };
+    let chunk = |text: &str, next_offset, running, eof| {
+        JobUpdate::Log(JobsReadResult {
+            text: text.into(),
+            next_offset,
+            running,
+            eof,
+            capped: false,
+            exit_code: None,
+            state: if running { "running" } else { "stopped" }.into(),
+        })
+    };
+    let mut app = app();
+    app.editor.set("/jobs");
+    app.key(key(KeyCode::Enter));
+    let view = jobs(&mut app);
+    assert!(matches!(view.begin(1), JobRequest::List));
+    view.finish(1, Ok(JobUpdate::List(vec![job("B", true), job("A", true)])));
+    let mut screen = Screen::new(40, 16);
+    screen.paint(&mut app);
+    app.key(key(KeyCode::Down));
+    let view = jobs(&mut app);
+    view.begin(2);
+    view.finish(
+        2,
+        Ok(JobUpdate::List(vec![job("A", true), job("B", false)])),
+    );
+    app.key(key(KeyCode::Enter));
+    let view = jobs(&mut app);
+    assert!(matches!(view.begin(3), JobRequest::Get(id) if id == "A"));
+    view.finish(3, Ok(JobUpdate::Info(Box::new(job("A", true)))));
+    assert!(
+        matches!(view.begin(4), JobRequest::Read(p) if p.job_id == "A" && p.tail_bytes.is_some())
+    );
+    view.finish(
+        4,
+        Ok(chunk("旧行\n2\n3\n4\n5\n6\n第一轮\n", 9001, true, true)),
+    );
+    let render = |app: &mut App| drawn(app, 40, 12).concat().concat().replace(' ', "");
+    let text = render(&mut app);
+    assert!(
+        text.contains("session-A") && text.contains("第一轮") && text.contains("PID42"),
+        "{text}"
+    );
+    app.key(key(KeyCode::PageUp));
+    assert!(jobs(&mut app).deadline().is_none());
+    assert!(render(&mut app).contains("旧行"));
+    app.key(key(KeyCode::End));
+    let view = jobs(&mut app);
+    assert!(view.deadline().is_some());
+    assert!(
+        matches!(view.begin(5), JobRequest::Read(p) if p.offset == 9001 && p.tail_bytes.is_none())
+    );
+    view.finish(5, Ok(chunk("第二", 9007, true, true)));
+    app.key(key(KeyCode::Char('s')));
+    let view = jobs(&mut app);
+    assert!(matches!(view.begin(6), JobRequest::Stop(id) if id == "A"));
+    view.finish(6, Ok(JobUpdate::Info(Box::new(job("A", false)))));
+    assert!(matches!(view.begin(7), JobRequest::Read(p) if p.offset == 9007));
+    view.finish(7, Ok(chunk("轮\n", 9011, false, true)));
+    assert!(view.deadline().is_none());
+    let text = render(&mut app);
+    assert_eq!(text.matches("第一轮").count(), 1);
+    assert_eq!(text.matches("第二轮").count(), 1);
+    app.key(key(KeyCode::Esc));
+    assert!(matches!(jobs(&mut app).begin(8), JobRequest::List));
+    app.key(key(KeyCode::Enter));
+    let view = jobs(&mut app);
+    view.finish(8, Ok(JobUpdate::List(vec![job("B", false)])));
+    assert!(matches!(view.begin(9), JobRequest::Get(id) if id == "A"));
+}
+
+#[test]
 fn reasoning_is_one_folded_line_until_ctrl_o_opens_every_one() {
     let call = |seq: i64, reasoning: &str| {
         event(
