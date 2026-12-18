@@ -1271,6 +1271,12 @@ pub struct SessionWatchInfo {
     pub on_kinds: String,
     pub wake: bool,
     pub once: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub scoped: bool,
 }
 
 /// Result for `session/watches`.
@@ -1663,6 +1669,10 @@ pub struct SessionWatchParams {
     pub wake: Option<bool>,
     #[serde(default)]
     pub once: Option<bool>,
+    #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
 }
 
 /// Result for `session/watch`.

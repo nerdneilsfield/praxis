@@ -1849,6 +1849,9 @@ pub(super) fn session_watches(
             on_kinds: row.on_kinds,
             wake: row.wake,
             once: row.once,
+            source_id: row.source_id,
+            prompt: row.prompt,
+            scoped: row.scoped,
         })
         .collect();
     Ok(SessionWatchesResult { watches })
@@ -2348,15 +2351,7 @@ pub(super) fn session_watch(
     svc: &Service,
     params: SessionWatchParams,
 ) -> std::result::Result<SessionWatchResult, ErrorObjectOwned> {
-    let watch_id = daemon::session_watch_op(
-        svc,
-        &params.session_id,
-        &params.target,
-        &params.on,
-        params.wake.unwrap_or(false),
-        params.once.unwrap_or(false),
-    )
-    .map_err(map_op_err)?;
+    let watch_id = daemon::session_watch_op(svc, &params).map_err(map_op_err)?;
     Ok(SessionWatchResult { watch_id })
 }
 

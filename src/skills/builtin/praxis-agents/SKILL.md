@@ -74,7 +74,9 @@ await agent.send("also run clippy", how="queue")   # queue (next turn), steer (i
 answer = await agent.ask("which branch are you on?", timeout=120)   # waits for the reply; the question stays valid after TimeoutError
 async for ev in agent.events(after=0): print(ev.seq, ev.kind, ev.text)
 await agent.cancel()
-await agent.watch(on=["turn_finished", "turn_failed"], wake=True, once=True)   # also decision_opened; unwatch() removes it
+await agent.watch(on=["turn_finished", "turn_failed"], wake=True, once=True)   # legacy pair-scoped watch (also decision_opened); unwatch() removes it
+wid = await agent.watch(on=["job_exited", "agent_report", "result_published"], source_id=None, prompt="check result", wake=True, once=True)   # independent scoped watch; wake=False emits replayable session_notice without waking or steering; unwatch(wid) cancels only that watch without stopping jobs
+await praxis.watches()                               # list all active watches of the current session
 await agent.control("set_effort", effort="high")   # also set_model, fold, unfold, pin, unpin
 await praxis.reply(question_id, "yes")             # answer a question another session asked me
 ```

@@ -1044,20 +1044,30 @@ class Session:
             writer.close()
             await writer.wait_closed()
 
-    async def watch(self, *, on, wake=False, once=False):
-        """在该会话上设置回调，返回 watch id。同一对会话的新回调替换旧回调。"""
+    async def watch(self, *, on, wake=False, once=False, source_id=None, prompt=None):
+        """在该会话上设置订阅，返回 watch id。
+
+        仅包含 turn_finished/turn_failed/decision_opened 且未传 source_id/prompt 时，
+        沿用旧语义替换同一对会话的旧回调；含 job_exited/agent_report/result_published
+        或指定 source_id/prompt 时创建独立订阅，不覆盖其他意图。
+        """
         result = await _call(
             "session.watch",
             session=self._wire_id,
             on=list(on),
             wake=wake,
             once=once,
+            source_id=source_id,
+            prompt=prompt,
         )
         return result["watch_id"]
 
-    async def unwatch(self):
-        """删除本会话在该会话上的回调。没有回调时也成功。"""
-        await _call("session.unwatch", session=self._wire_id)
+    async def unwatch(self, watch_id=None):
+        """取消本会话在该会话上的回调；传入 watch_id 时只取消该订阅，不停止原作业。"""
+        if watch_id is not None:
+            await _call("session.unwatch", watch=watch_id)
+        else:
+            await _call("session.unwatch", session=self._wire_id)
 
     async def control(self, op, *, name=None, effort=None, through=None, seq=None):
         """执行 set_model、set_effort、fold、unfold、pin 或 unpin。
@@ -1631,6 +1641,11 @@ async def sessions():
     return [
         Session(row["session_id"], name=row.get("name")) for row in rows
     ]
+
+
+async def watches():
+    """列出当前会话已登记的全部订阅（含旧会话回调与 W2 对象订阅）。"""
+    return (await _call("session.watches"))["watches"]
 
 
 async def delegate(prompt, *, model=None, effort=None):

@@ -4650,6 +4650,46 @@ fn job_exit_payload(row: &history::JobRow) -> Value {
     })
 }
 
+fn job_wake_text(state: &Path, fresh: &history::JobRow, event_cursor: Option<i64>) -> String {
+    let label = match fresh.name.as_deref() {
+        Some(name) if !name.is_empty() => format!("{name} ({})", fresh.id),
+        _ => fresh.id.clone(),
+    };
+    let duration = match (fresh.started_at, fresh.ended_at) {
+        (Some(start), Some(end)) if end >= start => {
+            format!("{:.1}s", (end - start) as f64 / 1000.0)
+        }
+        _ => "unknown".into(),
+    };
+    let outcome = match fresh.exit_code {
+        Some(code) => format!("{} (exit {code})", fresh.state),
+        None => fresh.state.clone(),
+    };
+    let reason = fresh
+        .reason
+        .as_deref()
+        .filter(|r| !r.is_empty())
+        .map(|r| format!("，原因：{r}"))
+        .unwrap_or_default();
+    let summary = format!(
+        "持久作业 {label} 已结束：{outcome}，耗时 {duration}{reason}。日志引用：{}，可用 praxis.jobs.get(\"{}\").read() 查看。",
+        fresh.output_id, fresh.id
+    );
+    let cursor = event_cursor.or_else(|| {
+        history::find_job_exited_cursor(state, &fresh.session_id, &fresh.id)
+            .ok()
+            .flatten()
+    });
+    let prompts = cursor
+        .and_then(|c| history::matching_w2_job_prompts(state, &fresh.session_id, &fresh.id, c).ok())
+        .unwrap_or_default();
+    if prompts.is_empty() {
+        summary
+    } else {
+        format!("{}\n{summary}", prompts.join("\n"))
+    }
+}
+
 fn deliver_job_wake(svc: &Service, row: &history::JobRow) {
     if !row.wake || row.wake_status != "pending" {
         return;
@@ -4685,30 +4725,7 @@ fn deliver_job_wake(svc: &Service, row: &history::JobRow) {
     }
     let from = format!("job:{}", fresh.id);
     let origin = json!({"channel": &from});
-    let label = match fresh.name.as_deref() {
-        Some(name) if !name.is_empty() => format!("{name} ({})", fresh.id),
-        _ => fresh.id.clone(),
-    };
-    let duration = match (fresh.started_at, fresh.ended_at) {
-        (Some(start), Some(end)) if end >= start => {
-            format!("{:.1}s", (end - start) as f64 / 1000.0)
-        }
-        _ => "unknown".into(),
-    };
-    let outcome = match fresh.exit_code {
-        Some(code) => format!("{} (exit {code})", fresh.state),
-        None => fresh.state.clone(),
-    };
-    let reason = fresh
-        .reason
-        .as_deref()
-        .filter(|r| !r.is_empty())
-        .map(|r| format!("，原因：{r}"))
-        .unwrap_or_default();
-    let text = format!(
-        "持久作业 {label} 已结束：{outcome}，耗时 {duration}{reason}。日志引用：{}，可用 praxis.jobs.get(\"{}\").read() 查看。",
-        fresh.output_id, fresh.id
-    );
+    let text = job_wake_text(&svc.state, &fresh, None);
     let depth = sender_depth(svc, &fresh.session_id);
     match post_message(
         svc,
@@ -5565,7 +5582,8 @@ fn start_scheduler(svc: Service, stop_rx: std::sync::mpsc::Receiver<()>) -> thre
                     deliver_job_wake(&svc, &job);
                 }
             }
-            match stop_rx.recv_timeout(Duration::from_secs(1)) {
+            dispatch_scoped_watches(&svc);
+            match stop_rx.recv_timeout(Duration::from_millis(250)) {
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
@@ -6044,31 +6062,299 @@ pub(crate) fn session_peer_control_op(
     Ok(report)
 }
 
+fn watch_matches_source(watch: &history::ScopedWatch, event: &Event) -> bool {
+    let Some(expected) = watch.source_id.as_deref() else {
+        return true;
+    };
+    match event.kind.as_str() {
+        "job_exited" | "result_published" => event.payload["id"].as_str() == Some(expected),
+        "agent_report" => {
+            event.payload["turn_id"].as_str() == Some(expected) || event.turn == expected
+        }
+        "decision_opened" => event.payload["decision_id"].as_str() == Some(expected),
+        "turn_finished" | "turn_failed" => event.turn == expected,
+        _ => false,
+    }
+}
+
+fn format_scoped_watch_text(watch: &history::ScopedWatch, event: &Event) -> String {
+    let p = &event.payload;
+    let summary = match event.kind.as_str() {
+        "job_exited" => {
+            let id = p["id"].as_str().unwrap_or_default();
+            let state = p["state"].as_str().unwrap_or_default();
+            let exit = p["exitCode"]
+                .as_i64()
+                .map_or_else(|| "none".to_owned(), |c| c.to_string());
+            let name = p["name"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|n| format!(" ({n})"))
+                .unwrap_or_default();
+            format!("job_exited {id}{name} state={state} exit={exit}")
+        }
+        "result_published" => {
+            let id = p["id"].as_str().unwrap_or_default();
+            let title = p["title"].as_str().unwrap_or_default();
+            let count = p["artifacts"].as_array().map_or(0, Vec::len);
+            format!("result_published {id} title={title} artifacts={count}")
+        }
+        "agent_report" => {
+            let raw = p["summary"].as_str().unwrap_or_default().trim();
+            let brief: String = raw.chars().take(120).collect();
+            format!("agent_report turn={} {brief}", event.turn)
+        }
+        "decision_opened" => {
+            let id = p["decision_id"].as_str().unwrap_or_default();
+            format!("decision_opened {id}")
+        }
+        other => format!("{other} turn={}", event.turn),
+    };
+    match watch.prompt.as_deref().filter(|s| !s.is_empty()) {
+        Some(prompt) => format!("{prompt}\n[{summary}]"),
+        None => summary,
+    }
+}
+
+fn finish_watch_event(svc: &Service, watch: &history::ScopedWatch, cursor: i64) -> bool {
+    if watch.once {
+        let _ = history::delete_watch(&svc.state, &watch.holder, &watch.id);
+        true
+    } else {
+        let _ = history::advance_watch_cursor(&svc.state, &watch.id, cursor);
+        false
+    }
+}
+
+fn dispatch_scoped_watches(svc: &Service) {
+    let Ok(watches) = history::scoped_watches(&svc.state) else {
+        return;
+    };
+    for watch in watches {
+        if svc.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(events) = history::watch_events_since(&svc.state, &watch.target, watch.last_cursor)
+        else {
+            continue;
+        };
+        let target_name = session_name(svc, &watch.target);
+        for event in events {
+            if svc.stopping.load(Ordering::Acquire) {
+                return;
+            }
+            if !watch.on.iter().any(|kind| kind == &event.kind)
+                || !watch_matches_source(&watch, &event)
+            {
+                let _ = history::advance_watch_cursor(&svc.state, &watch.id, event.cursor);
+                continue;
+            }
+            if watch.wake {
+                let shared_job = if event.kind == "job_exited" && watch.holder == watch.target {
+                    event.payload["id"]
+                        .as_str()
+                        .and_then(|id| history::get_job(&svc.state, id).ok().flatten())
+                        .filter(|job| {
+                            job.wake && matches!(job.state.as_str(), "succeeded" | "failed")
+                        })
+                } else {
+                    None
+                };
+                let _job_guard = if let Some(job) = &shared_job {
+                    let mut jobs = svc.jobs.lock().unwrap();
+                    if !jobs.wake_in_flight.insert(job.id.clone()) {
+                        break;
+                    }
+                    Some(JobWakeGuard {
+                        jobs: Arc::clone(&svc.jobs),
+                        id: job.id.clone(),
+                    })
+                } else {
+                    None
+                };
+                let from = match &shared_job {
+                    Some(job) => format!("job:{}", job.id),
+                    None => format!("watch:{}:{}", watch.id, event.cursor),
+                };
+                if let Ok(Some(seq)) =
+                    history::find_inbox_event_by_from(&svc.state, &watch.holder, &from)
+                {
+                    if let Some(job) = &shared_job
+                        && job.wake_status == "pending"
+                    {
+                        let _ = history::set_job_wake_delivered(&svc.state, &job.id, seq);
+                    }
+                    if finish_watch_event(svc, &watch, event.cursor) {
+                        break;
+                    }
+                    continue;
+                }
+                let text = match &shared_job {
+                    Some(job) => job_wake_text(&svc.state, job, Some(event.cursor)),
+                    None => format_scoped_watch_text(&watch, &event),
+                };
+                let from_name = shared_job
+                    .as_ref()
+                    .and_then(|job| job.name.clone())
+                    .or_else(|| target_name.clone());
+                let origin = json!({"channel": &from});
+                match post_message(
+                    svc,
+                    &watch.holder,
+                    AgentSend {
+                        text: &text,
+                        how: "queue",
+                        from: &from,
+                        from_name,
+                        sender_depth: watch.setter_depth,
+                        sender_turn: "",
+                        callback: true,
+                        retain_when_idle: false,
+                        notify: Some(false),
+                        question_id: None,
+                        origin: Some(&origin),
+                        claim_due_schedule: None,
+                    },
+                ) {
+                    Ok(posted) if posted.seq > 0 || posted.duplicate => {
+                        if let Some(job) = &shared_job
+                            && posted.seq > 0
+                        {
+                            let _ =
+                                history::set_job_wake_delivered(&svc.state, &job.id, posted.seq);
+                        }
+                        if finish_watch_event(svc, &watch, event.cursor) {
+                            break;
+                        }
+                    }
+                    Ok(_) => break,
+                    Err(err) if schedule_error_is_transient(&err) => {
+                        break;
+                    }
+                    Err(_) if svc.stopping.load(Ordering::Acquire) => return,
+                    Err(err) => {
+                        tracing::warn!("watch {} delivery failed: {err}", watch.id);
+                        if schedule_error_is_permanent(&err) {
+                            let _ = history::delete_watch(&svc.state, &watch.holder, &watch.id);
+                        }
+                        break;
+                    }
+                }
+            } else {
+                // Notify-only W2 watches record a replayable session_notice and never wake or steer.
+                let from = format!("watch:{}", watch.id);
+                if let Ok(Some(_)) =
+                    history::find_watch_notice_event(&svc.state, &watch.holder, &from, event.cursor)
+                {
+                    if finish_watch_event(svc, &watch, event.cursor) {
+                        break;
+                    }
+                    continue;
+                }
+                let text = format_scoped_watch_text(&watch, &event);
+                let payload = json!({
+                    "text": text,
+                    "level": "info",
+                    "from": from,
+                    "source_session": watch.target,
+                    "source_kind": event.kind,
+                    "source_turn": event.turn,
+                    "source_cursor": event.cursor,
+                    "source_id": watch.source_id,
+                    "created_at": crate::schedule::now_millis(),
+                });
+                let Ok(holder_slot) = slot(&svc.registry, &svc.state, &watch.holder) else {
+                    let _ = history::delete_watch(&svc.state, &watch.holder, &watch.id);
+                    break;
+                };
+                match history::publish(
+                    &svc.state,
+                    &holder_slot.id,
+                    "watch",
+                    "session_notice",
+                    &payload,
+                    |ev| {
+                        notify_watchers(
+                            &holder_slot.id,
+                            &holder_slot.workspace,
+                            &holder_slot.project,
+                            &svc.watchers,
+                            ev,
+                        );
+                    },
+                ) {
+                    Ok(published) => {
+                        let mut guard = holder_slot.entry.lock().unwrap();
+                        send_all(&mut guard, Frame::Line(event_line(&published)));
+                        drop(guard);
+                        if finish_watch_event(svc, &watch, event.cursor) {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn session_watch_op(
     svc: &Service,
-    caller: &str,
-    raw_target: &str,
-    on: &[String],
-    wake: bool,
-    once: bool,
+    params: &crate::rpc::types::SessionWatchParams,
 ) -> std::result::Result<String, OpError> {
+    let on = &params.on;
     if on.is_empty()
         || !on.iter().all(|kind| {
             matches!(
                 kind.as_str(),
-                "turn_finished" | "turn_failed" | "decision_opened"
+                "turn_finished"
+                    | "turn_failed"
+                    | "decision_opened"
+                    | "job_exited"
+                    | "agent_report"
+                    | "result_published"
             )
         })
     {
         return Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Invalid,
-            "watch on must be turn_finished, turn_failed or decision_opened",
+            "watch on must be turn_finished, turn_failed, decision_opened, job_exited, agent_report or result_published",
         ));
     }
-    let target = caller_target_op(svc, caller, raw_target)?;
-    let depth = sender_depth(svc, caller);
-    history::replace_watch(&svc.state, caller, &target, on, wake, once, depth)
-        .map_err(OpError::classify)
+    let clean_source = params
+        .source_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let clean_prompt = params
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let has_w2_kind = on.iter().any(|kind| {
+        matches!(
+            kind.as_str(),
+            "job_exited" | "agent_report" | "result_published"
+        )
+    });
+    let scoped = clean_source.is_some() || clean_prompt.is_some() || has_w2_kind;
+    let target = caller_target_op(svc, &params.session_id, &params.target)?;
+    let depth = sender_depth(svc, &params.session_id);
+    history::replace_watch(
+        &svc.state,
+        history::NewWatch {
+            holder: &params.session_id,
+            target: &target,
+            on,
+            wake: params.wake.unwrap_or(false),
+            once: params.once.unwrap_or(false),
+            setter_depth: depth,
+            source_id: clean_source,
+            prompt: clean_prompt,
+            scoped,
+        },
+    )
+    .map_err(OpError::classify)
 }
 
 pub(crate) fn session_unwatch_target_op(

@@ -21,7 +21,8 @@ use crate::{
             SessionAskNotification, SessionAskParams, SessionEnqueueParams, SessionForkParams,
             SessionForkResult, SessionIdParams, SessionNotification, SessionPeerControlParams,
             SessionPeerStatusResult, SessionPeersResult, SessionQuestionReplyParams,
-            SessionUnwatchParams, SessionWatchParams, SessionWatchResult,
+            SessionUnwatchParams, SessionWatchParams, SessionWatchResult, SessionWatchesParams,
+            SessionWatchesResult,
         },
     },
     schedule::ScheduleKind,
@@ -603,6 +604,7 @@ impl Kernels {
                         | Request::SessionControl { .. }
                         | Request::SessionWatch { .. }
                         | Request::SessionUnwatch { .. }
+                        | Request::SessionWatches
                         | Request::SessionAsk { .. }
                         | Request::SessionReply { .. }
                         | Request::GroupGet { .. }
@@ -1107,6 +1109,7 @@ impl Kernels {
                                     | Request::SessionControl { .. }
                                     | Request::SessionWatch { .. }
                                     | Request::SessionUnwatch { .. }
+                                    | Request::SessionWatches
                                     | Request::SessionAsk { .. }
                                     | Request::SessionReply { .. }
                                     | Request::GroupGet { .. }
@@ -2572,6 +2575,8 @@ fn serve_session(
             on,
             wake,
             once,
+            source_id,
+            prompt,
         } => {
             let result = daemon_call::<_, SessionWatchResult>(
                 &history.state,
@@ -2582,23 +2587,37 @@ fn serve_session(
                     on,
                     wake: Some(wake),
                     once: Some(once),
+                    source_id,
+                    prompt,
                 },
             )
             .map(|res| json!({"watch_id": res.watch_id}));
             host::respond(stream, result);
         }
-        Request::SessionUnwatch { session } => {
+        Request::SessionUnwatch { session, watch } => {
             let result = daemon_call::<_, EmptyResult>(
                 &history.state,
                 "session/unwatch",
                 SessionUnwatchParams {
                     session_id: history.session.clone(),
-                    watch: None,
-                    target: Some(session),
+                    watch,
+                    target: session,
                     origin: None,
                 },
             )
             .map(|_| json!({}));
+            host::respond(stream, result);
+        }
+        Request::SessionWatches => {
+            let result = daemon_call::<_, SessionWatchesResult>(
+                &history.state,
+                "session/watches",
+                SessionWatchesParams {
+                    session_id: history.session.clone(),
+                    origin: None,
+                },
+            )
+            .map(|res| json!({"watches": res.watches}));
             host::respond(stream, result);
         }
         Request::SessionEvents { session, after } => {
@@ -2946,6 +2965,7 @@ fn serve_local_session(
         ),
         Request::SessionWatch { .. }
         | Request::SessionUnwatch { .. }
+        | Request::SessionWatches
         | Request::SessionControl { .. } => host::respond(
             stream,
             Err(host::failure("invalid", "not available without a daemon")),
