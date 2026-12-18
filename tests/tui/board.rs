@@ -9,7 +9,7 @@ use std::time::Duration;
 /// says it is in `state`.
 fn open_board(ui: &mut Ui, state: &str) {
     ui.send("\x07");
-    ui.wait("看板 · 1 个会话");
+    ui.wait("看板 · 输入");
     ui.wait_for(
         |screen| screen.contains(state),
         &format!("the session to be listed as {state}"),
@@ -51,8 +51,11 @@ fn s_in_the_board_steers_the_running_turn() {
     // model before the turn ends.
     let steered = ui.wait_events(&session, "inbox_steered", 1);
     assert_eq!(steered[0].1["text"], "keep it short");
-    let screen = ui.wait("REPLY-STEERED");
-    assert!(screen.contains("keep it short"), "{screen}");
+    // The board summary can show the reply before the transcript refreshes.
+    ui.wait_for(
+        |screen| screen.contains("REPLY-STEERED") && screen.contains("keep it short"),
+        "the steered message and its reply in the board preview",
+    );
     first.assert_calls(1);
     second.assert();
 

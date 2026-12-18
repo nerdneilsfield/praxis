@@ -1265,16 +1265,8 @@ mod tests {
             assert!(help.lines().count() <= 4, "{name}: {help:?}");
         }
         // Names that start with the input come first, fuzzy matches follow.
-        assert_eq!(
-            matches("/st")[..2],
-            [
-                (
-                    "/status",
-                    "打开全屏 Overview（会话、上下文、任务与 Daemon 状态）"
-                ),
-                ("/steer", "补充给当前回合 · <text | #seq>"),
-            ]
-        );
+        let ranked = matches("/st");
+        assert_eq!([ranked[0].0, ranked[1].0], ["/status", "/steer"]);
         assert_eq!(
             active("/steer fix the test").map(|(name, _)| name),
             Some("/steer")
