@@ -558,6 +558,13 @@ pub fn document() -> Value {
         .subschema_for::<types::ScheduleListResult>()
         .to_value();
     add("schedule/list", p, r);
+    let p = generator
+        .subschema_for::<types::ScheduleRunsParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::ScheduleRunsResult>()
+        .to_value();
+    add("schedule/runs", p, r);
 
     let p = generator
         .subschema_for::<types::ScheduleRemoveParams>()

@@ -831,6 +831,27 @@ fn the_external_editor_gets_the_pasted_text_in_full() {
 }
 
 #[test]
+fn schedule_diagnosis_only_drafts_and_rerun_is_a_new_one_shot() {
+    let mut app = app();
+    let run=serde_json::from_value(json!({"id":7,"schedule_id":"plan","session_id":"s1","prompt":"check","scheduled_at":100,"queued_at":110,"seq":5,"turn_id":"t2","status":"failed","result":"boom"})).unwrap();
+    let row = popup::run_row(&run);
+    app.schedule_runs.push(run);
+    app.show_picker(PickerKind::Schedules, "定时任务", vec![row], 0);
+    assert!(app.key(key(KeyCode::Char('b'))).is_empty());
+    let Some(popup::Popup::Btw(view)) = app.popups.last() else {
+        panic!("expected draft")
+    };
+    let text = view.editor.text();
+    for part in ["check", "boom", "#7", "seq 5", "t2"] {
+        assert!(text.contains(part), "{text}");
+    }
+    app.popups.pop();
+    assert!(
+        matches!(app.key(key(KeyCode::Char('r'))).as_slice(),[(_,Effect::ScheduleAdd{kind:crate::schedule::ScheduleKind::At,prompt,..})] if prompt=="check")
+    );
+}
+
+#[test]
 fn the_status_line_names_the_waker_and_the_board_groups_sessions() {
     use crate::history::BoardSession;
     let mut app = app();

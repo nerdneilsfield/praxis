@@ -211,7 +211,7 @@ fn backfill_projects(db: &Connection) -> Result<()> {
 }
 
 /// Schema steps in order: the first creates version 3, each later one adds one.
-const MIGRATIONS: [&str; 14] = [
+const MIGRATIONS: [&str; 15] = [
     include_str!("../migrations/001.sql"),
     include_str!("../migrations/002.sql"),
     include_str!("../migrations/003.sql"),
@@ -226,12 +226,13 @@ const MIGRATIONS: [&str; 14] = [
     include_str!("../migrations/012.sql"),
     include_str!("../migrations/013.sql"),
     include_str!("../migrations/014.sql"),
+    include_str!("../migrations/015.sql"),
 ];
 
 fn connect(state: &Path) -> Result<Connection> {
     let mut db = Connection::open(state.join("history.db"))?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
-    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 16 {
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 17 {
         let _guard = MIGRATE.lock().unwrap_or_else(|e| e.into_inner());
         // WAL cannot be turned on inside a transaction.
         db.execute_batch("PRAGMA journal_mode=WAL")?;
@@ -241,8 +242,8 @@ fn connect(state: &Path) -> Result<Connection> {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let step = match tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
                 0 => 0,
-                v @ 3..=15 => v - 2,
-                16 => break,
+                v @ 3..=16 => v - 2,
+                17 => break,
                 v => return Err(format!("unsupported history schema {v}").into()),
             };
             tx.execute_batch(MIGRATIONS[step as usize])?;
@@ -1827,6 +1828,77 @@ pub(crate) fn take_notifies(state: &Path, target: &str, turn_id: &str) -> Result
     Ok(notifies)
 }
 
+pub(crate) fn schedule_runs(
+    state: &Path,
+    p: &crate::rpc::types::ScheduleRunsParams,
+) -> Result<crate::rpc::types::ScheduleRunsResult> {
+    use crate::rpc::types::{ScheduleRun, ScheduleRunsResult};
+    let db = open_state(state)?;
+    let limit = p.limit.unwrap_or(20).clamp(1, 100);
+    // Page the deliveries first. Only user_message ties a queued seq to a real turn.
+    let mut stmt = db.prepare(
+        "WITH page AS (
+             SELECT * FROM schedule_runs
+             WHERE (?1 IS NULL OR schedule_id=?1) AND (?2 IS NULL OR session_id=?2)
+               AND (?3 IS NULL OR session_id=?3 OR created_by=?3) AND id<?4
+             ORDER BY id DESC LIMIT ?5
+         )
+         SELECT r.id,r.schedule_id,r.session_id,r.prompt,r.scheduled_at,r.queued_at,r.seq,
+                CASE WHEN d.kind='user_message' THEN d.at END,
+                CASE WHEN d.kind='user_message' THEN d.turn_id END,
+                CASE WHEN d.kind='inbox_dismissed' THEN 'cancelled'
+                     WHEN d.seq IS NULL AND json_extract(q.payload,'$.paused') THEN 'retained'
+                     WHEN d.seq IS NULL THEN 'queued'
+                     WHEN e.kind='turn_finished' THEN 'finished'
+                     WHEN e.kind='turn_failed' THEN 'failed'
+                     WHEN e.kind='turn_cancelled' THEN 'cancelled'
+                     ELSE 'running' END,
+                coalesce(json_extract(e.payload,'$.reason'),json_extract(e.payload,'$.text')),
+                unixepoch(e.at)-unixepoch(d.at),
+                sum(json_extract(u.payload,'$.input_tokens')+json_extract(u.payload,'$.output_tokens')),
+                sum(json_extract(u.payload,'$.cost_usd'))
+         FROM page r JOIN events q ON q.session_id=r.session_id AND q.seq=r.seq
+         LEFT JOIN events d ON d.session_id=r.session_id AND d.kind IN ('user_message','inbox_dismissed')
+              AND json_extract(d.payload,'$.source_seq')=r.seq AND d.seq>r.seq
+         LEFT JOIN events e ON e.session_id=r.session_id AND e.turn_id=d.turn_id AND e.seq>d.seq
+              AND e.kind IN ('turn_finished','turn_failed','turn_cancelled')
+         LEFT JOIN events u ON u.session_id=r.session_id AND u.turn_id=d.turn_id AND u.kind='model_usage'
+         GROUP BY r.id ORDER BY r.id DESC",
+    )?;
+    let mut items = stmt
+        .query_map(
+            params![
+                p.schedule_id,
+                p.session_id,
+                p.caller,
+                p.before.unwrap_or(i64::MAX),
+                limit + 1
+            ],
+            |r| {
+                Ok(ScheduleRun {
+                    id: r.get(0)?,
+                    schedule_id: r.get(1)?,
+                    session_id: r.get(2)?,
+                    prompt: r.get(3)?,
+                    scheduled_at: r.get(4)?,
+                    queued_at: r.get(5)?,
+                    seq: r.get(6)?,
+                    delivered_at: r.get(7)?,
+                    turn_id: r.get(8)?,
+                    status: r.get(9)?,
+                    result: r.get(10)?,
+                    elapsed_seconds: r.get(11)?,
+                    tokens: r.get(12)?,
+                    cost_usd: r.get(13)?,
+                })
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let next_before = (items.len() > limit).then(|| items[limit - 1].id);
+    items.truncate(limit);
+    Ok(ScheduleRunsResult { items, next_before })
+}
+
 /// One scheduled prompt stored in `schedules`.
 pub(crate) struct ScheduleRow {
     pub id: String,
@@ -2084,20 +2156,6 @@ pub(crate) fn due_schedules(state: &Path, now_ms: i64) -> Result<Vec<ScheduleRow
     Ok(rows)
 }
 
-pub(crate) fn advance_schedule(
-    state: &Path,
-    id: &str,
-    expected_next_at: i64,
-    next_at: i64,
-) -> Result<()> {
-    let db = open_state(state)?;
-    db.execute(
-        "UPDATE schedules SET next_at=?3 WHERE id=?1 AND next_at=?2",
-        params![id, expected_next_at, next_at],
-    )?;
-    Ok(())
-}
-
 pub(crate) const QUOTA_PARK_CREATOR: &str = "quota-park";
 
 pub(crate) fn delete_quota_park_schedules(state: &Path, session_id: &str) -> Result<()> {
@@ -2139,13 +2197,9 @@ pub(crate) fn delete_due_schedule(state: &Path, id: &str, expected_next_at: i64)
 /// Atomically claim a due schedule and insert its delivery event in one
 /// SQLite transaction. Returns `Ok(None)` when another path already removed
 /// or fired the schedule.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn claim_schedule_and_publish(
     state: &Path,
-    sched_id: &str,
-    expected_next_at: i64,
-    session: &str,
-    turn: &str,
+    job: &ScheduleRow,
     kind: &str,
     payload: &Value,
     notify: impl FnOnce(&Event),
@@ -2153,14 +2207,27 @@ pub(crate) fn claim_schedule_and_publish(
     let _order = watched(kind).then(|| ORDER.lock().unwrap());
     let mut db = open_state(state)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let rows = tx.execute(
-        "DELETE FROM schedules WHERE id=?1 AND next_at=?2",
-        params![sched_id, expected_next_at],
-    )?;
+    let now = crate::schedule::now_millis();
+    let rows = if job.kind == crate::schedule::ScheduleKind::At {
+        tx.execute(
+            "DELETE FROM schedules WHERE id=?1 AND next_at=?2",
+            params![job.id, job.next_at],
+        )?
+    } else {
+        let next = crate::schedule::next_run(job.kind, &job.spec, now.max(job.next_at))?;
+        tx.execute(
+            "UPDATE schedules SET next_at=?3 WHERE id=?1 AND next_at=?2",
+            params![job.id, job.next_at, next],
+        )?
+    };
     if rows == 0 {
         return Ok(None);
     }
-    let event = insert_event_db(&tx, session, turn, kind, payload)?;
+    let event = insert_event_db(&tx, &job.session_id, "inbox", kind, payload)?;
+    if job.created_by.as_deref() != Some(QUOTA_PARK_CREATOR) {
+        tx.execute("INSERT INTO schedule_runs(schedule_id,session_id,created_by,prompt,scheduled_at,queued_at,seq)
+         VALUES(?1,?2,?3,?4,?5,?6,?7)",params![job.id,job.session_id,job.created_by,job.prompt,job.next_at,now,event.seq])?;
+    }
     tx.commit()?;
     notify(&event);
     Ok(Some(event))
@@ -4410,6 +4477,71 @@ mod tests {
         });
         assert_eq!(consumed.load(std::sync::atomic::Ordering::Relaxed), 8);
         assert!(take_notifies(&fx.state, &id, "t1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn schedule_runs_follow_delivery_to_the_matching_turn() {
+        use crate::{rpc::types::ScheduleRunsParams, schedule::ScheduleKind};
+        let mut fx = fixture();
+        let id = fx.history.session.clone();
+        let job = insert_schedule(
+            &fx.state,
+            &id,
+            "check",
+            ScheduleKind::Every,
+            "1m",
+            100,
+            None,
+            0,
+        )
+        .unwrap();
+        for (i, kind) in ["turn_finished", "turn_failed", ""].iter().enumerate() {
+            let due = get_schedule(&fx.state, &job.id).unwrap().unwrap();
+            let seq = claim_schedule_and_publish(
+                &fx.state,
+                &due,
+                "inbox_queued",
+                &json!({"from":format!("schedule:{}",job.id)}),
+                |_| {},
+            )
+            .unwrap()
+            .unwrap()
+            .seq;
+            if !kind.is_empty() {
+                let turn = format!("t{i}");
+                fx.history
+                    .event_in(&turn, "user_message", &json!({"source_seq":seq}))
+                    .unwrap();
+                fx.history
+                    .event_in(
+                        &turn,
+                        "model_usage",
+                        &json!({"input_tokens":10,"output_tokens":2,"cost_usd":0.5}),
+                    )
+                    .unwrap();
+                fx.history
+                    .event_in(&turn, kind, &json!({"reason":"boom"}))
+                    .unwrap();
+            }
+        }
+        let mut p = ScheduleRunsParams {
+            schedule_id: Some(job.id),
+            limit: Some(2),
+            ..Default::default()
+        };
+        let page = schedule_runs(&fx.state, &p).unwrap();
+        assert_eq!(page.items[0].status, "queued");
+        assert!(page.items[0].turn_id.is_none());
+        assert_eq!(page.items[1].status, "failed");
+        assert_eq!(page.items[1].tokens, Some(12));
+        assert_eq!(page.items[1].result.as_deref(), Some("boom"));
+        p.before = page.next_before;
+        assert_eq!(
+            schedule_runs(&fx.state, &p).unwrap().items[0].status,
+            "finished"
+        );
+        p.caller = Some("other".into());
+        assert!(schedule_runs(&fx.state, &p).unwrap().items.is_empty());
     }
 
     #[test]
