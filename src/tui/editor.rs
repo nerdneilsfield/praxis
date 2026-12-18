@@ -299,6 +299,11 @@ impl Editor {
         self.area.lines()
     }
 
+    /// The width the box was last drawn at, or the text's own when never.
+    pub fn width(&self) -> u16 {
+        self.last_area.width.max(40)
+    }
+
     pub fn is_expanded(&self) -> bool {
         self.size != Size::Auto
     }

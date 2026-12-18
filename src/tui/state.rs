@@ -406,6 +406,15 @@ pub struct Tab {
     /// Phases the user opened or collapsed in the todo panel. A phase not
     /// listed is open when it is the current one.
     pub todo_open: HashMap<String, bool>,
+    /// The executions this tab shows expanded on their own, whatever the
+    /// global level. Keyed by event seq and call_id, never by screen row.
+    pub exec_open: HashSet<(i64, Option<String>)>,
+    /// Counts the changes of `exec_open`, so the layout is anchored again
+    /// after one.
+    pub exec_open_rev: u64,
+    /// Replies and calls that finished while the timeline was not following
+    /// the end. Shown on the dynamic line until the view returns to the end.
+    pub unread: usize,
     /// Background processes started in this session via `process_*` events.
     pub jobs: Vec<ProcessJob>,
     /// Active autonomous mode progress `(turns_used, max_turns)` from `auto_*` events.
@@ -522,6 +531,9 @@ impl Tab {
             questions: Vec::new(),
             todo: Vec::new(),
             todo_open: HashMap::new(),
+            exec_open: HashSet::new(),
+            exec_open_rev: 0,
+            unread: 0,
             jobs: Vec::new(),
             auto: None,
             parked_until: None,
@@ -806,6 +818,47 @@ impl Tab {
             self.answer(text[from..].to_owned());
         }
         self.last_answer = Some(text.to_owned());
+        self.count_unread();
+    }
+
+    /// A finished reply or call arrived. While the timeline is not at its
+    /// end it stays where it is and the count grows until the view returns.
+    fn count_unread(&mut self) {
+        if self.timeline.scroll != usize::MAX {
+            self.unread += 1;
+        }
+    }
+
+    /// The key of an execution: its call_id when it had one, else the seq
+    /// of its event.
+    pub fn exec_key(exec: &Exec) -> (i64, Option<String>) {
+        (exec.seq, exec.id.clone())
+    }
+
+    /// Whether this tab shows the execution expanded on its own.
+    pub fn exec_is_open(&self, exec: &Exec) -> bool {
+        self.exec_open.contains(&Self::exec_key(exec))
+    }
+
+    /// Open or close one execution on this tab. The result is whether it is
+    /// open now.
+    pub fn toggle_exec_key(&mut self, key: &(i64, Option<String>)) -> bool {
+        let key = key.clone();
+        let open = !self.exec_open.remove(&key);
+        if open {
+            self.exec_open.insert(key);
+        }
+        self.exec_open_rev += 1;
+        open
+    }
+
+    /// The cells the user can open: executions, by index.
+    pub fn expandable(&self) -> Vec<usize> {
+        self.cells
+            .iter()
+            .enumerate()
+            .filter_map(|(index, cell)| matches!(cell, Cell::Exec(_)).then_some(index))
+            .collect()
     }
 
     /// Apply one event of the shown session. Returns whether it was new.
@@ -966,7 +1019,9 @@ impl Tab {
                 let id = payload["call_id"].as_str().unwrap_or_default();
                 let (language, code) = self.calls.remove(id).unwrap_or(("shell", String::new()));
                 self.running = None;
-                let exec = Exec::finished(language, code, payload);
+                let mut exec = Exec::finished(language, code, payload);
+                exec.id = (!id.is_empty()).then(|| id.to_owned());
+                exec.seq = event.seq;
                 self.log.push((
                     event.cursor,
                     if exec.failed {
@@ -975,6 +1030,7 @@ impl Tab {
                         Note::Program
                     },
                 ));
+                self.count_unread();
                 self.push(Cell::Exec(exec));
             }
             "workspace_changed" => {
@@ -3925,6 +3981,27 @@ impl Tab {
                 let answer = self.last_answer.clone().ok_or("没有可复制的答复")?;
                 self.hint = Some("已复制最近一条答复".into());
                 vec![Effect::Copy(answer)]
+            }
+            Command::Expand(n) => {
+                // The nth latest execution, at the light level, in a pager
+                // that scrolls. The draft in the input stays as it is.
+                let width = self.editor.width();
+                let lines = self
+                    .cells
+                    .iter()
+                    .rev()
+                    .filter_map(|cell| match cell {
+                        Cell::Exec(_) => {
+                            Some(cell.lines(width, None, super::cell::Detail::Light, false))
+                        }
+                        _ => None,
+                    })
+                    .nth(n - 1)
+                    .ok_or("没有可展开的执行记录")?;
+                let mut pager = Pager::new("执行记录", PagerSource::Lines(lines));
+                pager.scroll = usize::MAX;
+                self.popups.push(Popup::Pager(pager));
+                Vec::new()
             }
             Command::Diff(revision) => {
                 let browser = super::diff::Browser::new(revision);

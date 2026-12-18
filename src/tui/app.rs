@@ -5,8 +5,10 @@
 
 use super::{
     board::{Board, Tell},
-    cell::Detail,
-    commands, markdown,
+    cell::{Cell, Detail},
+    commands,
+    editor::EditorSnapshot,
+    markdown,
     pictures::Pictures,
     popup::{self, ConfirmKind, Pager, PagerSource, PickerKind, PickerRow, Popup},
     state::{CatchUp, Effect, InboxAction, Link, Reply, Tab, Unseen, WorkerConfig},
@@ -128,6 +130,12 @@ pub struct App {
     /// The cells a left-button drag over the timeline went from and to.
     wheel: Option<(Instant, bool)>,
     pub drag: Option<(Position, Position)>,
+    /// Ctrl+X v: the record the keyboard selects in the timeline, by cell
+    /// index; Enter opens it, Esc returns to the input.
+    pub body: Option<usize>,
+    /// Drafts of closed tabs by connection target and session, so reopening
+    /// the session restores text, images and cursor. Lives in this process.
+    drafts: HashMap<(Option<String>, String), EditorSnapshot>,
     /// Nicknames learned from create, list, show and `/name`.
     names: HashMap<String, String>,
     /// Discovered skills `(name, description)` for `$` completion.
@@ -207,6 +215,8 @@ impl App {
             detail: Detail::default(),
             pictures,
             leader: false,
+            body: None,
+            drafts: HashMap::new(),
         }
     }
 
@@ -312,6 +322,10 @@ impl App {
         tab.mention_sessions = self.mention_sessions.clone();
         if let Some(id) = tab.session.clone() {
             tab.name = self.names.get(&id).cloned();
+            // A draft left when the session's tab was closed comes back.
+            if let Some(draft) = self.drafts.remove(&(self.cfg.remote.clone(), id)) {
+                tab.editor.restore_snapshot(draft);
+            }
         }
         tab
     }
@@ -365,6 +379,8 @@ impl App {
         let tab = &mut self.tabs[self.active];
         tab.unseen = None;
         tab.printed = 0;
+        // The keyboard selection belongs to the tab it was made in.
+        self.body = None;
         self.reflow = true;
         self.tabs_changed = true;
     }
@@ -393,6 +409,15 @@ impl App {
         let closed_id = self.tabs[self.active].id;
         let cancel_btw = self.tabs[self.active].btw.pending.is_some();
         self.leave();
+        // What was being typed for the session is kept for when it is
+        // opened again from this terminal, with its images and cursor.
+        let tab = &self.tabs[self.active];
+        if let Some(session) = tab.session.clone()
+            && !tab.editor.is_blank()
+        {
+            self.drafts
+                .insert((self.cfg.remote.clone(), session), tab.editor.snapshot());
+        }
         self.tabs.remove(self.active);
         if self.tabs.is_empty() {
             let tab = self.make(None, Default::default(), None);
@@ -513,8 +538,36 @@ impl App {
         if ctrl && key.code == KeyCode::Char('o') {
             self.detail = self.detail.next();
             self.hint = Some(format!("详情：{}", self.detail.name()));
+            // A new global level replaces the open records of this tab; the
+            // revision change re-anchors the view.
+            let tab = &mut self.tabs[self.active];
+            if !tab.exec_open.is_empty() {
+                tab.exec_open.clear();
+                tab.exec_open_rev += 1;
+            }
             self.reflow = true;
             return Vec::new();
+        }
+        if self.body.is_some()
+            && self.popups.is_empty()
+            && self.tabs[self.active].popups.is_empty()
+            && key.modifiers.is_empty()
+        {
+            match key.code {
+                KeyCode::Esc => {
+                    self.body = None;
+                    return Vec::new();
+                }
+                KeyCode::Up | KeyCode::Down => {
+                    self.step_body(key.code == KeyCode::Down);
+                    return Vec::new();
+                }
+                KeyCode::Enter => {
+                    self.toggle_body();
+                    return Vec::new();
+                }
+                _ => {}
+            }
         }
         if self.board.is_some() {
             return self.board_key(key);
@@ -650,6 +703,7 @@ impl App {
             KeyCode::Char('p') => return vec![(id, Effect::Sessions)],
             KeyCode::Char('o') => self.tabs[self.active].open_outline(),
             KeyCode::Char('q') => self.tabs[self.active].open_inbox(),
+            KeyCode::Char('v') if self.cfg.fullscreen => self.enter_body(),
             KeyCode::Char('g') if self.cfg.fullscreen => self.tabs[self.active].timeline.scroll = 0,
             KeyCode::Char('G') if self.cfg.fullscreen => {
                 self.tabs[self.active].timeline.scroll = usize::MAX;
@@ -667,6 +721,95 @@ impl App {
         );
         pager.scroll = 0;
         self.popups.push(Popup::Pager(pager));
+    }
+
+    /// Ctrl+X v: select the latest execution the viewport shows, or the last
+    /// one when none is on screen. Without any, the input keeps the keys.
+    fn enter_body(&mut self) {
+        let tab = &self.tabs[self.active];
+        let candidates = tab.expandable();
+        let Some(&last) = candidates.last() else {
+            self.hint = Some("没有可展开的记录".into());
+            return;
+        };
+        let top = tab.timeline.scroll.min(tab.timeline.max);
+        let bottom = top + usize::from(self.layout.timeline.height);
+        let visible = candidates
+            .into_iter()
+            .filter(|&i| tab.rendered.starts.get(i).is_some_and(|&row| row < bottom))
+            .last()
+            .unwrap_or(last);
+        self.body = Some(visible);
+        self.hint = None;
+    }
+
+    /// Move the selection to the next execution in reading order, staying
+    /// within the records; the viewport follows when it leaves the screen.
+    fn step_body(&mut self, forward: bool) {
+        let Some(current) = self.body else { return };
+        let tab = &self.tabs[self.active];
+        let candidates = tab.expandable();
+        let next = if forward {
+            candidates.iter().find(|&&i| i > current).copied()
+        } else {
+            candidates.iter().rev().find(|&&i| i < current).copied()
+        };
+        if let Some(next) = next {
+            self.body = Some(next);
+            self.jump_cell = Some(next);
+        }
+    }
+
+    /// Enter: open or close the selected execution and keep it in view.
+    fn toggle_body(&mut self) {
+        let Some(index) = self.body else { return };
+        let tab = &mut self.tabs[self.active];
+        let Some(key) = tab.cells.get(index).and_then(|cell| match cell {
+            Cell::Exec(exec) => Some(Tab::exec_key(exec)),
+            _ => None,
+        }) else {
+            return;
+        };
+        let open = tab.toggle_exec_key(&key);
+        self.hint = Some(
+            if open {
+                "已展开，Enter 收起"
+            } else {
+                "已收起"
+            }
+            .into(),
+        );
+        self.jump_cell = Some(index);
+    }
+
+    /// A click on the timeline: the record under the cell, when it is an
+    /// execution and nothing was dragged, opens or closes and becomes the
+    /// keyboard selection. A click on a folded group opens its last call.
+    fn click_body(&mut self, at: Position) {
+        let area = self.layout.timeline;
+        if !area.contains(at) {
+            return;
+        }
+        let tab = &mut self.tabs[self.active];
+        let Some(row) =
+            usize::from(at.y - area.y).checked_add(tab.timeline.scroll.min(tab.timeline.max))
+        else {
+            return;
+        };
+        let index = tab
+            .rendered
+            .starts
+            .partition_point(|&start| start <= row)
+            .checked_sub(1);
+        let Some(index) = index else { return };
+        let key = tab.cells.get(index).and_then(|cell| match cell {
+            Cell::Exec(exec) => Some(Tab::exec_key(exec)),
+            _ => None,
+        });
+        if let Some(key) = key {
+            tab.toggle_exec_key(&key);
+            self.body = Some(index);
+        }
     }
 
     fn scroll(&mut self, by: impl FnOnce(&mut Pager)) -> Effects {
@@ -771,6 +914,11 @@ impl App {
             MouseEventKind::Up(MouseButton::Left) => {
                 let text = self.selected();
                 if text.trim().is_empty() {
+                    // Released where it went down and nothing was selected:
+                    // a click, which opens an execution under it.
+                    if self.drag == Some((at, at)) {
+                        self.click_body(at);
+                    }
                     self.drag = None;
                 } else {
                     self.hint = Some(format!("已复制 {} 个字符", text.chars().count()));
