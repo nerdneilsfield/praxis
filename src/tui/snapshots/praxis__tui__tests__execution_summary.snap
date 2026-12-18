@@ -1,13 +1,13 @@
 ---
 source: src/tui/tests.rs
-assertion_line: 297
+assertion_line: 299
 expression: "text.join(\"\\n\")"
 ---
 
   ┃ 助手
   ┃ Let me look.
 
-  ┃ ✓ Python  print('start')   exit 0   1.2s
+  ┃ ✓ Python  print('start')   1.2s
   1 新会话 ●
   ⠋ 提交中 · 0s · local/model · RW · ◧0/100K · work
   ›  输入消息，/ 查看命令

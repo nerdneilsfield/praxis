@@ -289,6 +289,8 @@ fn a_running_execution_is_visible_and_its_summary_names_the_output() {
     let text = screen.text();
     let summary = text.iter().position(|row| row.contains("1.2s")).unwrap();
     assert!(text[summary].contains("Python"), "{text:#?}");
+    // A success does not repeat its exit code; a failure keeps it.
+    assert!(!text.iter().any(|row| row.contains("exit 0")), "{text:#?}");
     assert!(!text.iter().any(|row| row.contains("row ")), "{text:#?}");
     assert!(
         !text.iter().any(|row| row.contains("执行 Python")),
@@ -3515,6 +3517,113 @@ fn execution_detail_levels_cut_code_and_output() {
     assert_eq!(count(&full, "code "), 31);
     assert_eq!(count(&full, "out "), 50);
     assert_eq!(count(&full, "省略"), 0);
+}
+
+#[test]
+fn light_and_dark_themes_pair_every_surface_with_a_readable_foreground() {
+    use crate::config::TuiTheme;
+    use ratatui::style::Color;
+    let answer = "看 `src/tui/state.rs` 和 [文档](docs/cli-and-tui.md)。\n\n## 重连时序\n\n1. 订阅端读取已保存的回复。\n\n```rust\nfn append_delta(&mut self, turn: &str, text: &str) {}\n```\n\n```mermaid\nflowchart LR\nA[开始] --> B[结束]\n```\n\n| 验证项 | 修复前 | 修复后 |\n|---|---|---|\n| 同一回复出现次数 | 3 | 1 |\n\n路径 `~/Source/langs/rust/praxis/src/tui/state.rs` 很长。";
+    let failed = json!({
+        "duration_ms": 2600,
+        "output": json!({"exitCode": 1, "output": "expected 1, got 3"}).to_string(),
+    });
+    let exec = Cell::Exec(Exec::finished(
+        "shell",
+        "cargo test --test tui".into(),
+        &failed,
+    ));
+    // (theme, secondary, identifier, accent, ok, error, body on surface)
+    for (theme, secondary, identifier, accent, ok, error, body, surface, selected) in [
+        (
+            TuiTheme::Dark,
+            Color::Rgb(0xA2, 0xAD, 0xBD),
+            Color::Rgb(0xC3, 0xAF, 0xFC),
+            Color::Rgb(0x70, 0xD8, 0xDC),
+            Color::Rgb(0x7A, 0xDA, 0xA4),
+            Color::Rgb(0xFF, 0x94, 0x9A),
+            Color::Rgb(0xE3, 0xE8, 0xEF),
+            Color::Rgb(0x20, 0x26, 0x30),
+            Color::Rgb(0x19, 0x3B, 0x43),
+        ),
+        (
+            TuiTheme::Light,
+            Color::Rgb(0x56, 0x62, 0x73),
+            Color::Rgb(0x64, 0x44, 0x9D),
+            Color::Rgb(0x00, 0x68, 0x73),
+            Color::Rgb(0x14, 0x68, 0x39),
+            Color::Rgb(0xAC, 0x30, 0x39),
+            Color::Rgb(0x20, 0x28, 0x32),
+            Color::Rgb(0xEE, 0xF2, 0xF6),
+            Color::Rgb(0xE2, 0xF1, 0xF2),
+        ),
+    ] {
+        super::theme::init(theme);
+        let palette = super::theme::palette();
+        assert_eq!(palette.accent, accent, "{theme:?}");
+        assert_eq!(palette.violet, identifier, "{theme:?}");
+        assert_eq!(palette.ok, ok, "{theme:?}");
+        assert_eq!(palette.error, error, "{theme:?}");
+        assert_eq!(super::theme::muted().fg, Some(secondary), "{theme:?}");
+        assert_eq!(super::theme::selected().bg, Some(selected), "{theme:?}");
+        assert_eq!(super::theme::selected().fg, Some(body), "{theme:?}");
+
+        let rows = super::markdown::render(answer, 80);
+        let code = rows
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content.contains("state.rs"))
+            .unwrap();
+        // Inline code: identifier colour on the terminal background.
+        assert_eq!(code.style.fg, Some(identifier), "{theme:?}");
+        assert_eq!(code.style.bg, None, "{theme:?}");
+        let fenced = rows
+            .iter()
+            .find(|line| line.to_string().contains("fn append_delta"))
+            .unwrap();
+        // Fenced code: the surface under the whole row, syntax colours on it.
+        assert_eq!(fenced.style.bg, Some(super::theme::code_bg()), "{theme:?}");
+        let mermaid = rows
+            .iter()
+            .find(|line| line.spans.iter().any(|s| s.content.contains("开始")))
+            .unwrap();
+        assert_eq!(mermaid.style.bg, None, "{theme:?}");
+        assert!(
+            mermaid.spans.iter().all(|s| s.style.bg.is_none()),
+            "{theme:?}"
+        );
+        let table = rows
+            .iter()
+            .find(|line| line.spans.iter().any(|s| s.content.contains("修复前")))
+            .unwrap();
+        assert!(
+            table.spans.iter().all(|s| s.style.bg.is_none()),
+            "{theme:?}"
+        );
+
+        // A failure keeps its exit code in the error colour; its time is secondary.
+        let head = exec
+            .lines(80, Detail::Folded)
+            .into_iter()
+            .find(|line| line.to_string().contains("cargo test"))
+            .unwrap();
+        let spans: Vec<_> = head.spans.iter().skip(1).collect();
+        assert_eq!(spans[0].content.trim(), "✗", "{theme:?}");
+        assert_eq!(spans[0].style.fg, Some(error), "{theme:?}");
+        assert!(
+            head.spans
+                .iter()
+                .any(|s| s.content.contains("exit 1") && s.style.fg == Some(error)),
+            "{theme:?}: {head:?}"
+        );
+        let time = head.spans.last().unwrap();
+        assert!(
+            time.content.contains("2.6s") && time.style.fg == Some(secondary),
+            "{theme:?}"
+        );
+        assert!(spans.iter().all(|s| s.style.bg.is_none()), "{theme:?}");
+    }
+    super::theme::init(TuiTheme::Dark);
 }
 
 #[test]

@@ -1,6 +1,6 @@
 ---
 source: src/tui/tests.rs
-assertion_line: 1182
+assertion_line: 1184
 expression: draw(&mut app)
 ---
 "  1 run it  2 other                                         "
@@ -10,7 +10,7 @@ expression: draw(&mut app)
 "  ┃ 助手                                                    " Hidden by multi-width symbols: [(5, " "), (7, " ")]
 "  ┃ Running it now.                                         "
 "                                                            "
-"  ┃ ✓ Shell  echo hi   exit 0   12ms                        "
+"  ┃ ✓ Shell  echo hi   12ms                                 "
 "                                                            "
 "                                                            "
 "                                                            "
