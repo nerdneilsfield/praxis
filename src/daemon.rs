@@ -2762,6 +2762,14 @@ pub(crate) fn answer_decision_op(
     decision: &str,
     reply: Reply,
 ) -> std::result::Result<(), OpError> {
+    if reply.accepted
+        && let Some(answers) = reply.answers.as_ref()
+        && let Some(questions) =
+            history::decision_questions(&svc.state, id, decision).map_err(OpError::classify)?
+    {
+        validate_form_answers(&questions, answers)
+            .map_err(|msg| OpError::new(crate::rpc::types::RpcErrorCode::Invalid, msg))?;
+    }
     let session_slot = slot(&svc.registry, &svc.state, id).map_err(OpError::classify)?;
     let answered = {
         let guard = session_slot.entry.lock().unwrap();
@@ -5378,6 +5386,74 @@ pub(crate) fn artifact_read_op(
         eof: next_offset >= size,
         capped,
     })
+}
+
+fn validate_form_answers(questions: &Value, answers: &Value) -> std::result::Result<(), String> {
+    let Some(qs) = questions.as_array() else {
+        return Ok(());
+    };
+    let Some(ans_list) = answers.as_array() else {
+        return Ok(());
+    };
+    for (idx, q) in qs.iter().enumerate() {
+        if q["type"].as_str() != Some("form") {
+            continue;
+        }
+        let Some(fields) = q["fields"].as_array() else {
+            continue;
+        };
+        let Some(values) = ans_list.get(idx).and_then(|a| a["values"].as_object()) else {
+            return Err(format!("question {idx} requires form values object"));
+        };
+        for field in fields {
+            let name = field["name"].as_str().unwrap_or_default();
+            let required = field["required"].as_bool().unwrap_or(false);
+            let Some(val) = values.get(name).filter(|v| !v.is_null()) else {
+                if required {
+                    return Err(format!("form field '{name}' is required"));
+                }
+                continue;
+            };
+            match field["type"].as_str().unwrap_or("text") {
+                "text" => {
+                    if !val.is_string() {
+                        return Err(format!("form field '{name}' must be a string"));
+                    }
+                }
+                "number" => {
+                    if !val.is_number() {
+                        return Err(format!("form field '{name}' must be a number"));
+                    }
+                }
+                "select" => {
+                    let Some(chosen) = val.as_str() else {
+                        return Err(format!("form field '{name}' must be a string option"));
+                    };
+                    if let Some(options) = field["options"].as_array() {
+                        let valid = options.iter().any(|opt| {
+                            opt.as_str() == Some(chosen)
+                                || opt["value"].as_str() == Some(chosen)
+                                || opt["label"].as_str() == Some(chosen)
+                        });
+                        if !valid {
+                            return Err(format!(
+                                "form field '{name}' has invalid option '{chosen}'"
+                            ));
+                        }
+                    }
+                }
+                other => return Err(format!("unsupported form field type '{other}'")),
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn ui_panels_op(
+    svc: &Service,
+    session_id: &str,
+) -> std::result::Result<Vec<Value>, OpError> {
+    history::list_panels(&svc.state, session_id).map_err(OpError::classify)
 }
 
 fn schedule_error_is_transient(err: &impl std::fmt::Display) -> bool {

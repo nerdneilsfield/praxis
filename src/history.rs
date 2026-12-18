@@ -90,6 +90,7 @@ pub(crate) const LIFECYCLE: &[&str] = &[
     "job_exited",
     "session_notice",
     "result_published",
+    "ui_panel",
 ];
 
 /// An event of the lifecycle, with the session it belongs to.
@@ -3264,6 +3265,8 @@ pub(crate) fn text_of(kind: &str, payload: &Value) -> String {
             payload["id"].as_str().unwrap_or_default()
         ),
         "result_published" => payload["title"].as_str().unwrap_or_default().to_owned(),
+        "ui_table" => payload["title"].as_str().unwrap_or("table").to_owned(),
+        "ui_panel" => payload["title"].as_str().unwrap_or("panel").to_owned(),
         "progress_updated" => match (payload["current"].as_u64(), payload["total"].as_u64()) {
             (Some(current), Some(total)) => format!(
                 "{} ({current}/{total})",
@@ -3874,23 +3877,106 @@ pub(crate) fn find_artifact(
     }
 }
 
-pub(crate) fn insert_published_result(
-    state: &Path,
-    id: &str,
-    session_id: &str,
-    turn_id: &str,
-    title: &str,
-    text: &str,
-    files_json: &str,
-    created_at: i64,
-) -> Result<()> {
+pub(crate) struct PublishedResultRow<'a> {
+    pub id: &'a str,
+    pub session_id: &'a str,
+    pub turn_id: &'a str,
+    pub title: &'a str,
+    pub text: &'a str,
+    pub files_json: &'a str,
+    pub created_at: i64,
+}
+
+pub(crate) fn insert_published_result(state: &Path, row: &PublishedResultRow<'_>) -> Result<()> {
     let db = connect(&state.canonicalize()?)?;
     db.execute(
         "INSERT INTO published_results(id, session_id, turn_id, title, text, files_json, created_at)
          VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![id, session_id, turn_id, title, text, files_json, created_at],
+        params![
+            row.id,
+            row.session_id,
+            row.turn_id,
+            row.title,
+            row.text,
+            row.files_json,
+            row.created_at
+        ],
     )?;
     Ok(())
+}
+
+pub(crate) fn decision_questions(
+    state: &Path,
+    session_id: &str,
+    decision_id: &str,
+) -> Result<Option<Value>> {
+    if !state.join("history.db").exists() {
+        return Ok(None);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT json_extract(payload, '$.questions') FROM events
+             WHERE session_id=?1 AND kind='decision_opened' AND json_extract(payload, '$.decision_id')=?2
+             ORDER BY seq DESC LIMIT 1",
+            params![session_id, decision_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(raw.map(|text| serde_json::from_str(&text)).transpose()?)
+}
+
+pub(crate) fn latest_panel(
+    state: &Path,
+    session_id: &str,
+    panel_id: &str,
+) -> Result<Option<Value>> {
+    if !state.join("history.db").exists() {
+        return Ok(None);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT payload FROM events
+             WHERE session_id=?1 AND kind='ui_panel' AND json_extract(payload, '$.id')=?2
+             ORDER BY seq DESC LIMIT 1",
+            params![session_id, panel_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(raw.map(|text| serde_json::from_str(&text)).transpose()?)
+}
+
+pub(crate) fn list_panels(state: &Path, session_id: &str) -> Result<Vec<Value>> {
+    if !state.join("history.db").exists() {
+        return Ok(Vec::new());
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let mut stmt = db.prepare(
+        "SELECT payload FROM events
+         WHERE session_id=?1 AND kind='ui_panel'
+         ORDER BY seq ASC",
+    )?;
+    let rows = stmt
+        .query_map([session_id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut by_id = std::collections::HashMap::<String, Value>::new();
+    let mut order = Vec::<String>::new();
+    for raw in rows {
+        if let Ok(value) = serde_json::from_str::<Value>(&raw)
+            && let Some(id) = value["id"].as_str()
+        {
+            if !by_id.contains_key(id) {
+                order.push(id.to_owned());
+            }
+            by_id.insert(id.to_owned(), value);
+        }
+    }
+    Ok(order
+        .into_iter()
+        .filter_map(|id| by_id.remove(&id))
+        .collect())
 }
 
 impl History {

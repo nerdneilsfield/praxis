@@ -27,10 +27,10 @@ use super::{
         SessionUnwatchParams, SessionWatchInfo, SessionWatchParams, SessionWatchResult,
         SessionWatchesParams, SessionWatchesResult, SessionWorktreeRemoveParams,
         SessionsListParams, SessionsListResult, TrustStatusKind, TurnCancelParams,
-        TurnCancelResult, TurnStartParams, TurnStartResult, WorkspaceCompleteParams,
-        WorkspaceCompleteResult, WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult,
-        WorkspaceGitResult, WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams,
-        WorkspaceTrustResult,
+        TurnCancelResult, TurnStartParams, TurnStartResult, UiPanelInfo, UiPanelsParams,
+        UiPanelsResult, WorkspaceCompleteParams, WorkspaceCompleteResult, WorkspaceConfigParams,
+        WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceGitResult,
+        WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams, WorkspaceTrustResult,
     },
 };
 use crate::{
@@ -2715,6 +2715,25 @@ pub(super) fn artifacts_read(
         &params.reference,
     )?;
     daemon::artifact_read_op(svc, row, params.offset, params.limit).map_err(map_op_err)
+}
+
+pub(super) fn ui_panels(
+    svc: &Service,
+    params: UiPanelsParams,
+) -> std::result::Result<UiPanelsResult, ErrorObjectOwned> {
+    reject_remote_caller(params.origin.as_ref(), params.caller.as_deref())?;
+    check_origin(svc, params.origin.as_ref(), Permission::Read, None)?;
+    let caller = params.caller.as_deref().unwrap_or("");
+    let target = daemon::caller_target_op(svc, caller, &params.session_id).map_err(map_op_err)?;
+    if params.origin.is_some() {
+        authorize_session(svc, params.origin.as_ref(), Permission::Read, &target, None)?;
+    }
+    let rows = daemon::ui_panels_op(svc, &target).map_err(map_op_err)?;
+    let panels = rows
+        .into_iter()
+        .filter_map(|row| serde_json::from_value::<UiPanelInfo>(row).ok())
+        .collect();
+    Ok(UiPanelsResult { panels })
 }
 
 #[cfg(test)]

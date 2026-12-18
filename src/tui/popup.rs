@@ -391,6 +391,7 @@ impl Ask {
                             .map(|((label, _), _)| label.clone())
                             .collect(),
                         text: pick.other.then(|| pick.text.trim().to_owned()),
+                        values: None,
                     })
                     .collect(),
             )),

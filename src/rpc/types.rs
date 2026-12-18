@@ -661,13 +661,16 @@ pub struct DecisionAnswerParams {
     pub origin: Option<Origin>,
 }
 
-/// The answer to one question of `praxis.ask_user`: the labels of the chosen
-/// options, and the text the user typed for "other".
+/// The answer to one question of `praxis.ask_user` / `praxis.ui.select` / `praxis.ui.form`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct QuestionAnswer {
+    #[serde(default)]
     pub choices: Vec<String>,
     #[serde(default)]
     pub text: Option<String>,
+    /// Keyed field values when answering a `type: "form"` question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub values: Option<serde_json::Map<String, Value>>,
 }
 
 /// Result for `decision/answer`.
@@ -1920,4 +1923,45 @@ pub struct ArtifactReadResult {
     pub next_offset: u64,
     pub eof: bool,
     pub capped: bool,
+}
+
+/// Stable action button attached to a `ui_panel`. Labels are display text only.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct UiAction {
+    pub name: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+/// Latest persisted state of a `praxis.ui.panel`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct UiPanelInfo {
+    pub id: String,
+    pub session_id: String,
+    pub turn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub actions: Vec<UiAction>,
+    pub revision: u64,
+    pub updated_at: i64,
+}
+
+/// Parameters for `ui/panels`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct UiPanelsParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub caller: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `ui/panels`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct UiPanelsResult {
+    pub panels: Vec<UiPanelInfo>,
 }
