@@ -59,6 +59,7 @@ const BAR: &str = "┃ ";
 const BAR_WIDTH: u16 = 2;
 
 pub enum Cell {
+    Pictures(Vec<ImageRef>),
     User {
         text: String,
         seq: Option<i64>,
@@ -372,6 +373,11 @@ impl Cell {
     /// The lines of the record at the level of `detail`.
     pub fn lines(&self, width: u16, detail: Detail) -> Vec<Line<'static>> {
         match self {
+            Self::Pictures(images) => images
+                .iter()
+                .enumerate()
+                .map(|(i, image)| Line::styled(image.label(i + 1), theme::muted()))
+                .collect(),
             Self::User {
                 text,
                 seq,

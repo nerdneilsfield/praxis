@@ -98,6 +98,7 @@ fn app() -> App {
         new_permissions: None,
         fullscreen: false,
         theme: crate::config::TuiTheme::Dark,
+        images: crate::config::ImageMode::Auto,
         max_width: 120,
     };
     let mut app = App::new(cfg, Some("local/model".into()), None);
@@ -1804,7 +1805,8 @@ fn an_image_is_one_line_inline_and_is_drawn_in_the_full_screen_timeline() {
     let sha = shown.payload["images"][0]["sha256"].as_str().unwrap();
     // The driver fetches the file through the daemon; here it is read from disk.
     let file = std::fs::read(state.path().join("blobs").join(format!("{sha}.png"))).unwrap();
-    app.pictures.insert(sha.to_owned(), file);
+    app.pictures
+        .insert(sha.to_owned(), image::load_from_memory(&file).ok());
     let id = app.tabs()[0].id;
     app.find(id).unwrap().load(vec![shown]);
 
@@ -1826,7 +1828,30 @@ fn an_image_is_one_line_inline_and_is_drawn_in_the_full_screen_timeline() {
         .unwrap();
     let screen = terminal.backend().to_string();
     assert!(screen.contains("[image #1 · 8×8 · red.png]"), "{screen}");
-    assert!(screen.contains('▀'), "{screen}");
+    let red = ratatui::style::Color::Rgb(200, 30, 30);
+    assert!(
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .any(|c| c.bg == red)
+    );
+    app.key(key(KeyCode::Enter));
+    assert!(app.pictures.preview.is_some());
+    app.key(key(KeyCode::Char('+')));
+    terminal
+        .draw(|frame| view::fullscreen(&mut app, frame))
+        .unwrap();
+    assert!(terminal.backend().to_string().contains("缩放"));
+    app.key(key(KeyCode::Esc));
+    assert!(app.pictures.preview.is_none());
+    app.pictures.set(crate::config::ImageMode::Off);
+    terminal
+        .draw(|frame| view::fullscreen(&mut app, frame))
+        .unwrap();
+    assert!(app.pictures.regions.is_empty());
+    assert_eq!(terminal.backend().buffer()[(7,4)].bg,ratatui::style::Color::Reset);
 }
 
 #[test]

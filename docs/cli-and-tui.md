@@ -232,3 +232,9 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 | 环境只读查询 | `/config`、`/skills`、`/mcp` |
 | 项目信任 | `/trust`（打开选择框，标题显示项目根目录与当前状态）、`/trust on`、`/trust off`；经 `workspace/trust` 记录当前项目配置摘要，设置后重载当前会话的配置；项目配置变更后状态为 `changed`，需要重新信任；回合进行中不可用 |
 | 直接运行程序 | `!sh <command>`、`!py <code>`：前缀之后（可跨多行）的全部内容作为一个回合在会话的 Bash 或 Python 解释器中运行，不调用模型；与模型的 `shell`、`python` 调用共用同一解释器状态，可用 `/cancel` 取消，模型在下一回合看到运行的程序与结果 |
+
+### 图片
+
+全屏时间线按比例显示附件和 `await praxis.show_image("plot.png")` 输出的图片。单击图片依次切换适应、放大、全宽，右击预览。空输入框按 Enter 预览最后一张可见图片。预览用 + / - 缩放，方向键移动，Esc 返回。inline 保留文件标签。
+
+`/images` 查看当前协议，`/images halfblocks` 强制彩色半块。配置文件的 `[tui].images` 支持 `auto`、`halfblocks`、`kitty`、`sixel`、`iterm2`、`off`。协议由本地终端选择，远程会话也适用。

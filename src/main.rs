@@ -1180,6 +1180,7 @@ fn cli() -> Result<ExitCode> {
                 new_permissions: global.permissions,
                 fullscreen: !inline && tui.fullscreen,
                 theme: tui.theme,
+                images: tui.images,
                 max_width: tui.max_width,
             };
             run_tui(target, worker_cfg, None, None, prompt)?;
@@ -1322,6 +1323,7 @@ fn cli() -> Result<ExitCode> {
             new_permissions: global.permissions,
             fullscreen: !inline && tui.fullscreen,
             theme: tui.theme,
+            images: tui.images,
             max_width: tui.max_width,
         };
         run_tui(target, worker_cfg, Some(client), session, prompt)?;

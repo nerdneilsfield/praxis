@@ -21,6 +21,7 @@ praxis.refine()/praxis.distill() 排队记忆与技能整理；praxis.revert() �
 """
 
 import asyncio
+import base64
 import json
 import os
 import socket
@@ -973,6 +974,18 @@ async def wait(agents, *, any=False, timeout=None):
         _finished_text(row)
         done.append(by_id.get(row["session_id"]) or Agent(row["session_id"]))
     return done
+
+
+async def show_image(source, *, name=None):
+    """把路径或图片字节作为工具结果插入时间线。文件在当前解释器权限内读取。"""
+    if isinstance(source, (str, os.PathLike)):
+        name = name or os.path.basename(source)
+        with open(source, "rb") as stream:
+            source = stream.read()
+    return await _call("image.show", image={
+        "name": name, "mime": "application/octet-stream",
+        "data": base64.b64encode(source).decode("ascii"),
+    })
 
 
 async def sleep(seconds):

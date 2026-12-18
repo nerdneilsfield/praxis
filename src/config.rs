@@ -560,6 +560,7 @@ pub struct Tui {
     pub fullscreen: bool,
     /// The palette for the terminal's background. `auto` asks the terminal.
     pub theme: TuiTheme,
+    pub images: ImageMode,
     /// The widest the conversation gets, in columns; 0 for no limit.
     pub max_width: u16,
 }
@@ -576,11 +577,24 @@ pub enum TuiTheme {
     Light,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageMode {
+    #[default]
+    Auto,
+    Halfblocks,
+    Kitty,
+    Sixel,
+    Iterm2,
+    Off,
+}
+
 impl Default for Tui {
     fn default() -> Self {
         Self {
             fullscreen: true,
             theme: TuiTheme::Auto,
+            images: ImageMode::Auto,
             max_width: 0,
         }
     }

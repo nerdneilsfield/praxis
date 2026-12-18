@@ -951,6 +951,11 @@ impl Kernels {
                                             }
                                         }
                                     }
+                                    Request::ImageShow { image } => {
+                                        let stored=crate::images::store(&history.state,&image)?;
+                                        history.event("tool_images",&json!({"images":[stored]}))?;
+                                        json!(stored)
+                                    }
                                     Request::TodoGet => json!(history.todo_items()?),
                                     Request::TodoSet { items } => {
                                         let turn = history.turn_id().to_owned();

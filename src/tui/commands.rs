@@ -45,6 +45,7 @@ pub enum BtwCommand {
 }
 
 pub enum Command {
+    Images(Option<crate::config::ImageMode>),
     /// Text for the model.
     Message(String),
     Turn(TurnOp),
@@ -363,6 +364,11 @@ pub fn parse(input: &str) -> Result<Command> {
         }
         "/help" => bare(Command::Help),
         "/doctor" => bare(Command::Query(Query::Doctor)),
+        "/images" if arg.is_empty() => Ok(Command::Images(None)),
+        "/images" => Ok(Command::Images(Some(
+            serde_json::from_value(arg.into())
+                .map_err(|_| "/images auto|halfblocks|kitty|sixel|iterm2|off")?,
+        ))),
         "/status" => bare(Command::Query(Query::Status)),
         "/version" => bare(Command::Version),
         "/quit" | "/exit" => bare(Command::Quit),
@@ -532,6 +538,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "/doctor",
         "检查本机环境",
         "向当前连接的 Daemon 查询诊断并展示：工作区、配置、项目信任、Daemon 与依赖工具。\n只在 TUI 里显示结果，没有退出码；需要已连上 Daemon。",
+    ),
+    (
+        "/images",
+        "图片显示 · auto|halfblocks|kitty|sixel|iterm2|off",
+        "查看或切换本地终端图片协议。单击切换大小，右击预览，Esc 返回。/images halfblocks 使用彩色半块。",
     ),
     (
         "/status",
@@ -888,6 +899,7 @@ pub fn takes_argument(name: &str) -> bool {
     matches!(
         name,
         "/steer"
+            | "/images"
             | "/image"
             | "/redirect"
             | "/requeue"

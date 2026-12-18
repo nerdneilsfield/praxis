@@ -1,25 +1,28 @@
 //! The images of the full-screen timeline. The inline layout does not draw
 //! images: a line of text stands for each.
 
-use crate::images::ImageRef;
+use crate::{config::ImageMode, images::ImageRef};
+use image::DynamicImage;
 use ratatui::{buffer::Buffer, layout::Rect, widgets::StatefulWidget};
-use ratatui_image::{StatefulImage, picker::Picker, protocol::StatefulProtocol};
+use ratatui_image::{
+    Resize, StatefulImage,
+    picker::{Picker, ProtocolType},
+    protocol::StatefulProtocol,
+};
 use std::collections::{HashMap, HashSet};
-
-/// Rows the timeline keeps free below a message for each of its images.
-pub const ROWS: u16 = 10;
-/// Columns an image is at most drawn in.
-const COLUMNS: u16 = 60;
-/// How many image files are kept while they are not on screen.
-const KEPT_FILES: usize = 32;
 
 pub struct Pictures {
     picker: Picker,
-    /// Image files by content hash, as the daemon has them.
-    files: HashMap<String, Vec<u8>>,
-    /// Decoded for drawing, only while on screen. `None` is a file that does
-    /// not decode.
-    drawn: HashMap<String, Option<StatefulProtocol>>,
+    detected: ProtocolType,
+    off: bool,
+    levels: HashMap<String, usize>,
+    pub viewport_rows: u16,
+    pub regions: Vec<(Rect, ImageRef)>,
+    pub preview: Option<ImageRef>,
+    pub zoom: u16,
+    pub offset: (u16, u16),
+    files: HashMap<String, DynamicImage>,
+    drawn: HashMap<String, (Rect, (u16, u16), StatefulProtocol)>,
     /// The hashes drawn in the frame being painted.
     used: HashSet<String>,
     asked: HashSet<String>,
@@ -30,6 +33,14 @@ impl Pictures {
     pub fn new() -> Self {
         Self {
             picker: Picker::halfblocks(),
+            detected: ProtocolType::Halfblocks,
+            off: false,
+            levels: HashMap::new(),
+            viewport_rows: 0,
+            regions: Vec::new(),
+            preview: None,
+            zoom: 1,
+            offset: (0, 0),
             files: HashMap::new(),
             drawn: HashMap::new(),
             used: HashSet::new(),
@@ -41,8 +52,63 @@ impl Pictures {
     /// Ask the terminal which graphics protocol and font size it has, and
     /// use halfblocks when it does not answer. Called after raw mode starts
     /// and before events are read.
-    pub fn detect(&mut self) {
-        self.picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
+    pub fn detect(&mut self, mode: ImageMode) {
+        if mode == ImageMode::Auto {
+            self.picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
+            self.detected = self.picker.protocol_type();
+        }
+        self.set(mode);
+    }
+
+    pub fn set(&mut self, mode: ImageMode) {
+        self.off = mode == ImageMode::Off;
+        self.picker.set_protocol_type(match mode {
+            ImageMode::Auto => self.detected,
+            ImageMode::Kitty => ProtocolType::Kitty,
+            ImageMode::Sixel => ProtocolType::Sixel,
+            ImageMode::Iterm2 => ProtocolType::Iterm2,
+            _ => ProtocolType::Halfblocks,
+        });
+        self.drawn.clear();
+    }
+
+    pub fn label(&self) -> String {
+        if self.off {
+            "off".into()
+        } else {
+            format!("{:?}", self.picker.protocol_type())
+        }
+    }
+
+    pub fn open(&mut self, image: ImageRef) {
+        self.preview = Some(image);
+        self.zoom = 1;
+        self.offset = (0, 0);
+    }
+
+    pub fn cycle(&mut self, image: &ImageRef) {
+        let level = self.levels.entry(image.sha256.clone()).or_default();
+        *level = (*level + 1) % 3;
+    }
+
+    pub fn size(&self, image: &ImageRef, cols: u16, rows: u16) -> (u16, u16) {
+        if self.off || cols == 0 || rows == 0 {
+            return (0, 0);
+        }
+        let font = self.picker.font_size();
+        let (w, h) = (font.width, font.height);
+        let ratio = image.width as f64 * h as f64 / (image.height as f64 * w as f64);
+        let height = (cols as f64 / ratio).ceil().clamp(1., rows as f64) as u16;
+        (
+            (height as f64 * ratio).ceil().clamp(1., cols as f64) as u16,
+            height,
+        )
+    }
+
+    pub fn inline(&self, image: &ImageRef, cols: u16) -> (u16, u16) {
+        let cap = [(self.viewport_rows / 2).clamp(3, 16), 40, 200]
+            [self.levels.get(&image.sha256).copied().unwrap_or_default()];
+        self.size(image, cols, cap)
     }
 
     /// The image files the last frame needed and did not have.
@@ -50,45 +116,59 @@ impl Pictures {
         std::mem::take(&mut self.missing)
     }
 
-    /// An image file arrived; an empty one stands for a failed fetch, so it
-    /// is not cached and the next frame asks for it again.
-    pub fn insert(&mut self, sha256: String, file: Vec<u8>) {
-        if file.is_empty() {
-            self.asked.remove(&sha256);
-            return;
+    pub fn insert(&mut self, sha256: String, file: Option<DynamicImage>) {
+        self.asked.remove(&sha256);
+        if let Some(file) = file {
+            self.files.insert(sha256, file);
         }
-        self.files.insert(sha256, file);
     }
 
-    /// The frame is painted: what was not drawn in it is let go.
     pub fn frame_done(&mut self) {
-        let used = std::mem::take(&mut self.used);
-        self.drawn.retain(|sha, _| used.contains(sha));
-        if self.files.len() > KEPT_FILES {
-            self.files.retain(|sha, _| used.contains(sha));
-            self.asked.retain(|sha| self.files.contains_key(sha));
-        }
+        self.drawn.retain(|sha, _| self.used.contains(sha));
+        self.files.retain(|sha, _| self.used.contains(sha));
+        self.used.clear();
     }
 
-    pub fn draw(&mut self, image: &ImageRef, area: Rect, buffer: &mut Buffer) {
+    // Visible region in cells of the complete fitted image.
+    pub fn draw(
+        &mut self,
+        image: &ImageRef,
+        area: Rect,
+        full: (u16, u16),
+        offset: (u16, u16),
+        buffer: &mut Buffer,
+    ) {
         let sha = &image.sha256;
         self.used.insert(sha.clone());
-        if !self.drawn.contains_key(sha) {
-            let Some(file) = self.files.get(sha) else {
-                if self.asked.insert(sha.clone()) {
-                    self.missing.push(sha.clone());
-                }
-                return;
-            };
-            let decoded = image::load_from_memory(file)
-                .ok()
-                .map(|decoded| self.picker.new_resize_protocol(decoded));
-            self.drawn.insert(sha.clone(), decoded);
+        let Some(file) = self.files.get(sha) else {
+            if self.asked.insert(sha.clone()) {
+                self.missing.push(sha.clone());
+            }
+            return;
+        };
+        let clip = Rect::new(offset.0, offset.1, area.width, area.height);
+        if self
+            .drawn
+            .get(sha)
+            .is_none_or(|(last, size, _)| *last != clip || *size != full)
+        {
+            let px =
+                |v: u16, n: u16, len: u32| (u64::from(v) * u64::from(len) / u64::from(n)) as u32;
+            let x = px(clip.x, full.0, image.width);
+            let y = px(clip.y, full.1, image.height);
+            let w = px(clip.right(), full.0, image.width)
+                .saturating_sub(x)
+                .max(1);
+            let h = px(clip.bottom(), full.1, image.height)
+                .saturating_sub(y)
+                .max(1);
+            let protocol = self.picker.new_resize_protocol(file.crop_imm(x, y, w, h));
+            self.drawn.insert(sha.clone(), (clip, full, protocol));
         }
-        if let Some(protocol) = self.drawn.get_mut(sha).and_then(Option::as_mut) {
-            let area = Rect::new(area.x, area.y, area.width.min(COLUMNS), area.height);
-            StatefulImage::default().render(area, buffer, protocol);
-        }
+        let (_, _, protocol) = self.drawn.get_mut(sha).unwrap();
+        StatefulImage::default()
+            .resize(Resize::Scale(None))
+            .render(area, buffer, protocol);
     }
 }
 
@@ -107,17 +187,40 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_preview_keeps_the_visible_half() {
+        let mut pics = Pictures::new();
+        let im = image("split");
+        let pixels = image::RgbImage::from_fn(8, 8, |_, y| {
+            if y < 4 {
+                image::Rgb([255, 0, 0])
+            } else {
+                image::Rgb([0, 0, 255])
+            }
+        });
+        pics.insert(im.sha256.clone(), Some(pixels.into()));
+        let rect = Rect::new(0, 0, 8, 2);
+        let mut buf = Buffer::empty(rect);
+        for (skip, color) in [
+            (0, ratatui::style::Color::Rgb(255, 0, 0)),
+            (2, ratatui::style::Color::Rgb(0, 0, 255)),
+        ] {
+            pics.draw(&im, rect, (8, 4), (0, skip), &mut buf);
+            assert_eq!(buf[(1, 0)].fg, color);
+        }
+    }
+
+    #[test]
     fn a_failed_fetch_is_not_cached_and_is_asked_again() {
         let mut pictures = Pictures::new();
         let image = image("sha");
         let area = Rect::new(0, 0, 10, 10);
         let mut buffer = Buffer::empty(area);
-        pictures.draw(&image, area, &mut buffer);
+        pictures.draw(&image, area, (10, 10), (0, 0), &mut buffer);
         assert_eq!(pictures.take_missing(), vec!["sha"]);
-        pictures.insert("sha".to_owned(), Vec::new());
+        pictures.insert("sha".to_owned(), None);
         assert!(!pictures.files.contains_key("sha"));
         let mut buffer = Buffer::empty(area);
-        pictures.draw(&image, area, &mut buffer);
+        pictures.draw(&image, area, (10, 10), (0, 0), &mut buffer);
         assert_eq!(pictures.take_missing(), vec!["sha"]);
     }
 }

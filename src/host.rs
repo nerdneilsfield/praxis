@@ -285,6 +285,10 @@ pub(crate) enum Request {
     GoalSet { text: String },
     #[serde(rename = "goal.done")]
     GoalDone { summary: String },
+    #[serde(rename = "image.show")]
+    ImageShow {
+        image: crate::rpc::types::ImageInput,
+    },
     #[serde(rename = "todo.get")]
     TodoGet,
     #[serde(rename = "todo.set")]

@@ -633,7 +633,7 @@ pub fn session_image(state: &Path, session: &str, sha256: &str) -> Result<Option
         .query_row(
             "SELECT j.value FROM events e, json_each(e.payload,'$.images') j
              WHERE e.session_id=?1
-               AND e.kind IN ('user_message','inbox_queued','inbox_steered','inbox_redirected')
+               AND e.kind IN ('user_message','tool_images','inbox_queued','inbox_steered','inbox_redirected')
                AND json_extract(j.value,'$.sha256')=?2 LIMIT 1",
             params![session, sha256],
             |row| row.get(0),

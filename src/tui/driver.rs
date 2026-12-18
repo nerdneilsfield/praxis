@@ -107,7 +107,7 @@ enum DeltaKind {
 
 enum Msg {
     /// An image file of the full-screen timeline; empty when it could not be had.
-    Image(String, Vec<u8>),
+    Image(String, Option<image::DynamicImage>),
     WatchReady(Arc<RpcClient>, Vec<SessionSummary>),
     SubState {
         tab: u64,
@@ -394,7 +394,7 @@ pub fn run(
     theme::init(app.cfg.theme);
     let (width, height, top) = setup()?;
     if app.cfg.fullscreen {
-        app.pictures.detect();
+        app.pictures.detect(app.cfg.images);
     }
     let (tx, rx) = unbounded_channel();
     // SIGTERM and SIGHUP end the terminal the way Ctrl+Q does, so the screen
@@ -750,7 +750,7 @@ impl Driver {
     fn message(&mut self, msg: Msg) {
         // A failed image fetch clears the pending request but does not repaint,
         // or every repaint would ask for the same missing blob again.
-        if !matches!(&msg, Msg::Image(_, file) if file.is_empty()) {
+        if !matches!(&msg, Msg::Image(_, None)) {
             self.dirty = true;
         }
         let effects = match msg {
@@ -1421,7 +1421,16 @@ impl Driver {
                         .map_err(|e| e.to_string())
                 }
                 .await;
-                let _ = tx.send(Msg::Image(sha256, file.unwrap_or_default()));
+                let decoded = match file {
+                    Ok(bytes) => {
+                        tokio::task::spawn_blocking(move || image::load_from_memory(&bytes).ok())
+                            .await
+                            .ok()
+                            .flatten()
+                    }
+                    Err(_) => None,
+                };
+                let _ = tx.send(Msg::Image(sha256, decoded));
             });
         }
     }
@@ -2182,6 +2191,12 @@ impl Driver {
                     .await;
                     let _ = tx.send(Msg::DiffDone(res));
                 });
+            }
+            Effect::Images(mode) => {
+                if let Some(mode) = mode {
+                    self.app.pictures.set(mode);
+                }
+                self.app.hint = Some(format!("图片 · {}", self.app.pictures.label()));
             }
             Effect::Quit => self.app.quit = true,
         }

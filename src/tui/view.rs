@@ -1445,6 +1445,10 @@ fn picker_lines(picker: &Picker, room: usize, _width: u16) -> Vec<Line<'static>>
 
 pub fn fullscreen(app: &mut App, frame: &mut Frame) {
     let area = frame.area();
+    if let Some(image) = app.pictures.preview.clone() {
+        preview(&mut app.pictures, image, area, frame.buffer_mut());
+        return;
+    }
     if app.board.is_some() {
         board(app, area, frame.buffer_mut());
         return;
@@ -2631,6 +2635,7 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
             None,
         )
     };
+    app.pictures.viewport_rows = body.height;
     let mut slots = Vec::new();
     let mut reply = None;
     let lines = records(
@@ -2638,7 +2643,7 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
         body.width,
         app.detail,
         app.frame,
-        Some((&mut slots, &mut reply)),
+        Some((&mut slots, &mut reply, &app.pictures)),
     );
     let jump = std::mem::take(&mut app.jump_reply)
         .then_some(reply)
@@ -2787,8 +2792,6 @@ fn line_heights(lines: &[Line<'static>], width: u16) -> Vec<u16> {
         .collect()
 }
 
-/// Draw the images whose rows are all on screen. `slots` has the index of the
-/// first of the rows kept for each image in `lines`.
 fn draw_images(
     app: &mut App,
     lines: &[Line<'static>],
@@ -2796,30 +2799,61 @@ fn draw_images(
     body: Rect,
     buffer: &mut Buffer,
 ) {
-    if slots.is_empty() {
-        app.pictures.frame_done();
-        return;
-    }
-    let heights = line_heights(lines, body.width);
     let top = app.timeline.scroll.min(app.timeline.max);
+    let pics = &mut app.pictures;
+    pics.regions.clear();
+    let mut start = 0;
+    let mut previous = 0;
     for (index, image) in slots {
-        let start = heights[..*index]
-            .iter()
-            .map(|h| usize::from(*h))
+        start += line_heights(&lines[previous..*index], body.width)
+            .into_iter()
+            .map(usize::from)
             .sum::<usize>();
-        let end = start + usize::from(pictures::ROWS);
-        if start < top || end > top + usize::from(body.height) {
+        previous = *index;
+        let size = pics.inline(image, body.width.saturating_sub(5));
+        let first = start.max(top);
+        let last = (start + usize::from(size.1)).min(top + usize::from(body.height));
+        if first >= last {
             continue;
         }
         let area = Rect::new(
             body.x + 5,
-            body.y + u16::try_from(start - top).unwrap_or_default(),
-            body.width.saturating_sub(5),
-            pictures::ROWS,
+            body.y + (first - top) as u16,
+            size.0,
+            (last - first) as u16,
         );
-        app.pictures.draw(image, area, buffer);
+        pics.regions.push((area, image.clone()));
+        pics.draw(image, area, size, (0, (first - start) as u16), buffer);
     }
-    app.pictures.frame_done();
+    pics.frame_done();
+}
+
+fn preview(pics: &mut pictures::Pictures, image: ImageRef, area: Rect, buffer: &mut Buffer) {
+    let height = area.height.saturating_sub(1);
+    let (w, h) = pics.size(&image, area.width, height);
+    if w == 0 || h == 0 {
+        return;
+    }
+    let size = (w.saturating_mul(pics.zoom), h.saturating_mul(pics.zoom));
+    let cw = size.0.min(area.width);
+    let ch = size.1.min(height);
+    let rect = Rect::new(
+        area.x + (area.width - cw) / 2,
+        area.y + (height - ch) / 2,
+        cw,
+        ch,
+    );
+    pics.offset.0 = pics.offset.0.min(size.0 - cw);
+    pics.offset.1 = pics.offset.1.min(size.1 - ch);
+    pics.draw(&image, rect, size, pics.offset, buffer);
+    footer(
+        buffer,
+        area,
+        &format!(
+            "{}×{} · {}× · +/- 缩放 · 方向键移动 · Esc 返回",
+            image.width, image.height, pics.zoom
+        ),
+    );
 }
 
 // ---- the board --------------------------------------------------------------
@@ -3166,7 +3200,11 @@ fn catch_up_lines(catch_up: &CatchUp) -> Vec<Line<'static>> {
 
 /// Where the full-screen layout gets the rows kept for images and the line of
 /// the latest reply.
-type Full<'a> = (&'a mut Vec<(usize, ImageRef)>, &'a mut Option<usize>);
+type Full<'a> = (
+    &'a mut Vec<(usize, ImageRef)>,
+    &'a mut Option<usize>,
+    &'a pictures::Pictures,
+);
 
 /// The records of a tab as the scrollback has them, and what is live. The
 /// full-screen layout also gets the rows kept for images and the index of the
@@ -3188,14 +3226,18 @@ fn records(
         }
         lines.extend(cell.lines(width, detail));
         // The full-screen layout keeps free rows below a message for its images.
-        if let (Some((slots, _)), Cell::User { images, .. }) = (full.as_mut(), cell) {
+        if let (Some((slots, _, pics)), Cell::User { images, .. } | Cell::Pictures(images)) =
+            (full.as_mut(), cell)
+        {
             for image in images {
                 slots.push((lines.len(), image.clone()));
-                lines.extend((0..pictures::ROWS).map(|_| Line::raw("")));
+                lines.extend(
+                    (0..pics.inline(image, width.saturating_sub(5)).1).map(|_| Line::raw("")),
+                );
             }
         }
     }
-    if let Some((_, reply)) = full {
+    if let Some((_, reply, _)) = full {
         *reply = head.or(user);
     }
     if !tab.thinking().is_empty() {

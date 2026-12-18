@@ -51,6 +51,7 @@ pub struct WorkerConfig {
     /// The whole session runs on the alternate screen with the mouse captured.
     pub fullscreen: bool,
     pub theme: crate::config::TuiTheme,
+    pub images: crate::config::ImageMode,
     /// The widest the conversation gets, in columns; 0 for no limit.
     pub max_width: u16,
 }
@@ -188,6 +189,7 @@ pub struct CatchUp {
 
 /// Work for the driver.
 pub enum Effect {
+    Images(Option<crate::config::ImageMode>),
     Connect,
     Turn {
         op: TurnOp,
@@ -801,6 +803,11 @@ impl Tab {
         self.track_inbox(&event);
         let payload = &event.payload;
         match event.kind.as_str() {
+            "tool_images" => {
+                if let Ok(images) = serde_json::from_value(payload["images"].clone()) {
+                    self.push(Cell::Pictures(images));
+                }
+            }
             "user_message" => {
                 let text = payload["content"].as_str().unwrap_or_default();
                 if text.is_empty() || is_refine_request(text) {
@@ -3451,6 +3458,7 @@ impl Tab {
             }
             Command::Dequeue(seq) => self.dequeue(seq)?,
             Command::Drop(target) => self.drop_inbox(target)?,
+            Command::Images(mode) => vec![Effect::Images(mode)],
             Command::Query(query) => vec![Effect::Query(query)],
             Command::Trust(set) => vec![Effect::Trust(set)],
             Command::Name(name) => {

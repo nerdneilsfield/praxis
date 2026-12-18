@@ -232,6 +232,29 @@ fn bash_keeps_state_and_exit_or_reset_starts_a_fresh_shell() {
 }
 
 #[test]
+fn python_displays_an_image_from_the_sandbox() {
+    let dir = tempfile::tempdir().unwrap();
+    image::RgbImage::new(17, 9)
+        .save(dir.path().join("chart.png"))
+        .unwrap();
+    let out = run_calls(
+        dir.path(),
+        "",
+        vec![py("print((await praxis.show_image('chart.png'))['width'])")],
+    );
+    assert_eq!(out[0]["output"], "17\n");
+    let db = rusqlite::Connection::open(dir.path().join("state-dir/history.db")).unwrap();
+    let name: String = db
+        .query_row(
+            "SELECT json_extract(payload,'$.images[0].name') FROM events WHERE kind='tool_images'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(name, "chart.png");
+}
+
+#[test]
 fn python_keeps_objects_across_exceptions_and_awaits_at_top_level() {
     let dir = tempfile::tempdir().unwrap();
     let out = run_calls(

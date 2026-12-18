@@ -411,6 +411,34 @@ impl App {
         if ctrl && key.code == KeyCode::Char('q') {
             return vec![(id, Effect::Quit)];
         }
+        if self.pictures.preview.is_some() {
+            let pics = &mut self.pictures;
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => pics.preview = None,
+                KeyCode::Char('+' | '=') => pics.zoom = (pics.zoom + 1).min(8),
+                KeyCode::Char('-') => pics.zoom = pics.zoom.saturating_sub(1).max(1),
+                KeyCode::Left => pics.offset.0 = pics.offset.0.saturating_sub(8),
+                KeyCode::Right => pics.offset.0 = pics.offset.0.saturating_add(8),
+                KeyCode::Up => pics.offset.1 = pics.offset.1.saturating_sub(4),
+                KeyCode::Down => pics.offset.1 = pics.offset.1.saturating_add(4),
+                _ => {}
+            }
+            return Vec::new();
+        }
+        if key.code == KeyCode::Enter
+            && key.modifiers.is_empty()
+            && !self.leader
+            && self.tabs[self.active].popups.is_empty()
+            && self.popups.is_empty()
+            && self.board.is_none()
+            && self.cfg.fullscreen
+            && self.editor.text().is_empty()
+            && self.editor.attached().is_empty()
+            && let Some((_, image)) = self.pictures.regions.last().cloned()
+        {
+            self.pictures.open(image);
+            return Vec::new();
+        }
         if ctrl
             && key.code == KeyCode::Char('d')
             && self.board.is_none()
@@ -533,6 +561,12 @@ impl App {
     /// selects text, which is copied when the button is let go.
     pub fn mouse(&mut self, mouse: MouseEvent) -> Effects {
         self.leader = false;
+        if self.pictures.preview.is_some() {
+            if matches!(mouse.kind, MouseEventKind::Down(_)) {
+                self.pictures.preview = None;
+            }
+            return Vec::new();
+        }
         if self.cfg.fullscreen
             && mouse.kind == MouseEventKind::Down(MouseButton::Left)
             && let Some(&(_, option)) = self.layout.options.iter().find(|(y, _)| *y == mouse.row)
@@ -547,6 +581,23 @@ impl App {
         }
         let at = Position::new(mouse.column, mouse.row);
         let area = self.layout.timeline;
+        if let Some((_, image)) = self
+            .pictures
+            .regions
+            .iter()
+            .find(|(rect, _)| rect.contains(at))
+            .cloned()
+        {
+            if mouse.kind == MouseEventKind::Down(MouseButton::Right) {
+                self.pictures.open(image);
+                return Vec::new();
+            }
+            if mouse.kind == MouseEventKind::Up(MouseButton::Left) && self.drag == Some((at, at)) {
+                self.drag = None;
+                self.pictures.cycle(&image);
+                return Vec::new();
+            }
+        }
         match mouse.kind {
             MouseEventKind::ScrollUp => return self.scroll(|timeline| timeline.up(3)),
             MouseEventKind::ScrollDown => return self.scroll(|timeline| timeline.down(3)),
