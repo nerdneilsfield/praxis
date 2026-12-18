@@ -426,7 +426,7 @@ impl Running {
 
 impl Cell {
     /// The lines of the record at the level of `detail`.
-    pub fn lines(&self, width: u16, detail: Detail) -> Vec<Line<'static>> {
+    pub fn lines(&self, width: u16, height: Option<u16>, detail: Detail) -> Vec<Line<'static>> {
         match self {
             Self::Pictures(images) => images
                 .iter()
@@ -470,7 +470,7 @@ impl Cell {
                 }));
                 separated(card(lines, theme::palette().violet))
             }
-            Self::Assistant { text, head, at } => answer(text, width, *head, at),
+            Self::Assistant { text, head, at } => answer(text, width, height, *head, at),
             Self::Reasoning(text) => reasoning(text, detail),
             Self::Changes(files) => changes(files, width, detail),
             Self::Exec(exec) if matches!(detail, Detail::Summary | Detail::Folded) => {
@@ -541,8 +541,14 @@ pub fn reasoning(text: &str, detail: Detail) -> Vec<Line<'static>> {
 
 /// A part of an answer as lines of the assistant's card. The first part
 /// starts the card with a blank line and the label; a later part continues it.
-pub fn answer(text: &str, width: u16, head: bool, at: &str) -> Vec<Line<'static>> {
-    let body = markdown::render(text.trim_end(), width.saturating_sub(BAR_WIDTH));
+pub fn answer(
+    text: &str,
+    width: u16,
+    height: Option<u16>,
+    head: bool,
+    at: &str,
+) -> Vec<Line<'static>> {
+    let body = markdown::render(text.trim_end(), width.saturating_sub(BAR_WIDTH), height);
     if head {
         let mut label = Line::styled("助手", theme::accent().add_modifier(Modifier::BOLD));
         if let Some(time) = stamp(at) {

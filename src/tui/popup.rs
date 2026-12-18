@@ -443,6 +443,11 @@ pub struct Picker {
 pub enum PagerSource {
     Transcript,
     Lines(Vec<Line<'static>>),
+    Diagrams {
+        items: Vec<super::markdown::Diagram>,
+        index: usize,
+        source: bool,
+    },
 }
 
 pub struct Pager {

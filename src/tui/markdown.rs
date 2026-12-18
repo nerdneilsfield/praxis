@@ -70,11 +70,10 @@ pub fn is_code(line: &Line<'_>) -> bool {
 /// renderer below only sees plain text and code blocks. Math is written
 /// `$…$`, `$$…$$`, `\(…\)`, `\[…\]` or in a `math` or `katex` block.
 /// Inline math becomes text on one row; display math becomes a code block
-/// at the top level and one row in a list or a quote. A diagram that does not render, or is wider
-/// than `width`, stays as written.
-fn typeset(text: &str, width: u16) -> (String, Vec<Vec<Line<'static>>>) {
+/// at the top level and one row in a list or a quote. Keep the diagram source
+/// separate so copying never depends on the displayed layout.
+fn typeset(text: &str) -> (String, Vec<Diagram>) {
     let text = &*dollars(text);
-    let room = usize::from(width).saturating_sub(2);
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     let mut diagram: Option<(String, String)> = None;
     let mut fence: Option<String> = None;
@@ -116,16 +115,14 @@ fn typeset(text: &str, width: u16) -> (String, Vec<Vec<Line<'static>>>) {
                 if depth > 0 {
                     continue;
                 }
-                if let Some(drawn) = chart_lines(&kind, &source, room) {
-                    edits.push((
-                        range,
-                        fenced(
-                            [format!("{CHART}{}", charts.len()).as_str()].into_iter(),
-                            "",
-                        ),
-                    ));
-                    charts.push(drawn);
-                }
+                edits.push((
+                    range,
+                    fenced(
+                        [format!("{CHART}{}", charts.len()).as_str()].into_iter(),
+                        "",
+                    ),
+                ));
+                charts.push(Diagram { kind, source });
             }
             _ => {}
         }
@@ -155,7 +152,7 @@ enum Kind {
 #[derive(Clone)]
 enum Rendered {
     Text(String),
-    Lines(Vec<Line<'static>>),
+    Lines(Result<Vec<Line<'static>>, String>),
 }
 
 fn remembered(key: Key, render: impl FnOnce() -> Option<Rendered>) -> Option<Rendered> {
@@ -457,20 +454,16 @@ fn escaped(text: &str) -> String {
         .collect()
 }
 
-fn diagram_lines(source: &str, room: usize) -> Option<Vec<Line<'static>>> {
+fn diagram_lines(source: &str) -> Result<Vec<Line<'static>>, String> {
+    // Fit the viewport around the drawing. Constraining node layout can
+    // overlap long labels and lose the right side of a branch.
     let options = mermaid_text::RenderOptions {
-        max_width: Some(room),
         gaps_override: Some((2, 2)),
         ..Default::default()
     };
-    let mut art = mermaid_text::render_with_options(source, &options).ok()?;
-    // Explicit gaps bypass Mermaid's width-based compaction.
-    let fits = |art: &str| art.lines().all(|row| Span::raw(row).width() <= room);
-    if !fits(&art) {
-        art = mermaid_text::render_with_width(source, Some(room)).ok()?;
-        if !fits(&art) {
-            return None;
-        }
+    let art = mermaid_text::render_with_options(source, &options).map_err(|e| e.to_string())?;
+    if art.trim().is_empty() {
+        return Err("图表为空".into());
     }
     let indent = art
         .lines()
@@ -478,37 +471,114 @@ fn diagram_lines(source: &str, room: usize) -> Option<Vec<Line<'static>>> {
         .map(|line| line.len() - line.trim_start_matches(' ').len())
         .min()
         .unwrap_or(0);
-    Some(
-        art.lines()
-            .map(|line| Line::raw(line.get(indent..).unwrap_or_default().trim_end().to_owned()))
-            .collect(),
-    )
+    Ok(art
+        .lines()
+        .map(|line| Line::raw(line.get(indent..).unwrap_or_default().trim_end().to_owned()))
+        .collect())
 }
 
 /// Marks the code block that stands for the chart with that number.
 const CHART: &str = "\u{e000}chart-";
 
-fn chart_lines(kind: &str, source: &str, room: usize) -> Option<Vec<Line<'static>>> {
-    let key = if kind == "mermaid" {
-        Kind::Mermaid
+pub struct Diagram {
+    kind: String,
+    pub source: String,
+}
+
+pub fn may_have_diagram(text: &str) -> bool {
+    text.contains("mermaid") || text.contains("vega")
+}
+
+pub fn diagrams(text: &str) -> Vec<Diagram> {
+    if may_have_diagram(text) {
+        typeset(text).1
     } else {
-        Kind::Chart
-    };
-    let Rendered::Lines(lines) = remembered((key, source.to_owned(), room), || {
-        chart::render(kind, source, room)
-            .or_else(|| {
-                if kind == "mermaid" {
-                    diagram_lines(source, room)
-                } else {
-                    None
-                }
-            })
-            .map(Rendered::Lines)
-    })?
-    else {
-        return None;
-    };
-    Some(lines)
+        Vec::new()
+    }
+}
+
+impl Diagram {
+    pub fn title(&self) -> String {
+        if self.kind != "mermaid" {
+            return "Vega-Lite".into();
+        }
+        let mut title = "Mermaid".to_owned();
+        if let Ok(kind) = mermaid_text::detect::detect(&self.source) {
+            title.push_str(&format!(" · {kind:?}"));
+        }
+        if let Some(label) = self.source.lines().find_map(|line| {
+            let line = line.trim();
+            line.strip_prefix("title:")
+                .or_else(|| line.strip_prefix("title "))
+        }) {
+            title.push_str(" · ");
+            title.push_str(&super::view::elide_middle(label.trim(), 24));
+        }
+        title
+    }
+
+    pub fn source_lines(&self) -> Vec<Line<'static>> {
+        self.source
+            .lines()
+            .map(|line| Line::raw(line.to_owned()))
+            .collect()
+    }
+
+    pub fn lines(&self, room: usize) -> Result<Vec<Line<'static>>, String> {
+        let mermaid = self.kind == "mermaid";
+        let key = if mermaid { Kind::Mermaid } else { Kind::Chart };
+        let Some(Rendered::Lines(lines)) = remembered((key, self.source.clone(), room), || {
+            let result = if let Some(lines) = chart::render(
+                &self.kind,
+                &self.source,
+                room.max(usize::from(chart::MIN_WIDTH)),
+            ) {
+                Ok(lines)
+            } else if mermaid {
+                diagram_lines(&self.source)
+            } else {
+                Err("不支持的 Vega-Lite 图表或语法错误".into())
+            };
+            Some(Rendered::Lines(result))
+        }) else {
+            unreachable!()
+        };
+        lines
+    }
+
+    fn inline(&self, width: u16, height: Option<u16>) -> Vec<Line<'static>> {
+        let room = usize::from(width.saturating_sub(2));
+        let note = match self.lines(room) {
+            Ok(lines)
+                if height.is_none_or(|h| lines.len() <= usize::from(h / 2))
+                    && lines.iter().all(|line| line.width() <= room) =>
+            {
+                return lines;
+            }
+            // Other popups and board previews cannot open a nested diagram pager.
+            _ if height.is_none() => return self.source_lines(),
+            Ok(_) => "展开 / Tab 源码",
+            Err(_) => "查看源码 · 解析失败",
+        };
+        vec![Line::styled(
+            format!("{} · Ctrl+X m {note}", self.title()),
+            theme::accent(),
+        )]
+    }
+
+    pub fn save(&self, dir: &std::path::Path) -> crate::Result<String> {
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+        let ext = if self.kind == "mermaid" {
+            "mmd"
+        } else {
+            "json"
+        };
+        let hash = format!("{:x}", Sha256::digest(self.source.as_bytes()));
+        let path = dir.join(format!("praxis-{}.{ext}", &hash[..12]));
+        std::fs::File::create_new(&path)?.write_all(self.source.as_bytes())?;
+        Ok(format!("已保存 {}", path.display()))
+    }
 }
 
 fn fenced<'a>(rows: impl Iterator<Item = &'a str>, margin: &str) -> String {
@@ -527,11 +597,11 @@ impl tui_markdown::StyleSheet for MarkdownStyle {
 
 /// Render markdown as styled lines: headings, quotes and code blocks are
 /// shown by their style, without the `#`, `>` and fence characters.
-pub fn render(text: &str, width: u16) -> Vec<Line<'static>> {
+pub fn render(text: &str, width: u16, height: Option<u16>) -> Vec<Line<'static>> {
     let options = tui_markdown::Options::new(MarkdownStyle)
         .table_width(width.max(1))
         .code_theme(theme::code_theme());
-    let (text, charts) = typeset(text, width);
+    let (text, charts) = typeset(text);
     let mut in_code = false;
     let mut lines = Vec::new();
     for line in tui_markdown::from_str_with_options(&text, &options).lines {
@@ -553,8 +623,8 @@ pub fn render(text: &str, width: u16) -> Vec<Line<'static>> {
                 .and_then(|n| n.parse::<usize>().ok())
                 .and_then(|n| charts.get(n))
         {
-            for row in drawn {
-                let mut spans = row.spans.clone();
+            for row in drawn.inline(width, height) {
+                let mut spans = row.spans;
                 spans.insert(0, Span::raw("  "));
                 lines.push(Line::from(spans).style(row.style));
             }
@@ -586,7 +656,7 @@ mod tests {
     use super::render;
 
     fn text(markdown: &str, width: u16) -> String {
-        render(markdown, width)
+        render(markdown, width, Some(60))
             .iter()
             .map(|line| {
                 line.spans
@@ -648,7 +718,7 @@ mod tests {
     #[test]
     fn flowcharts_are_compact_and_use_the_terminal_background() {
         let input = "入口 `cli.ts`\n\n```mermaid\nflowchart TD\nA[飞书私聊消息] --> B[校验发送者]\nB -->|通过| C[下载图片资源]\nB -->|不通过| D[丢弃并记日志]\n```";
-        let rows = render(input, 180);
+        let rows = render(input, 180, Some(60));
         let code = rows
             .iter()
             .flat_map(|l| &l.spans)
@@ -665,6 +735,27 @@ mod tests {
             "{output}"
         );
         assert!(rows.len() <= 19, "{output}");
+    }
+
+    #[test]
+    fn a_wide_diagram_keeps_its_source_when_saved() {
+        let source = "flowchart LR\n  A[长标签不换行] --> B[最右边的节点]\n";
+        let input = format!("```mermaid\n{source}```");
+        assert!(text(&input, 32).contains("展开"));
+        let diagram = super::diagrams(&input).pop().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        diagram.save(dir.path()).unwrap();
+        let file = dir
+            .path()
+            .read_dir()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(file.extension().unwrap(), "mmd");
+        assert_eq!(std::fs::read_to_string(file).unwrap(), source);
+        assert!(diagram.save(dir.path()).is_err());
     }
 
     #[test]
@@ -696,7 +787,12 @@ mod tests {
 - in a list: $$\lim_{n\to\infty} a_n = 0$$
 "#;
         insta::assert_snapshot!("math_notations", text(notations, 60));
-        // Too narrow for the diagram: the source block stays.
-        assert!(text(markdown, 12).contains("graph LR"));
+        assert!(
+            render(markdown, 12, None)
+                .iter()
+                .any(|line| line.to_string().contains("graph LR"))
+        );
+        let narrow = text(markdown, 12);
+        assert!(narrow.contains("展开") && !narrow.contains("A[Start]"));
     }
 }

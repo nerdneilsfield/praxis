@@ -2899,6 +2899,68 @@ fn drawn(app: &mut App, width: u16, height: u16) -> Vec<Vec<String>> {
 }
 
 #[test]
+fn mermaid_pager_keeps_the_conclusion_and_original_source() {
+    let source = "flowchart TD\n  A[接收飞书私聊中的图片和文字消息] --> B{发送者是否获准访问}\n  B -->|是| C[下载图片并提取正文]\n  B -->|否| D[记录拒绝原因]\n  C --> E[汇总处理结果]\n  D --> E\n  E --> F[最后节点]\n";
+    let mut app = app();
+    app.cells.push(Cell::Assistant {
+        text: format!("```mermaid\n{source}```\n\n结论仍在这里"),
+        head: true,
+        at: String::new(),
+    });
+    let mut inline = Screen::new(80, 16);
+    inline.paint(&mut app);
+    let history = inline.joined();
+    assert!(history.contains("展开") && history.contains("结论仍在这里"));
+    app.cfg.fullscreen = true;
+    let screen = |app: &mut App, width| drawn(app, width, 16).concat().concat().replace(' ', "");
+    for width in [80, 132, 180] {
+        let before = screen(&mut app, width);
+        assert!(
+            before.contains("展开") && before.contains("结论仍在这里"),
+            "{before}"
+        );
+        app.key(ctrl('x'));
+        app.key(key(KeyCode::Char('m')));
+        assert!(screen(&mut app, width).contains("接收飞书"));
+        app.key(key(KeyCode::End));
+        assert!(screen(&mut app, width).contains("最后节点"));
+        app.key(key(KeyCode::Tab));
+        assert!(screen(&mut app, width).contains("A[接收飞书"));
+        let copied = app.key(key(KeyCode::Char('c')));
+        assert!(matches!(copied.as_slice(), [(_, Effect::Copy(text))] if text == source));
+        app.key(key(KeyCode::Tab));
+        assert!(screen(&mut app, width).contains("接收飞书"));
+        app.key(key(KeyCode::Esc));
+        assert_eq!(screen(&mut app, width), before);
+    }
+    app.key(ctrl('x'));
+    app.key(key(KeyCode::Char('m')));
+    app.key(key(KeyCode::Tab));
+    assert!(!screen(&mut app, 32).contains("获准访问"));
+    for _ in 0..6 {
+        app.key(key(KeyCode::Right));
+    }
+    assert!(screen(&mut app, 32).contains("获准访问"));
+    app.key(key(KeyCode::Esc));
+
+    app.cells.push(Cell::Assistant {
+        text: "```mermaid\nnot-a-diagram\n```\n\n正文仍可阅读".into(),
+        head: true,
+        at: String::new(),
+    });
+    let invalid = screen(&mut app, 80);
+    assert!(
+        invalid.contains("解析失败") && invalid.contains("正文仍可阅读"),
+        "{invalid}"
+    );
+    app.key(ctrl('x'));
+    app.key(key(KeyCode::Char('m')));
+    assert!(screen(&mut app, 80).contains("not-a-diagram"));
+    app.key(key(KeyCode::Char('[')));
+    assert!(screen(&mut app, 80).contains("接收飞书"));
+}
+
+#[test]
 fn the_conversation_and_the_input_keep_to_max_width_and_a_margin() {
     let text =
         "这是一段很长的中文段落，包含标点、English words 和数字 12345，用来填满每一行。".repeat(8);
@@ -3477,7 +3539,7 @@ fn exec_rows(output: &str, detail: Detail) -> Vec<String> {
         "output": json!({"exitCode": 0, "output": output}).to_string(),
     });
     let cell = Cell::Exec(Exec::finished("python", code, &payload));
-    cell.lines(80, detail)
+    cell.lines(80, None, detail)
         .iter()
         .map(|line| {
             line.spans
@@ -3528,7 +3590,7 @@ fn light_detail_keeps_the_head_of_a_diff_in_diff_colours() {
         "duration_ms": 5,
         "output": json!({"exitCode": 0, "output": diff.join("\n")}).to_string(),
     });
-    let lines = Cell::Exec(Exec::finished("shell", code, &payload)).lines(80, Detail::Light);
+    let lines = Cell::Exec(Exec::finished("shell", code, &payload)).lines(80, None, Detail::Light);
     let text: Vec<String> = lines
         .iter()
         .map(|line| {
@@ -3563,7 +3625,7 @@ fn changed_files_show_a_line_folded_and_a_capped_diff_when_light() {
     app.apply(event(1, "t1", "workspace_changed", payload));
     let rows = |detail| -> Vec<String> {
         app.cells[0]
-            .lines(80, detail)
+            .lines(80, None, detail)
             .iter()
             .map(|line| {
                 line.spans

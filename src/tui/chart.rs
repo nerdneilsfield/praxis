@@ -21,8 +21,8 @@ use tui_chart::{
 };
 use unicode_width::UnicodeWidthStr;
 
-/// Narrowest plot worth drawing; below it the source block stays.
-const MIN_WIDTH: u16 = 30;
+/// Narrowest plot worth drawing. Smaller viewports scroll horizontally.
+pub(super) const MIN_WIDTH: u16 = 30;
 const HEIGHT: u16 = 14;
 
 enum Chart {
