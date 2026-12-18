@@ -262,9 +262,24 @@ pub enum SessionRunState {
     Idle,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct MarkReadParams {
+    pub session_id: String,
+    pub through_seq: i64,
+    pub origin: Option<Origin>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct UnreadStatus {
+    pub first_unread_seq: Option<i64>,
+    pub unread_count: usize,
+}
+
 /// Summary row for a session in `sessions/list`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionSummary {
+    pub first_unread_seq: Option<i64>,
+    pub unread_count: usize,
     pub session_id: String,
     pub workspace: String,
     /// The project this session belongs to. A git worktree shares the main checkout.

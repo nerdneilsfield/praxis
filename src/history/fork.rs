@@ -81,6 +81,10 @@ impl History {
                 &json!({"text": turn.answer}),
             )?;
         }
+        tx.execute(
+            "UPDATE sessions SET read_through=COALESCE((SELECT MAX(seq) FROM events WHERE session_id=?1),0) WHERE id=?1",
+            [session],
+        )?;
         tx.commit()?;
         Ok(result)
     }

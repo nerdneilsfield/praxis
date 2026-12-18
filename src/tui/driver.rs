@@ -274,7 +274,7 @@ pub fn pick_remote_target(
         .map(|(path, count)| popup::workspace_row(path, *count))
         .collect();
     for s in sessions.iter().rev() {
-        if s.parent.is_some() && !s.waiting {
+        if s.parent.is_some() && !s.waiting && s.unread_count == 0 {
             continue;
         }
         session_workspaces.insert(s.session_id.clone(), s.workspace.clone());
@@ -290,6 +290,7 @@ pub fn pick_remote_target(
             busy: s.state == SessionRunState::Running,
             waiting: s.waiting,
             failed: s.failed,
+            unread_count: s.unread_count,
             pending: s.pending,
             children: s.children,
         }));
@@ -1458,6 +1459,7 @@ impl Driver {
         if let Some(alt) = &mut self.alt {
             alt.draw(|frame| view::fullscreen(&mut self.app, frame))?;
             self.fetch_images();
+            self.mark_visible_read();
             return Ok(());
         }
         if self.deferred_reflow && !self.app.streaming() {
@@ -1471,7 +1473,22 @@ impl Driver {
             self.app.printed = 0;
         }
         view::paint(&mut self.app, &mut self.term)?;
+        self.mark_visible_read();
         Ok(())
+    }
+
+    fn mark_visible_read(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(params) = self.app.visible_read() else {
+            return;
+        };
+        tokio::spawn(async move {
+            let _ = client
+                .request::<_, crate::rpc::types::UnreadStatus>("session/markRead", params)
+                .await;
+        });
     }
 
     /// Full-screen views use the alternate screen and the mouse; in the inline
@@ -3428,11 +3445,10 @@ async fn fetch_sessions(
         })
         .await
         .map_err(|e| rpc_error(e).to_string())?;
-    // Child sessions stay folded unless they wait for a decision: the status
-    // line sends the user here to answer it.
-    listed
-        .sessions
-        .retain(|s| s.parent.is_none() || s.waiting || waiting.contains(&s.session_id));
+    // Surface children with pending decisions or unread results.
+    listed.sessions.retain(|s| {
+        s.parent.is_none() || s.unread_count > 0 || s.waiting || waiting.contains(&s.session_id)
+    });
     listed.sessions.reverse();
     // One group per workspace: this one first, the others by their newest
     // session. The sort is stable, so each group keeps its order.
@@ -3476,6 +3492,7 @@ async fn fetch_sessions(
                 busy: s.state == SessionRunState::Running,
                 waiting: s.waiting || waiting.contains(&s.session_id),
                 failed: s.failed,
+                unread_count: s.unread_count,
                 pending: s.pending,
                 children: s.children,
             })

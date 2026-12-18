@@ -970,7 +970,15 @@ pub(super) fn sessions_list(
             .get(&summary.id)
             .cloned()
             .unwrap_or((false, None, false));
+        // A channel identity does not share the daemon owner's reading position.
+        let (first_unread_seq, unread_count) = if params.origin.is_none() {
+            brief.unread
+        } else {
+            (None, 0)
+        };
         sessions.push(SessionSummary {
+            first_unread_seq,
+            unread_count,
             session_id: summary.id,
             workspace: summary.workspace,
             project: summary.project,
@@ -1749,6 +1757,20 @@ pub(super) fn auth_status(
         })
         .collect();
     Ok(AuthStatusResult { providers })
+}
+
+pub(super) fn mark_read(
+    svc: &Service,
+    params: super::types::MarkReadParams,
+) -> std::result::Result<super::types::UnreadStatus, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "session/markRead")?;
+    let (first_unread_seq, unread_count) =
+        history::mark_read(&svc.state, &params.session_id, params.through_seq)
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    Ok(super::types::UnreadStatus {
+        first_unread_seq,
+        unread_count,
+    })
 }
 
 pub(super) fn session_resolve(

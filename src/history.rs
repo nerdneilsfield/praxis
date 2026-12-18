@@ -211,7 +211,7 @@ fn backfill_projects(db: &Connection) -> Result<()> {
 }
 
 /// Schema steps in order: the first creates version 3, each later one adds one.
-const MIGRATIONS: [&str; 14] = [
+const MIGRATIONS: [&str; 15] = [
     include_str!("../migrations/001.sql"),
     include_str!("../migrations/002.sql"),
     include_str!("../migrations/003.sql"),
@@ -226,12 +226,13 @@ const MIGRATIONS: [&str; 14] = [
     include_str!("../migrations/012.sql"),
     include_str!("../migrations/013.sql"),
     include_str!("../migrations/014.sql"),
+    include_str!("../migrations/015.sql"),
 ];
 
 fn connect(state: &Path) -> Result<Connection> {
     let mut db = Connection::open(state.join("history.db"))?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
-    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 16 {
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 17 {
         let _guard = MIGRATE.lock().unwrap_or_else(|e| e.into_inner());
         // WAL cannot be turned on inside a transaction.
         db.execute_batch("PRAGMA journal_mode=WAL")?;
@@ -241,8 +242,8 @@ fn connect(state: &Path) -> Result<Connection> {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let step = match tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
                 0 => 0,
-                v @ 3..=15 => v - 2,
-                16 => break,
+                v @ 3..=16 => v - 2,
+                17 => break,
                 v => return Err(format!("unsupported history schema {v}").into()),
             };
             tx.execute_batch(MIGRATIONS[step as usize])?;
@@ -2439,9 +2440,36 @@ pub fn turn_outcome(state: &Path, session: &str) -> Result<Option<Event>> {
 
 /// What the session picker shows of a session besides its id.
 pub(crate) struct Brief {
+    pub unread: (Option<i64>, usize),
     pub title: String,
     pub failed: bool,
     pub children: usize,
+}
+
+fn unread(db: &Connection, session: &str) -> Result<(Option<i64>, usize)> {
+    Ok(db.query_row(
+        "SELECT MIN(seq), COUNT(*) FROM events WHERE session_id=?1
+         AND seq > (SELECT read_through FROM sessions WHERE id=?1)
+         AND kind IN ('turn_finished','turn_failed','turn_cancelled') AND turn_id NOT LIKE 'compact-%'",
+        [session],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
+}
+
+pub(crate) fn mark_read(state: &Path, session: &str, through: i64) -> Result<(Option<i64>, usize)> {
+    let db = connect(&state.canonicalize()?)?;
+    let tx = db.unchecked_transaction()?;
+    let changed = tx.execute(
+        "UPDATE sessions SET read_through=MAX(read_through, MIN(?2,
+         COALESCE((SELECT MAX(seq) FROM events WHERE session_id=?1),0))) WHERE id=?1",
+        params![session, through],
+    )?;
+    if changed == 0 {
+        return Err(format!("unknown session {session}").into());
+    }
+    let result = unread(&tx, session)?;
+    tx.commit()?;
+    Ok(result)
 }
 
 pub(crate) fn brief(state: &Path, session: &str) -> Result<Brief> {
@@ -2473,6 +2501,7 @@ pub(crate) fn brief(state: &Path, session: &str) -> Result<Brief> {
         |row| row.get(0),
     )?;
     Ok(Brief {
+        unread: unread(&db, session)?,
         title: first
             .lines()
             .next()

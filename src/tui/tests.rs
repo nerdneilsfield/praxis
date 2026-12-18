@@ -647,6 +647,9 @@ fn switching_tabs_writes_only_the_records_of_the_target_session() {
         history("beta question", "beta answer"),
     );
     show(&mut screen, &mut app);
+    let read = app.visible_read().unwrap();
+    assert_eq!((read.session_id.as_str(), read.through_seq), ("s2", 3));
+    assert!(app.visible_read().is_none());
     let text = screen.joined();
     assert!(
         text.contains("beta answer") && !text.contains("alpha answer"),
@@ -659,6 +662,12 @@ fn switching_tabs_writes_only_the_records_of_the_target_session() {
 
     app.key(alt('1'));
     show(&mut screen, &mut app);
+    app.cfg.fullscreen = true;
+    app.timeline.max = 1;
+    app.timeline.scroll = 0;
+    assert!(app.visible_read().is_none());
+    app.timeline.scroll = 1;
+    assert_eq!(app.visible_read().unwrap().session_id, "s1");
     let text = screen.joined();
     assert!(
         text.contains("alpha answer") && !text.contains("beta answer"),
@@ -1626,6 +1635,8 @@ fn at_mention_completes_files_and_history_sessions() {
         "src/tui/state.rs".into(),
     ]);
     let summary = |id: &str, name: Option<&str>, title: &str| crate::rpc::types::SessionSummary {
+        first_unread_seq: None,
+        unread_count: 0,
         session_id: id.into(),
         workspace: "/tmp/work".into(),
         project: "/tmp/work".into(),
@@ -3569,6 +3580,7 @@ fn model_picker_pages_and_ranks_the_search() {
 #[test]
 fn session_picker_groups_by_workspace_and_selection_skips_headings() {
     let info = |id: &str, title: &str, workspace: &str| popup::SessionInfo {
+        unread_count: 0,
         id: id.into(),
         title: title.into(),
         name: None,

@@ -157,6 +157,7 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
         "session/btwCancel",
         handlers::session_btw_cancel,
     );
+    register_blocking(&mut module, "session/markRead", handlers::mark_read);
     register_blocking_default(&mut module, "sessions/list", handlers::sessions_list);
     register_blocking(&mut module, "session/show", handlers::session_show);
     register_blocking(&mut module, "session/usage", handlers::session_usage);

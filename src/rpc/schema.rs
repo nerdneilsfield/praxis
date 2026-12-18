@@ -220,6 +220,12 @@ pub fn document() -> Value {
         .to_value();
     add("sessions/list", p, r);
 
+    let p = generator
+        .subschema_for::<types::MarkReadParams>()
+        .to_value();
+    let r = generator.subschema_for::<types::UnreadStatus>().to_value();
+    add("session/markRead", p, r);
+
     for query in ["session/recap", "session/compactions"] {
         let p = generator
             .subschema_for::<types::SessionIdParams>()

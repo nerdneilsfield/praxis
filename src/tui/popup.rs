@@ -1225,6 +1225,7 @@ pub fn provider_row(
 
 /// What the session picker shows of one session.
 pub struct SessionInfo {
+    pub unread_count: usize,
     pub id: String,
     pub title: String,
     pub name: Option<String>,
@@ -1287,6 +1288,12 @@ pub fn session_row(info: &SessionInfo) -> PickerRow {
         Span::raw("  "),
         Span::raw(shown.to_owned()),
     ];
+    if info.unread_count > 0 {
+        spans.push(Span::styled(
+            format!("  {} 未读", info.unread_count),
+            theme::fg(theme::palette().violet),
+        ));
+    }
     if info.busy {
         spans.push(Span::styled("  运行中", theme::fg(theme::palette().warn)));
     }

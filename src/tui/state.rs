@@ -449,6 +449,7 @@ pub struct Tab {
     pub mention_sessions: Vec<(String, String, String)>,
     quit_armed: Option<Instant>,
     seen: HashSet<i64>,
+    pub pending_read: i64,
     pub last_seq: i64,
     /// The cursor of the newest event applied.
     pub last_cursor: i64,
@@ -552,6 +553,7 @@ impl Tab {
             mention_sessions: Vec::new(),
             quit_armed: None,
             seen: HashSet::new(),
+            pending_read: 0,
             last_seq: 0,
             calls: HashMap::new(),
             last_answer: None,
@@ -812,6 +814,13 @@ impl Tab {
     pub fn apply(&mut self, event: Event) -> bool {
         if !self.seen.insert(event.seq) {
             return false;
+        }
+        if matches!(
+            event.kind.as_str(),
+            "turn_finished" | "turn_failed" | "turn_cancelled"
+        ) && !event.turn.starts_with("compact-")
+        {
+            self.pending_read = self.pending_read.max(event.seq);
         }
         self.last_seq = self.last_seq.max(event.seq);
         self.last_cursor = self.last_cursor.max(event.cursor);
