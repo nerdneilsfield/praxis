@@ -433,7 +433,30 @@ pub enum Entry<'a> {
     Row(usize, &'a PickerRow),
 }
 
+#[derive(Default)]
+pub struct SessionPreview {
+    pub focused: bool,
+    pub scroll: Cell<usize>,
+    pub max: Cell<usize>,
+    pub target: Option<String>,
+    pub request: std::sync::Arc<()>,
+    pub history: Option<Result<Box<super::state::Tab>, String>>,
+}
+
+impl SessionPreview {
+    pub fn scroll_by(&self, delta: isize) {
+        self.scroll.set(
+            self.scroll
+                .get()
+                .saturating_add_signed(delta)
+                .min(self.max.get()),
+        );
+    }
+}
+
 pub struct Picker {
+    pub preview: Box<SessionPreview>,
+    pub instance: std::sync::Arc<()>,
     pub kind: PickerKind,
     pub title: String,
     pub rows: Vec<PickerRow>,
@@ -1014,6 +1037,9 @@ impl Picker {
     /// PgUp and PgDn: a page of lines, headings included, then the next row.
     pub fn turn(&mut self, down: bool) {
         let (entries, at) = self.entries();
+        if entries.is_empty() {
+            return;
+        }
         let to = list::turn(at, entries.len(), self.page.get(), down);
         // The nearest row on the page `to` falls on, in the direction of
         // travel first; a page of headings only goes on to the next row.
