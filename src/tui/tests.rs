@@ -1049,9 +1049,13 @@ fn a_watched_turn_start_does_not_skip_the_events_before_it() {
 #[test]
 fn the_command_menu_fits_a_short_terminal() {
     let mut app = app();
-    let mut screen = Screen::new(60, 5);
     app.key(key(KeyCode::Char('/')));
-    screen.paint(&mut app);
+    for height in [5, 7, 8, 10] {
+        let mut screen = Screen::new(60, height);
+        screen.paint(&mut app);
+        let size = ratatui::layout::Size::new(60, height);
+        assert!(view::plan(&app, size).height < height, "{height}");
+    }
 }
 
 #[test]
@@ -3830,7 +3834,7 @@ fn light_and_dark_themes_pair_every_surface_with_a_readable_foreground() {
         assert_eq!(super::theme::selected().bg, Some(selected), "{theme:?}");
         assert_eq!(super::theme::selected().fg, Some(body), "{theme:?}");
 
-        let rows = super::markdown::render(answer, 80);
+        let rows = super::markdown::render(answer, 80, None);
         let code = rows
             .iter()
             .flat_map(|line| &line.spans)
@@ -3844,7 +3848,7 @@ fn light_and_dark_themes_pair_every_surface_with_a_readable_foreground() {
             .find(|line| line.to_string().contains("fn append_delta"))
             .unwrap();
         // Fenced code: the surface under the whole row, syntax colours on it.
-        assert_eq!(fenced.style.bg, Some(super::theme::code_bg()), "{theme:?}");
+        assert_eq!(fenced.style.bg, Some(surface), "{theme:?}");
         let mermaid = rows
             .iter()
             .find(|line| line.spans.iter().any(|s| s.content.contains("开始")))
@@ -3865,7 +3869,7 @@ fn light_and_dark_themes_pair_every_surface_with_a_readable_foreground() {
 
         // A failure keeps its exit code in the error colour; its time is secondary.
         let head = exec
-            .lines(80, Detail::Folded)
+            .lines(80, None, Detail::Folded)
             .into_iter()
             .find(|line| line.to_string().contains("cargo test"))
             .unwrap();

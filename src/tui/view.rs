@@ -127,15 +127,15 @@ pub fn plan(app: &App, size: Size) -> Plan {
         .max(3);
     // The editor keeps at least one row; the tab bar and the status bar
     // keep theirs.
+    let dynamic = dynamic_line(app, bw);
+    let dyn_rows = u16::from(dynamic.is_some());
+    let available = limit.saturating_sub(2 + dyn_rows + hints);
     let input_height = app
         .editor
         .height(bw, size.height)
         .max(1)
-        .min(limit.saturating_sub(2).max(1));
-    let dynamic = dynamic_line(app, bw);
-    let dyn_rows = u16::from(dynamic.is_some());
-    // The tab bar, optional dynamic line, status bar and hint line.
-    let mut room = limit.saturating_sub(input_height + 2 + dyn_rows);
+        .min(available.max(1));
+    let mut room = available.saturating_sub(input_height);
 
     let (popup, options, ask_box) = match app.popups.last() {
         Some(Popup::Ask(ask)) => ask_lines(ask, bw, room, size.height),
