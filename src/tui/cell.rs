@@ -92,6 +92,18 @@ pub enum Cell {
     Compaction(String),
     Notice(String),
     Error(String),
+    Table {
+        title: Option<String>,
+        columns: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
+    Panel {
+        id: String,
+        revision: u64,
+        title: String,
+        body: String,
+        actions: Vec<String>,
+    },
 }
 
 /// An execution that has finished.
@@ -503,6 +515,83 @@ impl Cell {
                     )
                 })
                 .collect(),
+            Self::Table {
+                title,
+                columns,
+                rows,
+            } => {
+                let escape =
+                    |cell: &str| cell.replace('|', "\\|").replace(['\r', '\n', '\x1b'], " ");
+                let mut md = String::new();
+                if !columns.is_empty() {
+                    md.push('|');
+                    for col in columns {
+                        md.push(' ');
+                        md.push_str(&escape(col));
+                        md.push_str(" |");
+                    }
+                    md.push('\n');
+                    md.push('|');
+                    for _ in columns {
+                        md.push_str(" --- |");
+                    }
+                    md.push('\n');
+                    for row in rows {
+                        md.push('|');
+                        for idx in 0..columns.len() {
+                            let val = row.get(idx).map(String::as_str).unwrap_or_default();
+                            md.push(' ');
+                            md.push_str(&escape(val));
+                            md.push_str(" |");
+                        }
+                        md.push('\n');
+                    }
+                }
+                let mut lines = Vec::new();
+                if let Some(title) = title.as_deref().filter(|s| !s.is_empty()) {
+                    lines.push(Line::styled(
+                        title.replace(['\r', '\n', '\x1b'], " "),
+                        theme::accent().add_modifier(Modifier::BOLD),
+                    ));
+                }
+                lines.extend(markdown::render(
+                    md.trim_end(),
+                    width.saturating_sub(BAR_WIDTH),
+                    height,
+                ));
+                separated(card(lines, theme::palette().accent))
+            }
+            Self::Panel {
+                revision,
+                title,
+                body,
+                actions,
+                ..
+            } => {
+                let mut lines = vec![Line::from(vec![
+                    Span::styled(
+                        title.replace(['\r', '\n', '\x1b'], " "),
+                        theme::accent().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!("  r{revision}"), theme::muted()),
+                ])];
+                if !body.trim().is_empty() {
+                    lines.extend(markdown::render(
+                        body.trim_end(),
+                        width.saturating_sub(BAR_WIDTH),
+                        height,
+                    ));
+                }
+                if !actions.is_empty() {
+                    let row = actions
+                        .iter()
+                        .map(|label| format!("[{}]", label.replace(['\r', '\n', '\x1b'], " ")))
+                        .collect::<Vec<_>>()
+                        .join("  ");
+                    lines.push(Line::styled(row, theme::muted()));
+                }
+                separated(card(lines, theme::palette().accent))
+            }
         }
     }
 }

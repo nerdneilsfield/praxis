@@ -5643,3 +5643,173 @@ async fn ui_select_form_table_panel_and_legacy_ask_user() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn form_decision_rejects_missing_or_malformed_answers_without_consuming() -> Result<()> {
+    use praxis::rpc::types::QuestionAnswer;
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-i1-guard",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let call = |id: &str, code: String| json!([{"type": "function_call", "name": "python", "call_id": id, "arguments": json!({"code": code}).to_string()}]);
+    let turn: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: workspace.display().to_string(),
+                turn: TurnOp::Message("validate form decision".into()),
+                session_id: None,
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(config_path.display().to_string()),
+                client_msg_id: None,
+                origin: None,
+                images: Vec::new(),
+            },
+        )
+        .await?;
+    let session = turn.session_id.clone();
+    let mut sub = client.subscribe_session(&session, 0).await?;
+    gateway.next_request().await?;
+    gateway.respond(call(
+        "frm",
+        "vals = await praxis.ui.form('参数', [{'name': 'epochs', 'label': '轮数', 'type': 'number', 'required': True}, {'name': 'note', 'label': '备注', 'type': 'text', 'required': True}])\n\
+         print('OK=' + str(vals['epochs']) + ':' + vals['note'])\n"
+            .into(),
+    ))?;
+    let opened = wait_decision(&mut sub, &turn.turn_id).await?;
+    let decision_id = opened["decision_id"].as_str().unwrap().to_owned();
+
+    // 1. accepted=true with answers=None must fail without consuming the decision.
+    let err_none = client
+        .request::<_, DecisionAnswerResult>(
+            "decision/answer",
+            DecisionAnswerParams {
+                session_id: session.clone(),
+                decision_id: decision_id.clone(),
+                accepted: true,
+                answers: None,
+                origin: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err_none.to_string().contains("requires answers"),
+        "{err_none}"
+    );
+
+    // 2. Wrong answer count must fail without consuming.
+    let err_len = client
+        .request::<_, DecisionAnswerResult>(
+            "decision/answer",
+            DecisionAnswerParams {
+                session_id: session.clone(),
+                decision_id: decision_id.clone(),
+                accepted: true,
+                answers: Some(Vec::new()),
+                origin: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err_len.to_string().contains("expected 1 answers"),
+        "{err_len}"
+    );
+
+    // 3. Missing values object must fail without consuming.
+    let err_vals = client
+        .request::<_, DecisionAnswerResult>(
+            "decision/answer",
+            DecisionAnswerParams {
+                session_id: session.clone(),
+                decision_id: decision_id.clone(),
+                accepted: true,
+                answers: Some(vec![QuestionAnswer {
+                    choices: Vec::new(),
+                    text: None,
+                    values: None,
+                }]),
+                origin: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err_vals.to_string().contains("values"), "{err_vals}");
+
+    // 4. Required blank text must fail without consuming.
+    let mut blank = serde_json::Map::new();
+    blank.insert("epochs".into(), json!(42));
+    blank.insert("note".into(), json!("   "));
+    let err_blank = client
+        .request::<_, DecisionAnswerResult>(
+            "decision/answer",
+            DecisionAnswerParams {
+                session_id: session.clone(),
+                decision_id: decision_id.clone(),
+                accepted: true,
+                answers: Some(vec![QuestionAnswer {
+                    choices: Vec::new(),
+                    text: None,
+                    values: Some(blank),
+                }]),
+                origin: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err_blank.to_string().contains("required"), "{err_blank}");
+
+    // 5. Valid submission still succeeds because none of the above consumed the decision.
+    let mut good = serde_json::Map::new();
+    good.insert("epochs".into(), json!(42));
+    good.insert("note".into(), json!("ok"));
+    let res: DecisionAnswerResult = client
+        .request(
+            "decision/answer",
+            DecisionAnswerParams {
+                session_id: session.clone(),
+                decision_id: decision_id.clone(),
+                accepted: true,
+                answers: Some(vec![QuestionAnswer {
+                    choices: Vec::new(),
+                    text: None,
+                    values: Some(good),
+                }]),
+                origin: None,
+            },
+        )
+        .await?;
+    assert!(res.resolved);
+
+    // 6. Follow-up accepted=true with answers=None returns already_resolved, not invalid.
+    let dup = client
+        .request::<_, DecisionAnswerResult>(
+            "decision/answer",
+            DecisionAnswerParams {
+                session_id: session,
+                decision_id,
+                accepted: true,
+                answers: None,
+                origin: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(dup.to_string().contains("already_resolved"), "{dup}");
+
+    let req = gateway.next_request().await?;
+    assert!(call_output(&req)?.contains("OK=42:ok"), "{req}");
+    gateway.respond(final_answer("done"))?;
+    wait_turn_finished(&mut sub, &turn.turn_id).await?;
+    Ok(())
+}

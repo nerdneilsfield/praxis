@@ -297,15 +297,21 @@ fn bottom(app: &mut App, plan: &Plan, area: Rect, mut y: u16, buffer: &mut Buffe
     if plan.ask_box > 0
         && let Some(Popup::Ask(ask)) = app.popups.last_mut()
     {
-        let placeholder = if ask.item().text_only() {
-            "输入答案"
+        let placeholder = if ask.item().is_form() {
+            ask.item()
+                .fields
+                .get(ask.pick().focus)
+                .map(|field| field.label.clone())
+                .unwrap_or_else(|| "输入值".to_owned())
+        } else if ask.item().text_only() {
+            "输入答案".to_owned()
         } else {
-            "其他"
+            "其他".to_owned()
         };
         ask.editor.render(
             Rect::new(area.x + plan.bx, y, plan.bw, plan.ask_box),
             buffer,
-            placeholder,
+            &placeholder,
         );
         y += plan.ask_box;
     }
@@ -828,6 +834,9 @@ fn hint_line(app: &App, width: u16) -> Line<'static> {
     let (items, _) = app.menu_items();
     let keys = match app.popups.last() {
         Some(Popup::Confirm(_)) => "y 接受 · n/Esc 拒绝 · PgUp/PgDn 滚动",
+        Some(Popup::Ask(ask)) if ask.item().is_form() => {
+            "↑↓/Tab 字段 · ←→ 选项 · Ctrl+S 提交 · Esc 拒绝"
+        }
         Some(Popup::Ask(ask)) if ask.typing && ask.item().text_only() => {
             "输入答案 · Enter 确定 · Shift+Enter 换行 · Alt+E 切换高度 · Esc 拒绝回答"
         }
@@ -1410,64 +1419,129 @@ fn ask_lines(
         .collect();
     // Option text is indented past the cursor and the mark.
     let inner = width.saturating_sub(6).max(1);
-    for index in 0..=item.options.len() {
-        // The text box is drawn under these rows, not as one of them.
-        if box_height > 0 && index == item.options.len() {
-            continue;
+    if item.is_form() {
+        for (index, field) in item.fields.iter().enumerate() {
+            let focused = pick.focus == index;
+            let raw = pick
+                .form_values
+                .get(index)
+                .map(String::as_str)
+                .unwrap_or_default();
+            let display = match &field.kind {
+                super::popup::FormFieldKind::Select(options) => {
+                    let lbl = options
+                        .iter()
+                        .find(|(val, lbl)| val == raw || lbl == raw)
+                        .map(|(_, lbl)| lbl.as_str())
+                        .unwrap_or(raw);
+                    format!("‹ {lbl} ›")
+                }
+                _ if raw.is_empty() => "(空)".to_owned(),
+                _ => raw.to_owned(),
+            };
+            let req = if field.required { "*" } else { "" };
+            let head = format!("{} {}{req}: ", if focused { "›" } else { " " }, field.label);
+            let line = Line::from(vec![
+                Span::styled(
+                    head,
+                    if focused {
+                        theme::accent().add_modifier(Modifier::BOLD)
+                    } else {
+                        theme::muted()
+                    },
+                ),
+                Span::raw(visible(&display)),
+            ]);
+            body.push((cut(line, width), Some(index)));
         }
-        let checked = pick.picked.get(index).copied().unwrap_or(pick.other);
-        let mark = match (item.multi, checked) {
-            _ if item.text_only() => "",
-            (true, true) => "[x] ",
-            (true, false) => "[ ] ",
-            (false, true) => "(•) ",
-            (false, false) => "( ) ",
-        };
-        let selected = index == pick.cursor;
-        let mut rows = Vec::new();
-        let (text, note, muted) = match item.options.get(index) {
-            Some((label, description)) => (label.clone(), description.as_str(), false),
-            None if item.text_only() => {
-                let caret = if ask.typing { "▏" } else { "" };
-                (format!("{}{caret}", pick.text), "", false)
+        let submit_idx = item.fields.len();
+        let submit_focused = pick.focus == submit_idx;
+        let submit_line = Line::styled(
+            format!("{} [ 提交 ]", if submit_focused { "›" } else { " " }),
+            if submit_focused {
+                theme::fg(theme::palette().ok).add_modifier(Modifier::BOLD)
+            } else {
+                theme::bold()
+            },
+        );
+        body.push((submit_line, Some(submit_idx)));
+        if let Some(error) = &pick.form_error {
+            body.push((
+                cut(
+                    Line::styled(
+                        format!("  ✗ {}", visible(error)),
+                        theme::fg(theme::palette().error),
+                    ),
+                    width,
+                ),
+                None,
+            ));
+        }
+    } else {
+        for index in 0..=item.options.len() {
+            // The text box is drawn under these rows, not as one of them.
+            if box_height > 0 && index == item.options.len() {
+                continue;
             }
-            None if ask.typing => (format!("其他：{}▏", pick.text), "", false),
-            None if pick.text.is_empty() => ("其他（自由输入）".to_owned(), "", true),
-            None => (format!("其他：{}", pick.text), "", false),
-        };
-        for (number, row) in wrap(&text, inner).into_iter().enumerate() {
-            let lead = match (number, selected) {
-                (0, true) => format!("› {mark}"),
-                (0, false) => format!("  {mark}"),
-                _ => " ".repeat(6),
+            let checked = pick.picked.get(index).copied().unwrap_or(pick.other);
+            let mark = match (item.multi, checked) {
+                _ if item.text_only() => "",
+                (true, true) => "[x] ",
+                (true, false) => "[ ] ",
+                (false, true) => "(•) ",
+                (false, false) => "( ) ",
             };
-            let style = if muted {
-                theme::muted()
-            } else {
-                Style::default()
+            let selected = index == pick.cursor;
+            let mut rows = Vec::new();
+            let (text, note, muted) = match item.options.get(index) {
+                Some((label, description)) => (label.clone(), description.as_str(), false),
+                None if item.text_only() => {
+                    let caret = if ask.typing { "▏" } else { "" };
+                    (format!("{}{caret}", pick.text), "", false)
+                }
+                None if ask.typing => (format!("其他：{}▏", pick.text), "", false),
+                None if pick.text.is_empty() => ("其他（自由输入）".to_owned(), "", true),
+                None => (format!("其他：{}", pick.text), "", false),
             };
-            rows.push(Line::from(vec![Span::raw(lead), Span::styled(row, style)]));
+            for (number, row) in wrap(&text, inner).into_iter().enumerate() {
+                let lead = match (number, selected) {
+                    (0, true) => format!("› {mark}"),
+                    (0, false) => format!("  {mark}"),
+                    _ => " ".repeat(6),
+                };
+                let style = if muted {
+                    theme::muted()
+                } else {
+                    Style::default()
+                };
+                rows.push(Line::from(vec![Span::raw(lead), Span::styled(row, style)]));
+            }
+            for row in wrap(note, inner) {
+                rows.push(Line::from(vec![
+                    Span::raw(" ".repeat(6)),
+                    Span::styled(row, theme::muted()),
+                ]));
+            }
+            body.extend(rows.into_iter().map(|line| {
+                let line = if selected {
+                    line.style(theme::selected())
+                } else {
+                    line
+                };
+                (line, Some(index))
+            }));
         }
-        for row in wrap(note, inner) {
-            rows.push(Line::from(vec![
-                Span::raw(" ".repeat(6)),
-                Span::styled(row, theme::muted()),
-            ]));
-        }
-        body.extend(rows.into_iter().map(|line| {
-            let line = if selected {
-                line.style(theme::selected())
-            } else {
-                line
-            };
-            (line, Some(index))
-        }));
     }
     let max = body.len().saturating_sub(height);
     let mut start = ask.top.get().min(max);
     if ask.follow {
+        let target = if item.is_form() {
+            pick.focus
+        } else {
+            pick.cursor
+        };
         let rows: Vec<usize> = (0..body.len())
-            .filter(|&row| body[row].1 == Some(pick.cursor))
+            .filter(|&row| body[row].1 == Some(target))
             .collect();
         if let (Some(&first), Some(&last)) = (rows.first(), rows.last()) {
             if last >= start + height {

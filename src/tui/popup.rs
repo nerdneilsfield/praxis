@@ -28,7 +28,26 @@ pub enum ConfirmKind {
     Escalate,
 }
 
-/// One question of `praxis.ask_user`.
+/// Field type of a `type: "form"` question inside `praxis.ui.form`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FormFieldKind {
+    Text,
+    Number,
+    /// `(value, label)` pairs.
+    Select(Vec<(String, String)>),
+}
+
+/// One field of a `type: "form"` question.
+#[derive(Clone, Debug)]
+pub struct FormField {
+    pub name: String,
+    pub label: String,
+    pub kind: FormFieldKind,
+    pub required: bool,
+    pub default: String,
+}
+
+/// One question of `praxis.ask_user` / `praxis.ui.select` / `praxis.ui.form`.
 #[derive(Clone)]
 pub struct Item {
     pub question: String,
@@ -36,12 +55,18 @@ pub struct Item {
     /// Label and description of each option. "Other" comes after them.
     pub options: Vec<(String, String)>,
     pub multi: bool,
+    /// Structured fields when `type == "form"`.
+    pub fields: Vec<FormField>,
 }
 
 impl Item {
-    /// A question without options is a text box: it opens typing.
+    /// A question without options and without form fields is a text box: it opens typing.
     pub fn text_only(&self) -> bool {
-        self.options.is_empty()
+        self.fields.is_empty() && self.options.is_empty()
+    }
+
+    pub fn is_form(&self) -> bool {
+        !self.fields.is_empty()
     }
 }
 
@@ -69,16 +94,79 @@ impl Question {
             .as_array()
             .into_iter()
             .flatten()
-            .map(|item| Item {
-                question: text(&item["question"]),
-                header: item["header"].as_str().map(str::to_owned),
-                options: item["options"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|option| (text(&option["label"]), text(&option["description"])))
-                    .collect(),
-                multi: item["multi"] == true,
+            .map(|item| {
+                let fields = if item["type"].as_str() == Some("form") {
+                    item["fields"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|field| {
+                            let name = text(&field["name"]);
+                            let label = field["label"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&name)
+                                .to_owned();
+                            let kind = match field["type"].as_str().unwrap_or("text") {
+                                "number" => FormFieldKind::Number,
+                                "select" => {
+                                    let opts = field["options"]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                        .map(|opt| {
+                                            if let Some(s) = opt.as_str() {
+                                                (s.to_owned(), s.to_owned())
+                                            } else {
+                                                let val = opt["value"]
+                                                    .as_str()
+                                                    .or(opt["label"].as_str())
+                                                    .unwrap_or_default()
+                                                    .to_owned();
+                                                let lbl = opt["label"]
+                                                    .as_str()
+                                                    .or(opt["value"].as_str())
+                                                    .unwrap_or_default()
+                                                    .to_owned();
+                                                (val, lbl)
+                                            }
+                                        })
+                                        .collect();
+                                    FormFieldKind::Select(opts)
+                                }
+                                _ => FormFieldKind::Text,
+                            };
+                            let raw_default = field.get("default").or_else(|| field.get("initial"));
+                            let default = match raw_default {
+                                Some(Value::String(s)) => s.clone(),
+                                Some(Value::Number(n)) => n.to_string(),
+                                Some(Value::Bool(b)) => b.to_string(),
+                                _ => String::new(),
+                            };
+                            FormField {
+                                name,
+                                label,
+                                kind,
+                                required: field["required"] == true,
+                                default,
+                            }
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                Item {
+                    question: text(&item["question"]),
+                    header: item["header"].as_str().map(str::to_owned),
+                    options: item["options"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|option| (text(&option["label"]), text(&option["description"])))
+                        .collect(),
+                    multi: item["multi"] == true,
+                    fields,
+                }
             })
             .collect();
         let (kind, path) = if payload["kind"] == "undo" {
@@ -157,6 +245,12 @@ pub struct Pick {
     pub other: bool,
     pub text: String,
     pub done: bool,
+    /// Active field index for `type: "form"` (`fields.len()` is submit).
+    pub focus: usize,
+    /// Current raw values for each field in a `type: "form"` question.
+    pub form_values: Vec<String>,
+    /// Inline validation error shown without closing the form or clearing values.
+    pub form_error: Option<String>,
 }
 
 /// The questions of `praxis.ask_user`, one page each. All of them are
@@ -185,9 +279,24 @@ impl Ask {
         let picks = question
             .items
             .iter()
-            .map(|item| Pick {
-                picked: vec![false; item.options.len()],
-                ..Pick::default()
+            .map(|item| {
+                let form_values = item
+                    .fields
+                    .iter()
+                    .map(|field| match &field.kind {
+                        FormFieldKind::Select(opts)
+                            if field.default.is_empty() && field.required =>
+                        {
+                            opts.first().map(|(v, _)| v.clone()).unwrap_or_default()
+                        }
+                        _ => field.default.clone(),
+                    })
+                    .collect();
+                Pick {
+                    picked: vec![false; item.options.len()],
+                    form_values,
+                    ..Pick::default()
+                }
             })
             .collect();
         let mut ask = Self {
@@ -214,6 +323,9 @@ impl Ask {
 
     pub fn key(&mut self, key: KeyEvent) -> Answered {
         let page = self.page;
+        if self.item().is_form() {
+            return self.form_key(key);
+        }
         let multi = self.item().multi;
         if self.typing {
             let text_only = self.question.items[page].text_only();
@@ -293,8 +405,23 @@ impl Ask {
         None
     }
 
-    /// A click on option `index` of the shown question.
+    /// A click on option `index` (or form field / submit row) of the shown question.
     pub fn click(&mut self, index: usize) -> Answered {
+        if self.item().is_form() {
+            let count = self.item().fields.len();
+            self.sync_form_editor();
+            if index >= count {
+                return self.submit_form();
+            }
+            let same = self.picks[self.page].focus == index;
+            self.picks[self.page].focus = index;
+            self.load_form_editor();
+            if same && matches!(self.item().fields[index].kind, FormFieldKind::Select(_)) {
+                self.cycle_form_select(1);
+            }
+            self.follow = true;
+            return None;
+        }
         if self.typing {
             return None;
         }
@@ -308,6 +435,15 @@ impl Ask {
     }
 
     pub fn paste(&mut self, text: &str) {
+        if self.item().is_form() {
+            let focus = self.picks[self.page].focus;
+            if self.typing && focus < self.item().fields.len() {
+                self.editor.paste(text);
+                self.picks[self.page].form_values[focus] = self.editor.text();
+                self.picks[self.page].form_error = None;
+            }
+            return;
+        }
         if self.typing {
             self.editor.paste(text);
             self.picks[self.page].text = self.editor.text();
@@ -321,16 +457,195 @@ impl Ask {
     }
 
     fn show(&mut self, page: usize) {
-        if self.typing {
+        if self.item().is_form() {
+            self.sync_form_editor();
+        } else if self.typing {
             self.picks[self.page].text = self.editor.expanded();
         }
         self.page = page;
-        self.top.set(0);
-        self.follow = false;
         self.typing = false;
-        if self.item().text_only() {
-            self.type_other();
+        if self.item().is_form() {
+            self.load_form_editor();
+            self.follow = true;
+        } else {
+            self.top.set(0);
+            self.follow = false;
+            if self.item().text_only() {
+                self.type_other();
+            }
         }
+    }
+
+    fn sync_form_editor(&mut self) {
+        if !self.typing {
+            return;
+        }
+        let focus = self.picks[self.page].focus;
+        if focus < self.item().fields.len() {
+            self.picks[self.page].form_values[focus] = self.editor.expanded();
+        }
+    }
+
+    fn load_form_editor(&mut self) {
+        let focus = self.picks[self.page].focus;
+        if let Some(field) = self.question.items[self.page].fields.get(focus)
+            && !matches!(field.kind, FormFieldKind::Select(_))
+        {
+            let value = self.picks[self.page]
+                .form_values
+                .get(focus)
+                .cloned()
+                .unwrap_or_default();
+            self.editor.set(&value);
+            self.typing = true;
+        } else {
+            self.typing = false;
+        }
+    }
+
+    fn cycle_form_select(&mut self, step: isize) {
+        let focus = self.picks[self.page].focus;
+        let Some(FormField {
+            kind: FormFieldKind::Select(options),
+            ..
+        }) = self.question.items[self.page].fields.get(focus)
+        else {
+            return;
+        };
+        if options.is_empty() {
+            return;
+        }
+        let current = &self.picks[self.page].form_values[focus];
+        let pos = options
+            .iter()
+            .position(|(val, lbl)| val == current || lbl == current)
+            .unwrap_or(0) as isize;
+        let next = (pos + step).rem_euclid(options.len() as isize) as usize;
+        self.picks[self.page].form_values[focus] = options[next].0.clone();
+        self.picks[self.page].form_error = None;
+    }
+
+    fn form_key(&mut self, key: KeyEvent) -> Answered {
+        let page = self.page;
+        let count = self.question.items[page].fields.len();
+        let focus = self.picks[page].focus.min(count);
+        match key.code {
+            KeyCode::Esc => return Some(None),
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return Some(None);
+            }
+            KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return self.submit_form();
+            }
+            KeyCode::PageUp => {
+                self.scroll(-5);
+                return None;
+            }
+            KeyCode::PageDown => {
+                self.scroll(5);
+                return None;
+            }
+            KeyCode::Up | KeyCode::BackTab => {
+                self.sync_form_editor();
+                self.picks[page].focus = focus.saturating_sub(1);
+                self.load_form_editor();
+                self.follow = true;
+                return None;
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                self.sync_form_editor();
+                self.picks[page].focus = (focus + 1).min(count);
+                self.load_form_editor();
+                self.follow = true;
+                return None;
+            }
+            _ => {}
+        }
+        if focus == count {
+            if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
+                return self.submit_form();
+            }
+            return None;
+        }
+        if matches!(
+            self.question.items[page].fields[focus].kind,
+            FormFieldKind::Select(_)
+        ) {
+            match key.code {
+                KeyCode::Left => self.cycle_form_select(-1),
+                KeyCode::Right | KeyCode::Char(' ') => self.cycle_form_select(1),
+                KeyCode::Enter if key.modifiers.is_empty() => {
+                    self.picks[page].focus = (focus + 1).min(count);
+                    self.load_form_editor();
+                    self.follow = true;
+                }
+                _ => {}
+            }
+            return None;
+        }
+        if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+            self.sync_form_editor();
+            if focus + 1 >= count {
+                return self.submit_form();
+            }
+            self.picks[page].focus = focus + 1;
+            self.load_form_editor();
+            self.follow = true;
+            return None;
+        }
+        if self.typing && self.editor.key(key) {
+            self.picks[page].form_values[focus] = self.editor.text();
+            self.picks[page].form_error = None;
+        }
+        None
+    }
+
+    fn submit_form(&mut self) -> Answered {
+        let page = self.page;
+        self.sync_form_editor();
+        for (idx, field) in self.question.items[page].fields.iter().enumerate() {
+            let raw = self.picks[page]
+                .form_values
+                .get(idx)
+                .map(|s| s.trim())
+                .unwrap_or_default();
+            if raw.is_empty() {
+                if field.required {
+                    self.picks[page].focus = idx;
+                    self.picks[page].form_error = Some(format!("{} 不能为空", field.label));
+                    self.load_form_editor();
+                    self.follow = true;
+                    return None;
+                }
+                continue;
+            }
+            match &field.kind {
+                FormFieldKind::Number => {
+                    let valid =
+                        raw.parse::<i64>().is_ok() || raw.parse::<f64>().is_ok_and(f64::is_finite);
+                    if !valid {
+                        self.picks[page].focus = idx;
+                        self.picks[page].form_error = Some(format!("{} 必须是数字", field.label));
+                        self.load_form_editor();
+                        self.follow = true;
+                        return None;
+                    }
+                }
+                FormFieldKind::Select(options) => {
+                    let valid = options.iter().any(|(val, lbl)| val == raw || lbl == raw);
+                    if !valid {
+                        self.picks[page].focus = idx;
+                        self.picks[page].form_error = Some(format!("{} 选项无效", field.label));
+                        self.load_form_editor();
+                        self.follow = true;
+                        return None;
+                    }
+                }
+                FormFieldKind::Text => {}
+            }
+        }
+        self.picks[page].form_error = None;
+        self.next()
     }
 
     fn type_other(&mut self) {
@@ -382,16 +697,52 @@ impl Ask {
                     .items
                     .iter()
                     .zip(&self.picks)
-                    .map(|(item, pick)| QuestionAnswer {
-                        choices: item
-                            .options
-                            .iter()
-                            .zip(&pick.picked)
-                            .filter(|(_, picked)| **picked)
-                            .map(|((label, _), _)| label.clone())
-                            .collect(),
-                        text: pick.other.then(|| pick.text.trim().to_owned()),
-                        values: None,
+                    .map(|(item, pick)| {
+                        if item.is_form() {
+                            let mut values = serde_json::Map::new();
+                            for (idx, field) in item.fields.iter().enumerate() {
+                                let raw = pick
+                                    .form_values
+                                    .get(idx)
+                                    .map(|s| s.trim())
+                                    .unwrap_or_default();
+                                if raw.is_empty() {
+                                    continue;
+                                }
+                                let value = match &field.kind {
+                                    FormFieldKind::Number => {
+                                        if let Ok(int) = raw.parse::<i64>() {
+                                            Value::Number(int.into())
+                                        } else if let Ok(float) = raw.parse::<f64>()
+                                            && let Some(num) = serde_json::Number::from_f64(float)
+                                        {
+                                            Value::Number(num)
+                                        } else {
+                                            Value::String(raw.to_owned())
+                                        }
+                                    }
+                                    _ => Value::String(raw.to_owned()),
+                                };
+                                values.insert(field.name.clone(), value);
+                            }
+                            QuestionAnswer {
+                                choices: Vec::new(),
+                                text: None,
+                                values: Some(values),
+                            }
+                        } else {
+                            QuestionAnswer {
+                                choices: item
+                                    .options
+                                    .iter()
+                                    .zip(&pick.picked)
+                                    .filter(|(_, picked)| **picked)
+                                    .map(|((label, _), _)| label.clone())
+                                    .collect(),
+                                text: pick.other.then(|| pick.text.trim().to_owned()),
+                                values: None,
+                            }
+                        }
                     })
                     .collect(),
             )),
