@@ -242,9 +242,20 @@ pub(crate) enum Request {
         wake: bool,
         #[serde(default)]
         once: bool,
+        #[serde(default)]
+        source_id: Option<String>,
+        #[serde(default)]
+        prompt: Option<String>,
     },
     #[serde(rename = "session.unwatch")]
-    SessionUnwatch { session: String },
+    SessionUnwatch {
+        #[serde(default)]
+        session: Option<String>,
+        #[serde(default)]
+        watch: Option<String>,
+    },
+    #[serde(rename = "session.watches")]
+    SessionWatches,
     #[serde(rename = "process.start")]
     ProcessStart { command: String },
     #[serde(rename = "process.read")]
@@ -841,6 +852,7 @@ pub(crate) fn code_of(message: &str) -> &'static str {
         || message.starts_with("unknown job ")
         || message.starts_with("unknown artifact ")
         || message.starts_with("unknown panel ")
+        || message.starts_with("unknown watch ")
         || message.starts_with("unknown MCP server ")
         || message.starts_with("unknown todo id ")
         || message == "Query returned no rows"

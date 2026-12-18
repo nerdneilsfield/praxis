@@ -5813,3 +5813,458 @@ async fn form_decision_rejects_missing_or_malformed_answers_without_consuming() 
     wait_turn_finished(&mut sub, &turn.turn_id).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn w2_scoped_watches_dedup_notify_cancel_and_restart() -> Result<()> {
+    use praxis::rpc::types::{JobInfo, JobsGetParams, SessionWatchesParams, SessionWatchesResult};
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let sock = daemon::socket_path(&state);
+    let client = RpcClient::connect_unix(
+        &sock,
+        "praxis-w2-watch-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let status: praxis::rpc::types::DaemonStatusResult = client
+        .request(
+            "daemon/status",
+            praxis::rpc::types::DaemonStatusParams::default(),
+        )
+        .await?;
+    let old_pid = status.pid as i32;
+
+    let ws_str = workspace.display().to_string();
+    let cfg_str = config_path.display().to_string();
+    let call = |id: &str, code: String| {
+        json!([{
+            "type": "function_call",
+            "name": "python",
+            "call_id": id,
+            "arguments": json!({"code": code}).to_string()
+        }])
+    };
+    let create = || {
+        client.request::<_, SessionCreateResult>(
+            "session/create",
+            SessionCreateParams {
+                workspace: ws_str.clone(),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str.clone()),
+                origin: None,
+            },
+        )
+    };
+    let holder = create().await?.session_id;
+    let target = create().await?.session_id;
+    let mut holder_sub = client.subscribe_session(&holder, 0).await?;
+    let mut target_sub = client.subscribe_session(&target, 0).await?;
+
+    // Start a real job on target so we can watch its exact id and confirm unwatch doesn't stop it.
+    let target_start: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: ws_str.clone(),
+                turn: TurnOp::Message("start watched job".into()),
+                session_id: Some(target.clone()),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str.clone()),
+                client_msg_id: None,
+                origin: None,
+                images: Vec::new(),
+            },
+        )
+        .await?;
+    gateway.next_request().await?;
+    let release_path = workspace.join("release_job");
+    gateway.respond(call(
+        "start_jobs",
+        format!(
+            "j_skip = await praxis.jobs.start('echo unrelated', name='skip', wake=False)\n\
+             await j_skip.wait(timeout=10)\n\
+             j_watch = await praxis.jobs.start('while [ ! -f release_job ]; do sleep 0.05; done; echo watched-ok', name='watched', wake=False)\n\
+             print('JOB_IDS', j_skip.id, j_watch.id)\n"
+        ),
+    ))?;
+    let req = gateway.next_request().await?;
+    let out: Value = serde_json::from_str(&call_output(&req)?)?;
+    assert_eq!(out["exitCode"], 0, "{out}");
+    let ids_line = out["output"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .find(|l| l.starts_with("JOB_IDS "))
+        .unwrap()
+        .to_owned();
+    let mut parts = ids_line.split_whitespace().skip(1);
+    let _skip_job_id = parts.next().unwrap().to_owned();
+    let watch_job_id = parts.next().unwrap().to_owned();
+    gateway.respond(final_answer("jobs started"))?;
+    wait_turn_finished(&mut target_sub, &target_start.turn_id).await?;
+
+    // Register multiple independent scoped watches on holder targeting target, then cancel one.
+    let holder_turn1: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: ws_str.clone(),
+                turn: TurnOp::Message("register watches".into()),
+                session_id: Some(holder.clone()),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str.clone()),
+                client_msg_id: None,
+                origin: None,
+                images: Vec::new(),
+            },
+        )
+        .await?;
+    gateway.next_request().await?;
+    gateway.respond(call(
+        "reg_watches",
+        format!(
+            "t = praxis.session({target:?})\n\
+             w_report = await t.watch(on=['agent_report'], wake=True, once=True, prompt='REVIEW_REPORT')\n\
+             w_result = await t.watch(on=['result_published'], wake=False, once=False, prompt='RESULT_NOTE')\n\
+             w_job = await t.watch(on=['job_exited'], wake=False, once=False, source_id={watch_job_id:?}, prompt='JOB_MATCHED')\n\
+             w_cancel = await t.watch(on=['job_exited'], wake=True, once=False, source_id={watch_job_id:?}, prompt='SHOULD_NOT_FIRE')\n\
+             before = await praxis.watches()\n\
+             await t.unwatch(watch_id=w_cancel)\n\
+             await t.unwatch()\n\
+             after = await praxis.watches()\n\
+             print('WATCHES', len(before), len(after), w_report, w_result, w_job, w_cancel)\n"
+        ),
+    ))?;
+    let req = gateway.next_request().await?;
+    let out: Value = serde_json::from_str(&call_output(&req)?)?;
+    assert_eq!(out["exitCode"], 0, "{out}");
+    let line = out["output"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .find(|l| l.starts_with("WATCHES "))
+        .unwrap()
+        .to_owned();
+    let cols: Vec<&str> = line.split_whitespace().collect();
+    assert_eq!(cols[1], "4", "{line}");
+    assert_eq!(cols[2], "3", "{line}");
+    let w_report = cols[3].to_owned();
+    let w_result = cols[4].to_owned();
+    let w_job = cols[5].to_owned();
+    let w_cancel = cols[6].to_owned();
+    gateway.respond(final_answer("watching"))?;
+    wait_turn_finished(&mut holder_sub, &holder_turn1.turn_id).await?;
+    fs::write(&release_path, "go\n")?;
+
+    // Publish two agent_reports and one result on target.
+    let target_turn2: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: ws_str.clone(),
+                turn: TurnOp::Message("emit reports and result".into()),
+                session_id: Some(target.clone()),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str.clone()),
+                client_msg_id: None,
+                origin: None,
+                images: Vec::new(),
+            },
+        )
+        .await?;
+    gateway.next_request().await?;
+    gateway.respond(call(
+        "emit",
+        "await praxis.submit_report('first report', validation='ok', blockers='none')\n\
+         await praxis.submit_report('second report', validation='ok', blockers='none')\n\
+         await praxis.publish('W2 artifact', text='summary', files=[(b'hello', 'note.txt')])\n"
+            .into(),
+    ))?;
+    let mut answered_target = false;
+    let mut wake_text = None;
+    for _ in 0..2 {
+        let next = gateway.next_request().await?;
+        let text = next.to_string();
+        if !answered_target && !text.contains("REVIEW_REPORT") {
+            let emit_out: Value = serde_json::from_str(&call_output(&next)?)?;
+            assert_eq!(emit_out["exitCode"], 0, "{emit_out}");
+            gateway.respond(final_answer("emitted"))?;
+            answered_target = true;
+        } else if wake_text.is_none() && text.contains("REVIEW_REPORT") {
+            wake_text = Some(text);
+            gateway.respond(final_answer("handled report"))?;
+        } else {
+            return Err(format!("unexpected gateway request: {text}").into());
+        }
+    }
+    let wake_text = wake_text.expect("expected w_report wake request");
+    assert!(wake_text.contains("first report"), "{wake_text}");
+    wait_turn_finished(&mut target_sub, &target_turn2.turn_id).await?;
+
+    // Wait until result_published notice and job_exited notice both arrive without extra wakes.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_result = false;
+    let mut saw_job = false;
+    while Instant::now() < deadline {
+        let hist: SessionHistoryResult = client
+            .request(
+                "session/history",
+                SessionHistoryParams {
+                    session_id: holder.clone(),
+                    after: 0,
+                    limit: None,
+                    origin: None,
+                },
+            )
+            .await?;
+        let notices: Vec<_> = hist
+            .events
+            .iter()
+            .filter(|e| e.kind == "session_notice")
+            .collect();
+        saw_result = notices.iter().any(|e| {
+            e.payload["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("RESULT_NOTE"))
+        });
+        saw_job = notices.iter().any(|e| {
+            e.payload["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("JOB_MATCHED") && t.contains(&watch_job_id))
+        });
+        if saw_result && saw_job {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(saw_result, "missing result_published session_notice");
+    assert!(saw_job, "missing job_exited session_notice");
+
+    // Unwatching w_cancel must not stop the real job.
+    let job_after: JobInfo = client
+        .request(
+            "jobs/get",
+            JobsGetParams {
+                job_id: watch_job_id.clone(),
+                session_id: Some(target.clone()),
+                caller: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert_eq!(job_after.state, "succeeded", "{job_after:?}");
+
+    // Wait briefly and re-read history to confirm no duplicate delivery or second wake.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let hist_before_restart: SessionHistoryResult = client
+        .request(
+            "session/history",
+            SessionHistoryParams {
+                session_id: holder.clone(),
+                after: 0,
+                limit: None,
+                origin: None,
+            },
+        )
+        .await?;
+    let turn_starts = hist_before_restart
+        .events
+        .iter()
+        .filter(|e| e.kind == "turn_started")
+        .count();
+    let steered = hist_before_restart
+        .events
+        .iter()
+        .filter(|e| e.kind == "inbox_steered")
+        .count();
+    let result_notices = hist_before_restart
+        .events
+        .iter()
+        .filter(|e| {
+            e.kind == "session_notice"
+                && e.payload["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("RESULT_NOTE"))
+        })
+        .count();
+    let job_notices = hist_before_restart
+        .events
+        .iter()
+        .filter(|e| {
+            e.kind == "session_notice"
+                && e.payload["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("JOB_MATCHED"))
+        })
+        .count();
+    let cancel_notices = hist_before_restart
+        .events
+        .iter()
+        .filter(|e| {
+            e.payload["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("SHOULD_NOT_FIRE"))
+        })
+        .count();
+    assert_eq!(turn_starts, 2, "expected initial turn + single report wake");
+    assert_eq!(steered, 0, "notify-only watches must not steer");
+    assert_eq!(result_notices, 1, "result notice must fire once");
+    assert_eq!(job_notices, 1, "job notice must match only target job");
+    assert_eq!(cancel_notices, 0, "cancelled watch must not fire");
+
+    let listed: SessionWatchesResult = client
+        .request(
+            "session/watches",
+            SessionWatchesParams {
+                session_id: holder.clone(),
+                origin: None,
+            },
+        )
+        .await?;
+    let ids: Vec<_> = listed.watches.iter().map(|w| w.id.as_str()).collect();
+    assert!(!ids.contains(&w_report.as_str()), "{ids:?}");
+    assert!(!ids.contains(&w_cancel.as_str()), "{ids:?}");
+    assert!(ids.contains(&w_result.as_str()), "{ids:?}");
+    assert!(ids.contains(&w_job.as_str()), "{ids:?}");
+    assert!(listed.watches.iter().all(|w| w.scoped));
+
+    drop(holder_sub);
+    drop(target_sub);
+    drop(client);
+
+    // Unclean restart: already-delivered events must not re-fire, and w_result stays active.
+    unsafe { libc::kill(old_pid, libc::SIGKILL) };
+    for _ in 0..50 {
+        if unsafe { libc::kill(old_pid, 0) } != 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _ = std::fs::remove_file(&sock);
+    let _guard2 = spawn_daemon(&state, &config_path)?;
+    let client2 = RpcClient::connect_unix(
+        &sock,
+        "praxis-w2-watch-test-2",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let hist_after_restart: SessionHistoryResult = client2
+        .request(
+            "session/history",
+            SessionHistoryParams {
+                session_id: holder.clone(),
+                after: 0,
+                limit: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert_eq!(
+        hist_after_restart
+            .events
+            .iter()
+            .filter(|e| e.kind == "session_notice"
+                && e.payload["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("RESULT_NOTE")))
+            .count(),
+        1,
+        "restart must not duplicate delivered result notice"
+    );
+    assert_eq!(
+        hist_after_restart
+            .events
+            .iter()
+            .filter(|e| e.kind == "session_notice"
+                && e.payload["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("JOB_MATCHED")))
+            .count(),
+        1,
+        "restart must not duplicate delivered job notice"
+    );
+    assert_eq!(
+        hist_after_restart
+            .events
+            .iter()
+            .filter(|e| e.kind == "turn_started")
+            .count(),
+        2,
+        "restart must not wake again"
+    );
+
+    // A new result_published after restart still triggers the surviving w_result watch.
+    let mut target_sub2 = client2.subscribe_session(&target, 0).await?;
+    let target_turn3: TurnStartResult = client2
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: ws_str,
+                turn: TurnOp::Message("emit post-restart result".into()),
+                session_id: Some(target),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str),
+                client_msg_id: None,
+                origin: None,
+                images: Vec::new(),
+            },
+        )
+        .await?;
+    gateway.next_request().await?;
+    gateway.respond(call(
+        "emit2",
+        "await praxis.publish('W2 after restart', text='second', files=[(b'world', 'note2.txt')])\n"
+            .into(),
+    ))?;
+    gateway.next_request().await?;
+    gateway.respond(final_answer("emitted2"))?;
+    wait_turn_finished(&mut target_sub2, &target_turn3.turn_id).await?;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut result_count = 0;
+    while Instant::now() < deadline {
+        let hist: SessionHistoryResult = client2
+            .request(
+                "session/history",
+                SessionHistoryParams {
+                    session_id: holder.clone(),
+                    after: 0,
+                    limit: None,
+                    origin: None,
+                },
+            )
+            .await?;
+        result_count = hist
+            .events
+            .iter()
+            .filter(|e| {
+                e.kind == "session_notice"
+                    && e.payload["text"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("RESULT_NOTE"))
+            })
+            .count();
+        if result_count == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(result_count, 2, "surviving watch must fire after restart");
+    Ok(())
+}

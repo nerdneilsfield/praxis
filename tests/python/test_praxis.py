@@ -1155,6 +1155,64 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
             {"op": "ui.panel", "id": "panel-1", "body": "运行中"},
         )
 
+    async def test_watch_watches_and_unwatch(self):
+        watch_rows = [{"watch_id": "w-1", "on": ["job_exited"], "source_id": "job-1"}]
+
+        def reply(request):
+            op = request[1]["op"]
+            if op == "session.watch":
+                return {"result": {"watch_id": "w-1"}}
+            if op == "session.watches":
+                return {"result": {"watches": watch_rows}}
+            if op == "session.unwatch":
+                return {"result": {}}
+            raise AssertionError(op)
+
+        session = praxis.Session("s1", wire_id="target-wire")
+        async with FakeHost(reply) as host:
+            watch_id = await session.watch(
+                on=["job_exited", "agent_report"],
+                wake=True,
+                once=True,
+                source_id="job-1",
+                prompt="check result",
+            )
+            legacy_id = await session.watch(on=["turn_finished"], wake=False)
+            listed = await praxis.watches()
+            await session.unwatch(watch_id="w-1")
+            await session.unwatch()
+
+        self.assertEqual((watch_id, legacy_id), ("w-1", "w-1"))
+        self.assertEqual(listed, watch_rows)
+        self.assertEqual(
+            host.requests[0][1],
+            {
+                "op": "session.watch",
+                "session": "target-wire",
+                "on": ["job_exited", "agent_report"],
+                "wake": True,
+                "once": True,
+                "source_id": "job-1",
+                "prompt": "check result",
+            },
+        )
+        self.assertEqual(
+            host.requests[1][1],
+            {
+                "op": "session.watch",
+                "session": "target-wire",
+                "on": ["turn_finished"],
+                "wake": False,
+                "once": False,
+            },
+        )
+        self.assertEqual(host.requests[2][1], {"op": "session.watches"})
+        self.assertEqual(host.requests[3][1], {"op": "session.unwatch", "watch": "w-1"})
+        self.assertEqual(
+            host.requests[4][1],
+            {"op": "session.unwatch", "session": "target-wire"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

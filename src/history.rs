@@ -91,6 +91,7 @@ pub(crate) const LIFECYCLE: &[&str] = &[
     "session_notice",
     "result_published",
     "ui_panel",
+    "agent_report",
 ];
 
 /// An event of the lifecycle, with the session it belongs to.
@@ -212,7 +213,7 @@ fn backfill_projects(db: &Connection) -> Result<()> {
 }
 
 /// Schema steps in order: the first creates version 3, each later one adds one.
-const MIGRATIONS: [&str; 16] = [
+const MIGRATIONS: [&str; 17] = [
     include_str!("../migrations/001.sql"),
     include_str!("../migrations/002.sql"),
     include_str!("../migrations/003.sql"),
@@ -229,12 +230,13 @@ const MIGRATIONS: [&str; 16] = [
     include_str!("../migrations/014.sql"),
     include_str!("../migrations/015.sql"),
     include_str!("../migrations/016.sql"),
+    include_str!("../migrations/017.sql"),
 ];
 
 fn connect(state: &Path) -> Result<Connection> {
     let mut db = Connection::open(state.join("history.db"))?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
-    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 18 {
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 19 {
         let _guard = MIGRATE.lock().unwrap_or_else(|e| e.into_inner());
         // WAL cannot be turned on inside a transaction.
         db.execute_batch("PRAGMA journal_mode=WAL")?;
@@ -244,8 +246,8 @@ fn connect(state: &Path) -> Result<Connection> {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let step = match tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
                 0 => 0,
-                v @ 3..=17 => v - 2,
-                18 => break,
+                v @ 3..=18 => v - 2,
+                19 => break,
                 v => return Err(format!("unsupported history schema {v}").into()),
             };
             tx.execute_batch(MIGRATIONS[step as usize])?;
@@ -1505,45 +1507,62 @@ pub(crate) fn unattended_blocked(state: &Path, session: &str) -> Result<bool> {
     Ok(limit.is_some_and(|limit| started.is_none_or(|started| limit > started)))
 }
 
-/// Replace the watch this holder has on target. The new id is returned.
-pub(crate) fn replace_watch(
-    state: &Path,
-    holder: &str,
-    target: &str,
-    on: &[String],
-    wake: bool,
-    once: bool,
-    setter_depth: u32,
-) -> Result<String> {
+pub(crate) struct NewWatch<'a> {
+    pub holder: &'a str,
+    pub target: &'a str,
+    pub on: &'a [String],
+    pub wake: bool,
+    pub once: bool,
+    pub setter_depth: u32,
+    pub source_id: Option<&'a str>,
+    pub prompt: Option<&'a str>,
+    pub scoped: bool,
+}
+
+/// Create a watch (or replace the legacy `(holder, target)` watch when `scoped` is false).
+pub(crate) fn replace_watch(state: &Path, watch: NewWatch<'_>) -> Result<String> {
     let mut db = open_state(state)?;
     let id = new_id();
-    let kinds = serde_json::to_string(on)?;
+    let kinds = serde_json::to_string(watch.on)?;
+    let now = crate::schedule::now_millis();
     let tx = db.transaction()?;
+    let last_cursor: i64 =
+        tx.query_row("SELECT COALESCE(MAX(rowid), 0) FROM events", [], |row| {
+            row.get(0)
+        })?;
+    if !watch.scoped {
+        tx.execute(
+            "DELETE FROM watches WHERE holder=?1 AND target=?2 AND scoped=0",
+            params![watch.holder, watch.target],
+        )?;
+    }
     tx.execute(
-        "DELETE FROM watches WHERE holder=?1 AND target=?2",
-        params![holder, target],
-    )?;
-    tx.execute(
-        "INSERT INTO watches(id, holder, target, on_kinds, wake, once, setter_depth) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        "INSERT INTO watches(id, holder, target, on_kinds, wake, once, setter_depth, source_id, prompt, last_cursor, created_at, scoped)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
         params![
             id,
-            holder,
-            target,
+            watch.holder,
+            watch.target,
             kinds,
-            i64::from(wake),
-            i64::from(once),
-            setter_depth
+            i64::from(watch.wake),
+            i64::from(watch.once),
+            watch.setter_depth,
+            watch.source_id,
+            watch.prompt,
+            last_cursor,
+            now,
+            i64::from(watch.scoped),
         ],
     )?;
     tx.commit()?;
     Ok(id)
 }
 
-/// Delete the watch this holder has on target. Missing is success.
+/// Delete the legacy watch this holder has on target (or all watches on target). Missing is success.
 pub(crate) fn clear_watch(state: &Path, holder: &str, target: &str) -> Result<()> {
     let db = open_state(state)?;
     db.execute(
-        "DELETE FROM watches WHERE holder=?1 AND target=?2",
+        "DELETE FROM watches WHERE holder=?1 AND target=?2 AND scoped=0",
         params![holder, target],
     )?;
     Ok(())
@@ -1559,6 +1578,7 @@ pub fn delete_watch(state: &Path, holder: &str, watch: &str) -> Result<()> {
     if removed == 0 {
         return Err(format!("unknown watch {watch}").into());
     }
+    let _ = db.execute("DELETE FROM watch_deliveries WHERE watch_id=?1", [watch]);
     Ok(())
 }
 
@@ -1569,13 +1589,16 @@ pub struct WatchRow {
     pub on_kinds: String,
     pub wake: bool,
     pub once: bool,
+    pub source_id: Option<String>,
+    pub prompt: Option<String>,
+    pub scoped: bool,
 }
 
 /// Watches this holder set, in creation order.
 pub fn list_watches(state: &Path, holder: &str) -> Result<Vec<WatchRow>> {
     let db = open_state(state)?;
     let mut stmt = db.prepare(
-        "SELECT id, target, on_kinds, wake, once FROM watches WHERE holder=?1 ORDER BY rowid",
+        "SELECT id, target, on_kinds, wake, once, source_id, prompt, scoped FROM watches WHERE holder=?1 ORDER BY rowid",
     )?;
     let rows = stmt
         .query_map([holder], |row| {
@@ -1585,6 +1608,9 @@ pub fn list_watches(state: &Path, holder: &str) -> Result<Vec<WatchRow>> {
                 on_kinds: row.get(2)?,
                 wake: row.get::<_, i64>(3)? != 0,
                 once: row.get::<_, i64>(4)? != 0,
+                source_id: row.get(5)?,
+                prompt: row.get(6)?,
+                scoped: row.get::<_, i64>(7)? != 0,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1600,14 +1626,14 @@ pub(crate) struct Watch {
     pub setter_depth: u32,
 }
 
-/// Watches on target whose `on` includes this kind.
+/// Legacy (unscoped) watches on target whose `on` includes this kind.
 pub(crate) fn watches_on(state: &Path, target: &str, kind: &str) -> Result<Vec<Watch>> {
     if !state.join("history.db").exists() {
         return Ok(Vec::new());
     }
     let db = connect(&state.canonicalize()?)?;
     let mut stmt = db.prepare(
-        "SELECT id, holder, on_kinds, wake, once, setter_depth FROM watches WHERE target=?1",
+        "SELECT id, holder, on_kinds, wake, once, setter_depth FROM watches WHERE target=?1 AND scoped=0",
     )?;
     let rows = stmt
         .query_map([target], |row| {
@@ -1635,6 +1661,102 @@ pub(crate) fn watches_on(state: &Path, target: &str, kind: &str) -> Result<Vec<W
         }
     }
     Ok(watches)
+}
+
+pub(crate) struct ScopedWatch {
+    pub id: String,
+    pub holder: String,
+    pub target: String,
+    pub on: Vec<String>,
+    pub wake: bool,
+    pub once: bool,
+    pub setter_depth: u32,
+    pub source_id: Option<String>,
+    pub prompt: Option<String>,
+    pub last_cursor: i64,
+}
+
+/// Active W2 scoped watches in creation order.
+pub(crate) fn scoped_watches(state: &Path) -> Result<Vec<ScopedWatch>> {
+    if !state.join("history.db").exists() {
+        return Ok(Vec::new());
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let mut stmt = db.prepare(
+        "SELECT id, holder, target, on_kinds, wake, once, setter_depth, source_id, prompt, last_cursor
+         FROM watches WHERE scoped=1 ORDER BY rowid",
+    )?;
+    let rows = stmt
+        .query_map([], |row| {
+            let kinds: String = row.get(3)?;
+            Ok(ScopedWatch {
+                id: row.get(0)?,
+                holder: row.get(1)?,
+                target: row.get(2)?,
+                on: serde_json::from_str(&kinds).unwrap_or_default(),
+                wake: row.get::<_, i64>(4)? != 0,
+                once: row.get::<_, i64>(5)? != 0,
+                setter_depth: row.get::<_, i64>(6)?.max(0) as u32,
+                source_id: row.get(7)?,
+                prompt: row.get(8)?,
+                last_cursor: row.get(9)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Undelivered events on `target` after `after_cursor`, oldest first.
+pub(crate) fn watch_events_since(
+    state: &Path,
+    watch_id: &str,
+    target: &str,
+    after_cursor: i64,
+) -> Result<Vec<Event>> {
+    if !state.join("history.db").exists() {
+        return Ok(Vec::new());
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let mut stmt = db.prepare(
+        "SELECT e.rowid, e.seq, e.turn_id, e.kind, e.payload, e.at
+         FROM events e
+         WHERE e.session_id=?1 AND e.rowid>?2
+           AND e.kind IN ('job_exited','agent_report','result_published','turn_finished','turn_failed','decision_opened')
+           AND NOT EXISTS (
+               SELECT 1 FROM watch_deliveries d
+               WHERE d.watch_id=?3 AND d.event_cursor=e.rowid
+           )
+         ORDER BY e.rowid ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![target, after_cursor, watch_id], |row| {
+            let payload: String = row.get(4)?;
+            Ok(Event {
+                cursor: row.get(0)?,
+                seq: row.get(1)?,
+                turn: row.get(2)?,
+                kind: row.get(3)?,
+                payload: serde_json::from_str(&payload).unwrap_or(Value::Null),
+                at: row.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Mark `(watch_id, event_cursor)` delivered so retries and restarts never duplicate it.
+pub(crate) fn mark_watch_delivered(
+    state: &Path,
+    watch_id: &str,
+    event_cursor: i64,
+) -> Result<bool> {
+    let db = open_state(state)?;
+    let changed = db.execute(
+        "INSERT OR IGNORE INTO watch_deliveries(watch_id, event_cursor, delivered_at)
+         VALUES(?1, ?2, ?3)",
+        params![watch_id, event_cursor, crate::schedule::now_millis()],
+    )?;
+    Ok(changed > 0)
 }
 
 /// Turns other sessions have started here since the user's last message.
