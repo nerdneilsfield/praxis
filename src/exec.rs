@@ -8,9 +8,9 @@ use crate::{
     rpc::{
         client::{RpcClient, RpcClientError, RpcTarget, rpc_error},
         types::{
-            DecisionAnswerParams, DecisionAnswerResult, SessionIdParams, SessionNotification,
-            SessionRevertResult, TurnCancelParams, TurnCancelResult, TurnStartParams,
-            TurnStartResult,
+            DecisionAnswerParams, DecisionAnswerResult, ProgressItem, SessionIdParams,
+            SessionNotification, SessionRevertResult, TurnCancelParams, TurnCancelResult,
+            TurnProgress, TurnStartParams, TurnStartResult,
         },
     },
 };
@@ -210,11 +210,102 @@ impl Interrupt {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Activity {
+    execution: Option<String>,
+    label: Option<String>,
+    retry: Option<(i64, String)>,
+}
+
+impl Activity {
+    fn progress(&mut self, item: ProgressItem) {
+        if item.execution_id.is_some() && item.execution_id != self.execution {
+            return;
+        }
+        let label = visible(&item.label);
+        self.label = Some(match (item.current, item.total) {
+            (Some(n), Some(total)) => format!("{label} {n}/{total}"),
+            _ => label,
+        });
+    }
+
+    fn retry(&mut self, at: Option<i64>, attempt: u64, max: u64) {
+        self.retry = at.map(|at| {
+            let count = if max > 0 {
+                format!("{attempt}/{max}")
+            } else {
+                attempt.to_string()
+            };
+            (at, count)
+        });
+    }
+
+    pub(crate) fn restore(&mut self, snapshot: Option<Box<TurnProgress>>, turn: Option<&str>) {
+        *self = Self::default();
+        if let Some(view) = snapshot.filter(|v| Some(v.turn_id.as_str()) == turn) {
+            self.execution = view.execution_id;
+            if let Some(item) = view.progress {
+                self.progress(item);
+            }
+            if let Some(r) = view.retry {
+                self.retry(r.retry_at, r.attempt, r.max_attempts);
+            }
+        }
+    }
+
+    pub(crate) fn model_resumed(&mut self) {
+        self.retry = None;
+    }
+
+    pub(crate) fn update(&mut self, kind: &str, payload: &Value) {
+        match kind {
+            "execution_started" => {
+                *self = Self::default();
+                self.execution = payload["execution_id"].as_str().map(str::to_owned);
+            }
+            "progress_updated" => {
+                if let Ok(item) = serde_json::from_value(payload.clone()) {
+                    self.progress(item);
+                }
+            }
+            "model_retry" => {
+                *self = Self::default();
+                self.retry(
+                    payload["retry_at"].as_i64(),
+                    payload["attempt"].as_u64().unwrap_or_default(),
+                    payload["max_attempts"].as_u64().unwrap_or_default(),
+                );
+            }
+            "execution_finished" | "turn_started" | "turn_finished" | "turn_failed"
+            | "turn_cancelled" | "model_output" | "quota_parked" => *self = Self::default(),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn line(&self, now: i64) -> Option<String> {
+        if let Some((at, count)) = &self.retry {
+            let ms = at.saturating_sub(now);
+            return (ms > 0).then(|| format!("重试 {count} · {}s", (ms as u64).div_ceil(1000)));
+        }
+        self.label.clone()
+    }
+}
+
+pub(crate) fn notice_text(payload: &Value) -> String {
+    format!(
+        "[{}] {}",
+        payload["level"].as_str().unwrap_or("info"),
+        visible(payload["text"].as_str().unwrap_or_default())
+    )
+}
+
 /// Turns frames into output. With `json` every event goes to standard output
 /// as one JSON line; otherwise only the answer does, after the turn.
 pub struct Printer {
     json: bool,
     progress: bool,
+    activity: Activity,
+    displayed: Option<String>,
     session_id: String,
     turn_id: Option<String>,
     last_seq: i64,
@@ -232,6 +323,8 @@ impl Printer {
         Self {
             json,
             progress,
+            activity: Activity::default(),
+            displayed: None,
             session_id: String::new(),
             turn_id: None,
             last_seq: 0,
@@ -252,11 +345,37 @@ impl Printer {
     }
 
     /// A line of progress on standard error.
-    #[cfg(feature = "local")]
     fn note(&self, text: &str) {
         if self.progress && !text.is_empty() {
             eprintln!("{text}");
         }
+    }
+
+    fn clear_display(&mut self) {
+        if self.displayed.is_some() && io::stderr().is_terminal() {
+            eprint!("\r\x1b[2K");
+            self.displayed = None;
+        }
+    }
+
+    fn refresh(&mut self) {
+        if !self.progress {
+            return;
+        }
+        let line = self.activity.line(crate::schedule::now_millis());
+        if line == self.displayed {
+            return;
+        }
+        if io::stderr().is_terminal() {
+            eprint!("\r\x1b[2K{}", line.as_deref().unwrap_or_default());
+        } else if let Some(text) = &line {
+            self.note(text);
+        }
+        self.displayed = line;
+    }
+
+    fn ticking(&self) -> bool {
+        self.activity.retry.is_some() && self.displayed.is_some() && io::stderr().is_terminal()
     }
 
     pub fn ended(&self) -> bool {
@@ -312,6 +431,8 @@ impl Printer {
         if turn_id.is_some_and(|id| Some(id) != self.turn_id.as_deref()) {
             return Ok(());
         }
+        self.activity.model_resumed();
+        self.refresh();
         self.emit("message.delta", true, None, json!({"text": delta}))
     }
 
@@ -349,6 +470,10 @@ impl Printer {
                     frame["effort"].as_str(),
                     frame["created"].as_bool().unwrap_or(false),
                 )?;
+            }
+            Some("response.reasoning_text.delta" | "response.tool_call.started") => {
+                self.activity.model_resumed();
+                self.refresh();
             }
             Some("response.output_text.delta") => {
                 self.delta(
@@ -398,7 +523,23 @@ impl Printer {
     }
 
     fn event(&mut self, seq: i64, kind: &str, payload: &Value) -> Result<()> {
+        self.activity.update(kind, payload);
+        if kind == "model_retry" {
+            self.clear_display();
+            self.note(&visible(payload["error"].as_str().unwrap_or_default()));
+            self.note(&visible(payload["failover"].as_str().unwrap_or_default()));
+        }
+        self.refresh();
         match kind {
+            "session_notice" => {
+                self.clear_display();
+                self.note(&notice_text(payload));
+                self.refresh();
+                self.emit(kind, true, Some(seq), payload.clone())?;
+            }
+            "model_retry" | "progress_updated" => {
+                self.emit(kind, true, Some(seq), payload.clone())?;
+            }
             "model_output" => {
                 for item in payload.as_array().into_iter().flatten() {
                     if item["type"] == "function_call" {
@@ -675,14 +816,27 @@ pub async fn run_turn_rpc(
     let mut reconnected = false;
     loop {
         let stream = sub.as_mut().expect("subscription initialized");
-        while let Some(item) = stream.next().await {
+        loop {
+            let item = tokio::select! {
+                item = stream.next() => item,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)), if printer.ticking() => {
+                    printer.refresh();
+                    continue;
+                }
+            };
+            let Some(item) = item else { break };
             let notif = item?;
             match notif {
                 SessionNotification::Delta { turn_id, delta } => {
                     printer.delta(turn_id.as_deref(), &delta)?;
                 }
-                SessionNotification::ReasoningDelta { .. }
-                | SessionNotification::ToolCallStarted { .. } => {}
+                SessionNotification::ReasoningDelta { turn_id, .. }
+                | SessionNotification::ToolCallStarted { turn_id } => {
+                    if turn_id.is_none() || turn_id == printer.turn_id {
+                        printer.activity.model_resumed();
+                        printer.refresh();
+                    }
+                }
                 SessionNotification::Event {
                     seq,
                     turn_id,
@@ -713,6 +867,15 @@ pub async fn run_turn_rpc(
                     }
                     return Ok(());
                 }
+                SessionNotification::State {
+                    caught_up: true,
+                    progress,
+                    turn_id,
+                    ..
+                } if turn_id == printer.turn_id => {
+                    printer.activity.restore(progress, turn_id.as_deref());
+                    printer.refresh();
+                }
                 SessionNotification::State { .. } => {}
             }
         }
@@ -722,6 +885,8 @@ pub async fn run_turn_rpc(
             }
             return Ok(());
         }
+        printer.clear_display();
+        printer.activity = Activity::default();
         reconnected = true;
         client = Arc::new(target.connect_required(true, "praxis-exec").await?);
         *current_client.lock().unwrap() = Arc::clone(&client);
@@ -952,7 +1117,22 @@ pub fn foreground(
                 Err(error) => json!({"type": "failed", "message": error.to_string()}),
             });
         });
-        for frame in rx {
+        loop {
+            let frame = if printer.ticking() {
+                match rx.recv_timeout(std::time::Duration::from_secs(1)) {
+                    Ok(frame) => frame,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        printer.refresh();
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            } else if let Ok(frame) = rx.recv() {
+                frame
+            } else {
+                break;
+            };
+
             if let Err(err) = printer.frame(&frame) {
                 cancellation.cancel();
                 return Err(err);
@@ -960,4 +1140,33 @@ pub fn foreground(
         }
         Ok(())
     })
+}
+
+#[test]
+fn progress_replay_printer() -> Result<()> {
+    let mut printer = Printer::new(false, true);
+    printer.accepted("s", "t", None, None, false)?;
+    for _ in 0..2 {
+        printer.apply_event(1, "t", "model_usage", &json!({"input_tokens":8}))?;
+        printer.apply_event(2, "t", "session_notice", &json!({"text":"ready"}))?;
+        printer.apply_event(
+            3,
+            "t",
+            "progress_updated",
+            &json!({"label":"scan","current":1,"total":4,"updated_at":1}),
+        )?;
+    }
+    assert_eq!(printer.usage[0], Some(8));
+    assert_eq!(printer.displayed.as_deref(), Some("scan 1/4"));
+    printer.apply_event(4, "t", "model_retry", &json!({"attempt":2,"max_attempts":3,"retry_at":crate::schedule::now_millis()+5000,"error":"429"}))?;
+    assert!(
+        printer
+            .displayed
+            .as_deref()
+            .unwrap()
+            .starts_with("重试 2/3")
+    );
+    printer.apply_event(5, "t", "turn_cancelled", &json!({}))?;
+    assert_eq!(printer.displayed, None);
+    Ok(())
 }

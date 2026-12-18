@@ -382,6 +382,7 @@ pub struct Tab {
     pub rendered: super::view::Timeline,
     pub printed: usize,
     stream: Stream,
+    pub(crate) activity: crate::exec::Activity,
     pub running: Option<Running>,
     pub inbox: Vec<InboxItem>,
     pub queue_edit: Option<QueueEditState>,
@@ -499,6 +500,7 @@ impl Tab {
             rendered: Default::default(),
             printed: 0,
             stream: Stream::default(),
+            activity: Default::default(),
             running: None,
             inbox: Vec::new(),
             queue_edit: None,
@@ -652,6 +654,7 @@ impl Tab {
     }
 
     pub fn tool_call_started(&mut self) {
+        self.activity.model_resumed();
         self.flush_reasoning();
         self.stream.calling = true;
     }
@@ -667,6 +670,7 @@ impl Tab {
     }
 
     pub fn reasoning(&mut self, delta: &str) {
+        self.activity.model_resumed();
         // Text the reply wrote before this reasoning stays above it.
         if self.streaming() {
             let rest = self.stream.text[self.stream.committed..].to_owned();
@@ -695,6 +699,7 @@ impl Tab {
     }
 
     pub fn delta(&mut self, delta: &str) {
+        self.activity.model_resumed();
         self.flush_reasoning();
         self.stream.text.push_str(delta);
         let rest = &self.stream.text[self.stream.committed..];
@@ -811,9 +816,13 @@ impl Tab {
         if let Some(note) = note {
             self.log.push((event.cursor, note));
         }
+        if !self.replay && self.turn_id.as_deref() == Some(&event.turn) {
+            self.activity.update(&event.kind, &event.payload);
+        }
         self.track_inbox(&event);
         let payload = &event.payload;
         match event.kind.as_str() {
+            "session_notice" => self.notice(crate::exec::notice_text(payload)),
             "tool_images" => {
                 if let Ok(images) = serde_json::from_value(payload["images"].clone()) {
                     self.push(Cell::Pictures(images));
@@ -1565,6 +1574,9 @@ impl Tab {
         if !self.busy {
             self.turn_started = Some(Instant::now());
         }
+        if turn.is_some() && turn != self.turn_id {
+            self.activity = Default::default();
+        }
         if turn.is_some() {
             self.submitting = false;
         }
@@ -1613,6 +1625,7 @@ impl Tab {
     }
 
     fn end_state(&mut self) {
+        self.activity = Default::default();
         self.running = None;
         self.busy = false;
         self.submitting = false;
