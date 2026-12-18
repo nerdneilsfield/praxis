@@ -893,6 +893,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
 
 /// The keys of the terminal, as `F1` shows them.
 const KEYS: &[(&str, &str)] = &[
+    ("F1 / ?（输入框为空时）", "本帮助"),
     ("Enter", "发送；回合运行中发入收件箱排队"),
     ("Shift+Enter / Alt+Enter / Ctrl+J", "换行"),
     ("Ctrl+A/E/B/F · Alt+B/F", "行首/行尾/左右移 · 按词左右移"),
@@ -932,7 +933,6 @@ const KEYS: &[(&str, &str)] = &[
     ),
     ("Ctrl+P", "会话选择器"),
     ("Ctrl+G", "多会话看板"),
-    ("F1 / ?（输入框为空时）", "本帮助"),
 ];
 
 /// The keys of the full-screen timeline.
@@ -1019,7 +1019,10 @@ pub fn takes_argument(name: &str) -> bool {
 /// first, then the ones whose name and description match it fuzzily. Once a
 /// space follows, arguments are being typed and nothing matches.
 pub fn matches(input: &str) -> Vec<(&'static str, &'static str)> {
-    if input.contains(char::is_whitespace) {
+    // Let the parser handle exact aliases before fuzzy descriptions can steal Enter.
+    if input.contains(char::is_whitespace)
+        || matches!(input, "/exit" | "/resume" | "/delete" | "/permission")
+    {
         return Vec::new();
     }
     let texts: Vec<String> = COMMANDS

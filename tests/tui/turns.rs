@@ -229,8 +229,11 @@ fn streamed_reasoning_is_folded_and_ctrl_r_opens_it() {
 
     ui.enter("think first");
     ui.wait("THOUGHT-REPLY");
-    let screen = ui.wait_idle();
+    let summary = ui.wait_idle();
+    assert!(!summary.contains("PONDER-STEP"), "{summary}");
+    ui.send("\x0f");
     let folded = format!("▸ 思考 · {} 字", thinking.chars().count());
+    let screen = ui.wait(&folded);
     assert!(screen.contains(&folded), "{screen}");
     assert!(!screen.contains("PONDER-STEP"), "{screen}");
 
