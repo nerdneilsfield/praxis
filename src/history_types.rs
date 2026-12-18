@@ -34,8 +34,12 @@ pub struct InboxEntry {
 }
 
 /// A session as the TUI board lists it.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct BoardSession {
+    pub workspace: String,
+    pub waiting: bool,
+    pub unread: usize,
+    pub own_cost_usd: Option<f64>,
     pub id: String,
     pub parent: Option<String>,
     pub title: String,

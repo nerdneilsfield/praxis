@@ -695,6 +695,7 @@ fn the_board_lists_children_under_their_parent_and_enter_opens_a_tab() {
         depth: 0,
         unattended: 0,
         limited: false,
+        ..Default::default()
     };
     let mut app = app();
     app.key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
@@ -802,6 +803,7 @@ fn the_board_sums_up_what_happened_since_the_session_was_last_seen() {
             depth: 0,
             unattended: 0,
             limited: false,
+            ..Default::default()
         }],
         Vec::new(),
     );
@@ -976,6 +978,7 @@ fn the_status_line_names_the_waker_and_the_board_groups_sessions() {
         depth,
         unattended,
         limited,
+        ..Default::default()
     };
     app.board_data(
         vec![
@@ -1662,6 +1665,7 @@ fn at_mention_completes_files_and_history_sessions() {
         "src/tui/state.rs".into(),
     ]);
     let summary = |id: &str, name: Option<&str>, title: &str| crate::rpc::types::SessionSummary {
+        own_cost_usd: None,
         first_unread_seq: None,
         unread_count: 0,
         session_id: id.into(),
@@ -5890,4 +5894,93 @@ fn i1_form_keeps_focus_across_panel_updates_validates_and_handles_external_resol
     tab.moot("d-third");
     assert!(tab.popups.is_empty(), "moot did not close popup");
     assert_eq!(tab.hint.as_deref(), Some("问题已失效"));
+}
+
+#[test]
+fn board_keeps_action_identity_and_counts_each_session_once() {
+    use super::state::InboxAction;
+    use crate::history::BoardSession;
+    let row = |id: &str, parent: Option<&str>, cost: f64| BoardSession {
+        id: id.into(),
+        name: Some(id.into()),
+        workspace: format!("/work/{id}"),
+        parent: parent.map(str::to_owned),
+        group: Some("team".into()),
+        waiting: id == "beta",
+        unread: usize::from(id == "beta"),
+        own_cost_usd: Some(cost),
+        ..Default::default()
+    };
+    let mut rows = vec![
+        row("root", None, 1.),
+        row("alpha", Some("root"), 2.),
+        row("beta", Some("root"), 3.),
+        row("other", None, 0.),
+    ];
+    let busy = || {
+        vec![
+            ("beta".into(), Some("turn-b".into())),
+            ("other".into(), Some("turn-o".into())),
+        ]
+    };
+    let mut app = app();
+    app.pending_read = 9;
+    app.key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+    app.board_data(rows.clone(), busy());
+    app.key(key(KeyCode::Left));
+    let screen = drawn(&mut app, 80, 16).concat().concat().replace(' ', "");
+    assert!(
+        screen.contains("1待决定")
+            && screen.contains("自身$1.000")
+            && screen.contains("子树$6.000"),
+        "{screen}"
+    );
+    assert!(app.visible_read().is_none());
+    assert_eq!(app.pending_read, 9);
+    app.key(key(KeyCode::Right));
+    app.key(key(KeyCode::Down));
+    app.key(key(KeyCode::Down));
+    app.key(key(KeyCode::Char('p')));
+    let board = app.board.as_ref().unwrap();
+    assert_eq!(board.total, Some(6.));
+    assert_eq!(board.selected, 0);
+    assert_eq!(board.current(), Some("beta"));
+    assert_eq!(
+        board.rows[0].session.as_ref().unwrap().group.as_deref(),
+        Some("team")
+    );
+    assert!(
+        drawn(&mut app, 80, 16)
+            .concat()
+            .concat()
+            .replace(' ', "")
+            .contains("1未读")
+    );
+    let type_line = |app: &mut App, text: &str| {
+        for ch in text.chars() {
+            assert!(app.key(key(KeyCode::Char(ch))).is_empty());
+        }
+        app.key(key(KeyCode::Enter))
+    };
+    type_line(&mut app, "tred");
+    type_line(&mut app, "#red");
+    assert_eq!(app.board.as_ref().unwrap().total, Some(3.));
+    app.key(key(KeyCode::Esc));
+    type_line(&mut app, "//work/beta");
+    assert!(
+        matches!(type_line(&mut app,"mgo").as_slice(),[(_,Effect::Send(InboxAction::Queue{session,..},_))] if session=="beta")
+    );
+    assert!(
+        matches!(type_line(&mut app,"snow").as_slice(),[(_,Effect::Send(InboxAction::Steer{session,turn,..},_))] if session=="beta" && turn=="turn-b")
+    );
+    app.key(key(KeyCode::Esc));
+    rows.reverse();
+    app.board_data(rows.clone(), busy());
+    assert!(
+        matches!(app.key(key(KeyCode::Char('x'))).as_slice(),[(_,Effect::Cancel{session,turn})] if session=="beta" && turn=="turn-b")
+    );
+    rows.retain(|s| s.id != "beta");
+    app.board_data(rows, busy());
+    assert!(app.key(key(KeyCode::Char('x'))).is_empty());
+    assert_eq!(app.session.as_deref(), Some("s1"));
 }

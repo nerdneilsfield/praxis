@@ -2631,8 +2631,35 @@ fn sidebar_panel(app: &App, area: Rect, buffer: &mut Buffer) -> Vec<(Rect, Strin
         None => format!("Skills {}", app.skills.len()),
     };
     lines.push(cut(Line::styled(resources, theme::muted()), area.width));
-    // Background Jobs
+    // Child sessions share the board summary and are controlled from Ctrl+G.
     let mut jobs = app.job_rows();
+    let agents: Vec<_> = app
+        .agents
+        .iter()
+        .filter(|s| s.parent.is_some() && s.parent == app.session)
+        .collect();
+    if !agents.is_empty() {
+        lines.push(Line::styled(
+            format!("Agents · {} · Ctrl+G 看板", agents.len()),
+            theme::bold(),
+        ));
+        for agent in agents.iter().take(SIDEBAR_JOBS) {
+            let (state, color) = row_state(app, agent);
+            lines.push(cut(
+                Line::styled(
+                    format!(
+                        "{} · {}未读 · {}",
+                        session_label(agent.name.as_deref(), &agent.title),
+                        agent.unread,
+                        state
+                    ),
+                    theme::fg(color),
+                ),
+                area.width,
+            ));
+        }
+        jobs.retain(|j| j.kind != "子会话");
+    }
     if !jobs.is_empty() {
         jobs.sort_by_key(|row| row.status != JobStatus::Running);
         let active = jobs
@@ -3536,6 +3563,10 @@ fn preview(pics: &mut pictures::Pictures, image: ImageRef, area: Rect, buffer: &
 
 // ---- the board --------------------------------------------------------------
 
+fn board_cost(cost: Option<f64>) -> String {
+    cost.map_or_else(|| "未知".into(), |c| format!("${c:.3}"))
+}
+
 fn board(app: &App, area: Rect, buffer: &mut Buffer) {
     let Some(board) = &app.board else {
         return;
@@ -3558,12 +3589,20 @@ fn board(app: &App, area: Rect, buffer: &mut Buffer) {
         buffer,
         area,
         &format!(
-            "看板 · {} 个会话{}",
-            board
-                .rows
-                .iter()
-                .filter(|row| row.session.is_some())
-                .count(),
+            "看板 · 输入 {} · 动作 {} · 合计 {}{}{}{}",
+            elide_middle(app.session.as_deref().unwrap_or("新会话"), 12),
+            elide_middle(board.current().unwrap_or("未选择"), 12),
+            board_cost(board.total),
+            if board.search.is_empty() {
+                String::new()
+            } else {
+                format!(" /{}", board.search)
+            },
+            if board.tag.is_empty() {
+                String::new()
+            } else {
+                format!(" #{}", board.tag)
+            },
             if board.grid {
                 format!(" · 分格 {}/{}", board.marked.len(), super::board::GRID)
             } else {
@@ -3576,7 +3615,7 @@ fn board(app: &App, area: Rect, buffer: &mut Buffer) {
     let start = board
         .selected
         .saturating_sub(usize::from(left.height).saturating_sub(1));
-    let lines: Vec<Line> = board
+    let mut lines: Vec<Line> = board
         .rows
         .iter()
         .enumerate()
@@ -3591,18 +3630,25 @@ fn board(app: &App, area: Rect, buffer: &mut Buffer) {
             }
         })
         .collect();
+    if board.rows.is_empty() && (!board.search.is_empty() || !board.tag.is_empty()) {
+        lines.push(Line::styled("无匹配 · Esc 清除", theme::muted()));
+    }
     Paragraph::new(lines).render(left, buffer);
     for y in body.y..body.bottom() {
         Line::styled("│", theme::muted()).render(Rect::new(left.right(), y, 1, 1), buffer);
     }
 
     // Their progress.
-    if board.answering {
+    if let Some((_, decision)) = &board.answering {
         let question = board
             .current()
             .and_then(|session| app.showing(session))
-            .and_then(|tab| tab.questions.last());
+            .and_then(|tab| tab.questions.last())
+            .filter(|q| &q.id == decision);
         let mut lines = Vec::new();
+        if question.is_none() {
+            lines.push(Line::raw("该决定已失效 · Esc 返回"));
+        }
         if let Some(question) = question {
             lines.push(Line::styled(
                 question.title(),
@@ -3630,47 +3676,54 @@ fn board(app: &App, area: Rect, buffer: &mut Buffer) {
 
     // The line at the bottom.
     let foot = Rect::new(area.x, area.bottom() - 1, area.width, 1);
-    let line = match (&board.input, board.answering) {
-        (Some((tell, editor)), _) => Line::from(vec![
-            Span::styled(
-                match tell {
-                    super::board::Tell::Message => "消息 (queue) › ",
-                    super::board::Tell::Steer => "补充 (steer) › ",
-                },
-                theme::accent(),
-            ),
-            Span::raw(editor.text().replace('\n', " ")),
-            Span::styled("▏", theme::muted()),
-            Span::styled("  Enter 发送 · Esc 取消", theme::muted()),
-        ]),
-        (None, true) => {
-            let question = board
-                .current()
-                .and_then(|session| app.showing(session))
-                .and_then(|tab| tab.questions.last())
-                .is_some_and(|question| question.kind == ConfirmKind::Question);
-            // A question is answered in its tab; the board can only decline it.
-            Line::styled(
-                if question {
-                    "n 拒绝 · Esc 返回"
-                } else {
-                    "y 接受 · n 拒绝 · Esc 返回"
-                },
-                theme::muted(),
-            )
-        }
-        (None, false) => {
-            let mut spans = vec![Span::styled(
-                "↑↓ 选择 · Enter 打开 · m 消息 · s 补充 · x 取消 · a 回答 · Tab 分格 · 空格 勾选 · Esc 返回",
-                theme::muted(),
-            )];
-            if let Some(hint) = &board.hint {
-                spans.insert(
-                    0,
-                    Span::styled(format!("{hint} · "), theme::fg(theme::palette().warn)),
-                );
+    let line = if let Some((kind, text)) = &board.edit {
+        Line::styled(
+            format!("{} › {text}▏ · Enter 确认 · Esc 取消", kind.label()),
+            theme::accent(),
+        )
+    } else {
+        match (&board.input, board.answering.is_some()) {
+            (Some((_, tell, editor)), _) => Line::from(vec![
+                Span::styled(
+                    match tell {
+                        super::board::Tell::Message => "消息 (queue) › ",
+                        super::board::Tell::Steer(_) => "补充 (steer) › ",
+                    },
+                    theme::accent(),
+                ),
+                Span::raw(editor.text().replace('\n', " ")),
+                Span::styled("▏", theme::muted()),
+                Span::styled("  Enter 发送 · Esc 取消", theme::muted()),
+            ]),
+            (None, true) => {
+                let question = board
+                    .current()
+                    .and_then(|session| app.showing(session))
+                    .and_then(|tab| tab.questions.last())
+                    .is_some_and(|question| question.kind == ConfirmKind::Question);
+                // A question is answered in its tab; the board can only decline it.
+                Line::styled(
+                    if question {
+                        "n 拒绝 · Esc 返回"
+                    } else {
+                        "y 接受 · n 拒绝 · Esc 返回"
+                    },
+                    theme::muted(),
+                )
             }
-            Line::from(spans)
+            (None, false) => {
+                let mut spans = vec![Span::styled(
+                    "/搜索 p置顶 t标签 #筛选 ←→折叠 m派发 s改向 x停止 a决定 Tab分格 空格勾选 Enter打开 Esc返回",
+                    theme::muted(),
+                )];
+                if let Some(hint) = &board.hint {
+                    spans.insert(
+                        0,
+                        Span::styled(format!("{hint} · "), theme::fg(theme::palette().warn)),
+                    );
+                }
+                Line::from(spans)
+            }
         }
     };
     cut(line, area.width).render(foot, buffer);
@@ -3712,6 +3765,33 @@ fn board_row(
         }));
     }
     spans.push(Span::raw("  ".repeat(row.depth)));
+    if board.prefs.pins.contains(&session.id) {
+        spans.push(Span::styled("★ ", theme::accent()));
+    }
+    if board.prefs.folded.contains(&session.id) {
+        let tree = board.subtree(&session.id);
+        let waiting = tree
+            .iter()
+            .skip(1)
+            .filter(|s| s.waiting || app.is_waiting(&s.id))
+            .count();
+        if waiting > 0 {
+            spans.push(Span::styled(
+                format!("!{waiting}待决定 "),
+                theme::fg(theme::palette().warn),
+            ));
+        }
+        spans.push(Span::raw("▸ "));
+    }
+    if session.unread > 0 {
+        spans.push(Span::styled(
+            format!("{}未读 ", session.unread),
+            theme::accent(),
+        ));
+    }
+    if let Some(tag) = board.prefs.tags.get(&session.id) {
+        spans.push(Span::styled(format!("#{tag} "), theme::muted()));
+    }
     spans.push(Span::raw(
         session_label(session.name.as_deref(), &session.title)
             .chars()
@@ -3767,7 +3847,7 @@ fn session_label(name: Option<&str>, title: &str) -> String {
 /// The state of a session and, while it works, what it is doing.
 fn row_state(app: &App, session: &crate::history::BoardSession) -> (String, ratatui::style::Color) {
     let id = session.id.as_str();
-    if app.is_waiting(id) {
+    if session.waiting || app.is_waiting(id) {
         return ("等待决定".into(), theme::palette().warn);
     }
     if let Some(live) = app.live(id) {
@@ -3800,18 +3880,11 @@ fn progress(
     pane: Rect,
     buffer: &mut Buffer,
 ) {
-    let title = board
-        .rows
-        .iter()
-        .find_map(|row| {
-            row.session
-                .as_ref()
-                .filter(|item| item.id == session)
-                .map(|item| session_label(item.name.as_deref(), &item.title))
-        })
-        .unwrap_or_default();
+    let tree = board.subtree(session);
+    let Some(item) = tree.first() else { return };
+    let title = session_label(item.name.as_deref(), &item.title);
     let head = Line::from(vec![
-        Span::styled(title.chars().take(40).collect::<String>(), theme::bold()),
+        Span::styled(format!("预览 · {title}"), theme::bold()),
         Span::styled(
             format!("  {}", &session[..session.len().min(8)]),
             theme::muted(),
@@ -3819,8 +3892,46 @@ fn progress(
     ]);
     cut(head, pane.width).render(Rect::new(pane.x, pane.y, pane.width, 1), buffer);
     let mut top = pane.y + 1;
+    let total = tree.iter().map(|s| s.own_cost_usd).sum();
+    let mut info = vec![
+        format!(
+            "自身 {} · 子树 {}",
+            board_cost(item.own_cost_usd),
+            board_cost(total)
+        ),
+        format!(
+            "{} · {} 未读 · {} 待交付",
+            row_state(app, item).0,
+            item.unread,
+            item.pending
+        ),
+        popup::workspace_label(&item.workspace),
+    ];
+    if let Some(tab) = app.showing(session) {
+        if let Some(todo) = tab.todo.iter().find(|i| i.status != "done") {
+            info.push(format!("计划 · {}", todo.text));
+        }
+        if let Some(q) = tab.questions.last() {
+            info.push(q.title());
+        }
+        if let Some(r) = &tab.running {
+            info.push(format!("执行 · {}", r.code));
+        }
+    }
+    for line in info
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .take(usize::from(pane.height.saturating_sub(2)))
+    {
+        cut(Line::styled(line, theme::muted()), pane.width)
+            .render(Rect::new(pane.x, top, pane.width, 1), buffer);
+        top += 1;
+    }
     if let Some(catch_up) = app.catch_up(session) {
-        for line in catch_up_lines(&catch_up) {
+        for line in catch_up_lines(&catch_up)
+            .into_iter()
+            .take(usize::from(pane.bottom().saturating_sub(top + 1)))
+        {
             cut(line, pane.width).render(Rect::new(pane.x, top, pane.width, 1), buffer);
             top += 1;
         }

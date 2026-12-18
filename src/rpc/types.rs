@@ -278,6 +278,8 @@ pub struct UnreadStatus {
 /// Summary row for a session in `sessions/list`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionSummary {
+    /// This session alone, excluding descendants. Unknown if any request is unpriced.
+    pub own_cost_usd: Option<f64>,
     pub first_unread_seq: Option<i64>,
     pub unread_count: usize,
     pub session_id: String,

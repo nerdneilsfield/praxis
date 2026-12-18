@@ -2508,6 +2508,7 @@ pub fn turn_outcome(state: &Path, session: &str) -> Result<Option<Event>> {
 
 /// What the session picker shows of a session besides its id.
 pub(crate) struct Brief {
+    pub own_cost_usd: Option<f64>,
     pub unread: (Option<i64>, usize),
     pub title: String,
     pub failed: bool,
@@ -2568,7 +2569,16 @@ pub(crate) fn brief(state: &Path, session: &str) -> Result<Brief> {
         [session],
         |row| row.get(0),
     )?;
+    // Count only this session's requests. A single unpriced request makes the total unknown.
+    let own_cost_usd = db.query_row(
+        "SELECT CASE WHEN COUNT(*) = COUNT(json_extract(payload,'$.cost_usd'))
+            THEN TOTAL(json_extract(payload,'$.cost_usd')) END
+         FROM events WHERE session_id=?1 AND kind='model_usage'",
+        [session],
+        |row| row.get(0),
+    )?;
     Ok(Brief {
+        own_cost_usd,
         unread: unread(&db, session)?,
         title: first
             .lines()
@@ -4176,6 +4186,23 @@ mod tests {
             state: history.state.clone(),
             history,
             _root: root,
+        }
+    }
+
+    #[test]
+    fn board_cost_excludes_unpriced_totals() {
+        let fx = fixture();
+        let id = &fx.history.session;
+        for (price, total) in [(Some(1.), Some(1.)), (Some(2.), Some(3.)), (None, None)] {
+            append(
+                &fx.state,
+                id,
+                "t",
+                "model_usage",
+                &json!({"cost_usd":price}),
+            )
+            .unwrap();
+            assert_eq!(brief(&fx.state, id).unwrap().own_cost_usd, total);
         }
     }
 
