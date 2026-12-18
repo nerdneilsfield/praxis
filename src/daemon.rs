@@ -7076,6 +7076,8 @@ mod tests {
         drop(h);
 
         let svc = Service {
+            config: None,
+            jobs: Default::default(),
             state: state.clone(),
             settings: Arc::new(Settings::default()),
             registry: Arc::new(Mutex::new(HashMap::new())),
@@ -7178,6 +7180,8 @@ mod tests {
             );
         }
         let svc = Service {
+            config: None,
+            jobs: Default::default(),
             state: state.clone(),
             settings: Arc::new(Settings::default()),
             registry,
@@ -7201,6 +7205,8 @@ mod tests {
         let state = root.path().join("state");
         fs::create_dir_all(&state).unwrap();
         let svc = Service {
+            config: None,
+            jobs: Default::default(),
             state: state.clone(),
             settings: Arc::new(Settings::default()),
             registry: Arc::new(Mutex::new(HashMap::new())),
@@ -7251,6 +7257,8 @@ mod tests {
         drop(h);
 
         let svc = Service {
+            config: None,
+            jobs: Default::default(),
             state: state.clone(),
             settings: Arc::new(Settings::default()),
             registry: Arc::new(Mutex::new(HashMap::new())),
@@ -7425,6 +7433,8 @@ mod tests {
         drop(h);
 
         let svc = Service {
+            config: None,
+            jobs: Default::default(),
             state: state.clone(),
             settings: Arc::new(Settings::default()),
             registry: Arc::new(Mutex::new(HashMap::new())),
