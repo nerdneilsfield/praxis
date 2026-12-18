@@ -77,6 +77,7 @@ fn task_title(text: &str) -> String {
 
 impl TurnStream {
     fn delta(&mut self, delta: &Delta<'_>) {
+        self.view.retry = None;
         let phase = match delta {
             Delta::Text(s) => {
                 self.view.text.push_str(s);
@@ -139,26 +140,58 @@ impl TurnStream {
                 }
                 self.committed_text = view.text.len();
                 self.committed_reasoning = view.reasoning.len();
+                view.retry = None;
                 "waiting"
             }
             "model_retry" => {
                 view.text.truncate(self.committed_text);
                 view.reasoning.truncate(self.committed_reasoning);
+                view.progress = None;
+                view.retry = Some(crate::rpc::types::RetryProgress {
+                    attempt: payload["attempt"].as_u64().unwrap_or(0),
+                    max_attempts: payload["max_attempts"].as_u64().unwrap_or(0),
+                    delay_ms: payload["delay_ms"].as_u64().unwrap_or(0),
+                    retry_at: payload["retry_at"].as_i64(),
+                    error: payload["error"].as_str().map(str::to_owned),
+                    failover: payload["failover"].as_str().map(str::to_owned),
+                });
                 "retrying"
             }
-            "turn_finished" | "turn_failed" | "turn_cancelled" => "finished",
+            "turn_finished" | "turn_failed" | "turn_cancelled" => {
+                view.retry = None;
+                view.progress = None;
+                "finished"
+            }
             "execution_started" => {
                 view.calls += 1;
                 view.tool = payload["tool"].as_str().map(str::to_owned);
                 view.command = payload["command"].as_str().map(str::to_owned);
                 view.execution_id = payload["execution_id"].as_str().map(str::to_owned);
+                view.retry = None;
+                view.progress = None;
                 "executing"
             }
             "execution_finished" => {
                 view.tool = None;
                 view.command = None;
                 view.execution_id = None;
+                view.progress = None;
                 "waiting"
+            }
+            "progress_updated" => {
+                // Ignore late updates from an earlier execution so they cannot overwrite a newer call.
+                let exec_id = payload["execution_id"].as_str();
+                if let Some(exec_id) = exec_id
+                    && view.execution_id.as_deref() != Some(exec_id)
+                {
+                    return;
+                }
+                if let Ok(item) =
+                    serde_json::from_value::<crate::rpc::types::ProgressItem>(payload.clone())
+                {
+                    view.progress = Some(item);
+                }
+                return;
             }
             _ => return,
         }
@@ -4846,33 +4879,39 @@ pub(crate) fn job_start_op(
         }
     }
     let workspace = PathBuf::from(&slot.workspace);
-    let stored_config_path = history::stored_config(&svc.state, session_id)
-        .map_err(OpError::classify)?
-        .config_path;
+    let mut stored = history::stored_config(&svc.state, session_id).map_err(OpError::classify)?;
     let options = Options {
         workspace: Some(workspace.clone()),
-        config: stored_config_path.or_else(|| svc.config.clone()),
+        config: stored.config_path.clone().or_else(|| svc.config.clone()),
         state_dir: Some(svc.state.clone()),
         model: None,
         effort: None,
         base_url: None,
     };
-    let mut config = Config::load_for(options, None).map_err(OpError::classify)?;
+    let config = Config::load_for(options, None).map_err(OpError::classify)?;
+    // Follow Session::open: keep the session's stored execution/sandbox/model
+    // env references across turns, and refresh MCP and catalog exclusions.
+    stored.mcp_env_references = config.mcp_env_references.clone();
+    config
+        .model_catalog
+        .add_env_references(&mut stored.model.env_references);
+    let mut env_refs = stored.env_references();
+    env_refs.extend(config.env_references.iter().cloned());
     let plan = history::session_mode(&svc.state, session_id).map_err(OpError::classify)?;
     let session_perms =
         history::session_permissions(&svc.state, session_id).map_err(OpError::classify)?;
     let permissions =
-        crate::agent::effective_permissions(plan, session_perms, config.sandbox.permissions());
-    config.sandbox.mode = permissions.sandbox;
-    config.sandbox.approval = permissions.approval;
+        crate::agent::effective_permissions(plan, session_perms, stored.sandbox.permissions());
+    stored.sandbox.mode = permissions.sandbox;
+    stored.sandbox.approval = permissions.approval;
     if let Some(network) = permissions.network {
-        config.sandbox.network = network;
+        stored.sandbox.network = network;
     }
     if let Some(gpu) = permissions.gpu {
-        config.sandbox.gpu = gpu;
+        stored.sandbox.gpu = gpu;
     }
     if let Some(roots) = permissions.writable_roots {
-        config.sandbox.writable_roots = roots;
+        stored.sandbox.writable_roots = roots;
     }
 
     let id = history::new_job_id();
@@ -4933,15 +4972,12 @@ pub(crate) fn job_start_op(
 
     let spawn_result = (|| -> Result<(Child, crate::cancel::ProcessGroup)> {
         let mut cmd = crate::sandbox::command(
-            &config.sandbox,
+            &stored.sandbox,
             &workspace,
             &svc.state.join("artifacts"),
-            &config.execution.shell,
+            &stored.execution.shell,
         )?;
-        let mut env_refs = config.env_references.clone();
-        env_refs.extend(config.mcp_env_references.iter().cloned());
-        config.model_catalog.add_env_references(&mut env_refs);
-        config.execution.filter_env(&mut cmd, &env_refs);
+        stored.execution.filter_env(&mut cmd, &env_refs);
         cmd.process_group(0);
         cmd.arg("-c")
             .arg(command)
@@ -7076,8 +7112,6 @@ mod tests {
         drop(h);
 
         let svc = Service {
-            config: None,
-            jobs: Default::default(),
             state: state.clone(),
             settings: Arc::new(Settings::default()),
             registry: Arc::new(Mutex::new(HashMap::new())),
@@ -7086,6 +7120,8 @@ mod tests {
             stopping: Arc::new(AtomicBool::new(false)),
             spawned: Arc::new(Mutex::new(Vec::new())),
             bridges: Arc::new(Mutex::new(Vec::new())),
+            config: None,
+            jobs: Arc::new(Mutex::new(JobsState::default())),
             btw_cancels: Arc::new(Mutex::new(HashMap::new())),
             started: Instant::now(),
             started_at: 0,
@@ -7180,8 +7216,6 @@ mod tests {
             );
         }
         let svc = Service {
-            config: None,
-            jobs: Default::default(),
             state: state.clone(),
             settings: Arc::new(Settings::default()),
             registry,
@@ -7190,6 +7224,8 @@ mod tests {
             stopping: Arc::new(AtomicBool::new(false)),
             spawned: Arc::new(Mutex::new(Vec::new())),
             bridges: Arc::new(Mutex::new(Vec::new())),
+            config: None,
+            jobs: Arc::new(Mutex::new(JobsState::default())),
             btw_cancels: Arc::new(Mutex::new(HashMap::new())),
             started: Instant::now(),
             started_at: 0,
@@ -7205,8 +7241,6 @@ mod tests {
         let state = root.path().join("state");
         fs::create_dir_all(&state).unwrap();
         let svc = Service {
-            config: None,
-            jobs: Default::default(),
             state: state.clone(),
             settings: Arc::new(Settings::default()),
             registry: Arc::new(Mutex::new(HashMap::new())),
@@ -7215,6 +7249,8 @@ mod tests {
             stopping: Arc::new(AtomicBool::new(false)),
             spawned: Arc::new(Mutex::new(Vec::new())),
             bridges: Arc::new(Mutex::new(Vec::new())),
+            config: None,
+            jobs: Arc::new(Mutex::new(JobsState::default())),
             btw_cancels: Arc::new(Mutex::new(HashMap::new())),
             started: Instant::now(),
             started_at: 0,
@@ -7257,8 +7293,6 @@ mod tests {
         drop(h);
 
         let svc = Service {
-            config: None,
-            jobs: Default::default(),
             state: state.clone(),
             settings: Arc::new(Settings::default()),
             registry: Arc::new(Mutex::new(HashMap::new())),
@@ -7267,6 +7301,8 @@ mod tests {
             stopping: Arc::new(AtomicBool::new(false)),
             spawned: Arc::new(Mutex::new(Vec::new())),
             bridges: Arc::new(Mutex::new(Vec::new())),
+            config: None,
+            jobs: Arc::new(Mutex::new(JobsState::default())),
             btw_cancels: Arc::new(Mutex::new(HashMap::new())),
             started: Instant::now(),
             started_at: 0,
@@ -7433,8 +7469,6 @@ mod tests {
         drop(h);
 
         let svc = Service {
-            config: None,
-            jobs: Default::default(),
             state: state.clone(),
             settings: Arc::new(Settings::default()),
             registry: Arc::new(Mutex::new(HashMap::new())),
@@ -7443,6 +7477,8 @@ mod tests {
             stopping: Arc::new(AtomicBool::new(false)),
             spawned: Arc::new(Mutex::new(Vec::new())),
             bridges: Arc::new(Mutex::new(Vec::new())),
+            config: None,
+            jobs: Arc::new(Mutex::new(JobsState::default())),
             btw_cancels: Arc::new(Mutex::new(HashMap::new())),
             started: Instant::now(),
             started_at: 0,
@@ -7540,5 +7576,91 @@ mod tests {
         assert_eq!(steer_ev.payload["target_turn"], "inbox");
         assert_eq!(steer_ev.payload["paused"], true);
         assert!(dismiss_op(&svc, &id, posted.seq, None, None).is_ok());
+    }
+
+    #[test]
+    fn turn_stream_tracks_progress_ignores_stale_calls_and_preserves_retry_at() {
+        let mut stream = TurnStream::default();
+        let ev = |seq: i64, kind: &str, payload: Value| Event {
+            seq,
+            cursor: seq,
+            turn: "t1".into(),
+            kind: kind.into(),
+            payload,
+            at: String::new(),
+        };
+        stream.event(&ev(
+            1,
+            "execution_started",
+            json!({"tool": "python", "execution_id": "e1"}),
+        ));
+        for i in 1..=10 {
+            stream.event(&ev(
+                1 + i,
+                "progress_updated",
+                json!({"key": "batch", "label": "处理中", "current": i, "total": 10, "execution_id": "e1", "updated_at": 1000 + i}),
+            ));
+        }
+        let item = stream.view.progress.as_ref().unwrap();
+        assert_eq!(item.current, Some(10));
+        assert_eq!(item.total, Some(10));
+        assert_eq!(item.key.as_deref(), Some("batch"));
+
+        // session_notice does not change phase or progress.
+        stream.event(&ev(
+            12,
+            "session_notice",
+            json!({"text": "hi", "level": "info", "created_at": 1020}),
+        ));
+        assert_eq!(stream.view.phase, "executing");
+        assert_eq!(stream.view.progress.as_ref().unwrap().current, Some(10));
+
+        // Next call clears old progress; stale update for e1 must be ignored.
+        stream.event(&ev(13, "execution_finished", json!({"execution_id": "e1"})));
+        assert!(stream.view.progress.is_none());
+        stream.event(&ev(
+            14,
+            "execution_started",
+            json!({"tool": "python", "execution_id": "e2"}),
+        ));
+        stream.event(&ev(
+            15,
+            "progress_updated",
+            json!({"key": "batch", "label": "stale", "current": 1, "total": 10, "execution_id": "e1", "updated_at": 1030}),
+        ));
+        assert!(stream.view.progress.is_none());
+
+        // model_retry preserves attempt and server-side retry_at and clears progress.
+        stream.event(&ev(
+            16,
+            "progress_updated",
+            json!({"label": "active", "execution_id": "e2", "updated_at": 1040}),
+        ));
+        stream.event(&ev(
+            17,
+            "model_retry",
+            json!({"attempt": 2, "max_attempts": 5, "delay_ms": 1500, "retry_at": 99999, "error": "429"}),
+        ));
+        assert_eq!(stream.view.phase, "retrying");
+        assert!(stream.view.progress.is_none());
+        let retry = stream.view.retry.as_ref().unwrap();
+        assert_eq!(
+            (
+                retry.attempt,
+                retry.max_attempts,
+                retry.delay_ms,
+                retry.retry_at
+            ),
+            (2, 5, 1500, Some(99999))
+        );
+        assert_eq!(retry.error.as_deref(), Some("429"));
+
+        // Delta clears retry; turn_cancelled clears any remaining progress/retry.
+        stream.delta(&Delta::Text("ok"));
+        assert!(stream.view.retry.is_none());
+        stream.event(&ev(18, "turn_cancelled", json!({})));
+        assert_eq!(stream.view.phase, "finished");
+        assert!(stream.view.progress.is_none());
+        assert!(stream.view.retry.is_none());
     }
 }

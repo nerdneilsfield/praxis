@@ -353,6 +353,22 @@ pub(crate) enum Request {
         validation: Option<String>,
         blockers: Option<String>,
     },
+    #[serde(rename = "progress")]
+    Progress {
+        label: String,
+        #[serde(default)]
+        current: Option<u64>,
+        #[serde(default)]
+        total: Option<u64>,
+        #[serde(default)]
+        key: Option<String>,
+    },
+    #[serde(rename = "notify")]
+    Notify {
+        text: String,
+        #[serde(default)]
+        level: Option<String>,
+    },
     #[serde(rename = "image.show")]
     ImageShow {
         image: crate::rpc::types::ImageInput,
@@ -748,6 +764,8 @@ pub(crate) fn code_of(message: &str) -> &'static str {
         || message == "jobs.read limit must be positive"
         || message.starts_with("jobs.read tail_bytes ")
         || message.starts_with("jobs.start requires ")
+        || message.starts_with("progress ")
+        || message.starts_with("notify ")
         || message.starts_with("ambiguous job name ")
         || message.starts_with("process task id must be")
         || message.starts_with("invalid host request: ")

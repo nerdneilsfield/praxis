@@ -4478,3 +4478,365 @@ async fn jobs_restart_marks_running_interrupted_and_delivers_pending_wake() -> R
     assert_eq!(listed.jobs.len(), 2);
     Ok(())
 }
+
+#[tokio::test]
+async fn jobs_respects_sandbox_write_denial_and_filters_env() -> Result<()> {
+    use praxis::rpc::types::{JobInfo, JobsReadParams, JobsReadResult};
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-jobs-sandbox-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let call = |id: &str, code: String| json!([{"type": "function_call", "name": "python", "call_id": id, "arguments": json!({"code": code}).to_string()}]);
+
+    // Use a path outside the session workspace and outside /tmp/$TMPDIR so
+    // Seatbelt/Landlock denies the write in read-only and workspace-write modes.
+    let outside_dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target"))?;
+    let denied = outside_dir.path().join("denied.txt");
+    // Turn 1: switch into plan mode (forces read-only sandbox) and try to write outside workspace and /tmp.
+    let turn1: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: workspace.display().to_string(),
+                turn: TurnOp::Message("check sandbox and env".into()),
+                session_id: None,
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(config_path.display().to_string()),
+                client_msg_id: None,
+                origin: None,
+                images: Vec::new(),
+            },
+        )
+        .await?;
+    let session = turn1.session_id.clone();
+    let mut sub = client.subscribe_session(&session, 0).await?;
+    gateway.next_request().await?;
+    let cmd = format!(
+        "printf 'KEY=%s PKG=%s\\n' \"$PRAXIS_API_KEY\" \"$CARGO_PKG_NAME\"; echo blocked > '{}'",
+        denied.display()
+    );
+    gateway.respond(call(
+        "plan_job",
+        format!(
+            "await praxis.mode.set('plan')\n\
+             j = await praxis.jobs.start({:?}, name='ro-job', wake=False)\n\
+             done = await j.wait(timeout=10)\n\
+             print(done.id, done.state, done.exit_code)\n",
+            cmd
+        ),
+    ))?;
+    let req = gateway.next_request().await?;
+    let out_json: Value = serde_json::from_str(&call_output(&req)?)?;
+    let line = out_json["output"].as_str().unwrap().trim();
+    let job1_id = line.split_whitespace().next().unwrap().to_owned();
+    assert!(
+        line.contains("failed"),
+        "expected sandbox write failure: {line}"
+    );
+    assert!(!denied.exists(), "read-only job wrote {}", denied.display());
+    let log1: JobsReadResult = client
+        .request(
+            "jobs/read",
+            JobsReadParams {
+                job_id: job1_id,
+                offset: 0,
+                limit: None,
+                tail_bytes: None,
+                caller: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert!(
+        log1.text.contains("KEY= PKG=\n"),
+        "expected env secrets filtered in turn 1: {:?}",
+        log1.text
+    );
+    gateway.respond(final_answer("turn 1 ok"))?;
+    wait_turn_finished(&mut sub, &turn1.turn_id).await?;
+
+    // Relax config.toml on disk between turns: stored session config must still
+    // keep env_exclude = ['CARGO_PKG_*'] and filter PRAXIS_API_KEY in turn 2.
+    fs::write(
+        &config_path,
+        format!(
+            "[model]\nname = \"rpc-test\"\nbase_url = \"{}\"\n[execution]\nenv_exclude = []\nresult_bytes = 1024\n",
+            gateway.base_url()
+        ),
+    )?;
+    let turn2: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: workspace.display().to_string(),
+                turn: TurnOp::Message("check env across turns".into()),
+                session_id: Some(session.clone()),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(config_path.display().to_string()),
+                client_msg_id: None,
+                origin: None,
+                images: Vec::new(),
+            },
+        )
+        .await?;
+    gateway.next_request().await?;
+    gateway.respond(call(
+        "env_job",
+        "j = await praxis.jobs.start('printf \"KEY2=%s PKG2=%s\\n\" \"$PRAXIS_API_KEY\" \"$CARGO_PKG_NAME\"', name='env-job', wake=False)\n\
+         done = await j.wait(timeout=10)\n\
+         print(done.id, done.state)\n"
+            .into(),
+    ))?;
+    let req2 = gateway.next_request().await?;
+    let out2: Value = serde_json::from_str(&call_output(&req2)?)?;
+    let line2 = out2["output"].as_str().unwrap().trim();
+    let job2_id = line2.split_whitespace().next().unwrap().to_owned();
+    assert!(line2.contains("succeeded"), "{line2}");
+    let log2: JobsReadResult = client
+        .request(
+            "jobs/read",
+            JobsReadParams {
+                job_id: job2_id,
+                offset: 0,
+                limit: None,
+                tail_bytes: None,
+                caller: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert!(
+        log2.text.contains("KEY2= PKG2=\n"),
+        "stored env_exclude or API key leaked across turns: {:?}",
+        log2.text
+    );
+    let info1: JobInfo = client
+        .request(
+            "jobs/get",
+            praxis::rpc::types::JobsGetParams {
+                job_id: "ro-job".into(),
+                session_id: Some(session),
+                caller: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert_eq!(info1.state, "failed");
+    assert_ne!(info1.exit_code, Some(0));
+    gateway.respond(final_answer("turn 2 ok"))?;
+    wait_turn_finished(&mut sub, &turn2.turn_id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn progress_updates_reconnect_snapshot_and_notify_does_not_trigger_turn() -> Result<()> {
+    use praxis::rpc::types::SessionNotification;
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-j4-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let other: SessionCreateResult = client
+        .request(
+            "session/create",
+            SessionCreateParams {
+                workspace: workspace.display().to_string(),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(config_path.display().to_string()),
+                origin: None,
+            },
+        )
+        .await?;
+    let call = |id: &str, code: String| json!([{"type": "function_call", "name": "python", "call_id": id, "arguments": json!({"code": code}).to_string()}]);
+    let release = workspace.join("j4-release");
+    let reached = workspace.join("j4-reached");
+
+    let turn1: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: workspace.display().to_string(),
+                turn: TurnOp::Message("run j4 progress and notify".into()),
+                session_id: None,
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(config_path.display().to_string()),
+                client_msg_id: None,
+                origin: None,
+                images: Vec::new(),
+            },
+        )
+        .await?;
+    let session = turn1.session_id.clone();
+    let mut sub = client.subscribe_session(&session, 0).await?;
+    gateway.next_request().await?;
+
+    let py = format!(
+        "import os, time\n\
+         for i in range(1, 11):\n\
+         \x20   await praxis.progress('处理中', current=i, total=10, key='batch')\n\
+         open({:?}, 'w').write('ok')\n\
+         while not os.path.exists({:?}):\n\
+         \x20   time.sleep(0.05)\n\
+         await praxis.notify('阶段完成', level='warn')\n\
+         print('j4-ok')\n",
+        reached.display(),
+        release.display(),
+    );
+    gateway.respond(call("j4", py))?;
+    for _ in 0..40 {
+        if reached.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(reached.exists(), "python did not reach wait point");
+
+    // Mid-execution reconnect with snapshot_only must observe latest progress (10/10).
+    let client2 = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-j4-reconnect",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let mut snap_sub = client2
+        .subscribe::<_, SessionNotification>(
+            "session/subscribe",
+            json!({"session_id": session, "after": 0, "snapshot_only": true}),
+            "session/unsubscribe",
+        )
+        .await?;
+    let mut saw_progress = None;
+    for _ in 0..20 {
+        match tokio::time::timeout(Duration::from_secs(3), snap_sub.next()).await {
+            Ok(Some(Ok(SessionNotification::State { progress, .. }))) => {
+                saw_progress = progress;
+                break;
+            }
+            Ok(Some(Ok(_))) => continue,
+            _ => break,
+        }
+    }
+    let snap = saw_progress.expect("reconnect snapshot missing TurnProgress");
+    let item = snap
+        .progress
+        .expect("reconnect snapshot missing progress item");
+    assert_eq!(item.key.as_deref(), Some("batch"));
+    assert_eq!(item.label, "处理中");
+    assert_eq!(item.current, Some(10));
+    assert_eq!(item.total, Some(10));
+    assert_eq!(item.execution_id, snap.execution_id);
+    drop(snap_sub);
+
+    // Release execution so it emits session_notice and finishes turn 1.
+    fs::write(&release, "go")?;
+    let req = gateway.next_request().await?;
+    assert!(call_output(&req)?.contains("j4-ok"));
+    gateway.respond(final_answer("all done"))?;
+    wait_turn_finished(&mut sub, &turn1.turn_id).await?;
+
+    // Check notice persisted once, not duplicated after its seq, absent in other session,
+    // and no extra user_message or model turn was created.
+    let hist: SessionHistoryResult = client
+        .request(
+            "session/history",
+            SessionHistoryParams {
+                session_id: session.clone(),
+                after: 0,
+                limit: None,
+                origin: None,
+            },
+        )
+        .await?;
+    let notices: Vec<_> = hist
+        .events
+        .iter()
+        .filter(|e| e.kind == "session_notice")
+        .collect();
+    assert_eq!(notices.len(), 1, "expected 1 notice, got {notices:?}");
+    assert_eq!(notices[0].payload["text"], "阶段完成");
+    assert_eq!(notices[0].payload["level"], "warn");
+    let notice_seq = notices[0].seq;
+    let replayed: SessionHistoryResult = client
+        .request(
+            "session/history",
+            SessionHistoryParams {
+                session_id: session.clone(),
+                after: notice_seq,
+                limit: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert!(
+        replayed.events.iter().all(|e| e.kind != "session_notice"),
+        "notice replayed after its seq"
+    );
+    let other_hist: SessionHistoryResult = client
+        .request(
+            "session/history",
+            SessionHistoryParams {
+                session_id: other.session_id,
+                after: 0,
+                limit: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert!(
+        other_hist.events.iter().all(|e| e.kind != "session_notice"),
+        "unsubscribed session received notice"
+    );
+    let turn_starts = hist
+        .events
+        .iter()
+        .filter(|e| e.kind == "turn_started")
+        .count();
+    let user_msgs = hist
+        .events
+        .iter()
+        .filter(|e| e.kind == "user_message")
+        .count();
+    assert_eq!(turn_starts, 1, "notify must not start a turn");
+    assert_eq!(user_msgs, 1, "notify must not add a user message");
+
+    // Reconnecting after turn finished sees cleared progress.
+    let mut after_sub = client2
+        .subscribe::<_, SessionNotification>(
+            "session/subscribe",
+            json!({"session_id": session, "after": 0, "snapshot_only": true}),
+            "session/unsubscribe",
+        )
+        .await?;
+    if let Ok(Some(Ok(SessionNotification::State { progress, busy, .. }))) =
+        tokio::time::timeout(Duration::from_secs(3), after_sub.next()).await
+    {
+        assert!(!busy);
+        assert!(
+            progress.is_none(),
+            "old progress must clear after turn ends"
+        );
+    }
+    Ok(())
+}

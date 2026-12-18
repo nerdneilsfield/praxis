@@ -296,12 +296,16 @@ fn next_healthy_candidate(candidates: &[Candidate], from: usize) -> Option<&Cand
 fn emit_retry_event(
     retry: &mut Option<RetrySink>,
     turn_id: Option<&str>,
-    payload: Value,
+    mut payload: Value,
 ) -> Result<()> {
+    let delay_ms = payload["delay_ms"].as_u64().unwrap_or(0);
+    if delay_ms > 0 && payload.get("retry_at").is_none() {
+        payload["retry_at"] = json!(crate::schedule::now_millis().saturating_add(delay_ms as i64));
+    }
     tracing::warn!(
         turn_id = turn_id.unwrap_or(""),
         attempt = payload["attempt"].as_u64().unwrap_or(0),
-        delay_ms = payload["delay_ms"].as_u64().unwrap_or(0),
+        delay_ms,
         failover = payload["failover"].as_str().unwrap_or(""),
         error = payload["error"].as_str().unwrap_or(""),
         "model request retry"
