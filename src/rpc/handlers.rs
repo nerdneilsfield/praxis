@@ -1895,6 +1895,21 @@ pub(super) fn session_unwatch(
     Ok(EmptyResult {})
 }
 
+pub(super) fn session_worktree(
+    svc: &Service,
+    params: SessionIdParams,
+) -> std::result::Result<Value, ErrorObjectOwned> {
+    authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Read,
+        &params.session_id,
+        None,
+    )?;
+    crate::worktree::details(&svc.state, &params.session_id)
+        .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))
+}
+
 pub(super) fn session_worktree_remove(
     svc: &Service,
     params: SessionWorktreeRemoveParams,
@@ -2258,6 +2273,11 @@ pub(super) fn session_peer_history(
         return crate::undo::peer_diff(&svc.state, &id, &range)
             .map(|v| vec![v])
             .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()));
+    }
+    if params.view.as_deref() == Some("worktree") {
+        return crate::worktree::details(&svc.state, &id)
+            .map(|v| vec![v])
+            .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()));
     }
     if let Some(view) = params.view {
         return crate::history::open_state(&svc.state)

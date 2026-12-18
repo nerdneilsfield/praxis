@@ -3349,6 +3349,31 @@ async fn run_query(
             .await
             .map_err(|e| e.to_string())
         }
+        Query::Worktree(id) => {
+            let id = if id.is_empty() {
+                session.ok_or("没有活动会话")?
+            } else {
+                id
+            };
+            let info: Value = client
+                .request("session/worktree", serde_json::json!({"session_id":id}))
+                .await
+                .map_err(|e| rpc_error(e).to_string())?;
+            Ok(format!(
+                "会话 {} · 父会话 {}\n项目 {}\n工作区 {}\n分支 {} · HEAD {}\n起点 {}\n未合入 {}\n活跃作业 {}\n未提交\n{}\n相对起点\n{}",
+                info["session_id"],
+                info["parent"],
+                info["project"],
+                info["workspace"],
+                info["branch"],
+                info["head"],
+                info["base"],
+                info["unmerged"],
+                info["jobs"],
+                info["status"].as_str().unwrap_or_default(),
+                info["changes"].as_str().unwrap_or_default()
+            ))
+        }
         Query::TurnDiff(args) => {
             use crate::rpc::types::{SessionDiffParams, TurnRange};
             let (ids, path) = args
@@ -3602,7 +3627,11 @@ async fn fetch_sessions(
         .map_err(|e| rpc_error(e).to_string())?;
     // Surface children with pending decisions or unread results.
     listed.sessions.retain(|s| {
-        s.parent.is_none() || s.unread_count > 0 || s.waiting || waiting.contains(&s.session_id)
+        s.parent.is_none()
+            || s.project != s.workspace
+            || s.unread_count > 0
+            || s.waiting
+            || waiting.contains(&s.session_id)
     });
     listed.sessions.reverse();
     // One group per workspace: this one first, the others by their newest
