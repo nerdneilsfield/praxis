@@ -143,6 +143,7 @@ fn historical_fork_scopes_tools_pins_and_compaction() -> Result<()> {
         &json!({}),
         None,
     )?;
+    let mut published = Vec::new();
     for id in ["one", "two", "three"] {
         h.event_in(id, "turn_started", &json!({"kind":"message"}))?;
         h.event_in(id, "user_message", &json!({"content":id}))?;
@@ -156,6 +157,9 @@ fn historical_fork_scopes_tools_pins_and_compaction() -> Result<()> {
         h.event_in(id, "execution_started", &json!({"call_id":id}))?;
         fs::write(state.join(id), id)?;
         h.register(id, id, id.len() as u64)?;
+        let row = h.archive_artifact("csv", "结果.csv", "text/csv", id.as_bytes())?;
+        h.event_in(id, "artifact_added", &json!({"id":row.id}))?;
+        published.push(row);
         h.event_in(
             id,
             "execution_finished",
@@ -190,6 +194,16 @@ fn historical_fork_scopes_tools_pins_and_compaction() -> Result<()> {
         "two"
     );
     assert!(super::artifact_path(&h.db, &state, &branch.session_id, "three")?.is_none());
+    for (index, row) in published.iter().enumerate() {
+        let copy = super::get_artifact(&state, &branch.session_id, &row.id)?;
+        if index == 2 {
+            assert!(copy.is_none());
+        } else {
+            let copy = copy.unwrap();
+            assert_eq!(copy.name, row.name);
+            assert_eq!(copy.sha256, row.sha256);
+        }
+    }
     let rewind = h.fork_at(None, &[], Some("two".into()), Some(ForkBoundary::Before))?;
     assert_eq!(rewind.draft.unwrap().content, "two");
     assert!(
