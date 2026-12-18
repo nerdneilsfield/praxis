@@ -1074,7 +1074,9 @@ impl Tab {
                 if let Some(after) = payload["estimated_after"].as_u64() {
                     self.context_tokens = after;
                 }
-                self.notice(if payload["auto"] == true {
+                self.notice(if payload["emergency"] == true {
+                    "上下文溢出 · 已本地应急压缩，完整记录仍可查"
+                } else if payload["auto"] == true {
                     "上下文已自动压缩"
                 } else {
                     "上下文已压缩"

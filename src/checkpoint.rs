@@ -88,6 +88,36 @@ pub(crate) fn summary_item(
     }
 }
 
+/// Last resort when even the handoff request overflows. Do not put raw
+/// command arguments or output back into a summary as instructions.
+pub(crate) fn emergency_summary(settled: &[PromptItem], files: &[String]) -> String {
+    let mut text = String::new();
+    if let Some(previous) = settled.iter().rev().find(|item| is_checkpoint(item))
+        && let Some(content) = previous.value["content"][0]["text"].as_str()
+    {
+        text.push_str(content.trim_start_matches(SUMMARY_PREFIX).trim_start());
+        text.push_str("\n\n");
+    }
+    text.push_str(
+        "Emergency compaction: earlier turns omitted. The full transcript remains in history.",
+    );
+    let tools: std::collections::BTreeSet<_> = settled
+        .iter()
+        .filter(|i| i.value["type"] == "function_call")
+        .filter_map(|i| i.value["name"].as_str())
+        .collect();
+    if !tools.is_empty() {
+        text.push_str(&format!(
+            "\nTools: {}",
+            tools.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if !files.is_empty() {
+        text.push_str(&format!("\nChanged files: {}", files.join(", ")));
+    }
+    text
+}
+
 pub(crate) fn previous_source_from(items: &[PromptItem]) -> Option<i64> {
     items
         .iter()

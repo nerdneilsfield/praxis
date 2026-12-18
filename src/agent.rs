@@ -1278,7 +1278,7 @@ impl Session {
         auto_compact: &mut bool,
         auto: bool,
     ) -> Result<()> {
-        match self.compact_in_turn(model, input, request, auto) {
+        match self.compact_in_turn(Some(model), input, request, auto) {
             Ok(false) => {
                 *auto_compact = false;
                 Ok(())
@@ -1290,7 +1290,7 @@ impl Session {
                     .is_some() =>
             {
                 if self.fold_unfolded_outputs(input)? {
-                    match self.compact_in_turn(model, input, request, auto) {
+                    match self.compact_in_turn(Some(model), input, request, auto) {
                         Ok(false) => {
                             *auto_compact = false;
                             Ok(())
@@ -1520,7 +1520,8 @@ impl Session {
             return self.context_stats();
         };
         let budget = self.context_budget();
-        let Some(compacted) = self.summarize(model, &history, &units, &tail, None, &history)?
+        let Some(compacted) =
+            self.summarize(Some(model), &history, &units, &tail, None, &history)?
         else {
             return self.context_stats();
         };
@@ -1542,7 +1543,7 @@ impl Session {
     /// when the checkpoint would not make the context smaller.
     fn summarize(
         &mut self,
-        model: &mut impl Provider,
+        model: Option<&mut dyn Provider>,
         history: &[PromptItem],
         before: &[checkpoint::PromptUnit],
         tail: &checkpoint::PromptUnit,
@@ -1554,43 +1555,48 @@ impl Session {
         let instructions = snapshot.instructions();
         let items = self.view(history)?;
         let turn = &tail.turn;
-        // The summarizer reads the settled part only.
-        let mut input = context_budget::compaction_input(&self.view(settled)?, request);
-        // A reply that is not a usable summary goes back to the model with
-        // what was wrong, as in a turn.
-        let mut attempts = 0usize;
-        let summary = loop {
-            let response = model.respond(json!({
-                "input": input,
-                "instructions": instructions,
-                "tools": tools,
-                "tool_choice": "none",
-                "turn_id": turn,
-                "store": false,
-                "stream": false
-            }))?;
-            self.record_response_usage(&response, "compact", Some(turn))?;
-            self.cancellation.check()?;
-            let note = if response.output_limit {
-                "Your summary reached the output limit and was cut off. Write a shorter handoff summary."
-            } else if response
-                .output
-                .iter()
-                .any(|item| item["type"] == "function_call")
-            {
-                "Tools cannot run during compaction. Reply with the handoff summary as text."
-            } else {
-                let summary = final_text(&response.output).trim().to_owned();
-                if !summary.is_empty() {
-                    break summary;
+        let summary = if let Some(model) = model {
+            // The summarizer reads the settled part only.
+            let mut input = context_budget::compaction_input(&self.view(settled)?, request);
+            // A reply that is not a usable summary goes back to the model with
+            // what was wrong, as in a turn.
+            let mut attempts = 0usize;
+            loop {
+                let response = model.respond(json!({
+                    "input": input,
+                    "instructions": instructions,
+                    "tools": tools,
+                    "tool_choice": "none",
+                    "turn_id": turn,
+                    "store": false,
+                    "stream": false
+                }))?;
+                self.record_response_usage(&response, "compact", Some(turn))?;
+                self.cancellation.check()?;
+                let note = if response.output_limit {
+                    "Your summary reached the output limit and was cut off. Write a shorter handoff summary."
+                } else if response
+                    .output
+                    .iter()
+                    .any(|item| item["type"] == "function_call")
+                {
+                    "Tools cannot run during compaction. Reply with the handoff summary as text."
+                } else {
+                    let summary = final_text(&response.output).trim().to_owned();
+                    if !summary.is_empty() {
+                        break summary;
+                    }
+                    "Your reply had no text. Reply with the handoff summary as text."
+                };
+                attempts += 1;
+                if attempts >= 3 {
+                    return Err("compaction model failed to produce a text summary".into());
                 }
-                "Your reply had no text. Reply with the handoff summary as text."
-            };
-            attempts += 1;
-            if attempts >= 3 {
-                return Err("compaction model failed to produce a text summary".into());
+                input.push(json!({"role": "user", "content": note}));
             }
-            input.push(json!({"role": "user", "content": note}));
+        } else {
+            let files = self.history.changed_paths_before(tail.first_seq())?;
+            checkpoint::emergency_summary(settled, &files)
         };
 
         let previous_from = checkpoint::previous_source_from(history);
@@ -1625,6 +1631,7 @@ impl Session {
         payload["to_seq"] = compacted.source_to_seq.into();
         payload["summary"] = compacted.summary.clone().into();
         payload["tail_start_seq"] = compacted.tail_start_seq.into();
+        payload["estimated_before"] = compacted.estimated_before.into();
         payload["estimated_after"] = compacted.estimated_after.into();
         self.history.event_in(turn, "context_compact", &payload)
     }
@@ -1634,7 +1641,7 @@ impl Session {
     /// whether the context was rewritten.
     fn compact_in_turn(
         &mut self,
-        model: &mut impl Provider,
+        model: Option<&mut dyn Provider>,
         input: &mut Vec<PromptItem>,
         request: Option<&str>,
         auto: bool,
@@ -1651,6 +1658,7 @@ impl Session {
             turn: turn.clone(),
             items: input[split..].to_vec(),
         };
+        let emergency = model.is_none();
         let Some(mut compacted) =
             self.summarize(model, input, &before, &tail, request, &input[..split])?
         else {
@@ -1659,7 +1667,12 @@ impl Session {
         // Notes of the open turn may carry the seq of an earlier event; the
         // turn itself starts at its user message.
         compacted.tail_start_seq = input[split].seq;
-        self.record_compact(&turn, &compacted, json!({"auto": auto}))?;
+        self.cancellation.check()?;
+        let mut payload = json!({"auto":auto});
+        if emergency {
+            payload["emergency"] = true.into();
+        }
+        self.record_compact(&turn, &compacted, payload)?;
         let mut next = vec![checkpoint::summary_item(
             compacted.summary,
             self.history.written_seq(),
@@ -2040,12 +2053,12 @@ impl Session {
                     if error
                         .downcast_ref::<crate::provider::chat::ContextOverflow>()
                         .is_some()
-                        && overflow_stage < 2 =>
+                        && overflow_stage < 3 =>
                 {
                     overflow_stage += 1;
                     let mut recovered = false;
                     if overflow_stage == 1 {
-                        match self.compact_in_turn(model, input, None, true) {
+                        match self.compact_in_turn(Some(model), input, None, true) {
                             Ok(true) => recovered = true,
                             Ok(false) => {}
                             Err(compact_err)
@@ -2055,11 +2068,11 @@ impl Session {
                             Err(other) => return Err(other),
                         }
                     }
-                    if !recovered {
+                    if !recovered && overflow_stage <= 2 {
                         overflow_stage = 2;
                         if self.fold_unfolded_outputs(input)? {
                             recovered = true;
-                            match self.compact_in_turn(model, input, None, true) {
+                            match self.compact_in_turn(Some(model), input, None, true) {
                                 Ok(_) => {}
                                 Err(compact_err)
                                     if compact_err
@@ -2068,6 +2081,11 @@ impl Session {
                                 Err(other) => return Err(other),
                             }
                         }
+                    }
+                    if !recovered {
+                        overflow_stage = 3;
+                        recovered = self.compact_in_turn(None, input, None, true)?;
+                        auto_compact = false;
                     }
                     if recovered {
                         continue;

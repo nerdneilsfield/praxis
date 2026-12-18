@@ -38,6 +38,7 @@ pub(crate) struct CompactedSummary {
     pub source_from_seq: i64,
     pub source_to_seq: i64,
     pub tail_start_seq: i64,
+    pub estimated_before: usize,
     pub estimated_after: usize,
 }
 
@@ -128,6 +129,7 @@ pub(crate) fn compacted_summary(
         source_from_seq,
         source_to_seq,
         tail_start_seq: tail.first_seq(),
+        estimated_before,
         estimated_after,
     })
 }

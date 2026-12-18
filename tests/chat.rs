@@ -1324,6 +1324,35 @@ fn context_overflow_auto_compacts_and_retries() {
 }
 
 #[test]
+fn emergency_compaction_keeps_the_latest_task_when_summary_overflows() {
+    let body = r#"{"error":{"code":"context_length_exceeded","message":"maximum context length exceeded"}}"#;
+    let overflow = format!(
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let g = scripted::gateway(
+        "openai-completions",
+        vec![
+            text_reply("openai-completions", &"earlier ".repeat(500)),
+            overflow.clone(),
+            overflow,
+            text_reply("openai-completions", "resumed"),
+        ],
+    );
+    let mut session = scripted::session(&g);
+    let mut model = session.model().unwrap();
+    session.turn(&mut model, "first").unwrap();
+    assert_eq!(session.turn(&mut model, "current task").unwrap(), "resumed");
+    let events = events_of(&g.root, "context_compact");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["emergency"], true);
+    let bodies = g.bodies.lock().unwrap();
+    let last = bodies.last().unwrap().to_string();
+    assert!(last.contains("Emergency compaction") && last.contains("current task"));
+    assert!(!last.contains("earlier earlier"));
+}
+
+#[test]
 fn repeated_empty_replies_stop_after_three_attempts() {
     let empty_stream = openai(&[
         json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),

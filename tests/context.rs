@@ -215,6 +215,7 @@ fn long_secondary_compaction_keeps_initial_recent_and_source() -> Result<()> {
         keys,
         [
             "estimated_after",
+            "estimated_before",
             "from_seq",
             "summary",
             "tail_start_seq",

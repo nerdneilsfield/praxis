@@ -2995,6 +2995,17 @@ impl History {
         )
     }
 
+    pub(crate) fn changed_paths_before(&self, seq: i64) -> Result<Vec<String>> {
+        let mut stmt = self.db.prepare(
+            "SELECT json_extract(f.value,'$.path') FROM events e, json_each(e.payload,'$.files') f
+             WHERE e.session_id=?1 AND e.kind='workspace_changed' AND e.seq<?2
+             GROUP BY 1 ORDER BY max(e.seq) DESC LIMIT 16",
+        )?;
+        Ok(stmt
+            .query_map(params![&self.session, seq], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub(crate) fn execution_events(&self) -> Result<Vec<Event>> {
         query_events(
             &self.db,
