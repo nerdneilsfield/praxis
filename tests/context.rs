@@ -547,7 +547,8 @@ fn compaction_checks_unfolded_tail_and_pinned_messages_against_budget() -> Resul
     };
     let mut session = Session::create(&cfg)?;
     let pinned_text = "x".repeat(4000);
-    session.turn(&mut model, &long("first"))?;
+    // Replacing the first turn must save more than unfolding the 4K tail costs.
+    session.turn(&mut model, &long("first").repeat(2))?;
     session.turn(&mut model, &pinned_text)?;
     let db = Connection::open(root.join("state/history.db"))?;
     let seq: i64 = db.query_row(
@@ -561,7 +562,7 @@ fn compaction_checks_unfolded_tail_and_pinned_messages_against_budget() -> Resul
 
     let error = session.compact(&mut model).unwrap_err().to_string();
     assert!(
-        error.contains("exceeding the 2200-token input budget"),
+        error.contains("exceeding the 2.2K-token input budget"),
         "{error}"
     );
     let count: i64 = db.query_row(

@@ -115,6 +115,10 @@ pub struct App {
     pub tabs_changed: bool,
     /// The git branch of the workspace, read again when a turn ends.
     pub branch: Option<String>,
+    pub git_commit: Option<String>,
+    pub git_subject: Option<String>,
+    pub sidebar_mode: String,
+    pub mcp_count: Option<(usize, usize)>,
     /// Lines added and removed in the working tree against HEAD.
     pub changes: Option<(u64, u64)>,
     pub layout: Layout,
@@ -124,7 +128,7 @@ pub struct App {
     /// Nicknames learned from create, list, show and `/name`.
     names: HashMap<String, String>,
     /// Discovered skills `(name, description)` for `$` completion.
-    skills: Vec<(String, String)>,
+    pub skills: Vec<(String, String)>,
     /// Workspace relative file paths for `@` completion.
     workspace_files: Vec<String>,
     /// Known sessions `(id, label, workspace_label)` for `@session:` completion.
@@ -179,6 +183,10 @@ impl App {
             quit: false,
             tabs_changed: false,
             branch: None,
+            git_commit: None,
+            git_subject: None,
+            sidebar_mode: "auto".into(),
+            mcp_count: None,
             changes: None,
             layout: Layout::default(),
             wheel: None,
@@ -187,7 +195,7 @@ impl App {
             skills: Vec::new(),
             workspace_files: Vec::new(),
             mention_sessions: Vec::new(),
-            detail: Detail::Folded,
+            detail: Detail::default(),
             pictures,
             leader: false,
         }
@@ -543,6 +551,12 @@ impl App {
             }
         }
         let effects = self.tabs[self.active].key(key, &mut self.link);
+        if !self.cfg.fullscreen && self.jump_cell.is_some() {
+            self.popups.push(Popup::Pager(Pager::new(
+                "完整记录",
+                PagerSource::Transcript,
+            )));
+        }
         self.absorb(id, effects)
     }
 
@@ -562,6 +576,7 @@ impl App {
             }
             KeyCode::Char('z') => self.tabs[self.active].editor.cycle_height(),
             KeyCode::Char('p') => return vec![(id, Effect::Sessions)],
+            KeyCode::Char('o') => self.tabs[self.active].open_outline(),
             KeyCode::Char('q') => self.tabs[self.active].open_inbox(),
             KeyCode::Char('g') if self.cfg.fullscreen => self.tabs[self.active].timeline.scroll = 0,
             KeyCode::Char('G') if self.cfg.fullscreen => {

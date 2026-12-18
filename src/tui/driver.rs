@@ -35,7 +35,7 @@ use crate::{
             SessionsListResult, TrustStatusKind, TurnCancelParams, TurnCancelResult,
             TurnStartParams, TurnStartResult, WatchNotification, WorkspaceCompleteParams,
             WorkspaceCompleteResult, WorkspaceConfigParams, WorkspaceDiffParams,
-            WorkspaceDiffResult, WorkspaceTrustParams, WorkspaceTrustResult,
+            WorkspaceDiffResult, WorkspaceGitResult, WorkspaceTrustParams, WorkspaceTrustResult,
         },
     },
     schedule::format_local,
@@ -74,7 +74,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::AsyncReadExt,
     sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
     task::AbortHandle,
 };
@@ -197,7 +196,8 @@ enum Msg {
     LoginDone(Option<String>, std::result::Result<String, String>),
     Hint(String),
     /// The git branch of the workspace.
-    Branch(Option<String>, Option<(u64, u64)>),
+    Branch(WorkspaceGitResult),
+    McpCount(usize, usize),
     SkillsLoaded(Vec<(String, String)>),
     WorkspaceFilesLoaded(Vec<String>),
     Quit,
@@ -471,7 +471,6 @@ pub fn run(
     if driver.client.is_some() {
         driver.effects(vec![(driver.app.id, Effect::Connect)]);
     }
-    driver.refresh_branch();
     drop(_enter);
     let outcome = runtime.block_on(driver.run());
     watch_handle.abort();
@@ -595,6 +594,13 @@ impl Driver {
             }
             tokio::select! {
                 event = events.next() => match event {
+                    #[cfg(unix)]
+                    Some(Ok(Event::Key(key))) if key.code == KeyCode::Char('z')
+                        && key.modifiers == KeyModifiers::CONTROL && key.kind == KeyEventKind::Press => {
+                        drop(events);
+                        self.suspend()?;
+                        events = EventStream::new();
+                    }
                     Some(Ok(event)) => self.terminal_event(event),
                     Some(Err(error)) => return Err(error.into()),
                     None => break,
@@ -633,6 +639,25 @@ impl Driver {
             }
         }
         Ok(())
+    }
+
+    /// Release the terminal before stopping. The daemon runs in its own session.
+    #[cfg(unix)]
+    fn suspend(&mut self) -> Result<()> {
+        if self.alt.take().is_none() {
+            self.term.finish()?;
+        }
+        restore();
+        signal_hook::low_level::raise(signal_hook::consts::SIGTSTP)?;
+        // fg resumes here. The shell may have scrolled or resized the terminal.
+        let (width, height, top) = setup()?;
+        self.term = Term::new(
+            BufWriter::with_capacity(1 << 16, io::stdout()),
+            Size::new(width, height),
+            top,
+        );
+        self.app.leader = false;
+        self.render()
     }
 
     /// Give the terminal to `$VISUAL` or `$EDITOR` (`vi` on Unix,
@@ -792,6 +817,7 @@ impl Driver {
                 for (tab_id, session, after) in reconnect {
                     self.ensure_subscribed(tab_id, &session, after);
                 }
+                self.refresh_branch();
                 self.refresh_skills();
                 self.refresh_workspace_files();
                 effects
@@ -1326,9 +1352,16 @@ impl Driver {
                 self.app.hint = Some(error);
                 Vec::new()
             }
-            Msg::Branch(branch, changes) => {
-                self.app.branch = branch;
-                self.app.changes = changes;
+            Msg::McpCount(enabled, total) => {
+                self.app.mcp_count = Some((enabled, total));
+                Vec::new()
+            }
+            Msg::Branch(value) => {
+                self.app.changes = (value.branch.is_some() || value.commit.is_some())
+                    .then_some((value.added, value.removed));
+                self.app.branch = value.branch;
+                self.app.git_commit = value.commit;
+                self.app.git_subject = value.subject;
                 Vec::new()
             }
             Msg::SkillsLoaded(skills) => {
@@ -2213,31 +2246,34 @@ impl Driver {
                 }
                 self.app.hint = Some(format!("图片 · {}", self.app.pictures.label()));
             }
+            Effect::Sidebar(mode) => {
+                self.app.sidebar_mode = mode;
+                self.app.reflow = true;
+            }
             Effect::Quit => self.app.quit = true,
         }
     }
 
-    /// Read the branch and the changed lines of a local workspace in the background.
+    /// Read the branch and the changed lines of the connected workspace in the background.
     fn refresh_branch(&self) {
-        if self.app.cfg.remote.is_some() {
+        let Some(client) = self.client.clone() else {
             return;
-        }
-        let workspace = self.app.cfg.workspace.clone();
+        };
+        let workspace = self.app.cfg.workspace.to_string_lossy().into_owned();
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            let output = tokio::process::Command::new("git")
-                .arg("-C")
-                .arg(&workspace)
-                .args(["branch", "--show-current"])
-                .output()
-                .await;
-            let branch = output
-                .ok()
-                .filter(|output| output.status.success())
-                .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-                .filter(|branch| !branch.is_empty());
-            let changes = changed_lines(&workspace).await;
-            let _ = tx.send(Msg::Branch(branch, changes));
+            if let Ok(value) = client
+                .request::<_, WorkspaceGitResult>(
+                    "workspace/git",
+                    WorkspaceDiffParams {
+                        workspace,
+                        origin: None,
+                    },
+                )
+                .await
+            {
+                let _ = tx.send(Msg::Branch(value));
+            }
         });
     }
 
@@ -2253,8 +2289,8 @@ impl Driver {
                 .request::<_, Value>(
                     "skills/list",
                     WorkspaceConfigParams {
-                        workspace: Some(ws),
-                        config: cfg_file,
+                        workspace: Some(ws.clone()),
+                        config: cfg_file.clone(),
                         origin: None,
                     },
                 )
@@ -2273,6 +2309,26 @@ impl Driver {
                 })
                 .collect();
             let _ = tx.send(Msg::SkillsLoaded(skills));
+            if let Ok(value) = client
+                .request::<_, Value>(
+                    "mcp/list",
+                    WorkspaceConfigParams {
+                        workspace: Some(ws),
+                        config: cfg_file,
+                        origin: None,
+                    },
+                )
+                .await
+                && let Some(servers) = value["servers"].as_array()
+            {
+                let _ = tx.send(Msg::McpCount(
+                    servers
+                        .iter()
+                        .filter(|s| s["enabled"].as_bool() == Some(true))
+                        .count(),
+                    servers.len(),
+                ));
+            }
         });
     }
 
@@ -2707,6 +2763,7 @@ async fn subscribe_session_task(
                 turn_id,
                 model,
                 effort,
+                ..
             } => {
                 caught_up = true;
                 let drained = std::mem::take(&mut backfill);
@@ -3568,56 +3625,4 @@ fn load_tabs(cfg: &WorkerConfig) -> SavedTabs {
         .and_then(|path| std::fs::read(path).ok())
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
-}
-
-/// Lines added and removed against HEAD, untracked files counted as added.
-/// A repository without a commit is compared with the empty tree.
-pub(super) async fn changed_lines(workspace: &std::path::Path) -> Option<(u64, u64)> {
-    let git = |args: &[&str]| {
-        let mut command = tokio::process::Command::new("git");
-        command.arg("-C").arg(workspace).args(args);
-        async move {
-            command
-                .output()
-                .await
-                .ok()
-                .filter(|output| output.status.success())
-        }
-    };
-    let base = if git(&["rev-parse", "--verify", "-q", "HEAD"])
-        .await
-        .is_some()
-    {
-        "HEAD"
-    } else {
-        "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-    };
-    let numstat = git(&["diff", base, "--numstat"]).await?;
-    let (mut added, removed) = String::from_utf8_lossy(&numstat.stdout)
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split('\t');
-            Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
-        })
-        .fold((0, 0), |(a, d), (x, y): (u64, u64)| (a + x, d + y));
-    let untracked = git(&["ls-files", "--others", "--exclude-standard", "-z"]).await?;
-    for name in untracked
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|n| !n.is_empty())
-    {
-        let path = workspace.join(String::from_utf8_lossy(name).as_ref());
-        // Read in chunks: an untracked file may be large.
-        let Ok(mut file) = tokio::fs::File::open(path).await else {
-            continue;
-        };
-        let mut buffer = vec![0u8; 64 * 1024];
-        let mut last = b'\n';
-        while let Ok(read @ 1..) = file.read(&mut buffer).await {
-            added += buffer[..read].iter().filter(|byte| **byte == b'\n').count() as u64;
-            last = buffer[read - 1];
-        }
-        added += u64::from(last != b'\n');
-    }
-    Some((added, removed))
 }

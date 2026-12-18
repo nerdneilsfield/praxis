@@ -97,36 +97,28 @@ def _check(reply):
     raise _CODES.get(code, PraxisError)(message)
 
 
-async def _open():
+async def _open(op, **fields):
     host = os.environ.get("PRAXIS_HOST")
     token = os.environ.get("PRAXIS_CALL_TOKEN")
     if not host or not token:
         raise PraxisError(_OUTSIDE)
     channel = socket.socket(fileno=os.dup(int(host.removeprefix("fd:"))))
     mine, theirs = socket.socketpair()
-    try:
-        socket.send_fds(channel, [b"x"], [theirs.fileno()])
-    finally:
-        theirs.close()
-        channel.close()
-    reader, writer = await asyncio.open_unix_connection(sock=mine)
-    return reader, writer, token
-
-
-async def _request(writer, token, op, **fields):
-    payload = {"op": op}
-    for key, value in fields.items():
-        if value is not None:
-            payload[key] = value
-    writer.write(json.dumps([token, payload], ensure_ascii=False).encode())
-    await writer.drain()
-    writer.write_eof()
+    payload = {"op": op, **{k: v for k, v in fields.items() if v is not None}}
+    with channel, theirs:
+        reader, writer = await asyncio.open_unix_connection(sock=mine)
+        # Keep both ends alive until the host has received its descriptor.
+        socket.send_fds(channel, [b"p"], [theirs.fileno()])
+        await reader.readexactly(1)
+        writer.write(json.dumps([token, payload], ensure_ascii=False).encode())
+        await writer.drain()
+        writer.write_eof()
+    return reader, writer
 
 
 async def _call(op, **fields):
-    reader, writer, token = await _open()
+    reader, writer = await _open(op, **fields)
     try:
-        await _request(writer, token, op, **fields)
         raw = await reader.read()
     finally:
         writer.close()
@@ -140,17 +132,14 @@ async def _call(op, **fields):
 
 async def _wait_result(session_ids, *, any=False, timeout=None):
     """timeout 以秒计，发给宿主时四舍五入成毫秒。"""
-    reader, writer, token = await _open()
+    milliseconds = None if timeout is None else int(round(timeout * 1000))
+    reader, writer = await _open(
+        "agent.wait",
+        session_ids=session_ids,
+        any=any,
+        timeout=milliseconds,
+    )
     try:
-        milliseconds = None if timeout is None else int(round(timeout * 1000))
-        await _request(
-            writer,
-            token,
-            "agent.wait",
-            session_ids=session_ids,
-            any=any,
-            timeout=milliseconds,
-        )
         result = None
         while True:
             line = await reader.readline()
@@ -191,7 +180,10 @@ def _event_from(frame):
         text = ""
     else:
         text = json.dumps(payload, ensure_ascii=False)
-    return Event(seq=frame["seq"], kind=frame["kind"], text=text)
+    return Event(
+        seq=frame["seq"], kind=frame["kind"], text=text,
+        turn_id=frame.get("turn_id"), at=frame.get("at"), payload=payload,
+    )
 
 
 @dataclass
@@ -201,6 +193,25 @@ class Event:
     seq: int
     kind: str
     text: str
+    turn_id: str | None = None
+    at: str | None = None
+    payload: object = None
+
+
+@dataclass
+class ToolCall:
+    """已完成的工具调用。output 只保留前 512 个字符。"""
+
+    seq: int
+    turn_id: str
+    at: str
+    tool: str | None
+    command: str | None
+    exit_code: int | None
+    duration_ms: int | None
+    output: str
+    error: str | None = None
+    timed_out: bool = False
 
 
 @dataclass
@@ -587,6 +598,30 @@ class Status:
     name: str | None = None
     turn_id: str | None = None
     usage: dict | None = None
+    progress: dict | None = None
+
+
+def _notify(value):
+    if value == "auto":
+        return None
+    if not isinstance(value, bool):
+        raise ValueError("notify must be 'auto', True or False")
+    return value
+
+
+@dataclass
+class Report:
+    turn_id: str | None
+    task: str | None = None
+    summary: str | None = None
+    validation: str | None = None
+    blockers: str | None = None
+    files: list[str] | None = None
+
+
+async def submit_report(summary, *, validation=None, blockers=None):
+    """将本回合的结论、实际验证和阻塞存入历史，不另发消息。"""
+    await _call("report.submit", summary=summary, validation=validation, blockers=blockers)
 
 
 class Session:
@@ -604,22 +639,115 @@ class Session:
         self.name = row.get("name")
         return _take(Status, row)
 
+    inspect = status
+
+    async def _page(self, after, before, limit, calls, turn_id=None, full=False):
+        if not 1 <= limit <= 100:
+            raise ValueError("limit must be between 1 and 100")
+        return await _call(
+            "session.history", session=self._wire_id, after=after,
+            before=before, limit=limit, calls=calls, turn_id=turn_id, full=full,
+        )
+
+    async def history(self, *, after=None, before=None, limit=20, turn_id=None):
+        """按 seq 升序返回一页 Event。默认取最新一页，after 从指定位置往后读。"""
+        rows = await self._page(after, before, limit, False, turn_id)
+        return [_event_from(row) for row in rows]
+
+    async def report(self, *, turn_id=None):
+        """读取指定或最近回合的报告。未提交的字段为 None，文件来自工作区快照。"""
+        turn = turn_id or (await self.inspect()).turn_id
+        report = Report(turn)
+        if not turn:
+            return report
+        cursor = 0
+        while True:
+            page = await self.history(turn_id=turn, after=cursor, limit=100)
+            for event in page:
+                cursor = event.seq
+                data = event.payload
+                if event.kind == "user_message" and not report.task:
+                    report.task = event.text.strip().partition("\n")[0][:80]
+                elif event.kind == "agent_report":
+                    report.summary = data["summary"]
+                    report.validation = data.get("validation")
+                    report.blockers = data.get("blockers")
+                elif event.kind == "workspace_changed":
+                    report.files = [item["path"] for item in data["files"]]
+                elif event.kind == "turn_finished" and not report.summary:
+                    report.summary = event.text
+                elif event.kind in ("turn_failed", "turn_cancelled"):
+                    report.blockers = data.get("reason") or event.kind
+            if len(page) < 100:
+                return report
+
+    async def summary(self, detail="summary", *, after=None, turn_id=None):
+        """返回指定或最近回合的文本摘要。after 排除已读 seq，四档与 Ctrl+O 同名。"""
+        if detail not in ("summary", "folded", "light", "full"):
+            raise ValueError("detail must be summary, folded, light or full")
+        state = await self.inspect()
+        turn = turn_id or state.turn_id
+        if not turn:
+            return f"{state.name or state.session_id} · {state.status}"
+        progress = state.progress if turn == state.turn_id else None
+        lines = []
+        count = 0
+        status = state.status if turn == state.turn_id else turn
+        cursor = after or 0
+        while True:
+            rows = await self._page(cursor, None, 100, False, turn, detail == "full")
+            for row in rows:
+                cursor = row["seq"]
+                kind, data = row["kind"], row["payload"]
+                if kind == "execution_finished":
+                    count += 1
+                    if detail in ("folded", "light"):
+                        result = "timeout" if data["timed_out"] else data["exit_code"]
+                        command = data["command"] or ""
+                        if detail == "folded":
+                            command = " ".join(command.split())[:80]
+                        lines.append(f"#{cursor} {data['tool']} {command} · {result}")
+                        if detail == "light":
+                            lines.append(f"{data['duration_ms']} ms · {data['error'] or data['output']}")
+                if kind in ("turn_finished", "turn_failed", "turn_cancelled"):
+                    status = kind.removeprefix("turn_")
+                    progress = None
+                    if detail != "full":
+                        lines.append(data.get("text") or data.get("reason") or status)
+                if detail == "full":
+                    lines.append(f"#{cursor} {kind} {json.dumps(data, ensure_ascii=False)}")
+            if len(rows) < 100:
+                break
+        if progress:
+            status = progress["phase"]
+            lines.append(progress.get("task"))
+            lines.append(progress.get("tool") or progress.get("text", "")[-160:])
+            if detail in ("light", "full") and progress.get("command"):
+                lines.append(progress["command"])
+        header = f"{state.name or state.session_id} · {status} · {count} 次调用 · seq {cursor}"
+        return "\n".join([header, *filter(None, lines)])
+
+    async def calls(self, *, after=None, before=None, limit=10):
+        """按 history 的分页规则返回已完成的 ToolCall，运行中调用见 inspect().progress。"""
+        rows = await self._page(after, before, limit, True)
+        return [
+            ToolCall(row["seq"], row["turn_id"], row["at"], **row["payload"])
+            for row in rows
+        ]
+
     async def ask(self, text, *, timeout=None):
         """向该会话提问，并在当前代码块里等待回答。timeout 以秒计。
 
         超时抛出 TimeoutError，问题仍然有效。之后到达的回答进入本会话的收件箱。
         """
-        reader, writer, token = await _open()
+        milliseconds = None if timeout is None else int(round(timeout * 1000))
+        reader, writer = await _open(
+            "session.ask",
+            session=self._wire_id,
+            text=text,
+            timeout=milliseconds,
+        )
         try:
-            milliseconds = None if timeout is None else int(round(timeout * 1000))
-            await _request(
-                writer,
-                token,
-                "session.ask",
-                session=self._wire_id,
-                text=text,
-                timeout=milliseconds,
-            )
             result = None
             while True:
                 line = await reader.readline()
@@ -639,18 +767,17 @@ class Session:
         answer = result.get("text")
         return answer if isinstance(answer, str) else ""
 
-    async def send(self, text, *, how="queue", notify=True):
+    async def send(self, text, *, how="queue", notify="auto"):
         """向该会话发消息。how 是 queue、steer 或 redirect，返回 seq。
 
-        notify 为真时，目标的这个回合结束、失败或打开待决定事项后，用 queue
-        把答复全文送回发送方。
+        auto 只提醒未读结果。True 始终回传全文，False 不通知。
         """
         result = await _call(
             "session.send",
             session=self._wire_id,
             text=text,
             how=how,
-            notify=notify,
+            notify=_notify(notify),
         )
         return result["seq"]
 
@@ -660,11 +787,8 @@ class Session:
 
     async def events(self, *, after=0):
         """逐条产出 seq 大于 after 的事件，直到连接断开。"""
-        reader, writer, token = await _open()
+        reader, writer = await _open("session.events", session=self._wire_id, after=after)
         try:
-            await _request(
-                writer, token, "session.events", session=self._wire_id, after=after
-            )
             while True:
                 line = await reader.readline()
                 if not line:
@@ -738,7 +862,7 @@ class Group:
         """成员及状态。每一项含 session_id、name、status。"""
         return await _call("group.members", name=self.name)
 
-    async def send(self, text, *, to="@all", how="queue", notify=True):
+    async def send(self, text, *, to="@all", how="queue", notify="auto"):
         """按组地址展开后逐个发送。返回 [{session_id, seq}]。
 
         to 是 @all、@idle、@running 或 @<组名>。@<组名> 与 @all 相同。
@@ -749,7 +873,7 @@ class Group:
             to=to,
             text=text,
             how=how,
-            notify=notify,
+            notify=_notify(notify),
         )
         return result["sent"]
 
@@ -759,17 +883,14 @@ class Group:
         any 为真时，任一当时正在运行的成员结束即返回；当时没有人在运行则立即返回。
         timeout 以秒计。时间到了抛出 TimeoutError。
         """
-        reader, writer, token = await _open()
+        milliseconds = None if timeout is None else int(round(timeout * 1000))
+        reader, writer = await _open(
+            "group.wait",
+            name=self.name,
+            any=any,
+            timeout=milliseconds,
+        )
         try:
-            milliseconds = None if timeout is None else int(round(timeout * 1000))
-            await _request(
-                writer,
-                token,
-                "group.wait",
-                name=self.name,
-                any=any,
-                timeout=milliseconds,
-            )
             result = None
             while True:
                 line = await reader.readline()
@@ -935,14 +1056,14 @@ async def spawn(
     model=None,
     effort=None,
     detach=False,
-    notify=True,
+    notify="auto",
     worktree=False,
     group=None,
 ):
     """派生子会话并立即返回 Agent。不等待模型开始工作。
 
-    notify 为真时，子会话的这个回合结束、失败或打开待决定事项后，用 queue
-    把答复全文送回。worktree 为真时，子会话在 state/worktrees/<id> 的新分支上工作。
+    auto 只提醒未读结果。True 始终回传全文，False 不通知。
+    worktree 为真时，子会话在 state/worktrees/<id> 的新分支上工作。
     group 省略时，子会话加入当前会话所在的组；没有组则不加入。
     """
     started = await _call(
@@ -952,7 +1073,7 @@ async def spawn(
         model=model,
         effort=effort,
         detach=detach,
-        notify=notify,
+        notify=_notify(notify),
         worktree=True if worktree else None,
         group=group or None,
     )
@@ -974,11 +1095,6 @@ async def wait(agents, *, any=False, timeout=None):
         _finished_text(row)
         done.append(by_id.get(row["session_id"]) or Agent(row["session_id"]))
     return done
-
-
-async def submit_report(summary, *, validation=None, blockers=None):
-    """将本回合的结论、实际验证和阻塞存入历史，不另发消息。"""
-    await _call("report.submit", summary=summary, validation=validation, blockers=blockers)
 
 
 async def show_image(source, *, name=None):

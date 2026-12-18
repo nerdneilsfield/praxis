@@ -359,8 +359,8 @@ fn tool_continuation_and_interrupted_stream() {
     let usage = String::from_utf8(usage.stdout).unwrap();
     for expected in [
         "usage · 4 requests",
-        "input 4000",
-        "cached 3200 (80%)",
+        "input 4K",
+        "cached 3.2K (80%)",
         "uncached 800",
         "cost $0.009360",
         "first token ",

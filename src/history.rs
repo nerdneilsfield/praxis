@@ -205,7 +205,7 @@ fn backfill_projects(db: &Connection) -> Result<()> {
 }
 
 /// Schema steps in order: the first creates version 3, each later one adds one.
-const MIGRATIONS: [&str; 11] = [
+const MIGRATIONS: [&str; 12] = [
     include_str!("../migrations/001.sql"),
     include_str!("../migrations/002.sql"),
     include_str!("../migrations/003.sql"),
@@ -217,12 +217,13 @@ const MIGRATIONS: [&str; 11] = [
     include_str!("../migrations/009.sql"),
     include_str!("../migrations/010.sql"),
     include_str!("../migrations/011.sql"),
+    include_str!("../migrations/012.sql"),
 ];
 
 fn connect(state: &Path) -> Result<Connection> {
     let mut db = Connection::open(state.join("history.db"))?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
-    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 13 {
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 14 {
         let _guard = MIGRATE.lock().unwrap_or_else(|e| e.into_inner());
         // WAL cannot be turned on inside a transaction.
         db.execute_batch("PRAGMA journal_mode=WAL")?;
@@ -232,8 +233,8 @@ fn connect(state: &Path) -> Result<Connection> {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let step = match tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
                 0 => 0,
-                v @ 3..=12 => v - 2,
-                13 => break,
+                v @ 3..=13 => v - 2,
+                14 => break,
                 v => return Err(format!("unsupported history schema {v}").into()),
             };
             tx.execute_batch(MIGRATIONS[step as usize])?;
@@ -656,11 +657,89 @@ pub(crate) fn read_limit(
     after: i64,
     limit: i64,
 ) -> Result<Vec<Event>> {
+    read_events(state, |db| query(db, session, after, limit))
+}
+
+fn read_events(
+    state: &Path,
+    query: impl FnOnce(&Connection) -> Result<Vec<Event>>,
+) -> Result<Vec<Event>> {
     if !state.join("history.db").exists() {
         return Ok(Vec::new());
     }
     let db = connect(&state.canonicalize()?)?;
-    query(&db, session, after, limit)
+    query(&db)
+}
+
+pub(crate) fn peer_events(
+    state: &Path,
+    session: &str,
+    after: Option<i64>,
+    before: Option<i64>,
+    limit: i64,
+    calls: bool,
+    turn: Option<&str>,
+) -> Result<Vec<Event>> {
+    let order = if after.is_some() { "ASC" } else { "DESC" };
+    let mut rows = read_events(state, |db| {
+        query_events(
+            db,
+            &format!(
+                "SELECT rowid,seq,turn_id,kind,payload,at FROM events
+                 WHERE session_id=?1 AND seq>?2 AND seq<?3
+                   AND (NOT ?4 OR kind='execution_finished') AND (?6 IS NULL OR turn_id=?6)
+                 ORDER BY seq {order} LIMIT ?5"
+            ),
+            params![
+                session,
+                after.unwrap_or(0),
+                before.unwrap_or(i64::MAX),
+                calls,
+                limit.clamp(1, 100),
+                turn
+            ],
+        )
+    })?;
+    if after.is_none() {
+        rows.reverse();
+    }
+    Ok(rows)
+}
+
+pub(crate) fn read_page(
+    state: &Path,
+    session: &str,
+    before: Option<i64>,
+    limit: i64,
+    outline: bool,
+    turn_id: Option<&str>,
+) -> Result<(Vec<Event>, bool)> {
+    let mut events = read_events(state, |db| {
+        query_events(
+            db,
+            "SELECT rowid,seq,turn_id,kind,payload,at FROM events
+             WHERE session_id=?1 AND seq<?2
+               AND (?3 IS NULL OR turn_id=?3)
+               AND (NOT ?5 OR (kind='turn_finished' AND turn_id NOT LIKE 'compact-%'))
+               AND (kind IN ('turn_finished','turn_failed','turn_cancelled')
+                    OR (?3 IS NULL AND kind IN ('user_message','execution_finished'))
+                    OR (?3 IS NOT NULL AND kind='model_output'))
+             ORDER BY seq DESC LIMIT ?4",
+            params![
+                session,
+                before.unwrap_or(i64::MAX),
+                turn_id,
+                limit.saturating_add(1),
+                outline
+            ],
+        )
+    })?;
+    let has_more = events.len() as i64 > limit;
+    if has_more {
+        events.pop();
+    }
+    events.reverse();
+    Ok((events, has_more))
 }
 
 pub fn require_workspace(workspace: &Path, state: &Path, id: &str) -> Result<()> {
@@ -1543,11 +1622,13 @@ pub(crate) fn mark_retained(state: &Path, session: &str, seq: i64) -> Result<()>
 
 /// One automatic callback, bound to the turn that carries a send or a spawn.
 pub(crate) struct Notify {
+    pub automatic: bool,
     pub holder: String,
     pub depth: u32,
 }
 
 pub(crate) fn insert_notify(
+    automatic: bool,
     state: &Path,
     holder: &str,
     depth: u32,
@@ -1558,8 +1639,8 @@ pub(crate) fn insert_notify(
     let db = open_state(state)?;
     let id = new_id();
     db.execute(
-        "INSERT INTO notifies(id, holder, depth, target, source_seq, turn_id) VALUES (?1,?2,?3,?4,?5,?6)",
-        params![id, holder, depth, target, source_seq, turn_id],
+        "INSERT INTO notifies(id, holder, depth, target, source_seq, turn_id, automatic) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![id, holder, depth, target, source_seq, turn_id, automatic],
     )?;
     Ok(())
 }
@@ -1580,6 +1661,28 @@ pub(crate) fn bind_notify(
 }
 
 /// Take and delete the one-shot callbacks for this turn.
+pub(crate) fn consume_reminder(
+    state: &Path,
+    holder: &str,
+    target: &str,
+    turn: &str,
+) -> Result<Option<i64>> {
+    let db = open_state(state)?;
+    db.execute(
+        "DELETE FROM notifies WHERE holder=?1 AND target=?2 AND turn_id=?3 AND automatic",
+        params![holder, target, turn],
+    )?;
+    Ok(db
+        .query_row(
+            "SELECT seq FROM events WHERE session_id=?1 AND kind='inbox_queued'
+        AND json_extract(payload,'$.from')=?2 AND json_extract(payload,'$.reminder_turn')=?3
+        ORDER BY seq DESC LIMIT 1",
+            params![holder, target, turn],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 pub(crate) fn take_notifies(state: &Path, target: &str, turn_id: &str) -> Result<Vec<Notify>> {
     if !state.join("history.db").exists() {
         return Ok(Vec::new());
@@ -1587,21 +1690,24 @@ pub(crate) fn take_notifies(state: &Path, target: &str, turn_id: &str) -> Result
     let mut db = connect(&state.canonicalize()?)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let rows = {
-        let mut stmt =
-            tx.prepare("SELECT id, holder, depth FROM notifies WHERE target=?1 AND turn_id=?2")?;
+        let mut stmt = tx.prepare(
+            "SELECT id, holder, depth, automatic FROM notifies WHERE target=?1 AND turn_id=?2",
+        )?;
         let rows = stmt.query_map(params![target, turn_id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, i64>(2)?,
+                row.get::<_, bool>(3)?,
             ))
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
     let mut notifies = Vec::new();
-    for (id, holder, depth) in rows {
+    for (id, holder, depth, automatic) in rows {
         tx.execute("DELETE FROM notifies WHERE id=?1", [&id])?;
         notifies.push(Notify {
+            automatic,
             holder,
             depth: depth.max(0) as u32,
         });
@@ -3701,7 +3807,16 @@ mod tests {
         let fx = fixture();
         let id = fx.history.session.clone();
         for n in 0..8 {
-            insert_notify(&fx.state, &format!("asker-{n}"), 0, &id, None, Some("t1")).unwrap();
+            insert_notify(
+                false,
+                &fx.state,
+                &format!("asker-{n}"),
+                0,
+                &id,
+                None,
+                Some("t1"),
+            )
+            .unwrap();
         }
         let consumed: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|scope| {

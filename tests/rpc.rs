@@ -11,10 +11,10 @@ use praxis::{
             DecisionAnswerParams, DecisionAnswerResult, InboxQueueParams, InboxQueueResult, Origin,
             ScheduleListParams, ScheduleListResult, SessionBlobParams, SessionBlobResult,
             SessionBtwParams, SessionBtwResult, SessionCreateParams, SessionCreateResult,
-            SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionNotification,
-            SessionPendingResult, SessionRunState, SessionsListParams, TrustStatusKind,
-            TurnStartParams, TurnStartResult, WatchNotification, WorkspaceTrustParams,
-            WorkspaceTrustResult,
+            SessionHistoryPageParams, SessionHistoryPageResult, SessionHistoryParams,
+            SessionHistoryResult, SessionIdParams, SessionNotification, SessionPendingResult,
+            SessionRunState, SessionsListParams, TrustStatusKind, TurnStartParams, TurnStartResult,
+            WatchNotification, WorkspaceTrustParams, WorkspaceTrustResult,
         },
     },
 };
@@ -591,6 +591,29 @@ async fn rpc_btw_answers_during_a_turn_without_touching_history() -> Result<()> 
         }
     }
 
+    // Attach halfway through the tool. The snapshot precedes all new events.
+    let mut live = client
+        .subscribe::<_, SessionNotification>(
+            "session/subscribe",
+            json!({"session_id":turn.session_id,"after":0,"snapshot_only":true}),
+            "session/unsubscribe",
+        )
+        .await?;
+    let Some(Ok(SessionNotification::State {
+        progress: Some(progress),
+        caught_up: true,
+        ..
+    })) = tokio::time::timeout(Duration::from_secs(5), live.next()).await?
+    else {
+        panic!("expected running snapshot without historical replay");
+    };
+    assert_eq!(progress.turn_id, turn.turn_id);
+    assert_eq!(progress.phase, "executing");
+    assert_eq!(progress.tool.as_deref(), Some("shell"));
+    assert_eq!(progress.command.as_deref(), Some("sleep 3"));
+    assert_eq!(progress.calls, 1);
+    live.unsubscribe().await?;
+
     let ask = client.request::<_, SessionBtwResult>(
         "session/btw",
         SessionBtwParams {
@@ -820,6 +843,23 @@ async fn rpc_full_turn_queue_decision_and_history() -> Result<()> {
         }
     };
 
+    let mut waiting = client
+        .subscribe::<_, SessionNotification>(
+            "session/subscribe",
+            json!({"session_id":first.session_id,"after":0,"snapshot_only":true}),
+            "session/unsubscribe",
+        )
+        .await?;
+    let Some(Ok(SessionNotification::State {
+        progress: Some(progress),
+        ..
+    })) = waiting.next().await
+    else {
+        panic!("expected pending decision snapshot");
+    };
+    assert_eq!(progress.phase, "decision");
+    waiting.unsubscribe().await?;
+
     let answered: DecisionAnswerResult = client
         .request(
             "decision/answer",
@@ -843,7 +883,7 @@ async fn rpc_full_turn_queue_decision_and_history() -> Result<()> {
         .request(
             "session/history",
             SessionHistoryParams {
-                session_id: first.session_id,
+                session_id: first.session_id.clone(),
                 after: 0,
                 limit: Some(100),
                 origin: None,
@@ -857,6 +897,80 @@ async fn rpc_full_turn_queue_decision_and_history() -> Result<()> {
     assert!(kinds.contains(&"decision_resolved"), "{kinds:?}");
     assert!(kinds.contains(&"turn_finished"), "{kinds:?}");
     assert!(history.events.windows(2).all(|w| w[0].seq < w[1].seq));
+
+    let page = SessionHistoryPageParams {
+        outline: false,
+        session_id: first.session_id,
+        before: None,
+        limit: 2,
+        turn_id: None,
+        origin: None,
+    };
+    let outline: SessionHistoryPageResult = client
+        .request(
+            "session/historyPage",
+            SessionHistoryPageParams {
+                outline: true,
+                ..page.clone()
+            },
+        )
+        .await?;
+    assert!(!outline.events.is_empty());
+    assert!(outline.events.iter().all(|e| e.kind == "turn_finished"));
+    let latest: SessionHistoryPageResult =
+        client.request("session/historyPage", page.clone()).await?;
+    assert!(latest.has_more);
+    assert_eq!(latest.events.len(), 2);
+    let older: SessionHistoryPageResult = client
+        .request(
+            "session/historyPage",
+            SessionHistoryPageParams {
+                before: Some(latest.events[0].seq),
+                limit: 100,
+                ..page.clone()
+            },
+        )
+        .await?;
+    assert!(!older.has_more);
+    assert!(
+        older
+            .events
+            .iter()
+            .chain(&latest.events)
+            .map(|e| e.seq)
+            .eq(history
+                .events
+                .iter()
+                .filter(|e| matches!(
+                    e.kind.as_str(),
+                    "user_message"
+                        | "turn_finished"
+                        | "turn_failed"
+                        | "turn_cancelled"
+                        | "execution_finished"
+                ))
+                .map(|e| e.seq))
+    );
+    let reply: SessionHistoryPageResult = client
+        .request(
+            "session/historyPage",
+            SessionHistoryPageParams {
+                turn_id: Some(first.turn_id.clone()),
+                limit: 100,
+                ..page
+            },
+        )
+        .await?;
+    assert!(!reply.has_more);
+    assert!(reply.events.iter().any(|e| e.kind == "model_output"));
+    assert!(
+        reply.events.iter().map(|e| e.seq).eq(history
+            .events
+            .iter()
+            .filter(|e| e.turn_id == first.turn_id
+                && matches!(e.kind.as_str(), "model_output" | "turn_finished"))
+            .map(|e| e.seq))
+    );
 
     Ok(())
 }
@@ -1765,7 +1879,13 @@ async fn exec_remote_runs_turn_via_fake_ssh_proxy() -> Result<()> {
     let sess_stdout = String::from_utf8_lossy(&sessions_out.stdout);
     assert!(sess_stdout.contains(&session_id), "{sess_stdout}");
 
-    // `--remote HOST exec --session <id>` works without `--workspace`.
+    // Resume by the daemon-assigned nickname, with no local workspace.
+    let nickname = sess_stdout
+        .lines()
+        .find(|line| line.starts_with(&session_id))
+        .and_then(|line| line.split('\t').nth(5))
+        .expect("remote session nickname");
+    assert!(!nickname.starts_with("pending "), "{sess_stdout}");
     let mut cmd2 = Command::new(env!("CARGO_BIN_EXE_praxis"));
     cmd2.env_clear()
         .env("HOME", &local_home)
@@ -1775,7 +1895,7 @@ async fn exec_remote_runs_turn_via_fake_ssh_proxy() -> Result<()> {
             "mock-remote",
             "exec",
             "--session",
-            &session_id,
+            nickname,
             "--model",
             "rpc-test",
             "--base-url",
@@ -1790,6 +1910,11 @@ async fn exec_remote_runs_turn_via_fake_ssh_proxy() -> Result<()> {
         output2.status.success(),
         "stderr: {}",
         String::from_utf8_lossy(&output2.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output2.stderr)
+            .lines()
+            .any(|line| line == format!("session {session_id}"))
     );
     let stdout2 = String::from_utf8_lossy(&output2.stdout);
     assert!(stdout2.contains("REMOTE-SESSION-FOLLOWUP"), "{stdout2}");

@@ -592,6 +592,7 @@ impl Kernels {
                         }
                         Request::SessionList
                         | Request::SessionStatus { .. }
+                        | Request::SessionHistory { .. }
                         | Request::SessionEvents { .. }
                         | Request::SessionSend { .. }
                         | Request::SessionCancel { .. }
@@ -980,6 +981,7 @@ impl Kernels {
                                     | Request::AgentCancel { .. }
                                     | Request::SessionList
                                     | Request::SessionStatus { .. }
+                                    | Request::SessionHistory { .. }
                                     | Request::SessionEvents { .. }
                                     | Request::SessionSend { .. }
                                     | Request::SessionCancel { .. }
@@ -1441,7 +1443,7 @@ fn serve_agent(
                         model,
                         effort,
                         detach: Some(detach),
-                        notify: Some(notify),
+                        notify,
                         worktree: Some(worktree),
                         group,
                     },
@@ -1509,7 +1511,7 @@ fn serve_agent(
                         target: session_id,
                         text,
                         how,
-                        notify: Some(notify),
+                        notify,
                     },
                 )
                 .map(sent_result);
@@ -1693,6 +1695,31 @@ fn serve_session(
             .map(|res| json!(res.sessions));
             host::respond(stream, result);
         }
+        Request::SessionHistory {
+            session,
+            after,
+            before,
+            limit,
+            calls,
+            turn_id,
+            full,
+        } => {
+            let result = daemon_call::<_, Vec<Value>>(
+                &history.state,
+                "session/peerHistory",
+                crate::rpc::types::PeerHistoryParams {
+                    session_id: history.session.clone(),
+                    target: session,
+                    after,
+                    before,
+                    limit,
+                    calls,
+                    turn_id,
+                    full,
+                },
+            );
+            host::respond(stream, result.map(|rows| json!(rows)));
+        }
         Request::SessionStatus { session } => {
             let result = daemon_call::<_, SessionPeerStatusResult>(
                 &history.state,
@@ -1719,7 +1746,7 @@ fn serve_session(
                     target: session,
                     text,
                     how,
-                    notify: Some(notify),
+                    notify,
                 },
             )
             .map(sent_result);
@@ -1890,7 +1917,7 @@ fn serve_session(
                     to,
                     text,
                     how,
-                    notify: Some(notify),
+                    notify,
                     session_id: history.session.clone(),
                     origin: None,
                 },
@@ -1951,6 +1978,45 @@ fn serve_session(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn peer_history(
+    state: &std::path::Path,
+    session: &str,
+    after: Option<i64>,
+    before: Option<i64>,
+    limit: i64,
+    calls: bool,
+    turn: Option<&str>,
+    full: bool,
+) -> Result<Vec<Value>> {
+    let events = crate::history::peer_events(state, session, after, before, limit, calls, turn)?;
+    Ok(events
+        .into_iter()
+        .map(|event| {
+            let mut payload = event.payload;
+            if !full && event.kind == "execution_finished" {
+                let raw = crate::history::output_text(&payload);
+                let result = serde_json::from_str::<Value>(&raw).ok();
+                let output = result
+                    .as_ref()
+                    .and_then(|value| value["output"].as_str())
+                    .unwrap_or(&raw);
+                payload = json!({
+                    "tool": payload["tool"],
+                    "command": payload["command"],
+                    "exit_code": payload["exit_code"].as_i64().or_else(|| result.as_ref()?.get("exitCode")?.as_i64()),
+                    "error": payload["error"].as_str().map(|s| s.chars().take(512).collect::<String>()),
+                    "timed_out": payload["timed_out"] == true || result.as_ref().is_some_and(|r| r["timedOut"] == true),
+                    "duration_ms": payload["duration_ms"],
+                    "output": output.chars().take(512).collect::<String>(),
+                });
+            }
+            json!({"seq": event.seq, "kind": event.kind, "turn_id": event.turn,
+               "at": event.at, "payload": payload})
+        })
+        .collect())
+}
+
 fn serve_local_session(
     stream: UnixStream,
     req: Request,
@@ -1966,8 +2032,53 @@ fn serve_local_session(
         Request::SessionList => {
             host::respond(stream, agents.list(&history.state, &history.session))
         }
+        Request::SessionHistory {
+            session,
+            after,
+            before,
+            limit,
+            calls,
+            turn_id,
+            full,
+        } => {
+            let result = agents.status(&history.state, &session).and_then(|_| {
+                peer_history(
+                    &history.state,
+                    &session,
+                    after,
+                    before,
+                    limit,
+                    calls,
+                    turn_id.as_deref(),
+                    full,
+                )
+            });
+            host::respond(stream, result.map(|rows| json!(rows)));
+        }
         Request::SessionStatus { session } => {
-            host::respond(stream, agents.status(&history.state, &session));
+            let result = agents.status(&history.state, &session).and_then(|mut row| {
+                if row["status"] == "running" {
+                    let mut events = crate::history::peer_events(
+                        &history.state,
+                        &session,
+                        None,
+                        None,
+                        1,
+                        false,
+                        None,
+                    )?;
+                    if let Some(event) = events.pop() {
+                        let mut progress = json!({"phase": event.kind});
+                        if event.kind == "execution_started" {
+                            progress["tool"] = event.payload["tool"].clone();
+                            progress["command"] = event.payload["command"].clone();
+                        }
+                        row["progress"] = progress;
+                    }
+                }
+                Ok(row)
+            });
+            host::respond(stream, result);
         }
         Request::SessionSend {
             session, text, how, ..

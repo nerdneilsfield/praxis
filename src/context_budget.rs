@@ -18,10 +18,10 @@ impl ContextStats {
     pub(crate) fn report(&self, no_benefit: bool) -> String {
         let mut report = format!(
             "context ~{} / {} input tokens (window {} minus output reserve {}); source compacted through seq {}",
-            self.estimated_tokens,
-            self.input_budget,
-            self.context_window,
-            self.reserve_output_tokens,
+            crate::rpc::format::compact(self.estimated_tokens as u64),
+            crate::rpc::format::compact(self.input_budget as u64),
+            crate::rpc::format::compact(self.context_window as u64),
+            crate::rpc::format::compact(self.reserve_output_tokens as u64),
             self.compacted_through_seq
                 .map(|seq| seq.to_string())
                 .unwrap_or_else(|| "none".to_owned()),

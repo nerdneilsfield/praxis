@@ -190,6 +190,7 @@ pub struct CatchUp {
 /// Work for the driver.
 pub enum Effect {
     Images(Option<crate::config::ImageMode>),
+    Sidebar(String),
     Connect,
     Turn {
         op: TurnOp,
@@ -202,7 +203,7 @@ pub enum Effect {
     PasteImage,
     /// `/image <path>`: attach an image file.
     AttachImage(String),
-    /// Ctrl+Z / /dequeue / /drop: remove or withdraw a queued message from the daemon.
+    /// /dequeue / /drop: remove or withdraw a queued message from the daemon.
     Dismiss {
         session: String,
         seq: i64,
@@ -966,8 +967,10 @@ impl Tab {
                     *self.usage.cost.get_or_insert(0.0) += cost;
                     *self.spent.get_or_insert(0.0) += cost;
                 }
-                if payload["purpose"].as_str().is_none_or(|p| p == "turn") {
-                    self.context_tokens = input;
+                if payload["purpose"].as_str().is_none_or(|p| p == "turn")
+                    && let Some(reported) = payload["input_tokens"].as_u64()
+                {
+                    self.context_tokens = reported;
                 }
             }
             "turn_started" => {
@@ -1073,16 +1076,25 @@ impl Tab {
                 self.error(text);
             }
             "context_compact" => {
+                use crate::rpc::format::compact;
+                let mut message = if payload["emergency"] == true {
+                    "上下文溢出 · 已本地应急压缩，完整记录仍可查".to_owned()
+                } else if payload["auto"] == true {
+                    "上下文已自动压缩".to_owned()
+                } else {
+                    "上下文已压缩".to_owned()
+                };
                 if let Some(after) = payload["estimated_after"].as_u64() {
                     self.context_tokens = after;
+                    if let Some(before) = payload["estimated_before"].as_u64() {
+                        message.push_str(&format!(
+                            " · 预计 {} → {} tokens",
+                            compact(before),
+                            compact(after)
+                        ));
+                    }
                 }
-                self.notice(if payload["emergency"] == true {
-                    "上下文溢出 · 已本地应急压缩，完整记录仍可查"
-                } else if payload["auto"] == true {
-                    "上下文已自动压缩"
-                } else {
-                    "上下文已压缩"
-                });
+                self.push(Cell::Compaction(message));
             }
             "context_fold" if payload["auto"] == true => {
                 self.notice("上下文过长，已自动折叠工具输出")
@@ -2170,6 +2182,7 @@ impl Tab {
             }
             KeyCode::Char('p') if ctrl => return vec![Effect::Sessions],
             KeyCode::Char('g') if ctrl => return vec![Effect::Board],
+            #[cfg(not(unix))]
             KeyCode::Char('z') if ctrl => {
                 self.toggle_latest_queue_edit();
                 return Vec::new();
@@ -2431,6 +2444,7 @@ impl Tab {
         true
     }
 
+    #[cfg(not(unix))]
     fn toggle_latest_queue_edit(&mut self) {
         if self.cancel_queue_edit() {
             return;
@@ -2993,6 +3007,10 @@ impl Tab {
 
     fn pick(&mut self, kind: PickerKind, id: String) -> Vec<Effect> {
         match kind {
+            PickerKind::Outline => {
+                self.jump_cell = id.parse().ok();
+                Vec::new()
+            }
             PickerKind::Sessions => vec![Effect::Open(Some(id))],
             PickerKind::Remote | PickerKind::Schedules => Vec::new(),
             PickerKind::Models => vec![Effect::Control {
@@ -3041,6 +3059,43 @@ impl Tab {
                 }
             }
         }
+    }
+
+    pub fn open_outline(&mut self) {
+        let mut replies: Vec<(usize, &str, &str, String)> = Vec::new();
+        let mut question = "";
+        for (index, cell) in self.cells.iter().enumerate() {
+            if let Cell::User { text, .. } = cell {
+                question = text;
+            } else if let Cell::Assistant { text, head, at } = cell {
+                if *head {
+                    replies.push((index, at, question, text.clone()));
+                } else if let Some((_, _, _, reply)) = replies.last_mut() {
+                    reply.push_str(text);
+                }
+            }
+        }
+        let rows = replies
+            .into_iter()
+            .enumerate()
+            .rev()
+            .map(|(i, (index, at, question, text))| {
+                let preview = text
+                    .trim()
+                    .chars()
+                    .take(100)
+                    .collect::<String>()
+                    .replace(['\n', '\r'], " ");
+                let label = format!("#{}  {at}  {preview}", i + 1);
+                PickerRow {
+                    id: index.to_string(),
+                    search: format!("#{} {at} {question} {text}", i + 1),
+                    line: label.into(),
+                    group: None,
+                }
+            })
+            .collect();
+        self.show_picker(PickerKind::Outline, "回复目录", rows, 0);
     }
 
     pub fn show_picker(
@@ -3491,6 +3546,10 @@ impl Tab {
             }],
             Command::Steer(target) => self.direct_target(true, target)?,
             Command::Redirect(target) => self.direct_target(false, target)?,
+            Command::Outline => {
+                self.open_outline();
+                Vec::new()
+            }
             Command::QueueOpen => {
                 self.open_inbox();
                 Vec::new()
@@ -3540,6 +3599,7 @@ impl Tab {
             Command::Dequeue(seq) => self.dequeue(seq)?,
             Command::Drop(target) => self.drop_inbox(target)?,
             Command::Images(mode) => vec![Effect::Images(mode)],
+            Command::Sidebar(mode) => vec![Effect::Sidebar(mode)],
             Command::Query(query) => vec![Effect::Query(query)],
             Command::Trust(set) => vec![Effect::Trust(set)],
             Command::Name(name) => {

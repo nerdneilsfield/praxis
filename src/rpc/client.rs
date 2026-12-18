@@ -307,6 +307,7 @@ impl RpcClient {
             .subscribe(
                 "session/subscribe",
                 NamedParams(SessionSubscribeParams {
+                    snapshot_only: false,
                     session_id: session_id.into(),
                     after,
                     origin: None,

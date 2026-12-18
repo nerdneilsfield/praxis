@@ -57,6 +57,10 @@ pub fn config_field<'a>(value: &'a Value, key: &str) -> &'a str {
 }
 
 pub fn config_summary(value: &Value) -> String {
+    let tokens = |key| {
+        let raw = config_field(value, key);
+        raw.parse().map(compact).unwrap_or_else(|_| raw.to_owned())
+    };
     let model = [
         config_field(value, "model.name"),
         config_field(value, "model.id"),
@@ -76,8 +80,8 @@ pub fn config_summary(value: &Value) -> String {
         "workspace {}\nmodel {model}\nprovider {provider}\napi {}\neffort {effort}\ncontext {} · reserve {}\ntrust {}",
         config_field(value, "workspace"),
         config_field(value, "model.api"),
-        config_field(value, "model.context_window"),
-        config_field(value, "model.reserve_output_tokens"),
+        tokens("model.context_window"),
+        tokens("model.reserve_output_tokens"),
         config_field(value, "project.enabled"),
     )
 }
@@ -178,10 +182,10 @@ pub fn goal_report(goal: &Value) -> String {
 fn context_stats_line(stats: &Value) -> String {
     format!(
         "context ~{} / {} input tokens (window {} minus output reserve {}); source compacted through seq {}",
-        stats["estimated_tokens"].as_u64().unwrap_or_default(),
-        stats["input_budget"].as_u64().unwrap_or_default(),
-        stats["context_window"].as_u64().unwrap_or_default(),
-        stats["reserve_output_tokens"].as_u64().unwrap_or_default(),
+        compact(stats["estimated_tokens"].as_u64().unwrap_or_default()),
+        compact(stats["input_budget"].as_u64().unwrap_or_default()),
+        compact(stats["context_window"].as_u64().unwrap_or_default()),
+        compact(stats["reserve_output_tokens"].as_u64().unwrap_or_default()),
         stats["compacted_through_seq"]
             .as_i64()
             .map(|seq| seq.to_string())
@@ -198,7 +202,7 @@ pub fn context_report(value: &Value) -> String {
             doc["kind"].as_str().unwrap_or_default(),
             doc["path"].as_str().unwrap_or_default(),
             doc["lines"],
-            doc["tokens"],
+            compact(doc["tokens"].as_u64().unwrap_or_default()),
         ));
     }
     let folded = value["folded_through_seq"].as_i64().unwrap_or_default();
@@ -241,12 +245,13 @@ pub(crate) fn format_latency(ms: u64) -> String {
 }
 
 pub fn usage_report(usage: &Value) -> String {
-    let count = |n: Option<u64>| n.map_or_else(|| "unknown".into(), |n| n.to_string());
+    let count = |n: Option<u64>| n.map_or_else(|| "unknown".into(), compact);
     let cache = |input: Option<u64>, cached: Option<u64>| match (input, cached) {
         (Some(input), Some(cached)) => format!(
-            "cached {cached} ({}) · uncached {}",
+            "cached {} ({}) · uncached {}",
+            compact(cached),
             hit_rate(cached, input),
-            input.saturating_sub(cached)
+            compact(input.saturating_sub(cached))
         ),
         _ => "cached unknown · uncached unknown".into(),
     };
@@ -280,7 +285,7 @@ pub fn usage_report(usage: &Value) -> String {
     for request in requests {
         let write = request["cache_creation_tokens"]
             .as_u64()
-            .map(|n| format!(" · cache write {n}"))
+            .map(|n| format!(" · cache write {}", compact(n)))
             .unwrap_or_default();
         report.push_str(&format!(
             "\nrequest {}#{} · purpose {} · model {} · input {} · {}{write} · output {} · cost {} · first token {}",
@@ -433,22 +438,74 @@ pub fn daemon_status_report(status: &DaemonStatusResult) -> String {
         logs.counts.debug,
         logs.counts.trace,
     ));
-    report.push_str(
-        "\nusage\n  window  requests       input      cached  cache-write      output  cost",
-    );
-    for window in &status.usage {
-        report.push_str(&format!(
-            "\n  {:<6}  {:>8}  {:>10}  {:>10}  {:>11}  {:>10}  {}",
-            window.window,
-            window.requests,
-            window.input_tokens,
-            window.cached_input_tokens,
-            window.cache_creation_tokens,
-            window.output_tokens,
-            window
-                .cost_usd
-                .map_or_else(|| "unknown".into(), format_cost),
-        ));
-    }
+    report.push_str("\nusage\n");
+    report.push_str(&usage_table(&status.usage));
     report
+}
+
+/// Decimal units for display only. Promote a rounded 1000 to the next unit.
+pub(crate) fn compact(n: u64) -> String {
+    let (unit, suffix) = match n {
+        0..1000 => return n.to_string(),
+        1000..999_950 => (1_000, "K"),
+        999_950..999_950_000 => (1_000_000, "M"),
+        _ => (1_000_000_000, "B"),
+    };
+    let value = n as f64 / unit as f64;
+    let precision = if value < 10.0 { 2 } else { 1 };
+    let number = format!("{value:.precision$}");
+    format!(
+        "{}{suffix}",
+        number.trim_end_matches('0').trim_end_matches('.')
+    )
+}
+
+pub(crate) fn usage_table(windows: &[super::types::UsageWindow]) -> String {
+    use comfy_table::{CellAlignment, Table, presets::UTF8_FULL_CONDENSED};
+    let mut table = Table::new();
+    table
+        .load_style(UTF8_FULL_CONDENSED.with_rounded_corners())
+        .set_header([
+            "Window",
+            "Requests",
+            "Input",
+            "Cached",
+            "Cache write",
+            "Output",
+            "Cost",
+        ]);
+    for w in windows {
+        table.add_row([
+            w.window.clone(),
+            compact(w.requests),
+            compact(w.input_tokens),
+            compact(w.cached_input_tokens),
+            compact(w.cache_creation_tokens),
+            compact(w.output_tokens),
+            w.cost_usd.map_or_else(|| "unknown".into(), format_cost),
+        ]);
+    }
+    for column in table.column_iter_mut().skip(1) {
+        column.set_cell_alignment(CellAlignment::Right);
+    }
+    table.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compact;
+    #[test]
+    fn compact_token_units() {
+        for (value, expected) in [
+            (999, "999"),
+            (1000, "1K"),
+            (11400, "11.4K"),
+            (999_999, "1M"),
+            (1_048_576, "1.05M"),
+            (999_999_999, "1B"),
+            (2_340_000_000, "2.34B"),
+        ] {
+            assert_eq!(compact(value), expected);
+        }
+    }
 }

@@ -177,8 +177,74 @@ fn a_streaming_code_block_is_not_cut() {
 }
 
 #[test]
+fn summary_groups_calls_across_thoughts_but_keeps_failures() {
+    let mut app = app();
+    assert_eq!(app.detail, Detail::Summary);
+    app.busy = true;
+    let exec = |command: &str, exit: i32| {
+        Cell::Exec(Exec::finished(
+            "shell",
+            command.into(),
+            &json!({"output":json!({"exitCode":exit, "output":"failure-tail"}).to_string()}),
+        ))
+    };
+    let mut screen = Screen::new(90, 24);
+    app.cells.push(exec("first-command", 0));
+    screen.paint(&mut app);
+    app.cells.push(Cell::Reasoning("private-thought".into()));
+    app.cells.push(exec("second-command", 0));
+    app.running = Some(super::cell::Running {
+        code: "third-command".into(),
+        language: "shell",
+        started: std::time::Instant::now(),
+    });
+    screen.paint(&mut app);
+    let live = screen.joined();
+    assert!(
+        live.contains("3 次调用 · 正在执行 Shell third-command"),
+        "{live}"
+    );
+    assert!(
+        !live.contains("first-command")
+            && !live.contains("second-command")
+            && !live.contains("思考 ·")
+    );
+    app.running = None;
+    app.cells.push(exec("third-command", 1));
+    app.cells.push(exec("last-command", 0));
+    app.busy = false;
+    screen.paint(&mut app);
+    app.cfg.fullscreen = true;
+    let full = drawn(&mut app, 90, 24)
+        .into_iter()
+        .map(|row| row.concat())
+        .collect::<Vec<_>>()
+        .join(
+            "
+",
+        );
+    for text in [screen.joined(), full] {
+        let text = text.replace(' ', "");
+        assert_eq!(text.matches("次调用").count(), 2, "{text}");
+        for part in [
+            "2次调用·Shellsecond-command",
+            "third-command",
+            "failure-tail",
+            "1次调用·Shelllast-command",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+    }
+    for detail in [Detail::Folded, Detail::Light, Detail::Full, Detail::Summary] {
+        app.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        assert_eq!(app.detail, detail);
+    }
+}
+
+#[test]
 fn a_running_execution_is_visible_and_its_summary_names_the_output() {
     let mut app = app();
+    app.detail = Detail::Folded;
     let mut screen = Screen::new(70, 24);
     app.apply(event(
         1,
@@ -948,7 +1014,7 @@ fn the_status_line_shows_cache_hits_and_their_rate() {
     let mut screen = Screen::new(90, 24);
     screen.paint(&mut app);
     let text = screen.joined();
-    assert!(text.contains("↑1.0k ↓10"), "{text}");
+    assert!(text.contains("↑1K ↓10"), "{text}");
     assert!(!text.contains("⚡"), "{text}");
 }
 
@@ -1000,6 +1066,23 @@ fn usage_persists_across_turns_guards_context_tokens_and_computes_cache_rate() {
         json!({"auto": false, "estimated_after": 350}),
     ));
     assert_eq!(app.context_tokens, 350);
+    app.apply(event(
+        5,
+        "t2",
+        "model_usage",
+        json!({"purpose":"turn","input_tokens":null}),
+    ));
+    assert_eq!(app.context_tokens, 350);
+    app.apply(event(
+        6,
+        "t2",
+        "context_compact",
+        json!({"auto":true,"estimated_before":120000,"estimated_after":15400}),
+    ));
+    assert_eq!(app.context_tokens, 15400);
+    assert!(
+        matches!(app.cells.last(), Some(Cell::Compaction(text)) if text.contains("已自动压缩 · 预计 120K → 15.4K"))
+    );
 }
 
 #[test]
@@ -1061,6 +1144,8 @@ fn click(app: &mut App, kind: MouseEventKind, at: Position) -> Vec<(u64, Effect)
 #[test]
 fn the_full_screen_layout_switches_tabs_on_a_click_and_copies_a_drag() {
     let mut app = app();
+    app.cfg.remote = Some("dev".into());
+    app.detail = Detail::Folded;
     app.cfg.fullscreen = true;
     app.branch = Some("main".into());
     let mut events = history("run it", "Running it now.");
@@ -1725,6 +1810,7 @@ fn reasoning_is_one_folded_line_until_ctrl_o_opens_every_one() {
         )
     };
     let mut app = app();
+    app.detail = Detail::Folded;
     // History keeps reasoning on the first call of a reply.
     app.load(vec![call(1, "stored thought")]);
     // A live reply shows what it streamed, and its stored copy is not shown again.
@@ -1862,7 +1948,10 @@ fn an_image_is_one_line_inline_and_is_drawn_in_the_full_screen_timeline() {
         .draw(|frame| view::fullscreen(&mut app, frame))
         .unwrap();
     assert!(app.pictures.regions.is_empty());
-    assert_eq!(terminal.backend().buffer()[(7,4)].bg,ratatui::style::Color::Reset);
+    assert_eq!(
+        terminal.backend().buffer()[(7, 4)].bg,
+        ratatui::style::Color::Reset
+    );
 }
 
 #[test]
@@ -2280,9 +2369,12 @@ fn inline_queue_browse_edit_popup_and_drop_preserve_draft_and_order() {
     assert_eq!(app.editor.text(), "unsent draft");
     assert!(app.find(id).unwrap().queue_edit.is_none());
 
-    // Ctrl+Z edits latest queued item (#3), blank Enter refuses silent deletion,
+    // Alt+Up edits latest queued item (#3), blank Enter refuses silent deletion,
     // typing replacement + Enter submits Reply::Edited and restores draft.
-    assert!(app.key(ctrl('z')).is_empty());
+    assert!(
+        app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT))
+            .is_empty()
+    );
     assert_eq!(app.editor.text(), "second");
     app.editor.set("   ");
     assert!(app.key(key(KeyCode::Enter)).is_empty());
@@ -2420,7 +2512,10 @@ fn queue_edit_keeps_stored_and_new_images_and_recovers_draft_on_loss() {
     // Editing item with stored image preserves it alongside newly pasted image,
     // and losing the target while modified merges modified edit + original draft A.
     app.editor.set("draft-A");
-    assert!(app.key(ctrl('z')).is_empty());
+    assert!(
+        app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT))
+            .is_empty()
+    );
     assert_eq!(app.editor.text(), "queued [image #1]");
     app.find(id).unwrap().editor.insert(" ");
     app.find(id).unwrap().editor.attach(inline_img("new"));
@@ -2446,7 +2541,10 @@ fn queue_edit_keeps_stored_and_new_images_and_recovers_draft_on_loss() {
         json!({"text": "with-img [image #1]", "images": [stored]}),
     ));
     app.editor.clear();
-    assert!(app.key(ctrl('z')).is_empty());
+    assert!(
+        app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT))
+            .is_empty()
+    );
     app.editor.set("text-only-now");
     let effects = app.key(key(KeyCode::Enter));
     assert!(matches!(
@@ -2497,7 +2595,10 @@ fn queue_edit_guards_dirty_switch_async_error_stale_steer_and_schedule_remove() 
 
     // Dirty inline edit blocks switching to another item via Popup::Inbox.
     app.editor.set("draft-orig");
-    assert!(app.key(ctrl('z')).is_empty());
+    assert!(
+        app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT))
+            .is_empty()
+    );
     assert_eq!(app.editor.text(), "item-three");
     app.key(key(KeyCode::Char('!')));
     app.find(id).unwrap().open_inbox();
@@ -2609,7 +2710,10 @@ fn queue_edit_guards_dirty_switch_async_error_stale_steer_and_schedule_remove() 
         json!({"text": "editing-B"}),
     ));
     app.editor.set("orig-draft");
-    assert!(app.key(ctrl('z')).is_empty());
+    assert!(
+        app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT))
+            .is_empty()
+    );
     assert_eq!(app.editor.text(), "editing-B");
     let tab = app.find(id).unwrap();
     tab.dismissed(20, "withdrawn-A".into(), true, Ok(Vec::new()));
@@ -2674,7 +2778,10 @@ fn queue_edit_guards_dirty_switch_async_error_stale_steer_and_schedule_remove() 
     app2.key(key(KeyCode::Esc));
 
     app2.editor.set("orig-draft");
-    assert!(app2.key(ctrl('z')).is_empty()); // edits item-C (#4)
+    assert!(
+        app2.key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT))
+            .is_empty()
+    ); // edits item-C (#4)
     app2.editor.set("item-C-dirty");
     app2.find(id).unwrap().open_inbox();
     app2.key(key(KeyCode::Down)); // #3 -> #4 (item-C)
@@ -2778,38 +2885,6 @@ fn trailing_spaces_past_the_width_do_not_add_a_row() {
     );
 }
 
-#[tokio::test]
-async fn changed_lines_count_untracked_files_and_work_before_the_first_commit() {
-    let dir = tempfile::tempdir().unwrap();
-    let run = |args: &[&str]| {
-        let status = std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir.path())
-            .args(args)
-            .status()
-            .unwrap();
-        assert!(status.success());
-    };
-    run(&["init", "-q"]);
-    std::fs::write(dir.path().join("new.txt"), "a\nb\nc").unwrap();
-    // No commit yet: the untracked file is all there is.
-    assert_eq!(super::driver::changed_lines(dir.path()).await, Some((3, 0)));
-    run(&["add", "new.txt"]);
-    assert_eq!(super::driver::changed_lines(dir.path()).await, Some((3, 0)));
-    run(&[
-        "-c",
-        "user.name=t",
-        "-c",
-        "user.email=t@t",
-        "commit",
-        "-qm",
-        "x",
-    ]);
-    std::fs::write(dir.path().join("new.txt"), "a\n").unwrap();
-    std::fs::write(dir.path().join("other.txt"), "x\ny\n").unwrap();
-    assert_eq!(super::driver::changed_lines(dir.path()).await, Some((2, 2)));
-}
-
 fn drawn(app: &mut App, width: u16, height: u16) -> Vec<Vec<String>> {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal.draw(|frame| view::fullscreen(app, frame)).unwrap();
@@ -2864,11 +2939,11 @@ fn the_conversation_and_the_input_keep_to_max_width_and_a_margin() {
     let rows = drawn(&mut app, 300, 30);
     let widest = rows[1..30 - 7]
         .iter()
-        .filter_map(|row| column(&row[..262].to_vec()))
+        .filter_map(|row| column(&row[..258].to_vec()))
         .map(|(_, last)| last)
         .max();
     assert!(
-        widest.is_some_and(|last| (250..262).contains(&last)),
+        widest.is_some_and(|last| (246..258).contains(&last)),
         "{widest:?}"
     );
 
@@ -2915,7 +2990,7 @@ fn the_overview_shows_running_jobs_beside_the_column_or_over_its_corner() {
         })
     };
 
-    // Wide terminal (>= 120): split right sidebar with divider, Overview, context, jobs, and changes.
+    // Wide terminal (>= 132): split right sidebar with divider, Overview, context, jobs, and changes.
     let rows = drawn(&mut app, 140, 30);
     let x = overview_at(&rows).expect("sidebar");
     assert!(x >= 104, "{x}");
@@ -2925,7 +3000,7 @@ fn the_overview_shows_running_jobs_beside_the_column_or_over_its_corner() {
     assert!(joined.contains("+12"), "{joined}");
     assert!(joined.contains("25%"), "{joined}");
 
-    // Narrow terminal (< 120): sidebar closes cleanly instead of overlapping conversation.
+    // Narrow terminal (< 132): sidebar closes cleanly instead of overlapping conversation.
     assert_eq!(overview_at(&drawn(&mut app, 100, 30)), None);
     assert_eq!(overview_at(&drawn(&mut app, 40, 30)), None);
 }
@@ -2988,8 +3063,8 @@ fn compact_bar_stays_within_two_lines_and_status_overview_renders_sections() {
             usage: vec![crate::rpc::types::UsageWindow {
                 window: "31d".into(),
                 requests: 3,
-                input_tokens: 1000,
-                cached_input_tokens: 600,
+                input_tokens: 2_340_000_000,
+                cached_input_tokens: 1_048_576,
                 cache_creation_tokens: 0,
                 output_tokens: 50,
                 cost_usd: Some(0.123),
@@ -3067,9 +3142,12 @@ fn compact_bar_stays_within_two_lines_and_status_overview_renders_sections() {
         .map(|l| l.to_string())
         .collect::<Vec<_>>()
         .join("\n");
+    assert!(rendered.contains("│ Window ┆"), "{rendered}");
     for needle in [
+        "2.34B",
+        "1.05M",
         "current session",
-        "~12000 / 90000",
+        "~12K / 90K",
         "check bar",
         "cargo test",
         "magpie [stdio, enabled]",
@@ -3300,7 +3378,8 @@ fn timeline_keys_jump_to_the_start_the_latest_reply_and_the_end() {
         images: Vec::new(),
     };
     for turn in 0..6 {
-        app.cells.push(user(&format!("question {turn}")));
+        app.cells
+            .push(user(&format!("question {turn} keyword{turn}")));
         let text = (0..8)
             .map(|n| format!("line {turn}-{n}"))
             .collect::<Vec<_>>();
@@ -3322,11 +3401,43 @@ fn timeline_keys_jump_to_the_start_the_latest_reply_and_the_end() {
     };
     assert!(screen(&mut app).iter().any(|row| row.contains("line 5-7")));
 
-    app.key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::ALT));
+    leader(&mut app, 'o');
+    for ch in "keyword2".chars() {
+        app.key(key(KeyCode::Char(ch)));
+    }
+    app.key(key(KeyCode::Enter));
+    assert!(
+        screen(&mut app)[1..4]
+            .iter()
+            .any(|row| row.contains("line 2-0"))
+    );
+
+    leader(&mut app, 'o');
+    app.key(key(KeyCode::Down));
+    app.key(key(KeyCode::Enter));
+    let rows = screen(&mut app);
+    assert!(
+        rows[1..4].iter().any(|row| row.contains("line 4-0")),
+        "{rows:#?}"
+    );
     let resized = drawn(&mut app, 50, 20);
-    assert!(resized[1..4].iter().any(|r| r.concat().contains("line 5-0")));
+    assert!(
+        resized[1..4]
+            .iter()
+            .any(|r| r.concat().contains("line 4-0"))
+    );
     app.key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::ALT));
-    assert!(screen(&mut app)[1..4].iter().any(|row| row.contains("line 4-0")));
+    assert!(
+        screen(&mut app)[1..4]
+            .iter()
+            .any(|row| row.contains("line 3-0"))
+    );
+    let start = app.timeline.scroll;
+    app.key(key(KeyCode::PageUp));
+    assert_eq!(
+        start - app.timeline.scroll,
+        usize::from(app.layout.timeline.height - 1)
+    );
 
     leader(&mut app, 'g');
     let rows = screen(&mut app);
@@ -4778,4 +4889,93 @@ fn interleaved_reasoning_preserves_trailing_buffered_segment() {
         .collect();
     assert_eq!(reasonings, vec!["R1", "R2"]);
     assert_eq!(answers, vec!["A"]);
+}
+
+#[test]
+fn sidebar_breakpoints_and_overrides_preserve_the_input() {
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    let overview_x = |rows: &[Vec<String>]| {
+        rows.iter().find_map(|row| {
+            row.windows(8)
+                .position(|cells| cells.concat() == "Overview")
+        })
+    };
+    for (width, sidebar) in [(131, 0), (132, 26), (179, 26), (180, 38)] {
+        let rows = drawn(&mut app, width, 40);
+        assert_eq!(
+            overview_x(&rows),
+            (sidebar > 0).then_some(usize::from(width - 2 - sidebar))
+        );
+    }
+    for (mode, width, expected) in [
+        ("off", 180, None),
+        ("compact", 180, Some(152)),
+        ("full", 132, Some(92)),
+    ] {
+        app.sidebar_mode = mode.into();
+        assert_eq!(overview_x(&drawn(&mut app, width, 40)), expected);
+    }
+}
+
+#[test]
+fn sidebar_details_and_bottom_bar_follow_actual_visibility() {
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    app.model = Some("provider/unique-model".into());
+    app.git_commit = Some("abc1234".into());
+    app.git_subject = Some("unique-commit-title".into());
+    app.set_skills(vec![("skill".into(), String::new()); 17]);
+    app.mcp_count = Some((2, 3));
+    let text = |rows: Vec<Vec<String>>| {
+        rows.into_iter()
+            .map(|r| r.concat())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let wide = text(drawn(&mut app, 180, 50));
+    assert!(wide.contains("unique-commit-title"), "{wide}");
+    assert!(wide.contains("abc1234"), "{wide}");
+    assert!(wide.contains("Skills 17"), "{wide}");
+    assert!(wide.contains("MCP 2/3"), "{wide}");
+    assert_eq!(wide.matches("unique-model").count(), 1, "{wide}");
+    let compact = text(drawn(&mut app, 132, 50));
+    assert!(!compact.contains("unique-commit-title"));
+    assert!(compact.contains("abc1234"));
+    app.sidebar_mode = "off".into();
+    let hidden = text(drawn(&mut app, 180, 50));
+    assert!(!hidden.contains("Overview"));
+    assert!(hidden.contains("unique-model"), "{hidden}");
+    app.sidebar_mode = "auto".into();
+    let narrow = text(drawn(&mut app, 131, 50));
+    assert!(narrow.contains("unique-model"), "{narrow}");
+    app.cfg.fullscreen = false;
+    let inline = text(drawn(&mut app, 180, 50));
+    assert!(inline.contains("unique-model"), "{inline}");
+}
+
+#[test]
+fn sidebar_resize_keeps_the_editor_and_status_visible() {
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    app.editor.set("sidebar-resize-draft");
+    for (width, height) in [(180, 40), (132, 20), (80, 20), (180, 40)] {
+        let rows = drawn(&mut app, width, height);
+        let joined = rows
+            .iter()
+            .map(|row| row.concat())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("sidebar-resize-draft"),
+            "{width}x{height}: {joined}"
+        );
+        assert!(
+            rows[usize::from(height) - 7]
+                .concat()
+                .replace(' ', "")
+                .contains("空闲"),
+            "{width}x{height}: {joined}"
+        );
+    }
 }

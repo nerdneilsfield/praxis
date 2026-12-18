@@ -630,7 +630,7 @@ fn total_input_includes_cache_reads_and_missing_statistics_stay_unknown() {
     session.turn(&mut model, "a").unwrap();
     let report = session.usage_report().unwrap();
     assert!(
-        report.contains("input 1000 · cached 800 (80%) · uncached 200"),
+        report.contains("input 1K · cached 800 (80%) · uncached 200"),
         "{report}"
     );
     session.turn(&mut model, "b").unwrap();

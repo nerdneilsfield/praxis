@@ -1395,8 +1395,9 @@ impl Session {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         let mut line = format!(
-            "[Praxis meter · context ~{estimate}/{} tokens · seq {}",
-            self.context_budget(),
+            "[Praxis meter · context ~{}/{} tokens · seq {}",
+            crate::rpc::format::compact(estimate as u64),
+            crate::rpc::format::compact(self.context_budget() as u64),
             self.history.last_seq()
         );
         if let Some(cost) = cost {
@@ -1528,8 +1529,9 @@ impl Session {
         if compacted.estimated_after > budget {
             return Err(format!(
                 "context still needs about {} tokens after compaction, exceeding the \
-                 {budget}-token input budget",
-                compacted.estimated_after
+                 {}-token input budget",
+                crate::rpc::format::compact(compacted.estimated_after as u64),
+                crate::rpc::format::compact(budget as u64)
             )
             .into());
         }
@@ -2375,6 +2377,9 @@ impl Session {
                     .then_some("user denied escalation")
             }
         };
+        event["tool"] = json!(if program.python { "python" } else { "shell" });
+        event["python"] = json!(program.python);
+        event["command"] = json!(program.command);
         event["execution_id"] = json!(self.history.next_execution());
         program.context = json!({"meter":meter,"seq":self.history.last_seq()});
         program.operations.push(json!({"method":if program.python {"python"}else{"shell"},"target":program.command.lines().next().unwrap_or_default()}));
@@ -2407,6 +2412,12 @@ impl Session {
             Ok(value) => {
                 if let Some(error) = value.get("error") {
                     event["error"] = error.clone();
+                }
+                if let Some(code) = value.get("exitCode") {
+                    event["exit_code"] = code.clone();
+                }
+                if value["timedOut"] == true {
+                    event["timed_out"] = json!(true);
                 }
                 event["output"] = Value::String(value.to_string());
             }
@@ -3010,7 +3021,10 @@ impl Session {
                         }
                     }
                 }
-                "execution_finished" if event.payload["command"].is_string() => {
+                "execution_finished"
+                    if event.payload["command"].is_string()
+                        && event.payload.get("call_id").is_none() =>
+                {
                     let prefix = if event.payload["python"] == true {
                         "!py"
                     } else {

@@ -400,6 +400,7 @@ impl Ask {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum PickerKind {
+    Outline,
     Sessions,
     Remote,
     Models,

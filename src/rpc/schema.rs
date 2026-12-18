@@ -200,6 +200,14 @@ pub fn document() -> Value {
     add("session/history", p, r);
 
     let p = generator
+        .subschema_for::<types::SessionHistoryPageParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::SessionHistoryPageResult>()
+        .to_value();
+    add("session/historyPage", p, r);
+
+    let p = generator
         .subschema_for::<types::SessionBlobParams>()
         .to_value();
     let r = generator
@@ -234,6 +242,10 @@ pub fn document() -> Value {
     let r = generator
         .subschema_for::<types::WorkspaceDiffResult>()
         .to_value();
+    let git = generator
+        .subschema_for::<types::WorkspaceGitResult>()
+        .to_value();
+    add("workspace/git", p.clone(), git);
     add("workspace/diff", p, r);
 
     let p = generator
@@ -369,6 +381,14 @@ pub fn document() -> Value {
         .subschema_for::<types::SessionPeerStatusResult>()
         .to_value();
     add("session/peerStatus", p, r);
+
+    let p = generator
+        .subschema_for::<types::PeerHistoryParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<Vec<serde_json::Value>>()
+        .to_value();
+    add("session/peerHistory", p, r);
 
     let p = generator
         .subschema_for::<types::AgentSendParams>()

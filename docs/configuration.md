@@ -144,7 +144,7 @@
 | `[tui].fullscreen` | `true` | TUI 启动即进入备用屏幕并在整个会话期间捕获鼠标；设为 `false` 使用 inline 模式，把记录写入终端回滚区并保留终端原生选择，见 [TUI 交互](cli-and-tui.md#tui-交互) |
 | `[tui].theme` | `"auto"` | TUI 配色：`"auto"` 在启动时（进入原始模式前）用 OSC 11 查询终端背景色，终端不应答或无法判断时用深色；`"dark"` / `"light"` 强制指定。文字配色取自日本传统色，深色终端用浅色调（白群、藤紫、若竹、芥子、今様色），浅色终端用深色调（納戸、菫、常磐、琥珀、臙脂）；代码块底色和语法高亮主题（`src/tui/theme/*.tmTheme`）同样分两套 |
 | `[tui].max_width` | `0` | 对话记录（正文、代码块、表格、图、工具调用详情）的最大宽度，单位列。`0` 不限制，对话占满终端；其他取值允许 40–200，超出范围时加载配置报错。对话列靠左，从第 3 列开始，左右各至少留 2 列空白。顶部标签栏，以及底部的状态行、信息栏、输入框和提示行不受它限制，占满终端宽度并在两侧各留 2 列；Overview 浮在对话列右侧的空白里，放不下时盖在对话列右上角 |
-| `[log].file_level` | `"info"` | 日志文件级别：支持 `off`、`error`、`warn`、`info`、`debug`、`trace`（不区分大小写）或 `EnvFilter` 指令（含 `=` 或 `,`，如 `"praxis=debug,reqwest=info,warn"`）。单独指定 `info`、`debug`、`trace` 时仅开启 `praxis` 的对应级别并将第三方依赖保持在 `warn`。优先级：`PRAXIS_LOG_FILE_LEVEL` > `PRAXIS_LOG` > `RUST_LOG` > `[log].file_level` |
+| `[log].file_level` | `"warn"` | 日志文件级别：支持 `off`、`error`、`warn`、`info`、`debug`、`trace`（不区分大小写）或 `EnvFilter` 指令（含 `=` 或 `,`，如 `"praxis=debug,reqwest=info,warn"`）。单独指定 `info`、`debug`、`trace` 时仅开启 `praxis` 的对应级别并将第三方依赖保持在 `warn`。优先级：`PRAXIS_LOG_FILE_LEVEL` > `PRAXIS_LOG` > `RUST_LOG` > `[log].file_level` |
 | `[log].stderr_level` | 按运行模式 | `stderr` 日志级别；未设置时 `daemon run`、`daemon proxy` 与 `acp` 为 `"warn"`，其余 TUI 与 CLI 命令为 `"off"`。优先级：`PRAXIS_LOG_STDERR` > `[log].stderr_level` |
 | `[log].stdout_level` | `"off"` | `stdout` 日志级别。优先级：`PRAXIS_LOG_STDOUT` > `[log].stdout_level` |
 | `[log].file` | `<state_dir>/logs/praxis.log` | 日志输出文件基础路径，支持 `~` 与环境变量展开；可由 `PRAXIS_LOG_FILE` 覆盖。文件级别为 `off` 时不创建文件 |
@@ -166,6 +166,8 @@
 | `[[bridge]].name` | 必填 | Bridge 标识，非空且不含 `/`；输出日志至 `<state_dir>/bridge-<name>.log`（异常退出时 Daemon 按 2s–60s 指数退避自动拉起，连续稳定运行 30s 后重置退避） |
 | `[[bridge]].command` | 必填 | Bridge 启动命令 |
 | `[[bridge]].args` | `[]` | 传递给 Bridge 命令的参数数组 |
+| `[[bridge]].login_shell` | `true` | 用 `$SHELL`（未设置时用 `/bin/sh`）以非交互登录模式启动，加载登录配置。设为 `false` 可直接执行命令。 |
+| `[[bridge]].env` | `{}` | 在继承的 Daemon 环境上为此 Bridge 设置变量。登录脚本可覆盖同名变量。 |
 | `[[hooks]].event` | 必填 | 钩子触发时机：`before_execution`、`after_execution` 或 `turn_end`，见[钩子](#钩子) |
 | `[[hooks]].command` | 必填 | 钩子命令，经 `[execution].shell -c` 在工作区运行，事件 JSON 写入标准输入 |
 
@@ -204,6 +206,8 @@ max_unattended_wakes = 20
 [[bridge]]
 name = "feishu"
 command = "praxis-feishu"
+login_shell = true
+env = { NODE_ENV = "production" }
 args = ["--env-file", "/path/to/praxis-feishu.env"]
 
 [[remote]]

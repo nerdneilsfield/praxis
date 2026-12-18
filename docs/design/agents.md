@@ -60,7 +60,7 @@ Python 中所有超时参数以秒为单位，库内四舍五入转换为毫秒�
 | `agent.send` | `session_id`、`text`、`how`、`notify` | `{seq, duplicate?}` |
 | `agent.cancel` | `session_id` | `{}` |
 
-`notify` 默认为 `true`，表示目标回合结束、失败或打开待决定事项时通过 `queue` 将答复或摘要全文回传发送方。子会话通过 `session_id = "parent"` 向父会话发送消息。在 Daemon JSON-RPC 层，`agent/*`、`session/peers`、`session/peerStatus`、`session/send`、`session/ask`、`session/questionReply`、`session/events`、`session/peerCancel`、`session/peerControl` 与 `session/watch` 等宿主代理方法均启用 `deny_unknown_fields` 拒绝多余字段（包括禁止传入 `origin`）。
+省略 `notify` 使用自动提醒。成功等待或通过 `summary()`、`history()` 读取最终答复，会取消该发送方对应回合尚未交付的自动提醒。未读时发送至多 240 字的答复预览，失败和待决定事项照常提醒。显式 `true` 始终回传全文，`false` 静默。子会话通过 `session_id = "parent"` 向父会话发送消息。在 Daemon JSON-RPC 层，`agent/*`、`session/peers`、`session/peerStatus`、`session/send`、`session/ask`、`session/questionReply`、`session/events`、`session/peerCancel`、`session/peerControl` 与 `session/watch` 等宿主代理方法均启用 `deny_unknown_fields` 拒绝多余字段（包括禁止传入 `origin`）。
 
 ## Daemon 职责与视图整合
 
@@ -72,7 +72,7 @@ Python 中所有超时参数以秒为单位，库内四舍五入转换为毫秒�
 
 ### 跨会话能力与一次回调
 
-任意会话均可对其他会话执行 `session.send`（`how` 取 `queue`、`steer`、`redirect`，默认 `queue`）、`session.cancel` 与 `session.control`（支持 `set_model`、`set_effort`、`fold`、`unfold`、`pin`、`unpin`；不支持 `redirect` 与 `revert`）。`session.send` 与 `agent.spawn` 的 `notify=true` 会在 `notifies` 表中登记一次性回合绑定回调，不占用持续性 `watches` 配额；仅当本次投递开启或绑定目标回合时生效（进入 `retained` 未开启回合则不登记，排在当前忙碌回合后面也不会错绑到前一个正在跑的回合）。
+任意会话均可对其他会话执行 `session.send`（`how` 取 `queue`、`steer`、`redirect`，默认 `queue`）、`session.cancel` 与 `session.control`（支持 `set_model`、`set_effort`、`fold`、`unfold`、`pin`、`unpin`；不支持 `redirect` 与 `revert`）。`session.send` 与 `agent.spawn` 的 自动通知和 `notify=true` 都会在 `notifies` 表中登记一次性回合绑定回调，不占用持续性 `watches` 配额；仅当本次投递开启或绑定目标回合时生效（进入 `retained` 未开启回合则不登记，排在当前忙碌回合后面也不会错绑到前一个正在跑的回合）。
 
 ### 防止循环
 

@@ -131,6 +131,12 @@ await praxis.revert()                                                # runs now,
 
 `fork`, `auto.start`, `refine`, `distill`, `revert` and `ask_user` need the daemon. Child agents and sessions: read `praxis-agents`.
 
+## Peer replies and reminders
+
+Use `peer = praxis.session("name-or-id")` in Python. `await peer.summary()` returns the latest turn's status, call count, seq and final answer. Use `await peer.summary("folded")` for a tool list, `"light"` for commands and previews, or `"full"` for stored payloads. Scope any level with `turn_id=` and an exclusive `after=` seq. Spawned agents and `praxis.parent` have the same API.
+
+The daemon sends a short reminder for unread results. Successful `praxis host agent wait`, Python agent waits and reading the terminal answer through summary/history consume that reminder. A timeout or progress check preserves it. Python `spawn`, session and group `send` accept `notify="auto"` (default), `True` (always send full reply) or `False` (silent). See `praxis-agents` for background examples.
+
 ## Show an image
 
 Use `await praxis.show_image("plot.png")` or `await praxis.show_image(png_bytes, name="plot.png")` to show an artifact in the conversation. The interpreter reads the file with the current sandbox permissions. The terminal fetches it by hash, including over SSH. This displays an image to the user without sending its bytes in the next model prompt.

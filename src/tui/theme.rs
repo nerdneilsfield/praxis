@@ -107,7 +107,7 @@ pub fn fg(color: Color) -> Style {
 }
 
 pub fn selected() -> Style {
-    Style::default().add_modifier(Modifier::REVERSED)
+    accent().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
 }
 
 pub fn diff_color(line: &str) -> Style {

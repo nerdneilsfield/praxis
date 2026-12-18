@@ -32,7 +32,7 @@ max_width = 0
 
 [log]
 # 日志文件级别：off、error、warn、info、debug、trace，或 EnvFilter 指令；可由 PRAXIS_LOG_FILE_LEVEL / PRAXIS_LOG / RUST_LOG 覆盖。
-file_level = "info"
+file_level = "warn"
 # stderr 日志级别；不设置时 daemon/proxy/acp 默认 warn，TUI 与其他 CLI 命令默认 off；可由 PRAXIS_LOG_STDERR 覆盖。
 # stderr_level = "warn"
 # stdout 日志级别；可由 PRAXIS_LOG_STDOUT 覆盖。
@@ -107,6 +107,8 @@ on_timeout = "deny"
 # [[bridge]]
 # name = "feishu"
 # command = "praxis-feishu"
+# login_shell = true
+# env = { NODE_ENV = "production" }
 # args = ["--env-file", "/path/to/praxis-feishu.env"]
 
 # 全局钩子，经 execution.shell 在工作区运行，事件 JSON 从标准输入读入。

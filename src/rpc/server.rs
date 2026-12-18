@@ -154,10 +154,16 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
     register_blocking(&mut module, "session/reply", handlers::session_reply);
     register_blocking(&mut module, "session/pending", handlers::session_pending);
     register_blocking(&mut module, "session/history", handlers::session_history);
+    register_blocking(
+        &mut module,
+        "session/historyPage",
+        handlers::session_history_page,
+    );
     register_blocking(&mut module, "session/blob", handlers::session_blob);
     register_blocking_default(&mut module, "models/list", handlers::models_list);
     register_blocking_default(&mut module, "workspace/list", handlers::workspace_list);
     register_blocking(&mut module, "workspace/trust", handlers::workspace_trust);
+    register_blocking(&mut module, "workspace/git", handlers::workspace_git);
     register_blocking(&mut module, "workspace/diff", handlers::workspace_diff);
     register_blocking(
         &mut module,
@@ -187,6 +193,11 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
     register_blocking(&mut module, "agent/send", handlers::agent_send);
     register_blocking(&mut module, "agent/cancel", handlers::agent_cancel);
     register_blocking(&mut module, "session/peers", handlers::session_peers);
+    register_blocking(
+        &mut module,
+        "session/peerHistory",
+        handlers::session_peer_history,
+    );
     register_blocking(
         &mut module,
         "session/peerStatus",
@@ -250,12 +261,13 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                             &ctx.svc,
                             &params.session_id,
                             after,
+                            params.snapshot_only,
                             params.origin.as_ref(),
                         )
                     }
                 })
                 .await;
-                accept_session_subscription(pending, setup, after).await;
+                accept_session_subscription(pending, setup).await;
             },
         )
         .expect("register session/subscribe");
@@ -289,11 +301,11 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                     move || {
                         daemon::require_child_op(&ctx.svc, &params.session_id, &params.target)
                             .map_err(|e| rpc_error(e.code, e.message))?;
-                        prepare_subscribe(&ctx.svc, &params.target, after, None)
+                        prepare_subscribe(&ctx.svc, &params.target, after, false, None)
                     }
                 })
                 .await;
-                accept_session_subscription(pending, setup, after).await;
+                accept_session_subscription(pending, setup).await;
             },
         )
         .expect("register agent/events");
@@ -328,11 +340,11 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                         let target =
                             daemon::caller_target_op(&ctx.svc, &params.session_id, &params.target)
                                 .map_err(|e| rpc_error(e.code, e.message))?;
-                        prepare_subscribe(&ctx.svc, &target, after, None)
+                        prepare_subscribe(&ctx.svc, &target, after, false, None)
                     }
                 })
                 .await;
-                accept_session_subscription(pending, setup, after).await;
+                accept_session_subscription(pending, setup).await;
             },
         )
         .expect("register session/events");
@@ -419,11 +431,16 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                         Ok(Ok(data)) => data,
                         _ => break,
                     };
-                    for (id, event) in newly_finished {
-                        if reported.insert(id)
-                            && send_notif(&sink, &AgentWaitNotification::Event { event })
-                                .await
-                                .is_err()
+                    for (id, event) in &newly_finished {
+                        if reported.insert(id.clone())
+                            && send_notif(
+                                &sink,
+                                &AgentWaitNotification::Event {
+                                    event: event.clone(),
+                                },
+                            )
+                            .await
+                            .is_err()
                         {
                             return;
                         }
@@ -434,6 +451,20 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                         finished.len() == params.session_ids.len()
                     };
                     let timed_out = deadline.is_some_and(|d| Instant::now() >= d);
+                    if ready {
+                        let svc = ctx.svc.clone();
+                        let caller = params.session_id.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            for (id, event) in newly_finished {
+                                if event["kind"] == "turn_finished"
+                                    && let Some(turn) = event["turn_id"].as_str()
+                                {
+                                    daemon::read_result(&svc, &caller, &id, turn);
+                                }
+                            }
+                        })
+                        .await;
+                    }
                     if ready || timed_out {
                         let _ = send_notif(
                             &sink,
@@ -834,7 +865,7 @@ type SubscribeSetup = (
     daemon::Subscription,
     mpsc::UnboundedReceiver<daemon::Frame>,
     Vec<history::Event>,
-    Vec<daemon::Frame>,
+    Option<Box<super::types::TurnProgress>>,
     bool,
     Option<String>,
     Option<String>,
@@ -847,9 +878,8 @@ async fn accept_session_subscription(
         std::result::Result<SubscribeSetup, ErrorObjectOwned>,
         tokio::task::JoinError,
     >,
-    after: i64,
 ) {
-    let (subscription, mut rx, events, drained, busy, turn_id, model, effort) = match setup {
+    let (subscription, mut rx, events, progress, busy, turn_id, model, effort) = match setup {
         Ok(Ok(data)) => data,
         Ok(Err(err)) => {
             pending.reject(err).await;
@@ -870,9 +900,7 @@ async fn accept_session_subscription(
         return;
     };
 
-    let mut max_seq = after;
     for event in events {
-        max_seq = max_seq.max(event.seq);
         let notif = SessionNotification::Event {
             seq: event.seq,
             cursor: event.cursor,
@@ -885,21 +913,10 @@ async fn accept_session_subscription(
             return;
         }
     }
-    for frame in drained {
-        if let Some(notif) = frame_to_notification(&frame) {
-            if let SessionNotification::Event { seq, .. } = &notif
-                && *seq <= max_seq
-            {
-                continue;
-            }
-            if send_notif(&sink, &notif).await.is_err() {
-                return;
-            }
-        }
-    }
     if send_notif(
         &sink,
         &SessionNotification::State {
+            progress,
             caught_up: true,
             busy,
             turn_id,
@@ -1014,6 +1031,7 @@ fn prepare_subscribe(
     svc: &daemon::Service,
     session_id: &str,
     after: i64,
+    snapshot_only: bool,
     origin: Option<&Origin>,
 ) -> std::result::Result<SubscribeSetup, ErrorObjectOwned> {
     if let Some(origin) = origin {
@@ -1057,27 +1075,30 @@ fn prepare_subscribe(
 
     let config = history::stored_config(&svc.state, session_id)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
-    let (tx, mut rx) = mpsc::unbounded_channel::<daemon::Frame>();
-    let (subscription, events, busy, turn_id, drained) = {
+    let (tx, rx) = mpsc::unbounded_channel::<daemon::Frame>();
+    let (subscription, events, busy, turn_id, progress) = {
         let _event_guard = slot.event_lock.lock().unwrap();
         let mut guard = slot.entry.lock().unwrap();
-        let subscription = daemon::Subscription::push(&slot.entry, &mut guard, tx);
-        let events = history::read(&svc.state, session_id, after)
-            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+        let events = if snapshot_only {
+            Vec::new()
+        } else {
+            history::read(&svc.state, session_id, after)
+                .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
+        };
         let busy = guard.working || guard.undoing;
         let turn_id = guard.active.as_ref().map(|t| t.id.clone());
-        let mut drained = Vec::new();
-        while let Ok(frame) = rx.try_recv() {
-            drained.push(frame);
-        }
-        (subscription, events, busy, turn_id, drained)
+        // Both live deltas and committed events acquire entry before sending.
+        // Register while the snapshot is still protected by the same lock.
+        let progress = guard.progress().map(Box::new);
+        let subscription = daemon::Subscription::push(&slot.entry, &mut guard, tx);
+        (subscription, events, busy, turn_id, progress)
     };
 
     Ok((
         subscription,
         rx,
         events,
-        drained,
+        progress,
         busy,
         turn_id,
         config.model.name,
@@ -1137,6 +1158,7 @@ fn frame_to_notification(frame: &daemon::Frame) -> Option<SessionNotification> {
             turn_id: value["turn_id"].as_str().map(str::to_owned),
         }),
         "state" => Some(SessionNotification::State {
+            progress: None,
             caught_up: value["caught_up"].as_bool()?,
             busy: value["busy"].as_bool()?,
             turn_id: value["turn_id"].as_str().map(str::to_owned),

@@ -18,7 +18,7 @@ You have two persistent interpreters: shell (Bash) and python (Python 3, top-lev
 
 Prefer code mode: write one Python program that does the whole multi-step job (run the commands, read and search files, edit, check the results) instead of one command per call with a read-back in between. Write it async: run independent steps together with `asyncio.gather`, run commands with `asyncio.create_subprocess_exec` (or `create_subprocess_shell`), and print only what you need for your next decision. Use shell when a single existing tool or a short pipeline is all you need. Both interpreters keep variables, functions and working directory between calls; long output is truncated and its outputId lets you read the rest.
 
-For long-running work (builds, test suites, servers, crawls), start it as a background process with `await praxis.process.start(command)` (Bash: `praxis host process start COMMAND`), keep working, and read its output when you need it; it belongs to the turn and is stopped when the turn ends. Similarly, run long or heavy subagents in the background (`detach=True, notify=True`), and when waiting on subagents size timeouts to task complexity (or omit them) rather than using short fixed caps. Shell is fine whenever it is simply the more convenient tool.
+For long-running work (builds, test suites, servers, crawls), start it as a background process with `await praxis.process.start(command)` (Bash: `praxis host process start COMMAND`), keep working, and read its output when you need it; it belongs to the turn and is stopped when the turn ends. Similarly, run long or heavy subagents in the background (`detach=True`, default automatic reminder), and when waiting on subagents size timeouts to task complexity (or omit them) rather than using short fixed caps. Use `await peer.summary()` to read another agent’s latest result, or pass "folded", "light" or "full" for more detail. Reading the final result or waiting successfully consumes the automatic reminder. Shell is fine whenever it is simply the more convenient tool.
 
 In Python the `praxis` module is loaded: todo lists, plan mode, goals, child agents and forks, web fetch, schedules, questions to the user, history and context control, skills and MCP. For how to call any of these, read the built-in skill first (`print(await praxis.skills.read("praxis-python"))`; the catalog below lists all skills); from Bash use `praxis host skills read NAME`.
 
@@ -280,7 +280,7 @@ pub(crate) fn report(snapshot: &Snapshot) -> String {
         .filter(|doc| !doc.text.trim().is_empty())
     {
         let count = doc.text.lines().count();
-        let tokens = estimate_tokens(&doc.text);
+        let tokens = crate::rpc::format::compact(estimate_tokens(&doc.text) as u64);
         lines.push(format!(
             "{} {}: {} · {count} lines · ~{tokens} tokens (estimated)",
             doc.scope, doc.kind, doc.path

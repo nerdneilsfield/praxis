@@ -125,10 +125,6 @@ fn typeset(text: &str, width: u16) -> (String, Vec<Vec<Line<'static>>>) {
                         ),
                     ));
                     charts.push(drawn);
-                } else if kind == "mermaid"
-                    && let Some(art) = diagram_art(&source, room)
-                {
-                    edits.push((range, fenced(art.lines(), "")));
                 }
             }
             _ => {}
@@ -152,8 +148,8 @@ type Key = (Kind, String, usize);
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Kind {
     Math,
-    Diagram,
     Chart,
+    Mermaid,
 }
 
 #[derive(Clone)]
@@ -461,25 +457,53 @@ fn escaped(text: &str) -> String {
         .collect()
 }
 
-fn diagram_art(source: &str, room: usize) -> Option<String> {
-    let Rendered::Text(art) = remembered((Kind::Diagram, source.to_owned(), room), || {
-        let art = mermaid_text::render_with_width(source, Some(room)).ok()?;
-        art.lines()
-            .all(|row| Span::raw(row).width() <= room)
-            .then_some(Rendered::Text(art))
-    })?
-    else {
-        return None;
+fn diagram_lines(source: &str, room: usize) -> Option<Vec<Line<'static>>> {
+    let options = mermaid_text::RenderOptions {
+        max_width: Some(room),
+        gaps_override: Some((2, 2)),
+        ..Default::default()
     };
-    Some(art)
+    let mut art = mermaid_text::render_with_options(source, &options).ok()?;
+    // Explicit gaps bypass Mermaid's width-based compaction.
+    let fits = |art: &str| art.lines().all(|row| Span::raw(row).width() <= room);
+    if !fits(&art) {
+        art = mermaid_text::render_with_width(source, Some(room)).ok()?;
+        if !fits(&art) {
+            return None;
+        }
+    }
+    let indent = art
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.len() - line.trim_start_matches(' ').len())
+        .min()
+        .unwrap_or(0);
+    Some(
+        art.lines()
+            .map(|line| Line::raw(line.get(indent..).unwrap_or_default().trim_end().to_owned()))
+            .collect(),
+    )
 }
 
 /// Marks the code block that stands for the chart with that number.
 const CHART: &str = "\u{e000}chart-";
 
 fn chart_lines(kind: &str, source: &str, room: usize) -> Option<Vec<Line<'static>>> {
-    let Rendered::Lines(lines) = remembered((Kind::Chart, source.to_owned(), room), || {
-        chart::render(kind, source, room).map(Rendered::Lines)
+    let key = if kind == "mermaid" {
+        Kind::Mermaid
+    } else {
+        Kind::Chart
+    };
+    let Rendered::Lines(lines) = remembered((key, source.to_owned(), room), || {
+        chart::render(kind, source, room)
+            .or_else(|| {
+                if kind == "mermaid" {
+                    diagram_lines(source, room)
+                } else {
+                    None
+                }
+            })
+            .map(Rendered::Lines)
     })?
     else {
         return None;
@@ -492,10 +516,19 @@ fn fenced<'a>(rows: impl Iterator<Item = &'a str>, margin: &str) -> String {
     format!("{margin}```\n{body}\n```\n{margin}")
 }
 
+#[derive(Clone)]
+struct MarkdownStyle;
+
+impl tui_markdown::StyleSheet for MarkdownStyle {
+    fn code(&self) -> Style {
+        theme::fg(theme::palette().violet)
+    }
+}
+
 /// Render markdown as styled lines: headings, quotes and code blocks are
 /// shown by their style, without the `#`, `>` and fence characters.
 pub fn render(text: &str, width: u16) -> Vec<Line<'static>> {
-    let options = tui_markdown::Options::default()
+    let options = tui_markdown::Options::new(MarkdownStyle)
         .table_width(width.max(1))
         .code_theme(theme::code_theme());
     let (text, charts) = typeset(text, width);
@@ -523,7 +556,7 @@ pub fn render(text: &str, width: u16) -> Vec<Line<'static>> {
             for row in drawn {
                 let mut spans = row.spans.clone();
                 spans.insert(0, Span::raw("  "));
-                lines.push(Line::from(spans).style(row.style.bg(theme::code_bg())));
+                lines.push(Line::from(spans).style(row.style));
             }
             continue;
         }
@@ -610,6 +643,28 @@ mod tests {
         let quoted = "> ```mermaid\n> pie\n>   \"A\" : 60\n>   \"B\" : 40\n> ```\n";
         assert!(!text(quoted, 60).contains('\u{e000}'));
         assert!(!text("```\n\u{e000}chart-7\n```\n", 60).is_empty());
+    }
+
+    #[test]
+    fn flowcharts_are_compact_and_use_the_terminal_background() {
+        let input = "入口 `cli.ts`\n\n```mermaid\nflowchart TD\nA[飞书私聊消息] --> B[校验发送者]\nB -->|通过| C[下载图片资源]\nB -->|不通过| D[丢弃并记日志]\n```";
+        let rows = render(input, 180);
+        let code = rows
+            .iter()
+            .flat_map(|l| &l.spans)
+            .find(|s| s.content == "cli.ts")
+            .unwrap();
+        assert_eq!(code.style.fg, Some(super::theme::palette().violet));
+        assert!(
+            rows.iter()
+                .all(|l| l.style.bg.is_none() && l.spans.iter().all(|s| s.style.bg.is_none()))
+        );
+        let output = text(input, 180);
+        assert!(
+            output.contains("下载图片资源") && output.contains("┌"),
+            "{output}"
+        );
+        assert!(rows.len() <= 19, "{output}");
     }
 
     #[test]

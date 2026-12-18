@@ -22,10 +22,6 @@ use std::{
     },
 };
 
-fn default_notify() -> bool {
-    true
-}
-
 /// One host request. The `op` tag is the protocol. `praxis host` converts CLI
 /// arguments into this enum; the Python library sends it directly.
 #[derive(Debug, Serialize, Deserialize)]
@@ -74,8 +70,8 @@ pub(crate) enum Request {
         #[serde(default)]
         detach: bool,
         /// Queue the sender when this child turn ends, fails, or opens a decision.
-        #[serde(default = "default_notify")]
-        notify: bool,
+        #[serde(default)]
+        notify: Option<bool>,
         /// Create a git worktree for the child at `state/worktrees/<id>`.
         #[serde(default)]
         worktree: bool,
@@ -107,8 +103,8 @@ pub(crate) enum Request {
         session_id: String,
         text: String,
         how: String,
-        #[serde(default = "default_notify")]
-        notify: bool,
+        #[serde(default)]
+        notify: Option<bool>,
     },
     #[serde(rename = "agent.cancel")]
     AgentCancel { session_id: String },
@@ -116,6 +112,17 @@ pub(crate) enum Request {
     SessionList,
     #[serde(rename = "session.status")]
     SessionStatus { session: String },
+    #[serde(rename = "session.history")]
+    SessionHistory {
+        session: String,
+        after: Option<i64>,
+        before: Option<i64>,
+        limit: i64,
+        calls: bool,
+        turn_id: Option<String>,
+        #[serde(default)]
+        full: bool,
+    },
     #[serde(rename = "session.events")]
     SessionEvents {
         session: String,
@@ -127,8 +134,8 @@ pub(crate) enum Request {
         session: String,
         text: String,
         how: String,
-        #[serde(default = "default_notify")]
-        notify: bool,
+        #[serde(default)]
+        notify: Option<bool>,
     },
     /// Ask another session and wait for its answer. `timeout` is milliseconds.
     #[serde(rename = "session.ask")]
@@ -153,8 +160,8 @@ pub(crate) enum Request {
         to: String,
         text: String,
         how: String,
-        #[serde(default = "default_notify")]
-        notify: bool,
+        #[serde(default)]
+        notify: Option<bool>,
     },
     /// Wait until group members are idle. `timeout` is milliseconds.
     #[serde(rename = "group.wait")]
@@ -545,17 +552,18 @@ fn connect(endpoint: &std::ffi::OsStr) -> Result<UnixStream> {
     // The variable comes from the host, which keeps this descriptor open in
     // every program it starts.
     let channel = unsafe { BorrowedFd::borrow_raw(fd) };
-    let (mine, theirs) = UnixStream::pair()?;
+    let (mut mine, theirs) = UnixStream::pair()?;
     let fds = [theirs.as_fd()];
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut control = SendAncillaryBuffer::new(&mut space);
     control.push(SendAncillaryMessage::ScmRights(&fds));
     rustix::net::sendmsg(
         channel,
-        &[IoSlice::new(b"x")],
+        &[IoSlice::new(b"p")],
         &mut control,
         SendFlags::empty(),
     )?;
+    mine.read_exact(&mut [0])?;
     Ok(mine)
 }
 
@@ -584,7 +592,18 @@ pub(crate) fn receive(channel: &UnixDatagram) -> Result<Vec<UnixStream>> {
         }
         for message in control.drain() {
             if let RecvAncillaryMessage::ScmRights(fds) = message {
-                streams.extend(fds.map(UnixStream::from));
+                for fd in fds {
+                    // macOS receives SCM_RIGHTS without close-on-exec. A kernel
+                    // started by a child must not hold its parent's wait open.
+                    #[cfg(not(target_os = "linux"))]
+                    rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+                    let mut stream = UnixStream::from(fd);
+                    // The client keeps the sent descriptor alive until we own it.
+                    if byte[0] == b'p' && stream.write_all(b"+").is_err() {
+                        continue;
+                    }
+                    streams.push(stream);
+                }
             }
         }
     }
@@ -740,7 +759,7 @@ fn to_request(action: Action) -> Result<Request> {
             model,
             effort,
             detach,
-            notify: true,
+            notify: None,
             worktree,
             group,
         },
@@ -766,7 +785,7 @@ fn to_request(action: Action) -> Result<Request> {
             session_id,
             text,
             how,
-            notify: true,
+            notify: None,
         },
         Action::Agent(Agent::Cancel { session_id }) => Request::AgentCancel { session_id },
         Action::Session(Session::Context) => Request::SessionContext,

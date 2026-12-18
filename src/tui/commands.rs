@@ -46,6 +46,7 @@ pub enum BtwCommand {
 
 pub enum Command {
     Images(Option<crate::config::ImageMode>),
+    Sidebar(String),
     /// Text for the model.
     Message(String),
     Turn(TurnOp),
@@ -53,6 +54,7 @@ pub enum Command {
     Steer(InboxTarget),
     Redirect(InboxTarget),
     /// `/queue` with no args opens the queue panel.
+    Outline,
     QueueOpen,
     /// `/queue #<seq> <text>`: edit a pending item in-place.
     QueueEdit {
@@ -369,6 +371,13 @@ pub fn parse(input: &str) -> Result<Command> {
             serde_json::from_value(arg.into())
                 .map_err(|_| "/images auto|halfblocks|kitty|sixel|iterm2|off")?,
         ))),
+        "/sidebar" => {
+            let mode = if arg.is_empty() { "auto" } else { arg };
+            if !matches!(mode, "auto" | "off" | "compact" | "full") {
+                return Err("/sidebar auto|off|compact|full".into());
+            }
+            Ok(Command::Sidebar(mode.to_owned()))
+        }
         "/status" => bare(Command::Query(Query::Status)),
         "/version" => bare(Command::Version),
         "/quit" | "/exit" => bare(Command::Quit),
@@ -443,6 +452,7 @@ pub fn parse(input: &str) -> Result<Command> {
         "/interrupt" => Ok(Command::Redirect(parse_inbox_target(
             "/interrupt [text | #seq]",
         )?)),
+        "/outline" if arg.is_empty() => Ok(Command::Outline),
         "/queue" if arg.is_empty() => Ok(Command::QueueOpen),
         "/queue" => match parse_inbox_target("/queue [#seq <新内容> | <消息>]")? {
             InboxTarget::Replace { seq, text } => Ok(Command::QueueEdit { seq, text }),
@@ -543,6 +553,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "/images",
         "图片显示 · auto|halfblocks|kitty|sixel|iterm2|off",
         "查看或切换本地终端图片协议。单击预览，右击切换大小，Esc 返回。/images halfblocks 使用彩色半块。",
+    ),
+    (
+        "/sidebar",
+        "切换侧栏 · auto|off|compact|full",
+        "自动布局在 132 列显示窄版，180 列显示宽版。/sidebar off 隐藏侧栏。",
     ),
     (
         "/status",
@@ -675,6 +690,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "打断正在运行的回合 · `/interrupt` 直接取消（同 `/cancel`），或 `/interrupt <text | #seq | #seq text>` 取消并立即改向（同 `/redirect`）。",
     ),
     (
+        "/outline",
+        "按提问或回答搜索并跳转到历史回复 · Ctrl+X o",
+        "按时间倒序列出助手回复。输入关键词筛选，PgUp/PgDn 翻页，Enter 跳转，Esc 关闭。",
+    ),
+    (
         "/queue",
         "管理或排队发送消息 · [#seq <新内容> | <text>]",
         "`/queue` 打开待交付队列面板（也可 `Ctrl+X q`），`/queue <text>` 把消息排在当前回合之后，`/queue #<seq> <新内容>` 原位修改指定排队消息。\n运行中直接输入并回车也会自动排队。",
@@ -687,7 +707,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "/dequeue",
         "取回待交付消息到草稿 · [seq]",
-        "把待交付消息从队列取回输入框草稿 · `/dequeue [seq]`，例如 `/dequeue 5` 或 `/dequeue #5`。\n省略序号时取回最近一条排队消息，保留文字与图片；若只想无损编辑请用 `Alt+↑` 或 `Ctrl+Z`。",
+        "把待交付消息从队列取回输入框草稿 · `/dequeue [seq]`，例如 `/dequeue 5` 或 `/dequeue #5`。\n省略序号时取回最近一条排队消息，保留文字与图片；若只想无损编辑请用 `Alt+↑`。",
     ),
     (
         "/drop",
@@ -697,7 +717,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "/copy",
         "复制最近一条答复",
-        "复制最近一条答复。\n本机 macOS 用 `pbcopy`，其余环境经 OSC 52 写入终端剪贴板。",
+        "复制最近一条答复。\n本机 Windows 用系统剪贴板，macOS 用 `pbcopy`，其余环境经 OSC 52 写入终端剪贴板。",
     ),
     (
         "/diff",
@@ -815,6 +835,9 @@ const KEYS: &[(&str, &str)] = &[
         "Alt+↑ / Alt+↓",
         "在主输入框内逐条浏览并原位编辑待交付队列消息",
     ),
+    #[cfg(unix)]
+    ("Ctrl+Z", "挂起终端界面，后台回合继续运行，输入 fg 恢复"),
+    #[cfg(not(unix))]
     ("Ctrl+Z", "无损编辑最近一条待交付消息（Esc 放弃并还原草稿）"),
     ("Esc", "逐层退出：弹窗 → 队列编辑 → 输入框高度 → 取消回合"),
     ("Ctrl+C", "取消回合；清空草稿；空闲时连按两次退出"),
@@ -828,7 +851,7 @@ const KEYS: &[(&str, &str)] = &[
         "下一个 / 上一个标签页（需终端支持增强键盘协议）",
     ),
     ("Alt+1..9 / Alt+← / Alt+→ / Alt+W", "切换 / 关闭标签页"),
-    ("Ctrl+O", "详情：折叠、轻度展开、完全展开执行与思维链"),
+    ("Ctrl+O", "详情：精简、折叠、轻度展开、完全展开"),
     ("Ctrl+T", "完整记录"),
     ("Ctrl+P", "会话选择器"),
     ("Ctrl+G", "多会话看板"),
@@ -986,6 +1009,7 @@ mod tests {
             Command::Steer(InboxTarget::Text(_)) => "steer",
             Command::Steer(InboxTarget::Seq(_)) => "steer-seq",
             Command::Steer(InboxTarget::Replace { .. }) => "steer-replace",
+            Command::Outline => "outline",
             Command::QueueOpen => "queue-open",
             Command::QueueEdit { .. } => "queue-edit",
             Command::Requeue { seq: 5, text: None } => "requeue",

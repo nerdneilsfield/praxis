@@ -9,7 +9,7 @@ All calls are async Python (`praxis` module). A child is a full session with its
 
 ```python
 agent = await praxis.spawn("inspect the tests", name="tests", model=None, effort=None,
-                           detach=False, notify=True, worktree=False, group=None)
+                           detach=False, notify="auto", worktree=False, group=None)
 print(await agent.wait(timeout=None))      # the child's final reply; raises AgentFailed, Cancelled or TimeoutError
 text = await praxis.delegate("summarize src/lib.rs")    # spawn + wait in one call, returns the reply text
 fork = await praxis.fork("try the other approach", name="alt")   # copies the committed context; needs the daemon
@@ -24,9 +24,35 @@ print(await left.wait(), await right.wait())
 done = await praxis.wait([left, right], any=False, timeout=600)   # Agents that finished; any=True returns on the first
 ```
 
-Wait inside the same program that needs the answer: a coroutine unfinished at the end of a program does not continue. With `notify=True` (default) a finished child's reply also arrives later as a queued message, so a program can end without waiting and the answer comes in a later turn, but only for a child that outlives the turn. A child that is not detached is cancelled when the parent's turn ends; work that must outlive the parent's turn needs `detach=True`. Children are limited by `[agents].max_running` (default 4) and `max_wake_depth` (default 3); `spawn` is refused when either limit is reached (`LimitExceeded` or an error naming the limit).
+Wait inside the same program that needs the answer: a coroutine unfinished at the end of a program does not continue. A child that is not detached is cancelled when the parent's turn ends; work that must outlive the parent's turn needs `detach=True`. Children are limited by `[agents].max_running` (default 4) and `max_wake_depth` (default 3); `spawn` is refused when either limit is reached (`LimitExceeded` or an error naming the limit).
 
 `worktree=True` gives the child its own git worktree and branch (`praxis/<name>`) from the current `HEAD`, so parallel children do not overwrite each other. Uncommitted changes are not carried over. The completion note names the branch and commit count; merging is up to you or the user.
+
+## Read another agent's work
+
+Use the same methods on a spawned Agent, a Session from `praxis.sessions()`, a group member addressed by session ID, or `praxis.parent` inside a child. Start small and expand only the relevant turn.
+
+```python
+peer = praxis.session("blueberry-vole")
+state = await peer.inspect()                  # current phase, command and partial text
+print(await peer.summary())                   # status, completed call count, seq and final answer
+print(await peer.summary("folded"))           # one line per tool, with exit status
+print(await peer.summary("light"))            # commands, durations, errors and output previews
+print(await peer.summary("full", turn_id=state.turn_id))  # stored events and raw tool payloads
+calls = await peer.calls(limit=5)
+if calls:
+    print(await peer.summary("light", after=calls[-1].seq))
+```
+
+`after` excludes that seq. The default turn is the active or latest one. Counts cover the selected range. Use `history(turn_id=..., before=..., limit=20)` for a page instead of printing a whole long turn. For a group, iterate `await group.members()` and use `praxis.session(member["session_id"])` for each peer.
+
+In daemon sessions, `spawn`, `Session.send` and `Group.send` default to `notify="auto"`. A successful agent wait or reading the final answer with summary/history consumes your automatic reminder for that turn, including one still in the queue. Checking status, reading only calls, waiting for group IDs, or timing out leaves it armed. An already started turn cannot be withdrawn. Failed turns and pending decisions still notify. Use `notify=True` to always queue the full reply, or `False` for silence. An explicit watch is independent.
+
+## Structured handoff
+
+Before finishing a delegated task, record the conclusion and actual checks once, for example `await praxis.submit_report("Fixed the parser", validation="12 tests passed", blockers=None)`. This writes a turn event without waking the sender. Leave unknown fields empty. The last submission in a turn wins. Return your final answer normally.
+
+Read `report = await peer.report()` or pass `turn_id=`. Use `report.task`, `report.summary`, `report.validation`, `report.blockers` and `report.files`. The final answer supplies a missing summary. File paths come from the workspace change event and can be None without a snapshot. Reading a completed report consumes the automatic reminder.
 
 ## Timeouts and background subagents
 
@@ -34,7 +60,7 @@ Do not use short fixed timeouts (such as 30s or 60s) when waiting on a subagent.
 
 - Quick lookup or single-file inspection: ~120–180s (or `None`).
 - Multi-file investigation, editing, or test verification: ~300–600s (or `None`).
-- Heavy, multi-minute work (large refactors, full builds/test suites, deep research): launch a **background subagent** with `detach=True, notify=True` instead of blocking synchronously in one tool call. Its final reply is delivered back automatically when finished, and you can check progress anytime with `await agent.status()` or `agent.events()`.
+- Heavy, multi-minute work (large refactors, full builds/test suites, deep research): launch a **background subagent** with `detach=True, notify="auto"` instead of blocking synchronously in one tool call. An unread completion produces a short reminder, and you can check progress anytime with `await agent.status()` or `agent.events()`.
 
 Note the units: `wait(timeout=...)` and `ask(..., timeout=...)` take **seconds**, whereas tool `timeout_ms` and `praxis host agent wait --timeout` take **milliseconds**. An outer `timeout_ms` kill restarts the interpreter, and ending the turn cancels any child without `detach=True`.
 
@@ -65,3 +91,13 @@ print(await g.members()); await g.cancel()
 ```
 
 Without the daemon (`exec --foreground`) only directly spawned children work; `redirect`, `watch`, `control`, `ask`, `reply` and groups are refused with `ValueError`.
+
+## Inspect a visible Python Session or Agent
+
+Use `state = await peer.inspect()` for status and `state.progress` for current work
+(None when idle, last recorded phase locally). For completed tools use
+`for c in await peer.calls(limit=5): print(c.tool, c.command, c.exit_code, c.duration_ms, c.output)`.
+Output is capped at 512 characters. Use `page = await peer.history(limit=20)`
+for recent events. Both methods return ascending seq order (limit 1–100).
+For a nonempty page, pass `before=page[0].seq` for older rows or
+`after=page[-1].seq` for newer ones. Use `peer.events(after=seq)` to keep listening.

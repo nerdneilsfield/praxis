@@ -230,8 +230,8 @@ fn permissions_arg(raw: &str) -> std::result::Result<Permissions, String> {
 /// Which session a command continues, and the model of a new one.
 #[derive(Args, Default)]
 struct Start {
-    /// Continue this session
-    #[arg(long, value_name = "ID", conflicts_with = "last")]
+    /// Continue by nickname, full ID or unique ID prefix (at least 6 characters), including over SSH
+    #[arg(long, value_name = "ID_OR_NAME", conflicts_with = "last")]
     session: Option<String>,
     /// Continue the most recent session of this workspace
     #[arg(long)]

@@ -26,6 +26,7 @@ const LIGHT_DIFF: usize = 40;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Detail {
     #[default]
+    Summary,
     Folded,
     Light,
     Full,
@@ -34,14 +35,16 @@ pub enum Detail {
 impl Detail {
     pub fn next(self) -> Self {
         match self {
+            Self::Summary => Self::Folded,
             Self::Folded => Self::Light,
             Self::Light => Self::Full,
-            Self::Full => Self::Folded,
+            Self::Full => Self::Summary,
         }
     }
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::Summary => "精简",
             Self::Folded => "折叠",
             Self::Light => "轻度展开",
             Self::Full => "完全展开",
@@ -86,6 +89,7 @@ pub enum Cell {
     Exec(Exec),
     /// The files a turn changed, from a `workspace_changed` event.
     Changes(Vec<Change>),
+    Compaction(String),
     Notice(String),
     Error(String),
 }
@@ -135,6 +139,9 @@ fn changes(files: &[Change], width: u16, detail: Detail) -> Vec<Line<'static>> {
     let added: u64 = files.iter().map(|file| file.added).sum();
     let removed: u64 = files.iter().map(|file| file.removed).sum();
     let mut head = format!("✎ 改动 {} 个文件  +{added} −{removed}", files.len());
+    if detail == Detail::Summary {
+        return vec![Line::styled(head, theme::accent())];
+    }
     if detail == Detail::Folded {
         let names = files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>();
         head.push_str("  ");
@@ -176,6 +183,51 @@ fn changes(files: &[Change], width: u16, detail: Detail) -> Vec<Line<'static>> {
         }
     }
     separated(card(lines, theme::palette().accent))
+}
+
+/// A successful run can span several reasoning messages. Failures and all
+/// user-visible records terminate the group.
+pub fn activity_len(cells: &[Cell]) -> usize {
+    cells
+        .iter()
+        .take_while(|cell| {
+            matches!(
+                cell,
+                Cell::Reasoning(_) | Cell::Exec(Exec { failed: false, .. })
+            )
+        })
+        .count()
+}
+
+pub fn activity(cells: &[Cell], running: Option<&Running>, width: u16) -> Option<Line<'static>> {
+    let mut count = 0;
+    let mut last = None;
+    for cell in cells {
+        if let Cell::Exec(exec) = cell {
+            count += 1;
+            last = Some(exec);
+        }
+    }
+    let (prefix, code, color) = if let Some(run) = running {
+        let name = language_name(run.language);
+        (
+            format!("▸ {} 次调用 · 正在执行 {name} ", count + 1),
+            &run.code,
+            theme::palette().warn,
+        )
+    } else {
+        let exec = last?;
+        (
+            format!("▸ {count} 次调用 · {} ", language_name(exec.language)),
+            &exec.code,
+            theme::palette().accent,
+        )
+    };
+    let room = usize::from(width).saturating_sub(prefix.width());
+    Some(Line::from(vec![
+        Span::styled(truncate(&prefix, width.into()), theme::fg(color)),
+        Span::styled(truncate(first_line(code), room), theme::muted()),
+    ]))
 }
 
 /// An execution that has started and not finished.
@@ -259,9 +311,9 @@ impl Exec {
             Span::raw("  "),
             Span::raw(truncate(first_line(&self.code), room)),
             Span::raw("  "),
-            Span::styled(exit, theme::fg(color).add_modifier(Modifier::REVERSED)),
+            Span::styled(exit, theme::fg(color)),
             Span::raw(" "),
-            Span::styled(time, theme::muted().add_modifier(Modifier::REVERSED)),
+            Span::styled(time, theme::muted()),
         ])
     }
 
@@ -421,8 +473,14 @@ impl Cell {
             Self::Assistant { text, head, at } => answer(text, width, *head, at),
             Self::Reasoning(text) => reasoning(text, detail),
             Self::Changes(files) => changes(files, width, detail),
-            Self::Exec(exec) if detail == Detail::Folded => exec.folded(width),
+            Self::Exec(exec) if matches!(detail, Detail::Summary | Detail::Folded) => {
+                exec.folded(width)
+            }
             Self::Exec(exec) => exec.expanded(width, detail),
+            Self::Compaction(text) => vec![Line::styled(
+                format!("◈ {text}"),
+                theme::accent().add_modifier(Modifier::BOLD),
+            )],
             Self::Notice(text) => text
                 .lines()
                 .enumerate()
@@ -450,6 +508,9 @@ impl Cell {
 /// Reasoning as one line with its length, followed by its text unless
 /// folded; the light level keeps the first lines.
 pub fn reasoning(text: &str, detail: Detail) -> Vec<Line<'static>> {
+    if detail == Detail::Summary {
+        return Vec::new();
+    }
     let text = text.trim();
     let mark = if detail == Detail::Folded {
         "▸"
@@ -544,6 +605,9 @@ fn first_line(code: &str) -> &str {
 }
 
 fn truncate(text: &str, room: usize) -> String {
+    if room == 0 {
+        return String::new();
+    }
     let mut used = 0;
     let mut out = String::new();
     for character in text.chars() {

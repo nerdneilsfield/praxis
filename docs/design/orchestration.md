@@ -11,7 +11,7 @@ Praxis 的 Daemon 持有所有会话，TUI 能够同时观测全部进度，模�
 | `worker-start --worktree new-child` | `praxis.spawn(..., worktree=True)` |
 | `send` | `praxis.session(x).send(text)` |
 | `ask` | `praxis.session(x).ask(question)` |
-| `worker_done` 与唤醒协调者 | `spawn` 与 `send` 默认 `notify=True`，目标回合结束时唤醒发送方 |
+| `worker_done` 与唤醒协调者 | `spawn` 与 `send` 默认 `notify="auto"`，目标回合的未读结果提醒发送方 |
 | Run、`@all`、`@idle` | 组与组地址 |
 | 终端界面 | TUI 看板 |
 

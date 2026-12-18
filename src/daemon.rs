@@ -12,8 +12,9 @@ use crate::{
     },
     history::{self, Event},
     images::ImageRef,
-    provider::chat::Chat,
+    provider::{Delta, chat::Chat},
     refine::Approver,
+    rpc::types::TurnProgress,
     runtime::{Ask, Confirm},
 };
 use serde_json::{Value, json};
@@ -53,12 +54,16 @@ pub(crate) struct Turn {
     /// 0 for a user turn. A turn started by another session is one deeper.
     depth: u32,
     started: Instant,
+    stream: Mutex<TurnStream>,
 }
 
-/// Wall time of every turn that has ended, and the latest turn start or end
-/// in unix milliseconds. A daemon is one process, so these are process-wide.
-static BUSY_MS: AtomicU64 = AtomicU64::new(0);
-static LAST_ACTIVITY: AtomicI64 = AtomicI64::new(0);
+#[derive(Default)]
+struct TurnStream {
+    view: TurnProgress,
+    committed_text: usize,
+    committed_reasoning: usize,
+    report: Option<String>,
+}
 
 fn task_title(text: &str) -> String {
     text.trim()
@@ -69,6 +74,108 @@ fn task_title(text: &str) -> String {
         .take(80)
         .collect()
 }
+
+impl TurnStream {
+    fn delta(&mut self, delta: &Delta<'_>) {
+        let phase = match delta {
+            Delta::Text(s) => {
+                self.view.text.push_str(s);
+                "responding"
+            }
+            Delta::Reasoning(s) => {
+                self.view.reasoning.push_str(s);
+                "thinking"
+            }
+            Delta::ToolCall => "tool_call",
+        };
+        self.view.phase.clear();
+        self.view.phase.push_str(phase);
+    }
+
+    fn event(&mut self, event: &Event) {
+        let view = &mut self.view;
+        let payload = &event.payload;
+        view.phase = match event.kind.as_str() {
+            "agent_report" => {
+                let mut parts = Vec::new();
+                for (key, label) in [
+                    ("summary", ""),
+                    ("blockers", "阻塞 · "),
+                    ("validation", "验证 · "),
+                ] {
+                    if let Some(text) = payload[key].as_str().filter(|s| !s.trim().is_empty()) {
+                        parts.push(format!(
+                            "{label}{}",
+                            text.trim().chars().take(72).collect::<String>()
+                        ));
+                    }
+                }
+                self.report = (!parts.is_empty()).then(|| parts.join("\n"));
+                return;
+            }
+            "user_message" if view.task.is_none() => {
+                view.task = payload["content"].as_str().map(task_title);
+                return;
+            }
+            "model_output" => {
+                // Non-streaming providers may only supply the final items.
+                let mut text = String::new();
+                let mut reasoning = String::new();
+                for item in payload.as_array().into_iter().flatten() {
+                    for part in item["content"].as_array().into_iter().flatten() {
+                        if part["type"] == "output_text" {
+                            text.push_str(part["text"].as_str().unwrap_or_default());
+                        }
+                    }
+                    for part in item["reasoning_content"].as_array().into_iter().flatten() {
+                        reasoning.push_str(part.as_str().unwrap_or_default());
+                    }
+                }
+                if view.text.len() == self.committed_text {
+                    view.text.push_str(&text);
+                }
+                if view.reasoning.len() == self.committed_reasoning {
+                    view.reasoning.push_str(&reasoning);
+                }
+                self.committed_text = view.text.len();
+                self.committed_reasoning = view.reasoning.len();
+                "waiting"
+            }
+            "model_retry" => {
+                view.text.truncate(self.committed_text);
+                view.reasoning.truncate(self.committed_reasoning);
+                "retrying"
+            }
+            "turn_finished" | "turn_failed" | "turn_cancelled" => "finished",
+            "execution_started" => {
+                view.calls += 1;
+                view.tool = payload["tool"].as_str().map(str::to_owned);
+                view.command = payload["command"].as_str().map(str::to_owned);
+                view.execution_id = payload["execution_id"].as_str().map(str::to_owned);
+                "executing"
+            }
+            "execution_finished" => {
+                view.tool = None;
+                view.command = None;
+                view.execution_id = None;
+                "waiting"
+            }
+            _ => return,
+        }
+        .into();
+    }
+}
+
+pub(crate) fn active_progress(svc: &Service, session: &str) -> Option<TurnProgress> {
+    let slot = svc.registry.lock().unwrap().get(session).cloned()?;
+    let entry = slot.entry.lock().unwrap();
+    entry.progress()
+}
+
+/// Wall time of every turn that has ended, and the latest turn start or end
+/// in unix milliseconds. A daemon is one process, so these are process-wide.
+static BUSY_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_ACTIVITY: AtomicI64 = AtomicI64::new(0);
 
 impl Drop for Turn {
     fn drop(&mut self) {
@@ -82,6 +189,15 @@ impl Turn {
         LAST_ACTIVITY.store(crate::schedule::now_millis(), Ordering::Relaxed);
         Arc::new(Self {
             started: Instant::now(),
+            stream: Mutex::new(TurnStream {
+                view: TurnProgress {
+                    turn_id: id.clone(),
+                    started_at: crate::schedule::now_millis(),
+                    phase: "waiting".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
             id,
             cancellation: Cancellation::new(),
             steerable,
@@ -132,6 +248,19 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
+    pub(crate) fn progress(&self) -> Option<TurnProgress> {
+        let stream = self.active.as_ref()?.stream.lock().unwrap();
+        // The terminal event is visible to waiters before drive finishes cleanup.
+        if stream.view.phase == "finished" {
+            return None;
+        }
+        let mut view = stream.view.clone();
+        if !self.decisions.is_empty() {
+            view.phase = "decision".into();
+        }
+        Some(view)
+    }
+
     pub(crate) fn subscriber_count(&self) -> usize {
         self.subscribers.len()
     }
@@ -179,6 +308,8 @@ impl Entry {
 
 #[derive(Clone, Default)]
 pub(crate) struct SessionSlot {
+    /// Serializes consuming a result with posting its one-shot notification.
+    replies: Arc<Mutex<()>>,
     kernels: Arc<Mutex<crate::runtime::Kernels>>,
     pub(crate) entry: Shared,
     /// The session of the slot, the directory it runs in, and its project.
@@ -757,7 +888,22 @@ fn supervise(
             .append(true)
             .open(log_path)
             .and_then(|log| {
-                let mut command = ProcessCommand::new(&bridge.command);
+                let mut command = if bridge.login_shell.unwrap_or(true) {
+                    let shell = std::env::var_os("SHELL")
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "/bin/sh".into());
+                    let mut login = ProcessCommand::new(&shell);
+                    // Pass argv unchanged. exec keeps the supervised PID and signal handling.
+                    if Path::new(&shell).ends_with("fish") {
+                        login.args(["-l", "-c", "exec $argv"]);
+                    } else {
+                        login.args(["-l", "-c", r#"exec "$@""#, "praxis-bridge"]);
+                    }
+                    login.arg(&bridge.command);
+                    login
+                } else {
+                    ProcessCommand::new(&bridge.command)
+                };
                 command.stdin(Stdio::null());
                 // macOS has no PDEATHSIG. Keep the write end in Child.stdin.
                 // The monitor inherits only the read end. exec preserves the
@@ -781,6 +927,7 @@ fn supervise(
                     wrapper
                 };
                 command
+                    .envs(&bridge.env)
                     .args(&bridge.args)
                     .stdout(Stdio::from(log.try_clone()?))
                     .stderr(Stdio::from(log));
@@ -2752,7 +2899,7 @@ pub(crate) fn agent_spawn_op(
     model: Option<String>,
     effort: Option<String>,
     detach: bool,
-    notify: bool,
+    notify: Option<bool>,
     worktree: bool,
     group: Option<&str>,
 ) -> std::result::Result<String, OpError> {
@@ -2929,8 +3076,9 @@ pub(crate) fn agent_spawn_op(
             &json!({"session_id": id, "group": name}),
         );
     }
-    if notify {
+    if notify != Some(false) {
         let _ = history::insert_notify(
+            notify.is_none(),
             &svc.state,
             caller,
             parent_depth,
@@ -3203,7 +3351,7 @@ pub(crate) fn group_send_op(
     to: &str,
     text: &str,
     how: &str,
-    notify: bool,
+    notify: Option<bool>,
     origin: Option<Value>,
 ) -> std::result::Result<Vec<GroupDelivery>, OpError> {
     if text.trim().is_empty() {
@@ -3320,7 +3468,7 @@ pub(crate) fn agent_send_op(
     target: &str,
     text: &str,
     how: &str,
-    notify: bool,
+    notify: Option<bool>,
 ) -> std::result::Result<Posted, OpError> {
     if text.trim().is_empty() {
         return Err(OpError::new(
@@ -3423,7 +3571,7 @@ struct AgentSend<'a> {
     callback: bool,
     /// Steer to an idle session stays in the inbox instead of failing.
     retain_when_idle: bool,
-    notify: bool,
+    notify: Option<bool>,
     /// Set when this send is a question. The inbox event carries the id.
     question_id: Option<&'a str>,
     /// The remote origin a group send came from.
@@ -3490,6 +3638,9 @@ fn send_payload(send: &AgentSend<'_>, depth: u32, target_turn: Option<&str>) -> 
         "depth": depth,
         "sender_turn": send.sender_turn,
     });
+    if send.callback && send.from != "auto" && !send.sender_turn.is_empty() {
+        payload["reminder_turn"] = json!(send.sender_turn);
+    }
     if let Some(name) = &send.from_name {
         payload["from_name"] = json!(name);
     }
@@ -3676,14 +3827,15 @@ fn post_message(svc: &Service, id: &str, send: AgentSend<'_>) -> Result<Posted> 
     if let Some(body) = posted.poke.take()
         && let Some(turn) = posted.turn_id.as_deref()
     {
-        fire_notifies(svc, id, turn, &body);
+        fire_notifies(svc, id, turn, &body, None);
     }
     Ok(posted)
 }
 
 fn arm_notify(svc: &Service, id: &str, send: &AgentSend<'_>, seq: i64, turn_id: Option<&str>) {
-    if send.notify {
+    if send.notify != Some(false) {
         let _ = history::insert_notify(
+            send.notify.is_none(),
             &svc.state,
             send.from,
             send.sender_depth,
@@ -4022,7 +4174,7 @@ fn fire_watches(svc: &Service, target: &str, kind: &str, body: &str) {
                 sender_turn: "",
                 callback: true,
                 retain_when_idle: true,
-                notify: false,
+                notify: Some(false),
                 question_id: None,
                 origin: None,
                 claim_due_schedule: None,
@@ -4034,26 +4186,72 @@ fn fire_watches(svc: &Service, target: &str, kind: &str, body: &str) {
     }
 }
 
-fn fire_notifies(svc: &Service, target: &str, turn_id: &str, body: &str) {
+// Reading can race with the end of drive. Remove either the armed reminder
+// or its queued message, never an explicit callback or an already started turn.
+pub(crate) fn read_result(svc: &Service, caller: &str, target: &str, turn: &str) {
+    let Ok(source) = slot(&svc.registry, &svc.state, target) else {
+        return;
+    };
+    let _replies = source.replies.lock().unwrap();
+    if let Ok(Some(seq)) = history::consume_reminder(&svc.state, caller, target, turn)
+        && let Ok(holder) = slot(&svc.registry, &svc.state, caller)
+    {
+        let _events = holder.event_lock.lock().unwrap();
+        let mut guard = holder.entry.lock().unwrap();
+        if guard.queue.iter().any(|m| m.seq == seq) {
+            let _ = abandon(svc, &holder, &mut guard, seq, None);
+        }
+    }
+}
+
+fn fire_notifies(svc: &Service, target: &str, turn_id: &str, body: &str, report: Option<String>) {
+    let Ok(source) = slot(&svc.registry, &svc.state, target) else {
+        return;
+    };
+    let _replies = source.replies.lock().unwrap();
     let notes = match history::take_notifies(&svc.state, target, turn_id) {
         Ok(notes) => notes,
         Err(_) => return,
     };
     let name = session_name(svc, target);
+    let mut reminded = HashSet::new();
     for note in notes {
+        let auto = note.automatic && body.starts_with("turn_finished\n");
+        let summary;
+        let text = if auto {
+            if !reminded.insert(note.holder.clone()) {
+                continue;
+            }
+            let result = body.trim_start_matches("turn_finished\n");
+            let original = result;
+            let result = report.as_deref().unwrap_or(result);
+            let mut preview = result.chars().take(240).collect::<String>();
+            if preview.len() < result.len() {
+                preview.push('…');
+            }
+            if (report.is_some() || preview.len() < original.len())
+                && let Some((_, worktree)) = original.rsplit_once("\nworktree ")
+            {
+                preview.push_str(&format!("\nworktree {worktree}"));
+            }
+            summary = format!("已完成 · {preview}");
+            &summary
+        } else {
+            body
+        };
         let _ = post_message(
             svc,
             &note.holder,
             AgentSend {
-                text: body,
+                text,
                 how: "queue",
                 from: target,
                 from_name: name.clone(),
                 sender_depth: note.depth,
-                sender_turn: "",
+                sender_turn: if auto { turn_id } else { "" },
                 callback: true,
                 retain_when_idle: false,
-                notify: false,
+                notify: Some(false),
                 question_id: None,
                 origin: None,
                 claim_due_schedule: None,
@@ -4270,7 +4468,7 @@ fn start_scheduler(svc: Service, stop_rx: std::sync::mpsc::Receiver<()>) -> thre
                             sender_turn: "",
                             callback,
                             retain_when_idle: false,
-                            notify: false,
+                            notify: Some(false),
                             question_id: None,
                             origin: Some(&origin),
                             claim_due_schedule: is_at.then_some(DueSchedule {
@@ -4391,7 +4589,7 @@ pub(crate) fn session_send_op(
     raw_target: &str,
     text: &str,
     how: &str,
-    notify: bool,
+    notify: Option<bool>,
     origin: Option<&Value>,
 ) -> std::result::Result<Posted, OpError> {
     if text.trim().is_empty() {
@@ -4466,7 +4664,7 @@ pub(crate) fn session_ask_op(
             sender_turn: &sender_turn_id,
             callback: false,
             retain_when_idle: false,
-            notify: false,
+            notify: Some(false),
             question_id: Some(&id),
             origin: None,
             claim_due_schedule: None,
@@ -4584,7 +4782,7 @@ fn queue_answer(svc: &Service, asker: &str, depth: u32, target: &str, text: &str
             sender_turn: "",
             callback: true,
             retain_when_idle: false,
-            notify: false,
+            notify: Some(false),
             question_id: None,
             origin: None,
             claim_due_schedule: None,
@@ -4829,6 +5027,10 @@ fn model(session: &Session, observer: Shared, turn_id: &str) -> Result<Chat> {
     model.set_cancellation(session.cancellation().clone());
     let turn_id = turn_id.to_owned();
     model.set_delta_sink(Box::new(move |delta| {
+        let mut guard = observer.lock().unwrap();
+        if let Some(turn) = guard.active.as_ref().filter(|t| t.id == turn_id) {
+            turn.stream.lock().unwrap().delta(&delta);
+        }
         let (kind, delta) = delta.frame();
         let line = json!({
             "type": kind,
@@ -4836,7 +5038,7 @@ fn model(session: &Session, observer: Shared, turn_id: &str) -> Result<Chat> {
             "delta": delta,
         })
         .to_string();
-        send(&observer, Frame::Line(line));
+        send_all(&mut guard, Frame::Line(line));
     }));
     Ok(model)
 }
@@ -4855,7 +5057,18 @@ fn observe(session: &mut Session, slot: &SessionSlot, watchers: &Watchers) {
     }));
     let entry = Arc::clone(&slot.entry);
     session.observe(Box::new(move |event: &Event| {
-        send(&entry, Frame::Line(event_line(event)))
+        let mut guard = entry.lock().unwrap();
+        let mut frame = event_frame(event);
+        if let Some(turn) = guard.active.as_ref().filter(|t| t.id == event.turn) {
+            let mut stream = turn.stream.lock().unwrap();
+            stream.event(event);
+            if event.kind == "model_retry" {
+                frame["payload"]["rollback"] = json!(true);
+                frame["payload"]["text_bytes"] = json!(stream.committed_text);
+                frame["payload"]["reasoning_bytes"] = json!(stream.committed_reasoning);
+            }
+        }
+        send_all(&mut guard, Frame::Line(frame.to_string()))
     }));
 }
 
@@ -5047,7 +5260,8 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
         let (next, auto_prompt) = close(&svc, &slot, &turn, outcome, quota_park, &mut session);
         if let Some((kind, body)) = watch {
             fire_watches(&svc, &slot.id, kind, &body);
-            fire_notifies(&svc, &slot.id, &turn_id, &body);
+            let report = turn.stream.lock().unwrap().report.take();
+            fire_notifies(&svc, &slot.id, &turn_id, &body, report);
         } else if turn.cancellation.is_cancelled() {
             let _ = history::take_notifies(&svc.state, &slot.id, &turn_id);
         }
@@ -5119,7 +5333,7 @@ impl Decider<'_> {
             guard.decision_summary = Some(stored);
         })?;
         fire_watches(self.svc, &self.slot.id, "decision_opened", &body);
-        fire_notifies(self.svc, &self.slot.id, self.turn, &body);
+        fire_notifies(self.svc, &self.slot.id, self.turn, &body, None);
         let reply = loop {
             let expired = deadline.is_some_and(|deadline| Instant::now() >= deadline);
             // The answer stays in place: a later `decide` must find it there.
@@ -5701,7 +5915,7 @@ fn continue_auto(svc: &Service, session_id: &str, turn_id: &str, prompt: &str) {
             sender_turn: turn_id,
             callback: true,
             retain_when_idle: false,
-            notify: false,
+            notify: Some(false),
             question_id: None,
             origin: Some(&origin),
             claim_due_schedule: None,
@@ -5838,11 +6052,6 @@ fn abandon(
 
 /// Give one frame to every live subscriber. A subscriber that went away is
 /// dropped, so the writer of the session never waits for a terminal.
-fn send(entry: &Shared, frame: Frame) {
-    let mut guard = entry.lock().unwrap();
-    send_all(&mut guard, frame);
-}
-
 fn send_all(entry: &mut Entry, frame: Frame) {
     entry
         .subscribers
@@ -5901,6 +6110,26 @@ fn event_line(event: &Event) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turn_progress_rolls_back_only_the_uncommitted_suffix() {
+        let mut state = TurnStream::default();
+        let event = |kind: &str| {
+            serde_json::from_value(json!({"seq":1, "turn_id":"t", "kind":kind, "payload":[]}))
+                .unwrap()
+        };
+        state.delta(&Delta::Text("已完成"));
+        state.delta(&Delta::Reasoning("🌟"));
+        state.event(&event("model_output"));
+        state.delta(&Delta::Text("partial"));
+        state.delta(&Delta::Reasoning("partial"));
+        state.event(&event("model_retry"));
+        assert_eq!(state.view.text, "已完成");
+        assert_eq!(state.view.reasoning, "🌟");
+        assert_eq!((state.committed_text, state.committed_reasoning), (9, 4));
+        state.delta(&Delta::Text("续写"));
+        assert_eq!(state.view.text, "已完成续写");
+    }
 
     fn message(seq: i64) -> InboxMessage {
         InboxMessage {
@@ -6442,7 +6671,7 @@ mod tests {
                 sender_turn: "c1",
                 callback: false,
                 retain_when_idle: false,
-                notify: false,
+                notify: Some(false),
                 question_id: None,
                 origin: None,
                 claim_due_schedule: None,

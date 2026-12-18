@@ -989,6 +989,56 @@ fn python_spawns_two_children_and_reads_both_answers() -> Result<()> {
     assert!(output.contains("answer-alpha"), "{output}");
     assert!(output.contains("answer-beta"), "{output}");
     gateway.respond(final_answer("combined"))?;
+    let owner = parent_id(&layout.state)?;
+    wait_idle(&layout.state, &owner)?;
+    assert_eq!(payloads(&layout.state, &owner, "turn_started")?.len(), 1);
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn python_inspects_peer_calls_and_pages_history() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let _exec = exec(&layout, &gateway.base_url(), false, "inspect child")?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(python(
+        r#"child = await praxis.spawn('run tool')
+await child.wait()
+state = await child.inspect()
+assert state.progress is None, state.progress
+report = await child.report()
+assert (report.task,report.summary,report.validation,report.blockers) == ('run tool','ready','probe passed',None),report
+call, = await child.calls(limit=1)
+assert call.command == 'printf probe' and call.exit_code == 0
+assert call.tool and call.duration_ms >= 0 and 'probe' in call.output
+older, = await child.history(before=call.seq, limit=1)
+same, = await child.history(after=older.seq, limit=1)
+assert same.seq == call.seq and same.kind == 'execution_finished'
+assert not await child.calls(after=call.seq)
+for level in ('summary', 'folded', 'light', 'full'):
+    report = await child.summary(level, turn_id=call.turn_id)
+    assert 'done' in report and '2 次调用' in report, report
+    assert ('printf probe' in report) == (level != 'summary'), report
+assert '0 次调用' in await child.summary(after=call.seq)
+print('peer inspected')"#,
+    ))?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(python(
+        "await praxis.submit_report('ready', validation='probe passed')",
+    ))?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(function_call("printf probe"))?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(final_answer("done"))?;
+    let parent = gateway.request(Duration::from_secs(10))?;
+    assert!(
+        tool_blob(&parent).contains("peer inspected"),
+        "{}",
+        tool_blob(&parent)
+    );
+    gateway.respond(final_answer("ok"))?;
     drop(daemon);
     Ok(())
 }
@@ -1041,7 +1091,7 @@ fn python_child_sees_its_owner() -> Result<()> {
     let child = gateway.request(Duration::from_secs(10))?;
     assert_eq!(user_text(&child), "who owns me", "{child}");
     gateway.respond(python(
-        "print('OWNER', praxis.parent.id if praxis.parent else 'none')\n",
+        "owner = await praxis.parent.inspect()\nassert owner.progress['tool'] == 'python' and 'praxis.spawn' in owner.progress['command'], owner\nprint('OWNER', praxis.parent.id)\n",
     ))?;
     let child = gateway.request(Duration::from_secs(10))?;
     let owner = parent_id(&layout.state)?;
@@ -1314,6 +1364,82 @@ impl Sock {
 }
 
 #[test]
+fn reading_peer_summary_consumes_only_the_queued_auto_reply() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let sender = settle(&layout, &mut gateway, "sender")?;
+    let target = settle(&layout, &mut gateway, "target")?;
+    let _sender = resume(&layout, &gateway.base_url(), &sender, "ask peer")?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(python(&format!(
+        r#"peer = praxis.session({target:?})
+await peer.send("check this")
+await praxis.sleep(10)
+print(await peer.summary())"#
+    )))?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&request, "check this"));
+    gateway.respond(final_answer("checked"))?;
+    let follow = gateway.request(Duration::from_secs(15))?;
+    assert!(
+        tool_blob(&follow).contains("checked"),
+        "{}",
+        tool_blob(&follow)
+    );
+    let queued = payloads(&layout.state, &sender, "inbox_queued")?;
+    assert_eq!(queued.last().unwrap()["text"], "已完成 · checked");
+    assert_eq!(
+        payloads(&layout.state, &sender, "inbox_dismissed")?.len(),
+        1
+    );
+    gateway.respond(final_answer("ok"))?;
+    wait_idle(&layout.state, &sender)?;
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn timed_out_wait_preserves_the_background_reminder() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let _parent = exec(&layout, &gateway.base_url(), false, "background")?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(python(
+        r#"child = await praxis.spawn('slow', detach=True)
+try:
+    await child.wait(timeout=0)
+except TimeoutError:
+    print('timed out')
+"#,
+    ))?;
+    for _ in 0..2 {
+        let request = gateway.request(Duration::from_secs(10))?;
+        if has_user(&request, "slow") {
+            gateway.respond(python_sleep(1))?;
+        } else {
+            assert!(tool_blob(&request).contains("timed out"));
+            gateway.respond(final_answer("parent done"))?;
+        }
+    }
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(python(
+        "await praxis.submit_report('finished later', validation='passed')",
+    ))?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(final_answer("long answer"))?;
+    let reminder = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(
+        &reminder,
+        "已完成 · finished later\n验证 · passed"
+    ));
+    gateway.respond(final_answer("noted"))?;
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
 fn notify_wakes_the_sender_without_adding_depth() -> Result<()> {
     let layout = Layout::new()?;
     let mut gateway = Gateway::start()?;
@@ -1324,7 +1450,7 @@ fn notify_wakes_the_sender_without_adding_depth() -> Result<()> {
     let request = gateway.request(Duration::from_secs(10))?;
     assert!(has_user(&request, "ping the other"), "{request}");
     gateway.respond(python(&format!(
-        "print('SENT', await praxis.session({target:?}).send('hello there', how='queue'))\n"
+        "print('SENT', await praxis.session({target:?}).send('hello there', how='queue', notify=True))\n"
     )))?;
     // The sender's tool result and the woken turn race for the one gateway slot.
     let mut saw_target = false;
@@ -1863,10 +1989,12 @@ fn a_worktree_remove_refuses_a_running_turn_and_keeps_queries_usable() -> Result
     gateway.respond(final_answer("child done"))?;
     gateway.request(Duration::from_secs(10))?;
     gateway.respond(final_answer("parent done"))?;
-    gateway.request(Duration::from_secs(10))?;
-    gateway.respond(final_answer("noted"))?;
     let parent_id = parent_id(&layout.state)?;
     wait_idle(&layout.state, &parent_id)?;
+    assert_eq!(
+        payloads(&layout.state, &parent_id, "turn_started")?.len(),
+        1
+    );
     wait_idle(&layout.state, &child_id)?;
     rpc_request(
         &layout.state,
@@ -2064,11 +2192,6 @@ fn a_worktree_child_reopens_under_the_main_checkout_project() -> Result<()> {
         tool_blob(&followed)
     );
     gateway.respond(final_answer("parent done"))?;
-    // The child's completion is injected into the parent after that answer, and
-    // the gateway serves one model call at a time. Answer it before resuming.
-    let follow = gateway.request(Duration::from_secs(15))?;
-    assert!(follow.to_string().contains("turn_finished"), "{follow}");
-    gateway.respond(final_answer("noted"))?;
     finish(parent)?;
 
     let (child_id, _, _) = children(&layout.state)?
@@ -2396,8 +2519,11 @@ fn a_client_message_id_is_scoped_to_its_origin() -> Result<()> {
     let workspace = layout.workspace.canonicalize()?;
     praxis::config::set_project_trust(&layout.state, &workspace, true)?;
     let workspace = workspace.to_str().ok_or("non UTF-8 workspace")?.to_owned();
-    let mut config =
-        String::from("[model]\nname = \"reconnect-test\"\nbase_url = \"http://127.0.0.1:9\"\n");
+    let mut gateway = Gateway::start()?;
+    let mut config = format!(
+        "[model]\nname = \"reconnect-test\"\nbase_url = {:?}\n",
+        gateway.base_url()
+    );
     for user in ["ou_a", "ou_b"] {
         config.push_str(&format!(
             "[[remote]]\nchannel = \"feishu\"\nuser = \"{user}\"\n\
@@ -2419,6 +2545,8 @@ fn a_client_message_id_is_scoped_to_its_origin() -> Result<()> {
         )?;
         assert!(started.get("duplicate").is_none(), "{started}");
         let session_id = started["session_id"].as_str().ok_or("no session")?;
+        gateway.request(Duration::from_secs(10))?;
+        gateway.respond(final_answer("ok"))?;
         wait_idle(&layout.state, session_id)?;
         sessions.insert(session_id.to_owned());
     }
@@ -4353,7 +4481,8 @@ fn running_model_forks_count_toward_max_running() -> Result<()> {
         let request = gateway.request(Duration::from_secs(10))?;
         if has_user(&request, "first fork") {
             fork_seen = true;
-            gateway.respond(final_answer("first done"))?;
+            // Keep the slot occupied until the parent attempts the second fork.
+            gateway.respond(python_sleep(30))?;
         } else {
             let output = tool_blob(&request);
             assert!(output.contains("SECOND_REFUSED"), "{output}");
@@ -4388,10 +4517,14 @@ fn sending_to_an_idle_model_fork_respects_max_running() -> Result<()> {
         let request = gateway.request(Duration::from_secs(10))?;
         if has_user(&request, "busy fork") {
             fork_seen = true;
-            gateway.respond(final_answer("busy done"))?;
+            gateway.respond(python_sleep(30))?;
         } else {
             let output = tool_blob(&request);
-            assert!(output.contains("WAKE_REFUSED"), "{output}");
+            assert!(
+                output.contains("WAKE_REFUSED"),
+                "{output} {}",
+                user_text(&request)
+            );
             assert!(output.contains("max_running"), "{output}");
             parent_seen = true;
             gateway.respond(final_answer("parent done"))?;

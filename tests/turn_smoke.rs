@@ -563,7 +563,8 @@ import os, socket, json
 def ask(token):
     channel = socket.socket(fileno=os.dup(int(os.environ["PRAXIS_HOST"][3:])))
     s, theirs = socket.socketpair()
-    socket.send_fds(channel, [b"x"], [theirs.fileno()])
+    socket.send_fds(channel, [b"p"], [theirs.fileno()])
+    assert s.recv(1) == b"+"
     theirs.close()
     s.sendall(json.dumps([token, {"op": "skills.list"}]).encode())
     s.shutdown(socket.SHUT_WR)

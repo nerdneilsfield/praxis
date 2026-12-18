@@ -507,7 +507,7 @@ pub struct Log {
 impl Default for Log {
     fn default() -> Self {
         Self {
-            file_level: "info".into(),
+            file_level: "warn".into(),
             stderr_level: None,
             stdout_level: "off".into(),
             file: None,
@@ -971,6 +971,10 @@ pub struct Bridge {
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub login_shell: Option<bool>,
 }
 
 /// How long a kind of decision may wait for a person, and what is answered
@@ -3420,6 +3424,9 @@ mod tests {
         let generated = root.path().join("generated.toml");
         fs::write(&bare, "").unwrap();
         fs::write(&generated, super::GLOBAL_CONFIG).unwrap();
+        for path in [&bare, &generated] {
+            assert_eq!(super::Log::load(Some(path)).unwrap().file_level, "warn");
+        }
         let load = |config: &Path| {
             Config::load(Options {
                 workspace: Some(workspace.clone()),

@@ -297,10 +297,28 @@ pub struct SessionsListResult {
 /// Parameters for `session/subscribe`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionSubscribeParams {
+    /// Skip historical events and begin with a snapshot followed by live changes.
+    #[serde(default)]
+    pub snapshot_only: bool,
     pub session_id: String,
     pub after: i64,
     #[serde(default)]
     pub origin: Option<Origin>,
+}
+
+/// In-flight output as of the subscription boundary, including the uncommitted suffix.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct TurnProgress {
+    pub task: Option<String>,
+    pub turn_id: String,
+    pub started_at: i64,
+    pub phase: String,
+    pub text: String,
+    pub reasoning: String,
+    pub calls: u64,
+    pub tool: Option<String>,
+    pub command: Option<String>,
+    pub execution_id: Option<String>,
 }
 
 /// Notification payload sent under `session/notification`.
@@ -332,6 +350,8 @@ pub enum SessionNotification {
     /// Live only: it is not replayed.
     ToolCallStarted { turn_id: Option<String> },
     State {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progress: Option<Box<TurnProgress>>,
         caught_up: bool,
         busy: bool,
         turn_id: Option<String>,
@@ -772,6 +792,29 @@ pub struct SessionHistoryResult {
     pub events: Vec<SessionEvent>,
 }
 
+/// Parameters for `session/historyPage`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionHistoryPageParams {
+    pub session_id: String,
+    /// Exclusive sequence bound. Omit to start at the latest event.
+    pub before: Option<i64>,
+    pub limit: i64,
+    /// Return only completed answers for the reply picker.
+    #[serde(default)]
+    pub outline: bool,
+    /// Restrict the page to this turn's model output and terminal events.
+    pub turn_id: Option<String>,
+    pub origin: Option<Origin>,
+}
+
+/// Result for `session/historyPage`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionHistoryPageResult {
+    /// Oldest first. Use the first sequence as the next page's before bound.
+    pub events: Vec<SessionEvent>,
+    pub has_more: bool,
+}
+
 /// Parameters for `session/blob`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionBlobParams {
@@ -850,6 +893,16 @@ pub struct WorkspaceDiffParams {
     pub workspace: String,
     #[serde(default)]
     pub origin: Option<Origin>,
+}
+
+/// Current HEAD and workspace line counts for `workspace/git`.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceGitResult {
+    pub branch: Option<String>,
+    pub commit: Option<String>,
+    pub subject: Option<String>,
+    pub added: u64,
+    pub removed: u64,
 }
 
 /// Status of `workspace/diff`.
@@ -1077,6 +1130,7 @@ pub struct AgentSpawnParams {
     #[serde(default)]
     pub detach: Option<bool>,
     #[serde(default)]
+    /// Omit for an automatic reminder only if the result is unread.
     pub notify: Option<bool>,
     /// Create `state/worktrees/<id>` on branch `praxis/<name>`, or the nickname.
     #[serde(default)]
@@ -1331,6 +1385,21 @@ pub struct PeerEventsParams {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionPeersResult {
     pub sessions: Vec<Value>,
+}
+
+/// Parameters for `session/peerHistory`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PeerHistoryParams {
+    pub session_id: String,
+    pub target: String,
+    pub after: Option<i64>,
+    pub before: Option<i64>,
+    pub limit: i64,
+    pub calls: bool,
+    pub turn_id: Option<String>,
+    #[serde(default)]
+    pub full: bool,
 }
 
 /// Result for `session/peerStatus`.

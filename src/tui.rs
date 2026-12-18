@@ -37,8 +37,13 @@ mod tests;
 pub use driver::{RemoteChoice, pick_remote_target, run};
 pub use state::WorkerConfig;
 
-/// Copy text to the clipboard: `pbcopy` on a local Mac, OSC 52 elsewhere.
+/// Copy on the TUI host, even when the daemon is remote. A TUI launched
+/// inside an SSH login forwards the selection to the terminal via OSC 52.
 pub fn copy_text(text: &str) -> Result<()> {
+    if cfg!(windows) && std::env::var_os("SSH_CONNECTION").is_none() {
+        arboard::Clipboard::new()?.set_text(text)?;
+        return Ok(());
+    }
     #[cfg(target_os = "macos")]
     if std::env::var_os("SSH_CONNECTION").is_none() {
         use std::{

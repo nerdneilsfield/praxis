@@ -30,6 +30,8 @@ Bash 解释器里通过 `praxis host agent spawn` 与 `wait` 组合调用子会�
 
 ```python
 # 会话、子会话与组，语义见 agents.md 与 orchestration.md
+async def submit_report(summary: str, *, validation=None, blockers=None) -> None
+async def show_image(source, *, name=None) -> dict
 async def spawn(
     prompt: str,
     *,
@@ -37,7 +39,7 @@ async def spawn(
     model: str | None = None,
     effort: str | None = None,
     detach: bool = False,
-    notify: bool = True,
+    notify: bool | str = "auto",
     worktree: bool = False,
     group: str | None = None,
 ) -> Agent
@@ -68,8 +70,13 @@ class Session:
     id: str
     name: str | None
     async def status(self) -> Status
+    async def inspect(self) -> Status
+    async def report(self, *, turn_id=None) -> Report
+    async def summary(self, detail="summary", *, after=None, turn_id=None) -> str
+    async def history(self, *, after=None, before=None, limit=20, turn_id=None) -> list[Event]
+    async def calls(self, *, after=None, before=None, limit=10) -> list[ToolCall]
     async def ask(self, text: str, *, timeout: float | None = None) -> str
-    async def send(self, text: str, *, how: str = "queue", notify: bool = True) -> int
+    async def send(self, text: str, *, how: str = "queue", notify: bool | str = "auto") -> int
     async def cancel(self) -> None
     async def events(self, *, after: int = 0) -> AsyncIterator[Event]
     async def watch(self, *, on: Sequence[str], wake: bool = False, once: bool = False) -> str
@@ -97,7 +104,7 @@ class Group:
         *,
         to: str = "@all",
         how: str = "queue",
-        notify: bool = True,
+        notify: bool | str = "auto",
     ) -> list[dict[str, Any]]
     async def wait(self, *, any: bool = False, timeout: float | None = None) -> list[str]
     async def cancel(self) -> dict[str, Any]
@@ -171,7 +178,7 @@ sleep(seconds: float) -> {"elapsed": float, "woken": bool}
 
 `praxis.goal.set(text)` 写入会话事件 `goal_set`，不接受检查命令参数，模型无法修改检查命令；检查命令只能来自用户的 `/goal --check "…" <text>`、CLI 的 `praxis session <ID> goal --check "…" <text>` 或配置 `[goal].check`。`goal.get()` 返回 `{"text", "check", "done", "summary"}`，没有目标时为 `None`；`check` 是生效的检查命令。`goal.done(summary)` 在工作区以会话的 shell（于 sandbox 内）运行检查命令，没有检查命令时直接写入 `goal_done`；检查命令在本次 `goal.done` 执行的期限内运行，受 `[execution].timeout_ms` 约束，最多 10 分钟，回合取消时停止。通过时写入 `goal_done` 并返回 `{"done": true}`；未通过时返回 `{"done": false, "exitCode": ..., "output": ...}`，`output` 是标准输出接着标准错误，各保留最后 `[execution].result_bytes` 字节，截断时以 `[truncated]` 开头。有未完成目标时，回合开始会在输入末尾追加一条 note，内容是目标原文，有 todo 时附上当前 todo。
 
-`praxis.parent` 每次访问读取环境变量 `PRAXIS_PARENT`。有父会话时环境变量设为父会话 ID，向其调用的 `session_id` 对应固定目标 `"parent"`；顶层会话清除该变量，`parent` 为 `None`。`spawn` 与 `send` 的 `notify` 默认真，`group` 省略时子会话加入调用方当前所在组；`worktree=True` 时 Daemon 为子会话分配独立 Git worktree（省略或假时不发送该字段）。
+`praxis.parent` 每次访问读取环境变量 `PRAXIS_PARENT`。有父会话时环境变量设为父会话 ID，向其调用的 `session_id` 对应固定目标 `"parent"`；顶层会话清除该变量，`parent` 为 `None`。`spawn`、会话和组的 `send` 默认使用 `notify="auto"`，`group` 省略时子会话加入调用方当前所在组；`worktree=True` 时 Daemon 为子会话分配独立 Git worktree（省略或假时不发送该字段）。
 
 `praxis.self` 每次访问读取环境变量 `PRAXIS_SELF`（执行期间宿主写入当前会话 ID），返回当前会话的 `Session`；在非执行上下文中为 `None`。`await praxis.self.control("set_model", name=...)` 与 `control("set_effort", effort=...)` 只支持这两项操作，只修改自己的会话配置，记录方式与用户 `/model`、`/effort` 相同（更新会话保存的 `SessionModel`，不写事件），并在本次执行结束后的下一次模型请求生效：宿主在下一次请求前重配模型客户端；传入 `set_permissions` 一律拒绝，其他操作请用 `praxis.context` 等已有接口。
 
@@ -263,3 +270,40 @@ def after_execution(event):
 ## 测试
 
 Python 侧单元测试（[`tests/python/test_praxis.py`](../../tests/python/test_praxis.py)）用 `asyncio.start_unix_server` 启动模拟宿主，验证请求格式、错误映射和流式事件，不依赖 Rust。Rust 侧集成测试（[`tests/agents.rs`](../../tests/agents.rs) 与 [`tests/turn_smoke.rs`](../../tests/turn_smoke.rs)）在真实解释器里运行 `praxis` 代码，覆盖并发派生、跨代码块保存句柄、父回合结束时取消子会话，以及在执行外调用报错。
+
+### 查看可见的 Session 或 Agent
+
+`inspect()` 与 `status()` 返回同一类快照。空闲时 `progress` 为 None。daemon 运行中提供
+`turn_id, started_at, phase, text, reasoning, calls, tool, command, execution_id`。
+local 只提供最近落库事件的 phase，若为 execution_started 还提供 tool 和 command。
+
+```python
+peer = praxis.session("blueberry-vole")  # 也可以使用 spawn 返回的 Agent
+state = await peer.inspect()
+print(state.status, state.progress)
+for call in await peer.calls(limit=5):
+    print(call.seq, call.tool, call.command, call.exit_code, call.duration_ms, call.output)
+page = await peer.history(limit=20)
+if page:
+    older = await peer.history(before=page[0].seq)
+    newer = await peer.history(after=page[-1].seq)
+```
+
+`await praxis.submit_report("修复登录", validation="12 项通过", blockers=None)` 只记录当前回合的交接信息。自动通知优先使用最后一次交接。用 `await peer.report()` 取得 task、summary、validation、blockers 和 files，缺少交接时使用最终答复，文件列表来自工作区快照。
+
+同一套摘要适用于普通会话、父子 Agent 和组员。默认查当前或最近回合，也可传 `turn_id`。传 `after` 只汇总该序号之后的事件，调用次数只统计所选范围内已结束的调用。摘要从事件生成，无额外模型请求。
+
+| 调用 | 包含内容 |
+|---|---|
+| `await peer.summary()` | 状态、调用数、最后读到的 seq、最终答复 |
+| `await peer.summary("folded")` | 另列每次工具调用的短命令和退出状态 |
+| `await peer.summary("light")` | 命令、耗时、错误和输出预览 |
+| `await peer.summary("full")` | 按序列出已存储的事件及原始载荷 |
+
+Daemon 按发送方、目标会话和回合去重。成功等待子 Agent 或从摘要、历史读到最终答复时，取消尚未交付的自动提醒。只查进度、工具调用、组员空闲状态或等待超时仍会保留提醒。已启动的回合不撤回。失败和待决定事项照常通知。显式 `True` 始终回传全文，`False` 静默，手动 watch 独立生效。
+
+两种分页都按 seq 升序返回，limit 为 1–100。默认取最近一页，before 排除上界，
+指定 after 时从下界之后向前递增读取，空列表表示范围内没有记录。
+Event 提供 seq、turn_id、at、kind、text 和 payload。calls 只查 execution_finished，
+ToolCall 还包含 turn_id、at、error 和 timed_out。输出或错误只保留前 512 个字符，缺失的工具元数据为 None。
+持续订阅用 `peer.events(after=seq)`。这些读取沿用原有会话可见范围。

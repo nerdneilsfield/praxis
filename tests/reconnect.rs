@@ -3883,7 +3883,7 @@ fn bridge_processes_start_and_stop_with_the_daemon() -> Result<()> {
     }
     let pid_file = state.join("bridge.pid");
     let config = format!(
-        "[[bridge]]\nname = \"probe\"\ncommand = \"sh\"\nargs = [\"-c\", \"echo started; echo $$ > '{}'; exec sleep 60\"]\n\n[[bridge]]\nname = \"quick\"\ncommand = \"sh\"\nargs = [\"-c\", \"echo bye; exit 3\"]\n",
+        "[[bridge]]\nname = \"probe\"\ncommand = \"sh\"\nenv = {{ PROBE = \"hello world\" }}\nargs = [\"-c\", \"echo started $PROBE; echo $$ > '{}'; exec sleep 60\"]\n\n[[bridge]]\nname = \"quick\"\nlogin_shell = false\ncommand = \"sh\"\nargs = [\"-c\", \"echo bye; exit 3\"]\n",
         pid_file.display()
     );
     let log = |name: &str| {
@@ -3891,7 +3891,10 @@ fn bridge_processes_start_and_stop_with_the_daemon() -> Result<()> {
     };
     let mut daemon = Daemon::configured(&home, &workspace, &state, &config)?;
     let pid = wait_for_pid(&pid_file, Duration::from_secs(10))?;
-    wait_until(|| log("probe").contains("started"), "the probe to start")?;
+    wait_until(
+        || log("probe").contains("started hello world"),
+        "the probe to start",
+    )?;
     wait_until(
         || log("quick").contains("bye"),
         "the quick bridge to write its log",

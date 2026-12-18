@@ -12,6 +12,7 @@ use super::{
     term::Term,
     theme,
 };
+use crate::rpc::format::compact;
 use crate::{
     images::ImageRef,
     refine::visible,
@@ -31,8 +32,17 @@ use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
 
 const MAX_LIVE: u16 = 12;
-const SIDEBAR_MIN: u16 = 108;
-const SIDEBAR_WIDTH: u16 = 34;
+const SIDEBAR_MIN: u16 = 132;
+fn sidebar_width(app: &App, width: u16) -> u16 {
+    match app.sidebar_mode.as_str() {
+        "off" => 0,
+        "compact" if width >= 64 => 26,
+        "full" if width >= 76 => 38,
+        "auto" if width >= 180 => 38,
+        "auto" if width >= SIDEBAR_MIN => 26,
+        _ => 0,
+    }
+}
 const SIDEBAR_GAP: u16 = 3;
 /// Columns the todo strip may take in the info bar.
 const TODO_STRIP_INLINE: usize = 32;
@@ -120,7 +130,13 @@ pub fn plan(app: &App, size: Size) -> Plan {
         if app.streaming() {
             live.extend(tail(app, width));
         }
-        if let Some(running) = &app.running {
+        if app.detail == Detail::Summary {
+            live.extend(cell::activity(
+                &app.cells[app.printed..],
+                app.running.as_ref(),
+                width,
+            ));
+        } else if let Some(running) = &app.running {
             live.extend(running.lines(width, app.detail, app.frame));
         }
     }
@@ -145,7 +161,7 @@ pub fn plan(app: &App, size: Size) -> Plan {
         options,
         ask_box,
         dynamic,
-        bar: status_bar(app, bw),
+        bar: status_bar(app, bw, app.cfg.fullscreen && sidebar_width(app, full) > 0),
         input_height,
         hint: hint_line(app, bw),
     }
@@ -163,11 +179,27 @@ pub fn paint<W: std::io::Write>(app: &mut App, term: &mut Term<W>) -> std::io::R
     let full = term.size().width;
     let (x, width) = column(app, full);
     while app.printed < app.cells.len() {
-        let lines = app.cells[app.printed].lines(width, app.detail);
+        let pending = &app.cells[app.printed..];
+        let group = if app.detail == Detail::Summary {
+            cell::activity_len(pending)
+        } else {
+            0
+        };
+        // Keep an open group in the live area until it can no longer grow.
+        let lines = if group > 0 {
+            if group == pending.len() && app.busy && !app.streaming() {
+                break;
+            }
+            cell::activity(&pending[..group], None, width)
+                .into_iter()
+                .collect()
+        } else {
+            pending[0].lines(width, app.detail)
+        };
         for chunk in lines.chunks(256) {
             term.insert(&inset(&cell::rows(chunk, width), x, full))?;
         }
-        app.printed += 1;
+        app.printed += group.max(1);
     }
     let plan = plan(app, term.size());
     term.draw(plan.height, |buffer| {
@@ -414,7 +446,7 @@ fn todo_strip(items: &[TodoItem], width: usize) -> Vec<Span<'static>> {
 }
 
 /// Compact single-line status, model, context, tokens, permissions and workspace bar.
-fn status_bar(app: &App, width: u16) -> Line<'static> {
+fn status_bar(app: &App, width: u16, sidebar: bool) -> Line<'static> {
     let seconds = app.turn_started.map_or(0, |at| at.elapsed().as_secs());
     let (mark, state, color) = if app.busy {
         let spinner = ["⠋", "⠙", "⠸", "⠴"][app.frame % 4];
@@ -451,6 +483,26 @@ fn status_bar(app: &App, width: u16) -> Line<'static> {
         ));
     }
 
+    if sidebar {
+        head.push(Span::styled(
+            format!(
+                " · {}",
+                popup::permissions_label(&app.effective_permissions())
+            ),
+            theme::muted(),
+        ));
+        if let Some((used, max)) = app.auto {
+            let max = max.map_or_else(|| "∞".to_owned(), |n| n.to_string());
+            head.push(Span::styled(
+                format!(" · auto {used}/{max}"),
+                theme::fg(theme::palette().violet),
+            ));
+        }
+        if app.mode == crate::mode::Mode::Plan {
+            head.push(Span::styled(" · plan", theme::fg(theme::palette().warn)));
+        }
+        return cut(Line::from(head), width);
+    }
     let model = match (&app.model, &app.effort) {
         (Some(model), Some(effort)) => format!("{model}·{effort}"),
         (Some(model), None) => model.clone(),
@@ -747,21 +799,13 @@ fn hint_line(app: &App, width: u16) -> Line<'static> {
         }
     };
     let mut spans = vec![
-        Span::styled(HELP, theme::accent().add_modifier(Modifier::REVERSED)),
+        Span::styled(HELP, theme::accent().add_modifier(Modifier::BOLD)),
         Span::styled(format!(" · {keys}"), theme::muted()),
     ];
     if app.cfg.fullscreen && app.popups.is_empty() {
         spans.push(Span::styled(" · 滚轮 滚动 · 拖动 复制", theme::muted()));
     }
     cut(Line::from(spans), width)
-}
-
-fn compact(tokens: u64) -> String {
-    if tokens >= 1000 {
-        format!("{:.1}k", tokens as f64 / 1000.0)
-    } else {
-        tokens.to_string()
-    }
 }
 
 fn truncate_job_label(text: &str, max_chars: usize) -> String {
@@ -1518,6 +1562,13 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
     );
     let (x, width) = column(app, area.width);
     let page = Rect::new(area.x + x, body.y, width, body.height);
+    let jump = app.jump_cell.take().map(|idx| {
+        app.cells
+            .iter()
+            .take(idx)
+            .map(|c| c.lines(width, Detail::Full).len())
+            .sum()
+    });
     let lines = match app.popups.last() {
         Some(Popup::Pager(pager)) => match &pager.source {
             PagerSource::Transcript => Some(transcript(app, width)),
@@ -1528,7 +1579,7 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
     match app.popups.last_mut() {
         Some(Popup::Pager(pager)) => {
             let lines = lines.unwrap_or_default();
-            let total = draw_pager(pager, &lines, page, None,None, buffer);
+            let total = draw_pager(pager, &lines, page, jump, None, buffer);
             header(buffer, area, &format!("{} · {total} 行", pager.title));
             footer(
                 buffer,
@@ -1891,6 +1942,8 @@ fn session_state_label(app: &App) -> (String, ratatui::style::Color) {
 /// changed files, Todo, and background jobs. Shown when the terminal is wide
 /// enough (`>= SIDEBAR_MIN`) and hidden automatically when narrow.
 fn sidebar_panel(app: &App, area: Rect, buffer: &mut Buffer) -> Vec<(Rect, String)> {
+    let wide = area.width >= 38;
+    let details = wide && area.height >= 30;
     let mut head = vec![Span::styled("Overview", theme::bold())];
     if let Some(host) = &app.cfg.remote {
         head.push(Span::styled(format!(" · {host}"), theme::accent()));
@@ -1937,7 +1990,21 @@ fn sidebar_panel(app: &App, area: Rect, buffer: &mut Buffer) -> Vec<(Rect, Strin
         (Some(m), None) => m.clone(),
         _ => "未选择模型".to_owned(),
     };
-    lines.push(Line::raw(elide_middle(&model, usize::from(area.width))));
+    let (provider, model) = model
+        .rsplit_once('/')
+        .map_or((None, model.as_str()), |(provider, model)| {
+            (Some(provider), model)
+        });
+    lines.push(Line::raw(elide_middle(model, usize::from(area.width))));
+    if wide
+        && area.height >= 24
+        && let Some(provider) = provider
+    {
+        lines.push(cut(
+            Line::styled(provider.to_owned(), theme::muted()),
+            area.width,
+        ));
+    }
 
     let mut meta = vec![Span::styled(
         popup::permissions_label(&app.effective_permissions()),
@@ -1959,24 +2026,26 @@ fn sidebar_panel(app: &App, area: Rect, buffer: &mut Buffer) -> Vec<(Rect, Strin
     if window > 0 {
         let used = app.context_tokens.min(window);
         let pct = used.saturating_mul(100) / window.max(1);
-        let filled = (used * 8 / window) as usize;
         let color = match pct {
             0..60 => theme::palette().ok,
             60..85 => theme::palette().warn,
             _ => theme::palette().error,
         };
-        lines.push(cut(
-            Line::styled(
-                format!(
-                    "上下文 {}{} {pct}% · {}/{}",
-                    "█".repeat(filled),
-                    "░".repeat(8 - filled),
-                    compact(app.context_tokens),
-                    compact(window)
-                ),
-                theme::fg(color),
-            ),
-            area.width,
+        lines.push(Line::styled(format!("上下文 {pct}%"), theme::fg(color)));
+        if area.height >= 24 {
+            let eighths = used.saturating_mul(u64::from(area.width) * 8) / window;
+            let full = (eighths / 8) as usize;
+            let remainder = (eighths % 8) as usize;
+            let mut bar = "█".repeat(full);
+            if remainder > 0 {
+                bar.push([' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'][remainder]);
+            }
+            bar.push_str(&"░".repeat(usize::from(area.width) - full - usize::from(remainder > 0)));
+            lines.push(Line::styled(bar, theme::fg(color)));
+        }
+        lines.push(Line::styled(
+            format!("{} / {}", compact(app.context_tokens), compact(window)),
+            theme::muted(),
         ));
     }
 
@@ -2011,34 +2080,53 @@ fn sidebar_panel(app: &App, area: Rect, buffer: &mut Buffer) -> Vec<(Rect, Strin
     // Workspace & Changed Files
     let files = session_changed_files(app);
     let (added, removed) = app.changes.unwrap_or_default();
-    if app.branch.is_some() || added + removed > 0 || !files.is_empty() {
+    if app.branch.is_some() || app.git_commit.is_some() || added + removed > 0 || !files.is_empty()
+    {
         lines.push(Line::raw(""));
         lines.push(Line::styled("工作区", theme::bold()));
-        let mut ws_spans = Vec::new();
-        if let Some(branch) = &app.branch {
-            ws_spans.push(Span::styled(
-                format!("⎇ {branch}"),
-                theme::fg(theme::palette().violet),
+        let hash = app.git_commit.as_deref().unwrap_or_default();
+        let branch = app
+            .branch
+            .as_ref()
+            .map(|b| format!("⎇ {b}"))
+            .unwrap_or_default();
+        let space = usize::from(area.width).saturating_sub(hash.len());
+        let branch = take_columns(&branch, space.saturating_sub(1));
+        if !branch.is_empty() || !hash.is_empty() {
+            let gap = space.saturating_sub(branch.width());
+            lines.push(Line::from(vec![
+                Span::styled(branch, theme::fg(theme::palette().violet)),
+                Span::styled(format!("{}{hash}", " ".repeat(gap)), theme::muted()),
+            ]));
+        }
+        if wide
+            && area.height >= 24
+            && let Some(subject) = &app.git_subject
+        {
+            lines.push(cut(
+                Line::styled(visible(subject), theme::muted()),
+                area.width,
             ));
         }
-        if added + removed > 0 {
-            if !ws_spans.is_empty() {
-                ws_spans.push(Span::styled(" · ", theme::muted()));
+        if added + removed > 0 || !files.is_empty() {
+            let mut stats = Vec::new();
+            if !files.is_empty() {
+                stats.push(Span::styled(
+                    format!("会话 {} 文件 · ", files.len()),
+                    theme::muted(),
+                ));
             }
-            ws_spans.push(Span::styled(
-                format!("+{added}"),
+            stats.push(Span::styled(
+                format!("+{added} "),
                 theme::fg(theme::palette().ok),
             ));
-            ws_spans.push(Span::raw(" "));
-            ws_spans.push(Span::styled(
+            stats.push(Span::styled(
                 format!("-{removed}"),
                 theme::fg(theme::palette().error),
             ));
+            lines.push(cut(Line::from(stats), area.width));
         }
-        if !ws_spans.is_empty() {
-            lines.push(cut(Line::from(ws_spans), area.width));
-        }
-        for file in files.iter().take(SIDEBAR_FILES) {
+        for file in files.iter().take(if details { SIDEBAR_FILES } else { 0 }) {
             let mut spans = if file.binary {
                 vec![Span::styled("bin ", theme::muted())]
             } else {
@@ -2053,7 +2141,7 @@ fn sidebar_panel(app: &App, area: Rect, buffer: &mut Buffer) -> Vec<(Rect, Strin
             spans.push(Span::raw(visible(&file.path)));
             lines.push(cut(Line::from(spans), area.width));
         }
-        if files.len() > SIDEBAR_FILES {
+        if details && files.len() > SIDEBAR_FILES {
             lines.push(Line::styled(
                 format!("… 另有 {} 个文件", files.len() - SIDEBAR_FILES),
                 theme::muted(),
@@ -2070,9 +2158,28 @@ fn sidebar_panel(app: &App, area: Rect, buffer: &mut Buffer) -> Vec<(Rect, Strin
             Span::styled("Todo", theme::bold()),
             Span::styled(format!(" · {done}/{}", app.todo.len()), theme::muted()),
         ]));
-        head_rows = append_todo_items(app, area.width, true, &mut lines);
+        if details {
+            head_rows = append_todo_items(app, area.width, true, &mut lines);
+        } else if let Some(item) = app
+            .todo
+            .iter()
+            .find(|item| item.status == "in_progress")
+            .or_else(|| app.todo.iter().find(|item| item.status != "done"))
+        {
+            lines.push(cut(
+                Line::raw(format!("{} {}", todo_icon(&item.status), item.text)),
+                area.width,
+            ));
+        }
     }
 
+    lines.push(Line::raw(""));
+    lines.push(Line::styled("Resources", theme::bold()));
+    let resources = match app.mcp_count {
+        Some((enabled, total)) => format!("MCP {enabled}/{total} · Skills {}", app.skills.len()),
+        None => format!("Skills {}", app.skills.len()),
+    };
+    lines.push(cut(Line::styled(resources, theme::muted()), area.width));
     // Background Jobs
     let mut jobs = app.job_rows();
     if !jobs.is_empty() {
@@ -2162,7 +2269,13 @@ pub(super) fn status_overview_lines(
     };
     let kv = |label: &str, value: String| {
         Line::from(vec![
-            Span::styled(format!("  {label:<12}"), theme::muted()),
+            Span::styled(
+                format!(
+                    "  {label}{}",
+                    " ".repeat(12usize.saturating_sub(label.width()))
+                ),
+                theme::muted(),
+            ),
             Span::raw(value),
         ])
     };
@@ -2198,6 +2311,10 @@ pub(super) fn status_overview_lines(
             ));
         }
         lines.push(Line::from(spans));
+        if let Some(hash) = &app.git_commit {
+            let subject = app.git_subject.as_deref().unwrap_or_default();
+            lines.push(kv("HEAD", format!("{hash} {}", visible(subject))));
+        }
     }
     if let Some(show) = &data.show {
         let id = show["session_id"].as_str().unwrap_or_default();
@@ -2298,10 +2415,10 @@ pub(super) fn status_overview_lines(
     if data.context.is_some() || data.usage.is_some() {
         section(&mut lines, "上下文与用量");
         if let Some(ctx) = &data.context {
-            let est = ctx["estimated_tokens"].as_u64().unwrap_or_default();
-            let budget = ctx["input_budget"].as_u64().unwrap_or_default();
-            let window = ctx["context_window"].as_u64().unwrap_or_default();
-            let reserve = ctx["reserve_output_tokens"].as_u64().unwrap_or_default();
+            let est = compact(ctx["estimated_tokens"].as_u64().unwrap_or_default());
+            let budget = compact(ctx["input_budget"].as_u64().unwrap_or_default());
+            let window = compact(ctx["context_window"].as_u64().unwrap_or_default());
+            let reserve = compact(ctx["reserve_output_tokens"].as_u64().unwrap_or_default());
             let compacted = ctx["compacted_through_seq"]
                 .as_i64()
                 .map_or_else(|| "none".to_owned(), |s| s.to_string());
@@ -2320,7 +2437,7 @@ pub(super) fn status_overview_lines(
                         doc["kind"].as_str().unwrap_or_default(),
                         doc["path"].as_str().unwrap_or_default(),
                         doc["lines"],
-                        doc["tokens"],
+                        compact(doc["tokens"].as_u64().unwrap_or_default()),
                     ),
                     theme::muted(),
                 ));
@@ -2347,9 +2464,10 @@ pub(super) fn status_overview_lines(
             let output = usage["output_tokens"].as_u64();
             let cache_str = match (input, cached) {
                 (Some(i), Some(c)) => format!(
-                    "cached {c} ({}) · uncached {}",
+                    "cached {} ({}) · uncached {}",
+                    compact(c),
                     rpc_format::hit_rate(c, i),
-                    i.saturating_sub(c)
+                    compact(i.saturating_sub(c))
                 ),
                 _ => "cached unknown".to_owned(),
             };
@@ -2363,8 +2481,8 @@ pub(super) fn status_overview_lines(
                 "本会话用量",
                 format!(
                     "{reqs} requests · {compactions} compact · input {} · {cache_str} · output {} · cost {cost}",
-                    input.map_or_else(|| "unknown".to_owned(), |n| n.to_string()),
-                    output.map_or_else(|| "unknown".to_owned(), |n| n.to_string()),
+                    input.map_or_else(|| "unknown".to_owned(), compact),
+                    output.map_or_else(|| "unknown".to_owned(), compact),
                 ),
             ));
             lines.push(kv(
@@ -2619,23 +2737,11 @@ pub(super) fn status_overview_lines(
 
     // 8. Usage windows
     section(&mut lines, "全局用量统计");
-    lines.push(Line::styled(
-        "  window  requests       input      cached  cache-write      output  cost",
-        theme::bold(),
-    ));
-    for w in &status.usage {
-        lines.push(Line::raw(format!(
-            "  {:<6}  {:>8}  {:>10}  {:>10}  {:>11}  {:>10}  {}",
-            w.window,
-            w.requests,
-            w.input_tokens,
-            w.cached_input_tokens,
-            w.cache_creation_tokens,
-            w.output_tokens,
-            w.cost_usd
-                .map_or_else(|| "unknown".into(), rpc_format::format_cost),
-        )));
-    }
+    lines.extend(
+        rpc_format::usage_table(&status.usage)
+            .lines()
+            .map(|line| Line::raw(line.to_owned())),
+    );
 
     lines
 }
@@ -2655,17 +2761,18 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
         .collect();
     let height = area.height.saturating_sub(1 + below);
     let m = margin(area.width);
-    let show_sidebar = area.width >= SIDEBAR_MIN;
+    let sidebar_width = sidebar_width(app, area.width);
+    let show_sidebar = sidebar_width > 0;
     let (body, sidebar) = if show_sidebar {
         let sidebar = Rect::new(
-            area.x + area.width - m - SIDEBAR_WIDTH,
+            area.x + area.width - m - sidebar_width,
             area.y + 1,
-            SIDEBAR_WIDTH,
+            sidebar_width,
             height,
         );
         let left_room = area
             .width
-            .saturating_sub(2 * m + SIDEBAR_WIDTH + SIDEBAR_GAP)
+            .saturating_sub(2 * m + sidebar_width + SIDEBAR_GAP)
             .max(1);
         let conv_width = match app.cfg.max_width {
             0 => left_room,
@@ -3310,10 +3417,27 @@ impl Timeline {
         let (width, _, detail, _) = self.key;
         self.lines.truncate(self.stable);
         self.heights.truncate(self.stable);
-        for cell in &tab.cells[self.starts.len()..] {
+        let mut pending = &tab.cells[self.starts.len()..];
+        while let Some((cell, rest)) = pending.split_first() {
+            let group = if detail == Detail::Summary {
+                cell::activity_len(pending)
+            } else {
+                0
+            };
+            if group > 0 && group == pending.len() {
+                break;
+            }
             let first = self.lines.len();
-            self.lines.extend(cell.lines(width, detail));
-            self.starts.push(self.rows);
+            if group > 0 {
+                self.lines
+                    .extend(cell::activity(&pending[..group], None, width));
+                pending = &pending[group..];
+            } else {
+                self.lines.extend(cell.lines(width, detail));
+                pending = rest;
+            }
+            self.starts
+                .extend(std::iter::repeat_n(self.rows, group.max(1)));
             let heights = line_heights(&self.lines[first..], width);
             self.rows += heights.iter().map(|&h| usize::from(h)).sum::<usize>();
             self.heights.extend(heights);
@@ -3334,7 +3458,10 @@ impl Timeline {
         if tab.streaming() {
             self.lines.extend(tail(tab, width));
         }
-        if let Some(running) = &tab.running {
+        if detail == Detail::Summary {
+            self.lines
+                .extend(cell::activity(pending, tab.running.as_ref(), width));
+        } else if let Some(running) = &tab.running {
             self.lines.extend(running.lines(width, detail, frame));
         }
         self.heights

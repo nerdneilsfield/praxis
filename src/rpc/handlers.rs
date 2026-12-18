@@ -16,18 +16,18 @@ use super::{
         ScheduleListParams, ScheduleListResult, ScheduleRemoveParams, SessionBlobParams,
         SessionBlobResult, SessionBtwCancelParams, SessionBtwParams, SessionBtwResult,
         SessionCreateParams, SessionCreateResult, SessionDiscardResult, SessionEnqueueParams,
-        SessionEvent, SessionForkParams, SessionForkResult, SessionHistoryParams,
-        SessionHistoryResult, SessionIdParams, SessionNameParams, SessionNameResult,
-        SessionPeerControlParams, SessionPeerStatusResult, SessionPeersResult,
-        SessionPendingResult, SessionQuestionReplyParams, SessionReplyResult, SessionResolveParams,
-        SessionResolveResult, SessionRevertResult, SessionRunState, SessionSummary,
-        SessionUnwatchParams, SessionWatchInfo, SessionWatchParams, SessionWatchResult,
-        SessionWatchesParams, SessionWatchesResult, SessionWorktreeRemoveParams,
-        SessionsListParams, SessionsListResult, TrustStatusKind, TurnCancelParams,
-        TurnCancelResult, TurnStartParams, TurnStartResult, WorkspaceCompleteParams,
-        WorkspaceCompleteResult, WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult,
-        WorkspaceDiffStatus, WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams,
-        WorkspaceTrustResult,
+        SessionEvent, SessionForkParams, SessionForkResult, SessionHistoryPageParams,
+        SessionHistoryPageResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
+        SessionNameParams, SessionNameResult, SessionPeerControlParams, SessionPeerStatusResult,
+        SessionPeersResult, SessionPendingResult, SessionQuestionReplyParams, SessionReplyResult,
+        SessionResolveParams, SessionResolveResult, SessionRevertResult, SessionRunState,
+        SessionSummary, SessionUnwatchParams, SessionWatchInfo, SessionWatchParams,
+        SessionWatchResult, SessionWatchesParams, SessionWatchesResult,
+        SessionWorktreeRemoveParams, SessionsListParams, SessionsListResult, TrustStatusKind,
+        TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
+        WorkspaceCompleteParams, WorkspaceCompleteResult, WorkspaceConfigParams,
+        WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceDiffStatus, WorkspaceGitResult,
+        WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams, WorkspaceTrustResult,
     },
 };
 use crate::{
@@ -698,7 +698,7 @@ pub(super) fn session_fork(
                 &session_id,
                 &prompt,
                 "queue",
-                false,
+                Some(false),
                 None,
             )
             .map_err(map_op_err)?;
@@ -1045,17 +1045,51 @@ pub(super) fn session_history(
     )
     .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     Ok(SessionHistoryResult {
-        events: events
-            .into_iter()
-            .map(|e| SessionEvent {
-                seq: e.seq,
-                cursor: e.cursor,
-                at: e.at,
-                turn_id: e.turn,
-                kind: e.kind,
-                payload: e.payload,
-            })
-            .collect(),
+        events: events.into_iter().map(session_event).collect(),
+    })
+}
+
+fn session_event(e: history::Event) -> SessionEvent {
+    SessionEvent {
+        seq: e.seq,
+        cursor: e.cursor,
+        at: e.at,
+        turn_id: e.turn,
+        kind: e.kind,
+        payload: e.payload,
+    }
+}
+
+pub(super) fn session_history_page(
+    svc: &Service,
+    params: SessionHistoryPageParams,
+) -> std::result::Result<SessionHistoryPageResult, ErrorObjectOwned> {
+    if params.limit <= 0 {
+        return Err(ErrorObjectOwned::owned(
+            ErrorCode::InvalidParams.code(),
+            "limit must be positive",
+            None::<()>,
+        ));
+    }
+    authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Read,
+        &params.session_id,
+        None,
+    )?;
+    let (events, has_more) = history::read_page(
+        &svc.state,
+        &params.session_id,
+        params.before,
+        params.limit,
+        params.outline,
+        params.turn_id.as_deref(),
+    )
+    .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    Ok(SessionHistoryPageResult {
+        events: events.into_iter().map(session_event).collect(),
+        has_more,
     })
 }
 
@@ -1174,6 +1208,95 @@ pub(super) fn workspace_trust(
         trust: status,
         root: trust.root.to_string_lossy().into_owned(),
     })
+}
+
+pub(super) fn workspace_git(
+    svc: &Service,
+    params: WorkspaceDiffParams,
+) -> std::result::Result<WorkspaceGitResult, ErrorObjectOwned> {
+    let ws = expand_path(&params.workspace);
+    check_origin(svc, params.origin.as_ref(), Permission::Read, Some(&ws))?;
+    Ok(git_summary(&ws))
+}
+
+fn git_summary(workspace: &std::path::Path) -> WorkspaceGitResult {
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(workspace)
+            .args(args)
+            .output()
+            .ok()?;
+        output.status.success().then_some(output.stdout)
+    };
+    let branch = git(&["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .map(|s| String::from_utf8_lossy(&s).trim().to_owned());
+    let head = git(&["log", "-1", "--format=%h%x00%s", "HEAD", "--"]);
+    let (commit, subject) = head
+        .as_ref()
+        .and_then(|s| {
+            let text = String::from_utf8_lossy(s);
+            let (hash, title) = text.trim_end().split_once('\0')?;
+            Some((hash.to_owned(), title.to_owned()))
+        })
+        .unzip();
+    if branch.is_none() && commit.is_none() {
+        return WorkspaceGitResult::default();
+    }
+    let base = commit
+        .as_deref()
+        .unwrap_or("4b825dc642cb6eb9a060e54bf8d69288fbee4904");
+    let (added, removed) = changed_lines(workspace, base, git).unwrap_or_default();
+    WorkspaceGitResult {
+        branch,
+        commit,
+        subject,
+        added,
+        removed,
+    }
+}
+
+fn changed_lines(
+    workspace: &std::path::Path,
+    base: &str,
+    git: impl Fn(&[&str]) -> Option<Vec<u8>>,
+) -> Option<(u64, u64)> {
+    use std::io::Read;
+    let numstat = git(&[
+        "diff",
+        "--relative",
+        "--no-ext-diff",
+        "--numstat",
+        base,
+        "--",
+        ".",
+    ])?;
+    let (mut added, removed) = String::from_utf8_lossy(&numstat)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
+        })
+        .fold((0, 0), |(a, d), (x, y): (u64, u64)| (a + x, d + y));
+    let untracked = git(&["ls-files", "--others", "--exclude-standard", "-z"])?;
+    for name in untracked.split(|byte| *byte == 0).filter(|n| !n.is_empty()) {
+        let path = workspace.join(String::from_utf8_lossy(name).as_ref());
+        if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        // Read in chunks: an untracked file may be large.
+        let Ok(mut file) = std::fs::File::open(path) else {
+            continue;
+        };
+        let mut buffer = vec![0u8; 64 * 1024];
+        let mut last = b'\n';
+        while let Ok(read @ 1..) = file.read(&mut buffer) {
+            added += buffer[..read].iter().filter(|byte| **byte == b'\n').count() as u64;
+            last = buffer[read - 1];
+        }
+        added += u64::from(last != b'\n');
+    }
+    Some((added, removed))
 }
 
 pub(super) fn workspace_diff(
@@ -1632,7 +1755,7 @@ pub(super) fn agent_spawn(
         params.model,
         params.effort,
         params.detach.unwrap_or(false),
-        params.notify.unwrap_or(true),
+        params.notify,
         params.worktree.unwrap_or(false),
         params.group.as_deref(),
     )
@@ -1794,7 +1917,7 @@ pub(super) fn group_send(
         &params.to,
         &params.text,
         &params.how,
-        params.notify.unwrap_or(true),
+        params.notify,
         origin_json(params.origin.as_ref()),
     )
     .map_err(map_op_err)?
@@ -1868,7 +1991,7 @@ pub(super) fn agent_send(
         &params.target,
         &params.text,
         &params.how,
-        params.notify.unwrap_or(true),
+        params.notify,
     )
     .map_err(map_op_err)?;
     Ok(to_send_result(posted))
@@ -1894,9 +2017,42 @@ pub(super) fn session_peer_status(
     svc: &Service,
     params: AgentTargetParams,
 ) -> std::result::Result<SessionPeerStatusResult, ErrorObjectOwned> {
-    let session = daemon::session_peer_status_op(svc, &params.session_id, &params.target)
+    let mut session = daemon::session_peer_status_op(svc, &params.session_id, &params.target)
         .map_err(map_op_err)?;
+    if let Some(id) = session["session_id"].as_str()
+        && let Some(progress) = daemon::active_progress(svc, id)
+        && session["turn_id"] == progress.turn_id
+    {
+        session["progress"] = serde_json::json!(progress);
+    }
     Ok(SessionPeerStatusResult { session })
+}
+
+pub(super) fn session_peer_history(
+    svc: &Service,
+    params: crate::rpc::types::PeerHistoryParams,
+) -> std::result::Result<Vec<serde_json::Value>, ErrorObjectOwned> {
+    let id =
+        daemon::caller_target_op(svc, &params.session_id, &params.target).map_err(map_op_err)?;
+    let rows = crate::runtime::peer_history(
+        &svc.state,
+        &id,
+        params.after,
+        params.before,
+        params.limit,
+        params.calls,
+        params.turn_id.as_deref(),
+        params.full,
+    )
+    .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    for row in &rows {
+        if row["kind"] == "turn_finished"
+            && let Some(turn) = row["turn_id"].as_str()
+        {
+            daemon::read_result(svc, &params.session_id, &id, turn);
+        }
+    }
+    Ok(rows)
 }
 
 pub(super) fn session_question_reply(
@@ -1918,7 +2074,7 @@ pub(super) fn session_send(
         &params.target,
         &params.text,
         &params.how,
-        params.notify.unwrap_or(true),
+        params.notify,
         None,
     )
     .map_err(map_op_err)?;
@@ -2068,6 +2224,50 @@ pub(super) fn schedule_remove(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn changed_lines_count_untracked_files_and_work_before_the_first_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        run(&["init", "-q"]);
+        let counts = || {
+            let summary = super::git_summary(dir.path());
+            (summary.added, summary.removed)
+        };
+        std::fs::write(dir.path().join("new.txt"), "a\nb\nc").unwrap();
+        // No commit yet: the untracked file is all there is.
+        assert_eq!(counts(), (3, 0));
+        run(&["add", "new.txt"]);
+        assert_eq!(counts(), (3, 0));
+        run(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "x",
+        ]);
+        std::fs::write(dir.path().join("new.txt"), "a\n").unwrap();
+        let summary = super::git_summary(dir.path());
+        assert!(summary.branch.is_some());
+        assert_eq!(summary.subject.as_deref(), Some("x"));
+        run(&["checkout", "--detach", "-q"]);
+        let detached = super::git_summary(dir.path());
+        assert!(detached.branch.is_none());
+        assert!(detached.commit.is_some());
+        assert_eq!(detached.commit, summary.commit);
+        std::fs::write(dir.path().join("other.txt"), "x\ny\n").unwrap();
+        assert_eq!(counts(), (2, 2));
+    }
+
     use super::list_workspace_files;
 
     #[test]
