@@ -455,7 +455,10 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
             if op == "models.list":
                 return {"result": {"current": "local/one", "models": [row]}}
             if op == "session.fork":
-                return {"result": {"session_id": "forked"}}
+                return {"result": {
+                    "session_id": "forked", "turn_id": None, "boundary": None,
+                    "through_seq": 8, "draft": None,
+                }}
             if op == "session.control":
                 return {"result": {"report": "model local/two"}}
             if op == "session.refine":
@@ -509,7 +512,7 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
             host.requests[3][1], {"op": "session.fork"}
         )
         self.assertIsInstance(forked, praxis.Agent)
-        self.assertEqual((forked.id, forked.name), ("forked", "worker"))
+        self.assertEqual((forked.id, forked.name, forked.through_seq), ("forked", "worker", 8))
         self.assertEqual(host.requests[4][1], {"op": "mode.set", "mode": "plan"})
         self.assertEqual(
             host.requests[5][1],

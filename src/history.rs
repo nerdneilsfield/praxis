@@ -4509,6 +4509,39 @@ mod tests {
     }
 
     #[test]
+    fn schedule_runs_and_read_positions_upgrade_from_v16_and_initialize_together() -> Result<()> {
+        for upgrade in [false, true] {
+            let root = tempfile::tempdir()?;
+            let state = root.path();
+            if upgrade {
+                let db = Connection::open(state.join("history.db"))?;
+                for step in &MIGRATIONS[..14] {
+                    db.execute_batch(step)?;
+                }
+                db.execute_batch(
+                    "INSERT INTO sessions(id,workspace,project,config,snapshot_id)
+                     VALUES ('s','/work','/work','{}','snap');
+                     INSERT INTO events(session_id,seq,turn_id,kind,payload)
+                     VALUES ('s',4,'t','turn_finished','{}');",
+                )?;
+            }
+            let db = connect(state)?;
+            assert_eq!(
+                db.query_row("PRAGMA user_version", [], |r| r.get::<_, usize>(0))?,
+                MIGRATIONS.len() + 2
+            );
+            db.prepare("SELECT scheduled_at, seq FROM schedule_runs")?;
+            db.prepare("SELECT read_through FROM sessions")?;
+            if upgrade {
+                assert_eq!(unread(&db, "s")?, (None, 0));
+                db.execute("INSERT INTO events(session_id,seq,turn_id,kind,payload) VALUES ('s',5,'next','turn_finished','{}')", [])?;
+                assert_eq!(unread(&db, "s")?, (Some(5), 1));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn schedule_runs_follow_delivery_to_the_matching_turn() {
         use crate::{rpc::types::ScheduleRunsParams, schedule::ScheduleKind};
         let mut fx = fixture();

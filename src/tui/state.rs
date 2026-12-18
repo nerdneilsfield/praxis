@@ -848,6 +848,7 @@ impl Tab {
         self.track_inbox(&event);
         let payload = &event.payload;
         match event.kind.as_str() {
+            "result_published" => self.notice(crate::exec::artifacts::published(payload)),
             "session_notice" => self.notice(crate::exec::notice_text(payload)),
             "tool_images" => {
                 if let Ok(images) = serde_json::from_value(payload["images"].clone()) {
@@ -1859,6 +1860,7 @@ impl Tab {
         match self.popups.last_mut() {
             Some(Popup::Pager(pager)) if rows < 0 => pager.up(3),
             Some(Popup::Pager(pager)) => pager.down(3),
+            Some(Popup::Picker(picker)) if picker.preview.focused => picker.preview.scroll_by(rows),
             Some(Popup::Picker(picker)) => picker.step(rows > 0),
             Some(Popup::Confirm(confirm)) => {
                 confirm.scroll = confirm.scroll.saturating_add_signed(rows);
@@ -3167,6 +3169,22 @@ impl Tab {
                 Vec::new()
             }
             Popup::Picker(picker) => match key.code {
+                KeyCode::Tab if picker.kind == PickerKind::Sessions => {
+                    picker.preview.focused = !picker.preview.focused && picker.current().is_some();
+                    Vec::new()
+                }
+                code if picker.preview.focused && code != KeyCode::Enter => {
+                    let page = picker.page.get() as isize;
+                    match code {
+                        KeyCode::Esc => picker.preview.focused = false,
+                        KeyCode::Up => picker.preview.scroll_by(-1),
+                        KeyCode::Down => picker.preview.scroll_by(1),
+                        KeyCode::PageUp => picker.preview.scroll_by(-page),
+                        KeyCode::PageDown => picker.preview.scroll_by(page),
+                        _ => {}
+                    }
+                    Vec::new()
+                }
                 KeyCode::Char(c @ ('f' | 'r'))
                     if picker.kind == PickerKind::Outline
                         && key.modifiers.contains(KeyModifiers::CONTROL) =>
@@ -3337,6 +3355,8 @@ impl Tab {
             filter: String::new(),
             selected,
             page: std::cell::Cell::new(10),
+            preview: Default::default(),
+            instance: Default::default(),
         }));
     }
 

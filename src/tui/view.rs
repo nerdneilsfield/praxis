@@ -1595,6 +1595,12 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
         return;
     }
     let buffer = frame.buffer_mut();
+    if let Some(Popup::Picker(p)) = app.popups.last()
+        && p.kind == PickerKind::Sessions
+    {
+        draw_sessions(app, p, area, buffer);
+        return;
+    }
     if matches!(app.popups.last(), Some(Popup::Btw(_))) {
         if app.cfg.fullscreen {
             screen(app, area, buffer);
@@ -1878,6 +1884,120 @@ fn draw_btw(app: &mut App, area: Rect, buffer: &mut Buffer) {
     let editor_area = Rect::new(inner.x, editor_y, inner.width, editor_height);
     view.editor
         .render(editor_area, buffer, "输入旁路问题或继续追问…");
+}
+
+fn draw_sessions(app: &App, p: &Picker, area: Rect, buffer: &mut Buffer) {
+    let wide = app.cfg.fullscreen && area.width >= 110 && area.height >= 18;
+    let width = area.width.saturating_sub(4);
+    let left = if wide {
+        ((width - 3) * 2 / 5).clamp(36, 52)
+    } else {
+        width
+    };
+    let body = Rect::new(area.x + 2, area.y + 2, width, area.height.saturating_sub(3));
+    let mut lines = picker_body(p, usize::from(body.height), left);
+    lines
+        .remove(0)
+        .render(Rect::new(body.x, area.y + 1, width, 1), buffer);
+    let row = p.current();
+    header(
+        buffer,
+        area,
+        &format!(
+            "会话 · {} · 输入目标 {}",
+            picker_status(p),
+            app.name
+                .as_deref()
+                .or(app.session.as_deref())
+                .unwrap_or("新会话")
+        ),
+    );
+    footer(
+        buffer,
+        area,
+        if p.preview.focused {
+            "↑↓ 滚动 · Tab/Esc 返回列表 · Enter 进入"
+        } else {
+            "↑↓ 选择 · PgUp/PgDn 翻页 · Tab 预览 · Esc 返回 · Enter 进入"
+        },
+    );
+    let Some(row) = row else {
+        Line::styled("无匹配会话", theme::muted()).render(body, buffer);
+        return;
+    };
+    if wide || !p.preview.focused {
+        Paragraph::new(lines).render(
+            Rect {
+                width: left,
+                ..body
+            },
+            buffer,
+        );
+    }
+    if !wide && !p.preview.focused {
+        return;
+    }
+    let offset = if wide { left + 3 } else { 0 };
+    let pane = Rect::new(body.x + offset, body.y, width - offset, body.height);
+    let mut detail = vec![
+        Line::styled(
+            format!(
+                "只读预览 · {}",
+                elide_middle(&row.id, usize::from(pane.width).saturating_sub(11))
+            ),
+            theme::accent(),
+        ),
+        row.line.clone(),
+    ];
+    if let Some(group) = &row.group {
+        detail.push(Line::styled(popup::workspace_label(group), theme::muted()));
+    }
+    let history = p
+        .preview
+        .history
+        .as_ref()
+        .filter(|_| p.preview.target.as_ref() == Some(&row.id));
+    let tab = app
+        .showing(&row.id)
+        .filter(|t| t.state_loaded || !t.cells.is_empty())
+        .or_else(|| history.and_then(|r| r.as_ref().ok()).map(Box::as_ref));
+    if let Some(tab) = tab {
+        let question = tab.cells.iter().rev().find_map(|c| match c {
+            Cell::User { text, .. } => Some(text.as_str()),
+            _ => None,
+        });
+        let answer = tab.cells.iter().rev().find_map(|c| match c {
+            Cell::Assistant { text, .. } if !text.trim().is_empty() => Some(text.as_str()),
+            _ => None,
+        });
+        if question.is_none() && answer.is_none() && tab.running.is_none() {
+            detail.push(Line::raw("暂无记录"));
+        }
+        for (label, text) in [
+            ("最近提问", question),
+            ("最近回复", answer),
+            ("当前活动", tab.running.as_ref().map(|r| r.code.as_str())),
+        ] {
+            if let Some(text) = text {
+                detail.push(Line::raw(""));
+                detail.push(Line::styled(label, theme::bold()));
+                detail.extend(wrap(text, pane.width).into_iter().map(Line::raw));
+            }
+        }
+    } else {
+        detail.push(Line::styled(
+            if matches!(history, Some(Err(_))) {
+                "读取失败"
+            } else {
+                "尚未加载…"
+            },
+            theme::muted(),
+        ));
+    }
+    let max = detail.len().saturating_sub(usize::from(pane.height));
+    p.preview.max.set(max);
+    let top = p.preview.scroll.get().min(max);
+    Paragraph::new(detail.into_iter().skip(top).collect::<Vec<_>>()).render(pane, buffer);
 }
 
 pub(super) fn draw_picker(

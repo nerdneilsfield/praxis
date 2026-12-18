@@ -1622,6 +1622,67 @@ impl App {
         }
     }
 
+    pub fn sync_session_preview(&mut self) -> Option<(String, std::sync::Arc<()>)> {
+        let Some(Popup::Picker(p)) = self.popups.last() else {
+            return None;
+        };
+        if p.kind != PickerKind::Sessions {
+            return None;
+        }
+        let target = p.current().map(|r| r.id.clone());
+        if target == p.preview.target {
+            return None;
+        }
+        let loaded = target
+            .as_deref()
+            .and_then(|id| self.showing(id))
+            .is_some_and(|tab| tab.state_loaded || !tab.cells.is_empty());
+        let Some(Popup::Picker(p)) = self.popups.last_mut() else {
+            unreachable!()
+        };
+        let focused = p.preview.focused && target.is_some();
+        *p.preview = popup::SessionPreview {
+            focused,
+            target: target.clone(),
+            ..Default::default()
+        };
+        if loaded {
+            return None;
+        }
+        Some((target?, p.preview.request.clone()))
+    }
+
+    pub fn finish_preview(
+        &mut self,
+        request: &std::sync::Arc<()>,
+        result: Result<crate::rpc::types::SessionHistoryPageResult, String>,
+    ) {
+        let Some(Popup::Picker(p)) = self.popups.last_mut() else {
+            return;
+        };
+        if !std::sync::Arc::ptr_eq(request, &p.preview.request) {
+            return;
+        }
+        p.preview.history = Some(result.map(|page| {
+            // Replay into a detached tab. Unlike board peeks, never dispatch Attach.
+            let mut tab = Box::new(Tab::new(0, p.preview.target.clone(), None, None, None));
+            tab.load(
+                page.events
+                    .into_iter()
+                    .map(|e| Event {
+                        seq: e.seq,
+                        cursor: e.cursor,
+                        at: e.at,
+                        turn: e.turn_id,
+                        kind: e.kind,
+                        payload: e.payload,
+                    })
+                    .collect(),
+            );
+            tab
+        }));
+    }
+
     /// The session picker is open and its rows were read again. The filter
     /// and the selected session stay.
     pub fn sessions_changed(&mut self, rows: Vec<PickerRow>) {

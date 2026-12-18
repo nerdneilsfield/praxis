@@ -547,6 +547,15 @@ enum SessionOp {
         #[arg(long)]
         json: bool,
     },
+    /// List artifacts, preview an ID or download it with --output
+    Artifacts {
+        #[arg(conflicts_with = "json")]
+        reference: Option<String>,
+        #[arg(short, long, requires = "reference")]
+        output: Option<std::path::PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     /// List the session's persistent jobs
     Jobs {
         #[arg(long)]
@@ -2362,6 +2371,11 @@ fn session_command(
                 } else {
                     write!(io::stdout(), "{}", res.text)?;
                 }
+            }
+            Artifacts { reference, output, json } => {
+                out(praxis::exec::artifacts::browse(
+                    &client, &id, reference.as_deref(), output.as_deref(), json,
+                ).await?)?;
             }
             Jobs { json } => {
                 let result: praxis::rpc::types::JobsListResult = client

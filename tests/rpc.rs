@@ -5220,6 +5220,42 @@ async fn artifacts_publish_roundtrip_immutable_and_origin_denied() -> Result<()>
             .is_err()
     );
 
+    for boundary in ["before", "after"] {
+        let fork: praxis::rpc::types::SessionForkResult = client2
+            .request(
+                "session/fork",
+                json!({"session_id":session,"turn_id":turn.turn_id,"boundary":boundary}),
+            )
+            .await?;
+        let cli = |args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_praxis"))
+                .current_dir(&workspace)
+                .arg("--state-dir")
+                .arg(&state)
+                .arg("--config")
+                .arg(&config_path)
+                .args(["session", &fork.session_id, "artifacts"])
+                .args(args)
+                .output()
+        };
+        let list = cli(&["--json"])?;
+        assert!(list.status.success(), "{list:?}");
+        let items: ArtifactsListResult = serde_json::from_slice(&list.stdout)?;
+        let path = workspace.join("下载 结果.csv");
+        let download = cli(&[&csv_info.id, "-o", path.to_str().unwrap()])?;
+        if boundary == "before" {
+            assert!(items.artifacts.is_empty());
+            assert!(!download.status.success());
+            assert!(!path.exists());
+        } else {
+            assert_eq!(items.artifacts.len(), 3);
+            assert!(download.status.success(), "{download:?}");
+            assert_eq!(fs::read(path)?, csv_bytes);
+            let preview = cli(&[&csv_info.id])?;
+            assert_eq!(preview.stdout, csv_bytes);
+        }
+    }
+
     let hist: SessionHistoryResult = client2
         .request(
             "session/history",

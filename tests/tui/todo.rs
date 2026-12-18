@@ -75,7 +75,7 @@ fn todo_popup_edits_status_text_order_and_delete() {
 
 #[test]
 fn fullscreen_todo_panel_hides_on_narrow_screen() {
-    let mut ui = Ui::new(110, 30);
+    let mut ui = Ui::new(180, 30);
     fs::write(ui.root().join("config.toml"), "[tui]\nfullscreen = true\n").unwrap();
     ui.start();
     ui.enter("/todo");

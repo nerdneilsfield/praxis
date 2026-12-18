@@ -134,6 +134,8 @@ fn help_opens_with_f1_and_with_a_question_mark_in_an_empty_input() {
     let screen = ui.wait("本帮助");
     assert!(screen.contains("F1 / ?"), "{screen}");
     ui.send("\x1b[6~");
+    ui.wait("/help");
+    ui.send("\x1b[6~");
     ui.wait("/sessions");
     ui.send("q");
     ui.wait("F1 / ? 帮助");

@@ -5423,3 +5423,107 @@ fn recap_routes_only_deep_to_the_side_conversation() {
         matches!(app.key(key(KeyCode::Enter)).as_slice(), [(_, Effect::Btw{question,..})] if question.contains("来源"))
     );
 }
+
+#[test]
+fn session_picker_preview_is_read_only_and_follows_selection() {
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    app.editor.attach(crate::rpc::types::ImageInput {
+        mime: "image/png".into(),
+        data: "a".into(),
+        name: None,
+    });
+    app.editor.insert("ab");
+    app.key(key(KeyCode::Left));
+    let rows = || {
+        ["B", "C"]
+            .map(|id| {
+                popup::session_row(&popup::SessionInfo {
+                    unread_count: 1,
+                    id: id.into(),
+                    title: id.into(),
+                    workspace: "/project".into(),
+                    name: None,
+                    busy: false,
+                    waiting: false,
+                    failed: false,
+                    pending: 1,
+                    children: 0,
+                })
+            })
+            .to_vec()
+    };
+    app.pending_read = 3;
+    app.show_picker(PickerKind::Sessions, "会话", rows(), 0);
+    app.key(key(KeyCode::Char('p')));
+    let (_, b) = app.sync_session_preview().unwrap();
+    assert!(app.visible_read().is_none());
+    assert_eq!(app.pending_read, 3);
+    app.key(key(KeyCode::Down));
+    let (id, c) = app.sync_session_preview().unwrap();
+    assert_eq!(id, "C");
+    app.finish_preview(
+        &c,
+        Ok(crate::rpc::types::SessionHistoryPageResult {
+            events: vec![crate::rpc::types::SessionEvent {
+                seq: 1,
+                cursor: 1,
+                at: String::new(),
+                turn_id: "t".into(),
+                kind: "user_message".into(),
+                payload: json!({"content":"check-C"}),
+            }],
+            has_more: false,
+        }),
+    );
+    app.finish_preview(&b, Err("late".into()));
+    for (w, h, wide) in [
+        (120, 30, true),
+        (110, 18, true),
+        (109, 18, false),
+        (110, 17, false),
+        (80, 24, false),
+    ] {
+        let screen = drawn(&mut app, w, h).concat().concat();
+        assert_eq!(screen.contains("check-C"), wide, "{w}x{h}");
+    }
+    app.key(key(KeyCode::Tab));
+    assert!(
+        drawn(&mut app, 80, 24)
+            .concat()
+            .concat()
+            .contains("check-C")
+    );
+    app.key(key(KeyCode::Up));
+    app.key(key(KeyCode::Esc));
+    assert!(
+        matches!(app.popups.last(),Some(popup::Popup::Picker(p)) if p.filter=="p" && p.current().unwrap().id=="C")
+    );
+    app.key(key(KeyCode::Esc));
+    app.finish_preview(&c, Err("closed".into()));
+    assert!(app.popups.is_empty());
+    assert_eq!(app.session.as_deref(), Some("s1"));
+    app.key(key(KeyCode::Char('x')));
+    assert!(app.editor.text().ends_with("axb"));
+    assert_eq!(app.editor.attached().len(), 1);
+    app.show_picker(PickerKind::Sessions, "会话", rows(), 1);
+    assert!(
+        matches!(app.key(key(KeyCode::Enter)).as_slice(), [(_,Effect::Open(Some(id)))] if id=="C")
+    );
+}
+
+#[test]
+fn artifacts_publication_shows_report_and_file_reference() {
+    let mut app = app();
+    let tab = app.find(app.tabs()[app.active()].id).unwrap();
+    tab.apply(event(
+        1,
+        "t1",
+        "result_published",
+        json!({"title":"实验报告","text":"测量完成","artifacts":[{
+            "id":"file1","session_id":"s1","turn_id":"t1","name":"指标.csv","size":12
+        }]}),
+    ));
+    assert!(matches!(&tab.cells[0], Cell::Notice(msg)
+        if ["实验报告", "测量完成", "file1", "指标.csv"].iter().all(|s| msg.contains(s))));
+}

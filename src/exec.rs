@@ -2,6 +2,8 @@
 //! daemon turn, or the events of a turn run in this process, become the
 //! command's output and its outcome.
 
+pub mod artifacts;
+
 use crate::{
     Result, TurnOp,
     refine::{Approver, accept_answer, visible},
@@ -531,9 +533,14 @@ impl Printer {
         }
         self.refresh();
         match kind {
-            "session_notice" => {
+            "session_notice" | "result_published" => {
                 self.clear_display();
-                self.note(&notice_text(payload));
+                let text = if kind == "result_published" {
+                    artifacts::published(payload)
+                } else {
+                    notice_text(payload)
+                };
+                self.note(&text);
                 self.refresh();
                 self.emit(kind, true, Some(seq), payload.clone())?;
             }

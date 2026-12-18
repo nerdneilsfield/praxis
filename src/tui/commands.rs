@@ -10,6 +10,7 @@ use ratatui::text::{Line, Span};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Query {
     Usage,
+    Artifacts(String),
     Recap(String),
     Compactions,
     Context,
@@ -429,6 +430,7 @@ pub fn parse(input: &str) -> Result<Command> {
         "/recap" if arg == "deep" => Ok(Command::Btw(BtwCommand::Ask(
             "深度回顾当前任务、进展、阻塞与验证，注明来源，区分事实和推断。".into(),
         ))),
+        "/artifacts" => Ok(Command::Query(Query::Artifacts(arg.into()))),
         "/recap" => Ok(Command::Query(Query::Recap(arg.into()))),
         "/timeline" => bare(Command::Timeline),
         "/source" => Ok(Command::Source(arg.parse().map_err(|_| "/source <seq>")?)),
@@ -663,6 +665,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "列出本会话设置的持久回调（watches），由模型通过 `praxis.session.watch` 登记。",
     ),
     (
+        "/artifacts",
+        "查看或下载本会话产物",
+        "清单 /artifacts · 预览 /artifacts <ID> · 下载 /artifacts <ID> <本地文件路径>（不覆盖）",
+    ),
+    (
         "/jobs",
         "查看后台任务、进程与子会话",
         "列出持久任务与本会话的临时进程、子会话。\nEnter 查看持久任务日志，向上滚动暂停，End 继续跟随，s 停止任务，Esc 返回。",
@@ -893,6 +900,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
 
 /// The keys of the terminal, as `F1` shows them.
 const KEYS: &[(&str, &str)] = &[
+    ("F1 / ?（输入框为空时）", "本帮助"),
     ("Enter", "发送；回合运行中发入收件箱排队"),
     ("Shift+Enter / Alt+Enter / Ctrl+J", "换行"),
     ("Ctrl+A/E/B/F · Alt+B/F", "行首/行尾/左右移 · 按词左右移"),
@@ -932,7 +940,6 @@ const KEYS: &[(&str, &str)] = &[
     ),
     ("Ctrl+P", "会话选择器"),
     ("Ctrl+G", "多会话看板"),
-    ("F1 / ?（输入框为空时）", "本帮助"),
 ];
 
 /// The keys of the full-screen timeline.
@@ -1019,7 +1026,10 @@ pub fn takes_argument(name: &str) -> bool {
 /// first, then the ones whose name and description match it fuzzily. Once a
 /// space follows, arguments are being typed and nothing matches.
 pub fn matches(input: &str) -> Vec<(&'static str, &'static str)> {
-    if input.contains(char::is_whitespace) {
+    // Let the parser handle exact aliases before fuzzy descriptions can steal Enter.
+    if input.contains(char::is_whitespace)
+        || matches!(input, "/exit" | "/resume" | "/delete" | "/permission")
+    {
         return Vec::new();
     }
     let texts: Vec<String> = COMMANDS

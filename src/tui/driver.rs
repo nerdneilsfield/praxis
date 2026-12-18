@@ -30,14 +30,14 @@ use crate::{
             ScheduleListResult, ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult,
             SessionBlobParams, SessionBlobResult, SessionBtwCancelParams, SessionBtwParams,
             SessionBtwResult, SessionCreateParams, SessionCreateResult, SessionForkParams,
-            SessionForkResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
-            SessionNameParams, SessionNameResult, SessionNotification, SessionRevertResult,
-            SessionRunState, SessionSummary, SessionWatchesParams, SessionWatchesResult,
-            SessionsListParams, SessionsListResult, TrustStatusKind, TurnCancelParams,
-            TurnCancelResult, TurnStartParams, TurnStartResult, WatchNotification,
-            WorkspaceCompleteParams, WorkspaceCompleteResult, WorkspaceConfigParams,
-            WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceGitResult, WorkspaceTrustParams,
-            WorkspaceTrustResult,
+            SessionForkResult, SessionHistoryPageParams, SessionHistoryPageResult,
+            SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionNameParams,
+            SessionNameResult, SessionNotification, SessionRevertResult, SessionRunState,
+            SessionSummary, SessionWatchesParams, SessionWatchesResult, SessionsListParams,
+            SessionsListResult, TrustStatusKind, TurnCancelParams, TurnCancelResult,
+            TurnStartParams, TurnStartResult, WatchNotification, WorkspaceCompleteParams,
+            WorkspaceCompleteResult, WorkspaceConfigParams, WorkspaceDiffParams,
+            WorkspaceDiffResult, WorkspaceGitResult, WorkspaceTrustParams, WorkspaceTrustResult,
         },
     },
     schedule::format_local,
@@ -177,6 +177,8 @@ enum Msg {
     TrustDone(u64, bool, std::result::Result<WorkspaceTrustResult, String>),
     #[allow(clippy::type_complexity)]
     SessionsDone(
+        u64,
+        Option<Arc<()>>,
         std::result::Result<(Vec<popup::PickerRow>, usize, Vec<(String, Option<String>)>), String>,
     ),
     ModelsDone(
@@ -201,6 +203,10 @@ enum Msg {
     },
     JobsDone(u64, u64, std::result::Result<JobUpdate, String>),
     BtwDone(u64, u64, std::result::Result<String, String>),
+    PreviewDone(
+        Arc<()>,
+        std::result::Result<SessionHistoryPageResult, String>,
+    ),
     PeekDone(String, Selection, Vec<history::Event>, Option<String>),
     BoardDone(std::result::Result<BoardData, String>),
     DiffDone(
@@ -307,6 +313,8 @@ pub fn pick_remote_target(
         filter: String::new(),
         selected: 0,
         page: std::cell::Cell::new(10),
+        preview: Default::default(),
+        instance: Default::default(),
     };
     struct PickerGuard;
     impl Drop for PickerGuard {
@@ -1235,7 +1243,14 @@ impl Driver {
                 }
                 effects
             }
-            Msg::SessionsDone(result) => {
+            Msg::PreviewDone(request, result) => {
+                self.app.finish_preview(&request, result);
+                Vec::new()
+            }
+            Msg::SessionsDone(tab, instance, result) => {
+                if self.app.id != tab || instance.is_some_and(|id| !matches!(self.app.popups.last(), Some(Popup::Picker(p)) if Arc::ptr_eq(&id, &p.instance))) {
+                    return;
+                }
                 let open = matches!(
                     self.app.popups.last(),
                     Some(Popup::Picker(picker)) if picker.kind == PickerKind::Sessions
@@ -1473,6 +1488,31 @@ impl Driver {
     // ---- drawing ----------------------------------------------------------
 
     fn render(&mut self) -> Result<()> {
+        if let Some((session_id, request)) = self.app.sync_session_preview() {
+            let (target, client) = self.rpc_slot();
+            let tx = self.tx.clone();
+            tokio::spawn(async move {
+                let result = async {
+                    rpc_connect(&target, client)
+                        .await?
+                        .request(
+                            "session/historyPage",
+                            SessionHistoryPageParams {
+                                session_id,
+                                before: None,
+                                limit: 100,
+                                outline: false,
+                                turn_id: None,
+                                origin: None,
+                            },
+                        )
+                        .await
+                        .map_err(|e| rpc_error(e).to_string())
+                }
+                .await;
+                let _ = tx.send(Msg::PreviewDone(request, result));
+            });
+        }
         if self.app.sync_model_preview() {
             self.effect(
                 self.app.id,
@@ -2123,13 +2163,19 @@ impl Driver {
                 });
             }
             Effect::Sessions => {
+                let instance = match self.app.popups.last() {
+                    Some(Popup::Picker(p)) if p.kind == PickerKind::Sessions => {
+                        Some(p.instance.clone())
+                    }
+                    _ => None,
+                };
                 let current = self.app.session.clone();
                 let prefer = self.app.waiting().map(|(id, _)| id.to_owned());
                 let waiting = self.app.waiting_sessions();
                 tokio::spawn(async move {
                     let result =
                         fetch_sessions(&target, client, &cfg, current, prefer, &waiting).await;
-                    let _ = tx.send(Msg::SessionsDone(result));
+                    let _ = tx.send(Msg::SessionsDone(tab, instance, result));
                 });
             }
             Effect::Models { refresh, preview } => {
@@ -3288,6 +3334,23 @@ async fn run_query(
                 .map_err(|e| rpc_error(e).to_string())?;
             Ok(rpc_format::usage_report(&val))
         }
+        Query::Artifacts(arg) => {
+            let id = session.ok_or("没有活动会话")?;
+            let (reference, output) = arg
+                .split_once(char::is_whitespace)
+                .map_or((arg.as_str(), None), |(id, path)| {
+                    (id, Some(std::path::Path::new(path.trim())))
+                });
+            crate::exec::artifacts::browse(
+                &client,
+                &id,
+                (!reference.is_empty()).then_some(reference),
+                output,
+                false,
+            )
+            .await
+            .map_err(|e| e.to_string())
+        }
         Query::Recap(_) | Query::Compactions => {
             let recap = matches!(query, Query::Recap(_));
             let id = match query {
@@ -3505,7 +3568,7 @@ async fn fetch_sessions(
         .sessions
         .iter()
         .map(|s| {
-            popup::session_row(&SessionInfo {
+            let mut row = popup::session_row(&SessionInfo {
                 id: s.session_id.clone(),
                 name: s.name.clone(),
                 title: if s.title.is_empty() {
@@ -3520,7 +3583,11 @@ async fn fetch_sessions(
                 unread_count: s.unread_count,
                 pending: s.pending,
                 children: s.children,
-            })
+            });
+            if current.as_ref() == Some(&row.id) {
+                row.line.spans.insert(0, ratatui::text::Span::raw("当前 "));
+            }
+            row
         })
         .collect();
     let find_idx = |id: &str| listed.sessions.iter().position(|s| s.session_id == id);

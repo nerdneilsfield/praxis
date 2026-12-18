@@ -175,6 +175,8 @@ fn conversation_tools_copy_revert_fork_and_resume() {
     run_git(&["commit", "-q", "-m", "initial"]);
     ui.start();
 
+    ui.send("\x0f");
+    ui.wait("详情：折叠");
     ui.enter("write one file with the real tool");
     ui.wait(reply);
     ui.wait_idle();
@@ -228,11 +230,13 @@ fn conversation_tools_copy_revert_fork_and_resume() {
     // The difference includes the file the tool created.
     fs::write(ui.workspace().join("tracked.txt"), "after tracked change\n").unwrap();
     ui.enter("/diff");
-    let screen = ui.wait("+after tracked change");
+    let screen = ui.wait("? +1 -0  created-by-tui.txt");
     assert!(
         screen.contains("tracked.txt") && screen.contains("created-by-tui.txt"),
         "{screen}"
     );
+    ui.send("\r");
+    ui.wait("+after tracked change");
     ui.send("q");
     ui.wait_idle();
 
