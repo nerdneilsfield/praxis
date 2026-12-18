@@ -11,8 +11,9 @@ use super::{
         GroupAddParams, GroupCancelResult, GroupGetResult, GroupListParams, GroupListResult,
         GroupMembersResult, GroupNameParams, GroupSendParams, GroupSendResult, GroupSent,
         InboxDismissParams, InboxDismissResult, InboxQueueParams, InboxQueueResult,
-        InboxRedirectParams, InboxRedirectResult, InboxSteerParams, InboxSteerResult,
-        ModelsListParams, Origin, RpcErrorCode, RpcErrorData, ScheduleAddParams, ScheduleInfo,
+        InboxRedirectParams, InboxRedirectResult, InboxSteerParams, InboxSteerResult, JobInfo,
+        JobsGetParams, JobsListParams, JobsListResult, JobsReadParams, JobsReadResult,
+        JobsStartParams, JobsStopParams, ModelsListParams, Origin, RpcErrorCode, RpcErrorData, ScheduleAddParams, ScheduleInfo,
         ScheduleListParams, ScheduleListResult, ScheduleRemoveParams, SessionBlobParams,
         SessionBlobResult, SessionBtwCancelParams, SessionBtwParams, SessionBtwResult,
         SessionCreateParams, SessionCreateResult, SessionDiscardResult, SessionEnqueueParams,
@@ -2149,6 +2150,12 @@ pub(super) fn schedule_add(
     check_origin(svc, params.origin.as_ref(), Permission::Control, None)?;
     let caller = params.caller.as_deref().unwrap_or("");
     let target = daemon::caller_target_op(svc, caller, &params.session_id).map_err(map_op_err)?;
+    if !caller.is_empty() && target != caller {
+        return Err(rpc_error(
+            RpcErrorCode::Denied,
+            format!("session {caller} cannot start a job on session {target}"),
+        ));
+    }
     if params.origin.is_some() {
         let ws = session_workspace(svc, &target, None)?;
         check_origin(svc, params.origin.as_ref(), Permission::Control, Some(&ws))?;
@@ -2220,6 +2227,189 @@ pub(super) fn schedule_remove(
     daemon::schedule_remove_op(svc, params.caller.as_deref().unwrap_or(""), &params.id)
         .map_err(map_op_err)?;
     Ok(EmptyResult {})
+}
+
+fn job_info(row: history::JobRow) -> JobInfo {
+    let running = matches!(row.state.as_str(), "starting" | "running");
+    JobInfo {
+        id: row.id,
+        session_id: row.session_id,
+        turn_id: row.turn_id,
+        name: row.name,
+        command: row.command,
+        cwd: row.cwd,
+        state: row.state,
+        pid: row.pid,
+        output_id: row.output_id,
+        exit_code: row.exit_code,
+        reason: row.reason,
+        stopped_by: row.stopped_by,
+        wake: row.wake,
+        wake_status: row.wake_status,
+        wake_seq: row.wake_seq,
+        created_at: row.created_at,
+        started_at: row.started_at,
+        ended_at: row.ended_at,
+        running,
+    }
+}
+
+pub(super) fn jobs_start(
+    svc: &Service,
+    params: JobsStartParams,
+) -> std::result::Result<JobInfo, ErrorObjectOwned> {
+    if params.origin.is_some() {
+        return Err(rpc_error(
+            RpcErrorCode::Denied,
+            "starting a job from a remote origin is not allowed",
+        ));
+    }
+    let caller = params.caller.as_deref().unwrap_or("");
+    let target = daemon::caller_target_op(svc, caller, &params.session_id).map_err(map_op_err)?;
+    if !caller.is_empty() && target != caller {
+        return Err(rpc_error(
+            RpcErrorCode::Denied,
+            format!("session {caller} cannot start a job on session {target}"),
+        ));
+    }
+    let row = daemon::job_start_op(
+        svc,
+        &target,
+        &params.turn_id,
+        &params.command,
+        params.name.as_deref(),
+        params.wake,
+    )
+    .map_err(map_op_err)?;
+    Ok(job_info(row))
+}
+
+pub(super) fn jobs_list(
+    svc: &Service,
+    params: JobsListParams,
+) -> std::result::Result<JobsListResult, ErrorObjectOwned> {
+    reject_remote_caller(params.origin.as_ref(), params.caller.as_deref())?;
+    check_origin(svc, params.origin.as_ref(), Permission::Read, None)?;
+    let caller = params.caller.as_deref().unwrap_or("");
+    let session_filter = params
+        .session_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|raw| daemon::caller_target_op(svc, caller, raw))
+        .transpose()
+        .map_err(map_op_err)?;
+    if let (Some(origin), Some(target)) = (params.origin.as_ref(), session_filter.as_deref()) {
+        let ws = session_workspace(svc, target, None)?;
+        check_origin(svc, Some(origin), Permission::Read, Some(&ws))?;
+    }
+    let mut rows = daemon::job_list_op(
+        svc,
+        session_filter.as_deref(),
+        params.state.as_deref().filter(|s| !s.is_empty()),
+    )
+    .map_err(map_op_err)?;
+    if let Some(origin) = params.origin.as_ref()
+        && session_filter.is_none()
+    {
+        let origin_val = json!({"channel": origin.channel, "user": origin.user});
+        daemon::remote(&svc.settings, &origin_val)
+            .map_err(|e| rpc_error(RpcErrorCode::Denied, e.to_string()))?;
+        let admitted = daemon::admitted(svc);
+        rows.retain(|row| {
+            history::project(&svc.state, &row.session_id)
+                .ok()
+                .flatten()
+                .is_some_and(|proj| admitted.iter().any(|allowed| allowed == &proj))
+        });
+    }
+    Ok(JobsListResult {
+        jobs: rows.into_iter().map(job_info).collect(),
+    })
+}
+
+pub(super) fn jobs_get(
+    svc: &Service,
+    params: JobsGetParams,
+) -> std::result::Result<JobInfo, ErrorObjectOwned> {
+    reject_remote_caller(params.origin.as_ref(), params.caller.as_deref())?;
+    check_origin(svc, params.origin.as_ref(), Permission::Read, None)?;
+    let caller = params.caller.as_deref().unwrap_or("");
+    let scope = params
+        .session_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|raw| daemon::caller_target_op(svc, caller, raw))
+        .transpose()
+        .map_err(map_op_err)?;
+    let row = daemon::job_get_op(svc, &params.job_id, scope.as_deref()).map_err(map_op_err)?;
+    if let Some(origin) = params.origin.as_ref() {
+        let ws = session_workspace(svc, &row.session_id, None)?;
+        check_origin(svc, Some(origin), Permission::Read, Some(&ws))?;
+    }
+    Ok(job_info(row))
+}
+
+pub(super) fn jobs_read(
+    svc: &Service,
+    params: JobsReadParams,
+) -> std::result::Result<JobsReadResult, ErrorObjectOwned> {
+    reject_remote_caller(params.origin.as_ref(), params.caller.as_deref())?;
+    check_origin(svc, params.origin.as_ref(), Permission::Read, None)?;
+    let caller = params.caller.as_deref().filter(|s| !s.is_empty());
+    let row = daemon::job_get_op(svc, &params.job_id, caller).map_err(map_op_err)?;
+    if let Some(caller) = caller
+        && row.session_id != caller
+    {
+        return Err(rpc_error(
+            RpcErrorCode::Denied,
+            format!("job {} belongs to another session", row.id),
+        ));
+    }
+    if let Some(origin) = params.origin.as_ref() {
+        let ws = session_workspace(svc, &row.session_id, None)?;
+        check_origin(svc, Some(origin), Permission::Read, Some(&ws))?;
+    }
+    daemon::job_read_op(
+        svc,
+        &row.id,
+        params.offset,
+        params.limit,
+        params.tail_bytes,
+    )
+    .map_err(map_op_err)
+}
+
+pub(super) fn jobs_stop(
+    svc: &Service,
+    params: JobsStopParams,
+) -> std::result::Result<JobInfo, ErrorObjectOwned> {
+    reject_remote_caller(params.origin.as_ref(), params.caller.as_deref())?;
+    check_origin(svc, params.origin.as_ref(), Permission::Control, None)?;
+    let caller = params.caller.as_deref().filter(|s| !s.is_empty());
+    let row = daemon::job_get_op(svc, &params.job_id, caller).map_err(map_op_err)?;
+    if let Some(caller) = caller
+        && row.session_id != caller
+    {
+        return Err(rpc_error(
+            RpcErrorCode::Denied,
+            format!("job {} belongs to another session", row.id),
+        ));
+    }
+    if let Some(origin) = params.origin.as_ref() {
+        let ws = session_workspace(svc, &row.session_id, None)?;
+        check_origin(svc, Some(origin), Permission::Control, Some(&ws))?;
+    }
+    let stopped_by = params.stopped_by.unwrap_or_else(|| {
+        if let Some(origin) = &params.origin {
+            format!("origin:{}:{}", origin.channel, origin.user)
+        } else if let Some(caller) = caller {
+            format!("model:{caller}")
+        } else {
+            "user".to_owned()
+        }
+    });
+    let updated = daemon::job_stop_op(svc, &row.id, &stopped_by).map_err(map_op_err)?;
+    Ok(job_info(updated))
 }
 
 #[cfg(test)]

@@ -350,9 +350,24 @@ pub(crate) struct BridgeRuntime {
 /// What every connection and every writer thread of one daemon shares.
 type BtwCancels = Arc<Mutex<HashMap<String, (u64, Option<String>, Cancellation)>>>;
 
+struct RunningJob {
+    child: Option<Child>,
+    group: Option<crate::cancel::ProcessGroup>,
+    session_id: String,
+    output_id: String,
+    log_path: PathBuf,
+}
+
+#[derive(Default)]
+struct JobsState {
+    tasks: HashMap<String, RunningJob>,
+    watcher_active: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct Service {
     pub(crate) state: PathBuf,
+    config: Option<PathBuf>,
     pub(crate) settings: Arc<Settings>,
     pub(crate) registry: Registry,
     pub(crate) watchers: Watchers,
@@ -360,6 +375,7 @@ pub(crate) struct Service {
     pub(crate) stopping: Arc<AtomicBool>,
     spawned: Arc<Mutex<Vec<Spawned>>>,
     bridges: Arc<Mutex<Vec<BridgeRuntime>>>,
+    jobs: Arc<Mutex<JobsState>>,
     btw_cancels: BtwCancels,
     started: Instant,
     started_at: i64,
@@ -712,6 +728,7 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
     tracing::info!("listening on {}", path.display());
     let svc = Service {
         state,
+        config: config.map(Path::to_path_buf),
         settings,
         registry: Arc::new(Mutex::new(HashMap::new())),
         watchers: Arc::new(Mutex::new(Vec::new())),
@@ -719,6 +736,7 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
         stopping: Arc::new(AtomicBool::new(false)),
         spawned: Arc::new(Mutex::new(Vec::new())),
         bridges: Arc::new(Mutex::new(Vec::new())),
+        jobs: Arc::new(Mutex::new(JobsState::default())),
         btw_cancels: Arc::new(Mutex::new(HashMap::new())),
         started: Instant::now(),
         started_at: crate::schedule::now_millis(),
@@ -753,6 +771,7 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
     halt(&svc);
     drop(sched_stop_tx);
     let _ = scheduler.join();
+    shutdown_jobs(&svc);
     shutdown_sessions(&svc);
     if let Some(bridges) = bridges {
         let _ = bridges.join();
@@ -4407,6 +4426,545 @@ pub(crate) fn schedule_remove_op(
     }
     history::delete_schedule(&svc.state, id).map_err(OpError::classify)?;
     Ok(())
+}
+
+const JOB_DEFAULT_READ_BYTES: usize = 8192;
+const JOB_MAX_READ_BYTES: usize = 64 * 1024;
+const JOB_WATCH_POLL: Duration = Duration::from_millis(100);
+
+fn job_exit_payload(row: &history::JobRow) -> Value {
+    json!({
+        "id": row.id,
+        "name": row.name,
+        "state": row.state,
+        "exitCode": row.exit_code,
+        "reason": row.reason,
+        "stoppedBy": row.stopped_by,
+        "wake": row.wake,
+        "wakeStatus": row.wake_status,
+        "ended_at": row.ended_at,
+    })
+}
+
+fn emit_job_exited(svc: &Service, row: &history::JobRow) {
+    publish_on(
+        svc,
+        &row.session_id,
+        &row.turn_id,
+        "job_exited",
+        &job_exit_payload(row),
+    );
+}
+
+fn finish_running_job_exit(svc: &Service, mut task: RunningJob) {
+    if let (Some(child), Some(group)) = (task.child.take(), task.group.take()) {
+        let _ = group.stop(child);
+    }
+    if let Ok(meta) = fs::metadata(&task.log_path) {
+        let _ = history::update_artifact_size_in(&svc.state, &task.session_id, &task.output_id, meta.len());
+    }
+}
+
+fn ensure_job_watcher(svc: &Service) {
+    let mut jobs = svc.jobs.lock().unwrap();
+    if jobs.watcher_active {
+        return;
+    }
+    jobs.watcher_active = true;
+    drop(jobs);
+    let svc = svc.clone();
+    thread::spawn(move || {
+        loop {
+            let mut exited: Vec<(Option<history::JobRow>, RunningJob)> = Vec::new();
+            let has_tasks = {
+                let mut jobs = svc.jobs.lock().unwrap();
+                let mut finished_ids = Vec::new();
+                for (id, task) in &jobs.tasks {
+                    if let (Some(child), Some(group)) = (&task.child, &task.group)
+                        && let Ok(Some(code)) = group.observe_exit(child)
+                    {
+                        finished_ids.push((id.clone(), code));
+                    }
+                }
+                for (id, code) in finished_ids {
+                    if let Some(task) = jobs.tasks.remove(&id) {
+                        let ended_at = crate::schedule::now_millis();
+                        let settled = history::settle_job_exit(&svc.state, &id, code, ended_at)
+                            .ok()
+                            .flatten();
+                        exited.push((settled, task));
+                    }
+                }
+                if jobs.tasks.is_empty() {
+                    jobs.watcher_active = false;
+                    false
+                } else {
+                    true
+                }
+            };
+            for (settled, task) in exited {
+                finish_running_job_exit(&svc, task);
+                if let Some(row) = settled {
+                    emit_job_exited(&svc, &row);
+                }
+            }
+            if !has_tasks {
+                return;
+            }
+            thread::sleep(JOB_WATCH_POLL);
+        }
+    });
+}
+
+fn shutdown_jobs(svc: &Service) {
+    let ended_at = crate::schedule::now_millis();
+    let tasks: Vec<(Option<history::JobRow>, RunningJob)> = {
+        let mut jobs = svc.jobs.lock().unwrap();
+        jobs.tasks
+            .drain()
+            .map(|(id, task)| {
+                let settled = history::settle_job_stopped(
+                    &svc.state,
+                    &id,
+                    "daemon",
+                    Some("daemon shutdown"),
+                    ended_at,
+                )
+                .ok()
+                .flatten();
+                (settled, task)
+            })
+            .collect()
+    };
+    for (settled, mut task) in tasks {
+        if let (Some(child), Some(group)) = (task.child.take(), task.group.take()) {
+            let _ = group.stop(child);
+        }
+        if let Ok(meta) = fs::metadata(&task.log_path) {
+            let _ = history::update_artifact_size_in(
+                &svc.state,
+                &task.session_id,
+                &task.output_id,
+                meta.len(),
+            );
+        }
+        if let Some(row) = settled {
+            emit_job_exited(svc, &row);
+        }
+    }
+}
+
+pub(crate) fn job_start_op(
+    svc: &Service,
+    session_id: &str,
+    turn_id: &str,
+    command: &str,
+    name: Option<&str>,
+    wake: bool,
+) -> std::result::Result<history::JobRow, OpError> {
+    use crate::rpc::types::RpcErrorCode;
+    if command.trim().is_empty() {
+        return Err(OpError::new(
+            RpcErrorCode::Invalid,
+            "jobs.start requires a non-empty command string",
+        ));
+    }
+    if svc.stopping.load(Ordering::Acquire) {
+        return Err(OpError::new(RpcErrorCode::Failed, "daemon is stopping"));
+    }
+    let slot = slot(&svc.registry, &svc.state, session_id).map_err(OpError::classify)?;
+    {
+        let guard = slot.entry.lock().unwrap();
+        let active_match = guard
+            .active
+            .as_ref()
+            .is_some_and(|turn| turn.id == turn_id);
+        if !active_match {
+            return Err(OpError::new(
+                RpcErrorCode::Invalid,
+                format!("turn {turn_id} is not active on session {session_id}"),
+            ));
+        }
+    }
+    let workspace = PathBuf::from(&slot.workspace);
+    let stored_config_path = history::stored_config(&svc.state, session_id)
+        .map_err(OpError::classify)?
+        .config_path;
+    let options = Options {
+        workspace: Some(workspace.clone()),
+        config: stored_config_path.or_else(|| svc.config.clone()),
+        state_dir: Some(svc.state.clone()),
+        model: None,
+        effort: None,
+        base_url: None,
+    };
+    let mut config = Config::load_for(options, None).map_err(OpError::classify)?;
+    let plan = history::session_mode(&svc.state, session_id).map_err(OpError::classify)?;
+    let session_perms =
+        history::session_permissions(&svc.state, session_id).map_err(OpError::classify)?;
+    let permissions =
+        crate::agent::effective_permissions(plan, session_perms, config.sandbox.permissions());
+    config.sandbox.mode = permissions.sandbox;
+    config.sandbox.approval = permissions.approval;
+    if let Some(network) = permissions.network {
+        config.sandbox.network = network;
+    }
+    if let Some(gpu) = permissions.gpu {
+        config.sandbox.gpu = gpu;
+    }
+    if let Some(roots) = permissions.writable_roots {
+        config.sandbox.writable_roots = roots;
+    }
+
+    let id = history::new_job_id();
+    let output_id = history::new_job_id();
+    let relative = format!("artifacts/{output_id}.log");
+    let log_path = svc.state.join(&relative);
+    fs::create_dir_all(svc.state.join("artifacts")).map_err(OpError::classify)?;
+    let stdout = fs::File::create(&log_path).map_err(OpError::classify)?;
+    let stderr = stdout.try_clone().map_err(OpError::classify)?;
+    history::register_job_artifact(&svc.state, session_id, &output_id, &relative, 0)
+        .map_err(OpError::classify)?;
+
+    let created_at = crate::schedule::now_millis();
+    let clean_name = name.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let mut row = history::JobRow {
+        id: id.clone(),
+        session_id: session_id.to_owned(),
+        turn_id: turn_id.to_owned(),
+        name: clean_name.clone(),
+        command: command.to_owned(),
+        cwd: workspace.display().to_string(),
+        state: "starting".into(),
+        pid: None,
+        output_id: output_id.clone(),
+        log_path: log_path.display().to_string(),
+        exit_code: None,
+        reason: None,
+        stopped_by: None,
+        wake,
+        wake_status: "none".into(),
+        wake_seq: None,
+        created_at,
+        started_at: None,
+        ended_at: None,
+    };
+    history::insert_job(&svc.state, &row).map_err(OpError::classify)?;
+
+    // Re-check daemon stopping and active turn right before spawning so a
+    // cancelled/ended turn or concurrent shutdown cannot leak an orphan job.
+    {
+        let _lifecycle = svc.lifecycle.lock().unwrap();
+        if svc.stopping.load(Ordering::Acquire) {
+            let ended_at = crate::schedule::now_millis();
+            let _ = history::fail_job_start(&svc.state, &id, "daemon is stopping", ended_at);
+            return Err(OpError::new(RpcErrorCode::Failed, "daemon is stopping"));
+        }
+        let guard = slot.entry.lock().unwrap();
+        if !guard.active.as_ref().is_some_and(|turn| turn.id == turn_id) {
+            let reason = format!("turn {turn_id} is not active on session {session_id}");
+            let ended_at = crate::schedule::now_millis();
+            let _ = history::fail_job_start(&svc.state, &id, &reason, ended_at);
+            return Err(OpError::new(RpcErrorCode::Invalid, reason));
+        }
+    }
+
+    let spawn_result = (|| -> Result<(Child, crate::cancel::ProcessGroup)> {
+        let mut cmd = crate::sandbox::command(
+            &config.sandbox,
+            &workspace,
+            &svc.state.join("artifacts"),
+            &config.execution.shell,
+        )?;
+        let mut env_refs = config.env_references.clone();
+        env_refs.extend(config.mcp_env_references.iter().cloned());
+        config.model_catalog.add_env_references(&mut env_refs);
+        config.execution.filter_env(&mut cmd, &env_refs);
+        cmd.process_group(0);
+        cmd.arg("-c")
+            .arg(command)
+            .current_dir(&workspace)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::from(stderr));
+        let mut child = crate::runtime::spawn_daemon_child(cmd)?;
+        let cancel = Cancellation::new();
+        let group = match crate::cancel::ProcessGroup::new(&cancel, child.id() as i32) {
+            Ok(group) => group,
+            Err(err) => {
+                crate::cancel::kill_group(child.id() as i32);
+                let _ = child.wait();
+                return Err(err);
+            }
+        };
+        Ok((child, group))
+    })();
+
+    let (child, group) = match spawn_result {
+        Ok(pair) => pair,
+        Err(err) => {
+            let reason = err.to_string();
+            let ended_at = crate::schedule::now_millis();
+            let _ = history::fail_job_start(&svc.state, &id, &reason, ended_at);
+            row.state = "failed".into();
+            row.reason = Some(reason);
+            row.ended_at = Some(ended_at);
+            row.wake_status = if wake { "pending" } else { "none" }.into();
+            emit_job_exited(svc, &row);
+            return Err(OpError::new(
+                RpcErrorCode::Failed,
+                format!("failed to start job: {}", row.reason.as_deref().unwrap_or("")),
+            ));
+        }
+    };
+
+    let pid = child.id();
+    let started_at = crate::schedule::now_millis();
+    history::mark_job_running(&svc.state, &id, pid, started_at).map_err(OpError::classify)?;
+    row.state = "running".into();
+    row.pid = Some(pid);
+    row.started_at = Some(started_at);
+
+    let rejected = {
+        let mut jobs = svc.jobs.lock().unwrap();
+        if svc.stopping.load(Ordering::Acquire) {
+            Some((child, group))
+        } else {
+            jobs.tasks.insert(
+                id.clone(),
+                RunningJob {
+                    child: Some(child),
+                    group: Some(group),
+                    session_id: session_id.to_owned(),
+                    output_id: output_id.clone(),
+                    log_path,
+                },
+            );
+            None
+        }
+    };
+    if let Some((child, group)) = rejected {
+        let _ = group.stop(child);
+        let ended_at = crate::schedule::now_millis();
+        let _ = history::settle_job_stopped(
+            &svc.state,
+            &id,
+            "daemon",
+            Some("daemon shutdown"),
+            ended_at,
+        );
+        return Err(OpError::new(RpcErrorCode::Failed, "daemon is stopping"));
+    }
+    publish_on(
+        svc,
+        session_id,
+        turn_id,
+        "job_started",
+        &json!({
+            "id": id,
+            "name": clean_name,
+            "command": command,
+            "cwd": row.cwd,
+            "pid": pid,
+            "outputId": output_id,
+            "wake": wake,
+            "started_at": started_at,
+        }),
+    );
+    ensure_job_watcher(svc);
+    Ok(row)
+}
+
+pub(crate) fn job_list_op(
+    svc: &Service,
+    session_filter: Option<&str>,
+    state_filter: Option<&str>,
+) -> std::result::Result<Vec<history::JobRow>, OpError> {
+    history::list_jobs(&svc.state, session_filter, state_filter).map_err(OpError::classify)
+}
+
+pub(crate) fn job_get_op(
+    svc: &Service,
+    reference: &str,
+    session_scope: Option<&str>,
+) -> std::result::Result<history::JobRow, OpError> {
+    use crate::rpc::types::RpcErrorCode;
+    let row = match history::resolve_job(&svc.state, reference, session_scope) {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return Err(OpError::new(
+                RpcErrorCode::NotFound,
+                format!("unknown job {reference}"),
+            ));
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            let code = if msg.starts_with("ambiguous job name ") {
+                RpcErrorCode::Invalid
+            } else {
+                RpcErrorCode::Failed
+            };
+            return Err(OpError::new(code, msg));
+        }
+    };
+    Ok(row)
+}
+
+pub(crate) fn job_read_op(
+    svc: &Service,
+    id: &str,
+    offset: u64,
+    limit: Option<u64>,
+    tail_bytes: Option<u64>,
+) -> std::result::Result<crate::rpc::types::JobsReadResult, OpError> {
+    use crate::rpc::types::RpcErrorCode;
+    use std::io::{Read, Seek, SeekFrom};
+    if offset > 0 && tail_bytes.is_some() {
+        return Err(OpError::new(
+            RpcErrorCode::Invalid,
+            "jobs.read tail_bytes cannot be combined with a non-zero offset",
+        ));
+    }
+    let (requested, is_tail) = match tail_bytes {
+        Some(0) => {
+            return Err(OpError::new(
+                RpcErrorCode::Invalid,
+                "jobs.read tail_bytes must be positive",
+            ));
+        }
+        Some(n) => (n, true),
+        None => {
+            let limit = limit.unwrap_or(JOB_DEFAULT_READ_BYTES as u64);
+            if limit == 0 {
+                return Err(OpError::new(
+                    RpcErrorCode::Invalid,
+                    "jobs.read limit must be positive",
+                ));
+            }
+            (limit, false)
+        }
+    };
+    let capped = requested > JOB_MAX_READ_BYTES as u64;
+    let max_bytes = requested.min(JOB_MAX_READ_BYTES as u64);
+
+    // Opportunistically observe natural exit before reporting running status.
+    let exited = {
+        let mut jobs = svc.jobs.lock().unwrap();
+        if let Some(task) = jobs.tasks.get(id)
+            && let (Some(child), Some(group)) = (&task.child, &task.group)
+            && let Ok(Some(code)) = group.observe_exit(child)
+        {
+            jobs.tasks.remove(id).map(|task| {
+                let ended_at = crate::schedule::now_millis();
+                let settled = history::settle_job_exit(&svc.state, id, code, ended_at)
+                    .ok()
+                    .flatten();
+                (settled, task)
+            })
+        } else {
+            None
+        }
+    };
+    if let Some((settled, task)) = exited {
+        finish_running_job_exit(svc, task);
+        if let Some(settled) = settled {
+            emit_job_exited(svc, &settled);
+        }
+    }
+
+    let Some(row) = history::get_job(&svc.state, id).map_err(OpError::classify)? else {
+        return Err(OpError::new(
+            RpcErrorCode::NotFound,
+            format!("unknown job {id}"),
+        ));
+    };
+    let mut file = fs::File::open(&row.log_path).map_err(OpError::classify)?;
+    let size = file.metadata().map_err(OpError::classify)?.len();
+    let start = if is_tail {
+        size.saturating_sub(max_bytes)
+    } else {
+        offset
+    };
+    file.seek(SeekFrom::Start(start))
+        .map_err(OpError::classify)?;
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(max_bytes)
+        .read_to_end(&mut bytes)
+        .map_err(OpError::classify)?;
+    let mut trim = 0usize;
+    if is_tail && start > 0 {
+        while trim < bytes.len() && trim < 3 && (bytes[trim] & 0xC0) == 0x80 {
+            trim += 1;
+        }
+    }
+    let slice = &bytes[trim..];
+    let _ = history::update_artifact_size_in(&svc.state, &row.session_id, &row.output_id, size);
+    let next_offset = start + trim as u64 + slice.len() as u64;
+    let running = matches!(row.state.as_str(), "starting" | "running");
+    Ok(crate::rpc::types::JobsReadResult {
+        text: String::from_utf8_lossy(slice).into_owned(),
+        next_offset,
+        eof: next_offset >= size,
+        state: row.state,
+        exit_code: row.exit_code,
+        running,
+        capped,
+    })
+}
+
+pub(crate) fn job_stop_op(
+    svc: &Service,
+    id: &str,
+    stopped_by: &str,
+) -> std::result::Result<history::JobRow, OpError> {
+    use crate::rpc::types::RpcErrorCode;
+    let Some(existing) = history::get_job(&svc.state, id).map_err(OpError::classify)? else {
+        return Err(OpError::new(
+            RpcErrorCode::NotFound,
+            format!("unknown job {id}"),
+        ));
+    };
+    let (task, settled) = {
+        let mut jobs = svc.jobs.lock().unwrap();
+        let task = jobs.tasks.remove(id);
+        let settled = if task.is_some() {
+            let ended_at = crate::schedule::now_millis();
+            history::settle_job_stopped(&svc.state, id, stopped_by, None, ended_at)
+                .map_err(OpError::classify)?
+        } else {
+            None
+        };
+        (task, settled)
+    };
+    if let Some(mut task) = task {
+        if let (Some(child), Some(group)) = (task.child.take(), task.group.take()) {
+            let _ = group.stop(child);
+        }
+        if let Ok(meta) = fs::metadata(&task.log_path) {
+            let _ = history::update_artifact_size_in(
+                &svc.state,
+                &task.session_id,
+                &task.output_id,
+                meta.len(),
+            );
+        }
+    }
+    if let Some(row) = settled {
+        emit_job_exited(svc, &row);
+        return Ok(row);
+    }
+    let ended_at = crate::schedule::now_millis();
+    if let Some(row) =
+        history::settle_job_stopped(&svc.state, id, stopped_by, None, ended_at)
+            .map_err(OpError::classify)?
+    {
+        emit_job_exited(svc, &row);
+        return Ok(row);
+    }
+    Ok(history::get_job(&svc.state, id)
+        .map_err(OpError::classify)?
+        .unwrap_or(existing))
 }
 
 fn schedule_error_is_transient(err: &impl std::fmt::Display) -> bool {

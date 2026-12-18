@@ -84,6 +84,8 @@ pub(crate) const LIFECYCLE: &[&str] = &[
     "sandbox_changed",
     "process_started",
     "process_exited",
+    "job_started",
+    "job_exited",
 ];
 
 /// An event of the lifecycle, with the session it belongs to.
@@ -205,7 +207,7 @@ fn backfill_projects(db: &Connection) -> Result<()> {
 }
 
 /// Schema steps in order: the first creates version 3, each later one adds one.
-const MIGRATIONS: [&str; 12] = [
+const MIGRATIONS: [&str; 13] = [
     include_str!("../migrations/001.sql"),
     include_str!("../migrations/002.sql"),
     include_str!("../migrations/003.sql"),
@@ -218,12 +220,13 @@ const MIGRATIONS: [&str; 12] = [
     include_str!("../migrations/010.sql"),
     include_str!("../migrations/011.sql"),
     include_str!("../migrations/012.sql"),
+    include_str!("../migrations/013.sql"),
 ];
 
 fn connect(state: &Path) -> Result<Connection> {
     let mut db = Connection::open(state.join("history.db"))?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
-    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 14 {
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 15 {
         let _guard = MIGRATE.lock().unwrap_or_else(|e| e.into_inner());
         // WAL cannot be turned on inside a transaction.
         db.execute_batch("PRAGMA journal_mode=WAL")?;
@@ -233,8 +236,8 @@ fn connect(state: &Path) -> Result<Connection> {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let step = match tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
                 0 => 0,
-                v @ 3..=13 => v - 2,
-                14 => break,
+                v @ 3..=14 => v - 2,
+                15 => break,
                 v => return Err(format!("unsupported history schema {v}").into()),
             };
             tx.execute_batch(MIGRATIONS[step as usize])?;
@@ -3354,6 +3357,333 @@ pub(crate) fn unfinished_processes(events: &[Event]) -> Vec<(String, Value)> {
             )
         })
         .collect()
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct JobRow {
+    pub id: String,
+    pub session_id: String,
+    pub turn_id: String,
+    pub name: Option<String>,
+    pub command: String,
+    pub cwd: String,
+    pub state: String,
+    pub pid: Option<u32>,
+    pub output_id: String,
+    pub log_path: String,
+    pub exit_code: Option<i64>,
+    pub reason: Option<String>,
+    pub stopped_by: Option<String>,
+    pub wake: bool,
+    pub wake_status: String,
+    pub wake_seq: Option<i64>,
+    pub created_at: i64,
+    pub started_at: Option<i64>,
+    pub ended_at: Option<i64>,
+}
+
+const JOB_COLUMNS: &str = "id, session_id, turn_id, name, command, cwd, state, pid, output_id, log_path, exit_code, reason, stopped_by, wake, wake_status, wake_seq, created_at, started_at, ended_at";
+
+fn job_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
+    let pid: Option<i64> = row.get(7)?;
+    let wake: i64 = row.get(13)?;
+    Ok(JobRow {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        turn_id: row.get(2)?,
+        name: row.get(3)?,
+        command: row.get(4)?,
+        cwd: row.get(5)?,
+        state: row.get(6)?,
+        pid: pid.and_then(|v| u32::try_from(v).ok()),
+        output_id: row.get(8)?,
+        log_path: row.get(9)?,
+        exit_code: row.get(10)?,
+        reason: row.get(11)?,
+        stopped_by: row.get(12)?,
+        wake: wake != 0,
+        wake_status: row.get(14)?,
+        wake_seq: row.get(15)?,
+        created_at: row.get(16)?,
+        started_at: row.get(17)?,
+        ended_at: row.get(18)?,
+    })
+}
+
+pub(crate) fn new_job_id() -> String {
+    new_id()
+}
+
+pub(crate) fn register_job_artifact(
+    state: &Path,
+    session_id: &str,
+    output_id: &str,
+    relative_path: &str,
+    size: u64,
+) -> Result<()> {
+    let db = connect(&state.canonicalize()?)?;
+    db.execute(
+        "INSERT OR REPLACE INTO artifacts(id, session_id, path, size) VALUES(?1, ?2, ?3, ?4)",
+        params![output_id, session_id, relative_path, size as i64],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn update_artifact_size_in(
+    state: &Path,
+    session_id: &str,
+    output_id: &str,
+    size: u64,
+) -> Result<()> {
+    let db = connect(&state.canonicalize()?)?;
+    db.execute(
+        "UPDATE artifacts SET size=?3 WHERE session_id=?1 AND id=?2",
+        params![session_id, output_id, size as i64],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn insert_job(state: &Path, row: &JobRow) -> Result<()> {
+    let db = connect(&state.canonicalize()?)?;
+    db.execute(
+        "INSERT INTO jobs(id, session_id, turn_id, name, command, cwd, state, pid, output_id, log_path, exit_code, reason, stopped_by, wake, wake_status, wake_seq, created_at, started_at, ended_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+        params![
+            row.id,
+            row.session_id,
+            row.turn_id,
+            row.name,
+            row.command,
+            row.cwd,
+            row.state,
+            row.pid.map(i64::from),
+            row.output_id,
+            row.log_path,
+            row.exit_code,
+            row.reason,
+            row.stopped_by,
+            if row.wake { 1i64 } else { 0i64 },
+            row.wake_status,
+            row.wake_seq,
+            row.created_at,
+            row.started_at,
+            row.ended_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn mark_job_running(state: &Path, id: &str, pid: u32, started_at: i64) -> Result<()> {
+    let db = connect(&state.canonicalize()?)?;
+    db.execute(
+        "UPDATE jobs SET state='running', pid=?2, started_at=?3 WHERE id=?1 AND state='starting'",
+        params![id, i64::from(pid), started_at],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn fail_job_start(state: &Path, id: &str, reason: &str, ended_at: i64) -> Result<()> {
+    let db = connect(&state.canonicalize()?)?;
+    db.execute(
+        "UPDATE jobs SET state='failed', reason=?2, wake_status=CASE WHEN wake=1 THEN 'pending' ELSE 'none' END, ended_at=?3
+         WHERE id=?1 AND state='starting'",
+        params![id, reason, ended_at],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn settle_job_exit(
+    state: &Path,
+    id: &str,
+    exit_code: i64,
+    ended_at: i64,
+) -> Result<Option<JobRow>> {
+    let db = connect(&state.canonicalize()?)?;
+    let next_state = if exit_code == 0 {
+        "succeeded"
+    } else {
+        "failed"
+    };
+    let changed = db.execute(
+        "UPDATE jobs SET state=?2, exit_code=?3, ended_at=?4, wake_status=CASE WHEN wake=1 THEN 'pending' ELSE 'none' END
+         WHERE id=?1 AND state IN ('starting', 'running')",
+        params![id, next_state, exit_code, ended_at],
+    )?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    get_job_db(&db, id)
+}
+
+pub(crate) fn settle_job_stopped(
+    state: &Path,
+    id: &str,
+    stopped_by: &str,
+    reason: Option<&str>,
+    ended_at: i64,
+) -> Result<Option<JobRow>> {
+    let db = connect(&state.canonicalize()?)?;
+    let changed = db.execute(
+        "UPDATE jobs SET state='stopped', stopped_by=?2, reason=COALESCE(?3, reason), wake_status='skipped', ended_at=?4
+         WHERE id=?1 AND state IN ('starting', 'running')",
+        params![id, stopped_by, reason, ended_at],
+    )?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    get_job_db(&db, id)
+}
+
+fn get_job_db(db: &Connection, id: &str) -> Result<Option<JobRow>> {
+    Ok(db
+        .query_row(
+            &format!("SELECT {JOB_COLUMNS} FROM jobs WHERE id=?1"),
+            [id],
+            job_from_row,
+        )
+        .optional()?)
+}
+
+pub(crate) fn get_job(state: &Path, id: &str) -> Result<Option<JobRow>> {
+    if !state.join("history.db").exists() {
+        return Ok(None);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    get_job_db(&db, id)
+}
+
+pub(crate) fn resolve_job(
+    state: &Path,
+    reference: &str,
+    session_scope: Option<&str>,
+) -> Result<Option<JobRow>> {
+    if !state.join("history.db").exists() {
+        return Ok(None);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    if let Some(row) = get_job_db(&db, reference)? {
+        return Ok(Some(row));
+    }
+    let matches = if let Some(session_id) = session_scope {
+        let mut stmt = db.prepare(&format!(
+            "SELECT {JOB_COLUMNS} FROM jobs WHERE name=?1 AND session_id=?2 ORDER BY created_at DESC"
+        ))?;
+        let rows = stmt
+            .query_map(params![reference, session_id], job_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    } else {
+        let mut stmt = db.prepare(&format!(
+            "SELECT {JOB_COLUMNS} FROM jobs WHERE name=?1 ORDER BY created_at DESC"
+        ))?;
+        let rows = stmt
+            .query_map([reference], job_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(matches.into_iter().next()),
+        _ => {
+            let candidates = matches
+                .iter()
+                .map(|row| format!("{} ({}, {})", row.id, row.session_id, row.state))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(format!("ambiguous job name '{reference}': {candidates}").into())
+        }
+    }
+}
+
+pub(crate) fn list_jobs(
+    state: &Path,
+    session_filter: Option<&str>,
+    state_filter: Option<&str>,
+) -> Result<Vec<JobRow>> {
+    if !state.join("history.db").exists() {
+        return Ok(Vec::new());
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let mut sql = format!("SELECT {JOB_COLUMNS} FROM jobs WHERE 1=1");
+    let mut owned_params: Vec<String> = Vec::new();
+    if let Some(session_id) = session_filter {
+        owned_params.push(session_id.to_owned());
+        sql.push_str(&format!(" AND session_id=?{}", owned_params.len()));
+    }
+    if let Some(st) = state_filter {
+        owned_params.push(st.to_owned());
+        sql.push_str(&format!(" AND state=?{}", owned_params.len()));
+    }
+    sql.push_str(" ORDER BY created_at DESC, id DESC");
+    let mut stmt = db.prepare(&sql)?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(owned_params.iter()), job_from_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub(crate) fn recover_jobs(state: &Path) -> Result<Vec<JobRow>> {
+    if !state.join("history.db").exists() {
+        return Ok(Vec::new());
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let mut stmt = db.prepare(&format!(
+        "SELECT {JOB_COLUMNS} FROM jobs WHERE state IN ('starting', 'running')"
+    ))?;
+    let rows = stmt
+        .query_map([], job_from_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    let ended_at = crate::schedule::now_millis();
+    for row in &rows {
+        db.execute(
+            "UPDATE jobs SET state='interrupted', reason='进程状态未知', ended_at=?2
+             WHERE id=?1 AND state IN ('starting', 'running')",
+            params![row.id, ended_at],
+        )?;
+    }
+    let mut recovered = Vec::with_capacity(rows.len());
+    for mut row in rows {
+        row.state = "interrupted".into();
+        row.reason = Some("进程状态未知".into());
+        row.ended_at = Some(ended_at);
+        recovered.push(row);
+    }
+    Ok(recovered)
+}
+
+pub(crate) fn pending_job_wakes(state: &Path) -> Result<Vec<JobRow>> {
+    if !state.join("history.db").exists() {
+        return Ok(Vec::new());
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let mut stmt = db.prepare(&format!(
+        "SELECT {JOB_COLUMNS} FROM jobs
+         WHERE wake=1 AND wake_status='pending' AND state IN ('succeeded', 'failed')
+         ORDER BY ended_at ASC, created_at ASC"
+    ))?;
+    let rows = stmt
+        .query_map([], job_from_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub(crate) fn set_job_wake_delivered(state: &Path, id: &str, seq: i64) -> Result<()> {
+    let db = connect(&state.canonicalize()?)?;
+    db.execute(
+        "UPDATE jobs SET wake_status='delivered', wake_seq=?2 WHERE id=?1",
+        params![id, seq],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn set_job_wake_skipped(state: &Path, id: &str) -> Result<()> {
+    let db = connect(&state.canonicalize()?)?;
+    db.execute(
+        "UPDATE jobs SET wake_status='skipped' WHERE id=?1 AND wake_status='pending'",
+        [id],
+    )?;
+    Ok(())
 }
 
 impl History {

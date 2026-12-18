@@ -239,7 +239,7 @@ fn install_praxis(history: &History) -> Result<std::path::PathBuf> {
 
 /// Spawn persistent kernels on a process-lifetime thread so `PR_SET_PDEATHSIG`
 /// tracks daemon termination instead of per-turn `drive` threads returning.
-fn spawn_daemon_child(command: Command) -> io::Result<Child> {
+pub(crate) fn spawn_daemon_child(command: Command) -> io::Result<Child> {
     type SpawnReq = (Command, mpsc::Sender<io::Result<Child>>);
     static SPAWNER: OnceLock<mpsc::Sender<SpawnReq>> = OnceLock::new();
     let tx = SPAWNER.get_or_init(|| {
@@ -760,6 +760,13 @@ impl Kernels {
                         | Request::ScheduleRemove { .. } => {
                             serve_schedule(stream, req, history, hosted)?;
                         }
+                        Request::JobsStart { .. }
+                        | Request::JobsList { .. }
+                        | Request::JobsGet { .. }
+                        | Request::JobsRead { .. }
+                        | Request::JobsStop { .. } => {
+                            serve_jobs(stream, req, history, hosted)?;
+                        }
                         Request::McpTools { server } => {
                             scope.spawn(move || {
                                 let result = mcp
@@ -1016,6 +1023,11 @@ impl Kernels {
                                     | Request::ScheduleAdd { .. }
                                     | Request::ScheduleList
                                     | Request::ScheduleRemove { .. }
+                                    | Request::JobsStart { .. }
+                                    | Request::JobsList { .. }
+                                    | Request::JobsGet { .. }
+                                    | Request::JobsRead { .. }
+                                    | Request::JobsStop { .. }
                                     | Request::WebFetch { .. } => unreachable!(),
                                 })
                             })();
@@ -1667,6 +1679,92 @@ fn serve_schedule(stream: UnixStream, req: Request, history: &History, hosted: b
         )
         .map(|_| json!({})),
         _ => Err(host::failure("invalid", "not a schedule request")),
+    };
+    host::respond(stream, result);
+    Ok(())
+}
+
+fn serve_jobs(stream: UnixStream, req: Request, history: &History, hosted: bool) -> Result<()> {
+    if !hosted {
+        host::respond(
+            stream,
+            Err(host::failure("denied", "jobs requires a daemon")),
+        );
+        return Ok(());
+    }
+    let result = match req {
+        Request::JobsStart {
+            command,
+            name,
+            wake,
+        } => daemon_call::<_, crate::rpc::types::JobInfo>(
+            &history.state,
+            "jobs/start",
+            crate::rpc::types::JobsStartParams {
+                session_id: history.session.clone(),
+                turn_id: history.turn_id().to_owned(),
+                command,
+                name,
+                wake,
+                caller: Some(history.session.clone()),
+                origin: None,
+            },
+        )
+        .and_then(|info| Ok(serde_json::to_value(info)?)),
+        Request::JobsList { session, state } => {
+            daemon_call::<_, crate::rpc::types::JobsListResult>(
+                &history.state,
+                "jobs/list",
+                crate::rpc::types::JobsListParams {
+                    session_id: session,
+                    state,
+                    caller: Some(history.session.clone()),
+                    origin: None,
+                },
+            )
+            .and_then(|res| Ok(serde_json::to_value(res.jobs)?))
+        }
+        Request::JobsGet { id, session } => daemon_call::<_, crate::rpc::types::JobInfo>(
+            &history.state,
+            "jobs/get",
+            crate::rpc::types::JobsGetParams {
+                job_id: id,
+                session_id: session,
+                caller: Some(history.session.clone()),
+                origin: None,
+            },
+        )
+        .and_then(|info| Ok(serde_json::to_value(info)?)),
+        Request::JobsRead {
+            id,
+            offset,
+            limit,
+            tail_bytes,
+        } => daemon_call::<_, crate::rpc::types::JobsReadResult>(
+            &history.state,
+            "jobs/read",
+            crate::rpc::types::JobsReadParams {
+                job_id: id,
+                offset,
+                limit,
+                tail_bytes,
+                caller: Some(history.session.clone()),
+                origin: None,
+            },
+        )
+        .and_then(|res| Ok(serde_json::to_value(res)?)),
+        Request::JobsStop { id } => daemon_call::<_, crate::rpc::types::JobInfo>(
+            &history.state,
+            "jobs/stop",
+            crate::rpc::types::JobsStopParams {
+                job_id: id,
+                stopped_by: Some(format!("model:{}", history.session)),
+                caller: Some(history.session.clone()),
+                origin: None,
+            },
+        )
+        .and_then(|info| Ok(serde_json::to_value(info)?)),
+        _ => Err(host::failure("invalid", "not a jobs request")),
     };
     host::respond(stream, result);
     Ok(())

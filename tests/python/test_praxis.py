@@ -561,6 +561,191 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(listed[0].id, "sched-1")
         self.assertEqual(listed[0].kind, "every")
 
+    async def test_jobs_start_list_get_and_duplicate_error(self):
+        row = {
+            "id": "job-1",
+            "session_id": "s1",
+            "turn_id": "t1",
+            "command": "echo hi",
+            "cwd": "/work",
+            "state": "running",
+            "output_id": "out-1",
+            "wake": True,
+            "wake_status": "pending",
+            "created_at": 1700000000000,
+            "running": True,
+            "name": "build",
+            "pid": 1234,
+        }
+
+        def reply(request):
+            op = request[1]["op"]
+            if op == "jobs.start":
+                return {"result": row}
+            if op == "jobs.list":
+                return {"result": [row]}
+            if op == "jobs.get":
+                return {"result": row}
+            raise AssertionError(op)
+
+        async with FakeHost(reply) as host:
+            job = await praxis.jobs.start("echo hi", name="build", wake=True)
+            listed = await praxis.jobs.list(session="s1", state="running")
+            fetched = await praxis.jobs.get("build", session="s1")
+
+        self.assertIsInstance(job, praxis.Job)
+        self.assertEqual(
+            (job.id, job.name, job.state, job.running, job.wake, job.wake_status),
+            ("job-1", "build", "running", True, True, "pending"),
+        )
+        self.assertEqual(
+            host.requests[0][1],
+            {"op": "jobs.start", "command": "echo hi", "name": "build", "wake": True},
+        )
+        self.assertEqual(
+            host.requests[1][1],
+            {"op": "jobs.list", "session": "s1", "state": "running"},
+        )
+        self.assertEqual(
+            host.requests[2][1],
+            {"op": "jobs.get", "id": "build", "session": "s1"},
+        )
+        self.assertIsInstance(listed[0], praxis.Job)
+        self.assertEqual(listed[0].id, "job-1")
+        self.assertIsInstance(fetched, praxis.Job)
+        self.assertEqual(fetched.output_id, "out-1")
+
+        dup = {"error": {"code": "invalid", "message": "duplicate job name 'build': job-1, job-2"}}
+        async with FakeHost(dup):
+            with self.assertRaises(ValueError) as caught:
+                await praxis.jobs.get("build")
+        self.assertNotIsInstance(caught.exception, praxis.PraxisError)
+        self.assertEqual(str(caught.exception), "duplicate job name 'build': job-1, job-2")
+
+    async def test_job_status_read_and_stop(self):
+        base = {
+            "id": "job-1",
+            "session_id": "s1",
+            "turn_id": "t1",
+            "command": "sleep 60",
+            "cwd": "/work",
+            "state": "running",
+            "output_id": "out-1",
+            "wake": True,
+            "wake_status": "pending",
+            "created_at": 1700000000000,
+            "running": True,
+            "name": "worker",
+            "pid": 1234,
+        }
+        chunk_body = {
+            "text": "tail\n",
+            "nextOffset": 10,
+            "eof": False,
+            "exitCode": None,
+            "running": True,
+        }
+        stopped_body = {
+            **base,
+            "state": "stopped",
+            "running": False,
+            "stopped_by": "s1",
+            "wake_status": "skipped",
+            "exit_code": None,
+            "ended_at": 1700000001000,
+        }
+
+        def reply(request):
+            op = request[1]["op"]
+            if op == "jobs.get":
+                return {"result": base}
+            if op == "jobs.read":
+                return {"result": chunk_body}
+            if op == "jobs.stop":
+                return {"result": stopped_body}
+            raise AssertionError(op)
+
+        job = praxis.Job(**base)
+        async with FakeHost(reply) as host:
+            status = await job.status()
+            chunk = await job.read(offset=4, limit=128)
+            tail = await job.read(limit=64, tail_bytes=32)
+            stopped = await job.stop()
+
+        self.assertIsInstance(status, praxis.Job)
+        self.assertEqual((status.id, status.state, status.running), ("job-1", "running", True))
+        self.assertIsInstance(chunk, praxis.Chunk)
+        self.assertIsInstance(tail, praxis.Chunk)
+        self.assertEqual((chunk.text, tail.nextOffset), ("tail\n", 10))
+        self.assertEqual(host.requests[0][1], {"op": "jobs.get", "id": "job-1"})
+        self.assertEqual(
+            host.requests[1][1],
+            {"op": "jobs.read", "id": "job-1", "offset": 4, "limit": 128},
+        )
+        self.assertEqual(
+            host.requests[2][1],
+            {"op": "jobs.read", "id": "job-1", "offset": 0, "limit": 64, "tail_bytes": 32},
+        )
+        self.assertEqual(host.requests[3][1], {"op": "jobs.stop", "id": "job-1"})
+        self.assertIsInstance(stopped, praxis.Job)
+        self.assertEqual(
+            (stopped.state, stopped.running, stopped.stopped_by, stopped.wake_status),
+            ("stopped", False, "s1", "skipped"),
+        )
+
+    async def test_job_wait_polls_until_terminal(self):
+        running = {
+            "id": "job-1",
+            "session_id": "s1",
+            "turn_id": "t1",
+            "command": "echo done",
+            "cwd": "/work",
+            "state": "running",
+            "output_id": "out-1",
+            "wake": False,
+            "wake_status": "none",
+            "created_at": 1700000000000,
+            "running": True,
+        }
+        finished = {
+            **running,
+            "state": "succeeded",
+            "running": False,
+            "exit_code": 0,
+            "ended_at": 1700000001000,
+        }
+        replies = [{"result": running}, {"result": finished}]
+
+        def reply(_request):
+            return replies.pop(0)
+
+        job = praxis.Job(**running)
+        async with FakeHost(reply) as host:
+            done = await job.wait(timeout=2)
+
+        self.assertIsInstance(done, praxis.Job)
+        self.assertEqual((done.id, done.state, done.running, done.exit_code), ("job-1", "succeeded", False, 0))
+        self.assertEqual(
+            [item[1]["op"] for item in host.requests],
+            ["jobs.get", "jobs.get"],
+        )
+
+    async def test_job_wait_timeout(self):
+        running = {
+            "id": "job-1",
+            "session_id": "s1",
+            "turn_id": "t1",
+            "command": "sleep 60",
+            "cwd": "/work",
+            "state": "running",
+            "output_id": "out-1",
+            "running": True,
+        }
+        async with FakeHost({"result": running}):
+            job = praxis.Job(**running)
+            with self.assertRaises(TimeoutError):
+                await job.wait(timeout=0)
+
 
 if __name__ == "__main__":
     unittest.main()

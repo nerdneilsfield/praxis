@@ -229,6 +229,11 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
     register_blocking(&mut module, "schedule/add", handlers::schedule_add);
     register_blocking_default(&mut module, "schedule/list", handlers::schedule_list);
     register_blocking(&mut module, "schedule/remove", handlers::schedule_remove);
+    register_blocking(&mut module, "jobs/start", handlers::jobs_start);
+    register_blocking_default(&mut module, "jobs/list", handlers::jobs_list);
+    register_blocking(&mut module, "jobs/get", handlers::jobs_get);
+    register_blocking(&mut module, "jobs/read", handlers::jobs_read);
+    register_blocking(&mut module, "jobs/stop", handlers::jobs_stop);
 
     module
         .register_subscription(

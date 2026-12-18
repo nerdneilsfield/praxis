@@ -1494,3 +1494,128 @@ pub struct ScheduleRemoveParams {
     #[serde(default)]
     pub origin: Option<Origin>,
 }
+
+/// Persistent daemon-managed job record returned by `jobs/*`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct JobInfo {
+    pub id: String,
+    pub session_id: String,
+    pub turn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub command: String,
+    pub cwd: String,
+    /// `starting`, `running`, `succeeded`, `failed`, `stopped`, or `interrupted`.
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    pub output_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_by: Option<String>,
+    pub wake: bool,
+    /// `none`, `pending`, `delivered`, or `skipped`.
+    pub wake_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_seq: Option<i64>,
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<i64>,
+    pub running: bool,
+}
+
+/// Parameters for `jobs/start`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct JobsStartParams {
+    pub session_id: String,
+    pub turn_id: String,
+    pub command: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub wake: bool,
+    #[serde(default)]
+    pub caller: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Parameters for `jobs/list`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct JobsListParams {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub caller: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `jobs/list`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct JobsListResult {
+    pub jobs: Vec<JobInfo>,
+}
+
+/// Parameters for `jobs/get`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct JobsGetParams {
+    /// Exact job id or unique name within `session_id` scope.
+    pub job_id: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub caller: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Parameters for `jobs/read`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct JobsReadParams {
+    pub job_id: String,
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default)]
+    pub limit: Option<u64>,
+    /// Read up to this many bytes from the end of the log. Mutually exclusive with a non-zero `offset`.
+    #[serde(default)]
+    pub tail_bytes: Option<u64>,
+    #[serde(default)]
+    pub caller: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `jobs/read`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct JobsReadResult {
+    pub text: String,
+    #[serde(rename = "nextOffset")]
+    pub next_offset: u64,
+    pub eof: bool,
+    pub state: String,
+    #[serde(rename = "exitCode", default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i64>,
+    pub running: bool,
+    pub capped: bool,
+}
+
+/// Parameters for `jobs/stop`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct JobsStopParams {
+    pub job_id: String,
+    #[serde(default)]
+    pub stopped_by: Option<String>,
+    #[serde(default)]
+    pub caller: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}

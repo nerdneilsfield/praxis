@@ -43,6 +43,10 @@ If downloading uncached packages or reading caches outside the sandbox is blocke
 
 `praxis.process.start(command)` runs the command with the session's shell as a background process of this turn and returns a `Process` (`taskId`, `outputId`). It keeps running across calls and is stopped when the turn ends (or with `stop()`). `read(offset=...)` returns a `Chunk` (`text`, `nextOffset`, `eof`, `exitCode`, `running`, `capped`; 8 KiB per read by default; `limit` above 64 KiB is cut to 64 KiB and `capped` is then true; `eof` means the read reached the end of the log so far). `wait(timeout=None)` polls until exit and returns the exit code (`TimeoutError` on timeout); `stop()` returns the exit code. From Bash: `praxis host process start|read|stop`.
 
+## Persistent jobs (daemon)
+
+For work that must outlive the current turn, use `praxis.jobs.start(command, *, name=None, wake=False)` (requires daemon). It runs under the session's effective sandbox and environment, is owned by the daemon, and survives turn completion. `jobs.list(session=None, state=None)` lists jobs; `jobs.get(ref, session=None)` resolves by exact id or unique name (ambiguous names raise `ValueError` with candidates). A `Job` handle provides `status()`, `read(offset=0, limit=None, tail_bytes=None)` (returns `Chunk`; `tail_bytes` reads from the end on a UTF-8 boundary and cannot be combined with a non-zero `offset`), `wait(timeout=None)` (returns terminal `Job`), and `stop()` (kills the process group, records `stopped_by`, skips automatic wake). Setting `wake=True` queues a concise wakeup summary to the session once on natural exit (retried while busy). States: `starting`, `running`, `succeeded`, `failed`, `stopped`, `interrupted`. From Bash: `praxis host jobs start|list|get|read|stop`.
+
 ```python
 import asyncio
 job = await praxis.process.start("for i in 1 2 3; do echo step $i; sleep 1; done")

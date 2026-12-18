@@ -216,6 +216,39 @@ pub(crate) enum Request {
     },
     #[serde(rename = "process.stop")]
     ProcessStop { id: String },
+    #[serde(rename = "jobs.start")]
+    JobsStart {
+        command: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        wake: bool,
+    },
+    #[serde(rename = "jobs.list")]
+    JobsList {
+        #[serde(default)]
+        session: Option<String>,
+        #[serde(default)]
+        state: Option<String>,
+    },
+    #[serde(rename = "jobs.get")]
+    JobsGet {
+        id: String,
+        #[serde(default)]
+        session: Option<String>,
+    },
+    #[serde(rename = "jobs.read")]
+    JobsRead {
+        id: String,
+        #[serde(default)]
+        offset: u64,
+        #[serde(default)]
+        limit: Option<u64>,
+        #[serde(default)]
+        tail_bytes: Option<u64>,
+    },
+    #[serde(rename = "jobs.stop")]
+    JobsStop { id: String },
     #[serde(rename = "session.context")]
     SessionContext,
     #[serde(rename = "session.fold")]
@@ -352,6 +385,9 @@ pub enum Action {
     /// Start, read and stop background processes owned by this turn
     #[command(subcommand)]
     Process(Process),
+    /// Start, inspect, read and stop daemon-managed persistent jobs
+    #[command(subcommand)]
+    Jobs(Jobs),
     /// List or read skills
     Skills {
         #[command(subcommand)]
@@ -408,6 +444,41 @@ pub enum Process {
         /// Maximum bytes to read (capped at 64 KiB)
         #[arg(long)]
         limit: Option<u64>,
+    },
+    Stop {
+        id: String,
+    },
+}
+#[derive(Subcommand)]
+pub enum Jobs {
+    Start {
+        command: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value_t = false)]
+        wake: bool,
+    },
+    List {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        state: Option<String>,
+    },
+    Get {
+        id: String,
+        #[arg(long)]
+        session: Option<String>,
+    },
+    Read {
+        id: String,
+        #[arg(long, default_value_t = 0)]
+        offset: u64,
+        /// Maximum bytes to read (capped at 64 KiB)
+        #[arg(long)]
+        limit: Option<u64>,
+        /// Read up to this many bytes from the end of the log
+        #[arg(long)]
+        tail_bytes: Option<u64>,
     },
     Stop {
         id: String,
@@ -634,6 +705,7 @@ pub(crate) fn failure(code: &'static str, message: impl Into<String>) -> Box<dyn
 pub(crate) fn code_of(message: &str) -> &'static str {
     if message.starts_with("unknown skill ")
         || message.starts_with("unknown process task ")
+        || message.starts_with("unknown job ")
         || message.starts_with("unknown MCP server ")
         || message.starts_with("unknown todo id ")
         || message == "Query returned no rows"
@@ -644,6 +716,10 @@ pub(crate) fn code_of(message: &str) -> &'static str {
         || message.contains("is not a user message of this session")
         || message == "process.read limit must be positive"
         || message == "process.start requires a command string"
+        || message == "jobs.read limit must be positive"
+        || message.starts_with("jobs.read tail_bytes ")
+        || message.starts_with("jobs.start requires ")
+        || message.starts_with("ambiguous job name ")
         || message.starts_with("process task id must be")
         || message.starts_with("invalid host request: ")
         || message.starts_with("web.fetch ")
@@ -811,6 +887,29 @@ fn to_request(action: Action) -> Result<Request> {
         },
         Action::Schedule(Schedule::List) => Request::ScheduleList,
         Action::Schedule(Schedule::Rm { id }) => Request::ScheduleRemove { id },
+        Action::Jobs(Jobs::Start {
+            command,
+            name,
+            wake,
+        }) => Request::JobsStart {
+            command,
+            name,
+            wake,
+        },
+        Action::Jobs(Jobs::List { session, state }) => Request::JobsList { session, state },
+        Action::Jobs(Jobs::Get { id, session }) => Request::JobsGet { id, session },
+        Action::Jobs(Jobs::Read {
+            id,
+            offset,
+            limit,
+            tail_bytes,
+        }) => Request::JobsRead {
+            id,
+            offset,
+            limit,
+            tail_bytes,
+        },
+        Action::Jobs(Jobs::Stop { id }) => Request::JobsStop { id },
         Action::Web(Web::Fetch { url, raw }) => Request::WebFetch { url, raw },
         Action::Sleep { seconds } => Request::Sleep {
             duration: (seconds * 1000.0) as u64,

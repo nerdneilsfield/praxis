@@ -492,6 +492,38 @@ pub fn document() -> Value {
     let r = generator.subschema_for::<types::EmptyResult>().to_value();
     add("schedule/remove", p, r);
 
+    let p = generator
+        .subschema_for::<types::JobsStartParams>()
+        .to_value();
+    let r = generator.subschema_for::<types::JobInfo>().to_value();
+    add("jobs/start", p, r);
+
+    let p = generator
+        .subschema_for::<types::JobsListParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::JobsListResult>()
+        .to_value();
+    add("jobs/list", p, r);
+
+    let p = generator.subschema_for::<types::JobsGetParams>().to_value();
+    let r = generator.subschema_for::<types::JobInfo>().to_value();
+    add("jobs/get", p, r);
+
+    let p = generator
+        .subschema_for::<types::JobsReadParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::JobsReadResult>()
+        .to_value();
+    add("jobs/read", p, r);
+
+    let p = generator
+        .subschema_for::<types::JobsStopParams>()
+        .to_value();
+    let r = generator.subschema_for::<types::JobInfo>().to_value();
+    add("jobs/stop", p, r);
+
     let subscriptions = json!({
         "session/subscribe": {
             "unsubscribe": "session/unsubscribe",

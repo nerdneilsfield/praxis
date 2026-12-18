@@ -405,6 +405,86 @@ class process:
         return _take(Process, started)
 
 
+@dataclass
+class Job:
+    """由 daemon 托管的持久作业，可跨回合查询、读取日志和停止。"""
+
+    id: str
+    session_id: str
+    turn_id: str
+    command: str
+    cwd: str
+    state: str
+    output_id: str
+    wake: bool = False
+    wake_status: str = "none"
+    created_at: int = 0
+    running: bool = False
+    name: str | None = None
+    pid: int | None = None
+    exit_code: int | None = None
+    reason: str | None = None
+    stopped_by: str | None = None
+    wake_seq: int | None = None
+    started_at: int | None = None
+    ended_at: int | None = None
+
+    async def status(self):
+        """从 daemon 刷新作业状态，返回最新 Job。"""
+        return _take(Job, await _call("jobs.get", id=self.id))
+
+    async def read(self, *, offset=0, limit=None, tail_bytes=None):
+        """读取从字节 offset 起的输出，或用 tail_bytes 读取尾部（与非零 offset 互斥），返回 Chunk。"""
+        return _take(
+            Chunk,
+            await _call(
+                "jobs.read",
+                id=self.id,
+                offset=offset,
+                limit=limit,
+                tail_bytes=tail_bytes,
+            ),
+        )
+
+    async def wait(self, *, timeout=None):
+        """轮询作业状态直到进入终态，返回终态 Job。超时抛出 TimeoutError。"""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            current = await self.status()
+            if not current.running:
+                return current
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("jobs.wait timed out")
+            await asyncio.sleep(_POLL_SECONDS)
+
+    async def stop(self):
+        """停止作业进程组并返回最新 Job。"""
+        return _take(Job, await _call("jobs.stop", id=self.id))
+
+
+class jobs:
+    """由 daemon 托管、跨回合存活的持久作业。"""
+
+    @staticmethod
+    async def start(command, *, name=None, wake=False):
+        """在当前会话的沙箱与工作目录启动持久作业，返回 Job。"""
+        return _take(
+            Job,
+            await _call("jobs.start", command=command, name=name, wake=wake),
+        )
+
+    @staticmethod
+    async def list(*, session=None, state=None):
+        """列出持久作业，可按会话或状态筛选。"""
+        rows = await _call("jobs.list", session=session, state=state)
+        return [_take(Job, row) for row in rows]
+
+    @staticmethod
+    async def get(ref, *, session=None):
+        """按 ID 或唯一名称查询持久作业；重名会抛出 ValueError 并列出候选。"""
+        return _take(Job, await _call("jobs.get", id=ref, session=session))
+
+
 class mcp:
     """已启用的 MCP 服务。"""
 
