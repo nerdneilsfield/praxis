@@ -748,7 +748,7 @@ impl App {
                 tab.rendered
                     .spans
                     .get(i)
-                    .is_some_and(|&(start, _)| start >= top && start < bottom)
+                    .is_some_and(|&(start, len)| start + len.max(1) > top && start < bottom)
             })
             .last()
             .unwrap_or(last);
@@ -809,7 +809,7 @@ impl App {
         else {
             return;
         };
-        let Some(index) = tab.rendered.cell_at(row) else {
+        let Some(index) = tab.rendered.cell_at(row, &tab.cells) else {
             return;
         };
         let key = tab.cells.get(index).and_then(|cell| match cell {

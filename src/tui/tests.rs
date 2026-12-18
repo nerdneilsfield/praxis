@@ -4149,6 +4149,16 @@ fn inline_expand_shows_the_latest_call_in_a_pager_and_keeps_the_draft() {
 }
 
 #[test]
+fn fullscreen_stream_is_visible_before_the_turn_finishes() {
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    app.busy = true;
+    delta(&mut app, "STREAM-IN-PROGRESS");
+    let (rows, _) = timeline_text(&mut app, 80, 30);
+    assert!(dense(&rows).contains("STREAM-IN-PROGRESS"), "{rows:?}");
+}
+
+#[test]
 fn a_trailing_success_group_opens_its_calls_and_each_call_is_found_on_its_own() {
     // The group before the reply is the last one, so it is the "open" group
     // the timeline keeps rebuilding; then a reply follows and a new group
@@ -4179,7 +4189,9 @@ fn a_trailing_success_group_opens_its_calls_and_each_call_is_found_on_its_own() 
             json!({"call_id": call, "output": json!({"exitCode": 0, "output": format!("out {call}")}).to_string()}),
         ));
     }
-    // The tail: three successes and nothing after them.
+    // A folded thought after the third success must not take the heading's click.
+    app.cells.push(Cell::Reasoning("next step".into()));
+    app.busy = true;
     let (text, _) = timeline_text(&mut app, 80, 30);
     assert!(dense(&text).contains("3次调用"), "{text:#?}");
     // Open the first of the three by keyboard: Enter on the selected one.
@@ -4236,7 +4248,7 @@ fn a_trailing_success_group_opens_its_calls_and_each_call_is_found_on_its_own() 
     let top = app.timeline.scroll.min(app.timeline.max);
     let at_cell = app.tabs()[app.active()]
         .rendered
-        .cell_at(first_row - 1 + top);
+        .cell_at(first_row - 1 + top, &app.cells);
     click(
         &mut app,
         MouseEventKind::Down(MouseButton::Left),

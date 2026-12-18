@@ -3399,15 +3399,19 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
                     .rposition(|cell| matches!(cell, Cell::User { .. }))
             })
     });
-    if let Some((index, offset)) = target.map(|i| (i, 0)).or(anchor)
+    if let Some(index) = target
+        && let Some(&(row, _)) = rendered.spans.get(index)
+    {
+        app.timeline.scroll = row;
+    } else if let Some((index, offset)) = anchor
         && let Some(&row) = rendered.starts.get(index)
     {
-        let end = rendered
-            .starts
-            .get(index + 1)
+        let end = rendered.starts[index + 1..]
+            .iter()
+            .find(|&&next| next > row)
             .copied()
-            .unwrap_or(rendered.rows);
-        app.timeline.scroll = (row + offset).min(end.saturating_sub(1)).max(row);
+            .unwrap_or(usize::MAX);
+        app.timeline.scroll = (row + offset).min(end.saturating_sub(1));
     }
     draw_pager(
         &mut app.timeline,
@@ -3433,17 +3437,12 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
     // The record the keyboard selects: its bar becomes a `›` on every row
     // it has on screen, so the selection shows without colour too.
     if let Some(index) = app.body
-        && let Some(&start) = rendered.starts.get(index)
+        && let Some(&(start, len)) = rendered.spans.get(index)
     {
-        let end = rendered
-            .starts
-            .get(index + 1)
-            .copied()
-            .unwrap_or(rendered.rows);
-        // Starts are wrapped screen rows, not indices into the logical lines.
+        let end = start + len.max(1);
         for row in start.max(top)..end.min(top + usize::from(body.height)) {
             let marker = &mut buffer[(body.x, body.y + (row - top) as u16)];
-            if marker.symbol() == "┃" {
+            if marker.symbol() == "┃" || marker.symbol() == "▸" {
                 marker.set_symbol("›").set_style(theme::accent());
             }
         }
@@ -4090,6 +4089,7 @@ pub struct Timeline {
     slots: Vec<(usize, ImageRef)>,
     rows: usize,
     stable: usize,
+    stable_cells: usize,
 }
 impl Timeline {
     pub fn anchor(&self, scroll: usize) -> Option<(usize, usize)> {
@@ -4105,10 +4105,16 @@ impl Timeline {
 
     /// The cell that owns `row`: the one whose rows cover it. The line of a
     /// folded group belongs to its last call, which the heading names.
-    pub fn cell_at(&self, row: usize) -> Option<usize> {
-        self.spans.iter().rposition(|&(start, len)| {
-            start == row || (len > 0 && row > start && row < start + len)
-        })
+    pub fn cell_at(&self, row: usize, cells: &[Cell]) -> Option<usize> {
+        self.spans
+            .iter()
+            .rposition(|&(start, len)| row >= start && row < start + len)
+            .or_else(|| {
+                self.starts
+                    .iter()
+                    .zip(cells)
+                    .rposition(|(&start, cell)| start == row && matches!(cell, Cell::Exec(_)))
+            })
     }
 
     fn prepare(&mut self, tab: &Tab, frame: usize, pics: Option<&pictures::Pictures>) {
@@ -4116,7 +4122,8 @@ impl Timeline {
         let height = pics.map(|_| height);
         self.lines.truncate(self.stable);
         self.heights.truncate(self.stable);
-        self.spans.truncate(self.starts.len());
+        self.starts.truncate(self.stable_cells);
+        self.spans.truncate(self.stable_cells);
         let cells = &tab.cells[self.starts.len()..];
         let mut at = 0usize;
         while at < cells.len() {
@@ -4132,7 +4139,7 @@ impl Timeline {
                 break;
             }
             if group > 0 {
-                self.group(&cells[at..at + group], None, tab, width, height, true);
+                self.group(&cells[at..at + group], None, tab, width, height);
                 at += group;
                 continue;
             }
@@ -4144,16 +4151,12 @@ impl Timeline {
                 Cell::Exec(_) => cell.lines(width, height, detail_of(detail, open), open),
                 _ => cell.lines(width, height, detail, false),
             };
-            let len = lines
-                .iter()
-                .map(|line| usize::from(cell::height(line, width)))
-                .sum::<usize>();
             self.lines.extend(lines);
             let heights = line_heights(&self.lines[first..], width);
             self.rows += heights.iter().map(|&h| usize::from(h)).sum::<usize>();
             self.heights.extend(heights);
             self.starts.push(start);
-            self.spans.push((start, len));
+            self.spans.push((start, self.rows - start));
             if let (Some(pics), Cell::User { images, .. } | Cell::Pictures(images)) = (pics, cell) {
                 for image in images {
                     let (_, n) = pics.inline(image, width.saturating_sub(5));
@@ -4166,38 +4169,34 @@ impl Timeline {
             at += 1;
         }
         self.stable = self.lines.len();
+        self.stable_cells = self.starts.len();
+        // The live group needs hit targets every frame, but must not advance
+        // the stable row count until the group is closed.
+        if detail == Detail::Summary && (at < cells.len() || tab.running.is_some()) {
+            let stable_rows = self.rows;
+            self.group(&cells[at..], tab.running.as_ref(), tab, width, height);
+            self.rows = stable_rows;
+        }
+        let live = self.lines.len();
         if !tab.thinking().is_empty() {
             self.lines.extend(cell::reasoning(tab.thinking(), detail));
         }
         if tab.streaming() {
             self.lines.extend(tail(tab, width, height));
         }
-        let rest = &cells[at..];
-        if detail == Detail::Summary {
-            let group = cell::activity_len(rest);
-            // The heading speaks for the settled calls and the running one.
-            if group > 0 || tab.running.is_some() {
-                self.group(
-                    &rest[..group.min(rest.len())],
-                    tab.running.as_ref(),
-                    tab,
-                    width,
-                    height,
-                    false,
-                );
-            }
-        } else if let Some(running) = &tab.running {
+        if detail != Detail::Summary
+            && let Some(running) = &tab.running
+        {
             self.lines.extend(running.lines(width, detail, frame));
-            self.heights
-                .extend(line_heights(&self.lines[self.stable..], width));
         }
+        self.heights
+            .extend(line_heights(&self.lines[live..], width));
     }
 
     /// A success group: its heading on one line, then the calls the user
     /// opened on their own rows under it. `starts` and `spans` get one entry
     /// per member; a member with rows of its own is the one a click on
     /// those rows finds.
-    #[allow(clippy::too_many_arguments)]
     fn group(
         &mut self,
         cells: &[Cell],
@@ -4205,7 +4204,6 @@ impl Timeline {
         tab: &Tab,
         width: u16,
         height: Option<u16>,
-        record: bool,
     ) {
         let start = self.rows;
         let first = self.lines.len();
@@ -4214,11 +4212,10 @@ impl Timeline {
         let head_heights = line_heights(&self.lines[first..], width);
         let head_rows: usize = head_heights.iter().map(|&h| usize::from(h)).sum();
         self.heights.extend(head_heights);
-        if record {
-            self.starts.extend(std::iter::repeat_n(start, cells.len()));
-            self.spans
-                .extend(std::iter::repeat_n((start, 0), cells.len()));
-        }
+        self.starts.extend(std::iter::repeat_n(start, cells.len()));
+        let base = self.spans.len();
+        self.spans
+            .extend(std::iter::repeat_n((start, 0), cells.len()));
         let mut row = start + head_rows;
         for (index, cell) in cells.iter().enumerate() {
             let Cell::Exec(exec) = cell else { continue };
@@ -4227,17 +4224,11 @@ impl Timeline {
             }
             let first = self.lines.len();
             let lines = cell.lines(width, height, Detail::Light, true);
-            let len = lines
-                .iter()
-                .map(|line| usize::from(cell::height(line, width)))
-                .sum::<usize>();
             self.lines.extend(lines);
-            self.heights
-                .extend(line_heights(&self.lines[first..], width));
-            if record {
-                let at = self.spans.len() - cells.len() + index;
-                self.spans[at] = (row, len);
-            }
+            let heights = line_heights(&self.lines[first..], width);
+            let len = heights.iter().map(|&h| usize::from(h)).sum::<usize>();
+            self.heights.extend(heights);
+            self.spans[base + index] = (row, len);
             row += len;
         }
         self.rows = row;
