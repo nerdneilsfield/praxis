@@ -683,9 +683,12 @@ rtk proxy git diff --check
 
 - **当前状态**。已授权分批实施、独立 worktree 并行和本地合并。交付后由执行方通过 Rex 通知主代理。未授权发布、推送或改动运行中的服务。
 - **J1–J4 · 进行中**。作业、日志、进度、通知和重试时间已合入。飞书主分支 `npm run typecheck` 及本地 daemon 联调在内的 112 项测试通过。Linux 父进程退出行为、飞书真机未验。
-- **J5、H3 · 进行中**。归档与历史分叉已合入。主分支 `--test rpc` 31 项通过，Python 分叉测试已按实际返回值校验 through_seq。产物客户端与分叉边界联合验收进行中。
+- **J5、H3 · 进行中**。归档与历史分叉已合入。主分支 `--test rpc` 31 项通过，Python 分叉测试已按实际返回值校验 through_seq。CLI、TUI 和飞书产物入口已合入。分叉前后的产物隔离测试通过，飞书使用真实 daemon 与模拟通道，未实测上传。
 - **I4 · 进行中**。图表折叠、源码浏览与保存已合入。PNG、SVG 图形导出尚未交付。
 - **恢复方式**。先检查两仓库的 `rtk git status -sb`、目标文件 diff 与最近提交。确认所需基线仍存在。已经由其他改动满足的条目直接复验并记录，跳过重复开发。已有未提交改动有依赖时验证拟提交子集，不能提交缺少依赖的局部片段。
 - **执行记录**。每次只实施一个独立行为。若接口拼写调整，在该条下记实际入口和变化原因，不需要补函数体或内部算法。在本节追加一行“编号 · 状态 · 已验收行为 · 命令或人工输入与实际结果 · 剩余限制”。状态取待实施、进行中、已验证、阻塞。依赖项未通过时不推进其下游。授权实施后按表中边界核对差异、仅暂存相关路径或片段并本地提交，未授权实施时不执行这些步骤。
 - **文档同步**。接口随实现更新 `docs/design/{rpc,bridge,python,agents,orchestration}.md` 中涉及的部分；TUI 更新 F1 和 `docs/cli-and-tui.md`。模型可调用能力写入 `src/skills/builtin/` 下的 praxis-python、praxis-host、praxis-agents 或对应 Skill，说明输入、返回值、生命周期、如何找回和最短可运行示例。系统提示只放发现入口。
 - **参考定位**。Codex 的 app-server 与 thread_events 用于重连和多端状态，OpenCode v2 的 session/inbox 与 diff 用于投递和区间，Grok Build 的 compaction-transcript、hunk-tracker 和 mermaid 用于档案和图表，jcode 用于终端媒体与复制，Prime Agent 用于队列和后台任务，OpenHands 的 group-events 与 step-disclosure 用于局部展开。按具体任务比对并复用 Praxis 现有实现。
+
+- **U1、U2、U5、G2、A4、W1 · 进行中**。已合入布局、配色、会话预览、区间差异、已读进度及定时运行历史。W1 用 v17，A4 用 v18。49df3e4 的库、agents、python_lib、rpc、tui、undo 六组共 412 项通过，短屏菜单覆盖 5、7、8、10 行。浅色真机与双端已读尚未人工验收。
+- **I1、I2、U3、U4 · 进行中**。I1 后端 fa9ded8 已合入。Antigravity 负责表单和面板终端接入，OpenCode 负责四档输出和阅读交互，飞书分支接入交互卡片。交付后复验跨端单次回答及刷新保留输入。
