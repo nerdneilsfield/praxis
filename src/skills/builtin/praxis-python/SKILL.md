@@ -52,6 +52,12 @@ For work that must outlive the current turn, use `praxis.jobs.start(command, *, 
 - `await praxis.progress(label, *, current=None, total=None, key=None)` reports the current execution's progress in place (`TurnProgress.progress`). Omit `total` when unknown; stale updates from an earlier execution are ignored, and progress clears on retry, completion, cancellation, or next execution.
 - `await praxis.notify(text, *, level="info")` appends a replayable `session_notice` event (`level`: `"info"`, `"warn"`, or `"error"`) without adding a user message or triggering a model request.
 
+## Artifacts and published results
+
+- `await praxis.artifacts.add(source, *, name=None, mime=None)` archives an immutable copy of a path or `bytes` and returns an `Artifact` (`id`, `session_id`, `turn_id`, `name`, `mime`, `size`, `sha256`, `created_at`). Paths are read inside Python under the interpreter sandbox; the host never reads arbitrary paths. Later edits to the source file do not alter the archived copy.
+- `await praxis.artifacts.list(session=None, turn_id=None)` returns metadata only (no file bytes). `await praxis.artifacts.get(ref, session=None)` returns one `Artifact`. `await artifact.read(offset=0, limit=None)` returns an `ArtifactChunk` (`data` as `bytes`, `nextOffset`, `eof`, `size`, `mime`, `name`, `sha256`, `capped`, `.text()`). Single reads are capped at 64 KiB.
+- `await praxis.publish(title, *, text="", files=())` archives any file entries (`Artifact`, path, `bytes`, or `(source, name)`) and records a `PublishedResult` with a `result_published` lifecycle event.
+
 ```python
 import asyncio
 job = await praxis.process.start("for i in 1 2 3; do echo step $i; sleep 1; done")

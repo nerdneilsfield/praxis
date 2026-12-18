@@ -5268,6 +5268,104 @@ pub(crate) fn job_stop_op(
         .unwrap_or(existing))
 }
 
+const ARTIFACT_MAX_READ_BYTES: usize = 64 * 1024;
+
+pub(crate) fn artifact_list_op(
+    svc: &Service,
+    session_id: &str,
+    turn_id: Option<&str>,
+) -> std::result::Result<Vec<history::ArtifactRow>, OpError> {
+    history::list_artifacts(&svc.state, session_id, turn_id).map_err(OpError::classify)
+}
+
+pub(crate) fn artifact_get_op(
+    svc: &Service,
+    reference: &str,
+    session_scope: Option<&str>,
+    caller: Option<&str>,
+    from_origin: bool,
+) -> std::result::Result<history::ArtifactRow, OpError> {
+    use crate::rpc::types::RpcErrorCode;
+    if reference.trim().is_empty() {
+        return Err(OpError::new(
+            RpcErrorCode::Invalid,
+            "artifacts ref must not be empty",
+        ));
+    }
+    if session_scope.is_none()
+        && let Some(caller) = caller.filter(|s| !s.is_empty())
+        && let Some(own) =
+            history::get_artifact(&svc.state, caller, reference).map_err(OpError::classify)?
+    {
+        return Ok(own);
+    }
+    match history::find_artifact(&svc.state, reference, session_scope) {
+        Ok(Some(row)) => Ok(row),
+        Ok(None) => Err(OpError::new(
+            RpcErrorCode::NotFound,
+            format!("unknown artifact {reference}"),
+        )),
+        Err(err) => {
+            let msg = err.to_string();
+            if from_origin && msg.starts_with("ambiguous artifact id ") {
+                return Err(OpError::new(
+                    RpcErrorCode::Invalid,
+                    "artifact id is ambiguous; specify session_id",
+                ));
+            }
+            let code = if msg.starts_with("ambiguous artifact id ") {
+                RpcErrorCode::Invalid
+            } else {
+                RpcErrorCode::Failed
+            };
+            Err(OpError::new(code, msg))
+        }
+    }
+}
+
+pub(crate) fn artifact_read_op(
+    svc: &Service,
+    row: history::ArtifactRow,
+    offset: u64,
+    limit: Option<u64>,
+) -> std::result::Result<crate::rpc::types::ArtifactReadResult, OpError> {
+    use crate::rpc::types::RpcErrorCode;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::io::{Read, Seek, SeekFrom};
+    let requested = limit.unwrap_or(ARTIFACT_MAX_READ_BYTES as u64);
+    if requested == 0 {
+        return Err(OpError::new(
+            RpcErrorCode::Invalid,
+            "artifacts.read limit must be positive",
+        ));
+    }
+    let capped = requested > ARTIFACT_MAX_READ_BYTES as u64;
+    let max_bytes = requested.min(ARTIFACT_MAX_READ_BYTES as u64);
+    let mut file = fs::File::open(svc.state.join(&row.path)).map_err(OpError::classify)?;
+    let size = file.metadata().map_err(OpError::classify)?.len();
+    let start = offset.min(size);
+    file.seek(SeekFrom::Start(start))
+        .map_err(OpError::classify)?;
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(max_bytes)
+        .read_to_end(&mut bytes)
+        .map_err(OpError::classify)?;
+    let next_offset = start + bytes.len() as u64;
+    Ok(crate::rpc::types::ArtifactReadResult {
+        id: row.id,
+        session_id: row.session_id,
+        name: row.name,
+        mime: row.mime,
+        size,
+        sha256: row.sha256,
+        data: STANDARD.encode(&bytes),
+        next_offset,
+        eof: next_offset >= size,
+        capped,
+    })
+}
+
 fn schedule_error_is_transient(err: &impl std::fmt::Display) -> bool {
     let classified = OpError::classify(err);
     matches!(

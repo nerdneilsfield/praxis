@@ -1,9 +1,11 @@
 """Fake-host checks for the embedded praxis library."""
 
 import asyncio
+import base64
 import json
 import os
 import socket
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -797,6 +799,190 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
                         await call()
                 self.assertNotIsInstance(caught.exception, praxis.PraxisError)
                 self.assertEqual(str(caught.exception), message)
+
+    async def test_artifacts_add_reads_path_and_bytes(self):
+        row = {
+            "id": "art-1",
+            "session_id": "s1",
+            "turn_id": "t1",
+            "name": "report.bin",
+            "mime": "application/octet-stream",
+            "size": 11,
+            "sha256": "abc",
+            "created_at": 1700000000000,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.bin"
+            raw = b"hello\x00world"
+            path.write_bytes(raw)
+            async with FakeHost({"result": row}) as host:
+                from_path = await praxis.artifacts.add(path)
+                from_bytes = await praxis.artifacts.add(
+                    b"hi", name="note.txt", mime="text/plain"
+                )
+
+        self.assertIsInstance(from_path, praxis.Artifact)
+        self.assertIsInstance(from_bytes, praxis.Artifact)
+        self.assertEqual(
+            (from_path.id, from_path.session_id, from_path.name, from_path.size),
+            ("art-1", "s1", "report.bin", 11),
+        )
+        self.assertEqual(
+            host.requests[0][1],
+            {
+                "op": "artifacts.add",
+                "data": base64.b64encode(raw).decode("ascii"),
+                "name": "report.bin",
+            },
+        )
+        self.assertEqual(
+            host.requests[1][1],
+            {
+                "op": "artifacts.add",
+                "data": base64.b64encode(b"hi").decode("ascii"),
+                "name": "note.txt",
+                "mime": "text/plain",
+            },
+        )
+
+    async def test_artifacts_list_get_and_read(self):
+        row = {
+            "id": "art-1",
+            "session_id": "s1",
+            "turn_id": "t1",
+            "name": "note.txt",
+            "mime": "text/plain",
+            "size": 12,
+            "sha256": "abc",
+            "created_at": 1700000000000,
+        }
+        raw = "你好".encode("utf-8")
+        chunk_row = {
+            "id": "art-1",
+            "session_id": "s1",
+            "name": "note.txt",
+            "mime": "text/plain",
+            "sha256": "abc",
+            "data": base64.b64encode(raw).decode("ascii"),
+            "nextOffset": 6,
+            "eof": False,
+            "size": 12,
+            "capped": True,
+        }
+
+        def reply(request):
+            op = request[1]["op"]
+            if op == "artifacts.list":
+                return {"result": [row]}
+            if op == "artifacts.get":
+                return {"result": row}
+            if op == "artifacts.read":
+                return {"result": chunk_row}
+            raise AssertionError(op)
+
+        async with FakeHost(reply) as host:
+            listed = await praxis.artifacts.list(session="s1", turn_id="t1")
+            fetched = await praxis.artifacts.get("art-1", session="s1")
+            chunk = await fetched.read(offset=2, limit=6)
+
+        self.assertEqual(
+            host.requests[0][1],
+            {"op": "artifacts.list", "session": "s1", "turn_id": "t1"},
+        )
+        self.assertEqual(
+            host.requests[1][1],
+            {"op": "artifacts.get", "ref": "art-1", "session": "s1"},
+        )
+        self.assertEqual(
+            host.requests[2][1],
+            {
+                "op": "artifacts.read",
+                "ref": "art-1",
+                "session": "s1",
+                "offset": 2,
+                "limit": 6,
+            },
+        )
+        self.assertEqual(len(listed), 1)
+        self.assertIsInstance(listed[0], praxis.Artifact)
+        self.assertIsInstance(fetched, praxis.Artifact)
+        self.assertEqual((listed[0].id, fetched.id), ("art-1", "art-1"))
+        self.assertIsInstance(chunk, praxis.ArtifactChunk)
+        self.assertIsInstance(chunk.data, bytes)
+        self.assertEqual(chunk.data, raw)
+        self.assertEqual(chunk.text(), "你好")
+        self.assertEqual(
+            (chunk.nextOffset, chunk.eof, chunk.capped, chunk.size),
+            (6, False, True, 12),
+        )
+
+    async def test_publish_builds_entries_and_returns_published_result(self):
+        art_row = {
+            "id": "art-1",
+            "session_id": "s1",
+            "turn_id": "t1",
+            "name": "existing.txt",
+            "mime": "text/plain",
+            "size": 5,
+            "sha256": "abc",
+            "created_at": 1700000000000,
+        }
+        published_row = {
+            "id": "pub-1",
+            "session_id": "s1",
+            "turn_id": "t1",
+            "title": "汇总",
+            "text": "已完成",
+            "artifacts": [art_row],
+            "created_at": 1700000000001,
+        }
+        existing = praxis.Artifact(
+            id="art-1", session_id="s1", size=5, name="existing.txt"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "data.bin"
+            path.write_bytes(b"\x01\x02")
+            async with FakeHost({"result": published_row}) as host:
+                result = await praxis.publish(
+                    "汇总",
+                    text="已完成",
+                    files=[existing, path, (b"# hi", "a.md")],
+                )
+
+        self.assertEqual(
+            host.requests[0][1],
+            {
+                "op": "publish",
+                "title": "汇总",
+                "text": "已完成",
+                "files": [
+                    {"ref": "art-1"},
+                    {
+                        "data": base64.b64encode(b"\x01\x02").decode("ascii"),
+                        "name": "data.bin",
+                    },
+                    {
+                        "data": base64.b64encode(b"# hi").decode("ascii"),
+                        "name": "a.md",
+                    },
+                ],
+            },
+        )
+        self.assertIsInstance(result, praxis.PublishedResult)
+        self.assertEqual(
+            (
+                result.id,
+                result.session_id,
+                result.turn_id,
+                result.title,
+                result.text,
+                result.created_at,
+            ),
+            ("pub-1", "s1", "t1", "汇总", "已完成", 1700000000001),
+        )
+        self.assertEqual(len(result.artifacts), 1)
+        self.assertIsInstance(result.artifacts[0], praxis.Artifact)
+        self.assertEqual(result.artifacts[0].id, "art-1")
 
 
 if __name__ == "__main__":
