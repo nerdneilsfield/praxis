@@ -89,6 +89,7 @@ pub enum Command {
     },
     /// `/effort` without a level: show it.
     Effort,
+    Palette,
     Help,
     Version,
     Quit,
@@ -377,6 +378,7 @@ pub fn parse(input: &str) -> Result<Command> {
                 .transpose()
                 .map(|command| command.map_or(Command::Login, Command::Auth))
         }
+        "/palette" => bare(Command::Palette),
         "/help" => bare(Command::Help),
         "/doctor" => bare(Command::Query(Query::Doctor)),
         "/images" if arg.is_empty() => Ok(Command::Images(None)),
@@ -552,6 +554,26 @@ pub fn parse(input: &str) -> Result<Command> {
 }
 
 impl Command {
+    pub fn needs_daemon(&self) -> bool {
+        matches!(
+            self,
+            Command::Message(_)
+                | Command::Turn(_)
+                | Command::Control(_)
+                | Command::Steer(_)
+                | Command::Redirect(_)
+                | Command::QueueEdit { .. }
+                | Command::Requeue { .. }
+                | Command::Dequeue(_)
+                | Command::Drop(_)
+                | Command::Revert
+                | Command::Todo
+                | Command::Plan
+                | Command::Permissions
+                | Command::Trust(_)
+        )
+    }
+
     /// Whether it may be sent while a turn runs.
     pub fn runs_during_turn(&self) -> bool {
         matches!(
@@ -589,6 +611,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "/help",
         "显示命令",
         "把全部斜杠命令的摘要写进对话记录。\n完整的按键、鼠标与命令帮助用 F1。",
+    ),
+    (
+        "/palette",
+        "命令面板 · Ctrl+X k",
+        "搜索命令、用途或快捷键。Enter 选择，Esc 返回草稿。",
     ),
     ("/version", "显示版本", "把 praxis 的版本号写进对话记录。"),
     (
@@ -628,7 +655,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "/model",
-        "选择或设置模型",
+        "模型 · 选择或设置",
         "`/model` 显示候选，空格后输入关键词筛选，↑↓ 选择，Tab 补全，Enter 确认。\n只影响本会话。",
     ),
     (
@@ -942,15 +969,14 @@ const KEYS: &[(&str, &str)] = &[
     ("Ctrl+D（空输入）/ Ctrl+Q", "退出，后台回合继续运行"),
     (
         "Ctrl+X 前缀键",
-        "n新建 w关闭 1-9 h/l切换 e编辑 z高度 p会话 q队列 v展开",
+        "n新建 w关闭 1-9 h/l切换 e编辑 z高度 p会话 o大纲 q队列 v展开",
     ),
     (
         "Ctrl+Tab / Ctrl+Shift+Tab",
         "下一个 / 上一个标签页（需终端支持增强键盘协议）",
     ),
     ("Alt+1..9 / Alt+← / Alt+→ / Alt+W", "切换 / 关闭标签页"),
-    ("Ctrl+O", "详情：精简、折叠、轻度展开、完全展开"),
-    ("Ctrl+T", "完整记录"),
+    ("Ctrl+X k", "命令面板 · /palette"),
     (
         "Ctrl+X m",
         "展开图表，Tab 切换源码，[] 切图，c 复制源码，s 保存源码",
@@ -958,6 +984,69 @@ const KEYS: &[(&str, &str)] = &[
     ("Ctrl+P", "会话选择器"),
     ("Ctrl+G", "多会话看板"),
 ];
+
+#[derive(Clone, Copy)]
+pub enum PaletteAction {
+    Run,
+    Draft,
+    Leader(char),
+    Ctrl(char),
+}
+
+// Navigation without a slash command. F1 and the palette share these bindings.
+pub const NAV_KEYS: &[(&str, &str, PaletteAction)] = &[
+    (
+        "Ctrl+X h",
+        "上一个标签页 · Alt+←",
+        PaletteAction::Leader('h'),
+    ),
+    (
+        "Ctrl+X l",
+        "下一个标签页 · Alt+→",
+        PaletteAction::Leader('l'),
+    ),
+    ("Ctrl+T", "完整记录", PaletteAction::Ctrl('t')),
+    (
+        "Ctrl+O",
+        "详情：精简、折叠、轻度展开、完全展开",
+        PaletteAction::Ctrl('o'),
+    ),
+];
+
+pub fn palette_rows() -> Vec<popup::PickerRow> {
+    let row = |name: &str, text: &str, key: &str| popup::PickerRow {
+        id: name.into(),
+        group: None,
+        search: format!("{name} {key} {text}"),
+        line: Line::from(vec![
+            Span::styled(format!("{name}  "), theme::accent()),
+            Span::styled(
+                if key.is_empty() {
+                    String::new()
+                } else {
+                    format!("{key}  ")
+                },
+                theme::muted(),
+            ),
+            Span::raw(text.to_owned()),
+        ]),
+    };
+    COMMANDS
+        .iter()
+        .filter(|(name, ..)| *name != "/palette")
+        .map(|&(name, text, _)| {
+            let key = match name {
+                "/sessions" => "Ctrl+P · Ctrl+X p",
+                "/queue" => "Ctrl+X q",
+                "/new" => "Ctrl+X n",
+                "/cancel" => "Ctrl+C",
+                _ => "",
+            };
+            row(name, text, key)
+        })
+        .chain(NAV_KEYS.iter().map(|&(key, text, _)| row(key, text, "")))
+        .collect()
+}
 
 /// The keys of the full-screen timeline.
 const TIMELINE: &[(&str, &str)] = &[
@@ -998,6 +1087,7 @@ pub fn help(fullscreen: bool) -> Vec<Line<'static>> {
     };
     let mut lines = vec![Line::styled("按键", theme::bold())];
     lines.extend(KEYS.iter().map(row));
+    lines.extend(NAV_KEYS.iter().map(|&(key, text, _)| row(&(key, text))));
     lines.push(Line::default());
     if fullscreen {
         lines.push(Line::styled("鼠标", theme::bold()));
@@ -1259,7 +1349,9 @@ mod tests {
 
     #[test]
     fn every_command_documents_itself_and_arguments_keep_it_active() {
+        let mut names = std::collections::HashSet::new();
         for (name, text, help) in COMMANDS {
+            assert!(names.insert(name), "重复命令 {name}");
             assert!(!text.is_empty(), "{name}");
             assert!(!help.is_empty(), "{name}");
             assert!(help.lines().count() <= 4, "{name}: {help:?}");

@@ -6,7 +6,7 @@
 mod fork;
 use super::{
     cell::{self, Cell, Exec, Running},
-    commands::{self, BtwCommand, Command, DropTarget, InboxTarget, Query},
+    commands::{self, BtwCommand, Command, DropTarget, InboxTarget, PaletteAction, Query},
     editor::{Editor, EditorImage, EditorSnapshot},
     markdown,
     popup::{
@@ -402,6 +402,7 @@ pub struct Tab {
     pub inbox: Vec<InboxItem>,
     pub queue_paused: bool,
     pub queue_edit: Option<QueueEditState>,
+    palette_draft: Option<EditorSnapshot>,
     /// The questions of the session that nobody has answered yet, oldest first.
     pub questions: Vec<Question>,
     /// The session's todo list from `todo_updated` events.
@@ -535,6 +536,7 @@ impl Tab {
             inbox: Vec::new(),
             queue_paused: false,
             queue_edit: None,
+            palette_draft: None,
             questions: Vec::new(),
             todo: Vec::new(),
             todo_open: HashMap::new(),
@@ -2002,6 +2004,10 @@ impl Tab {
                     field.push_str(text.trim());
                 }
             }
+            Some(Popup::Picker(p)) if p.kind == PickerKind::Palette => {
+                p.filter.push_str(text.trim());
+                p.selected = 0;
+            }
             Some(Popup::Btw(btw)) => btw.editor.paste(text),
             Some(_) => {}
         }
@@ -2381,6 +2387,15 @@ impl Tab {
         }
         if !self.popups.is_empty() {
             return self.popup_key(key);
+        }
+        if key.code == KeyCode::Enter
+            && key.kind == KeyEventKind::Repeat
+            && self.palette_draft.is_some()
+        {
+            return Vec::new();
+        }
+        if key.code == KeyCode::Esc && self.queue_edit.is_none() && self.restore_palette_draft() {
+            return Vec::new();
         }
         if let Some(effects) = self.menu_key(key, link) {
             return effects;
@@ -3405,7 +3420,10 @@ impl Tab {
                 Vec::new()
             }
             PickerKind::Sessions => vec![Effect::Open(Some(id))],
-            PickerKind::Remote | PickerKind::Schedules | PickerKind::Search(_) => Vec::new(),
+            PickerKind::Palette
+            | PickerKind::Remote
+            | PickerKind::Schedules
+            | PickerKind::Search(_) => Vec::new(),
             PickerKind::Models => vec![Effect::Control {
                 op: ControlOp::SetModel(id),
                 session: self.session.clone(),
@@ -3882,11 +3900,13 @@ impl Tab {
         }
         if let Some(path) = commands::image_path(&text) {
             self.editor.set("");
+            self.restore_palette_draft();
             return vec![Effect::AttachImage(path.to_owned())];
         }
         let mut effects = match self.run(&text, link) {
             Ok(effects) => {
                 self.editor.take();
+                self.restore_palette_draft();
                 self.menu_index = 0;
                 effects
             }
@@ -3899,29 +3919,108 @@ impl Tab {
         effects
     }
 
+    pub fn open_palette(&mut self) {
+        self.show_picker(PickerKind::Palette, "命令面板", commands::palette_rows(), 0);
+    }
+
+    pub fn restore_palette_draft(&mut self) -> bool {
+        let Some(saved) = self.palette_draft.take() else {
+            return false;
+        };
+        self.editor.restore_snapshot(saved);
+        self.menu_index = 0;
+        true
+    }
+
+    // Only explicitly identified pages and read-only actions can run on selection.
+    pub fn palette_action(&self, name: &str, link: &Link) -> Result<PaletteAction, &'static str> {
+        let parsed = commands::parse(name);
+        if let Ok(command) = &parsed {
+            if self.busy && !command.runs_during_turn() {
+                return Err("等待当前回合结束");
+            }
+            if command.needs_daemon() && !matches!(link, Link::Ready) {
+                return Err("未连接 Daemon");
+            }
+            match command {
+                Command::Close if self.session.is_none() && !self.editor.is_blank() => {
+                    return Err("新标签页有未发送草稿");
+                }
+                Command::Cancel if !self.busy => return Err("没有活动回合"),
+                Command::Copy if self.last_answer.is_none() => return Err("没有可复制的答复"),
+                Command::Expand(_) if !self.cells.iter().any(|c| matches!(c, Cell::Exec(_))) => {
+                    return Err("没有可展开的执行记录");
+                }
+                Command::Watches
+                | Command::Schedules
+                | Command::Fork(_)
+                | Command::Btw(_)
+                | Command::Revert
+                    if self.session.is_none() =>
+                {
+                    return Err("没有活动会话");
+                }
+                Command::Query(_)
+                | Command::Help
+                | Command::Version
+                | Command::Sessions
+                | Command::Board
+                | Command::New
+                | Command::Close
+                | Command::Login
+                | Command::Models { .. }
+                | Command::Permissions
+                | Command::Trust(None)
+                | Command::Watches
+                | Command::Schedules
+                | Command::Jobs
+                | Command::Todo
+                | Command::Outline
+                | Command::Timeline
+                | Command::Rewind
+                | Command::QueueOpen
+                | Command::Btw(BtwCommand::Open)
+                | Command::Diff(_)
+                | Command::Copy
+                | Command::Expand(_) => return Ok(PaletteAction::Run),
+                _ => {}
+            }
+        }
+        if self.queue_edit.is_some() {
+            return Err("请先结束队列编辑");
+        }
+        Ok(PaletteAction::Draft)
+    }
+
+    pub fn palette_command(
+        &mut self,
+        name: &str,
+        action: PaletteAction,
+        link: &mut Link,
+    ) -> Vec<Effect> {
+        if matches!(action, PaletteAction::Draft) {
+            if self.palette_draft.is_none() {
+                self.palette_draft = Some(self.editor.snapshot());
+            }
+            self.editor.clear();
+            self.editor.set(&format!("{name} "));
+            self.menu_index = 0;
+            self.menu_off = false;
+            self.hint = Some("编辑命令 · Enter 提交 · Esc 返回草稿".into());
+            return Vec::new();
+        }
+        self.run(name, link).unwrap_or_else(|error| {
+            self.hint = Some(error);
+            Vec::new()
+        })
+    }
+
     fn run(&mut self, text: &str, link: &mut Link) -> Result<Vec<Effect>, String> {
         let command = commands::parse(text).map_err(|error| error.to_string())?;
         if self.busy && !command.runs_during_turn() {
             return Err("等待当前回合结束".into());
         }
-        let needs_daemon = matches!(
-            command,
-            Command::Message(_)
-                | Command::Turn(_)
-                | Command::Control(_)
-                | Command::Steer(_)
-                | Command::Redirect(_)
-                | Command::QueueEdit { .. }
-                | Command::Requeue { .. }
-                | Command::Dequeue(_)
-                | Command::Drop(_)
-                | Command::Revert
-                | Command::Todo
-                | Command::Plan
-                | Command::Permissions
-                | Command::Trust(_)
-        );
-        if needs_daemon && !matches!(link, Link::Ready) {
+        if command.needs_daemon() && !matches!(link, Link::Ready) {
             if matches!(link, Link::Offline(_)) {
                 *link = Link::Connecting;
                 self.side.push(Effect::Connect);
@@ -4104,6 +4203,10 @@ impl Tab {
                     "effort {}",
                     self.effort.as_deref().unwrap_or("default")
                 ));
+                Vec::new()
+            }
+            Command::Palette => {
+                self.open_palette();
                 Vec::new()
             }
             Command::Help => {

@@ -697,7 +697,7 @@ fn dynamic_line(app: &App, width: u16) -> Option<Line<'static>> {
     let mut segments: Vec<Vec<Span<'static>>> = Vec::new();
     if app.leader {
         segments.push(vec![Span::styled(
-            "^X: n新建 w关闭 1-9 h/l切换 e编辑 p会话 q队列 v展开",
+            "^X: k命令 p会话 q队列 o大纲 n新建 w关闭 1-9 h/l切换 e编辑 v展开",
             theme::fg(theme::palette().warn),
         )]);
     }
@@ -1034,7 +1034,7 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
             out
         }
         Some(Popup::Picker(picker)) if picker.kind != PickerKind::Sessions => {
-            picker_lines(picker, room, width)
+            picker_lines(picker, room, width, None)
         }
         Some(Popup::Todo(todo)) => {
             let done = todo
@@ -1628,7 +1628,12 @@ fn wrap(text: &str, width: u16) -> Vec<String> {
 
 /// The search line and the rows of the page that holds the selected one, for
 /// `size` rows. Both layouts draw this, so they page alike.
-fn picker_body(picker: &Picker, size: usize, width: u16) -> Vec<Line<'static>> {
+fn picker_body(
+    picker: &Picker,
+    size: usize,
+    width: u16,
+    palette: Option<&App>,
+) -> Vec<Line<'static>> {
     let size = size.max(1);
     picker.page.set(size);
     let (entries, at) = picker.entries();
@@ -1643,7 +1648,10 @@ fn picker_body(picker: &Picker, size: usize, width: u16) -> Vec<Line<'static>> {
             ])
         });
     }
-    if picker.visible().is_empty() && picker.kind == PickerKind::Remote {
+    if entries.is_empty() && picker.kind == PickerKind::Palette {
+        lines.push(Line::styled("没有匹配的命令", theme::muted()));
+    }
+    if entries.is_empty() && picker.kind == PickerKind::Remote {
         let raw = picker.filter.trim();
         let line = if raw.starts_with('/') || raw.starts_with('~') {
             Line::styled(format!("  按 Enter 打开远端路径: {raw}"), theme::accent())
@@ -1665,6 +1673,17 @@ fn picker_body(picker: &Picker, size: usize, width: u16) -> Vec<Line<'static>> {
             )),
             Entry::Row(_, row) => {
                 let mut spans = vec![Span::raw(if index == at { "› " } else { "  " })];
+                if let Some(app) = palette {
+                    spans.push(match app.palette_action(&row.id) {
+                        Ok(commands::PaletteAction::Draft) => {
+                            Span::styled("填入  ", theme::muted())
+                        }
+                        Ok(_) => Span::styled("可用  ", theme::accent()),
+                        Err(reason) => {
+                            Span::styled(format!("{reason}  "), theme::fg(theme::palette().warn))
+                        }
+                    });
+                }
                 spans.extend(row.line.spans.clone());
                 let target = match picker.kind {
                     PickerKind::Models => Some(row.id.as_str()),
@@ -1709,9 +1728,14 @@ fn picker_hint(picker: &Picker) -> &'static str {
     }
 }
 
-fn picker_lines(picker: &Picker, room: usize, width: u16) -> Vec<Line<'static>> {
+fn picker_lines(
+    picker: &Picker,
+    room: usize,
+    width: u16,
+    palette: Option<&App>,
+) -> Vec<Line<'static>> {
     let search = usize::from(picker.kind != PickerKind::Schedules);
-    let mut lines = picker_body(picker, room.saturating_sub(2 + search), width);
+    let mut lines = picker_body(picker, room.saturating_sub(2 + search), width, palette);
     lines.insert(
         0,
         Line::from(vec![
@@ -1744,6 +1768,13 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
         && p.kind == PickerKind::Sessions
     {
         draw_sessions(app, p, area, buffer);
+        return;
+    }
+    if let Some(Popup::Picker(p)) = app.popups.last()
+        && p.kind == PickerKind::Palette
+    {
+        let lines = picker_lines(p, usize::from(area.height), area.width, Some(app));
+        Paragraph::new(lines).render(area, buffer);
         return;
     }
     if matches!(app.popups.last(), Some(Popup::Btw(_))) {
@@ -2040,7 +2071,7 @@ fn draw_sessions(app: &App, p: &Picker, area: Rect, buffer: &mut Buffer) {
         width
     };
     let body = Rect::new(area.x + 2, area.y + 2, width, area.height.saturating_sub(3));
-    let mut lines = picker_body(p, usize::from(body.height), left);
+    let mut lines = picker_body(p, usize::from(body.height), left, None);
     lines
         .remove(0)
         .render(Rect::new(body.x, area.y + 1, width, 1), buffer);
@@ -2162,6 +2193,7 @@ pub(super) fn draw_picker(
         picker,
         usize::from(body.height).saturating_sub(usize::from(picker.kind != PickerKind::Schedules)),
         body.width,
+        None,
     );
     Paragraph::new(lines).render(body, buffer);
     header(
