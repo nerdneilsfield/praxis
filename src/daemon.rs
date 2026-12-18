@@ -14,7 +14,7 @@ use crate::{
     images::ImageRef,
     provider::{Delta, chat::Chat},
     refine::Approver,
-    rpc::types::TurnProgress,
+    rpc::types::{AgentSendResult, RpcErrorCode, TurnProgress},
     runtime::{Ask, Confirm},
 };
 use serde_json::{Value, json};
@@ -287,6 +287,15 @@ impl Entry {
     /// Install a redirect and return the one it overrides.
     fn set_redirect(&mut self, message: InboxMessage) -> Option<InboxMessage> {
         self.redirect.replace(message)
+    }
+
+    fn pending(&self, seq: i64) -> bool {
+        self.queue
+            .iter()
+            .chain(&self.steers)
+            .chain(&self.held)
+            .chain(&self.redirect)
+            .any(|message| message.seq == seq)
     }
 
     fn ensure_undelivered(&self, id: &str, seq: i64) -> Result<()> {
@@ -1355,6 +1364,7 @@ impl OpError {
             || message.contains("no active turn")
             || message.contains("no matching active turn")
             || message.contains("does not accept steer")
+            || message.contains("queue does not accept turn_id")
             || message.contains("cannot be empty")
             || message.contains("empty message")
             || message.contains("needs a session")
@@ -2378,14 +2388,7 @@ pub(crate) fn steer_op(
     let Some(active) = guard.active.clone() else {
         return Err(OpError::classify(no_active_turn(&svc.state, id, &guard)));
     };
-    if let Some(turn_id) = turn_id
-        && turn_id != active.id
-    {
-        return Err(OpError::new(
-            crate::rpc::types::RpcErrorCode::Invalid,
-            format!("session {id} has no matching active turn {turn_id}"),
-        ));
-    }
+    check_target_turn(id, turn_id, Some(&active)).map_err(OpError::classify)?;
     if !active.steerable {
         return Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Invalid,
@@ -2471,14 +2474,7 @@ pub(crate) fn redirect_op(
         let Some(active) = guard.active.clone() else {
             return Err(OpError::classify(no_active_turn(&svc.state, id, &guard)));
         };
-        if let Some(turn_id) = turn_id
-            && turn_id != active.id
-        {
-            return Err(OpError::new(
-                crate::rpc::types::RpcErrorCode::Invalid,
-                format!("session {id} has no matching active turn {turn_id}"),
-            ));
-        }
+        check_target_turn(id, turn_id, Some(&active)).map_err(OpError::classify)?;
         let target_turn = active.id.clone();
         let images = inherit_replaced_images(svc, id, replaced, images, replace_images)
             .map_err(OpError::classify)?;
@@ -2521,6 +2517,7 @@ pub(crate) fn redirect_op(
                 &mut guard,
                 overridden.seq,
                 origin.as_ref(),
+                Some(event.seq),
             )
             .map_err(OpError::classify)?;
         }
@@ -2530,6 +2527,63 @@ pub(crate) fn redirect_op(
     let claim_val = make_claim(&target_turn, seq);
     answered(claim, &claim_val).map_err(OpError::classify)?;
     Ok((target_turn, seq))
+}
+
+/// Read and optionally withdraw a single inbox entry under the same locks as take/replace.
+pub(crate) fn delivery_op(
+    svc: &Service,
+    id: &str,
+    seq: i64,
+    withdraw_by: Option<&str>,
+) -> std::result::Result<AgentSendResult, OpError> {
+    let slot = slot(&svc.registry, &svc.state, id).map_err(OpError::classify)?;
+    let _events = slot.event_lock.lock().unwrap();
+    let mut guard = slot.entry.lock().unwrap();
+    let events = history::delivery_events(&svc.state, id, seq).map_err(OpError::classify)?;
+    let Some((original, changes)) = events.split_first().filter(|(event, _)| event.seq == seq)
+    else {
+        return Err(OpError::new(
+            RpcErrorCode::NotFound,
+            format!("session {id} has no inbox message seq {seq}"),
+        ));
+    };
+    if let Some(sender) = withdraw_by
+        && original.payload["from"] != sender
+    {
+        return Err(OpError::new(
+            RpcErrorCode::Denied,
+            "only the sender can withdraw this message",
+        ));
+    }
+    let (state, turn_id, replaced_by) = match changes.last() {
+        Some(event) if event.kind == "user_message" => {
+            ("delivered", Some(event.turn.clone()), None)
+        }
+        Some(event) if event.kind == "inbox_dismissed" => {
+            match event.payload["replaced_by"].as_i64() {
+                Some(next) => ("replaced", None, Some(next)),
+                None => ("cancelled", None, None),
+            }
+        }
+        // An explicit replacement atomically appends the successor after dismissal.
+        Some(next) => ("replaced", None, Some(next.seq)),
+        None if guard.delivering.contains(&seq) => ("delivering", None, None),
+        None if withdraw_by.is_some() => {
+            ensure_not_foreground(&svc.state, id, &guard).map_err(OpError::classify)?;
+            abandon(svc, &slot, &mut guard, seq, None, None).map_err(OpError::classify)?;
+            ("cancelled", None, None)
+        }
+        None if guard.pending(seq) => ("queued", None, None),
+        None => ("retained", None, None),
+    };
+    Ok(AgentSendResult {
+        session_id: id.to_owned(),
+        seq,
+        duplicate: false,
+        state: state.to_owned(),
+        turn_id,
+        replaced_by,
+    })
 }
 
 pub(crate) fn dismiss_op(
@@ -2546,11 +2600,7 @@ pub(crate) fn dismiss_op(
     let _event_guard = session_slot.event_lock.lock().unwrap();
     let mut guard = session_slot.entry.lock().unwrap();
     ensure_not_foreground(&svc.state, id, &guard).map_err(OpError::classify)?;
-    let in_memory = guard.queue.iter().any(|m| m.seq == seq)
-        || guard.steers.iter().any(|m| m.seq == seq)
-        || guard.held.iter().any(|m| m.seq == seq)
-        || guard.redirect.as_ref().is_some_and(|m| m.seq == seq);
-    if in_memory
+    if guard.pending(seq)
         && history::pending_inbox(&svc.state, id)
             .map_err(OpError::classify)?
             .into_iter()
@@ -2562,7 +2612,8 @@ pub(crate) fn dismiss_op(
             "cannot dismiss a cross-session or scheduled message",
         ));
     }
-    abandon(svc, &session_slot, &mut guard, seq, origin.as_ref()).map_err(OpError::classify)?;
+    abandon(svc, &session_slot, &mut guard, seq, origin.as_ref(), None)
+        .map_err(OpError::classify)?;
     Ok(())
 }
 
@@ -2697,7 +2748,10 @@ pub(crate) fn cancel_turn_op(
         ),
         (false, Some(turn_id)) => OpError::new(
             crate::rpc::types::RpcErrorCode::Invalid,
-            format!("session {session_id} has no matching active turn {turn_id}"),
+            format!(
+                "session {session_id} has no matching active turn {turn_id}, current turn {}",
+                active.as_ref().map_or("none", |turn| &turn.id)
+            ),
         ),
         (false, None) => OpError::new(
             crate::rpc::types::RpcErrorCode::Invalid,
@@ -3373,7 +3427,16 @@ pub(crate) fn group_send_op(
         let (seq, duplicate) = if caller.is_empty() {
             user_deliver(svc, &target, text, how)?
         } else {
-            let posted = session_send_op(svc, caller, &target, text, how, notify, origin.as_ref())?;
+            let (_, posted) = session_send_op(
+                svc,
+                caller,
+                &target,
+                text,
+                how,
+                notify,
+                origin.as_ref(),
+                None,
+            )?;
             (posted.seq, posted.duplicate)
         };
         sent.push(GroupDelivery {
@@ -3414,7 +3477,7 @@ pub(crate) fn group_cancel_op(
     let members = require_group(svc, caller, name)?;
     let mut cancelled = Vec::new();
     for member in members {
-        if member.id != caller && cancel_running_turn(svc, &member.id) {
+        if member.id != caller && cancel_running_turn(svc, &member.id, None).is_ok() {
             cancelled.push(member.id);
         }
     }
@@ -3469,7 +3532,8 @@ pub(crate) fn agent_send_op(
     text: &str,
     how: &str,
     notify: Option<bool>,
-) -> std::result::Result<Posted, OpError> {
+    turn_id: Option<&str>,
+) -> std::result::Result<(String, Posted), OpError> {
     if text.trim().is_empty() {
         return Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Invalid,
@@ -3497,7 +3561,7 @@ pub(crate) fn agent_send_op(
         target.to_owned()
     };
     let turn = sender_turn(svc, caller);
-    post_message(
+    let posted = post_to_turn(
         svc,
         &dest,
         AgentSend {
@@ -3514,23 +3578,47 @@ pub(crate) fn agent_send_op(
             origin: None,
             claim_due_schedule: None,
         },
+        turn_id,
     )
-    .map_err(OpError::classify)
+    .map_err(OpError::classify)?;
+    Ok((dest, posted))
 }
 
-fn cancel_running_turn(svc: &Service, target: &str) -> bool {
+fn check_target_turn(id: &str, expected: Option<&str>, active: Option<&Arc<Turn>>) -> Result<()> {
+    if let Some(expected) = expected
+        && active.is_none_or(|turn| turn.id != expected)
+    {
+        let current = active.map_or("none", |turn| turn.id.as_str());
+        return Err(format!(
+            "session {id} has no matching active turn {expected}, current turn {current}"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn cancel_running_turn(
+    svc: &Service,
+    target: &str,
+    turn_id: Option<&str>,
+) -> std::result::Result<(), OpError> {
     let active = svc
         .registry
         .lock()
         .unwrap()
         .get(target)
         .and_then(|slot| slot.entry.lock().unwrap().active.clone());
-    match active {
-        Some(turn) if turn.cancellation.cancel() => {
-            turn.accepting_steer.store(false, Ordering::Release);
-            true
-        }
-        _ => false,
+    check_target_turn(target, turn_id, active.as_ref()).map_err(OpError::classify)?;
+    if let Some(turn) = active
+        && turn.cancellation.cancel()
+    {
+        turn.accepting_steer.store(false, Ordering::Release);
+        Ok(())
+    } else {
+        Err(OpError::new(
+            RpcErrorCode::Invalid,
+            format!("session {target} has no active turn"),
+        ))
     }
 }
 
@@ -3538,16 +3626,10 @@ pub(crate) fn agent_cancel_op(
     svc: &Service,
     caller: &str,
     target: &str,
+    turn_id: Option<&str>,
 ) -> std::result::Result<(), OpError> {
     require_child_op(svc, caller, target)?;
-    if cancel_running_turn(svc, target) {
-        Ok(())
-    } else {
-        Err(OpError::new(
-            crate::rpc::types::RpcErrorCode::Invalid,
-            format!("session {target} has no active turn"),
-        ))
-    }
+    cancel_running_turn(svc, target, turn_id)
 }
 
 /// One agent-originated send. The daemon fills `from` and the depth; the model cannot.
@@ -3796,12 +3878,15 @@ fn over_unattended(svc: &Service, slot: &SessionSlot, guard: &mut Entry) -> Resu
 
 /// Deliver one message from a session to a session this daemon can reach.
 fn post_message(svc: &Service, id: &str, send: AgentSend<'_>) -> Result<Posted> {
-    if history::worktree_removed(&svc.state, id)? {
-        return Err(format!("session {id} worktree was removed").into());
-    }
-    if !matches!(send.how, "queue" | "steer" | "redirect") {
-        return Err("how must be queue, steer or redirect".into());
-    }
+    post_to_turn(svc, id, send, None)
+}
+
+fn duplicate_send(
+    svc: &Service,
+    id: &str,
+    send: &AgentSend<'_>,
+    turn_id: Option<&str>,
+) -> Result<Option<Posted>> {
     if let Some(seq) = history::duplicate_pending(
         &svc.state,
         id,
@@ -3809,19 +3894,43 @@ fn post_message(svc: &Service, id: &str, send: AgentSend<'_>) -> Result<Posted> 
         send.sender_turn,
         send.how,
         send.text,
+        turn_id,
     )? {
-        return Ok(Posted {
+        return Ok(Some(Posted {
             seq,
             duplicate: true,
             retained: false,
             turn_id: None,
             poke: None,
-        });
+        }));
+    }
+    Ok(None)
+}
+
+fn post_to_turn(
+    svc: &Service,
+    id: &str,
+    send: AgentSend<'_>,
+    turn_id: Option<&str>,
+) -> Result<Posted> {
+    if history::worktree_removed(&svc.state, id)? {
+        return Err(format!("session {id} worktree was removed").into());
+    }
+    if !matches!(send.how, "queue" | "steer" | "redirect") {
+        return Err("how must be queue, steer or redirect".into());
+    }
+    if send.how == "queue" {
+        if turn_id.is_some() {
+            return Err("queue does not accept turn_id".into());
+        }
+        if let Some(posted) = duplicate_send(svc, id, &send, None)? {
+            return Ok(posted);
+        }
     }
     let mut posted = match send.how {
         "queue" => post_queue(svc, id, &send)?,
-        "steer" => post_steer(svc, id, &send)?,
-        "redirect" => post_redirect(svc, id, &send)?,
+        "steer" => post_steer(svc, id, &send, turn_id)?,
+        "redirect" => post_redirect(svc, id, &send, turn_id)?,
         _ => unreachable!(),
     };
     if let Some(body) = posted.poke.take()
@@ -4038,11 +4147,20 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
     })
 }
 
-fn post_steer(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
+fn post_steer(
+    svc: &Service,
+    id: &str,
+    send: &AgentSend<'_>,
+    turn_id: Option<&str>,
+) -> Result<Posted> {
     let depth = message_depth(send);
     let slot = slot(&svc.registry, &svc.state, id)?;
     let _events = slot.event_lock.lock().unwrap();
     let mut guard = slot.entry.lock().unwrap();
+    check_target_turn(id, turn_id, guard.active.as_ref())?;
+    if let Some(posted) = duplicate_send(svc, id, send, turn_id)? {
+        return Ok(posted);
+    }
     ensure_not_foreground(&svc.state, id, &guard)?;
     if guard.user_paused || depth_blocked(svc, send) {
         return retain_send(svc, &slot, &mut guard, send, depth);
@@ -4097,12 +4215,21 @@ fn post_steer(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
     })
 }
 
-fn post_redirect(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
+fn post_redirect(
+    svc: &Service,
+    id: &str,
+    send: &AgentSend<'_>,
+    turn_id: Option<&str>,
+) -> Result<Posted> {
     let depth = message_depth(send);
     let slot = slot(&svc.registry, &svc.state, id)?;
     let (posted, cancellation) = {
         let _events = slot.event_lock.lock().unwrap();
         let mut guard = slot.entry.lock().unwrap();
+        check_target_turn(id, turn_id, guard.active.as_ref())?;
+        if let Some(posted) = duplicate_send(svc, id, send, turn_id)? {
+            return Ok(posted);
+        }
         if guard.user_paused || depth_blocked(svc, send) || over_unattended(svc, &slot, &mut guard)?
         {
             return retain_send(svc, &slot, &mut guard, send, depth);
@@ -4137,7 +4264,14 @@ fn post_redirect(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted
         clear_steers(svc, &slot, &mut guard);
         active.accepting_steer.store(false, Ordering::Release);
         if let Some(overridden) = guard.set_redirect(message) {
-            abandon(svc, &slot, &mut guard, overridden.seq, None)?;
+            abandon(
+                svc,
+                &slot,
+                &mut guard,
+                overridden.seq,
+                None,
+                Some(event.seq),
+            )?;
         }
         (
             Posted {
@@ -4199,7 +4333,7 @@ pub(crate) fn read_result(svc: &Service, caller: &str, target: &str, turn: &str)
         let _events = holder.event_lock.lock().unwrap();
         let mut guard = holder.entry.lock().unwrap();
         if guard.queue.iter().any(|m| m.seq == seq) {
-            let _ = abandon(svc, &holder, &mut guard, seq, None);
+            let _ = abandon(svc, &holder, &mut guard, seq, None, None);
         }
     }
 }
@@ -4300,20 +4434,19 @@ fn flush_held(svc: &Service, slot: &SessionSlot, guard: &mut Entry) -> Option<Ca
     let mut steers = Vec::new();
     for message in held {
         if message.how == "redirect" {
+            let next = message.seq;
             if let Some(previous) = redirect.replace(message) {
-                let _ = abandon(svc, slot, guard, previous.seq, None);
+                let _ = abandon(svc, slot, guard, previous.seq, None, Some(next));
             }
         } else if message.how == "steer" {
             steers.push(message);
         }
     }
     if let Some(message) = redirect {
-        if guard
-            .redirect
-            .as_ref()
-            .is_some_and(|current| current.seq > message.seq)
+        if let Some(current) = &guard.redirect
+            && current.seq > message.seq
         {
-            let _ = abandon(svc, slot, guard, message.seq, None);
+            let _ = abandon(svc, slot, guard, message.seq, None, Some(current.seq));
             return None;
         }
         clear_queue_questions(svc, slot, guard, "session was redirected");
@@ -4322,8 +4455,9 @@ fn flush_held(svc: &Service, slot: &SessionSlot, guard: &mut Entry) -> Option<Ca
             active.accepting_steer.store(false, Ordering::Release);
             active.cancellation.clone()
         });
+        let next = message.seq;
         if let Some(overridden) = guard.set_redirect(message) {
-            let _ = abandon(svc, slot, guard, overridden.seq, None);
+            let _ = abandon(svc, slot, guard, overridden.seq, None, Some(next));
         }
         return cancel;
     }
@@ -4583,6 +4717,7 @@ pub(crate) fn session_peer_status_op(
     .map_err(OpError::classify)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn session_send_op(
     svc: &Service,
     caller: &str,
@@ -4591,7 +4726,8 @@ pub(crate) fn session_send_op(
     how: &str,
     notify: Option<bool>,
     origin: Option<&Value>,
-) -> std::result::Result<Posted, OpError> {
+    turn_id: Option<&str>,
+) -> std::result::Result<(String, Posted), OpError> {
     if text.trim().is_empty() {
         return Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Invalid,
@@ -4606,7 +4742,7 @@ pub(crate) fn session_send_op(
     }
     let target = caller_target_op(svc, caller, raw_target)?;
     let turn = sender_turn(svc, caller);
-    post_message(
+    let posted = post_to_turn(
         svc,
         &target,
         AgentSend {
@@ -4623,8 +4759,10 @@ pub(crate) fn session_send_op(
             origin,
             claim_due_schedule: None,
         },
+        turn_id,
     )
-    .map_err(OpError::classify)
+    .map_err(OpError::classify)?;
+    Ok((target, posted))
 }
 
 /// Queue a question and return its id. The asker waits on the subscription.
@@ -4909,16 +5047,10 @@ pub(crate) fn session_peer_cancel_op(
     svc: &Service,
     caller: &str,
     raw_target: &str,
+    turn_id: Option<&str>,
 ) -> std::result::Result<(), OpError> {
     let target = caller_target_op(svc, caller, raw_target)?;
-    if cancel_running_turn(svc, &target) {
-        Ok(())
-    } else {
-        Err(OpError::new(
-            crate::rpc::types::RpcErrorCode::Invalid,
-            format!("session {target} has no active turn"),
-        ))
-    }
+    cancel_running_turn(svc, &target, turn_id)
 }
 
 pub(crate) fn session_peer_control_op(
@@ -6016,6 +6148,7 @@ fn abandon(
     guard: &mut Entry,
     seq: i64,
     origin: Option<&Value>,
+    replaced_by: Option<i64>,
 ) -> Result<()> {
     guard.ensure_undelivered(&slot.id, seq)?;
     if !history::pending_inbox(&svc.state, &slot.id)?
@@ -6025,6 +6158,9 @@ fn abandon(
         return Err(format!("session {} has no pending message seq {seq}", slot.id).into());
     }
     let mut payload = json!({"source_seq": seq});
+    if let Some(next) = replaced_by {
+        payload["replaced_by"] = json!(next);
+    }
     if let Some(origin) = origin {
         payload["origin"] = origin.clone();
     }
@@ -6519,6 +6655,18 @@ mod tests {
         assert_eq!(active_err.code, crate::rpc::types::RpcErrorCode::Denied);
         let held_err = dismiss_op(&svc, &id, held_seq, None, None).unwrap_err();
         assert_eq!(held_err.code, crate::rpc::types::RpcErrorCode::Denied);
+        assert_eq!(
+            delivery_op(&svc, &id, active_seq, Some("other"))
+                .unwrap_err()
+                .code,
+            RpcErrorCode::Denied
+        );
+        assert!(delivery_op(&svc, &id, retained_seq, None).is_ok_and(|d| d.state == "retained"));
+        slot.entry.lock().unwrap().take_queued().unwrap();
+        assert!(
+            delivery_op(&svc, &id, active_seq, Some("child"))
+                .is_ok_and(|d| d.state == "delivering" && d.turn_id.is_none())
+        );
         assert!(dismiss_op(&svc, &id, retained_seq, None, None).is_ok());
     }
 
@@ -6676,6 +6824,7 @@ mod tests {
                 origin: None,
                 claim_due_schedule: None,
             },
+            None,
         )
         .unwrap();
         assert!(posted.retained);

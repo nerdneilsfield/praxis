@@ -552,6 +552,12 @@ enum SessionOp {
         #[arg(long)]
         json: bool,
     },
+    /// Look up a message by seq. Only delivered messages have a receiving turn.
+    Delivery {
+        seq: i64,
+        #[arg(long)]
+        json: bool,
+    },
     /// Follow events after a sequence number
     Attach {
         #[arg(long, default_value_t = 0)]
@@ -2471,6 +2477,30 @@ fn session_command(
                 out(res.session_id)?;
             }
             Attach { after } => exec::attach_rpc(target, client, id, after).await?,
+            Delivery { seq, json } => {
+                let res: praxis::rpc::types::AgentSendResult = client
+                    .request(
+                        "inbox/delivery",
+                        InboxDismissParams {
+                            session_id: id.to_owned(),
+                            seq,
+                            workspace: ws.clone(),
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)?;
+                if json {
+                    out_json(&json!(res))?;
+                } else {
+                    let detail = match (res.turn_id, res.replaced_by) {
+                        (Some(turn), _) => format!(" to turn {turn}"),
+                        (_, Some(next)) => format!(" by seq {next}"),
+                        _ => String::new(),
+                    };
+                    out(format!("session {id} seq {seq} {}{detail}", res.state))?;
+                }
+            }
             Cancel { turn } => {
                 let res: TurnCancelResult = client
                     .request(

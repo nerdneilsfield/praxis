@@ -595,6 +595,7 @@ impl Kernels {
                         | Request::SessionHistory { .. }
                         | Request::SessionEvents { .. }
                         | Request::SessionSend { .. }
+                        | Request::SessionDelivery { .. }
                         | Request::SessionCancel { .. }
                         | Request::SessionControl { .. }
                         | Request::SessionWatch { .. }
@@ -984,6 +985,7 @@ impl Kernels {
                                     | Request::SessionHistory { .. }
                                     | Request::SessionEvents { .. }
                                     | Request::SessionSend { .. }
+                                    | Request::SessionDelivery { .. }
                                     | Request::SessionCancel { .. }
                                     | Request::SessionControl { .. }
                                     | Request::SessionWatch { .. }
@@ -1495,7 +1497,19 @@ fn serve_agent(
             host::respond(stream, result);
         }
         Request::AgentSend {
+            turn_id: Some(_), ..
+        }
+        | Request::AgentCancel {
+            turn_id: Some(_), ..
+        } if !hosted => {
+            host::respond(
+                stream,
+                Err(host::failure("invalid", "not available without a daemon")),
+            );
+        }
+        Request::AgentSend {
             session_id,
+            turn_id,
             text,
             how,
             notify,
@@ -1507,6 +1521,7 @@ fn serve_agent(
                     &history.state,
                     "agent/send",
                     AgentSendParams {
+                        turn_id,
                         session_id: history.session.clone(),
                         target: session_id,
                         text,
@@ -1514,7 +1529,7 @@ fn serve_agent(
                         notify,
                     },
                 )
-                .map(sent_result);
+                .map(|res| json!(res));
                 host::respond(stream, result);
             } else {
                 let result =
@@ -1522,12 +1537,16 @@ fn serve_agent(
                 host::respond(stream, result);
             }
         }
-        Request::AgentCancel { session_id } => {
+        Request::AgentCancel {
+            session_id,
+            turn_id,
+        } => {
             let result = if hosted {
                 daemon_call::<_, EmptyResult>(
                     &history.state,
                     "agent/cancel",
-                    AgentTargetParams {
+                    crate::rpc::types::AgentCancelParams {
+                        turn_id,
                         session_id: history.session.clone(),
                         target: session_id,
                     },
@@ -1734,14 +1753,17 @@ fn serve_session(
         }
         Request::SessionSend {
             session,
+            turn_id,
             text,
             how,
             notify,
+            ..
         } => {
             let result = daemon_call::<_, AgentSendResult>(
                 &history.state,
                 "session/send",
                 AgentSendParams {
+                    turn_id,
                     session_id: history.session.clone(),
                     target: session,
                     text,
@@ -1749,14 +1771,44 @@ fn serve_session(
                     notify,
                 },
             )
-            .map(sent_result);
+            .map(|res| json!(res));
             host::respond(stream, result);
         }
-        Request::SessionCancel { session } => {
+        Request::SessionDelivery {
+            session,
+            seq,
+            cancel,
+        } => {
+            let result = if cancel {
+                daemon_call::<_, AgentSendResult>(
+                    &history.state,
+                    "session/cancelDelivery",
+                    crate::rpc::types::CancelDeliveryParams {
+                        session_id: history.session.clone(),
+                        target: session,
+                        seq,
+                    },
+                )
+            } else {
+                daemon_call::<_, AgentSendResult>(
+                    &history.state,
+                    "inbox/delivery",
+                    crate::rpc::types::InboxDismissParams {
+                        session_id: session,
+                        seq,
+                        workspace: None,
+                        origin: None,
+                    },
+                )
+            };
+            host::respond(stream, result.map(|res| json!(res)));
+        }
+        Request::SessionCancel { session, turn_id } => {
             let result = daemon_call::<_, EmptyResult>(
                 &history.state,
                 "session/peerCancel",
-                AgentTargetParams {
+                crate::rpc::types::AgentCancelParams {
+                    turn_id,
                     session_id: history.session.clone(),
                     target: session,
                 },
@@ -2024,6 +2076,17 @@ fn serve_local_session(
     agents: &Arc<LocalAgents>,
 ) -> Result<()> {
     match req {
+        Request::SessionSend { tracked: true, .. }
+        | Request::SessionSend {
+            turn_id: Some(_), ..
+        }
+        | Request::SessionCancel {
+            turn_id: Some(_), ..
+        }
+        | Request::SessionDelivery { .. } => host::respond(
+            stream,
+            Err(host::failure("invalid", "not available without a daemon")),
+        ),
         Request::SessionSend {
             session, text, how, ..
         } if session == "parent" => {
@@ -2086,7 +2149,7 @@ fn serve_local_session(
             stream,
             agents.send(&history.state, &session, &text, &how, &history.session),
         ),
-        Request::SessionCancel { session } => host::respond(stream, agents.cancel(&session)),
+        Request::SessionCancel { session, .. } => host::respond(stream, agents.cancel(&session)),
         Request::SessionEvents { session, after } => {
             let state = history.state.clone();
             let agents = Arc::clone(agents);
@@ -2119,14 +2182,6 @@ fn serve_local_session(
         ),
     }
     Ok(())
-}
-
-fn sent_result(res: AgentSendResult) -> Value {
-    let mut result = json!({"seq": res.seq});
-    if res.duplicate == Some(true) {
-        result["duplicate"] = json!(true);
-    }
-    result
 }
 
 fn parse_peer_control(

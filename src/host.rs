@@ -101,13 +101,17 @@ pub(crate) enum Request {
     #[serde(rename = "agent.send")]
     AgentSend {
         session_id: String,
+        turn_id: Option<String>,
         text: String,
         how: String,
         #[serde(default)]
         notify: Option<bool>,
     },
     #[serde(rename = "agent.cancel")]
-    AgentCancel { session_id: String },
+    AgentCancel {
+        session_id: String,
+        turn_id: Option<String>,
+    },
     #[serde(rename = "session.list")]
     SessionList,
     #[serde(rename = "session.status")]
@@ -132,6 +136,9 @@ pub(crate) enum Request {
     #[serde(rename = "session.send")]
     SessionSend {
         session: String,
+        turn_id: Option<String>,
+        #[serde(default)]
+        tracked: bool,
         text: String,
         how: String,
         #[serde(default)]
@@ -178,8 +185,18 @@ pub(crate) enum Request {
     /// message arrives for this session.
     #[serde(rename = "sleep")]
     Sleep { duration: u64 },
+    #[serde(rename = "session.delivery")]
+    SessionDelivery {
+        session: String,
+        seq: i64,
+        #[serde(default)]
+        cancel: bool,
+    },
     #[serde(rename = "session.cancel")]
-    SessionCancel { session: String },
+    SessionCancel {
+        session: String,
+        turn_id: Option<String>,
+    },
     #[serde(rename = "session.control")]
     SessionControl {
         session: String,
@@ -479,9 +496,16 @@ pub enum Agent {
         /// `queue`, `steer` or `redirect`
         #[arg(long)]
         how: String,
+        /// Require this active turn for steer or redirect
+        #[arg(long)]
+        turn: Option<String>,
     },
     /// Cancel a child's active turn
-    Cancel { session_id: String },
+    Cancel {
+        session_id: String,
+        #[arg(long)]
+        turn: Option<String>,
+    },
 }
 #[derive(Subcommand)]
 pub enum Session {
@@ -781,13 +805,18 @@ fn to_request(action: Action) -> Result<Request> {
             session_id,
             text,
             how,
+            turn,
         }) => Request::AgentSend {
+            turn_id: turn,
             session_id,
             text,
             how,
             notify: None,
         },
-        Action::Agent(Agent::Cancel { session_id }) => Request::AgentCancel { session_id },
+        Action::Agent(Agent::Cancel { session_id, turn }) => Request::AgentCancel {
+            session_id,
+            turn_id: turn,
+        },
         Action::Session(Session::Context) => Request::SessionContext,
         Action::Session(Session::Fold { through }) => Request::SessionFold { through },
         Action::Session(Session::Unfold) => Request::SessionUnfold,

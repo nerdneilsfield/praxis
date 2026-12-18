@@ -1602,6 +1602,88 @@ fn unattended_wakes_stop_and_a_user_message_resets_them() -> Result<()> {
 }
 
 #[test]
+fn delivery_tracks_consumption_and_rejects_stale_turn_controls() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut receiver = Gateway::start()?;
+    let mut sender = Gateway::start()?;
+    let _daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let timeout = Duration::from_secs(10);
+    let _busy = exec(&layout, &receiver.base_url(), false, "busy")?;
+    receiver.request(timeout)?;
+    let target = parent_id(&layout.state)?;
+    let _sender = exec(&layout, &sender.base_url(), false, "delegate")?;
+    sender.request(timeout)?;
+    sender.respond(python(&format!(
+        r#"peer = praxis.session({target:?})
+first = await peer.send_message("first", notify=False)
+second = await peer.send_message("second", notify=False)
+assert first.session_id == {target:?} and first.turn_id is second.turn_id is None
+assert first.state == second.state == "queued"
+assert await peer.send("second", notify=False) == second.seq
+assert (await peer.send_message("second", notify=False)).duplicate
+third = await peer.send_message("withdraw", notify=False)
+assert (await third.cancel()).state == "cancelled"
+try:
+    await second.wait(0)
+except TimeoutError:
+    print("QUEUED")
+"#
+    )))?;
+    let output = tool_blob(&sender.request(timeout)?);
+    assert!(output.contains("QUEUED"), "{output}");
+    receiver.respond(final_answer("ready"))?;
+    assert!(has_user(&receiver.request(timeout)?, "first"));
+    sender.respond(python(
+        r#"assert (await first.wait(5)).turn_id == "t2"
+assert (await first.cancel()).state == "delivered"
+assert (await second.status()).state == "queued" and second.turn_id is None
+print("FIRST_ONLY")"#,
+    ))?;
+    let output = tool_blob(&sender.request(timeout)?);
+    assert!(output.contains("FIRST_ONLY"), "{output}");
+    sender.respond(python(
+        r#"assert (await second.wait(5)).turn_id == "t3"
+steer = await peer.send_message("late", how="steer", turn_id=second.turn_id)
+for action in [
+    peer.cancel(first.turn_id),
+    peer.send_message("late", how="steer", turn_id=first.turn_id),
+    peer.send_message("late", how="redirect", turn_id=first.turn_id),
+]:
+    try:
+        await action
+    except ValueError as error:
+        assert second.turn_id in str(error)
+    else:
+        raise AssertionError("stale control accepted")
+assert (await steer.cancel()).state == "cancelled"
+print("SECOND_ONLY")"#,
+    ))?;
+    receiver.respond(final_answer("one"))?;
+    assert!(has_user(&receiver.request(timeout)?, "second"));
+    let output = tool_blob(&sender.request(timeout)?);
+    assert!(output.contains("SECOND_ONLY"), "{output}");
+    let armed: i64 = db(&layout.state)?.query_row(
+        "SELECT count(*) FROM notifies WHERE target=?1",
+        [&target],
+        |row| row.get(0),
+    )?;
+    assert_eq!(armed, 0, "a withdrawn steer must not wake the sender");
+    receiver.respond(final_answer("two"))?;
+    sender.respond(final_answer("done"))?;
+    wait_idle(&layout.state, &target)?;
+    let messages = payloads(&layout.state, &target, "user_message")?;
+    assert_eq!(messages.len(), 3);
+    for (message, turn) in messages[1..].iter().zip(["t2", "t3"]) {
+        let seq = message["source_seq"].to_string();
+        let output = cli(&layout, &["session", &target, "delivery", &seq, "--json"])?;
+        let receipt: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(receipt["turn_id"], turn);
+        assert_eq!(receipt["state"], "delivered");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_repeated_send_in_one_turn_is_a_duplicate() -> Result<()> {
     let layout = Layout::new()?;
     let mut gateway = Gateway::start()?;

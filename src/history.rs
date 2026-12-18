@@ -502,6 +502,13 @@ fn insert_event_db(
         "INSERT INTO events(session_id,seq,turn_id,kind,payload,at) VALUES (?1,?2,?3,?4,?5,?6)",
         params![session, seq, turn, kind, payload.to_string(), at],
     )?;
+    // A withdrawn steer must not report the outcome of the turn it never joined.
+    if kind == "inbox_dismissed" {
+        tx.execute(
+            "DELETE FROM notifies WHERE target=?1 AND source_seq=?2",
+            params![session, payload["source_seq"].as_i64()],
+        )?;
+    }
     let cursor = tx.last_insert_rowid();
     Ok(Event {
         cursor,
@@ -1562,6 +1569,21 @@ pub(crate) fn set_unattended(state: &Path, session: &str, count: u32) -> Result<
     Ok(())
 }
 
+/// The original inbox event and its consumption, dismissal or replacement, in order.
+pub(crate) fn delivery_events(state: &Path, session: &str, seq: i64) -> Result<Vec<Event>> {
+    let db = connect(&state.canonicalize()?)?;
+    query_events(
+        &db,
+        "SELECT rowid,seq,turn_id,kind,payload,at FROM events
+         WHERE session_id=?1 AND seq>=?2 AND (
+             (kind IN ('inbox_queued','inbox_steered','inbox_redirected')
+              AND (seq=?2 OR json_extract(payload,'$.replaces')=?2))
+             OR (kind IN ('user_message','inbox_dismissed') AND json_extract(payload,'$.source_seq')=?2)
+         ) ORDER BY seq",
+        params![session, seq],
+    )
+}
+
 /// A still-undelivered inbox row with the same sender turn, how and text.
 pub(crate) fn duplicate_pending(
     state: &Path,
@@ -1570,6 +1592,7 @@ pub(crate) fn duplicate_pending(
     sender_turn: &str,
     how: &str,
     text: &str,
+    target_turn: Option<&str>,
 ) -> Result<Option<i64>> {
     if sender_turn.is_empty() {
         return Ok(None);
@@ -1602,6 +1625,7 @@ pub(crate) fn duplicate_pending(
         if payload["text"] == text
             && payload["from"] == sender
             && payload["sender_turn"] == sender_turn
+            && target_turn.is_none_or(|id| payload["target_turn"] == id)
         {
             return Ok(Some(seq));
         }
