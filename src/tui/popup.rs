@@ -442,6 +442,7 @@ pub struct Picker {
 }
 
 pub enum PagerSource {
+    Diff(Box<super::diff::Browser>),
     Message(String),
     Transcript,
     Lines(Vec<Line<'static>>),

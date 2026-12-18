@@ -1596,6 +1596,16 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
             }
             PagerSource::Transcript => Some(transcript(app, width)),
             PagerSource::Lines(lines) => Some(lines.clone()),
+            PagerSource::Diff(browser) => {
+                header(buffer, area, &browser.title(&app.cfg.workspace));
+                browser.draw(body, buffer);
+                footer(
+                    buffer,
+                    area,
+                    "Tab 切组 · ↑↓ 选择 · Enter 查看 · Backspace 返回 · y 复制新增行 · Esc 关闭",
+                );
+                return;
+            }
             PagerSource::Diagrams { .. } => None,
         },
         _ => None,

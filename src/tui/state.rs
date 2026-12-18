@@ -298,7 +298,7 @@ pub enum Effect {
     Peek(String),
     /// Read the board's rows again.
     Refresh,
-    Diff,
+    Diff(super::diff::Request),
     Quit,
 }
 
@@ -2759,6 +2759,11 @@ impl Tab {
                 self.answered(answered)
             }
             Popup::Pager(pager) => {
+                if let PagerSource::Diff(browser) = &mut pager.source
+                    && !matches!(key.code, KeyCode::Esc | KeyCode::Char('q'))
+                {
+                    return browser.key(key.code);
+                }
                 if pager.key(key, 20) {
                     self.popups.pop();
                 }
@@ -3402,11 +3407,6 @@ impl Tab {
         }
     }
 
-    pub fn show_diff(&mut self, lines: Vec<ratatui::text::Line<'static>>) {
-        self.popups
-            .push(Popup::Pager(Pager::new("差异", PagerSource::Lines(lines))));
-    }
-
     // ---- submitting -------------------------------------------------------
 
     pub fn submit(&mut self, link: &mut Link) -> Vec<Effect> {
@@ -3724,7 +3724,15 @@ impl Tab {
                 self.hint = Some("已复制最近一条答复".into());
                 vec![Effect::Copy(answer)]
             }
-            Command::Diff => vec![Effect::Diff],
+            Command::Diff(revision) => {
+                let browser = super::diff::Browser::new(revision);
+                let request = browser.request.clone();
+                self.popups.push(Popup::Pager(Pager::new(
+                    "差异",
+                    PagerSource::Diff(Box::new(browser)),
+                )));
+                vec![Effect::Diff(request)]
+            }
             Command::Revert => {
                 let session = self.session.clone().ok_or("没有活动会话")?;
                 self.plain_result = true;

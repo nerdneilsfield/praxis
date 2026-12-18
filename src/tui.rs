@@ -20,6 +20,7 @@ mod board;
 mod cell;
 mod chart;
 mod commands;
+mod diff;
 mod driver;
 mod editor;
 mod list;
