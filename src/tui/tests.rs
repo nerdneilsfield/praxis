@@ -5196,3 +5196,103 @@ fn sidebar_resize_keeps_the_editor_and_status_visible() {
         );
     }
 }
+
+#[test]
+fn progress_replay_snapshot_and_terminal_events() {
+    use crate::rpc::types::{RetryProgress, TurnProgress};
+    let mut app = app();
+    app.begin(Some("t1".into()));
+    app.apply(event(
+        1,
+        "t1",
+        "execution_started",
+        json!({"execution_id":"a"}),
+    ));
+    for n in 1..=10 {
+        app.apply(event(
+            n + 1,
+            "t1",
+            "progress_updated",
+            json!({"execution_id":"a","label":"处理","current":n,"total":10,"updated_at":n}),
+        ));
+    }
+    app.apply(event(
+        12,
+        "t1",
+        "progress_updated",
+        json!({"execution_id":"old","label":"过期","updated_at":12}),
+    ));
+    let notice = || {
+        event(
+            13,
+            "t1",
+            "session_notice",
+            json!({"level":"warn","text":"仅一次"}),
+        )
+    };
+    app.apply(notice());
+    let usage = || event(14, "t1", "model_usage", json!({"input_tokens":8}));
+    app.apply(usage());
+    app.load(vec![notice(), usage()]);
+    assert_eq!(app.usage.input, 8);
+    let mut screen = Screen::new(100, 24);
+    screen.paint(&mut app);
+    let text = screen.joined();
+    assert_eq!(text.matches("仅一次").count(), 1, "{text}");
+    assert_eq!(text.matches("处理 10/10").count(), 1, "{text}");
+    app.link = Link::Offline("断线".into());
+    screen.paint(&mut app);
+    assert!(!screen.joined().contains("处理 10/10"));
+    app.link = Link::Ready;
+    app.activity.restore(
+        Some(Box::new(TurnProgress {
+            turn_id: "t1".into(),
+            execution_id: Some("b".into()),
+            progress: Some(crate::rpc::types::ProgressItem {
+                execution_id: Some("b".into()),
+                label: "校验".into(),
+                current: Some(2),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+        Some("t1"),
+    );
+    assert_eq!(app.activity.line(0).as_deref(), Some("校验"));
+    app.begin(Some("t2".into()));
+    assert!(app.activity.line(0).is_none());
+    app.begin(Some("t1".into()));
+    let now = crate::schedule::now_millis();
+    app.activity.restore(
+        Some(Box::new(TurnProgress {
+            turn_id: "t1".into(),
+            retry: Some(RetryProgress {
+                attempt: 2,
+                max_attempts: 5,
+                delay_ms: 30000,
+                retry_at: Some(now + 3500),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+        Some("t1"),
+    );
+    assert_eq!(app.activity.line(now).as_deref(), Some("重试 2/5 · 4s"));
+    assert_eq!(app.activity.line(now + 3500), None);
+    for (i, kind) in ["turn_cancelled", "turn_failed", "turn_finished"]
+        .into_iter()
+        .enumerate()
+    {
+        let seq = 15 + i as i64 * 2;
+        app.begin(Some("t1".into()));
+        app.apply(event(
+            seq,
+            "t1",
+            "model_retry",
+            json!({"attempt":1,"retry_at":now+10000}),
+        ));
+        assert!(app.activity.line(now).is_some());
+        app.sub_event(event(seq + 1, "t1", kind, json!({})));
+        assert!(app.activity.line(now).is_none());
+    }
+}

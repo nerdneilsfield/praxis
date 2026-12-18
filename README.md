@@ -135,6 +135,8 @@ praxis session <id> revert                     # 确认后撤销最近一轮文�
 praxis groups                                  # 查看当前会话组
 ```
 
+工具调用 `praxis.progress("处理", current=3, total=10)` 时，TUI 在状态栏原位显示「处理 3/10」。重连后恢复当前进度，模型重试按服务端截止时间倒计时。`praxis.notify("报告已生成", level="info")` 会在会话历史中留下一条通知，不触发新回合。`praxis exec` 将这些提示写到 stderr，使用 `--json` 时输出 `progress_updated`、`model_retry` 和 `session_notice` 事件。
+
 在 TUI 内可输入 `/login` 管理多账户或接入自定义 provider，用 `/plan`、`/todo`、`/goal`、`/auto`、`/schedule` 与 `/grill` 控制规划、目标与定时任务，用 `/permissions` 切换权限预设，用 `/trust` 查看或变更项目信任，用 `/jobs` 查看后台程序及已运行时间，用 `/models refresh` 刷新模型列表、上下文窗口与价格，按 `F1`（或在输入框为空时按 `?`）打开帮助，按 `Ctrl+E` 切换编辑框高度，按 `Ctrl+O` 在折叠、轻度展开和完全展开之间切换执行、思维链与每回合文件改动 diff 的详情，所有选择列表支持模糊搜索与 `PgUp` / `PgDn` 翻页，按 `Ctrl+V` 或 `/image <path>` 附上图片，按 `Ctrl+T` 浏览完整记录，按 `Ctrl+G` 打开多会话看板，按 `Ctrl+X` 再按 `n`/`w`/`1..9`/`h`/`l` 新建、关闭、切换标签页（`Ctrl+X e` 在外部编辑器里改草稿）。配置全局或项目 `[[hooks]]` 与 Python 钩子后，Praxis 会在执行前后与回合结束前自动运行检查；模型也可在沙盒内通过 `web.fetch` 抓取网页并在工作区内继续分析。完整命令与快捷键见 [CLI 与 TUI 手册](docs/cli-and-tui.md)。
 
 ## 配置优先级

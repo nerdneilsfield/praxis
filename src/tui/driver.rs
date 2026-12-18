@@ -110,6 +110,7 @@ enum Msg {
     Image(String, Option<image::DynamicImage>),
     WatchReady(Arc<RpcClient>, Vec<SessionSummary>),
     SubState {
+        progress: Option<Box<crate::rpc::types::TurnProgress>>,
         tab: u64,
         session: String,
         events: Vec<history::Event>,
@@ -853,6 +854,7 @@ impl Driver {
                 effects
             }
             Msg::SubState {
+                progress,
                 tab: id,
                 session,
                 events,
@@ -884,6 +886,7 @@ impl Driver {
                             .is_none_or(|turn| !tab.ended_turns.contains(turn))
                         {
                             tab.begin(turn_id);
+                            tab.activity.restore(progress, tab.turn_id.as_deref());
                         } else if tab.busy && tab.turn_id == turn_id {
                             tab.ended(None);
                         }
@@ -2902,6 +2905,7 @@ async fn subscribe_session_task(
             | SessionNotification::ToolCallStarted { .. } => {}
             SessionNotification::State {
                 caught_up: true,
+                progress,
                 busy,
                 turn_id,
                 model,
@@ -2912,6 +2916,7 @@ async fn subscribe_session_task(
                 let drained = std::mem::take(&mut backfill);
                 if tx
                     .send(Msg::SubState {
+                        progress,
                         tab,
                         session: session.clone(),
                         events: drained,

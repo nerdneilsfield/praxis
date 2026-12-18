@@ -458,18 +458,24 @@ fn todo_strip(items: &[TodoItem], width: usize) -> Vec<Span<'static>> {
 /// Compact single-line status, model, context, tokens, permissions and workspace bar.
 fn status_bar(app: &App, width: u16, sidebar: bool) -> Line<'static> {
     let seconds = app.turn_started.map_or(0, |at| at.elapsed().as_secs());
-    let (mark, state, color) = if app.busy {
+    let (mark, state, color) = if app.busy && matches!(app.link, Link::Ready) {
         let spinner = ["⠋", "⠙", "⠸", "⠴"][app.frame % 4];
-        let action = match &app.running {
-            Some(running) => format!(
-                "执行 {} · {seconds}s",
-                cell::language_name(running.language)
-            ),
-            None if app.turn_id.is_none() => format!("提交中 · {seconds}s"),
-            None if app.streaming() => format!("生成 · {seconds}s"),
-            None if app.tool_calling() => format!("生成工具调用 · {seconds}s"),
-            None if !app.thinking().is_empty() => format!("思考 · {seconds}s"),
-            None => format!("等待模型 · {seconds}s"),
+        let action = if !app.questions.is_empty() {
+            "等待回答".to_owned()
+        } else if let Some(line) = app.activity.line(crate::schedule::now_millis()) {
+            line
+        } else {
+            match &app.running {
+                Some(running) => format!(
+                    "执行 {} · {seconds}s",
+                    cell::language_name(running.language)
+                ),
+                None if app.turn_id.is_none() => format!("提交中 · {seconds}s"),
+                None if app.streaming() => format!("生成 · {seconds}s"),
+                None if app.tool_calling() => format!("生成工具调用 · {seconds}s"),
+                None if !app.thinking().is_empty() => format!("思考 · {seconds}s"),
+                None => format!("等待模型 · {seconds}s"),
+            }
         };
         (spinner, action, theme::palette().warn)
     } else {
@@ -2082,7 +2088,7 @@ fn job_status_label(status: JobStatus) -> (String, ratatui::style::Color) {
 }
 
 fn session_state_label(app: &App) -> (String, ratatui::style::Color) {
-    if app.busy {
+    if app.busy && matches!(app.link, Link::Ready) {
         let action = match &app.running {
             Some(running) => format!("执行 {}", cell::language_name(running.language)),
             None if app.turn_id.is_none() => "提交中".to_owned(),
