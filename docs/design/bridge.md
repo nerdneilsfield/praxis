@@ -42,16 +42,16 @@ allow = ["read", "message", "decide"]
 
 | 权限级别 | 允许调用的方法范围 |
 | --- | --- |
-| `read` | 会话与工作区只读查询、`workspace/list`、`sessions/list`、`session/subscribe`、`events/watch`、`session/watches`、`session/resolve`、`schedule/list`、`group/list`、`group/members`、`group/wait` |
-| `message` | `turn/start`（仅消息回合）、`turn/cancel`、`inbox/queue`、`inbox/steer`、`inbox/redirect`、`inbox/dismiss`、`session/btw`（同时需要 `read`） |
-| `control` | `control/apply`、`turn/start`（`Compact`/`Refine`/`Distill`/`Execute`）、`session/name`、`session/unwatch`、`session/worktreeRemove`、`schedule/add`、`schedule/remove`、`group/get`、`group/add`、`group/send`、`group/cancel` |
-| `decide` | `decision/answer`（回答写入确认、撤销预览、自主模式开启、越权执行确认或结构化提问） |
+| `read` | 会话与工作区只读查询（含 `session/diff`、`session/recap`、`session/compactions`、`session/worktree`、`session/search`、`session/callOutput`、`session/blob`、`inbox/delivery`、`workspace/git`、`workspace/diff`、`workspace/complete`）、`jobs/list`、`jobs/get`、`jobs/read`、`artifacts/list`、`artifacts/get`、`artifacts/read`、`ui/panels`、`daemon/status`、`daemon/logs`、`auth/status`、`workspace/list`、`sessions/list`、`session/subscribe`、`events/watch`、`session/watches`、`session/resolve`、`schedule/list`、`group/list`、`group/members`、`group/wait`、`session/peerHistory`（仅限 `calls=true` 且不含 `full`/`diff`/`view` 的预览） |
+| `message` | `turn/start`（仅消息回合）、`turn/cancel`、`session/create`、`session/fork`（传 `turn_id` 时同时需要 `read`）、`inbox/queue`、`inbox/steer`、`inbox/redirect`、`inbox/move`、`inbox/pause`、`inbox/resume`、`inbox/dismiss`、`session/btw` 与 `session/btwCancel`（二者同时需要 `read`） |
+| `control` | `control/apply`、`turn/start`（`Compact`/`Refine`/`Distill`/`Execute`）、`session/revert`、`session/name`、`session/discard`、`session/unwatch`、`session/worktreeRemove`、`jobs/stop`、`schedule/add`、`schedule/remove`、`group/get`、`group/add`、`group/send`、`group/cancel` |
+| `decide` | `decision/answer`（回答写入确认、撤销预览、自主模式开启、越权执行确认或结构化提问与表单） |
 
 允许策略以项目信任作为唯一的硬边界。请求的工作区先规范化为 `project`（git 仓库主检出：git common dir 设了 `core.worktree` 时按它解析，否则取公共目录上级；非 git 目录为其自身），只有该 `project` 在 `trust.toml` 中处于受信任状态且目录仍存在时，请求才会被放行；这些项目即“已放行项目”，对每个 `[[remote]]` 都相同。信任状态只能由本机修改，带 `origin` 的 `workspace/trust` 传入 `set` 一律拒绝。Bridge 可调用 `workspace/list` 取得已放行项目的列表，让用户从中选择工作区。主检出与其下属 git worktree 共用同一个 `project` 与授权范围。远程组操作必须携带非空 `session_id`，调用方会话所属 `project` 须通过来源权限检查；对已存在组还要求组内**所有成员**所属 `project` 都通过检查。`group/list` 只返回全员可见的组（空组无成员隔离问题，可见；成员工作区已删除的组不列出）。
 
-带 `origin` 的请求只能使用 Daemon 启动时的配置：传入 `config`、`base_url`、`env` 或 `state_dir_cli` 一律返回 `denied`，否则只读来源就能让 Daemon 加载任意配置并执行其中的 `!cmd` 或 `[execution].shell`。需要加载配置的查询（`models/list`、`config/show`、`skills/list`、`mcp/list`、`doctor/run`）带 `origin` 时必须传入已放行的 `workspace`。拒绝信息不含路径，路径不存在与未放行返回同一个 `denied`，`workspace/complete` 对不存在或越出工作区的目录都返回空列表，远程来源无法借此探测工作区外的文件。
+带 `origin` 的请求只能使用 Daemon 启动时的配置：传入 `config`、`base_url`、`env` 或 `state_dir_cli` 一律返回 `denied`，否则只读来源就能让 Daemon 加载任意配置并执行其中的 `!cmd` 或 `[execution].shell`。需要加载配置的查询（`models/list`、`config/show`、`skills/list`、`mcp/list`、`doctor/run`）带 `origin` 时必须传入已放行的 `workspace`（省略返回 `invalid`，未放行返回 `denied`）。拒绝信息不含路径，路径不存在与未放行返回同一个 `denied`，`workspace/complete` 对不存在或越出工作区的目录都返回空列表，`artifacts/get` 与 `artifacts/read` 在远程遇到跨会话 ID 歧义时只返回 `invalid` 而不泄漏候选会话 ID。
 
-下列操作对远程 `origin` 一律拒绝返回 `denied`：`daemon/stop`、`session/revert`、`session/fork`、`auth/status`、`workspace/trust`（带 `set` 变更信任状态时），以及 `workspace/complete` 中传入绝对路径。`daemon/status` 需要 `read` 权限，返回的会话、计数与用量只覆盖该来源已放行的项目。所有携带 `origin` 的写操作均会在产生的历史事件（`turn_started`、收件箱事件（含 `group/send` 投递）、`user_message`、`decision_resolved`）中持久化 `origin` 字段，确保在任意终端回看都能追溯某句输入或某次审批究竟来自何处。
+下列操作对远程 `origin` 一律拒绝返回 `denied`：`daemon/stop`、`workspace/trust`（带 `set` 变更信任状态时）、`session/markRead`、`schedule/runs`、`session/export`、`session/importPreview`、`session/import`、`jobs/start`，以及 `workspace/complete` 中传入绝对路径。`schedule/{add,list,remove}`、`jobs/{list,get,read,stop}`、`artifacts/{list,get,read}` 与 `ui/panels` 同时拒绝远程 `origin` 传入 `caller`。`daemon/status` 带 `origin` 时返回的会话、计数与用量只覆盖该来源已放行的项目。所有携带 `origin` 的写操作均会在产生的历史事件（`turn_started`、收件箱事件（含 `group/send` 投递）、`user_message`、`decision_resolved`）中持久化 `origin` 字段，确保在任意终端回看都能追溯某句输入或某次审批究竟来自何处。
 
 ## Daemon 侧支撑能力
 
@@ -59,14 +59,15 @@ Daemon 为跨终端及远程 bridge 提供四项基础设施，TUI 与其他长�
 
 ### 全局生命周期订阅 `events/watch`
 
-`session/subscribe` 只面向单个已知会话，而空闲状态的界面或独立 bridge 需要跨全部会话发现新工作与新审批，因此提供 `events/watch`。它只转发以下 21 种生命周期事件，不推送模型输出字符增量，需要实时打字流时再对具体会话调用 `session/subscribe`：
+`session/subscribe` 只面向单个已知会话，而空闲状态的界面或独立 bridge 需要跨全部会话发现新工作与新审批，因此提供 `events/watch`。它只转发以下 33 种生命周期事件（`src/history.rs::LIFECYCLE`），不推送模型输出字符增量，需要实时打字流时再对具体会话调用 `session/subscribe`：
 
 - 回合生命周期：`turn_started`、`turn_finished`、`turn_failed`、`turn_cancelled`
-- 收件箱流转：`inbox_queued`、`inbox_steered`、`inbox_redirected`、`inbox_dismissed`
+- 收件箱流转：`inbox_order`、`inbox_pause`、`inbox_queued`、`inbox_steered`、`inbox_redirected`、`inbox_dismissed`
 - 审批与待决定：`decision_opened`、`decision_resolved`
-- 多会话与协作：`question_asked`、`question_answered`、`agent_spawned`、`group_changed`、`unattended_limit`
+- 多会话与协作：`question_asked`、`question_answered`、`agent_spawned`、`group_changed`、`unattended_limit`、`agent_report`
 - 目标状态：`goal_set`、`goal_done`、`goal_cleared`
-- 模式与自主运行：`mode_changed`、`auto_started`、`auto_stopped`
+- 模式、权限与自主运行：`mode_changed`、`sandbox_changed`、`auto_started`、`auto_stopped`、`quota_parked`
+- 进程、作业、产物与界面：`process_started`、`process_exited`、`job_started`、`job_exited`、`result_published`、`session_notice`、`ui_panel`
 
 每条通过 `events/notification` 送达的事件除了会话内 `seq`，都带有历史库全局递增序 `cursor` 以及 `session_id`、`workspace`、`project`。Bridge 只需在本地记录已处理的最大 `cursor`，断线重启后带 `after: cursor` 重新订阅，Daemon 即可先补读错过的事件并在衔接点发送 `state`（`caught_up: true`），之后继续实时转发；重连衔接处若出现相同 `cursor` 的重复事件，按 `cursor` 去重即可。
 
@@ -76,7 +77,7 @@ Daemon 为跨终端及远程 bridge 提供四项基础设施，TUI 与其他长�
 
 ### 待决定事项
 
-当 `refine`、`distill`、`session/revert`、`praxis.auto.start`、`escalate` 越权或 `praxis.ask_user` / `praxis.plan.propose` 需要人工决定时，会话写入 `decision_opened`（`decision_id` 为小写连字符 UUID，含 `kind`、`summary`、`paths`、`diff`，`question` 另带 `questions`，配置了超时时含 `expires_at` 毫秒时间戳与 `on_timeout`）。所有订阅该会话的连接和匹配的 `events/watch` 都会收到通知，任何具备 `decide` 权限的客户端均可在独立请求中发起 `decision/answer`：先到的应答写入 `decision_resolved`（附回答者 `origin`，本机用户不带 `origin`），后到应答返回 `already_resolved`。发起确认的原始终端即使中途断开，待决定事项也不会关闭。
+当 `refine`、`distill`、`session/revert`、`praxis.auto.start`、`escalate` 越权或 `praxis.ask_user` / `praxis.ui.select` / `praxis.ui.form` / `praxis.plan.propose` 需要人工决定时，会话写入 `decision_opened`（`decision_id` 为小写连字符 UUID，含 `kind`、`summary`、`paths`、`diff`，`question` 另带 `questions`，配置了超时时含 `expires_at` 毫秒时间戳与 `on_timeout`）。所有订阅该会话的连接和匹配的 `events/watch` 都会收到通知，任何具备 `decide` 权限的客户端均可在独立请求中发起 `decision/answer`：先检查待决状态（非待决直接返回 `already_resolved`），对 `accepted=true` 且含 `type:"form"` 的提问经 `QuestionAnswer.values` 预校验全部字段（不合法返回 `invalid` 且不消费待决项），校验通过后先到的应答写入 `decision_resolved`（附回答者 `origin`，本机用户不带 `origin`）。发起确认的原始终端即使中途断开，待决定事项也不会关闭。
 
 长时间无人值守任务通过 Daemon 启动时的用户配置 `[decisions.write]`、`[decisions.undo]` 与 `[decisions.auto]` 设定到期行为（如 `timeout = "20m"`、`on_timeout = "deny"`），`[decisions.question]` 可设置超时且到期一律拒绝。到期前以人工回答为准；到期时 Daemon 按规则自动记录 `decision_resolved`（`origin` 记为 `{"channel": "timeout"}`）；`escalate` 不设超时、永不因超时自动放行；未设超时则持续挂起直到人工回答或所属回合取消（取消时按拒绝结案）。工作区或项目配置无权修改决策规则，防止仓库内容替用户批准写入或越权。由于 JSON-RPC 连接并发派发，`decision/answer` 与其他写操作互不阻塞。
 
@@ -86,17 +87,26 @@ Daemon 为跨终端及远程 bridge 提供四项基础设施，TUI 与其他长�
 
 ## Bridge 侧职责
 
-以下状态管理与界面适配留给各个 bridge 实现：校验渠道身份并过滤非私聊或转发来源；维护渠道会话/话题与 Praxis `session_id` 之间的绑定关系；按渠道形态节流渲染消息卡片（如限制刷新频率、长文本截断提示、完结后补发提醒通知）并把按钮点击映射为 `decision/answer`、`turn/cancel` 或 `inbox/steer`。Bridge 不需要自己实现排队队列、轮询状态机或完成判定，这些均由 Daemon 的收件箱与事件流提供。
+以下状态管理与界面适配留给各个 bridge 实现：校验渠道身份并过滤非私聊或转发来源；维护渠道会话/话题与 Praxis `session_id` 之间的绑定关系；按渠道形态节流渲染消息卡片（如限制刷新频率、长文本截断提示、完结后补发提醒通知）并把按钮点击映射为 `decision/answer`、`turn/cancel`、`jobs/stop` 或 `inbox/steer`。Bridge 不需要自己实现排队队列、轮询状态机或完成判定，这些均由 Daemon 的收件箱与事件流提供。
+
+适配器接入以下能力时需遵循 Daemon 的协议语义（具体渠道是否渲染取决于对应外部 bridge 自身实现）：
+
+- **进度与重试快照**：重连时通过 `session/subscribe`（传 `snapshot_only: true` 或上次 `seq`）先接收 `state.progress` 快照（含 `progress` 项和 `retry.retry_at` 服务端 Unix 毫秒时间戳），用快照替换本地旧进度/倒计时后再追加后续增量；仅应用匹配当前 `execution_id` 的 `progress_updated`，遇到 `model_retry`（`rollback: true`）时按 `text_bytes`/`reasoning_bytes` 截断未提交正文和思考。
+- **产物（artifacts）**：`artifacts/list` 与 `artifacts/get` 只返回元数据；需要内容时经 `artifacts/read` 分页读取 base64 `data`（含 `nextOffset`、`eof`、`capped`，单次上限 64 KiB），跨会话引用歧义时须显式传 `session_id`。
+- **面板与表单（panels/forms）**：`ui_panel` 是可重放生命周期事件，重连后可调用 `ui/panels` 获取每块面板 `id` 的最新持久化状态，按钮回调使用稳定的 `action.name`（`label` 仅作展示）；处理 `form` 类决策时提交 `QuestionAnswer.values`，收到 `invalid` 时决策仍处于待决状态可修正重提，收到 `already_resolved` 则刷新已解决态。
+- **持久作业（jobs）**：经 `jobs/list`、`jobs/get` 与 `jobs/read`（`tail_bytes` 与非零 `offset` 互斥、`exitCode` 可为 `null`）观察日志和状态；具备 `control` 权限时可调用 `jobs/stop`（置 `stopped_by` 与 `wake_status="skipped"`，并抑制所有者 `wake=true` W2 唤醒，仅通知类 `wake=false` 回调仍写 `session_notice`）。`jobs/start` 对远程 `origin` 关闭。
+- **未读计数**：远程 `sessions/list` 固定返回 `first_unread_seq: null`、`unread_count: 0`，且 `session/markRead` 禁止远程调用；渠道侧如需已读水位须自行保存，不共享 Daemon 所有者的 `read_through`。
+- **游标续传**：`events/watch` 按 `cursor` 去重续传，`session/subscribe` 按 `seq` 续传并在衔接处接受 `state`（`caught_up: true`）；`session_notice` 可重放但从不唤醒或插队会话。
 
 ## 飞书 bridge 典型流程
 
 1. 启动后建立长连接并发送 `initialize`，按上次落盘的最大 `cursor` 订阅 `events/watch`。
 2. 收到飞书私聊消息后校验发送者，查出绑定的会话（若首轮则选定已放行的默认或指定工作区）；空闲时调用 `turn/start`，忙碌时调用 `inbox/queue`（带 `/steer` 前缀则调用 `inbox/steer`），请求附上 `origin` 与 `client_msg_id`。
-3. 收到该会话的 `turn_started` 事件后发出一张回复卡片，并调用 `session/subscribe` 按 `after` 跟随流式文本增量节流更新卡片。
+3. 收到该会话的 `turn_started` 事件后发出一张回复卡片，并调用 `session/subscribe` 按 `after`（或 `snapshot_only: true`）跟随快照与流式文本增量节流更新卡片。
 4. 收到 `decision_opened` 时，对写入、撤销与 `escalate` 越权确认发送带摘要、文件路径或程序内容的审批卡片（`kind="question"` 的结构化提问不渲染，直接回答 `accepted=false`），点击按钮后发送 `decision/answer` 并根据 `{resolved}` 或 `already_resolved` 更新卡片状态。
 5. 收到 `turn_finished`、`turn_failed` 或 `turn_cancelled` 后定稿回复卡片、发送结束通知并持久化最新 `cursor`。
 6. 进程重启或网络重连后回到第 1 步，从最近 `cursor` 补齐缺失事件，不丢失进度与审批态。
 
 ## 不做的事
 
-不在 Daemon 内实现任何具体外部消息协议，不支持多媒体图片/附件输入，也不提供同一会话内多角色细粒度权限模型——`[[remote]]` 始终按配置来源与本机受信任项目的集合整体授权。
+不在 Daemon 内实现任何具体外部消息协议，不向远程 `origin` 开放 `jobs/start`、`session/export`、`session/importPreview`、`session/import`、`schedule/runs` 或共享未读水位（`session/markRead`），也不提供同一会话内多角色细粒度权限模型——`[[remote]]` 始终按配置来源与本机受信任项目的集合整体授权。

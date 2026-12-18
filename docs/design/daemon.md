@@ -10,9 +10,9 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以加 `--foreground` 在前台�
 
 | 层级 | 持有的内容 | 工作结束时 |
 | --- | --- | --- |
-| 服务 | 本地监听、构建身份、活动会话、组、回调与订阅关系 | 释放监听并有序停止受管 bridge。历史和产物留在状态目录 |
+| 服务 | 本地监听、构建身份、活动会话、组、回调、持久作业与订阅关系 | 释放监听，停止持久作业并有序停止受管 bridge。历史和产物留在状态目录 |
 | 会话 | 工作区、`project`、配置快照、事件序列与当前写入权 | 写入权释放，下一次可以恢复 |
-| 回合 | 用户任务、取消信号、子会话归属、变更记录和后台进程 | 记录结束状态，回收仍由本回合持有的后台进程与未脱离子会话 |
+| 回合 | 用户任务、取消信号、子会话归属、变更记录和回合内后台进程 | 记录结束状态，回收仍由本回合持有的后台进程（`process.*`）与未脱离子会话；持久作业（`jobs.*`）不受影响 |
 | 执行 | 本次程序、宿主回连端点及输出流 | 程序退出，调用结果与 `outputId` 可供后续读取 |
 
 客户端只持有未提交的草稿、界面焦点和订阅已读位置。关掉客户端只释放它的订阅，不会打断 Daemon 内已经受理的任务。
@@ -25,20 +25,25 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以加 `--foreground` 在前台�
 | --- | --- |
 | `turn/start` | 在会话中开启消息、压缩、记忆整理或提炼回合。登记回合后立即返回受理信息，事件与文本增量经订阅送达 |
 | `control/apply` | 持会话写入锁执行的无回合操作：切换模型或推理强度、`set_goal`/`clear_goal`、`start_auto`/`stop_auto`、`fold`、`unfold`、`pin`、`unpin`、`reload`、`set_todo`、`set_mode`、`set_permissions`；其中 `set_todo`、`set_mode`、`set_permissions`、`start_auto` 与 `stop_auto` 在回合运行中也受理——`start_auto`/`stop_auto` 直接记录状态（设有时长预算时启动后台计时线程），`set_todo`/`set_mode`/`set_permissions` 在回合尚可接收补充时进入 steer 队列由运行中回合在下次模型请求前写入事件；带 `origin` 的远程渠道请求一律拒绝 `set_permissions` |
-| `session/subscribe` | 指定会话与最后已读序号 `after`，先注册实时接收再补读已提交事件，衔接点发出 `state`（`caught_up: true`） |
+| `session/subscribe` | 指定会话与最后已读序号 `after`，先注册实时接收再补读已提交事件，衔接点发出 `state`（`caught_up: true`）；`model_retry` 同步附带 `retry_at`（Unix 毫秒）及回滚字节偏移，实时进度快照同步保存 `retry_at` |
 | `events/watch` | 按 `project` 订阅会话生命周期事件。参数目录先解析成 `project`（git 仓库取主检出，非 git 目录为其本身），先补读 `after` 之后的事件再发 `state`（`caught_up: true`），后续事件帧附带 `workspace` 与 `project` |
-| `decision/answer` | 回答会话的一个待决定事项。先到者生效并写入 `decision_resolved`（`question` 事项连同 `answers`），后到者返回 `already_resolved` |
+| `decision/answer` | 回答会话的一个待决定事项。先到者生效并写入 `decision_resolved`（`question` 事项连同 `answers`），后到者返回 `already_resolved`；接受含 `type="form"` 的 `question` 事项时先按字段定义校验 `answers`，失败返回 `invalid` 且保持待决 |
 | `turn/cancel` | 指向会话和具体回合。受理后立即返回，最终结果由回合结束事件给出 |
 | `inbox/queue` | 会话忙时保存原文排在当前回合之后；空闲时立即开启新回合。带 `replaces` 时先放弃原待交付消息 |
 | `inbox/steer` | 补充到活动回合的下一次推理之前；若回合收件箱已关闭则保留为 `retained`。带 `replaces` 时替换指定序号 |
 | `inbox/redirect` | 取消活动回合，暂停已有排队与未交付的补充，回合结算后按新方向开始新回合 |
 | `inbox/dismiss` | 按 `seq` 放弃一条待交付消息；已在交付中的消息返回 `already_resolved` |
 | `session/revert` | 写入 `decision_opened`，等待授权客户端 `decision/answer` 或超时配置，校验并还原工作区文件后返回 `{text}` |
-| `session/fork` | 按已提交历史分叉会话，可带 `name` 与作为分叉第一条消息的 `prompt`；分叉保持顶层会话；`by_model` 为真（模型发起）时才记录供调用方控制的父子关系，`prompt` 经跨会话投递排队并遵守派生与唤醒深度限制 |
+| `session/fork` | 按已提交历史分叉会话，可带 `name`、`btw_turns`、历史边界（`turn_id` + `boundary: before\|after`）与作为分叉第一条消息的 `prompt`；分叉保持顶层会话；`by_model` 为真（模型发起）时才记录供调用方控制的父子关系（`session_forks`，计入 `max_running`），`prompt` 经跨会话投递排队并遵守派生与唤醒深度限制 |
 | `session/enqueue` | 在会话活动回合正常结束后排队运行一个 `refine` 或 `distill` 回合 |
 | `session/arm_auto` | 模型开启自主模式、用户批准并写入 `auto_started` 后，为活动回合挂上时间预算的截止计时器 |
-| `session/worktreeRemove` | 会话有活动回合或撤销时拒绝并返回 `busy`；删除 worktree 目录后保留分支并将 `workspace` 指回父工作区，历史继续只读可查，再次发起回合或投递消息返回 `invalid` |
-| `schedule/add`、`schedule/list`、`schedule/remove` | 将定时任务持久化在状态库 `schedules` 表；后台线程每秒检查一次 `next_at`，到期时以 `from = "schedule:<id>"` 沿用跨会话投递路径排队投递（若目标会话此刻忙碌则跳过本次，保持原触发时间并在后续每秒继续重试；保留唤醒深度与无人值守唤醒计数；会话在 `user_paused` 或达上限时进入 `retained`，不自动解除暂停也不清零计数），消息标注 `origin: {"channel": "schedule:<id>"}`。`at` 任务触发后删除，`every` 与 `cron` 重新计算下一次触发时间；Daemon 停止期间错过的触发只补一次 |
+| `session/worktreeRemove` | 会话有活动回合/撤销，或工作树下仍有 `starting`/`running` 持久作业（`cwd` 位于该目录内）时拒绝并返回 `busy`；删除 worktree 目录后保留分支，并把该工作树上的全部会话（所有者及分叉）的 `workspace` 指回父工作区，历史继续只读可查，再次发起回合或投递消息返回 `invalid` |
+| `schedule/add`、`schedule/list`、`schedule/runs`、`schedule/remove` | 将定时任务持久化在状态库 `schedules` 表（`at` 支持正时长、RFC 3339 或本地时间 `YYYY-MM-DD HH:MM:SS` / `YYYY-MM-DDTHH:MM:SS`，`every` 支持正时长，`cron` 按本地时区计算）；后台线程每 **250 ms** 检查一次 `next_at`，到期时以 `from = "schedule:<id>"` 沿用跨会话投递路径排队投递（若目标会话此刻忙碌、`Limit` 或由前台持有则跳过本次，保持原触发时间并在后续周期继续重试；保留唤醒深度与无人值守唤醒计数；会话在 `user_paused` 或达上限时进入 `retained`，不自动解除暂停也不清零计数），消息标注 `origin: {"channel": "schedule:<id>"}`。`at` 任务触发后删除，`every` 与 `cron` 重新计算下一次触发时间；Daemon 停止期间错过的触发只补一次。每次非 `quota-park` 投递与 `schedules` 更新/删除在同一事务内写入 `schedule_runs`，`schedule/runs` 经 `source_seq` 关联实际回合与用量（拒绝远程 `origin`）；`quota-park` 唤醒使用 `depth=0`，不写入 `schedule_runs`，且不受 `user_paused` 保留影响 |
+| `jobs/start`、`jobs/list`、`jobs/get`、`jobs/read`、`jobs/stop` | 管理跨回合持久作业（`jobs` 表，schema v15）；`jobs/start` 拒绝远程 `origin`，仅可在当前活动回合发起，在会话 sandbox 与环境变量过滤下运行；详见下文“持久作业与 Scoped Watch” |
+| `artifacts/list`、`artifacts/get`、`artifacts/read` | 按会话或 `turn_id` 查询与分片读取带元数据的命名产物（`artifacts` 表扩展列，schema v16） |
+| `session/watch`、`session/unwatch`、`session/watches` | 管理传统 `(holder, target)` 监听与 W2 独立 scoped 监听（`watches` 表，schema v19）；支持 `source_id`、`prompt` 与 `job_exited`、`agent_report`、`result_published` |
+| `session/diff`、`session/worktree`、`session/recap`、`session/compactions`、`session/search`、`session/markRead`、`ui/panels` | 只读查询与已读游标：`session/diff` 计算回合区间净变更与实时磁盘冲突预览（详见 [Core](core.md#工作区撤销快照)）；`session/worktree` 返回分支、未合并提交、脏状态、统计 diff 与占用该目录的持久作业；`session/recap` 与 `session/compactions` 返回摘要视图与压缩记录分页；`session/search` 只读检索用户可见字段（不确认对端完成）；`session/markRead` 单调推进 `sessions.read_through`（拒绝远程 `origin`）；`ui/panels` 按面板 `id` 返回最新 `ui_panel` 状态 |
+| `session/export`、`session/importPreview`、`session/import` | 导出、预览与安全导入可移植会话包（`praxis-session-export` v1），三者均拒绝远程 `origin`；详见下文“可移植会话包” |
 | `daemon/status`、`daemon/stop` | `daemon/status` 接受可选 `origin`（远程需 `read`，带 `origin` 时会话、计数与用量只覆盖该来源已放行的项目），返回进程、活动与用量统计；`daemon/stop` 拒绝远程 `origin`，在有活动工作时返回 `busy` |
 
 除 `praxis exec --foreground`、本机 `daemon status` 与无 Daemon 运行时的本机 `doctor` 外，只读查询也经 Daemon 在 `spawn_blocking` 中通过 SQLite WAL 只读连接（带 `busy_timeout`）直接执行，不等待会话写锁，使本机与经 SSH 远程访问得到一致视图且互不阻塞。协议与业务错误约定见 [RPC](rpc.md#错误)。
@@ -49,7 +54,7 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以加 `--foreground` 在前台�
 
 假设用户在事件 12 后离线，回来时服务已写到 17。客户端从 12 恢复订阅，即使 17 同时出现在补读与实时通道中，客户端按 `seq` 去重也只显示一次，无需重发原任务。`exec` 在连接断开重连后从 `session/subscribe` 读到 `turn_finished` 即输出答复，读到 `turn_failed` 或 `turn_cancelled` 即报告原因并按 [CLI 退出码](cli.md#退出码) 结束。
 
-若 Daemon 进程本身崩溃或被强杀，重启后从 SQLite 已提交记录恢复。可能已经改变磁盘的未完结执行会被标记为结果未知，恢复机制不自动重跑副作用命令，由用户或模型根据工作区现状决定下一步。
+若 Daemon 进程本身崩溃或被强杀，重启后在监听 `daemon.sock` 之前先从 SQLite 已提交记录恢复。可能已经改变磁盘的未完结执行会被标记为结果未知；处于 `starting` 或 `running` 状态的持久作业由 `recover_jobs` 标为 `interrupted`（`reason = "进程状态未知"`）并补写 `job_exited`，不自动重跑也不触发唤醒。正常停机时 `shutdown_jobs` 停止所有仍在运行的持久作业进程组，将其标为 `stopped`（`stopped_by = "daemon"`、`reason = "daemon shutdown"`、`wake_status = "skipped"`），更新日志产物大小并写入 `job_exited`。恢复机制不自动重跑副作用命令，由用户或模型根据工作区现状决定下一步。
 
 ### 安装更新与读写分离
 
@@ -59,7 +64,7 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以加 `--foreground` 在前台�
 
 同一会话始终由单一写入者提交事件，读取用量、上下文或最后答复则走独立只读连接，不需要等写锁。MCP 连接在 Daemon 内复用共享的 Tokio 运行时，连接与解释器资源严格按所属作用域管理并在结束时回收。
 
-`session/fork` 从已提交历史创建新会话，保留已取消回合留下的现场并排除尚未结束的回合。待交付消息只属于原会话，分叉新会话不带旧收件箱，也不复制 `model_usage`，所以新会话的用量统计从零开始，Daemon 的时间窗口统计不会重复计算原会话的用量；已经交付进入对话的消息则作为 `user_message` 保留在历史中。
+`session/fork` 从已提交历史创建新会话，支持按 `turn_id` 与 `boundary`（`before` 停在该回合 `turn_started` 前一条并把首条 `user_message` 作为 `draft` 返回，`after` 停在该回合结束事件处；未完结回合自动按 `before` 处理）做历史边界分叉，也支持在整段分叉后追加 `btw_turns` 对话。`boundary` 须搭配 `turn_id`，`turn_id` 不能与 `btw_turns` 同用，`before` 不能同时带 `prompt`。分叉保留已取消回合留下的现场并排除尚未结束的回合；不复制 `inbox_*`、`model_usage`、`auto_started`/`auto_stopped`、`process_started`/`process_exited`、`progress_updated` 与 `job_started`/`job_exited`，所以新会话收件箱为空且用量从零开始，Daemon 的时间窗口统计不会重复计算原会话的用量；已经交付进入对话的消息作为 `user_message` 保留在历史中，`message_pinned`/`message_unpinned` 仅保留 `source_seq` 仍在新会话中的记录。`artifacts` 元数据行同步复制（无 `turn_id` 时复制全部，带 `turn_id` 时仅复制被 `artifact_added` 或 `execution_finished` 的 `outputId` 引用的产物），并将新会话 `sessions.read_through` 设为分叉后的 `MAX(seq)`。
 
 ### 在运行中交付消息
 
@@ -84,7 +89,7 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以加 `--foreground` 在前台�
 
 当 `refine`、`distill`、`session/revert`、`praxis.auto.start`、`escalate` 越权、`praxis.ask_user` 或 `praxis.plan.propose` 需要人工确认时，会话写入者持久化 `decision_opened`（`decision_id` 为小写连字符 UUID，含 `kind`、`summary`、`paths`、`diff`，`question` 另带 `questions`，设定超时时另含 `expires_at` 与 `on_timeout`），订阅该会话的连接和匹配 `events/watch` 都会收到。任何有权限的客户端都可以调用 `decision/answer` 应答，先到者生效并写入 `decision_resolved`（附带回答者的 `origin`），其余客户端收到通知后关闭确认框，后到应答返回 `already_resolved`。发起请求的原终端断开连接不会关闭或拒绝待决定事项。
 
-`praxis.ask_user` 打开 `kind="question"` 的事项，`decision_opened` 带 `questions`，回答经 `decision/answer` 的 `answers` 交回 Python；只有 `accepted` 为真且带 `answers` 才算回答，其余都按拒绝交给程序。`praxis.plan.propose` 复用同一 `question` 事项，三个选项为“批准并执行”“继续修改”“留在 plan”；批准时立即写入 `mode_changed` 切回 build 并返回“已批准，开始执行”，当前回合继续，下一次程序执行按新 sandbox 策略重建解释器。
+`praxis.ask_user` 打开 `kind="question"` 的事项，`decision_opened` 带 `questions`，回答经 `decision/answer` 的 `answers` 交回 Python；只有 `accepted` 为真且带 `answers` 才算回答，其余都按拒绝交给程序。问题包含 `type="form"` 时，`decision/answer` 在 `accepted` 为真时先按字段定义校验 `answers`（必填非空 `text`、`number` 类型、`select` 合法选项，允许匹配选项字符串、`value` 或 `label`），校验失败返回 `invalid` 且不消耗待决定事项。`praxis.plan.propose` 复用同一 `question` 事项，三个选项为“批准并执行”“继续修改”“留在 plan”；批准时立即写入 `mode_changed` 切回 build 并返回“已批准，开始执行”，当前回合继续，下一次程序执行按新 sandbox 策略重建解释器。
 
 无人应答时，事项按 Daemon 启动时加载的用户配置处理：`[decisions.write]`、`[decisions.undo]` 与 `[decisions.auto]` 配置了 `timeout` 则到期按 `on_timeout` 自动写入 `decision_resolved`（`origin` 记为 `{"channel": "timeout"}`，让用户事后能辨识哪些改动未经人工审批；`[decisions.auto]` 默认 `on_timeout = "deny"`）；`[decisions.question]` 只有 `timeout`，默认不超时，到期一律拒绝；`escalate` 越权确认不读取超时配置，也永不因超时自动放行，始终等待人工回答或所属回合取消（取消时记为拒绝）。工作区或项目配置文件无权覆盖这些规则，避免仓库自身内容替用户批准写入或越权。
 
@@ -111,7 +116,7 @@ Daemon 启动时只读取一次指定用户配置文件（来自 `--config`、`P
 
 Daemon 按 `session_id` 持久化持有 Bash 与 Python 3 子进程，首次调用对应语言时才按需启动。回合结束释放会话写锁，但保留解释器进程及其内存状态与工作目录，因此后续终端接入同一会话时可以直接复用先前定义的函数和变量；空闲解释器不计入活动回合，不影响 `daemon stop`。
 
-分叉会话与派生子会话各自启动独立的解释器实例。取消或改向中断正在执行的程序时，宿主回收对应的解释器进程组并置 `stateReset`，同时保留另一个未在执行中的空闲解释器。Daemon 进程重启后可以从事件历史完整恢复对话，但进程内存状态随旧守护进程结束，新会话回合从空解释器开始。
+分叉会话与派生子会话各自启动独立的解释器实例。常驻解释器与下文跨回合持久作业都经进程生命周期线程（`spawn_daemon_child`）拉起，使 Linux 上的 `PR_SET_PDEATHSIG` 绑定到 Daemon 进程本身而不是会在回合结束时退出的 `drive` 线程。取消或改向中断正在执行的程序时，宿主回收对应的解释器进程组并置 `stateReset`，同时保留另一个未在执行中的空闲解释器。Daemon 进程重启后可以从事件历史完整恢复对话，但进程内存状态随旧守护进程结束，新会话回合从空解释器开始。
 
 ### 程序如何调用当前宿主
 
@@ -120,3 +125,17 @@ Daemon 按 `session_id` 持久化持有 Bash 与 Python 3 子进程，首次调�
 两种模式共用同一套回连通道：解释器继承的宿主通道（`PRAXIS_HOST=fd:99`）加每次调用单独分配的凭据 `PRAXIS_CALL_TOKEN`，调用结束时凭据失效，协议格式见 [Core](core.md#哪些能力仍然需要宿主)。宿主在代理 `agent/*`、`session/*`（跨会话协作）与 `group/*` 请求时自动绑定当前调用方会话与回合标识，`agent.wait`、`agent.events`、`session.events`、`session.ask` 与 `group.wait` 在该回连上流式转发通知；客户端提前断开等待或事件流连接只结束本次观察，不会取消目标子会话或兄弟会话。
 
 `praxis host process start` 启动的后台任务归属所属回合：宿主在独立进程组启动它并返回 `taskId` 与 `outputId`，原命令返回或超时后同回合后续程序仍可读取其输出，回合正常结束、失败或被取消时宿主统一回收进程组，产物日志持续保留可供查询。
+
+### 持久作业与 Scoped Watch
+
+跨回合存活的任务使用 `jobs/*`（`jobs` 表，schema v15）。`job_start_op` 读取会话保存的 `config_path`（缺省回落 Daemon 的 `--config`），按当前 `plan` 模式、`sandbox_changed` 覆盖与保存的 `[sandbox]` 计算有效策略，保留会话保存的 `execution`/`sandbox`/`model` 环境变量引用并刷新 MCP 与模型目录的排除引用，经 `filter_env` 过滤环境变量后在会话 sandbox 与独立进程组内经 `spawn_daemon_child` 启动，日志写入 `<state_dir>/artifacts/<output_id>.log` 并登记到 `artifacts`。拉起前会再次检查 `stopping` 与活动 `turn_id`，避免停机或回合已结束时漏出孤儿作业；随后写入 `job_started` 并由共享监视线程每 100 ms 观测退出状态。
+
+作业自然退出（`succeeded`/`failed`）且 `wake=true` 时，Daemon 先写入 `job_exited`，再由 `deliver_job_wake`（以及调度线程）投递唤醒消息：`from = "job:<id>"`、`origin = {"channel": "job:<id>"}`、`callback = true`、`how = "queue"`，消息正文由 `job_wake_text` 构造，并把本会话上匹配该作业的活跃 self W2 `wake=true` 监听提示词（`matching_w2_job_prompts`）前置到摘要前。内存集合 `wake_in_flight` 与已落盘 `inbox_queued` 查重（`find_inbox_event_by_from`）保证同一作业最多唤醒一次；遇到忙碌、`limit` 或前台占用等瞬时错误时保留 `wake_status = "pending"` 等后续周期重试，遇到 `not_found`/`invalid`/`denied` 等永久错误时置为 `skipped`。手动 `jobs/stop` 或停机清理将 `wake_status` 置为 `skipped`，不触发唤醒。
+
+W2 scoped 监听（`watches` 表 `scoped=1`，schema v19）移除了 `(holder, target)` 唯一索引，允许在同一对会话之间创建多个独立监听，并支持 `source_id`、`prompt` 与 `job_exited`、`agent_report`、`result_published`（加上原有的 `turn_finished`、`turn_failed`、`decision_opened`）。Daemon 不再建独立 `watch_deliveries` 表，而是按每个监听的 `last_cursor` 单调推进（`advance_watch_cursor`），并复用已持久化事件做去重：调度线程每 250 ms 扫描 `scoped=1` 监听，不匹配事件直接推进游标；`wake=true` 时按 `from = "watch:<watch_id>:<event_cursor>"` 经 `find_inbox_event_by_from` 去重并排队投递，其中 `holder == target` 且命中本会话 `wake=true` 作业的 `job_exited` 时，若 `state` 为 `succeeded`/`failed` 则与 `deliver_job_wake` 共用 `job:<id>`、`wake_in_flight` 与 `job_wake_text` 避免重复唤醒，若 `state` 为 `stopped` 则抑制唤醒（`once` 且带 `source_id` 的监听直接删除，否则推进 `last_cursor` 继续）；`wake=false` 时不唤醒也不 steer，而是写入可重放的 `session_notice`（`turn_id = "watch"`、`from = "watch:<watch_id>"`、`source_cursor = <cursor>`），经 `find_watch_notice_event` 去重。
+
+### 可移植会话包
+
+`src/portable.rs` 实现格式为 `praxis-session-export`、`version = 1` 的会话导出、预览与安全导入。导出只读取源会话允许导出的 23 类用户可读事件（剥离 `payload.origin`，保留原始 `seq` 空洞以免破坏折叠与压缩边界；`execution_started` 仅在同回合存在配对 `execution_finished` 时保留；`message_pinned`/`message_unpinned` 仅在目标 `source_seq` 已保留时保留），并可按 `through_turn` 截断（优先取该回合终止事件序号，否则取该回合最大序号）。`include_artifacts` 为真时将历史可达的图片与产物（来自 `artifact_added`、`execution_finished.output.outputId`、`result_published.artifacts[].id`）以 base64 内嵌，缺失项记入列表；导出文件通过目标目录临时文件、`sync_all` 与原子重命名落盘。凭据、配置路径、原权限（计数 `mode_changed`/`sandbox_changed`）、待决决定（`pending_decisions`）、活动作业（`active_jobs`）、待办收件箱（`pending_inbox`）、`watches` 与 `schedules` 一律不导出，统计写入 `excluded`。
+
+预览与导入校验 `format`、`version`（忽略并报告未知顶层字段 `unknown_fields_ignored`），对历史事件中所有图片引用的 `sha256` 校验 64 位小写十六进制格式（即使未内嵌附件也校验），对内嵌图片校验 MIME（`image/png`、`image/jpeg`、`image/gif`、`image/webp`）与解码字节 `sha256`，对含 `sha256` 的内嵌产物同样校验摘要并清洗扩展名（仅保留 `<=16` 位字母数字，否则回退 `bin`）。导入在创建目录后调用 `history::connect`（空状态目录自动初始化到 schema v19），分配全新 `session_id`、空 `{}` 快照和全新产物 ID（重写事件中的产物引用与 `session_id`，包括 `result_published.artifacts[]`，缺失产物标 `missing: true`），强制使用 `SessionConfig::default()`、`parent_session = NULL` 与 `read_through = last_seq`，并校验事件 `seq` 严格递增。若数据库事务失败会清理本次写入的产物文件；导入过程从不开启回合、重启作业、回答问题、恢复权限或修改 `target_workspace`。
