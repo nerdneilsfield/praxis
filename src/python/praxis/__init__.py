@@ -27,7 +27,7 @@ import json
 import os
 import socket
 import time
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 
 _OUTSIDE = "praxis 只能在执行中的程序里使用"
 _POLL_SECONDS = 0.05
@@ -739,8 +739,8 @@ class SearchResponse:
     backend: str
     query: str
     call_id: str
-    results: list
-    citations: list
+    results: list = field(default_factory=list)
+    citations: list = field(default_factory=list)
     provider_executed: bool = False
     error: str | None = None
     session_id: str | None = None

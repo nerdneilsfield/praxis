@@ -185,6 +185,7 @@ schedule.runs(schedule_id: str, *, before: int | None = None, limit: int = 20) -
 schedule.remove(id: str) -> None
 # 网页
 web.fetch(url: str, *, raw: bool = False) -> Fetched
+web.search(query: str, *, limit: int = 5, backend: str | None = None) -> SearchResponse
 # 休息（仅 Daemon 托管可用）
 sleep(seconds: float) -> {"elapsed": float, "woken": bool}
 ```
@@ -212,6 +213,8 @@ sleep(seconds: float) -> {"elapsed": float, "woken": bool}
 `Process.wait` 由库每 `0.05` 秒轮询一次 `read`，直到 `exitCode` 不是 `None`，宿主不新增请求；到达 `timeout` 时抛出内置 `TimeoutError`。
 
 `web.fetch` 由宿主发出 HTTP 请求：只发 GET，跟随重定向，30 秒超时，只接受 http 和 https。请求不经过解释器所在的进程，所以不受解释器的网络限制。正文最多读取 `[execution].result_bytes` 的 256 倍（默认 4 MiB），余下部分丢弃；`Content-Type` 不是文本类（`text/*`、JSON、XML、JavaScript、YAML）时抛 `ValueError`（`invalid`），不做有损解码，文本按 `charset` 解码。HTML 用 htmd 转成 Markdown（跳过 `script` 与 `style`），其余文本类型原样返回；`raw=True` 时一律不转换。返回的 `Fetched` 含 `url`（重定向后的最终地址）、`status`、`contentType`、`text`、`outputId` 和 `truncated`；正文写入输出归档，`text` 只带前 `[execution].result_bytes` 字节，完整内容用 `output.lines(outputId)` 读取，页面被截断或被丢弃时 `truncated` 为真。
+
+`web.search` 经宿主统一调用 MCP/Magpie 或配置的 Praxis 搜索后端（`serper`、`tavily`、`brave` 或自定义 HTTP endpoint），`limit` 截断到 `1..=20`，`backend` 可选 `auto | hosted | mcp | praxis | off`（配置 `web.mode="off"` 时拒绝覆盖）。结果标准化为 `SearchResponse(ok, backend, query, call_id, results, citations, provider_executed=False, error=None, session_id=None, turn_id=None)`，仅保留 `http://` 与 `https://` URL，并持久化搜索事件。后端不可用、缺密钥、HTTP 失败或模式禁用时返回 `ok=False` 与 `error` 而非中断回合，便于模型改选其他后端或如实提示不可用。
 
 `delegate` 在库内相当于 `spawn(..., notify=False)` 后立即 `wait()`，防止等待返回后又向父会话重复入队通知。这个协程被取消时，库先向子会话发送 `cancel`，再把取消继续抛出。
 
