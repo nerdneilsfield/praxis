@@ -24,7 +24,7 @@ use praxis::{
     todo::{TodoInput, TodoItem},
 };
 use praxis::{
-    Result, TurnOp,
+    Result, TurnOp, cli_style,
     config::{Options, Permissions, SandboxMode},
     exec::{self, Confirmer, Interrupt, Outcome, Printer},
     rpc::{
@@ -38,7 +38,7 @@ use praxis::{
             WorkspaceListResult, WorkspaceTrustParams, WorkspaceTrustResult,
         },
     },
-    tui::{RemoteChoice, WorkerConfig, pick_remote_target, quick_resume_command, run as run_tui},
+    tui::{RemoteChoice, WorkerConfig, pick_remote_target, resume_command, run as run_tui},
 };
 use serde_json::{Value, json};
 use std::{
@@ -161,10 +161,11 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(err) => {
+            let s = cli_style::Style::stderr();
             #[cfg(feature = "local")]
-            eprintln!("praxis: {err}");
+            eprintln!("{} {err}", s.error_bold("praxis:"));
             #[cfg(not(feature = "local"))]
-            eprintln!("praxis-remote: {err}");
+            eprintln!("{} {err}", s.error_bold("praxis-remote:"));
             ExitCode::FAILURE
         }
     }
@@ -173,6 +174,7 @@ fn main() -> ExitCode {
 #[derive(Parser)]
 #[command(
     version,
+    styles = cli_style::clap_styles(),
     about = "Praxis · a programmable coding agent. Run without a command to open the TUI.",
     args_conflicts_with_subcommands = false
 )]
@@ -841,11 +843,12 @@ fn init_files(global: &Global, for_global: bool) -> Result<ExitCode> {
         };
         praxis::config::create_project_files(&workspace)?
     };
+    let s = cli_style::Style::stdout();
     for (path, created) in files {
         let state = if created {
-            "已创建"
+            s.ok("已创建")
         } else {
-            "已存在，未改动"
+            s.dim("已存在，未改动")
         };
         out(format!("{} {state}", path.display()))?;
     }
@@ -1216,7 +1219,11 @@ fn cli() -> Result<ExitCode> {
         && std::env::var_os("PRAXIS_HOST").is_none()
         && let Err(error) = praxis::config::create_global_files(global.config.as_deref())
     {
-        eprintln!("praxis: warning: {error}");
+        eprintln!(
+            "{} {} {error}",
+            cli_style::Style::stderr().bold("praxis:"),
+            cli_style::Style::stderr().warn("warning:")
+        );
     }
     if list_sessions {
         sessions(&global, &target, global.workspace.is_none(), false)?;
@@ -1260,18 +1267,27 @@ fn cli() -> Result<ExitCode> {
                 .config_explicit
                 .then(|| worker_cfg.config_path.clone());
             let resume_state = global.state_dir.as_deref().map(absolutize).transpose()?;
-            if let Some(session_id) = run_tui(target, worker_cfg, None, None, prompt)?
-                && inline
-                && let Some(cmd) = quick_resume_command(
-                    &session_id,
+            let (session_id, busy) = run_tui(target, worker_cfg, None, None, prompt)?;
+            let cmd = session_id.as_deref().and_then(|id| {
+                resume_command(
+                    if cfg!(feature = "local") {
+                        "praxis"
+                    } else {
+                        "praxis-remote"
+                    },
+                    inline,
+                    id,
                     &resume_ws,
                     None,
                     resume_cfg.as_deref(),
                     resume_state.as_deref(),
                     start.model.as_deref(),
                 )
+            });
+            if let Some(block) =
+                cli_style::format_resume_exit(busy, cmd.as_deref(), cli_style::Style::stderr())
             {
-                eprintln!("{cmd}");
+                eprintln!("{block}");
             }
             return Ok(ExitCode::SUCCESS);
         }
@@ -1428,18 +1444,27 @@ fn cli() -> Result<ExitCode> {
             images: tui.images,
             max_width: tui.max_width,
         };
-        if let Some(session_id) = run_tui(target, worker_cfg, Some(client), session, prompt)?
-            && inline
-            && let Some(cmd) = quick_resume_command(
-                &session_id,
+        let (session_id, busy) = run_tui(target, worker_cfg, Some(client), session, prompt)?;
+        let cmd = session_id.as_deref().and_then(|id| {
+            resume_command(
+                if cfg!(feature = "local") {
+                    "praxis"
+                } else {
+                    "praxis-remote"
+                },
+                inline,
+                id,
                 &resume_ws,
                 resume_remote.as_deref(),
                 resume_cfg.as_deref(),
                 resume_state.as_deref(),
                 explicit_model.as_deref(),
             )
+        });
+        if let Some(block) =
+            cli_style::format_resume_exit(busy, cmd.as_deref(), cli_style::Style::stderr())
         {
-            eprintln!("{cmd}");
+            eprintln!("{block}");
         }
         return Ok(ExitCode::SUCCESS);
     };
@@ -1497,7 +1522,10 @@ fn cli() -> Result<ExitCode> {
                 }
                 out_json(&res)?;
             } else {
-                out(res["report"].as_str().unwrap_or_default())?;
+                out(cli_style::style_key_value_lines(
+                    res["report"].as_str().unwrap_or_default(),
+                    cli_style::Style::stdout(),
+                ))?;
             }
         }
         #[cfg(feature = "local")]
@@ -1561,7 +1589,10 @@ fn cli() -> Result<ExitCode> {
             if json {
                 out_json(&serde_json::to_value(&res)?)?;
             } else {
-                out(rpc_format::auth_report(&res))?;
+                out(cli_style::style_key_value_lines(
+                    &rpc_format::auth_report(&res),
+                    cli_style::Style::stdout(),
+                ))?;
             }
         }
         #[cfg(feature = "local")]
@@ -1584,7 +1615,10 @@ fn cli() -> Result<ExitCode> {
             if json {
                 out_json(&res)?;
             } else {
-                out(rpc_format::skills_report(&res))?;
+                out(cli_style::style_key_value_lines(
+                    &rpc_format::skills_report(&res),
+                    cli_style::Style::stdout(),
+                ))?;
             }
         }
         #[cfg(feature = "local")]
@@ -1607,7 +1641,10 @@ fn cli() -> Result<ExitCode> {
             if json {
                 out_json(&res)?;
             } else {
-                out(rpc_format::mcp_report(&res))?;
+                out(cli_style::style_key_value_lines(
+                    &rpc_format::mcp_report(&res),
+                    cli_style::Style::stdout(),
+                ))?;
             }
         }
         #[cfg(feature = "local")]
@@ -1632,7 +1669,8 @@ fn cli() -> Result<ExitCode> {
                     .await
                     .map_err(rpc_error)
             })?;
-            out(format!("{}: {ws}", rpc_format::trust_word(res.trust)))?;
+            let word = rpc_format::trust_word(res.trust);
+            out(format!("{}: {ws}", cli_style::Style::stdout().status(word)))?;
         }
         #[cfg(feature = "local")]
         Action::Config(ConfigAction::Show { sources, json }) => {
@@ -1687,7 +1725,10 @@ fn cli() -> Result<ExitCode> {
             if json {
                 out_json(&res["fields"])?;
             } else {
-                out(res["report"].as_str().unwrap_or_default())?;
+                out(cli_style::style_key_value_lines(
+                    res["report"].as_str().unwrap_or_default(),
+                    cli_style::Style::stdout(),
+                ))?;
             }
         }
         #[cfg(feature = "local")]
@@ -1720,9 +1761,12 @@ fn cli() -> Result<ExitCode> {
             })?);
             match status {
                 Some(status) if json => out_json(&serde_json::to_value(&status)?)?,
-                Some(status) => out(rpc_format::daemon_status_report(&status))?,
+                Some(status) => out(cli_style::style_daemon_status(
+                    &rpc_format::daemon_status_report(&status),
+                    cli_style::Style::stdout(),
+                ))?,
                 None if json => out_json(&Value::Null)?,
-                None => out("daemon is not running")?,
+                None => out(cli_style::Style::stdout().warn("daemon is not running"))?,
             }
         }
         Action::Daemon(op) => {
@@ -1733,7 +1777,7 @@ fn cli() -> Result<ExitCode> {
                             let client = connect_required_rpc(&target, false).await?;
                             client.daemon_stop().await.map_err(rpc_error)
                         })?;
-                        out("daemon stopped")?;
+                        out(cli_style::Style::stdout().ok("daemon stopped"))?;
                     }
                     #[cfg(feature = "local")]
                     DaemonAction::Status { .. }
@@ -1767,7 +1811,8 @@ fn cli() -> Result<ExitCode> {
                             unreachable!()
                         }
                     };
-                    out(daemon::manage(&state, op, global.config.as_deref())?)?;
+                    let msg = daemon::manage(&state, op, global.config.as_deref())?;
+                    out(cli_style::Style::stdout().status(&msg))?;
                 }
                 #[cfg(not(feature = "local"))]
                 unreachable!("non-local build requires --remote");
@@ -1840,7 +1885,10 @@ fn cli() -> Result<ExitCode> {
             if json {
                 out_json(&value)?;
             } else {
-                out(rpc_format::doctor_report(&value))?;
+                out(cli_style::style_doctor(
+                    &rpc_format::doctor_report(&value),
+                    cli_style::Style::stdout(),
+                ))?;
             }
             if failed {
                 return Ok(ExitCode::FAILURE);
@@ -1864,14 +1912,15 @@ fn exit_code(outcome: Outcome) -> ExitCode {
     let bin = "praxis";
     #[cfg(not(feature = "local"))]
     let bin = "praxis-remote";
+    let s = cli_style::Style::stderr();
     match outcome {
         Outcome::Completed => ExitCode::SUCCESS,
         Outcome::Failed(reason) => {
-            eprintln!("{bin}: {reason}");
+            eprintln!("{} {reason}", s.error_bold(&format!("{bin}:")));
             ExitCode::FAILURE
         }
         Outcome::Cancelled(reason) => {
-            eprintln!("{bin}: {reason}");
+            eprintln!("{} {reason}", s.warn(&format!("{bin}:")));
             ExitCode::from(3)
         }
     }
@@ -1998,8 +2047,27 @@ fn list_workspaces_cmd(global: &Global, target: &RpcTarget) -> Result<()> {
         let client = connect_required_rpc(target, true).await?;
         collect_workspaces(&client, cfg_arg.as_deref()).await
     })?;
-    for (path, count) in workspaces {
-        out(format!("{path}\t{count} sessions"))?;
+    let s = cli_style::Style::stdout();
+    if s.enabled() {
+        let rows: Vec<Vec<(String, fn(cli_style::Style, &str) -> String)>> = workspaces
+            .into_iter()
+            .map(|(path, count)| {
+                vec![
+                    (
+                        path,
+                        cli_style::accent_cell as fn(cli_style::Style, &str) -> String,
+                    ),
+                    (format!("{count}"), cli_style::dim_cell),
+                ]
+            })
+            .collect();
+        if !rows.is_empty() {
+            out(cli_style::table_lines(&["WORKSPACE", "SESSIONS"], &rows, s))?;
+        }
+    } else {
+        for (path, count) in workspaces {
+            out(format!("{path}\t{count} sessions"))?;
+        }
     }
     Ok(())
 }
@@ -2184,21 +2252,69 @@ fn sessions(global: &Global, target: &RpcTarget, all: bool, json: bool) -> Resul
     if json {
         return out_json(&json!({"sessions": rows}));
     }
-    for row in &rows {
-        let indent = if row["parent"].is_null() { "" } else { "  " };
-        let name = row["name"]
-            .as_str()
-            .map(|name| format!("\t{name}"))
-            .unwrap_or_default();
-        out(format!(
-            "{indent}{}\t{}\tseq {}\t{}\t{}{name}\tpending {}",
-            row["session_id"].as_str().unwrap_or_default(),
-            row["workspace"].as_str().unwrap_or_default(),
-            row["last_seq"],
-            row["state"].as_str().unwrap_or_default(),
-            row["turn_id"].as_str().unwrap_or("-"),
-            row["pending"],
+    let s = cli_style::Style::stdout();
+    if s.enabled() && !rows.is_empty() {
+        let table_rows: Vec<Vec<(String, fn(cli_style::Style, &str) -> String)>> = rows
+            .iter()
+            .map(|row| {
+                let indent = if row["parent"].is_null() { "" } else { "  " };
+                let id = format!("{indent}{}", row["session_id"].as_str().unwrap_or_default());
+                vec![
+                    (
+                        id,
+                        cli_style::accent_cell as fn(cli_style::Style, &str) -> String,
+                    ),
+                    (
+                        row["workspace"].as_str().unwrap_or_default().to_owned(),
+                        cli_style::dim_cell,
+                    ),
+                    (row["last_seq"].to_string(), cli_style::dim_cell),
+                    (
+                        row["state"].as_str().unwrap_or_default().to_owned(),
+                        cli_style::status_cell,
+                    ),
+                    (
+                        row["turn_id"].as_str().unwrap_or("-").to_owned(),
+                        cli_style::dim_cell,
+                    ),
+                    (
+                        row["name"].as_str().unwrap_or("-").to_owned(),
+                        cli_style::plain_cell,
+                    ),
+                    (row["pending"].to_string(), cli_style::dim_cell),
+                ]
+            })
+            .collect();
+        out(cli_style::table_lines(
+            &[
+                "SESSION",
+                "WORKSPACE",
+                "SEQ",
+                "STATE",
+                "TURN",
+                "NAME",
+                "PENDING",
+            ],
+            &table_rows,
+            s,
         ))?;
+    } else {
+        for row in &rows {
+            let indent = if row["parent"].is_null() { "" } else { "  " };
+            let name = row["name"]
+                .as_str()
+                .map(|name| format!("\t{name}"))
+                .unwrap_or_default();
+            out(format!(
+                "{indent}{}\t{}\tseq {}\t{}\t{}{name}\tpending {}",
+                row["session_id"].as_str().unwrap_or_default(),
+                row["workspace"].as_str().unwrap_or_default(),
+                row["last_seq"],
+                row["state"].as_str().unwrap_or_default(),
+                row["turn_id"].as_str().unwrap_or("-"),
+                row["pending"],
+            ))?;
+        }
     }
     Ok(())
 }
@@ -2444,21 +2560,36 @@ fn session_command(
                     .request("session/show", id_params())
                     .await
                     .map_err(rpc_error)?;
-                query(json, shown, rpc_format::session_show_report)?;
+                query(json, shown, |v| {
+                    cli_style::style_session_show(
+                        &rpc_format::session_show_report(v),
+                        cli_style::Style::stdout(),
+                    )
+                })?;
             }
             Context { json } => {
                 let value: Value = client
                     .request("session/context", id_params())
                     .await
                     .map_err(rpc_error)?;
-                query(json, value, rpc_format::context_report)?;
+                query(json, value, |v| {
+                    cli_style::style_context(
+                        &rpc_format::context_report(v),
+                        cli_style::Style::stdout(),
+                    )
+                })?;
             }
             Usage { json } => {
                 let value: Value = client
                     .request("session/usage", id_params())
                     .await
                     .map_err(rpc_error)?;
-                query(json, value, rpc_format::usage_report)?;
+                query(json, value, |v| {
+                    cli_style::style_usage(
+                        &rpc_format::usage_report(v),
+                        cli_style::Style::stdout(),
+                    )
+                })?;
             }
             Reply { json } => {
                 let res: SessionReplyResult = client
@@ -2472,18 +2603,41 @@ fn session_command(
                 }
             }
             Artifacts { reference, output, json } => {
-                out(praxis::exec::artifacts::browse(
+                let text = praxis::exec::artifacts::browse(
                     &client, &id, reference.as_deref(), output.as_deref(), json,
-                ).await?)?;
+                ).await?;
+                if !json && reference.is_none() && output.is_none() {
+                    out(cli_style::style_artifact_list(&text, cli_style::Style::stdout()))?;
+                } else {
+                    out(text)?;
+                }
             }
             Jobs { json } => {
                 let result: praxis::rpc::types::JobsListResult = client
                     .request("jobs/list", json!({"session_id": id}))
                     .await.map_err(rpc_error)?;
+                let s = cli_style::Style::stdout();
                 if json {
                     out_json(&json!(result))?;
                 } else if result.jobs.is_empty() {
-                    out("no persistent jobs")?;
+                    out(s.dim("no persistent jobs"))?;
+                } else if s.enabled() {
+                    let rows: Vec<Vec<(String, fn(cli_style::Style, &str) -> String)>> = result
+                        .jobs
+                        .into_iter()
+                        .map(|job| {
+                            vec![
+                                (job.id, cli_style::accent_cell as fn(cli_style::Style, &str) -> String),
+                                (job.state, cli_style::status_cell),
+                                (job.name.unwrap_or_else(|| "-".into()), cli_style::plain_cell),
+                                (
+                                    job.command.lines().next().unwrap_or_default().to_owned(),
+                                    cli_style::dim_cell,
+                                ),
+                            ]
+                        })
+                        .collect();
+                    out(cli_style::table_lines(&["JOB", "STATE", "NAME", "COMMAND"], &rows, s))?;
                 } else {
                     for job in result.jobs {
                         out(format!("{}  {}  {}  {}",job.id, job.state, job.name.as_deref().unwrap_or("-"),job.command.lines().next().unwrap_or_default()))?;
@@ -2510,7 +2664,8 @@ fn session_command(
                 let result: praxis::rpc::types::JobInfo = client
                     .request("jobs/stop", json!({"job_id": job.id}))
                     .await.map_err(rpc_error)?;
-                out(format!("{}  {}",result.id,result.state))?;
+                let s = cli_style::Style::stdout();
+                out(format!("{}  {}", s.accent(&result.id), s.status(&result.state)))?;
             }
             Pending { json } => {
                 let res: SessionPendingResult = client
@@ -2610,7 +2765,10 @@ fn session_command(
                     if json {
                         out_json(&json!({"session_id": id, "goal": goal}))?;
                     } else {
-                        out(rpc_format::goal_report(&goal))?;
+                        out(cli_style::style_goal(
+                            &rpc_format::goal_report(&goal),
+                            cli_style::Style::stdout(),
+                        ))?;
                     }
                 }
             }
@@ -3086,7 +3244,30 @@ fn schedule_command(global: &Global, target: &RpcTarget, op: ScheduleAction) -> 
             if json {
                 out_json(&serde_json::to_value(&res)?)?;
             } else if res.schedules.is_empty() {
-                out("no schedules")?;
+                out(cli_style::Style::stdout().dim("no schedules"))?;
+            } else if cli_style::Style::stdout().enabled() {
+                let rows: Vec<Vec<(String, fn(cli_style::Style, &str) -> String)>> = res
+                    .schedules
+                    .into_iter()
+                    .map(|row| {
+                        vec![
+                            (
+                                row.id,
+                                cli_style::accent_cell as fn(cli_style::Style, &str) -> String,
+                            ),
+                            (row.session_id, cli_style::dim_cell),
+                            (row.kind.as_str().to_owned(), cli_style::plain_cell),
+                            (row.spec, cli_style::dim_cell),
+                            (format_local(row.next_at), cli_style::dim_cell),
+                            (row.prompt.replace('\n', " "), cli_style::plain_cell),
+                        ]
+                    })
+                    .collect();
+                out(cli_style::table_lines(
+                    &["ID", "SESSION", "KIND", "SPEC", "NEXT", "PROMPT"],
+                    &rows,
+                    cli_style::Style::stdout(),
+                ))?;
             } else {
                 for row in res.schedules {
                     let preview = row.prompt.replace('\n', " ");

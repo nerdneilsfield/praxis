@@ -412,8 +412,11 @@ impl RpcTarget {
 pub fn warn_remote_mismatch(client: &RpcClient) {
     let info = client.initialize_info();
     if !info.build_match {
+        let s = crate::cli_style::Style::stderr();
         eprintln!(
-            "praxis: warning: remote daemon build ({}) differs from local client ({}); continuing",
+            "{} {} remote daemon build ({}) differs from local client ({}); continuing",
+            s.bold("praxis:"),
+            s.warn("warning:"),
             info.build,
             build_id()
         );

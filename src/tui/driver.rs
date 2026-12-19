@@ -384,7 +384,10 @@ pub fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-pub fn quick_resume_command(
+#[allow(clippy::too_many_arguments)]
+pub fn resume_command(
+    program: &str,
+    chat: bool,
     session_id: &str,
     workspace: &Path,
     remote: Option<&str>,
@@ -396,12 +399,12 @@ pub fn quick_resume_command(
     if session_id.is_empty() {
         return None;
     }
-    let mut parts = vec![
-        "praxis".to_owned(),
-        "chat".to_owned(),
-        "--session".to_owned(),
-        shell_quote(session_id),
-    ];
+    let mut parts = vec![program.to_owned()];
+    if chat {
+        parts.push("chat".to_owned());
+    }
+    parts.push("--session".to_owned());
+    parts.push(shell_quote(session_id));
     if let Some(host) = remote.filter(|h| !h.is_empty()) {
         parts.push("--remote".to_owned());
         parts.push(shell_quote(host));
@@ -434,6 +437,19 @@ pub fn quick_resume_command(
     Some(parts.join(" "))
 }
 
+pub fn quick_resume_command(
+    session_id: &str,
+    workspace: &Path,
+    remote: Option<&str>,
+    config: Option<&Path>,
+    state_dir: Option<&Path>,
+    model: Option<&str>,
+) -> Option<String> {
+    resume_command(
+        "praxis", true, session_id, workspace, remote, config, state_dir, model,
+    )
+}
+
 /// Run the interactive terminal front end. Returns the active session ID on
 /// exit when one exists.
 pub fn run(
@@ -442,7 +458,7 @@ pub fn run(
     client: Option<Arc<RpcClient>>,
     session: Option<String>,
     first_message: Option<String>,
-) -> Result<Option<String>> {
+) -> Result<(Option<String>, bool)> {
     #[cfg(feature = "local")]
     if !target.is_remote() {
         crate::config::refresh_models_background(cfg.state_dir.clone());
@@ -569,26 +585,9 @@ pub fn run(
         .clone()
         .filter(|id| !id.trim().is_empty());
     let busy = driver.app.busy;
-    let quick = driver.app.cfg.quick;
-    let resume = if quick {
-        busy.then(|| "turn continues in background".to_owned())
-    } else {
-        session_id
-            .as_ref()
-            .filter(|_| busy)
-            .map(|id| match &driver.app.cfg.remote {
-                Some(host) => {
-                    format!("turn continues in background · praxis --remote {host} --session {id}")
-                }
-                None => format!("turn continues in background · praxis --session {id}"),
-            })
-    };
     drop(driver);
     drop(_guard);
-    if let Some(resume) = resume {
-        eprintln!("{resume}");
-    }
-    outcome.map(|()| session_id)
+    outcome.map(|()| (session_id, busy))
 }
 
 /// Whether the keyboard protocol was pushed, and whether a full-screen view

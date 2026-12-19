@@ -8,13 +8,7 @@
 
 除 `praxis exec --foreground`、本机 `praxis daemon status` 以及无 Daemon 运行时的本机 `praxis doctor` 外，所有客户端命令和带有 `--session`、`--last` 或 `--remote` 的 TUI 都会连接后台 Daemon，并在后台尚未运行时自动启动它。本地直接打开空会话 TUI 时，会在首次提交消息或执行交互操作时拉起 Daemon。
 
-会话与活动回合由 Daemon 持有，因此关闭 TUI 只断开当前界面的事件订阅，不会中止运行中的回合；退出时若仍有回合在运行，终端打印重连命令：
-
-```text
-turn continues in background · praxis --session <id>
-```
-
-通过 `--remote` 连接远端时，输出包含 `--remote <host>`。Daemon 从启动时的进程环境中读取模型 API 密钥环境变量；设置新环境变量后，应在对应终端内首次拉起 Daemon，或执行 `praxis daemon restart` 使新变量生效。
+会话与活动回合由 Daemon 持有，因此关闭 TUI 只断开当前界面的事件订阅，不会中止运行中的回合。所有交互 TUI（全屏、inline 与 `praxis chat`，无论空闲还是忙碌）在正常退出并恢复终端后，只要存在有效 `session_id`，就会在 `stderr` 打印醒目的“继续会话”与独立一行经 POSIX 单引号转义、可直接粘贴执行的续聊命令；没有有效会话时不打印无效命令，退出时若仍有回合在运行，`turn continues in background` 仅打印一次。命令入口按当前程序使用 `praxis`、`praxis chat` 或远端精简版 `praxis-remote`，保留 `--workspace`、`--remote` 以及显式传入的 `--config`、`--state-dir`、`--model`，绝不包含 `--base-url` 或密钥。Daemon 从启动时的进程环境中读取模型 API 密钥环境变量；设置新环境变量后，应在对应终端内首次拉起 Daemon，或执行 `praxis daemon restart` 使新变量生效。
 
 ### 经 SSH 连接远端 Daemon
 
@@ -52,7 +46,7 @@ turn continues in background · praxis --session <id>
 | 命令 | 说明 |
 | --- | --- |
 | `praxis [OPTIONS] [PROMPT]` | 在终端打开 TUI，可附带首条消息；无终端时以退出码 `2` 失败 |
-| `praxis chat [OPTIONS] [<QUESTION>...]` | 打开紧凑的 inline 快聊。默认新建会话，不恢复主 TUI 标签。命令行问题作为首条消息发送，可继续追问。用 `--session` 或 `--last` 恢复会话。退出后保留终端记录，并在有会话 ID 时打印续聊命令。 |
+| `praxis chat [OPTIONS] [<QUESTION>...]` | 打开紧凑的 inline 快聊。默认新建会话，不恢复主 TUI 标签。命令行问题作为首条消息发送，可继续追问。用 `--session` 或 `--last` 恢复会话。退出后保留终端记录，并在存在有效 `session_id` 时于 `stderr` 打印 `praxis chat` 续聊命令。 |
 | `praxis grill [OPTIONS] <TOPIC>...` | 打开 TUI，并把内置的拷问模板作为首条消息发出，等同于在 TUI 里输入 `/grill <TOPIC>`。接受与 `praxis` 相同的 `--session`、`--last`、`--model`、`--effort`、`--base-url`；指定会话时消息发给该会话，否则开新会话 |
 | `praxis exec [OPTIONS] <PROMPT>` | 非交互执行一轮。`<PROMPT>` 为 `-` 时从标准输入读取原文；`--json` 输出 JSONL 事件流；`--foreground` 在当前进程执行而不经过 Daemon；`--yes` 自动接受写入与撤销确认，不批准越权运行；模型的结构化提问（`praxis.ask_user`）与计划审批（`praxis.plan.propose`）在非交互模式下按拒绝处理（`--foreground` 下返回 `denied`） |
 | `praxis sessions [--all] [--json]` | 列出当前 `project`（Git 仓库主检出及其 worktree 共用）的顶层会话；`--all` 列出全部项目，并将子会话缩进两空格列在其父会话下方 |
@@ -131,6 +125,12 @@ turn continues in background · praxis --session <id>
 - `3`：回合被取消；
 - `130`：`exec` 执行期间被用户按 Ctrl+C 中断（首次 Ctrl+C 取消回合并等待结束记录，再按 Ctrl+C 立即退出）。
 
+### 输出样式与纯文本控制
+
+人类可读的 CLI 输出（`--help`、`daemon status`、`sessions`/`--list-sessions`、`--list-workspaces`、`session show`/`usage`/`context`/`goal`/`jobs`/`artifacts`、`schedule list`、`doctor`、`auth status`、`models`/`skills`/`mcp`/`config show`、`trust`/`init`、运行进度、确认、告警与错误）在 TTY 下使用克制的 ANSI 视觉层次：标题与表头加粗，命令与关键 ID 高亮，成功、等待与错误分色，次要信息弱化；列宽按可见宽度先排版再上色，不对用户正文、日志原文或代码盲目上色。
+
+`stdout` 与 `stderr` 各自独立检测 `is_terminal()`，并尊重非空 `NO_COLOR` 与 `TERM=dumb`。管道或重定向、`--json`/JSONL、`--raw`、日志原文、`daemon proxy`、ACP 以及共享 `src/rpc/format.rs`、TUI 与 RPC 文本保持纯文本、不含 ANSI 转义序列。交互 TTY 下，`sessions`、`--list-workspaces`、`session jobs`、`session artifacts` 与 `schedule list` 使用对齐表格；非 TTY 或无色模式下保留原制表符或紧凑脚本格式。
+
 ## 文件撤销（`revert`）
 
 `praxis session <ID> revert [--yes]`（以及 TUI 的 `/revert`）用于还原该会话最近一次记录了文件变更的回合，包括中途被取消或失败但已产生文件改动的回合。命令只在回合首次实际执行 `shell` 或 `python` 前扫描基线，避免纯问答回合产生磁盘扫描开销；待确认期间锁定当前会话，不允许普通 `exec` 并发写入。
@@ -153,7 +153,7 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 | 全屏（默认） | 启动即进入备用屏幕，退出后终端恢复原样 | 标签栏下方的可滚动时间线；停在底部时自动跟随新输出，滚轮与 `PageUp` / `PageDown` 回看，`Ctrl+X g` / `Ctrl+Home` 跳到开头，`Ctrl+X r` 把最近一条回复置顶，`Ctrl+X G` / `Ctrl+End` 回到底部并继续跟随 | 整个会话期间捕获：滚轮滚动时间线，点击标签页切换，点击提示行的 `F1 / ? 帮助` 打开帮助，左键拖动选择时间线文字，松开后复制到剪贴板（与 `/copy` 相同：本机 Windows 用系统剪贴板，macOS 用 `pbcopy`，其余经 OSC 52）并提示 `已复制 N 个字符` |
 | inline（`fullscreen = false`） | 终端主屏幕，只重绘底部区域 | 已完成的记录写入终端回滚区，退出后仍留在终端里 | 不捕获，终端原生的滚轮、选择与复制照常可用 |
 
-`praxis chat` 只有一个标签时隐藏标签栏，空闲时仅显示状态行和输入行。打开多个标签后可正常切换。按 `Ctrl+O` 调整后续输出的详情，已写入终端的回答保持原样。想查看之前的执行细节，按 `Ctrl+T` 或使用 `/expand`。输入 `/quit` 或在空输入框按 `Ctrl+D` 退出，正在执行的回合继续在后台运行。可在 POSIX shell 里粘贴退出时打印的命令继续对话。
+`praxis chat` 只有一个标签时隐藏标签栏，空闲时仅显示状态行和输入行。打开多个标签后可正常切换。按 `Ctrl+O` 调整后续输出的详情，已写入终端的回答保持原样。想查看之前的执行细节，按 `Ctrl+T` 或使用 `/expand`。输入 `/quit` 或在空输入框按 `Ctrl+D` 退出，正在执行的回合继续在后台运行；正常退出并恢复终端且存在有效 `session_id` 时，`stderr` 会打印醒目的“继续会话”与独立一行 POSIX 单引号转义、可直接粘贴执行的续聊命令（忙碌时 `turn continues in background` 仅打印一次）。
 
 全屏模式捕获鼠标后，多数终端仍可按住 `Shift` 拖动做终端原生选择（个别终端用其他修饰键，以终端文档为准）；只需复制最后一条答复时用 `/copy`。两种模式下，`Ctrl+T` 完整记录、`/diff`、`Ctrl+P` 会话选择器与 `Ctrl+G` 看板都以全屏视图打开；inline 模式在打开期间临时切入备用屏幕并捕获鼠标滚轮，关闭后归还。
 
@@ -192,7 +192,7 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 | 发送与编辑 | `Ctrl+Z` | Unix 挂起 TUI，Daemon 继续运行，输入 `fg` 恢复。Windows 保留编辑最近一条排队消息的快捷键。 |
 | 取消与退出 | `Esc` | 逐层退出：最上层弹窗 → 缩回半屏/全屏输入框 → 取消当前活动回合 |
 | 取消与退出 | `Ctrl+C` | 回合运行中取消回合；空闲且有草稿时清空草稿；空闲且草稿为空时在 2 秒内连按两次退出 |
-| 取消与退出 | `Ctrl+D`（空输入）/ `Ctrl+Q` | 退出 TUI，后台回合继续运行 |
+| 取消与退出 | `Ctrl+D`（空输入）/ `Ctrl+Q` | 退出 TUI，后台回合继续运行；正常退出并恢复终端且存在有效 `session_id` 时，在 `stderr` 打印续聊命令（忙碌时 `turn continues in background` 仅打印一次） |
 | 标签页 | `Ctrl+X`（前缀键） | 状态行提示后续键；`Esc` 或其他键取消，该键不当作输入 |
 | 标签页 | `Ctrl+X` `n` / `w` | 新建标签页（同 `/new`）/ 关闭当前标签页（同 `/close`，不中断后台会话与回合）。关闭时输入框里还有草稿，草稿连同图片和光标位置按连接目标与会话 ID 留在本次 TUI 进程内，从 `Ctrl+P` 再次打开该会话时放回输入框；切换标签页时各自的草稿保持不变 |
 | 标签页 | `Ctrl+X` `1`..`9` | 跳到第 N 个标签页 |
