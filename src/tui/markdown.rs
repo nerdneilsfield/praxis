@@ -326,6 +326,40 @@ fn flat(source: &str) -> String {
             part
         }
     };
+    let symbol = |name: &str| match name {
+        "to" | "rightarrow" => Some("→"),
+        "Rightarrow" => Some("⇒"),
+        "leftarrow" | "Leftarrow" => Some("←"),
+        "leftrightarrow" | "Leftrightarrow" => Some("↔"),
+        "infty" => Some("∞"),
+        "le" | "leq" => Some("≤"),
+        "ge" | "geq" => Some("≥"),
+        "neq" | "ne" => Some("≠"),
+        "approx" => Some("≈"),
+        "equiv" => Some("≡"),
+        "times" => Some("×"),
+        "cdot" => Some("·"),
+        "pm" => Some("±"),
+        "mp" => Some("∓"),
+        "in" => Some("∈"),
+        "notin" => Some("∉"),
+        "subset" => Some("⊂"),
+        "subseteq" => Some("⊆"),
+        "cup" => Some("∪"),
+        "cap" => Some("∩"),
+        "forall" => Some("∀"),
+        "exists" => Some("∃"),
+        "partial" => Some("∂"),
+        "nabla" => Some("∇"),
+        "sum" => Some("∑"),
+        "prod" => Some("∏"),
+        "int" => Some("∫"),
+        "oint" => Some("∮"),
+        "ldots" | "cdots" | "dots" => Some("…"),
+        "land" => Some("∧"),
+        "lor" => Some("∨"),
+        _ => None,
+    };
     let mut out = String::with_capacity(source.len());
     let mut rest = source;
     while let Some(at) = rest.find('\\') {
@@ -358,6 +392,10 @@ fn flat(source: &str) -> String {
                 if !tail.starts_with(['_', '^']) {
                     out.push(' ');
                 }
+                tail
+            }
+            _ if let Some(symbol) = symbol(name) => {
+                out.push_str(symbol);
                 tail
             }
             _ => {
@@ -1250,6 +1288,18 @@ mod tests {
         );
         let narrow = text(markdown, 12);
         assert!(narrow.contains("展开") && !narrow.contains("A[Start]"));
+    }
+
+    #[test]
+    fn flat_math_uses_unicode_for_common_relations_and_operators() {
+        assert_eq!(
+            super::flat(r"a\le b \to \infty, \sum_{i=1}^{n} i \neq 0"),
+            "a≤ b → ∞, ∑_{i=1}^{n} i ≠ 0"
+        );
+        assert_eq!(
+            super::flat(r"\partial_x f \in A \cap B \Rightarrow f \approx 1"),
+            "∂_x f ∈ A ∩ B ⇒ f ≈ 1"
+        );
     }
 
     #[test]
