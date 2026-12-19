@@ -1985,7 +1985,7 @@ fn draw_diagram(
     let (mode, lines) = if *source {
         ("源码".to_owned(), diagram.source_lines())
     } else {
-        match diagram.lines(usize::from(body.width)) {
+        match diagram.lines(usize::from(body.width).max(96)) {
             Ok(rows) => ("文本".into(), rows),
             Err(error) => (format!("源码 · 解析失败：{error}"), diagram.source_lines()),
         }

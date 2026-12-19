@@ -136,12 +136,22 @@ fn summary_lines(chart: &Chart, width: usize) -> Vec<Line<'static>> {
                 .map(|series| series.name.as_str())
                 .collect::<Vec<_>>()
                 .join(" · ");
+            let labels = series
+                .iter()
+                .flat_map(|series| {
+                    series.data.iter().take(3).map(move |(x, y)| {
+                        format!("{}[{x:.0}]={}", series.name, compact_number(*y))
+                    })
+                })
+                .take(6)
+                .collect::<Vec<_>>()
+                .join(" · ");
             let range = y_bounds
                 .map(|(min, max)| {
                     format!(" · 值域 {}–{}", compact_number(min), compact_number(max))
                 })
                 .unwrap_or_default();
-            format!("图例 {names}{range}")
+            format!("图例 {names} · 标注 {labels}{range}")
         }
         Chart::Bars { names, groups, .. } => {
             let peak = groups
@@ -149,9 +159,29 @@ fn summary_lines(chart: &Chart, width: usize) -> Vec<Line<'static>> {
                 .flat_map(|group| group.values.iter().map(move |value| (&group.label, *value)))
                 .max_by(|(_, a), (_, b)| a.total_cmp(b));
             let peak = peak
-                .map(|(label, value)| format!(" · 峰值 {label} {}", compact_number(value)))
+                .map(|(label, value)| format!("{label} {}", compact_number(value)))
                 .unwrap_or_default();
-            format!("图例 {}{peak}", names.join(" · "))
+            let labels = groups
+                .iter()
+                .take(4)
+                .filter_map(|group| {
+                    group
+                        .values
+                        .iter()
+                        .enumerate()
+                        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                        .map(|(index, value)| {
+                            format!(
+                                "{}[{}]={}",
+                                group.label,
+                                names[index],
+                                compact_number(*value)
+                            )
+                        })
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            format!("峰值 {peak} · 标注 {labels} · 图例 {}", names.join(" · "))
         }
         Chart::Heat { rows, cols, .. } => format!("{}×{} 数据", rows.len(), cols.len()),
         Chart::Hist(values) => {
@@ -790,7 +820,7 @@ mod tests {
             "vega-lite",
             r#"{"data":{"values":[{"kind":"训练","value":1200},{"kind":"验证","value":2400000}]},
             "mark":"bar","title":"损失","encoding":{"x":{"field":"kind","type":"nominal"},"y":{"field":"value","type":"quantitative"}}}"#,
-            42,
+            78,
         )
         .unwrap();
         let text = lines
@@ -804,9 +834,18 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains("图例"));
+        assert!(text.contains("标注"));
         assert!(text.contains("峰值"));
         assert!(text.contains("2.4M"));
-        assert!(lines.iter().all(|line| line.width() <= 42));
+        assert!(lines.iter().all(|line| line.width() <= 78));
+        let narrow = render(
+            "vega-lite",
+            r#"{"data":{"values":[{"kind":"训练","value":1200},{"kind":"验证","value":2400000}]},
+            "mark":"bar","encoding":{"x":{"field":"kind","type":"nominal"},"y":{"field":"value","type":"quantitative"}}}"#,
+            42,
+        )
+        .unwrap();
+        assert!(narrow.iter().all(|line| line.width() <= 42));
     }
 
     #[test]
