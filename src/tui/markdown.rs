@@ -358,6 +358,25 @@ fn flat(source: &str) -> String {
         "ldots" | "cdots" | "dots" => Some("…"),
         "land" => Some("∧"),
         "lor" => Some("∨"),
+        "propto" => Some("∝"),
+        "parallel" => Some("∥"),
+        "perp" => Some("⊥"),
+        "angle" => Some("∠"),
+        "degree" => Some("°"),
+        "therefore" => Some("∴"),
+        "because" => Some("∵"),
+        "prime" => Some("′"),
+        "alpha" => Some("α"),
+        "beta" => Some("β"),
+        "gamma" => Some("γ"),
+        "delta" => Some("δ"),
+        "theta" => Some("θ"),
+        "lambda" => Some("λ"),
+        "mu" => Some("μ"),
+        "pi" => Some("π"),
+        "sigma" => Some("σ"),
+        "phi" => Some("φ"),
+        "omega" => Some("ω"),
         _ => None,
     };
     let mut out = String::with_capacity(source.len());
@@ -387,6 +406,10 @@ fn flat(source: &str) -> String {
             }
             "displaystyle" | "textstyle" | "scriptstyle" | "limits" | "nolimits" | "bigl"
             | "bigr" | "Bigl" | "Bigr" => tail.trim_start(),
+            "vec" if let Some((body, after)) = tex_arg(tail) => {
+                out.push_str(&format!("⃗{}", bracket(body)));
+                after
+            }
             _ if OPERATORS.contains(&name) => {
                 out.push_str(name);
                 if !tail.starts_with(['_', '^']) {
@@ -1437,6 +1460,10 @@ mod tests {
         assert_eq!(
             super::flat(r"\partial_x f \in A \cap B \Rightarrow f \approx 1"),
             "∂_x f ∈ A ∩ B ⇒ f ≈ 1"
+        );
+        assert_eq!(
+            super::flat(r"\vec{v} \perp \vec{w}, \theta=90\degree \therefore v\propto w"),
+            "⃗v ⊥ ⃗w, θ=90° ∴ v∝ w"
         );
     }
 
