@@ -7545,6 +7545,7 @@ fn open_file_tab_preserves_busy_draft_stream_and_deduplicates() {
     app.finish_file_read(
         file_id,
         req.epoch,
+        req.base_edit_gen,
         Ok((
             req.path.clone(),
             "abcdef0123456789".into(),
@@ -7698,6 +7699,7 @@ fn f1b_click_drag_diff_cite_and_readonly_artifact() {
     app.finish_file_read(
         peek_id,
         req.epoch,
+        req.base_edit_gen,
         Ok((
             req.path.clone(),
             "rev12345".into(),
@@ -7711,7 +7713,8 @@ fn f1b_click_drag_diff_cite_and_readonly_artifact() {
     assert!(promote.is_empty());
     assert!(app.file_peek.is_none());
     assert_eq!(app.active_file, Some(peek_id));
-    assert_eq!(app.file(peek_id).unwrap().text, "l1\nl2\nl3\n");
+    assert_eq!(app.file(peek_id).unwrap().text, "l1\nl2\nl3");
+    assert_eq!(app.file(peek_id).unwrap().current_bytes(), b"l1\nl2\nl3\n");
 
     // Re-previewing the open file borrows Existing(id) without re-reading.
     assert!(app.open_file_peek("笔记 目录/测试 计划.md").is_empty());
@@ -7750,7 +7753,7 @@ fn f1b_click_drag_diff_cite_and_readonly_artifact() {
     assert_eq!(art_doc.artifact_id.as_deref(), Some("art-1"));
     assert!(art_doc.text.contains("归档只读"));
     app.close_file_peek();
-    assert_eq!(app.file(peek_id).unwrap().text, "l1\nl2\nl3\n");
+    assert_eq!(app.file(peek_id).unwrap().text, "l1\nl2\nl3");
 
     // Diff browser `o` opens peek on the selected file.
     let mut browser = super::diff::Browser::new(None);
@@ -7806,6 +7809,7 @@ fn f2a_markdown_preview_outline_links_mode_memory_and_fallback() {
     app.finish_file_read(
         fid,
         req.epoch,
+        req.base_edit_gen,
         Ok((req.path, "rev2a".into(), md.as_bytes().to_vec())),
     );
     assert_eq!(app.file(fid).unwrap().mode, super::files::ViewMode::Preview);
@@ -7887,6 +7891,7 @@ fn f2a_symlink_peek_dedups_and_truncated_utf8_artifact_renders_prefix() {
     app.finish_file_read(
         real_id,
         real_req.epoch,
+        real_req.base_edit_gen,
         Ok((
             "real.md".into(),
             "r1".into(),
@@ -7914,6 +7919,7 @@ fn f2a_symlink_peek_dedups_and_truncated_utf8_artifact_renders_prefix() {
     app.finish_file_read(
         peek_id,
         alias_req.epoch,
+        alias_req.base_edit_gen,
         Ok((
             "real.md".into(),
             "r1".into(),
@@ -7967,6 +7973,7 @@ fn f2b_split_width_gate_follow_anchor_and_stop_polling_on_close() {
     app.finish_file_read(
         fid,
         req.epoch,
+        req.base_edit_gen,
         Ok(("run.log".into(), "r1".into(), initial.into_bytes())),
     );
 
@@ -8007,6 +8014,7 @@ fn f2b_split_width_gate_follow_anchor_and_stop_polling_on_close() {
     app.finish_file_read(
         fid,
         req.epoch,
+        0,
         Ok(("run.log".into(), "r2".into(), grown.as_bytes().to_vec())),
     );
     assert_eq!(app.file(fid).unwrap().scroll, 2);
@@ -8033,6 +8041,7 @@ fn f2b_split_width_gate_follow_anchor_and_stop_polling_on_close() {
     app.finish_file_read(
         fid,
         req.epoch,
+        0,
         Ok(("run.log".into(), "r3".into(), grown2.into_bytes())),
     );
     wide.draw(|frame| view::fullscreen(&mut app, frame))
@@ -8055,6 +8064,7 @@ fn f2b_split_width_gate_follow_anchor_and_stop_polling_on_close() {
     app.finish_file_read(
         fid,
         req.epoch,
+        0,
         Ok(("run.log".into(), "r-bad".into(), vec![0xff, 0xfe])),
     );
     assert!(matches!(
@@ -8067,13 +8077,15 @@ fn f2b_split_width_gate_follow_anchor_and_stop_polling_on_close() {
     app.finish_file_read(
         fid,
         req.epoch,
+        0,
         Ok(("run.log".into(), "r4".into(), b"recovered\n".to_vec())),
     );
     assert!(matches!(
         app.file(fid).unwrap().state,
         super::files::FileState::Ready
     ));
-    assert_eq!(app.file(fid).unwrap().text, "recovered\n");
+    assert_eq!(app.file(fid).unwrap().text, "recovered");
+    assert_eq!(app.file(fid).unwrap().current_bytes(), b"recovered\n");
 
     // Closing the file tab stops polling and clears split_doc.
     app.close();
@@ -8115,6 +8127,7 @@ fn f2_audit_duplicate_headings_source_anchor_offset_images_and_linear_links() {
     app.finish_file_read(
         fid,
         req.epoch,
+        req.base_edit_gen,
         Ok((req.path, "g1".into(), md.as_bytes().to_vec())),
     );
     let mut term = Terminal::new(TestBackend::new(80, 14)).unwrap();
@@ -8190,6 +8203,7 @@ fn f2_audit_duplicate_headings_source_anchor_offset_images_and_linear_links() {
     app.finish_file_read(
         fid,
         req.epoch,
+        0,
         Ok(("docs/guide.md".into(), "g2".into(), grown.into_bytes())),
     );
     term.draw(|f| view::fullscreen(&mut app, f)).unwrap();
@@ -8205,4 +8219,161 @@ fn f2_audit_duplicate_headings_source_anchor_offset_images_and_linear_links() {
         app.file(fid).unwrap().scroll > 50,
         "expected source anchor jump"
     );
+}
+
+#[test]
+fn f3a_edit_save_snapshot_undo_conflict_and_dirty_guards() {
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    let eff = app.open_file("note.txt");
+    let (fid, req) = match eff.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    let initial = b"\xef\xbb\xbfhello\r\n".to_vec();
+    app.finish_file_read(
+        fid,
+        req.epoch,
+        req.base_edit_gen,
+        Ok(("note.txt".into(), "rev0".into(), initial.clone())),
+    );
+    assert_eq!(app.file(fid).unwrap().current_bytes(), initial);
+    assert!(!app.file(fid).unwrap().is_dirty());
+
+    // Enter edit mode, type 'A', and start saving snapshot A.
+    app.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+    assert!(app.file(fid).unwrap().editing);
+    app.key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE));
+    assert!(app.file(fid).unwrap().is_dirty());
+    let save_eff = app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    let write_req = match save_eff.as_slice() {
+        [(id, Effect::WriteFile(req))] if *id == fid => req.clone(),
+        other => panic!("expected WriteFile, got {} effects", other.len()),
+    };
+    assert_eq!(write_req.expected_revision.as_deref(), Some("rev0"));
+    assert_eq!(write_req.bytes, b"\xef\xbb\xbfAhello\r\n");
+
+    // While save A is in flight, type 'B' and receive a stale external refresh.
+    app.key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::NONE));
+    assert_eq!(app.file(fid).unwrap().text, "ABhello");
+    app.finish_file_read(
+        fid,
+        req.epoch,
+        0,
+        Ok((
+            "note.txt".into(),
+            "ext-rev".into(),
+            b"\xef\xbb\xbfEXT\r\n".to_vec(),
+        )),
+    );
+    // In-flight refresh must NOT overwrite buffer while saving; it sets refresh_after.
+    assert_eq!(app.file(fid).unwrap().text, "ABhello");
+    assert!(
+        app.file(fid)
+            .unwrap()
+            .saving
+            .as_ref()
+            .unwrap()
+            .refresh_after
+    );
+
+    // Save A succeeds -> baseline advances to A, B remains dirty, refresh_after fires.
+    let after_save = app.finish_file_save_ok(fid, req.epoch, "note.txt".into(), "revA".into());
+    assert!(matches!(after_save.as_slice(), [(_, Effect::ReadFile(_))]));
+    assert!(app.file(fid).unwrap().is_dirty());
+    assert_eq!(app.file(fid).unwrap().text, "ABhello");
+
+    // Undo 'B' back to snapshot A -> clean!
+    app.key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert_eq!(app.file(fid).unwrap().text, "Ahello");
+    assert!(!app.file(fid).unwrap().is_dirty());
+
+    // Edit again and trigger an in-flight read isolation check (must not overwrite dirty buffer).
+    let stale_gen = app.file(fid).unwrap().edit_gen;
+    app.key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE));
+    assert!(app.file(fid).unwrap().is_dirty());
+    app.finish_file_read(
+        fid,
+        req.epoch,
+        stale_gen,
+        Ok((
+            "note.txt".into(),
+            "revDisk".into(),
+            b"\xef\xbb\xbfDISK\r\n".to_vec(),
+        )),
+    );
+    assert_eq!(app.file(fid).unwrap().text, "AXhello");
+    assert_eq!(
+        app.file(fid)
+            .unwrap()
+            .conflict
+            .as_ref()
+            .map(|(r, _)| r.as_str()),
+        Some("revDisk")
+    );
+
+    // Exit edit, open conflict diff, verify diff renders, then Save-As cancels/submits.
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!app.file(fid).unwrap().editing);
+    app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+    assert!(app.file(fid).unwrap().conflict_diff_open);
+    let mut term = Terminal::new(TestBackend::new(80, 12)).unwrap();
+    term.draw(|f| view::fullscreen(&mut app, f)).unwrap();
+    let diff_buf: String = {
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                let mut row = String::new();
+                let mut x = 0;
+                while x < buf.area.width {
+                    let sym = buf[(x, y)].symbol();
+                    row.push_str(sym);
+                    x += unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+                }
+                row
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(diff_buf.contains("- DISK"), "{diff_buf}");
+    assert!(diff_buf.contains("+ AXhello"), "{diff_buf}");
+
+    // Overwrite viewed conflict revision (`O`) passes `revDisk`.
+    let ov = app.key(KeyEvent::new(KeyCode::Char('O'), KeyModifiers::SHIFT));
+    assert!(matches!(
+        ov.as_slice(),
+        [(_, Effect::WriteFile(r))] if r.expected_revision.as_deref() == Some("revDisk")
+    ));
+    app.finish_file_save_err(fid, req.epoch, Some("conflict".into()), "changed".into());
+    assert!(app.file(fid).unwrap().is_dirty());
+
+    // Dirty close & quit prompt cancel/failure keep buffer intact.
+    assert!(app.close().is_empty());
+    assert_eq!(
+        app.pending_file_action,
+        Some(super::app::PendingFileAction::Close(fid))
+    );
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.pending_file_action.is_none());
+    assert_eq!(app.file(fid).unwrap().text, "AXhello");
+
+    assert!(
+        app.key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL))
+            .is_empty()
+    );
+    assert_eq!(
+        app.pending_file_action,
+        Some(super::app::PendingFileAction::Quit)
+    );
+    let retry_save = app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+    assert!(matches!(retry_save.as_slice(), [(_, Effect::WriteFile(_))]));
+    app.finish_file_save_err(fid, req.epoch, Some("failed".into()), "disk full".into());
+    assert!(app.pending_file_action.is_none());
+    assert!(!app.quit);
+    assert!(app.file(fid).unwrap().is_dirty());
+
+    // Discard on close removes the tab cleanly.
+    app.close();
+    app.key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert!(app.files.is_empty());
 }

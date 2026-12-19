@@ -32,8 +32,9 @@ use super::{
         TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult, UiPanelInfo,
         UiPanelsParams, UiPanelsResult, WorkspaceCompleteParams, WorkspaceCompleteResult,
         WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceFileReadParams,
-        WorkspaceFileReadResult, WorkspaceGitResult, WorkspaceListParams, WorkspaceListResult,
-        WorkspaceTrustParams, WorkspaceTrustResult,
+        WorkspaceFileReadResult, WorkspaceFileWriteParams, WorkspaceFileWriteResult,
+        WorkspaceGitResult, WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams,
+        WorkspaceTrustResult,
     },
 };
 use crate::{
@@ -1676,6 +1677,275 @@ pub(super) fn workspace_file_read(
         revision,
         bytes_base64: Some(base64::engine::general_purpose::STANDARD.encode(&bytes)),
         unchanged: false,
+    })
+}
+
+fn file_write_lock(target: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex, OnceLock},
+    };
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(target.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
+fn resolve_workspace_new_file(
+    root: &Path,
+    raw: &str,
+) -> std::result::Result<(PathBuf, String), ErrorObjectOwned> {
+    use std::path::Component;
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            "file path is empty or invalid",
+        ));
+    }
+    let rel = Path::new(raw);
+    if rel.is_absolute() {
+        return Err(rpc_error(
+            RpcErrorCode::Denied,
+            "file path must be relative to workspace",
+        ));
+    }
+    let mut clean = PathBuf::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => clean.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(rpc_error(
+                    RpcErrorCode::Denied,
+                    "file path escapes workspace",
+                ));
+            }
+        }
+    }
+    let file_name = clean
+        .file_name()
+        .ok_or_else(|| rpc_error(RpcErrorCode::Invalid, "file path has no file name"))?
+        .to_owned();
+    let parent = clean
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(|| root.to_path_buf(), |p| root.join(p));
+    let parent_canon = parent.canonicalize().map_err(|e| {
+        let code = if e.kind() == std::io::ErrorKind::NotFound {
+            RpcErrorCode::NotFound
+        } else {
+            RpcErrorCode::Failed
+        };
+        rpc_error(
+            code,
+            format!("cannot access parent directory for {raw}: {e}"),
+        )
+    })?;
+    if !parent_canon.starts_with(root) {
+        return Err(rpc_error(
+            RpcErrorCode::Denied,
+            "parent directory escapes workspace",
+        ));
+    }
+    let target = parent_canon.join(&file_name);
+    let stripped = target
+        .strip_prefix(root)
+        .map_err(|_| rpc_error(RpcErrorCode::Denied, "file path escapes workspace"))?;
+    let canon_rel = stripped
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    Ok((target, canon_rel))
+}
+
+pub(super) fn workspace_file_write(
+    svc: &Service,
+    params: WorkspaceFileWriteParams,
+) -> std::result::Result<WorkspaceFileWriteResult, ErrorObjectOwned> {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+    use std::io::{Read as _, Write as _};
+
+    // Bridge/remote origins stay read-only in v1.
+    reject_remote(params.origin.as_ref(), "workspace/fileWrite")?;
+    let _ = svc;
+    let max_b64 = MAX_FILE_RPC_BYTES.div_ceil(3) * 4 + 4;
+    if params.bytes_base64.len() > max_b64 {
+        return Err(rpc_error(
+            RpcErrorCode::Limit,
+            format!("encoded payload exceeds RPC limit ({MAX_FILE_RPC_BYTES} raw bytes)"),
+        ));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(params.bytes_base64.as_bytes())
+        .map_err(|e| {
+            rpc_error(
+                RpcErrorCode::Invalid,
+                format!("invalid base64 payload: {e}"),
+            )
+        })?;
+    if bytes.len() > MAX_FILE_RPC_BYTES {
+        return Err(rpc_error(
+            RpcErrorCode::Limit,
+            format!("file exceeds RPC limit ({MAX_FILE_RPC_BYTES} bytes)"),
+        ));
+    }
+
+    let ws = expand_path(&params.workspace);
+    let root = ws
+        .canonicalize()
+        .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
+    let (target, canon_rel) = if params.expected_revision.is_some() {
+        resolve_workspace_file(&root, &params.path)?
+    } else {
+        resolve_workspace_new_file(&root, &params.path)?
+    };
+    let parent = target
+        .parent()
+        .ok_or_else(|| rpc_error(RpcErrorCode::Invalid, "target has no parent directory"))?;
+
+    let lock = file_write_lock(&target);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    let existing_perms = if let Some(expected) = params.expected_revision.as_deref() {
+        let pre_meta = std::fs::metadata(&target).map_err(|e| {
+            let code = if e.kind() == std::io::ErrorKind::NotFound {
+                RpcErrorCode::NotFound
+            } else {
+                RpcErrorCode::Failed
+            };
+            rpc_error(code, format!("cannot stat {canon_rel}: {e}"))
+        })?;
+        if !pre_meta.is_file() {
+            return Err(rpc_error(
+                RpcErrorCode::Invalid,
+                format!("{canon_rel} is not a regular file"),
+            ));
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NONBLOCK);
+        }
+        let file = opts.open(&target).map_err(|e| {
+            let code = if e.kind() == std::io::ErrorKind::NotFound {
+                RpcErrorCode::NotFound
+            } else {
+                RpcErrorCode::Failed
+            };
+            rpc_error(code, format!("cannot open {canon_rel}: {e}"))
+        })?;
+        let meta = file.metadata().map_err(|e| {
+            rpc_error(
+                RpcErrorCode::Failed,
+                format!("cannot stat {canon_rel}: {e}"),
+            )
+        })?;
+        if !meta.is_file() {
+            return Err(rpc_error(
+                RpcErrorCode::Invalid,
+                format!("{canon_rel} is not a regular file"),
+            ));
+        }
+        if meta.len() > MAX_FILE_RPC_BYTES as u64 {
+            return Err(rpc_error(
+                RpcErrorCode::Limit,
+                format!(
+                    "file {canon_rel} is {} bytes (limit {MAX_FILE_RPC_BYTES} bytes)",
+                    meta.len()
+                ),
+            ));
+        }
+        let mut current = Vec::with_capacity(meta.len() as usize);
+        file.take(MAX_FILE_RPC_BYTES as u64 + 1)
+            .read_to_end(&mut current)
+            .map_err(|e| {
+                rpc_error(
+                    RpcErrorCode::Failed,
+                    format!("cannot read {canon_rel}: {e}"),
+                )
+            })?;
+        if current.len() > MAX_FILE_RPC_BYTES {
+            return Err(rpc_error(
+                RpcErrorCode::Limit,
+                format!("file {canon_rel} exceeds RPC limit ({MAX_FILE_RPC_BYTES} bytes)"),
+            ));
+        }
+        let current_rev = format!("{:x}", Sha256::digest(&current));
+        if current_rev != expected {
+            return Err(rpc_error(
+                RpcErrorCode::Conflict,
+                format!(
+                    "file {canon_rel} changed on disk (expected {}, found {})",
+                    &expected[..expected.len().min(8)],
+                    &current_rev[..current_rev.len().min(8)]
+                ),
+            ));
+        }
+        Some(meta.permissions())
+    } else {
+        if std::fs::symlink_metadata(&target).is_ok() {
+            return Err(rpc_error(
+                RpcErrorCode::Conflict,
+                format!("target {canon_rel} already exists"),
+            ));
+        }
+        None
+    };
+
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| {
+        rpc_error(
+            RpcErrorCode::Failed,
+            format!("cannot create temp file for {canon_rel}: {e}"),
+        )
+    })?;
+    tmp.write_all(&bytes).map_err(|e| {
+        rpc_error(
+            RpcErrorCode::Failed,
+            format!("cannot write {canon_rel}: {e}"),
+        )
+    })?;
+    if let Some(perms) = existing_perms {
+        tmp.as_file().set_permissions(perms).map_err(|e| {
+            rpc_error(
+                RpcErrorCode::Failed,
+                format!("cannot preserve permissions on {canon_rel}: {e}"),
+            )
+        })?;
+    }
+    tmp.as_file().sync_all().map_err(|e| {
+        rpc_error(
+            RpcErrorCode::Failed,
+            format!("cannot sync {canon_rel}: {e}"),
+        )
+    })?;
+    if params.expected_revision.is_none() {
+        tmp.persist_noclobber(&target).map_err(|err| {
+            let code = if err.error.kind() == std::io::ErrorKind::AlreadyExists {
+                RpcErrorCode::Conflict
+            } else {
+                RpcErrorCode::Failed
+            };
+            rpc_error(code, format!("cannot save {canon_rel}: {}", err.error))
+        })?;
+    } else {
+        tmp.persist(&target).map_err(|err| {
+            rpc_error(
+                RpcErrorCode::Failed,
+                format!("cannot replace {canon_rel}: {}", err.error),
+            )
+        })?;
+    }
+    Ok(WorkspaceFileWriteResult {
+        path: canon_rel,
+        revision: format!("{:x}", Sha256::digest(&bytes)),
     })
 }
 

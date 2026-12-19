@@ -124,6 +124,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `workspace/diff` | `workspace`、`scope?`（`head` \| `staged` \| `unstaged` \| `untracked` \| `commit`）、`revision?`、`path?`、`origin?` | `{branch, base, target, files, remaining_bytes, diff, status}`（`status` 取 `"changes"`、`"clean"`、`"empty_repository"`、`"not_repository"`），需 `read` |
 | `workspace/complete` | `workspace`、`prefix`、`recursive?`、`origin?` | `{entries: [...]}`，需 `read`；带 `origin` 时禁止绝对路径，目录不存在或解析到工作区外时都返回空列表 |
 | `workspace/fileRead` | `workspace`、`path`、`if_revision?`、`origin?` | `{path, revision, bytes_base64}` 或 `{path, revision, unchanged: true}`（`revision` 为原始字节 SHA-256 十六进制），需 `read`；仅接受工作区内规范解析后的普通文件，拒绝 `..`、绝对路径与越界符号链接，单次上限 `MAX_FILE_RPC_BYTES`（6 MiB，超限返回 `limit`） |
+| `workspace/fileWrite` | `workspace`、`path`、`expected_revision?`（`null` 仅用于另存新文件）、`bytes_base64`、`origin?` | `{path, revision}`；首版带 `origin` 的写请求一律返回 `denied`。按目标路径进程内串行校验：更新模式核对磁盘版本并保留权限，不符返回 `conflict`；另存模式核对规范父目录仍在工作区内且拒绝覆盖已有文件（返回 `conflict`）。经同目录临时文件 `sync_all` 后原子替换，上限 `MAX_FILE_RPC_BYTES`（6 MiB） |
 | `config/show` | `workspace?`、`config?`、`sources?`、`state_dir_cli?`、`env?`、`origin?` | `{fields, report}`，兼容 `praxis config show --json` |
 | `skills/list` | `workspace?`、`config?`、`origin?` | 与 `praxis skills --json` 相同 |
 | `mcp/list` | `workspace?`、`config?`、`origin?` | 与 `praxis mcp --json` 相同 |

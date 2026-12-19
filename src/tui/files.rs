@@ -10,10 +10,11 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
-    style::Modifier,
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Paragraph, Widget},
 };
+use ratatui_textarea::TextArea;
 use std::collections::{HashMap, HashSet};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -22,11 +23,70 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 pub struct FileReadRequest {
     pub id: u64,
     pub epoch: u64,
+    pub base_edit_gen: u64,
     pub workspace: String,
     pub path: String,
     pub fallback: Option<String>,
     pub fallback_line: Option<usize>,
     pub if_revision: Option<String>,
+}
+
+/// Request issued by `App` for the driver to write a workspace file over RPC.
+#[derive(Debug, Clone)]
+pub struct FileWriteRequest {
+    pub id: u64,
+    pub epoch: u64,
+    pub workspace: String,
+    pub path: String,
+    pub expected_revision: Option<String>,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone)]
+pub struct InFlightSave {
+    pub snapshot_bytes: Vec<u8>,
+    pub refresh_after: bool,
+    pub save_as: bool,
+}
+
+/// Decode UTF-8 text preserving BOM, CRLF, and trailing newline flags for lossless round-trip.
+pub fn decode_text_bytes(bytes: &[u8]) -> Result<(String, bool, bool, bool), std::str::Utf8Error> {
+    let (has_bom, body) = match bytes.strip_prefix(b"\xef\xbb\xbf") {
+        Some(rest) => (true, rest),
+        None => (false, bytes),
+    };
+    let text = std::str::from_utf8(body)?;
+    let crlf = text.contains("\r\n");
+    let normalized = if crlf {
+        text.replace("\r\n", "\n")
+    } else {
+        text.to_owned()
+    };
+    let (trailing_newline, stripped) = match normalized.strip_suffix('\n') {
+        Some(rest) => (true, rest.to_owned()),
+        None => (false, normalized),
+    };
+    Ok((stripped, has_bom, crlf, trailing_newline))
+}
+
+/// Re-encode edited text using the file's original BOM, line-ending, and trailing-newline flags.
+pub fn encode_text_bytes(text: &str, has_bom: bool, crlf: bool, trailing_newline: bool) -> Vec<u8> {
+    let mut body = if crlf {
+        text.replace("\n", "\r\n")
+    } else {
+        text.to_owned()
+    };
+    if trailing_newline {
+        body.push_str(if crlf { "\r\n" } else { "\n" });
+    }
+    if has_bom {
+        let mut out = Vec::with_capacity(3 + body.len());
+        out.extend_from_slice(b"\xef\xbb\xbf");
+        out.extend_from_slice(body.as_bytes());
+        out
+    } else {
+        body.into_bytes()
+    }
 }
 
 /// Request issued by `App` to read a read-only archive artifact by id.
@@ -178,6 +238,23 @@ pub struct FileDoc {
     pub refreshing: bool,
     /// Timestamp of the last refresh check (used for ~1s foreground polling).
     pub last_check: Option<std::time::Instant>,
+    /// Original UTF-8 BOM, CRLF, and trailing-newline metadata preserved across saves.
+    pub has_bom: bool,
+    pub crlf: bool,
+    pub trailing_newline: bool,
+    /// Exact disk bytes corresponding to `revision`, used to compute exact dirty state.
+    pub baseline_bytes: Vec<u8>,
+    /// Monotonic edit generation, incremented on every buffer change.
+    pub edit_gen: u64,
+    /// True when the document is in editable `TextArea` mode.
+    pub editing: bool,
+    editor: Option<TextArea<'static>>,
+    /// Single in-flight save snapshot.
+    pub saving: Option<InFlightSave>,
+    /// External disk version `(revision, bytes)` detected while dirty or on `Conflict`.
+    pub conflict: Option<(String, Vec<u8>)>,
+    /// Whether the conflict unified diff view is currently displayed.
+    pub conflict_diff_open: bool,
     /// Last rendered body height for page scrolling.
     pub viewport_rows: usize,
 }
@@ -237,6 +314,16 @@ impl FileDoc {
             follow: false,
             refreshing: false,
             last_check: None,
+            has_bom: false,
+            crlf: false,
+            trailing_newline: false,
+            baseline_bytes: Vec::new(),
+            edit_gen: 0,
+            editing: false,
+            editor: None,
+            saving: None,
+            conflict: None,
+            conflict_diff_open: false,
             viewport_rows: 20,
         }
     }
@@ -314,12 +401,26 @@ impl FileDoc {
         self.path = canon_path;
         self.title = basename(&self.path);
         self.revision = Some(revision);
-        match std::str::from_utf8(bytes) {
-            Ok(text) => {
-                self.text = text.to_owned();
+        match decode_text_bytes(bytes) {
+            Ok((text, has_bom, crlf, trailing_newline)) => {
+                self.has_bom = has_bom;
+                self.crlf = crlf;
+                self.trailing_newline = trailing_newline;
+                self.baseline_bytes = bytes.to_vec();
+                self.text = text;
                 self.line_count = count_lines(&self.text);
                 self.content_rev += 1;
                 self.preview_cache = None;
+                self.conflict = None;
+                self.conflict_diff_open = false;
+                if self.editing {
+                    let mut area = TextArea::from(self.text.split('\n'));
+                    area.set_line_number_style(theme::muted());
+                    area.set_cursor_style(Style::default().add_modifier(Modifier::REVERSED));
+                    self.editor = Some(area);
+                } else {
+                    self.editor = None;
+                }
                 self.refresh_markdown_index();
                 self.state = FileState::Ready;
                 if self.mode == ViewMode::Source {
@@ -342,9 +443,143 @@ impl FileDoc {
                 self.text.clear();
                 self.line_count = 0;
                 self.preview_cache = None;
+                self.editor = None;
+                self.editing = false;
                 self.state = FileState::Error("非 UTF-8 文本文件（暂不支持二进制预览）".into());
             }
         }
+    }
+
+    pub fn current_bytes(&self) -> Vec<u8> {
+        encode_text_bytes(&self.text, self.has_bom, self.crlf, self.trailing_newline)
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.state == FileState::Ready
+            && self.artifact_id.is_none()
+            && self.current_bytes() != self.baseline_bytes
+    }
+
+    pub fn enter_edit(&mut self) -> Result<(), &'static str> {
+        if self.artifact_id.is_some() {
+            return Err("归档产物为只读，不能编辑");
+        }
+        if self.state != FileState::Ready {
+            return Err("文件未就绪，暂不可编辑");
+        }
+        if self.editor.is_none() {
+            let mut area = TextArea::from(self.text.split('\n'));
+            area.set_line_number_style(theme::muted());
+            area.set_cursor_style(Style::default().add_modifier(Modifier::REVERSED));
+            self.editor = Some(area);
+        }
+        self.editing = true;
+        self.conflict_diff_open = false;
+        Ok(())
+    }
+
+    pub fn exit_edit(&mut self) {
+        self.editing = false;
+        self.preview_cache = None;
+        self.refresh_markdown_index();
+    }
+
+    /// Feed a key event into the `TextArea`, preserving a single undo/redo stack.
+    pub fn edit_key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(area) = self.editor.as_mut() else {
+            return false;
+        };
+        let changed = match key.code {
+            KeyCode::Char('z' | '_' | '7') if ctrl => area.undo(),
+            KeyCode::Char('y') if ctrl => area.redo(),
+            _ => area.input(key),
+        };
+        if changed {
+            self.text = area.lines().join("\n");
+            self.line_count = count_lines(&self.text);
+            self.edit_gen += 1;
+            self.content_rev += 1;
+            self.preview_cache = None;
+        }
+        changed
+    }
+
+    pub fn paste_edit(&mut self, text: &str) {
+        let Some(area) = self.editor.as_mut() else {
+            return;
+        };
+        let clean = text.replace("\r\n", "\n").replace('\r', "\n");
+        area.insert_str(clean);
+        self.text = area.lines().join("\n");
+        self.line_count = count_lines(&self.text);
+        self.edit_gen += 1;
+        self.content_rev += 1;
+        self.preview_cache = None;
+    }
+
+    pub fn begin_save(
+        &mut self,
+        override_revision: Option<String>,
+        save_as_path: Option<String>,
+    ) -> Result<FileWriteRequest, &'static str> {
+        if self.artifact_id.is_some() {
+            return Err("归档产物为只读，不能写回");
+        }
+        if self.state != FileState::Ready {
+            return Err("文件未就绪");
+        }
+        if self.saving.is_some() {
+            return Err("正在保存中，请稍候");
+        }
+        let bytes = self.current_bytes();
+        if bytes.len() > crate::rpc::types::MAX_FILE_RPC_BYTES {
+            return Err("文件超出 RPC 大小限制，无法保存");
+        }
+        let save_as = save_as_path.is_some();
+        let target_path = save_as_path.unwrap_or_else(|| self.path.clone());
+        let expected_revision = if save_as {
+            None
+        } else {
+            override_revision.or_else(|| self.revision.clone())
+        };
+        self.saving = Some(InFlightSave {
+            snapshot_bytes: bytes.clone(),
+            refresh_after: false,
+            save_as,
+        });
+        Ok(FileWriteRequest {
+            id: self.id,
+            epoch: self.epoch,
+            workspace: self.workspace.clone(),
+            path: target_path,
+            expected_revision,
+            bytes,
+        })
+    }
+
+    /// Advance baseline to the saved snapshot; only clears dirty when current bytes match it.
+    /// Returns `(refresh_after, is_now_clean)`.
+    pub fn finish_save_ok(&mut self, canon_path: String, new_rev: String) -> (bool, bool) {
+        let Some(save) = self.saving.take() else {
+            return (false, !self.is_dirty());
+        };
+        self.revision = Some(new_rev);
+        self.baseline_bytes = save.snapshot_bytes;
+        if save.save_as {
+            self.path = canon_path;
+            self.title = basename(&self.path);
+            self.refresh_markdown_index();
+        }
+        self.conflict = None;
+        self.conflict_diff_open = false;
+        (save.refresh_after, !self.is_dirty())
+    }
+
+    /// Record a failed save without clearing dirty state. Returns `true` on `conflict`.
+    pub fn finish_save_err(&mut self, code: Option<&str>) -> bool {
+        let _ = self.saving.take();
+        code == Some("conflict")
     }
 
     /// Resolve a pending `#anchor` immediately when in Source mode.
@@ -495,8 +730,62 @@ impl FileDoc {
         self.scroll = target.min(self.max_scroll());
     }
 
+    /// Enter conflict diff view or resolve a detected conflict.
+    pub fn open_conflict_diff(&mut self) -> bool {
+        if self.conflict.is_none() {
+            return false;
+        }
+        self.conflict_diff_open = true;
+        self.scroll = 0;
+        self.left = 0;
+        true
+    }
+
+    /// Reload the buffered text from the last fetched external conflict bytes.
+    pub fn reload_conflict(&mut self) -> bool {
+        let Some((rev, bytes)) = self.conflict.take() else {
+            return false;
+        };
+        let path = self.path.clone();
+        self.edit_gen += 1;
+        self.apply_read(path, rev, &bytes);
+        true
+    }
+
+    /// True when the conflict diff view is open and has scrollable lines.
+    pub fn conflict_diff_lines(&self) -> Vec<Line<'static>> {
+        let Some((disk_rev, disk_bytes)) = &self.conflict else {
+            return Vec::new();
+        };
+        let disk_text = decode_text_bytes(disk_bytes)
+            .map(|(t, ..)| t)
+            .unwrap_or_else(|_| "（磁盘内容非 UTF-8）".into());
+        let diff = similar::TextDiff::from_lines(&disk_text, &self.text);
+        let mut rows = vec![Line::styled(
+            format!(
+                "冲突对比（- 磁盘 {}  /  + 本地缓冲）",
+                &disk_rev[..disk_rev.len().min(8)]
+            ),
+            theme::bold(),
+        )];
+        for change in diff.iter_all_changes() {
+            let (prefix, style) = match change.tag() {
+                similar::ChangeTag::Delete => ("- ", theme::fg(theme::palette().error)),
+                similar::ChangeTag::Insert => ("+ ", theme::fg(theme::palette().ok)),
+                similar::ChangeTag::Equal => ("  ", theme::muted()),
+            };
+            rows.push(Line::styled(
+                format!("{prefix}{}", change.value().trim_end_matches('\n')),
+                style,
+            ));
+        }
+        rows
+    }
+
     pub fn max_scroll(&self) -> usize {
-        let total = if self.mode == ViewMode::Preview && self.rendered_len > 0 {
+        let total = if self.conflict_diff_open {
+            self.conflict_diff_lines().len()
+        } else if self.mode == ViewMode::Preview && self.rendered_len > 0 {
             self.rendered_len
         } else {
             self.line_count
@@ -983,7 +1272,20 @@ fn draw_inner(
     } else {
         ""
     };
-    let mode_tag = if is_markdown(&doc.path) {
+    let dirty_mark = if doc.is_dirty() { " *" } else { "" };
+    let saving_tag = if doc.saving.is_some() {
+        " [保存中]"
+    } else {
+        ""
+    };
+    let conflict_tag = if doc.conflict.is_some() {
+        " [冲突!]"
+    } else {
+        ""
+    };
+    let mode_tag = if doc.editing {
+        "编辑"
+    } else if is_markdown(&doc.path) {
         if doc.mode == ViewMode::Preview {
             "预览"
         } else {
@@ -996,7 +1298,7 @@ fn draw_inner(
     let header_text = match &doc.state {
         FileState::Loading => format!("{tag}{} · 正在读取…", doc.path),
         FileState::Ready => format!(
-            "{tag}{} [{mode_tag}]{follow_tag} · {} 行 · rev {} · 第 {} 行",
+            "{tag}{}{dirty_mark} [{mode_tag}]{saving_tag}{conflict_tag}{follow_tag} · {} 行 · rev {} · 第 {} 行",
             doc.path,
             doc.line_count,
             rev,
@@ -1024,6 +1326,20 @@ fn draw_inner(
             if body.height > 0 {
                 Paragraph::new(Line::styled(err.clone(), theme::fg(theme::palette().error)))
                     .render(body, buffer);
+            }
+        }
+        FileState::Ready if body.height > 0 && doc.conflict_diff_open => {
+            let rows = doc.conflict_diff_lines();
+            let visible: Vec<Line<'static>> = rows
+                .into_iter()
+                .skip(doc.scroll)
+                .take(usize::from(body.height))
+                .collect();
+            Paragraph::new(visible).render(body, buffer);
+        }
+        FileState::Ready if body.height > 0 && doc.editing => {
+            if let Some(area) = &doc.editor {
+                area.render(body, buffer);
             }
         }
         FileState::Ready if body.height > 0 && doc.mode == ViewMode::Preview => {
@@ -1154,16 +1470,22 @@ fn draw_inner(
     }
     if area.height >= 2 {
         let md = is_markdown(&doc.path);
-        let hint = if peek {
+        let hint = if doc.conflict_diff_open {
+            "R 重载磁盘 · O 覆盖已查看版本 · A 另存 · Esc 返回"
+        } else if doc.editing {
+            "编辑态 · Ctrl+S 保存 · Ctrl+Z/Ctrl+_ 撤销 · Ctrl+Y 重做 · Esc 退出编辑"
+        } else if peek {
             if md {
-                "Enter 固定 · p 预览↔源码 · o 目录 · l 链接 · f 跟随 · r 刷新 · @ 引用 · Esc 关闭"
+                "Enter 固定 · e 编辑 · p 预览↔源码 · o 目录 · l 链接 · f 跟随 · r 刷新 · @ 引用 · Esc 关闭"
             } else {
-                "Enter 固定为标签 · f 跟随 · r 刷新 · @ 引用 · Esc 关闭"
+                "Enter 固定为标签 · e 编辑 · f 跟随 · r 刷新 · @ 引用 · Esc 关闭"
             }
+        } else if doc.conflict.is_some() {
+            "外部冲突 · c 对比 · R 重载 · O 覆盖 · A 另存 · e 编辑 · Ctrl+X w 关闭"
         } else if md {
-            "Esc 返回 · p/Tab 预览↔源码 · v 并排 · o 目录 · l 链接 · f 跟随 · r 刷新 · b 返回锚点"
+            "Esc 返回 · e 编辑 · Ctrl+S 保存 · p/Tab 预览↔源码 · v 并排 · o 目录 · f 跟随 · r 刷新"
         } else {
-            "Esc 返回 · v 并排 · f 跟随 · r 刷新 · g/G 首尾 · Ctrl+X w 关闭"
+            "Esc 返回 · e 编辑 · Ctrl+S 保存 · A 另存 · v 并排 · f 跟随 · r 刷新 · Ctrl+X w 关闭"
         };
         let shown = if hint.width() > usize::from(area.width) {
             if peek {

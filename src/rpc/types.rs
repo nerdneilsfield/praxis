@@ -34,6 +34,7 @@ pub enum RpcErrorCode {
     Denied,
     Limit,
     Invalid,
+    Conflict,
     Failed,
 }
 
@@ -1173,6 +1174,25 @@ pub struct WorkspaceFileReadResult {
     pub bytes_base64: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unchanged: bool,
+}
+
+/// Parameters for `workspace/fileWrite`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceFileWriteParams {
+    pub workspace: String,
+    pub path: String,
+    /// Expected SHA-256 revision of the existing file, or `null` to create a new file.
+    pub expected_revision: Option<String>,
+    pub bytes_base64: String,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `workspace/fileWrite`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceFileWriteResult {
+    pub path: String,
+    pub revision: String,
 }
 
 /// Client environment overrides forwarded for `config/show`.

@@ -315,6 +315,8 @@ pub enum Effect {
     Refresh,
     /// Open a workspace file tab (raw `/open` argument).
     OpenFile(String),
+    /// Open a workspace file tab directly in edit mode (raw `/edit` argument).
+    EditFile(String),
     /// Peek a workspace file without creating a tab (raw `/preview` argument).
     PreviewFile(String),
     /// Open a read-only archived artifact peek by id.
@@ -323,6 +325,8 @@ pub enum Effect {
     Files,
     /// Fetch a workspace file over RPC for a file tab or peek.
     ReadFile(super::files::FileReadRequest),
+    /// Write a workspace file over RPC (`expected_revision: None` creates a new file).
+    WriteFile(super::files::FileWriteRequest),
     /// Fetch a read-only archived artifact over RPC for a file tab or peek.
     ReadArtifact(super::files::ArtifactReadRequest),
     /// Refresh `workspace_files` via `workspace/complete(recursive=true)`.
@@ -4470,10 +4474,7 @@ impl Tab {
             }
             Command::OpenFile(target) => vec![Effect::OpenFile(target)],
             Command::PreviewFile(target) => vec![Effect::PreviewFile(target)],
-            Command::EditFile(target) => {
-                self.hint = Some("已打开文件标签（编辑保存将于 F3a 接入）".into());
-                vec![Effect::OpenFile(target)]
-            }
+            Command::EditFile(target) => vec![Effect::EditFile(target)],
             Command::Files => vec![Effect::Files],
             Command::Revert => {
                 let session = self.session.clone().ok_or("没有活动会话")?;

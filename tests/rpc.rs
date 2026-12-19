@@ -7940,3 +7940,170 @@ async fn workspace_file_read_respects_boundaries_and_revision() -> Result<()> {
     assert_eq!(before.sessions.len(), after.sessions.len());
     Ok(())
 }
+
+#[tokio::test]
+async fn workspace_file_write_enforces_conflict_save_as_perms_and_origin() -> Result<()> {
+    use base64::Engine as _;
+    use praxis::rpc::types::{Origin, WorkspaceFileWriteParams, WorkspaceFileWriteResult};
+
+    let root = TempDir::new()?;
+    let (ws, state, _cfg, _guard) = setup_gateway_daemon(&root.path, "http://127.0.0.1:9")?;
+    let target = ws.join("script.sh");
+    let original = b"\xef\xbb\xbf#!/bin/sh\r\necho hi\r\n";
+    fs::write(&target, original)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
+    }
+
+    let sock = daemon::socket_path(&state);
+    let client_a =
+        RpcClient::connect_unix(&sock, "praxis-f3a-a", "0.1.0", Some(build_id().into())).await?;
+    let client_b =
+        RpcClient::connect_unix(&sock, "praxis-f3a-b", "0.1.0", Some(build_id().into())).await?;
+    let ws_str = ws.display().to_string();
+
+    let r_a: WorkspaceFileReadResult = client_a
+        .request(
+            "workspace/fileRead",
+            WorkspaceFileReadParams {
+                workspace: ws_str.clone(),
+                path: "script.sh".into(),
+                origin: None,
+                if_revision: None,
+            },
+        )
+        .await?;
+    let r_b: WorkspaceFileReadResult = client_b
+        .request(
+            "workspace/fileRead",
+            WorkspaceFileReadParams {
+                workspace: ws_str.clone(),
+                path: "script.sh".into(),
+                origin: None,
+                if_revision: None,
+            },
+        )
+        .await?;
+    assert_eq!(r_a.revision, r_b.revision);
+
+    // Client A saves CRLF+BOM content; executable mode must stay 0o755.
+    let updated_a = b"\xef\xbb\xbf#!/bin/sh\r\necho from-a\r\n";
+    let w_a: WorkspaceFileWriteResult = client_a
+        .request(
+            "workspace/fileWrite",
+            WorkspaceFileWriteParams {
+                workspace: ws_str.clone(),
+                path: "script.sh".into(),
+                expected_revision: Some(r_a.revision.clone()),
+                bytes_base64: base64::engine::general_purpose::STANDARD.encode(updated_a),
+                origin: None,
+            },
+        )
+        .await?;
+    assert_ne!(w_a.revision, r_a.revision);
+    assert_eq!(fs::read(&target)?, updated_a);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(&target)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+    }
+
+    // Client B tries to save with stale revision -> conflict, disk stays A.
+    let err_conflict = client_b
+        .request::<_, WorkspaceFileWriteResult>(
+            "workspace/fileWrite",
+            WorkspaceFileWriteParams {
+                workspace: ws_str.clone(),
+                path: "script.sh".into(),
+                expected_revision: Some(r_b.revision),
+                bytes_base64: base64::engine::general_purpose::STANDARD.encode(b"from-b"),
+                origin: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        praxis::rpc::client::rpc_error_code(&err_conflict).as_deref(),
+        Some("conflict")
+    );
+    assert_eq!(fs::read(&target)?, updated_a);
+
+    // Save-As rejects existing file, rejects escaping parent, and creates new file.
+    let err_exists = client_a
+        .request::<_, WorkspaceFileWriteResult>(
+            "workspace/fileWrite",
+            WorkspaceFileWriteParams {
+                workspace: ws_str.clone(),
+                path: "script.sh".into(),
+                expected_revision: None,
+                bytes_base64: base64::engine::general_purpose::STANDARD.encode(b"clobber"),
+                origin: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        praxis::rpc::client::rpc_error_code(&err_exists).as_deref(),
+        Some("conflict")
+    );
+
+    let err_escape = client_a
+        .request::<_, WorkspaceFileWriteResult>(
+            "workspace/fileWrite",
+            WorkspaceFileWriteParams {
+                workspace: ws_str.clone(),
+                path: "../escape-new.txt".into(),
+                expected_revision: None,
+                bytes_base64: base64::engine::general_purpose::STANDARD.encode(b"nope"),
+                origin: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        praxis::rpc::client::rpc_error_code(&err_escape).as_deref(),
+        Some("denied")
+    );
+
+    let saved_new: WorkspaceFileWriteResult = client_a
+        .request(
+            "workspace/fileWrite",
+            WorkspaceFileWriteParams {
+                workspace: ws_str.clone(),
+                path: "copy.sh".into(),
+                expected_revision: None,
+                bytes_base64: base64::engine::general_purpose::STANDARD.encode(b"copy"),
+                origin: None,
+            },
+        )
+        .await?;
+    assert_eq!(saved_new.path, "copy.sh");
+    assert_eq!(fs::read(ws.join("copy.sh"))?, b"copy");
+
+    // Any write carrying `origin` is denied in v1.
+    let err_origin = client_a
+        .request::<_, WorkspaceFileWriteResult>(
+            "workspace/fileWrite",
+            WorkspaceFileWriteParams {
+                workspace: ws_str,
+                path: "copy.sh".into(),
+                expected_revision: Some(saved_new.revision),
+                bytes_base64: base64::engine::general_purpose::STANDARD.encode(b"remote"),
+                origin: Some(Origin {
+                    channel: "feishu".into(),
+                    user: "u1".into(),
+                }),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        praxis::rpc::client::rpc_error_code(&err_origin).as_deref(),
+        Some("denied")
+    );
+    assert_eq!(fs::read(ws.join("copy.sh"))?, b"copy");
+    Ok(())
+}

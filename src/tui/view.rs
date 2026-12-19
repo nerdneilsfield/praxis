@@ -421,12 +421,21 @@ fn tab_bar(app: &App, width: u16) -> (Line<'static>, Vec<(u16, u16)>) {
                 }
             }
             super::app::TabEntry::File(id) => {
-                let title = app
+                let (title, mark) = app
                     .file(id)
-                    .map(|doc| doc.title.clone())
-                    .unwrap_or_else(|| "文件".to_owned());
+                    .map(|doc| {
+                        let mark = if doc.conflict.is_some() {
+                            Some("!")
+                        } else if doc.is_dirty() {
+                            Some("*")
+                        } else {
+                            None
+                        };
+                        (doc.title.clone(), mark)
+                    })
+                    .unwrap_or_else(|| ("文件".to_owned(), None));
                 names.push(title);
-                marks.push(None);
+                marks.push(mark);
             }
         }
     }
@@ -3542,6 +3551,9 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
         if let Some(doc) = app.files.iter_mut().find(|d| d.id == fid) {
             super::files::draw(doc, Some(&mut app.pictures), body, buffer);
         }
+        if let Some(text) = file_footer_override(app, fid) {
+            footer(buffer, body, &text);
+        }
         app.pictures.frame_done();
         return;
     }
@@ -3672,6 +3684,9 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
         if let Some(doc) = app.files.iter_mut().find(|d| d.id == sid) {
             super::files::draw(doc, Some(&mut app.pictures), pane, buffer);
         }
+        if let Some(text) = file_footer_override(app, sid) {
+            footer(buffer, pane, &text);
+        }
     }
     app.pictures.frame_done();
     // The record the keyboard selects: its bar becomes a `›` on every row
@@ -3733,6 +3748,30 @@ pub(super) fn header(buffer: &mut Buffer, area: Rect, text: &str) {
     let width = area.width.saturating_sub(2 * m).max(1);
     cut(Line::styled(text.to_owned(), theme::bold()), width)
         .render(Rect::new(area.x + m, area.y, width, 1), buffer);
+}
+
+fn file_footer_override(app: &App, fid: u64) -> Option<String> {
+    if let Some((target_id, buf)) = &app.save_as_input
+        && *target_id == fid
+    {
+        return Some(format!(
+            "另存为（工作区相对路径）：{buf}▏ · Enter 确认 · Esc 取消"
+        ));
+    }
+    if let Some(action) = app.pending_file_action {
+        let matches_doc = match action {
+            super::app::PendingFileAction::Close(id) => id == fid,
+            super::app::PendingFileAction::Quit => app.active_file == Some(fid),
+        };
+        if matches_doc {
+            let verb = match action {
+                super::app::PendingFileAction::Close(_) => "关闭前",
+                super::app::PendingFileAction::Quit => "退出前",
+            };
+            return Some(format!("{verb}有未保存更改 · s 保存 · d 放弃 · Esc 取消"));
+        }
+    }
+    app.hint.clone().filter(|_| app.active_file == Some(fid))
 }
 
 pub(super) fn footer(buffer: &mut Buffer, area: Rect, text: &str) {

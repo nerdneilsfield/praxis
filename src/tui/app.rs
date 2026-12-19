@@ -31,6 +31,41 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Pending destructive file action waiting for save / discard / cancel confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingFileAction {
+    Close(u64),
+    Quit,
+}
+
+fn apply_file_read_result(
+    doc: &mut FileDoc,
+    base_edit_gen: u64,
+    canon_path: String,
+    revision: String,
+    bytes: &[u8],
+) -> Option<&'static str> {
+    if doc.state != files::FileState::Ready {
+        doc.apply_read(canon_path, revision, bytes);
+        return None;
+    }
+    if let Some(save) = doc.saving.as_mut() {
+        save.refresh_after = true;
+        doc.refreshing = false;
+        return None;
+    }
+    if doc.is_dirty() || doc.edit_gen != base_edit_gen {
+        doc.refreshing = false;
+        if doc.revision.as_deref() != Some(revision.as_str()) {
+            doc.conflict = Some((revision, bytes.to_vec()));
+            return Some("外部已修改，本地有未保存更改 · c 对比 / R 重载 / O 覆盖 / A 另存");
+        }
+        return None;
+    }
+    doc.apply_refresh(canon_path, revision, bytes);
+    None
+}
+
 /// Entry shown in the tab bar, keeping session and file tabs in a single stable order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabEntry {
@@ -124,6 +159,10 @@ pub struct App {
     pub split_doc: Option<u64>,
     /// Last view mode (Source/Preview) remembered per `(remote, workspace, path)`.
     file_modes: HashMap<(Option<String>, String, String), files::ViewMode>,
+    /// Confirmation prompt when closing a dirty file tab or quitting with unsaved files.
+    pub pending_file_action: Option<PendingFileAction>,
+    /// Active Save-As relative path prompt `(doc_id, typed_path)`.
+    pub save_as_input: Option<(u64, String)>,
     /// Sessions the board shows that have no tab. They live while it is open.
     peeks: Vec<Tab>,
     next_id: u64,
@@ -224,6 +263,8 @@ impl App {
             standalone: false,
             split_doc: None,
             file_modes: HashMap::new(),
+            pending_file_action: None,
+            save_as_input: None,
             peeks: Vec::new(),
             next_id: 1,
             waiting: Vec::new(),
@@ -569,7 +610,7 @@ impl App {
         let Some(doc) = self.file_or_peek_mut(id) else {
             return Vec::new();
         };
-        if doc.artifact_id.is_some() || doc.refreshing {
+        if doc.artifact_id.is_some() || doc.refreshing || doc.saving.is_some() {
             return Vec::new();
         }
         if !matches!(
@@ -600,6 +641,7 @@ impl App {
             Effect::ReadFile(FileReadRequest {
                 id,
                 epoch: doc.epoch,
+                base_edit_gen: doc.edit_gen,
                 workspace: doc.workspace.clone(),
                 path: doc.path.clone(),
                 fallback: None,
@@ -628,7 +670,11 @@ impl App {
             let Some(doc) = doc else {
                 continue;
             };
-            if doc.artifact_id.is_some() || doc.refreshing || doc.state != files::FileState::Ready {
+            if doc.artifact_id.is_some()
+                || doc.refreshing
+                || doc.saving.is_some()
+                || doc.state != files::FileState::Ready
+            {
                 continue;
             }
             let wait = doc.last_check.map_or(Duration::ZERO, |t| {
@@ -876,6 +922,23 @@ impl App {
         self.open_file_mode(raw, false)
     }
 
+    /// Open a workspace file tab and enter edit mode once loaded.
+    pub fn open_file_edit(&mut self, raw: &str) -> Effects {
+        let eff = self.open_file_mode(raw, false);
+        if let Some(fid) = self.active_file
+            && let Some(doc) = self.file_mut(fid)
+        {
+            if doc.state == files::FileState::Ready {
+                if let Err(msg) = doc.enter_edit() {
+                    self.hint = Some(msg.into());
+                }
+            } else if doc.artifact_id.is_none() && doc.state == files::FileState::Loading {
+                doc.editing = true;
+            }
+        }
+        eff
+    }
+
     /// Open a workspace file in the peek overlay (reusing an existing tab doc when open).
     pub fn open_file_peek(&mut self, raw: &str) -> Effects {
         self.open_file_mode(raw, true)
@@ -943,6 +1006,7 @@ impl App {
             doc.mode = saved;
         }
         let epoch = doc.epoch;
+        let base_edit_gen = doc.edit_gen;
         if peek {
             self.file_peek = Some(PeekTarget::Owned(Box::new(doc)));
         } else {
@@ -956,6 +1020,7 @@ impl App {
             Effect::ReadFile(FileReadRequest {
                 id,
                 epoch,
+                base_edit_gen,
                 workspace,
                 path: norm,
                 fallback: norm_fallback,
@@ -976,10 +1041,17 @@ impl App {
         fallback_line: Option<usize>,
     ) -> Effects {
         let is_peek = matches!(self.file_peek.as_ref(), Some(PeekTarget::Owned(doc)) if doc.id == id && doc.epoch == epoch);
-        let (remote, origin_session, valid) = match self.file_or_peek_mut(id) {
-            Some(doc) if doc.epoch == epoch => (doc.remote.clone(), doc.origin_session, true),
-            _ => (None, None, false),
-        };
+        let (remote, origin_session, was_editing, base_edit_gen, valid) =
+            match self.file_or_peek_mut(id) {
+                Some(doc) if doc.epoch == epoch => (
+                    doc.remote.clone(),
+                    doc.origin_session,
+                    doc.editing,
+                    doc.edit_gen,
+                    true,
+                ),
+                _ => (None, None, false, 0, false),
+            };
         if !valid {
             return Vec::new();
         }
@@ -1010,6 +1082,13 @@ impl App {
                         dup.target_line = Some(line);
                     }
                 }
+                if was_editing && dup.artifact_id.is_none() {
+                    if dup.state == files::FileState::Ready {
+                        let _ = dup.enter_edit();
+                    } else if dup.state == files::FileState::Loading {
+                        dup.editing = true;
+                    }
+                }
             }
             return Vec::new();
         }
@@ -1033,6 +1112,7 @@ impl App {
             Effect::ReadFile(FileReadRequest {
                 id,
                 epoch,
+                base_edit_gen,
                 workspace,
                 path: fallback_path,
                 fallback: None,
@@ -1149,6 +1229,7 @@ impl App {
         &mut self,
         id: u64,
         epoch: u64,
+        base_edit_gen: u64,
         result: Result<(String, String, Vec<u8>), String>,
     ) {
         let peek_match = match self.file_peek.as_ref() {
@@ -1192,12 +1273,14 @@ impl App {
                         self.file_peek = Some(PeekTarget::Existing(dup_id));
                         return;
                     }
-                    if let Some(PeekTarget::Owned(doc)) = self.file_peek.as_mut() {
-                        if doc.state == files::FileState::Ready {
-                            doc.apply_refresh(canon_path, revision, &bytes);
-                        } else {
-                            doc.apply_read(canon_path, revision, &bytes);
+                    let hint = match self.file_peek.as_mut() {
+                        Some(PeekTarget::Owned(doc)) => {
+                            apply_file_read_result(doc, base_edit_gen, canon_path, revision, &bytes)
                         }
+                        _ => None,
+                    };
+                    if let Some(msg) = hint {
+                        self.hint = Some(msg.into());
                     }
                 }
                 Err(message) => {
@@ -1244,16 +1327,144 @@ impl App {
                     }
                     return;
                 }
-                if let Some(doc) = self.file_mut(id) {
-                    if doc.state == files::FileState::Ready {
-                        doc.apply_refresh(canon_path, revision, &bytes);
-                    } else {
-                        doc.apply_read(canon_path, revision, &bytes);
-                    }
+                let hint = self.file_mut(id).and_then(|doc| {
+                    apply_file_read_result(doc, base_edit_gen, canon_path, revision, &bytes)
+                });
+                if let Some(msg) = hint {
+                    self.hint = Some(msg.into());
                 }
             }
             Err(message) => self.finish_file_refresh_error(id, epoch, message),
         }
+    }
+
+    pub fn finish_file_save_ok(
+        &mut self,
+        id: u64,
+        epoch: u64,
+        canon_path: String,
+        new_rev: String,
+    ) -> Effects {
+        let Some(doc) = self.file_or_peek_mut(id) else {
+            return Vec::new();
+        };
+        if doc.epoch != epoch {
+            return Vec::new();
+        }
+        let (refresh_after, is_clean) = doc.finish_save_ok(canon_path, new_rev);
+        self.hint = Some(if is_clean {
+            "已保存".into()
+        } else {
+            "已保存快照（仍有未保存更改）".into()
+        });
+        match self.pending_file_action {
+            Some(PendingFileAction::Close(fid)) if fid == id => {
+                self.pending_file_action = None;
+                if is_clean {
+                    return self.force_close_file(fid);
+                }
+                self.hint = Some("保存期间有新改动，仍未关闭".into());
+            }
+            Some(PendingFileAction::Quit) => {
+                if !is_clean {
+                    self.pending_file_action = None;
+                    self.hint = Some("保存期间有新改动，已取消退出".into());
+                } else if let Some(next_dirty) =
+                    self.files.iter().find(|d| d.is_dirty()).map(|d| d.id)
+                {
+                    self.switch_file(next_dirty);
+                    self.hint = Some("还有未保存文件 · s 保存 · d 放弃 · Esc 取消".into());
+                } else {
+                    self.pending_file_action = None;
+                    self.quit = true;
+                    return Vec::new();
+                }
+            }
+            _ => {}
+        }
+        if refresh_after {
+            self.request_file_refresh(id, true)
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn finish_file_save_err(
+        &mut self,
+        id: u64,
+        epoch: u64,
+        code: Option<String>,
+        message: String,
+    ) -> Effects {
+        let Some(doc) = self.file_or_peek_mut(id) else {
+            return Vec::new();
+        };
+        if doc.epoch != epoch {
+            return Vec::new();
+        }
+        let is_conflict = doc.finish_save_err(code.as_deref());
+        let conflict_req = is_conflict.then(|| {
+            doc.refreshing = true;
+            FileReadRequest {
+                id,
+                epoch: doc.epoch,
+                base_edit_gen: doc.edit_gen,
+                workspace: doc.workspace.clone(),
+                path: doc.path.clone(),
+                fallback: None,
+                fallback_line: None,
+                if_revision: None,
+            }
+        });
+        if matches!(
+            self.pending_file_action,
+            Some(PendingFileAction::Close(fid)) if fid == id
+        ) || self.pending_file_action == Some(PendingFileAction::Quit)
+        {
+            self.pending_file_action = None;
+        }
+        if let Some(req) = conflict_req {
+            self.hint = Some(format!(
+                "保存冲突：{message} · 正在拉取磁盘版本（c 对比 / R 重载 / O 覆盖 / A 另存）"
+            ));
+            vec![(id, Effect::ReadFile(req))]
+        } else {
+            self.hint = Some(format!("保存失败：{message}"));
+            Vec::new()
+        }
+    }
+
+    fn save_file(
+        &mut self,
+        id: u64,
+        override_revision: Option<String>,
+        save_as_path: Option<String>,
+    ) -> Effects {
+        let Some(doc) = self.file_or_peek_mut(id) else {
+            return Vec::new();
+        };
+        match doc.begin_save(override_revision, save_as_path) {
+            Ok(req) => {
+                self.hint = Some("正在保存…".into());
+                vec![(id, Effect::WriteFile(req))]
+            }
+            Err(msg) => {
+                self.pending_file_action = None;
+                self.hint = Some(msg.into());
+                Vec::new()
+            }
+        }
+    }
+
+    fn request_quit(&mut self, id: u64) -> Effects {
+        if let Some(dirty_id) = self.files.iter().find(|d| d.is_dirty()).map(|d| d.id) {
+            self.file_peek = None;
+            self.switch_file(dirty_id);
+            self.pending_file_action = Some(PendingFileAction::Quit);
+            self.hint = Some("有未保存文件 · s 保存 · d 放弃 · Esc 取消".into());
+            return Vec::new();
+        }
+        vec![(id, Effect::Quit)]
     }
 
     pub fn finish_artifact_read(
@@ -1290,9 +1501,21 @@ impl App {
     }
 
     fn close_active_file(&mut self) -> Effects {
-        let Some(fid) = self.active_file.take() else {
+        let Some(fid) = self.active_file else {
             return Vec::new();
         };
+        if self.file(fid).is_some_and(FileDoc::is_dirty) {
+            self.pending_file_action = Some(PendingFileAction::Close(fid));
+            self.hint = Some("文件有未保存更改 · s 保存 · d 放弃 · Esc 取消".into());
+            return Vec::new();
+        }
+        self.force_close_file(fid)
+    }
+
+    fn force_close_file(&mut self, fid: u64) -> Effects {
+        if self.active_file == Some(fid) {
+            self.active_file = None;
+        }
         let origin = self.file(fid).and_then(|doc| doc.origin_session);
         self.files.retain(|doc| doc.id != fid);
         self.entries.retain(|entry| *entry != TabEntry::File(fid));
@@ -1380,7 +1603,70 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let id = self.tabs[self.active].id;
         if ctrl && key.code == KeyCode::Char('q') {
-            return vec![(id, Effect::Quit)];
+            return self.request_quit(id);
+        }
+        if let Some(action) = self.pending_file_action {
+            match key.code {
+                KeyCode::Char('s' | 'S')
+                    if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
+                {
+                    let target = match action {
+                        PendingFileAction::Close(fid) => Some(fid),
+                        PendingFileAction::Quit => self
+                            .active_file
+                            .filter(|&fid| self.file(fid).is_some_and(FileDoc::is_dirty))
+                            .or_else(|| self.files.iter().find(|d| d.is_dirty()).map(|d| d.id)),
+                    };
+                    if let Some(fid) = target {
+                        return self.save_file(fid, None, None);
+                    }
+                    self.pending_file_action = None;
+                }
+                KeyCode::Char('d' | 'D')
+                    if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
+                {
+                    self.pending_file_action = None;
+                    match action {
+                        PendingFileAction::Close(fid) => return self.force_close_file(fid),
+                        PendingFileAction::Quit => return vec![(id, Effect::Quit)],
+                    }
+                }
+                KeyCode::Esc | KeyCode::Char('c' | 'C') => {
+                    self.pending_file_action = None;
+                    self.hint = Some("已取消".into());
+                }
+                _ => {}
+            }
+            return Vec::new();
+        }
+        if let Some((fid, mut buf)) = self.save_as_input.take() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.hint = Some("已取消另存".into());
+                }
+                KeyCode::Enter if key.modifiers.is_empty() => {
+                    let trimmed = buf.trim();
+                    if trimmed.is_empty() {
+                        self.save_as_input = Some((fid, buf));
+                        self.hint = Some("另存路径不能为空".into());
+                        return Vec::new();
+                    }
+                    let norm = files::normalize_rel(trimmed, &self.cfg.workspace.to_string_lossy());
+                    return self.save_file(fid, None, Some(norm));
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                    self.save_as_input = Some((fid, buf));
+                }
+                KeyCode::Char(ch) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                    buf.push(ch);
+                    self.save_as_input = Some((fid, buf));
+                }
+                _ => {
+                    self.save_as_input = Some((fid, buf));
+                }
+            }
+            return Vec::new();
         }
         if key.code == KeyCode::Enter
             && let Some(Popup::Picker(p)) = self.popups.last()
@@ -1423,6 +1709,15 @@ impl App {
                 KeyCode::Backspace | KeyCode::Char('b') if key.modifiers.is_empty() => {
                     if let Some(doc) = self.peek_doc_mut() {
                         doc.pop_jump();
+                    }
+                }
+                KeyCode::Char('e') if key.modifiers.is_empty() => {
+                    self.promote_file_peek();
+                    if let Some(fid) = self.active_file
+                        && let Some(doc) = self.file_mut(fid)
+                        && let Err(msg) = doc.enter_edit()
+                    {
+                        self.hint = Some(msg.into());
                     }
                 }
                 KeyCode::Char('r') if key.modifiers.is_empty() => {
@@ -1596,7 +1891,7 @@ impl App {
             && self.tabs[self.active].popups.is_empty()
             && self.tabs[self.active].editor.text().is_empty()
         {
-            return vec![(id, Effect::Quit)];
+            return self.request_quit(id);
         }
         if key.code == KeyCode::Enter
             && let Some(Popup::Picker(p)) = self.popups.last()
@@ -1765,34 +2060,131 @@ impl App {
             && self.popups.is_empty()
             && self.tabs[self.active].popups.is_empty()
         {
+            let (conflict_diff_open, editing, has_conflict) = self
+                .file(fid)
+                .map(|doc| (doc.conflict_diff_open, doc.editing, doc.conflict.is_some()))
+                .unwrap_or((false, false, false));
+            if conflict_diff_open {
+                match key.code {
+                    KeyCode::Esc => {
+                        if let Some(doc) = self.file_mut(fid) {
+                            doc.conflict_diff_open = false;
+                            doc.scroll = 0;
+                        }
+                    }
+                    KeyCode::Char('R') => {
+                        if let Some(doc) = self.file_mut(fid)
+                            && doc.reload_conflict()
+                        {
+                            self.hint = Some("已重载磁盘版本".into());
+                        }
+                    }
+                    KeyCode::Char('O') => {
+                        let rev = self
+                            .file(fid)
+                            .and_then(|d| d.conflict.as_ref().map(|(r, _)| r.clone()));
+                        if rev.is_some() {
+                            return self.save_file(fid, rev, None);
+                        }
+                    }
+                    KeyCode::Char('A') => {
+                        self.save_as_input = Some((fid, String::new()));
+                        self.hint = None;
+                    }
+                    _ => {
+                        if let Some(doc) = self.file_mut(fid) {
+                            doc.key(key);
+                        }
+                    }
+                }
+                return Vec::new();
+            }
+            if editing {
+                if ctrl && key.code == KeyCode::Char('s') {
+                    return self.save_file(fid, None, None);
+                }
+                if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+                    if let Some(doc) = self.file_mut(fid) {
+                        doc.exit_edit();
+                    }
+                    return Vec::new();
+                }
+                if let Some(doc) = self.file_mut(fid) {
+                    doc.edit_key(key);
+                }
+                return Vec::new();
+            }
+            if ctrl && key.code == KeyCode::Char('s') {
+                return self.save_file(fid, None, None);
+            }
             if key.code == KeyCode::Esc && key.modifiers.is_empty() {
                 self.return_from_file();
                 return Vec::new();
             }
-            if key.modifiers.is_empty() {
+            if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT {
                 match key.code {
-                    KeyCode::Char('p') | KeyCode::Tab => {
+                    KeyCode::Char('e') if key.modifiers.is_empty() => {
+                        if let Some(doc) = self.file_mut(fid)
+                            && let Err(msg) = doc.enter_edit()
+                        {
+                            self.hint = Some(msg.into());
+                        }
+                        return Vec::new();
+                    }
+                    KeyCode::Char('A') => {
+                        if self.file(fid).is_some_and(|d| d.artifact_id.is_none()) {
+                            self.save_as_input = Some((fid, String::new()));
+                            self.hint = None;
+                        } else {
+                            self.hint = Some("归档产物为只读，不能另存".into());
+                        }
+                        return Vec::new();
+                    }
+                    KeyCode::Char('c') if has_conflict && key.modifiers.is_empty() => {
+                        if let Some(doc) = self.file_mut(fid) {
+                            doc.open_conflict_diff();
+                        }
+                        return Vec::new();
+                    }
+                    KeyCode::Char('R') if has_conflict => {
+                        if let Some(doc) = self.file_mut(fid)
+                            && doc.reload_conflict()
+                        {
+                            self.hint = Some("已重载磁盘版本".into());
+                        }
+                        return Vec::new();
+                    }
+                    KeyCode::Char('O') if has_conflict => {
+                        let rev = self
+                            .file(fid)
+                            .and_then(|d| d.conflict.as_ref().map(|(r, _)| r.clone()));
+                        if rev.is_some() {
+                            return self.save_file(fid, rev, None);
+                        }
+                        return Vec::new();
+                    }
+                    KeyCode::Char('p') | KeyCode::Tab if key.modifiers.is_empty() => {
                         self.toggle_active_file_mode();
                         return Vec::new();
                     }
-                    KeyCode::Char('o') => {
+                    KeyCode::Char('o') if key.modifiers.is_empty() => {
                         self.open_file_outline();
                         return Vec::new();
                     }
-                    KeyCode::Char('l') => {
+                    KeyCode::Char('l') if key.modifiers.is_empty() => {
                         self.open_file_links();
                         return Vec::new();
                     }
-                    KeyCode::Char('b') | KeyCode::Backspace => {
+                    KeyCode::Char('b') | KeyCode::Backspace if key.modifiers.is_empty() => {
                         if let Some(doc) = self.file_mut(fid) {
                             doc.pop_jump();
                         }
                         return Vec::new();
                     }
-                    KeyCode::Char('r') => {
+                    KeyCode::Char('r') if key.modifiers.is_empty() => {
                         return self.request_file_refresh(fid, true);
                     }
-                    KeyCode::Char('v') => {
+                    KeyCode::Char('v') if key.modifiers.is_empty() => {
                         if self.standalone {
                             self.hint = Some("独立文件视图不支持并排".into());
                         } else if self.layout.screen_width < super::view::SPLIT_MIN_WIDTH {
@@ -2297,6 +2689,7 @@ impl App {
                 Effect::Close => out.extend(self.close()),
                 Effect::Board => out.extend(self.open_board()),
                 Effect::OpenFile(target) => out.extend(self.open_file(&target)),
+                Effect::EditFile(target) => out.extend(self.open_file_edit(&target)),
                 Effect::PreviewFile(target) => out.extend(self.open_file_peek(&target)),
                 Effect::OpenArtifact(reference) => out.extend(self.open_artifact_peek(&reference)),
                 Effect::Files => out.extend(self.open_files_picker()),

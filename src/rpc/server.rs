@@ -203,6 +203,11 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
         "workspace/fileRead",
         handlers::workspace_file_read,
     );
+    register_blocking(
+        &mut module,
+        "workspace/fileWrite",
+        handlers::workspace_file_write,
+    );
     register_blocking_default(&mut module, "config/show", handlers::config_show);
     register_blocking_default(&mut module, "daemon/logs", handlers::daemon_logs);
     register_blocking_default(&mut module, "skills/list", handlers::skills_list);

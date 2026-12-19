@@ -36,8 +36,9 @@ use crate::{
             TrustStatusKind, TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
             WatchNotification, WorkspaceCompleteParams, WorkspaceCompleteResult,
             WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult,
-            WorkspaceFileReadParams, WorkspaceFileReadResult, WorkspaceGitResult,
-            WorkspaceTrustParams, WorkspaceTrustResult,
+            WorkspaceFileReadParams, WorkspaceFileReadResult, WorkspaceFileWriteParams,
+            WorkspaceFileWriteResult, WorkspaceGitResult, WorkspaceTrustParams,
+            WorkspaceTrustResult,
         },
     },
     schedule::format_local,
@@ -214,10 +215,16 @@ enum Msg {
     FileReadDone {
         id: u64,
         epoch: u64,
+        base_edit_gen: u64,
         fallback: Option<String>,
         fallback_line: Option<usize>,
         workspace: String,
         result: std::result::Result<WorkspaceFileReadResult, (Option<String>, String)>,
+    },
+    FileWriteDone {
+        id: u64,
+        epoch: u64,
+        result: std::result::Result<WorkspaceFileWriteResult, (Option<String>, String)>,
     },
     DocImageDone {
         id: u64,
@@ -913,16 +920,28 @@ impl Driver {
             Event::Key(key) => self.app.key(key),
             Event::Paste(text) => {
                 self.app.leader = false;
-                if self.app.board.is_none() && self.app.active_file.is_none() {
-                    // After `/image ` or `/open ` the paste is the argument, not an attachment.
-                    let draft = self.app.editor.text();
-                    let trimmed = draft.trim_start();
-                    let wants_path = trimmed.starts_with("/image") || trimmed.starts_with("/open");
-                    let path = images::pasted_path(&text)
-                        .filter(|_| self.app.popups.is_empty() && !wants_path);
-                    match path {
-                        Some(path) => self.attach(images::read(&path)),
-                        None => self.app.paste(&text),
+                if self.app.board.is_none() {
+                    if let Some((_fid, buf)) = &mut self.app.save_as_input {
+                        buf.push_str(&text.replace(['\r', '\n'], ""));
+                    } else if let Some(fid) = self.app.active_file
+                        && self.app.popups.is_empty()
+                        && let Some(doc) = self.app.file_mut(fid)
+                        && doc.editing
+                    {
+                        doc.paste_edit(&text);
+                    } else if self.app.active_file.is_none() {
+                        // After `/image ` or `/open ` the paste is the argument, not an attachment.
+                        let draft = self.app.editor.text();
+                        let trimmed = draft.trim_start();
+                        let wants_path = trimmed.starts_with("/image")
+                            || trimmed.starts_with("/open")
+                            || trimmed.starts_with("/edit");
+                        let path = images::pasted_path(&text)
+                            .filter(|_| self.app.popups.is_empty() && !wants_path);
+                        match path {
+                            Some(path) => self.attach(images::read(&path)),
+                            None => self.app.paste(&text),
+                        }
                     }
                 }
                 Vec::new()
@@ -1626,6 +1645,7 @@ impl Driver {
             Msg::FileReadDone {
                 id,
                 epoch,
+                base_edit_gen,
                 fallback,
                 fallback_line,
                 workspace,
@@ -1646,16 +1666,25 @@ impl Driver {
                                 .map_err(|e| format!("无法解码文件内容: {e}"))
                         })
                         .map(|bytes| (read.path, read.revision, bytes));
-                    self.app.finish_file_read(id, epoch, decoded);
+                    self.app.finish_file_read(id, epoch, base_edit_gen, decoded);
                     Vec::new()
                 }
                 Err((Some(code), _)) if code == "not_found" && fallback.is_some() => self
                     .app
                     .file_read_fallback(id, epoch, workspace, fallback.unwrap(), fallback_line),
                 Err((_, message)) => {
-                    self.app.finish_file_read(id, epoch, Err(message));
+                    self.app
+                        .finish_file_read(id, epoch, base_edit_gen, Err(message));
                     Vec::new()
                 }
+            },
+            Msg::FileWriteDone { id, epoch, result } => match result {
+                Ok(written) => {
+                    self.refresh_workspace_files();
+                    self.app
+                        .finish_file_save_ok(id, epoch, written.path, written.revision)
+                }
+                Err((code, message)) => self.app.finish_file_save_err(id, epoch, code, message),
             },
             Msg::DocImageDone {
                 id,
@@ -2807,6 +2836,7 @@ impl Driver {
             Effect::Close
             | Effect::Board
             | Effect::OpenFile(_)
+            | Effect::EditFile(_)
             | Effect::PreviewFile(_)
             | Effect::OpenArtifact(_)
             | Effect::Files => {}
@@ -2848,6 +2878,7 @@ impl Driver {
                 let fallback_line = req.fallback_line;
                 let id = req.id;
                 let epoch = req.epoch;
+                let base_edit_gen = req.base_edit_gen;
                 tokio::spawn(async move {
                     let result = async {
                         let client = rpc_connect(&target, client)
@@ -2871,11 +2902,40 @@ impl Driver {
                     let _ = tx.send(Msg::FileReadDone {
                         id,
                         epoch,
+                        base_edit_gen,
                         fallback,
                         fallback_line,
                         workspace,
                         result,
                     });
+                });
+            }
+            Effect::WriteFile(req) => {
+                let id = req.id;
+                let epoch = req.epoch;
+                let bytes_base64 = base64::engine::general_purpose::STANDARD.encode(&req.bytes);
+                tokio::spawn(async move {
+                    let result = async {
+                        let client = rpc_connect(&target, client)
+                            .await
+                            .map_err(|e| (None, e.to_string()))?;
+                        let written: WorkspaceFileWriteResult = client
+                            .request(
+                                "workspace/fileWrite",
+                                WorkspaceFileWriteParams {
+                                    workspace: req.workspace,
+                                    path: req.path,
+                                    expected_revision: req.expected_revision,
+                                    bytes_base64,
+                                    origin: None,
+                                },
+                            )
+                            .await
+                            .map_err(|e| (rpc_error_code(&e), rpc_error(e).to_string()))?;
+                        Ok(written)
+                    }
+                    .await;
+                    let _ = tx.send(Msg::FileWriteDone { id, epoch, result });
                 });
             }
             Effect::Diff(request) => {
