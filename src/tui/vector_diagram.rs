@@ -5,7 +5,7 @@
 //! Rasterization uses `resvg` 0.51 with system font fallback for CJK labels and no
 //! external image/file/network resolvers so untrusted diagram source stays hermetic.
 
-use super::chart_svg;
+use super::{chart_svg, latex_image};
 use crate::{Result, images::ImageRef};
 use image::DynamicImage;
 use mermaid_to_svg::{MermaidTheme, render_mermaid_to_svg};
@@ -37,6 +37,8 @@ const MAX_SOURCE_BYTES: usize = 512 * 1024;
 pub(super) enum DiagramAction {
     /// Decode rendered PNG into a `DynamicImage` for terminal preview.
     Preview,
+    /// Render inline conversation media (`mermaid`, `vega-lite`, or `latex`) without touching hints.
+    Inline,
     /// Write high-res PNG (`praxis-<hash12>.png`) without overwriting.
     SavePng,
     /// Write self-contained SVG (`praxis-<hash12>.svg`) without overwriting.
@@ -49,6 +51,8 @@ pub(super) struct DiagramJob {
     pub kind: String,
     pub source: String,
     pub dark: bool,
+    pub fg: (u8, u8, u8),
+    pub dpi: u32,
     pub action: DiagramAction,
     pub dir: PathBuf,
 }
@@ -464,7 +468,11 @@ fn save_bytes(dir: &Path, source: &str, ext: &str, bytes: &[u8]) -> Result<PathB
 }
 
 fn run_job(job: DiagramJob) -> DiagramResult {
-    let key = render_key(&job.kind, &job.source, job.dark);
+    let key = if job.kind == "latex" {
+        latex_image::render_key(&job.source, job.dark, job.fg, job.dpi)
+    } else {
+        render_key(&job.kind, &job.source, job.dark)
+    };
     let outcome = match job.action {
         DiagramAction::SaveSvg => render_svg(&job.kind, &job.source, job.dark).and_then(|svg| {
             save_bytes(&job.dir, &job.source, "svg", svg.as_bytes())
@@ -479,6 +487,32 @@ fn run_job(job: DiagramJob) -> DiagramResult {
             })
         }
         DiagramAction::Preview => {
+            render_png(&job.kind, &job.source, job.dark).and_then(|(png, w, h)| {
+                let image =
+                    image::load_from_memory(&png).map_err(|e| format!("解码 PNG 失败：{e}"))?;
+                let img_ref = ImageRef {
+                    sha256: key.clone(),
+                    mime: "image/png".into(),
+                    width: w,
+                    height: h,
+                    name: Some(format!("diagram-{}.png", source_hash12(&job.source))),
+                };
+                Ok(DiagramOutput::Preview(img_ref, image))
+            })
+        }
+        DiagramAction::Inline if job.kind == "latex" => {
+            latex_image::render_png(&job.source, job.fg, job.dpi).map(|(_, image)| {
+                let img_ref = ImageRef {
+                    sha256: key.clone(),
+                    mime: "image/png".into(),
+                    width: image.width(),
+                    height: image.height(),
+                    name: Some(format!("latex-{}.png", source_hash12(&job.source))),
+                };
+                DiagramOutput::Preview(img_ref, image)
+            })
+        }
+        DiagramAction::Inline => {
             render_png(&job.kind, &job.source, job.dark).and_then(|(png, w, h)| {
                 let image =
                     image::load_from_memory(&png).map_err(|e| format!("解码 PNG 失败：{e}"))?;
@@ -517,6 +551,8 @@ pub(super) fn spawn_worker() -> (Sender<DiagramJob>, Receiver<DiagramResult>) {
                         && next.kind == latest.kind
                         && next.source == latest.source
                         && next.dark == latest.dark
+                        && next.fg == latest.fg
+                        && next.dpi == latest.dpi
                     {
                         latest = next;
                         continue;

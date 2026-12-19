@@ -9,7 +9,20 @@ use ratatui_image::{
     picker::{Picker, ProtocolType},
     protocol::StatefulProtocol,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+const MAX_RICH_IMAGES: usize = 128;
+const MAX_RICH_FAILED: usize = 256;
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(super) struct RichRequest {
+    pub key: String,
+    pub kind: String,
+    pub source: String,
+    pub dark: bool,
+    pub fg: (u8, u8, u8),
+    pub dpi: u32,
+}
 
 pub struct Pictures {
     picker: Picker,
@@ -30,6 +43,14 @@ pub struct Pictures {
     used: HashSet<String>,
     asked: HashSet<String>,
     missing: Vec<String>,
+    rich_refs: HashMap<String, ImageRef>,
+    rich_images: HashMap<String, DynamicImage>,
+    rich_sources: HashMap<String, String>,
+    rich_order: VecDeque<String>,
+    rich_failed: HashSet<String>,
+    rich_failed_order: VecDeque<String>,
+    rich_asked: HashSet<String>,
+    rich_pending: Vec<RichRequest>,
 }
 
 impl Pictures {
@@ -52,6 +73,14 @@ impl Pictures {
             used: HashSet::new(),
             asked: HashSet::new(),
             missing: Vec::new(),
+            rich_refs: HashMap::new(),
+            rich_images: HashMap::new(),
+            rich_sources: HashMap::new(),
+            rich_order: VecDeque::new(),
+            rich_failed: HashSet::new(),
+            rich_failed_order: VecDeque::new(),
+            rich_asked: HashSet::new(),
+            rich_pending: Vec::new(),
         }
     }
 
@@ -91,6 +120,99 @@ impl Pictures {
         self.off
     }
 
+    pub fn supports_rich_images(&self) -> bool {
+        !self.off
+            && matches!(
+                self.picker.protocol_type(),
+                ProtocolType::Kitty | ProtocolType::Sixel | ProtocolType::Iterm2
+            )
+    }
+
+    pub fn font_height(&self) -> u16 {
+        self.picker.font_size().height
+    }
+
+    pub fn rich_image(&self, key: &str) -> Option<ImageRef> {
+        self.rich_refs.get(key).cloned()
+    }
+
+    pub fn rich_source(&self, key: &str) -> Option<String> {
+        self.rich_sources.get(key).cloned()
+    }
+
+    pub fn queue_rich(&mut self, req: RichRequest) {
+        if self.rich_refs.contains_key(&req.key) || self.rich_failed.contains(&req.key) {
+            return;
+        }
+        if self.rich_asked.insert(req.key.clone()) {
+            self.rich_sources
+                .entry(req.key.clone())
+                .or_insert_with(|| req.source.clone());
+            self.rich_pending.push(req);
+        }
+    }
+
+    pub fn take_rich_pending(&mut self) -> Vec<RichRequest> {
+        std::mem::take(&mut self.rich_pending)
+    }
+
+    pub fn insert_rich(&mut self, key: String, outcome: Option<(ImageRef, DynamicImage)>) {
+        self.rich_asked.remove(&key);
+        match outcome {
+            Some((img_ref, img)) => {
+                if !self.rich_refs.contains_key(&key) {
+                    if self.rich_order.len() >= MAX_RICH_IMAGES
+                        && let Some(oldest) = self.rich_order.pop_front()
+                    {
+                        self.rich_refs.remove(&oldest);
+                        self.rich_images.remove(&oldest);
+                        self.drawn.remove(&oldest);
+                        self.rich_sources.remove(&oldest);
+                    }
+                    self.rich_order.push_back(key.clone());
+                }
+                self.rich_failed.remove(&key);
+                self.rich_refs.insert(key.clone(), img_ref);
+                self.rich_images.insert(key, img);
+                self.revision += 1;
+            }
+            None => {
+                self.rich_sources.remove(&key);
+                if !self.rich_failed.contains(&key) {
+                    if self.rich_failed_order.len() >= MAX_RICH_FAILED
+                        && let Some(oldest) = self.rich_failed_order.pop_front()
+                    {
+                        self.rich_failed.remove(&oldest);
+                    }
+                    self.rich_failed_order.push_back(key.clone());
+                    self.rich_failed.insert(key);
+                }
+            }
+        }
+    }
+
+    /// Natural cell size for rendered formula/diagram images (rasterized >=2x for HiDPI),
+    /// capped to the available column and row budget without inflating small formulas.
+    pub fn inline_rich(&self, image: &ImageRef, cols: u16) -> (u16, u16) {
+        if self.off || cols == 0 {
+            return (0, 0);
+        }
+        let font = self.picker.font_size();
+        let fw = f64::from(font.width.max(1));
+        let fh = f64::from(font.height.max(1));
+        let cap = [(self.viewport_rows / 2).clamp(3, 16), 40, 200]
+            [self.levels.get(&image.sha256).copied().unwrap_or_default()];
+        let nat_w = (f64::from(image.width) / (fw * 2.0)).ceil().max(1.0);
+        let nat_h = (f64::from(image.height) / (fh * 2.0)).ceil().max(1.0);
+        let scale = (f64::from(cols) / nat_w)
+            .min(f64::from(cap) / nat_h)
+            .min(1.0);
+        (
+            (nat_w * scale).ceil().clamp(1.0, f64::from(cols)) as u16,
+            (nat_h * scale).ceil().clamp(1.0, f64::from(cap)) as u16,
+        )
+    }
+
     pub fn open(&mut self, image: ImageRef) {
         self.feedback = None;
         self.preview = Some(image);
@@ -114,7 +236,11 @@ impl Pictures {
 
     pub fn export(&mut self, copy: bool, dir: &std::path::Path) -> crate::Result<String> {
         let image = self.preview.as_ref().ok_or("没有预览图片")?;
-        let file = self.files.get(&image.sha256).ok_or("图片尚未加载")?;
+        let file = self
+            .files
+            .get(&image.sha256)
+            .or_else(|| self.rich_images.get(&image.sha256))
+            .ok_or("图片尚未加载")?;
         if copy {
             // X11 and Wayland clipboard owners must stay alive after set_image.
             let mut clipboard = arboard::Clipboard::new()?;
@@ -195,7 +321,7 @@ impl Pictures {
     ) {
         let sha = &image.sha256;
         self.used.insert(sha.clone());
-        let Some(file) = self.files.get(sha) else {
+        let Some(file) = self.files.get(sha).or_else(|| self.rich_images.get(sha)) else {
             if self.asked.insert(sha.clone()) {
                 self.missing.push(sha.clone());
             }
@@ -283,5 +409,42 @@ mod tests {
         let mut buffer = Buffer::empty(area);
         pictures.draw(&image, area, (10, 10), (0, 0), &mut buffer);
         assert_eq!(pictures.take_missing(), vec!["sha"]);
+    }
+
+    #[test]
+    fn rich_cache_and_failures_evict_fifo_and_drop_failed_sources() {
+        let mut pics = Pictures::new();
+        let req = |k: &str| RichRequest {
+            key: k.to_owned(),
+            kind: "latex".into(),
+            source: format!("x_{k}"),
+            dark: true,
+            fg: (0xE3, 0xE8, 0xEF),
+            dpi: 240,
+        };
+        // Failures drop rich_sources, skip revision bump, and evict only oldest past cap.
+        for i in 0..=MAX_RICH_FAILED {
+            let k = format!("f{i}");
+            pics.queue_rich(req(&k));
+            let rev = pics.revision;
+            pics.insert_rich(k.clone(), None);
+            assert_eq!(pics.revision, rev);
+            assert!(pics.rich_source(&k).is_none());
+        }
+        assert_eq!(pics.rich_failed.len(), MAX_RICH_FAILED);
+        assert!(!pics.rich_failed.contains("f0"));
+        assert!(pics.rich_failed.contains(&format!("f{MAX_RICH_FAILED}")));
+
+        // Success cache evicts oldest image together with its source.
+        for i in 0..=MAX_RICH_IMAGES {
+            let k = format!("ok{i}");
+            pics.queue_rich(req(&k));
+            pics.insert_rich(k.clone(), Some((image(&k), DynamicImage::new_rgba8(8, 8))));
+        }
+        assert_eq!(pics.rich_images.len(), MAX_RICH_IMAGES);
+        assert!(pics.rich_image("ok0").is_none());
+        assert!(pics.rich_source("ok0").is_none());
+        assert!(pics.rich_image(&format!("ok{MAX_RICH_IMAGES}")).is_some());
+        assert!(pics.rich_source(&format!("ok{MAX_RICH_IMAGES}")).is_some());
     }
 }

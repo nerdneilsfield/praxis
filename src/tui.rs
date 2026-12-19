@@ -25,6 +25,7 @@ mod commands;
 mod diff;
 mod driver;
 mod editor;
+mod latex_image;
 mod list;
 mod markdown;
 mod pictures;

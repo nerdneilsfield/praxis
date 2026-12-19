@@ -715,8 +715,35 @@ pub fn answer(
     head: bool,
     at: &str,
 ) -> Vec<Line<'static>> {
-    let body = markdown::render(text.trim_end(), width.saturating_sub(BAR_WIDTH), height);
-    if head {
+    answer_rich(text, width, height, head, at, None).0
+}
+
+pub(super) fn answer_rich(
+    text: &str,
+    width: u16,
+    height: Option<u16>,
+    head: bool,
+    at: &str,
+    pics: Option<&super::pictures::Pictures>,
+) -> (
+    Vec<Line<'static>>,
+    Vec<markdown::InlineRich>,
+    Vec<markdown::InlineWanted>,
+) {
+    let (body, mut slots, mut requests) = markdown::render_rich(
+        text.trim_end(),
+        width.saturating_sub(BAR_WIDTH),
+        height,
+        pics,
+    );
+    let offset = if head { 2 } else { 1 };
+    for slot in &mut slots {
+        slot.line += offset;
+    }
+    for (line, _, _) in &mut requests {
+        *line += offset;
+    }
+    let lines = if head {
         let mut label = Line::styled("助手", theme::accent().add_modifier(Modifier::BOLD));
         if let Some(time) = stamp(at) {
             label.push_span(Span::styled(format!("  {time}"), theme::muted()));
@@ -728,7 +755,8 @@ pub fn answer(
         let mut lines = vec![Line::default()];
         lines.extend(body);
         card(lines, theme::palette().accent)
-    }
+    };
+    (lines, slots, requests)
 }
 
 /// The local date and time of a message, if it is known.

@@ -4603,7 +4603,7 @@ fn execution_detail_levels_cut_code_and_output() {
 fn light_and_dark_themes_pair_every_surface_with_a_readable_foreground() {
     use crate::config::TuiTheme;
     use ratatui::style::Color;
-    let answer = "看 `src/tui/state.rs` 和 [文档](docs/cli-and-tui.md)。\n\n## 重连时序\n\n1. 订阅端读取已保存的回复。\n\n```rust\nfn append_delta(&mut self, turn: &str, text: &str) {}\n```\n\n```mermaid\nflowchart LR\nA[开始] --> B[结束]\n```\n\n| 验证项 | 修复前 | 修复后 |\n|---|---|---|\n| 同一回复出现次数 | 3 | 1 |\n\n路径 `~/Source/langs/rust/praxis/src/tui/state.rs` 很长。";
+    let answer = "看 `src/tui/state.rs` 和 [文档](docs/cli-and-tui.md)。\n\n## 重连时序\n\n1. 订阅端读取已保存的回复。\n\n$$\n\\sum_{k=1}^{n} \\frac{1}{k^2} = \\frac{\\pi^2}{6}\n$$\n\n```rust\nfn append_delta(&mut self, turn: &str, text: &str) {}\n```\n\n```mermaid\nflowchart LR\nA[开始] --> B[结束]\n```\n\n| 验证项 | 修复前 | 修复后 |\n|---|---|---|\n| 同一回复出现次数 | 3 | 1 |\n\n路径 `~/Source/langs/rust/praxis/src/tui/state.rs` 很长。";
     let failed = json!({
         "duration_ms": 2600,
         "output": json!({"exitCode": 1, "output": "expected 1, got 3"}).to_string(),
@@ -4663,6 +4663,15 @@ fn light_and_dark_themes_pair_every_surface_with_a_readable_foreground() {
             .unwrap();
         // Fenced code: the surface under the whole row, syntax colours on it.
         assert_eq!(fenced.style.bg, Some(surface), "{theme:?}");
+        let math_row = rows
+            .iter()
+            .find(|line| line.to_string().contains('∑'))
+            .unwrap();
+        assert_eq!(math_row.style.bg, None, "{theme:?}");
+        assert!(
+            math_row.spans.iter().all(|s| s.style.bg.is_none()),
+            "{theme:?}"
+        );
         let mermaid = rows
             .iter()
             .find(|line| line.spans.iter().any(|s| s.content.contains("开始")))
@@ -7344,4 +7353,141 @@ fn quick_resume_command_quotes_special_chars_and_omits_secrets() {
         slim,
         "praxis-remote --session 'sess-789' --remote 'dev@box' --workspace '/srv/ws' --config 'cfg.toml'"
     );
+}
+
+#[test]
+fn rich_inline_is_viewport_bounded_stabilizes_keeps_anchor_and_copies_source() {
+    use super::vector_diagram::{DiagramAction, DiagramOutput, DiagramResult};
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    app.pictures.set(crate::config::ImageMode::Kitty);
+    app.hint = Some("keep-hint".into());
+    for i in 1..=150 {
+        app.cells.push(Cell::Assistant {
+            text: format!("条目 {i}\n\n$$\nx_{{{i}}} = \\frac{{{i}}}{{2}}\n$$"),
+            head: true,
+            at: String::new(),
+        });
+    }
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
+    let mut draw = |app: &mut App| {
+        terminal.draw(|frame| view::fullscreen(app, frame)).unwrap();
+    };
+
+    // Streaming tail must not queue partial formulas.
+    app.busy = true;
+    app.delta("$$\n\\frac{1}{");
+    draw(&mut app);
+    let mut pending = app.pictures.take_rich_pending();
+    assert!(
+        !pending.is_empty() && pending.len() < 15,
+        "{}",
+        pending.len()
+    );
+    assert!(pending.iter().all(|r| !r.source.contains("\\frac{1}{")));
+
+    // Completing inline results ignores tab id, keeps hint/preview, and stabilizes
+    // (a height change may reveal a neighbor row, still strictly viewport-bounded).
+    let mut total_completed = 0usize;
+    for _ in 0..4 {
+        if pending.is_empty() {
+            break;
+        }
+        total_completed += pending.len();
+        for req in pending {
+            app.diagram_done(DiagramResult {
+                tab: 999,
+                key: req.key.clone(),
+                action: DiagramAction::Inline,
+                outcome: Ok(DiagramOutput::Preview(
+                    crate::images::ImageRef {
+                        sha256: req.key,
+                        mime: "image/png".into(),
+                        width: 240,
+                        height: 80,
+                        name: None,
+                    },
+                    image::DynamicImage::new_rgba8(240, 80),
+                )),
+            });
+        }
+        draw(&mut app);
+        pending = app.pictures.take_rich_pending();
+    }
+    assert!(
+        pending.is_empty(),
+        "viewport did not stabilize: {}",
+        pending.len()
+    );
+    assert!(total_completed < 15, "queued too many: {total_completed}");
+    assert_eq!(app.hint.as_deref(), Some("keep-hint"));
+    assert!(app.pictures.preview.is_none());
+    draw(&mut app);
+    assert!(app.pictures.take_rich_pending().is_empty());
+
+    // Scrolled viewport keeps its anchored cell across a rich image revision bump.
+    let target_cell = 10usize;
+    app.timeline.scroll = app.rendered.starts[target_cell];
+    draw(&mut app);
+    let before_anchor = app.rendered.anchor(app.timeline.scroll);
+    let reqs = app.pictures.take_rich_pending();
+    assert!(!reqs.is_empty());
+    let first = reqs[0].clone();
+    app.diagram_done(DiagramResult {
+        tab: 999,
+        key: first.key.clone(),
+        action: DiagramAction::Inline,
+        outcome: Ok(DiagramOutput::Preview(
+            crate::images::ImageRef {
+                sha256: first.key,
+                mime: "image/png".into(),
+                width: 240,
+                height: 120,
+                name: None,
+            },
+            image::DynamicImage::new_rgba8(240, 120),
+        )),
+    });
+    draw(&mut app);
+    assert_eq!(
+        app.rendered.anchor(app.timeline.scroll).map(|(c, _)| c),
+        before_anchor.map(|(c, _)| c)
+    );
+
+    // Selecting over a rendered rich formula placeholder copies its LaTeX source.
+    let top = app.timeline.scroll.min(app.timeline.max);
+    let (slot_row, _) = (top..top + usize::from(app.layout.timeline.height))
+        .find_map(|r| app.rendered.rich_sha_in(r, r).map(|s| (r, s.to_owned())))
+        .expect("visible rich formula slot");
+    let y = app.layout.timeline.y + (slot_row - top) as u16;
+    let mouse = |kind, column, row| crossterm::event::MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    };
+    let x = app.layout.timeline.x + 5;
+    app.mouse(mouse(
+        crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        x,
+        y,
+    ));
+    app.mouse(mouse(
+        crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left),
+        x + 5,
+        y,
+    ));
+    let effects = app.mouse(mouse(
+        crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
+        x + 5,
+        y,
+    ));
+    let copied = effects
+        .into_iter()
+        .find_map(|(_, eff)| match eff {
+            Effect::Copy(text) => Some(text),
+            _ => None,
+        })
+        .expect("copy effect for rich formula");
+    assert!(copied.contains("= \\frac{"), "{copied}");
 }

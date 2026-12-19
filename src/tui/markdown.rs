@@ -1,7 +1,12 @@
 //! Markdown for the conversation: which part of a streaming answer is closed,
 //! and how a closed part looks.
 
-use super::{chart, theme};
+use super::{
+    chart, latex_image,
+    pictures::{Pictures, RichRequest},
+    theme, vector_diagram,
+};
+use crate::images::ImageRef;
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use ratatui::{
     style::{Modifier, Style},
@@ -13,6 +18,7 @@ use std::{
     ops::Range,
     sync::{LazyLock, Mutex},
 };
+use unicode_width::UnicodeWidthStr;
 
 /// Byte length of the part of `text` that no later text can change: all
 /// top-level blocks (paragraph, list, code block, table, ...) except the last.
@@ -66,18 +72,19 @@ pub fn is_code(line: &Line<'_>) -> bool {
     line.style.bg == Some(theme::code_bg())
 }
 
-/// Replace math and mermaid diagrams by Unicode text, so that the markdown
-/// renderer below only sees plain text and code blocks. Math is written
-/// `$…$`, `$$…$$`, `\(…\)`, `\[…\]` or in a `math` or `katex` block.
-/// Inline math becomes text on one row; display math becomes a code block
-/// at the top level and one row in a list or a quote. Keep the diagram source
-/// separate so copying never depends on the displayed layout.
-fn typeset(text: &str) -> (String, Vec<Diagram>) {
+/// Replace math and mermaid diagrams by markers or inline Unicode text, so
+/// that the markdown renderer below only sees plain text, code blocks, and
+/// private rich-media placeholders. Math is written `$…$`, `$$…$$`, `\(…\)`,
+/// `\[…\]` or in a `math` or `katex` block. Inline math stays on one text row;
+/// top-level display math and diagrams become private markers rendered either
+/// as images (when a graphics protocol is active) or as themed text fallbacks.
+fn typeset(text: &str) -> (String, Vec<Diagram>, Vec<String>) {
     let text = &*dollars(text);
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     let mut diagram: Option<(String, String)> = None;
     let mut fence: Option<String> = None;
     let mut charts = Vec::new();
+    let mut math_blocks = Vec::new();
     // Replacements are fenced blocks without the `>` prefix or the list
     // indent, so they are only made at the top level.
     let mut depth = 0usize;
@@ -87,7 +94,14 @@ fn typeset(text: &str) -> (String, Vec<Diagram>) {
             Event::End(TagEnd::BlockQuote(..) | TagEnd::List(_)) => depth -= 1,
             Event::InlineMath(source) => edits.push((range, escaped(&math(&source, true)))),
             Event::DisplayMath(source) if depth == 0 => {
-                edits.push((range, fenced(math(&source, false).lines(), "\n\n")));
+                edits.push((
+                    range,
+                    fenced(
+                        [format!("{MATH}{}", math_blocks.len()).as_str()].into_iter(),
+                        "\n\n",
+                    ),
+                ));
+                math_blocks.push(source.into_string());
             }
             Event::DisplayMath(source) => edits.push((range, escaped(&math(&source, true)))),
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info)))
@@ -98,7 +112,14 @@ fn typeset(text: &str) -> (String, Vec<Diagram>) {
             Event::Text(code) if let Some(source) = &mut fence => source.push_str(&code),
             Event::End(TagEnd::CodeBlock) if let Some(source) = fence.take() => {
                 if depth == 0 {
-                    edits.push((range, fenced(math(&source, false).lines(), "")));
+                    edits.push((
+                        range,
+                        fenced(
+                            [format!("{MATH}{}", math_blocks.len()).as_str()].into_iter(),
+                            "",
+                        ),
+                    ));
+                    math_blocks.push(source);
                 }
             }
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info)))
@@ -131,7 +152,7 @@ fn typeset(text: &str) -> (String, Vec<Diagram>) {
     for (range, replacement) in edits.into_iter().rev() {
         text.replace_range(range, &replacement);
     }
-    (text, charts)
+    (text, charts, math_blocks)
 }
 
 /// Every frame lays out the whole history again, so rendered math and
@@ -182,9 +203,9 @@ pub fn formula_source(text: &str, selection: &str) -> Option<String> {
     let mut fence = None;
     let mut found = None;
     for (event, range) in Parser::new_ext(&source, Options::all()).into_offset_iter() {
-        let (rendered, original) = match event {
-            Event::InlineMath(s) => (math(&s, true), source[range].to_owned()),
-            Event::DisplayMath(s) => (math(&s, false), source[range].to_owned()),
+        let (multi, single, original) = match event {
+            Event::InlineMath(s) => (math(&s, true), String::new(), source[range].to_owned()),
+            Event::DisplayMath(s) => (math(&s, false), math(&s, true), source[range].to_owned()),
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info)))
                 if matches!(info.split_whitespace().next(), Some("math" | "katex")) =>
             {
@@ -195,12 +216,16 @@ pub fn formula_source(text: &str, selection: &str) -> Option<String> {
                 content.push_str(&code);
                 continue;
             }
-            Event::End(TagEnd::CodeBlock) if let Some(content) = fence.take() => {
-                (math(&content, false), content.trim_end().to_owned())
-            }
+            Event::End(TagEnd::CodeBlock) if let Some(content) = fence.take() => (
+                math(&content, false),
+                math(&content, true),
+                content.trim_end().to_owned(),
+            ),
             _ => continue,
         };
-        if rendered.trim().lines().map(str::trim).eq(selected.lines()) {
+        let matches = multi.trim().lines().map(str::trim).eq(selected.lines())
+            || (!single.is_empty() && single.trim().lines().map(str::trim).eq(selected.lines()));
+        if matches {
             if found.as_ref().is_some_and(|old| old != &original) {
                 return None;
             }
@@ -312,16 +337,22 @@ fn flat(source: &str) -> String {
         let tail = &after[name.len()..];
         rest = match name {
             "frac" | "dfrac" | "tfrac"
-                if let Some((top, after)) = group(tail)
-                    && let Some((bottom, after)) = group(after) =>
+                if let Some((top, after)) = tex_arg(tail)
+                    && let Some((bottom, after)) = tex_arg(after) =>
             {
                 out.push_str(&format!("{}/{}", bracket(top), bracket(bottom)));
                 after
             }
-            "sqrt" if let Some((body, after)) = group(tail) => {
+            "sqrt" if let Some((body, after)) = tex_arg(tail) => {
                 out.push_str(&format!("√{}", bracket(body)));
                 after
             }
+            "left" | "right" => {
+                let after = tail.trim_start();
+                after.strip_prefix('.').unwrap_or(after)
+            }
+            "displaystyle" | "textstyle" | "scriptstyle" | "limits" | "nolimits" | "bigl"
+            | "bigr" | "Bigl" | "Bigr" => tail.trim_start(),
             _ if OPERATORS.contains(&name) => {
                 out.push_str(name);
                 if !tail.starts_with(['_', '^']) {
@@ -356,6 +387,7 @@ fn tidy(source: &str) -> String {
     .fold(source.to_owned(), |source, (from, to)| {
         source.replace(from, to)
     });
+    let source = brace_unbraced_fracs(&source);
     let mut out = String::with_capacity(source.len());
     let mut rest = source.as_str();
     while let Some(at) = rest.find("\\sqrt{") {
@@ -372,6 +404,65 @@ fn tidy(source: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Normalize unbraced `\frac1n`, `\frac1{n}`, or `\frac{1}n` so both
+/// `mdwright_latex` and `flat` see braced numerator and denominator.
+fn brace_unbraced_fracs(source: &str) -> String {
+    if !source.contains("frac") {
+        return source.to_owned();
+    }
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let name = &after[..after
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(after.len())];
+        let tail = &after[name.len()..];
+        if matches!(name, "frac" | "dfrac" | "tfrac")
+            && let Some((top, after_top)) = tex_arg(tail)
+            && let Some((bottom, after_bottom)) = tex_arg(after_top)
+        {
+            out.push('\\');
+            out.push_str(name);
+            out.push('{');
+            out.push_str(top);
+            out.push_str("}{");
+            out.push_str(bottom);
+            out.push('}');
+            rest = after_bottom;
+            continue;
+        }
+        out.push('\\');
+        out.push_str(name);
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A TeX argument: braced `{...}`, a single control sequence `\cmd`, or one char.
+fn tex_arg(text: &str) -> Option<(&str, &str)> {
+    let trimmed = text.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    if trimmed.starts_with('{') {
+        return group(trimmed);
+    }
+    if let Some(after) = trimmed.strip_prefix('\\') {
+        let len = after
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(after.len());
+        let end = if len == 0 {
+            after.chars().next()?.len_utf8()
+        } else {
+            len
+        };
+        return Some((&trimmed[..1 + end], &after[end..]));
+    }
+    let ch = trimmed.chars().next()?;
+    let len = ch.len_utf8();
+    Some((&trimmed[..len], &trimmed[len..]))
 }
 
 /// The braced group `text` starts with, and the text after it.
@@ -477,8 +568,14 @@ fn diagram_lines(source: &str) -> Result<Vec<Line<'static>>, String> {
         .collect())
 }
 
-/// Marks the code block that stands for the chart with that number.
+/// Marks the code block that stands for the chart or display math with that number.
 const CHART: &str = "\u{e000}chart-";
+const MATH: &str = "\u{e000}math-";
+
+pub struct InlineRich {
+    pub line: usize,
+    pub image: ImageRef,
+}
 
 pub struct Diagram {
     pub(super) kind: String,
@@ -495,6 +592,23 @@ pub fn diagrams(text: &str) -> Vec<Diagram> {
     } else {
         Vec::new()
     }
+}
+
+/// Display math fallback rendered on the terminal's own background (never `code_bg`).
+/// Falls back to single-line math when multi-line layout exceeds `room` so fraction
+/// bars do not break across wrapped rows.
+fn math_lines(source: &str, width: u16) -> Vec<Line<'static>> {
+    let room = usize::from(width.saturating_sub(2));
+    let multi = math(source, false);
+    let chosen = if multi.lines().all(|line| line.width() <= room) {
+        multi
+    } else {
+        math(source, true)
+    };
+    chosen
+        .lines()
+        .map(|row| Line::from(vec![Span::raw("  "), Span::raw(row.trim_end().to_owned())]))
+        .collect()
 }
 
 impl Diagram {
@@ -598,12 +712,32 @@ impl tui_markdown::StyleSheet for MarkdownStyle {
 /// Render markdown as styled lines: headings, quotes and code blocks are
 /// shown by their style, without the `#`, `>` and fence characters.
 pub fn render(text: &str, width: u16, height: Option<u16>) -> Vec<Line<'static>> {
+    render_rich(text, width, height, None).0
+}
+
+/// Render markdown, substituting cached inline images for top-level display
+/// math and diagrams when `pics` supports a real graphics protocol. Missing
+/// entries fall back to themed text/Unicode and return queued [`RichRequest`]s.
+pub(super) type InlineWanted = (usize, usize, RichRequest);
+
+pub(super) fn render_rich(
+    text: &str,
+    width: u16,
+    height: Option<u16>,
+    pics: Option<&Pictures>,
+) -> (Vec<Line<'static>>, Vec<InlineRich>, Vec<InlineWanted>) {
     let options = tui_markdown::Options::new(MarkdownStyle)
         .table_width(width.max(1))
         .code_theme(theme::code_theme());
-    let (text, charts) = typeset(text);
+    let (text, charts, math_blocks) = typeset(text);
+    let rich_pics = pics.filter(|p| p.supports_rich_images() && height.is_some());
+    let dark = !theme::is_light();
+    let fg = theme::body_fg_rgb();
+    let image_cols = width.saturating_sub(3);
     let mut in_code = false;
     let mut lines = Vec::new();
+    let mut slots = Vec::new();
+    let mut requests = Vec::new();
     for line in tui_markdown::from_str_with_options(&text, &options).lines {
         let style = line.style;
         let mut spans = line
@@ -618,12 +752,80 @@ pub fn render(text: &str, width: u16, height: Option<u16>) -> Vec<Line<'static>>
         }
         let content: String = spans.iter().map(|span| span.content.as_ref()).collect();
         if in_code
+            && let Some(source) = content
+                .strip_prefix(MATH)
+                .and_then(|n| n.parse::<usize>().ok())
+                .and_then(|n| math_blocks.get(n))
+        {
+            let mut pending = None;
+            if let Some(pics) = rich_pics {
+                let dpi = latex_image::quantized_dpi(pics.font_height());
+                let key = latex_image::render_key(source, dark, fg, dpi);
+                if let Some(img_ref) = pics.rich_image(&key) {
+                    let (_, n) = pics.inline_rich(&img_ref, image_cols);
+                    if n > 0 {
+                        slots.push(InlineRich {
+                            line: lines.len(),
+                            image: img_ref,
+                        });
+                        lines.extend((0..n).map(|_| Line::raw("")));
+                        continue;
+                    }
+                } else {
+                    pending = Some(RichRequest {
+                        key,
+                        kind: "latex".into(),
+                        source: source.clone(),
+                        dark,
+                        fg,
+                        dpi,
+                    });
+                }
+            }
+            let fallback = math_lines(source, width);
+            if let Some(req) = pending {
+                requests.push((lines.len(), fallback.len(), req));
+            }
+            lines.extend(fallback);
+            continue;
+        }
+        if in_code
             && let Some(drawn) = content
                 .strip_prefix(CHART)
                 .and_then(|n| n.parse::<usize>().ok())
                 .and_then(|n| charts.get(n))
         {
-            for row in drawn.inline(width, height) {
+            let mut pending = None;
+            if let Some(pics) = rich_pics {
+                let key = vector_diagram::render_key(&drawn.kind, &drawn.source, dark);
+                if let Some(img_ref) = pics.rich_image(&key) {
+                    let (_, n) = pics.inline_rich(&img_ref, image_cols);
+                    if n > 0 {
+                        slots.push(InlineRich {
+                            line: lines.len(),
+                            image: img_ref,
+                        });
+                        lines.extend((0..n).map(|_| Line::raw("")));
+                        continue;
+                    }
+                } else {
+                    pending = Some(RichRequest {
+                        key,
+                        kind: drawn.kind.clone(),
+                        source: drawn.source.clone(),
+                        dark,
+                        fg: (0, 0, 0),
+                        dpi: 0,
+                    });
+                }
+            }
+            let start_line = lines.len();
+            let fallback = drawn.inline(width, height);
+            let count = fallback.len();
+            if let Some(req) = pending {
+                requests.push((start_line, count, req));
+            }
+            for row in fallback {
                 let mut spans = row.spans;
                 spans.insert(0, Span::raw("  "));
                 lines.push(Line::from(spans).style(row.style));
@@ -648,7 +850,7 @@ pub fn render(text: &str, width: u16, height: Option<u16>) -> Vec<Line<'static>>
         }
         lines.push(Line::from(spans).style(style));
     }
-    lines
+    (lines, slots, requests)
 }
 
 #[cfg(test)]
@@ -794,5 +996,96 @@ mod tests {
         );
         let narrow = text(markdown, 12);
         assert!(narrow.contains("展开") && !narrow.contains("A[Start]"));
+    }
+
+    #[test]
+    fn screenshot_formulas_and_rich_fallback_stay_clean() {
+        let doc = concat!(
+            "Euler: $e^{i\\pi}+1=0$ and `$x^2$`.\n\n",
+            "$$\n\\lim_{n\\to\\infty}\\left(1+\\frac1n\\right)^n = e\n$$\n\n",
+            "$$\n\\int_{-\\infty}^{\\infty} e^{-x^2}\\,dx = \\sqrt{\\pi}\n$$\n\n",
+            "$$\n\\sum_{k=1}^{n} \\frac{1}{k^2} = \\frac{\\pi^2}{6}\n$$\n\n",
+            "$$\n\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}\n$$\n\n",
+            "$$\n\\begin{aligned} f(x) &= x^2 + 1 \\\\ f'(x) &= 2x \\end{aligned}\n$$\n\n",
+            "$$\n\\text{均方误差} = \\frac{1}{n}\\sum_{i=1}^{n} (y_i - \\hat{y}_i)^2\n$$\n\n",
+            "```rust\nlet s = \"$$x^2$$\";\n```\n\n",
+            "- 列表：$$\\lim_{n\\to\\infty}\\left(1+\\frac1n\\right)^n$$\n",
+            "> 引用：$e^{i\\pi}+1=0$\n\n",
+            "```mermaid\nflowchart TD\nA[开始请求] --> B{校验通过?}\nB -->|是| C[执行任务]\n```\n\n",
+            "```mermaid\nsequenceDiagram\n用户->>守护: 提交作业\n守护-->>用户: 返回状态\n```\n\n",
+            "```mermaid\nstateDiagram-v2\n[*] --> 运行中\n运行中 --> 已完成\n```\n",
+        );
+        let rows = render(doc, 80, Some(40));
+        // Only the fenced rust snippet should carry code_bg().
+        let bg_rows: Vec<String> = rows
+            .iter()
+            .filter(|l| l.style.bg == Some(super::theme::code_bg()))
+            .map(|l| l.to_string())
+            .collect();
+        assert_eq!(bg_rows.len(), 1, "{bg_rows:?}");
+        assert!(bg_rows[0].contains("$$x^2$$"), "{bg_rows:?}");
+
+        // Narrow width downgrades display fractions to a single line (no wrapped bar).
+        let narrow_src = "$$\n\\sum_{k=1}^{n} \\frac{1}{k^2} = \\frac{\\pi^2}{6}\n$$";
+        let narrow = text(narrow_src, 10);
+        assert!(!narrow.contains('─'), "{narrow}");
+        assert_eq!(
+            super::formula_source(narrow_src, narrow.trim()).as_deref(),
+            Some(narrow_src)
+        );
+        let inline_lim = text(r"$\lim_{n\to\infty}\left(1+\frac1n\right)^n$", 60);
+        assert!(
+            !inline_lim.contains("\\frac") && !inline_lim.contains("\\left"),
+            "{inline_lim}"
+        );
+
+        // Off/Halfblocks never queue rich jobs.
+        let mut pics = super::Pictures::new();
+        assert!(
+            super::render_rich(doc, 80, Some(40), Some(&pics))
+                .2
+                .is_empty()
+        );
+        pics.set(crate::config::ImageMode::Off);
+        assert!(
+            super::render_rich(doc, 80, Some(40), Some(&pics))
+                .2
+                .is_empty()
+        );
+
+        // Kitty queues display math + diagrams, then replaces cached entries with slots.
+        pics.set(crate::config::ImageMode::Kitty);
+        let (_, slots_before, wanted) = super::render_rich(doc, 80, Some(40), Some(&pics));
+        assert!(slots_before.is_empty());
+        assert!(
+            wanted.iter().filter(|(_, _, r)| r.kind == "latex").count() == 6,
+            "expected 6 top-level display math blocks"
+        );
+        assert!(
+            wanted
+                .iter()
+                .filter(|(_, _, r)| r.kind == "mermaid")
+                .count()
+                == 3,
+            "expected 3 top-level mermaid blocks"
+        );
+        let first_req = wanted[0].2.clone();
+        pics.queue_rich(first_req.clone());
+        let img = image::DynamicImage::new_rgba8(200, 60);
+        let img_ref = crate::images::ImageRef {
+            sha256: first_req.key.clone(),
+            mime: "image/png".into(),
+            width: 200,
+            height: 60,
+            name: None,
+        };
+        pics.insert_rich(first_req.key.clone(), Some((img_ref, img)));
+        let (lines_after, slots_after, _) = super::render_rich(doc, 80, Some(40), Some(&pics));
+        assert_eq!(slots_after.len(), 1);
+        assert_eq!(
+            pics.rich_source(&slots_after[0].image.sha256).as_deref(),
+            Some(first_req.source.as_str())
+        );
+        assert!(lines_after[slots_after[0].line].to_string().is_empty());
     }
 }

@@ -534,6 +534,8 @@ impl App {
                             kind,
                             source,
                             dark: !theme::is_light(),
+                            fg: (0, 0, 0),
+                            dpi: 0,
                             action,
                             dir: std::path::PathBuf::from("."),
                         }),
@@ -561,6 +563,8 @@ impl App {
                             kind,
                             source,
                             dark,
+                            fg: (0, 0, 0),
+                            dpi: 0,
                             action: DiagramAction::Preview,
                             dir: std::path::PathBuf::from("."),
                         }),
@@ -1082,7 +1086,15 @@ impl App {
             lines.push(text.trim_end().to_owned());
         }
         let selected = lines.join("\n");
-        let row = self.timeline.scroll.min(self.timeline.max) + usize::from(from.y - area.y);
+        let top = self.timeline.scroll.min(self.timeline.max);
+        let row = top + usize::from(from.y - area.y);
+        let to_row = top + usize::from(to.y - area.y);
+        if selected.trim().is_empty()
+            && let Some(sha) = self.rendered.rich_sha_in(row, to_row)
+            && let Some(source) = self.pictures.rich_source(sha)
+        {
+            return source;
+        }
         if let Some((i, _)) = self.rendered.anchor(row)
             && let Some(super::cell::Cell::Assistant { text, .. }) = self.cells.get(i)
             && let Some(source) = super::markdown::formula_source(text, &selected)
@@ -1993,6 +2005,14 @@ impl App {
     }
 
     pub fn diagram_done(&mut self, result: DiagramResult) {
+        if result.action == DiagramAction::Inline {
+            let outcome = match result.outcome {
+                Ok(DiagramOutput::Preview(img_ref, image)) => Some((img_ref, image)),
+                _ => None,
+            };
+            self.pictures.insert_rich(result.key, outcome);
+            return;
+        }
         let active_id = self.tabs[self.active].id;
         let Some(target) = self.find(result.tab) else {
             return;
