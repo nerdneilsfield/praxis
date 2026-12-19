@@ -47,11 +47,13 @@ const SINK_CHANNEL_CAP: usize = 1024;
 #[derive(Clone)]
 pub struct RpcContext {
     svc: daemon::Service,
+    methods: Methods,
 }
 
 impl RpcContext {
     pub(crate) fn new(svc: daemon::Service) -> Self {
-        Self { svc }
+        let methods = build_module(svc.clone()).into();
+        Self { svc, methods }
     }
 }
 
@@ -63,8 +65,8 @@ struct ConnectionState {
 }
 
 /// Build the `RpcModule` with Stage 1 methods and subscriptions.
-pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
-    let mut module = RpcModule::new(ctx);
+fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
+    let mut module = RpcModule::new(svc);
 
     module
         .register_method("initialize", |params, _, ext| {
@@ -104,30 +106,27 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
     }
 
     module
-        .register_async_method("daemon/status", |params, ctx, ext| async move {
+        .register_async_method("daemon/status", |params, svc, ext| async move {
             let parsed: DaemonStatusParams = parse_default(params)?;
             let build_match = ext
                 .get::<Arc<ConnectionState>>()
                 .is_none_or(|conn| conn.build_match.load(Ordering::Acquire));
-            handlers::check_origin(&ctx.svc, parsed.origin.as_ref(), Permission::Read, None)?;
-            let projects = parsed.origin.as_ref().map(|_| daemon::admitted(&ctx.svc));
-            let svc = ctx.svc.clone();
+            let svc = Arc::clone(&svc);
             tokio::task::spawn_blocking(move || {
-                daemon::status(&svc, build_match, projects.as_deref()).map_err(|e| e.to_string())
+                handlers::check_origin(&svc, parsed.origin.as_ref(), Permission::Read, None)?;
+                let projects = parsed.origin.as_ref().map(|_| daemon::admitted(&svc));
+                daemon::status(&svc, build_match, projects.as_deref())
+                    .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
             })
             .await
             .map_err(|e| rpc_error(RpcErrorCode::Failed, format!("task failed: {e}")))?
-            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
         })
         .expect("register daemon/status");
 
-    module
-        .register_method("daemon/stop", |params, ctx, _| {
-            let parsed: OriginOnly = parse_default(params)?;
-            handlers::reject_remote(parsed.origin.as_ref(), "daemon/stop")?;
-            handlers::daemon_stop(&ctx.svc)
-        })
-        .expect("register daemon/stop");
+    register_blocking_default(&mut module, "daemon/stop", |svc, parsed: OriginOnly| {
+        handlers::reject_remote(parsed.origin.as_ref(), "daemon/stop")?;
+        handlers::daemon_stop(svc)
+    });
 
     register_blocking(&mut module, "turn/start", handlers::turn_start);
     register_blocking(&mut module, "turn/cancel", handlers::turn_cancel);
@@ -293,7 +292,7 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
             "session/subscribe",
             "session/notification",
             "session/unsubscribe",
-            |params, pending, ctx, _| async move {
+            |params, pending, svc, _| async move {
                 let params: SessionSubscribeParams = match params.parse() {
                     Ok(params) => params,
                     Err(err) => {
@@ -313,10 +312,10 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                 }
                 let after = params.after;
                 let setup = tokio::task::spawn_blocking({
-                    let ctx = ctx.clone();
+                    let svc = Arc::clone(&svc);
                     move || {
                         prepare_subscribe(
-                            &ctx.svc,
+                            &svc,
                             &params.session_id,
                             after,
                             params.snapshot_only,
@@ -335,7 +334,7 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
             "session/btwSubscribe",
             "session/btwNotification",
             "session/btwUnsubscribe",
-            |params, pending, ctx, _| async move {
+            |params, pending, svc, _| async move {
                 let params: SessionBtwParams = match params.parse() {
                     Ok(params) => params,
                     Err(err) => {
@@ -347,10 +346,10 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                 let question = params.question;
                 let history = params.history;
                 let setup = tokio::task::spawn_blocking({
-                    let ctx = ctx.clone();
+                    let svc = Arc::clone(&svc);
                     move || {
                         handlers::prepare_btw(
-                            &ctx.svc,
+                            &svc,
                             &params.session_id,
                             params.request_id,
                             params.workspace.as_deref(),
@@ -467,7 +466,7 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
             "agent/events",
             "agent/events/notification",
             "agent/events/unwatch",
-            |params, pending, ctx, _| async move {
+            |params, pending, svc, _| async move {
                 let params: PeerEventsParams = match params.parse() {
                     Ok(params) => params,
                     Err(err) => {
@@ -487,11 +486,11 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                     return;
                 }
                 let setup = tokio::task::spawn_blocking({
-                    let ctx = ctx.clone();
+                    let svc = Arc::clone(&svc);
                     move || {
-                        daemon::require_child_op(&ctx.svc, &params.session_id, &params.target)
+                        daemon::require_child_op(&svc, &params.session_id, &params.target)
                             .map_err(|e| rpc_error(e.code, e.message))?;
-                        prepare_subscribe(&ctx.svc, &params.target, after, false, None)
+                        prepare_subscribe(&svc, &params.target, after, false, None)
                     }
                 })
                 .await;
@@ -505,7 +504,7 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
             "session/events",
             "session/events/notification",
             "session/events/unwatch",
-            |params, pending, ctx, _| async move {
+            |params, pending, svc, _| async move {
                 let params: PeerEventsParams = match params.parse() {
                     Ok(params) => params,
                     Err(err) => {
@@ -525,12 +524,12 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                     return;
                 }
                 let setup = tokio::task::spawn_blocking({
-                    let ctx = ctx.clone();
+                    let svc = Arc::clone(&svc);
                     move || {
                         let target =
-                            daemon::caller_target_op(&ctx.svc, &params.session_id, &params.target)
+                            daemon::caller_target_op(&svc, &params.session_id, &params.target)
                                 .map_err(|e| rpc_error(e.code, e.message))?;
-                        prepare_subscribe(&ctx.svc, &target, after, false, None)
+                        prepare_subscribe(&svc, &target, after, false, None)
                     }
                 })
                 .await;
@@ -544,7 +543,7 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
             "agent/wait",
             "agent/wait/notification",
             "agent/wait/unwait",
-            |params, pending, ctx, _| async move {
+            |params, pending, svc, _| async move {
                 let params: AgentWaitParams = match params.parse() {
                     Ok(params) => params,
                     Err(err) => {
@@ -562,7 +561,7 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                     return;
                 }
                 let check = tokio::task::spawn_blocking({
-                    let svc = ctx.svc.clone();
+                    let svc = Arc::clone(&svc);
                     let caller = params.session_id.clone();
                     let ids = params.session_ids.clone();
                     move || {
@@ -598,15 +597,17 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                     .timeout
                     .map(|ms| Instant::now() + Duration::from_millis(ms));
                 let mut reported = HashSet::new();
+                let mut turn_rx = svc.turn_notify.subscribe();
                 loop {
-                    let svc = ctx.svc.clone();
+                    turn_rx.borrow_and_update();
+                    let poll_svc = Arc::clone(&svc);
                     let ids = params.session_ids.clone();
                     let poll = tokio::task::spawn_blocking(move || {
                         let mut finished = Vec::new();
                         let mut newly_finished = Vec::new();
                         for id in &ids {
                             if let history::TurnWatch::Finished(event) =
-                                daemon::turn_watch(&svc, id)
+                                daemon::turn_watch(&poll_svc, id)
                                     .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
                             {
                                 newly_finished.push((id.clone(), daemon::event_frame(&event)));
@@ -642,14 +643,14 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                     };
                     let timed_out = deadline.is_some_and(|d| Instant::now() >= d);
                     if ready {
-                        let svc = ctx.svc.clone();
+                        let read_svc = Arc::clone(&svc);
                         let caller = params.session_id.clone();
                         let _ = tokio::task::spawn_blocking(move || {
                             for (id, event) in newly_finished {
                                 if event["kind"] == "turn_finished"
                                     && let Some(turn) = event["turn_id"].as_str()
                                 {
-                                    daemon::read_result(&svc, &caller, &id, turn);
+                                    daemon::read_result(&read_svc, &caller, &id, turn);
                                 }
                             }
                         })
@@ -666,9 +667,16 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                         .await;
                         return;
                     }
+                    let wait = deadline
+                        .map(|d| {
+                            d.saturating_duration_since(Instant::now())
+                                .min(Duration::from_millis(500))
+                        })
+                        .unwrap_or(Duration::from_millis(500));
                     tokio::select! {
                         _ = sink.closed() => return,
-                        _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                        _ = turn_rx.changed() => {}
+                        _ = tokio::time::sleep(wait) => {}
                     }
                 }
             },
@@ -680,7 +688,7 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
             "session/ask",
             "session/ask/notification",
             "session/ask/unwait",
-            |params, pending, ctx, _| async move {
+            |params, pending, svc, _| async move {
                 let params: SessionAskParams = match params.parse() {
                     Ok(params) => params,
                     Err(err) => {
@@ -689,7 +697,7 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                     }
                 };
                 let started = tokio::task::spawn_blocking({
-                    let svc = ctx.svc.clone();
+                    let svc = Arc::clone(&svc);
                     let caller = params.session_id.clone();
                     let target = params.target.clone();
                     let text = params.text.clone();
@@ -716,7 +724,7 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                     }
                 };
                 let Ok(sink) = pending.accept().await else {
-                    let svc = ctx.svc.clone();
+                    let svc = Arc::clone(&svc);
                     let id = question_id.clone();
                     let _ =
                         tokio::task::spawn_blocking(move || daemon::release_asker(&svc, &id)).await;
@@ -725,21 +733,23 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                 let deadline = params
                     .timeout
                     .map(|ms| Instant::now() + Duration::from_millis(ms));
+                let mut question_rx = svc.question_notify.subscribe();
                 loop {
-                    let svc = ctx.svc.clone();
+                    question_rx.borrow_and_update();
+                    let poll_svc = Arc::clone(&svc);
                     let id = question_id.clone();
                     let poll = tokio::task::spawn_blocking(move || {
-                        history::question_answer(&svc.state, &id)
+                        history::question_answer(&poll_svc.state, &id)
                             .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
                     })
                     .await;
                     let answered = match poll {
                         Ok(Ok(answered)) => answered,
                         _ => {
-                            let svc = ctx.svc.clone();
+                            let release_svc = Arc::clone(&svc);
                             let id = question_id.clone();
                             let _ = tokio::task::spawn_blocking(move || {
-                                daemon::release_asker(&svc, &id)
+                                daemon::release_asker(&release_svc, &id)
                             })
                             .await;
                             return;
@@ -757,10 +767,10 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                         return;
                     }
                     if deadline.is_some_and(|d| Instant::now() >= d) {
-                        let svc = ctx.svc.clone();
+                        let stop_svc = Arc::clone(&svc);
                         let id = question_id.clone();
                         let stop = tokio::task::spawn_blocking(move || {
-                            history::stop_waiting(&svc.state, &id)
+                            history::stop_waiting(&stop_svc.state, &id)
                                 .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
                         })
                         .await;
@@ -779,17 +789,24 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                         let _ = send_notif(&sink, &note).await;
                         return;
                     }
+                    let wait = deadline
+                        .map(|d| {
+                            d.saturating_duration_since(Instant::now())
+                                .min(Duration::from_millis(500))
+                        })
+                        .unwrap_or(Duration::from_millis(500));
                     tokio::select! {
                         _ = sink.closed() => {
-                            let svc = ctx.svc.clone();
+                            let release_svc = Arc::clone(&svc);
                             let id = question_id;
                             let _ = tokio::task::spawn_blocking(move || {
-                                daemon::release_asker(&svc, &id)
+                                daemon::release_asker(&release_svc, &id)
                             })
                             .await;
                             return;
                         }
-                        _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                        _ = question_rx.changed() => {}
+                        _ = tokio::time::sleep(wait) => {}
                     }
                 }
             },
@@ -801,7 +818,7 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
             "group/wait",
             "group/wait/notification",
             "group/wait/unwait",
-            |params, pending, ctx, _| async move {
+            |params, pending, svc, _| async move {
                 let params: GroupWaitParams = match params.parse() {
                     Ok(params) => params,
                     Err(err) => {
@@ -811,7 +828,7 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                 };
                 let any = params.any.unwrap_or(false);
                 let opened = tokio::task::spawn_blocking({
-                    let svc = ctx.svc.clone();
+                    let svc = Arc::clone(&svc);
                     let caller = params.session_id.clone();
                     let name = params.name.clone();
                     let origin = params.origin.clone();
@@ -845,12 +862,16 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                     .timeout
                     .map(|ms| Instant::now() + Duration::from_millis(ms));
                 let mut baseline: Option<HashSet<String>> = None;
+                let mut group_rx = svc.group_notify.subscribe();
+                let mut turn_rx = svc.turn_notify.subscribe();
                 loop {
-                    let svc = ctx.svc.clone();
+                    group_rx.borrow_and_update();
+                    turn_rx.borrow_and_update();
+                    let poll_svc = Arc::clone(&svc);
                     let caller = params.session_id.clone();
                     let name = params.name.clone();
                     let poll = tokio::task::spawn_blocking(move || {
-                        daemon::group_wait_view(&svc, &caller, &name)
+                        daemon::group_wait_view(&poll_svc, &caller, &name)
                             .map_err(|e| rpc_error(e.code, e.message))
                     })
                     .await;
@@ -885,9 +906,17 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                         .await;
                         return;
                     }
+                    let wait = deadline
+                        .map(|d| {
+                            d.saturating_duration_since(Instant::now())
+                                .min(Duration::from_millis(500))
+                        })
+                        .unwrap_or(Duration::from_millis(500));
                     tokio::select! {
                         _ = sink.closed() => return,
-                        _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                        _ = group_rx.changed() => {}
+                        _ = turn_rx.changed() => {}
+                        _ = tokio::time::sleep(wait) => {}
                     }
                 }
             },
@@ -899,7 +928,7 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
             "events/watch",
             "events/notification",
             "events/unwatch",
-            |params, pending, ctx, _| async move {
+            |params, pending, svc, _| async move {
                 let params: EventsWatchParams = match parse_default(params) {
                     Ok(params) => params,
                     Err(err) => {
@@ -919,8 +948,8 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                     return;
                 }
                 let setup = tokio::task::spawn_blocking({
-                    let ctx = ctx.clone();
-                    move || prepare_watch(&ctx.svc, &params, after)
+                    let svc = Arc::clone(&svc);
+                    move || prepare_watch(&svc, &params, after)
                 })
                 .await;
 
@@ -964,13 +993,13 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                     }
                 }
                 for frame in drained {
-                    if let Some(notif) = frame_to_watch_notification(&frame) {
-                        if let WatchNotification::Event { cursor, .. } = &notif
+                    if let daemon::Frame::Watch(notif) = frame {
+                        if let WatchNotification::Event { cursor, .. } = notif.as_ref()
                             && *cursor <= max_cursor
                         {
                             continue;
                         }
-                        if send_notif(&sink, &notif).await.is_err() {
+                        if send_notif(&sink, notif.as_ref()).await.is_err() {
                             return;
                         }
                     }
@@ -987,8 +1016,8 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
                         _ = sink.closed() => break,
                         maybe = rx.recv() => match maybe {
                             Some(frame) => {
-                                if let Some(notif) = frame_to_watch_notification(&frame)
-                                    && send_notif(&sink, &notif).await.is_err()
+                                if let daemon::Frame::Watch(notif) = frame
+                                    && send_notif(&sink, notif.as_ref()).await.is_err()
                                 {
                                     break;
                                 }
@@ -1016,7 +1045,7 @@ fn parse_default<P: serde::de::DeserializeOwned + Default>(
 }
 
 fn register_blocking<P, R>(
-    module: &mut RpcModule<RpcContext>,
+    module: &mut RpcModule<daemon::Service>,
     name: &'static str,
     handler: fn(&daemon::Service, P) -> std::result::Result<R, ErrorObjectOwned>,
 ) where
@@ -1024,9 +1053,9 @@ fn register_blocking<P, R>(
     R: serde::Serialize + Clone + Send + Sync + 'static,
 {
     module
-        .register_async_method(name, move |params, ctx, _| async move {
+        .register_async_method(name, move |params, svc, _| async move {
             let parsed: P = params.parse()?;
-            tokio::task::spawn_blocking(move || handler(&ctx.svc, parsed))
+            tokio::task::spawn_blocking(move || handler(&svc, parsed))
                 .await
                 .map_err(|err| rpc_error(RpcErrorCode::Failed, format!("task failed: {err}")))?
         })
@@ -1034,7 +1063,7 @@ fn register_blocking<P, R>(
 }
 
 fn register_blocking_default<P, R>(
-    module: &mut RpcModule<RpcContext>,
+    module: &mut RpcModule<daemon::Service>,
     name: &'static str,
     handler: fn(&daemon::Service, P) -> std::result::Result<R, ErrorObjectOwned>,
 ) where
@@ -1042,9 +1071,9 @@ fn register_blocking_default<P, R>(
     R: serde::Serialize + Clone + Send + Sync + 'static,
 {
     module
-        .register_async_method(name, move |params, ctx, _| async move {
+        .register_async_method(name, move |params, svc, _| async move {
             let parsed: P = parse_default(params)?;
-            tokio::task::spawn_blocking(move || handler(&ctx.svc, parsed))
+            tokio::task::spawn_blocking(move || handler(&svc, parsed))
                 .await
                 .map_err(|err| rpc_error(RpcErrorCode::Failed, format!("task failed: {err}")))?
         })
@@ -1053,7 +1082,7 @@ fn register_blocking_default<P, R>(
 
 type SubscribeSetup = (
     daemon::Subscription,
-    mpsc::UnboundedReceiver<daemon::Frame>,
+    mpsc::Receiver<daemon::Frame>,
     Vec<history::Event>,
     Option<Box<super::types::TurnProgress>>,
     bool,
@@ -1125,8 +1154,8 @@ async fn accept_session_subscription(
             _ = sink.closed() => break,
             maybe = rx.recv() => match maybe {
                 Some(frame) => {
-                    if let Some(notif) = frame_to_notification(&frame)
-                        && send_notif(&sink, &notif).await.is_err()
+                    if let daemon::Frame::Session(notif) = frame
+                        && send_notif(&sink, notif.as_ref()).await.is_err()
                     {
                         break;
                     }
@@ -1147,7 +1176,7 @@ fn prepare_watch(
 ) -> std::result::Result<
     (
         daemon::Watching,
-        mpsc::UnboundedReceiver<daemon::Frame>,
+        mpsc::Receiver<daemon::Frame>,
         Vec<history::Watched>,
         Vec<daemon::Frame>,
     ),
@@ -1193,7 +1222,7 @@ fn prepare_watch(
         None
     };
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<daemon::Frame>();
+    let (tx, mut rx) = mpsc::channel::<daemon::Frame>(daemon::SUBSCRIBER_CHANNEL_CAP);
     let watching = daemon::Watching::push(&svc.watchers, tx, projects.clone());
 
     let events: Vec<_> = history::lifecycle(&svc.state, after)
@@ -1265,14 +1294,22 @@ fn prepare_subscribe(
 
     let config = history::stored_config(&svc.state, session_id)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
-    let (tx, rx) = mpsc::unbounded_channel::<daemon::Frame>();
-    let (subscription, events, busy, turn_id, progress) = {
+    // Read history outside session locks so live delta broadcasts keep flowing.
+    let mut events = if snapshot_only {
+        Vec::new()
+    } else {
+        history::read(&svc.state, session_id, after)
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
+    };
+    let tail_after = events.last().map_or(after, |event| event.seq);
+    let (tx, rx) = mpsc::channel::<daemon::Frame>(daemon::SUBSCRIBER_CHANNEL_CAP);
+    let (subscription, tail, busy, turn_id, progress) = {
         let _event_guard = slot.event_lock.lock().unwrap();
         let mut guard = slot.entry.lock().unwrap();
-        let events = if snapshot_only {
+        let tail = if snapshot_only {
             Vec::new()
         } else {
-            history::read(&svc.state, session_id, after)
+            history::read(&svc.state, session_id, tail_after)
                 .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
         };
         let busy = guard.working || guard.undoing;
@@ -1281,8 +1318,9 @@ fn prepare_subscribe(
         // Register while the snapshot is still protected by the same lock.
         let progress = guard.progress().map(Box::new);
         let subscription = daemon::Subscription::push(&slot.entry, &mut guard, tx);
-        (subscription, events, busy, turn_id, progress)
+        (subscription, tail, busy, turn_id, progress)
     };
+    events.extend(tail);
 
     Ok((
         subscription,
@@ -1305,60 +1343,6 @@ async fn send_notif<T: serde::Serialize>(
     sink.send(msg).await.map_err(|_| ())
 }
 
-fn frame_to_watch_notification(frame: &daemon::Frame) -> Option<WatchNotification> {
-    let daemon::Frame::Line(line) = frame;
-    let value: Value = serde_json::from_str(line).ok()?;
-    if value["type"].as_str()? != "event" {
-        return None;
-    }
-    Some(WatchNotification::Event {
-        session_id: value["session_id"].as_str()?.to_owned(),
-        workspace: value["workspace"].as_str()?.to_owned(),
-        project: value["project"].as_str()?.to_owned(),
-        seq: value["seq"].as_i64()?,
-        cursor: value["cursor"].as_i64().unwrap_or_default(),
-        at: value["at"].as_str().unwrap_or_default().to_owned(),
-        turn_id: value["turn_id"].as_str()?.to_owned(),
-        kind: value["kind"].as_str()?.to_owned(),
-        payload: value["payload"].clone(),
-    })
-}
-
-fn frame_to_notification(frame: &daemon::Frame) -> Option<SessionNotification> {
-    let daemon::Frame::Line(line) = frame;
-    let value: Value = serde_json::from_str(line).ok()?;
-    match value["type"].as_str()? {
-        "event" => Some(SessionNotification::Event {
-            seq: value["seq"].as_i64()?,
-            cursor: value["cursor"].as_i64().unwrap_or_default(),
-            at: value["at"].as_str().unwrap_or_default().to_owned(),
-            turn_id: value["turn_id"].as_str()?.to_owned(),
-            kind: value["kind"].as_str()?.to_owned(),
-            payload: value["payload"].clone(),
-        }),
-        "response.output_text.delta" => Some(SessionNotification::Delta {
-            turn_id: value["turn_id"].as_str().map(str::to_owned),
-            delta: value["delta"].as_str()?.to_owned(),
-        }),
-        "response.reasoning_text.delta" => Some(SessionNotification::ReasoningDelta {
-            turn_id: value["turn_id"].as_str().map(str::to_owned),
-            delta: value["delta"].as_str()?.to_owned(),
-        }),
-        "response.tool_call.started" => Some(SessionNotification::ToolCallStarted {
-            turn_id: value["turn_id"].as_str().map(str::to_owned),
-        }),
-        "state" => Some(SessionNotification::State {
-            progress: None,
-            caught_up: value["caught_up"].as_bool()?,
-            busy: value["busy"].as_bool()?,
-            turn_id: value["turn_id"].as_str().map(str::to_owned),
-            model: value["model"].as_str().map(str::to_owned),
-            effort: value["effort"].as_str().map(str::to_owned),
-        }),
-        _ => None,
-    }
-}
-
 /// Serve one accepted Unix socket connection as NDJSON JSON-RPC 2.0.
 pub async fn serve_unix(stream: std::os::unix::net::UnixStream, ctx: RpcContext) -> Result<()> {
     stream.set_nonblocking(true)?;
@@ -1374,8 +1358,8 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let conn_id = ConnectionId(NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed));
-    let svc_stop = ctx.svc.clone();
-    let methods: Methods = build_module(ctx).into();
+    let svc_stop = ctx.svc;
+    let methods = ctx.methods;
     let conn_state = Arc::new(ConnectionState::default());
     let mut ext = Extensions::new();
     ext.insert(Arc::clone(&conn_state));
@@ -1387,11 +1371,19 @@ where
     let id_provider = RandomIntegerIdProvider;
 
     let writer_task = tokio::spawn(async move {
+        let mut line_buf = Vec::with_capacity(1024);
         while let Some(raw) = sink_rx.recv().await {
-            if writer.write_all(raw.get().as_bytes()).await.is_err() {
-                break;
+            line_buf.clear();
+            line_buf.extend_from_slice(raw.get().as_bytes());
+            line_buf.push(b'\n');
+            while let Ok(next) = sink_rx.try_recv() {
+                line_buf.extend_from_slice(next.get().as_bytes());
+                line_buf.push(b'\n');
+                if line_buf.len() >= 64 * 1024 {
+                    break;
+                }
             }
-            if writer.write_all(b"\n").await.is_err() {
+            if writer.write_all(&line_buf).await.is_err() {
                 break;
             }
             if writer.flush().await.is_err() {
@@ -1417,9 +1409,8 @@ where
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
-        let line = std::mem::take(&mut buf);
 
-        let trimmed = line.trim();
+        let trimmed = buf.trim();
         if trimmed.is_empty() {
             continue;
         }

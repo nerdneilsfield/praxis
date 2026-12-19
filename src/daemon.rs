@@ -15,7 +15,9 @@ use crate::{
     images::ImageRef,
     provider::{Delta, chat::Chat},
     refine::Approver,
-    rpc::types::{AgentSendResult, RpcErrorCode, TurnProgress},
+    rpc::types::{
+        AgentSendResult, RpcErrorCode, SessionNotification, TurnProgress, WatchNotification,
+    },
     runtime::{Ask, Confirm},
 };
 pub(crate) use queue::{QueueAction, queue_control};
@@ -31,18 +33,21 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command as ProcessCommand, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::mpsc::UnboundedSender as Sender;
+use tokio::sync::{mpsc::Sender, watch};
+
+pub(crate) const SUBSCRIBER_CHANNEL_CAP: usize = 2048;
 
 /// What a connection is sent, in the order the session produced it.
 #[derive(Clone)]
 pub(crate) enum Frame {
-    Line(String),
+    Session(Arc<SessionNotification>),
+    Watch(Arc<WatchNotification>),
 }
 
 /// The control handle of the turn that runs right now. The writer thread, the
@@ -257,7 +262,7 @@ pub(crate) struct Reply {
 }
 
 /// Where the first answer to an open decision lands.
-type Answer = Arc<Mutex<Option<Reply>>>;
+type Answer = Arc<(Mutex<Option<Reply>>, Condvar)>;
 
 #[derive(Default)]
 pub(crate) struct Entry {
@@ -379,6 +384,7 @@ struct Spawned {
 type Shared = Arc<Mutex<Entry>>;
 type Registry = Arc<Mutex<HashMap<String, SessionSlot>>>;
 type Watchers = Arc<Mutex<Vec<Watcher>>>;
+type SchedulerWake = Arc<(Mutex<bool>, Condvar)>;
 
 /// Runtime record for one supervised bridge process.
 #[derive(Clone)]
@@ -431,6 +437,53 @@ pub(crate) struct Service {
     /// Shut down to wake the accept loop; this works even when the socket
     /// file is gone.
     listener: Arc<UnixListener>,
+    scheduler_wake: SchedulerWake,
+    pub(crate) turn_notify: watch::Sender<u64>,
+    pub(crate) question_notify: watch::Sender<u64>,
+    pub(crate) group_notify: watch::Sender<u64>,
+}
+
+impl Service {
+    pub(crate) fn wake_scheduler(&self) {
+        wake_scheduler(&self.scheduler_wake);
+    }
+
+    pub(crate) fn notify_turn_change(&self) {
+        self.turn_notify.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    pub(crate) fn notify_question_change(&self) {
+        self.question_notify.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    pub(crate) fn notify_group_change(&self) {
+        self.group_notify.send_modify(|v| *v = v.wrapping_add(1));
+    }
+}
+
+fn wake_scheduler(wake: &SchedulerWake) {
+    let (lock, cvar) = &**wake;
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    cvar.notify_one();
+}
+
+fn notify_decisions(guard: &Entry) {
+    for answer in guard.decisions.values() {
+        drop(answer.0.lock().unwrap_or_else(|e| e.into_inner()));
+        answer.1.notify_all();
+    }
+}
+
+fn is_scoped_watch_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "job_exited"
+            | "agent_report"
+            | "result_published"
+            | "turn_finished"
+            | "turn_failed"
+            | "decision_opened"
+    )
 }
 
 pub(crate) struct BtwCancelGuard {
@@ -757,6 +810,17 @@ pub(crate) fn wait_until_stopped(state: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) async fn wait_until_stopped_async(state: &Path) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    while socket_path(state).exists() {
+        if tokio::time::Instant::now() >= deadline {
+            return Err("daemon did not stop".into());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(())
+}
+
 /// Listen on the socket of this state directory until the process ends.
 pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
@@ -813,6 +877,10 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
         started: Instant::now(),
         started_at: crate::schedule::now_millis(),
         listener: Arc::clone(&listener),
+        scheduler_wake: Arc::new((Mutex::new(false), Condvar::new())),
+        turn_notify: watch::channel(0).0,
+        question_notify: watch::channel(0).0,
+        group_notify: watch::channel(0).0,
     };
     // A signal ends the service the way `stop` does, bridges included. It is
     // watched before the first bridge starts.
@@ -837,11 +905,9 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
         Arc::clone(&svc.stopping),
         Arc::clone(&svc.bridges),
     );
-    let (sched_stop_tx, sched_stop_rx) = std::sync::mpsc::channel::<()>();
-    let scheduler = start_scheduler(svc.clone(), sched_stop_rx);
+    let scheduler = start_scheduler(svc.clone());
     let outcome = listen(&listener, &svc, &rpc_ctx, rpc_rt.handle());
     halt(&svc);
-    drop(sched_stop_tx);
     let _ = scheduler.join();
     shutdown_jobs(&svc);
     shutdown_sessions(&svc);
@@ -856,6 +922,7 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
 fn shutdown_sessions(svc: &Service) {
     let slots: Vec<SessionSlot> = {
         let mut cancels = Vec::new();
+        let mut answers = Vec::new();
         let slots: Vec<SessionSlot> = svc.registry.lock().unwrap().values().cloned().collect();
         for slot in &slots {
             let mut guard = slot.entry.lock().unwrap();
@@ -867,9 +934,14 @@ fn shutdown_sessions(svc: &Service) {
             if let Some(turn) = &guard.active {
                 cancels.push(turn.cancellation.clone());
             }
+            answers.extend(guard.decisions.values().cloned());
         }
         for cancel in cancels {
             cancel.cancel();
+        }
+        for answer in answers {
+            drop(answer.0.lock().unwrap_or_else(|e| e.into_inner()));
+            answer.1.notify_all();
         }
         slots
     };
@@ -932,6 +1004,7 @@ fn halt(svc: &Service) {
     if !svc.stopping.swap(true, Ordering::AcqRel) {
         tracing::info!("daemon stopping");
     }
+    svc.wake_scheduler();
     wake_accept(svc);
 }
 
@@ -1574,9 +1647,10 @@ pub(crate) fn start_turn_op(
         guard.working = true;
         guard.user_paused = false;
     }
+    svc.notify_turn_change();
     let _ = history::set_unattended(&svc.state, &session_id, 0);
     drop(lifecycle);
-    observe(&mut session, &session_slot, &svc.watchers);
+    observe(&mut session, &session_slot, svc);
     let info = StartedTurnInfo {
         session_id,
         turn_id: turn.id.clone(),
@@ -1696,11 +1770,12 @@ pub(crate) fn run_control_op(
     }
     let flag = UndoFlag {
         entry: Arc::clone(&session_slot.entry),
+        turn_notify: svc.turn_notify.clone(),
     };
     let result = (|| {
         let mut session = Session::resume(&config, id)?;
         session.set_event_lock(Arc::clone(&session_slot.event_lock));
-        observe(&mut session, &session_slot, &svc.watchers);
+        observe(&mut session, &session_slot, svc);
         session.run_control(&config, op)
     })();
     drop(flag);
@@ -1805,7 +1880,7 @@ fn publish_session_event(
             event,
         )
     })?;
-    send_all(guard, Frame::Line(event_line(&event)));
+    send_event(guard, &event);
     Ok(())
 }
 
@@ -1914,7 +1989,7 @@ fn start_auto_while_working(
                 notify_watchers(&slot.id, &slot.workspace, &slot.project, &svc.watchers, e);
             },
         )?;
-        send_all(&mut guard, Frame::Line(event_line(&goal_event)));
+        send_event(&mut guard, &goal_event);
         goal = history::goal_state_at(&svc.state, &slot.id)?;
     }
     let auto = history::auto_state_at(&svc.state, &slot.id)?;
@@ -1931,7 +2006,7 @@ fn start_auto_while_working(
             notify_watchers(&slot.id, &slot.workspace, &slot.project, &svc.watchers, e);
         },
     )?;
-    send_all(&mut guard, Frame::Line(event_line(&event)));
+    send_event(&mut guard, &event);
     if let Some(turn) = guard.active.clone()
         && let Some(ms) = time_ms
     {
@@ -1983,7 +2058,7 @@ fn stop_auto_while_working(svc: &Service, slot: &SessionSlot) -> Result<String> 
             notify_watchers(&slot.id, &slot.workspace, &slot.project, &svc.watchers, e);
         },
     )?;
-    send_all(&mut guard, Frame::Line(event_line(&event)));
+    send_event(&mut guard, &event);
     Ok("auto stopped".into())
 }
 
@@ -2068,7 +2143,7 @@ fn queue_user_permissions(
                 )
             },
         )?;
-        send_all(&mut guard, Frame::Line(event_line(&event)));
+        send_event(&mut guard, &event);
     }
     Ok(report)
 }
@@ -2304,10 +2379,11 @@ pub(crate) fn queue_op(
     guard.active = Some(Arc::clone(&turn));
     guard.working = true;
     session.set_event_lock(Arc::clone(&session_slot.event_lock));
-    observe(&mut session, &session_slot, &svc.watchers);
+    observe(&mut session, &session_slot, svc);
     drop(guard);
     drop(_event_guard);
     drop(lifecycle);
+    svc.notify_turn_change();
     let work = Work {
         op: TurnOp::Message(text.to_owned()),
         images,
@@ -2424,8 +2500,8 @@ fn append_inbox(
                 )
             },
         )?;
-        send_all(guard, Frame::Line(event_line(&dismissed)));
-        send_all(guard, Frame::Line(event_line(&event)));
+        send_event(guard, &dismissed);
+        send_event(guard, &event);
         guard.forget(seq);
         resolve_dropped_question(svc, slot, guard, seq, "question was dismissed");
         event
@@ -2439,7 +2515,7 @@ fn append_inbox(
                 event,
             )
         })?;
-        send_all(guard, Frame::Line(event_line(&event)));
+        send_event(guard, &event);
         event
     };
     Ok(event)
@@ -2727,7 +2803,9 @@ pub(crate) fn acquire_undo(
     drop(lifecycle);
     let flag = UndoFlag {
         entry: Arc::clone(&session_slot.entry),
+        turn_notify: svc.turn_notify.clone(),
     };
+    svc.notify_turn_change();
     Ok((session_slot, flag))
 }
 
@@ -2740,7 +2818,7 @@ pub(crate) fn execute_undo(
     let config = Config::load(options)?;
     let mut session = Session::resume(&config, id)?;
     session.set_event_lock(Arc::clone(&session_slot.event_lock));
-    observe(&mut session, session_slot, &svc.watchers);
+    observe(&mut session, session_slot, svc);
     let mut decider = Decider {
         svc,
         slot: session_slot,
@@ -2754,15 +2832,19 @@ pub(crate) fn execute_undo(
 
 pub(crate) struct UndoFlag {
     entry: Shared,
+    turn_notify: watch::Sender<u64>,
 }
 
 impl Drop for UndoFlag {
     fn drop(&mut self) {
-        let mut guard = self.entry.lock().unwrap();
-        guard.undoing = false;
-        if !guard.working {
-            send_all(&mut guard, Frame::Line(idle_state_line()));
+        {
+            let mut guard = self.entry.lock().unwrap();
+            guard.undoing = false;
+            if !guard.working {
+                send_idle(&mut guard);
+            }
         }
+        self.turn_notify.send_modify(|v| *v = v.wrapping_add(1));
     }
 }
 
@@ -2778,7 +2860,7 @@ pub(crate) fn answer_decision_op(
         guard
             .decisions
             .get(decision)
-            .is_some_and(|answer| answer.lock().unwrap().is_none())
+            .is_some_and(|answer| answer.0.lock().unwrap().is_none())
     };
     if !is_pending {
         return Err(OpError::new(
@@ -2798,11 +2880,12 @@ pub(crate) fn answer_decision_op(
         match guard.decisions.get(decision) {
             None => false,
             Some(answer) => {
-                let mut answer = answer.lock().unwrap();
-                if answer.is_some() {
+                let mut slot = answer.0.lock().unwrap();
+                if slot.is_some() {
                     false
                 } else {
-                    *answer = Some(reply);
+                    *slot = Some(reply);
+                    answer.1.notify_all();
                     true
                 }
             }
@@ -2837,6 +2920,7 @@ pub(crate) fn cancel_turn_op(
             let _events = slot.event_lock.lock().unwrap();
             let mut guard = slot.entry.lock().unwrap();
             turn.accepting_steer.store(false, Ordering::Release);
+            notify_decisions(&guard);
             if guard.active.as_ref().is_some_and(|cur| cur.id == turn.id) && !guard.user_paused {
                 guard.user_paused = true;
                 retain_foreign(svc, slot, &mut guard);
@@ -3210,7 +3294,7 @@ pub(crate) fn agent_spawn_op(
                 )
             },
         ) {
-            Ok(event) => send_all(&mut guard, Frame::Line(event_line(&event))),
+            Ok(event) => send_event(&mut guard, &event),
             Err(error) => {
                 drop(guard);
                 drop(_events);
@@ -3224,7 +3308,8 @@ pub(crate) fn agent_spawn_op(
         guard.active = Some(Arc::clone(&turn));
         guard.working = true;
     }
-    observe(&mut session, &session_slot, &svc.watchers);
+    svc.notify_turn_change();
+    observe(&mut session, &session_slot, svc);
     svc.spawned.lock().unwrap().push(Spawned {
         child: id.clone(),
         parent: caller.to_owned(),
@@ -3376,6 +3461,7 @@ pub(crate) fn group_add_op(
         "group_changed",
         &json!({"session_id": target, "group": name}),
     );
+    svc.notify_group_change();
     Ok(())
 }
 
@@ -3557,6 +3643,9 @@ pub(crate) fn group_send_op(
             duplicate,
         });
     }
+    if !sent.is_empty() {
+        svc.notify_group_change();
+    }
     Ok(sent)
 }
 
@@ -3592,6 +3681,9 @@ pub(crate) fn group_cancel_op(
         if member.id != caller && cancel_running_turn(svc, &member.id, None).is_ok() {
             cancelled.push(member.id);
         }
+    }
+    if !cancelled.is_empty() {
+        svc.notify_group_change();
     }
     Ok(cancelled)
 }
@@ -3714,17 +3806,18 @@ fn cancel_running_turn(
     target: &str,
     turn_id: Option<&str>,
 ) -> std::result::Result<(), OpError> {
-    let active = svc
-        .registry
-        .lock()
-        .unwrap()
-        .get(target)
+    let slot = svc.registry.lock().unwrap().get(target).cloned();
+    let active = slot
+        .as_ref()
         .and_then(|slot| slot.entry.lock().unwrap().active.clone());
     check_target_turn(target, turn_id, active.as_ref()).map_err(OpError::classify)?;
     if let Some(turn) = active
         && turn.cancellation.cancel()
     {
         turn.accepting_steer.store(false, Ordering::Release);
+        if let Some(slot) = slot {
+            notify_decisions(&slot.entry.lock().unwrap());
+        }
         Ok(())
     } else {
         Err(OpError::new(
@@ -3906,7 +3999,7 @@ fn claim_or_append_send(
         else {
             return Ok(None);
         };
-        send_all(guard, Frame::Line(event_line(&event)));
+        send_event(guard, &event);
         Ok(Some(event))
     } else {
         Ok(Some(append_inbox(
@@ -3955,7 +4048,7 @@ fn publish_unattended_limit(svc: &Service, slot: &SessionSlot, guard: &mut Entry
             )
         },
     )?;
-    send_all(guard, Frame::Line(event_line(&event)));
+    send_event(guard, &event);
     Ok(())
 }
 
@@ -4231,8 +4324,9 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
     session.set_event_lock(Arc::clone(&slot.event_lock));
     drop(guard);
     drop(_events);
-    observe(&mut session, &slot, &svc.watchers);
+    observe(&mut session, &slot, svc);
     drop(lifecycle);
+    svc.notify_turn_change();
     let work = Work {
         op: TurnOp::Message(send.text.to_owned()),
         images: Vec::new(),
@@ -4608,10 +4702,12 @@ pub(crate) fn schedule_add_op(
     let (spec, next_at) = crate::schedule::first_run(kind, spec, now)
         .map_err(|e| OpError::new(RpcErrorCode::Invalid, e.to_string()))?;
     let created_by = (!caller.is_empty()).then_some(caller);
-    history::insert_schedule(
+    let row = history::insert_schedule(
         &svc.state, &target, prompt, kind, &spec, next_at, created_by, now,
     )
-    .map_err(OpError::classify)
+    .map_err(OpError::classify)?;
+    svc.wake_scheduler();
+    Ok(row)
 }
 
 pub(crate) fn schedule_list_op(
@@ -4707,38 +4803,40 @@ fn job_wake_text(state: &Path, fresh: &history::JobRow, event_cursor: Option<i64
     }
 }
 
-fn deliver_job_wake(svc: &Service, row: &history::JobRow) {
+fn deliver_job_wake(svc: &Service, row: &history::JobRow) -> bool {
     if !row.wake || row.wake_status != "pending" {
-        return;
+        return true;
     }
     if !matches!(row.state.as_str(), "succeeded" | "failed") {
-        return;
+        return true;
     }
     if svc.stopping.load(Ordering::Acquire) {
-        return;
+        return true;
     }
     {
         let mut jobs = svc.jobs.lock().unwrap();
         if !jobs.wake_in_flight.insert(row.id.clone()) {
-            return;
+            return false;
         }
     }
     let _clear = JobWakeGuard {
         jobs: Arc::clone(&svc.jobs),
         id: row.id.clone(),
     };
-    let Ok(Some(fresh)) = history::get_job(&svc.state, &row.id) else {
-        return;
+    let fresh = match history::get_job(&svc.state, &row.id) {
+        Ok(Some(fresh)) => fresh,
+        Ok(None) => return true,
+        Err(_) => return false,
     };
     if !fresh.wake || fresh.wake_status != "pending" {
-        return;
+        return true;
     }
     if !matches!(fresh.state.as_str(), "succeeded" | "failed") {
-        return;
+        return true;
     }
     if let Ok(Some(seq)) = history::find_job_wake_event(&svc.state, &fresh.session_id, &fresh.id) {
         let _ = history::set_job_wake_delivered(&svc.state, &fresh.id, seq);
-        return;
+        return true;
     }
     let from = format!("job:{}", fresh.id);
     let origin = json!({"channel": &from});
@@ -4764,14 +4862,18 @@ fn deliver_job_wake(svc: &Service, row: &history::JobRow) {
     ) {
         Ok(posted) if posted.seq > 0 => {
             let _ = history::set_job_wake_delivered(&svc.state, &fresh.id, posted.seq);
+            true
         }
-        Ok(_) => {}
-        Err(err) if schedule_error_is_transient(&err) => {}
-        Err(_) if svc.stopping.load(Ordering::Acquire) => {}
+        Ok(_) => false,
+        Err(err) if schedule_error_is_transient(&err) => false,
+        Err(_) if svc.stopping.load(Ordering::Acquire) => true,
         Err(err) => {
             tracing::warn!("job {} wake delivery failed: {err}", fresh.id);
             if schedule_error_is_permanent(&err) {
                 let _ = history::set_job_wake_skipped(&svc.state, &fresh.id);
+                true
+            } else {
+                false
             }
         }
     }
@@ -4856,6 +4958,7 @@ fn ensure_job_watcher(svc: &Service) {
                 if let Some(row) = settled {
                     emit_job_exited(&svc, &row);
                     deliver_job_wake(&svc, &row);
+                    svc.wake_scheduler();
                 }
             }
             if !has_tasks {
@@ -5226,6 +5329,7 @@ pub(crate) fn job_read_op(
         if let Some(settled) = settled {
             emit_job_exited(svc, &settled);
             deliver_job_wake(svc, &settled);
+            svc.wake_scheduler();
         }
     }
 
@@ -5537,12 +5641,17 @@ fn schedule_error_is_permanent(err: &impl std::fmt::Display) -> bool {
         )
 }
 
-fn start_scheduler(svc: Service, stop_rx: std::sync::mpsc::Receiver<()>) -> thread::JoinHandle<()> {
+fn start_scheduler(svc: Service) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         loop {
             if svc.stopping.load(Ordering::Acquire) {
                 break;
             }
+            {
+                let (lock, _) = &*svc.scheduler_wake;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = false;
+            }
+            let mut had_deferred = false;
             let now = crate::schedule::now_millis();
             if let Ok(due) = history::due_schedules(&svc.state, now) {
                 for job in due {
@@ -5586,6 +5695,7 @@ fn start_scheduler(svc: Service, stop_rx: std::sync::mpsc::Receiver<()>) -> thre
                     ) {
                         Ok(_) => {}
                         Err(err) if schedule_error_is_transient(&err) => {
+                            had_deferred = true;
                             continue;
                         }
                         Err(_) if svc.stopping.load(Ordering::Acquire) => return,
@@ -5594,6 +5704,8 @@ fn start_scheduler(svc: Service, stop_rx: std::sync::mpsc::Receiver<()>) -> thre
                             if is_at && schedule_error_is_permanent(&err) {
                                 let _ =
                                     history::delete_due_schedule(&svc.state, &job.id, job.next_at);
+                            } else {
+                                had_deferred = true;
                             }
                             continue;
                         }
@@ -5605,13 +5717,34 @@ fn start_scheduler(svc: Service, stop_rx: std::sync::mpsc::Receiver<()>) -> thre
                     if svc.stopping.load(Ordering::Acquire) {
                         return;
                     }
-                    deliver_job_wake(&svc, &job);
+                    if !deliver_job_wake(&svc, &job) {
+                        had_deferred = true;
+                    }
                 }
             }
-            dispatch_scoped_watches(&svc);
-            match stop_rx.recv_timeout(Duration::from_millis(250)) {
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            let has_scoped_watches = dispatch_scoped_watches(&svc);
+            let wait = if had_deferred {
+                Duration::from_millis(250)
+            } else {
+                let base = match history::next_schedule_due_ms(&svc.state).ok().flatten() {
+                    Some(next_at) => {
+                        let ms = (next_at - crate::schedule::now_millis()).max(1) as u64;
+                        Duration::from_millis(ms.min(30_000))
+                    }
+                    None => Duration::from_secs(30),
+                };
+                if has_scoped_watches {
+                    base.min(Duration::from_secs(2))
+                } else {
+                    base
+                }
+            };
+            let (lock, cvar) = &*svc.scheduler_wake;
+            let woken = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !*woken && !svc.stopping.load(Ordering::Acquire) {
+                let _ = cvar
+                    .wait_timeout(woken, wait)
+                    .unwrap_or_else(|e| e.into_inner());
             }
         }
     })
@@ -5646,24 +5779,26 @@ fn session_running(svc: &Service, id: &str) -> bool {
 }
 
 pub(crate) fn session_peers_op(svc: &Service) -> std::result::Result<Vec<Value>, OpError> {
-    let rows = history::session_rows(&svc.state).map_err(OpError::classify)?;
-    let mut sessions = Vec::new();
-    for row in rows {
-        let described = history::describe_agent(
-            &svc.state,
-            &row.id,
-            row.name.as_deref(),
-            session_running(svc, &row.id),
-            None,
-        )
-        .map_err(OpError::classify)?;
-        sessions.push(json!({
-            "session_id": row.id,
-            "name": row.name,
-            "parent": row.parent,
-            "status": described["status"],
-        }));
-    }
+    let running: HashSet<String> = svc
+        .registry
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, slot)| slot.entry.lock().unwrap().working)
+        .map(|(id, _)| id.clone())
+        .collect();
+    let rows = history::peer_statuses(&svc.state, &running).map_err(OpError::classify)?;
+    let sessions = rows
+        .into_iter()
+        .map(|(row, status)| {
+            json!({
+                "session_id": row.id,
+                "name": row.name,
+                "parent": row.parent,
+                "status": status,
+            })
+        })
+        .collect();
     Ok(sessions)
 }
 
@@ -5845,6 +5980,7 @@ pub(crate) fn question_reply_op(
             "already_resolved",
         ));
     };
+    svc.notify_question_change();
     publish_on(
         svc,
         &answered.target,
@@ -5915,7 +6051,10 @@ fn publish_on_locked(
             event,
         );
     }) {
-        send_all(guard, Frame::Line(event_line(&event)));
+        send_event(guard, &event);
+        if is_scoped_watch_kind(kind) {
+            svc.wake_scheduler();
+        }
     }
 }
 
@@ -5949,6 +6088,7 @@ fn resolve_dropped_question(
         .flatten()
         .is_some()
     {
+        svc.notify_question_change();
         publish_on_locked(
             svc,
             slot,
@@ -5994,6 +6134,7 @@ fn deliver_answers(svc: &Service, target: &str, turn_id: &str, text: &str) {
             Ok(Some(row)) => row,
             _ => continue,
         };
+        svc.notify_question_change();
         publish_on(
             svc,
             target,
@@ -6073,11 +6214,13 @@ pub(crate) fn session_peer_control_op(
     drop(lifecycle);
     let flag = UndoFlag {
         entry: Arc::clone(&slot.entry),
+        turn_notify: svc.turn_notify.clone(),
     };
+    svc.notify_turn_change();
     let result = (|| {
         let mut session = Session::resume(&config, &target)?;
         session.set_event_lock(Arc::clone(&slot.event_lock));
-        observe(&mut session, &slot, &svc.watchers);
+        observe(&mut session, &slot, svc);
         session.run_control(&config, op)
     })();
     drop(flag);
@@ -6152,22 +6295,26 @@ fn finish_watch_event(svc: &Service, watch: &history::ScopedWatch, cursor: i64) 
     }
 }
 
-fn dispatch_scoped_watches(svc: &Service) {
+fn dispatch_scoped_watches(svc: &Service) -> bool {
     let Ok(watches) = history::scoped_watches(&svc.state) else {
-        return;
+        return false;
     };
+    let has_watches = !watches.is_empty();
     for watch in watches {
         if svc.stopping.load(Ordering::Acquire) {
-            return;
+            return has_watches;
         }
         let Ok(events) = history::watch_events_since(&svc.state, &watch.target, watch.last_cursor)
         else {
             continue;
         };
+        if events.is_empty() {
+            continue;
+        }
         let target_name = session_name(svc, &watch.target);
         for event in events {
             if svc.stopping.load(Ordering::Acquire) {
-                return;
+                return has_watches;
             }
             if !watch.on.iter().any(|kind| kind == &event.kind)
                 || !watch_matches_source(&watch, &event)
@@ -6266,7 +6413,7 @@ fn dispatch_scoped_watches(svc: &Service) {
                     Err(err) if schedule_error_is_transient(&err) => {
                         break;
                     }
-                    Err(_) if svc.stopping.load(Ordering::Acquire) => return,
+                    Err(_) if svc.stopping.load(Ordering::Acquire) => return has_watches,
                     Err(err) => {
                         tracing::warn!("watch {} delivery failed: {err}", watch.id);
                         if schedule_error_is_permanent(&err) {
@@ -6320,7 +6467,7 @@ fn dispatch_scoped_watches(svc: &Service) {
                 ) {
                     Ok(published) => {
                         let mut guard = holder_slot.entry.lock().unwrap();
-                        send_all(&mut guard, Frame::Line(event_line(&published)));
+                        send_event(&mut guard, &published);
                         drop(guard);
                         if finish_watch_event(svc, &watch, event.cursor) {
                             break;
@@ -6331,6 +6478,7 @@ fn dispatch_scoped_watches(svc: &Service) {
             }
         }
     }
+    has_watches
 }
 
 pub(crate) fn session_watch_op(
@@ -6375,7 +6523,7 @@ pub(crate) fn session_watch_op(
     let scoped = clean_source.is_some() || clean_prompt.is_some() || has_w2_kind;
     let target = caller_target_op(svc, &params.session_id, &params.target)?;
     let depth = sender_depth(svc, &params.session_id);
-    history::replace_watch(
+    let watch_id = history::replace_watch(
         &svc.state,
         history::NewWatch {
             holder: &params.session_id,
@@ -6389,7 +6537,11 @@ pub(crate) fn session_watch_op(
             scoped,
         },
     )
-    .map_err(OpError::classify)
+    .map_err(OpError::classify)?;
+    if scoped {
+        svc.wake_scheduler();
+    }
+    Ok(watch_id)
 }
 
 pub(crate) fn session_unwatch_target_op(
@@ -6410,56 +6562,94 @@ fn model(session: &Session, observer: Shared, turn_id: &str) -> Result<Chat> {
         if let Some(turn) = guard.active.as_ref().filter(|t| t.id == turn_id) {
             turn.stream.lock().unwrap().delta(&delta);
         }
-        let (kind, delta) = delta.frame();
-        let line = json!({
-            "type": kind,
-            "turn_id": turn_id,
-            "delta": delta,
-        })
-        .to_string();
-        send_all(&mut guard, Frame::Line(line));
+        if guard.subscribers.is_empty() {
+            return;
+        }
+        let notif = match delta {
+            Delta::Text(text) => SessionNotification::Delta {
+                turn_id: Some(turn_id.clone()),
+                delta: text.to_owned(),
+            },
+            Delta::Reasoning(text) => SessionNotification::ReasoningDelta {
+                turn_id: Some(turn_id.clone()),
+                delta: text.to_owned(),
+            },
+            Delta::ToolCall => SessionNotification::ToolCallStarted {
+                turn_id: Some(turn_id.clone()),
+            },
+        };
+        send_all(&mut guard, Frame::Session(Arc::new(notif)));
     }));
     Ok(model)
 }
 
 /// Hand every event a session writes to its subscribers, and every lifecycle
 /// event to the watchers.
-fn observe(session: &mut Session, slot: &SessionSlot, watchers: &Watchers) {
+fn observe(session: &mut Session, slot: &SessionSlot, svc: &Service) {
     let (id, workspace, project) = (
         slot.id.clone(),
         slot.workspace.clone(),
         slot.project.clone(),
     );
-    let watchers = Arc::clone(watchers);
+    let watchers = Arc::clone(&svc.watchers);
     session.set_publisher(Box::new(move |event: &Event| {
         notify_watchers(&id, &workspace, &project, &watchers, event)
     }));
     let entry = Arc::clone(&slot.entry);
+    let scheduler_wake = Arc::clone(&svc.scheduler_wake);
+    let turn_notify = svc.turn_notify.clone();
     session.observe(Box::new(move |event: &Event| {
         let mut guard = entry.lock().unwrap();
-        let mut frame = event_frame(event);
+        let mut rollback = None;
         if let Some(turn) = guard.active.as_ref().filter(|t| t.id == event.turn) {
             let mut stream = turn.stream.lock().unwrap();
             stream.event(event);
             if event.kind == "model_retry" {
-                frame["payload"]["rollback"] = json!(true);
-                frame["payload"]["text_bytes"] = json!(stream.committed_text);
-                frame["payload"]["reasoning_bytes"] = json!(stream.committed_reasoning);
+                rollback = Some((stream.committed_text, stream.committed_reasoning));
             }
         }
-        send_all(&mut guard, Frame::Line(frame.to_string()))
+        if !guard.subscribers.is_empty() {
+            let mut payload = event.payload.clone();
+            if let Some((text_bytes, reasoning_bytes)) = rollback {
+                payload["rollback"] = json!(true);
+                payload["text_bytes"] = json!(text_bytes);
+                payload["reasoning_bytes"] = json!(reasoning_bytes);
+            }
+            send_all(
+                &mut guard,
+                Frame::Session(Arc::new(SessionNotification::Event {
+                    seq: event.seq,
+                    cursor: event.cursor,
+                    at: event.at.clone(),
+                    turn_id: event.turn.clone(),
+                    kind: event.kind.clone(),
+                    payload,
+                })),
+            );
+        }
+        drop(guard);
+        if is_scoped_watch_kind(&event.kind) {
+            wake_scheduler(&scheduler_wake);
+        }
+        if matches!(
+            event.kind.as_str(),
+            "turn_finished" | "turn_failed" | "turn_cancelled"
+        ) {
+            turn_notify.send_modify(|v| *v = v.wrapping_add(1));
+        }
     }));
 }
 
 /// Hand the events of a session opened for reading to its subscribers.
 pub(crate) fn observe_reader(svc: &Service, session: &mut Session) -> Result<()> {
     let slot = slot(&svc.registry, &svc.state, session.id())?;
-    observe(session, &slot, &svc.watchers);
+    observe(session, &slot, svc);
     Ok(())
 }
 
 struct DriveGuard {
     slot: SessionSlot,
+    turn_notify: watch::Sender<u64>,
     armed: bool,
 }
 
@@ -6477,10 +6667,12 @@ impl Drop for DriveGuard {
             guard.steers.clear();
             guard.held.clear();
             guard.redirect = None;
+            notify_decisions(&guard);
             guard.decisions.clear();
             guard.decision_summary = None;
-            send_all(&mut guard, Frame::Line(idle_state_line()));
+            send_idle(&mut guard);
         }
+        self.turn_notify.send_modify(|v| *v = v.wrapping_add(1));
     }
 }
 
@@ -6489,6 +6681,7 @@ impl Drop for DriveGuard {
 fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work, svc: Service) {
     let mut exit_guard = DriveGuard {
         slot: slot.clone(),
+        turn_notify: svc.turn_notify.clone(),
         armed: true,
     };
     session.set_hosted();
@@ -6706,7 +6899,7 @@ impl Decider<'_> {
             opened["expires_at"] = json!(now_millis() + timeout.as_millis() as u64);
             opened["on_timeout"] = json!(self.rule.on_timeout);
         }
-        let answer: Answer = Arc::new(Mutex::new(None));
+        let answer: Answer = Arc::new((Mutex::new(None), Condvar::new()));
         self.write("decision_opened", &opened, |guard| {
             guard.decisions.insert(id.clone(), Arc::clone(&answer));
             guard.decision_summary = Some(stored);
@@ -6716,15 +6909,14 @@ impl Decider<'_> {
         let reply = loop {
             let expired = deadline.is_some_and(|deadline| Instant::now() >= deadline);
             // The answer stays in place: a later `decide` must find it there.
-            let mut slot = answer.lock().unwrap();
-            if let Some(answer) = slot.clone() {
-                break answer;
+            let mut slot = answer.0.lock().unwrap();
+            if let Some(reply) = slot.clone() {
+                break reply;
             }
             if self.cancelled() || expired {
                 break slot.get_or_insert(self.default()).clone();
             }
-            drop(slot);
-            self.wait();
+            self.wait(&answer, slot, deadline);
         };
         let mut resolved = json!({"decision_id": id, "accepted": reply.accepted});
         if let Some(answers) = &reply.answers {
@@ -6789,7 +6981,11 @@ impl Decider<'_> {
                 )
             },
         )?;
-        send_all(&mut guard, Frame::Line(event_line(&event)));
+        send_event(&mut guard, &event);
+        drop(guard);
+        if is_scoped_watch_kind(kind) {
+            self.svc.wake_scheduler();
+        }
         Ok(())
     }
 
@@ -6817,14 +7013,23 @@ impl Decider<'_> {
             || self.gone.is_some_and(|gone| gone())
     }
 
-    /// Give an answer or a cancellation a moment to arrive.
-    fn wait(&self) {
-        match &self.cancellation {
-            Some(cancellation) => {
-                cancellation.wait(Duration::from_millis(50));
-            }
-            None => thread::sleep(Duration::from_millis(50)),
-        }
+    /// Wait for an answer or wake periodically to re-check cancellation and expiry.
+    fn wait(
+        &self,
+        answer: &Answer,
+        slot: std::sync::MutexGuard<'_, Option<Reply>>,
+        deadline: Option<Instant>,
+    ) {
+        let timeout = deadline
+            .map(|d| {
+                d.saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(200))
+            })
+            .unwrap_or(Duration::from_millis(200));
+        let _ = answer
+            .1
+            .wait_timeout(slot, timeout)
+            .unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -6960,16 +7165,21 @@ fn now_millis() -> u64 {
         .as_millis() as u64
 }
 
-fn idle_state_line() -> String {
-    json!({
-        "type": "state",
-        "caught_up": true,
-        "busy": false,
-        "turn_id": Value::Null,
-        "model": Value::Null,
-        "effort": Value::Null,
-    })
-    .to_string()
+fn send_idle(entry: &mut Entry) {
+    if entry.subscribers.is_empty() {
+        return;
+    }
+    send_all(
+        entry,
+        Frame::Session(Arc::new(SessionNotification::State {
+            progress: None,
+            caught_up: true,
+            busy: false,
+            turn_id: None,
+            model: None,
+            effort: None,
+        })),
+    );
 }
 
 /// End one turn. If a redirect is pending, or the turn finished normally and a
@@ -7226,6 +7436,7 @@ fn close(
             Some(history::QUOTA_PARK_CREATOR),
             now,
         ) {
+            svc.wake_scheduler();
             publish_on_locked(
                 svc,
                 slot,
@@ -7241,7 +7452,10 @@ fn close(
             );
         }
     }
-    send_all(&mut guard, Frame::Line(idle_state_line()));
+    send_idle(&mut guard);
+    drop(guard);
+    drop(_events);
+    svc.notify_turn_change();
     session.take();
     (None, auto_prompt)
 }
@@ -7328,26 +7542,25 @@ fn continue_auto(svc: &Service, session_id: &str, turn_id: &str, prompt: &str) {
 /// The slot of a session that exists in history. An id from a request that
 /// names no session never gets a registry entry.
 pub(crate) fn slot(registry: &Registry, state: &Path, id: &str) -> Result<SessionSlot> {
-    let mut guard = registry.lock().unwrap();
-    if let Some(slot) = guard.get(id) {
-        return Ok(slot.clone());
+    {
+        let guard = registry.lock().unwrap();
+        if let Some(slot) = guard.get(id) {
+            return Ok(slot.clone());
+        }
     }
-    let workspace =
-        history::workspace(state, id)?.ok_or_else(|| format!("unknown session {id}"))?;
-    let project = history::project(state, id)?.unwrap_or_else(|| workspace.clone());
-    let parent = history::identity(state, id)?.and_then(|(parent, _)| parent);
-    let queue_paused = history::queue_paused(state, id)?;
+    let meta = history::slot_meta(state, id)?.ok_or_else(|| format!("unknown session {id}"))?;
+    let mut guard = registry.lock().unwrap();
     Ok(guard
         .entry(id.to_owned())
         .or_insert_with(|| SessionSlot {
             entry: Arc::new(Mutex::new(Entry {
-                queue_paused,
+                queue_paused: meta.queue_paused,
                 ..Default::default()
             })),
             id: id.to_owned(),
-            workspace,
-            project,
-            parent,
+            workspace: meta.workspace,
+            project: meta.project,
+            parent: meta.parent,
             ..Default::default()
         })
         .clone())
@@ -7434,18 +7647,35 @@ fn abandon(
             )
         },
     )?;
-    send_all(guard, Frame::Line(event_line(&event)));
+    send_event(guard, &event);
     guard.forget(seq);
     resolve_dropped_question(svc, slot, guard, seq, "question was dismissed");
     Ok(())
 }
 
-/// Give one frame to every live subscriber. A subscriber that went away is
-/// dropped, so the writer of the session never waits for a terminal.
+fn send_event(entry: &mut Entry, event: &Event) {
+    if entry.subscribers.is_empty() {
+        return;
+    }
+    send_all(
+        entry,
+        Frame::Session(Arc::new(SessionNotification::Event {
+            seq: event.seq,
+            cursor: event.cursor,
+            at: event.at.clone(),
+            turn_id: event.turn.clone(),
+            kind: event.kind.clone(),
+            payload: event.payload.clone(),
+        })),
+    );
+}
+
+/// Give one frame to every live subscriber. A subscriber that went away or
+/// fell behind its buffer is dropped, so the writer never waits for a terminal.
 fn send_all(entry: &mut Entry, frame: Frame) {
     entry
         .subscribers
-        .retain(|sub| sub.tx.send(frame.clone()).is_ok());
+        .retain(|sub| sub.tx.try_send(frame.clone()).is_ok());
 }
 
 /// Give a lifecycle event to every watcher of its project, with the session,
@@ -7461,13 +7691,33 @@ fn notify_watchers(
     if !history::LIFECYCLE.contains(&event.kind.as_str()) {
         return;
     }
-    let line = watch_line(id, workspace, project, event);
-    watchers.lock().unwrap().retain(|watcher| {
+    let mut list = watchers.lock().unwrap();
+    if list.is_empty() {
+        return;
+    }
+    let mut frame: Option<Frame> = None;
+    list.retain(|watcher| {
         let matched = match &watcher.projects {
             None => true,
             Some(list) => list.iter().any(|watched| watched == project),
         };
-        !matched || watcher.tx.send(Frame::Line(line.clone())).is_ok()
+        if !matched {
+            return true;
+        }
+        let f = frame.get_or_insert_with(|| {
+            Frame::Watch(Arc::new(WatchNotification::Event {
+                session_id: id.to_owned(),
+                workspace: workspace.to_owned(),
+                project: project.to_owned(),
+                seq: event.seq,
+                cursor: event.cursor,
+                at: event.at.clone(),
+                turn_id: event.turn.clone(),
+                kind: event.kind.clone(),
+                payload: event.payload.clone(),
+            }))
+        });
+        watcher.tx.try_send(f.clone()).is_ok()
     });
 }
 
@@ -7481,20 +7731,6 @@ pub(crate) fn event_frame(event: &Event) -> Value {
         "kind": event.kind,
         "payload": event.payload,
     })
-}
-
-/// One event as a watcher gets it: the frame of the session's subscribers,
-/// with the session and the workspace it belongs to.
-fn watch_line(id: &str, workspace: &str, project: &str, event: &Event) -> String {
-    let mut frame = event_frame(event);
-    frame["session_id"] = json!(id);
-    frame["workspace"] = json!(workspace);
-    frame["project"] = json!(project);
-    frame.to_string()
-}
-
-fn event_line(event: &Event) -> String {
-    event_frame(event).to_string()
 }
 
 #[cfg(test)]
@@ -7577,8 +7813,8 @@ mod tests {
     #[test]
     fn watch_scope_keeps_empty_set_empty_and_retains_across_unmatched_workspaces() {
         let watchers: Watchers = Arc::new(Mutex::new(Vec::new()));
-        let (tx_empty, mut rx_empty) = tokio::sync::mpsc::unbounded_channel();
-        let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel();
+        let (tx_empty, mut rx_empty) = tokio::sync::mpsc::channel(SUBSCRIBER_CHANNEL_CAP);
+        let (tx_a, mut rx_a) = tokio::sync::mpsc::channel(SUBSCRIBER_CHANNEL_CAP);
         let _w_empty = Watching::push(&watchers, tx_empty, Some(Vec::new()));
         let _w_a = Watching::push(&watchers, tx_a, Some(vec!["ws-a".to_owned()]));
 
@@ -7647,6 +7883,10 @@ mod tests {
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
+            scheduler_wake: Arc::new((Mutex::new(false), Condvar::new())),
+            turn_notify: watch::channel(0).0,
+            question_notify: watch::channel(0).0,
+            group_notify: watch::channel(0).0,
         };
         let slot = slot(&svc.registry, &svc.state, &sid).unwrap();
         let e1 = crate::history::publish(
@@ -7751,6 +7991,10 @@ mod tests {
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
+            scheduler_wake: Arc::new((Mutex::new(false), Condvar::new())),
+            turn_notify: watch::channel(0).0,
+            question_notify: watch::channel(0).0,
+            group_notify: watch::channel(0).0,
         };
         let result = status(&svc, true, None).unwrap();
         assert_eq!(result.counts.workspaces, 2);
@@ -7776,6 +8020,10 @@ mod tests {
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
+            scheduler_wake: Arc::new((Mutex::new(false), Condvar::new())),
+            turn_notify: watch::channel(0).0,
+            question_notify: watch::channel(0).0,
+            group_notify: watch::channel(0).0,
         };
 
         // Distinct request_ids in the same session coexist independently.
@@ -7846,23 +8094,40 @@ mod tests {
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
+            scheduler_wake: Arc::new((Mutex::new(false), Condvar::new())),
+            turn_notify: watch::channel(0).0,
+            question_notify: watch::channel(0).0,
+            group_notify: watch::channel(0).0,
         };
 
-        // 1. UndoFlag::drop sends idle_state_line when !working.
+        // 1. UndoFlag::drop sends idle state when !working.
         let slot_entry = Arc::new(Mutex::new(Entry {
             undoing: true,
             ..Default::default()
         }));
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(SUBSCRIBER_CHANNEL_CAP);
         let _sub = {
             let mut guard = slot_entry.lock().unwrap();
             Subscription::push(&slot_entry, &mut guard, tx)
         };
         drop(UndoFlag {
             entry: Arc::clone(&slot_entry),
+            turn_notify: svc.turn_notify.clone(),
         });
-        let Frame::Line(line) = rx.try_recv().unwrap();
-        assert_eq!(line, idle_state_line());
+        let Frame::Session(notif) = rx.try_recv().unwrap() else {
+            panic!("expected session frame");
+        };
+        assert!(matches!(
+            notif.as_ref(),
+            SessionNotification::State {
+                progress: None,
+                caught_up: true,
+                busy: false,
+                turn_id: None,
+                model: None,
+                effort: None,
+            }
+        ));
 
         // 2. dismiss_op denies active foreign queue and held items, allows retained (non-in-memory) foreign item.
         let slot = slot(&svc.registry, &svc.state, &id).unwrap();
@@ -8022,6 +8287,10 @@ mod tests {
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
+            scheduler_wake: Arc::new((Mutex::new(false), Condvar::new())),
+            turn_notify: watch::channel(0).0,
+            question_notify: watch::channel(0).0,
+            group_notify: watch::channel(0).0,
         };
 
         // 1. User cancel beats close() or close() beats cancel_turn_op re-locking: close() still pauses and retains foreign queue.

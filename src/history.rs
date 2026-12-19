@@ -616,6 +616,43 @@ fn session_column(state: &Path, session: &str, column: &str) -> Result<Option<St
         .optional()?)
 }
 
+pub(crate) struct SlotMeta {
+    pub workspace: String,
+    pub project: String,
+    pub parent: Option<String>,
+    pub queue_paused: bool,
+}
+
+/// Metadata required to populate a daemon `SessionSlot` in a single query.
+pub(crate) fn slot_meta(state: &Path, session: &str) -> Result<Option<SlotMeta>> {
+    if !state.join("history.db").exists() {
+        return Ok(None);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    Ok(db
+        .query_row(
+            "SELECT workspace, project, parent_session,
+                    (SELECT json_extract(payload,'$.paused') FROM events
+                     WHERE session_id=?1 AND kind='inbox_pause'
+                     ORDER BY seq DESC LIMIT 1)
+             FROM sessions WHERE id=?1",
+            [session],
+            |row| {
+                let workspace: String = row.get(0)?;
+                let project: Option<String> = row.get(1)?;
+                let parent: Option<String> = row.get(2)?;
+                let queue_paused: Option<bool> = row.get(3)?;
+                Ok(SlotMeta {
+                    project: project.unwrap_or_else(|| workspace.clone()),
+                    workspace,
+                    parent,
+                    queue_paused: queue_paused.unwrap_or(false),
+                })
+            },
+        )
+        .optional()?)
+}
+
 /// The lifecycle events of every session above a cursor, in cursor order. A
 /// watcher reads what it missed with this.
 pub(crate) fn lifecycle(state: &Path, after: i64) -> Result<Vec<Watched>> {
@@ -1110,19 +1147,48 @@ pub struct Summary {
     pub unattended: u32,
 }
 
-/// Sessions of one project, or of all of them, least recently active first.
-/// A directory is resolved to its project. `children` includes sessions that
-/// have an owner. Reads through a connection of its own.
-pub fn summaries(workspace: Option<&Path>, state: &Path, children: bool) -> Result<Vec<Summary>> {
-    if !state.join("history.db").exists() {
-        return Ok(Vec::new());
-    }
-    let state = state.canonicalize()?;
-    let project = match workspace {
-        Some(path) => Some(project_key(&path.canonicalize()?)?),
-        None => None,
-    };
-    let db = connect(&state)?;
+fn pending_inbox_count_on(db: &Connection, session: &str) -> Result<usize> {
+    let count: i64 = db
+        .prepare_cached(
+            "SELECT COUNT(*) FROM events
+             WHERE session_id=?1
+               AND kind IN ('inbox_queued','inbox_steered','inbox_redirected')
+               AND seq NOT IN (
+                 SELECT CAST(json_extract(payload,'$.source_seq') AS INTEGER)
+                 FROM events
+                 WHERE session_id=?1
+                   AND kind IN ('user_message','inbox_dismissed')
+                   AND json_extract(payload,'$.source_seq') IS NOT NULL
+               )",
+        )?
+        .query_row(params![session], |r| r.get(0))?;
+    Ok(usize::try_from(count).unwrap_or_default())
+}
+
+/// Summary row together with the per-session list fields fetched on one connection.
+pub(crate) struct ListSummary {
+    pub summary: Summary,
+    pub brief: Brief,
+    pub depth: u32,
+    pub limited: bool,
+}
+
+type RawSummaryRow = (
+    String,
+    String,
+    String,
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    i64,
+);
+
+fn summary_rows(
+    db: &Connection,
+    project: Option<&str>,
+    children: bool,
+) -> Result<Vec<RawSummaryRow>> {
     let mut stmt = db.prepare(
         "SELECT id, workspace, project, COALESCE((SELECT MAX(seq) FROM events WHERE session_id=sessions.id),0),
                 parent_session, name, group_name, unattended_wakes
@@ -1143,10 +1209,27 @@ pub fn summaries(workspace: Option<&Path>, state: &Path, children: bool) -> Resu
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Sessions of one project, or of all of them, least recently active first.
+/// A directory is resolved to its project. `children` includes sessions that
+/// have an owner. Reads through a connection of its own.
+pub fn summaries(workspace: Option<&Path>, state: &Path, children: bool) -> Result<Vec<Summary>> {
+    if !state.join("history.db").exists() {
+        return Ok(Vec::new());
+    }
+    let state = state.canonicalize()?;
+    let project = match workspace {
+        Some(path) => Some(project_key(&path.canonicalize()?)?),
+        None => None,
+    };
+    let db = connect(&state)?;
+    let rows = summary_rows(&db, project.as_deref(), children)?;
     rows.into_iter()
         .map(
             |(id, workspace, project, last_seq, parent, name, group, unattended)| {
-                let pending = pending_inbox(&state, &id)?.len();
+                let pending = pending_inbox_count_on(&db, &id)?;
                 Ok(Summary {
                     id,
                     workspace,
@@ -1161,6 +1244,56 @@ pub fn summaries(workspace: Option<&Path>, state: &Path, children: bool) -> Resu
             },
         )
         .collect()
+}
+
+/// Fetch `sessions/list` summaries, briefs, depths, and unattended limits on a single connection.
+pub(crate) fn list_summaries(
+    workspace: Option<&Path>,
+    state: &Path,
+    children: bool,
+    max_unattended_wakes: u32,
+    admitted: Option<&[String]>,
+) -> Result<Vec<ListSummary>> {
+    if !state.join("history.db").exists() {
+        return Ok(Vec::new());
+    }
+    let state = state.canonicalize()?;
+    let project = match workspace {
+        Some(path) => Some(project_key(&path.canonicalize()?)?),
+        None => None,
+    };
+    let db = connect(&state)?;
+    let rows = summary_rows(&db, project.as_deref(), children)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (id, workspace, project, last_seq, parent, name, group, unattended) in rows {
+        if let Some(allowed) = admitted
+            && !allowed.iter().any(|p| p == &project)
+        {
+            continue;
+        }
+        let unattended = unattended.max(0) as u32;
+        let pending = pending_inbox_count_on(&db, &id)?;
+        let brief = brief_on(&db, &id)?;
+        let depth = turn_depth_on(&db, &id)?;
+        let limited = unattended >= max_unattended_wakes && unattended_blocked_on(&db, &id)?;
+        out.push(ListSummary {
+            summary: Summary {
+                id,
+                workspace,
+                project,
+                last_seq,
+                pending,
+                parent,
+                name,
+                group,
+                unattended,
+            },
+            brief,
+            depth,
+            limited,
+        });
+    }
+    Ok(out)
 }
 
 /// The owner and name of a session, when the session exists.
@@ -1678,7 +1811,11 @@ pub(crate) struct SessionRow {
 }
 
 /// Every session, in creation order.
-pub(crate) fn session_rows(state: &Path) -> Result<Vec<SessionRow>> {
+/// Sessions and their coarse status for `session/peers` on one connection, without computing usage.
+pub(crate) fn peer_statuses(
+    state: &Path,
+    running: &HashSet<String>,
+) -> Result<Vec<(SessionRow, &'static str)>> {
     if !state.join("history.db").exists() {
         return Ok(Vec::new());
     }
@@ -1693,7 +1830,50 @@ pub(crate) fn session_rows(state: &Path) -> Result<Vec<SessionRow>> {
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let status = if running.contains(&row.id) {
+            "running"
+        } else {
+            let kind: Option<String> = db
+                .prepare_cached(
+                    "SELECT kind FROM events
+                     WHERE session_id=?1 AND kind IN ('turn_finished','turn_failed','turn_cancelled')
+                     ORDER BY seq DESC LIMIT 1",
+                )?
+                .query_row([&row.id], |r| r.get(0))
+                .optional()?;
+            match kind.as_deref() {
+                Some("turn_failed") => "failed",
+                Some("turn_cancelled") => "cancelled",
+                _ => "idle",
+            }
+        };
+        out.push((row, status));
+    }
+    Ok(out)
+}
+
+fn turn_depth_on(db: &Connection, session: &str) -> Result<u32> {
+    let depth: Option<Option<i64>> = db
+        .prepare_cached(
+            "SELECT json_extract(payload,'$.depth') FROM events
+             WHERE session_id=?1 AND kind='turn_started' ORDER BY seq DESC LIMIT 1",
+        )?
+        .query_row([session], |row| row.get(0))
+        .optional()?;
+    Ok(depth.flatten().unwrap_or(0).max(0) as u32)
+}
+
+fn unattended_blocked_on(db: &Connection, session: &str) -> Result<bool> {
+    let (limit, started): (Option<i64>, Option<i64>) = db
+        .prepare_cached(
+            "SELECT
+                (SELECT MAX(seq) FROM events WHERE session_id=?1 AND kind='unattended_limit'),
+                (SELECT MAX(seq) FROM events WHERE session_id=?1 AND kind='turn_started')",
+        )?
+        .query_row([session], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(limit.is_some_and(|limit| started.is_none_or(|started| limit > started)))
 }
 
 /// Depth recorded on the latest `turn_started`. A session with none is 0.
@@ -1702,32 +1882,7 @@ pub(crate) fn turn_depth(state: &Path, session: &str) -> Result<u32> {
         return Ok(0);
     }
     let db = connect(&state.canonicalize()?)?;
-    let depth: Option<Option<i64>> = db
-        .query_row(
-            "SELECT json_extract(payload,'$.depth') FROM events
-             WHERE session_id=?1 AND kind='turn_started' ORDER BY seq DESC LIMIT 1",
-            [session],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(depth.flatten().unwrap_or(0).max(0) as u32)
-}
-
-/// Whether an `unattended_limit` event is newer than the latest turn. A later
-/// turn, including one the user started, clears the cap.
-pub(crate) fn unattended_blocked(state: &Path, session: &str) -> Result<bool> {
-    if !state.join("history.db").exists() {
-        return Ok(false);
-    }
-    let db = connect(&state.canonicalize()?)?;
-    let (limit, started): (Option<i64>, Option<i64>) = db.query_row(
-        "SELECT
-            (SELECT MAX(seq) FROM events WHERE session_id=?1 AND kind='unattended_limit'),
-            (SELECT MAX(seq) FROM events WHERE session_id=?1 AND kind='turn_started')",
-        [session],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    Ok(limit.is_some_and(|limit| started.is_none_or(|started| limit > started)))
+    turn_depth_on(&db, session)
 }
 
 pub(crate) struct NewWatch<'a> {
@@ -2573,6 +2728,14 @@ pub(crate) fn delete_schedule(state: &Path, id: &str) -> Result<bool> {
     Ok(deleted > 0)
 }
 
+pub(crate) fn next_schedule_due_ms(state: &Path) -> Result<Option<i64>> {
+    if !state.join("history.db").exists() {
+        return Ok(None);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    Ok(db.query_row("SELECT MIN(next_at) FROM schedules", [], |row| row.get(0))?)
+}
+
 pub(crate) fn due_schedules(state: &Path, now_ms: i64) -> Result<Vec<ScheduleRow>> {
     if !state.join("history.db").exists() {
         return Ok(Vec::new());
@@ -2946,13 +3109,13 @@ pub(crate) struct Brief {
 }
 
 fn unread(db: &Connection, session: &str) -> Result<(Option<i64>, usize)> {
-    Ok(db.query_row(
-        "SELECT MIN(seq), COUNT(*) FROM events WHERE session_id=?1
-         AND seq > (SELECT read_through FROM sessions WHERE id=?1)
-         AND kind IN ('turn_finished','turn_failed','turn_cancelled') AND turn_id NOT LIKE 'compact-%'",
-        [session],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?)
+    Ok(db
+        .prepare_cached(
+            "SELECT MIN(seq), COUNT(*) FROM events WHERE session_id=?1
+             AND seq > (SELECT read_through FROM sessions WHERE id=?1)
+             AND kind IN ('turn_finished','turn_failed','turn_cancelled') AND turn_id NOT LIKE 'compact-%'",
+        )?
+        .query_row([session], |row| Ok((row.get(0)?, row.get(1)?)))?)
 }
 
 pub(crate) fn mark_read(state: &Path, session: &str, through: i64) -> Result<(Option<i64>, usize)> {
@@ -2971,45 +3134,40 @@ pub(crate) fn mark_read(state: &Path, session: &str, through: i64) -> Result<(Op
     Ok(result)
 }
 
-pub(crate) fn brief(state: &Path, session: &str) -> Result<Brief> {
-    let db = connect(&state.canonicalize()?)?;
+fn brief_on(db: &Connection, session: &str) -> Result<Brief> {
     let first = db
-        .query_row(
+        .prepare_cached(
             "SELECT json_extract(payload,'$.content') FROM events
              WHERE session_id=?1 AND kind='user_message'
                AND json_extract(payload,'$.content') NOT LIKE 'Refine the % memory of this session.%'
              ORDER BY seq LIMIT 1",
-            [session],
-            |row| row.get::<_, Option<String>>(0),
-        )
+        )?
+        .query_row([session], |row| row.get::<_, Option<String>>(0))
         .ok()
         .flatten()
         .unwrap_or_default();
     let last: Option<String> = db
-        .query_row(
+        .prepare_cached(
             "SELECT kind FROM events WHERE session_id=?1
                AND kind IN ('turn_finished','turn_cancelled','turn_failed')
              ORDER BY seq DESC LIMIT 1",
-            [session],
-            |row| row.get(0),
-        )
+        )?
+        .query_row([session], |row| row.get(0))
         .ok();
-    let children: i64 = db.query_row(
-        "SELECT COUNT(*) FROM sessions WHERE parent_session=?1",
-        [session],
-        |row| row.get(0),
-    )?;
+    let children: i64 = db
+        .prepare_cached("SELECT COUNT(*) FROM sessions WHERE parent_session=?1")?
+        .query_row([session], |row| row.get(0))?;
     // Count only this session's requests. A single unpriced request makes the total unknown.
-    let own_cost_usd = db.query_row(
-        "SELECT CASE WHEN COUNT(*) = COUNT(json_extract(payload,'$.cost_usd'))
-            THEN TOTAL(json_extract(payload,'$.cost_usd')) END
-         FROM events WHERE session_id=?1 AND kind='model_usage'",
-        [session],
-        |row| row.get(0),
-    )?;
+    let own_cost_usd = db
+        .prepare_cached(
+            "SELECT CASE WHEN COUNT(*) = COUNT(json_extract(payload,'$.cost_usd'))
+                THEN TOTAL(json_extract(payload,'$.cost_usd')) END
+             FROM events WHERE session_id=?1 AND kind='model_usage'",
+        )?
+        .query_row([session], |row| row.get(0))?;
     Ok(Brief {
         own_cost_usd,
-        unread: unread(&db, session)?,
+        unread: unread(db, session)?,
         title: first
             .lines()
             .next()
@@ -3020,6 +3178,12 @@ pub(crate) fn brief(state: &Path, session: &str) -> Result<Brief> {
         failed: last.as_deref() == Some("turn_failed"),
         children: usize::try_from(children).unwrap_or_default(),
     })
+}
+
+#[cfg(test)]
+pub(crate) fn brief(state: &Path, session: &str) -> Result<Brief> {
+    let db = connect(&state.canonicalize()?)?;
+    brief_on(&db, session)
 }
 
 /// Whether another process holds the write lock of this session.

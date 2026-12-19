@@ -85,7 +85,7 @@ pub(crate) fn queue_control(
                         guard.active = Some(turn.clone());
                         guard.working = true;
                         session.set_event_lock(slot.event_lock.clone());
-                        observe(&mut session, &slot, &svc.watchers);
+                        observe(&mut session, &slot, svc);
                         let work = Work {
                             op: TurnOp::Message(message.text),
                             images: message.images,

@@ -41,6 +41,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 struct LineSender<W> {
     writer: W,
+    buf: Vec<u8>,
 }
 
 impl<W> TransportSenderT for LineSender<W>
@@ -50,8 +51,10 @@ where
     type Error = io::Error;
 
     async fn send(&mut self, msg: String) -> std::result::Result<(), Self::Error> {
-        self.writer.write_all(msg.as_bytes()).await?;
-        self.writer.write_all(b"\n").await?;
+        self.buf.clear();
+        self.buf.extend_from_slice(msg.as_bytes());
+        self.buf.push(b'\n');
+        self.writer.write_all(&self.buf).await?;
         self.writer.flush().await
     }
 
@@ -63,6 +66,7 @@ where
 struct LineReceiver<R> {
     reader: BufReader<R>,
     started: bool,
+    line: String,
 }
 
 impl<R> TransportReceiverT for LineReceiver<R>
@@ -72,17 +76,16 @@ where
     type Error = io::Error;
 
     async fn receive(&mut self) -> std::result::Result<ReceivedMessage, Self::Error> {
-        let mut line = String::new();
         loop {
-            line.clear();
-            let n = self.reader.read_line(&mut line).await?;
+            self.line.clear();
+            let n = self.reader.read_line(&mut self.line).await?;
             if n == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "RPC connection closed",
                 ));
             }
-            let trimmed = line.trim_end_matches(['\r', '\n']);
+            let trimmed = self.line.trim_end_matches(['\r', '\n']);
             if trimmed.is_empty() {
                 continue;
             }
@@ -224,10 +227,14 @@ impl RpcClient {
         let client = ClientBuilder::default()
             .request_timeout(REQUEST_TIMEOUT)
             .build_with_tokio(
-                LineSender { writer },
+                LineSender {
+                    writer,
+                    buf: Vec::new(),
+                },
                 LineReceiver {
                     reader: BufReader::new(reader),
                     started: false,
+                    line: String::new(),
                 },
             );
         let params = InitializeParams {
@@ -438,7 +445,9 @@ pub async fn stop_local(state: &Path) -> SendResult<bool> {
     };
     client.daemon_stop().await?;
     drop(client);
-    daemon::wait_until_stopped(state).map_err(|e| e.to_string())?;
+    daemon::wait_until_stopped_async(state)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(true)
 }
 
@@ -454,7 +463,9 @@ pub async fn ensure_local(
         }
         client.daemon_stop().await?;
         drop(client);
-        daemon::wait_until_stopped(state).map_err(|e| e.to_string())?;
+        daemon::wait_until_stopped_async(state)
+            .await
+            .map_err(|e| e.to_string())?;
     }
     Ok(("started", start_fresh_local(state, config).await?))
 }
@@ -540,7 +551,9 @@ async fn connect_local_rpc(
         }
         client.daemon_stop().await?;
         drop(client);
-        daemon::wait_until_stopped(state).map_err(|e| e.to_string())?;
+        daemon::wait_until_stopped_async(state)
+            .await
+            .map_err(|e| e.to_string())?;
     } else if !auto_start {
         return Ok(None);
     }
@@ -608,6 +621,7 @@ mod tests {
         let mut receiver = LineReceiver {
             reader: BufReader::new(stream),
             started: false,
+            line: String::new(),
         };
         let first = receiver.receive().await.unwrap();
         assert!(matches!(

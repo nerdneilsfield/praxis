@@ -953,23 +953,29 @@ pub(super) fn sessions_list(
         ));
     };
 
-    if workspace_path.is_some() || params.config.is_some() {
-        let options = build_options(
+    if params.config.is_some() {
+        let _ = build_options(
             svc,
             params.origin.as_ref(),
-            workspace_path.clone(),
+            None,
             params.config.as_deref(),
             None,
             None,
             None,
         )?;
-        Config::load(options).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     }
 
-    let summaries = history::summaries(
+    let admitted_filter = if params.workspace.is_none() {
+        admitted_workspaces.as_deref()
+    } else {
+        None
+    };
+    let rows = history::list_summaries(
         workspace_path.as_deref(),
         &svc.state,
-        params.all.unwrap_or(false),
+        all,
+        svc.settings.agents.max_unattended_wakes,
+        admitted_filter,
     )
     .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
 
@@ -987,21 +993,10 @@ pub(super) fn sessions_list(
         })
         .collect();
 
-    let mut sessions = Vec::with_capacity(summaries.len());
-    for summary in summaries {
-        if let Some(admitted) = &admitted_workspaces
-            && params.workspace.is_none()
-            && !admitted.iter().any(|allowed| allowed == &summary.project)
-        {
-            continue;
-        }
-        let brief = history::brief(&svc.state, &summary.id)
-            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
-        let depth = history::turn_depth(&svc.state, &summary.id)
-            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
-        let limited = summary.unattended >= svc.settings.agents.max_unattended_wakes
-            && history::unattended_blocked(&svc.state, &summary.id)
-                .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    let mut sessions = Vec::with_capacity(rows.len());
+    for row in rows {
+        let summary = row.summary;
+        let brief = row.brief;
         let (busy, turn_id, waiting) = live_snapshot
             .get(&summary.id)
             .cloned()
@@ -1034,9 +1029,9 @@ pub(super) fn sessions_list(
             failed: brief.failed,
             children: brief.children,
             waiting,
-            depth,
+            depth: row.depth,
             unattended: summary.unattended,
-            limited,
+            limited: row.limited,
         });
     }
 
@@ -1612,6 +1607,21 @@ pub(super) fn workspace_file_read(
             ),
         ));
     }
+    if let Some(wanted) = params.if_revision.as_deref() {
+        let hit = file_hash_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&resolved)
+            .is_some_and(|entry| entry.matches(&pre_meta) && entry.sha256 == wanted);
+        if hit {
+            return Ok(WorkspaceFileReadResult {
+                path: canon_rel,
+                revision: wanted.to_owned(),
+                bytes_base64: None,
+                unchanged: true,
+            });
+        }
+    }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -1664,6 +1674,19 @@ pub(super) fn workspace_file_read(
         ));
     }
     let revision = format!("{:x}", Sha256::digest(&bytes));
+    if meta.len() == bytes.len() as u64
+        && let Some(entry) = FileHashEntry::from_meta(&meta, revision.clone())
+        && entry.matches(&pre_meta)
+    {
+        let mut cache = file_hash_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= FILE_HASH_CACHE_CAP
+            && !cache.contains_key(&resolved)
+            && let Some(evict_key) = cache.keys().next().cloned()
+        {
+            cache.remove(&evict_key);
+        }
+        cache.insert(resolved, entry);
+    }
     if params.if_revision.as_deref() == Some(revision.as_str()) {
         return Ok(WorkspaceFileReadResult {
             path: canon_rel,
@@ -1678,6 +1701,67 @@ pub(super) fn workspace_file_read(
         bytes_base64: Some(base64::engine::general_purpose::STANDARD.encode(&bytes)),
         unchanged: false,
     })
+}
+
+const FILE_HASH_CACHE_CAP: usize = 256;
+
+struct FileHashEntry {
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    sha256: String,
+}
+
+impl FileHashEntry {
+    fn from_meta(meta: &std::fs::Metadata, sha256: String) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ctime: meta.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: meta.ctime_nsec(),
+            sha256,
+        })
+    }
+
+    fn matches(&self, meta: &std::fs::Metadata) -> bool {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        if self.len != meta.len() || meta.modified().ok() != Some(self.modified) {
+            return false;
+        }
+        #[cfg(unix)]
+        if self.ino != meta.ino()
+            || self.dev != meta.dev()
+            || self.ctime != meta.ctime()
+            || self.ctime_nsec != meta.ctime_nsec()
+        {
+            return false;
+        }
+        true
+    }
+}
+
+fn file_hash_cache() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, FileHashEntry>>
+{
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, FileHashEntry>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
 fn file_write_lock(target: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
